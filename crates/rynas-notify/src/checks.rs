@@ -790,8 +790,9 @@ impl StorageWatch {
 // ---------------------------------------------------------------------------------- tasks
 
 /// Task types whose next run goes on from what the last one measured: a partial end of
-/// rynas's own background run is not news.
-const RESUMING_KINDS: &[&str] = &["space.scan"];
+/// rynas's own background run is not news (Storage › Space after snapshots change, a PC's
+/// space after a new backup when its snapshots kept changing under the measure).
+const RESUMING_KINDS: &[&str] = &["space.scan", "pcbackup.usage"];
 
 /// The event of a finished task: a failure opens `task:<type>` (config applies:
 /// `config:apply`, category system), the next success of the same type closes it;
@@ -1419,6 +1420,14 @@ mod tests {
         assert!(task_event(&scan).is_none());
         scan.user = "alice".into();
         assert_eq!(task_event(&scan).unwrap().code, "task.partial");
+        // the same for a PC's space after a new backup whose snapshots kept changing; its
+        // failures still say so
+        let mut usage = TaskInfo { kind: "pcbackup.usage".into(), user: "rynas".into(), ..t.clone() };
+        assert!(task_event(&usage).is_none());
+        usage.partial = None;
+        usage.status = TaskStatus::Error;
+        usage.error = Some("no longer there: subvolume 260: No such file or directory (os error 2)".into());
+        assert_eq!(task_event(&usage).unwrap().code, "task.failed");
         t.partial = None;
         t.status = TaskStatus::Cancelled;
         assert!(task_event(&t).is_none());

@@ -351,6 +351,8 @@ fn send_stream(sub: &File, parent_root: u64, stop: &dyn Fn() -> bool) -> Result<
         return Err(e);
     }
     match sent {
+        // the parent deleted meanwhile (its root no longer found)
+        Some(e) if e.raw_os_error() == Some(libc::ENOENT) => Err(WalkError::Gone(format!("send: {e}"))),
         Some(e) => Err(WalkError::Unsupported(format!("send: {e}"))),
         None => Ok(out),
     }
@@ -394,11 +396,15 @@ pub(crate) struct Opened {
 
 pub(crate) fn open(path: &Path, in_set: bool) -> Result<Opened, WalkError> {
     let unsupported = |e: String| WalkError::Unsupported(format!("{}: {e}", path.display()));
-    let file = crate::ioctl::open_dir(path).map_err(|e| unsupported(e.to_string()))?;
+    // a snapshot deleted since it was listed: gone, not a reason to walk its files instead
+    let failed = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound { WalkError::Gone(format!("{}: {e}", path.display())) } else { unsupported(e.to_string()) }
+    };
+    let file = crate::ioctl::open_dir(path).map_err(failed)?;
     if !crate::ioctl::is_subvolume(&file) {
         return Err(unsupported("not a subvolume".into()));
     }
-    let i = crate::ioctl::subvol_info(&file).map_err(|e| unsupported(e.to_string()))?;
+    let i = crate::ioctl::subvol_info(&file).map_err(failed)?;
     let facts = Member { in_set, readonly: i.readonly, uuid: i.uuid, parent_uuid: i.parent_uuid, otransid: i.otransid, generation: i.generation };
     Ok(Opened { path: path.to_path_buf(), file, root: i.root_id, facts })
 }

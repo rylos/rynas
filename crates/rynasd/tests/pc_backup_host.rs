@@ -50,8 +50,14 @@ fn host_receive() {
             v.into_iter().map(|e| Snap { path: root.join(&e.name), uuid: e.info.as_ref().unwrap().uuid.clone().unwrap(), known: Default::default() }).collect()
         })
         .collect();
+    struct NoHooks;
+    impl rynas_btrfs::pcspace::Hooks for NoHooks {}
+    let measure = |lines: &[Vec<Snap>], walk: bool| -> Vec<rynas_btrfs::pcspace::LineSpace> {
+        let mut cp = rynas_btrfs::pcspace::Checkpoint::default();
+        lines.iter().map(|l| h.measure_line(l, walk, &|| false, &|l| println!("{l}"), &mut cp, &mut NoHooks).unwrap()).collect()
+    };
     let t = Instant::now();
-    let r = h.measure_space(&lines, true, &|| false, &|l| println!("{l}"), &|_, _| {}).unwrap();
+    let r = measure(&lines, true);
     println!("space measured in {:?}", t.elapsed());
     let stop = || false;
     let lim = Limits { max_ranges: 0, max_extents: 1 << 23, stop: &stop, progress: &|_| {} };
@@ -81,7 +87,7 @@ fn host_receive() {
             s.known = k.clone();
         }
     }
-    let again = h.measure_space(&lines, false, &|| false, &|_| {}, &|_, _| {}).unwrap();
+    let again = measure(&lines, false);
     assert!(again.iter().zip(&r).all(|(a, b)| a.pairs == 0 && a.walks == 0 && a.union == b.union));
 
     // the manifest of the newest snapshot; a symlink in an older one is refused, never followed

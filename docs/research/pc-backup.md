@@ -902,12 +902,46 @@ snapshots (`bytes_used` of their root items, read afterwards) were 3.22 GB (`@ho
 **Running it.** One task `pcbackup.usage` per device (`…/sizes` starts the same), single-flight:
 a second request answers the running task. It runs on its own thread at I/O class idle and nice
 19, has no time limit, logs "comparing pair i of n" and its progress, and the task panel's Cancel
-stops it between searches. The figures, the per-snapshot sizes and what the comparisons found are
-written at the end; a failure is kept with the PC (`PcTarget.measure.error`) until a measure
-succeeds, and the task watcher's `task.failed` notification reaches the bell and the channels as
-for every task. A PC measured before is measured again right after each agent backup lands (user
-`rynas`), only where it changed and never with a full search; while one runs, it goes once more at
-its end. Nothing measures periodically.
+stops it between searches. The figures and the per-snapshot sizes are written only by a measure
+of every line of one listing of the folder; what the comparisons found is kept as it goes (see
+"Changes while it measures" below). A failure is kept with the PC (`PcTarget.measure.error`)
+until a measure succeeds, and the task watcher's `task.failed` notification reaches the bell and
+the channels as for every task. A PC measured before is measured again when an agent backup run
+is over (user `rynas`), only where it changed and never with a full search; while one runs, it
+goes once more at its end. Nothing measures periodically.
+
+**Changes while it measures (2026-11-28).** On a test NAS the automatic measure started after
+the first subvolume of a backup arrived; two minutes later the next subvolumes arrived and the
+retention pass deleted `@home.20261127T2000`, and when the measure reached that line a quarter of
+an hour later the tree search answered `ENOENT`: the task failed with an error notification and
+threw away the pair it had compared (results were written only at the very end). Now:
+
+- *A snapshot that goes away is a normal event.* btrfs answers a deleted subvolume with `ENOENT`
+  (its path, its tree for `TREE_SEARCH_V2`, the parent of a no-data send): `WalkError::Gone`,
+  never the "walk the files instead" of `Unsupported`. The measure treats it as a change only
+  when a fresh listing of the folder no longer has a snapshot of that line; otherwise it is a
+  failure as before. A line that changes under a comparison (a receive or a delete seen when a
+  pair ends, `Hooks::line_moved`) stops after that pair. Either way the folder is listed again
+  and the measure goes on with what it has; past 4 listings again it ends partial ("kept
+  changing"), its pairs kept.
+- *Finished pairs survive.* The PC measure uses the same `Checkpoint` as Storage › Space
+  (`measure_line_resumable`, pairs keyed by both snapshots' UUIDs and generations, cursors inside
+  a pair), kept in the device's record (`Stored.measure_progress`): a finished pair is written at
+  once, a cursor at most every 30 s, and everything when a line measure returns. A line measured
+  to its end moves its numbers into `Stored.space` and its pairs leave the checkpoint in the same
+  write. Entries of snapshots no longer there (or with another generation) go at each listing.
+  So a stop, a failure, a change of the folder or a restart of rynasd never compares a finished
+  pair again; only the figures people see wait for a complete measure.
+- *After a backup, once.* The agent sends its subvolumes one by one and reports progress while
+  its run goes on; a receive during a reported run does not start the measure. The run's report
+  (done or failed) runs the retention pass again (one the next receive put off runs then) and
+  then starts the measure, so it sees the whole backup and what the retention deleted. A receive
+  with no run reported (an agent that does not report progress) is measured after its own
+  retention pass. If the agent never reports (it crashed), the next backup's measure covers it.
+- *Notifications.* An automatic measure (user `rynas`) that ends partial because the folder kept
+  changing raises nothing (`pcbackup.usage` is a resuming task type for the notification check,
+  like `space.scan`); a person's ends with the usual "finished only in part" warning, and real
+  failures notify as before.
 
 **The page.** The list names the running task (`PcTarget.measure.task`): its row says
 "measuring…" (also after the page was closed and opened again), and when the task's end reaches
@@ -939,7 +973,8 @@ points, also losing the last write). Space keeps it per volume in
 `<state>/space/measure-progress.json` (bounded, pruned to snapshots present with the same
 generation); its automatic update has no failing time limit any more but a soft 30-minute slice
 that ends Ok and goes on at the next trigger (`docs/phase1/tasks.md`, "Space measures"). The PC
-backups' own measure (`pcbackup.usage`, no time limit) still uses the plain `measure_line`.
+backups' own measure (`pcbackup.usage`, no time limit) keeps the same checkpoint in the device's
+record (see "Changes while it measures" above).
 
 #### 11.12.1 Free numbers, the exact measure on request (decision of 2026-11-26)
 

@@ -137,7 +137,10 @@ Budgets come from `docs/phase1/plan.md`; design tokens from `docs/phase0/02-ui.m
   before it stops and is taken up again by events (e.g. Space's update after a change of
   snapshots: checkpoints, re-run at the next change or housekeeping with the disks awake) ends
   Ok when its slice is over, with a log line saying what is left for next time; its numbers
-  stay marked pending. The same work started by a person (Measure) still ends partial at its
+  stay marked pending. Such a pass that ends partial for a reason it cannot help (a PC's
+  space after a backup whose snapshots kept changing under it) raises no notification: its
+  task type is in `RESUMING_KINDS` (`rynas-notify`), and the same task started by a person
+  still warns. The same work started by a person (Measure) still ends partial at its
   budget. Reviewers reject a `for … run_task` loop in the UI.
 - A20c MUST: heavy commands (tree walks, measures, copies nobody waits for) are built with
   `rynasd::heavy::heavy_cmd` (nice 19, idle I/O class) and run with `TaskCtx::run` or

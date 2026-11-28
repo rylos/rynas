@@ -14,8 +14,14 @@
 //! - `POST /v1/pc-backups/targets/{device}/usage` (task `pcbackup.usage`; `…/sizes` the
 //!   same): the space of the folder and of every snapshot by [`rynas_btrfs::pcspace`], one
 //!   task per device at idle priority, cancellable, with a line per pair of snapshots
-//!   compared. A device measured before is measured again after each new agent backup, only
-//!   where it changed. The running task and the last failure are in `PcTarget::measure`.
+//!   compared. Each pair is kept in the record as it ends (`Stored.measure_progress`, a
+//!   [`rynas_btrfs::pcspace::Checkpoint`]) and each line's numbers as the line is done, so a
+//!   stop, a failure or a restart never compares a pair again; the figures people see come
+//!   only from a measure of every line. A snapshot deleted or received while it runs is no
+//!   error: the folder is listed again and the measure goes on (a few times, then it ends in
+//!   part). A device measured before is measured again when an agent backup run is over
+//!   (after its last receive and its retention pass), only where it changed. The running
+//!   task and the last failure are in `PcTarget::measure`.
 //! - `GET /v1/pc-backups/targets/{device}/browse?snapshot=&path=`: a folder inside a received
 //!   snapshot (descriptor walk, symlinks shown never followed);
 //!   `POST …/copy-out` (task `pcbackup.copy_out`): a file or folder copied into a NAS folder.
@@ -156,18 +162,20 @@ pub trait ReceiveHost: Send + Sync {
     /// The size of each subvolume's tree by id (`bytes_used` of its root item: what a full
     /// tree search reads); ids it cannot read are left out. One small search each.
     fn tree_sizes(&self, root: &Path, ids: &[u64]) -> BTreeMap<u64, u64>;
-    /// The space of each line of snapshots ([`rynas_btrfs::pcspace`]), at idle priority:
-    /// only the pairs of neighbours not measured before; `walk` false refuses full tree
-    /// searches. `step(line, what)` before each pair compared and each full search.
-    /// Blocking; `stop` cancels.
-    fn measure_space(
+    /// The space of one line of snapshots ([`rynas_btrfs::pcspace::measure_resumable`]) at
+    /// idle priority: only the pairs of neighbours not measured before, a pair finished in
+    /// `cp` taken as it is and one stopped there going on from its cursor; `hooks` hears of
+    /// each pair and of every change of `cp` worth writing down. `walk` false refuses full
+    /// tree searches. Blocking; `stop` cancels.
+    fn measure_line(
         &self,
-        lines: &[Vec<rynas_btrfs::pcspace::Snap>],
+        line: &[rynas_btrfs::pcspace::Snap],
         walk: bool,
         stop: &(dyn Fn() -> bool + Sync),
         progress: &(dyn Fn(&str) + Sync),
-        step: &(dyn Fn(usize, rynas_btrfs::pcspace::Step) + Sync),
-    ) -> Result<Vec<rynas_btrfs::pcspace::LineSpace>, String>;
+        cp: &mut rynas_btrfs::pcspace::Checkpoint,
+        hooks: &mut (dyn rynas_btrfs::pcspace::Hooks + Send),
+    ) -> Result<rynas_btrfs::pcspace::LineSpace, rynas_btrfs::extents::WalkError>;
     /// `/.rynas/manifest.json` inside snapshot `name` of `root`: `Ok(None)` when it is not
     /// there; refused when bigger than [`MANIFEST_MAX`] or not a regular file.
     fn read_manifest(&self, root: &Path, name: &str) -> Result<Option<Vec<u8>>, String>;
@@ -875,28 +883,25 @@ impl ReceiveHost for HostReceive {
         ids.iter().filter_map(|&id| rynas_btrfs::extents::subvolume_tree_bytes(&dir, id).ok().flatten().map(|b| (id, b))).collect()
     }
 
-    fn measure_space(
+    fn measure_line(
         &self,
-        lines: &[Vec<rynas_btrfs::pcspace::Snap>],
+        line: &[rynas_btrfs::pcspace::Snap],
         walk: bool,
         stop: &(dyn Fn() -> bool + Sync),
         progress: &(dyn Fn(&str) + Sync),
-        step: &(dyn Fn(usize, rynas_btrfs::pcspace::Step) + Sync),
-    ) -> Result<Vec<rynas_btrfs::pcspace::LineSpace>, String> {
+        cp: &mut rynas_btrfs::pcspace::Checkpoint,
+        hooks: &mut (dyn rynas_btrfs::pcspace::Hooks + Send),
+    ) -> Result<rynas_btrfs::pcspace::LineSpace, rynas_btrfs::extents::WalkError> {
         // a thread of its own: the idle I/O class and the lowest CPU priority stay on it (a
         // blocking pool thread would keep them for the next job)
         std::thread::scope(|sc| {
             sc.spawn(|| {
                 background_priority();
                 let lim = rynas_btrfs::extents::Limits { max_ranges: 0, max_extents: SPACE_MAX_EXTENTS, stop, progress };
-                lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| rynas_btrfs::pcspace::measure_line(l, &lim, walk, &mut |s| step(i, s)).map_err(|e| e.to_string()))
-                    .collect()
+                rynas_btrfs::pcspace::measure_line_resumable(line, &lim, walk, true, cp, hooks)
             })
             .join()
-            .map_err(|_| "the measure stopped unexpectedly".to_string())?
+            .map_err(|_| rynas_btrfs::extents::WalkError::Io("the measure stopped unexpectedly".into()))?
         })
     }
 
@@ -1216,6 +1221,12 @@ pub struct MemoryReceive {
     pub sent: Mutex<Vec<String>>,
     /// What [`ReceiveHost::read_legacy`] answers, by snapshot path.
     pub legacy: Mutex<BTreeMap<PathBuf, RestoreLegacy>>,
+    /// Tests: called with the folders after each pair compared (a retention pass, a person
+    /// deleting a snapshot, a receive, while a measure runs).
+    #[allow(clippy::type_complexity)]
+    pub after_pair: Mutex<Option<Box<dyn FnMut(&mut BTreeMap<PathBuf, (bool, Vec<Entry>)>) + Send>>>,
+    /// Tests: the pair compared after this many more fails with an I/O error.
+    pub fail_after: Mutex<Option<usize>>,
 }
 
 /// The account group's gid in memory.
@@ -1233,6 +1244,12 @@ impl MemoryReceive {
             volumes: vec!["/volume1".into()],
         };
         m
+    }
+
+    /// The entry at `<folder>/<name>`, when the folder has it.
+    fn entry_at(&self, path: &Path) -> Option<Entry> {
+        let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
+        self.folders.lock().unwrap().get(dir)?.1.iter().find(|e| e.name == name).cloned()
     }
 
     /// A folder with received snapshots, as another NAS would have left it (dry system).
@@ -1484,43 +1501,77 @@ impl ReceiveHost for MemoryReceive {
         // made up: 256 MiB of metadata per subvolume
         ids.iter().map(|&id| (id, 256 << 20)).collect()
     }
-    fn measure_space(
+    fn measure_line(
         &self,
-        lines: &[Vec<rynas_btrfs::pcspace::Snap>],
+        line: &[rynas_btrfs::pcspace::Snap],
         walk: bool,
         stop: &(dyn Fn() -> bool + Sync),
         _: &(dyn Fn(&str) + Sync),
-        step: &(dyn Fn(usize, rynas_btrfs::pcspace::Step) + Sync),
-    ) -> Result<Vec<rynas_btrfs::pcspace::LineSpace>, String> {
+        cp: &mut rynas_btrfs::pcspace::Checkpoint,
+        hooks: &mut (dyn rynas_btrfs::pcspace::Hooks + Send),
+    ) -> Result<rynas_btrfs::pcspace::LineSpace, rynas_btrfs::extents::WalkError> {
         use rynas_btrfs::extents::WalkError;
-        use rynas_btrfs::pcspace::{PairFacts, Snap, Source, measure_with};
+        use rynas_btrfs::pcspace::{PairFacts, Snap, Source, measure_resumable};
         // made-up stable sizes: about 12 GiB per snapshot, a few hundred MiB changing between
-        // neighbours; every pair compared and every full search is recorded
+        // neighbours; every pair compared and every full search is recorded. A snapshot no
+        // longer in its folder answers as the volume does for a deleted subvolume.
         struct Fake<'a> {
             line: &'a [Snap],
-            seen: &'a Mutex<Vec<PathBuf>>,
+            host: &'a MemoryReceive,
+            generations: Vec<u64>,
             stop: &'a (dyn Fn() -> bool + Sync),
+        }
+        impl Fake<'_> {
+            fn there(&self, i: usize) -> Result<(), WalkError> {
+                let p = &self.line[i].path;
+                match self.host.entry_at(p) {
+                    Some(_) => Ok(()),
+                    None => Err(WalkError::Gone(format!("{}: No such file or directory (os error 2)", p.display()))),
+                }
+            }
         }
         impl Source for Fake<'_> {
             fn pair(&mut self, a: usize, b: usize) -> Result<PairFacts, WalkError> {
                 if (self.stop)() {
                     return Err(WalkError::Stopped);
                 }
+                self.there(a)?;
+                self.there(b)?;
+                {
+                    let mut f = self.host.fail_after.lock().unwrap();
+                    match *f {
+                        Some(0) => {
+                            *f = None;
+                            return Err(WalkError::Io("Input/output error (os error 5)".into()));
+                        }
+                        Some(n) => *f = Some(n - 1),
+                        None => {}
+                    }
+                }
                 let (pa, pb) = (&self.line[a].path, &self.line[b].path);
-                self.seen.lock().unwrap().push(pb.clone());
+                self.host.measured.lock().unwrap().push(pb.clone());
                 let m = |p: &Path| (p.to_string_lossy().bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(u64::from(b))) % 700 + 20) << 20;
-                Ok(PairFacts { born: m(pb), died: m(pa), excl_newer: m(pb) / 2, excl_older: m(pa) / 2, distinct: None })
+                let facts = PairFacts { born: m(pb), died: m(pa), excl_newer: m(pb) / 2, excl_older: m(pa) / 2, distinct: None };
+                if let Some(f) = self.host.after_pair.lock().unwrap().as_mut() {
+                    f(&mut self.host.folders.lock().unwrap());
+                }
+                Ok(facts)
             }
             fn distinct(&mut self, i: usize) -> Result<u64, WalkError> {
-                self.seen.lock().unwrap().push(self.line[i].path.clone());
+                self.there(i)?;
+                self.host.measured.lock().unwrap().push(self.line[i].path.clone());
                 Ok(12 << 30)
             }
+            fn generation(&self, i: usize) -> u64 {
+                self.generations[i]
+            }
         }
-        lines
+        // opened first, as on the volume: a snapshot gone since the listing stops the line
+        let generations = line
             .iter()
-            .enumerate()
-            .map(|(i, l)| measure_with(l, &mut Fake { line: l, seen: &self.measured, stop }, walk, &mut |s| step(i, s)).map_err(|e| e.to_string()))
-            .collect()
+            .map(|s| self.entry_at(&s.path).map(|e| e.info.map_or(0, |i| i.generation)).ok_or_else(|| WalkError::Gone(format!("{}: No such file or directory (os error 2)", s.path.display()))))
+            .collect::<Result<Vec<u64>, WalkError>>()?;
+        measure_resumable(line, &mut Fake { line, host: self, generations, stop }, walk, true, cp, hooks)
     }
     fn read_manifest(&self, root: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
         let m = self.manifests.lock().unwrap().get(&root.join(name)).cloned();
@@ -2271,6 +2322,12 @@ struct Stored {
     /// only compares the neighbours that changed).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     space: BTreeMap<String, rynas_btrfs::pcspace::Known>,
+    /// The pairs of neighbours a measure compared (or stopped in) before its line was done:
+    /// kept as each one ends, so a measure that stops, fails or meets a changed folder, or a
+    /// restart of rynasd, never compares them again. A line measured to its end moves its
+    /// numbers into `space` and its pairs leave this.
+    #[serde(default, skip_serializing_if = "rynas_btrfs::pcspace::Checkpoint::is_empty")]
+    measure_progress: rynas_btrfs::pcspace::Checkpoint,
     /// What the agent sent for each snapshot it delivered (compressed stream bytes, by name;
     /// names no longer in the folder go at the next receive).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2435,6 +2492,131 @@ fn measure_plan(lines: &[Vec<rynas_btrfs::pcspace::Snap>], tree_bytes: &BTreeMap
         walk_tree_bytes,
         estimate_s: ms.div_ceil(1000),
         measured_here: if walked.is_empty() { rates.pair_ms > 0 } else { rates.walk_tree_bps > 0 },
+    }
+}
+
+/// Most times one measure lists its folder again because the snapshots changed under it (a
+/// receive, a retention pass, a person deleting one): past it the measure ends in part, the
+/// pairs it compared kept for the next one.
+const MEASURE_RELISTS: u32 = 4;
+
+/// Least time between two writes of a measure's progress for a pair still being counted (a
+/// finished pair is written at once).
+const PROGRESS_WRITE_EVERY: Duration = Duration::from_secs(30);
+
+/// The UUIDs of the complete snapshots of line `name` (the subvolume's name before the time)
+/// in a listing of the folder.
+fn line_members(entries: &[Entry], name: &str) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|e| !e.incomplete())
+        .filter_map(|e| {
+            let uuid = e.info.as_ref()?.uuid.clone()?;
+            let (line, _) = rynas_btrfs::name::split_snapshot_name(&e.name)?;
+            (line == name).then_some(uuid)
+        })
+        .collect()
+}
+
+/// The name of a line of snapshots (the subvolume's name before the time).
+fn line_name(line: &[rynas_btrfs::pcspace::Snap]) -> String {
+    line.first()
+        .and_then(|s| s.path.file_name()?.to_str())
+        .and_then(rynas_btrfs::name::split_snapshot_name)
+        .map(|(l, _)| l.to_string())
+        .unwrap_or_default()
+}
+
+/// What [`PcBackup::measure`] does with the news of one line measure: the log and the
+/// progress of each part, the pairs written into the record as they end, and whether the
+/// line's snapshots are still those it began with.
+struct MeasureHooks<'a> {
+    svc: &'a PcBackup,
+    device: &'a str,
+    root: &'a Path,
+    ctx: &'a rynas_tasks::TaskCtx,
+    clock: &'a Mutex<MeasureClock>,
+    show: &'a (dyn Fn(&mut MeasureClock) + Sync),
+    rates: MeasureRates,
+    /// Pairs this measure expects in all (for "pair n of m").
+    pairs: usize,
+    line: &'a [rynas_btrfs::pcspace::Snap],
+    trees: &'a BTreeMap<String, u64>,
+    /// The line's name and its snapshots as listed when its measure began.
+    name: String,
+    listed: BTreeSet<String>,
+    /// The newest finished pair written down, and when the progress was last written.
+    last_pair: Option<rynas_btrfs::pcspace::PairKey>,
+    written: Option<std::time::Instant>,
+}
+
+impl MeasureHooks<'_> {
+    /// Writes the progress into the device's record (a failed write is said in the log: the
+    /// measure goes on, only a later one may compare those pairs again).
+    fn keep(&mut self, cp: &rynas_btrfs::pcspace::Checkpoint) {
+        let r = self.svc.edit(|reg| {
+            if let Some(x) = reg.targets.get_mut(self.device) {
+                x.measure_progress = cp.clone();
+            }
+        });
+        if let Err(e) = r {
+            self.ctx.log(&format!("keeping the pairs compared so far: {e}"));
+        }
+        self.written = Some(std::time::Instant::now());
+    }
+}
+
+impl rynas_btrfs::pcspace::Hooks for MeasureHooks<'_> {
+    fn step(&mut self, s: rynas_btrfs::pcspace::Step) {
+        let mut c = self.clock.lock().unwrap();
+        if let Some(log) = c.close() {
+            self.ctx.log(&log);
+        }
+        let (walk, tree, expected_ms) = match s {
+            rynas_btrfs::pcspace::Step::Pair { .. } => {
+                c.pair_no += 1;
+                self.ctx.log(&format!("comparing pair {} of {}", c.pair_no, self.pairs.max(c.pair_no)));
+                (false, 0, self.rates.pair())
+            }
+            rynas_btrfs::pcspace::Step::Walk { index } => {
+                let tree = self.line.get(index).and_then(|s| self.trees.get(&s.uuid)).copied().unwrap_or(0);
+                let ms = self.rates.walk_ms(tree);
+                self.ctx.log(&format!("full tree search: {tree} bytes of tree, about {}", human_secs(ms.div_ceil(1000))));
+                (true, tree, ms)
+            }
+        };
+        c.cur = Some(MeasurePart { walk, tree, expected_ms, at: std::time::Instant::now() });
+        (self.show)(&mut c);
+    }
+
+    fn reused(&mut self, _newer: usize) {
+        // nothing read: its expected time counts as done, there is nothing to learn from it
+        let mut c = self.clock.lock().unwrap();
+        if let Some(p) = c.cur.take() {
+            c.done_ms = c.done_ms.saturating_add(p.expected_ms);
+        }
+        self.ctx.log("compared by an earlier measure: taken as it is");
+        (self.show)(&mut c);
+    }
+
+    fn save(&mut self, cp: &rynas_btrfs::pcspace::Checkpoint) {
+        // a finished pair at once, a pair still being counted at most every so often
+        let newest = cp.pairs.last().map(|p| &p.key);
+        let finished = newest.is_some() && newest != self.last_pair.as_ref();
+        if finished || self.written.is_none_or(|t| t.elapsed() >= PROGRESS_WRITE_EVERY) {
+            self.last_pair = newest.cloned();
+            self.keep(cp);
+        }
+    }
+
+    fn line_moved(&mut self) -> bool {
+        // a listing of the folder, no extent read
+        let Ok(Some((_, entries, _))) = self.svc.host.scan(self.root) else { return false };
+        let moved = line_members(&entries, &self.name) != self.listed;
+        if moved {
+            self.ctx.log(&format!("{}: its snapshots changed while they were measured (a backup, a retention pass, a delete)", self.name));
+        }
+        moved
     }
 }
 
@@ -2932,67 +3114,23 @@ impl PcBackup {
 
     /// One space measure of `device` (blocking): the lines of snapshots, the pairs of
     /// neighbours not compared before, then the figures of the list and of every snapshot.
+    /// The pairs are written into the record as they end and each line's numbers as it is
+    /// done ([`Self::measure_lines`]); the figures people see only from a measure of every
+    /// line of one listing.
     fn measure(&self, device: &str, auto: bool, ctx: &rynas_tasks::TaskCtx) -> Result<(), String> {
-        use rynas_btrfs::pcspace::{Step, needs_walk};
-        let t = self.stored(device).map_err(|e| e.2)?;
-        let root = Path::new(&t.path);
-        let Some((_, entries, _)) = self.host.scan(root)? else {
-            return Err(format!("{}: no such folder", t.path));
-        };
-        let lines = space_lines(root, &entries, &t.space);
-        let walks = lines.iter().filter(|l| needs_walk(l)).count();
-        let snaps: usize = lines.iter().map(Vec::len).sum();
-        if auto && walks > 0 {
-            ctx.log(&format!("{device}: a subvolume was never measured; Measure space measures it (a full tree search)"));
-            return Ok(());
-        }
-        let trees = self.walk_trees(root, &entries, &lines);
         let rates = self.reg.lock().unwrap().measure_rates;
-        let plan = measure_plan(&lines, &trees, &rates, auto);
-        ctx.log(&format!(
-            "{device}: {snaps} snapshots in {} subvolumes; {} pairs of neighbours to compare, {} full tree searches",
-            lines.len(),
-            plan.pairs,
-            plan.walks
-        ));
-        let speed = if plan.measured_here { "speeds measured on this NAS" } else { "speeds of the reference NAS" };
-        ctx.log(&format!("expected: about {} ({} bytes of trees to search; {speed})", human_secs(plan.estimate_s), plan.walk_tree_bytes));
-        let incomplete = entries.iter().filter(|e| e.incomplete()).count();
-        if incomplete > 0 {
-            ctx.log(&format!("{incomplete} interrupted receives are not counted"));
-        }
         // progress by the expected time of each part (a full search can take most of it):
         // the part running counts as it goes, up to 95 % of what it should take
         let clock = Mutex::new(MeasureClock::default());
-        let total_ms = plan.estimate_s.saturating_mul(1000).max(1);
+        let total_ms = std::sync::atomic::AtomicU64::new(1);
         let show = |c: &mut MeasureClock| {
+            let total = total_ms.load(std::sync::atomic::Ordering::Relaxed).max(1);
             let inside = c.cur.map_or(0, |p| (p.at.elapsed().as_millis() as u64).min(p.expected_ms * 95 / 100));
-            let pct = (c.done_ms.saturating_add(inside) * 100 / total_ms).min(99) as u8;
+            let pct = (c.done_ms.saturating_add(inside) * 100 / total).min(99) as u8;
             if pct > c.pct {
                 c.pct = pct;
                 ctx.progress(pct);
             }
-        };
-        let step = |line: usize, s: Step| {
-            let mut c = clock.lock().unwrap();
-            if let Some(log) = c.close() {
-                ctx.log(&log);
-            }
-            let (walk, tree, expected_ms) = match s {
-                Step::Pair { .. } => {
-                    c.pair_no += 1;
-                    ctx.log(&format!("comparing pair {} of {}", c.pair_no, plan.pairs));
-                    (false, 0, rates.pair())
-                }
-                Step::Walk { index } => {
-                    let tree = lines.get(line).and_then(|l| l.get(index)).and_then(|s| trees.get(&s.uuid)).copied().unwrap_or(0);
-                    let ms = rates.walk_ms(tree);
-                    ctx.log(&format!("full tree search: {tree} bytes of tree, about {}", human_secs(ms.div_ceil(1000))));
-                    (true, tree, ms)
-                }
-            };
-            c.cur = Some(MeasurePart { walk, tree, expected_ms, at: std::time::Instant::now() });
-            show(&mut c);
         };
         // the progress also moves inside a long part (a task event only when the percentage
         // changes); the thread ends with the measure
@@ -3004,15 +3142,15 @@ impl PcBackup {
                     show(&mut clock.lock().unwrap());
                 }
             });
-            let r = self.host.measure_space(&lines, !auto, &|| ctx.is_cancelled(), &|l| ctx.log(l), &step);
+            let r = self.measure_lines(device, auto, ctx, rates, clock, show, &total_ms);
             drop(tick);
             r
         });
         {
-            // what this measure timed makes the next estimate (a part cut short by a failure
-            // or Stop says nothing)
+            // what this measure timed makes the next estimate (a part cut short by a failure,
+            // a change of the folder or Stop says nothing)
             let mut c = clock.lock().unwrap();
-            if res.is_ok()
+            if matches!(res, Ok(Some(_)))
                 && let Some(log) = c.close()
             {
                 ctx.log(&log);
@@ -3022,7 +3160,11 @@ impl PcBackup {
                 let _ = self.edit(|reg| reg.measure_rates.learn(walks, pairs));
             }
         }
-        let res = res.map_err(|e| if ctx.is_cancelled() { "cancelled".to_string() } else { e })?;
+        // ended early (nothing an automatic measure may do, or a folder that kept changing):
+        // already said in the log
+        let Some((entries, lines, res)) = res.map_err(|e| if ctx.is_cancelled() { "cancelled".to_string() } else { e })? else {
+            return Ok(());
+        };
         let now = rynas_tasks::now_ms();
         let (mut space, mut sizes) = (BTreeMap::new(), BTreeMap::new());
         let (mut union, mut held, mut own) = (0u64, 0u64, 0u64);
@@ -3043,6 +3185,7 @@ impl PcBackup {
                 x.usage = Some(u);
                 x.usage_set = Some(set);
                 x.sizes = sizes;
+                // only the snapshots there now (the numbers of those gone leave the record)
                 x.space = space;
             }
         })?;
@@ -3052,6 +3195,145 @@ impl PcBackup {
             union.saturating_sub(own)
         ));
         Ok(())
+    }
+
+    /// The line measures of [`Self::measure`]: every line of a listing of the folder, the
+    /// pairs taken from the record's progress where an earlier measure compared them. Each
+    /// pair is written into the record as it ends, each line's numbers as it is done (its
+    /// pairs then leave the progress). A snapshot that went away meanwhile (a retention pass,
+    /// a person deleting it), or a line that changed under a comparison (a receive), is no
+    /// error: the folder is listed again and the measure goes on with what it already has,
+    /// at most [`MEASURE_RELISTS`] times; then it ends in part. Returns the last listing, its
+    /// lines and their numbers; `None` when it ended early (said in the log).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn measure_lines(
+        &self,
+        device: &str,
+        auto: bool,
+        ctx: &rynas_tasks::TaskCtx,
+        rates: MeasureRates,
+        clock: &Mutex<MeasureClock>,
+        show: &(dyn Fn(&mut MeasureClock) + Sync),
+        total_ms: &std::sync::atomic::AtomicU64,
+    ) -> Result<Option<(Vec<Entry>, Vec<Vec<rynas_btrfs::pcspace::Snap>>, Vec<rynas_btrfs::pcspace::LineSpace>)>, String> {
+        use rynas_btrfs::extents::WalkError;
+        use rynas_btrfs::pcspace::needs_walk;
+        let mut relists = 0u32;
+        loop {
+            let t = self.stored(device).map_err(|e| e.2)?;
+            let root = Path::new(&t.path);
+            let Some((_, entries, _)) = self.host.scan(root)? else {
+                return Err(format!("{}: no such folder", t.path));
+            };
+            let lines = space_lines(root, &entries, &t.space);
+            let walks = lines.iter().filter(|l| needs_walk(l)).count();
+            let snaps: usize = lines.iter().map(Vec::len).sum();
+            if auto && walks > 0 {
+                ctx.log(&format!("{device}: a subvolume was never measured; Measure space measures it (a full tree search)"));
+                return Ok(None);
+            }
+            let trees = self.walk_trees(root, &entries, &lines);
+            let plan = measure_plan(&lines, &trees, &rates, auto);
+            // the pairs compared before that still describe snapshots there, unchanged
+            let mut cp = t.measure_progress.clone();
+            let present: BTreeMap<String, u64> = entries.iter().filter_map(|e| e.info.as_ref()).filter_map(|i| Some((i.uuid.clone()?, i.generation))).collect();
+            cp.retain_present(&present);
+            let kept = cp.pairs.len();
+            let pairs = {
+                let c = clock.lock().unwrap();
+                total_ms.store(c.done_ms.saturating_add(plan.estimate_s.saturating_mul(1000)).max(1), std::sync::atomic::Ordering::Relaxed);
+                c.pair_no + plan.pairs as usize
+            };
+            let earlier = if kept > 0 { format!(" ({kept} pairs compared by an earlier measure are taken as they are)") } else { String::new() };
+            if relists == 0 {
+                ctx.log(&format!(
+                    "{device}: {snaps} snapshots in {} subvolumes; {} pairs of neighbours to compare, {} full tree searches{earlier}",
+                    lines.len(),
+                    plan.pairs,
+                    plan.walks
+                ));
+                let speed = if plan.measured_here { "speeds measured on this NAS" } else { "speeds of the reference NAS" };
+                ctx.log(&format!("expected: about {} ({} bytes of trees to search; {speed})", human_secs(plan.estimate_s), plan.walk_tree_bytes));
+                let incomplete = entries.iter().filter(|e| e.incomplete()).count();
+                if incomplete > 0 {
+                    ctx.log(&format!("{incomplete} interrupted receives are not counted"));
+                }
+            } else {
+                ctx.log(&format!("{device}: listed again: {snaps} snapshots in {} subvolumes; {} pairs of neighbours left to compare{earlier}", lines.len(), plan.pairs));
+            }
+            let mut out = Vec::with_capacity(lines.len());
+            let mut changed = None;
+            for line in &lines {
+                let name = line_name(line);
+                let listed = line_members(&entries, &name);
+                let mut hooks = MeasureHooks { svc: self, device, root, ctx, clock, show, rates, pairs, line, trees: &trees, name, listed, last_pair: None, written: None };
+                let r = self.host.measure_line(line, !auto, &|| ctx.is_cancelled(), &|l| ctx.log(l), &mut cp, &mut hooks);
+                match r {
+                    Ok(r) => {
+                        if r.reused > 0 {
+                            ctx.log(&format!("{}: {} pairs taken from an earlier measure", hooks.name, r.reused));
+                        }
+                        // the line's numbers are kept with its snapshots now, and its pairs
+                        // leave the progress in the same write
+                        let uuids: BTreeSet<&str> = line.iter().map(|s| s.uuid.as_str()).collect();
+                        cp.forget(&uuids);
+                        self.edit(|reg| {
+                            if let Some(x) = reg.targets.get_mut(device) {
+                                x.space.extend(line.iter().map(|s| s.uuid.clone()).zip(r.known.iter().cloned()));
+                                x.measure_progress = cp.clone();
+                            }
+                        })?;
+                        out.push(r);
+                    }
+                    Err(e) => {
+                        // what it compared stays, however it ended
+                        hooks.keep(&cp);
+                        if ctx.is_cancelled() {
+                            return Err("cancelled".into());
+                        }
+                        match e {
+                            // the line changed under a comparison (the pair that ended is kept)
+                            WalkError::Stopped => {
+                                if let Some(log) = clock.lock().unwrap().close() {
+                                    ctx.log(&log);
+                                }
+                                changed = Some(format!("the snapshots of {} changed", hooks.name));
+                            }
+                            // a snapshot of the line deleted since the listing: only when a
+                            // listing now lacks it, else it is a real failure
+                            WalkError::Gone(why) if self.lost_member(root, &hooks.name, &hooks.listed) => {
+                                clock.lock().unwrap().cur = None;
+                                changed = Some(format!("a snapshot of {} went away ({why})", hooks.name));
+                            }
+                            e => return Err(e.to_string()),
+                        }
+                        break;
+                    }
+                }
+            }
+            let Some(why) = changed else {
+                return Ok(Some((entries, lines, out)));
+            };
+            relists += 1;
+            if relists > MEASURE_RELISTS {
+                let msg = format!(
+                    "the snapshots of {device} kept changing while they were measured ({MEASURE_RELISTS} times): the pairs compared are kept and the next measure goes on from them"
+                );
+                ctx.log(&msg);
+                ctx.partial(msg);
+                return Ok(None);
+            }
+            ctx.log(&format!("{why}: the folder is listed again and the measure goes on"));
+        }
+    }
+
+    /// Whether a snapshot of line `name` listed as `listed` is no longer in the folder.
+    fn lost_member(&self, root: &Path, name: &str, listed: &BTreeSet<String>) -> bool {
+        match self.host.scan(root) {
+            Ok(Some((_, entries, _))) => !listed.is_subset(&line_members(&entries, name)),
+            // the folder itself went: nothing to go on with
+            _ => false,
+        }
     }
 
     fn list(&self) -> Vec<PcTarget> {
@@ -3562,6 +3844,33 @@ impl PcBackup {
             let v = self.view(device, &t, rynas_tasks::now_ms()).target;
             self.last_views.lock().unwrap().insert(device.to_string(), v);
         }
+    }
+
+    /// A PC measured before: its space follows a new backup (only the pairs of neighbours it
+    /// changed, at idle priority; one task per device, once more at its end when one runs).
+    fn measure_new_backup(self: &Arc<Self>, device: &str) {
+        if let Err(e) = self.start_measure(device, MEASURE_USER, true) {
+            tracing::warn!("pc backup: {device}: measuring the new backup: {}", e.2);
+        }
+    }
+
+    /// The agent of `device` reported the end of a run (done or failed): every subvolume it
+    /// sent is in, so the retention pass runs (again: one put off by the run's next receive
+    /// runs now) and then the space is measured once for the whole backup, which no receive
+    /// or delete of that run changes any more. Nothing for a device without an agent folder.
+    pub fn agent_run_ended(self: &Arc<Self>, device: &str) {
+        if !self.stored(device).is_ok_and(|t| t.agent) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let (s, d) = (self.clone(), device.to_string());
+        rt.spawn(async move {
+            // after the retention pass of the run's last receive, queued before this report
+            let _g = s.change.lock().await;
+            let (s2, d2) = (s.clone(), d.clone());
+            let _ = tokio::task::spawn_blocking(move || s2.after_receive(&d2)).await;
+            s.measure_new_backup(&d);
+        });
     }
 }
 
@@ -4196,25 +4505,29 @@ impl PcBackup {
         match &out {
             Ok(r) => {
                 tracing::info!(target: "rynas::audit", "pc backup: {device}: received {} ({} bytes)", r.name, r.bytes);
-                // a PC measured before: its space follows the new snapshot (only the pairs of
-                // neighbours it changed, at idle priority)
-                if let Err(e) = self.start_measure(device, MEASURE_USER, true) {
-                    tracing::warn!("pc backup: {device}: measuring the new backup: {}", e.2);
-                }
-                // Storage › Space follows too (the disks are awake: the receive just wrote)
+                // Storage › Space follows (the disks are awake: the receive just wrote)
                 if let Ok(t) = self.stored(device) {
                     crate::space::snapshots_changed(Some(Path::new(&t.path)));
                 }
             }
             Err(e) => tracing::warn!("pc backup: {device}: receive refused or failed: {}", e.2),
         }
+        // the agent is still in a run (it reported progress, and its report, which ends the
+        // run, comes only after this answer): its other subvolumes follow, and the space is
+        // measured once at the run's end ([`Self::agent_run_ended`])
+        let in_run = self.running_since(device).is_some();
+        let measure = out.is_ok() && !in_run;
         // received or not: the retention pass and the freshness view (one change at a time,
-        // like the hourly pass)
+        // like the hourly pass), then the space when no run goes on
         let (s, d) = (self.clone(), device.to_string());
         tokio::spawn(async move {
             let _g = s.change.lock().await;
             let s2 = s.clone();
-            let _ = tokio::task::spawn_blocking(move || s2.after_receive(&d)).await;
+            let d2 = d.clone();
+            let _ = tokio::task::spawn_blocking(move || s2.after_receive(&d2)).await;
+            if measure {
+                s.measure_new_backup(&d);
+            }
         });
         out
     }

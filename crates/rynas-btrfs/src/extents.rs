@@ -233,6 +233,9 @@ pub enum WalkError {
     /// The tree search cannot be used here (not root, not a subvolume, old kernel): the
     /// caller may walk the files instead.
     Unsupported(String),
+    /// A subvolume being read is no longer there (`ENOENT` from its path or its tree: deleted
+    /// meanwhile). Not a reason to walk the files instead: the caller lists again.
+    Gone(String),
     Io(String),
 }
 
@@ -242,6 +245,7 @@ impl std::fmt::Display for WalkError {
             WalkError::Stopped => f.write_str("stopped"),
             WalkError::TooLarge => f.write_str("too many shared extents to measure"),
             WalkError::Unsupported(e) => write!(f, "tree search not usable: {e}"),
+            WalkError::Gone(e) => write!(f, "no longer there: {e}"),
             WalkError::Io(e) => f.write_str(e),
         }
     }
@@ -575,7 +579,12 @@ pub fn search_extent_items(
         words[KEY_WORDS] = SEARCH_BUF as u64;
         // SAFETY: the kernel writes the key back and at most `buf_size` bytes after it
         if unsafe { libc::ioctl(fd.as_raw_fd(), IOC_TREE_SEARCH_V2 as _, words.as_mut_ptr()) } < 0 {
-            let e = io::Error::last_os_error().to_string();
+            let e = io::Error::last_os_error();
+            // the tree of a subvolume deleted meanwhile (its root is gone or dying)
+            if e.raw_os_error() == Some(libc::ENOENT) {
+                return Err(WalkError::Gone(format!("subvolume {tree_id}: {e}")));
+            }
+            let e = e.to_string();
             return Err(if first { WalkError::Unsupported(e) } else { WalkError::Io(e) });
         }
         first = false;

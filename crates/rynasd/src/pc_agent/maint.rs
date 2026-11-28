@@ -795,6 +795,10 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
     svc.clear_progress(device);
     svc.changed.notify_waiters();
     record_run(svc, device, &run_row);
+    // a btrfs PC's run is over: its folder's retention and space follow the whole backup
+    if let Ok(side) = svc.btrfs_side() {
+        side.agent_run_ended(device);
+    }
     let key = format!("pcbackup:agent-failed:{device}");
     if !ok && !alerted {
         let mut ev = firing(
