@@ -273,6 +273,7 @@ fn event(
 /// minutes) DHCP and link-local are added next to the settings, which stay.
 fn unreachable_event(why: &str, boot: u32, minutes: u64) -> NewEvent {
     let boots = KNOWN_GOOD_RESCUE_BOOTS;
+    let minutes_word = rynas_api_types::notify::english_plural(minutes, "minute", "minutes");
     let mut e = event(
         NotifySeverity::Warning,
         "unreachable",
@@ -286,7 +287,7 @@ fn unreachable_event(why: &str, boot: u32, minutes: u64) -> NewEvent {
         ),
         "Network unreachable after boot; settings unchanged".into(),
         format!(
-            "No connected port has a routable address with a reachable gateway. The settings are {why}: they worked before and are kept, so the router or the switch is probably not back yet (after a power cut, for example). rynas checks again every 30 seconds. If the network is still down in {minutes} minutes with a cable connected, rynas adds DHCP and a link-local address next to these settings, which stay (their gateway goes behind the one DHCP gives), so the NAS can be found on a network that changed. Boots in a row without network: {boot} of {boots}."
+            "No connected port has a routable address with a reachable gateway. The settings are {why}: they worked before and are kept, so the router or the switch is probably not back yet (after a power cut, for example). rynas checks again every 30 seconds. If the network is still down in {minutes} {minutes_word} with a cable connected, rynas adds DHCP and a link-local address next to these settings, which stay (their gateway goes behind the one DHCP gives), so the NAS can be found on a network that changed. Boots in a row without network: {boot} of {boots}."
         ),
     );
     e.state = EventState::Firing;
@@ -2912,8 +2913,13 @@ impl Engine {
                         NotifySeverity::Warning,
                         format!("{name}: {} lost its link", f("member")),
                         format!(
-                            "The bond counted {} link failures on {}; the other members carry the traffic. Check the cable and the switch port.",
+                            "The bond counted {} {} on {}; the other members carry the traffic. Check the cable and the switch port.",
                             f("failures"),
+                            rynas_api_types::notify::english_plural(
+                                f("failures").parse().unwrap_or(0),
+                                "link failure",
+                                "link failures"
+                            ),
                             f("member")
                         ),
                     ),

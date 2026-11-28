@@ -63,25 +63,26 @@ fn comma() -> bool {
 }
 
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<&'static str>;
+type Plural<'a> = &'a dyn Fn(u64) -> &'static str;
 
-fn title_with(n: &Notification, lookup: Lookup, comma: bool) -> String {
-    notification_text(n, "title", lookup, comma).unwrap_or_else(|| n.title.clone())
+fn title_with(n: &Notification, lookup: Lookup, plural: Plural, comma: bool) -> String {
+    notification_text(n, "title", lookup, plural, comma).unwrap_or_else(|| n.title.clone())
 }
 
-fn body_with(n: &Notification, lookup: Lookup, comma: bool) -> String {
-    notification_text(n, "body", lookup, comma).unwrap_or_else(|| n.body.clone())
+fn body_with(n: &Notification, lookup: Lookup, plural: Plural, comma: bool) -> String {
+    notification_text(n, "body", lookup, plural, comma).unwrap_or_else(|| n.body.clone())
 }
 
 /// Title of a server notification in the current language (tracked): `nev.<code>.title`
 /// filled from its fields, the server's English title when that is not possible.
 pub fn event_title(n: &Notification) -> String {
-    title_with(n, &i18n::try_t, comma())
+    title_with(n, &i18n::try_t, &i18n::plural_category, comma())
 }
 
 /// Body of a server notification in the current language (tracked). Log bodies are command
 /// output: shown as sent.
 pub fn event_body(n: &Notification) -> String {
-    body_with(n, &i18n::try_t, comma())
+    body_with(n, &i18n::try_t, &i18n::plural_category, comma())
 }
 
 /// Server notifications as the bell shows them.
@@ -459,6 +460,7 @@ pub fn Bell() -> impl IntoView {
 mod tests {
     use super::*;
     use crate::i18n::{Lang, lookup};
+    use rynas_api_types::notify::plural_category;
 
     fn it(k: &str) -> Option<&'static str> {
         lookup(k, Lang::from_code("it").unwrap())
@@ -470,6 +472,55 @@ mod tests {
 
     fn zh(k: &str) -> Option<&'static str> {
         lookup(k, Lang::from_code("zh-CN").unwrap())
+    }
+
+    fn ru(k: &str) -> Option<&'static str> {
+        lookup(k, Lang::from_code("ru").unwrap())
+    }
+
+    fn it_n(n: u64) -> &'static str {
+        plural_category("it", n)
+    }
+
+    fn en_n(n: u64) -> &'static str {
+        plural_category("en", n)
+    }
+
+    fn zh_n(n: u64) -> &'static str {
+        plural_category("zh-CN", n)
+    }
+
+    fn ru_n(n: u64) -> &'static str {
+        plural_category("ru", n)
+    }
+
+    /// Counted texts read right at 1 in every language of the table: the form of the count's
+    /// plural category, the one form of a language without plurals.
+    #[test]
+    fn counted_texts_follow_the_count() {
+        let code = ["updates", "available"].join(".");
+        let upd = |n: &str| note(&code, &[("updates", n), ("packages", "curl")], BodyFormat::Text);
+        assert_eq!(title_with(&upd("1"), &en, &en_n, false), "1 update available");
+        assert_eq!(title_with(&upd("2"), &en, &en_n, false), "2 updates available");
+        assert_eq!(title_with(&upd("1"), &it, &it_n, true), "1 aggiornamento disponibile");
+        assert_eq!(title_with(&upd("3"), &it, &it_n, true), "3 aggiornamenti disponibili");
+        assert_eq!(title_with(&upd("1"), &zh, &zh_n, false), "有 1 项可用更新");
+        assert_eq!(title_with(&upd("21"), &ru, &ru_n, false), "Доступно 21 обновление");
+        assert_eq!(title_with(&upd("3"), &ru, &ru_n, false), "Доступно 3 обновления");
+        assert_eq!(title_with(&upd("5"), &ru, &ru_n, false), "Доступно 5 обновлений");
+        let mut sec = upd("1");
+        sec.fields.insert("security".into(), "1".into());
+        assert_eq!(title_with(&sec, &en, &en_n, false), "1 update available, 1 for security");
+        assert_eq!(title_with(&sec, &it, &it_n, true), "1 aggiornamento disponibile, 1 di sicurezza");
+        let raid = |n: &str| {
+            note(
+                "storage.raid_degraded",
+                &[("array", "md2"), ("level", "raid1"), ("degraded", n), ("raid_disks", "3"), ("state_codes", "degraded")],
+                BodyFormat::Text,
+            )
+        };
+        assert!(body_with(&raid("1"), &it, &it_n, true).contains("manca 1 membro su 3"));
+        assert!(body_with(&raid("2"), &it, &it_n, true).contains("mancano 2 membri su 3"));
     }
 
     fn note(code: &str, fields: &[(&str, &str)], format: BodyFormat) -> Notification {
@@ -487,35 +538,35 @@ mod tests {
     fn translated_with_fallback() {
         let unit = ["synodeb", "unit_failed"].join(".");
         let n = note(&unit, &[("unit", "web-app.service")], BodyFormat::Log);
-        assert_eq!(title_with(&n, &it, true), "Servizio non riuscito: web-app.service");
-        assert_eq!(title_with(&n, &en, false), "Service failed: web-app.service");
+        assert_eq!(title_with(&n, &it, &it_n, true), "Servizio non riuscito: web-app.service");
+        assert_eq!(title_with(&n, &en, &en_n, false), "Service failed: web-app.service");
         // log bodies are shown as sent
-        assert_eq!(body_with(&n, &it, true), "line 1\nline 2");
+        assert_eq!(body_with(&n, &it, &it_n, true), "line 1\nline 2");
         // missing or empty field, unknown code, no code: the server's text
         let n = note(&unit, &[("unit", " ")], BodyFormat::Text);
-        assert_eq!(title_with(&n, &it, true), "server title");
+        assert_eq!(title_with(&n, &it, &it_n, true), "server title");
         let n = note(&["synodeb", "no_such_event"].join("."), &[], BodyFormat::Text);
-        assert_eq!((title_with(&n, &it, true).as_str(), body_with(&n, &it, true).as_str()), ("server title", "line 1\nline 2"));
+        assert_eq!((title_with(&n, &it, &it_n, true).as_str(), body_with(&n, &it, &it_n, true).as_str()), ("server title", "line 1\nline 2"));
         let n = note("", &[], BodyFormat::Text);
-        assert_eq!(title_with(&n, &it, true), "server title");
+        assert_eq!(title_with(&n, &it, &it_n, true), "server title");
         // a code without a body key keeps the server body
         let n = note(&unit, &[("unit", "x")], BodyFormat::Text);
-        assert_eq!(body_with(&n, &it, true), "line 1\nline 2");
+        assert_eq!(body_with(&n, &it, &it_n, true), "line 1\nline 2");
     }
 
     #[test]
     fn variants_and_values() {
         let raid = ["synodeb", "raid_event"].join(".");
         let n = note(&raid, &[("array", "md2"), ("event", "Fail"), ("device", "sda3")], BodyFormat::Log);
-        assert_eq!(title_with(&n, &it, true), "RAID md2: dispositivo guasto (sda3)");
+        assert_eq!(title_with(&n, &it, &it_n, true), "RAID md2: dispositivo guasto (sda3)");
         let n = note(&raid, &[("array", "md2"), ("event", "RebuildFinished"), ("device", "")], BodyFormat::Log);
-        assert_eq!(title_with(&n, &en, false), "RAID md2: rebuild finished");
+        assert_eq!(title_with(&n, &en, &en_n, false), "RAID md2: rebuild finished");
         let task = ["task", "failed"].join(".");
         let n = note(&task, &[("type", ["smart", "test"].join(".").as_str())], BodyFormat::Text);
-        assert_eq!(title_with(&n, &it, true), "Attività non riuscita: Test SMART");
+        assert_eq!(title_with(&n, &it, &it_n, true), "Attività non riuscita: Test SMART");
         let vol = ["storage", "volume_full"].join(".");
         let n = note(&vol, &[("volume", "data"), ("used_pct", "91.5"), ("used_gib", "10.0"), ("free_gib", "1.0")], BodyFormat::Text);
-        assert_eq!(body_with(&n, &it, true), "data usa 10,0 GiB, circa 1,0 GiB liberi (91,5%).");
+        assert_eq!(body_with(&n, &it, &it_n, true), "data usa 10,0 GiB, circa 1,0 GiB liberi (91,5%).");
     }
 
     /// RAID events read their state and members from the codes; one stored before the codes
@@ -527,22 +578,22 @@ mod tests {
         fields.extend([("state_codes", "clean,degraded"), ("member_roles", "sdb3:faulty")]);
         let n = note("storage.raid_degraded", &fields, BodyFormat::Text);
         assert_eq!(
-            body_with(&n, &zh, false),
+            body_with(&n, &zh, &zh_n, false),
             "md2（RAID 1）正在降级运行。共 2 个成员设备，其中 1 个缺失。当前状态为「无待处理的写入、降级」。阵列成员：sdb3（故障）。"
         );
         assert_eq!(
-            body_with(&n, &en, false),
+            body_with(&n, &en, &en_n, false),
             "md2 (RAID 1) is running without redundancy: 1 of 2 members missing, state “clean, degraded”. Members: sdb3 (faulty)."
         );
         let old = note("storage.raid_degraded", &base, BodyFormat::Text);
-        assert_eq!(body_with(&old, &zh, false), old.body);
-        assert_eq!(title_with(&old, &zh, false), "RAID 阵列 md2 已降级");
+        assert_eq!(body_with(&old, &zh, &zh_n, false), old.body);
+        assert_eq!(title_with(&old, &zh, &zh_n, false), "RAID 阵列 md2 已降级");
     }
 
     #[test]
     fn backup_outcomes_in_saved_notifications() {
         let n = note("backup.job_failed", &[("name", "cs"), ("result", "exit-code"), ("exit_code", "1")], BodyFormat::Text);
-        assert_eq!(title_with(&n, &zh, false), "备份任务「cs」失败");
-        assert_eq!(body_with(&n, &zh, false), "运行结果为失败（退出码 1）。可在任务历史中查看详细输出。");
+        assert_eq!(title_with(&n, &zh, &zh_n, false), "备份任务「cs」失败");
+        assert_eq!(body_with(&n, &zh, &zh_n, false), "运行结果为失败（退出码 1）。可在任务历史中查看详细输出。");
     }
 }

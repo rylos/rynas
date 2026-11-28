@@ -1039,7 +1039,10 @@ and body; `title`/`body` stay the English text (rules, English channels, fallbac
 interface translates through `nev.<code>.title` / `nev.<code>.body` in
 `crates/rynas-ui/src/i18n.rs` with `{field}` placeholders (variants `…_2`, `…_3` for optional
 fields, most specific first; `nev.<code>.<field>.<value>` for values of closed sets; `{type}`
-shows the task name `task.<type>`; decimals get the language's separator); a missing code, key or
+shows the task name `task.<type>`; decimals get the language's separator; a text with a count
+has plural forms `nev.<code>.<part>[_2|_3].<field>.<category>` instead of the plain key, the
+field naming the count and the category the language's CLDR one for its value, so "1 update
+available" reads right in every language, docs/i18n.md "Plural forms"); a missing code, key or
 field (empty counts as missing) shows the server's text. `body_format: log` (command output) is
 never translated and is shown in monospace with its line breaks. Channel templates use the same
 rules (`rynas_api_types::notify::notification_text`, which formats run results from the
@@ -1105,7 +1108,7 @@ at 2, so an older rynasd still opens the db. No text is ever parsed afterwards.
 | `system.clock_drift` / `system.clock_in_step` | `offset` | The clock is more than 1 s from the time server in two looks in a row, each on a new answer (warning) / back below 0.5 s (resolved; D-TIME) |
 | `system.clock_sync_off` | — | Automatic time sync was turned off while one of the two above was open: resolved quietly (`NewEvent::quiet`, kept in the list, sent to no target; D-TIME) |
 | `system.config_refresh_failed` | `version`, `keys` | After an update, rynas {version} renders the managed files of {keys} differently but writing them failed: rolled back, the previous files stay (warning; `Config::refresh_rendered`, once per version at rynasd's start, keys changed by hand are never rewritten) |
-| `updates.available` / `updates.up_to_date` | `updates`, `security` (only when some are), `packages` | {updates} updates available[, {security} for security] (notice, warning with security updates) / the system is up to date (resolved) |
+| `updates.available` / `updates.up_to_date` | `updates`, `security` (only when some are), `packages` | {updates} update(s) available[, {security} for security] (plural forms on `updates`; notice, warning with security updates) / the system is up to date (resolved) |
 | `repositories.unsupported` / `repositories.supported` | `sources` | Unsupported software sources: packages from {sources} are not tested with rynas (warning; enabled third-party, testing/unstable, other distributions or insecure apt sources, D-REPOS) / the software sources are supported (resolved) |
 | `updates.kernel_available` | `kernel`, `behind`, `cves` (when every newer kernel's CVEs are known) | Kernel {kernel} available: kernels newer than the installed one, CVEs fixed (notice; kernel policy `notify`, at most every `interval_days`, once per version) |
 | `updates.kernel_installed` / `updates.kernel_failed` | `kernel`, `at` (restart time, when one was scheduled) / `kernel`, `error` | Kernel {kernel} installed[, restart at {at}] (notice) / not installed (warning): the automatic kernel installation (kernel policy `auto`) |

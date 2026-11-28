@@ -80,11 +80,23 @@ nev.storage.disk_warning.title	Диск {disk_label} требует вниман
 nev.storage.disk_failing.title	Диск {disk_label} неисправен
 nev.storage.disk_ok.title	Диск {disk_label} снова исправен
 nev.storage.raid_degraded.title	RAID {array} деградирован
-nev.storage.raid_degraded.body	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
-nev.storage.raid_degraded.body_2	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_degraded.body.degraded.one	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_degraded.body.degraded.few	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_degraded.body.degraded.many	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_degraded.body.degraded.other	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_degraded.body_2.degraded.one	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_degraded.body_2.degraded.few	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_degraded.body_2.degraded.many	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_degraded.body_2.degraded.other	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
 nev.storage.raid_failed.title	Отказ RAID {array}
-nev.storage.raid_failed.body	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
-nev.storage.raid_failed.body_2	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_failed.body.degraded.one	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_failed.body.degraded.few	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_failed.body.degraded.many	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_failed.body.degraded.other	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
+nev.storage.raid_failed.body_2.degraded.one	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_failed.body_2.degraded.few	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_failed.body_2.degraded.many	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
+nev.storage.raid_failed.body_2.degraded.other	{array} ({level}) отказал: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}».
 nev.storage.raid_inactive.title	RAID {array} неактивен
 nev.storage.raid_inactive.body	{array} ({level}) не работает, состояние «{state_codes}».
 nev.md_state.clean	нет ожидающих операций записи
@@ -142,7 +154,10 @@ nev.storage.btrfs_errors_cleared.title	Том {volume}: счётчики оши�
 nev.storage.btrfs_missing.title	Том {volume}: устройство {devid} отсутствует
 nev.storage.btrfs_back.title	Том {volume}: устройство {devid} снова на месте
 nev.storage.btrfs_unmounted.title	Том {volume} невозможно смонтировать: отсутствуют устройства
-nev.storage.btrfs_unmounted.body	Отсутствует {missing} из {total} устройств тома {volume}, поэтому он не был смонтирован. Подключите их снова или смонтируйте том в деградированном режиме в разделе «Хранилище», если у каждого чанка ещё есть копия, затем замените отсутствующее устройство.
+nev.storage.btrfs_unmounted.body.missing.one	Отсутствует {missing} из {total} устройств тома {volume}, поэтому он не был смонтирован. Подключите его снова или смонтируйте том в деградированном режиме в разделе «Хранилище», если у каждого чанка ещё есть копия, затем замените отсутствующее устройство.
+nev.storage.btrfs_unmounted.body.missing.few	Отсутствуют {missing} из {total} устройств тома {volume}, поэтому он не был смонтирован. Подключите их снова или смонтируйте том в деградированном режиме в разделе «Хранилище», если у каждого чанка ещё есть копия, затем замените отсутствующие устройства.
+nev.storage.btrfs_unmounted.body.missing.many	Отсутствуют {missing} из {total} устройств тома {volume}, поэтому он не был смонтирован. Подключите их снова или смонтируйте том в деградированном режиме в разделе «Хранилище», если у каждого чанка ещё есть копия, затем замените отсутствующие устройства.
+nev.storage.btrfs_unmounted.body.missing.other	Отсутствуют {missing} из {total} устройств тома {volume}, поэтому он не был смонтирован. Подключите их снова или смонтируйте том в деградированном режиме в разделе «Хранилище», если у каждого чанка ещё есть копия, затем замените отсутствующие устройства.
 nev.storage.btrfs_unmounted_ok.title	Том {volume} смонтирован
 nev.storage.btrfs_weak_chunks.title	Том {volume}: чанки с меньшей избыточностью
 nev.storage.btrfs_weak_chunks.body	У тома {volume} есть чанки, записанные с более слабым профилем, пока он был деградирован ({chunks}). Преобразуйте их обратно в разделе «Хранилище», чтобы потеря устройства не стоила данных.
@@ -155,7 +170,10 @@ nev.storage.btrfs_guard_unreadable.body	Ни один том btrfs не монт
 nev.storage.btrfs_mounted_degraded.title	Том {volume} смонтирован в деградированном режиме
 nev.storage.btrfs_mounted_degraded.body	Том {volume} остался несмонтированным после загрузки, потому что отсутствуют устройства, поэтому он был смонтирован в деградированном режиме на имеющихся устройствах ({present} из {total}): у каждого чанка там ещё есть копия. Пока отсутствующее устройство не заменено или не удалено (раздел «Хранилище», страница тома), потеря ещё одного устройства может стоить данных, а новые данные могут записываться с меньшей избыточностью; ремонт преобразует их обратно.
 nev.storage.btrfs_mount_failed.title	Том {volume} не удалось смонтировать в деградированном режиме
-nev.storage.btrfs_mount_failed.body	Том {volume} остался несмонтированным после загрузки, потому что отсутствуют устройства, а монтирование в деградированном режиме на имеющихся устройствах ({present}) не удалось: {error}. Ядро отказывает в деградированном монтировании, если у какого-либо чанка не осталось полной копии: подключите отсутствующие устройства.
+nev.storage.btrfs_mount_failed.body.present.one	Том {volume} остался несмонтированным после загрузки, потому что отсутствуют устройства, а монтирование в деградированном режиме на имеющихся устройствах ({present}) не удалось: {error}. Ядро отказывает в деградированном монтировании, если у какого-либо чанка не осталось полной копии: подключите отсутствующие устройства.
+nev.storage.btrfs_mount_failed.body.present.few	Том {volume} остался несмонтированным после загрузки, потому что отсутствуют устройства, а монтирование в деградированном режиме на имеющихся устройствах ({present}) не удалось: {error}. Ядро отказывает в деградированном монтировании, если у какого-либо чанка не осталось полной копии: подключите отсутствующие устройства.
+nev.storage.btrfs_mount_failed.body.present.many	Том {volume} остался несмонтированным после загрузки, потому что отсутствуют устройства, а монтирование в деградированном режиме на имеющихся устройствах ({present}) не удалось: {error}. Ядро отказывает в деградированном монтировании, если у какого-либо чанка не осталось полной копии: подключите отсутствующие устройства.
+nev.storage.btrfs_mount_failed.body.present.other	Том {volume} остался несмонтированным после загрузки, потому что отсутствуют устройства, а монтирование в деградированном режиме на имеющихся устройствах ({present}) не удалось: {error}. Ядро отказывает в деградированном монтировании, если у какого-либо чанка не осталось полной копии: подключите отсутствующие устройства.
 nev.storage.btrfs_split_brain.title	Том {volume} не смонтирован: на его устройствах могут быть более старые данные
 nev.storage.btrfs_split_brain.body	Устройства тома {volume}, имеющиеся сейчас, отсутствовали при последнем деградированном монтировании: на них могут быть более старые данные, чем на остальных, и их деградированное монтирование навсегда разведёт две половины. Подключите устройства последнего деградированного монтирования. Только если они потеряны навсегда, смонтируйте эти вручную (см. документацию о деградированных томах btrfs).
 nev.storage.volume_full.title	Том {volume} заполнен на {used_pct}%
@@ -207,7 +225,10 @@ nev.net.boot_dns_failed.body	systemd-networkd поднял маршрутизи�
 nev.net.dns_repaired.title	Разрешение имён восстановлено
 nev.net.dns_repaired.body	Пока сетью управлял systemd-networkd, не было настроено ни одного DNS-сервера; {detail}.
 nev.net.bond_member_down.title	{bond}: {member} потерял связь
-nev.net.bond_member_down.body	Bond зафиксировал обрывы связи на {member} (всего: {failures}); трафик идёт через остальных участников. Проверьте кабель и порт коммутатора.
+nev.net.bond_member_down.body.failures.one	Bond зафиксировал обрывы связи на {member} (всего: {failures}); трафик идёт через остальных участников. Проверьте кабель и порт коммутатора.
+nev.net.bond_member_down.body.failures.few	Bond зафиксировал обрывы связи на {member} (всего: {failures}); трафик идёт через остальных участников. Проверьте кабель и порт коммутатора.
+nev.net.bond_member_down.body.failures.many	Bond зафиксировал обрывы связи на {member} (всего: {failures}); трафик идёт через остальных участников. Проверьте кабель и порт коммутатора.
+nev.net.bond_member_down.body.failures.other	Bond зафиксировал обрывы связи на {member} (всего: {failures}); трафик идёт через остальных участников. Проверьте кабель и порт коммутатора.
 nev.net.bond_active_changed.title	{bond}: теперь трафик идёт через {to}
 nev.net.bond_active_changed.body	Bond переключился с {from} на {to}.
 nev.net.bond_lacp_lost.title	{bond}: группа LACP с коммутатором нарушена
@@ -219,7 +240,10 @@ nev.net.watchdog_restored.body	После загрузки ни у одного 
 nev.net.rescue.title	Применена аварийная конфигурация сети
 nev.net.rescue.body	После загрузки ни у одного порта не было маршрутизируемого адреса. Все порты работают по DHCP с link-local; предыдущие настройки — ревизия {revision}.
 nev.net.unreachable.title	Сеть недоступна после загрузки; настройки не изменены
-nev.net.unreachable.body	Ни у одного подключённого порта нет маршрутизируемого адреса с доступным шлюзом. Настройки уже работали раньше и сохранены, поэтому, вероятно, маршрутизатор или коммутатор ещё не вернулись (например, после отключения электричества). rynas проверяет снова каждые 30 секунд. Если через {minutes} мин сеть с подключённым кабелем так и не заработает, rynas добавит DHCP и link-local адрес рядом с этими настройками, которые сохранятся (их шлюз будет после шлюза от DHCP), чтобы NAS можно было найти и в изменившейся сети. Загрузок подряд без сети: {boot} из {boots}.
+nev.net.unreachable.body.minutes.one	Ни у одного подключённого порта нет маршрутизируемого адреса с доступным шлюзом. Настройки уже работали раньше и сохранены, поэтому, вероятно, маршрутизатор или коммутатор ещё не вернулись (например, после отключения электричества). rynas проверяет снова каждые 30 секунд. Если через {minutes} мин сеть с подключённым кабелем так и не заработает, rynas добавит DHCP и link-local адрес рядом с этими настройками, которые сохранятся (их шлюз будет после шлюза от DHCP), чтобы NAS можно было найти и в изменившейся сети. Загрузок подряд без сети: {boot} из {boots}.
+nev.net.unreachable.body.minutes.few	Ни у одного подключённого порта нет маршрутизируемого адреса с доступным шлюзом. Настройки уже работали раньше и сохранены, поэтому, вероятно, маршрутизатор или коммутатор ещё не вернулись (например, после отключения электричества). rynas проверяет снова каждые 30 секунд. Если через {minutes} мин сеть с подключённым кабелем так и не заработает, rynas добавит DHCP и link-local адрес рядом с этими настройками, которые сохранятся (их шлюз будет после шлюза от DHCP), чтобы NAS можно было найти и в изменившейся сети. Загрузок подряд без сети: {boot} из {boots}.
+nev.net.unreachable.body.minutes.many	Ни у одного подключённого порта нет маршрутизируемого адреса с доступным шлюзом. Настройки уже работали раньше и сохранены, поэтому, вероятно, маршрутизатор или коммутатор ещё не вернулись (например, после отключения электричества). rynas проверяет снова каждые 30 секунд. Если через {minutes} мин сеть с подключённым кабелем так и не заработает, rynas добавит DHCP и link-local адрес рядом с этими настройками, которые сохранятся (их шлюз будет после шлюза от DHCP), чтобы NAS можно было найти и в изменившейся сети. Загрузок подряд без сети: {boot} из {boots}.
+nev.net.unreachable.body.minutes.other	Ни у одного подключённого порта нет маршрутизируемого адреса с доступным шлюзом. Настройки уже работали раньше и сохранены, поэтому, вероятно, маршрутизатор или коммутатор ещё не вернулись (например, после отключения электричества). rynas проверяет снова каждые 30 секунд. Если через {minutes} мин сеть с подключённым кабелем так и не заработает, rynas добавит DHCP и link-local адрес рядом с этими настройками, которые сохранятся (их шлюз будет после шлюза от DHCP), чтобы NAS можно было найти и в изменившейся сети. Загрузок подряд без сети: {boot} из {boots}.
 nev.net.rescue_kept.title	Сеть: добавлен DHCP рядом с переставшими работать настройками
 nev.net.rescue_kept.body	Настройки, которые раньше работали, не нашли рабочую сеть за 2 часа с подключённым кабелем или за 3 загрузки подряд. Они сохранены, а на каждый порт добавлены DHCP и link-local адрес; статический адрес используется, только если его нет у другого узла, а его шлюз теперь идёт после шлюза от DHCP. Предыдущие настройки — ревизия {revision} (Сеть › Ревизии): проверьте их, например после переезда в другую сеть.
 nev.net.reachable.title	Сеть снова доступна
@@ -327,8 +351,14 @@ time.rtc_utc	Хранить в UTC
 nev.system.clock_unsynced.title	Часы не синхронизированы
 nev.system.clock_unsynced.body	Ни один сервер времени не отвечает уже {minutes} мин. Сертификатам, двухфакторным кодам, расписаниям и снимкам нужно точное время: проверьте сеть и серверы времени.
 nev.system.clock_synced.title	Часы снова синхронизированы
-nev.updates.available.title	Доступно обновлений: {updates}, из них безопасности: {security}
-nev.updates.available.title_2	Доступно обновлений: {updates}
+nev.updates.available.title.updates.one	Доступно {updates} обновление, из них безопасности: {security}
+nev.updates.available.title.updates.few	Доступно {updates} обновления, из них безопасности: {security}
+nev.updates.available.title.updates.many	Доступно {updates} обновлений, из них безопасности: {security}
+nev.updates.available.title.updates.other	Доступно обновлений: {updates}, из них безопасности: {security}
+nev.updates.available.title_2.updates.one	Доступно {updates} обновление
+nev.updates.available.title_2.updates.few	Доступно {updates} обновления
+nev.updates.available.title_2.updates.many	Доступно {updates} обновлений
+nev.updates.available.title_2.updates.other	Доступно обновлений: {updates}
 nev.updates.available.body	Пакеты: {packages}.
 nev.updates.up_to_date.title	Система обновлена
 nev.repositories.unsupported.title	Неподдерживаемые источники ПО
@@ -5722,11 +5752,23 @@ task.files.compress	Сжатие файлов
 task.files.extract	Распаковка архива
 task.files.cleanup	Очистка после передачи
 nev.pcbackup.late.title	Нет резервной копии с «{device}» уже {days} дн.
-nev.pcbackup.late.title_2	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.late.title_2.hours.one	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.late.title_2.hours.few	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.late.title_2.hours.many	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.late.title_2.hours.other	Нет резервной копии с «{device}» уже {hours} ч
 nev.pcbackup.late.body	Копия должна была начаться, пока «{device}» был включён, и ничего не поступало {days} дн. (оповещение через {alert_days} дн.).
-nev.pcbackup.late.body_2	Копия должна была начаться, пока «{device}» был включён, и ничего не поступало {hours} ч (оповещение через {alert_hours} ч).
-nev.pcbackup.quiet.title	С «{device}» ничего не поступало уже {hours} ч
-nev.pcbackup.quiet.body	NAS не может определить, выключен ли «{device}» или его копии перестали работать (сообщение через {alert_hours} ч).
+nev.pcbackup.late.body_2.hours.one	Копия должна была начаться, пока «{device}» был включён, и ничего не поступало {hours} ч (оповещение через {alert_hours} ч).
+nev.pcbackup.late.body_2.hours.few	Копия должна была начаться, пока «{device}» был включён, и ничего не поступало {hours} ч (оповещение через {alert_hours} ч).
+nev.pcbackup.late.body_2.hours.many	Копия должна была начаться, пока «{device}» был включён, и ничего не поступало {hours} ч (оповещение через {alert_hours} ч).
+nev.pcbackup.late.body_2.hours.other	Копия должна была начаться, пока «{device}» был включён, и ничего не поступало {hours} ч (оповещение через {alert_hours} ч).
+nev.pcbackup.quiet.title.hours.one	С «{device}» ничего не поступало уже {hours} ч
+nev.pcbackup.quiet.title.hours.few	С «{device}» ничего не поступало уже {hours} ч
+nev.pcbackup.quiet.title.hours.many	С «{device}» ничего не поступало уже {hours} ч
+nev.pcbackup.quiet.title.hours.other	С «{device}» ничего не поступало уже {hours} ч
+nev.pcbackup.quiet.body.alert_hours.one	NAS не может определить, выключен ли «{device}» или его копии перестали работать (сообщение через {alert_hours} ч).
+nev.pcbackup.quiet.body.alert_hours.few	NAS не может определить, выключен ли «{device}» или его копии перестали работать (сообщение через {alert_hours} ч).
+nev.pcbackup.quiet.body.alert_hours.many	NAS не может определить, выключен ли «{device}» или его копии перестали работать (сообщение через {alert_hours} ч).
+nev.pcbackup.quiet.body.alert_hours.other	NAS не может определить, выключен ли «{device}» или его копии перестали работать (сообщение через {alert_hours} ч).
 nev.pcbackup.subvolume_late.title	{subject} на «{device}» больше не копируется
 nev.pcbackup.subvolume_late.body	«{device}» по-прежнему отправляет другие подтома, но ничего нового для {subject}.
 nev.pcbackup.subvolume_resumed.title	{subject} на «{device}» снова копируется
@@ -5988,10 +6030,22 @@ task.pcbackup.maintenance	Обслуживание группы резервно
 task.pcbackup.nightly	Ночное обслуживание резервных копий ПК
 task.pcbackup.retention	Применение правил хранения резервных копий ПК
 task.pcbackup.delete-group	Удаление группы резервного копирования ПК
-nev.pcbackup.agent_late.title	Нет резервной копии с «{device}» уже {hours} ч
-nev.pcbackup.agent_late.body	Копия должна была начаться, пока «{device}» был включён, но не началась; последняя успешная версия старше {hours} ч.
-nev.pcbackup.agent_critical.title	Нет резервной копии с «{device}» уже {hours} ч
-nev.pcbackup.agent_critical.body	Копия должна была начаться, пока «{device}» был включён, но не началась; успешной версии нет уже {hours} ч.
+nev.pcbackup.agent_late.title.hours.one	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_late.title.hours.few	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_late.title.hours.many	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_late.title.hours.other	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_late.body.hours.one	Копия должна была начаться, пока «{device}» был включён, но не началась; последняя успешная версия старше {hours} ч.
+nev.pcbackup.agent_late.body.hours.few	Копия должна была начаться, пока «{device}» был включён, но не началась; последняя успешная версия старше {hours} ч.
+nev.pcbackup.agent_late.body.hours.many	Копия должна была начаться, пока «{device}» был включён, но не началась; последняя успешная версия старше {hours} ч.
+nev.pcbackup.agent_late.body.hours.other	Копия должна была начаться, пока «{device}» был включён, но не началась; последняя успешная версия старше {hours} ч.
+nev.pcbackup.agent_critical.title.hours.one	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_critical.title.hours.few	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_critical.title.hours.many	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_critical.title.hours.other	Нет резервной копии с «{device}» уже {hours} ч
+nev.pcbackup.agent_critical.body.hours.one	Копия должна была начаться, пока «{device}» был включён, но не началась; успешной версии нет уже {hours} ч.
+nev.pcbackup.agent_critical.body.hours.few	Копия должна была начаться, пока «{device}» был включён, но не началась; успешной версии нет уже {hours} ч.
+nev.pcbackup.agent_critical.body.hours.many	Копия должна была начаться, пока «{device}» был включён, но не началась; успешной версии нет уже {hours} ч.
+nev.pcbackup.agent_critical.body.hours.other	Копия должна была начаться, пока «{device}» был включён, но не началась; успешной версии нет уже {hours} ч.
 nev.pcbackup.agent_resumed.title	Резервные копии с «{device}» снова поступают
 nev.pcbackup.agent_resumed.body	У «{device}» есть новая успешная версия.
 nev.pcbackup.agent_failed.title	Резервное копирование «{device}» не удалось
@@ -6701,10 +6755,22 @@ nev.syncthing.conflict.body	Новых конфликтных копий в {fol
 nev.syncthing.folder_error.title	Папка Syncthing {folder} в состоянии ошибки
 nev.syncthing.folder_error.body	{error}. В этой папке ничего не синхронизируется, пока ошибка не устранена.
 nev.syncthing.folder_recovered.title	Папка Syncthing {folder} снова работает
-nev.syncthing.device_unseen.title	Устройство {device} не подключалось {days} дн.
-nev.syncthing.device_unseen.body	Syncthing не видел {device} {days} дн.: его изменения не доходят до NAS.
-nev.syncthing.devices_unseen.title	Устройства ({count}) не подключались {days} дн. или дольше
-nev.syncthing.devices_unseen.body	Syncthing не видел эти устройства {days} дн. или дольше: {devices}. Их изменения не доходят до NAS.
+nev.syncthing.device_unseen.title.days.one	Устройство {device} не подключалось {days} дн.
+nev.syncthing.device_unseen.title.days.few	Устройство {device} не подключалось {days} дн.
+nev.syncthing.device_unseen.title.days.many	Устройство {device} не подключалось {days} дн.
+nev.syncthing.device_unseen.title.days.other	Устройство {device} не подключалось {days} дн.
+nev.syncthing.device_unseen.body.days.one	Syncthing не видел {device} {days} дн.: его изменения не доходят до NAS.
+nev.syncthing.device_unseen.body.days.few	Syncthing не видел {device} {days} дн.: его изменения не доходят до NAS.
+nev.syncthing.device_unseen.body.days.many	Syncthing не видел {device} {days} дн.: его изменения не доходят до NAS.
+nev.syncthing.device_unseen.body.days.other	Syncthing не видел {device} {days} дн.: его изменения не доходят до NAS.
+nev.syncthing.devices_unseen.title.days.one	Устройства ({count}) не подключались {days} дн. или дольше
+nev.syncthing.devices_unseen.title.days.few	Устройства ({count}) не подключались {days} дн. или дольше
+nev.syncthing.devices_unseen.title.days.many	Устройства ({count}) не подключались {days} дн. или дольше
+nev.syncthing.devices_unseen.title.days.other	Устройства ({count}) не подключались {days} дн. или дольше
+nev.syncthing.devices_unseen.body.days.one	Syncthing не видел эти устройства {days} дн. или дольше: {devices}. Их изменения не доходят до NAS.
+nev.syncthing.devices_unseen.body.days.few	Syncthing не видел эти устройства {days} дн. или дольше: {devices}. Их изменения не доходят до NAS.
+nev.syncthing.devices_unseen.body.days.many	Syncthing не видел эти устройства {days} дн. или дольше: {devices}. Их изменения не доходят до NAS.
+nev.syncthing.devices_unseen.body.days.other	Syncthing не видел эти устройства {days} дн. или дольше: {devices}. Их изменения не доходят до NAS.
 nev.syncthing.device_seen.title	Устройство {device} снова подключилось
 nev.syncthing.down.title	Syncthing не отвечает
 nev.syncthing.down.body	Приложение {stack} работает, но его интерфейс не отвечает {minutes} мин.: папки не синхронизируются, и rynas не видит их состояние.

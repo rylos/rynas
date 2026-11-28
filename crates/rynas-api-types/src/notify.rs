@@ -595,6 +595,65 @@ pub struct NotifyAccepted {
 /// gets a shorter variant without it.
 const VARIANTS: [&str; 3] = ["", "_2", "_3"];
 
+/// The CLDR plural category (`zero` `one` `two` `few` `many` `other`) of the whole number `n`
+/// in the language `lang` (a BCP 47 tag, `pt-BR`), what `Intl.PluralRules` gives in a
+/// browser: the server's channel messages pick the form of a counted text with it
+/// (docs/i18n.md, "Plural forms"). Languages without plural forms (Chinese, Japanese…) have
+/// `other` only; a language without a rule here counts like English (`one` for 1), and the
+/// texts fall back to their `other` form for a category they do not have.
+pub fn plural_category(lang: &str, n: u64) -> &'static str {
+    let primary = lang.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    let (n10, n100) = (n % 10, n % 100);
+    let teen = (11..=19).contains(&n100);
+    match primary.as_str() {
+        "zh" | "ja" | "ko" | "vi" | "th" | "id" | "ms" | "lo" | "my" | "km" | "yue" => "other",
+        // 0 and 1 are singular (Portugal's Portuguese only 1)
+        "fr" | "hi" | "bn" | "fa" | "gu" | "kn" | "am" | "zu" if n <= 1 => "one",
+        "pt" if n <= 1 && !lang.eq_ignore_ascii_case("pt-PT") => "one",
+        "ru" | "uk" | "be" | "pl" | "hr" | "sr" | "bs" | "cs" | "sk" | "lt" | "lv" | "ro" | "ar" | "he" => {
+            more_forms(primary.as_str(), n, n10, n100, teen)
+        }
+        _ if n == 1 => "one",
+        _ => "other",
+    }
+}
+
+/// [`plural_category`] of the languages with more than two forms.
+fn more_forms(primary: &str, n: u64, n10: u64, n100: u64, teen: bool) -> &'static str {
+    let few_end = (2..=4).contains(&n10) && !(12..=14).contains(&n100);
+    match primary {
+        "ru" | "uk" | "be" if n10 == 1 && n100 != 11 => "one",
+        "ru" | "uk" | "be" | "pl" if few_end => "few",
+        "ru" | "uk" | "be" => "many",
+        "pl" if n == 1 => "one",
+        "pl" => "many",
+        "hr" | "sr" | "bs" if n10 == 1 && n100 != 11 => "one",
+        "hr" | "sr" | "bs" if few_end => "few",
+        "cs" | "sk" if n == 1 => "one",
+        "cs" | "sk" if (2..=4).contains(&n) => "few",
+        "lt" if n10 == 1 && !teen => "one",
+        "lt" if n10 >= 2 && !teen => "few",
+        "lv" if n10 == 0 || teen => "zero",
+        "lv" if n10 == 1 => "one",
+        "ro" if n == 1 => "one",
+        "ro" if n == 0 || (2..=19).contains(&n100) => "few",
+        "ar" if n == 0 => "zero",
+        "ar" if n == 1 => "one",
+        "ar" if n == 2 => "two",
+        "ar" if (3..=10).contains(&n100) => "few",
+        "ar" if n100 >= 11 => "many",
+        "he" if n == 1 => "one",
+        "he" if n == 2 => "two",
+        _ => "other",
+    }
+}
+
+/// `one` when `n` is 1, else `other`: the server's English texts (the fallback of every
+/// event text, and what English channels send), "1 update", "2 updates".
+pub fn english_plural<'a>(n: u64, one: &'a str, other: &'a str) -> &'a str {
+    if n == 1 { one } else { other }
+}
+
 /// `[a-z0-9_]`, not empty: a value that can be part of a key.
 fn key_word(s: &str) -> bool {
     !s.is_empty()
@@ -725,23 +784,45 @@ fn fill(
     Some(out)
 }
 
+/// The plural form of a counted text `key`: `<key>.<field>.<category>` for the first field
+/// (by name) that holds a whole number and has forms, `category` being what `plural` gives
+/// for that number in the reader's language, else the field's `<key>.<field>.other`. A text
+/// names the field that counts so that it reads right at 1 ("1 update available") in every
+/// language; one count per text.
+fn counted(
+    key: &str,
+    fields: &BTreeMap<String, String>,
+    lookup: &dyn Fn(&str) -> Option<&'static str>,
+    plural: &dyn Fn(u64) -> &'static str,
+) -> Option<&'static str> {
+    fields.iter().find_map(|(name, v)| {
+        let n: u64 = v.trim().parse().ok()?;
+        let base = format!("{key}.{name}");
+        lookup(&format!("{base}.{}", plural(n))).or_else(|| lookup(&format!("{base}.other")))
+    })
+}
+
 /// The translated `part` (`"title"` or `"body"`) of an event: the first variant of
-/// `nev.<code>.<part>` that `lookup` knows and whose placeholders all have a non-empty field.
-/// `None` when there is no code, no key or a field is missing: the caller shows the English
-/// `title`/`body` of the event. Shared by the web interface and the channel templates, so
-/// both read the dictionary the same way.
+/// `nev.<code>.<part>` that `lookup` knows (itself, or its plural form for a count:
+/// [`counted`], with `plural` the language's [`plural_category`]) and whose placeholders all
+/// have a non-empty field. `None` when there is no code, no key or a field is missing: the
+/// caller shows the English `title`/`body` of the event. Shared by the web interface and the
+/// channel templates, so both read the dictionary the same way.
 pub fn event_text(
     code: &str,
     part: &str,
     fields: &BTreeMap<String, String>,
     lookup: &dyn Fn(&str) -> Option<&'static str>,
+    plural: &dyn Fn(u64) -> &'static str,
     comma: bool,
 ) -> Option<String> {
     if code.is_empty() {
         return None;
     }
     VARIANTS.iter().find_map(|v| {
-        lookup(&format!("nev.{code}.{part}{v}"))
+        let key = format!("nev.{code}.{part}{v}");
+        lookup(&key)
+            .or_else(|| counted(&key, fields, lookup, plural))
             .and_then(|tpl| fill(tpl, code, fields, lookup, comma))
     })
 }
@@ -774,6 +855,7 @@ pub fn notification_text(
     n: &Notification,
     part: &str,
     lookup: &dyn Fn(&str) -> Option<&'static str>,
+    plural: &dyn Fn(u64) -> &'static str,
     comma: bool,
 ) -> Option<String> {
     if part == "body" && n.body_format == BodyFormat::Log {
@@ -785,13 +867,13 @@ pub fn notification_text(
     });
     let result = n.fields.get("result").filter(|s| run_body && !s.is_empty());
     let Some(result) = result else {
-        return event_text(&n.code, part, &n.fields, lookup, comma);
+        return event_text(&n.code, part, &n.fields, lookup, plural, comma);
     };
     let field = |k: &str| n.fields.get(k).map(String::as_str);
     let formatted = run_result(result, field("exit_code"), field("signal"), lookup);
     let mut fields = n.fields.clone();
     fields.insert("result".into(), formatted);
-    event_text(&n.code, part, &fields, lookup, comma)
+    event_text(&n.code, part, &fields, lookup, plural, comma)
 }
 
 #[cfg(test)]
@@ -816,47 +898,126 @@ mod tests {
             .collect()
     }
 
+    fn en(n: u64) -> &'static str {
+        plural_category("en", n)
+    }
+
+    /// A counted text picks the form of its count's plural category in the reader's
+    /// language, falls back to its `other` form, and keeps its variants.
+    #[test]
+    fn plural_forms_of_counted_texts() {
+        let dict = |k: &str| -> Option<&'static str> {
+            Some(match k {
+                "nev.u.a.title.updates.one" => "{updates} update available, {security} for security",
+                "nev.u.a.title.updates.other" => "{updates} updates available, {security} for security",
+                "nev.u.a.title_2.updates.one" => "{updates} update available",
+                "nev.u.a.title_2.updates.other" => "{updates} updates available",
+                _ => return None,
+            })
+        };
+        let title = |kv: &[(&str, &str)], plural: &dyn Fn(u64) -> &'static str| {
+            event_text("u.a", "title", &fields(kv), &dict, plural, false)
+        };
+        assert_eq!(title(&[("updates", "1")], &en).as_deref(), Some("1 update available"));
+        assert_eq!(title(&[("updates", "2")], &en).as_deref(), Some("2 updates available"));
+        assert_eq!(title(&[("updates", "0")], &en).as_deref(), Some("0 updates available"));
+        assert_eq!(
+            title(&[("updates", "1"), ("security", "1")], &en).as_deref(),
+            Some("1 update available, 1 for security")
+        );
+        // a category the text has no form for: its `other` form
+        assert_eq!(title(&[("updates", "3")], &|_| "few").as_deref(), Some("3 updates available"));
+        // no count, or not a whole number: the server's English text
+        assert_eq!(title(&[("updates", "")], &en), None);
+        assert_eq!(title(&[("updates", "1.5")], &en), None);
+        assert_eq!(title(&[("packages", "1")], &en), None);
+        // a language with four forms, one with none
+        let ru = |k: &str| -> Option<&'static str> {
+            Some(match k {
+                "nev.u.a.title_2.updates.one" => "{updates} обновление",
+                "nev.u.a.title_2.updates.few" => "{updates} обновления",
+                "nev.u.a.title_2.updates.many" => "{updates} обновлений",
+                "nev.u.a.title_2.updates.other" => "{updates} обновления",
+                _ => return None,
+            })
+        };
+        let ru_title = |n: &str| event_text("u.a", "title", &fields(&[("updates", n)]), &ru, &|n| plural_category("ru", n), false);
+        assert_eq!(ru_title("21").as_deref(), Some("21 обновление"));
+        assert_eq!(ru_title("3").as_deref(), Some("3 обновления"));
+        assert_eq!(ru_title("11").as_deref(), Some("11 обновлений"));
+        let zh = |k: &str| -> Option<&'static str> { (k == "nev.u.a.title_2.updates.other").then_some("有 {updates} 项可用更新") };
+        let zh_title = |n: &str| event_text("u.a", "title", &fields(&[("updates", n)]), &zh, &|n| plural_category("zh-CN", n), false);
+        assert_eq!(zh_title("1").as_deref(), Some("有 1 项可用更新"));
+        assert_eq!(zh_title("7").as_deref(), Some("有 7 项可用更新"));
+    }
+
+    /// The CLDR categories of whole numbers, as `Intl.PluralRules` gives them.
+    #[test]
+    fn plural_categories() {
+        let cats = |lang: &str, ns: &[u64]| ns.iter().map(|n| plural_category(lang, *n)).collect::<Vec<_>>();
+        assert_eq!(cats("en", &[0, 1, 2, 21]), ["other", "one", "other", "other"]);
+        assert_eq!(cats("it-IT", &[0, 1, 2]), ["other", "one", "other"]);
+        assert_eq!(cats("zh-CN", &[0, 1, 2]), ["other", "other", "other"]);
+        assert_eq!(cats("fr", &[0, 1, 2]), ["one", "one", "other"]);
+        assert_eq!(cats("pt-BR", &[0, 1, 2]), ["one", "one", "other"]);
+        assert_eq!(cats("pt-PT", &[0, 1, 2]), ["other", "one", "other"]);
+        assert_eq!(
+            cats("ru", &[0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 25, 101, 111]),
+            ["many", "one", "few", "few", "many", "many", "many", "many", "one", "few", "many", "one", "many"]
+        );
+        assert_eq!(cats("pl", &[0, 1, 2, 5, 12, 21, 22]), ["many", "one", "few", "many", "many", "many", "few"]);
+        assert_eq!(cats("cs", &[0, 1, 2, 4, 5]), ["other", "one", "few", "few", "other"]);
+        assert_eq!(cats("hr", &[1, 2, 5, 11, 21]), ["one", "few", "other", "other", "one"]);
+        assert_eq!(cats("lt", &[1, 2, 10, 11, 21]), ["one", "few", "other", "other", "one"]);
+        assert_eq!(cats("lv", &[0, 1, 2, 11, 21]), ["zero", "one", "other", "zero", "one"]);
+        assert_eq!(cats("ro", &[0, 1, 2, 19, 20, 101]), ["few", "one", "few", "few", "other", "other"]);
+        assert_eq!(cats("ar", &[0, 1, 2, 3, 11, 100]), ["zero", "one", "two", "few", "many", "other"]);
+        assert_eq!(cats("he", &[1, 2, 3]), ["one", "two", "other"]);
+        assert_eq!(english_plural(1, "update", "updates"), "update");
+        assert_eq!(english_plural(0, "update", "updates"), "updates");
+    }
+
     #[test]
     fn variants_values_and_fallback() {
         let f = fields(&[("array", "md2"), ("event", "Fail"), ("device", "sda3")]);
         assert_eq!(
-            event_text("x.y", "title", &f, &dict, false).as_deref(),
+            event_text("x.y", "title", &f, &dict, &en, false).as_deref(),
             Some("RAID md2: device failed (sda3)")
         );
         // empty device: the shorter variant; unknown value: as sent
         let f = fields(&[("array", "md2"), ("event", "Rebuild20"), ("device", "")]);
         assert_eq!(
-            event_text("x.y", "title", &f, &dict, false).as_deref(),
+            event_text("x.y", "title", &f, &dict, &en, false).as_deref(),
             Some("RAID md2: Rebuild20")
         );
         // a field every variant needs is missing: the caller falls back
         assert_eq!(
-            event_text("x.y", "title", &fields(&[("event", "Fail")]), &dict, false),
+            event_text("x.y", "title", &fields(&[("event", "Fail")]), &dict, &en, false),
             None
         );
         // no code, unknown code, no body key
-        assert_eq!(event_text("", "title", &f, &dict, false), None);
-        assert_eq!(event_text("x.z", "title", &f, &dict, false), None);
-        assert_eq!(event_text("t.f", "body", &f, &dict, false), None);
+        assert_eq!(event_text("", "title", &f, &dict, &en, false), None);
+        assert_eq!(event_text("x.z", "title", &f, &dict, &en, false), None);
+        assert_eq!(event_text("t.f", "body", &f, &dict, &en, false), None);
         // decimals with the language's separator, only for numbers
         let f = fields(&[("pct", "85.3"), ("total", "192.0.2.1")]);
         assert_eq!(
-            event_text("x.y", "body", &f, &dict, true).as_deref(),
+            event_text("x.y", "body", &f, &dict, &en, true).as_deref(),
             Some("85,3% of 192.0.2.1")
         );
         assert_eq!(
-            event_text("x.y", "body", &f, &dict, false).as_deref(),
+            event_text("x.y", "body", &f, &dict, &en, false).as_deref(),
             Some("85.3% of 192.0.2.1")
         );
         // sizes written by units::human_bytes, not other words after a number
         let f = fields(&[("pct", "1.50"), ("total", "4.66 GiB")]);
         assert_eq!(
-            event_text("x.y", "body", &f, &dict, true).as_deref(),
+            event_text("x.y", "body", &f, &dict, &en, true).as_deref(),
             Some("1,50% of 4,66 GiB")
         );
         let f = fields(&[("pct", "1"), ("total", "2.5 apples")]);
         assert_eq!(
-            event_text("x.y", "body", &f, &dict, true).as_deref(),
+            event_text("x.y", "body", &f, &dict, &en, true).as_deref(),
             Some("1% of 2.5 apples")
         );
         // task types through their names
@@ -866,13 +1027,14 @@ mod tests {
                 "title",
                 &fields(&[("type", "smart.test")]),
                 &dict,
+                &en,
                 false
             )
             .as_deref(),
             Some("Failed: SMART test")
         );
         assert_eq!(
-            event_text("t.f", "title", &fields(&[("type", "x.y")]), &dict, false).as_deref(),
+            event_text("t.f", "title", &fields(&[("type", "x.y")]), &dict, &en, false).as_deref(),
             Some("Failed: x.y")
         );
     }
@@ -894,12 +1056,12 @@ mod tests {
             body: "Result: exit-code (exit code 1). See the task history for the output.".into(),
             ..Default::default()
         };
-        assert_eq!(notification_text(&n, "body", &dict, false).as_deref(), Some("Result: exit code 1."));
+        assert_eq!(notification_text(&n, "body", &dict, &en, false).as_deref(), Some("Result: exit code 1."));
         n.code.clear();
         n.fields.clear();
         n.source = "backup".into();
         n.key = "backup:job:cs".into();
-        assert_eq!(notification_text(&n, "body", &dict, false), None);
+        assert_eq!(notification_text(&n, "body", &dict, &en, false), None);
     }
 
     /// RAID events: the state and the members from their codes, never from mdadm's words; an
@@ -925,12 +1087,12 @@ mod tests {
             ("member_roles", "sdb3:faulty,dm-2:rebuilding"),
         ]);
         assert_eq!(
-            event_text("r.d", "body", &f, &zh, false).as_deref(),
+            event_text("r.d", "body", &f, &zh, &en, false).as_deref(),
             // a code without a text stays as it is, a role without one too
             Some("md2：状态「无待处理的写入, 降级, recovering」。成员：sdb3（故障）, dm-2（rebuilding）。")
         );
         let f = fields(&[("array", "md2"), ("state_codes", "degraded")]);
-        assert_eq!(event_text("r.d", "body", &f, &zh, false).as_deref(), Some("md2：状态「降级」。"));
+        assert_eq!(event_text("r.d", "body", &f, &zh, &en, false).as_deref(), Some("md2：状态「降级」。"));
         // the md level by its code in the storage events; unknown levels, other events: as sent
         let lvl = |k: &str| -> Option<&'static str> {
             Some(match k {
@@ -941,14 +1103,14 @@ mod tests {
                 _ => return None,
             })
         };
-        let title = |code: &str, level: &str| event_text(code, "title", &fields(&[("array", "md2"), ("level", level)]), &lvl, false);
+        let title = |code: &str, level: &str| event_text(code, "title", &fields(&[("array", "md2"), ("level", level)]), &lvl, &en, false);
         assert_eq!(title("storage.x", "raid1").as_deref(), Some("md2（RAID 1）"));
         assert_eq!(title("storage.x", "linear").as_deref(), Some("md2（线性）"));
         assert_eq!(title("storage.x", "raid9").as_deref(), Some("md2（raid9）"));
         assert_eq!(title("other.x", "raid1").as_deref(), Some("raid1"));
         // stored before the codes: no text, the caller shows the English body
         let f = fields(&[("array", "md2"), ("state", "clean, degraded"), ("members", "sdb3 (faulty)")]);
-        assert_eq!(event_text("r.d", "body", &f, &zh, false), None);
+        assert_eq!(event_text("r.d", "body", &f, &zh, &en, false), None);
         assert_eq!(md_state_text(["clean", "degraded"], &zh), "无待处理的写入, 降级");
         // the language's list separator; mdadm's own word for one without a code
         let zh_join = |k: &str| -> Option<&'static str> {
@@ -960,7 +1122,7 @@ mod tests {
         assert_eq!(md_state_text(["clean", "degraded", "frozen"], &zh_join), "无待处理的写入、降级、frozen");
         let f = fields(&[("array", "md2"), ("state_codes", "degraded"), ("member_roles", "sdb3:faulty,sdc3:faulty")]);
         assert_eq!(
-            event_text("r.d", "body", &f, &zh_join, false).as_deref(),
+            event_text("r.d", "body", &f, &zh_join, &en, false).as_deref(),
             Some("md2：状态「降级」。成员：sdb3（故障）、sdc3（故障）。")
         );
         assert_eq!(join_list(&["a", "b"], &|_| None), "a, b");

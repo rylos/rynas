@@ -27,7 +27,7 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use rynas_api_types::docker::ContainerState;
-use rynas_api_types::notify::{NotifyCategory, NotifySeverity};
+use rynas_api_types::notify::{NotifyCategory, NotifySeverity, english_plural};
 use rynas_api_types::syncthing::*;
 use rynas_notify::Notifier;
 use rynas_notify::event::{code, field, firing, oneshot, quietly, resolved};
@@ -1480,26 +1480,28 @@ fn event_of(stack: &str, a: Alert) -> rynas_api_types::notify::NewEvent {
             field(field(code(ev, "syncthing.folder_recovered"), "stack", stack), "folder", label)
         }
         Alert::DeviceUnseen { device, name, days } => {
+            let day_word = english_plural(days, "day", "days");
             let mut ev = firing(
                 cat,
                 NotifySeverity::Warning,
                 SOURCE,
                 format!("syncthing:device:{stack}:{device}"),
-                format!("Device {name} has not connected for {days} days"),
+                format!("Device {name} has not connected for {days} {day_word}"),
             );
-            ev.body = format!("Syncthing has not seen {name} for {days} days: its changes do not reach the NAS.");
+            ev.body = format!("Syncthing has not seen {name} for {days} {day_word}: its changes do not reach the NAS.");
             field(field(field(code(ev, "syncthing.device_unseen"), "stack", stack), "device", name), "days", days)
         }
         Alert::DevicesUnseen { names, days } => {
             let (count, list) = (names.len(), names.join(", "));
+            let day_word = english_plural(u64::from(days), "day", "days");
             let mut ev = oneshot(
                 cat,
                 NotifySeverity::Warning,
                 SOURCE,
                 format!("syncthing:devices:{stack}"),
-                format!("{count} devices have not connected for {days} days or more"),
+                format!("{count} devices have not connected for {days} {day_word} or more"),
             );
-            ev.body = format!("Syncthing has not seen these devices for {days} days or more: {list}. Their changes do not reach the NAS.");
+            ev.body = format!("Syncthing has not seen these devices for {days} {day_word} or more: {list}. Their changes do not reach the NAS.");
             field(field(field(field(code(ev, "syncthing.devices_unseen"), "stack", stack), "count", count), "devices", list), "days", days)
         }
         Alert::DeviceSeen { device, name } => {

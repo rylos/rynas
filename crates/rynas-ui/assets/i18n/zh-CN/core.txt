@@ -80,11 +80,11 @@ nev.storage.disk_warning.title	硬盘 {disk_label} 需要检查
 nev.storage.disk_failing.title	硬盘 {disk_label} 发生故障
 nev.storage.disk_ok.title	硬盘 {disk_label} 已恢复正常
 nev.storage.raid_degraded.title	RAID 阵列 {array} 已降级
-nev.storage.raid_degraded.body	{array}（{level}）正在降级运行。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。阵列成员：{member_roles}。
-nev.storage.raid_degraded.body_2	{array}（{level}）正在降级运行。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。
+nev.storage.raid_degraded.body.degraded.other	{array}（{level}）正在降级运行。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。阵列成员：{member_roles}。
+nev.storage.raid_degraded.body_2.degraded.other	{array}（{level}）正在降级运行。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。
 nev.storage.raid_failed.title	RAID 阵列 {array} 发生故障
-nev.storage.raid_failed.body	{array}（{level}）发生故障。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。阵列成员：{member_roles}。
-nev.storage.raid_failed.body_2	{array}（{level}）发生故障。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。
+nev.storage.raid_failed.body.degraded.other	{array}（{level}）发生故障。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。阵列成员：{member_roles}。
+nev.storage.raid_failed.body_2.degraded.other	{array}（{level}）发生故障。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。
 nev.storage.raid_inactive.title	RAID 阵列 {array} 未激活
 nev.storage.raid_inactive.body	{array}（{level}）未运行，当前状态为「{state_codes}」。
 nev.md_state.clean	无待处理的写入
@@ -142,7 +142,7 @@ nev.storage.btrfs_errors_cleared.title	存储卷 {volume} 的设备错误计数�
 nev.storage.btrfs_missing.title	存储卷 {volume} 缺少设备 {devid}
 nev.storage.btrfs_back.title	存储卷 {volume} 的设备 {devid} 已重新接入
 nev.storage.btrfs_unmounted.title	存储卷 {volume} 无法挂载：设备缺失
-nev.storage.btrfs_unmounted.body	存储卷 {volume} 有 {total} 个设备，其中 {missing} 个缺失，因此未挂载。请重新连接缺失设备。如果每个数据块都至少还有一份副本，也可以在「存储」中以降级模式挂载，再更换缺失设备。
+nev.storage.btrfs_unmounted.body.missing.other	存储卷 {volume} 有 {total} 个设备，其中 {missing} 个缺失，因此未挂载。请重新连接缺失设备。如果每个数据块都至少还有一份副本，也可以在「存储」中以降级模式挂载，再更换缺失设备。
 nev.storage.btrfs_unmounted_ok.title	存储卷 {volume} 已挂载
 nev.storage.btrfs_weak_chunks.title	存储卷 {volume} 中有数据块的冗余级别降低
 nev.storage.btrfs_weak_chunks.body	存储卷 {volume} 在降级运行期间，以较低的冗余级别写入了部分数据块（{chunks}）。请在「存储」中恢复原有冗余级别，避免设备再次掉线时丢失这些数据。
@@ -155,7 +155,7 @@ nev.storage.btrfs_guard_unreadable.body	由于无法读取此前的降级挂载�
 nev.storage.btrfs_mounted_degraded.title	存储卷 {volume} 已以降级模式挂载
 nev.storage.btrfs_mounted_degraded.body	存储卷 {volume} 因缺少设备而未在开机时正常挂载。系统已用现有的 {present} 个设备（共 {total} 个）以降级模式挂载，每个数据块仍有至少一份副本。在「存储」的卷详情中更换或移除缺失设备前，如果再丢失设备，可能会丢失数据。新写入的数据冗余级别也可能降低，完成修复后可恢复冗余。
 nev.storage.btrfs_mount_failed.title	存储卷 {volume} 降级挂载失败
-nev.storage.btrfs_mount_failed.body	开机时因设备缺失，存储卷 {volume} 未能挂载。使用现有的 {present} 个设备降级挂载也失败了：{error}。如果有数据块缺少完整副本，内核会拒绝降级挂载。请重新连接缺失的设备。
+nev.storage.btrfs_mount_failed.body.present.other	开机时因设备缺失，存储卷 {volume} 未能挂载。使用现有的 {present} 个设备降级挂载也失败了：{error}。如果有数据块缺少完整副本，内核会拒绝降级挂载。请重新连接缺失的设备。
 nev.storage.btrfs_split_brain.title	存储卷 {volume} 未挂载，当前设备上的数据可能较旧
 nev.storage.btrfs_split_brain.body	存储卷 {volume} 当前连接的设备，正是上次降级挂载时缺失的设备。它们可能包含较旧的数据。以降级模式挂载这些设备会让两组数据永久分叉。请重新连接上次降级挂载时使用的设备。只有在那些设备已永久丢失的情况下，才手动挂载当前设备（见 Btrfs 存储卷降级挂载文档）。
 nev.storage.volume_full.title	存储卷 {volume} 已使用 {used_pct}%
@@ -254,7 +254,7 @@ nev.net.boot_dns_failed.body	systemd-networkd 已启用可路由的地址，但 
 nev.net.dns_repaired.title	DNS 解析已恢复
 nev.net.dns_repaired.body	systemd-networkd 管理网络期间未配置 DNS 服务器。{detail}。
 nev.net.bond_member_down.title	聚合接口 {bond} 的成员 {member} 链路已断开
-nev.net.bond_member_down.body	成员 {member} 出现 {failures} 次链路故障。其他成员仍在转发流量。请检查网线和交换机端口。
+nev.net.bond_member_down.body.failures.other	成员 {member} 出现 {failures} 次链路故障。其他成员仍在转发流量。请检查网线和交换机端口。
 nev.net.bond_active_changed.title	聚合接口 {bond} 已由 {to} 接管
 nev.net.bond_active_changed.body	工作接口从 {from} 切换到 {to}。
 nev.net.bond_lacp_lost.title	聚合接口 {bond} 与交换机的 LACP 连接失效
@@ -266,7 +266,7 @@ nev.net.watchdog_restored.body	开机后所有接口均无可路由地址。恢�
 nev.net.rescue.title	已应用网络应急配置
 nev.net.rescue.body	开机后所有接口均无可路由地址。各接口已启用 DHCP 和链路本地地址，原配置保存为版本 {revision}。
 nev.net.unreachable.title	开机后网络不可达，正在继续检查
-nev.net.unreachable.body	接入网线的接口均无可路由地址或无法访问网关。当前设置此前可用，路由器或交换机可能还未恢复。rynas 每 30 秒检查一次。网线保持连接且 {minutes} 分钟后仍不可达时，将在保留原设置的同时启用 DHCP 和链路本地地址，便于在网络变动后找到 NAS。原网关的优先级低于 DHCP 下发的网关。连续启动后网络不可达的次数为 {boot}，触发阈值为 {boots}。
+nev.net.unreachable.body.minutes.other	接入网线的接口均无可路由地址或无法访问网关。当前设置此前可用，路由器或交换机可能还未恢复。rynas 每 30 秒检查一次。网线保持连接且 {minutes} 分钟后仍不可达时，将在保留原设置的同时启用 DHCP 和链路本地地址，便于在网络变动后找到 NAS。原网关的优先级低于 DHCP 下发的网关。连续启动后网络不可达的次数为 {boot}，触发阈值为 {boots}。
 nev.net.rescue_kept.title	已保留原网络配置并启用应急 DHCP
 nev.net.rescue_kept.body	原本有效的网络设置在网线连接时连续两小时未能联网，或连续三次开机后均未能联网。原设置会保留，每个端口都会添加 DHCP 和链路本地地址。静态 IP 仅在该地址未被其他主机使用时启用，且其网关优先级低于通过 DHCP 获得的网关。上一份设置是版本 {revision}，可在「网络 → 配置版本」中查看，例如换到其他网络后。
 nev.net.reachable.title	网络已恢复连接
@@ -373,8 +373,8 @@ time.rtc_utc	硬件时钟使用 UTC
 nev.system.clock_unsynced.title	时钟尚未同步
 nev.system.clock_unsynced.body	时间服务器已连续 {minutes} 分钟无响应。证书校验、双重验证、计划任务和快照依赖准确的时间。请检查网络和时间服务器。
 nev.system.clock_synced.title	时钟已恢复同步
-nev.updates.available.title	有 {updates} 项可用更新，其中 {security} 项为安全更新
-nev.updates.available.title_2	有 {updates} 项可用更新
+nev.updates.available.title.updates.other	有 {updates} 项可用更新，其中 {security} 项为安全更新
+nev.updates.available.title_2.updates.other	有 {updates} 项可用更新
 nev.updates.available.body	可更新的软件包：{packages}。
 nev.updates.up_to_date.title	系统已是最新版本
 nev.repositories.unsupported.title	不受支持的软件源
@@ -5241,10 +5241,10 @@ nev.syncthing.conflict.body	{folder} 中有 {count} 个新的冲突副本（{fil
 nev.syncthing.folder_error.title	Syncthing 文件夹 {folder} 发生错误
 nev.syncthing.folder_error.body	{error}。此文件夹将停止同步，直至错误修复。
 nev.syncthing.folder_recovered.title	Syncthing 文件夹 {folder} 已恢复正常
-nev.syncthing.device_unseen.title	设备 {device} 已有 {days} 天未连接
-nev.syncthing.device_unseen.body	Syncthing 已有 {days} 天未收到 {device} 的连接，该设备上的变更无法同步到 NAS。
-nev.syncthing.devices_unseen.title	有 {count} 台设备至少 {days} 天未连接
-nev.syncthing.devices_unseen.body	以下设备至少 {days} 天未连接到 Syncthing：{devices}。这些设备上的变更无法同步到 NAS。
+nev.syncthing.device_unseen.title.days.other	设备 {device} 已有 {days} 天未连接
+nev.syncthing.device_unseen.body.days.other	Syncthing 已有 {days} 天未收到 {device} 的连接，该设备上的变更无法同步到 NAS。
+nev.syncthing.devices_unseen.title.days.other	有 {count} 台设备至少 {days} 天未连接
+nev.syncthing.devices_unseen.body.days.other	以下设备至少 {days} 天未连接到 Syncthing：{devices}。这些设备上的变更无法同步到 NAS。
 nev.syncthing.device_seen.title	设备 {device} 已重新连接
 nev.syncthing.down.title	Syncthing 未响应
 nev.syncthing.down.body	应用 {stack} 正在运行，但其接口已有 {minutes} 分钟未响应。文件夹未同步，rynas 无法查看其状态。
@@ -6381,11 +6381,11 @@ task.files.compress	压缩文件
 task.files.extract	提取归档
 task.files.cleanup	文件传输后清理
 nev.pcbackup.late.title	已连续 {days} 天未收到来自 {device} 的备份
-nev.pcbackup.late.title_2	已连续 {hours} 小时未收到来自 {device} 的备份
+nev.pcbackup.late.title_2.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份
 nev.pcbackup.late.body	{device} 在计划备份时处于开机状态，但已 {days} 天未收到备份。通知阈值为 {alert_days}。
-nev.pcbackup.late.body_2	{device} 在计划备份时处于开机状态，但已 {hours} 小时未收到备份。通知阈值为 {alert_hours} 小时。
-nev.pcbackup.quiet.title	已连续 {hours} 小时未收到来自 {device} 的数据
-nev.pcbackup.quiet.body	目前无法判断 {device} 已关机还是备份已停止。超过 {alert_hours} 小时未收到数据时发出通知。
+nev.pcbackup.late.body_2.hours.other	{device} 在计划备份时处于开机状态，但已 {hours} 小时未收到备份。通知阈值为 {alert_hours} 小时。
+nev.pcbackup.quiet.title.hours.other	已连续 {hours} 小时未收到来自 {device} 的数据
+nev.pcbackup.quiet.body.alert_hours.other	目前无法判断 {device} 已关机还是备份已停止。超过 {alert_hours} 小时未收到数据时发出通知。
 nev.pcbackup.subvolume_late.title	{device} 的子卷 {subject} 已停止备份
 nev.pcbackup.subvolume_late.body	{device} 仍在发送其他子卷，但没有收到 {subject} 的新快照。
 nev.pcbackup.subvolume_resumed.title	{device} 上的 {subject} 已恢复备份
@@ -6647,10 +6647,10 @@ task.pcbackup.maintenance	维护电脑备份组
 task.pcbackup.nightly	夜间维护电脑备份
 task.pcbackup.retention	应用电脑备份保留策略
 task.pcbackup.delete-group	删除电脑备份组
-nev.pcbackup.agent_late.title	已连续 {hours} 小时未收到来自 {device} 的备份
-nev.pcbackup.agent_late.body	{device} 在计划备份时处于开机状态，但任务未运行。距上次成功备份已超过 {hours} 小时。
-nev.pcbackup.agent_critical.title	已连续 {hours} 小时未收到来自 {device} 的备份
-nev.pcbackup.agent_critical.body	{device} 在计划备份时处于开机状态，但任务未运行。已连续 {hours} 小时没有成功备份。
+nev.pcbackup.agent_late.title.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份
+nev.pcbackup.agent_late.body.hours.other	{device} 在计划备份时处于开机状态，但任务未运行。距上次成功备份已超过 {hours} 小时。
+nev.pcbackup.agent_critical.title.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份
+nev.pcbackup.agent_critical.body.hours.other	{device} 在计划备份时处于开机状态，但任务未运行。已连续 {hours} 小时没有成功备份。
 nev.pcbackup.agent_resumed.title	已恢复接收 {device} 的备份
 nev.pcbackup.agent_resumed.body	{device} 已生成新的有效备份版本。
 nev.pcbackup.agent_failed.title	{device} 备份失败

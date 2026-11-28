@@ -80,11 +80,15 @@ nev.storage.disk_warning.title	Il disco {disk_label} richiede attenzione
 nev.storage.disk_failing.title	Disco {disk_label} in avaria
 nev.storage.disk_ok.title	Disco {disk_label} di nuovo integro
 nev.storage.raid_degraded.title	RAID {array} degradato
-nev.storage.raid_degraded.body	{array} ({level}) è senza ridondanza: mancano {degraded} membri su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
-nev.storage.raid_degraded.body_2	{array} ({level}) è senza ridondanza: mancano {degraded} membri su {raid_disks}, stato «{state_codes}».
+nev.storage.raid_degraded.body.degraded.one	{array} ({level}) è senza ridondanza: manca {degraded} membro su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
+nev.storage.raid_degraded.body.degraded.other	{array} ({level}) è senza ridondanza: mancano {degraded} membri su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
+nev.storage.raid_degraded.body_2.degraded.one	{array} ({level}) è senza ridondanza: manca {degraded} membro su {raid_disks}, stato «{state_codes}».
+nev.storage.raid_degraded.body_2.degraded.other	{array} ({level}) è senza ridondanza: mancano {degraded} membri su {raid_disks}, stato «{state_codes}».
 nev.storage.raid_failed.title	RAID {array} guasto
-nev.storage.raid_failed.body	{array} ({level}) è guasto: mancano {degraded} membri su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
-nev.storage.raid_failed.body_2	{array} ({level}) è guasto: mancano {degraded} membri su {raid_disks}, stato «{state_codes}».
+nev.storage.raid_failed.body.degraded.one	{array} ({level}) è guasto: manca {degraded} membro su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
+nev.storage.raid_failed.body.degraded.other	{array} ({level}) è guasto: mancano {degraded} membri su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
+nev.storage.raid_failed.body_2.degraded.one	{array} ({level}) è guasto: manca {degraded} membro su {raid_disks}, stato «{state_codes}».
+nev.storage.raid_failed.body_2.degraded.other	{array} ({level}) è guasto: mancano {degraded} membri su {raid_disks}, stato «{state_codes}».
 nev.storage.raid_inactive.title	RAID {array} inattivo
 nev.storage.raid_inactive.body	{array} ({level}) non è in funzione, stato «{state_codes}».
 nev.md_state.clean	nessuna scrittura in sospeso
@@ -142,7 +146,8 @@ nev.storage.btrfs_errors_cleared.title	Volume {volume}: contatori di errore del 
 nev.storage.btrfs_missing.title	Volume {volume}: dispositivo {devid} mancante
 nev.storage.btrfs_back.title	Volume {volume}: dispositivo {devid} di nuovo presente
 nev.storage.btrfs_unmounted.title	Il volume {volume} non può essere montato: mancano dispositivi
-nev.storage.btrfs_unmounted.body	Mancano {missing} dei {total} dispositivi del volume {volume}, quindi non è stato montato. Ricollegali, oppure monta il volume in modalità degradata da Archiviazione se ogni chunk ha ancora una copia, poi sostituisci il dispositivo mancante.
+nev.storage.btrfs_unmounted.body.missing.one	Manca {missing} dei {total} dispositivi del volume {volume}, quindi non è stato montato. Ricollegalo, oppure monta il volume in modalità degradata da Archiviazione se ogni chunk ha ancora una copia, poi sostituisci il dispositivo mancante.
+nev.storage.btrfs_unmounted.body.missing.other	Mancano {missing} dei {total} dispositivi del volume {volume}, quindi non è stato montato. Ricollegali, oppure monta il volume in modalità degradata da Archiviazione se ogni chunk ha ancora una copia, poi sostituisci i dispositivi mancanti.
 nev.storage.btrfs_unmounted_ok.title	Il volume {volume} è montato
 nev.storage.btrfs_weak_chunks.title	Volume {volume}: chunk con meno ridondanza
 nev.storage.btrfs_weak_chunks.body	Il volume {volume} ha chunk scritti con un profilo più debole mentre era degradato ({chunks}). Riconvertili da Archiviazione, così la perdita di un dispositivo non costa dati.
@@ -155,7 +160,8 @@ nev.storage.btrfs_guard_unreadable.body	Nessun volume btrfs viene montato in mod
 nev.storage.btrfs_mounted_degraded.title	Volume {volume} montato in modalità degradata
 nev.storage.btrfs_mounted_degraded.body	Il volume {volume} era rimasto smontato dopo l'avvio perché mancano dei dispositivi, quindi è stato montato in modalità degradata sui {present} dei suoi {total} dispositivi presenti: lì ogni chunk ha ancora una copia. Finché il dispositivo mancante non viene sostituito o rimosso (Archiviazione, pagina del volume), la perdita di un altro dispositivo può costare dati e i nuovi dati possono essere scritti con meno ridondanza; la riparazione li riconverte.
 nev.storage.btrfs_mount_failed.title	Il volume {volume} non è stato montato in modalità degradata
-nev.storage.btrfs_mount_failed.body	Il volume {volume} era rimasto smontato dopo l'avvio perché mancano dei dispositivi, e il montaggio in modalità degradata sui {present} dispositivi presenti non è riuscito: {error}. Il kernel rifiuta un montaggio degradato quando un chunk non ha più una copia completa: ricollega i dispositivi mancanti.
+nev.storage.btrfs_mount_failed.body.present.one	Il volume {volume} era rimasto smontato dopo l'avvio perché mancano dei dispositivi, e il montaggio in modalità degradata su {present} dispositivo presente non è riuscito: {error}. Il kernel rifiuta un montaggio degradato quando un chunk non ha più una copia completa: ricollega i dispositivi mancanti.
+nev.storage.btrfs_mount_failed.body.present.other	Il volume {volume} era rimasto smontato dopo l'avvio perché mancano dei dispositivi, e il montaggio in modalità degradata sui {present} dispositivi presenti non è riuscito: {error}. Il kernel rifiuta un montaggio degradato quando un chunk non ha più una copia completa: ricollega i dispositivi mancanti.
 nev.storage.btrfs_split_brain.title	Volume {volume} non montato: i suoi dispositivi possono avere dati più vecchi
 nev.storage.btrfs_split_brain.body	I dispositivi del volume {volume} presenti ora erano quelli mancanti all'ultimo montaggio degradato: possono avere dati più vecchi degli altri, e montarli in modalità degradata farebbe divergere per sempre le due metà. Ricollega i dispositivi dell'ultimo montaggio degradato. Solo se sono persi per sempre, monta questi a mano (vedi la documentazione sui volumi btrfs degradati).
 nev.storage.volume_full.title	Volume {volume}: {used_pct}% occupato
@@ -207,7 +213,8 @@ nev.net.boot_dns_failed.body	systemd-networkd ha ottenuto un indirizzo instradab
 nev.net.dns_repaired.title	Risoluzione dei nomi riparata
 nev.net.dns_repaired.body	Nessun server DNS era configurato mentre systemd-networkd gestiva la rete; {detail}.
 nev.net.bond_member_down.title	{bond}: {member} ha perso il link
-nev.net.bond_member_down.body	Il bond ha contato {failures} interruzioni del link su {member}; il traffico passa dagli altri membri. Controlla il cavo e la porta dello switch.
+nev.net.bond_member_down.body.failures.one	Il bond ha contato {failures} interruzione del link su {member}; il traffico passa dagli altri membri. Controlla il cavo e la porta dello switch.
+nev.net.bond_member_down.body.failures.other	Il bond ha contato {failures} interruzioni del link su {member}; il traffico passa dagli altri membri. Controlla il cavo e la porta dello switch.
 nev.net.bond_active_changed.title	{bond}: ora il traffico passa da {to}
 nev.net.bond_active_changed.body	Il bond è passato da {from} a {to}.
 nev.net.bond_lacp_lost.title	{bond}: il gruppo LACP con lo switch non funziona
@@ -219,7 +226,8 @@ nev.net.watchdog_restored.body	Dopo l'avvio nessuna porta aveva un indirizzo ins
 nev.net.rescue.title	Configurazione di rete di emergenza applicata
 nev.net.rescue.body	Dopo l'avvio nessuna porta aveva un indirizzo instradabile. Tutte le porte sono in DHCP con link-local; le impostazioni precedenti sono la revisione {revision}.
 nev.net.unreachable.title	Rete non raggiungibile dopo l'avvio; impostazioni invariate
-nev.net.unreachable.body	Nessuna porta collegata ha un indirizzo instradabile con un gateway raggiungibile. Le impostazioni funzionavano già e restano, quindi probabilmente il router o lo switch non sono ancora tornati (per esempio dopo una mancanza di corrente). rynas ricontrolla ogni 30 secondi. Se fra {minutes} minuti la rete non funziona ancora con un cavo collegato, rynas aggiunge DHCP e un indirizzo link-local accanto a queste impostazioni, che restano (il loro gateway passa dopo quello dato dal DHCP), così il NAS si trova anche su una rete cambiata. Avvii di fila senza rete: {boot} di {boots}.
+nev.net.unreachable.body.minutes.one	Nessuna porta collegata ha un indirizzo instradabile con un gateway raggiungibile. Le impostazioni funzionavano già e restano, quindi probabilmente il router o lo switch non sono ancora tornati (per esempio dopo una mancanza di corrente). rynas ricontrolla ogni 30 secondi. Se fra {minutes} minuto la rete non funziona ancora con un cavo collegato, rynas aggiunge DHCP e un indirizzo link-local accanto a queste impostazioni, che restano (il loro gateway passa dopo quello dato dal DHCP), così il NAS si trova anche su una rete cambiata. Avvii di fila senza rete: {boot} di {boots}.
+nev.net.unreachable.body.minutes.other	Nessuna porta collegata ha un indirizzo instradabile con un gateway raggiungibile. Le impostazioni funzionavano già e restano, quindi probabilmente il router o lo switch non sono ancora tornati (per esempio dopo una mancanza di corrente). rynas ricontrolla ogni 30 secondi. Se fra {minutes} minuti la rete non funziona ancora con un cavo collegato, rynas aggiunge DHCP e un indirizzo link-local accanto a queste impostazioni, che restano (il loro gateway passa dopo quello dato dal DHCP), così il NAS si trova anche su una rete cambiata. Avvii di fila senza rete: {boot} di {boots}.
 nev.net.rescue_kept.title	Rete: DHCP aggiunto accanto a impostazioni che hanno smesso di funzionare
 nev.net.rescue_kept.body	Impostazioni che funzionavano non hanno trovato una rete funzionante per 2 ore con un cavo collegato, oppure per 3 avvii di fila. Restano, con DHCP e un indirizzo link-local aggiunti su ogni porta; un indirizzo statico si usa solo se nessun altro host lo ha, e il suo gateway ora viene dopo quello dato dal DHCP. Le impostazioni precedenti sono la revisione {revision} (Rete › Revisioni): controllale, per esempio dopo un trasloco su un'altra rete.
 nev.net.reachable.title	Rete di nuovo raggiungibile
@@ -327,8 +335,10 @@ time.rtc_utc	Tienilo in UTC
 nev.system.clock_unsynced.title	L'orologio non è sincronizzato
 nev.system.clock_unsynced.body	Nessun server dell'ora risponde da {minutes} minuti. Certificati, codici a due fattori, pianificazioni e snapshot richiedono l'ora esatta: controlla la rete e i server dell'ora.
 nev.system.clock_synced.title	L'orologio è di nuovo sincronizzato
-nev.updates.available.title	{updates} aggiornamenti disponibili, {security} di sicurezza
-nev.updates.available.title_2	{updates} aggiornamenti disponibili
+nev.updates.available.title.updates.one	{updates} aggiornamento disponibile, {security} di sicurezza
+nev.updates.available.title.updates.other	{updates} aggiornamenti disponibili, {security} di sicurezza
+nev.updates.available.title_2.updates.one	{updates} aggiornamento disponibile
+nev.updates.available.title_2.updates.other	{updates} aggiornamenti disponibili
 nev.updates.available.body	Pacchetti: {packages}.
 nev.updates.up_to_date.title	Il sistema è aggiornato
 nev.repositories.unsupported.title	Sorgenti software non supportate
@@ -5700,11 +5710,15 @@ task.files.compress	Compressione di file
 task.files.extract	Estrazione di un archivio
 task.files.cleanup	Pulizia dopo un trasferimento
 nev.pcbackup.late.title	Nessun backup da {device} da {days} giorni
-nev.pcbackup.late.title_2	Nessun backup da {device} da {hours} ore
+nev.pcbackup.late.title_2.hours.one	Nessun backup da {device} da {hours} ora
+nev.pcbackup.late.title_2.hours.other	Nessun backup da {device} da {hours} ore
 nev.pcbackup.late.body	Un backup era dovuto mentre {device} era acceso e non arriva niente da {days} giorni (avviso dopo {alert_days}).
-nev.pcbackup.late.body_2	Un backup era dovuto mentre {device} era acceso e non arriva niente da {hours} ore (avviso dopo {alert_hours} ore).
-nev.pcbackup.quiet.title	Niente ricevuto da {device} da {hours} ore
-nev.pcbackup.quiet.body	Il NAS non sa se {device} è spento o se i suoi backup si sono fermati (avviso dopo {alert_hours} ore).
+nev.pcbackup.late.body_2.hours.one	Un backup era dovuto mentre {device} era acceso e non arriva niente da {hours} ora (avviso dopo {alert_hours} h).
+nev.pcbackup.late.body_2.hours.other	Un backup era dovuto mentre {device} era acceso e non arriva niente da {hours} ore (avviso dopo {alert_hours} h).
+nev.pcbackup.quiet.title.hours.one	Niente ricevuto da {device} da {hours} ora
+nev.pcbackup.quiet.title.hours.other	Niente ricevuto da {device} da {hours} ore
+nev.pcbackup.quiet.body.alert_hours.one	Il NAS non sa se {device} è spento o se i suoi backup si sono fermati (avviso dopo {alert_hours} ora).
+nev.pcbackup.quiet.body.alert_hours.other	Il NAS non sa se {device} è spento o se i suoi backup si sono fermati (avviso dopo {alert_hours} ore).
 nev.pcbackup.subvolume_late.title	{subject} di {device} non viene più salvato
 nev.pcbackup.subvolume_late.body	{device} invia ancora altri sottovolumi, ma niente di nuovo di {subject}.
 nev.pcbackup.subvolume_resumed.title	{subject} di {device} viene di nuovo salvato
@@ -5966,10 +5980,14 @@ task.pcbackup.maintenance	Manutenzione di un gruppo di backup dei PC
 task.pcbackup.nightly	Manutenzione notturna dei backup dei PC
 task.pcbackup.retention	Applicazione della conservazione dei backup dei PC
 task.pcbackup.delete-group	Eliminazione di un gruppo di backup dei PC
-nev.pcbackup.agent_late.title	Nessun backup da {device} da {hours} ore
-nev.pcbackup.agent_late.body	Un backup era dovuto mentre {device} era acceso e non è partito; l'ultima versione riuscita è più vecchia di {hours} ore.
-nev.pcbackup.agent_critical.title	Nessun backup da {device} da {hours} ore
-nev.pcbackup.agent_critical.body	Un backup era dovuto mentre {device} era acceso e non è partito; nessuna versione riuscita da {hours} ore.
+nev.pcbackup.agent_late.title.hours.one	Nessun backup da {device} da {hours} ora
+nev.pcbackup.agent_late.title.hours.other	Nessun backup da {device} da {hours} ore
+nev.pcbackup.agent_late.body.hours.one	Un backup era dovuto mentre {device} era acceso e non è partito; l'ultima versione riuscita è più vecchia di {hours} ora.
+nev.pcbackup.agent_late.body.hours.other	Un backup era dovuto mentre {device} era acceso e non è partito; l'ultima versione riuscita è più vecchia di {hours} ore.
+nev.pcbackup.agent_critical.title.hours.one	Nessun backup da {device} da {hours} ora
+nev.pcbackup.agent_critical.title.hours.other	Nessun backup da {device} da {hours} ore
+nev.pcbackup.agent_critical.body.hours.one	Un backup era dovuto mentre {device} era acceso e non è partito; nessuna versione riuscita da {hours} ora.
+nev.pcbackup.agent_critical.body.hours.other	Un backup era dovuto mentre {device} era acceso e non è partito; nessuna versione riuscita da {hours} ore.
 nev.pcbackup.agent_resumed.title	I backup da {device} arrivano di nuovo
 nev.pcbackup.agent_resumed.body	{device} ha una nuova versione riuscita.
 nev.pcbackup.agent_failed.title	Il backup di {device} non è riuscito
@@ -6629,10 +6647,14 @@ nev.syncthing.conflict.body	Nuove copie in conflitto in {folder}: {count} ({file
 nev.syncthing.folder_error.title	La cartella Syncthing {folder} è in errore
 nev.syncthing.folder_error.body	{error}. In questa cartella non si sincronizza nulla finché non viene risolto.
 nev.syncthing.folder_recovered.title	La cartella Syncthing {folder} funziona di nuovo
-nev.syncthing.device_unseen.title	Il dispositivo {device} non si connette da {days} giorni
-nev.syncthing.device_unseen.body	Syncthing non vede {device} da {days} giorni: le sue modifiche non arrivano al NAS.
-nev.syncthing.devices_unseen.title	{count} dispositivi non si connettono da {days} giorni o più
-nev.syncthing.devices_unseen.body	Syncthing non vede questi dispositivi da {days} giorni o più: {devices}. Le loro modifiche non arrivano al NAS.
+nev.syncthing.device_unseen.title.days.one	Il dispositivo {device} non si connette da {days} giorno
+nev.syncthing.device_unseen.title.days.other	Il dispositivo {device} non si connette da {days} giorni
+nev.syncthing.device_unseen.body.days.one	Syncthing non vede {device} da {days} giorno: le sue modifiche non arrivano al NAS.
+nev.syncthing.device_unseen.body.days.other	Syncthing non vede {device} da {days} giorni: le sue modifiche non arrivano al NAS.
+nev.syncthing.devices_unseen.title.days.one	{count} dispositivi non si connettono da {days} giorno o più
+nev.syncthing.devices_unseen.title.days.other	{count} dispositivi non si connettono da {days} giorni o più
+nev.syncthing.devices_unseen.body.days.one	Syncthing non vede questi dispositivi da {days} giorno o più: {devices}. Le loro modifiche non arrivano al NAS.
+nev.syncthing.devices_unseen.body.days.other	Syncthing non vede questi dispositivi da {days} giorni o più: {devices}. Le loro modifiche non arrivano al NAS.
 nev.syncthing.device_seen.title	Il dispositivo {device} si è connesso di nuovo
 nev.syncthing.down.title	Syncthing non risponde
 nev.syncthing.down.body	L'app {stack} è in esecuzione ma la sua interfaccia non risponde da {minutes} minuti: le cartelle non vengono sincronizzate e rynas non ne vede lo stato.
