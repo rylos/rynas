@@ -23,7 +23,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use rynas_api_types::backup::{WorkerEvent, WorkerOp};
 use rynas_api_types::error_codes;
-use rynas_api_types::notify::{NotifyCategory, NotifySeverity};
+use rynas_api_types::notify::{NotifyCategory, NotifySeverity, english_plural};
 use rynas_api_types::pcagent::*;
 use rynas_backup::{Launch, Limits, run_worker};
 use rynas_notify::event::{code, field, firing, resolved};
@@ -1210,9 +1210,10 @@ fn alerts(svc: &PcAgent, name: &str, d: &Dev) {
             } else {
                 (NotifySeverity::Critical, "pcbackup.agent_critical", d.settings.critical_hours)
             };
-            let mut ev = firing(NotifyCategory::Backup, sev, "pcbackup", key, format!("No backup from {name} for {h} hours"));
+            let hours = english_plural(u64::from(h), "hour", "hours");
+            let mut ev = firing(NotifyCategory::Backup, sev, "pcbackup", key, format!("No backup from {name} for {h} {hours}"));
             ev.body = match d.last_ok_ms {
-                Some(_) => format!("A backup was due while {name} was on and none ran; the last good version is older than {h} hours."),
+                Some(_) => format!("A backup was due while {name} was on and none ran; the last good version is older than {h} {hours}."),
                 None => format!("A backup was due while {name} was on and none ran; {name} has no version yet."),
             };
             field(field(code(ev, c), "device", name), "hours", h)

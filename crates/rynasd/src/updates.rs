@@ -413,13 +413,14 @@ impl Updates {
             return;
         }
         let sec = s.security_count();
+        let updates = rynas_api_types::notify::english_plural(n as u64, "update", "updates");
         let (sev, title) = if sec > 0 {
             (
                 NotifySeverity::Warning,
-                format!("{n} updates available, {sec} for security"),
+                format!("{n} {updates} available, {sec} for security"),
             )
         } else {
-            (NotifySeverity::Notice, format!("{n} updates available"))
+            (NotifySeverity::Notice, format!("{n} {updates} available"))
         };
         let mut ev = firing(NotifyCategory::Update, sev, "updates", NOTIFY_KEY, title);
         let mut names: Vec<&str> = s.packages.iter().map(|p| p.name.as_str()).take(20).collect();
@@ -883,5 +884,31 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(u.running_other(&check), Some(install));
         gate.notify_waiters();
+    }
+
+    /// The English title reads right for one package; the count goes as a field for the
+    /// translated texts (`nev.updates.available.title.updates.<category>`).
+    #[test]
+    fn one_update_is_singular() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(
+            rynas_config::Config::open(
+                rynas_config::ConfigOptions::new(dir.path().join("state"), dir.path()),
+                Arc::new(rynas_config::MemorySystem::new("nas")),
+                vec![],
+            )
+            .unwrap(),
+        );
+        let tasks = rynas_tasks::TaskManager::new(dir.path().join("tasks"), "nas", rynas_tasks::TaskConfig::default()).unwrap();
+        let notes = Arc::new(rynas_notify::MemoryNotifier::default());
+        let u = Updates::new(Arc::new(Ops::new(cfg, tasks)), notes.clone(), true, dir.path().into());
+        let pkg = |name: &str, security: bool| rynas_api_types::updates::UpdatePackage { name: name.into(), security, ..Default::default() };
+        let titles = |packages: Vec<rynas_api_types::updates::UpdatePackage>| {
+            u.notify(&UpdatesStatus { apt: true, packages, ..Default::default() });
+            notes.take().into_iter().map(|e| (e.title, e.fields.get("updates").cloned())).collect::<Vec<_>>()
+        };
+        assert_eq!(titles(vec![pkg("curl", false)]), [("1 update available".to_string(), Some("1".to_string()))]);
+        assert_eq!(titles(vec![pkg("curl", true)])[0].0, "1 update available, 1 for security");
+        assert_eq!(titles(vec![pkg("curl", false), pkg("git", true)])[0].0, "2 updates available, 1 for security");
     }
 }

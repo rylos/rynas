@@ -41,7 +41,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rynas_api_types::notify::{NotifyCategory, NotifySeverity};
+use rynas_api_types::notify::{NotifyCategory, NotifySeverity, english_plural};
 use rynas_api_types::pcagent::{LEGACY_BOOT_DIR, LEGACY_FILE_MAX, LegacyFile, RestoreBtrfsListing, RestoreLegacy};
 use rynas_api_types::pcbackup::*;
 use rynas_api_types::snapshots::{Retention, SnapshotEntry, SnapshotListing};
@@ -3141,8 +3141,12 @@ impl PcBackup {
                     // btrbk (or an agent no longer paired): the NAS cannot tell a PC that is
                     // off from one whose backups stopped, so a notice, not a warning
                     let since_h = v.last_received_ms.map(|ms| now.saturating_sub(ms) / HOUR_MS).unwrap_or(0);
-                    let mut ev = firing(NotifyCategory::Backup, NotifySeverity::Info, "pcbackup", key, format!("Nothing received from {d} for {since_h} hours"));
-                    ev.body = format!("The NAS cannot tell whether {d} is off or its backups stopped (notice after {hours} hours).");
+                    let title = format!("Nothing received from {d} for {since_h} {}", english_plural(since_h, "hour", "hours"));
+                    let mut ev = firing(NotifyCategory::Backup, NotifySeverity::Info, "pcbackup", key, title);
+                    ev.body = format!(
+                        "The NAS cannot tell whether {d} is off or its backups stopped (notice after {hours} {}).",
+                        english_plural(u64::from(hours), "hour", "hours")
+                    );
                     field(field(field(code(ev, "pcbackup.quiet"), "device", &d), "hours", since_h), "alert_hours", hours)
                 } else if late {
                     let since_h = v.last_received_ms.map(|ms| now.saturating_sub(ms) / HOUR_MS).unwrap_or(0);
@@ -3155,10 +3159,14 @@ impl PcBackup {
                         if since_h >= 48 {
                             format!("No backup from {d} for {days} days")
                         } else {
-                            format!("No backup from {d} for {since_h} hours")
+                            format!("No backup from {d} for {since_h} {}", english_plural(since_h, "hour", "hours"))
                         },
                     );
-                    ev.body = format!("A backup was due while {d} was on, and nothing received in {} for {since_h} hours (alert after {hours}).", t.path);
+                    ev.body = format!(
+                        "A backup was due while {d} was on, and nothing received in {} for {since_h} {} (alert after {hours} h).",
+                        t.path,
+                        english_plural(since_h, "hour", "hours")
+                    );
                     // days only from two days on: the texts use hours below that
                     let ev = field(code(ev, "pcbackup.late"), "device", &d);
                     let ev = field(ev, "days", if since_h >= 48 { days.to_string() } else { String::new() });

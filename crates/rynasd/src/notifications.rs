@@ -689,8 +689,9 @@ fn btrfs_degraded_mount_event(c: &rynas_storage::btrfs_repair::MountCandidate, r
         Err(e) => {
             tracing::error!("volume {volume}: degraded mount failed: {e}");
             let mut ev = oneshot(NotifyCategory::Storage, NotifySeverity::Error, "storage", key, format!("Volume {volume} could not be mounted degraded"));
+            let devices = rynas_api_types::notify::english_plural(c.present.len() as u64, "device", "devices");
             ev.body = format!(
-                "Volume {volume} stayed unmounted after boot because devices are missing, and mounting it degraded on the {present} devices present failed: {e}. The kernel refuses a degraded mount when a chunk has no complete copy left: reconnect the missing devices."
+                "Volume {volume} stayed unmounted after boot because devices are missing, and mounting it degraded on the {present} {devices} present failed: {e}. The kernel refuses a degraded mount when a chunk has no complete copy left: reconnect the missing devices."
             );
             field(code(ev, "storage.btrfs_mount_failed"), "error", e)
         }

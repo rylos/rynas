@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use minijinja::{Environment, Value, context};
-use rynas_api_types::notify::{EventState, Notification, NotifyLanguage, NotifySeverity, notification_text};
+use rynas_api_types::notify::{EventState, Notification, NotifyLanguage, NotifySeverity, notification_text, plural_category};
 use serde::Serialize;
 
 use super::LocalTime;
@@ -96,8 +96,9 @@ fn texts(n: &Notification, lang: NotifyLanguage) -> (String, String) {
         return (n.title.clone(), n.body.clone());
     }
     let find = |k: &str| lookup(lang, k);
-    let title = notification_text(n, "title", &find, true).unwrap_or_else(|| n.title.clone());
-    let body = notification_text(n, "body", &find, true).unwrap_or_else(|| n.body.clone());
+    let plural = |count: u64| plural_category(lang.as_str(), count);
+    let title = notification_text(n, "title", &find, &plural, true).unwrap_or_else(|| n.title.clone());
+    let body = notification_text(n, "body", &find, &plural, true).unwrap_or_else(|| n.body.clone());
     (title, body)
 }
 
@@ -460,8 +461,15 @@ mod tests {
         assert_eq!(ctx.title, "RAID md2 degradato");
         assert_eq!(
             ctx.body,
-            "md2 (RAID 1) è senza ridondanza: mancano 1 membri su 2, stato «nessuna scrittura in sospeso, degradato». Membri: sdb3 (guasto)."
+            "md2 (RAID 1) è senza ridondanza: manca 1 membro su 2, stato «nessuna scrittura in sospeso, degradato». Membri: sdb3 (guasto)."
         );
+        // the plural form of the language's category for the count
+        e.fields.insert("degraded".into(), "2".into());
+        e.fields.insert("raid_disks".into(), "4".into());
+        let ctx = t.event_ctx(&e, false, NotifyLanguage::new("it").unwrap(), utc);
+        assert!(ctx.body.contains("mancano 2 membri su 4"), "{}", ctx.body);
+        let ctx = t.event_ctx(&e, false, NotifyLanguage::new("ru").unwrap(), utc);
+        assert!(ctx.body.contains("2 из 4"), "{}", ctx.body);
         // English targets keep the server's text
         let ctx = t.event_ctx(&e, false, NotifyLanguage::EN, utc);
         assert_eq!(
@@ -499,6 +507,27 @@ mod tests {
             let m = t.render(vec![t.event_ctx(&n(1, EventState::Resolved), false, l, utc)], l);
             assert!(m.subject.starts_with("[nas] "), "{code}: {}", m.subject);
         }
+    }
+
+    /// The plural rule the channels use for each language of the table gives exactly the
+    /// categories its line declares (the forms its translators write): a new language needs
+    /// its rule in `plural_category` when it counts unlike English.
+    #[test]
+    fn plural_rules_match_the_table() {
+        let table = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rynas-ui/assets/i18n/languages.txt");
+        let text = std::fs::read_to_string(table).unwrap();
+        let mut bad = Vec::new();
+        for l in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let cols: Vec<&str> = l.split('\t').collect();
+            let declared: std::collections::BTreeSet<&str> = cols[3].split_whitespace().collect();
+            // `other` is in every line: some languages give it to fractions only
+            let given: std::collections::BTreeSet<&str> =
+                (0..=1000).map(|n| plural_category(cols[0], n)).chain(["other"]).collect();
+            if declared != given {
+                bad.push(format!("{}: the table says {declared:?}, the rule gives {given:?}", cols[0]));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// The `notify.txt` of every language: each source key, nothing stale, the same

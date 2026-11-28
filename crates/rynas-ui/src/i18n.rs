@@ -621,11 +621,15 @@ dict! { BLOB, LENS;
     "nev.storage.disk_failing.title" => "Disk {disk_label} failing";
     "nev.storage.disk_ok.title" => "Disk {disk_label} healthy again";
     "nev.storage.raid_degraded.title" => "RAID {array} degraded";
-    "nev.storage.raid_degraded.body" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
-    "nev.storage.raid_degraded.body_2" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”.";
+    "nev.storage.raid_degraded.body.degraded.one" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
+    "nev.storage.raid_degraded.body.degraded.other" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
+    "nev.storage.raid_degraded.body_2.degraded.one" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”.";
+    "nev.storage.raid_degraded.body_2.degraded.other" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”.";
     "nev.storage.raid_failed.title" => "RAID {array} failed";
-    "nev.storage.raid_failed.body" => "{array} ({level}) has failed: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
-    "nev.storage.raid_failed.body_2" => "{array} ({level}) has failed: {degraded} of {raid_disks} members missing, state “{state_codes}”.";
+    "nev.storage.raid_failed.body.degraded.one" => "{array} ({level}) has failed: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
+    "nev.storage.raid_failed.body.degraded.other" => "{array} ({level}) has failed: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
+    "nev.storage.raid_failed.body_2.degraded.one" => "{array} ({level}) has failed: {degraded} of {raid_disks} members missing, state “{state_codes}”.";
+    "nev.storage.raid_failed.body_2.degraded.other" => "{array} ({level}) has failed: {degraded} of {raid_disks} members missing, state “{state_codes}”.";
     "nev.storage.raid_inactive.title" => "RAID {array} inactive";
     "nev.storage.raid_inactive.body" => "{array} ({level}) is not running, state “{state_codes}”.";
     "nev.md_state.clean" => "clean";
@@ -683,7 +687,8 @@ dict! { BLOB, LENS;
     "nev.storage.btrfs_missing.title" => "Volume {volume}: device {devid} missing";
     "nev.storage.btrfs_back.title" => "Volume {volume}: device {devid} back";
     "nev.storage.btrfs_unmounted.title" => "Volume {volume} cannot be mounted: devices missing";
-    "nev.storage.btrfs_unmounted.body" => "{missing} of the {total} devices of volume {volume} are missing, so it was not mounted. Reconnect them, or mount the volume degraded from Storage when every chunk still has a copy, then replace the missing device.";
+    "nev.storage.btrfs_unmounted.body.missing.one" => "{missing} of the {total} devices of volume {volume} is missing, so it was not mounted. Reconnect it, or mount the volume degraded from Storage when every chunk still has a copy, then replace the missing device.";
+    "nev.storage.btrfs_unmounted.body.missing.other" => "{missing} of the {total} devices of volume {volume} are missing, so it was not mounted. Reconnect them, or mount the volume degraded from Storage when every chunk still has a copy, then replace the missing devices.";
     "nev.storage.btrfs_unmounted_ok.title" => "Volume {volume} is mounted";
     "nev.storage.btrfs_weak_chunks.title" => "Volume {volume}: chunks with less redundancy";
     "nev.storage.btrfs_weak_chunks.body" => "Volume {volume} has chunks written with a weaker profile while it was degraded ({chunks}). Convert them back from Storage so that a lost device costs no data.";
@@ -696,7 +701,8 @@ dict! { BLOB, LENS;
     "nev.storage.btrfs_mounted_degraded.title" => "Volume {volume} mounted degraded";
     "nev.storage.btrfs_mounted_degraded.body" => "Volume {volume} stayed unmounted after boot because devices are missing, so it was mounted degraded on the {present} of its {total} devices present: every chunk still has a copy there. Until the missing device is replaced or removed (Storage, the volume's page), a further lost device may cost data, and new data may be written with less redundancy; the repair converts it back.";
     "nev.storage.btrfs_mount_failed.title" => "Volume {volume} could not be mounted degraded";
-    "nev.storage.btrfs_mount_failed.body" => "Volume {volume} stayed unmounted after boot because devices are missing, and mounting it degraded on the {present} devices present failed: {error}. The kernel refuses a degraded mount when a chunk has no complete copy left: reconnect the missing devices.";
+    "nev.storage.btrfs_mount_failed.body.present.one" => "Volume {volume} stayed unmounted after boot because devices are missing, and mounting it degraded on the {present} device present failed: {error}. The kernel refuses a degraded mount when a chunk has no complete copy left: reconnect the missing devices.";
+    "nev.storage.btrfs_mount_failed.body.present.other" => "Volume {volume} stayed unmounted after boot because devices are missing, and mounting it degraded on the {present} devices present failed: {error}. The kernel refuses a degraded mount when a chunk has no complete copy left: reconnect the missing devices.";
     "nev.storage.btrfs_split_brain.title" => "Volume {volume} not mounted: its devices may hold older data";
     "nev.storage.btrfs_split_brain.body" => "The devices of volume {volume} present now were the missing ones when it was last mounted degraded: they may hold older data than the others, and mounting them degraded would let the two halves drift apart for good. Reconnect the devices of the last degraded mount. Only if they are lost for good, mount these by hand (see the documentation on degraded btrfs volumes).";
     "nev.storage.volume_full.title" => "Volume {volume} {used_pct}% full";
@@ -800,7 +806,8 @@ dict! { BLOB, LENS;
     "nev.net.dns_repaired.title" => "Name resolution repaired";
     "nev.net.dns_repaired.body" => "No DNS server was configured while systemd-networkd ran the network; {detail}.";
     "nev.net.bond_member_down.title" => "{bond}: {member} lost its link";
-    "nev.net.bond_member_down.body" => "The bond counted {failures} link failures on {member}; the other members carry the traffic. Check the cable and the switch port.";
+    "nev.net.bond_member_down.body.failures.one" => "The bond counted {failures} link failure on {member}; the other members carry the traffic. Check the cable and the switch port.";
+    "nev.net.bond_member_down.body.failures.other" => "The bond counted {failures} link failures on {member}; the other members carry the traffic. Check the cable and the switch port.";
     "nev.net.bond_active_changed.title" => "{bond}: {to} carries the traffic now";
     "nev.net.bond_active_changed.body" => "The bond moved from {from} to {to}.";
     "nev.net.bond_lacp_lost.title" => "{bond}: the LACP group with the switch is broken";
@@ -812,7 +819,8 @@ dict! { BLOB, LENS;
     "nev.net.rescue.title" => "Network rescue configuration applied";
     "nev.net.rescue.body" => "No port had a routable address after boot. Every port is on DHCP with link-local; the previous settings are revision {revision}.";
     "nev.net.unreachable.title" => "Network unreachable after boot; settings unchanged";
-    "nev.net.unreachable.body" => "No connected port has a routable address with a reachable gateway. The settings worked before and are kept, so the router or the switch is probably not back yet (after a power cut, for example). rynas checks again every 30 seconds. If the network is still down in {minutes} minutes with a cable connected, rynas adds DHCP and a link-local address next to these settings, which stay (their gateway goes behind the one DHCP gives), so the NAS can be found on a network that changed. Boots in a row without network: {boot} of {boots}.";
+    "nev.net.unreachable.body.minutes.one" => "No connected port has a routable address with a reachable gateway. The settings worked before and are kept, so the router or the switch is probably not back yet (after a power cut, for example). rynas checks again every 30 seconds. If the network is still down in {minutes} minute with a cable connected, rynas adds DHCP and a link-local address next to these settings, which stay (their gateway goes behind the one DHCP gives), so the NAS can be found on a network that changed. Boots in a row without network: {boot} of {boots}.";
+    "nev.net.unreachable.body.minutes.other" => "No connected port has a routable address with a reachable gateway. The settings worked before and are kept, so the router or the switch is probably not back yet (after a power cut, for example). rynas checks again every 30 seconds. If the network is still down in {minutes} minutes with a cable connected, rynas adds DHCP and a link-local address next to these settings, which stay (their gateway goes behind the one DHCP gives), so the NAS can be found on a network that changed. Boots in a row without network: {boot} of {boots}.";
     "nev.net.rescue_kept.title" => "Network: DHCP added next to settings that stopped working";
     "nev.net.rescue_kept.body" => "Settings that worked before found no working network for 2 hours with a cable connected, or at 3 boots in a row. They stay, with DHCP and a link-local address added on every port; a static address is used only if no other host has it, and its gateway now comes after the one DHCP gives. The previous settings are revision {revision} (Network › Revisions): check them, for example after a move to another network.";
     "nev.net.reachable.title" => "Network reachable again";
@@ -922,8 +930,10 @@ dict! { BLOB, LENS;
     "nev.system.clock_unsynced.title" => "The clock is not synchronized";
     "nev.system.clock_unsynced.body" => "No time server has answered for {minutes} minutes. Certificates, two-factor codes, schedules and snapshots need the right time: check the network and the time servers.";
     "nev.system.clock_synced.title" => "The clock is synchronized again";
-    "nev.updates.available.title" => "{updates} updates available, {security} for security";
-    "nev.updates.available.title_2" => "{updates} updates available";
+    "nev.updates.available.title.updates.one" => "{updates} update available, {security} for security";
+    "nev.updates.available.title.updates.other" => "{updates} updates available, {security} for security";
+    "nev.updates.available.title_2.updates.one" => "{updates} update available";
+    "nev.updates.available.title_2.updates.other" => "{updates} updates available";
     "nev.updates.available.body" => "Packages: {packages}.";
     "nev.updates.up_to_date.title" => "The system is up to date";
     "nev.repositories.unsupported.title" => "Unsupported software sources";
@@ -5932,10 +5942,14 @@ dict! { BLOB, LENS;
     "nev.syncthing.folder_error.title" => "Syncthing folder {folder} is in error";
     "nev.syncthing.folder_error.body" => "{error}. Nothing is synchronized in this folder until it is fixed.";
     "nev.syncthing.folder_recovered.title" => "Syncthing folder {folder} works again";
-    "nev.syncthing.device_unseen.title" => "Device {device} has not connected for {days} days";
-    "nev.syncthing.device_unseen.body" => "Syncthing has not seen {device} for {days} days: its changes do not reach the NAS.";
-    "nev.syncthing.devices_unseen.title" => "{count} devices have not connected for {days} days or more";
-    "nev.syncthing.devices_unseen.body" => "Syncthing has not seen these devices for {days} days or more: {devices}. Their changes do not reach the NAS.";
+    "nev.syncthing.device_unseen.title.days.one" => "Device {device} has not connected for {days} day";
+    "nev.syncthing.device_unseen.title.days.other" => "Device {device} has not connected for {days} days";
+    "nev.syncthing.device_unseen.body.days.one" => "Syncthing has not seen {device} for {days} day: its changes do not reach the NAS.";
+    "nev.syncthing.device_unseen.body.days.other" => "Syncthing has not seen {device} for {days} days: its changes do not reach the NAS.";
+    "nev.syncthing.devices_unseen.title.days.one" => "{count} devices have not connected for {days} day or more";
+    "nev.syncthing.devices_unseen.title.days.other" => "{count} devices have not connected for {days} days or more";
+    "nev.syncthing.devices_unseen.body.days.one" => "Syncthing has not seen these devices for {days} day or more: {devices}. Their changes do not reach the NAS.";
+    "nev.syncthing.devices_unseen.body.days.other" => "Syncthing has not seen these devices for {days} days or more: {devices}. Their changes do not reach the NAS.";
     "nev.syncthing.device_seen.title" => "Device {device} connected again";
     "nev.syncthing.down.title" => "Syncthing does not answer";
     "nev.syncthing.down.body" => "The app {stack} runs but its interface has not answered for {minutes} minutes: folders are not synchronized and rynas cannot see their state.";
@@ -7094,11 +7108,15 @@ dict! { BLOB, LENS;
     "task.files.extract" => "Extract an archive";
     "task.files.cleanup" => "Clean up after a transfer";
     "nev.pcbackup.late.title" => "No backup from {device} for {days} days";
-    "nev.pcbackup.late.title_2" => "No backup from {device} for {hours} hours";
+    "nev.pcbackup.late.title_2.hours.one" => "No backup from {device} for {hours} hour";
+    "nev.pcbackup.late.title_2.hours.other" => "No backup from {device} for {hours} hours";
     "nev.pcbackup.late.body" => "A backup was due while {device} was on, and nothing arrived for {days} days (alert after {alert_days}).";
-    "nev.pcbackup.late.body_2" => "A backup was due while {device} was on, and nothing arrived for {hours} hours (alert after {alert_hours} hours).";
-    "nev.pcbackup.quiet.title" => "Nothing received from {device} for {hours} hours";
-    "nev.pcbackup.quiet.body" => "The NAS cannot tell whether {device} is off or its backups stopped (notice after {alert_hours} hours).";
+    "nev.pcbackup.late.body_2.hours.one" => "A backup was due while {device} was on, and nothing arrived for {hours} hour (alert after {alert_hours} h).";
+    "nev.pcbackup.late.body_2.hours.other" => "A backup was due while {device} was on, and nothing arrived for {hours} hours (alert after {alert_hours} h).";
+    "nev.pcbackup.quiet.title.hours.one" => "Nothing received from {device} for {hours} hour";
+    "nev.pcbackup.quiet.title.hours.other" => "Nothing received from {device} for {hours} hours";
+    "nev.pcbackup.quiet.body.alert_hours.one" => "The NAS cannot tell whether {device} is off or its backups stopped (notice after {alert_hours} hour).";
+    "nev.pcbackup.quiet.body.alert_hours.other" => "The NAS cannot tell whether {device} is off or its backups stopped (notice after {alert_hours} hours).";
     "nev.pcbackup.subvolume_late.title" => "{subject} of {device} is not backed up any more";
     "nev.pcbackup.subvolume_late.body" => "{device} still sends other subvolumes, but nothing new of {subject}.";
     "nev.pcbackup.subvolume_resumed.title" => "{subject} of {device} is backed up again";
@@ -7362,10 +7380,14 @@ dict! { BLOB, LENS;
     "task.pcbackup.nightly" => "Nightly PC backup maintenance";
     "task.pcbackup.retention" => "Apply the PC backup retention";
     "task.pcbackup.delete-group" => "Delete a PC backup group";
-    "nev.pcbackup.agent_late.title" => "No backup from {device} for {hours} hours";
-    "nev.pcbackup.agent_late.body" => "A backup was due while {device} was on and none ran; the last good version is older than {hours} hours.";
-    "nev.pcbackup.agent_critical.title" => "No backup from {device} for {hours} hours";
-    "nev.pcbackup.agent_critical.body" => "A backup was due while {device} was on and none ran; no good version for {hours} hours.";
+    "nev.pcbackup.agent_late.title.hours.one" => "No backup from {device} for {hours} hour";
+    "nev.pcbackup.agent_late.title.hours.other" => "No backup from {device} for {hours} hours";
+    "nev.pcbackup.agent_late.body.hours.one" => "A backup was due while {device} was on and none ran; the last good version is older than {hours} hour.";
+    "nev.pcbackup.agent_late.body.hours.other" => "A backup was due while {device} was on and none ran; the last good version is older than {hours} hours.";
+    "nev.pcbackup.agent_critical.title.hours.one" => "No backup from {device} for {hours} hour";
+    "nev.pcbackup.agent_critical.title.hours.other" => "No backup from {device} for {hours} hours";
+    "nev.pcbackup.agent_critical.body.hours.one" => "A backup was due while {device} was on and none ran; no good version for {hours} hour.";
+    "nev.pcbackup.agent_critical.body.hours.other" => "A backup was due while {device} was on and none ran; no good version for {hours} hours.";
     "nev.pcbackup.agent_resumed.title" => "Backups from {device} arrive again";
     "nev.pcbackup.agent_resumed.body" => "{device} has a new good version.";
     "nev.pcbackup.agent_failed.title" => "The backup of {device} failed";
@@ -7860,18 +7882,25 @@ impl Numbers {
         self.plural.select(n as f64).as_string().unwrap_or_else(|| "other".into())
     }
 
-    /// Off the browser (tests): a stand-in for `Intl.PluralRules` with the CLDR rules of whole
-    /// numbers of the languages the tests use (Polish for the made-up third language).
+    /// Off the browser (tests): a stand-in for `Intl.PluralRules`, the CLDR rules of whole
+    /// numbers the server's channel messages use (Polish for the made-up third language).
     #[cfg(not(target_arch = "wasm32"))]
     fn category(&self, n: u64) -> String {
-        let cat = match primary(&self.locale).as_str() {
-            "pl" if n == 1 => "one",
-            "pl" if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) => "few",
-            "pl" => "many",
-            _ if n == 1 => "one",
-            _ => "other",
-        };
-        cat.into()
+        rynas_api_types::notify::plural_category(&self.locale, n).into()
+    }
+}
+
+/// The CLDR plural category of `n` in the interface's locale (`one`, `few`…, `other` for any
+/// word `Intl.PluralRules` might add): the notification texts pick their form with it
+/// (`rynas_api_types::notify::event_text`).
+pub fn plural_category(n: u64) -> &'static str {
+    match numbers().category(n).as_str() {
+        "zero" => "zero",
+        "one" => "one",
+        "two" => "two",
+        "few" => "few",
+        "many" => "many",
+        _ => "other",
     }
 }
 

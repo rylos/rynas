@@ -595,8 +595,10 @@ impl StorageWatch {
                 unmounted.map(|_| Sev::Critical),
                 |s| {
                     let mut ev = firing(Cat::Storage, s, ST, &key, format!("Volume {name} cannot be mounted: devices missing"));
-                    ev.body = if total > 0 {
-                        format!("{missing} of the {total} devices of volume {name} are missing, so it was not mounted. Reconnect them, or mount the volume degraded from Storage when every chunk still has a copy, then replace the missing device.")
+                    ev.body = if total > 0 && missing == 1 {
+                        format!("{missing} of the {total} devices of volume {name} is missing, so it was not mounted. Reconnect it, or mount the volume degraded from Storage when every chunk still has a copy, then replace the missing device.")
+                    } else if total > 0 {
+                        format!("{missing} of the {total} devices of volume {name} are missing, so it was not mounted. Reconnect them, or mount the volume degraded from Storage when every chunk still has a copy, then replace the missing devices.")
                     } else {
                         format!("Devices of volume {name} are missing, so it was not mounted. Reconnect them, or mount the volume degraded from Storage when every chunk still has a copy, then replace the missing device.")
                     };
