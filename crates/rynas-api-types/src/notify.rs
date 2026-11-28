@@ -636,7 +636,8 @@ fn more_forms(primary: &str, n: u64, n10: u64, n100: u64, teen: bool) -> &'stati
         "lv" if n10 == 0 || teen => "zero",
         "lv" if n10 == 1 => "one",
         "ro" if n == 1 => "one",
-        "ro" if n == 0 || (2..=19).contains(&n100) => "few",
+        // CLDR: n = 0, or n != 1 and n % 100 = 1..19 (101 is `few`)
+        "ro" if n == 0 || (1..=19).contains(&n100) => "few",
         "ar" if n == 0 => "zero",
         "ar" if n == 1 => "one",
         "ar" if n == 2 => "two",
@@ -803,8 +804,8 @@ fn counted(
 }
 
 /// The translated `part` (`"title"` or `"body"`) of an event: the first variant of
-/// `nev.<code>.<part>` that `lookup` knows (itself, or its plural form for a count:
-/// [`counted`], with `plural` the language's [`plural_category`]) and whose placeholders all
+/// `nev.<code>.<part>` that `lookup` knows (its plural form for a count: [`counted`], with
+/// `plural` the language's [`plural_category`]; else the key itself) and whose placeholders all
 /// have a non-empty field. `None` when there is no code, no key or a field is missing: the
 /// caller shows the English `title`/`body` of the event. Shared by the web interface and the
 /// channel templates, so both read the dictionary the same way.
@@ -821,8 +822,10 @@ pub fn event_text(
     }
     VARIANTS.iter().find_map(|v| {
         let key = format!("nev.{code}.{part}{v}");
-        lookup(&key)
-            .or_else(|| counted(&key, fields, lookup, plural))
+        // the forms first: the dictionary the NAS serves also has the plain key of a counted
+        // text (its `other` form) for clients that know no plural forms
+        counted(&key, fields, lookup, plural)
+            .or_else(|| lookup(&key))
             .and_then(|tpl| fill(tpl, code, fields, lookup, comma))
     })
 }
@@ -931,6 +934,13 @@ mod tests {
         assert_eq!(title(&[("updates", "")], &en), None);
         assert_eq!(title(&[("updates", "1.5")], &en), None);
         assert_eq!(title(&[("packages", "1")], &en), None);
+        // the plain key the NAS also serves to clients without plural forms: the forms win
+        let served = |k: &str| match k {
+            "nev.u.a.title_2" => Some("{updates} updates available (plain)"),
+            k => dict(k),
+        };
+        let one = event_text("u.a", "title", &fields(&[("updates", "1")]), &served, &en, false);
+        assert_eq!(one.as_deref(), Some("1 update available"));
         // a language with four forms, one with none
         let ru = |k: &str| -> Option<&'static str> {
             Some(match k {
@@ -970,7 +980,7 @@ mod tests {
         assert_eq!(cats("hr", &[1, 2, 5, 11, 21]), ["one", "few", "other", "other", "one"]);
         assert_eq!(cats("lt", &[1, 2, 10, 11, 21]), ["one", "few", "other", "other", "one"]);
         assert_eq!(cats("lv", &[0, 1, 2, 11, 21]), ["zero", "one", "other", "zero", "one"]);
-        assert_eq!(cats("ro", &[0, 1, 2, 19, 20, 101]), ["few", "one", "few", "few", "other", "other"]);
+        assert_eq!(cats("ro", &[0, 1, 2, 19, 20, 100, 101, 119, 120]), ["few", "one", "few", "few", "other", "other", "few", "few", "other"]);
         assert_eq!(cats("ar", &[0, 1, 2, 3, 11, 100]), ["zero", "one", "two", "few", "many", "other"]);
         assert_eq!(cats("he", &[1, 2, 3]), ["one", "two", "other"]);
         assert_eq!(english_plural(1, "update", "updates"), "update");

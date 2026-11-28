@@ -16,6 +16,25 @@ for d in i18n/*/; do
         grep -v '^#' "$f" >> "$out" || true
         rm "$f"
     done
+    # A counted event text has only plural forms, nev.<code>.<part>[_2|_3].<field>.<category>
+    # (docs/i18n.md). Clients that know no forms (the Android app before them) look up the
+    # plain key: it gets the `other` form, and clients that know the forms prefer those.
+    awk -F '\t' '
+        { have[$1] = 1; line[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                split(line[i], f, "\t")
+                k = f[1]
+                if (k !~ /^nev\..*\.(title|body)(_[23])?\.[a-z0-9_]+\.other$/) continue
+                base = k
+                sub(/\.[a-z0-9_]+\.other$/, "", base)
+                if (base in have) continue
+                have[base] = 1
+                print base "\t" substr(line[i], length(k) + 2)
+            }
+        }' "$out" > "$out.plain"
+    cat "$out.plain" >> "$out"
+    rm "$out.plain"
     rm -f "$d"notify.txt
     rmdir "$d" 2>/dev/null || true
 done

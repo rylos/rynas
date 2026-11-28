@@ -154,6 +154,46 @@ fn translation_folders_match_the_table() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// The dictionary the NAS serves (`i18n/<code>.txt`, made by `i18n-bundle.sh` from the
+/// parts) has the plural forms of a counted event text and, for clients that know no forms
+/// (the Android app before them), its plain key with the `other` form; a plain text stays
+/// as it is, written once.
+#[test]
+fn served_dictionary_keeps_the_plain_key_of_counted_texts() {
+    let staging = std::env::temp_dir().join(format!("rynas-i18n-bundle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    for lang in languages().into_iter().skip(1) {
+        let to = staging.join("i18n").join(&lang.code);
+        std::fs::create_dir_all(&to).unwrap();
+        for f in std::fs::read_dir(dir().join(&lang.code)).unwrap().flatten() {
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+    }
+    let script = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/i18n-bundle.sh"));
+    let out = std::process::Command::new("sh").arg(&script).env("TRUNK_STAGING_DIR", &staging).output().expect("sh");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let served = |code: &str| -> HashMap<String, Vec<String>> {
+        let mut m: HashMap<String, Vec<String>> = HashMap::new();
+        for (k, t) in std::fs::read_to_string(staging.join("i18n").join(format!("{code}.txt"))).unwrap().lines().filter_map(|l| l.split_once('\t')) {
+            m.entry(k.to_string()).or_default().push(t.to_string());
+        }
+        m
+    };
+    let it = served("it");
+    let one = |m: &HashMap<String, Vec<String>>, k: &str| m.get(k).cloned().unwrap_or_default();
+    assert_eq!(one(&it, "nev.updates.available.title_2.updates.one"), ["{updates} aggiornamento disponibile"]);
+    assert_eq!(one(&it, "nev.updates.available.title_2.updates.other"), ["{updates} aggiornamenti disponibili"]);
+    assert_eq!(one(&it, "nev.updates.available.title_2"), ["{updates} aggiornamenti disponibili"]);
+    assert_eq!(one(&it, "nev.pcbackup.quiet.body"), one(&it, "nev.pcbackup.quiet.body.alert_hours.other"));
+    // a plain text is not written twice, and no other key gets a plain twin
+    assert_eq!(one(&it, "nev.updates.available.body").len(), 1);
+    assert!(it.keys().all(|k| it[k].len() == 1), "a key served twice");
+    let zh = served("zh-CN");
+    assert_eq!(one(&zh, "nev.updates.available.title_2"), one(&zh, "nev.updates.available.title_2.updates.other"));
+    assert!(!one(&zh, "nev.updates.available.title_2").is_empty());
+    let _ = std::fs::remove_dir_all(&staging);
+}
+
 /// The checker itself, on a made-up language with four plural forms (the mechanism for a
 /// third language, without shipping one).
 #[test]

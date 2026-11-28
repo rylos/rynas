@@ -705,11 +705,18 @@ pub fn start_auto(s: &Arc<DockerSvc>, u: &StackUpdate, who: &str) -> Result<Stri
                 stack_update(&s2, &ctx, &u2).await
             };
             // already at the version the check found (updated by hand since): nothing was
-            // tried, so nothing to notify or record, and the candidate is stale
+            // tried, so nothing to notify or record. As after an update, what was kept about
+            // the older version goes: the held download or failed entry, the last result (a
+            // failure of last night no longer describes the stack) and the app candidate.
             let Some((outcome, detail)) = ran else {
                 if u2.app.is_some() {
                     s2.forget_app_candidate(&stack);
                 }
+                s2.auto_change(|a| {
+                    a.held.remove(&stack);
+                    a.results.remove(&stack);
+                });
+                s2.changed();
                 ctx.log("result: nothing to do");
                 return Ok(());
             };
@@ -830,27 +837,31 @@ async fn runs_found_digests(s: &DockerSvc, stack: &str, images: &[String]) -> bo
         return false;
     };
     let digests: BTreeMap<&str, &[String]> = imgs.iter().map(|i| (i.id.as_str(), i.digests.as_slice())).collect();
-    // the same reading of the local digest as the check (`updates::in_use`)
-    let used = updates::in_use(cs.iter().filter(|x| x.c.stack.as_deref() == Some(stack)).map(|x| {
-        (
-            x.c.image.as_str(),
-            digests.get(x.c.image_id.as_str()).copied().unwrap_or(&[]),
-            x.c.stack.as_deref(),
-            x.c.name.as_str(),
-        )
-    }));
+    // every container of the stack, each with its own digest (two services of one image may
+    // run different versions when only one was recreated), read as the check reads them
+    let running: Vec<(String, Option<String>)> = cs
+        .iter()
+        .filter(|x| x.c.stack.as_deref() == Some(stack))
+        .map(|x| {
+            let repo_digests = digests.get(x.c.image_id.as_str()).copied().unwrap_or(&[]);
+            (x.c.image.clone(), updates::local_digest(&x.c.image, repo_digests))
+        })
+        .collect();
     let found = s.report.lock().unwrap().images.clone();
-    runs_digests(&found, &used, images)
+    runs_digests(&found, &running, images)
 }
 
-/// [`runs_found_digests`] once the engine answered: every image of `images` has a remote
-/// digest in the check's lines (`found`) equal to the local digest the containers run now.
-fn runs_digests(found: &[ImageUpdate], used: &[updates::InUse], images: &[String]) -> bool {
+/// [`runs_found_digests`] once the engine answered: for every image of `images`, the check's
+/// lines (`found`) have its remote digest, at least one container runs the image, and every
+/// container that runs it (`running`: image, local digest) has that digest.
+fn runs_digests(found: &[ImageUpdate], running: &[(String, Option<String>)], images: &[String]) -> bool {
     !images.is_empty()
         && images.iter().all(|img| {
-            let remote = found.iter().find(|i| &i.image == img).and_then(|i| i.remote_digest.as_deref());
-            let local = used.iter().find(|u| &u.image == img).and_then(|u| u.local_digest.as_deref());
-            matches!((remote, local), (Some(r), Some(l)) if r == l)
+            let Some(remote) = found.iter().find(|i| &i.image == img).and_then(|i| i.remote_digest.as_deref()) else {
+                return false;
+            };
+            let mut uses = running.iter().filter(|(image, _)| image == img).peekable();
+            uses.peek().is_some() && uses.all(|(_, local)| local.as_deref() == Some(remote))
         })
 }
 
@@ -1283,11 +1294,7 @@ mod tests {
     #[test]
     fn a_stack_updated_since_the_check_is_left_alone() {
         let found = vec![img("nginx:1.27", "web", "sha256:new"), img("redis:7", "web", "sha256:r2")];
-        let running = |image: &str, digest: Option<&str>| updates::InUse {
-            image: image.into(),
-            local_digest: digest.map(str::to_string),
-            ..Default::default()
-        };
+        let running = |image: &str, digest: Option<&str>| (image.to_string(), digest.map(str::to_string));
         let images = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let now = [running("nginx:1.27", Some("sha256:new")), running("redis:7", Some("sha256:r2"))];
         assert!(runs_digests(&found, &now, &images(&["nginx:1.27", "redis:7"])));
@@ -1295,6 +1302,11 @@ mod tests {
         // one image still on the old digest (pulled by hand but not recreated, or not at all)
         let half = [running("nginx:1.27", Some("sha256:new")), running("redis:7", Some("sha256:old"))];
         assert!(!runs_digests(&found, &half, &images(&["nginx:1.27", "redis:7"])));
+        // two services of one image, only one recreated by hand: the other still needs it
+        let split = [running("nginx:1.27", Some("sha256:new")), running("nginx:1.27", Some("sha256:old"))];
+        assert!(!runs_digests(&found, &split, &images(&["nginx:1.27"])));
+        let both = [running("nginx:1.27", Some("sha256:new")), running("nginx:1.27", Some("sha256:new"))];
+        assert!(runs_digests(&found, &both, &images(&["nginx:1.27"])));
         // no container runs it, no local digest, no remote digest, nothing named
         assert!(!runs_digests(&found, &now[..1], &images(&["nginx:1.27", "redis:7"])));
         assert!(!runs_digests(&found, &[running("nginx:1.27", None)], &images(&["nginx:1.27"])));

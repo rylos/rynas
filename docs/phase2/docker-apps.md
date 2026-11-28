@@ -2044,9 +2044,13 @@ once (`DockerSvc::forget_app_candidate`; the window's start also drops the entri
 that are gone). When a stack's turn comes and there is nothing left to do anyway, that is
 not a failure: an app already at the catalogue's version or past it (the plan is read before
 the job is prepared), or a stack whose containers already run the registry digests the check
-found (one engine query, only for a stack being updated). The task then ends well with
-"nothing to do" in its log: nothing is pulled, no snapshot, no notification, no
-`AutoResult`; the app leaves the list and the stack's `docker.update_available` is resolved.
+found (one engine query, only for a stack being updated; every container of the stack that
+runs the image must have that digest, so two services of one image of which only one was
+recreated still update). The task then ends well with "nothing to do" in its log: nothing is
+pulled, no snapshot, no notification, no new `AutoResult`. As after an update, what was kept
+about the older version goes: the stack's held entry, its last result (last night's failure
+no longer describes it) and the app candidate; the stack's `docker.update_available` is
+resolved.
 Nothing is read for this while no update is pending, so a NAS at rest keeps its disks asleep.
 
 One stack may take 45 minutes (`docker_auto::STACK_DEADLINE`): then its task is cancelled

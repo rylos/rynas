@@ -99,14 +99,15 @@ fn env() -> Env {
 
 /// `web`: `Some(installed)` adds web access with a fake proxy (installed or not).
 fn env_opts(web: Option<bool>) -> Env {
-    env_full(web, &[])
+    env_full(web, rynasd::docker_auto::AutoState::default())
 }
 
-/// `candidates`: the app updates an earlier update check left for the automatic update.
-fn env_full(web: Option<bool>, candidates: &[rynasd::apps::AppCandidate]) -> Env {
+/// `auto`: what earlier update checks and windows left (`<state>/docker/auto.json`): app
+/// candidates, results, held updates.
+fn env_full(web: Option<bool>, auto: rynasd::docker_auto::AutoState) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    if !candidates.is_empty() {
-        let state = rynasd::docker_auto::AutoState { apps: candidates.to_vec(), ..Default::default() };
+    if auto != rynasd::docker_auto::AutoState::default() {
+        let state = auto;
         let d = dir.path().join("state/docker");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("auto.json"), serde_json::to_string(&state).unwrap()).unwrap();
@@ -836,7 +837,13 @@ fn make_older(e: &Env, stack: &str, version: &str) {
 /// list at once: the window does not try it again from the list of the last check.
 #[tokio::test]
 async fn apps_updated_by_hand_leave_the_automatic_list() {
-    let e = env_full(None, &[candidate("vaultwarden", "0.0.1", "1.0.0"), candidate("uptime-kuma", "0.0.1", "1.0.2")]);
+    let e = env_full(
+        None,
+        rynasd::docker_auto::AutoState {
+            apps: vec![candidate("vaultwarden", "0.0.1", "1.0.0"), candidate("uptime-kuma", "0.0.1", "1.0.2")],
+            ..Default::default()
+        },
+    );
     install(&e, "vaultwarden", vw()).await;
     install(&e, "uptime-kuma", json!({})).await;
     make_older(&e, "vaultwarden", "1.0.0");
@@ -858,10 +865,23 @@ async fn apps_updated_by_hand_leave_the_automatic_list() {
 
 /// When its turn comes, an app that is already at the catalogue's version (updated by hand
 /// since the check, or the check's list is old) is not a failure: the task ends well, nothing
-/// is notified or recorded, and the candidate goes.
+/// is notified or recorded, and the candidate goes, with what was kept about the older
+/// version (last night's failure, the held entry).
 #[tokio::test]
 async fn an_app_already_at_the_catalog_version_is_not_a_failed_automatic_update() {
-    let e = env_full(None, &[candidate("vaultwarden", "0.9.0", "1.0.0")]);
+    use rynas_api_types::docker::{AutoOutcome, AutoResult, HoldReason};
+    let failed = AutoResult { stack: "vaultwarden".into(), at_ms: 1, outcome: AutoOutcome::Failed, task_id: None, detail: Some("vaultwarden is up to date (1.0.0)".into()) };
+    let held = rynasd::docker_auto::Held { digests: ["app:0.9.0 → 1.0.0".to_string()].into(), reason: Some(HoldReason::Failed) };
+    let e = env_full(
+        None,
+        rynasd::docker_auto::AutoState {
+            apps: vec![candidate("vaultwarden", "0.9.0", "1.0.0")],
+            results: [("vaultwarden".to_string(), failed)].into(),
+            held: [("vaultwarden".to_string(), held)].into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(app_updates(&e).await.auto.len(), 1);
     install(&e, "vaultwarden", vw()).await;
     let r = app_updates(&e).await;
     let u = r.stacks.iter().find(|u| u.stack == "vaultwarden").cloned().expect("the candidate is listed");
@@ -875,6 +895,8 @@ async fn an_app_already_at_the_catalog_version_is_not_a_failed_automatic_update(
     let r = app_updates(&e).await;
     assert!(r.auto.is_empty(), "{:?}", r.auto);
     assert!(app_stacks(&r).is_empty());
+    let saved = rynasd::docker_auto::AutoState::load(&e.dir.path().join("state/docker"));
+    assert!(saved.held.is_empty() && saved.results.is_empty() && saved.apps.is_empty(), "{saved:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
