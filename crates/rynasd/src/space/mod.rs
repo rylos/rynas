@@ -1312,6 +1312,14 @@ impl Space {
                         None
                     }
                 };
+                // a snapshot of it went away while it was measured (a retention pass, a
+                // delete): no number now, like a source stopped part way: what was compared
+                // is kept, the next update goes on with it, a person's Measure ends partial
+                let gone = !set.is_empty() && m.is_none_or(|m| m.freed.is_none()) && set.iter().any(|p| !p.exists());
+                if gone {
+                    log(&format!("{label}: {} {}: a snapshot went away while it was measured; measured again with the next update", kind_word(s.kind), s.name));
+                }
+                let cut = cut || gone;
                 // stopped by its time without a number: what was compared is kept, the next
                 // update goes on with it, and a person's Measure ends partial (a measure
                 // someone cancelled keeps what it compared but is not taken up by itself)

@@ -922,8 +922,8 @@ threw away the pair it had compared (results were written only at the very end).
   when a fresh listing of the folder no longer has a snapshot of that line; otherwise it is a
   failure as before. A line that changes under a comparison (a receive or a delete seen when a
   pair ends, `Hooks::line_moved`) stops after that pair. Either way the folder is listed again
-  and the measure goes on with what it has; past 4 listings again it ends partial ("kept
-  changing"), its pairs kept.
+  and the measure goes on with what it has; it lists again at most 4 times, and a fifth change
+  ends it partial ("kept changing"), its pairs kept.
 - *Finished pairs survive.* The PC measure uses the same `Checkpoint` as Storage › Space
   (`measure_line_resumable`, pairs keyed by both snapshots' UUIDs and generations, cursors inside
   a pair), kept in the device's record (`Stored.measure_progress`): a finished pair is written at
@@ -933,11 +933,16 @@ threw away the pair it had compared (results were written only at the very end).
   So a stop, a failure, a change of the folder or a restart of rynasd never compares a finished
   pair again; only the figures people see wait for a complete measure.
 - *After a backup, once.* The agent sends its subvolumes one by one and reports progress while
-  its run goes on; a receive during a reported run does not start the measure. The run's report
-  (done or failed) runs the retention pass again (one the next receive put off runs then) and
-  then starts the measure, so it sees the whole backup and what the retention deleted. A receive
-  with no run reported (an agent that does not report progress) is measured after its own
-  retention pass. If the agent never reports (it crashed), the next backup's measure covers it.
+  its run goes on; a receive during a reported run does not start the measure but notes it in
+  the record (`Stored.measure_pending`). The run's report (done or failed) takes the note up:
+  the retention pass again (one the next receive put off runs then), then the measure, so it
+  sees the whole backup and what the retention deleted. A run that received nothing (the PC
+  failed before sending) touches nothing, since the folder's disks may sleep. A report that
+  never comes (the agent stopped, the network went, the PC was retired after its last backup)
+  leaves the note to the hourly retention pass: once no run of that PC reports progress and the
+  folder's disks are awake for another reason it starts the measure (the disks are never woken
+  for it, and no timer is added). A receive with no run reported (an agent that does not report
+  progress) is measured after its own retention pass.
 - *Notifications.* An automatic measure (user `rynas`) that ends partial because the folder kept
   changing raises nothing (`pcbackup.usage` is a resuming task type for the notification check,
   like `space.scan`); a person's ends with the usual "finished only in part" warning, and real

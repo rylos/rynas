@@ -711,51 +711,82 @@ async fn auto_measures(e: &Env, n: usize) -> Vec<TaskInfo> {
     panic!("no {n} automatic measures ended");
 }
 
+/// An agent folder `laptop` at `path` with a paired PC, a first backup received and measured
+/// by a person: (the agent's token, the snapshot's name, its received UUID).
+async fn measured_agent_pc(e: &Env, path: &str) -> (String, String, String) {
+    use rynas_btrfs::send_stream::fake::stream;
+    let t = task(e, "POST", "/v1/pc-backups/targets", Some(json!({"device": "laptop", "path": path, "agent": true}))).await;
+    assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    let (s, b) = call(e, "POST", "/v1/pcbackup/pairings", Some(json!({"btrfs_target": "laptop"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
+    let code = serde_json::from_slice::<rynas_api_types::pcagent::PairingCreated>(&b).unwrap().code;
+    let (s, b) = agent_call(e, None, "POST", "/v1/pcbackup/agent/pair", json!({"code": code, "hostname": "laptop"}).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let tok = serde_json::from_slice::<rynas_api_types::pcagent::PairResponse>(&b).unwrap().token;
+    let n1 = agent_name("@home", 3);
+    let uri = format!("/v1/pcbackup/agent/btrfs/receive?snapshot={n1}&parent=none");
+    let (s, b) = agent_call(e, Some(&tok), "POST", &uri, zst(&stream(&n1, "0d7dc2d7-878a-5446-8596-6b5b6b0214a1", None))).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let r1 = serde_json::from_slice::<rynas_api_types::pcagent::AgentBtrfsReceived>(&b).unwrap();
+    // (the pass after that receive ends first: a folder never measured is not measured then)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t = task(e, "POST", "/v1/pc-backups/targets/laptop/usage", None).await;
+    assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    (tok, n1, r1.received_uuid)
+}
+
+/// The agent's progress report of run `run_id`, then a check that it was taken.
+async fn agent_status(e: &Env, tok: &str, run_id: &str) {
+    let (s, _) = agent_call(e, Some(tok), "POST", "/v1/pcbackup/agent/status", json!({"run_id": run_id, "phase": "uploading"}).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// The agent's report of the end of run `run_id`.
+async fn agent_report(e: &Env, tok: &str, run_id: &str, ok: bool) {
+    let now = rynas_tasks::now_ms();
+    let report = json!({"run_id": run_id, "started_ms": now - 60_000, "ended_ms": now, "ok": ok, "error": (!ok).then_some("the network went away")});
+    let (s, b) = agent_call(e, Some(tok), "POST", "/v1/pcbackup/agent/report", report.to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+}
+
 #[tokio::test]
 async fn the_space_is_measured_once_a_backup_run_is_over() {
     use rynas_btrfs::send_stream::fake::stream;
     let (e, _agent) = env_agent();
     let path = "/volume1/backup/laptop";
-    let t = task(&e, "POST", "/v1/pc-backups/targets", Some(json!({"device": "laptop", "path": path, "agent": true}))).await;
-    assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
-    let (s, b) = call(&e, "POST", "/v1/pcbackup/pairings", Some(json!({"btrfs_target": "laptop"}))).await;
-    assert_eq!(s, StatusCode::CREATED, "{}", String::from_utf8_lossy(&b));
-    let code = serde_json::from_slice::<rynas_api_types::pcagent::PairingCreated>(&b).unwrap().code;
-    let (s, b) = agent_call(&e, None, "POST", "/v1/pcbackup/agent/pair", json!({"code": code, "hostname": "laptop"}).to_string().into_bytes()).await;
-    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    let tok = serde_json::from_slice::<rynas_api_types::pcagent::PairResponse>(&b).unwrap().token;
     let recv = |snap: &str, parent: &str| format!("/v1/pcbackup/agent/btrfs/receive?snapshot={snap}&parent={parent}");
     let received = |b: &[u8]| serde_json::from_slice::<rynas_api_types::pcagent::AgentBtrfsReceived>(b).unwrap();
-    // a first backup, measured by a person (the full search of the anchor)
-    let n1 = agent_name("@home", 3);
-    let (s, b) = agent_call(&e, Some(&tok), "POST", &recv(&n1, "none"), zst(&stream(&n1, "0d7dc2d7-878a-5446-8596-6b5b6b0214a1", None))).await;
-    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    let r1 = received(&b);
-    // (the pass after that receive ends first: a folder never measured is not measured then)
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let t = task(&e, "POST", "/v1/pc-backups/targets/laptop/usage", None).await;
-    assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    let (tok, n1, r1_uuid) = measured_agent_pc(&e, path).await;
 
     // a run going on (the agent reports its progress): a receive is not measured yet, the
     // run's other subvolumes and the retention pass may follow
     let run_id = format!("run-{}", rynas_tasks::now_ms());
-    let (s, _) = agent_call(&e, Some(&tok), "POST", "/v1/pcbackup/agent/status", json!({"run_id": run_id, "phase": "uploading"}).to_string().into_bytes()).await;
-    assert_eq!(s, StatusCode::NO_CONTENT);
+    agent_status(&e, &tok, &run_id).await;
     let n2 = agent_name("@home", 2);
-    let (s, b) = agent_call(&e, Some(&tok), "POST", &recv(&n2, &n1), zst(&stream(&n2, "0d7dc2d7-878a-5446-8596-6b5b6b0214a2", Some(&r1.received_uuid)))).await;
+    let (s, b) = agent_call(&e, Some(&tok), "POST", &recv(&n2, &n1), zst(&stream(&n2, "0d7dc2d7-878a-5446-8596-6b5b6b0214a2", Some(&r1_uuid)))).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     let r2 = received(&b);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(e.ops.tasks.list(1000).iter().all(|t| t.kind != "pcbackup.usage" || t.user != "rynas"));
+    assert_eq!(record(&e, "laptop")["measure_pending"], true);
     // the run's report: one measure of the whole backup, by rynas
-    let now = rynas_tasks::now_ms();
-    let report = json!({"run_id": run_id, "started_ms": now - 60_000, "ended_ms": now, "ok": true});
-    let (s, b) = agent_call(&e, Some(&tok), "POST", "/v1/pcbackup/agent/report", report.to_string().into_bytes()).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    agent_report(&e, &tok, &run_id, true).await;
     let done = auto_measures(&e, 1).await;
     assert_eq!((done.len(), done[0].status, done[0].partial.as_deref()), (1, TaskStatus::Ok, None), "{:?}", done[0].error);
     assert!(e.host.measured.lock().unwrap().contains(&PathBuf::from(path).join(&n2)));
     assert!(!detail(&e, "laptop").await.target.usage_stale);
+    assert!(record(&e, "laptop").get("measure_pending").is_none());
+
+    // a run that received nothing (the PC failed before sending): its report touches nothing
+    // of the folder, not even the record (the folder's disks may sleep)
+    let file = e._dir.path().join("state/pcbackup/targets.json");
+    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let empty_run = format!("run-{}", rynas_tasks::now_ms() + 1);
+    agent_status(&e, &tok, &empty_run).await;
+    agent_report(&e, &tok, &empty_run, false).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(auto_measures(&e, 1).await.len(), 1);
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
 
     // no run reported (an agent between runs, or one that does not report progress): measured
     // after the receive's retention pass. Snapshots that keep coming while it measures end it
@@ -783,6 +814,49 @@ async fn the_space_is_measured_once_a_backup_run_is_over() {
     let t = task(&e, "POST", "/v1/pc-backups/targets/laptop/usage", None).await;
     assert_eq!((t.status, t.partial.as_deref()), (TaskStatus::Ok, None), "{:?}", t.error);
     assert!(!detail(&e, "laptop").await.target.usage_stale);
+}
+
+#[tokio::test]
+async fn a_backup_whose_run_never_reports_is_measured_by_the_hourly_pass() {
+    use rynas_btrfs::send_stream::fake::stream;
+    let (e, agent) = env_agent();
+    let path = "/volume1/backup/laptop";
+    let (tok, n1, r1_uuid) = measured_agent_pc(&e, path).await;
+    // the last subvolume of a run arrives, then the agent goes away without its report
+    let run_id = format!("run-{}", rynas_tasks::now_ms());
+    agent_status(&e, &tok, &run_id).await;
+    let n2 = agent_name("@home", 2);
+    let uri = format!("/v1/pcbackup/agent/btrfs/receive?snapshot={n2}&parent={n1}");
+    let (s, b) = agent_call(&e, Some(&tok), "POST", &uri, zst(&stream(&n2, "0d7dc2d7-878a-5446-8596-6b5b6b0214a2", Some(&r1_uuid)))).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(record(&e, "laptop")["measure_pending"], true);
+    let none = |e: &Env| e.ops.tasks.list(1000).iter().all(|t| t.kind != "pcbackup.usage" || t.user != "rynas");
+    // the hourly pass while the run still looks alive (its progress is recent): nothing
+    e.svc.set_awake_probe(Arc::new(|_| true));
+    e.svc.measure_left_backups();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(none(&e));
+    // the run's progress grew old (here: dropped), but the folder's disks sleep: nothing,
+    // they are never woken for it, and it stays noted (also across a restart: in the record)
+    agent.clear_progress("laptop");
+    e.svc.set_awake_probe(Arc::new(|_| false));
+    e.svc.measure_left_backups();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(none(&e));
+    assert_eq!(record(&e, "laptop")["measure_pending"], true);
+    // the first hourly pass with the disks awake measures the backup it left
+    e.svc.set_awake_probe(Arc::new(|_| true));
+    e.svc.measure_left_backups();
+    let done = auto_measures(&e, 1).await;
+    assert_eq!((done.len(), done[0].status, done[0].partial.as_deref()), (1, TaskStatus::Ok, None), "{:?}", done[0].error);
+    assert!(e.host.measured.lock().unwrap().contains(&PathBuf::from(path).join(&n2)));
+    assert!(record(&e, "laptop").get("measure_pending").is_none());
+    assert!(!detail(&e, "laptop").await.target.usage_stale);
+    // taken up once: the next pass has nothing to do
+    e.svc.measure_left_backups();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(auto_measures(&e, 1).await.len(), 1);
 }
 
 #[tokio::test]

@@ -160,7 +160,10 @@ but the newest + what the newest holds alone (no full search ever); without one,
 union (one full search of the newest the first time, on request only). Lines that cannot be
 compared pair by pair (writable snapshots, a lone snapshot of a live folder) are walked as before,
 on request only. A source not measured keeps its last numbers and the volume keeps the age of its
-oldest number.
+oldest number. A source one of whose snapshots went away while it was measured (a retention
+pass, a delete: `WalkError::Gone`, the snapshot no longer on disk) is left for the next update like
+one stopped part way: the volume stays pending, an automatic update ends Ok, a person's Measure
+ends partial.
 
 **Checkpoints** (2026-11-28; a retention pass on a real NAS left one pair of 228 802 candidate
 extents that the 10-minute budget of the update stopped every time, losing everything, so the
@@ -217,7 +220,7 @@ disk, `/var/lib/rynas`, `/run`, `/proc`, `/sys`):
 | Space recycle-bin cleanup | daily | walked every bin on every volume | per volume once its disks are awake (deadline: the next day's turn, then skipped for that day: a bin's retention is in days) |
 | Space pin pruning | daily | `stat` of every pinned path | per volume once its disks are awake (same deadline) |
 | Space thumbnail eviction | daily | system disk | unchanged |
-| `pcbackup.retention` (scheduler, hourly) | 1 h | each PC folder: lock, readdir, subvolume info, deletes; then the freshness check scanned every folder again | the end of every agent receive (received or failed, e.g. out of space) runs the device's retention pass and refreshes its freshness view, and so does the agent's report at the end of a run, which then starts the space measure (`pcbackup.usage`) of a PC measured before, once per backup with the disks awake; the hourly pass waits while the folder's disks sleep, at most 24 h (a btrbk receive over SSH does not tell rynasd), then runs anyway; the freshness check uses the last view while the disks sleep, but reads the folder whenever that view would raise an alert or one is open (alerts never come from an old view) |
+| `pcbackup.retention` (scheduler, hourly) | 1 h | each PC folder: lock, readdir, subvolume info, deletes; then the freshness check scanned every folder again | the end of every agent receive (received or failed, e.g. out of space) runs the device's retention pass and refreshes its freshness view, and so does the agent's report at the end of a run that received something, which then starts the space measure (`pcbackup.usage`) of a PC measured before, once per backup with the disks awake (a run that received nothing touches nothing; a backup whose run never reported its end is measured by the hourly pass once no run goes on and the disks are awake); the hourly pass waits while the folder's disks sleep, at most 24 h (a btrbk receive over SSH does not tell rynasd), then runs anyway; the freshness check uses the last view while the disks sleep, but reads the folder whenever that view would raise an alert or one is open (alerts never come from an old view) |
 | `docker.update-check` (scheduler, daily) | 24 h | registry checks, then read every stack's compose and `.env` for the app updates | the app-update part is skipped while the stacks' disks sleep (last candidates stay) |
 | Syncthing detection | 60 s and Docker hints | read every stack's compose and `.env` (even without Syncthing) | while the stacks' disks sleep the stacks found last stay; Docker still says what runs |
 | Gate: long SMART test follow-up | 5 min while a scheduled long test is held | `smartctl -c -l selftest` (wakes a drive that spun down after its test) | `smartctl -n standby …`; a sleeping drive counts as "test over" |

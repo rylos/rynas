@@ -74,6 +74,9 @@ struct TestEnv {
     line_stop_at: Mutex<Option<usize>>,
     /// How long building a pair's candidate list and reading one reference list take.
     line_delays: Mutex<(Duration, Duration)>,
+    /// The next comparable line measured loses its newest snapshot meanwhile (a retention
+    /// pass): it is deleted and the measure answers as the volume does.
+    line_gone: AtomicBool,
 }
 
 /// A line of [`TestEnv::line_sets`] as a source of numbers: subvolume of snapshot `i` is
@@ -166,6 +169,12 @@ impl Env for TestEnv {
             line.iter().map(|s| known.get(&s.uuid).cloned()).collect::<Option<Vec<_>>>()
         };
         let sets = sets.ok_or_else(|| WalkError::Unsupported("no neighbour comparison here".into()))?;
+        if self.line_gone.swap(false, Ordering::SeqCst)
+            && let Some(s) = line.last()
+        {
+            std::fs::remove_dir_all(&s.path).unwrap();
+            return Err(WalkError::Gone(format!("{}: No such file or directory (os error 2)", s.path.display())));
+        }
         let at = *self.line_stop_at.lock().unwrap();
         let stop = || stop() || at.is_some_and(|n| self.line_reads.load(Ordering::SeqCst) >= n);
         let mut src = FakeLine { sets, reads: &self.line_reads, stop: &stop, delays: *self.line_delays.lock().unwrap() };
@@ -217,6 +226,7 @@ fn world() -> World {
         line_reads: AtomicUsize::new(0),
         line_stop_at: Mutex::new(None),
         line_delays: Mutex::new((Duration::ZERO, Duration::ZERO)),
+        line_gone: AtomicBool::new(false),
     });
     let thumbs = dir.path().join("thumbs");
     std::fs::create_dir_all(thumbs.join("1000")).unwrap();
@@ -702,4 +712,47 @@ async fn an_automatic_update_counts_a_third_of_its_slice_before_it_hands_over() 
     }
     assert!(passes >= 2, "{passes}");
     assert_eq!(freed(&overview(&w).await), Some(truth));
+}
+
+#[tokio::test]
+async fn a_snapshot_that_goes_away_during_a_measure_is_measured_again() {
+    let w = world();
+    let sets = big_line(5);
+    for (i, s) in sets.iter().enumerate() {
+        w.env.line_sets.lock().unwrap().insert(format!("u{i}"), s.clone());
+    }
+    let add = |i: usize| subvol(&w.env.vol.join(format!(".snapshots/big/big.2026110{}T0100", i + 1)), &format!(r#"{{"readonly": true, "uuid": "u{i}"}}"#));
+    let truth = |n: usize| -> u64 { sets[..n].iter().flatten().collect::<BTreeSet<_>>().iter().map(|e| e.1).sum() };
+    let freed = |o: &SpaceOverview| o.volumes[0].sources.iter().find(|s| s.dir.ends_with(".snapshots/big")).and_then(|s| s.freed_bytes);
+    let unfinished = || w.space.progress.lock().unwrap().unfinished.contains("vol1");
+    let logs = Mutex::new(Vec::<String>::new());
+    let log = |l: &str| logs.lock().unwrap().push(l.to_string());
+    let scan = |mode| w.space.scan(Some("vol1"), mode, &DockerFacts::default(), &log, &|_| {}, &|| false).unwrap();
+    for i in 0..4 {
+        add(i);
+    }
+    assert_eq!(scan(ScanMode::Full).partial, None);
+    assert_eq!(freed(&overview(&w).await), Some(truth(4)));
+
+    // an automatic update after a new snapshot, which a retention pass deletes while it is
+    // measured: no number now and the last one is not passed off as current; the update
+    // ends Ok and the volume is left for the next one, which measures what is there
+    add(4);
+    w.env.line_gone.store(true, Ordering::SeqCst);
+    assert_eq!(scan(ScanMode::Changes).partial, None);
+    assert!(logs.lock().unwrap().iter().any(|l| l.contains("went away")), "{:?}", logs.lock().unwrap());
+    assert!(unfinished());
+    assert_eq!(overview(&w).await.pending, ["vol1"]);
+    assert_eq!(scan(ScanMode::Changes).partial, None);
+    assert!(!unfinished() && overview(&w).await.pending.is_empty());
+    assert_eq!(freed(&overview(&w).await), Some(truth(4)));
+
+    // a person's Measure that meets the same ends partial, and the next one finishes
+    add(4);
+    w.env.line_gone.store(true, Ordering::SeqCst);
+    let end = scan(ScanMode::Full);
+    assert!(end.partial.as_deref().is_some_and(|p| p.contains("big")), "{end:?}");
+    add(4);
+    assert_eq!(scan(ScanMode::Full).partial, None);
+    assert_eq!(freed(&overview(&w).await), Some(truth(5)));
 }

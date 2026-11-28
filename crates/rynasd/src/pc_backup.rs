@@ -2328,6 +2328,12 @@ struct Stored {
     /// numbers into `space` and its pairs leave this.
     #[serde(default, skip_serializing_if = "rynas_btrfs::pcspace::Checkpoint::is_empty")]
     measure_progress: rynas_btrfs::pcspace::Checkpoint,
+    /// An agent run received a snapshot and its space is not measured for it yet: the run's
+    /// report takes it up ([`PcBackup::agent_run_ended`]); a report that never comes (the
+    /// agent stopped, the PC went away) leaves it to the hourly pass once no run goes on and
+    /// the folder's disks are awake ([`PcBackup::measure_left_backups`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    measure_pending: bool,
     /// What the agent sent for each snapshot it delivered (compressed stream bytes, by name;
     /// names no longer in the folder go at the next receive).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3162,7 +3168,7 @@ impl PcBackup {
         }
         // ended early (nothing an automatic measure may do, or a folder that kept changing):
         // already said in the log
-        let Some((entries, lines, res)) = res.map_err(|e| if ctx.is_cancelled() { "cancelled".to_string() } else { e })? else {
+        let Some((entries, lines, res, cp)) = res.map_err(|e| if ctx.is_cancelled() { "cancelled".to_string() } else { e })? else {
             return Ok(());
         };
         let now = rynas_tasks::now_ms();
@@ -3187,6 +3193,8 @@ impl PcBackup {
                 x.sizes = sizes;
                 // only the snapshots there now (the numbers of those gone leave the record)
                 x.space = space;
+                // the pairs of snapshots gone or changed leave too (also with no line left)
+                x.measure_progress = cp;
             }
         })?;
         ctx.progress(100);
@@ -3203,8 +3211,9 @@ impl PcBackup {
     /// pairs then leave the progress). A snapshot that went away meanwhile (a retention pass,
     /// a person deleting it), or a line that changed under a comparison (a receive), is no
     /// error: the folder is listed again and the measure goes on with what it already has,
-    /// at most [`MEASURE_RELISTS`] times; then it ends in part. Returns the last listing, its
-    /// lines and their numbers; `None` when it ended early (said in the log).
+    /// at most [`MEASURE_RELISTS`] times; one more change ends it in part. Returns the last
+    /// listing, its lines, their numbers and the progress left (pruned to that listing);
+    /// `None` when it ended early (said in the log).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn measure_lines(
         &self,
@@ -3215,7 +3224,7 @@ impl PcBackup {
         clock: &Mutex<MeasureClock>,
         show: &(dyn Fn(&mut MeasureClock) + Sync),
         total_ms: &std::sync::atomic::AtomicU64,
-    ) -> Result<Option<(Vec<Entry>, Vec<Vec<rynas_btrfs::pcspace::Snap>>, Vec<rynas_btrfs::pcspace::LineSpace>)>, String> {
+    ) -> Result<Option<(Vec<Entry>, Vec<Vec<rynas_btrfs::pcspace::Snap>>, Vec<rynas_btrfs::pcspace::LineSpace>, rynas_btrfs::pcspace::Checkpoint)>, String> {
         use rynas_btrfs::extents::WalkError;
         use rynas_btrfs::pcspace::needs_walk;
         let mut relists = 0u32;
@@ -3312,12 +3321,12 @@ impl PcBackup {
                 }
             }
             let Some(why) = changed else {
-                return Ok(Some((entries, lines, out)));
+                return Ok(Some((entries, lines, out, cp)));
             };
             relists += 1;
             if relists > MEASURE_RELISTS {
                 let msg = format!(
-                    "the snapshots of {device} kept changing while they were measured ({MEASURE_RELISTS} times): the pairs compared are kept and the next measure goes on from them"
+                    "the snapshots of {device} kept changing while they were measured ({relists} changes): the pairs compared are kept and the next measure goes on from them"
                 );
                 ctx.log(&msg);
                 ctx.partial(msg);
@@ -3803,6 +3812,29 @@ impl PcBackup {
         }
     }
 
+    /// Backups received during an agent run whose report never came (the agent stopped, the
+    /// network went, the PC was retired after it): measured from the hourly pass once no run
+    /// of that PC goes on and the folder's disks are awake for another reason (never woken
+    /// for it; until then it waits, the next run's report takes it up too).
+    pub fn measure_left_backups(self: &Arc<Self>) {
+        let left: Vec<(String, String)> = self
+            .reg
+            .lock()
+            .unwrap()
+            .targets
+            .iter()
+            .filter(|(_, t)| t.agent && t.measure_pending)
+            .map(|(d, t)| (d.clone(), t.path.clone()))
+            .collect();
+        for (d, path) in left {
+            if self.running_since(&d).is_some() || !self.folder_awake(&path) {
+                continue;
+            }
+            tracing::info!("pc backup {d}: its last run never reported its end: measuring the backup it left");
+            self.measure_new_backup(&d);
+        }
+    }
+
     /// One retention pass of `device`, logged; Space follows what it deleted.
     fn prune_logged(&self, d: &str, path: &str) {
         match self.prune(d, &|l| tracing::info!("pc backup {d}: {l}")) {
@@ -3849,17 +3881,29 @@ impl PcBackup {
     /// A PC measured before: its space follows a new backup (only the pairs of neighbours it
     /// changed, at idle priority; one task per device, once more at its end when one runs).
     fn measure_new_backup(self: &Arc<Self>, device: &str) {
+        // the backup noted during its run is taken up now
+        if self.stored(device).is_ok_and(|t| t.measure_pending)
+            && let Err(e) = self.edit(|reg| {
+                if let Some(x) = reg.targets.get_mut(device) {
+                    x.measure_pending = false;
+                }
+            })
+        {
+            tracing::warn!("pc backup: {device}: {e}");
+        }
         if let Err(e) = self.start_measure(device, MEASURE_USER, true) {
             tracing::warn!("pc backup: {device}: measuring the new backup: {}", e.2);
         }
     }
 
-    /// The agent of `device` reported the end of a run (done or failed): every subvolume it
-    /// sent is in, so the retention pass runs (again: one put off by the run's next receive
-    /// runs now) and then the space is measured once for the whole backup, which no receive
-    /// or delete of that run changes any more. Nothing for a device without an agent folder.
+    /// The agent of `device` reported the end of a run (done or failed). When the run
+    /// received something (`Stored.measure_pending`), every subvolume it sent is in: the
+    /// retention pass runs again (one put off by the run's next receive runs now) and then
+    /// the space is measured once for the whole backup, which no receive or delete of that
+    /// run changes any more. A run that received nothing (the PC failed before sending)
+    /// touches nothing: the folder's disks may sleep.
     pub fn agent_run_ended(self: &Arc<Self>, device: &str) {
-        if !self.stored(device).is_ok_and(|t| t.agent) {
+        if !self.stored(device).is_ok_and(|t| t.agent && t.measure_pending) {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
@@ -4028,7 +4072,12 @@ pub fn spawn_retention(p: &crate::protection::Protection, who: &str) -> Result<S
             {
                 let _g = s.change.lock().await;
                 let s2 = s.clone();
-                tokio::task::spawn_blocking(move || s2.prune_all()).await.map_err(|e| e.to_string())?;
+                tokio::task::spawn_blocking(move || {
+                    s2.prune_all();
+                    s2.measure_left_backups();
+                })
+                .await
+                .map_err(|e| e.to_string())?;
             }
             let s2 = s.clone();
             tokio::task::spawn_blocking(move || s2.check_freshness()).await.map_err(|e| e.to_string())?;
@@ -4517,6 +4566,19 @@ impl PcBackup {
         // measured once at the run's end ([`Self::agent_run_ended`])
         let in_run = self.running_since(device).is_some();
         let measure = out.is_ok() && !in_run;
+        // kept in the record before the agent hears back, so the run's report finds it, and a
+        // report that never comes leaves it to the hourly pass
+        if out.is_ok()
+            && in_run
+            && !self.stored(device).is_ok_and(|t| t.measure_pending)
+            && let Err(e) = self.edit(|reg| {
+                if let Some(x) = reg.targets.get_mut(device) {
+                    x.measure_pending = true;
+                }
+            })
+        {
+            tracing::warn!("pc backup: {device}: noting the backup to measure: {e}");
+        }
         // received or not: the retention pass and the freshness view (one change at a time,
         // like the hourly pass), then the space when no run goes on
         let (s, d) = (self.clone(), device.to_string());
