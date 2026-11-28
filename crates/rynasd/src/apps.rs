@@ -1954,6 +1954,15 @@ pub(crate) struct UpdateJob {
     to: String,
 }
 
+/// What [`AppsSvc::prepare_update`] found.
+pub(crate) enum UpdatePrep {
+    /// An update to run, and its plan.
+    Job(Box<UpdateJob>, AppUpdatePlan),
+    /// The installed version is the catalogue's (`up_to_date`) or newer (`downgrade`):
+    /// nothing to update.
+    Current(AppUpdatePlan),
+}
+
 pub(crate) async fn write_stack(
     s: &Arc<DockerSvc>,
     l: &Layout,
@@ -2387,6 +2396,8 @@ async fn update_post(
         .spawn("apps.update", &who, move |ctx| async move {
             let _guard = guard;
             update_task(&s2, &ctx, job).await?;
+            // the automatic update must not try it again from the last check's list
+            s2.forget_app_candidate(&stack);
             // the previous images go once nothing needs them (the snapshot taken before the
             // update keeps the old ones for a rollback)
             drop(_guard);
@@ -2437,6 +2448,7 @@ async fn update_many_post(
                 // updated meanwhile (its own dialog, the automatic update): nothing left to do
                 Ok(Some(ManySkip::UpToDate)) => {
                     ctx.log(&format!("{stack}: already up to date"));
+                    a2.docker.forget_app_candidate(stack);
                     continue;
                 }
                 Ok(Some(why)) => {
@@ -2462,7 +2474,11 @@ async fn update_many_post(
             }
             .await;
             match r {
-                Ok(()) => done.push(stack.clone()),
+                Ok(()) => {
+                    // the automatic update must not try it again from the last check's list
+                    a2.docker.forget_app_candidate(stack);
+                    done.push(stack.clone());
+                }
                 Err(e) => {
                     ctx.log(&format!("{stack}: {e}"));
                     failed.push(stack.clone());
@@ -2557,6 +2573,23 @@ impl AppsSvc {
         stack: &str,
         req: &AppUpdateRequest,
     ) -> Res<(UpdateJob, AppUpdatePlan)> {
+        match self.prepare_update(stack, req).await? {
+            UpdatePrep::Job(job, plan) => Ok((*job, plan)),
+            UpdatePrep::Current(plan) if plan.downgrade => Err(conflict(format!(
+                "the catalog has {} {}, older than the installed {}",
+                plan.app, plan.to_version, plan.from_version
+            ))),
+            UpdatePrep::Current(plan) => Err(conflict(format!(
+                "{stack} is up to date ({})",
+                plan.from_version
+            ))),
+        }
+    }
+
+    /// [`Self::prepare_update_job`], with an app that is already at the catalogue's version
+    /// (or past it) as [`UpdatePrep::Current`] instead of an error: the automatic update
+    /// planned from an older check has nothing to do then, it has not failed.
+    pub(crate) async fn prepare_update(&self, stack: &str, req: &AppUpdateRequest) -> Res<UpdatePrep> {
         // the account before the plan: its ids go into the rendered files (never `nobody`)
         let d2 = self.docker.clone();
         blocking(move || {
@@ -2566,17 +2599,8 @@ impl AppsSvc {
         .await
         .map_err(Error::internal)?;
         let (cat, l, d, plan) = self.update_plan(stack).await?;
-        if plan.downgrade {
-            return Err(conflict(format!(
-                "the catalog has {} {}, older than the installed {}",
-                plan.app, plan.to_version, plan.from_version
-            )));
-        }
-        if plan.up_to_date {
-            return Err(conflict(format!(
-                "{stack} is up to date ({})",
-                plan.from_version
-            )));
+        if plan.downgrade || plan.up_to_date {
+            return Ok(UpdatePrep::Current(plan));
         }
         if let Some(f) = plan
             .missing_values
@@ -2621,7 +2645,7 @@ impl AppsSvc {
             from: plan.from_version.clone(),
             to: plan.to_version.clone(),
         };
-        Ok((job, plan))
+        Ok(UpdatePrep::Job(Box::new(job), plan))
     }
 
     /// Installed apps whose catalogue entry is newer, with what the automatic update needs
@@ -2688,7 +2712,10 @@ async fn rollback_post(
         .tasks
         .spawn("apps.rollback", &who, move |ctx| async move {
             let _guard = guard;
-            do_rollback(&s2, &ctx, &n2, &l, &req.snapshot).await
+            do_rollback(&s2, &ctx, &n2, &l, &req.snapshot).await?;
+            // another version runs: the last check's plan for it is stale
+            s2.forget_app_candidate(&n2);
+            Ok(())
         })?;
     Ok(accepted(id))
 }
@@ -2711,6 +2738,8 @@ async fn convert_post(
     write_stack(&a.docker, &l, &stack, &(compose, d.env))
         .await
         .map_err(Error::internal)?;
+    // no longer an app: the catalogue does not update it any more
+    a.docker.forget_app_candidate(&stack);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2757,6 +2786,8 @@ async fn uninstall_post(
         let s = &s2;
         ctx.log(&format!("stopping and removing the containers of {n2}"));
         compose_run(s, &ctx, &n2, &l, ComposeAction::Down).await?;
+        // an uninstalled app (even one whose folder stays) is not updated automatically
+        s.forget_app_candidate(&n2);
         // the users' Photos folders mounted for the app (never into a folder being deleted)
         crate::photos::release(s, &ctx, &n2).await;
         if let Some(w) = web {

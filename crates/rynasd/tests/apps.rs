@@ -76,6 +76,8 @@ struct Env {
     apps: Arc<AppsSvc>,
     /// Web access and its fake proxy, when the test asked for it.
     web: Option<(Arc<rynasd::web_access::WebAccessSvc>, fake_caddy::FakeCaddy)>,
+    /// What the Docker service notified.
+    notes: Arc<MemoryNotifier>,
 }
 
 impl Env {
@@ -97,7 +99,18 @@ fn env() -> Env {
 
 /// `web`: `Some(installed)` adds web access with a fake proxy (installed or not).
 fn env_opts(web: Option<bool>) -> Env {
+    env_full(web, &[])
+}
+
+/// `candidates`: the app updates an earlier update check left for the automatic update.
+fn env_full(web: Option<bool>, candidates: &[rynasd::apps::AppCandidate]) -> Env {
     let dir = tempfile::tempdir().unwrap();
+    if !candidates.is_empty() {
+        let state = rynasd::docker_auto::AutoState { apps: candidates.to_vec(), ..Default::default() };
+        let d = dir.path().join("state/docker");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("auto.json"), serde_json::to_string(&state).unwrap()).unwrap();
+    }
     let root = dir.path().join("root");
     std::fs::create_dir_all(root.join("vol1/media")).unwrap();
     let host = dir.path().join("host");
@@ -164,9 +177,10 @@ fn env_opts(web: Option<bool>) -> Env {
         _ => None,
     });
     let ops = Arc::new(ops);
+    let notes = Arc::new(MemoryNotifier::default());
     let svc = DockerSvc::with_host(
         ops.clone(),
-        Arc::new(MemoryNotifier::default()),
+        notes.clone(),
         root,
         true,
         Some(
@@ -190,6 +204,8 @@ fn env_opts(web: Option<bool>) -> Env {
     let mut st = DaemonState::new(Arc::new(NoAuth), totp, clock);
     st.ops = Some(ops.clone());
     let apps = AppsSvc::new(svc.clone(), catalogue());
+    // as rynasd wires them: the automatic update reaches the catalogue through Docker
+    let _ = svc.apps.set(Arc::downgrade(&apps));
     if let Some((w, _)) = &web {
         let _ = w.ops.set(ops.clone());
         let _ = apps.web.set(w.clone());
@@ -203,6 +219,7 @@ fn env_opts(web: Option<bool>) -> Env {
         ops,
         apps,
         web,
+        notes,
     }
 }
 
@@ -771,6 +788,93 @@ async fn install_update_convert_and_uninstall_as_dry_runs() {
     );
     assert!(e.stack("uptime-kuma").join("compose.yaml").is_file());
     assert!(e.stack("uptime-kuma").join(".env").is_file());
+}
+
+// ---------------------------------------------------------------------------------------------
+// the automatic update's app candidates
+// ---------------------------------------------------------------------------------------------
+
+/// An app update an earlier update check found for the automatic update.
+fn candidate(stack: &str, from: &str, to: &str) -> rynasd::apps::AppCandidate {
+    rynasd::apps::AppCandidate {
+        stack: stack.into(),
+        policy: None,
+        main_service: stack.into(),
+        plan: AppUpdatePlan {
+            stack: stack.into(),
+            app: stack.into(),
+            from_version: from.into(),
+            to_version: to.into(),
+            ..Default::default()
+        },
+    }
+}
+
+/// The automatic update's view of the app updates: its stacks.
+async fn app_updates(e: &Env) -> rynas_api_types::docker::UpdateReport {
+    let (s, b) = call(e, "GET", "/v1/docker/updates", None).await;
+    json_of(s, &b)
+}
+
+fn app_stacks(r: &rynas_api_types::docker::UpdateReport) -> Vec<String> {
+    r.stacks.iter().filter(|u| u.app.is_some()).map(|u| u.stack.clone()).collect()
+}
+
+/// Makes the installed `stack` older than the catalogue's `version`: another image digest and
+/// an older version in its compose file.
+fn make_older(e: &Env, stack: &str, version: &str) {
+    let path = e.stack(stack).join("compose.yaml");
+    let compose = std::fs::read_to_string(&path).unwrap();
+    let at = compose.find("@sha256:").unwrap() + 8;
+    let flip = if &compose[at..at + 1] == "0" { "1" } else { "0" };
+    let old = format!("{}{flip}{}", &compose[..at], &compose[at + 1..])
+        .replace(&format!("version: {version}"), "version: 0.0.1");
+    std::fs::write(&path, old).unwrap();
+}
+
+/// An app updated by hand, alone or with "Update selected", leaves the automatic update's
+/// list at once: the window does not try it again from the list of the last check.
+#[tokio::test]
+async fn apps_updated_by_hand_leave_the_automatic_list() {
+    let e = env_full(None, &[candidate("vaultwarden", "0.0.1", "1.0.0"), candidate("uptime-kuma", "0.0.1", "1.0.2")]);
+    install(&e, "vaultwarden", vw()).await;
+    install(&e, "uptime-kuma", json!({})).await;
+    make_older(&e, "vaultwarden", "1.0.0");
+    make_older(&e, "uptime-kuma", "1.0.2");
+    assert_eq!(app_stacks(&app_updates(&e).await), ["uptime-kuma", "vaultwarden"]);
+
+    let (s, b) = call(&e, "POST", "/v1/apps/installed/vaultwarden/update", Some(json!({}))).await;
+    let t: TaskStarted = json_of(s, &b);
+    let (info, log) = wait_task(&e, &t.task_id).await;
+    assert_eq!(info.status, TaskStatus::Ok, "{log}");
+    assert_eq!(app_stacks(&app_updates(&e).await), ["uptime-kuma"]);
+
+    let (s, b) = call(&e, "POST", "/v1/apps/update-many", Some(json!({"stacks": ["uptime-kuma"]}))).await;
+    let t: TaskStarted = json_of(s, &b);
+    let (info, log) = wait_task(&e, &t.task_id).await;
+    assert_eq!(info.status, TaskStatus::Ok, "{log}");
+    assert!(app_stacks(&app_updates(&e).await).is_empty());
+}
+
+/// When its turn comes, an app that is already at the catalogue's version (updated by hand
+/// since the check, or the check's list is old) is not a failure: the task ends well, nothing
+/// is notified or recorded, and the candidate goes.
+#[tokio::test]
+async fn an_app_already_at_the_catalog_version_is_not_a_failed_automatic_update() {
+    let e = env_full(None, &[candidate("vaultwarden", "0.9.0", "1.0.0")]);
+    install(&e, "vaultwarden", vw()).await;
+    let r = app_updates(&e).await;
+    let u = r.stacks.iter().find(|u| u.stack == "vaultwarden").cloned().expect("the candidate is listed");
+    let id = rynasd::docker_auto::start_auto(&e.apps.docker, &u, "rynas").unwrap();
+    let (info, log) = wait_task(&e, &id).await;
+    assert_eq!(info.status, TaskStatus::Ok, "{log}");
+    assert!(log.contains("already at 1.0.0") && log.contains("nothing to do"), "{log}");
+    assert!(!log.contains("updating stack"), "{log}");
+    let notified: Vec<String> = e.notes.take().into_iter().map(|n| n.code).filter(|c| c.starts_with("docker.auto")).collect();
+    assert!(notified.is_empty(), "{notified:?}");
+    let r = app_updates(&e).await;
+    assert!(r.auto.is_empty(), "{:?}", r.auto);
+    assert!(app_stacks(&r).is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

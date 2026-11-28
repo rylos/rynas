@@ -31,7 +31,7 @@ use rynas_notify::event::{code, field, oneshot};
 use rynas_tasks::{Cmd, TaskCtx};
 use serde::{Deserialize, Serialize};
 
-use crate::apps::AppCandidate;
+use crate::apps::{AppCandidate, UpdatePrep};
 use crate::docker::{DockerSvc, audit, compose, compose_for, current_images, stack_services, do_rollback, mark_busy, pre_snapshot};
 
 const MIN: u64 = 60_000;
@@ -104,6 +104,18 @@ impl DockerSvc {
         self.auto_change(|a| {
             a.results.insert(r.stack.clone(), r);
         });
+        self.changed();
+    }
+
+    /// Drops `stack` from the app candidates of the automatic update. They come from the last
+    /// check, so an update by hand, a rollback, an uninstall or a conversion since then makes
+    /// the entry stale: the window would try to update an app that is already there (or
+    /// gone). The next check lists it again when it still applies.
+    pub(crate) fn forget_app_candidate(&self, stack: &str) {
+        if !self.auto.lock().unwrap().apps.iter().any(|a| a.stack == stack) {
+            return;
+        }
+        self.auto_change(|a| a.apps.retain(|x| x.stack != stack));
         self.changed();
     }
 
@@ -289,9 +301,9 @@ pub fn enrich(s: &DockerSvc, mut r: UpdateReport) -> UpdateReport {
     r
 }
 
-/// Forgets the automatic results and the held downloads of stacks rynas no longer has
-/// (removed, released). Nothing is forgotten while the stacks folder is not there: an
-/// unmounted volume hides every stack.
+/// Forgets the automatic results, the held downloads and the app candidates of stacks rynas
+/// no longer has (removed, released). Nothing is forgotten while the stacks folder is not
+/// there: an unmounted volume hides every stack.
 pub(crate) fn prune_gone(s: &DockerSvc) {
     let Some(l) = s.layout() else {
         return;
@@ -301,7 +313,7 @@ pub(crate) fn prune_gone(s: &DockerSvc) {
     }
     let names: BTreeSet<String> = {
         let a = s.auto.lock().unwrap();
-        a.results.keys().chain(a.held.keys()).cloned().collect()
+        a.results.keys().chain(a.held.keys()).chain(a.apps.iter().map(|c| &c.stack)).cloned().collect()
     };
     let gone: Vec<String> = names
         .into_iter()
@@ -313,6 +325,7 @@ pub(crate) fn prune_gone(s: &DockerSvc) {
                 a.results.remove(n);
                 a.held.remove(n);
             }
+            a.apps.retain(|c| !gone.contains(&c.stack));
         });
     }
 }
@@ -686,10 +699,19 @@ pub fn start_auto(s: &Arc<DockerSvc>, u: &StackUpdate, who: &str) -> Result<Stri
         .spawn(kind, who, move |ctx| async move {
             let _guard = guard;
             let stack = u2.stack.clone();
-            let (outcome, detail) = if u2.app.is_some() {
+            let ran = if u2.app.is_some() {
                 app_update(&s2, &ctx, &u2).await
             } else {
                 stack_update(&s2, &ctx, &u2).await
+            };
+            // already at the version the check found (updated by hand since): nothing was
+            // tried, so nothing to notify or record, and the candidate is stale
+            let Some((outcome, detail)) = ran else {
+                if u2.app.is_some() {
+                    s2.forget_app_candidate(&stack);
+                }
+                ctx.log("result: nothing to do");
+                return Ok(());
             };
             ctx.log(&format!("result: {outcome:?}{}", detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
             // the previous images go once no container, stack or kept rollback point needs
@@ -780,8 +802,60 @@ async fn label_of(s: &DockerSvc, image: &str) -> Option<String> {
     e.image_label(image, VERSION_LABEL).await.ok().flatten()
 }
 
-/// A compose stack: pull, label check where needed, snapshot, up, health, rollback.
-pub async fn stack_update(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (AutoOutcome, Option<String>) {
+/// A compose stack: pull, label check where needed, snapshot, up, health, rollback. `None`
+/// when its containers already run the digests the check found (updated by hand since):
+/// nothing is pulled or recreated, and the update notifications of the images are resolved.
+pub async fn stack_update(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> Option<(AutoOutcome, Option<String>)> {
+    if runs_found_digests(s, &u.stack, &u.images).await {
+        ctx.log(&format!(
+            "{} already runs the images the update check found ({}): nothing to update",
+            u.stack,
+            u.images.join(", ")
+        ));
+        s.resolve_updates(&u.images);
+        return None;
+    }
+    Some(pull_and_up(s, ctx, u).await)
+}
+
+/// Whether the containers of `stack` run every one of `images` at the digest the last update
+/// check found on the registry: the stack was updated since the check. `false` when the
+/// engine does not answer or a digest is unknown (the update runs as planned).
+async fn runs_found_digests(s: &DockerSvc, stack: &str, images: &[String]) -> bool {
+    let Ok(e) = s.engine().await else {
+        return false;
+    };
+    let (cs, imgs) = tokio::join!(e.containers(), e.images());
+    let (Ok(cs), Ok(imgs)) = (cs, imgs) else {
+        return false;
+    };
+    let digests: BTreeMap<&str, &[String]> = imgs.iter().map(|i| (i.id.as_str(), i.digests.as_slice())).collect();
+    // the same reading of the local digest as the check (`updates::in_use`)
+    let used = updates::in_use(cs.iter().filter(|x| x.c.stack.as_deref() == Some(stack)).map(|x| {
+        (
+            x.c.image.as_str(),
+            digests.get(x.c.image_id.as_str()).copied().unwrap_or(&[]),
+            x.c.stack.as_deref(),
+            x.c.name.as_str(),
+        )
+    }));
+    let found = s.report.lock().unwrap().images.clone();
+    runs_digests(&found, &used, images)
+}
+
+/// [`runs_found_digests`] once the engine answered: every image of `images` has a remote
+/// digest in the check's lines (`found`) equal to the local digest the containers run now.
+fn runs_digests(found: &[ImageUpdate], used: &[updates::InUse], images: &[String]) -> bool {
+    !images.is_empty()
+        && images.iter().all(|img| {
+            let remote = found.iter().find(|i| &i.image == img).and_then(|i| i.remote_digest.as_deref());
+            let local = used.iter().find(|u| &u.image == img).and_then(|u| u.local_digest.as_deref());
+            matches!((remote, local), (Some(r), Some(l)) if r == l)
+        })
+}
+
+/// [`stack_update`] once there is something to update.
+async fn pull_and_up(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (AutoOutcome, Option<String>) {
     let l: Layout = match s.managed(&u.stack).await {
         Ok(l) => l,
         Err(e) => return (AutoOutcome::Failed, Some(e.2)),
@@ -936,20 +1010,41 @@ fn services_of(config: &[(String, Option<String>)], before: &[ServiceImage], ima
 
 /// A catalogue app: the app update flow (snapshot, new files, pull, up; it rolls back by
 /// itself when pull or up fails), then the health check and a rollback when it fails.
-pub async fn app_update(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (AutoOutcome, Option<String>) {
+/// `None` when the app is already at the catalogue's version or past it (updated by hand
+/// since the check): nothing was tried.
+pub async fn app_update(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> Option<(AutoOutcome, Option<String>)> {
     let Some(apps) = s.apps.get().and_then(|w| w.upgrade()) else {
-        return (AutoOutcome::Failed, Some("the app catalog is not available".into()));
+        return Some((AutoOutcome::Failed, Some("the app catalog is not available".into())));
     };
     ctx.log(&format!(
         "automatic update of app {} ({})",
         u.stack,
         u.change.as_deref().unwrap_or("new catalog entry")
     ));
-    let (job, plan): (crate::apps::UpdateJob, AppUpdatePlan) =
-        match apps.prepare_update_job(&u.stack, &AppUpdateRequest::default()).await {
-            Ok(x) => x,
-            Err(e) => return (AutoOutcome::Failed, Some(e.2)),
-        };
+    // the plan first: an app updated by hand since the check has nothing to do, which is not
+    // a failure (no error task, no notification)
+    let (job, plan) = match apps.prepare_update(&u.stack, &AppUpdateRequest::default()).await {
+        Ok(UpdatePrep::Job(job, plan)) => (*job, plan),
+        Ok(UpdatePrep::Current(plan)) => {
+            ctx.log(&format!(
+                "{} is already at {} (catalog {}): nothing to update",
+                u.stack, plan.from_version, plan.to_version
+            ));
+            return None;
+        }
+        Err(e) => return Some((AutoOutcome::Failed, Some(e.2))),
+    };
+    Some(run_app_update(s, ctx, u, job, plan).await)
+}
+
+/// [`app_update`] once there is something to update.
+async fn run_app_update(
+    s: &Arc<DockerSvc>,
+    ctx: &TaskCtx,
+    u: &StackUpdate,
+    job: crate::apps::UpdateJob,
+    plan: AppUpdatePlan,
+) -> (AutoOutcome, Option<String>) {
     // the plan may have moved since the check: judge it again. One lock, dropped before the
     // candidate is built (a second `lock()` in the same statement would wait for the first
     // guard forever and stop the daemon's only runtime thread).
@@ -972,7 +1067,7 @@ pub async fn app_update(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (
         Err(e) => return (AutoOutcome::Failed, Some(e)),
     };
     let Err(e) = health_check(s, ctx, &u.stack).await else {
-        s.auto_change(|a| a.apps.retain(|x| x.stack != u.stack));
+        s.forget_app_candidate(&u.stack);
         return (AutoOutcome::Updated, None);
     };
     ctx.log(&format!("the new version is not healthy ({e}): rolling back"));
@@ -1181,6 +1276,31 @@ mod tests {
         assert_eq!(e.fields["reason"], "container web is unhealthy");
         assert_eq!(auto_event(AutoOutcome::Updated, "web", None, Some("1 → 2")).severity, NotifySeverity::Info);
         assert_eq!(tag_of("x/y:1.2@sha256:ab").as_deref(), Some("1.2"));
+    }
+
+    /// A stack updated by hand since the check (its containers run the digest the check found)
+    /// has nothing left to update; pulled but not recreated, or a digest unknown, it has.
+    #[test]
+    fn a_stack_updated_since_the_check_is_left_alone() {
+        let found = vec![img("nginx:1.27", "web", "sha256:new"), img("redis:7", "web", "sha256:r2")];
+        let running = |image: &str, digest: Option<&str>| updates::InUse {
+            image: image.into(),
+            local_digest: digest.map(str::to_string),
+            ..Default::default()
+        };
+        let images = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let now = [running("nginx:1.27", Some("sha256:new")), running("redis:7", Some("sha256:r2"))];
+        assert!(runs_digests(&found, &now, &images(&["nginx:1.27", "redis:7"])));
+        assert!(runs_digests(&found, &now[..1], &images(&["nginx:1.27"])));
+        // one image still on the old digest (pulled by hand but not recreated, or not at all)
+        let half = [running("nginx:1.27", Some("sha256:new")), running("redis:7", Some("sha256:old"))];
+        assert!(!runs_digests(&found, &half, &images(&["nginx:1.27", "redis:7"])));
+        // no container runs it, no local digest, no remote digest, nothing named
+        assert!(!runs_digests(&found, &now[..1], &images(&["nginx:1.27", "redis:7"])));
+        assert!(!runs_digests(&found, &[running("nginx:1.27", None)], &images(&["nginx:1.27"])));
+        let unknown = vec![ImageUpdate { remote_digest: None, ..img("nginx:1.27", "web", "") }];
+        assert!(!runs_digests(&unknown, &now, &images(&["nginx:1.27"])));
+        assert!(!runs_digests(&found, &now, &[]));
     }
 
     #[test]

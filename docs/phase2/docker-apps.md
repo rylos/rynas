@@ -2036,6 +2036,19 @@ rollback to its snapshot (or the previous files put back). Every run is a task w
 log, an audit line (`docker apps.auto-update <stack> by rynas`) and a notification
 (`docker.auto_updated` info, `docker.auto_rolled_back` warning, `docker.auto_held` info,
 `docker.auto_failed` error); the last result of each stack is in `UpdateReport.auto`.
+
+The window works from the last check's list, which can be hours old by then. An app updated
+by hand since (`apps.update`, `apps.update-many`, also one found up to date there), rolled
+back, converted to a custom stack, uninstalled or removed leaves the list of app updates at
+once (`DockerSvc::forget_app_candidate`; the window's start also drops the entries of stacks
+that are gone). When a stack's turn comes and there is nothing left to do anyway, that is
+not a failure: an app already at the catalogue's version or past it (the plan is read before
+the job is prepared), or a stack whose containers already run the registry digests the check
+found (one engine query, only for a stack being updated). The task then ends well with
+"nothing to do" in its log: nothing is pulled, no snapshot, no notification, no
+`AutoResult`; the app leaves the list and the stack's `docker.update_available` is resolved.
+Nothing is read for this while no update is pending, so a NAS at rest keeps its disks asleep.
+
 One stack may take 45 minutes (`docker_auto::STACK_DEADLINE`): then its task is cancelled
 and, if it still has not ended 2 minutes later, recorded as `failed` with a notification,
 and the window goes on (the scheduled check has a 2-hour limit the same way).

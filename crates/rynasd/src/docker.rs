@@ -2968,9 +2968,16 @@ async fn stack_task(
                 (Err(e), None) => Err(e),
             }
         }
-        StackOp::Rollback { snapshot } => do_rollback(s, ctx, name, l, &snapshot).await,
+        StackOp::Rollback { snapshot } => {
+            do_rollback(s, ctx, name, l, &snapshot).await?;
+            // an app stack runs another version: the last check's plan for it is stale
+            s.forget_app_candidate(name);
+            Ok(())
+        }
         StackOp::Remove { delete_files } => {
             compose(s, ctx, name, l, ComposeAction::Down).await?;
+            // a removed app stack is not updated automatically
+            s.forget_app_candidate(name);
             // an adopted stack is released: its files stay where they are
             crate::docker_adopt::forget(s, ctx, name);
             if delete_files {
