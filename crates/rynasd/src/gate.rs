@@ -268,6 +268,10 @@ pub struct Gate {
     parked: Mutex<BTreeMap<String, Parked>>,
     /// This boot's id.
     boot: String,
+    /// Held by [`queue_or_run`] from its look at the lock table until the lease (or the place
+    /// in the queue) is taken: each `rynasctl gate` is answered on a blocking thread of its
+    /// own, and two starts checked at once would each miss the other's claims and both run.
+    decide: Mutex<()>,
 }
 
 /// The watch loop's last start of an interval task: when, the last run's end it saw then, how
@@ -301,6 +305,7 @@ impl Gate {
             disk_tests: Mutex::new(HashMap::new()),
             known: Mutex::new(None),
             interval_started: Mutex::new(HashMap::new()),
+            decide: Mutex::new(()),
         }
     }
 
@@ -455,9 +460,10 @@ impl Gate {
     }
 
     /// The start `invocation_id` of `id` was waiting in the queue when its unit ended (stopped
-    /// while queued: nothing ran); its place goes. `true` when it was. `keep`: the NAS is
-    /// shutting down, the start stays on disk (recorded and started again after the boot).
-    pub fn ended_waiting(&self, id: &str, invocation_id: &str, keep: bool) -> bool {
+    /// while queued: nothing ran); its place goes. `true` when it was. `keep`, asked only for
+    /// a start kept on disk (a `systemctl` question, not worth asking at every end): the NAS
+    /// is shutting down, the start stays on disk (recorded and started again after the boot).
+    pub fn ended_waiting(&self, id: &str, invocation_id: &str, keep: impl FnOnce() -> bool) -> bool {
         let was = {
             let mut m = self.waiting.lock().unwrap();
             if m.get(id).is_some_and(|w| w.invocation_id == invocation_id) {
@@ -468,7 +474,7 @@ impl Gate {
             }
         };
         let parked = self.parked.lock().unwrap().get(id).is_some_and(|p| p.invocation_id == invocation_id);
-        if parked && !keep {
+        if parked && !keep() {
             self.change_parked(|p| p.remove(id).is_some());
         }
         was || parked
@@ -664,6 +670,12 @@ impl Gate {
         !self.leases.lock().unwrap().is_empty()
     }
 
+    /// A run of `id` holds a lease (one the gate let through, or one rebuilt or found running
+    /// without it).
+    fn leased(&self, id: &str) -> bool {
+        self.leases.lock().unwrap().contains_key(id)
+    }
+
     /// The leases as the lock table sees them.
     pub fn lease_views(&self) -> Vec<LeaseView> {
         let mut v: Vec<LeaseView> = self
@@ -698,6 +710,24 @@ impl Gate {
         l.entry(id.to_string())
             .or_insert_with(|| Lease::new(id, "", holder(), None))
             ._guard = Some(guard);
+    }
+
+    /// The run `invocation_id` of `id` holds the filesystem lock `guard` until it ends; a lock
+    /// taken after that run ended (its lease gone, or another run's now) is let go at once.
+    fn attach_guard_of(&self, id: &str, invocation_id: &str, guard: HeavyGuard) {
+        let late = {
+            let mut l = self.leases.lock().unwrap();
+            match l.get_mut(id).filter(|x| x.invocation_id == invocation_id) {
+                Some(lease) => {
+                    lease._guard = Some(guard);
+                    return;
+                }
+                None => guard,
+            }
+        };
+        // (dropped outside the leases' lock)
+        drop(late);
+        tracing::debug!("scheduler: task {id}: its run {invocation_id} ended before its filesystem lock came: lock let go");
     }
 
     /// The run of `id` has a task panel entry waiting for its end; returns the run's
@@ -771,8 +801,14 @@ impl Gate {
         for (t, inv, h) in found {
             p.gate.grant(&t.id, &inv, h, crate::claims::work_kind(&t.action));
             if let TaskAction::Scrub { filesystem } = &t.action {
-                let g = crate::fslock::FsLocks::global().heavy_paths(&[filesystem], "btrfs.scrub").await;
-                p.gate.attach_guard(&t.id, Holder::default, g);
+                // taken in the background: the lock may wait minutes (runs of deduplication a
+                // previous rynasd left being stopped, one giving way), and the watch loop must
+                // not wait for it (the lease already carries the scrub's claims meanwhile)
+                let (p2, id, inv2, fs) = (p.clone(), t.id.clone(), inv.clone(), filesystem.clone());
+                tokio::spawn(async move {
+                    let g = crate::fslock::FsLocks::global().heavy_paths(&[fs.as_str()], "btrfs.scrub").await;
+                    p2.gate.attach_guard_of(&id, &inv2, g);
+                });
             }
             if runs_in_unit(&t.action) {
                 crate::jobs::track(p, &t);
@@ -855,13 +891,15 @@ pub fn import_spool(p: &Protection) {
             continue;
         }
         let r = match e.skipped {
+            // (no detail: an English sentence would show as it is in every language, and the
+            // reason, a pause, says why)
             Some(reason) => p.history.record(&NewRun::skipped(
                 &e.task_id,
                 &e.invocation_id,
                 e.at_ms,
                 trigger,
                 reason,
-                Some("rynas was not reachable: the pause file decided".into()),
+                None,
             )),
             None => p
                 .history
@@ -1143,6 +1181,10 @@ fn queue_or_run(
             }
         }
     }
+    // the look at the lock table and the lease (or the place in the queue) are one step: a
+    // start answered at the same moment waits here, then sees this one's claims (a start that
+    // does not queue takes its lease under it too, so a check running meanwhile sees it)
+    let turn = p.gate.decide.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if can_queue {
         let me = Waiter { task: id.to_string(), claims: holder.claims.clone(), priority: holder.priority, since_ms: since };
         let table = table_now(p);
@@ -1184,6 +1226,7 @@ fn queue_or_run(
         _ => 0,
     };
     p.gate.grant(id, &req.invocation_id, holder, crate::claims::work_kind(&task.action));
+    drop(turn);
     p.history
         .note_gate(&GateNote {
             invocation_id: req.invocation_id.clone(),
@@ -1647,6 +1690,13 @@ pub fn shutting_down(p: &Protection) -> bool {
         .is_ok_and(|o| o.stdout.trim() == "stopping")
 }
 
+/// The detail of a start recorded as [`SkipReason::Interrupted`] that rynas started again
+/// (rows written before these tokens carry an English sentence ending in ": started again").
+pub const INTERRUPTED_AGAIN: &str = "started_again";
+/// The detail of a start recorded as [`SkipReason::Interrupted`] that was not started again
+/// (too late for it).
+pub const INTERRUPTED_NOT_AGAIN: &str = "not_started_again";
+
 /// The waiting starts kept on disk: one from an earlier boot was stopped by the restart (its
 /// timer has moved on and `Persistent=` will not catch it up): recorded as interrupted, and
 /// started again when it may still run ([`rynas_scheduler::gate::rearm_parked`]); one of this
@@ -1682,13 +1732,9 @@ fn parked_tick(p: &Protection, applied: &[ScheduledTask], now: u64) {
             .or_else(|| crate::scheduler::gated_system_task(p, &id));
         let Some(task) = task else { continue };
         let again = rynas_scheduler::gate::rearm_parked(&w, &task, now);
-        let what = if w.window { "the maintenance window" } else { "its turn in the queue" };
-        let detail = if again {
-            format!("waiting for {what} when the NAS restarted: started again")
-        } else {
-            format!("waiting for {what} when the NAS restarted: not started again")
-        };
-        let mut r = NewRun::skipped(&id, &w.invocation_id, now, w.trigger, SkipReason::Interrupted, Some(detail));
+        // a stable token, not a sentence: the interface says it in its own language
+        let detail = if again { INTERRUPTED_AGAIN } else { INTERRUPTED_NOT_AGAIN };
+        let mut r = NewRun::skipped(&id, &w.invocation_id, now, w.trigger, SkipReason::Interrupted, Some(detail.to_string()));
         r.attempt = w.attempt;
         if let Err(e) = p.history.record(&r) {
             tracing::warn!("scheduler: task {id}: {e}");
@@ -1730,17 +1776,29 @@ pub fn tick(p: &Protection) {
     queue_tick(p, &applied, now);
     parked_tick(p, &applied, now);
     let retries = p.history.retries().unwrap_or_default();
+    // only a run that goes on can be replaced: every gated start has a lease (rebuilt after a
+    // restart of rynasd), so a task with none runs nothing now
     let replacing: Vec<&ScheduledTask> = applied
         .iter()
-        .filter(|t| t.effective_policy().overlap == rynas_api_types::scheduler::Overlap::Replace)
+        .filter(|t| {
+            t.effective_policy().overlap == rynas_api_types::scheduler::Overlap::Replace
+                && p.gate.leased(&t.id)
+        })
         .collect();
     let pause = p.gate.pause();
     let due = due_intervals(p, &applied, &retries, &pause, now);
+    // a retry that is neither due nor started waits whatever runs: no systemd question for it
+    // (a chain armed for hours never asks every turn of the loop)
+    let retry_due = retries.iter().any(|(_, a)| a.started_ms.is_some() || a.retry.due_ms <= now);
     // nothing to do: no systemd question
     if retries.is_empty() && replacing.is_empty() && due.is_empty() {
         return;
     }
-    let running = p.probe.running_tasks().unwrap_or_default();
+    let running = if retry_due || !replacing.is_empty() || !due.is_empty() {
+        p.probe.running_tasks().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for task in due {
         let unit = service_name(&task.id);
         if running.contains(&unit) {
@@ -1878,12 +1936,14 @@ mod tests {
         let t = crate::claims::table_in(Some(&g), &tasks, "", &["rynas-task-scrub-a.service".into()], "", std::path::Path::new("/nonexistent"));
         assert!(crate::claims::power_busy(&t, true, true, "", "rynas-task-off.service").is_empty());
         // stopped by a shutdown: kept
-        assert!(g.ended_waiting("scrub-a", "inv1", true));
+        assert!(g.ended_waiting("scrub-a", "inv1", || true));
         assert_eq!(load_parked(dir.path()).len(), 1);
         // stopped by hand: forgotten
         assert!(g.wait("scrub-a", "inv2", me, None, None, RunTrigger::Timer, 0, 9000));
-        assert!(g.ended_waiting("scrub-a", "inv2", false));
+        assert!(g.ended_waiting("scrub-a", "inv2", || false));
         assert!(load_parked(dir.path()).is_empty());
+        // the end of a start that never waited: not one of them, and no shutdown question
+        assert!(!g.ended_waiting("scrub-a", "inv3", || panic!("asked for a start that never waited")));
     }
 
     /// The first due time of a never-run interval task is kept: a restart of rynasd (another

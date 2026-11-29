@@ -246,6 +246,11 @@ pub struct DevicesSvc {
     skew_open: std::sync::atomic::AtomicBool,
     /// The notification engine: one `device` target per push subscription.
     engine: std::sync::OnceLock<rynas_notify::engine::Engine>,
+    /// Held while a device's target and rules are looked up and made, changed or removed:
+    /// two registrations at once (the app's start and a token refresh) would both find no
+    /// target and make two, and every warning would reach the phone twice. Taken before
+    /// `reg`, never while `reg` is held.
+    targets: Mutex<()>,
     /// A device was registered: the expiry watch ([`spawn_watch`]) works out its next wakeup
     /// again (it sleeps without a timer while there is nothing to expire).
     registered: tokio::sync::Notify,
@@ -365,7 +370,10 @@ fn valid_sha(s: &str) -> bool {
     s.len() == 43 && b64u_decode(s).is_some_and(|b| b.len() == 32)
 }
 
-/// Writes `data` to `path` through a temporary file (0600, synced) and a rename.
+/// Writes `data` to `path` through a temporary file (0600, synced) and a rename whose
+/// folder is synced too: a refresh answers the phone with its new token only after the
+/// rotated hash is on disk, so a power cut right after it never brings the old hash back
+/// (the phone's next refresh would look like a reused token and revoke it).
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -377,7 +385,7 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)
+    rynas_config::files::rename_synced(&tmp, path)
 }
 
 /// This NAS' identity for the app: made (16 random bytes, b64u) only when the file does not
@@ -499,6 +507,7 @@ impl DevicesSvc {
             sync_probe: Mutex::new(Arc::new(host_clock_synced)),
             skew_open: std::sync::atomic::AtomicBool::new(false),
             engine: std::sync::OnceLock::new(),
+            targets: Mutex::new(()),
             registered: tokio::sync::Notify::new(),
         });
         Ok(svc)
@@ -518,6 +527,7 @@ impl DevicesSvc {
     /// the record says so and it is never looked at again (blocking: the engine's database).
     fn add_missing_files_rules(&self) {
         let Some(e) = self.engine.get() else { return };
+        let _t = self.lock_targets();
         let todo: Vec<(String, String, String)> = self
             .lock()
             .devices
@@ -578,7 +588,15 @@ impl DevicesSvc {
     /// takes `lang` when one is given and differs (blocking: the engine's database).
     fn ensure_target(&self, device_id: &str, name: &str, user: &str, lang: Option<NotifyLanguage>) {
         let Some(e) = self.engine.get() else { return };
-        let targets = e.targets().unwrap_or_default();
+        let _t = self.lock_targets();
+        // a list that cannot be read is not "no target": making one could be a second
+        let targets = match e.targets() {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::warn!("devices: the notification targets could not be read: no target made for {device_id}: {err}");
+                return;
+            }
+        };
         let mine = |c: &TargetConfig| matches!(c, TargetConfig::Device { device_id: d } if d == device_id);
         if let Some(t) = targets.iter().find(|t| mine(&t.config)) {
             if let Some(l) = lang.filter(|l| *l != t.language) {
@@ -636,6 +654,7 @@ impl DevicesSvc {
     /// targets goes too), then the target itself.
     fn remove_target(&self, device_id: &str) {
         let Some(e) = self.engine.get() else { return };
+        let _t = self.lock_targets();
         let ids: Vec<u64> = e
             .targets()
             .unwrap_or_default()
@@ -665,6 +684,7 @@ impl DevicesSvc {
     /// The device's new name on its notification target.
     fn rename_target(&self, device_id: &str, name: &str) {
         let Some(e) = self.engine.get() else { return };
+        let _t = self.lock_targets();
         for t in e.targets().unwrap_or_default() {
             if matches!(&t.config, TargetConfig::Device { device_id: d } if d == device_id) {
                 let req = TargetRequest {
@@ -748,6 +768,11 @@ impl DevicesSvc {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.reg.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`DevicesSvc::targets`], taken before [`DevicesSvc::lock`] when both are needed.
+    fn lock_targets(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.targets.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn save(&self, reg: &Registry) -> Res<()> {
@@ -2036,6 +2061,30 @@ mod tests {
         r.svc.set_push("alice", &d.id, sub(), None).unwrap();
         r.svc.revoke("alice", &d.id, "user").unwrap();
         assert!(device_targets().is_empty() && engine.rules().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn registrations_at_the_same_time_make_one_target() {
+        let r = rig();
+        let engine = rynas_notify::engine::Engine::open(rynas_notify::engine::EngineOptions::new(
+            r._dir.path().join("notify"),
+            "nas",
+        ))
+        .unwrap();
+        r.svc.bind_engine(engine.clone());
+        let d = register(&r, "alice", &Key::new(), "A1");
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (svc, id) = (r.svc.clone(), d.id.clone());
+                std::thread::spawn(move || svc.set_push("alice", &id, sub(), None).unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let n = engine.targets().unwrap().into_iter().filter(|t| matches!(t.config, TargetConfig::Device { .. })).count();
+        assert_eq!(n, 1);
+        assert_eq!(engine.rules().unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ use rynas_api_types::{
 use rynas_config::System;
 use rynas_tasks::Cmd;
 
-use crate::host::ShareHost;
+use crate::host::{DirEntryInfo, ShareHost};
 use crate::recycle::RECYCLE_DIR;
 use crate::removed::RemovedShare;
 use crate::snapview;
@@ -82,10 +82,20 @@ pub struct CachedSize {
 
 /// Sizes of the unshared folders, so that opening the page does not walk every file of
 /// every folder each time (and never spins up a sleeping disk to do it). Capped at
-/// [`SIZE_CACHE_MAX`] entries, the oldest evicted first.
+/// [`SIZE_CACHE_MAX`] entries, the oldest evicted first. Also the last listing of each
+/// volume, served while its disks sleep ([`unshared_folders`]).
 #[derive(Debug, Default)]
 pub struct SizeCache {
     m: Mutex<HashMap<String, CachedSize>>,
+    listings: Mutex<HashMap<String, Listing>>,
+}
+
+/// The top-level folders of a volume as last read, with the snapshot counts of those no
+/// share used then.
+#[derive(Debug, Clone, Default)]
+struct Listing {
+    entries: Vec<DirEntryInfo>,
+    snapshots: HashMap<String, u32>,
 }
 
 impl SizeCache {
@@ -104,9 +114,19 @@ impl SizeCache {
         m.insert(path.to_string(), s);
     }
 
-    /// Forgets every size (after a change of the shares or a folder deletion).
+    /// Forgets every size and listing (after a change of the shares or a folder deletion:
+    /// folders may have come or gone).
     pub fn clear(&self) {
         self.m.lock().unwrap().clear();
+        self.listings.lock().unwrap().clear();
+    }
+
+    fn listing(&self, mount: &str) -> Option<Listing> {
+        self.listings.lock().unwrap().get(mount).cloned()
+    }
+
+    fn put_listing(&self, mount: &str, l: Listing) {
+        self.listings.lock().unwrap().insert(mount.to_string(), l);
     }
 
     pub fn len(&self) -> usize {
@@ -154,13 +174,8 @@ fn measure_within(
         })
 }
 
-/// The top-level folders of the volumes that no share uses. `share_paths`: paths of the
-/// shares (applied and staged); `snapshots_of`: the snapshot directories of a path.
-///
-/// Sizes come from `sizes`. Without `measure` nothing is measured (the list is quick: the
-/// last known sizes, any age). With it, sizes older than [`SIZE_TTL_MS`] or unknown are
-/// measured and cached, within [`LIST_TOTAL_BUDGET`], except on a volume whose disks
-/// sleep: there the last known size stays, marked `size_standby`.
+/// [`unshared_folders`] for a caller that knows the power state only when it measures:
+/// without `measure` every volume is listed, sleeping or not.
 pub fn unshared(
     host: &dyn ShareHost,
     volumes: &[(String, String)],
@@ -170,11 +185,48 @@ pub fn unshared(
     sizes: &SizeCache,
     measure: Option<&Measure>,
 ) -> Vec<UnsharedFolder> {
+    let awake = |_: &str| false;
+    let asleep: &dyn Fn(&str) -> bool = match measure {
+        Some(m) => m.asleep,
+        None => &awake,
+    };
+    unshared_folders(host, volumes, share_paths, removed, snapshots_of, sizes, asleep, measure.map(|m| m.now_ms))
+}
+
+/// The top-level folders of the volumes that no share uses. `share_paths`: paths of the
+/// shares (applied and staged); `snapshots_of`: the snapshot directories of a path;
+/// `asleep`: a disk of the volume mounted there sleeps ([`crate::SubvolumeCreator::asleep`]).
+///
+/// A volume whose disks sleep is not read: its folders and their snapshot counts are those
+/// of its last listing (kept in `sizes` until the next apply of `shares` or folder deletion;
+/// read anyway when there is none yet). Sizes come from `sizes`. Without `measure_at` (now,
+/// in ms) nothing is measured (the list is quick: the last known sizes, any age). With it,
+/// sizes older than [`SIZE_TTL_MS`] or unknown are measured and cached, within
+/// [`LIST_TOTAL_BUDGET`], except on a sleeping volume: there the last known size stays,
+/// marked `size_standby`.
+#[allow(clippy::too_many_arguments)]
+pub fn unshared_folders(
+    host: &dyn ShareHost,
+    volumes: &[(String, String)],
+    share_paths: &[String],
+    removed: &[RemovedShare],
+    snapshots_of: &dyn Fn(&str) -> Vec<SnapshotSource>,
+    sizes: &SizeCache,
+    asleep: &dyn Fn(&str) -> bool,
+    measure_at: Option<u64>,
+) -> Vec<UnsharedFolder> {
     let start = Instant::now();
     let mut out = Vec::new();
     for (label, mnt) in volumes {
-        let mut asleep: Option<bool> = None;
-        for e in host.list_dir(mnt) {
+        let sleeping = asleep(mnt);
+        let cached = if sleeping { sizes.listing(mnt) } else { None };
+        let fresh = cached.is_none();
+        let listing = cached.unwrap_or_else(|| Listing {
+            entries: host.list_dir(mnt),
+            snapshots: HashMap::new(),
+        });
+        let mut counts = HashMap::new();
+        for e in &listing.entries {
             if !e.is_dir || is_system_name(&e.name) {
                 continue;
             }
@@ -185,19 +237,24 @@ pub fn unshared(
             }
             let mut size = sizes.get(&path);
             let mut standby = false;
-            if let Some(m) = measure
-                && size.is_none_or(|s| m.now_ms.saturating_sub(s.at_ms) >= SIZE_TTL_MS)
+            if let Some(now) = measure_at
+                && size.is_none_or(|s| now.saturating_sub(s.at_ms) >= SIZE_TTL_MS)
             {
-                // the power check only when a size is due, once per volume
-                if *asleep.get_or_insert_with(|| (m.asleep)(mnt)) {
+                if sleeping {
                     standby = true;
                 } else if start.elapsed() < LIST_TOTAL_BUDGET
-                    && let Some(s) = measure_one(host, &path, e.subvolume, m.now_ms)
+                    && let Some(s) = measure_one(host, &path, e.subvolume, now)
                 {
                     sizes.put(&path, s);
                     size = Some(s);
                 }
             }
+            let snapshots = if fresh {
+                count_snapshots(host, &snapshots_of(&path))
+            } else {
+                listing.snapshots.get(&path).copied().unwrap_or(0)
+            };
+            counts.insert(path.clone(), snapshots);
             let rec = removed.iter().rev().find(|r| r.share.path == path);
             out.push(UnsharedFolder {
                 volume: label.clone(),
@@ -207,11 +264,20 @@ pub fn unshared(
                 size_partial: size.is_some_and(|s| s.partial),
                 size_at_ms: size.map(|s| s.at_ms),
                 size_standby: standby,
-                snapshots: count_snapshots(host, &snapshots_of(&path)),
+                snapshots,
                 removed_at_ms: rec.map(|r| r.removed_at_ms),
                 previous: rec.map(|r| r.share.clone()),
                 path,
             });
+        }
+        if fresh {
+            sizes.put_listing(
+                mnt,
+                Listing {
+                    entries: listing.entries,
+                    snapshots: counts,
+                },
+            );
         }
     }
     out.sort_by(|a, b| (&a.volume, &a.name).cmp(&(&b.volume, &b.name)));
@@ -777,6 +843,36 @@ mod tests {
         assert_eq!(size_of(&list(None), "photos").0, None);
         list(Some(&at(late, &awake)));
         assert!(walks().contains(&"qgroup /vol1/photos".to_string()));
+    }
+
+    /// A volume whose disks sleep is not read for the quick list either: its folders and
+    /// snapshot counts come from its last listing (read once when none is known yet).
+    #[test]
+    fn a_sleeping_volume_is_listed_from_its_last_listing() {
+        let h = host();
+        let cache = SizeCache::default();
+        let of = |p: &str| if p == "/vol1/photos" { src() } else { Vec::new() };
+        let sleeping = std::cell::Cell::new(true);
+        let asleep = |m: &str| sleeping.get() && m == "/vol1";
+        let list = || unshared_folders(&h, &vols(), &[], &[], &of, &cache, &asleep, None);
+        let names = |l: &[UnsharedFolder]| l.iter().map(|f| (f.name.clone(), f.snapshots)).collect::<Vec<_>>();
+        // nothing known yet: read once, even asleep
+        let first = list();
+        assert_eq!(names(&first), [("data".to_string(), 0), ("old".into(), 0), ("photos".into(), 2)]);
+        // what changed on the sleeping disk is not read: the last listing answers
+        h.add_dir("/vol1/new", None);
+        h.state().snapshots.insert("/vol1/.snapshots/photos".into(), vec!["photos.20261106T1200".into()]);
+        assert_eq!(names(&list()), names(&first));
+        // awake: read again
+        sleeping.set(false);
+        let now = list();
+        assert_eq!(names(&now), [("data".to_string(), 0), ("new".into(), 0), ("old".into(), 0), ("photos".into(), 1)]);
+        // an apply of shares (or a folder deletion) forgets it: the next list reads again
+        sleeping.set(true);
+        h.add_dir("/vol1/later", None);
+        assert_eq!(names(&list()), names(&now));
+        cache.clear();
+        assert!(list().iter().any(|f| f.name == "later"));
     }
 
     #[test]

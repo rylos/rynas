@@ -555,6 +555,14 @@ impl Alerts {
                 fresh.push(Alert::DeviceUnseen { device: d.id.clone(), name: m.device_name(&d.id), days: away / DAY_MS });
             }
         }
+        // a device removed from the configuration, or paused, is not waited for any more: the
+        // loop above never visits it again, so what was open for it ends here (a removed one
+        // would otherwise stay open for good, persisted across restarts)
+        let ended: Vec<String> = self.unseen_notified.iter().filter(|id| !m.devices.iter().any(|d| d.id == **id && !d.paused)).cloned().collect();
+        for id in ended {
+            self.unseen_notified.remove(&id);
+            out.push(Alert::DeviceSeen { name: m.device_name(&id), device: id });
+        }
         if !self.seeded && fresh.len() > 1 {
             // the first look ever: devices long gone are one notification, not one each
             let names = fresh.iter().filter_map(|a| if let Alert::DeviceUnseen { name, .. } = a { Some(name.clone()) } else { None }).collect();
@@ -782,5 +790,24 @@ mod tests {
         b.evaluate(t0 + ERROR_AFTER_MS, Seen::Reachable(&m), 7, true);
         assert_eq!(b.resolve_all(), vec![Alert::FolderRecovered { folder: "docs".into(), label: "Documents".into() }]);
         assert!(b.resolve_all().is_empty());
+    }
+
+    #[test]
+    fn unseen_alert_ends_when_the_device_is_removed_or_paused() {
+        let t0 = 1_000_000_000_000;
+        let mut m = model();
+        m.devices[1].last_seen_ms = Some(t0);
+        m.devices[2].last_seen_ms = Some(t0);
+        let mut a = Alerts::default();
+        assert_eq!(a.evaluate(t0 + 8 * DAY_MS, Seen::Reachable(&m), 7, true).len(), 1);
+        assert_eq!(a.unseen_notified.len(), 2);
+        // removed from the configuration: resolved once, by its short id
+        m.devices.retain(|d| d.id != "LAPTOP3-CCCC");
+        assert_eq!(a.evaluate(t0 + 9 * DAY_MS, Seen::Reachable(&m), 7, true), vec![Alert::DeviceSeen { device: "LAPTOP3-CCCC".into(), name: "LAPTOP3".into() }]);
+        // paused by the user: resolved too, and never notified again while paused
+        m.devices[1].paused = true;
+        assert_eq!(a.evaluate(t0 + 10 * DAY_MS, Seen::Reachable(&m), 7, true), vec![Alert::DeviceSeen { device: "PHONE12-BBBB".into(), name: "phone".into() }]);
+        assert!(a.evaluate(t0 + 11 * DAY_MS, Seen::Reachable(&m), 7, true).is_empty());
+        assert!(a.persisted().unseen_notified.is_empty());
     }
 }

@@ -457,6 +457,7 @@ pub fn client(
             base: endpoints.base(p, providers::route53::BASE),
             key_id: get("access_key_id"),
             secret: get("secret_access_key"),
+            skew: Default::default(),
         }),
         DnsProvider::Dyndns2 => {
             // tests point it at a fake server; otherwise the account's own server (https only)

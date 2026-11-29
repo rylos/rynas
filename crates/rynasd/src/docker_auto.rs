@@ -26,12 +26,12 @@ use rynas_api_types::docker::*;
 use rynas_api_types::notify::{NewEvent, NotifyCategory, NotifySeverity};
 use rynas_docker::policy::{self, VERSION_LABEL, Verdict};
 use rynas_docker::stacks::ComposeAction;
-use rynas_docker::{Layout, health, updates};
+use rynas_docker::{Layout, health, snapshots, updates};
 use rynas_notify::event::{code, field, oneshot};
-use rynas_tasks::{Cmd, TaskCtx};
+use rynas_tasks::TaskCtx;
 use serde::{Deserialize, Serialize};
 
-use crate::apps::{AppCandidate, UpdatePrep};
+use crate::apps::{AppCandidate, UpdateFailure, UpdatePrep};
 use crate::docker::{DockerSvc, audit, compose, compose_for, current_images, stack_services, do_rollback, mark_busy, pre_snapshot};
 
 const MIN: u64 = 60_000;
@@ -750,34 +750,70 @@ pub fn start_auto(s: &Arc<DockerSvc>, u: &StackUpdate, who: &str) -> Result<Stri
 // one stack
 // ---------------------------------------------------------------------------------------------
 
-/// The readings of the stack's containers (by name); `None` when the engine does not answer.
-async fn readings(s: &DockerSvc, stack: &str) -> Option<BTreeMap<String, health::Sample>> {
+/// The stack's containers before an update: name → (id, running). Empty when the engine does
+/// not answer (every container is judged then).
+pub type BeforeUpdate = BTreeMap<String, (String, bool)>;
+
+/// [`BeforeUpdate`] now, taken before anything of the update runs.
+pub async fn before_update(s: &DockerSvc, stack: &str) -> BeforeUpdate {
+    let Ok(cs) = s.containers().await else {
+        return BeforeUpdate::new();
+    };
+    cs.iter()
+        .filter(|c| c.c.stack.as_deref() == Some(stack))
+        .map(|c| (c.c.name.clone(), (c.c.id.clone(), c.c.state == ContainerState::Running)))
+        .collect()
+}
+
+/// Does the health check judge this container? The ones the update created or recreated (a
+/// new id) and the ones that ran before it. A container that was already stopped and that
+/// the update left as it was (an optional service its owner stopped, a finished
+/// `compose run`) says nothing about the new version.
+fn judged(before: &BeforeUpdate, name: &str, id: &str) -> bool {
+    match before.get(name) {
+        None => true,
+        Some((old_id, running)) => *running || old_id != id,
+    }
+}
+
+/// The readings of the stack's containers the check judges ([`judged`]), by name, and how
+/// many containers the stack has in all; `None` when the engine does not answer.
+async fn readings(s: &DockerSvc, stack: &str, before: &BeforeUpdate) -> Option<(BTreeMap<String, health::Sample>, usize)> {
     let e = s.engine().await.ok()?;
     let cs = e.containers().await.ok()?;
+    let mine: Vec<_> = cs.iter().filter(|c| c.c.stack.as_deref() == Some(stack)).collect();
     let mut out = BTreeMap::new();
-    for c in cs.iter().filter(|c| c.c.stack.as_deref() == Some(stack)) {
+    for c in mine.iter().filter(|c| judged(before, &c.c.name, &c.c.id)) {
         if let Ok(x) = e.container_health(&c.c.id).await {
             out.insert(c.c.name.clone(), x);
         }
     }
-    Some(out)
+    Some((out, mine.len()))
 }
 
-/// Waits until the stack is healthy or fails (or the task is cancelled).
-pub async fn health_check(s: &DockerSvc, ctx: &TaskCtx, stack: &str) -> Result<(), String> {
+/// Waits until the stack is healthy or fails (or the task is cancelled); `before`: its
+/// containers before the update ([`before_update`]).
+pub async fn health_check(s: &DockerSvc, ctx: &TaskCtx, stack: &str, before: &BeforeUpdate) -> Result<(), String> {
     ctx.log(&format!(
         "health check: healthy containers, or running without a restart for {} s",
         health::STABLE_S
     ));
     let t0 = std::time::Instant::now();
-    let first = readings(s, stack)
+    let (first, all) = readings(s, stack, before)
         .await
         .ok_or("Docker does not answer: the health of the stack cannot be checked")?;
+    if first.is_empty() && all > 0 && !before.values().any(|(_, running)| *running) {
+        // the update recreated nothing and nothing ran before it (a stack its owner stopped,
+        // files whose services did not change): nothing it did can be judged (a container
+        // that ran before and is gone now fails below)
+        ctx.log("no container was recreated by the update or ran before it: nothing to judge");
+        return Ok(());
+    }
     loop {
         if ctx.is_cancelled() {
             return Err("cancelled".into());
         }
-        let now = readings(s, stack)
+        let (now, _) = readings(s, stack, before)
             .await
             .ok_or("Docker stopped answering during the health check")?;
         match health::judge(&first, &now, t0.elapsed().as_secs()) {
@@ -792,18 +828,20 @@ pub async fn health_check(s: &DockerSvc, ctx: &TaskCtx, stack: &str) -> Result<(
 }
 
 /// Puts the images the stack ran back on their references (no snapshot to roll back to).
+/// A reference that names its image by itself (a digest, or a bare image id once its tag
+/// had moved) has no tag to move back ([`snapshots::retag_cmds`]); a tag that fails does
+/// not keep the others from moving back, and every failure is in the error.
 async fn retag(s: &DockerSvc, ctx: &TaskCtx, before: &[ServiceImage]) -> Result<(), String> {
-    for i in before.iter().filter(|i| !i.image_id.is_empty()) {
-        let c = Cmd::new("docker")
-            .args(["tag", i.image_id.as_str(), i.image.as_str()])
-            .env_clear()
-            .timeout(Duration::from_secs(60));
-        let out = s.run(ctx, &c).await?;
-        if !out.success() {
-            return Err(format!("docker tag {} {}: {}", i.image_id, i.image, out.stderr.trim()));
+    let mut failed = Vec::new();
+    // the images ran until now, so they are still here (one that is not fails its tag)
+    for c in snapshots::retag_cmds(before, &|_| true) {
+        match s.run(ctx, &c).await {
+            Ok(o) if o.success() => {}
+            Ok(o) => failed.push(format!("{}: {}", c.display(), o.stderr.trim())),
+            Err(e) => failed.push(e),
         }
     }
-    Ok(())
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
 }
 
 async fn label_of(s: &DockerSvc, image: &str) -> Option<String> {
@@ -882,6 +920,8 @@ async fn pull_and_up(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (Aut
         u.images.join(", ")
     ));
     let before = current_images(s, &u.stack).await;
+    // before the snapshot step's stop and start: the containers as their owner left them
+    let ran_before = before_update(s, &u.stack).await;
     let mut old_labels = BTreeMap::new();
     for i in &before {
         old_labels.insert(i.image.clone(), label_of(s, &i.image_id).await);
@@ -967,7 +1007,7 @@ async fn pull_and_up(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (Aut
     ctx.progress(60);
     if r.is_ok() {
         ctx.log("step 4/4: health check");
-        r = health_check(s, ctx, &u.stack).await;
+        r = health_check(s, ctx, &u.stack, &ran_before).await;
     }
     let Err(e) = r else {
         s.auto_change(|a| {
@@ -1072,14 +1112,13 @@ async fn run_app_update(
         return (AutoOutcome::Held, Some(format!("the catalog update is outside the policy ({r:?})")));
     }
     let (layout, old) = (job.layout.clone(), job.old.clone());
-    let snap = match crate::apps::update_task(s, ctx, job).await {
+    let ran_before = before_update(s, &u.stack).await;
+    let snap = match crate::apps::update_with_outcome(s, ctx, job).await {
         Ok(sn) => sn,
-        Err(e) if e.contains("rolled back") || e.contains("restored") => {
-            return (AutoOutcome::RolledBack, Some(e));
-        }
-        Err(e) => return (AutoOutcome::Failed, Some(e)),
+        Err(UpdateFailure::RolledBack(e)) => return (AutoOutcome::RolledBack, Some(e)),
+        Err(UpdateFailure::Failed(e)) => return (AutoOutcome::Failed, Some(e)),
     };
-    let Err(e) = health_check(s, ctx, &u.stack).await else {
+    let Err(e) = health_check(s, ctx, &u.stack, &ran_before).await else {
         s.forget_app_candidate(&u.stack);
         return (AutoOutcome::Updated, None);
     };
@@ -1159,6 +1198,28 @@ mod tests {
             stacks: vec![stack.into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_health_check_judges_what_the_update_touched() {
+        let before: BeforeUpdate = [
+            ("web".to_string(), ("id-web".to_string(), true)),
+            ("extra".to_string(), ("id-extra".to_string(), false)),
+            ("job-run-1".to_string(), ("id-job".to_string(), false)),
+        ]
+        .into();
+        // recreated by the update (a new id), running before or not
+        assert!(judged(&before, "web", "id-web2"));
+        assert!(judged(&before, "extra", "id-extra2"));
+        // ran before: its state now says something about the update
+        assert!(judged(&before, "web", "id-web"));
+        // stopped before and left as it was: an optional service, a finished `compose run`
+        assert!(!judged(&before, "extra", "id-extra"));
+        assert!(!judged(&before, "job-run-1", "id-job"));
+        // created by the update
+        assert!(judged(&before, "new", "id-new"));
+        // the engine did not answer before the update: everything counts
+        assert!(judged(&BeforeUpdate::new(), "extra", "id-extra"));
     }
 
     #[test]

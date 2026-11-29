@@ -13,7 +13,9 @@
 //!   are refused (409), so the previous options stay the ones before the first change. The
 //!   pending revert is kept in `<state>/tailscale/confirm.json`: after a restart of rynasd
 //!   the window goes on, or the revert runs at once when it has passed. A revert that finds
-//!   another Tailscale task running waits for it.
+//!   another Tailscale task running waits for it. The revert waits (at most 2 minutes) for
+//!   tailscaled to answer, and the file goes only once it succeeded: a failed one is tried
+//!   again after 30 s, doubling up to an hour.
 //! - The status says whether the request itself came over the tailnet (`via_tailscale`:
 //!   the client's address, as rynas-web resolved it behind rynas-caddy, or the local address
 //!   of the connection), so the page warns before an action that may end the session.
@@ -47,6 +49,8 @@ struct Pending {
     deadline_ms: u64,
     previous: TailscaleOptions,
     generation: u64,
+    /// Reverts of this change that failed already ([`revert_again`]).
+    retries: u32,
 }
 
 /// [`Pending`] on disk (`<state>/tailscale/confirm.json`).
@@ -59,6 +63,20 @@ struct PendingFile {
 const PENDING_FILE: &str = "confirm.json";
 /// How often a revert that found another task running tries again.
 const REVERT_RETRY: Duration = Duration::from_millis(500);
+/// How long a revert waits for tailscaled to answer before `tailscale set` (after a restart of
+/// the NAS, rynasd may come up first: nothing orders it after tailscaled).
+const REVERT_WAIT: Duration = Duration::from_secs(120);
+/// The first delay before a failed revert is tried again ([`revert_again`]).
+const REVERT_AGAIN: Duration = Duration::from_secs(30);
+
+/// When a revert that failed `retries` times already is tried again: 30 s, doubling up to an
+/// hour (tailscaled stopped or broken: the change is never forgotten, and never retried in a
+/// tight loop either).
+fn revert_again(retries: u32) -> Duration {
+    REVERT_AGAIN
+        .saturating_mul(1u32 << retries.min(7))
+        .min(Duration::from_secs(3600))
+}
 
 /// What the Tailscale endpoints work on.
 pub struct TailscaleSvc {
@@ -419,6 +437,11 @@ impl TailscaleSvc {
     }
 
     fn arm_until(self: &Arc<Self>, previous: TailscaleOptions, deadline_ms: u64) -> u64 {
+        self.arm(previous, deadline_ms, 0)
+    }
+
+    /// [`Self::arm_until`]; `retries`: reverts of this change that failed already.
+    fn arm(self: &Arc<Self>, previous: TailscaleOptions, deadline_ms: u64, retries: u32) -> u64 {
         let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.save_pending(Some(&PendingFile {
             deadline_ms,
@@ -428,6 +451,7 @@ impl TailscaleSvc {
             deadline_ms,
             previous,
             generation,
+            retries,
         });
         let me = self.clone();
         tokio::spawn(async move {
@@ -440,7 +464,9 @@ impl TailscaleSvc {
     /// The window of `generation` has passed: the previous options come back, as soon as no
     /// other Tailscale task runs. The pending change stays until the revert starts (options,
     /// login and logout stay refused meanwhile); a confirmation that still arrives first
-    /// keeps the change.
+    /// keeps the change. `confirm.json` goes only once the revert succeeded: a revert that
+    /// fails (tailscaled not up yet after a restart of the NAS) is armed again
+    /// ([`revert_again`]), and a restart of rynasd meanwhile tries it again too.
     async fn expire(self: Arc<Self>, generation: u64) {
         let mut warned = false;
         loop {
@@ -449,20 +475,38 @@ impl TailscaleSvc {
                 let Some(p) = c.as_ref().filter(|p| p.generation == generation) else {
                     return;
                 };
-                let prev = p.previous.clone();
+                let (prev, retries) = (p.previous.clone(), p.retries);
                 let r = self.spawn("revert", "rynas", move |s, ctx| async move {
                     ctx.log("the option change was not confirmed in time: previous options back");
-                    s.run(&ctx, &cli::set(&prev)).await?;
-                    s.forwarding(&ctx, &prev).await
+                    let r = s.revert(&ctx, &prev).await;
+                    match &r {
+                        // nothing new can be armed while this task holds the slot; checked anyway
+                        Ok(()) if s.confirm.lock().unwrap().is_none() => s.save_pending(None),
+                        Ok(()) => {}
+                        Err(e) => {
+                            let delay = revert_again(retries);
+                            ctx.log(&format!(
+                                "the previous options could not be put back: trying again in {} s",
+                                delay.as_secs()
+                            ));
+                            tracing::warn!(
+                                "tailscale: putting the previous options back failed ({e}), trying again in {} s",
+                                delay.as_secs()
+                            );
+                            s.arm(prev, now_ms() + delay.as_millis() as u64, retries + 1);
+                        }
+                    }
+                    r
                 });
                 match r {
                     Ok(_) => {
+                        // the window is over: a confirmation now finds nothing to keep (the
+                        // file stays until the revert succeeds)
                         c.take();
                         drop(c);
                         tracing::warn!(
                             "tailscale: option change not confirmed, putting the previous options back"
                         );
-                        self.save_pending(None);
                         return;
                     }
                     Err(e) if !warned => {
@@ -474,6 +518,41 @@ impl TailscaleSvc {
             }
             tokio::time::sleep(REVERT_RETRY).await;
         }
+    }
+
+    /// The revert task's work: `tailscale set` with `prev`, then the forwarding file. Waits
+    /// first (at most [`REVERT_WAIT`]) for tailscaled to answer: after a restart of the NAS
+    /// rynasd may run the revert before tailscaled listens. Without Tailscale installed any
+    /// more there is nothing to put back.
+    async fn revert(&self, ctx: &TaskCtx, prev: &TailscaleOptions) -> Result<(), String> {
+        if !under(&self.root, rynas_tailscale::CLI).exists() {
+            ctx.log("Tailscale is not installed any more: nothing to put back");
+            return Ok(());
+        }
+        if !self.dry
+            && let Some(sock) = self.socket.clone()
+        {
+            let until = Instant::now() + REVERT_WAIT;
+            let mut logged = false;
+            loop {
+                let s = sock.clone();
+                let up = tokio::task::spawn_blocking(move || {
+                    localapi::get(&s, "/localapi/v0/status", LOCALAPI_TIMEOUT).is_ok()
+                })
+                .await
+                .unwrap_or(false);
+                if up || ctx.is_cancelled() || Instant::now() >= until {
+                    break;
+                }
+                if !logged {
+                    logged = true;
+                    ctx.log("waiting for tailscaled to answer");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        self.run(ctx, &cli::set(prev)).await?;
+        self.forwarding(ctx, prev).await
     }
 }
 
@@ -793,5 +872,19 @@ pub fn router(st: TsState) -> Router {
             crate::roles::admin_only,
         )),
         None => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_revert_is_tried_again_later_and_later() {
+        assert_eq!(revert_again(0), Duration::from_secs(30));
+        assert_eq!(revert_again(1), Duration::from_secs(60));
+        assert_eq!(revert_again(6), Duration::from_secs(1920));
+        assert_eq!(revert_again(7), Duration::from_secs(3600));
+        assert_eq!(revert_again(u32::MAX), Duration::from_secs(3600));
     }
 }

@@ -86,8 +86,8 @@ and the hardware-clock warning.
 - **Sync on/off**: timesyncd through `timedatectl set-ntp`; chrony with `systemctl
   enable|disable --now chrony.service` (timedated may not know chrony's unit). "On" for chrony is
   the unit being active or enabled (a failed chronyd is still "on", and unsynchronized), for
-  timesyncd timedated's `NTP`; for another daemon timedated's `NTP` or an active
-  `ntpsec`/`openntpd`/`ntp` unit.
+  timesyncd the unit running (neither inactive nor failed: what timedated's `NTP` is); for
+  another daemon timedated's `NTP` or an active `ntpsec`/`openntpd`/`ntp` unit.
 - **Servers**: at most 8 host names or addresses (`validate::ntp_server`), one per line in the
   page. timesyncd: `/etc/systemd/timesyncd.conf.d/60-rynas.conf` with `NTP=` (reset) and
   `NTP=<list>`, written only when the administrator lists servers: the reset drops the `NTP=`
@@ -100,7 +100,16 @@ and the hardware-clock warning.
   DHCP's servers apply. With chrony the sources of `chrony.conf` stay in use besides rynas's
   (rynas never edits a conffile; the page says so). The page lists the default and DHCP
   servers it can read (networkd's, dhclient's runtime drop-ins, `/run/chrony-dhcp`).
-- **State** (`GET /system/time`): `timedatectl show`; timesyncd details with `busctl
+- **State** (`GET /system/time`, and the five-minute watch): never from timedated, which D-Bus
+  starts on every question (a process start and journal lines from PID 1 and the bus each
+  time, so a system disk that never sleeps). The zone is the `/etc/localtime` link (below
+  `/usr/share/zoneinfo/`, else UTC) and the hardware clock the third line of `/etc/adjtime`,
+  the files timedated itself reads. timesyncd: synchronized while its last accepted answer
+  (`/run/systemd/timesync/synchronized`, touched at each one, each resetting the kernel's
+  maximum error) is younger than 32000 s, when the kernel's error reaches the 16 s of
+  timedated's `NTPSynchronized`; the kernel flag itself cannot be read, ProtectClock refuses
+  even a read-only `adjtimex`. Another daemon: `timedatectl show` (its `NTPSynchronized`
+  is the only reader of the kernel flag left). timesyncd details with `busctl
   --json=short --auto-start=no get-property …` (never wakes a stopped timesyncd through D-Bus
   activation); chrony with `chronyc -c -n tracking` (synchronized = its leap status). Offset = ((T2−T1)+(T3−T4))/2 from the
   last NTP message for timesyncd, the correction for chrony; positive = the clock is behind.

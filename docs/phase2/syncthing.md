@@ -88,7 +88,11 @@ Preview steps, the same for every source:
 4. proposes `.stignore` changes: other systems' patterns (`#snapshot`, `@eaDir`,
    `.SynologyWorkingDirectory`, `@Recycle`, `.@__thumb`, `.streams`) out, `(?d)#recycle` in
    (rynas snapshots live outside the share); a pattern whose folders exist in the folder (a
-   walk of at most 20 000 folders) stays, listed as kept, so they never reach the devices;
+   walk of at most 20 000 folders) stays, listed as kept, so they never reach the devices; a
+   walk that stops early (that limit, or the preview's 5 s for all folders together, so it
+   answers within the interface's request timeout) proves nothing absent and leaves every such
+   pattern as it is; the adoption request itself only checks, and its task walks again
+   without the time limit;
    the files written are put back if the adoption fails;
 5. proposes the user the app runs as: the NAS user owning most synchronized files (shown with
    how many top-level entries have another owner); the request's `run_as` overrides it. A uid
@@ -134,7 +138,9 @@ volumes stay) and the old home, the device id's first 7 characters and the certi
 SHA-256 are remembered until the stack's folder is surely gone: every detection pass stops any
 other container or host process with that home or certificate (`docker update --restart=no` +
 `docker stop`, or its unit disabled, else `SIGTERM`) and notifies
-`syncthing.duplicate_stopped`. The app's own containers are told apart by their compose
+`syncthing.duplicate_stopped` once per container or unit (processes without a unit count as
+one): one found again at the next pass is stopped again without a new notification unless
+the result of its stop changed, and one a pass no longer finds is new when it comes back. The app's own containers are told apart by their compose
 working directory (the rynas stack folder), never by the project name: another tool's project
 named like the stack is still a second instance.
 

@@ -380,9 +380,10 @@ impl Immich {
         self.get("/api/libraries").await
     }
 
-    /// Accounts and libraries together.
+    /// Accounts and libraries together, asked at the same time: a slow or starting app makes
+    /// the page wait for one call's timeout, not for the sum of both.
     pub async fn view(&self) -> Result<(Vec<Account>, Vec<Library>), String> {
-        Ok((self.accounts().await?, self.libraries().await?))
+        tokio::try_join!(self.accounts(), self.libraries())
     }
 
     /// A new external library of `owner` reading only `path`.
@@ -478,9 +479,20 @@ async fn helper(d: &Arc<DockerSvc>, args: Vec<String>) -> Result<String, String>
     .await
 }
 
-/// Mounts one user's folder (and lets the apps' account read it); `Err`: why it is not
-/// mounted, or why the mount there stays as it was.
-async fn mount_user(d: &Arc<DockerSvc>, root: &Path, u: &NasUser, gid: Option<u32>) -> Result<String, String> {
+/// The mount targets whose folder this rynasd opened to the apps' account in full. A folder
+/// mounted already is walked again only once per start (a repair of what the default ACLs
+/// did not reach), never at every sync: including users one at a time would walk every chosen
+/// user's whole tree at each click. A new mount (a newly chosen user, a new `Photos`) is
+/// always walked.
+static OPENED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// What `rynasd photos-mount` prints when the same folder was mounted there before (main.rs).
+const ALREADY_MOUNTED: &str = "already mounted";
+
+/// Mounts one user's folder (and lets the apps' account read it, see [`OPENED`]; the walk
+/// stops when `cancel` fires); `Err`: why it is not mounted, or why the mount there stays as
+/// it was.
+async fn mount_user(d: &Arc<DockerSvc>, root: &Path, u: &NasUser, gid: Option<u32>, cancel: Option<&rynas_tasks::CancellationToken>) -> Result<String, String> {
     let target = root.join(&u.name);
     // off the runtime thread: the home is resolved on its volume, which may spin up
     let (sys_root, staging, user) = (d.root.clone(), root.to_path_buf(), u.clone());
@@ -496,12 +508,19 @@ async fn mount_user(d: &Arc<DockerSvc>, root: &Path, u: &NasUser, gid: Option<u3
     let out = helper(d, vec!["photos-mount".into(), "--home".into(), home.to_string_lossy().into_owned(), "--uid".into(), u.uid.to_string(), "--target".into(), target.to_string_lossy().into_owned()]).await?;
     // the apps' account reads the folder (apps that run as docker-apps): only the user's
     // files, never a hard-linked one, from the descriptor checked like the mount's
-    if let Some(gid) = gid {
-        let uid = u.uid;
-        let r = blocking(move || open_to_apps(&rynas_services::idremap::HostRemap, &home, uid, gid)).await;
+    let walk = out != ALREADY_MOUNTED || !OPENED.lock().unwrap().contains(&target);
+    if let Some(gid) = gid
+        && walk
+    {
+        let (uid, token) = (u.uid, cancel.cloned());
+        let r = blocking(move || open_to_apps(&rynas_services::idremap::HostRemap, &home, uid, gid, &|| token.as_ref().is_some_and(|t| t.is_cancelled()))).await;
         match r {
             Ok(c) if c.errors > 0 => tracing::warn!("photos: {}: {} entries not opened to the apps' account: {}", u.name, c.errors, c.error_samples.join("; ")),
-            Ok(_) => {}
+            // a walk cut short is done again by the next sync
+            Ok(c) if c.cancelled => {}
+            Ok(_) => {
+                OPENED.lock().unwrap().insert(target);
+            }
             Err(e) => tracing::warn!("photos: {}: not opened to the apps' account: {e}", u.name),
         }
     }
@@ -509,12 +528,13 @@ async fn mount_user(d: &Arc<DockerSvc>, root: &Path, u: &NasUser, gid: Option<u3
 }
 
 /// Lets the apps' group read the user's `Photos` folder: only the user's files and folders,
-/// never a hard-linked file, walked from the descriptor checked like the mount's.
-pub fn open_to_apps(fs: &dyn rynas_services::idremap::RemapFs, home: &Path, uid: u32, gid: u32) -> Result<rynas_services::idremap::RemapCounts, String> {
+/// never a hard-linked file, walked from the descriptor checked like the mount's (stopped
+/// when `cancelled` answers true).
+pub fn open_to_apps(fs: &dyn rynas_services::idremap::RemapFs, home: &Path, uid: u32, gid: u32, cancelled: &dyn Fn() -> bool) -> Result<rynas_services::idremap::RemapCounts, String> {
     use rynas_services::idremap::{GroupGrant, grant_fd};
     let fd = crate::photos_mount::open_photos(home, uid)?;
     let label = home.join(FOLDER);
-    Ok(grant_fd(fs, std::os::fd::AsFd::as_fd(&fd), &label, GroupGrant { gid, user: false, write: false, owner: Some(uid) }, &|| false))
+    Ok(grant_fd(fs, std::os::fd::AsFd::as_fd(&fd), &label, GroupGrant { gid, user: false, write: false, owner: Some(uid) }, cancelled))
 }
 
 async fn unmount_user(d: &Arc<DockerSvc>, root: &Path, user: &str) -> Result<(), String> {
@@ -772,7 +792,7 @@ async fn restore(a: &Arc<AppsSvc>, event: bool) {
             if event && FAILURES.lock().unwrap().skip(&d.stack, &name, &id) {
                 continue;
             }
-            match mount_user(&a.docker, &root, &u, gid).await {
+            match mount_user(&a.docker, &root, &u, gid, None).await {
                 Ok(out) => {
                     FAILURES.lock().unwrap().ok(&d.stack, &name);
                     tracing::info!("photos: {}: {name}: {out}", d.stack);
@@ -953,7 +973,10 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
                 PhotosUser {
                     included: m.is_some(),
                     mounted: mounted.contains(&u.name),
-                    problem: m.and_then(|m| m.blocked.clone()),
+                    // the only block is another account's library on the user's path: sent as
+                    // that state, which the page translates (never the English reason), and
+                    // read again from the app below when it answers
+                    library: m.filter(|m| m.blocked.is_some()).map(|_| PhotosLibrary::OtherOwner),
                     user: u.name,
                     folder,
                     ..Default::default()
@@ -1128,7 +1151,7 @@ pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> R
                 // a sync always tries; a failure is remembered for the mount table's changes
                 let (sys_root, user) = (a.docker.root.clone(), u.clone());
                 let id = blocking(move || Ok(source_id(&sys_root, &user))).await?;
-                match mount_user(&a.docker, &root, u, gid).await {
+                match mount_user(&a.docker, &root, u, gid, Some(ctx.token())).await {
                     Ok(out) => {
                         FAILURES.lock().unwrap().ok(stack, &name);
                         ctx.log(&format!("{name}: {out}"));
@@ -1380,14 +1403,17 @@ mod tests {
         std::fs::write(t.path().join("elsewhere"), "secret").unwrap();
         std::fs::hard_link(t.path().join("elsewhere"), home.join("Photos/linked.jpg")).unwrap();
         let uid = std::fs::metadata(&home).unwrap().uid();
-        let c = open_to_apps(&rynas_services::idremap::DryRemap, &home, uid, 54400).unwrap();
+        let c = open_to_apps(&rynas_services::idremap::DryRemap, &home, uid, 54400, &|| false).unwrap();
         assert_eq!(c.errors, 0, "{c:?}");
         // Photos, 2026, 11 (access + default each) and a.jpg; never linked.jpg
         assert_eq!(c.acl_entries, 7, "{c:?}");
+        // a cancelled sync stops the walk (and says so: the folder is walked again later)
+        let c = open_to_apps(&rynas_services::idremap::DryRemap, &home, uid, 54400, &|| true).unwrap();
+        assert!(c.cancelled && c.acl_entries == 0, "{c:?}");
         // a link instead of the folder: refused before any walk
         std::fs::rename(home.join("Photos"), home.join("Old")).unwrap();
         std::os::unix::fs::symlink("/", home.join("Photos")).unwrap();
-        assert!(open_to_apps(&rynas_services::idremap::DryRemap, &home, uid, 54400).unwrap_err().contains("link"));
+        assert!(open_to_apps(&rynas_services::idremap::DryRemap, &home, uid, 54400, &|| false).unwrap_err().contains("link"));
     }
 
     /// Review 2 M4/M5 and the boot gap: another account next to the user's own library still

@@ -253,6 +253,44 @@ pub fn apps_account_exists(root: &Path) -> bool {
     )
 }
 
+/// The files [`install_facts`] depends on that a stat sees change: the dpkg database (the
+/// packages, their versions and states: compose and buildx come with them), the engine
+/// binaries, Docker's apt source and rynas' pin, and the account files.
+const STAMPED: &[&str] = &[
+    "/var/lib/dpkg/status",
+    "/usr/bin/docker",
+    "/usr/bin/dockerd",
+    "/usr/local/bin/docker",
+    "/usr/local/bin/dockerd",
+    "/snap/bin/docker",
+    crate::install::SOURCES,
+    crate::install::PREFERENCES,
+    "/etc/passwd",
+    "/etc/group",
+];
+
+/// One file of a [`FactsStamp`]: modification time (s, ns), inode and size; `None`: missing.
+pub type FileStamp = Option<(i64, i64, u64, u64)>;
+
+/// What a stat of the files [`install_facts`] reads shows ([`facts_stamp`]).
+pub type FactsStamp = Vec<FileStamp>;
+
+/// The stamp of the host's install facts below `root`: equal stamps mean facts read earlier
+/// still describe the host (installing, removing or upgrading a package rewrites the dpkg
+/// database; os-release and the architecture do not change under a running system). A few
+/// stats, no command.
+pub fn facts_stamp(root: &Path) -> FactsStamp {
+    use std::os::unix::fs::MetadataExt;
+    STAMPED
+        .iter()
+        .map(|p| {
+            std::fs::metadata(under(root, p))
+                .ok()
+                .map(|m| (m.mtime(), m.mtime_nsec(), m.ino(), m.size()))
+        })
+        .collect()
+}
+
 /// `Some(major)` of an engine version (`29.0.1` → 29).
 pub fn major_of(version: &str) -> Option<u32> {
     version
@@ -342,6 +380,26 @@ pub(crate) mod tests {
                 .iter()
                 .any(|c| c.contains("compose version"))
         );
+    }
+
+    #[test]
+    fn the_stamp_changes_with_the_dpkg_database_and_the_binaries() {
+        let r = root(TRIXIE, &[]);
+        let status = r.path().join("var/lib/dpkg/status");
+        std::fs::create_dir_all(status.parent().unwrap()).unwrap();
+        std::fs::write(&status, "Package: a\n").unwrap();
+        let first = facts_stamp(r.path());
+        assert_eq!(facts_stamp(r.path()), first, "nothing changed");
+        // dpkg writes a new database and renames it over the old one
+        let next = r.path().join("var/lib/dpkg/status-new");
+        std::fs::write(&next, "Package: a\nPackage: docker.io\n").unwrap();
+        std::fs::rename(&next, &status).unwrap();
+        let second = facts_stamp(r.path());
+        assert_ne!(second, first, "a package was installed");
+        let bin = under(r.path(), "/usr/bin/dockerd");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(bin, "").unwrap();
+        assert_ne!(facts_stamp(r.path()), second, "a binary appeared");
     }
 
     #[test]

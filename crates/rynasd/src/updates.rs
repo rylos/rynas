@@ -3,7 +3,10 @@
 //! - The list comes from `apt-get -s full-upgrade` and `apt-get -s autoremove` (simulations,
 //!   no lock), cached until `/var/lib/dpkg/status`, `/var/cache/apt/pkgcache.bin` or the
 //!   lists change, or an `updates.*` task ends; one refresh at a time (S8). Nothing heavy
-//!   runs on page load once the cache is warm.
+//!   runs on page load once the cache is warm. While an update task runs apt's state changes
+//!   at every package: no background refresh starts then (the task's end computes the status
+//!   once apt is done), and outside of them (unattended-upgrades, apt on the console) at most
+//!   one every 30 seconds, so an open page never follows dpkg file by file.
 //! - Check, install, autoremove and changelog are tasks (`updates.check`, `updates.install`,
 //!   `updates.autoremove`, `updates.changelog`), one at a time. Write runs of apt go
 //!   through `systemd-run` ([`apt`]: rynasd's sandbox makes `/usr` and `/boot` read-only).
@@ -13,8 +16,9 @@
 //!   checked at once against the cached simulation and again by the task against a fresh one.
 //!   autoremove never runs by itself.
 //! - The kernel card reads `uname -r`, `/boot/vmlinuz-*` and, where a hardware module has a
-//!   boot layer (`rynas_module::BootLayer`), its boot device (may mount it): cached 6 hours,
-//!   a manual refresh at most once a minute.
+//!   boot layer (`rynas_module::BootLayer`), its boot device (may mount it): cached 6 hours
+//!   or until `/boot` changes (a kernel installed or removed by any apt run), a manual refresh
+//!   at most once a minute.
 //! - A daily check emits `updates:available` (warning with security updates, notice
 //!   otherwise; resolved when nothing is left). Package lists are refreshed by apt's own
 //!   `apt-daily.timer` (on the root SSD); the check runs `apt-get update` only when they are
@@ -25,7 +29,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::rejection::JsonRejection;
@@ -59,10 +63,15 @@ const NOTIFY_KEY: &str = "updates:available";
 /// The background recomputation of the status ([`Updates::status_now`]); it does not make
 /// the update actions wait.
 pub const STATUS_TASK: &str = "updates.status";
+/// A background refresh starts at least this long after the previous one ended: while dpkg
+/// runs outside rynas (unattended-upgrades, apt on the console) every answer sees a new
+/// stamp, and an open page would otherwise run the simulations back to back.
+const REFRESH_GAP: Duration = Duration::from_secs(30);
 
-/// What decides whether the cached simulation is still good.
+/// What decides whether the cached simulation is still good (also the kernel answers of
+/// [`crate::kernel_updates`] read from apt and dpkg).
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct Stamp {
+pub(crate) struct Stamp {
     files: Vec<Option<SystemTime>>,
     generation: u64,
 }
@@ -73,22 +82,29 @@ pub struct Updates {
     pub dry: bool,
     /// Where rynas writes configuration (`/`, the dry root): unattended-upgrades' presence.
     pub config_root: PathBuf,
-    /// Bumped when an `updates.*` task ends (the cache is then stale).
+    /// Bumped when an `updates.*` task ends, but a changelog's (the cache is then stale).
     generation: AtomicU64,
     cache: std::sync::Mutex<Option<(Stamp, UpdatesStatus)>>,
     refresh: tokio::sync::Mutex<()>,
+    /// When the last background refresh ([`STATUS_TASK`]) ended ([`REFRESH_GAP`]).
+    last_refresh: std::sync::Mutex<Option<Instant>>,
+    /// A background refresh waits for its gap to pass: the answers meanwhile start no other.
+    refresh_later: AtomicBool,
     /// Held over "is one running?" and the start of a task: two requests at once start one.
     starting: std::sync::Mutex<()>,
-    pub(crate) kernel: std::sync::Mutex<Option<(Instant, KernelStatus)>>,
+    /// The kernel card: when it was read, `/boot`'s modification time then, the status.
+    pub(crate) kernel: std::sync::Mutex<Option<(Instant, Option<SystemTime>, KernelStatus)>>,
     kernel_lock: tokio::sync::Mutex<()>,
+    /// apt's and dpkg's kernel answers, kept per [`Stamp`] ([`crate::kernel_updates`]).
+    pub(crate) kapt: std::sync::Mutex<crate::kernel_updates::KernelApt>,
     /// A hardware module's boot layer.
     boot: Option<Arc<dyn rynas_module::BootLayer>>,
     /// A hardware module's kernel channel ([`crate::kernel_updates`]).
     pub(crate) channel: Option<Arc<dyn rynas_module::KernelChannel>>,
     /// rynasd's state directory (the kernel state file).
     pub(crate) state_dir: PathBuf,
-    /// The kernel feed last read.
-    pub(crate) feed: tokio::sync::Mutex<Option<crate::kernel_updates::FeedCache>>,
+    /// The kernel feed last read (shared with its background refresh).
+    pub(crate) feed: Arc<crate::kernel_updates::FeedStore>,
     /// Held by the kernel state file's read-modify-write.
     pub(crate) kstate_lock: std::sync::Mutex<()>,
     /// A hardware module runs a system layer (UPS or boot): it manages its apt sources
@@ -175,13 +191,16 @@ impl Updates {
             generation: AtomicU64::new(0),
             cache: std::sync::Mutex::new(None),
             refresh: tokio::sync::Mutex::new(()),
+            last_refresh: std::sync::Mutex::new(None),
+            refresh_later: AtomicBool::new(false),
             starting: std::sync::Mutex::new(()),
             kernel: std::sync::Mutex::new(None),
             kernel_lock: tokio::sync::Mutex::new(()),
+            kapt: std::sync::Mutex::new(Default::default()),
             boot: None,
             channel: None,
             state_dir: PathBuf::from("/var/lib/rynas"),
-            feed: tokio::sync::Mutex::new(None),
+            feed: Arc::default(),
             kstate_lock: std::sync::Mutex::new(()),
             system_layer: false,
         }
@@ -219,7 +238,7 @@ impl Updates {
         self.dry || Path::new(APT_GET).exists()
     }
 
-    async fn stamp(&self) -> Stamp {
+    pub(crate) async fn stamp(&self) -> Stamp {
         let mut files = Vec::new();
         if !self.dry {
             for p in [
@@ -268,7 +287,13 @@ impl Updates {
             let b = mtime("/var/cache/apt/pkgcache.bin").await;
             a.max(b).map(ms)
         };
-        match self.simulate(&["full-upgrade"], fixtures::FULL_UPGRADE).await {
+        // both read-only and independent: the first answer after a start waits for the
+        // longer of the two, not their sum
+        let (full, auto) = tokio::join!(
+            self.simulate(&["full-upgrade"], fixtures::FULL_UPGRADE),
+            self.simulate(&["autoremove"], fixtures::AUTOREMOVE)
+        );
+        match full {
             Ok(text) => {
                 let sim = parse_simulation(&text);
                 s.packages = sim.packages;
@@ -277,7 +302,7 @@ impl Updates {
             }
             Err(e) => s.error = Some(e),
         }
-        match self.simulate(&["autoremove"], fixtures::AUTOREMOVE).await {
+        match auto {
             Ok(text) => s.autoremovable = parse_simulation(&text).removals,
             Err(e) => {
                 s.error.get_or_insert(e);
@@ -286,30 +311,29 @@ impl Updates {
         s
     }
 
-    /// A running or queued `updates.*` task other than `me`.
-    pub(crate) fn running_other(&self, me: &str) -> Option<String> {
+    /// A running or queued `updates.*` task (not [`STATUS_TASK`]) other than `except`. Every
+    /// task is looked at, not only the newest ones: an upgrade may run for hours while other
+    /// tasks come and go, and the busy lock must still see it.
+    fn active_update(&self, except: Option<&str>) -> Option<String> {
         self.ops
             .tasks
-            .list(100)
+            .list(usize::MAX)
             .into_iter()
             .find(|t| {
-                t.id != me
+                Some(t.id.as_str()) != except
                     && t.kind.starts_with("updates.") && t.kind != STATUS_TASK
                     && matches!(t.status, TaskStatus::Running | TaskStatus::Queued)
             })
             .map(|t| t.id)
     }
 
+    /// A running or queued `updates.*` task other than `me`.
+    pub(crate) fn running_other(&self, me: &str) -> Option<String> {
+        self.active_update(Some(me))
+    }
+
     pub(crate) fn running_task(&self) -> Option<String> {
-        self.ops
-            .tasks
-            .list(100)
-            .into_iter()
-            .find(|t| {
-                t.kind.starts_with("updates.") && t.kind != STATUS_TASK
-                    && matches!(t.status, TaskStatus::Running | TaskStatus::Queued)
-            })
-            .map(|t| t.id)
+        self.active_update(None)
     }
 
     /// The cached status (recomputed when apt's state changed), with the live fields.
@@ -346,12 +370,16 @@ impl Updates {
     /// when it did, the last status marked `refreshing` while task `updates.status` computes
     /// the new one (apt's simulations never run inside the request). Only the very first
     /// answer after rynasd's start, before anything was computed, waits for the simulations.
+    ///
+    /// While an update task runs, the last status is answered as it is (with that task in
+    /// `running_task`): dpkg changes the stamp at every package, and the task's end computes
+    /// the status anyway once apt is done.
     pub async fn status_now(self: &Arc<Self>) -> UpdatesStatus {
         let stamp = self.stamp().await;
         let last = self.cache.lock().expect("cache lock").clone();
         match last {
             Some((st, mut v)) => {
-                if st != stamp {
+                if st != stamp && self.running_task().is_none() {
                     v.refreshing = true;
                     self.refresh_in_background();
                 }
@@ -362,14 +390,46 @@ impl Updates {
         }
     }
 
+    /// How long a background refresh waits: until [`REFRESH_GAP`] after the end of the last one.
+    fn refresh_wait(last: Option<Instant>, now: Instant) -> Duration {
+        last.map_or(Duration::ZERO, |l| REFRESH_GAP.saturating_sub(now.saturating_duration_since(l)))
+    }
+
     /// Task [`STATUS_TASK`]: recomputes the cached status and re-evaluates the notification;
-    /// one at a time.
+    /// one at a time, started at least [`REFRESH_GAP`] after the last one ended (meanwhile
+    /// one delayed start waits, outside the task list). Neither runs when an update task
+    /// started meanwhile: apt's state is half written then, and that task's end does both.
     pub fn refresh_in_background(self: &Arc<Self>) {
+        let last = *self.last_refresh.lock().unwrap_or_else(|e| e.into_inner());
+        let wait = Self::refresh_wait(last, Instant::now());
+        if wait.is_zero() {
+            self.start_refresh();
+            return;
+        }
+        if self.refresh_later.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            me.refresh_later.store(false, Ordering::Release);
+            me.start_refresh();
+        });
+    }
+
+    fn start_refresh(self: &Arc<Self>) {
         let me = self.clone();
         let r = self.ops.tasks.spawn_once(STATUS_TASK, "apt", crate::scheduler::SCHEDULER_USER, move |ctx| async move {
+            if let Some(id) = me.running_task() {
+                ctx.log(&format!("an update task runs ({id}): its end reads the available updates"));
+                return Ok(());
+            }
             ctx.log("apt's state changed: reading the available updates again");
             let s = me.status(false).await;
-            me.notify(&s);
+            *me.last_refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            if me.running_task().is_none() {
+                me.notify(&s);
+            }
             Ok(())
         });
         if let Err(e) = r {
@@ -455,11 +515,12 @@ impl Updates {
             ));
         }
         let me = self.clone();
+        // reading a changelog changes nothing in apt's state: the cached status stays good
         let notify = kind != "updates.changelog";
         let id = self.ops.tasks.spawn(kind, who, move |ctx| async move {
             let r = job(me.clone(), ctx).await;
-            me.task_done();
             if notify {
+                me.task_done();
                 let s = me.status(false).await;
                 me.notify(&s);
             }
@@ -486,17 +547,21 @@ impl Updates {
             .lock()
             .expect("kernel lock")
             .as_ref()
-            .map(|(_, k)| k.clone())
+            .map(|(_, _, k)| k.clone())
     }
 
+    /// The kernel card: kept [`KERNEL_TTL`] (a refresh: [`KERNEL_MIN_REFRESH`]) unless `/boot`
+    /// changed since it was read: "Install all", "Clean up", a kernel task that failed after
+    /// apt ran, unattended-upgrades or apt on the console add or remove kernel images there.
     pub async fn kernel(&self, refresh: bool) -> KernelStatus {
+        let boot = if self.dry { None } else { mtime("/boot").await };
         let fresh = |max: Duration| {
             self.kernel
                 .lock()
                 .expect("kernel lock")
                 .as_ref()
-                .filter(|(t, _)| t.elapsed() < max)
-                .map(|(_, k)| k.clone())
+                .filter(|(t, b, _)| t.elapsed() < max && *b == boot)
+                .map(|(_, _, k)| k.clone())
         };
         if let Some(k) = fresh(if refresh { KERNEL_MIN_REFRESH } else { KERNEL_TTL }) {
             return k;
@@ -505,8 +570,9 @@ impl Updates {
         if let Some(k) = fresh(KERNEL_MIN_REFRESH) {
             return k;
         }
+        // `/boot` as it was before the read: a change during it is seen by the next one
         let k = self.read_kernel().await;
-        *self.kernel.lock().expect("kernel lock") = Some((Instant::now(), k.clone()));
+        *self.kernel.lock().expect("kernel lock") = Some((Instant::now(), boot, k.clone()));
         k
     }
 
@@ -792,7 +858,8 @@ pub static SVC: std::sync::OnceLock<Arc<Updates>> = std::sync::OnceLock::new();
 /// The scheduled "updates available" check (scheduler task `updates-check`: ten minutes
 /// after boot, then every 24 hours; before S3 a loop of rynasd): the task `updates.check`
 /// refreshes the package lists when they are older than [`LISTS_MAX_AGE`] and no other
-/// update task runs, then the notification is re-evaluated.
+/// update task runs, then the notification is re-evaluated (by the other task's end when
+/// one runs).
 pub fn spawn_scheduled_check(who: &str) -> Res<String> {
     let u = SVC
         .get()
@@ -819,8 +886,12 @@ pub fn spawn_scheduled_check(who: &str) -> Res<String> {
             ctx.log("the package lists are recent");
             Ok(())
         };
-        let s = me.status(false).await;
-        me.notify(&s);
+        // while another update task runs apt's state is half written: that task's end
+        // re-evaluates the notification with the final one
+        if !other {
+            let s = me.status(false).await;
+            me.notify(&s);
+        }
         // unsupported software sources (System › Software repositories)
         crate::repositories::notify_now(&me).await;
         // the kernel holds, and a newer kernel in the kernel policy's notify mode
@@ -910,5 +981,102 @@ mod tests {
         assert_eq!(titles(vec![pkg("curl", false)]), [("1 update available".to_string(), Some("1".to_string()))]);
         assert_eq!(titles(vec![pkg("curl", true)])[0].0, "1 update available, 1 for security");
         assert_eq!(titles(vec![pkg("curl", false), pkg("git", true)])[0].0, "2 updates available, 1 for security");
+    }
+
+    /// A dry updates service on a fresh task manager.
+    fn dry_service(dir: &Path) -> (Arc<Ops>, Arc<Updates>) {
+        let cfg = Arc::new(
+            rynas_config::Config::open(
+                rynas_config::ConfigOptions::new(dir.join("state"), dir),
+                Arc::new(rynas_config::MemorySystem::new("nas")),
+                vec![],
+            )
+            .unwrap(),
+        );
+        let tasks = rynas_tasks::TaskManager::new(dir.join("tasks"), "nas", rynas_tasks::TaskConfig::default()).unwrap();
+        let ops = Arc::new(Ops::new(cfg, tasks));
+        let u = Arc::new(Updates::new(ops.clone(), Arc::new(rynas_notify::MemoryNotifier::default()), true, dir.into()));
+        (ops, u)
+    }
+
+    /// The busy lock still sees an upgrade that started before many other tasks.
+    #[tokio::test]
+    async fn the_busy_check_sees_an_upgrade_behind_many_newer_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ops, u) = dry_service(dir.path());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let g = gate.clone();
+        let install = ops.tasks.spawn("updates.install", "admin", move |_| async move {
+            g.notified().await;
+            Ok(())
+        }).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..120 {
+            let id = ops.tasks.spawn("files.copy", "admin", |_| async { Ok(()) }).unwrap();
+            ops.tasks.wait(&id).await;
+        }
+        assert_eq!(u.running_task(), Some(install.clone()));
+        assert_eq!(u.running_other("another"), Some(install.clone()));
+        assert_eq!(u.running_other(&install), None);
+        gate.notify_waiters();
+    }
+
+    /// apt's state changing under an update task starts no background refresh (the page
+    /// would follow dpkg package by package); once the task ended it does.
+    #[tokio::test]
+    async fn no_background_refresh_while_an_update_task_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ops, u) = dry_service(dir.path());
+        // the first answer computes the status
+        assert!(!u.status_now().await.refreshing);
+        let status_tasks = || ops.tasks.list(usize::MAX).into_iter().filter(|t| t.kind == STATUS_TASK).count();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let g = gate.clone();
+        let install = ops.tasks.spawn("updates.install", "admin", move |_| async move {
+            g.notified().await;
+            Ok(())
+        }).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // the stamp changes while it runs
+        u.task_done();
+        let s = u.status_now().await;
+        assert!(!s.refreshing);
+        assert_eq!(s.running_task.as_deref(), Some(install.as_str()));
+        assert_eq!(status_tasks(), 0);
+        gate.notify_waiters();
+        ops.tasks.wait(&install).await;
+        let s = u.status_now().await;
+        assert!(s.refreshing);
+        assert_eq!(status_tasks(), 1);
+    }
+
+    #[test]
+    fn background_refreshes_keep_their_gap() {
+        let now = Instant::now();
+        assert_eq!(Updates::refresh_wait(None, now), Duration::ZERO);
+        assert_eq!(Updates::refresh_wait(Some(now), now), REFRESH_GAP);
+        assert_eq!(Updates::refresh_wait(Some(now), now + Duration::from_secs(10)), REFRESH_GAP - Duration::from_secs(10));
+        assert_eq!(Updates::refresh_wait(Some(now), now + REFRESH_GAP * 2), Duration::ZERO);
+    }
+
+    /// Reading a changelog keeps the cached status; another update task makes it stale.
+    #[tokio::test]
+    async fn a_changelog_keeps_the_cached_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ops, u) = dry_service(dir.path());
+        let ended = |kind: &'static str| {
+            let ops = ops.clone();
+            async move {
+                let id = ops.tasks.list(usize::MAX).into_iter().find(|t| t.kind == kind).unwrap().id;
+                ops.tasks.wait(&id).await;
+            }
+        };
+        let before = u.stamp().await;
+        u.spawn("updates.changelog", "admin", |_, _| async { Ok(()) }).unwrap();
+        ended("updates.changelog").await;
+        assert_eq!(u.stamp().await, before);
+        u.spawn("updates.check", "admin", |_, _| async { Ok(()) }).unwrap();
+        ended("updates.check").await;
+        assert_ne!(u.stamp().await, before);
     }
 }

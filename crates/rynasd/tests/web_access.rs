@@ -1085,9 +1085,10 @@ fn engine_refusal_fails_the_apply_and_rolls_back() {
     let err = e.apply(&c).unwrap_err();
     assert!(err.contains("bad"), "{err}");
     assert_eq!(e.applied(), before);
-    // the engine kept the previous configuration: the rollback finds it running and loads
-    // nothing
-    assert_eq!(e.caddy.state.lock().unwrap().refused, 1);
+    // the engine kept the previous configuration; the failed turn wrote the engine's files, so
+    // the rollback forces one more load (which this engine refuses too) instead of trusting
+    // files the engine may not have read
+    assert_eq!(e.caddy.state.lock().unwrap().refused, 2);
     assert_eq!(e.caddy.config(), e.svc.render(&before, &facts()).1);
     assert!(e.svc.engine_state().last_error.unwrap().contains("bad"));
     // last-good stays the previous configuration

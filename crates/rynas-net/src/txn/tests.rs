@@ -725,17 +725,37 @@ fn watchdog_foreign_file_is_not_known_good() {
 }
 
 /// rynasd records healthy network files every minute when they changed (not only the boot
-/// watchdog), never while a change is under test.
+/// watchdog), never while a change is under test, and never again while they stay the same.
 #[test]
 fn rynasd_records_healthy_files() {
     let t = networkd_box();
     assert!(t.e.store.healthy().unwrap().is_none());
     t.e.watch_signal();
     let first = t.e.store.healthy().unwrap().unwrap();
-    // unchanged and recent: not written again
-    t.os.sleep(Duration::from_secs(60));
+    // unchanged: never written again, hours later either (an idle NAS writes nothing)
+    t.os.sleep(Duration::from_secs(3 * 3600));
+    t.e.minute_check(&log);
     t.e.watch_signal();
     assert_eq!(t.e.store.healthy().unwrap().unwrap(), first);
+    // changed files are recorded
+    let extra = crate::fake::real(&t.os, "/etc/systemd/network/50-extra.network");
+    std::fs::write(&extra, "[Match]\nName=none\n").unwrap();
+    t.e.watch_signal();
+    assert_ne!(t.e.store.healthy().unwrap().unwrap().digest, first.digest);
+    std::fs::remove_file(&extra).unwrap();
+    t.e.watch_signal();
+    assert_eq!(t.e.store.healthy().unwrap().unwrap().digest, first.digest);
+    // boots without network still counted for these files: cleared once they work
+    t.e.store
+        .set_unreachable_boots(&UnreachableBoots {
+            digest: first.digest.clone(),
+            boots: 1,
+            ts_ms: 0,
+        })
+        .unwrap();
+    t.e.watch_signal();
+    assert!(t.e.store.unreachable_boots().unwrap().is_none());
+    let first = t.e.store.healthy().unwrap().unwrap();
     // a change under test: not recorded until it is confirmed
     t.e.stage("admin", "lan1", &st("192.0.2.50/24", Some("192.0.2.1")))
         .unwrap();
@@ -748,6 +768,123 @@ fn rynasd_records_healthy_files() {
         t.e.watch_signal();
         assert_eq!(t.e.store.healthy().unwrap().unwrap(), first);
     }
+}
+
+/// A gateway that never answers pings (a firewall without a ping profile, a VRRP address)
+/// but answers ARP: the settings work, the watchdog undoes nothing.
+#[test]
+fn watchdog_gateway_without_ping_is_healthy() {
+    let t = networkd_box();
+    {
+        let mut s = t.os.state.lock().unwrap();
+        s.reachable.clear();
+        s.arp_only.push("192.0.2.1".into());
+    }
+    let health = t.e.port_health().unwrap();
+    let gw = |n: &str| health.iter().find(|p| p.name == n).unwrap().gateway_ok;
+    assert_eq!(gw("lan1"), Some(true), "it answers ARP");
+    assert_eq!(gw("lan2"), Some(false), "neither ping nor ARP: still down");
+    let msg = t.e.watchdog(&log).unwrap();
+    assert!(msg.starts_with("healthy"), "{msg}");
+    assert!(t.e.revisions().unwrap().is_empty(), "nothing undone");
+}
+
+/// The events of `rynasctl` are collected while a change holds the store lock (rynasd
+/// collects after every request: it must never wait for a whole verification).
+#[test]
+fn events_are_collected_while_the_store_is_locked() {
+    let t = networkd_box();
+    let _lock = t.e.store.lock().unwrap();
+    t.e.emit(reachable_event());
+    assert_eq!(event_codes(&t.e), vec!["net.reachable"]);
+}
+
+/// Restoring "the system before the change" (an ifupdown snapshot) is verified against what
+/// ran then: ifupdown that does not bring the static address up is rolled back at once, not
+/// left until the confirmation timeout.
+#[test]
+fn a_restored_ifupdown_snapshot_is_verified() {
+    let t = ifupdown_box();
+    let plan = t.e.plan_adopt("admin", ip("192.0.2.37"), None).unwrap();
+    t.e.begin(&plan, Some("tok"), None, &log).unwrap();
+    t.e.confirm("tok", Origin::Cli).unwrap();
+    let snap = t
+        .e
+        .revisions()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.kind == "snapshot")
+        .unwrap();
+    let plan = t.e.plan_restore(snap.id, "admin", ip("192.0.2.37"), None).unwrap();
+    assert_eq!(plan.target.kind, RevKind::Restore);
+    let want = Engine::expectations(&plan.target, &Revision::default());
+    assert_eq!(want["lan1"].addrs, vec!["192.0.2.37/24".to_string()]);
+    assert_eq!(want["lan1"].gateway.as_deref(), Some("192.0.2.1"));
+    t.os.state.lock().unwrap().broken_ifupdown = true;
+    let err = t.e.begin(&plan, Some("tok2"), None, &log).unwrap_err();
+    assert!(
+        matches!(&err, NetError::Failed(m) if m.contains("address 192.0.2.37/24 is missing")),
+        "{err}"
+    );
+    assert!(t.e.trial().unwrap().is_none(), "rolled back at once");
+    assert_eq!(t.os.addrs("lan1"), vec!["192.0.2.37/24"], "networkd again");
+}
+
+/// A board without a real-time clock: NTP steps the wall clock during the trial (the change
+/// repaired the network). The time to confirm counts on the boot clock, like the timer.
+#[test]
+fn a_clock_step_during_the_trial_neither_ends_nor_stretches_it() {
+    let t = networkd_box();
+    t.e.stage("admin", "lan1", &st("192.0.2.30/24", Some("192.0.2.1")))
+        .unwrap();
+    let plan =
+        t.e.plan_apply("admin", "admin", "", ip("198.51.100.20"), None, false)
+            .unwrap();
+    t.e.begin(&plan, Some("tok"), None, &log).unwrap();
+    let m = t.e.trial().unwrap().unwrap();
+    assert_eq!(m.boot_id, "fake-boot");
+    // three hours ahead: rynasd's loop does not roll back, the confirmation is not too late
+    t.os.state.lock().unwrap().wall_step_ms = 3 * 3_600_000;
+    assert!(!t.e.trial_expired(&m, Duration::from_secs(20)));
+    assert_eq!(t.e.confirm("tok", Origin::Cli).unwrap(), m.revision);
+    // an hour back: past the deadline on the boot clock it is too late all the same
+    t.e.stage("admin", "lan1", &st("192.0.2.31/24", Some("192.0.2.1")))
+        .unwrap();
+    let plan =
+        t.e.plan_apply("admin", "admin", "", ip("198.51.100.20"), None, false)
+            .unwrap();
+    t.e.begin(&plan, Some("tok"), None, &log).unwrap();
+    t.os.state.lock().unwrap().wall_step_ms = -3_600_000;
+    t.os.sleep(Duration::from_secs(u64::from(plan.timeout_s) + 1));
+    assert!(t.e.trial_expired(&t.e.trial().unwrap().unwrap(), Duration::ZERO));
+    assert!(matches!(
+        t.e.confirm("tok", Origin::Cli),
+        Err(NetError::Conflict(_))
+    ));
+}
+
+/// systemd-resolved went away and left `/etc/resolv.conf` pointing at its missing stub: the
+/// file is written from networkd's servers instead of leaving names broken.
+#[test]
+fn a_dangling_link_to_resolved_is_repaired() {
+    let t = networkd_box();
+    t.os.state
+        .lock()
+        .unwrap()
+        .lease_dns
+        .insert("lan2".into(), vec!["198.51.100.53".into()]);
+    t.os.run(&["networkctl", "reconfigure", "lan2"], QUICK)
+        .unwrap();
+    let real = crate::fake::real(&t.os, "/etc/resolv.conf");
+    let _ = std::fs::remove_file(&real);
+    // relative, so it never reaches the stub of the machine running the test
+    std::os::unix::fs::symlink("../run/systemd/resolve/stub-resolv.conf", &real).unwrap();
+    let what = t.e.sync_resolv(&log).expect("repaired");
+    assert!(what.contains("198.51.100.53"), "{what}");
+    assert!(!std::fs::symlink_metadata(&real).unwrap().file_type().is_symlink());
+    let r = t.os.read_config(Path::new("/etc/resolv.conf")).unwrap();
+    assert!(r.starts_with(resolv::HEADER), "{r}");
+    assert_eq!(event_codes(&t.e), vec!["net.dns_repaired"]);
 }
 
 #[test]

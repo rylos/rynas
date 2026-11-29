@@ -532,32 +532,28 @@ async fn diagnostics(
     user(&h)?;
     let parse = || -> Res<serde_json::Value> { rynas_http::from_slice(&body).map_err(Error::from) };
     let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, m);
-    let resolved = n
-        .engine
-        .inventory()
-        .map(|i| i.services.resolved)
-        .unwrap_or(false);
     let os = n.engine.os.clone();
-    let (argv, timeout) = match tool.as_str() {
+    // the command of a DNS lookup depends on whether resolved runs: an inventory read (up to
+    // four commands when its cache is old), made off the async workers and only once the
+    // request passed the rate limit; the other tools need nothing from the system
+    enum Planned {
+        Ready(Vec<String>, Duration),
+        Dns(DnsLookupRequest),
+    }
+    let planned = match tool.as_str() {
         "ping" => {
             let r: PingRequest = rynas_http::from_value(parse()?).map_err(Error::from)?;
             let secs = u64::from(r.count.unwrap_or(4)) * 2 + 4;
-            (diag::ping_argv(&r).map_err(bad)?, Duration::from_secs(secs))
+            Planned::Ready(diag::ping_argv(&r).map_err(bad)?, Duration::from_secs(secs))
         }
         "traceroute" => {
             let r: TracerouteRequest = rynas_http::from_value(parse()?).map_err(Error::from)?;
-            (
+            Planned::Ready(
                 diag::traceroute_argv(os.as_ref(), &r).map_err(bad)?,
                 Duration::from_secs(45),
             )
         }
-        "dns" => {
-            let r: DnsLookupRequest = rynas_http::from_value(parse()?).map_err(Error::from)?;
-            (
-                diag::dns_argv(os.as_ref(), resolved, &r).map_err(bad)?,
-                Duration::from_secs(10),
-            )
-        }
+        "dns" => Planned::Dns(rynas_http::from_value(parse()?).map_err(Error::from)?),
         _ => return Err(Error::not_found("no such diagnostic")),
     };
     if let Err(wait) = n.diag_limit.check(Instant::now()) {
@@ -571,10 +567,20 @@ async fn diagnostics(
         )
             .into_response());
     }
-    let result: DiagnosticResult =
-        tokio::task::spawn_blocking(move || diag::run(os.as_ref(), &argv, timeout))
-            .await
-            .map_err(Error::internal)?;
+    let engine = n.engine.clone();
+    let result: DiagnosticResult = tokio::task::spawn_blocking(move || {
+        let (argv, timeout) = match planned {
+            Planned::Ready(argv, timeout) => (argv, timeout),
+            Planned::Dns(r) => {
+                let resolved = engine.inventory().map(|i| i.services.resolved).unwrap_or(false);
+                (diag::dns_argv(os.as_ref(), resolved, &r)?, Duration::from_secs(10))
+            }
+        };
+        Ok::<_, String>(diag::run(os.as_ref(), &argv, timeout))
+    })
+    .await
+    .map_err(Error::internal)?
+    .map_err(bad)?;
     Ok(Json(result).into_response())
 }
 
@@ -596,11 +602,11 @@ pub fn spawn_event_flush(n: Arc<Network>) {
         loop {
             let n2 = n.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                n2.engine.sync_resolv(&|l| tracing::info!("network: {l}"));
-                // members that lost their link, a new active member, a lost LACP partner
-                n2.engine.watch_bonds();
-                // the machine's signal of the rescue paths goes away once the network works
-                n2.engine.watch_signal();
+                // on one inventory read (an idle NAS forks as little as it can):
+                // `/etc/resolv.conf` in step; members that lost their link, a new active
+                // member, a lost LACP partner; the machine's signal of the rescue paths goes
+                // away once the network works
+                n2.engine.minute_check(&|l| tracing::info!("network: {l}"));
                 n2.flush_events()
             })
             .await;

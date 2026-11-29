@@ -428,6 +428,35 @@ fn move_one(
     Ok(())
 }
 
+/// One home task at a time (a move, its confirmation, its undo): two moves of the same home
+/// would share its staging folder (each one removes what it takes for a copy left by an
+/// interrupted move), and a confirmation would delete the old home an undo puts back. Each
+/// task plans again once it has its turn, so it sees what the one before it did.
+static HOME_TASKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Waits for the turn of a home task (on its blocking thread), saying so in its log when
+/// another one holds it; `None` when the task was canceled meanwhile.
+fn home_task_turn(log: &dyn Fn(&str), cancelled: &dyn Fn() -> bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let mut told = false;
+    loop {
+        match HOME_TASKS.try_lock() {
+            Ok(g) => return Some(g),
+            // a task that panicked holding it changed nothing more than its own home
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if cancelled() {
+                    return None;
+                }
+                if !told {
+                    log("waiting for another home move to end");
+                    told = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+}
+
 /// Task `homes.move`: the homes of `users` (empty: every one that can move) to `to`, one
 /// after the other. Blocked homes are reported and skipped; the task fails if any home did
 /// not move.
@@ -485,6 +514,9 @@ pub(super) async fn move_start(
         .spawn("homes.move", &owner, move |ctx| async move {
             let c = ctx.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let Some(_turn) = home_task_turn(&|l| c.log(l), &|| c.is_cancelled()) else {
+                    return Err("canceled while waiting for another home move".into());
+                };
                 for b in &blocked {
                     c.log(&format!("skipped {b}"));
                 }
@@ -538,6 +570,15 @@ pub(super) async fn move_start(
     Ok((StatusCode::ACCEPTED, Json(TaskStarted { task_id: id })).into_response())
 }
 
+/// The move `r` still waits for its confirmation (once a home task has its turn: a
+/// confirmation or an undo of the same move that ran before it ended it).
+fn still_waiting(s: &Services, r: &HomeMoveRecord) -> Result<(), String> {
+    match s.moves.get(&r.user) {
+        Some(now) if now.moved_ms == r.moved_ms && now.kept == r.kept => Ok(()),
+        _ => Err(format!("the home move of {} was confirmed or undone meanwhile: nothing done", r.user)),
+    }
+}
+
 fn record(s: &Services, name: &str) -> Res<HomeMoveRecord> {
     s.moves
         .get(name)
@@ -560,6 +601,10 @@ pub(super) async fn move_finish(
         .spawn("homes.move-finish", &owner, move |ctx| async move {
             let c = ctx.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let Some(_turn) = home_task_turn(&|l| c.log(l), &|| c.is_cancelled()) else {
+                    return Err("canceled while waiting for another home move".into());
+                };
+                still_waiting(&svc, &r)?;
                 homes::finish_move(svc.homes.host().as_ref(), &r, &|l| c.log(l))?;
                 svc.moves.remove(&r.user)
             })
@@ -603,6 +648,10 @@ pub(super) async fn move_undo(
         .spawn("homes.move-undo", &owner, move |ctx| async move {
             let c = ctx.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let Some(_turn) = home_task_turn(&|l| c.log(l), &|| c.is_cancelled()) else {
+                    return Err("canceled while waiting for another home move".into());
+                };
+                still_waiting(&svc, &r)?;
                 let log = |l: &str| c.log(l);
                 let host = svc.homes.host();
                 let (from, to) = homes::record_folders(host.as_ref(), &r);

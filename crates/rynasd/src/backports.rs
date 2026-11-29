@@ -7,7 +7,8 @@
 //! already taken from there). rynas uses it for NUT when a UPS needs a newer one
 //! ([`crate::ups_update`]).
 //!
-//! - The switch is shown on when any configured apt source has `<codename>-backports`.
+//! - The switch is shown on when any enabled `deb` entry has `<codename>-backports`, the
+//!   entries read as apt reads them ([`crate::repositories::sources`]).
 //! - On: writes only [`RYNAS_FILE`] (deb822): the Debian mirror and the components the
 //!   system already uses for `<codename>` (from its sources; else `http://deb.debian.org/debian`
 //!   and `main`), `Suites: <codename>-backports`, Debian's archive keyring; then
@@ -40,83 +41,12 @@ pub const RYNAS_FILE: &str = "/etc/apt/sources.list.d/rynas-backports.sources";
 pub const FALLBACK_MIRROR: &str = "http://deb.debian.org/debian";
 pub const KEYRING: &str = "/usr/share/keyrings/debian-archive-keyring.gpg";
 
-/// One apt source line or stanza (`deb` only).
+/// What the switch needs of an enabled `deb` entry ([`read_sources`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AptSource {
     pub uris: Vec<String>,
     pub suites: Vec<String>,
     pub components: Vec<String>,
-}
-
-/// `deb [options] uri suite components…` lines (comments, `deb-src` skipped).
-pub fn parse_one_line(text: &str) -> Vec<AptSource> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.split('#').next()?.trim();
-            let rest = l
-                .strip_prefix("deb ")
-                .or_else(|| l.strip_prefix("deb\t"))?
-                .trim();
-            // options in brackets
-            let rest = match rest.strip_prefix('[') {
-                Some(r) => r.split_once(']')?.1.trim(),
-                None => rest,
-            };
-            let mut w = rest.split_whitespace();
-            let uri = w.next()?.to_string();
-            let suite = w.next()?.to_string();
-            Some(AptSource {
-                uris: vec![uri],
-                suites: vec![suite],
-                components: w.map(String::from).collect(),
-            })
-        })
-        .collect()
-}
-
-/// deb822 stanzas (`Types` with `deb`, `Enabled: no` skipped).
-pub fn parse_deb822(text: &str) -> Vec<AptSource> {
-    let mut out = Vec::new();
-    for stanza in text.split("\n\n") {
-        let mut f: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        let mut last: Option<String> = None;
-        for line in stanza.lines() {
-            if line.trim_start().starts_with('#') || line.trim().is_empty() {
-                continue;
-            }
-            if line.starts_with([' ', '\t']) {
-                // continuation of a multi-line field
-                if let Some(k) = &last {
-                    f.entry(k.clone())
-                        .or_default()
-                        .push_str(&format!(" {}", line.trim()));
-                }
-                continue;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let k = k.trim().to_ascii_lowercase();
-                f.insert(k.clone(), v.trim().to_string());
-                last = Some(k);
-            }
-        }
-        let words = |k: &str| {
-            f.get(k)
-                .map(|v| v.split_whitespace().map(String::from).collect::<Vec<_>>())
-                .unwrap_or_default()
-        };
-        if !words("types").iter().any(|t| t == "deb")
-            || f.get("enabled")
-                .is_some_and(|v| v.eq_ignore_ascii_case("no"))
-        {
-            continue;
-        }
-        out.push(AptSource {
-            uris: words("uris"),
-            suites: words("suites"),
-            components: words("components"),
-        });
-    }
-    out
 }
 
 /// The codename of a Debian os-release (`VERSION_CODENAME`), `None` on another system.
@@ -133,29 +63,21 @@ pub fn debian_codename(os_release: &str) -> Option<String> {
     (get("ID").as_deref() == Some("debian")).then_some(c)
 }
 
-/// Every `deb` source of the system: `(file, source)`.
+/// Every enabled `deb` entry of the system: `(file, source)`, the file as the system names
+/// it (`/etc/apt/…`). Read by [`crate::repositories::sources::scan`], so the switch, the
+/// repositories page and apt agree on what is configured (`Enabled:` values, `deb[options]`
+/// without a space, the file names apt ignores).
 pub fn read_sources(root: &Path) -> Vec<(PathBuf, AptSource)> {
-    let mut out = Vec::new();
-    let main = files::under_root(root, Path::new("/etc/apt/sources.list"));
-    if let Ok(t) = std::fs::read_to_string(&main) {
-        out.extend(parse_one_line(&t).into_iter().map(|s| (main.clone(), s)));
-    }
-    let dir = files::under_root(root, Path::new("/etc/apt/sources.list.d"));
-    let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    names.sort();
-    for p in names {
-        let Ok(t) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        match p.extension().and_then(|e| e.to_str()) {
-            Some("list") => out.extend(parse_one_line(&t).into_iter().map(|s| (p.clone(), s))),
-            Some("sources") => out.extend(parse_deb822(&t).into_iter().map(|s| (p.clone(), s))),
-            _ => {}
-        }
-    }
-    out
+    crate::repositories::sources::scan(root)
+        .files
+        .into_iter()
+        .flat_map(|f| {
+            let path = PathBuf::from(&f.path);
+            f.entries.into_iter().filter(|e| e.enabled && e.is_deb()).map(move |e| {
+                (path.clone(), AptSource { uris: e.uris, suites: e.suites, components: e.components })
+            })
+        })
+        .collect()
 }
 
 fn valid_uri(u: &str) -> bool {
@@ -208,7 +130,7 @@ pub fn state(root: &Path, system_layer: bool) -> BackportsState {
         return BackportsState::default();
     };
     let suite = format!("{codename}-backports");
-    let ours = files::under_root(root, Path::new(RYNAS_FILE));
+    let ours = Path::new(RYNAS_FILE);
     let mut st = BackportsState {
         available: !system_layer,
         codename: Some(codename),
@@ -216,7 +138,7 @@ pub fn state(root: &Path, system_layer: bool) -> BackportsState {
     };
     for (file, s) in read_sources(root) {
         if s.suites.contains(&suite) {
-            if file == ours {
+            if file.as_path() == ours {
                 st.by_rynas = true;
             } else {
                 st.by_system = true;
@@ -352,39 +274,53 @@ mod tests {
 
     #[test]
     fn parsing_and_rendering() {
-        let s = parse_deb822(TRIXIE);
+        let d = root_with(OS, &[("/etc/apt/sources.list.d/debian.sources", TRIXIE)]);
+        let s = read_sources(d.path());
         assert_eq!(s.len(), 2);
-        assert_eq!(s[0].suites, ["trixie", "trixie-updates"]);
-        assert_eq!(s[0].components, ["main", "contrib", "non-free-firmware"]);
-        assert!(
-            parse_deb822("Types: deb\nEnabled: no\nURIs: http://x\nSuites: trixie\n").is_empty()
-        );
-        let l = parse_one_line(
-            "# old\ndeb [arch=amd64 signed-by=/k.gpg] http://deb.debian.org/debian bookworm-backports main contrib\ndeb-src http://x y main\n",
-        );
-        assert_eq!(
-            l,
-            [AptSource {
-                uris: vec!["http://deb.debian.org/debian".into()],
-                suites: vec!["bookworm-backports".into()],
-                components: vec!["main".into(), "contrib".into()]
-            }]
-        );
+        assert_eq!(s[0].0, PathBuf::from("/etc/apt/sources.list.d/debian.sources"));
+        assert_eq!(s[0].1.suites, ["trixie", "trixie-updates"]);
+        assert_eq!(s[0].1.components, ["main", "contrib", "non-free-firmware"]);
         assert_eq!(debian_codename(OS).as_deref(), Some("trixie"));
         assert_eq!(debian_codename("ID=ubuntu\nVERSION_CODENAME=noble\n"), None);
-        let r = render(
-            "trixie",
-            &[(
-                PathBuf::from("/etc/apt/sources.list.d/debian.sources"),
-                s[0].clone(),
-            )],
-        );
+        let r = render("trixie", &s[..1]);
         assert!(r.contains("URIs: http://ftp.it.debian.org/debian\nSuites: trixie-backports\nComponents: main contrib non-free-firmware\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n"), "{r}");
-        assert_eq!(parse_deb822(&r)[0].suites, ["trixie-backports"]);
+        assert_eq!(crate::repositories::sources::parse_deb822(&r).unwrap()[0].suites, ["trixie-backports"]);
         // nothing known: Debian's mirror, main
         assert!(render("trixie", &[]).contains(
             "URIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main\n"
         ));
+    }
+
+    /// The entries apt reads, as apt reads them: `deb[options]` without a space counts,
+    /// `Enabled: false`, commented-out and `deb-src` entries do not, nor files apt ignores.
+    #[test]
+    fn sources_are_read_as_apt_reads_them() {
+        let d = root_with(
+            OS,
+            &[
+                (
+                    "/etc/apt/sources.list",
+                    "# old\ndeb[arch=amd64 signed-by=/k.gpg] http://deb.debian.org/debian trixie-backports main contrib\ndeb-src http://x y main\n# deb http://deb.debian.org/debian trixie-proposed-updates main\n",
+                ),
+                ("/etc/apt/sources.list.d/off.sources", "Types: deb\nEnabled: false\nURIs: http://x\nSuites: trixie-updates\nComponents: main\n"),
+                ("/etc/apt/sources.list.d/old.list.save", "deb http://x trixie-security main\n"),
+            ],
+        );
+        assert_eq!(
+            read_sources(d.path()),
+            [(
+                PathBuf::from("/etc/apt/sources.list"),
+                AptSource {
+                    uris: vec!["http://deb.debian.org/debian".into()],
+                    suites: vec!["trixie-backports".into()],
+                    components: vec!["main".into(), "contrib".into()]
+                }
+            )]
+        );
+        // configured by the system: the switch never writes a second, conflicting source
+        let st = state(d.path(), false);
+        assert!(st.enabled && st.by_system && !st.by_rynas);
+        assert!(refusal(&st, true).is_err());
     }
 
     #[test]

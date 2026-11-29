@@ -301,7 +301,12 @@ pub fn share_lines(s: &Share, btrfs: bool) -> Vec<Line> {
     if s.encrypted {
         // a locked encrypted folder is an empty mount point: connections are refused until
         // it is unlocked (D-CRYPT E1), without an apply in between
-        v.push(l("root preexec", format!("/usr/bin/mountpoint -q \"{}\"", s.path)));
+        // run by a shell as root: single quotes, so that a `$` or a backtick in a folder name
+        // is never expanded (a `'` in it is written `'\''`)
+        v.push(l(
+            "root preexec",
+            format!("/usr/bin/mountpoint -q '{}'", s.path.replace('\'', "'\\''")),
+        ));
         v.push(l("root preexec close", "yes"));
     }
     if smb.encryption_required {
@@ -480,8 +485,12 @@ mod tests {
         let s = Share { name: "secret".into(), path: "/vol1/secret".into(), encrypted: true, ..Default::default() };
         let lines = share_lines(&s, false);
         let get = |k: &str| lines.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-        assert_eq!(get("root preexec").as_deref(), Some("/usr/bin/mountpoint -q \"/vol1/secret\""));
+        assert_eq!(get("root preexec").as_deref(), Some("/usr/bin/mountpoint -q '/vol1/secret'"));
         assert_eq!(get("root preexec close").as_deref(), Some("yes"));
+        // nothing of the folder name reaches the shell as code
+        let odd = share_lines(&Share { path: "/vol1/it's $(reboot) `id`".into(), ..s.clone() }, false);
+        let pre = odd.iter().find(|(k, _)| k == "root preexec").map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(pre, "/usr/bin/mountpoint -q '/vol1/it'\\''s $(reboot) `id`'");
         let plain = share_lines(&Share { encrypted: false, ..s.clone() }, false);
         assert!(!plain.iter().any(|(k, _)| k.starts_with("root preexec")));
         // never vfs_btrfs, even when the locked folder sits on btrfs at the apply

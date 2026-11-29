@@ -197,10 +197,16 @@ pub const KEEP_STATIC_NOTE: &str = "# rescue (post-boot watchdog): static settin
 /// The state-folder marker of a firing "unreachable" warning: whoever removes it (the
 /// watchdog or rynasd's minute check) resolves the warning, once.
 const UNREACHABLE_MARK: &str = "net-unreachable";
-/// How often rynasd records healthy network files that did not change.
-pub const HEALTHY_NOTE_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long it watches settings that were never confirmed healthy before it gives up.
 pub const UNCONFIRMED_WAIT: Duration = Duration::from_secs(10 * 60);
+/// The longest a health check waits for the kernel to check again an old neighbour entry of a
+/// gateway that does not answer pings (`delay_first_probe_time` 5 s, then probes 1 s apart).
+const NEIGH_WAIT_S: u32 = 8;
+/// The longest a change waits for a DNS server to answer once it came up (all servers and
+/// rounds together): the confirmation window started before the change and runs meanwhile.
+const DNS_CHECK: Duration = Duration::from_secs(15);
+/// The same at the deadline of a migration done at boot, before it is kept.
+const BOOT_DNS_CHECK: Duration = Duration::from_secs(10);
 /// Consecutive unhealthy checks (some port with a cable) before settings never confirmed
 /// healthy are replaced: 6 checks 30 s apart, on top of the 5 minutes since boot.
 pub const RESCUE_STREAK: u32 = 6;
@@ -450,6 +456,27 @@ impl Engine {
         }
         bond::attach(&mut out, netdevs, &members);
         out
+    }
+
+    /// Whether the time to confirm trial `m` is over, `grace` after its deadline, on the clock
+    /// of the boot it began in ([`Marker::expired`]): rynasd's trial loop asks this, never
+    /// the wall clock against `deadline_ms`, which an NTP step moves.
+    pub fn trial_expired(&self, m: &Marker, grace: Duration) -> bool {
+        let boot = self.os.boot_id().map(|id| (id, self.os.boot_ms()));
+        m.expired(
+            self.os.now_ms(),
+            boot.as_ref().map(|(id, ms)| (id.as_str(), *ms)),
+            grace.as_millis() as u64,
+        )
+    }
+
+    /// A marker's boot data for a deadline `timeout_s` from now: this boot's id and the
+    /// deadline on its `CLOCK_BOOTTIME` (empty when the boot id cannot be read).
+    fn boot_deadline(&self, timeout_s: u32) -> (String, u64) {
+        match self.os.boot_id() {
+            Some(id) => (id, self.os.boot_ms() + u64::from(timeout_s) * 1000),
+            None => (String::new(), 0),
+        }
     }
 
     pub fn trial(&self) -> Result<Option<Marker>> {
@@ -709,9 +736,11 @@ impl Engine {
         Ok(out)
     }
 
-    /// Events waiting for the notification engine.
+    /// Events waiting for the notification engine. Never waits for the store lock: the outbox
+    /// has a lock of its own ([`Store::push_event`]), and rynasd collects after every network
+    /// request, while a change being applied holds the store lock for its whole verification
+    /// (tens of seconds) and every page of the trial asks for the state meanwhile.
     pub fn take_events(&self) -> Vec<NewEvent> {
-        let _l = self.store.lock();
         self.store.take_events().unwrap_or_default()
     }
 
@@ -1697,10 +1726,13 @@ impl Engine {
         let mut names: BTreeSet<&String> = rev.config.keys().collect();
         names.extend(rev.observed.keys());
         names.extend(ifup.keys());
+        // a snapshot, or a snapshot restored as it was (only snapshots carry the observed
+        // state, and only they run ifupdown alone): what ran then is what must run again; its
+        // settings say nothing for ifupdown or foreign files
+        let snapshot = rev.kind == RevKind::Snapshot
+            || (rev.kind == RevKind::Restore && (!rev.observed.is_empty() || !ifup.is_empty()));
         for n in names {
-            let e = if rev.kind == RevKind::Snapshot
-                && (rev.observed.contains_key(n) || ifup.contains_key(n))
-            {
+            let e = if snapshot && (rev.observed.contains_key(n) || ifup.contains_key(n)) {
                 let o = rev.observed.get(n);
                 let (ia, ig) = ifup.get(n).cloned().unwrap_or_default();
                 let mut addrs = o.map(|o| o.static_v4.clone()).unwrap_or_default();
@@ -2207,6 +2239,7 @@ impl Engine {
         let now = self.os.now_ms();
         let deadline_ms = now + u64::from(plan.timeout_s) * 1000;
         if let Some(t) = token {
+            let (boot_id, deadline_boot_ms) = self.boot_deadline(plan.timeout_s);
             self.store.set_marker(&Marker {
                 kind: plan.kind,
                 revision: target.id,
@@ -2220,6 +2253,8 @@ impl Engine {
                 removed_addresses: plan.removed_addresses.clone(),
                 author: plan.target.author.clone(),
                 task_id: task_id.map(str::to_string),
+                boot_id,
+                deadline_boot_ms,
             })?;
             // never change the network without the safety net
             if let Err(e) = self.arm_timer(plan.timeout_s, reason::TIMEOUT, now) {
@@ -2327,8 +2362,9 @@ impl Engine {
         }
         // past its deadline the timer would keep a migration done at boot anyway when the network
         // works: an administrator who confirms it may keep it (and clear a trial whose timer
-        // misfired)
-        if m.kind != TrialKind::AdoptAtBoot && self.os.now_ms() > m.deadline_ms {
+        // misfired). The deadline counts on the boot clock, like the timer: an NTP step the
+        // change made possible never makes it "too late".
+        if m.kind != TrialKind::AdoptAtBoot && self.trial_expired(&m, Duration::ZERO) {
             return Err(NetError::Conflict(
                 "too late: the change is being rolled back".into(),
             ));
@@ -2505,21 +2541,8 @@ impl Engine {
             // names must resolve too when networkd learned DNS servers (or the file has some)
             let dns_ok = !routable || self.os.dry() || {
                 let expected = inv.links.iter().any(|l| !l.nd_dns.is_empty());
-                let mut ok = false;
-                for _ in 0..10 {
-                    self.invalidate();
-                    self.sync_resolv(log);
-                    match self.dns_answers_now() {
-                        Some(true) => ok = true,
-                        None if !expected => ok = true,
-                        _ => {}
-                    }
-                    if ok {
-                        break;
-                    }
-                    self.os.sleep(Duration::from_secs(1));
-                }
-                ok
+                let done = |a: Option<bool>| a == Some(true) || (a.is_none() && !expected);
+                done(self.wait_for_dns(BOOT_DNS_CHECK, &done, log))
             };
             if routable && !dns_ok {
                 log("migration at boot: a port has a routable address but no DNS server answers");
@@ -2624,6 +2647,7 @@ impl Engine {
                 .add_revision(self.snapshot(&target, &inv, &b.author))?;
             self.activate(&target, &lkg, Mode::Boot, log)?;
             let now = self.os.now_ms();
+            let (boot_id, deadline_boot_ms) = self.boot_deadline(BOOT_CHECK_S);
             self.store.set_marker(&Marker {
                 kind: TrialKind::AdoptAtBoot,
                 revision: target.id,
@@ -2637,6 +2661,8 @@ impl Engine {
                 removed_addresses: Vec::new(),
                 author: b.author,
                 task_id: None,
+                boot_id,
+                deadline_boot_ms,
             })?;
             if let Err(e) = self.arm_timer(BOOT_CHECK_S, reason::BOOT_CHECK, now) {
                 // without the timer the watchdog (5 min after boot) is the safety net
@@ -2708,18 +2734,57 @@ impl Engine {
         servers
     }
 
-    /// `None`: no DNS server is configured; otherwise whether one of them answers.
+    /// `None`: no DNS server is configured; otherwise whether one of them answers. The servers
+    /// are asked at the same time and the first answer decides: servers that do not answer
+    /// cost one timeout together, not one each in turn.
     pub fn dns_answers_now(&self) -> Option<bool> {
         let servers = self.effective_servers();
         if servers.is_empty() {
             return None;
         }
-        Some(
-            servers
-                .iter()
-                .take(resolv::MAXNS)
-                .any(|s| self.os.dns_answers(s)),
-        )
+        let (tx, rx) = std::sync::mpsc::channel();
+        for srv in servers.into_iter().take(resolv::MAXNS) {
+            let ask = {
+                let (os, srv, tx) = (self.os.clone(), srv.clone(), tx.clone());
+                move || {
+                    let _ = tx.send(os.dns_answers(&srv));
+                }
+            };
+            if std::thread::Builder::new().name("net-dns-probe".into()).spawn(ask).is_err() {
+                // no thread to spare: asked here, in turn
+                let _ = tx.send(self.os.dns_answers(&srv));
+            }
+        }
+        drop(tx);
+        // ends at the first answer; the other probes end by their own timeout
+        Some(rx.iter().any(|ok| ok))
+    }
+
+    /// Asks the DNS servers once a second until `done` says so or `budget` has passed on the
+    /// boot clock (the confirmation window runs meanwhile, and an NTP step must not cut the
+    /// wait short), keeping `/etc/resolv.conf` in step with the servers networkd learns (a
+    /// DHCP lease comes a few seconds after the change). Returns the last
+    /// [`Self::dns_answers_now`].
+    fn wait_for_dns(
+        &self,
+        budget: Duration,
+        done: &dyn Fn(Option<bool>) -> bool,
+        log: &dyn Fn(&str),
+    ) -> Option<bool> {
+        let start = self.os.boot_ms();
+        let budget_ms = budget.as_millis() as u64;
+        let mut last = None;
+        // the rounds are counted too: a budget only on a clock that does not move would never end
+        for _ in 0..budget.as_secs().max(1) {
+            self.invalidate();
+            self.sync_resolv(log);
+            last = self.dns_answers_now();
+            if done(last) || self.os.boot_ms().saturating_sub(start) + 1000 >= budget_ms {
+                break;
+            }
+            self.os.sleep(Duration::from_secs(1));
+        }
+        last
     }
 
     /// Keeps `/etc/resolv.conf` working while rynas runs the network with networkd: the link
@@ -2728,6 +2793,11 @@ impl Engine {
     /// NetworkManager runs. Returns what changed (rynasd calls it at start and every minute).
     pub fn sync_resolv(&self, log: &dyn Fn(&str)) -> Option<String> {
         let inv = self.inventory_fresh().ok()?;
+        self.sync_resolv_in(&inv, log)
+    }
+
+    /// [`Self::sync_resolv`] on an inventory just read.
+    fn sync_resolv_in(&self, inv: &Inventory, log: &dyn Fn(&str)) -> Option<String> {
         let s = &inv.services;
         // `networking.service` stays "active" (exited) for the rest of the boot in which rynas
         // took over: ifupdown only counts while its file still configures an interface.
@@ -2817,8 +2887,9 @@ impl Engine {
     }
 
     /// After a change that leaves networkd running: `/etc/resolv.conf` in step, and a DNS
-    /// server that answers (polling up to 15 s). Fails only when one answered before the
-    /// change (a network without a reachable DNS server stays a valid choice).
+    /// server that answers (waiting up to [`DNS_CHECK`] in all, whatever the servers: the
+    /// confirmation window started before the change). Fails only when one answered before
+    /// the change (a network without a reachable DNS server stays a valid choice).
     fn verify_dns(
         &self,
         target: &Revision,
@@ -2828,14 +2899,9 @@ impl Engine {
         if self.os.dry() || !target.services.networkd {
             return Ok(());
         }
-        for _ in 0..15 {
-            self.invalidate();
-            self.sync_resolv(log);
-            if self.dns_answers_now() == Some(true) {
-                log("name resolution works: a DNS server answers");
-                return Ok(());
-            }
-            self.os.sleep(Duration::from_secs(1));
+        if self.wait_for_dns(DNS_CHECK, &|a| a == Some(true), log) == Some(true) {
+            log("name resolution works: a DNS server answers");
+            return Ok(());
         }
         if worked_before {
             return Err(format!(
@@ -2851,24 +2917,20 @@ impl Engine {
     // watchdog and rescue
     // -----------------------------------------------------------------------------------------
 
-    /// Health of every port now (pings the gateways of routable ports).
+    /// Health of every port now (asks the gateways of routable ports).
     pub fn port_health(&self) -> Result<Vec<PortHealth>> {
-        let inv = self.inventory_fresh()?;
-        Ok(inv
-            .paths()
+        Ok(self.port_health_in(&*self.inventory_fresh()?))
+    }
+
+    /// [`Self::port_health`] on an inventory just read.
+    fn port_health_in(&self, inv: &Inventory) -> Vec<PortHealth> {
+        inv.paths()
             .into_iter()
             .map(|l| {
                 let routable = !l.routable_v4().is_empty();
                 let gateway = inv.default_gateway(&l.name);
                 let gateway_ok = match (&gateway, routable && l.carrier == Some(true)) {
-                    (Some(g), true) => Some(
-                        self.os
-                            .run(
-                                &["ping", "-n", "-q", "-c", "2", "-W", "2", "-I", &l.name, g],
-                                QUICK,
-                            )
-                            .is_ok_and(|o| o.success()),
-                    ),
+                    (Some(g), true) => Some(self.gateway_answers(&l.name, g)),
                     _ => None,
                 };
                 PortHealth {
@@ -2879,7 +2941,38 @@ impl Engine {
                     gateway_ok,
                 }
             })
-            .collect())
+            .collect()
+    }
+
+    /// Whether the gateway `gw` of `port` is there: it answers a ping, or else ARP (NDP). Many
+    /// gateways never answer pings (a firewall interface without a ping profile, a VRRP
+    /// address with `Accept_Mode` off, the RFC 5798 default) but every one answers ARP, and
+    /// the ping itself asks for its MAC: an entry the kernel resolved means the configured
+    /// gateway is on the link, so the settings work. An old entry the kernel is checking
+    /// again (`DELAY`/`PROBE`, its unicast probe comes 5 s after the ping) is waited for.
+    fn gateway_answers(&self, port: &str, gw: &str) -> bool {
+        if self
+            .os
+            .run(&["ping", "-n", "-q", "-c", "2", "-W", "2", "-I", port, gw], QUICK)
+            .is_ok_and(|o| o.success())
+        {
+            return true;
+        }
+        let neighbour = || {
+            self.os
+                .run(&["ip", "-j", "neigh", "show", gw, "dev", port], QUICK)
+                .ok()
+                .filter(|o| o.success())
+                .map_or(inventory::Neighbour::Silent, |o| inventory::parse_neigh(&o.stdout))
+        };
+        for _ in 0..NEIGH_WAIT_S {
+            match neighbour() {
+                inventory::Neighbour::Answers => return true,
+                inventory::Neighbour::Silent => return false,
+                inventory::Neighbour::Checking => self.os.sleep(Duration::from_secs(1)),
+            }
+        }
+        neighbour() == inventory::Neighbour::Answers
     }
 
     /// Looks at the bonds (rynasd, every minute) and notifies what got worse since the last
@@ -2889,10 +2982,27 @@ impl Engine {
         let Ok(inv) = self.inventory_fresh() else {
             return;
         };
+        self.watch_bonds_in(&inv);
+    }
+
+    /// rynasd's minute check on one inventory read (not one per step: an idle NAS forks as
+    /// little as it can): `/etc/resolv.conf` in step ([`Self::sync_resolv`]), the bonds
+    /// ([`Self::watch_bonds`]), the end of the rescue signal ([`Self::watch_signal`]).
+    pub fn minute_check(&self, log: &dyn Fn(&str)) {
+        let Ok(inv) = self.inventory_fresh() else {
+            return;
+        };
+        self.sync_resolv_in(&inv, log);
+        self.watch_bonds_in(&inv);
+        self.watch_signal_in(Some(&inv));
+    }
+
+    /// [`Self::watch_bonds`] on an inventory just read.
+    fn watch_bonds_in(&self, inv: &Inventory) {
         let now: BTreeMap<String, bond::Seen> = inv
             .links
             .iter()
-            .filter_map(|l| Some((l.name.clone(), bond::Seen::of(&bond::status(&inv, l)?))))
+            .filter_map(|l| Some((l.name.clone(), bond::Seen::of(&bond::status(inv, l)?))))
             .collect();
         let before = {
             let mut seen = self.bonds_seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -3515,25 +3625,35 @@ impl Engine {
     /// rynasd, every minute: once the network is healthy again, the signal shown since the
     /// watchdog or the reset button goes away and the "unreachable" warning is resolved (by
     /// one of rynasd and the watchdog only, [`Self::resolve_unreachable`]). The network files
-    /// are recorded as healthy too when they changed (or every [`HEALTHY_NOTE_EVERY`]), so
-    /// settings that worked are known as such at the next boot, not only those the boot
-    /// watchdog saw; never while a change is under test. The first press of the reset button
+    /// are recorded as healthy too when they differ from those recorded last (or boots without
+    /// network are still counted for them), so settings that worked are known as such at the
+    /// next boot, not only those the boot watchdog saw; never while a change is under test.
+    /// Unchanged files are never written again: only their digest is ever read, and an idle
+    /// NAS must not write its system disk on a timer. The first press of the reset button
     /// keeps its signal for the gesture's window.
     pub fn watch_signal(&self) {
+        self.watch_signal_in(None);
+    }
+
+    /// [`Self::watch_signal`] with an inventory just read (rynasd's minute check), `None` to
+    /// read one when the ports must be looked at.
+    fn watch_signal_in(&self, inv: Option<&Inventory>) {
         let now = self.os.now_ms();
         let signal = self
             .raised_signal()
             .filter(|(_, at)| now.saturating_sub(*at) > rescue::GESTURE_WINDOW_MS);
         let firing = self.unreachable_mark().exists();
-        let note = !matches!(
-            self.store.healthy(),
-            Ok(Some(h)) if h.digest == self.network_digest()
-                && now.saturating_sub(h.ts_ms) < HEALTHY_NOTE_EVERY.as_millis() as u64
-        ) && matches!(self.store.marker(), Ok(None));
+        let note = matches!(self.store.marker(), Ok(None))
+            && (!matches!(self.store.healthy(), Ok(Some(h)) if h.digest == self.network_digest())
+                || matches!(self.store.unreachable_boots(), Ok(Some(_))));
         if signal.is_none() && !firing && !note {
             return;
         }
-        if !matches!(self.port_health().map(|p| verdict(&p)), Ok(Verdict::Healthy)) {
+        let health = match inv {
+            Some(inv) => Ok(self.port_health_in(inv)),
+            None => self.port_health(),
+        };
+        if !matches!(health.map(|p| verdict(&p)), Ok(Verdict::Healthy)) {
             return;
         }
         if note {

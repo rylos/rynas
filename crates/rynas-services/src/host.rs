@@ -6,13 +6,15 @@
 //! of `rynas-storage`) creates it when the configuration is applied.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use rynas_tasks::Cmd;
 
-use crate::perm::{AclPlan, parse_getfacl};
+use crate::perm::AclPlan;
 
 /// Facts about a share path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -40,10 +42,17 @@ pub struct PathInfo {
 
 pub trait ShareHost: Send + Sync {
     fn probe(&self, path: &str) -> PathInfo;
-    /// Replaces the access and default ACL of `path`.
+    /// Replaces the access and default ACL of the folder `path`, never through a symbolic
+    /// link (one in its place or above it is an error).
     fn set_acl(&self, path: &str, plan: &AclPlan) -> Result<(), String>;
     /// Current ACL in the form of [`AclPlan::canonical`]; `None` if it cannot be read.
     fn get_acl(&self, path: &str) -> Result<Option<BTreeSet<String>>, String>;
+    /// `path` is a symbolic link, or a folder above it is one (it resolves elsewhere): a
+    /// user who can write a parent folder can swap a share's folder for a link to `/etc`,
+    /// and rynasd (root) must never write ACLs or export over NFS through it. Default: never.
+    fn through_link(&self, _path: &str) -> bool {
+        false
+    }
     /// The systemd unit is installed (its package is).
     fn unit_installed(&self, unit: &str) -> bool;
     /// Entries of a directory (empty when it cannot be read).
@@ -237,7 +246,6 @@ nix::ioctl_read!(btrfs_get_subvol_info, 0x94, 60, SubvolInfo);
 
 /// UUID of the subvolume whose root directory is `path`.
 fn subvolume_uuid(path: &str) -> Option<String> {
-    use std::os::fd::AsRawFd;
     let dir = std::fs::File::open(path).ok()?;
     // SAFETY: all-zero is a valid value of this plain-data struct.
     let mut info: SubvolInfo = unsafe { std::mem::zeroed() };
@@ -256,6 +264,25 @@ fn subvolume_uuid(path: &str) -> Option<String> {
         &h[16..20],
         &h[20..32]
     ))
+}
+
+/// The folder `path` opened for reading, walked from `/` one component at a time without
+/// following a symbolic link anywhere (a link in its place or above it is an error): what is
+/// changed through the descriptor is the folder checked, never the target of a link a user
+/// put there in the meantime.
+fn open_dir_nofollow(path: &str) -> std::io::Result<OwnedFd> {
+    let (parent, last) = crate::idremap::open_root(Path::new(path))?;
+    crate::idremap::openat(
+        parent.as_raw_fd(),
+        &last,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )
+    .map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+            std::io::Error::other("a symbolic link or not a folder, not followed")
+        }
+        _ => e,
+    })
 }
 
 /// Only root can use a directory with this owner and mode ([`PathInfo::root_only`]).
@@ -293,28 +320,46 @@ impl ShareHost for HostShares {
         info
     }
 
+    /// The xattrs written through the folder's descriptor (as `setfacl --set` and
+    /// `-d --set` would write them), never through a path a link could redirect.
     fn set_acl(&self, path: &str, plan: &AclPlan) -> Result<(), String> {
-        let spec = plan.spec();
-        for args in [vec!["--set", &spec, path], vec!["-d", "--set", &spec, path]] {
-            Cmd::new("setfacl")
-                .args(args)
-                .timeout(CMD_TIMEOUT)
-                .run_blocking()
-                .map_err(|e| format!("setfacl {path}: {e}"))?;
+        use nix::unistd::{Group, User};
+        let raw = crate::perm::acl_xattr(
+            plan,
+            &|n| User::from_name(n).ok().flatten().map(|u| u.uid.as_raw()),
+            &|n| Group::from_name(n).ok().flatten().map(|g| g.gid.as_raw()),
+        )
+        .map_err(|e| format!("ACL of {path}: {e}"))?;
+        let dir = open_dir_nofollow(path).map_err(|e| format!("ACL of {path}: {e}"))?;
+        for default in [false, true] {
+            crate::idremap::host_set_acl(dir.as_fd(), default, &raw)
+                .map_err(|e| format!("ACL of {path}: {e}"))?;
         }
         Ok(())
     }
 
+    /// Read in process (no `getfacl` per share), through the folder's descriptor.
     fn get_acl(&self, path: &str) -> Result<Option<BTreeSet<String>>, String> {
-        match Cmd::new("getfacl")
-            .args(["-c", "-p", "-E", path])
-            .timeout(CMD_TIMEOUT)
-            .run_blocking()
-        {
-            Ok(o) => Ok(Some(parse_getfacl(&o.stdout))),
-            Err(rynas_tasks::CmdError::Spawn(_)) => Ok(None),
-            Err(e) => Err(format!("getfacl {path}: {e}")),
+        use nix::unistd::{Gid, Group, Uid, User};
+        let err = |e: std::io::Error| format!("ACL of {path}: {e}");
+        let dir = std::fs::File::from(open_dir_nofollow(path).map_err(err)?);
+        let user = |id: u32| User::from_uid(Uid::from_raw(id)).ok().flatten().map(|u| u.name);
+        let group = |id: u32| Group::from_gid(Gid::from_raw(id)).ok().flatten().map(|g| g.name);
+        let unknown = || format!("ACL of {path}: not a POSIX ACL");
+        let mut lines = BTreeSet::new();
+        match crate::idremap::host_get_acl(dir.as_fd(), false).map_err(err)? {
+            Some(raw) => lines.extend(crate::perm::acl_lines(&raw, false, &user, &group).ok_or_else(unknown)?),
+            // no access ACL: getfacl shows the mode
+            None => lines.extend(crate::perm::mode_lines(dir.metadata().map_err(err)?.mode())),
         }
+        if let Some(raw) = crate::idremap::host_get_acl(dir.as_fd(), true).map_err(err)? {
+            lines.extend(crate::perm::acl_lines(&raw, true, &user, &group).ok_or_else(unknown)?);
+        }
+        Ok(Some(lines))
+    }
+
+    fn through_link(&self, path: &str) -> bool {
+        std::fs::canonicalize(path).is_ok_and(|c| c.as_os_str() != std::ffi::OsStr::new(path))
     }
 
     fn unit_started_ms(&self, unit: &str) -> Option<i64> {
@@ -580,6 +625,8 @@ pub struct MemorySharesState {
     pub size_log: Vec<String>,
     /// `ensure_dir` and `remove_empty_dir` calls: `mkdir <path>`, `rmdir <path>`.
     pub dir_log: Vec<String>,
+    /// Paths reached through a symbolic link ([`ShareHost::through_link`]).
+    pub links: Vec<String>,
 }
 
 impl MemoryShares {
@@ -650,12 +697,23 @@ impl ShareHost for MemoryShares {
         if s.fail_acl.iter().any(|p| p == path) {
             return Err(format!("setfacl {path}: Operation not supported"));
         }
+        if s.links.iter().any(|p| p == path) {
+            return Err(format!("ACL of {path}: a symbolic link or not a folder, not followed"));
+        }
         s.acls.insert(path.into(), plan.canonical());
         Ok(())
     }
 
     fn get_acl(&self, path: &str) -> Result<Option<BTreeSet<String>>, String> {
         Ok(self.state().acls.get(path).cloned())
+    }
+
+    fn through_link(&self, path: &str) -> bool {
+        let (listed, declared) = {
+            let s = self.state();
+            (s.links.iter().any(|l| l == path), s.paths.contains_key(path))
+        };
+        listed || (self.probe_host && !declared && HostShares.through_link(path))
     }
 
     fn unit_installed(&self, unit: &str) -> bool {
@@ -818,6 +876,72 @@ mod tests {
         assert_eq!(fs_name(0x9123683E), ("btrfs".into(), false));
         assert_eq!(fs_name(0x6969), ("nfs".into(), true));
         assert_eq!(fs_name(0x1234).0, "0x1234");
+    }
+
+    /// The ACL is written and read in process, as `setfacl --set`/`getfacl` would, and never
+    /// through a symbolic link in place of the folder or above it.
+    #[test]
+    fn acls_in_process_and_never_through_a_link() {
+        use nix::unistd::{Group, User, getgid, getuid};
+        let (Some(u), Some(g)) = (
+            User::from_uid(getuid()).ok().flatten(),
+            Group::from_gid(getgid()).ok().flatten(),
+        ) else {
+            eprintln!("no name for this uid or gid: skipped");
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("share");
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.to_str().unwrap();
+        let plan = AclPlan {
+            entries: vec![
+                ('u', String::new(), "rwx".into()),
+                ('g', String::new(), "---".into()),
+                ('o', String::new(), "---".into()),
+                ('m', String::new(), "rwx".into()),
+                ('u', u.name.clone(), "r-x".into()),
+                ('g', g.name.clone(), "rwx".into()),
+            ],
+        };
+        let h = HostShares;
+        if let Err(e) = h.set_acl(p, &plan) {
+            eprintln!("no POSIX ACLs here ({e}): skipped");
+            return;
+        }
+        assert_eq!(h.get_acl(p).unwrap(), Some(plan.canonical()));
+        // the group bits of the mode are the mask now
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o770);
+        if let Ok(o) = std::process::Command::new("getfacl").args(["-c", "-p", "-E"]).arg(&dir).output()
+            && o.status.success()
+        {
+            assert_eq!(crate::perm::parse_getfacl(&String::from_utf8_lossy(&o.stdout)), plan.canonical());
+        }
+        // a folder without an ACL reads as its mode, like getfacl shows it
+        let plain = d.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::set_permissions(&plain, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o750)).unwrap();
+        let have = h.get_acl(plain.to_str().unwrap()).unwrap().unwrap();
+        let want: BTreeSet<String> = ["user::rwx", "group::r-x", "other::---"].map(String::from).into_iter().collect();
+        assert_eq!(have, want);
+
+        // a link in place of the folder, or above it: refused, its target untouched
+        let target = d.path().join("target");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for via in [link.clone(), link.join("sub")] {
+            let v = via.to_str().unwrap();
+            assert!(h.through_link(v), "{v}");
+            let e = h.set_acl(v, &plan).unwrap_err();
+            assert!(e.contains("symbolic link"), "{e}");
+        }
+        for t in [target.clone(), target.join("sub")] {
+            let have = h.get_acl(t.to_str().unwrap()).unwrap().unwrap();
+            assert!(!have.iter().any(|l| l.starts_with("default:") || l.contains(&u.name)), "{have:?}");
+        }
+        assert!(!h.through_link(p));
+        assert!(!h.through_link(d.path().join("missing").to_str().unwrap()));
     }
 
     #[test]

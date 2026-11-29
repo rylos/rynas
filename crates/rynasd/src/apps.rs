@@ -539,6 +539,81 @@ pub(crate) struct OnDisk {
     pub(crate) env: String,
 }
 
+/// Every stack of the stacks folder whose compose file has an `x-rynas` block
+/// ([`AppsSvc::on_disk`]). Blocking.
+fn stacks_on_disk(docker: &DockerSvc) -> Vec<OnDisk> {
+    let Some(l) = docker.layout() else {
+        return Vec::new();
+    };
+    let fs = docker.fs(None);
+    docker
+        .folders()
+        .0
+        .into_iter()
+        .filter_map(|stack| {
+            let f = fs.read_files(&l, &stack).ok()?;
+            let meta = rynas_apps::render::installed_meta(&f.compose).ok()??;
+            Some(OnDisk {
+                stack,
+                meta,
+                compose: f.compose,
+                env: f.env,
+            })
+        })
+        .collect()
+}
+
+/// One installed app stack ([`AppsSvc::one_on_disk`]). Blocking.
+fn stack_on_disk(docker: &DockerSvc, stack: &str) -> Res<(Layout, OnDisk)> {
+    rynas_docker::stacks::check_name(stack)?;
+    let l = docker
+        .layout()
+        .ok_or_else(|| Error::not_found(format!("no app stack {stack}")))?;
+    let f = docker
+        .fs(None)
+        .read_files(&l, stack)
+        .map_err(|_| Error::not_found(format!("no app stack {stack}")))?;
+    match rynas_apps::render::installed_meta(&f.compose) {
+        Ok(Some(meta)) => Ok((
+            l,
+            OnDisk {
+                stack: stack.into(),
+                meta,
+                compose: f.compose,
+                env: f.env,
+            },
+        )),
+        _ => Err(Error::not_found(format!(
+            "stack {stack} is not an app of the catalog (no x-rynas block)"
+        ))),
+    }
+}
+
+/// What an installed app's row reads from the disk besides its files
+/// ([`AppsSvc::installed_one`]).
+pub(crate) struct RowFacts {
+    /// The stack folder is a subvolume (snapshots before updates).
+    snapshots: bool,
+    /// The share permissions its installs and share set changes added.
+    grants: Vec<rynas_api_types::apps::AppAddedGrant>,
+}
+
+/// [`RowFacts`] of a stack. Blocking.
+fn row_facts(docker: &DockerSvc, l: Option<&Layout>, stack: &str) -> RowFacts {
+    RowFacts {
+        snapshots: l.is_some_and(|l| snapshots::supported(&docker.root, l, stack)),
+        grants: read_made(docker, stack).grants,
+    }
+}
+
+/// The RAM gate of an entry on a host with `mem_mb` MiB of RAM (`None`: unknown).
+fn ram_gate(app: &CatalogApp, mem_mb: Option<u64>) -> RamGate {
+    match mem_mb {
+        Some(mb) => conv(&rynas_apps::plan::ram_gate(&app.manifest, mb)),
+        None => RamGate::Unknown,
+    }
+}
+
 /// What an install needs after the plan accepted it.
 struct Prepared {
     plan: AppInstallPlan,
@@ -638,60 +713,27 @@ impl AppsSvc {
     }
 
     fn ram(&self, app: &CatalogApp) -> RamGate {
-        match self.mem_mb() {
-            Some(mb) => conv(&rynas_apps::plan::ram_gate(&app.manifest, mb)),
-            None => RamGate::Unknown,
-        }
+        ram_gate(app, self.mem_mb())
     }
 
-    /// Every stack of the stacks folder whose compose file has an `x-rynas` block.
+    /// Every stack of the stacks folder whose compose file has an `x-rynas` block. Blocking:
+    /// handlers take [`AppsSvc::on_disk_off`].
     pub(crate) fn on_disk(&self) -> Vec<OnDisk> {
-        let Some(l) = self.docker.layout() else {
-            return Vec::new();
-        };
-        let fs = self.docker.fs(None);
-        self.docker
-            .folders()
-            .0
-            .into_iter()
-            .filter_map(|stack| {
-                let f = fs.read_files(&l, &stack).ok()?;
-                let meta = rynas_apps::render::installed_meta(&f.compose).ok()??;
-                Some(OnDisk {
-                    stack,
-                    meta,
-                    compose: f.compose,
-                    env: f.env,
-                })
-            })
-            .collect()
+        stacks_on_disk(&self.docker)
+    }
+
+    /// [`AppsSvc::on_disk`] on the blocking pool: it reads every stack's files on the data
+    /// volume, which must not hold up the daemon's only event-loop thread (a disk in standby
+    /// takes seconds to spin up).
+    pub(crate) async fn on_disk_off(&self) -> Vec<OnDisk> {
+        let d = self.docker.clone();
+        tokio::task::spawn_blocking(move || stacks_on_disk(&d))
+            .await
+            .unwrap_or_default()
     }
 
     pub(crate) fn one_on_disk(&self, stack: &str) -> Res<(Layout, OnDisk)> {
-        rynas_docker::stacks::check_name(stack)?;
-        let l = self
-            .docker
-            .layout()
-            .ok_or_else(|| Error::not_found(format!("no app stack {stack}")))?;
-        let f = self
-            .docker
-            .fs(None)
-            .read_files(&l, stack)
-            .map_err(|_| Error::not_found(format!("no app stack {stack}")))?;
-        match rynas_apps::render::installed_meta(&f.compose) {
-            Ok(Some(meta)) => Ok((
-                l,
-                OnDisk {
-                    stack: stack.into(),
-                    meta,
-                    compose: f.compose,
-                    env: f.env,
-                },
-            )),
-            _ => Err(Error::not_found(format!(
-                "stack {stack} is not an app of the catalog (no x-rynas block)"
-            ))),
-        }
+        stack_on_disk(&self.docker, stack)
     }
 
     fn update_available(cat: &Catalog, d: &OnDisk) -> bool {
@@ -701,8 +743,8 @@ impl AppsSvc {
     }
 
     /// The card of an entry; `lang`: the language of its [`AppCard::texts`] (none: English
-    /// only).
-    fn card(&self, app: &CatalogApp, installed: &[&OnDisk], cat: &Catalog, lang: Option<&str>) -> AppCard {
+    /// only); `mem_mb`: the host's RAM ([`AppsSvc::mem_mb`], read once for all the cards).
+    fn card(&self, app: &CatalogApp, installed: &[&OnDisk], cat: &Catalog, lang: Option<&str>, mem_mb: Option<u64>) -> AppCard {
         let m = &app.manifest;
         let rynas = env!("CARGO_PKG_VERSION").parse::<Version>().ok();
         AppCard {
@@ -717,7 +759,7 @@ impl AppsSvc {
             ports: conv(&m.ports),
             ram_min_mb: m.resources.ram_min_mb,
             ram_recommended_mb: m.resources.ram_recommended_mb,
-            ram: self.ram(app),
+            ram: ram_gate(app, mem_mb),
             arch_ok: m.arch.iter().any(|a| conv::<String>(a) == host_arch()),
             rynas_ok: rynas.is_none_or(|v| v >= m.min_rynas),
             manager: m.manager,
@@ -737,7 +779,7 @@ impl AppsSvc {
         let installed_ram_mb = self.mem_mb();
         let docker_installed = self.docker.facts(false).await.installed;
         let stacks_dir = self.docker.layout().map(|l| l.stacks());
-        let disk = self.on_disk();
+        let disk = self.on_disk_off().await;
         let mut apps: Vec<AppCard> = cat
             .apps
             .values()
@@ -746,7 +788,7 @@ impl AppsSvc {
                     .iter()
                     .filter(|d| d.meta.app == a.manifest.id)
                     .collect();
-                self.card(a, &mine, &cat, lang)
+                self.card(a, &mine, &cat, lang, installed_ram_mb)
             })
             .collect();
         apps.sort_by_key(|a| a.name.to_lowercase());
@@ -768,11 +810,11 @@ impl AppsSvc {
         let app = cat
             .get(id)
             .ok_or_else(|| Error::not_found(format!("no app {id} in the catalog")))?;
-        let disk = self.on_disk();
+        let disk = self.on_disk_off().await;
         let mine: Vec<&OnDisk> = disk.iter().filter(|d| d.meta.app == id).collect();
         let m = &app.manifest;
         Ok(AppDetail {
-            card: self.card(app, &mine, &cat, lang),
+            card: self.card(app, &mine, &cat, lang, self.mem_mb()),
             description: app.description.clone(),
             homepage: m.homepage.clone(),
             source: m.source.clone(),
@@ -899,11 +941,14 @@ impl AppsSvc {
     }
 
     /// Host ports in use: published ports of containers and listening sockets. `false`
-    /// when the engine did not answer.
-    async fn used_ports(&self) -> (Vec<UsedPort>, bool) {
+    /// when the engine did not answer. Also the compose projects the containers belong to
+    /// (from the same listing).
+    async fn used_ports(&self) -> (Vec<UsedPort>, bool, BTreeSet<String>) {
         let mut used = listening_ports(self.host());
+        let mut projects = BTreeSet::new();
         let ok = match self.docker.containers().await {
             Ok(cs) => {
+                projects.extend(cs.iter().filter_map(|c| c.c.stack.clone()));
                 for c in &cs {
                     for p in &c.c.ports {
                         let proto = match p.protocol.as_str() {
@@ -938,7 +983,7 @@ impl AppsSvc {
         }
         used.sort();
         used.dedup();
-        (used, ok)
+        (used, ok, projects)
     }
 
     /// Checks an install request and renders it: the plan, and what the install needs.
@@ -1046,9 +1091,21 @@ impl AppsSvc {
                 Some(_) => {}
             }
         }
-        let (used, engine_ok) = self.used_ports().await;
+        let (used, engine_ok, projects) = self.used_ports().await;
         if docker_installed && !engine_ok {
             warnings.push(PlanWarning::EngineUnreachable);
+        }
+        // a compose project of that name outside the stacks folder (an adopted stack, another
+        // tool, a stack folder deleted by hand): the install's `compose -p <stack> up` would
+        // take its containers over for the app's services
+        if !errors.iter().any(|e| e.field == "stack")
+            && (self.docker.adopted_get(&stack).is_some() || projects.contains(&stack))
+        {
+            errors.push(err(
+                "stack",
+                FieldErrorKind::BadStack,
+                format!("a compose project named {stack} exists: choose another stack name"),
+            ));
         }
         let port_conflicts: Vec<PortConflict> =
             conv(&rynas_apps::plan::port_conflicts(m, &req.ports, &used));
@@ -1090,7 +1147,7 @@ impl AppsSvc {
                 purpose: p.purpose.clone(),
             })
             .collect();
-        let card = self.card(app, &[], &cat, None);
+        let card = self.card(app, &[], &cat, None, self.mem_mb());
         let share_set = match (&m.share_set, req.share_set.is_empty()) {
             (None, true) => Vec::new(),
             (None, false) => {
@@ -1249,21 +1306,35 @@ impl AppsSvc {
     /// The installed app stacks.
     pub async fn installed(&self) -> Vec<InstalledApp> {
         let (cat, _) = self.catalog().await;
-        let disk = self.on_disk();
-        let cs = self.docker.containers().await.ok();
         let l = self.docker.layout();
+        // the stacks' files and facts on the blocking pool, the engine meanwhile
+        let (d2, l2) = (self.docker.clone(), l.clone());
+        let disk = tokio::task::spawn_blocking(move || {
+            stacks_on_disk(&d2)
+                .into_iter()
+                .map(|d| {
+                    let f = row_facts(&d2, l2.as_ref(), &d.stack);
+                    (d, f)
+                })
+                .collect::<Vec<_>>()
+        });
+        let (disk, cs) = tokio::join!(disk, self.docker.containers());
+        let (disk, cs) = (disk.unwrap_or_default(), cs.ok());
         let mut v: Vec<InstalledApp> = disk
             .iter()
-            .map(|d| self.installed_one(&cat, d, cs.as_deref(), l.as_ref()))
+            .map(|(d, f)| self.installed_one(&cat, d, f, cs.as_deref(), l.as_ref()))
             .collect();
         v.sort_by(|a, b| a.stack.cmp(&b.stack));
         v
     }
 
+    /// The row of an installed app; `f`: what it reads from the disk ([`row_facts`], on the
+    /// blocking pool).
     fn installed_one(
         &self,
         cat: &Catalog,
         d: &OnDisk,
+        f: &RowFacts,
         cs: Option<&[model::Seen]>,
         l: Option<&Layout>,
     ) -> InstalledApp {
@@ -1313,7 +1384,7 @@ impl AppsSvc {
             web_https,
             bind: env.get("RYNAS_BIND").cloned(),
             web_url: self.web.get().and_then(|w| w.stack_url(&d.stack)),
-            snapshots: l.is_some_and(|l| snapshots::supported(&self.docker.root, l, &d.stack)),
+            snapshots: f.snapshots,
             run_as: env.get(rynas_apps::manifest::RUN_AS_ENV).filter(|u| !u.is_empty()).cloned(),
             share_set: entry
                 .and_then(|a| a.manifest.share_set.as_ref())
@@ -1327,55 +1398,69 @@ impl AppsSvc {
                     follow: i.follow,
                 })
                 .collect(),
-            added_grants: read_made(&self.docker, &d.stack).grants,
+            added_grants: f.grants.clone(),
             user_photos: entry.is_some_and(|a| a.manifest.user_photos.is_some()),
         }
     }
 
     async fn update_plan(&self, stack: &str) -> Res<(Arc<Catalog>, Layout, OnDisk, AppUpdatePlan)> {
         let (cat, _) = self.catalog().await;
-        let (l, d) = self.one_on_disk(stack)?;
-        let app = cat.get(&d.meta.app).ok_or_else(|| {
-            Error::not_found(format!(
-                "the app {} of stack {stack} is no longer in the catalog",
-                d.meta.app
-            ))
-        })?;
-        let p = rynas_apps::plan::update_plan(app, &d.compose, &d.env).map_err(render_err)?;
-        let plan = AppUpdatePlan {
-            stack: stack.into(),
-            app: p.app,
-            from_version: p.from_version.to_string(),
-            to_version: p.to_version.to_string(),
-            from_app_version: p.from_app_version,
-            to_app_version: p.to_app_version,
-            up_to_date: p.up_to_date,
-            downgrade: p.downgrade,
-            migrations: p.migrations.iter().map(|v| v.to_string()).collect(),
-            notes: app
-                .migrations
-                .iter()
-                .filter(|m| p.migrations.contains(&m.to))
-                .map(|m| m.description.trim().to_string())
-                .filter(|d| !d.is_empty())
-                .collect(),
-            image_changes: p
-                .image_changes
-                .iter()
-                .map(|c| ImageChange {
-                    service: c.service.clone(),
-                    kind: conv::<Option<ImageChangeKind>>(&c.kind)
-                        .unwrap_or(ImageChangeKind::Digest),
-                    from: c.from.as_ref().map(|i| i.to_string()),
-                    to: c.to.as_ref().map(|i| i.to_string()),
-                })
-                .collect(),
-            missing_values: p.missing_values,
-            changelog_url: p.changelog_url,
-            snapshot: snapshots::supported(&self.docker.root, &l, stack),
-        };
+        // the stack's files and the subvolume check read the data volume: off the event loop
+        let (d2, n2) = (self.docker.clone(), stack.to_string());
+        let (l, d, snapshot) = tokio::task::spawn_blocking(move || {
+            let (l, d) = stack_on_disk(&d2, &n2)?;
+            let snapshot = snapshots::supported(&d2.root, &l, &n2);
+            Ok::<_, Error>((l, d, snapshot))
+        })
+        .await
+        .map_err(Error::internal)??;
+        let plan = update_plan_of(&cat, stack, &d, snapshot)?;
         Ok((cat, l, d, plan))
     }
+}
+
+/// The update plan of an installed app stack read from disk (`d`) against the catalogue;
+/// `snapshot`: its folder is a subvolume.
+fn update_plan_of(cat: &Catalog, stack: &str, d: &OnDisk, snapshot: bool) -> Res<AppUpdatePlan> {
+    let app = cat.get(&d.meta.app).ok_or_else(|| {
+        Error::not_found(format!(
+            "the app {} of stack {stack} is no longer in the catalog",
+            d.meta.app
+        ))
+    })?;
+    let p = rynas_apps::plan::update_plan(app, &d.compose, &d.env).map_err(render_err)?;
+    Ok(AppUpdatePlan {
+        stack: stack.into(),
+        app: p.app,
+        from_version: p.from_version.to_string(),
+        to_version: p.to_version.to_string(),
+        from_app_version: p.from_app_version,
+        to_app_version: p.to_app_version,
+        up_to_date: p.up_to_date,
+        downgrade: p.downgrade,
+        migrations: p.migrations.iter().map(|v| v.to_string()).collect(),
+        notes: app
+            .migrations
+            .iter()
+            .filter(|m| p.migrations.contains(&m.to))
+            .map(|m| m.description.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect(),
+        image_changes: p
+            .image_changes
+            .iter()
+            .map(|c| ImageChange {
+                service: c.service.clone(),
+                kind: conv::<Option<ImageChangeKind>>(&c.kind)
+                    .unwrap_or(ImageChangeKind::Digest),
+                from: c.from.as_ref().map(|i| i.to_string()),
+                to: c.to.as_ref().map(|i| i.to_string()),
+            })
+            .collect(),
+        missing_values: p.missing_values,
+        changelog_url: p.changelog_url,
+        snapshot,
+    })
 }
 
 /// The web access route of an app from its `[web]` block and the chosen host ports.
@@ -2015,6 +2100,25 @@ pub(crate) async fn write_stack(
     .await
 }
 
+/// How an app update that did not succeed ended ([`update_with_outcome`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateFailure {
+    /// The previous version runs again: the folder rolled back to the snapshot taken first,
+    /// or the previous files written back and started.
+    RolledBack(String),
+    /// The update stopped before changing anything (the snapshot failed), or putting the
+    /// previous version back failed too.
+    Failed(String),
+}
+
+impl From<UpdateFailure> for String {
+    fn from(f: UpdateFailure) -> String {
+        match f {
+            UpdateFailure::RolledBack(m) | UpdateFailure::Failed(m) => m,
+        }
+    }
+}
+
 /// Runs an app update; `Ok` carries the snapshot taken first (the automatic update rolls
 /// back to it when the new version is not healthy).
 pub(crate) async fn update_task(
@@ -2022,12 +2126,24 @@ pub(crate) async fn update_task(
     ctx: &TaskCtx,
     j: UpdateJob,
 ) -> Result<Option<String>, String> {
+    update_with_outcome(s, ctx, j).await.map_err(String::from)
+}
+
+/// [`update_task`] with how a failure ended, for a caller that reports it (the automatic
+/// update: rolled back or failed), never read from the error's text.
+pub(crate) async fn update_with_outcome(
+    s: &Arc<DockerSvc>,
+    ctx: &TaskCtx,
+    j: UpdateJob,
+) -> Result<Option<String>, UpdateFailure> {
     ctx.log(&format!(
         "updating stack {} from {} to {}",
         j.stack, j.from, j.to
     ));
     let snap = if j.snapshot {
-        pre_snapshot(s, ctx, &j.stack, &j.layout, "update", j.stop_first).await?
+        pre_snapshot(s, ctx, &j.stack, &j.layout, "update", j.stop_first)
+            .await
+            .map_err(UpdateFailure::Failed)?
     } else {
         None
     };
@@ -2063,10 +2179,10 @@ pub(crate) async fn update_task(
                 sn.id
             ));
             match do_rollback(s, ctx, &j.stack, &j.layout, &sn.id).await {
-                Ok(()) => Err(format!("update failed and was rolled back: {e}")),
-                Err(e2) => Err(format!(
+                Ok(()) => Err(UpdateFailure::RolledBack(format!("update failed and was rolled back: {e}"))),
+                Err(e2) => Err(UpdateFailure::Failed(format!(
                     "update failed ({e}) and the rollback failed too: {e2}"
-                )),
+                ))),
             }
         }
         (Err(e), None) => {
@@ -2079,12 +2195,12 @@ pub(crate) async fn update_task(
             }
             .await;
             match back {
-                Ok(()) => Err(format!(
+                Ok(()) => Err(UpdateFailure::RolledBack(format!(
                     "update failed and the previous files were restored: {e}"
-                )),
-                Err(e2) => Err(format!(
+                ))),
+                Err(e2) => Err(UpdateFailure::Failed(format!(
                     "update failed ({e}) and restoring the previous files failed too: {e2}"
-                )),
+                ))),
             }
         }
     }
@@ -2123,7 +2239,16 @@ async fn detail_get(
     Ok(Json(a.detail(&id, q.lang.as_deref()).await?))
 }
 
-/// An image file of an entry: bounded, typed by extension, cached by entity tag.
+/// [`image`] on the blocking pool: a grid of cards asks for dozens of icons at once, and
+/// their reads must not run on the daemon's only event-loop thread.
+async fn image_off(path: PathBuf, max: u64, hd: &HeaderMap) -> Res<Response> {
+    let hd = hd.clone();
+    tokio::task::spawn_blocking(move || image(&path, max, &hd))
+        .await
+        .map_err(Error::internal)?
+}
+
+/// An image file of an entry: bounded, typed by extension, cached by entity tag. Blocking.
 fn image(path: &Path, max: u64, hd: &HeaderMap) -> Res<Response> {
     let ct = match path.extension().and_then(|e| e.to_str()) {
         Some("svg") => "image/svg+xml",
@@ -2187,7 +2312,7 @@ async fn icon_get(
     let app = cat
         .get(&id)
         .ok_or_else(|| Error::not_found(format!("no app {id} in the catalog")))?;
-    image(&app.icon, MAX_ICON, &hd)
+    image_off(app.icon.clone(), MAX_ICON, &hd).await
 }
 
 async fn screenshot_get(
@@ -2207,7 +2332,7 @@ async fn screenshot_get(
         .iter()
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(file.as_str()))
         .ok_or_else(|| Error::not_found("no such screenshot"))?;
-    image(path, MAX_SCREENSHOT, &hd)
+    image_off(path.clone(), MAX_SCREENSHOT, &hd).await
 }
 
 fn install_request(body: &axum::body::Bytes) -> Res<AppInstallRequest> {
@@ -2384,12 +2509,21 @@ async fn installed_one_get(
     let a = asvc(&st)?;
     admin(&a, &hd)?;
     let (cat, _) = a.catalog().await;
-    let (l, d) = a.one_on_disk(&stack)?;
+    // the stack's files, its facts and its snapshot listing on the blocking pool
+    let d2 = a.docker.clone();
+    let (l, d, f, snaps) = tokio::task::spawn_blocking(move || {
+        let (l, d) = stack_on_disk(&d2, &stack)?;
+        let f = row_facts(&d2, Some(&l), &stack);
+        let snaps = snapshots::list(&d2.root, &l, &stack);
+        Ok::<_, Error>((l, d, f, snaps))
+    })
+    .await
+    .map_err(Error::internal)??;
     let cs = a.docker.containers().await.ok();
-    let app = a.installed_one(&cat, &d, cs.as_deref(), Some(&l));
+    let app = a.installed_one(&cat, &d, &f, cs.as_deref(), Some(&l));
     Ok(Json(InstalledAppDetail {
         app,
-        snapshots: snapshots::list(&a.docker.root, &l, &stack),
+        snapshots: snaps,
     }))
 }
 
@@ -2688,13 +2822,27 @@ impl AppsSvc {
     /// to judge them: the plan, the entry's `update_policy` and its main service.
     pub(crate) async fn auto_candidates(&self) -> Vec<AppCandidate> {
         let (cat, _) = self.catalog().await;
+        // every stack read once, with its subvolume check, on the blocking pool
+        let d2 = self.docker.clone();
+        let disk = tokio::task::spawn_blocking(move || {
+            let l = d2.layout();
+            stacks_on_disk(&d2)
+                .into_iter()
+                .map(|d| {
+                    let snapshot = l.as_ref().is_some_and(|l| snapshots::supported(&d2.root, l, &d.stack));
+                    (d, snapshot)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         let mut out = Vec::new();
-        for d in self.on_disk() {
+        for (d, snapshot) in disk {
             let Some(app) = cat.get(&d.meta.app) else {
                 continue;
             };
             let (policy, main_service) = (app.manifest.update_policy, app.manifest.main_service.clone());
-            let Ok(p) = self.update_plan(&d.stack).await.map(|r| r.3) else {
+            let Ok(p) = update_plan_of(&cat, &d.stack, &d, snapshot) else {
                 continue;
             };
             if p.up_to_date || p.downgrade {
@@ -2732,8 +2880,16 @@ async fn rollback_post(
     if rynas_docker::parse_stamp(&req.snapshot).is_none() {
         return Err(Error::invalid("snapshot", "not a snapshot id"));
     }
-    let (l, _) = a.one_on_disk(&stack)?;
-    if snapshots::get(&a.docker.root, &l, &stack, &req.snapshot).is_none() {
+    // the stack's files and its snapshot listing on the blocking pool, off the event loop
+    let (d2, n2, i2) = (a.docker.clone(), stack.clone(), req.snapshot.clone());
+    let (l, found) = tokio::task::spawn_blocking(move || {
+        let (l, _) = stack_on_disk(&d2, &n2)?;
+        let found = snapshots::get(&d2.root, &l, &n2, &i2).is_some();
+        Ok::<_, Error>((l, found))
+    })
+    .await
+    .map_err(Error::internal)??;
+    if !found {
         return Err(Error::not_found(format!(
             "no snapshot {} of {stack}",
             req.snapshot

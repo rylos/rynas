@@ -13,7 +13,10 @@
 //!   (format 1, read at most every 6 hours, a refresh at most once a minute) adds the dates,
 //!   the change logs, the publisher's own changes and the CVEs, and the older newer kernels
 //!   (how far behind the machine is). Without a feed a kernel's date is when rynas first saw
-//!   it (state file `kernel-updates.json`).
+//!   it (state file `kernel-updates.json`). What apt and dpkg answer is kept while apt's state
+//!   does not change ([`KernelApt`]), and a feed older than 6 hours is answered at once while
+//!   a fresh one is read behind it: a page load neither parses dpkg's status file again nor
+//!   waits on the publisher's server; `?refresh=1` reads everything anew.
 //! - **Install** (`POST …/install {version}`, task `updates.kernel`): the version the page
 //!   showed must still be apt's candidate; the series' installed metapackages are let go,
 //!   installed (`apt-get install`, nothing may be removed) and held again; then the module's
@@ -35,6 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::rejection::JsonRejection;
@@ -61,7 +65,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ops::{Error, Res, user};
 use crate::services::stage;
-use crate::updates::{SVC, UpdState, Updates, apt};
+use crate::updates::{SVC, Stamp, UpdState, Updates, apt};
 
 const APT_CACHE: &str = "/usr/bin/apt-cache";
 const FEED_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -82,6 +86,53 @@ pub struct FeedCache {
     read_ms: u64,
     feed: Option<KernelFeed>,
     error: Option<String>,
+}
+
+/// The feed last read, shared with its background refresh ([`Updates::read_feed`]).
+#[derive(Default)]
+pub struct FeedStore {
+    last: std::sync::Mutex<Option<FeedCache>>,
+    /// A background refresh is under way: one at a time.
+    fetching: AtomicBool,
+    /// Held by a read a request waits for (the first one, a refresh asked for).
+    reading: tokio::sync::Mutex<()>,
+}
+
+impl FeedStore {
+    fn last(&self) -> Option<FeedCache> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads the feed and keeps it; a failed read keeps the last good feed with the error.
+    async fn fetch(&self, url: &str, dry: bool) -> FeedCache {
+        let got = if dry { parse_feed(DRY_FEED) } else { fetch_feed(url).await };
+        let mut g = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let c = match got {
+            Ok(f) => FeedCache { at: Instant::now(), read_ms: now_ms(), feed: Some(f), error: None },
+            Err(e) => {
+                tracing::warn!("kernel feed: {e}");
+                FeedCache { at: Instant::now(), read_ms: now_ms(), feed: g.as_ref().and_then(|c| c.feed.clone()), error: Some(e) }
+            }
+        };
+        *g = Some(c.clone());
+        c
+    }
+}
+
+/// apt's and dpkg's answers about the kernel metapackages, kept while apt's state is the
+/// same ([`Stamp`]: dpkg's status file, which `apt-mark` changes too, apt's cache and lists,
+/// the end of an update task). The kernel card and every updates status answer then neither
+/// parse dpkg's status file again nor run apt-cache; a refresh and the kernel tasks read
+/// anew. Not used on a dry system (its fixtures follow the policy, which no stamp sees).
+#[derive(Default)]
+pub struct KernelApt {
+    stamp: Option<Stamp>,
+    metas: Option<Vec<Installed>>,
+    /// The newest kernel installed per image metapackage: (package version, release).
+    newest: BTreeMap<String, (String, Option<String>)>,
+    /// apt's candidate per image metapackage; only found ones (a failed apt-cache run is
+    /// tried again at the next answer).
+    candidate: BTreeMap<String, (String, Option<String>)>,
 }
 
 /// What rynas remembers between runs.
@@ -251,12 +302,72 @@ impl Updates {
             .unwrap_or(fallback)
     }
 
-    /// Metapackages held now by the policy (none in mode `system`).
+    /// Metapackages held now by the policy (none in mode `system`). Read at every updates
+    /// status answer: dpkg's status file is parsed only when apt's state changed.
     pub(crate) async fn kernel_held(&self) -> Vec<String> {
         if !self.policy_now().await.holds() {
             return Vec::new();
         }
-        self.metas_now().await.into_iter().filter(|m| m.held).map(|m| m.name).collect()
+        let stamp = self.stamp().await;
+        self.metas_at(&stamp, false).await.into_iter().filter(|m| m.held).map(|m| m.name).collect()
+    }
+
+    /// A [`KernelApt`] answer read while apt's state was `stamp` (never on a dry system).
+    fn kapt_get<T>(&self, stamp: &Stamp, f: impl FnOnce(&KernelApt) -> Option<T>) -> Option<T> {
+        if self.dry {
+            return None;
+        }
+        let c = self.kapt.lock().unwrap_or_else(|e| e.into_inner());
+        if c.stamp.as_ref() == Some(stamp) { f(&c) } else { None }
+    }
+
+    /// Keeps an answer read under `stamp`, taken before the read: a change of apt's state
+    /// during it makes the next answer read again.
+    fn kapt_put(&self, stamp: &Stamp, f: impl FnOnce(&mut KernelApt)) {
+        if self.dry {
+            return;
+        }
+        let mut c = self.kapt.lock().unwrap_or_else(|e| e.into_inner());
+        if c.stamp.as_ref() != Some(stamp) {
+            *c = KernelApt { stamp: Some(stamp.clone()), ..Default::default() };
+        }
+        f(&mut c);
+    }
+
+    /// [`Self::metas_now`], kept under `stamp` (`fresh`: read again).
+    async fn metas_at(&self, stamp: &Stamp, fresh: bool) -> Vec<Installed> {
+        if !fresh && let Some(m) = self.kapt_get(stamp, |c| c.metas.clone()) {
+            return m;
+        }
+        let m = self.metas_now().await;
+        self.kapt_put(stamp, |c| c.metas = Some(m.clone()));
+        m
+    }
+
+    /// [`Self::newest_kernel`], kept under `stamp` (`fresh`: read again).
+    async fn newest_at(&self, stamp: &Stamp, meta: &Installed, fresh: bool) -> (String, Option<String>) {
+        if !fresh && let Some(n) = self.kapt_get(stamp, |c| c.newest.get(&meta.name).cloned()) {
+            return n;
+        }
+        let n = self.newest_kernel(meta).await;
+        self.kapt_put(stamp, |c| {
+            c.newest.insert(meta.name.clone(), n.clone());
+        });
+        n
+    }
+
+    /// [`Self::candidate`], kept under `stamp` when found (`fresh`: read again).
+    async fn candidate_at(&self, stamp: &Stamp, meta: &str, fresh: bool) -> Option<(String, Option<String>)> {
+        if !fresh && let Some(c) = self.kapt_get(stamp, |k| k.candidate.get(meta).cloned()) {
+            return Some(c);
+        }
+        let c = self.candidate(meta).await;
+        if let Some(v) = &c {
+            self.kapt_put(stamp, |k| {
+                k.candidate.insert(meta.to_string(), v.clone());
+            });
+        }
+        c
     }
 
     async fn apt_text(&self, args: &[&str]) -> Option<String> {
@@ -291,32 +402,44 @@ impl Updates {
         Some((version, depends_release(&stanza)))
     }
 
-    /// The feed: cached, read again after [`FEED_TTL`] or on a refresh (at most once a
-    /// minute). A failed read keeps the last good feed with the error.
+    /// The feed: read at once the first time and on a refresh (at most once a minute). After
+    /// [`FEED_TTL`] the feed at hand is answered at once and a fresh one is read behind it
+    /// (the next answer has it), so no page load waits on the publisher's server or on
+    /// another request's read. A failed read keeps the last good feed with the error.
     async fn read_feed(&self, refresh: bool) -> Option<FeedCache> {
         let url = self.channel.as_ref()?.feed_url()?;
-        let mut g = self.feed.lock().await;
+        let store = &self.feed;
         let max = if refresh { FEED_MIN_REFRESH } else { FEED_TTL };
-        if let Some(c) = g.as_ref().filter(|c| c.at.elapsed() < max) {
-            return Some(c.clone());
-        }
-        let got = if self.dry { parse_feed(DRY_FEED) } else { fetch_feed(url).await };
-        let prev = g.as_ref().and_then(|c| c.feed.clone());
-        let c = match got {
-            Ok(f) => FeedCache { at: Instant::now(), read_ms: now_ms(), feed: Some(f), error: None },
-            Err(e) => {
-                tracing::warn!("kernel feed: {e}");
-                FeedCache { at: Instant::now(), read_ms: now_ms(), feed: prev, error: Some(e) }
+        let last = store.last();
+        if let Some(c) = &last {
+            if c.at.elapsed() < max {
+                return last;
             }
-        };
-        *g = Some(c.clone());
-        Some(c)
+            if !refresh {
+                if !store.fetching.swap(true, Ordering::AcqRel) {
+                    let (store, dry) = (store.clone(), self.dry);
+                    tokio::spawn(async move {
+                        store.fetch(url, dry).await;
+                        store.fetching.store(false, Ordering::Release);
+                    });
+                }
+                return last;
+            }
+        }
+        let _g = store.reading.lock().await;
+        // read meanwhile by another request
+        if let Some(c) = store.last().filter(|c| c.at.elapsed() < FEED_MIN_REFRESH) {
+            return Some(c);
+        }
+        Some(store.fetch(url, self.dry).await)
     }
 
-    /// The kernels this machine can install.
+    /// The kernels this machine can install (`refresh`: apt, dpkg and the feed read anew).
     pub(crate) async fn channel_state(&self, refresh: bool) -> KernelChannelState {
         let policy = self.policy_now().await;
-        let metas = self.metas_now().await;
+        // apt's state before the reads: their answers are kept under it
+        let stamp = self.stamp().await;
+        let metas = self.metas_at(&stamp, refresh).await;
         let series = series_of(self, &metas);
         let cur = current(&series, &metas);
         let mut st = KernelChannelState {
@@ -333,7 +456,7 @@ impl Updates {
         let cs = &series[ci];
         // the newest kernel of the series, also one installed by name past the metapackage
         let installed = match metas.iter().find(|m| m.name == cs.image) {
-            Some(m) => Some(self.newest_kernel(m).await),
+            Some(m) => Some(self.newest_at(&stamp, m, refresh).await),
             None => None,
         };
         let iv = installed.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
@@ -360,7 +483,7 @@ impl Updates {
             st.feed_error = c.error.clone();
             st.feed_read_ms = Some(c.read_ms);
         }
-        let cand = self.candidate(&cs.image).await.filter(|(v, _)| compare_versions(v, &iv).is_gt());
+        let cand = self.candidate_at(&stamp, &cs.image, refresh).await.filter(|(v, _)| compare_versions(v, &iv).is_gt());
         let ks = self.kstate();
         // the feed's kernels of this series newer than the installed one
         let mut newer: Vec<KernelOffer> = feed
@@ -661,16 +784,21 @@ async fn fetch_feed(url: &str) -> Result<KernelFeed, String> {
         .user_agent(concat!("rynas/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
-    let r = client.get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| format!("{url}: {e}"))?;
+    let mut r = client.get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| format!("{url}: {e}"))?;
     if !r.status().is_success() {
         return Err(format!("{url}: HTTP {}", r.status().as_u16()));
     }
     if r.content_length().is_some_and(|l| l > FEED_LIMIT as u64) {
         return Err(format!("{url}: too large"));
     }
-    let body = r.bytes().await.map_err(|e| format!("{url}: {e}"))?;
-    if body.len() > FEED_LIMIT {
-        return Err(format!("{url}: too large"));
+    // read in pieces: a body without a length (or longer than it said) stops at the limit
+    // instead of being held whole first
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| format!("{url}: {e}"))? {
+        if body.len() + chunk.len() > FEED_LIMIT {
+            return Err(format!("{url}: too large"));
+        }
+        body.extend_from_slice(&chunk);
     }
     parse_feed(&String::from_utf8_lossy(&body))
 }
@@ -723,9 +851,10 @@ fn maintenance(u: &Updates, me: &str) -> Option<String> {
     ) {
         return Some(why);
     }
+    // every task, however many newer ones there are: a long backup started hours ago counts
     u.ops
         .tasks
-        .list(200)
+        .list(usize::MAX)
         .into_iter()
         .find(|t| {
             t.id != me
@@ -951,5 +1080,37 @@ mod tests {
     #[test]
     fn dry_feed_parses() {
         assert!(parse_feed(DRY_FEED).is_ok());
+    }
+
+    /// apt's and dpkg's kernel answers are kept under the stamp they were read with, and
+    /// dropped as soon as apt's state changes (here: an update task ended).
+    #[tokio::test]
+    async fn kernel_answers_are_kept_while_apt_state_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(
+            rynas_config::Config::open(
+                rynas_config::ConfigOptions::new(dir.path().join("state"), dir.path()),
+                Arc::new(rynas_config::MemorySystem::new("nas")),
+                vec![],
+            )
+            .unwrap(),
+        );
+        let tasks = rynas_tasks::TaskManager::new(dir.path().join("tasks"), "nas", rynas_tasks::TaskConfig::default()).unwrap();
+        let ops = Arc::new(crate::ops::Ops::new(cfg, tasks));
+        // not dry: a dry system keeps nothing
+        let u = Updates::new(ops, Arc::new(rynas_notify::MemoryNotifier::default()), false, dir.path().into());
+        let s1 = u.stamp().await;
+        u.kapt_put(&s1, |c| c.metas = Some(vec![meta("linux-image-amd64")]));
+        assert_eq!(u.kapt_get(&s1, |c| c.metas.clone()), Some(vec![meta("linux-image-amd64")]));
+        u.task_done();
+        let s2 = u.stamp().await;
+        assert_eq!(u.kapt_get(&s2, |c| c.metas.clone()), None);
+        // an answer of the new state replaces the old ones
+        u.kapt_put(&s2, |c| {
+            c.candidate.insert("linux-image-amd64".into(), ("6.12.57-1".into(), None));
+        });
+        assert_eq!(u.kapt_get(&s2, |c| c.metas.clone()), None);
+        assert_eq!(u.kapt_get(&s2, |c| c.candidate.get("linux-image-amd64").cloned()), Some(("6.12.57-1".to_string(), None)));
+        assert_eq!(u.kapt_get(&s1, |c| c.candidate.get("linux-image-amd64").cloned()), None);
     }
 }

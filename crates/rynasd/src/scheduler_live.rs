@@ -14,7 +14,10 @@
 //!   or 150 ms, whichever comes first);
 //! - `end` ([`LiveEnd`]): the unit stopped (after the last entries journald still had), or
 //!   nothing was running (`ran: false`); the stream closes;
-//! - `failed` (`{"message"}`): journalctl could not run or stopped early; the stream closes.
+//! - `failed` (`{"code", "message"}`): the unit's state could not be read, or journalctl
+//!   could not run or stopped early; the stream closes. `code` ([`FAILED_STATE_UNREADABLE`],
+//!   [`FAILED_JOURNAL_UNAVAILABLE`], [`FAILED_JOURNAL_STOPPED`]) is for the interface to
+//!   translate, `message` is the technical detail (English).
 //!
 //! Comments every [`KEEPALIVE`] keep proxies from closing an idle stream and make a client
 //! that went away show up (the write fails, the body is dropped). One task per stream owns
@@ -151,8 +154,16 @@ fn json_event(name: &str, v: &impl serde::Serialize) -> Event {
         .data(serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
 }
 
-fn failed_event(msg: &str) -> Event {
-    json_event(live_event::FAILED, &serde_json::json!({ "message": msg }))
+/// `failed` codes (the interface says them in its language; `message` is the technical
+/// detail, in English): the unit's state could not be read …
+pub const FAILED_STATE_UNREADABLE: &str = "state_unreadable";
+/// … `journalctl` could not be started …
+pub const FAILED_JOURNAL_UNAVAILABLE: &str = "journal_unavailable";
+/// … or it stopped while the run went on.
+pub const FAILED_JOURNAL_STOPPED: &str = "journal_stopped";
+
+fn failed_event(code: &str, msg: &str) -> Event {
+    json_event(live_event::FAILED, &serde_json::json!({ "code": code, "message": msg }))
 }
 
 /// The response of `GET .../live`: follows the current run of `unit`, or ends at once
@@ -173,7 +184,7 @@ pub async fn stream(
         }
         Err(e) => {
             tracing::warn!("live output of {unit}: {e}");
-            let _ = tx.try_send(failed_event(&e));
+            let _ = tx.try_send(failed_event(FAILED_STATE_UNREADABLE, &e));
             drop(slot);
         }
     }
@@ -300,7 +311,7 @@ async fn pump(
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("live output of {unit}: {e}");
-            let _ = tx.send(failed_event(&e)).await;
+            let _ = tx.send(failed_event(FAILED_JOURNAL_UNAVAILABLE, &e)).await;
             return;
         }
     };
@@ -343,7 +354,7 @@ async fn pump(
                         json_event(live_event::END, &LiveEnd { ran: true })
                     } else {
                         tracing::warn!("live output of {unit}: journalctl stopped early");
-                        failed_event("journalctl stopped")
+                        failed_event(FAILED_JOURNAL_STOPPED, "journalctl stopped")
                     };
                     let _ = tx.send(last).await;
                     return;

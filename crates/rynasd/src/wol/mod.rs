@@ -6,8 +6,9 @@
 //!   ([`rynas_config::Config::apply_update`], one revision per change), administrators only.
 //! - **Status** ([`probe`]): the linked PC agent's contact, a TCP port, ping, the neighbor
 //!   table; checked every 60 s, every 5 s while someone looked at the page in the last 30 s,
-//!   every second during a wake. Runtime state (status, last address, wake history) in
-//!   `<state>/wol/state.json`.
+//!   every second during a wake, never without devices. Runtime state (status, last address,
+//!   wake history) in `<state>/wol/state.json`, written when something changes (a device
+//!   that only keeps answering refreshes its timestamps there every 6 hours at most).
 //! - **Wake** = a task `wol.wake` ([`send`]): the magic packet on the chosen interfaces three
 //!   times a second apart, again after 30 s and 60 s while the device stays off, then the wait
 //!   for it. One running wake per device; a second request joins it.
@@ -77,6 +78,11 @@ pub const IP_TTL_MS: u64 = 7 * 86_400_000;
 const DNS_TTL: Duration = Duration::from_secs(60);
 /// Wake for backups: at least this long between two wakes of a device (besides once a day).
 pub const BACKUP_WAKE_GAP_MS: u64 = 30 * 60_000;
+/// A device that keeps answering refreshes its `answer_ms` (every 10 minutes) and
+/// `ip_seen_ms` (hourly) in memory; such refreshes alone reach `state.json` at most this
+/// often (any other change writes them too): a device always on never keeps the system disk
+/// awake, and the file stays well inside the 24 h and 7-day windows they are read against.
+const SOFT_WRITE_MS: u64 = 6 * 3_600_000;
 
 // ---------------------------------------------------------------------------------------------
 // validation
@@ -367,7 +373,8 @@ pub struct DevState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     /// When `ip` was last confirmed (the device answered there, or its agent or the
-    /// neighbor table said so); forgotten after [`IP_TTL_MS`].
+    /// neighbor table said so); forgotten after [`IP_TTL_MS`]. Confirmed again hourly in
+    /// memory, in the file with another change or after [`SOFT_WRITE_MS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_seen_ms: Option<u64>,
     /// Newest first, at most [`HISTORY`].
@@ -379,9 +386,10 @@ pub struct DevState {
     /// A failed wake's notification is open.
     #[serde(default)]
     pub alert: bool,
-    /// When the device itself last answered a port or ping check (written at most every
-    /// 10 minutes): a device that usually answers and stops is off, whatever its agent's last
-    /// contact says ([`probe::decide`]).
+    /// When the device itself last answered a port or ping check (refreshed in memory at
+    /// most every 10 minutes, in the file with another change or after [`SOFT_WRITE_MS`]): a
+    /// device that usually answers and stops is off, whatever its agent's last contact says
+    /// ([`probe::decide`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_ms: Option<u64>,
 }
@@ -406,6 +414,31 @@ impl DevState {
     fn record(&mut self, w: WolWake) {
         self.history.insert(0, w);
         self.history.truncate(HISTORY);
+    }
+
+    /// One check's answer (`answered`: port or ping) and confirmed address. Returns whether
+    /// something changed that the file must get now (a first answer, a new address) and
+    /// whether timestamps were only refreshed (`answer_ms` every 10 minutes, `ip_seen_ms`
+    /// hourly: written later, [`SOFT_WRITE_MS`]).
+    fn observe(&mut self, answered: bool, ip: Option<String>, now: u64) -> (bool, bool) {
+        let (mut changed, mut refreshed) = (false, false);
+        if answered && self.answer_ms.is_none_or(|t| now.saturating_sub(t) > 600_000) {
+            // the first answer is news: the device usually answers from now on
+            changed |= self.answer_ms.is_none();
+            refreshed = true;
+            self.answer_ms = Some(now);
+        }
+        if let Some(ip) = ip {
+            if self.ip.as_deref() != Some(ip.as_str()) {
+                self.ip = Some(ip);
+                self.ip_seen_ms = Some(now);
+                changed = true;
+            } else if self.ip_seen_ms.is_none_or(|t| now.saturating_sub(t) > 3_600_000) {
+                self.ip_seen_ms = Some(now);
+                refreshed = true;
+            }
+        }
+        (changed, refreshed)
     }
 }
 
@@ -548,8 +581,11 @@ pub struct Wol {
     dns: Mutex<HashMap<String, (Instant, Option<Ipv4Addr>)>>,
     /// The last time someone read the overview (ms).
     watched_ms: AtomicU64,
+    /// Wakes the checks: the page opened, a wake ended.
     kick: tokio::sync::Notify,
     ifaces: Mutex<Option<(Instant, Arc<Vec<NasIface>>)>>,
+    /// When `state.json` was last written (ms; 0: not since the start).
+    written_ms: AtomicU64,
 }
 
 pub type WolState = Option<Arc<Wol>>;
@@ -585,6 +621,7 @@ impl Wol {
             watched_ms: AtomicU64::new(0),
             kick: tokio::sync::Notify::new(),
             ifaces: Mutex::new(None),
+            written_ms: AtomicU64::new(0),
         })
     }
 
@@ -650,8 +687,9 @@ impl Wol {
         if let Some(dir) = self.state_path.parent() {
             let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
         }
-        if let Err(e) = crate::tls::write_atomic(&self.state_path, &bytes, 0o600, None) {
-            tracing::warn!("wol: writing the state: {e}");
+        match crate::tls::write_atomic(&self.state_path, &bytes, 0o600, None) {
+            Ok(()) => self.written_ms.store(now_ms(), Ordering::Relaxed),
+            Err(e) => tracing::warn!("wol: writing the state: {e}"),
         }
     }
 
@@ -743,8 +781,11 @@ impl Wol {
             });
         }
         let waking: HashSet<String> = self.waking.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
+        let soft_due = now.saturating_sub(self.written_ms.load(Ordering::Relaxed)) >= SOFT_WRITE_MS;
         self.edit_state(|st| {
             let mut changed = false;
+            // only timestamps refreshed: written with the next change or after SOFT_WRITE_MS
+            let mut refreshed = false;
             for (id, (seen, ip, fresh)) in results {
                 if waking.contains(&id) {
                     continue;
@@ -752,48 +793,61 @@ impl Wol {
                 let (status, probe) = probe::decide(&seen);
                 let e = st.devices.entry(id).or_default();
                 changed |= e.set_status(status, probe, now);
-                if (seen.port || seen.ping) && e.answer_ms.is_none_or(|t| now.saturating_sub(t) > 600_000) {
-                    e.answer_ms = Some(now);
-                    changed = true;
-                }
                 // an address is remembered when it is confirmed: the neighbor table or the
-                // agent said so, or the device answered there (written again hourly)
-                let confirmed = fresh || seen.port || seen.ping;
-                if let Some(ip) = ip.filter(|_| confirmed).map(|i| i.to_string()) {
-                    let stale = e.ip_seen_ms.is_none_or(|t| now.saturating_sub(t) > 3_600_000);
-                    if e.ip.as_deref() != Some(ip.as_str()) || stale {
-                        e.ip = Some(ip);
-                        e.ip_seen_ms = Some(now);
-                        changed = true;
-                    }
-                }
+                // agent said so, or the device answered there
+                let answered = seen.port || seen.ping;
+                let ip = ip.filter(|_| fresh || answered).map(|i| i.to_string());
+                let (c, r) = e.observe(answered, ip, now);
+                changed |= c;
+                refreshed |= r;
             }
-            changed
+            changed || (refreshed && soft_due)
         });
     }
 
-    /// The background checks: every [`SLOW`], every [`FAST`] while watched.
+    /// The background checks: every [`SLOW`], every [`FAST`] while watched. Between them it
+    /// sleeps until the next device is due, and wakes early when the page opens or a wake
+    /// ends (a kick) or the devices change; without devices it only waits for one (a NAS at
+    /// rest does nothing).
     pub async fn probe_loop(self: Arc<Self>) {
         let mut last: HashMap<String, Instant> = HashMap::new();
+        let mut cfg = self.cfg.clone();
+        cfg.borrow_and_update();
+        let mut cfg_open = true;
         loop {
-            let _ = tokio::time::timeout(Duration::from_secs(1), self.kick.notified()).await;
             let watched = now_ms().saturating_sub(self.watched_ms.load(Ordering::Relaxed)) < WATCH_MS;
             let every = if watched { FAST } else { SLOW };
             let devices = self.devices();
             let waking: HashSet<String> = self.waking.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
             last.retain(|k, _| devices.iter().any(|d| &d.id == k));
             let due: Vec<WolDevice> = devices
-                .into_iter()
+                .iter()
                 .filter(|d| !waking.contains(&d.id) && last.get(&d.id).is_none_or(|t| t.elapsed() >= every))
+                .cloned()
                 .collect();
-            if due.is_empty() {
-                continue;
+            if !due.is_empty() {
+                for d in &due {
+                    last.insert(d.id.clone(), Instant::now());
+                }
+                let w = self.clone();
+                let _ = tokio::task::spawn_blocking(move || w.round(&due)).await;
             }
-            for d in &due {
-                last.insert(d.id.clone(), Instant::now());
+            // the next device due; one being woken is followed by its wake, whose end kicks
+            let next = devices
+                .iter()
+                .filter(|d| !waking.contains(&d.id))
+                .map(|d| last.get(&d.id).map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed())))
+                .min();
+            tokio::select! {
+                () = self.kick.notified() => {}
+                r = cfg.changed(), if cfg_open => match r {
+                    Ok(()) => {
+                        cfg.borrow_and_update();
+                    }
+                    Err(_) => cfg_open = false,
+                },
+                () = tokio::time::sleep(next.unwrap_or(SLOW)), if next.is_some() => {}
             }
-            let w = self.clone();
-            let _ = tokio::task::spawn_blocking(move || w.round(&due)).await;
         }
     }
 
@@ -1096,6 +1150,8 @@ impl Wol {
         let (w, d2) = (self.clone(), dev.clone());
         let _ = tokio::task::spawn_blocking(move || w.finish(&d2, wake, cancelled)).await;
         self.waking.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        // the checks follow the device again (they skipped it during the wake)
+        self.kick.notify_one();
         match end {
             _ if cancelled => Err("cancelled".into()),
             WolWakeEnd::Online | WolWakeEnd::AlreadyOn | WolWakeEnd::Unconfirmed => Ok(()),
@@ -1300,16 +1356,31 @@ impl Wol {
     }
 }
 
-/// Starts the background checks and wake for backups.
+/// Starts the background checks and wake for backups. A pass of wake for backups runs every
+/// minute while a device is linked to a PC agent; otherwise nothing can be due, and a pass
+/// runs only at the start and when the devices change (it closes the notification of a
+/// device whose link went away).
 pub fn spawn(w: Arc<Wol>) {
     tokio::spawn(w.clone().probe_loop());
     tokio::spawn(async move {
+        let mut cfg = w.cfg.clone();
+        cfg.borrow_and_update();
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
         loop {
-            tick.tick().await;
             let w2 = w.clone();
             let _ = tokio::task::spawn_blocking(move || w2.backup_pass()).await;
+            let linked = w.pc.is_some() && w.devices().iter().any(|d| d.pc_device.is_some());
+            if linked {
+                tick.tick().await;
+            } else {
+                if cfg.changed().await.is_err() {
+                    return;
+                }
+                cfg.borrow_and_update();
+                tick.reset();
+            }
         }
     });
 }
@@ -1505,6 +1576,23 @@ mod tests {
         assert_eq!(id.len(), 32);
         assert!(id.ends_with("-2") && valid_id(&id));
         assert!(!valid_id("Bad") && !valid_id("") && !valid_id(&"a".repeat(33)) && valid_id("a-1"));
+    }
+
+    #[test]
+    fn a_device_that_keeps_answering_is_written_seldom() {
+        let mut s = DevState::default();
+        let ip = || Some("192.0.2.30".to_string());
+        // the first answer and address: written now
+        assert_eq!(s.observe(true, ip(), 1_000), (true, true));
+        // within 10 minutes: nothing
+        assert_eq!(s.observe(true, ip(), 301_000), (false, false));
+        // later: refreshed in memory, written with the next change or after SOFT_WRITE_MS
+        assert_eq!(s.observe(true, ip(), 701_000), (false, true));
+        assert_eq!(s.answer_ms, Some(701_000));
+        // the same address an hour on: refreshed too; a new address is news
+        assert_eq!(s.observe(false, ip(), 3_701_000), (false, true));
+        assert_eq!(s.observe(false, Some("192.0.2.31".into()), 3_801_000), (true, false));
+        assert_eq!(s.ip.as_deref(), Some("192.0.2.31"));
     }
 
     #[test]

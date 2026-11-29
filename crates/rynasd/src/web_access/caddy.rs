@@ -476,6 +476,23 @@ impl Renderer for Caddy {
                 "terminal": true
             }));
         }
+        // an IPv6 literal with a port in Host (`[2001:db8::5]:8080`): `{http.request.host}`
+        // drops its brackets once a port is split off, which would make the URL invalid, so
+        // the brackets come from the Host header itself. Browsers leave the default port 80
+        // out of Host, where the placeholder keeps them.
+        if s.http_port != 80 {
+            http_routes.push(json!({
+                "match": [{"header_regexp": {"Host": {
+                    "name": "rynas_v6",
+                    "pattern": "^(\\[[0-9A-Fa-f:.]+\\])(:[0-9]+)?$"
+                }}}],
+                "handle": [redirect(format!(
+                    "https://{{http.regexp.rynas_v6.1}}:{}{{http.request.uri}}",
+                    input.emergency_port
+                ))],
+                "terminal": true
+            }));
+        }
         // any other name or a bare address: the interface's own HTTPS port
         http_routes.push(json!({
             "handle": [redirect(format!(

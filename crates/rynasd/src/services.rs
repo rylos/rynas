@@ -395,6 +395,19 @@ async fn user_put(
     u.name = name.clone();
     Ok(Json(
         blocking(&s, move |s| {
+            // your own account: never saved so that you could not sign in to rynas again
+            // (an account that may not sign in, or no longer an administrator)
+            if name == owner
+                && let Some(field) = self_lockout(&u, (rynas_tasks::now_ms() / 86_400_000) as i64, || {
+                    s.ops.admins.is_admin_besides(&owner, users::ADMIN_GROUP)
+                })
+            {
+                return Err(conflict(
+                    SELF_LOCKOUT,
+                    format!("this change to your own account would lock you out of rynas ({field})"),
+                )
+                .field(field));
+            }
             // a user of the system that rynas does not manage yet is adopted by saving it
             let acc = s.users.accounts();
             let sys = users::import_from(
@@ -437,6 +450,26 @@ async fn user_put(
         })
         .await?,
     ))
+}
+
+/// 409: a change to the signed-in user's own account that would lock them out of rynas
+/// (disabled, expired, no longer an administrator); the interface translates the code.
+const SELF_LOCKOUT: &str = "self_lockout";
+
+/// The field of `u`, the signed-in user's own account as it would be saved, that would keep
+/// them out of rynas: disabled, expired by `today` (days since the epoch, as the shadow file
+/// counts them: an account stops working on its expiry day), or out of the admin group while
+/// `admin_elsewhere` (asked only then) says no other group makes them an administrator.
+fn self_lockout(u: &LocalUser, today: i64, admin_elsewhere: impl FnOnce() -> bool) -> Option<&'static str> {
+    if u.disabled {
+        Some("disabled")
+    } else if u.expires.as_deref().and_then(rynas_services::validate::date_to_days).is_some_and(|d| d <= today) {
+        Some("expires")
+    } else if !u.admin && !admin_elsewhere() {
+        Some("admin")
+    } else {
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -955,6 +988,12 @@ fn check_principals(s: &Services, owner: &str, doc: &SharesConfig) -> Res<()> {
 }
 
 fn share_views(s: &Services, owner: &str) -> Res<Vec<ShareView>> {
+    share_views_of(s, owner, |_| true)
+}
+
+/// The views of the shares `want` picks (each one probes its folder: one share's answer
+/// probes only that one).
+fn share_views_of(s: &Services, owner: &str, want: impl Fn(&Share) -> bool) -> Res<Vec<ShareView>> {
     let (eff, cur, _): (SharesConfig, SharesConfig, _) = docs(&s.ops.config, owner, SHARES_KEY)?;
     let host = s.shares.host();
     // without the snapshots module (no key) there are no jobs
@@ -993,6 +1032,7 @@ fn share_views(s: &Services, owner: &str) -> Res<Vec<ShareView>> {
     let mut out: Vec<ShareView> = eff
         .shares
         .iter()
+        .filter(|sh| want(sh))
         .map(|sh| {
             view(
                 sh,
@@ -1003,7 +1043,7 @@ fn share_views(s: &Services, owner: &str) -> Res<Vec<ShareView>> {
     for sh in cur
         .shares
         .iter()
-        .filter(|sh| !eff.shares.iter().any(|x| x.name == sh.name))
+        .filter(|sh| want(sh) && !eff.shares.iter().any(|x| x.name == sh.name))
     {
         out.push(view(sh, Some(PendingOp::Delete)));
     }
@@ -1011,10 +1051,12 @@ fn share_views(s: &Services, owner: &str) -> Res<Vec<ShareView>> {
     Ok(out)
 }
 
+/// The view of share `name` (the answer after a save, an unlock or a lock): only its folder
+/// is probed, not every share's.
 fn share_view(s: &Services, owner: &str, name: &str) -> Res<ShareView> {
-    share_views(s, owner)?
+    share_views_of(s, owner, |sh| sh.name.eq_ignore_ascii_case(name))?
         .into_iter()
-        .find(|v| v.share.name.eq_ignore_ascii_case(name))
+        .next()
         .ok_or_else(|| not_found(format!("share {name}")))
 }
 
@@ -2003,6 +2045,22 @@ fn user_groups(s: &Services, owner: &str, name: &str) -> Res<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Your own account is never saved disabled, expired or without the admin role it alone
+    /// gives; the other group is asked only when the admin box is off.
+    #[test]
+    fn own_account_never_locks_you_out() {
+        let today = rynas_services::validate::date_to_days("2026-11-29").unwrap();
+        let me = LocalUser { name: "alice".into(), admin: true, ..Default::default() };
+        assert_eq!(self_lockout(&me, today, || panic!("not asked while admin")), None);
+        assert_eq!(self_lockout(&LocalUser { disabled: true, ..me.clone() }, today, || true), Some("disabled"));
+        for (d, out) in [("2026-11-29", Some("expires")), ("2026-01-01", Some("expires")), ("2026-11-30", None)] {
+            assert_eq!(self_lockout(&LocalUser { expires: Some(d.into()), ..me.clone() }, today, || true), out, "{d}");
+        }
+        let plain = LocalUser { admin: false, ..me.clone() };
+        assert_eq!(self_lockout(&plain, today, || false), Some("admin"));
+        assert_eq!(self_lockout(&plain, today, || true), None, "an administrator through another group");
+    }
 
     fn inspect(name: &str, source: &str, propagation: &str, pid: u64) -> Value {
         serde_json::json!({ "Name": format!("/{name}"), "State": { "Pid": pid }, "Mounts": [

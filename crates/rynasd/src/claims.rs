@@ -165,7 +165,9 @@ pub fn parse_self_test(out: &str) -> SelfTest {
                 None => Some(t.contains("in progress")),
             };
         } else if t.starts_with("Self-test status:") || t.starts_with("No self-test in progress") {
-            st.in_progress = Some(t.contains("in progress") && !t.starts_with("No self-test"));
+            // (NVMe idle reads "Self-test status: No self-test in progress": the negation is
+            // anywhere in the line, not only at its start)
+            st.in_progress = Some(t.contains("in progress") && !t.contains("No self-test"));
         } else if t.starts_with("Extended self-test routine") {
             let next = if t.contains("polling time") { Some(t) } else { lines.peek().copied() };
             st.extended_min = next.and_then(paren);
@@ -680,6 +682,8 @@ Short self-test routine \nrecommended polling time: \t (   2) minutes.\nExtended
         let nvme = "Self-test status: Extended self-test in progress (12% completed)\n";
         assert_eq!(parse_self_test(nvme).in_progress, Some(true));
         assert_eq!(parse_self_test("No self-test in progress\n").in_progress, Some(false));
+        // smartctl's NVMe idle line
+        assert_eq!(parse_self_test("Self-test status: No self-test in progress\n").in_progress, Some(false));
         assert_eq!(parse_self_test(""), SelfTest::default());
     }
 

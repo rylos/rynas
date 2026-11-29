@@ -113,3 +113,13 @@ impl NetPaths {
 pub fn now_ms() -> u64 {
     rynas_tasks::now_ms()
 }
+
+/// This boot's `CLOCK_BOOTTIME` in ms (counts suspend, never steps with the wall clock).
+pub fn boot_ms() -> u64 {
+    // SAFETY: clock_gettime fills a timespec we own
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return 0;
+    }
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+}

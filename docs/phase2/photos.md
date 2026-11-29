@@ -125,7 +125,10 @@ now:
   `owner`: only files and folders of the user, never a regular file with several hard links,
   only bits added, default ACLs on folders), walked from the checked descriptor
   (`idremap::grant_fd`; a path through `/proc/self/fd` would stop at its `self` link), so apps
-  that run as that account (PiGallery2) read the folders; Immich's server runs as root.
+  that run as that account (PiGallery2) read the folders; Immich's server runs as root. The
+  walk runs at each new mount and, for a folder mounted already, once per start of rynasd (a
+  repair of what the default ACLs did not reach), never at every sync; a cancelled sync stops
+  it and the next sync walks that folder again.
   Skipping a hard-linked file only withholds the ACL entry: a file the user made world-readable
   elsewhere and hard-linked into `Photos` stays readable through the mount by that user's own
   library, which exposes nothing the user could not read already.
@@ -224,7 +227,9 @@ Admin only, under `/api/v1/apps/installed/{stack}/photos` (409 for an app withou
 - `GET` → `PhotosState { users: [{user, folder, included, mounted, problem?, library?,
   account?, proposed?}], api?: {key, error?}, allow_list? }` (`library`: `linked`, `missing`,
   `unconfirmed`, `no-account`, `other-owner`; `allow_list` is PiGallery2's per-user value,
-  `/{user}/*`).
+  `/{user}/*`). A user kept unmounted by the last sync (another account's library on the
+  path) is `library: other-owner` even while the app does not answer; `problem` is no longer
+  filled (the page translates the state, never rynasd's English).
 - `POST …/users/{user}` `{include, account?}` → task `apps.photos-sync` (400 for a user who is
   not a NAS user with a home, or without `account` for an app with an API; 409 without a key).
 - `POST …/sync` → task `apps.photos-sync`: the staging folder (a new render and `up` only when

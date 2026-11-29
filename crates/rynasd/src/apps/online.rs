@@ -704,8 +704,10 @@ impl AppsSvc {
                 ));
                 if let Outcome::Updated { serial, .. } = outcome {
                     let (cat, _) = self.catalog().await;
+                    // every stack's files: read on the blocking pool, off the event loop
                     let pending: BTreeMap<String, String> = self
-                        .on_disk()
+                        .on_disk_off()
+                        .await
                         .iter()
                         .filter_map(|d| {
                             let a = cat.get(&d.meta.app)?;

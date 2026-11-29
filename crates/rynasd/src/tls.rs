@@ -243,9 +243,19 @@ impl TlsSvc {
         write_atomic(&self.path("active"), v.as_bytes(), 0o600, None)
     }
 
+    /// Creates the store and the publish folder and fixes their modes and group. chmod and
+    /// chown dirty the inode (ctime) even when nothing changes, and this runs at every check:
+    /// each is applied only when it differs, so a NAS at rest writes nothing to its system disk.
     fn dirs(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let set_mode = |p: &Path, mode: u32| -> io::Result<()> {
+            if std::fs::metadata(p)?.permissions().mode() & 0o7777 != mode {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(())
+        };
         std::fs::create_dir_all(&self.store)?;
-        std::fs::set_permissions(&self.store, std::fs::Permissions::from_mode(0o700))?;
+        set_mode(&self.store, 0o700)?;
         std::fs::create_dir_all(&self.publish)?;
         // `/etc/rynas` may have been made under rynasd's UMask=0077 (btrbk configurations):
         // rynas-web must be able to pass through it
@@ -255,8 +265,10 @@ impl TlsSvc {
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(m | 0o711))?;
             }
         }
-        std::fs::set_permissions(&self.publish, std::fs::Permissions::from_mode(0o750))?;
-        if let Some(g) = self.gid {
+        set_mode(&self.publish, 0o750)?;
+        if let Some(g) = self.gid
+            && std::fs::metadata(&self.publish)?.gid() != g
+        {
             chown_group(&self.publish, g)?;
         }
         Ok(())
@@ -514,8 +526,20 @@ impl TlsSvc {
     /// The local CA (made when missing): the web-access module issues the certificate of
     /// the proxy's local names from it, so one trusted root covers `:8443` and every
     /// `<app>-<host>.local` (W1).
+    ///
+    /// The web access asks at every sync: a stored CA far from its rotation is answered from
+    /// the store alone, without the folder fix-up nor the names probe (an `ip` spawn).
     pub fn local_ca(&self) -> io::Result<PemPair> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = rynas_tls::now();
+        if let Some(p) = self.read_pair("ca")
+            && rynas_tls::key_der(&p.key).is_ok()
+            && rynas_tls::inspect(&p.chain).ok().and_then(|v| v.into_iter().next()).is_some_and(|i| {
+                i.not_before_ms <= now && i.not_after_ms - now > CA_ANNOUNCE_DAYS * DAY_MS
+            })
+        {
+            return Ok(p);
+        }
         self.dirs()?;
         let names = self.names();
         let host = names
@@ -524,7 +548,7 @@ impl TlsSvc {
             .find(|d| *d != "localhost" && !d.ends_with(".local") && !d.contains('.'))
             .cloned()
             .unwrap_or_else(|| "nas".into());
-        self.ca(&host, rynas_tls::now()).map(|(p, _)| p)
+        self.ca(&host, now).map(|(p, _)| p)
     }
 
     /// Writes the published files that differ from `pair`, `agent` / `ca`.
@@ -870,6 +894,28 @@ mod tests {
         assert!(st.warnings.is_empty() && st.missing_names.is_empty());
         // nothing to do the second time
         assert!(!s.ensure(false, false).unwrap());
+    }
+
+    #[test]
+    fn checks_with_nothing_to_do_leave_the_folders_untouched() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let s = svc_in(d.path(), "nas", vec!["192.0.2.10".parse().unwrap()]);
+        s.ensure(false, false).unwrap();
+        let ctimes = || {
+            ["state/tls", "etc/rynas/tls"].map(|p| {
+                let m = std::fs::metadata(d.path().join(p)).unwrap();
+                (m.ctime(), m.ctime_nsec())
+            })
+        };
+        let before = ctimes();
+        // past the timestamp granularity of the file system (a jiffy with a coarse clock)
+        std::thread::sleep(Duration::from_millis(50));
+        // the periodic check and the web access' CA lookup: a chmod or chown with the same
+        // mode or group would still rewrite the folder's inode
+        assert!(!s.ensure(false, false).unwrap());
+        s.local_ca().unwrap();
+        assert_eq!(ctimes(), before);
     }
 
     #[test]

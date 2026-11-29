@@ -211,16 +211,25 @@ pub fn parse_range(v: &str, size: u64) -> Option<(u64, u64)> {
 
 async fn serve_file(p: &Path, h: &HeaderMap, head: bool) -> Res<Response> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(p);
-    let f = match f {
-        Ok(f) => f,
+    // the open and its stat on a blocking thread: a pack whose folder entry or inode is not
+    // cached waits for the disk (busy, or spinning up), and a restore or check sends many
+    // ranged reads at once
+    let p2 = p.to_path_buf();
+    let opened = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p2)?;
+        let size = f.metadata()?.len();
+        Ok((f, size))
+    })
+    .await
+    .map_err(Error::internal)?;
+    let (f, size) = match opened {
+        Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(refuse(StatusCode::NOT_FOUND, "no such file")),
         Err(e) => return Err(Error::internal(e)),
     };
-    let size = f.metadata().map_err(Error::internal)?.len();
     let range = h.get(header::RANGE).and_then(|v| v.to_str().ok());
     let (status, start, len) = match range {
         Some(r) => match parse_range(r, size) {
@@ -477,6 +486,9 @@ async fn upload(
     match placed {
         Ok(true) => {
             super::maint::add_used(svc, group, device, size);
+            if t == "index" {
+                super::maint::add_index(svc, group, size);
+            }
             Ok(StatusCode::OK.into_response())
         }
         Ok(false) => Ok(StatusCode::OK.into_response()),

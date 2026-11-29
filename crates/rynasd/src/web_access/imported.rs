@@ -687,9 +687,9 @@ impl WebAccessSvc {
                     "{DROP_DIR} is not rynasd's own folder"
                 )));
             }
-            safefs::set_owner_mode(&b, 0o750, owner)?;
+            super::fix_owner_mode(&b, 0o750, owner)?;
             let (d, _) = safefs::ensure_dir_at(&b, id, 0o2770, owner)?;
-            safefs::set_owner_mode(&d, 0o2770, owner)
+            super::fix_owner_mode(&d, 0o2770, owner)
         };
         made().map_err(Error::internal)
     }
@@ -954,8 +954,7 @@ impl WebAccessSvc {
     /// The view of `m` against the applied configuration.
     fn import_view(&self, m: &Meta, active: &[Active], now: i64) -> ImportedCert {
         let cfg = self.applied();
-        let facts = self.facts();
-        let names = resolve(&cfg, &facts).all_names();
+        let names = resolve(&cfg, &self.host_facts()).all_names();
         let chain = self.stored_leaf(&m.id).unwrap_or_default();
         self.view_of(m, chain, &cfg, &names, active, now)
     }
@@ -1029,9 +1028,15 @@ impl WebAccessSvc {
     pub fn imports(&self) -> Vec<ImportedCert> {
         let now = rynas_tls::now();
         let active = self.active_imports(now);
+        // the configuration and the served names once for the whole list
+        let cfg = self.applied();
+        let names = resolve(&cfg, &self.host_facts()).all_names();
         self.import_index()
             .iter()
-            .map(|m| self.import_view(m, &active, now))
+            .map(|m| {
+                let chain = self.stored_leaf(&m.id).unwrap_or_default();
+                self.view_of(m, chain, &cfg, &names, &active, now)
+            })
             .collect()
     }
 
@@ -1128,7 +1133,7 @@ impl WebAccessSvc {
             }
         }
         let cfg = self.applied();
-        let names = resolve(&cfg, &self.facts()).all_names();
+        let names = resolve(&cfg, &self.host_facts()).all_names();
         let mut v = self.view_of(&meta, chain, &cfg, &names, &active, now);
         v.imported_at_ms = None;
         Ok(v)

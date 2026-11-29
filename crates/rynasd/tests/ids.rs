@@ -396,7 +396,8 @@ async fn folders_resolved_retired_ids_resume_and_group_processes() {
     let p = plan(&e, json!({"kind": "user", "name": "luca", "from_id": 1005})).await;
     assert!(!p.resumes);
 
-    // a new account never gets a retired id: with 1000-1004 taken, the next one is 1007
+    // a new account never gets a retired id, nor one below the highest in use (the files of a
+    // deleted account keep its id): with anna at 1026, the next one is 1027
     {
         let mut s = e.acc.state();
         for (i, uid) in (1000..1005).enumerate() {
@@ -413,7 +414,7 @@ async fn folders_resolved_retired_ids_resume_and_group_processes() {
     let (s, b) = call(&e, "POST", "/v1/users", Some(json!({"name": "neo"}))).await;
     assert!(s.is_success(), "{s} {}", String::from_utf8_lossy(&b));
     apply(&e);
-    assert_eq!(uid_of(&e, "neo"), 1007);
+    assert_eq!(uid_of(&e, "neo"), 1027);
 
     // a GID change waits for the processes running with that gid
     e.homes.state().group_processes.insert(1001, vec![4321]);

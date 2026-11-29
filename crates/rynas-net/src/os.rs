@@ -33,6 +33,17 @@ pub trait NetOs: Send + Sync {
     fn now_ms(&self) -> u64 {
         crate::now_ms()
     }
+    /// This boot's `CLOCK_BOOTTIME` in ms: counts suspend and never steps with the wall clock
+    /// (an NTP step), for waits and deadlines.
+    fn boot_ms(&self) -> u64 {
+        crate::boot_ms()
+    }
+    /// This boot's id: a deadline on [`NetOs::boot_ms`] means something only in the boot it
+    /// was set in.
+    fn boot_id(&self) -> Option<String> {
+        self.read_runtime("/proc/sys/kernel/random/boot_id")
+            .filter(|id| !id.is_empty())
+    }
     /// Whether a DNS server (as in resolv.conf) answers a query (read-only, also when dry).
     fn dns_answers(&self, server: &str) -> bool {
         crate::resolv::probe(server, Duration::from_secs(2))

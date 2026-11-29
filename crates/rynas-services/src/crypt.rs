@@ -415,7 +415,9 @@ fn unescape_mountinfo(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Is the last mount on `path` in this mountinfo text a gocryptfs one?
+/// Is the last mount on `path` in this mountinfo text a gocryptfs one of root's? A user may
+/// run gocryptfs on a folder of their own (FUSE mounts show the mounting user as
+/// `user_id=`): that is no encrypted folder of rynas.
 pub fn mounted_in(mountinfo: &str, path: &str) -> bool {
     let want = path.trim_end_matches('/');
     let mut last = None;
@@ -425,9 +427,15 @@ pub fn mounted_in(mountinfo: &str, path: &str) -> bool {
         if unescape_mountinfo(mp) != want {
             continue;
         }
-        last = right.split(' ').next().map(str::to_string);
+        let mut f = right.split(' ');
+        let fstype = f.next().unwrap_or_default();
+        let by_root = f
+            .nth(1)
+            .and_then(|opts| opts.split(',').find_map(|o| o.strip_prefix("user_id=")))
+            .is_none_or(|uid| uid == "0");
+        last = Some(fstype == "fuse.gocryptfs" && by_root);
     }
-    last.is_some_and(|t| t == "fuse.gocryptfs")
+    last.unwrap_or(false)
 }
 
 /// `gocryptfs 2.5.1; go-fuse 2.4.2; …` (Debian 13) or `gocryptfs v2.6.1; go-fuse [vendored];
@@ -826,6 +834,25 @@ impl HostCrypt {
     }
 }
 
+/// Not a link, of the kind asked, owned by root and writable by nobody else: how rynasd (root)
+/// makes `.rynas-crypt` (0700), the ciphertext directory (0755) and gocryptfs its
+/// `gocryptfs.conf` (0400).
+fn root_only_writable(m: &std::fs::Metadata, dir: bool) -> bool {
+    let kind = if dir { m.is_dir() } else { m.is_file() };
+    kind && m.uid() == 0 && m.mode() & 0o022 == 0
+}
+
+/// The ciphertext directory `cipher` is one rynasd made: `.rynas-crypt`, the directory and
+/// its `gocryptfs.conf` pass [`root_only_writable`] (read without following links). A user
+/// who can write the folder's parent could otherwise create
+/// `.rynas-crypt/<name>/gocryptfs.conf` and have a plain share taken for a locked encrypted
+/// one (SMB connections refused, the NFS export held back, its ACL no longer written).
+fn made_by_rynas(cipher: &str) -> bool {
+    let c = Path::new(cipher);
+    let ok = |p: &Path, dir: bool| std::fs::symlink_metadata(p).is_ok_and(|m| root_only_writable(&m, dir));
+    c.parent().is_some_and(|p| ok(p, true)) && ok(c, true) && ok(&c.join(CONF), false)
+}
+
 /// Overwrites a string's bytes with zeros (command output that held a key).
 fn wipe_string(s: &mut String) {
     // SAFETY: zero bytes are valid UTF-8; the caller drops or reuses the string as empty.
@@ -901,7 +928,7 @@ impl CryptHost for HostCrypt {
         let Some(cipher) = cipher_dir(path) else { return CryptState::Missing };
         if self.mounted(path) {
             CryptState::Unlocked
-        } else if !Path::new(&cipher).join(CONF).is_file() {
+        } else if !made_by_rynas(&cipher) {
             CryptState::Missing
         } else if self.unit_active(path) {
             CryptState::InUse
@@ -935,6 +962,14 @@ impl CryptHost for HostCrypt {
         match std::fs::symlink_metadata(parent) {
             Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
                 return Err(CryptError::Invalid(format!("{} is not a folder", parent.display())));
+            }
+            // made by someone else (a user who can write the place): its folders could be
+            // swapped, and `state` would not take them for rynas's
+            Ok(m) if !root_only_writable(&m, true) => {
+                return Err(CryptError::Invalid(format!(
+                    "{} was not made by rynas (it must belong to root, writable by root only): remove it first",
+                    parent.display()
+                )));
             }
             Ok(_) => {}
             Err(_) => {
@@ -1634,6 +1669,42 @@ mod tests {
         // something else mounted over it later wins
         let over = format!("{mi}93 90 0:60 / /vol1/docs rw - tmpfs tmpfs rw\n");
         assert!(!mounted_in(&over, "/vol1/docs"));
+        // a user's own gocryptfs on a folder of theirs is not an encrypted folder of rynas
+        let user = format!("{mi}94 36 0:61 / /vol1/mine rw shared:53 - fuse.gocryptfs /vol1/.mine rw,user_id=1000,group_id=1000\n");
+        assert!(!mounted_in(&user, "/vol1/mine"));
+    }
+
+    /// Only a ciphertext rynasd made counts: `.rynas-crypt`, the directory and its
+    /// `gocryptfs.conf` owned by root and writable by nobody else, none of them a link.
+    #[test]
+    fn a_planted_ciphertext_is_not_an_encrypted_folder() {
+        let root_dir = |mode: u32| {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::symlink_metadata(d.path()).unwrap()
+        };
+        let mine = root_dir(0o700);
+        // a test run by a user: its own folders are never root's
+        assert_eq!(root_only_writable(&mine, true), mine.uid() == 0);
+        assert!(!root_only_writable(&mine, false), "not a file");
+        if mine.uid() == 0 {
+            assert!(!root_only_writable(&root_dir(0o770), true), "group-writable");
+        }
+        // planted by a user (or anything not root's): not taken for one
+        let d = tempfile::tempdir().unwrap();
+        let cipher = d.path().join(CRYPT_DIR).join("shared");
+        std::fs::create_dir_all(&cipher).unwrap();
+        std::fs::write(cipher.join(CONF), "{}").unwrap();
+        assert_eq!(made_by_rynas(cipher.to_str().unwrap()), mine.uid() == 0);
+        let host = HostCrypt::new(None, d.path());
+        let share = d.path().join("shared");
+        if mine.uid() != 0 {
+            assert_eq!(host.state(share.to_str().unwrap()), CryptState::Missing);
+        }
+        // a link in place of the configuration: never followed
+        std::fs::remove_file(cipher.join(CONF)).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", cipher.join(CONF)).unwrap();
+        assert!(!made_by_rynas(cipher.to_str().unwrap()));
     }
 
     #[test]

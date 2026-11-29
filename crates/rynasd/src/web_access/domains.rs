@@ -293,14 +293,14 @@ pub fn write_engine_secrets(
     } else {
         let (d, made) = safefs::ensure_dir_at(parent, "dns", 0o750, owner)?;
         if !made {
-            safefs::set_owner_mode(&d, 0o750, owner)?;
+            super::fix_owner_mode(&d, 0o750, owner)?;
         }
         d
     };
     for (id, (provider, creds)) in values {
         let (d, made) = safefs::ensure_dir_at(&dns, id, 0o750, owner)?;
         if !made {
-            safefs::set_owner_mode(&d, 0o750, owner)?;
+            super::fix_owner_mode(&d, 0o750, owner)?;
         }
         let mut keep = BTreeSet::new();
         for spec in rynas_dns::fields(*provider)
@@ -455,7 +455,31 @@ pub struct DnsMem {
     pub owned: BTreeMap<String, Owned>,
     pub reports: BTreeMap<String, DnsSyncReport>,
     pub tried: BTreeMap<String, Instant>,
+    /// The [`records_input`] of each domain's last sync (memory only: after a start the
+    /// first apply syncs every domain).
+    pub synced: BTreeMap<String, u64>,
     pub loaded: bool,
+}
+
+/// What the record sync of `d` depends on, hashed: the domain's settings, its credential
+/// (provider and sealed values), the wanted sets (the routes' names, the host facts). An
+/// apply that leaves it as it was at the domain's last sync does not call the provider again
+/// (see `WebAccessSvc::records_unchanged`).
+pub fn records_input(c: &WebAccessConfig, d: &WebDomain, facts: &HostFacts) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(d).unwrap_or_default().hash(&mut h);
+    serde_json::to_string(&credential_of(c, d))
+        .unwrap_or_default()
+        .hash(&mut h);
+    let wanted = match record_mode(d) {
+        RecordMode::Off => Vec::new(),
+        _ => wanted_records(c, d, facts),
+    };
+    format!("{wanted:?}").hash(&mut h);
+    // a sync without an IPv4 address reports it even with nothing wanted
+    facts.primary_v4.hash(&mut h);
+    h.finish()
 }
 
 /// Where the written record sets are remembered.
@@ -573,6 +597,48 @@ mod tests {
     }
 
     #[test]
+    fn record_inputs_follow_what_the_records_depend_on() {
+        let mut c = WebAccessConfig::default();
+        c.domains.push(WebDomain {
+            id: "home".into(),
+            name: "nas.example.com".into(),
+            provider: Some(DnsProvider::Cloudflare),
+            credential: Some("cf".into()),
+            ..Default::default()
+        });
+        c.credentials.push(DnsCredential {
+            id: "cf".into(),
+            provider: DnsProvider::Cloudflare,
+            ..Default::default()
+        });
+        let facts = HostFacts {
+            hostname: "nas".into(),
+            primary_v4: Some("192.0.2.10".parse().unwrap()),
+            ..Default::default()
+        };
+        let base = records_input(&c, &c.domains[0], &facts);
+        assert_eq!(records_input(&c, &c.domains[0], &facts), base);
+        // a new host name: nothing the records hold
+        let renamed = HostFacts {
+            hostname: "store".into(),
+            ..facts.clone()
+        };
+        assert_eq!(records_input(&c, &c.domains[0], &renamed), base);
+        // a new address, a take-over, other credential values: the next apply syncs
+        let moved = HostFacts {
+            primary_v4: Some("192.0.2.20".parse().unwrap()),
+            ..facts.clone()
+        };
+        assert_ne!(records_input(&c, &c.domains[0], &moved), base);
+        let mut t = c.clone();
+        t.domains[0].take_over = vec!["nas.example.com".into()];
+        assert_ne!(records_input(&t, &t.domains[0], &facts), base);
+        let mut s = c.clone();
+        s.credentials[0].sealed = Some("envelope".into());
+        assert_ne!(records_input(&s, &s.domains[0], &facts), base);
+    }
+
+    #[test]
     fn sealing_round_trip_and_carry_forward() {
         let dir = tempfile::tempdir().unwrap();
         let sb = SecretBox::open(dir.path()).unwrap();
@@ -630,7 +696,22 @@ mod tests {
             "pw-1"
         );
         assert!(!d.join("ac/username").exists(), "only placeholder fields");
+        // an unchanged pass leaves the folders' inodes alone (it runs at every sync: a chmod
+        // with the same mode still rewrites the inode), a drifted mode is put back
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let ctimes = || {
+            [d.clone(), d.join("ac")].map(|p| {
+                let m = std::fs::metadata(p).unwrap();
+                (m.ctime(), m.ctime_nsec())
+            })
+        };
+        let before = ctimes();
+        std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!write_engine_secrets(&parent, None, &v).unwrap(), "unchanged");
+        assert_eq!(ctimes(), before);
+        std::fs::set_permissions(d.join("ac"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!write_engine_secrets(&parent, None, &v).unwrap());
+        assert_eq!(std::fs::metadata(d.join("ac")).unwrap().mode() & 0o7777, 0o750);
         v.clear();
         assert!(write_engine_secrets(&parent, None, &v).unwrap());
         assert!(!d.join("ac").exists());

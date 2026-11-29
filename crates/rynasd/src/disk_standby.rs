@@ -64,7 +64,16 @@ pub fn path_awake(path: &str) -> bool {
 /// The mount point of the filesystem holding `path` (mountinfo; `None`: unknown).
 pub fn mount_of(path: &str) -> Option<String> {
     let mounts = rynas_storage::mounts::parse_mountinfo(&crate::places::mountinfo());
-    mounts.into_iter().filter(|m| rynas_services::folders::is_within(path, &m.mountpoint)).max_by_key(|m| m.mountpoint.len()).map(|m| m.mountpoint)
+    mount_in(&mounts, path).map(str::to_string)
+}
+
+/// [`mount_of`] in a table already parsed: the longest mount point containing `path`.
+fn mount_in<'a>(mounts: &'a [rynas_storage::mounts::Mount], path: &str) -> Option<&'a str> {
+    mounts
+        .iter()
+        .filter(|m| rynas_services::folders::is_within(path, &m.mountpoint))
+        .max_by_key(|m| m.mountpoint.len())
+        .map(|m| m.mountpoint.as_str())
 }
 
 /// What [`when_awake`] waited for.
@@ -216,7 +225,10 @@ fn classify(containers: &[serde_json::Value], on_volume: &dyn Fn(&str) -> bool, 
 /// Blocking (docker inspect, the configuration, sysfs): asked by a settings view.
 pub fn blockers(ops: &Ops, mount: &str) -> rynas_api_types::storage::StandbyBlockers {
     let docker = Path::new("/usr/bin/docker").exists();
-    let here = |p: &str| mount_of(p).as_deref() == Some(mount);
+    // one parse of mountinfo for every path asked below (Docker's data root, each container
+    // mount, each place): with Docker's overlay mounts it is long
+    let mounts = rynas_storage::mounts::parse_mountinfo(&crate::places::mountinfo());
+    let here = |p: &str| mount_in(&mounts, p) == Some(mount);
     let daemon = fs::read_to_string(rynas_docker::engine::DAEMON_JSON).ok();
     let data_root = rynas_docker::engine::data_root_of(daemon.as_deref()).unwrap_or_else(|| rynas_docker::engine::DEFAULT_DATA_ROOT.into());
     let docker_root = docker && here(&data_root);
@@ -551,6 +563,18 @@ mod tests {
             m["sda"],
             DiskSample { major: 8, minor: 0, reads: 158, writes: 29414 }
         );
+    }
+
+    #[test]
+    fn longest_mount_holding_a_path() {
+        let mounts = rynas_storage::mounts::parse_mountinfo(
+            "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+             30 22 9:0 / /volume1 rw,relatime shared:2 - btrfs /dev/md0 rw\n\
+             31 30 0:50 / /volume1/docker/overlay2/x/merged rw,relatime - overlay overlay rw\n",
+        );
+        assert_eq!(mount_in(&mounts, "/volume1/docker/volumes/db"), Some("/volume1"));
+        assert_eq!(mount_in(&mounts, "/volume10/x"), Some("/"), "a prefix of the name is not a parent");
+        assert_eq!(mount_in(&mounts, "/volume1/docker/overlay2/x/merged/etc"), Some("/volume1/docker/overlay2/x/merged"));
     }
 
     #[test]

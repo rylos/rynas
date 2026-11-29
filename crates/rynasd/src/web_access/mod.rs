@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -328,6 +328,20 @@ pub fn avahi_block(cfg: &WebAccessConfig, facts: &HostFacts) -> String {
     avahi::lines(&avahi::records(cfg, facts))
 }
 
+/// The URL of a resolved route: on the HTTPS port, or on its first port when it is only on
+/// extra ports; a trusted own-domain name before the local one.
+fn route_url(cfg: &WebAccessConfig, x: &ResolvedRoute) -> Option<String> {
+    let port = if x.route.main_port {
+        cfg.settings.https_port
+    } else {
+        x.route.ports.first().copied()?
+    };
+    x.domain_names
+        .first()
+        .or(x.names.first())
+        .map(|n| url_of(n, port, &x.route.path))
+}
+
 /// `https://<name>[:port]<path>`.
 pub fn url_of(name: &str, https_port: u16, path: &str) -> String {
     if https_port == 443 {
@@ -367,6 +381,19 @@ fn redact_creds(text: &str, creds: &CredValues) -> String {
 /// rynasd's own user (root in production; the test user in tests).
 fn euid() -> u32 {
     nix::unistd::Uid::effective().as_raw()
+}
+
+/// [`rynas_docker::safefs::set_owner_mode`] only when the folder's mode or owner differs
+/// (a `u32::MAX` id keeps that id, as for `fchown`). fchown and fchmod dirty the inode
+/// (ctime) even when they change nothing, and the sync that checks these folders runs every
+/// minute: a NAS at rest must write nothing to its disks.
+fn fix_owner_mode(f: &std::fs::File, mode: u32, owner: rynas_docker::safefs::Owner) -> io::Result<()> {
+    let (m, uid, gid) = rynas_docker::safefs::stat_of(f)?;
+    let owner_ok = owner.is_none_or(|(u, g)| (u == u32::MAX || u == uid) && (g == u32::MAX || g == gid));
+    if owner_ok && m == mode & 0o7777 {
+        return Ok(());
+    }
+    rynas_docker::safefs::set_owner_mode(f, mode, owner)
 }
 
 fn group_gid(root: &Path, group: &str) -> Option<u32> {
@@ -432,6 +459,11 @@ pub struct WebAccessSvc {
     /// Tests: whether the engine counts as installed (else its unit file or socket).
     pub installed_override: Option<bool>,
     facts: FactsProbe,
+    /// The host name alone ([`Self::system_host`]), for what depends on nothing else: the
+    /// routes' names and URLs ([`Self::host_facts`]), read per installed app and per import
+    /// without the `ip` spawns of [`Self::facts`]. `None`: taken from the facts probe (tests
+    /// inject their facts there).
+    pub host_probe: Option<Box<dyn Fn() -> String + Send + Sync>>,
     ca: CaProvider,
     probe: Box<dyn NetProbe>,
     /// Set once the configuration store exists (it holds this service's domain).
@@ -446,6 +478,10 @@ pub struct WebAccessSvc {
     /// configuration was last read: the periodic sync reads it again only when one of these
     /// changed or [`ENGINE_RECHECK`] passed (each read is a line in the engine's log).
     seen_running: Mutex<Option<SeenRunning>>,
+    /// Files the engine reads by path (the local leaf, the DNS secrets, the imported pairs)
+    /// were written and no forced reload has succeeded since: the next push forces one even
+    /// though the files then already match (a failed load, an engine that did not answer).
+    reload_pending: AtomicBool,
     /// The routes' local names, published through Avahi's D-Bus API.
     pub names: avahi::LocalNames,
     /// rynasd's state folder (`/var/lib/rynas`): the record sets written for the domains.
@@ -539,6 +575,7 @@ impl WebAccessSvc {
             confirm_timeout: CONFIRM_TIMEOUT,
             installed_override: None,
             facts,
+            host_probe: None,
             ca,
             probe,
             ops: OnceLock::new(),
@@ -547,6 +584,7 @@ impl WebAccessSvc {
             confirm_gen: AtomicU64::new(0),
             push_lock: Mutex::new(()),
             seen_running: Mutex::new(None),
+            reload_pending: AtomicBool::new(false),
             names: avahi::LocalNames::new(),
             state_dir: under_root(&root, Path::new("/var/lib/rynas")),
             root,
@@ -662,6 +700,27 @@ impl WebAccessSvc {
         (self.facts)()
     }
 
+    /// The running system's host name probe for [`Self::host_probe`]: the kernel host name.
+    pub fn system_host() -> Box<dyn Fn() -> String + Send + Sync> {
+        Box::new(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        })
+    }
+
+    /// The facts [`resolve`] reads (only the host name): what the routes' names and URLs
+    /// need, without the addresses and routes of [`Self::facts`] when a host probe is set.
+    pub fn host_facts(&self) -> HostFacts {
+        match &self.host_probe {
+            Some(p) => HostFacts {
+                hostname: p(),
+                ..Default::default()
+            },
+            None => self.facts(),
+        }
+    }
+
     /// Host ports with a listening TCP socket or a bound UDP socket
     /// (`/proc/net/{tcp,udp}{,6}` below the root): services, and containers published
     /// through docker-proxy.
@@ -708,7 +767,7 @@ impl WebAccessSvc {
         if cfg.settings.mode != ProxyMode::Builtin || !cfg.settings.ui.enabled || !self.installed() {
             return Vec::new();
         }
-        let r = resolve(&cfg, &self.facts());
+        let r = resolve(&cfg, &self.host_facts());
         r.ui.iter()
             .filter(|n| !r.ui_local.contains(n))
             .map(|n| url_of(n, cfg.settings.https_port, ""))
@@ -925,7 +984,7 @@ impl WebAccessSvc {
             )));
         }
         if !made && owner.is_some() {
-            safefs::set_owner_mode(&d, 0o750, owner)?;
+            fix_owner_mode(&d, 0o750, owner)?;
         }
         Ok(d)
     }
@@ -999,12 +1058,21 @@ impl WebAccessSvc {
         }
         let names = resolved.all_names();
         let local = resolved.local_names();
-        let mut cert_changed = if local.is_empty() {
+        // each file written marks a forced reload as pending until one succeeds: a turn that
+        // fails after writing (an error below, an engine that does not answer, a failed
+        // `/load`) leaves files that already match at the next turn, which must still reload
+        let pending = |changed: bool| {
+            if changed {
+                self.reload_pending.store(true, Ordering::SeqCst);
+            }
+        };
+        let cert_changed = if local.is_empty() {
             false
         } else {
             self.ensure_cert(&local)
                 .map_err(|e| format!("the certificate for the local names: {e}"))?
         };
+        pending(cert_changed);
         if cert_changed {
             log("web access: new certificate for the local names");
         }
@@ -1019,18 +1087,19 @@ impl WebAccessSvc {
         let secrets_changed = self
             .write_dns_secrets(&needed)
             .map_err(|e| format!("{DNS_SECRETS}: {e}"))?;
+        pending(secrets_changed);
         if secrets_changed {
             log("web access: DNS provider credentials written for the proxy");
-            cert_changed = true;
         }
         // imported certificates: the engine's copies of the valid pairs (§5.5)
-        if self
+        let imports_changed = self
             .write_import_files(&active)
-            .map_err(|e| format!("the imported certificates for the proxy: {e}"))?
-        {
+            .map_err(|e| format!("the imported certificates for the proxy: {e}"))?;
+        pending(imports_changed);
+        if imports_changed {
             log("web access: imported certificates written for the proxy");
-            cert_changed = true;
         }
+        let cert_changed = self.reload_pending.load(Ordering::SeqCst);
         if !self.admin.wait_ready(Duration::from_secs(10)) {
             let m = format!(
                 "rynas-caddy does not answer on {}",
@@ -1091,6 +1160,8 @@ impl WebAccessSvc {
             self.note(|e| e.last_error = Some(m.clone()));
             return Err(m);
         }
+        // the engine re-read the files it reads by path
+        self.reload_pending.store(false, Ordering::SeqCst);
         self.write_last_good(&json)
             .map_err(|e| format!("{LAST_GOOD}: {e}"))?;
         self.publish_ui(&resolved.ui);
@@ -1299,12 +1370,29 @@ impl WebAccessSvc {
     /// - otherwise the running configuration is compared with the render and loaded again
     ///   when it differs (the engine restarted from an older `last-good.json`, or someone
     ///   changed it through the socket).
+    ///
+    /// The certificate notifications are checked after every outcome (at most every
+    /// [`CERT_CHECK_INTERVAL`]): the interface's own certificate, the local CA and the
+    /// imported ones also expire in external mode, without the engine and while it fails,
+    /// which is when the dashboard must speak.
     pub fn sync(self: &Arc<Self>, log: &dyn Fn(&str)) -> Result<(), String> {
+        if self.ops.get().is_none() {
+            return Ok(());
+        }
+        let r = self.sync_engine(log);
+        self.check_certificates(false);
+        r
+    }
+
+    /// [`Self::sync`] without the certificate check.
+    fn sync_engine(self: &Arc<Self>, log: &dyn Fn(&str)) -> Result<(), String> {
         let Some(ops) = self.ops.get() else {
             return Ok(());
         };
-        // local names follow the applied value and the host facts (address, host name)
-        self.publish_names(&self.applied(), &self.facts());
+        // local names follow the applied value and the host facts (address, host name); one
+        // read of the facts for the whole turn (two `ip` spawns)
+        let facts = self.facts();
+        self.publish_names(&self.applied(), &facts);
         if self.migrate_avahi_hosts(ops.config.system(), log)
             && ops
                 .config
@@ -1343,7 +1431,6 @@ impl WebAccessSvc {
             self.publish_ui(&[]);
             return Ok(());
         }
-        let facts = self.facts();
         let fp = facts.fingerprint();
         let known = self
             .engine
@@ -1365,7 +1452,6 @@ impl WebAccessSvc {
         }
         self.note(|e| e.facts = Some(fp));
         self.retry_records(&cfg, &facts);
-        self.check_certificates(false);
         Ok(())
     }
 
@@ -1745,24 +1831,33 @@ impl WebAccessSvc {
     /// The URL of a stack's route in the applied key.
     pub fn stack_url(&self, stack: &str) -> Option<String> {
         let cfg = self.applied();
-        let facts = self.facts();
-        let r = resolve(&cfg, &facts);
+        let r = resolve(&cfg, &self.host_facts());
         r.routes
             .iter()
             .find(|x| x.route.stack.as_deref() == Some(stack))
-            .and_then(|x| {
-                // an address only on extra ports answers on its first one
-                let port = if x.route.main_port {
-                    cfg.settings.https_port
-                } else {
-                    x.route.ports.first().copied()?
-                };
-                // a trusted own-domain name before the local one
-                x.domain_names
-                    .first()
-                    .or(x.names.first())
-                    .map(|n| url_of(n, port, &x.route.path))
-            })
+            .and_then(|x| route_url(&cfg, x))
+    }
+
+    /// [`Self::stack_url`] of every stack with a route, by stack name: one configuration read
+    /// and one resolve for a whole list (the installed apps).
+    pub fn stack_urls(&self) -> BTreeMap<String, String> {
+        let cfg = self.applied();
+        let r = resolve(&cfg, &self.host_facts());
+        let mut seen = BTreeSet::new();
+        let mut out = BTreeMap::new();
+        for x in &r.routes {
+            // the first route of a stack decides, as in `stack_url`
+            let Some(stack) = x.route.stack.as_deref() else {
+                continue;
+            };
+            if !seen.insert(stack) {
+                continue;
+            }
+            if let Some(u) = route_url(&cfg, x) {
+                out.insert(stack.to_string(), u);
+            }
+        }
+        out
     }
 
     /// The URL a new route for `stack` would get.
@@ -1776,7 +1871,7 @@ impl WebAccessSvc {
         }
         let taken: BTreeSet<String> = cfg.routes.iter().map(|r| r.label.clone()).collect();
         let label = model::suggest_label(stack, &taken);
-        let host = self.facts().host();
+        let host = self.host_facts().host();
         model::local_name(&label, &host).map(|n| url_of(&n, cfg.settings.https_port, path))
     }
 
@@ -2108,9 +2203,10 @@ impl WebAccessSvc {
         let mut owned = self.dns_lock().owned.clone();
         let before = owned.clone();
         let mut reports = Vec::new();
-        let mut kept: Vec<(String, DnsSyncReport)> = Vec::new();
+        let mut kept: Vec<(String, DnsSyncReport, u64)> = Vec::new();
         let mut forget: Vec<String> = Vec::new();
         for d in to.domains.iter().filter(|d| only.is_none_or(|o| o == d.id)) {
+            let input = domains::records_input(to, d, facts);
             // a provider change: the old sets go first
             if let Some(o) = owned.get(&d.id).cloned()
                 && o.provider != d.provider
@@ -2162,7 +2258,7 @@ impl WebAccessSvc {
                     },
                 );
             }
-            kept.push((d.id.clone(), r.clone()));
+            kept.push((d.id.clone(), r.clone(), input));
             reports.push(r);
         }
         if only.is_none() {
@@ -2208,11 +2304,13 @@ impl WebAccessSvc {
         let save = {
             let mut m = self.dns_lock();
             let now = Instant::now();
-            for (id, r) in kept {
+            for (id, r, input) in kept {
                 m.tried.insert(id.clone(), now);
+                m.synced.insert(id.clone(), input);
                 m.reports.insert(id, r);
             }
             for id in forget {
+                m.synced.remove(&id);
                 m.reports.remove(&id);
             }
             m.owned = owned;
@@ -2227,6 +2325,28 @@ impl WebAccessSvc {
             );
         }
         reports
+    }
+
+    /// Whether an apply to `new` can leave the LAN records alone: no domain rynas wrote
+    /// records for went away, and every domain's record inputs ([`domains::records_input`],
+    /// with the host facts of now) are those of its last sync, which succeeded or failed less
+    /// than [`domains::RECORDS_RETRY`] ago ([`Self::retry_records`] takes it up). Installing
+    /// an app or editing a route whose names the records do not depend on then never waits
+    /// on a provider inside the apply; "Write records" still syncs a domain at any time.
+    fn records_unchanged(&self, new: &WebAccessConfig, facts: &HostFacts) -> bool {
+        let m = self.dns_lock();
+        m.owned
+            .keys()
+            .all(|id| new.domains.iter().any(|d| &d.id == id))
+            && new.domains.iter().all(|d| {
+                m.synced.get(&d.id) == Some(&domains::records_input(new, d, facts))
+                    && m.reports.get(&d.id).is_some_and(|r| {
+                        r.ok || m
+                            .tried
+                            .get(&d.id)
+                            .is_some_and(|t| t.elapsed() < domains::RECORDS_RETRY)
+                    })
+            })
     }
 
     /// Domains whose last record sync failed, tried again after [`domains::RECORDS_RETRY`].
@@ -2350,22 +2470,6 @@ impl WebAccessSvc {
             ));
         }
         let cfg = self.applied();
-        let cached = {
-            let cm = self.cert_mem.lock().unwrap_or_else(|e| e.into_inner());
-            cm.log_errors
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < self.engine_log_ttl)
-                .map(|(_, e)| e.clone())
-        };
-        let errors = match cached {
-            Some(e) => e,
-            None => {
-                let e = certs::engine_errors(&(self.engine_log)());
-                let mut cm = self.cert_mem.lock().unwrap_or_else(|e| e.into_inner());
-                cm.log_errors = Some((Instant::now(), e.clone()));
-                e
-            }
-        };
         // imported certificates (§5.5): the last good pair of each; a watched folder still
         // waiting for its files is `pending`
         let active = self.active_imports(now);
@@ -2390,35 +2494,63 @@ impl WebAccessSvc {
             e.last_error = m.last_error.clone();
             out.push(e);
         }
+        // the ACME subjects expected (built-in mode, own domains; subjects an imported
+        // certificate replaces are not ordered): the engine's log, a `journalctl` spawn, is
+        // read only for them
+        let acme: Vec<(&WebDomain, Vec<String>)> = if cfg.settings.mode == ProxyMode::Builtin {
+            domains::active(&cfg)
+                .map(|d| (d, imported::acme_subjects(&cfg, d, &active)))
+                .filter(|(_, s)| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let errors = if acme.is_empty() {
+            BTreeMap::new()
+        } else {
+            let cached = {
+                let cm = self.cert_mem.lock().unwrap_or_else(|e| e.into_inner());
+                cm.log_errors
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < self.engine_log_ttl)
+                    .map(|(_, e)| e.clone())
+            };
+            match cached {
+                Some(e) => e,
+                None => {
+                    let e = certs::engine_errors(&(self.engine_log)());
+                    let mut cm = self.cert_mem.lock().unwrap_or_else(|e| e.into_inner());
+                    cm.log_errors = Some((Instant::now(), e.clone()));
+                    e
+                }
+            }
+        };
         let mut cm = self.cert_mem.lock().unwrap_or_else(|e| e.into_inner());
         let mut expected = BTreeSet::new();
-        if cfg.settings.mode == ProxyMode::Builtin {
-            for d in domains::active(&cfg) {
-                // subjects an imported certificate replaces are not ordered
-                for s in imported::acme_subjects(&cfg, d, &active) {
-                    expected.insert(s.clone());
-                    let id = format!("acme:{s}");
-                    let mut e = match self.acme_cert(&cfg, &s) {
-                        Some(c) => {
-                            cm.expected_since.remove(&s);
-                            certs::entry(&id, CertKind::Acme, c, true, now)
+        for (d, subjects) in acme {
+            for s in subjects {
+                expected.insert(s.clone());
+                let id = format!("acme:{s}");
+                let mut e = match self.acme_cert(&cfg, &s) {
+                    Some(c) => {
+                        cm.expected_since.remove(&s);
+                        certs::entry(&id, CertKind::Acme, c, true, now)
+                    }
+                    None => {
+                        let since = *cm.expected_since.entry(s.clone()).or_insert(now);
+                        CertEntry {
+                            id,
+                            kind: CertKind::Acme,
+                            status: certs::missing_status(since, now),
+                            names: vec![s.clone()],
+                            ..Default::default()
                         }
-                        None => {
-                            let since = *cm.expected_since.entry(s.clone()).or_insert(now);
-                            CertEntry {
-                                id,
-                                kind: CertKind::Acme,
-                                status: certs::missing_status(since, now),
-                                names: vec![s.clone()],
-                                ..Default::default()
-                            }
-                        }
-                    };
-                    e.domain = Some(d.name.clone());
-                    e.staging = e.staging || cfg.acme.staging;
-                    e.last_error = errors.get(&s).cloned();
-                    out.push(e);
-                }
+                    }
+                };
+                e.domain = Some(d.name.clone());
+                e.staging = e.staging || cfg.acme.staging;
+                e.last_error = errors.get(&s).cloned();
+                out.push(e);
             }
         }
         cm.expected_since.retain(|k, _| expected.contains(k));
@@ -2937,9 +3069,13 @@ impl Applier for WebAccessDomain {
         let facts = self.svc.facts();
         self.svc.publish_names(&config_of(to), &facts);
         self.svc.engine_apply(from, to, ctx.system, ctx.log)?;
-        // the LAN records (best effort: a provider error never rolls the proxy back)
+        // the LAN records (best effort: a provider error never rolls the proxy back), only
+        // when what they depend on changed since the last sync: the provider calls run inside
+        // the apply, and an unrelated change (an app's route) must not wait on them
         let (old, new) = (config_of(from), config_of(to));
-        if !new.domains.is_empty() || !old.domains.is_empty() {
+        if (!new.domains.is_empty() || !old.domains.is_empty())
+            && !self.svc.records_unchanged(&new, &facts)
+        {
             self.svc.sync_records(&old, &new, &facts, None, ctx.log);
         }
         Ok(())

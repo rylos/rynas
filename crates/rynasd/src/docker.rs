@@ -33,7 +33,7 @@ use rynas_api_types::notify::{NewEvent, NotifyCategory, NotifySeverity};
 use rynas_api_types::{TaskStarted, error_codes};
 use rynas_config::{Applier, ApplyCtx, Invalid, ManagedFile};
 use rynas_docker::client::{DockerError, Engine, is_unavailable};
-use rynas_docker::detect::{InstallFacts, api_older, install_facts};
+use rynas_docker::detect::{FactsStamp, InstallFacts, api_older, facts_stamp, install_facts};
 use rynas_docker::events::{Alert, Backoff, DiskWatch, Tracker, UpdateWatch, parse_event};
 use rynas_docker::model::Seen;
 use rynas_docker::stacks::{
@@ -53,8 +53,9 @@ use crate::services::{docs, stage};
 pub const DOCKER_KEY: &str = "docker";
 /// How long the install facts (packages, compose version) are reused.
 const FACTS_TTL: Duration = Duration::from_secs(30);
-/// Older than this, the install facts are read again before answering (nobody
-/// looked for a while: Docker may have been installed or removed outside rynas meanwhile).
+/// Older than this, the install facts are read again before answering when the files they
+/// come from changed (nobody looked for a while: Docker may have been installed or removed
+/// outside rynas meanwhile); unchanged, they are answered at once as before.
 const STALE_MAX: Duration = Duration::from_secs(600);
 
 /// Runs its function when dropped, also when the task holding it panics.
@@ -297,19 +298,27 @@ pub fn initial_settings(cfg: &rynas_config::Config) -> DockerSettings {
 /// see [`DockerSvc::facts`].
 #[derive(Default)]
 struct FactsCache {
-    slot: Mutex<Option<(Instant, InstallFacts)>>,
+    /// When the facts were read, the facts, and the host's [`FactsStamp`] taken just before.
+    slot: Mutex<Option<(Instant, InstallFacts, FactsStamp)>>,
     refreshing: AtomicBool,
     /// Bumped by [`DockerSvc::invalidate`]: a read started before it stores nothing.
     generation: AtomicU64,
 }
 
 impl FactsCache {
-    fn store(&self, generation: u64, f: InstallFacts) {
+    fn store(&self, generation: u64, f: InstallFacts, stamp: FactsStamp) {
         let mut slot = self.slot.lock().unwrap();
         if self.generation.load(Ordering::Acquire) == generation {
-            *slot = Some((Instant::now(), f));
+            *slot = Some((Instant::now(), f, stamp));
         }
     }
+}
+
+/// Reads the install facts with the stamp of the files they come from, taken first (a change
+/// during the read makes the next stamp differ).
+fn stamped_facts(host: &Path, runner: &dyn Runner) -> (InstallFacts, FactsStamp) {
+    let stamp = facts_stamp(host);
+    (install_facts(host, runner), stamp)
 }
 
 /// What the Docker endpoints work on.
@@ -343,7 +352,14 @@ pub struct DockerSvc {
     /// The app catalogue, for the automatic updates of installed apps.
     pub apps: std::sync::OnceLock<std::sync::Weak<crate::apps::AppsSvc>>,
     generation: AtomicU64,
+    /// The task streams' Docker events (`docker_stats`, `docker_changed`): the stats sampler
+    /// runs while a receiver of it lives, so only task streams subscribe to it.
     live: broadcast::Sender<(&'static str, Arc<str>)>,
+    /// `docker_changed` alone, for consumers inside rynasd ([`DockerSvc::subscribe_changes`]):
+    /// they never keep the stats sampler awake.
+    hints: broadcast::Sender<(&'static str, Arc<str>)>,
+    /// Wakes the idle stats sampler when a task stream subscribes ([`DockerSvc::subscribe`]).
+    stats_wake: tokio::sync::Notify,
     last_stats: Mutex<Option<Arc<str>>>,
     df_cache: tokio::sync::Mutex<Option<(Instant, Arc<DfCache>)>>,
     /// A refresh of [`DockerSvc::df_cache`] is running in the background.
@@ -495,6 +511,7 @@ impl DockerSvc {
         runner: Arc<dyn Runner>,
     ) -> Arc<Self> {
         let (live, _) = broadcast::channel(32);
+        let (hints, _) = broadcast::channel(32);
         let report: UpdateReport = std::fs::read_to_string(state_dir.join("updates.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -531,6 +548,8 @@ impl DockerSvc {
             apps: std::sync::OnceLock::new(),
             generation: AtomicU64::new(1),
             live,
+            hints,
+            stats_wake: tokio::sync::Notify::new(),
             last_stats: Mutex::new(None),
             df_cache: tokio::sync::Mutex::new(None),
             df_refreshing: AtomicBool::new(false),
@@ -549,9 +568,19 @@ impl DockerSvc {
         self.settings().volume.as_deref().map(Layout::of_label)
     }
 
-    /// Live events of the task stream: `docker_stats`, `docker_changed`.
+    /// Live events of the task stream: `docker_stats`, `docker_changed`. For task streams
+    /// only: the stats sampler samples every [`STATS_TICK`] while any receiver of this lives
+    /// (consumers inside rynasd take [`DockerSvc::subscribe_changes`]).
     pub fn subscribe(&self) -> broadcast::Receiver<(&'static str, Arc<str>)> {
-        self.live.subscribe()
+        let rx = self.live.subscribe();
+        self.stats_wake.notify_one();
+        rx
+    }
+
+    /// The `docker_changed` hints alone (lists should be read again), for consumers inside
+    /// rynasd: holding one never keeps the stats sampler running.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<(&'static str, Arc<str>)> {
+        self.hints.subscribe()
     }
 
     pub fn latest_stats(&self) -> Option<Arc<str>> {
@@ -564,6 +593,7 @@ impl DockerSvc {
         let j: Arc<str> = serde_json::to_string(&DockerChanged { generation: g })
             .unwrap_or_default()
             .into();
+        let _ = self.hints.send((EV_CHANGED, j.clone()));
         let _ = self.live.send((EV_CHANGED, j));
     }
 
@@ -576,32 +606,45 @@ impl DockerSvc {
         }
     }
 
-    /// The install facts (cached for [`FACTS_TTL`]); detection only reads the host.
+    /// The install facts (cached for [`FACTS_TTL`]); detection only reads the host. Older
+    /// facts are answered at once and read again in the background; past [`STALE_MAX`] only
+    /// while the files they come from are unchanged ([`facts_stamp`]: a few stats), else they
+    /// are read again before answering.
     pub async fn facts(&self, fresh: bool) -> InstallFacts {
         let cached = if fresh { None } else { self.facts.slot.lock().unwrap().clone() };
-        if let Some((t, f)) = cached
-            && t.elapsed() < STALE_MAX
-        {
-            // stale: answered at once, read again in the background (the reads run docker
-            // compose and docker buildx: seconds on a slow CPU, on every page that shows Docker)
-            if t.elapsed() >= FACTS_TTL && !self.facts.refreshing.swap(true, Ordering::AcqRel) {
-                let (runner, host, cache) =
-                    (self.runner.clone(), self.host_root.clone(), self.facts.clone());
-                let generation = cache.generation.load(Ordering::Acquire);
-                tokio::task::spawn_blocking(move || {
-                    let c = cache.clone();
-                    let _unflag = OnDrop(Some(move || c.refreshing.store(false, Ordering::Release)));
-                    cache.store(generation, install_facts(&host, runner.as_ref()));
-                });
+        if let Some((t, f, stamp)) = cached {
+            // nobody looked for a while: Docker may have been installed or removed outside
+            // rynas meanwhile, which a package operation or a new binary shows
+            let valid = t.elapsed() < STALE_MAX || {
+                let host = self.host_root.clone();
+                tokio::task::spawn_blocking(move || facts_stamp(&host))
+                    .await
+                    .is_ok_and(|now| now == stamp)
+            };
+            if valid {
+                // stale: answered at once, read again in the background (the reads run docker
+                // compose and docker buildx: seconds on a slow CPU, on every page that shows
+                // Docker, and the interface's sections have a short deadline)
+                if t.elapsed() >= FACTS_TTL && !self.facts.refreshing.swap(true, Ordering::AcqRel) {
+                    let (runner, host, cache) =
+                        (self.runner.clone(), self.host_root.clone(), self.facts.clone());
+                    let generation = cache.generation.load(Ordering::Acquire);
+                    tokio::task::spawn_blocking(move || {
+                        let c = cache.clone();
+                        let _unflag = OnDrop(Some(move || c.refreshing.store(false, Ordering::Release)));
+                        let (f, stamp) = stamped_facts(&host, runner.as_ref());
+                        cache.store(generation, f, stamp);
+                    });
+                }
+                return f;
             }
-            return f;
         }
         let generation = self.facts.generation.load(Ordering::Acquire);
         let (runner, host) = (self.runner.clone(), self.host_root.clone());
-        let f = tokio::task::spawn_blocking(move || install_facts(&host, runner.as_ref()))
+        let (f, stamp) = tokio::task::spawn_blocking(move || stamped_facts(&host, runner.as_ref()))
             .await
             .unwrap_or_default();
-        self.facts.store(generation, f.clone());
+        self.facts.store(generation, f.clone(), stamp);
         f
     }
 
@@ -1567,7 +1610,16 @@ pub(crate) async fn measure_du(s: &DockerSvc, ctx: &TaskCtx, du: &Cmd) -> Result
         ctx.log("space: not measured on a dry system");
         return Ok(None);
     }
-    let o = s.run(ctx, du).await?;
+    // unchecked: a checked run ([`DockerSvc::run`]) turns du's exit 1 into an error before
+    // [`du_total`] can take the total it still printed
+    let o = if s.exec_via_runner.load(Ordering::Relaxed) {
+        s.run(ctx, du).await?
+    } else {
+        ctx.log(&format!("$ {}", du.display()));
+        du.run(Some(ctx.token()), None)
+            .await
+            .map_err(|e| format!("{}: {e}", du.display()))?
+    };
     let n = du_total(&o)?;
     if !o.success() {
         let last = o.stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
@@ -1687,11 +1739,31 @@ pub async fn migrate_task(
         }
     }
     s.drop_engine().await;
-    s.run(
-        ctx,
-        &systemctl("stop", &["docker.socket", "docker.service", "containerd.service"]),
-    )
-    .await?;
+    let stopped = s
+        .run(
+            ctx,
+            &systemctl("stop", &["docker.socket", "docker.service", "containerd.service"]),
+        )
+        .await;
+    let stopped = match stopped {
+        Ok(o) if o.success() => Ok(()),
+        Ok(o) => Err(compose_error(&o.stderr)),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = stopped {
+        // a unit that did not stop (a job timeout) can leave the others stopped already: the
+        // engine starts again on its old folders, as after any other failure past this point
+        ctx.log(&format!("stopping the engine failed: {e}; starting it again"));
+        let started = match s.run(ctx, &systemctl("start", &ENGINE_UNITS_START)).await {
+            Ok(o) if o.success() => Ok(()),
+            Ok(o) => Err(compose_error(&o.stderr)),
+            Err(e2) => Err(e2),
+        };
+        return Err(match started {
+            Ok(()) => format!("stopping the engine failed: {e}. Nothing was moved; the engine runs on its old folders again"),
+            Err(e2) => format!("stopping the engine failed: {e}; starting it again failed too: {e2} (systemctl start containerd docker)"),
+        });
+    }
     let moved = migrate_stopped(s, ctx, who, volume, &l, &copies).await;
     // started in every case: on the new folders after a success, on the old ones otherwise
     let started = s.run(ctx, &systemctl("start", &ENGINE_UNITS_START)).await;
@@ -1824,30 +1896,45 @@ async fn run_quiet(s: &DockerSvc, cmd: &Cmd) -> Result<Option<CmdOutput>, String
 /// with `build:` and no `image:` names the image compose builds (`<stack>-<service>`, the
 /// older `<stack>_<service>` too). A read-only adopted stack's model is read from its
 /// recorded files (reading changes nothing). A stack whose model cannot be read stops the
-/// cleanup (its images are unknown).
+/// cleanup (its images are unknown). The models are read a few at a time (one `compose
+/// config` per stack, each waiting on compose's own start-up: one after another, many stacks
+/// would keep the preview of the cleanup waiting).
 async fn stack_image_refs(s: &Arc<DockerSvc>, cs: Vec<Seen>) -> Res<Vec<String>> {
     let Some(l) = s.layout() else { return Ok(Vec::new()) };
     let (stacks, _) = s.summaries_blocking(cs).await?;
-    let mut refs = Vec::new();
+    let mut cmds = Vec::new();
     for st in stacks.iter().filter(|x| x.manager == StackManager::Rynas) {
         let cmd_of: Box<dyn Fn(ComposeAction) -> Cmd + Send + Sync> = match (stack_cmd_of(s, &st.name, &l), s.adopted_get(&st.name)) {
             (Ok((c, _)), _) => c,
             (Err(_), Some(ad)) if ad.read_only => Box::new(crate::docker_adopt::cmd_of(&s.root, &st.name, &ad)),
             (Err(e), _) => return Err(conflict(format!("stack {}: {e}: no image is removed", st.name))),
         };
-        let Some(out) = run_quiet(s, &cmd_of(ComposeAction::Config)).await.map_err(Error::internal)? else { continue };
+        cmds.push((st.name.clone(), cmd_of(ComposeAction::Config)));
+    }
+    let width = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
+    // in the stacks' order, so the first stack that cannot be read is the one reported
+    let outs: Vec<(String, Result<Option<CmdOutput>, String>)> = stream::iter(cmds)
+        .map(|(name, cmd)| async move {
+            let out = run_quiet(s, &cmd).await;
+            (name, out)
+        })
+        .buffered(width)
+        .collect()
+        .await;
+    let mut refs = Vec::new();
+    for (name, out) in outs {
+        let Some(out) = out.map_err(Error::internal)? else { continue };
         if !out.success() {
             return Err(conflict(format!(
-                "the compose files of stack {} cannot be read ({}): no image is removed",
-                st.name,
+                "the compose files of stack {name} cannot be read ({}): no image is removed",
                 compose_error(&out.stderr)
             )));
         }
-        let svcs = parse_config(&out.stdout).map_err(|e| conflict(format!("stack {}: {e}: no image is removed", st.name)))?;
+        let svcs = parse_config(&out.stdout).map_err(|e| conflict(format!("stack {name}: {e}: no image is removed")))?;
         for x in svcs {
             match x.image {
                 Some(i) => refs.push(i),
-                None => refs.extend([format!("{}-{}", st.name, x.name), format!("{}_{}", st.name, x.name)]),
+                None => refs.extend([format!("{name}-{}", x.name), format!("{name}_{}", x.name)]),
             }
         }
     }
@@ -2440,6 +2527,20 @@ async fn stack_create(
             format!("{} is an adopted stack", req.name),
         ));
     }
+    // a compose project of that name that exists only as containers (another tool, another
+    // folder, a stack folder deleted by hand): `compose -p <name> up` would take its
+    // containers over for the new file's services. Unknown while the engine does not answer
+    // (not installed, stopped): the folder is made as before.
+    if let Ok(cs) = s.containers().await
+        && cs.iter().any(|c| c.c.stack.as_deref() == Some(req.name.as_str()))
+    {
+        return Err(Error::new(
+            StatusCode::CONFLICT,
+            error_codes::ALREADY_EXISTS,
+            format!("containers of a compose project named {} exist: choose another name, or remove that project first", req.name),
+        )
+        .field("name"));
+    }
     let _busy = s.take_busy(&req.name)?;
     let validation = s
         .validate(
@@ -2527,9 +2628,13 @@ async fn stack_get(
         .into_iter()
         .find(|x| x.name == name)
         .ok_or_else(|| Error::not_found(format!("no stack {name}")))?;
-    let snapshots = match (&l, summary.manager) {
+    let snapshots = match (l, summary.manager) {
         (Some(l), StackManager::Rynas) if summary.adopted.is_none() => {
-            snapshots::list(&s.root, l, &name)
+            // up to 50 metadata files on the stacks volume: off the event-loop thread
+            let (root, n2) = (s.root.clone(), name.clone());
+            tokio::task::spawn_blocking(move || snapshots::list(&root, &l, &n2))
+                .await
+                .map_err(Error::internal)?
         }
         _ => Vec::new(),
     };
@@ -2893,7 +2998,11 @@ pub(crate) async fn pre_snapshot(
     reason: &str,
     stop_first: bool,
 ) -> Result<Option<StackSnapshot>, String> {
-    if !snapshots::supported(&s.root, l, name) {
+    let (root, l2, n2) = (s.root.clone(), l.clone(), name.to_string());
+    let supported = tokio::task::spawn_blocking(move || snapshots::supported(&root, &l2, &n2))
+        .await
+        .map_err(|e| e.to_string())?;
+    if !supported {
         ctx.log("no snapshot: the stack folder is not a btrfs subvolume");
         return Ok(None);
     }
@@ -2952,11 +3061,18 @@ pub(crate) async fn do_rollback(
     l: &Layout,
     id: &str,
 ) -> Result<(), String> {
-    let snap = snapshots::get(&s.root, l, name, id)
-        .ok_or_else(|| format!("no snapshot {id} of {name}"))?;
+    // the snapshot listing and the subvolume check read the stacks volume: on the blocking
+    // pool, never on the daemon's only event-loop thread
+    let (root, l2, n2, i2) = (s.root.clone(), l.clone(), name.to_string(), id.to_string());
+    let (snap, supported) = tokio::task::spawn_blocking(move || {
+        (snapshots::get(&root, &l2, &n2, &i2), snapshots::supported(&root, &l2, &n2))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let snap = snap.ok_or_else(|| format!("no snapshot {id} of {name}"))?;
     // before anything stops: the restore swaps subvolumes (snapshots left behind by an
     // earlier stack of this name do not make this folder one)
-    if !s.dry && !snapshots::supported(&s.root, l, name) {
+    if !s.dry && !supported {
         return Err(format!(
             "{} is not a btrfs subvolume: it cannot be restored from a snapshot",
             l.stack(name)
@@ -2979,7 +3095,7 @@ pub(crate) async fn do_rollback(
             ctx.clone(),
             s.settings().keep_snapshots,
         );
-        gone = tokio::task::spawn_blocking(move || {
+        let restored = tokio::task::spawn_blocking(move || {
             let before = snapshots::rollback(&root, &l2, &n2, &i2, now, rynas_docker::now_s(), &|m| {
                 log.log(m)
             })?;
@@ -2992,7 +3108,22 @@ pub(crate) async fn do_rollback(
             Ok::<_, String>(gone)
         })
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match restored {
+            Ok(g) => gone = g,
+            Err(e) => {
+                // every failure of the restore leaves the live folder as it was (the
+                // "before rollback" snapshot, the writable copy and the renames undo
+                // themselves): the stack taken down above starts again on its current files
+                // instead of staying down (this is also the recovery of a failed update)
+                ctx.log(&format!("the restore of snapshot {id} failed: {e}; starting {name} again on its current files"));
+                return Err(match compose(s, ctx, name, l, ComposeAction::Up).await {
+                    Ok(()) => format!("the restore of snapshot {id} failed: {e}; the stack was started again on its current files"),
+                    Err(e2) => format!("the restore of snapshot {id} failed: {e}; starting the stack again on its current files failed too: {e2}"),
+                });
+            }
+        }
     }
     let mut present = HashSet::new();
     if let Ok(e) = s.engine().await {
@@ -3255,12 +3386,16 @@ async fn stack_action(
         _ => return Err(Error::not_found("no such stack action")),
     };
     let l = s.managed(&name).await?;
-    if let StackOp::Rollback { snapshot } = &op
-        && snapshots::get(&s.root, &l, &name, snapshot).is_none()
-    {
-        return Err(Error::not_found(format!(
-            "no snapshot {snapshot} of {name}"
-        )));
+    if let StackOp::Rollback { snapshot } = &op {
+        let (root, l2, n2, i2) = (s.root.clone(), l.clone(), name.clone(), snapshot.clone());
+        let found = tokio::task::spawn_blocking(move || snapshots::get(&root, &l2, &n2, &i2).is_some())
+            .await
+            .map_err(Error::internal)?;
+        if !found {
+            return Err(Error::not_found(format!(
+                "no snapshot {snapshot} of {name}"
+            )));
+        }
     }
     audit(&who, &format!("stack.{action}"), &name);
     Ok(accepted(start_compose(&s, &who, &name, l, op)?))
@@ -3272,7 +3407,11 @@ async fn snapshots_get(
 ) -> Res<Json<Vec<StackSnapshot>>> {
     let s = dsvc(&st)?;
     let l = s.managed(&name).await?;
-    Ok(Json(snapshots::list(&s.root, &l, &name)))
+    let root = s.root.clone();
+    let v = tokio::task::spawn_blocking(move || snapshots::list(&root, &l, &name))
+        .await
+        .map_err(Error::internal)?;
+    Ok(Json(v))
 }
 
 async fn snapshot_take(
@@ -3283,7 +3422,11 @@ async fn snapshot_take(
     let (s, who) = (dsvc(&st)?, user(&hd)?);
     s.ops.admins.require_admin(&who, "Docker snapshots")?;
     let l = s.managed(&name).await?;
-    if !snapshots::supported(&s.root, &l, &name) {
+    let (root, l2, n2) = (s.root.clone(), l.clone(), name.clone());
+    let supported = tokio::task::spawn_blocking(move || snapshots::supported(&root, &l2, &n2))
+        .await
+        .map_err(Error::internal)?;
+    if !supported {
         return Err(conflict(format!(
             "{} is not a btrfs subvolume: no snapshots",
             l.stack(&name)
@@ -3295,8 +3438,9 @@ async fn snapshot_take(
     let (root, n2, keep) = (s.root.clone(), name.clone(), s.settings().keep_snapshots);
     let (snap, gone) = tokio::task::spawn_blocking(move || {
         let snap = snapshots::take(&root, &l, &n2, "manual", images, rynas_docker::now_s())?;
-        // the retention applies to manual snapshots too (never the one just taken: the newest)
-        let gone = snapshots::prune(&root, &l, &n2, keep as usize, &|p, id| id == snap.id || crate::space::pins::is_pinned(p), &|_| {});
+        // the retention applies to manual snapshots too, counting the one just taken as the
+        // pre-update snapshots do (it is the newest, and the newest always stays)
+        let gone = snapshots::prune(&root, &l, &n2, keep as usize, &|p, _| crate::space::pins::is_pinned(p), &|_| {});
         for g in &gone {
             tracing::info!("stack {n2}: old snapshot {} deleted (keep {keep})", g.id);
         }
@@ -3321,7 +3465,11 @@ async fn snapshot_delete(
     let (s, who) = (dsvc(&st)?, user(&hd)?);
     s.ops.admins.require_admin(&who, "Docker snapshots")?;
     let l = s.managed(&name).await?;
-    let Some(snap) = snapshots::get(&s.root, &l, &name, &id) else {
+    let (root, l2, n2, i2) = (s.root.clone(), l.clone(), name.clone(), id.clone());
+    let snap = tokio::task::spawn_blocking(move || snapshots::get(&root, &l2, &n2, &i2))
+        .await
+        .map_err(Error::internal)?;
+    let Some(snap) = snap else {
         return Err(Error::not_found(format!("no snapshot {id} of {name}")));
     };
     audit(&who, "stack.snapshot-delete", &format!("{name}/{id}"));
@@ -3826,7 +3974,9 @@ fn sample_once(sampler: &mut stats::Sampler, cs: &[Seen]) -> DockerStats {
 }
 
 /// The stats sampler: every [`STATS_TICK`] while a task stream listens with `?docker=1`;
-/// the container list is read again on `docker_changed` or every 30 s. Idle otherwise.
+/// the container list is read again on `docker_changed` or every 30 s. Idle otherwise: no
+/// timer runs until a task stream subscribes ([`DockerSvc::subscribe`] wakes it), and the
+/// change hints rynasd's own consumers hold are another channel, so they never keep it awake.
 pub fn spawn_stats(s: Arc<DockerSvc>) {
     tokio::spawn(async move {
         let mut sampler = stats::Sampler::new(crate::cgroup::host_tree());
@@ -3834,9 +3984,15 @@ pub fn spawn_stats(s: Arc<DockerSvc>) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut cached: Option<(Instant, u64, Vec<Seen>)> = None;
         loop {
-            tick.tick().await;
             if s.live.receiver_count() == 0 {
                 cached = None;
+                // a subscription between the count and this wait leaves a permit: not missed
+                s.stats_wake.notified().await;
+                tick.reset_immediately();
+                continue;
+            }
+            tick.tick().await;
+            if s.live.receiver_count() == 0 {
                 continue;
             }
             let g = s.generation.load(Ordering::Relaxed);

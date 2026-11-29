@@ -1,6 +1,6 @@
-//! DNS rebind protection detection (`docs/research/web-access.md` §3.2): dnsmasq/OpenWrt
-//! (`rebind_protection`), Fritz!Box, pfSense/OPNsense and many ISP routers drop public answers
-//! that point to private addresses. The own-domain LAN mode then fails silently: the public
+//! DNS rebind protection detection (`docs/research/web-access.md` §3.2): dnsmasq
+//! (`stop-dns-rebind`), Unbound (`private-address`) and many home and ISP routers drop public
+//! answers that point to private addresses. The own-domain LAN mode then fails silently: the public
 //! resolver answers the NAS's LAN address, the LAN resolver answers nothing. Comparing the two
 //! tells that apart from a record that is missing or wrong.
 
@@ -17,7 +17,7 @@ pub enum Verdict {
     /// rebind protection.
     RebindBlocked,
     /// The LAN resolver answers other addresses than the public one (a local override, an
-    /// old entry in the router or in AdGuard/Pi-hole).
+    /// old entry in the router or in a filtering DNS server of the LAN).
     LanOverride(Vec<IpAddr>),
     /// The record is not published (yet): the public resolver has no address.
     NotPublished,
@@ -85,8 +85,10 @@ pub fn verdict(
     }
 }
 
-/// English fix for rebind protection, for the checklist detail.
-pub const REBIND_FIX: &str = "your router's DNS drops public answers that point to private addresses (DNS rebind protection). Allow the domain there: OpenWrt: Network → DHCP and DNS → Filter → 'Domain whitelist' (dnsmasq rebind_domain) gets the domain; Fritz!Box: Home Network → Network → Network Settings → DNS rebind protection → add the domain; pfSense/OPNsense: Unbound 'private-domain' for the domain. Or run AdGuard Home / Pi-hole as your LAN DNS with a local record";
+/// English fix for rebind protection, for the checklist's technical detail (the interface
+/// shows its own translated fix from the check's id): generic, with the settings of the two
+/// resolvers most routers run. rynasd puts the domain's name in place of "the domain".
+pub const REBIND_FIX: &str = "your router's DNS drops public answers that point to private addresses (DNS rebind protection). Allow the domain in the router's rebind protection settings (dnsmasq: rebind-domain-ok=/the domain/; Unbound: private-domain: \"the domain\"), or give the LAN's DNS server a local record for it";
 
 #[cfg(test)]
 mod tests {
@@ -149,6 +151,15 @@ mod tests {
             ),
             Verdict::LanOverride(vec![])
         );
+    }
+
+    /// rynasd replaces "the domain" with the name: every setting of the fix gets it.
+    #[test]
+    fn rebind_fix_names_the_domain() {
+        let t = REBIND_FIX.replace("the domain", "nas.example.com");
+        assert!(t.contains("Allow nas.example.com in"), "{t}");
+        assert!(t.contains("rebind-domain-ok=/nas.example.com/"), "{t}");
+        assert!(t.contains("private-domain: \"nas.example.com\""), "{t}");
     }
 
     #[test]

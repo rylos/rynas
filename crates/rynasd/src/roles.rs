@@ -43,6 +43,15 @@ impl AdminPolicy {
                 .is_some_and(|gs| gs.iter().any(|g| self.groups.iter().any(|a| a == g)))
     }
 
+    /// `user` stays an administrator without membership of `group`: `root`, or a member of
+    /// another admin group (taking them out of `group` does not lock them out).
+    pub fn is_admin_besides(&self, user: &str, group: &str) -> bool {
+        user == "root"
+            || (self.lookup)(user).is_some_and(|gs| {
+                gs.iter().any(|g| g != group && self.groups.iter().any(|a| a == g))
+            })
+    }
+
     /// 403 `forbidden` unless `user` is an administrator.
     pub fn require_admin(&self, user: &str, what: &str) -> Res<()> {
         if self.is_admin(user) {
@@ -96,5 +105,18 @@ mod tests {
         assert!(!p.is_admin("bob") && !p.is_admin("ghost"));
         let e = p.require_admin("bob", "root task").unwrap_err();
         assert_eq!((e.0, e.1), (StatusCode::FORBIDDEN, error_codes::FORBIDDEN));
+    }
+
+    #[test]
+    fn admins_besides_one_group() {
+        let p = AdminPolicy::new(vec!["rynas-admin".into(), "sudo".into()], |u| match u {
+            "alice" => Some(vec!["users".into(), "rynas-admin".into()]),
+            "carol" => Some(vec!["rynas-admin".into(), "sudo".into()]),
+            _ => None,
+        });
+        assert!(!p.is_admin_besides("alice", "rynas-admin"), "only through rynas-admin");
+        assert!(p.is_admin_besides("carol", "rynas-admin"), "sudo too");
+        assert!(p.is_admin_besides("root", "rynas-admin"));
+        assert!(!p.is_admin_besides("ghost", "rynas-admin"));
     }
 }

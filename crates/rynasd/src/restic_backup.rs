@@ -23,6 +23,7 @@
 //!   staging folder, confirmed.
 
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -57,7 +58,8 @@ use crate::services::{docs, from_value, pending_op, stage};
 
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
-/// A download is read whole by the web server: larger files are restored to a folder.
+/// A download is first written whole below rynasd's state (on the system disk) by the
+/// worker, then streamed: larger files are restored to a folder.
 pub const MAX_DOWNLOAD: u64 = 64 << 20;
 /// Generated SSH keys wait this long for their job.
 const KEY_TTL: Duration = Duration::from_secs(3600);
@@ -1491,22 +1493,37 @@ fn source_paths(s: &ResticSvc, job: &BackupJob) -> Result<Vec<(String, Option<Ba
 
 /// A read-only snapshot of `path` when it is a btrfs subvolume:
 /// `<parent>/.rynas-backup/<job>-<n>`.
+///
+/// The folder holding the subvolume may be a share users write to (a nested subvolume, a
+/// folder source inside a share): `.rynas-backup` is made and opened relative to it without
+/// following a symlink a user put there, only a real folder owned by root is used, and its
+/// mode and the snapshot go through that descriptor, never through the path.
 fn snapshot_of(path: &str, job: &str, n: usize) -> std::io::Result<Option<TempSnap>> {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{Mode, fchmod, fstatat, mkdirat};
     use rynas_btrfs::ioctl;
+    use std::os::unix::fs::MetadataExt;
     let src = ioctl::open_dir(FsPath::new(path))?;
     if !ioctl::is_btrfs(&src) || !ioctl::is_subvolume(&src) {
         return Ok(None);
     }
-    let parent = FsPath::new(path)
-        .parent()
-        .ok_or_else(|| std::io::Error::other("no parent"))?
-        .join(".rynas-backup");
-    std::fs::create_dir_all(&parent)?;
-    std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let up = FsPath::new(path).parent().ok_or_else(|| std::io::Error::other("no parent"))?;
+    let parent = up.join(".rynas-backup");
+    let updir = ioctl::open_dir(up)?;
+    match mkdirat(&updir, ".rynas-backup", Mode::from_bits_truncate(0o700)) {
+        Ok(()) | Err(nix::Error::EEXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    // a symlink is refused here (ELOOP), a file too (ENOTDIR)
+    let dir = ioctl::open_dir_at(&updir, ".rynas-backup")?;
+    let owner = dir.metadata()?.uid();
+    if owner != 0 {
+        return Err(std::io::Error::other(format!("{} belongs to uid {owner}, not to rynas", parent.display())));
+    }
+    fchmod(&dir, Mode::from_bits_truncate(0o700))?;
     let name = format!("{job}-{n}");
-    let dir = ioctl::open_dir(&parent)?;
     // a leftover of an interrupted run
-    if parent.join(&name).exists() {
+    if fstatat(&dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).is_ok() {
         let _ = ioctl::destroy_subvolume(&dir, &name);
     }
     ioctl::create_snapshot(&src, &dir, &name, true)?;
@@ -2176,7 +2193,12 @@ async fn restore(
                 .await
                 .map_err(|e| e.to_string())??;
             }
-            std::fs::create_dir_all(&t).map_err(|e| format!("{t}: {e}"))?;
+            // checked again here: the task may have waited long for a worker slot, and a
+            // share user may have put a symlink in the path meanwhile (the worker's unit
+            // gets the folder writable, wherever the path leads)
+            let roots = restore_roots(&mountinfo());
+            let t = check_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
+            make_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
             let r = op(
                 &s2,
                 &job,
@@ -2213,6 +2235,7 @@ async fn restore(
         for (n, p) in paths.iter().enumerate() {
             let p = p.trim_end_matches('/').to_string();
             check_target(&p, &roots).map_err(|e| format!("{p}: not restored to its original place: {e}"))?;
+            let root = root_of(&p, &roots).map(PathBuf::from).ok_or_else(|| format!("{p}: not restored to its original place"))?;
             let staging = staging_for(FsPath::new(&p), n).map_err(|e| format!("{p}: staging folder: {e}"))?;
             let r = op(
                 &s2,
@@ -2233,7 +2256,7 @@ async fn restore(
                     tokio::task::spawn_blocking(move || {
                         let (src, dst) = from_missing_parent(src, dst);
                         let mut m = Moved::default();
-                        merge_move(&src, &dst, &mut m).map(|_| m)
+                        merge_move(&root, &src, &dst, &mut m).map(|_| m)
                     })
                     .await
                     .map_err(|e| e.to_string())
@@ -2288,11 +2311,7 @@ fn check_target(p: &str, roots: &[String]) -> Result<String, String> {
     if !rynas_backup::domain::clean_abs(p) || p == "/" || p.contains(['"', '\\']) {
         return Err("an absolute folder inside a volume or a mounted disk, such as /volume1/restore".into());
     }
-    let Some(root) = roots
-        .iter()
-        .filter(|r| p.starts_with(&format!("{}/", r.trim_end_matches('/'))))
-        .max_by_key(|r| r.len())
-    else {
+    let Some(root) = root_of(p, roots) else {
         return Err("only inside a volume or a mounted disk (such as /volume1/restore or /media/usb1/restore)".into());
     };
     let rest = &p[root.trim_end_matches('/').len() + 1..];
@@ -2317,6 +2336,32 @@ fn check_target(p: &str, roots: &[String]) -> Result<String, String> {
         }
     }
     Ok(p.to_string())
+}
+
+/// The deepest of `roots` that `p` is strictly below.
+fn root_of<'a>(p: &str, roots: &'a [String]) -> Option<&'a str> {
+    roots
+        .iter()
+        .filter(|r| p.starts_with(&format!("{}/", r.trim_end_matches('/'))))
+        .max_by_key(|r| r.len())
+        .map(String::as_str)
+}
+
+/// Makes the restore folder `t` (passed [`check_target`] with `roots`): from its root down,
+/// each folder is opened without following a symlink and a missing one is made with
+/// `mkdirat` (0700, as rynasd's umask made them), so a symlink put anywhere in the path
+/// refuses the restore instead of letting the worker's unit write through it.
+fn make_target(t: &str, roots: &[String]) -> Result<(), String> {
+    use rynas_docker::safefs;
+    let root = root_of(t, roots).ok_or("not inside a volume or a mounted disk")?;
+    let rest = &t[root.trim_end_matches('/').len() + 1..];
+    safefs::open_start(FsPath::new(root))
+        .and_then(|start| safefs::ensure_dirs(&start, rest, 0o700, None))
+        .map(|_| ())
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => "a symbolic link or a file is in its path".to_string(),
+            _ => e.to_string(),
+        })
 }
 
 /// A fresh staging folder for restoring `p` in place: inside `p` when it is a folder (the
@@ -2358,105 +2403,198 @@ struct Moved {
     skipped: Vec<String>,
 }
 
-/// Moves the restored tree `src` onto `dst`: files replace files (rename, atomic), folders
-/// merge, nothing is followed through a symlink; across filesystems (a nested subvolume)
-/// files are copied. A folder in the way of a file is left alone and reported.
-fn merge_move(src: &FsPath, dst: &FsPath, m: &mut Moved) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let sm = std::fs::symlink_metadata(src)?;
-    let dm = std::fs::symlink_metadata(dst).ok();
-    if sm.is_dir() {
-        match dm {
-            Some(d) if d.is_dir() => {
-                for e in std::fs::read_dir(src)? {
-                    let e = e?;
-                    merge_move(&e.path(), &dst.join(e.file_name()), m)?;
-                }
-                // the folder's own owner and mode, as in the snapshot
-                let _ = std::os::unix::fs::lchown(dst, Some(sm.uid()), Some(sm.gid()));
-                let _ = std::fs::set_permissions(dst, sm.permissions());
-                let _ = std::fs::remove_dir(src);
-                Ok(())
-            }
-            other => {
-                if other.is_some() {
-                    // a file or symlink where the folder was: replaced
-                    std::fs::remove_file(dst)?;
-                }
-                match std::fs::rename(src, dst) {
-                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                        std::fs::create_dir(dst)?;
-                        for e in std::fs::read_dir(src)? {
-                            let e = e?;
-                            merge_move(&e.path(), &dst.join(e.file_name()), m)?;
-                        }
-                        let _ = std::os::unix::fs::lchown(dst, Some(sm.uid()), Some(sm.gid()));
-                        let _ = std::fs::set_permissions(dst, sm.permissions());
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                    Ok(()) => {
-                        m.files += count_files(dst);
-                        Ok(())
-                    }
-                }
-            }
+/// Moves the restored tree `src` onto `dst`, both below `root`: files replace files (rename,
+/// atomic), folders merge; across filesystems (a nested subvolume) files are copied. A
+/// folder in the way of a file is left alone and reported.
+///
+/// Users may write in the destination while it runs, and a walk over a big folder takes
+/// minutes: every step goes relative to descriptors of folders opened from `root` down
+/// without following a symlink (`openat(O_NOFOLLOW)`, `renameat`, `mkdirat`, `unlinkat`,
+/// owner and mode set on the descriptor), so a folder swapped for a symlink after it was
+/// checked leads nowhere: a symlink is only ever replaced, never followed.
+fn merge_move(root: &FsPath, src: &FsPath, dst: &FsPath, m: &mut Moved) -> std::io::Result<()> {
+    let (sdir, sname) = open_parent_below(root, src)?;
+    let (ddir, dname) = open_parent_below(root, dst)?;
+    merge_at(&sdir, &sname, &ddir, &dname, dst, m)
+}
+
+/// The folder holding `p` (below `root`), walked from `root` without following a symlink,
+/// and `p`'s name in it.
+fn open_parent_below(root: &FsPath, p: &FsPath) -> std::io::Result<(std::fs::File, CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let rel = p
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::other(format!("{} is not below {}", p.display(), root.display())))?;
+    let name = rel.file_name().ok_or_else(|| std::io::Error::other(format!("{}: no name", p.display())))?;
+    let mut d = rynas_docker::safefs::open_start(root)?;
+    for c in rel.parent().map(|x| x.components()).into_iter().flatten() {
+        let std::path::Component::Normal(c) = c else {
+            return Err(std::io::Error::other(format!("{}: not a plain path", p.display())));
+        };
+        d = open_dir_nofollow(&d, &CString::new(c.as_bytes())?)?;
+    }
+    Ok((d, CString::new(name.as_bytes())?))
+}
+
+/// The entry `name` of `dir` opened as a folder, refusing a symlink (`ELOOP`) and anything
+/// that is not a folder (`ENOTDIR`).
+fn open_dir_nofollow(dir: &std::fs::File, name: &CStr) -> std::io::Result<std::fs::File> {
+    use nix::fcntl::OFlag;
+    let fd = nix::fcntl::openat(dir, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, nix::sys::stat::Mode::empty())?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// The entry names of the open folder `dir`, read through a fresh descriptor of that folder.
+fn entry_names(dir: &std::fs::File) -> std::io::Result<Vec<CString>> {
+    use nix::fcntl::OFlag;
+    let mut d = nix::dir::Dir::openat(dir, c".", OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC, nix::sys::stat::Mode::empty())?;
+    let mut out = Vec::new();
+    for e in d.iter() {
+        let n = e?.file_name().to_owned();
+        if n.as_bytes() != b"." && n.as_bytes() != b".." {
+            out.push(n);
         }
-    } else {
-        if dm.as_ref().is_some_and(|d| d.is_dir()) {
-            m.skipped.push(format!("{}: a folder is there now, the restored file was not put in its place", dst.display()));
+    }
+    Ok(out)
+}
+
+fn is_dir_mode(st: &nix::sys::stat::FileStat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+/// The snapshot's owner and mode on a folder of the destination (through its descriptor).
+fn owner_mode_of(d: &std::fs::File, sm: &nix::sys::stat::FileStat) {
+    use nix::unistd::{Gid, Uid, fchown};
+    let _ = fchown(d, Some(Uid::from_raw(sm.st_uid)), Some(Gid::from_raw(sm.st_gid)));
+    let _ = nix::sys::stat::fchmod(d, nix::sys::stat::Mode::from_bits_truncate(sm.st_mode & 0o7777));
+}
+
+/// [`merge_move`] of the entry `sname` of `sdir` onto the entry `dname` of `ddir`; `shown`
+/// is the destination's path, for the messages only.
+fn merge_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CStr, shown: &FsPath, m: &mut Moved) -> std::io::Result<()> {
+    use nix::errno::Errno;
+    use nix::fcntl::{AtFlags, renameat};
+    use nix::sys::stat::{Mode, fstatat, mkdirat};
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    let sm = fstatat(sdir, sname, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    let dm = fstatat(ddir, dname, AtFlags::AT_SYMLINK_NOFOLLOW).ok();
+    if !is_dir_mode(&sm) {
+        if dm.as_ref().is_some_and(is_dir_mode) {
+            m.skipped.push(format!("{}: a folder is there now, the restored file was not put in its place", shown.display()));
             return Ok(());
         }
-        match std::fs::rename(src, dst) {
-            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                copy_across(src, dst, &sm)?;
+        // a rename replaces a symlink put there, it never follows it
+        return match renameat(sdir, sname, ddir, dname) {
+            Err(Errno::EXDEV) => {
+                copy_across_at(sdir, sname, ddir, dname, &sm)?;
                 m.files += 1;
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
             Ok(()) => {
                 m.files += 1;
                 Ok(())
             }
+        };
+    }
+    let children = |s: &std::fs::File, d: &std::fs::File, m: &mut Moved| -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        for name in entry_names(s)? {
+            let p = shown.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+            merge_at(s, &name, d, &name, &p, m)?;
+        }
+        Ok(())
+    };
+    match dm {
+        Some(d) if is_dir_mode(&d) => {
+            let s = open_dir_nofollow(sdir, sname)?;
+            // opened as it is now: a symlink swapped in since the look is refused
+            let d = open_dir_nofollow(ddir, dname)?;
+            children(&s, &d, m)?;
+            // the folder's own owner and mode, as in the snapshot
+            owner_mode_of(&d, &sm);
+            let _ = unlinkat(sdir, sname, UnlinkatFlags::RemoveDir);
+            Ok(())
+        }
+        other => {
+            if other.is_some() {
+                // a file or symlink where the folder was: replaced
+                unlinkat(ddir, dname, UnlinkatFlags::NoRemoveDir)?;
+            }
+            // counted before it moves, in the staging folder only root can enter
+            let files = open_dir_nofollow(sdir, sname).map(|s| count_at(&s)).unwrap_or(0);
+            match renameat(sdir, sname, ddir, dname) {
+                Err(Errno::EXDEV) => {
+                    mkdirat(ddir, dname, Mode::from_bits_truncate(0o700))?;
+                    let s = open_dir_nofollow(sdir, sname)?;
+                    let d = open_dir_nofollow(ddir, dname)?;
+                    children(&s, &d, m)?;
+                    owner_mode_of(&d, &sm);
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+                Ok(()) => {
+                    m.files += files;
+                    Ok(())
+                }
+            }
         }
     }
 }
 
-fn count_files(p: &FsPath) -> u64 {
-    match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => std::fs::read_dir(p)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| count_files(&e.path()))
-            .sum(),
-        Ok(_) => 1,
-        Err(_) => 0,
-    }
+/// The files (anything but folders) below the open folder `dir`, each folder opened from its
+/// parent's descriptor without following a symlink.
+fn count_at(dir: &std::fs::File) -> u64 {
+    entry_names(dir)
+        .unwrap_or_default()
+        .iter()
+        .map(|n| match open_dir_nofollow(dir, n) {
+            Ok(sub) => count_at(&sub),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ELOOP)) => 1,
+            Err(_) => 0,
+        })
+        .sum()
 }
 
-/// A file or symlink copied next to `dst` and renamed over it (another filesystem).
-fn copy_across(src: &FsPath, dst: &FsPath, sm: &std::fs::Metadata) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let tmp = dst.with_file_name(format!(
-        ".{}.rynas-restore",
-        dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    if sm.file_type().is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(src)?, &tmp)?;
-    } else if sm.is_file() {
-        std::fs::copy(src, &tmp)?;
-        let f = std::fs::File::options().write(true).open(&tmp)?;
-        if let Ok(t) = sm.modified() {
-            let _ = f.set_modified(t);
+/// A file or symlink copied next to the destination entry and renamed over it (another
+/// filesystem): the copy is made with `O_CREAT|O_EXCL|O_NOFOLLOW` in the destination
+/// folder's descriptor, and gets its owner, mode and time on its own descriptor.
+fn copy_across_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CStr, sm: &nix::sys::stat::FileStat) -> std::io::Result<()> {
+    use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
+    use nix::sys::stat::{Mode, fchmod};
+    use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, fchownat, symlinkat, unlinkat};
+    let mut tmp = b".".to_vec();
+    tmp.extend_from_slice(dname.to_bytes());
+    tmp.extend_from_slice(b".rynas-restore");
+    let tmp = CString::new(tmp)?;
+    let _ = unlinkat(ddir, tmp.as_c_str(), UnlinkatFlags::NoRemoveDir);
+    let (uid, gid) = (Some(Uid::from_raw(sm.st_uid)), Some(Gid::from_raw(sm.st_gid)));
+    let kind = sm.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFLNK {
+        let target = readlinkat(sdir, sname)?;
+        symlinkat(target.as_os_str(), ddir, tmp.as_c_str())?;
+        let _ = fchownat(ddir, tmp.as_c_str(), uid, gid, AtFlags::AT_SYMLINK_NOFOLLOW);
+    } else if kind == libc::S_IFREG {
+        let mut from = std::fs::File::from(openat(sdir, sname, OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, Mode::empty())?);
+        let mut to = std::fs::File::from(openat(
+            ddir,
+            tmp.as_c_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )?);
+        std::io::copy(&mut from, &mut to)?;
+        // the owner first: a chown after the mode would clear its set-id bits
+        let _ = fchown(&to, uid, gid);
+        fchmod(&to, Mode::from_bits_truncate(sm.st_mode & 0o7777))?;
+        if let Ok(t) = from.metadata().and_then(|x| x.modified()) {
+            let _ = to.set_modified(t);
         }
     } else {
         // devices, fifos, sockets: left in the staging folder (removed after)
         return Ok(());
     }
-    let _ = std::os::unix::fs::lchown(&tmp, Some(sm.uid()), Some(sm.gid()));
-    std::fs::rename(&tmp, dst)
+    renameat(ddir, tmp.as_c_str(), ddir, dname)?;
+    Ok(())
 }
 
 async fn download(
@@ -2506,33 +2644,39 @@ async fn download(
         WorkerEvent::Dumped { .. } => {}
         _ => return Err(Error::internal("unexpected answer")),
     }
-    let data = {
+    let (f, len) = {
         let o = out.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-            use std::io::Read;
+        tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
             use std::os::unix::fs::OpenOptionsExt;
             let f = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&o)?;
-            let mut buf = Vec::new();
-            f.take(MAX_DOWNLOAD + 1).read_to_end(&mut buf)?;
-            Ok(buf)
+            let len = f.metadata()?.len();
+            Ok((f, len))
         })
         .await
         .map_err(Error::internal)?
         .map_err(Error::internal)?
     };
+    // the open file stays readable once its folder is removed: nothing is left behind,
+    // whether the client takes the whole file or goes away midway
     drop(dir);
-    if data.len() as u64 > MAX_DOWNLOAD {
+    if len > MAX_DOWNLOAD {
         return Err(conflict(
             error_codes::CONFLICT,
             "the file is too large to download: restore it to a folder",
         ));
     }
-    let mut r = data.into_response();
+    // streamed: a few hundred KiB of rynasd's memory per download, not the whole file
+    let body = {
+        use tokio::io::AsyncReadExt;
+        tokio_util::io::ReaderStream::with_capacity(tokio::fs::File::from_std(f).take(len), 256 << 10)
+    };
+    let mut r = Response::new(axum::body::Body::from_stream(body));
     let hd = r.headers_mut();
     hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    hd.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     if let Ok(v) = HeaderValue::from_str(&content_disposition(q.path.rsplit('/').next().unwrap_or("file"))) {
         hd.insert(header::CONTENT_DISPOSITION, v);
     }
@@ -2975,7 +3119,7 @@ mod tests {
         std::fs::write(src.join("sub/b.txt"), "b").unwrap();
         std::fs::write(src.join("was-a-file"), "f").unwrap();
         let mut m = Moved::default();
-        merge_move(&src, &dst, &mut m).unwrap();
+        merge_move(&vol, &src, &dst, &mut m).unwrap();
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "restored");
         assert_eq!(std::fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "b");
         assert_eq!(std::fs::read_to_string(dst.join("keep.txt")).unwrap(), "kept");
@@ -2993,11 +3137,48 @@ mod tests {
         let (from, to) = from_missing_parent(src2, gone.clone());
         assert_eq!(to, vol.join("docs/gone"));
         let mut m = Moved::default();
-        merge_move(&from, &to, &mut m).unwrap();
+        merge_move(&vol, &from, &to, &mut m).unwrap();
         assert_eq!(std::fs::read_to_string(gone.join("c.txt")).unwrap(), "c");
+        assert_eq!(m.files, 1);
         // nothing missing: the pair as given
         let (from, to) = from_missing_parent(st2.join("x"), dst.join("a.txt"));
         assert_eq!((from, to), (st2.join("x"), dst.join("a.txt")));
+    }
+
+    /// A share user's symlink in a restore's path is refused or replaced, never written
+    /// through (the target folder made in the task, the in-place merge).
+    #[test]
+    fn restores_never_write_through_symlinks() {
+        let t = tempfile::tempdir().unwrap();
+        let vol = t.path().join("volume1");
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::create_dir_all(vol.join("docs")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, vol.join("docs/link")).unwrap();
+        let roots = vec![vol.display().to_string()];
+        let v = |p: &str| format!("{}/{p}", vol.display());
+        let empty = |p: &FsPath| std::fs::read_dir(p).unwrap().next().is_none();
+        // the target folder: made from the root down, a symlink in its path refused
+        make_target(&v("restore/new/deeper"), &roots).unwrap();
+        assert!(vol.join("restore/new/deeper").is_dir());
+        assert!(make_target(&v("docs/link/x"), &roots).unwrap_err().contains("symbolic link"));
+        assert!(empty(&elsewhere));
+        // in place: a folder of the path swapped for a symlink stops the move
+        let staging = staging_for(&vol.join("docs"), 0).unwrap();
+        let src = staging.join(vol.join("docs/link/f").strip_prefix("/").unwrap());
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "user's content").unwrap();
+        assert!(merge_move(&vol, &src, &vol.join("docs/link/f"), &mut Moved::default()).is_err());
+        assert!(empty(&elsewhere));
+        // a symlink where a restored folder goes is replaced by the folder
+        let src = staging.join(vol.join("docs/link").strip_prefix("/").unwrap());
+        std::fs::write(src.join("g"), "g").unwrap();
+        let mut m = Moved::default();
+        merge_move(&vol, &src, &vol.join("docs/link"), &mut m).unwrap();
+        assert!(std::fs::symlink_metadata(vol.join("docs/link")).unwrap().is_dir());
+        assert_eq!(std::fs::read_to_string(vol.join("docs/link/g")).unwrap(), "g");
+        assert_eq!(m.files, 2);
+        assert!(empty(&elsewhere));
     }
 
     #[test]

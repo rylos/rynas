@@ -23,7 +23,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use rynas_api_types::backup::{WorkerEvent, WorkerOp};
 use rynas_api_types::error_codes;
-use rynas_api_types::notify::{NotifyCategory, NotifySeverity, english_plural};
+use rynas_api_types::notify::{NewEvent, NotifyCategory, NotifySeverity, english_plural};
 use rynas_api_types::pcagent::*;
 use rynas_backup::{Launch, Limits, run_worker};
 use rynas_notify::event::{code, field, firing, resolved};
@@ -158,6 +158,31 @@ pub fn add_used(svc: &PcAgent, group: &str, device: &str, size: u64) {
     });
 }
 
+/// The bytes of a group's index files, what [`blobs_estimate`] reads: counted once, then
+/// kept up to date by the uploads ([`add_index`]) and counted again by each maintenance (its
+/// prune rewrites the index), so the console's looks and the reads never walk the folder.
+/// Walks it the first time: call it from a blocking thread.
+pub fn index_bytes(svc: &PcAgent, group: &str, repo: &Path) -> u64 {
+    if let Some(n) = svc.live.lock().unwrap_or_else(|p| p.into_inner()).get(group).and_then(|l| l.index) {
+        return n;
+    }
+    let n = dir_size(&repo.join("index"));
+    *svc.live
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(group.to_string())
+        .or_default()
+        .index
+        .get_or_insert(n)
+}
+
+/// A new index file of `size` bytes in `group` (an upload), once the index was counted.
+pub fn add_index(svc: &PcAgent, group: &str, size: u64) {
+    if let Some(n) = svc.live.lock().unwrap_or_else(|p| p.into_inner()).get_mut(group).and_then(|l| l.index.as_mut()) {
+        *n += size;
+    }
+}
+
 // ------------------------------------------------------------------ memory of reads
 
 /// Memory reserved against the budget, given back however the work ends.
@@ -192,8 +217,8 @@ pub async fn admit_read(svc: &Arc<PcAgent>, group: &str, g: &Grp) -> Res<(MemSlo
         return Err(busy("the NAS is maintaining this group's repository: browsing and downloads work again when it ends".into()));
     }
     let budget = memory_budget(svc.snapshot().settings.maintenance_memory_pct);
-    let p = PathBuf::from(&g.repo);
-    let blobs = tokio::task::spawn_blocking(move || blobs_estimate(&p)).await.unwrap_or(0);
+    let (s2, g2, p) = (svc.clone(), group.to_string(), PathBuf::from(&g.repo));
+    let blobs = tokio::task::spawn_blocking(move || index_bytes(&s2, &g2, &p) / INDEX_BYTES_PER_BLOB).await.unwrap_or(0);
     let need = prune_estimate(blobs);
     if need > budget {
         return Err(busy(format!(
@@ -579,7 +604,53 @@ pub async fn pair(svc: &Arc<PcAgent>, p: &Pairing, settings: &PcAgentSettings, r
 
 // ------------------------------------------------------------------ revocation, groups, kit
 
+/// The key of a PC's late or critical notification ([`alerts`]).
+fn late_key(device: &str) -> String {
+    format!("pcbackup:agent:{device}")
+}
+
+/// The key of a PC's "the backup failed" notification ([`report`]).
+fn failed_key(device: &str) -> String {
+    format!("pcbackup:agent-failed:{device}")
+}
+
+/// The resolutions of what a PC left open, late or critical (`alert`) and failed (`failed`),
+/// as revoked or, with `removed`, as removed with its group.
+fn closing_events(device: &str, alert: Alert, failed: bool, removed: bool) -> Vec<NewEvent> {
+    let (c, what) = if removed { ("pcbackup.removed", "removed") } else { ("pcbackup.revoked", "revoked") };
+    let ev = |key: String| field(code(resolved(NotifyCategory::Backup, "pcbackup", key, format!("{device} {what}")), c), "device", device);
+    let mut out = Vec::new();
+    if alert != Alert::None {
+        out.push(ev(late_key(device)));
+    }
+    if failed {
+        out.push(ev(failed_key(device)));
+    }
+    out
+}
+
+/// Closes the notifications a revoked PC left open ([`closing_events`]) and clears their
+/// marks in its record: it never reports again and the watch no longer judges it, so nothing
+/// else would close them.
+pub(super) fn close_alerts(svc: &PcAgent, device: &str) {
+    if !svc.device(device).is_ok_and(|d| d.alert != Alert::None || d.failed_alerted) {
+        return;
+    }
+    let taken = svc.edit(|r| Ok(r.devices.get_mut(device).map(|x| (std::mem::take(&mut x.alert), std::mem::take(&mut x.failed_alerted)))));
+    match taken {
+        Ok(Some((alert, failed))) => {
+            for ev in closing_events(device, alert, failed, false) {
+                svc.notifier.emit(ev);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("pc backup: {device}: closing its notifications: {}", e.2),
+    }
+}
+
 pub async fn revoke(svc: &Arc<PcAgent>, device: &str, d: &Dev, ctx: &TaskCtx) -> Result<(), String> {
+    // its notifications first, whatever happens to its key file below
+    close_alerts(svc, device);
     // a PC of the btrfs method only: no repository, no key file; its snapshots stay in its
     // folder of the btrfs method
     if d.group.is_empty() {
@@ -602,10 +673,6 @@ pub async fn revoke(svc: &Arc<PcAgent>, device: &str, d: &Dev, ctx: &TaskCtx) ->
         }
         Ok(())
     });
-    if d.alert != Alert::None || d.failed_alerted {
-        let ev = resolved(NotifyCategory::Backup, "pcbackup", format!("pcbackup:agent:{device}"), format!("{device} revoked"));
-        svc.notifier.emit(field(code(ev, "pcbackup.revoked"), "device", device));
-    }
     ctx.log(&format!("{device} revoked; its versions stay in group {}", d.group));
     Ok(())
 }
@@ -617,16 +684,26 @@ pub async fn delete_group(svc: &Arc<PcAgent>, group: &str, g: &Grp, ctx: &TaskCt
     tokio::task::spawn_blocking(move || remove_repo_dir(&p, dry))
         .await
         .map_err(|e| e.to_string())??;
-    svc.edit(|r| {
-        r.groups.remove(group);
-        let gone: Vec<String> = r.devices.iter().filter(|(_, d)| d.group == group).map(|(n, _)| n.clone()).collect();
-        for n in gone {
-            r.devices.remove(&n);
-        }
-        Ok(())
-    })
-    .map_err(|e| e.2)?;
+    let gone = svc
+        .edit(|r| {
+            r.groups.remove(group);
+            let names: Vec<String> = r.devices.iter().filter(|(_, d)| d.group == group).map(|(n, _)| n.clone()).collect();
+            Ok(names.into_iter().filter_map(|n| r.devices.remove(&n).map(|d| (n, d.alert, d.failed_alerted))).collect::<Vec<_>>())
+        })
+        .map_err(|e| e.2)?;
     svc.live.lock().unwrap_or_else(|p| p.into_inner()).remove(group);
+    for (n, alert, failed) in gone {
+        // what it left open (a PC revoked by an older version kept its failure open), and its
+        // manifest: a PC paired later under the same name never shows this one's disks
+        for ev in closing_events(&n, alert, failed, true) {
+            svc.notifier.emit(ev);
+        }
+        match std::fs::remove_file(svc.manifest_path(&n)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => ctx.log(&format!("{n}: its layout manifest stays: {e}")),
+        }
+    }
     Ok(())
 }
 
@@ -799,7 +876,7 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
     if let Ok(side) = svc.btrfs_side() {
         side.agent_run_ended(device);
     }
-    let key = format!("pcbackup:agent-failed:{device}");
+    let key = failed_key(device);
     if !ok && !alerted {
         let mut ev = firing(
             NotifyCategory::Backup,
@@ -961,6 +1038,14 @@ pub fn start(svc: &Arc<PcAgent>, group: &str, who: &str, scheduled: bool) -> Res
     let id = svc.ops.tasks.spawn("pcbackup.maintenance", who, move |ctx| async move {
         let _guard = guard;
         let r = maintain(&s2, &g2, &ctx, scheduled).await;
+        // stopped half-way, its prune may have rewritten the index and removed packs: both
+        // counted again when next needed, never trusted from before
+        if r.is_err()
+            && let Some(l) = s2.live.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&g2)
+        {
+            l.used = None;
+            l.index = None;
+        }
         // a cancel is neither a success nor a failure (as for the task itself): the last
         // result stays as it was
         if r.is_err() && ctx.is_cancelled() {
@@ -1088,21 +1173,20 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
     let (p, n) = (PathBuf::from(&g.repo), group.to_string());
     let used = tokio::task::spawn_blocking(move || {
         let swept = sweep_temp(&p, Duration::from_secs(86_400));
-        (swept, dir_size(&p))
+        (swept, dir_size(&p), Some(dir_size(&p.join("index"))))
     })
     .await
-    .unwrap_or((0, 0));
+    .unwrap_or((0, 0, None));
     if used.0 > 0 {
         ctx.log(&format!("{} unfinished upload files removed", used.0));
     }
-    let used = used.1;
+    let (used, index) = (used.1, used.2);
     if let Some(l) = svc.live.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&n) {
         l.used = Some(used);
+        // the prune rewrote the index: the looks read this count from now on
+        l.index = index;
     }
-    let blobs_after = {
-        let p = PathBuf::from(&g.repo);
-        tokio::task::spawn_blocking(move || blobs_estimate(&p)).await.unwrap_or(blobs)
-    };
+    let blobs_after = index.map_or(blobs, |b| b / INDEX_BYTES_PER_BLOB);
     svc.edit(|r| {
         if let Some(x) = r.groups.get_mut(group) {
             x.maintenance.freed_bytes = freed;
@@ -1191,8 +1275,16 @@ pub(super) fn want_alert(d: &Dev, paused_all: bool, tz: &jiff::tz::TimeZone, now
 
 /// Late and critical notifications of one device (state changes only).
 fn alerts(svc: &PcAgent, name: &str, d: &Dev) {
+    // a revoked PC is never judged again: what it left open is closed (the revocation does
+    // it; an older version closed only the late one, and nothing for a btrfs-only PC)
+    if d.revoked {
+        if d.alert != Alert::None || d.failed_alerted {
+            close_alerts(svc, name);
+        }
+        return;
+    }
     // the btrfs method's alerts are the folder's (`pcbackup.late` and the rest)
-    if d.revoked || (d.settings.method == PcMethod::Btrfs && d.alert == Alert::None) {
+    if d.settings.method == PcMethod::Btrfs && d.alert == Alert::None {
         return;
     }
     // a btrfs PC's alert left open from before (when the record's own hours counted): closed
@@ -1201,7 +1293,7 @@ fn alerts(svc: &PcAgent, name: &str, d: &Dev) {
     if want == d.alert {
         return;
     }
-    let key = format!("pcbackup:agent:{name}");
+    let key = late_key(name);
     let ev = match want {
         Alert::None => field(
             code(resolved(NotifyCategory::Backup, "pcbackup", key, format!("Backups from {name} arrive again")), "pcbackup.agent_resumed"),
@@ -1661,6 +1753,25 @@ mod tests {
         // a command waiting ("Back up now") for an online PC
         reg.devices.get_mut("a").unwrap().command = Some(AgentCommand::BackupNow { id: 1 });
         assert!(backup_pending(&reg, "g", now, false));
+    }
+
+    #[test]
+    fn a_revoked_or_removed_pc_closes_what_it_left_open() {
+        use rynas_api_types::notify::EventState;
+        let keys = |evs: &[NewEvent]| evs.iter().map(|e| (e.key.clone().unwrap_or_default(), e.code.clone(), e.state)).collect::<Vec<_>>();
+        // late (or critical) and failed both open: both keys resolve, under the keys they
+        // were opened with
+        let evs = closing_events("pc", Alert::Critical, true, false);
+        assert_eq!(
+            keys(&evs),
+            [(late_key("pc"), "pcbackup.revoked".to_string(), EventState::Resolved), (failed_key("pc"), "pcbackup.revoked".to_string(), EventState::Resolved)]
+        );
+        assert_eq!((late_key("pc").as_str(), failed_key("pc").as_str()), ("pcbackup:agent:pc", "pcbackup:agent-failed:pc"));
+        // only the failure open, removed with its group
+        let evs = closing_events("pc", Alert::None, true, true);
+        assert_eq!(keys(&evs), [(failed_key("pc"), "pcbackup.removed".to_string(), EventState::Resolved)]);
+        assert_eq!(evs[0].fields["device"], "pc");
+        assert!(closing_events("pc", Alert::None, false, false).is_empty());
     }
 
     #[test]

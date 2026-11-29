@@ -366,6 +366,9 @@ pub struct Live {
     pub last_write: Option<Instant>,
     /// Bytes on disk, counted once and kept up to date by the uploads.
     pub used: Option<u64>,
+    /// Bytes of the index files, counted once, kept up to date by the uploads and counted
+    /// again by each maintenance ([`maint::index_bytes`]).
+    pub index: Option<u64>,
     /// Bytes the uploads running now may still add (their Content-Length, or what is left of
     /// the quota): counted against the quota with `used`.
     pub reserved: u64,
@@ -473,6 +476,9 @@ pub struct PcAgent {
     /// This NAS' host name, followed when it changes ([`PcAgent::set_hostname`]).
     hostname: Mutex<String>,
     reg: Mutex<Registry>,
+    /// Held across every write of the registry file ([`Self::edit`], [`Self::flush`]): taken
+    /// before `reg`, so the writes keep their order while a flush leaves `reg` free.
+    writer: Mutex<()>,
     /// Per group.
     pub live: Mutex<HashMap<String, Live>>,
     /// Per device: the run's progress and the bytes seen at the last speed sample.
@@ -580,6 +586,7 @@ impl PcAgent {
             web_port: std::sync::atomic::AtomicU16::new(8443),
             hostname: Mutex::new(hostname),
             reg: Mutex::new(reg),
+            writer: Mutex::new(()),
             live: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
             failures: Mutex::new(Failures::default()),
@@ -727,18 +734,14 @@ impl PcAgent {
 
     /// Changes the registry and writes it (the change is kept only when the write works).
     pub fn edit<T>(&self, f: impl FnOnce(&mut Registry) -> Res<T>) -> Res<T> {
+        // one write of the file at a time, with [`Self::flush`]'s (which holds no registry
+        // lock while it writes)
+        let _w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         let mut reg = self.reg.lock().unwrap_or_else(|p| p.into_inner());
         let mut next = reg.clone();
         let out = f(&mut next)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(Error::internal)?;
-        let dir = Self::dir(&self.state_dir);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(Error::internal)?;
-        crate::tls::write_atomic(&Self::reg_path(&self.state_dir), &bytes, 0o600, None)
-            .map_err(Error::internal)?;
+        self.write_registry(&bytes).map_err(Error::internal)?;
         *reg = next;
         // the touches made before are in this write too (same lock)
         self.dirty.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -756,13 +759,38 @@ impl PcAgent {
         out
     }
 
-    /// Writes the touched changes, if any (blocking: call it from a blocking thread).
+    /// Writes the touched changes, if any (blocking: call it from a blocking thread). The
+    /// registry is held only while it is copied out, never across the write and its fsync:
+    /// the agents' requests read it at every call (their token, their group) and must not
+    /// wait for a disk that the backups keep busy, where a sync can take seconds.
     pub fn flush(&self) {
-        if self.dirty.load(std::sync::atomic::Ordering::Relaxed)
-            && let Err(e) = self.edit(|_| Ok(()))
-        {
-            tracing::warn!("pc backup: writing the registry: {}", e.2);
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.dirty.load(Relaxed) {
+            return;
         }
+        // writes stay in order: no edit writes a newer registry between this copy and its
+        // write, so the file never goes back to an older one
+        let _w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let bytes = {
+            let reg = self.reg.lock().unwrap_or_else(|p| p.into_inner());
+            // cleared with the copy taken: a touch after it marks the registry again
+            if !self.dirty.swap(false, Relaxed) {
+                return;
+            }
+            serde_json::to_vec_pretty(&*reg)
+        };
+        let written = bytes.map_err(|e| e.to_string()).and_then(|b| self.write_registry(&b).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            // left for the next flush or edit
+            self.dirty.store(true, Relaxed);
+            tracing::warn!("pc backup: writing the registry: {e}");
+        }
+    }
+
+    /// Writes `bytes` as the registry file (atomically, synced).
+    fn write_registry(&self, bytes: &[u8]) -> std::io::Result<()> {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(Self::dir(&self.state_dir))?;
+        crate::tls::write_atomic(&Self::reg_path(&self.state_dir), bytes, 0o600, None)
     }
 
     /// This NAS' host name (the name agents are told at pairing).
@@ -892,7 +920,8 @@ impl PcAgent {
         drop(live);
         let mut maintenance = g.maintenance.clone();
         maintenance.running |= maintaining;
-        maintenance.blobs = maint::blobs_estimate(Path::new(&g.repo));
+        // from the kept count of the index: no walk of the folder at every look
+        maintenance.blobs = maint::index_bytes(self, name, Path::new(&g.repo)) / maint::INDEX_BYTES_PER_BLOB;
         maintenance.estimate_bytes = maint::prune_estimate(maintenance.blobs);
         PcGroup {
             group: name.to_string(),
@@ -1797,9 +1826,14 @@ async fn group_put(
         Ok(())
     })?;
     audit(&who, "group settings", &group);
-    let reg = svc.snapshot();
-    let g = reg.groups.get(&group).ok_or_else(|| group_not_found(&group))?;
-    Ok(Json(svc.group_view(&group, g, &reg)))
+    // the view counts the index the first time it is asked: off the async threads
+    let s2 = svc.clone();
+    blocking(move || -> Res<Json<PcGroup>> {
+        let reg = s2.snapshot();
+        let g = reg.groups.get(&group).ok_or_else(|| group_not_found(&group))?;
+        Ok(Json(s2.group_view(&group, g, &reg)))
+    })
+    .await?
 }
 
 /// Deletes a group with its repository: only when every PC in it is revoked.
@@ -2586,15 +2620,17 @@ fn btrfs_device(svc: &PcAgent, h: &HeaderMap) -> Res<(String, Option<u64>)> {
 
 impl PcAgent {
     /// The agent folder `folder` of `device` was removed: a PC bound to it stops sending into
-    /// any folder of that name. A PC with only that method is revoked (its token goes); one
-    /// that also has a repository falls back to the files method.
+    /// any folder of that name. A PC with only that method is revoked (its token goes, its
+    /// open notifications close); one that also has a repository falls back to the files
+    /// method.
     pub fn folder_removed(&self, device: &str, folder: u64) {
         let changed = self.edit(|r| {
             let Some(d) = r.devices.get_mut(device).filter(|d| d.btrfs_folder == Some(folder)) else {
-                return Ok(false);
+                return Ok(None);
             };
             d.btrfs_folder = None;
-            if d.group.is_empty() {
+            let revoked = d.group.is_empty();
+            if revoked {
                 d.token_sha.clear();
                 d.revoked = true;
                 d.command = None;
@@ -2602,15 +2638,19 @@ impl PcAgent {
                 d.settings.method = PcMethod::Files;
             }
             d.rev += 1;
-            Ok(true)
+            Ok(Some(revoked))
         });
         match changed {
-            Ok(true) => {
+            Ok(Some(revoked)) => {
+                // revoked here, it never reports again: what it left open is closed now
+                if revoked {
+                    maint::close_alerts(self, device);
+                }
                 self.clear_progress(device);
                 self.changed.notify_waiters();
                 tracing::info!(target: "rynas::audit", "pc backup: {device}: its btrfs folder was removed, the PC no longer sends into it");
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => tracing::warn!("pc backup: {device}: unbinding the removed folder: {}", e.2),
         }
     }

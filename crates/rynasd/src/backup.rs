@@ -18,7 +18,8 @@
 //! secrets are written only with `restore_secrets` and only where none exists. The
 //! notification store is replaced only with `restore_notifications` (rynasd must be
 //! stopped: the engine keeps its key in memory), together with its key when the archive
-//! has it; the replaced files are kept next to the new ones (`*.before-import-<ms>`).
+//! has it, and only both or neither (an archived store refused by its check leaves the key
+//! too); the replaced files are kept next to the new ones (`*.before-import-<ms>`).
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -183,28 +184,8 @@ pub fn import(
         None => NotifyRestore::NotInArchive,
         Some(_) if !opts.restore_notifications => NotifyRestore::Skipped,
         Some(db) => {
-            let dir = notify_dir(state_dir);
-            std::fs::create_dir_all(&dir)?;
-            std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-            let mut kept = Vec::new();
-            let key = a.secrets.as_ref().and_then(|s| s.get(NOTIFY_KEY_SECRET));
-            // the key first: the database's sealed secrets are useless without it
-            if let Some(k) = key {
-                let path = dir.join(rynas_notify::engine::secrets::KEY_FILE);
-                if path.exists() {
-                    let old = before_import(&path);
-                    std::fs::rename(&path, &old)?;
-                    kept.push(old);
-                }
-                write_new(&path, k)?;
-            }
-            if let Some(old) = restore_database(db, &dir.join(NOTIFY_DB), state_dir).map_err(io)? {
-                kept.push(old);
-            }
-            NotifyRestore::Restored {
-                key: key.is_some(),
-                kept,
-            }
+            let key = a.secrets.as_ref().and_then(|s| s.get(NOTIFY_KEY_SECRET)).map(Vec::as_slice);
+            restore_notify(&notify_dir(state_dir), db, key, state_dir)?
         }
     };
     Ok(ImportReport {
@@ -214,6 +195,63 @@ pub fn import(
         totp_restored,
         notifications,
     })
+}
+
+/// Replaces the notification store in `dir` with the archived `db` and, when the archive has
+/// it, its `key`, so that the store and its key always match: a key from the archive beside
+/// the old store (or the reverse) leaves every sealed password and token of the targets
+/// unreadable. The key is written aside first, then the database is restored (checked before
+/// the current one is touched), and only then the key is renamed into place; whatever fails
+/// on the way takes the key written aside back, so a refused archive changes nothing.
+fn restore_notify(dir: &Path, db: &[u8], key: Option<&[u8]>, tmp_dir: &Path) -> std::io::Result<NotifyRestore> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let path = dir.join(rynas_notify::engine::secrets::KEY_FILE);
+    let staged = match key {
+        Some(k) => {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".import-{}", rynas_tasks::now_ms()));
+            let tmp = PathBuf::from(name);
+            match write_new(&tmp, k) {
+                Ok(true) => Some(tmp),
+                // not ours: left alone
+                Ok(false) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists", tmp.display()))),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+    let mut kept = Vec::new();
+    match restore_database(db, &dir.join(NOTIFY_DB), tmp_dir) {
+        Ok(old) => kept.extend(old),
+        Err(e) => {
+            if let Some(t) = &staged {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(io(e));
+        }
+    }
+    if let Some(t) = staged {
+        let old = path.exists().then(|| before_import(&path));
+        if let Some(o) = &old
+            && let Err(e) = std::fs::rename(&path, o)
+        {
+            let _ = std::fs::remove_file(&t);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&t, &path) {
+            if let Some(o) = &old {
+                let _ = std::fs::rename(o, &path);
+            }
+            let _ = std::fs::remove_file(&t);
+            return Err(e);
+        }
+        kept.extend(old);
+    }
+    Ok(NotifyRestore::Restored { key: key.is_some(), kept })
 }
 
 fn before_import(p: &Path) -> PathBuf {
@@ -237,5 +275,46 @@ fn write_new(path: &Path, data: &[u8]) -> std::io::Result<bool> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(path: &Path, row: &str) {
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch(&format!("CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('{row}');")).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_refused_store_leaves_the_key_and_the_store_as_they_were() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("notify");
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join(rynas_notify::engine::secrets::KEY_FILE);
+        std::fs::write(&key, b"current key").unwrap();
+        store(&dir.join(NOTIFY_DB), "current");
+        // a damaged copy that comes with a key: refused, the current key stays with the
+        // current store and nothing is left beside them
+        assert!(restore_notify(&dir, b"this is not a database file", Some(&b"archived key"[..]), tmp.path()).is_err());
+        assert_eq!(std::fs::read(&key).unwrap(), b"current key");
+        assert_eq!(names(&dir), [NOTIFY_DB, rynas_notify::engine::secrets::KEY_FILE]);
+        // a good copy: the store and its key replaced together, the previous ones kept
+        let good = tmp.path().join("good.db");
+        store(&good, "archived");
+        match restore_notify(&dir, &std::fs::read(&good).unwrap(), Some(&b"archived key"[..]), tmp.path()).unwrap() {
+            NotifyRestore::Restored { key: true, kept } => assert_eq!(kept.len(), 2, "{kept:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read(&key).unwrap(), b"archived key");
+        let row: String = rusqlite::Connection::open(dir.join(NOTIFY_DB)).unwrap().query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(row, "archived");
     }
 }

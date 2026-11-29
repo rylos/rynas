@@ -128,7 +128,8 @@ Existing codes in use:
 - 400 `invalid_value` (with `field`); 400 `bad_request` (bad stack name or container
   reference); 400 `confirmation_required` (`field: confirm`);
 - 404 `not_found`;
-- 409 `already_exists` (the stack folder exists); 409 `busy` (an action on that stack, or an
+- 409 `already_exists` (the stack folder exists, the name is an adopted stack, or containers
+  of a compose project of that name exist: `up` would take them over); 409 `busy` (an action on that stack, or an
   install or migration, is running, or the task queue is full); 409 `conflict`;
 - 501 `not_available` (install refused on this system); 503 `tool_missing` (no compose
   plugin for a validation); 500 `internal`.
@@ -318,7 +319,9 @@ Ranges (400 `invalid_value` with the field):
 - `resync {"stream":"docker"}`.
 
 The sampler reads cgroup v2 files (`cpu.stat`, `memory.current` minus `inactive_file`) and
-makes one list call per 30 s or per change. It sleeps when nobody listens.
+makes one list call per 30 s or per change. It sleeps when no task stream listens with
+`?docker=1`: no timer runs, a new stream wakes it, and rynasd's own consumers of the change
+hints (`DockerSvc::subscribe_changes`) are another channel, so they never keep it awake.
 
 Notification codes (source `docker`; texts `nev.docker.*` in en + it):
 
@@ -398,7 +401,9 @@ Only existing codes; this wave adds none.
   - `confirmation_required` (`field: confirm`).
 - 404 `not_found`: unknown entry or image, a stack that is not an app, unknown snapshot.
 - 409:
-  - `already_exists` (`field: stack`): the stack folder exists;
+  - `already_exists` (`field: stack`): the stack folder exists, or a compose project of that
+    name does (an adopted stack, or containers of another tool's or folder's project: the
+    install's `up` would take them over; the plan lists it as a `bad_stack` error);
   - `conflict` with `field`: the port env for a port in use, or `ram`, `arch`, `min_rynas`;
   - `conflict` without a field: an update when the app is up to date, or a downgrade;
   - `busy`: an action on that stack is running;
@@ -2026,9 +2031,14 @@ versions (first number 2000-2199, second 1-12) `calver-patch`, versions and floa
 4. `up -d -- <svc…>` (the same services), then the health check (`rynas_docker::health`): every container healthy when
    its image has a HEALTHCHECK (at most 10 minutes of `starting`), otherwise running with
    no restart for 120 s; a container that exits 0 without a restart counts as a finished
-   job;
+   job. Judged are the containers the update created or recreated and those that ran before
+   it: one that was already stopped and that the update left as it was (an optional service
+   its owner stopped, a finished `compose run`) does not fail the update;
 5. on failure: rollback to the snapshot (`do_rollback`), or without one the previous images
-   tagged back and `up -d`.
+   tagged back (references pinned by digest or listed by bare image id have no tag to move
+   back; one tag that fails does not keep the others back) and `up -d`. A rollback whose
+   folder restore fails starts the stack again on its current files instead of leaving it
+   down.
 
 An app runs the A2 update flow (`apps.update`: snapshot, new files, pull, up, its own
 rollback when pull or up fails), then the health check and, when that fails, the

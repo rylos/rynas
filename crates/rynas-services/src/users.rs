@@ -103,10 +103,17 @@ fn wanted_groups(u: &LocalUser) -> BTreeSet<String> {
     g
 }
 
-/// Lowest free id in the local range (`used` includes the retired ids, see
+/// The id for a new account: one past the highest id used in the local range, as `useradd`
+/// picks it, so that the id of a deleted account (still on its files, and in ACL entries
+/// default ACLs copied below the share roots) is not handed to the next new one. The lowest
+/// free id only once the top of the range is taken. `used` includes the retired ids (see
 /// [`UsersConfig::retired_ids`]).
 pub fn next_free_id(used: &BTreeSet<u32>) -> Option<u32> {
-    (LOCAL_ID_MIN..=LOCAL_ID_MAX).find(|i| !used.contains(i))
+    match used.range(LOCAL_ID_MIN..=LOCAL_ID_MAX).next_back() {
+        Some(&top) if top < LOCAL_ID_MAX => Some(top + 1),
+        Some(_) => (LOCAL_ID_MIN..=LOCAL_ID_MAX).find(|i| !used.contains(i)),
+        None => Some(LOCAL_ID_MIN),
+    }
 }
 
 pub struct UsersDomain {
@@ -894,17 +901,6 @@ impl Applier for UsersDomain {
             if !sys_users.iter().any(|s| s.name == u.name) {
                 continue;
             }
-            if samba
-                .as_ref()
-                .is_some_and(|s| s.iter().any(|x| x.name == u.name))
-            {
-                self.exec(
-                    AccountOp::SambaDel {
-                        name: u.name.clone(),
-                    },
-                    ctx,
-                )?;
-            }
             let remove = to.remove_homes.contains(&u.name);
             let sys_home = sys_users
                 .iter()
@@ -922,6 +918,22 @@ impl Applier for UsersDomain {
             )?;
             if in_folder {
                 homes::remove_home(self.homes_host()?, &sys_home, ctx.log)?;
+            }
+            // the Samba account goes once the user is gone: userdel refuses a user with
+            // processes (an open SMB session runs as the user), and the rollback of that
+            // failure cannot bring a Samba password back. Its own failure is only logged:
+            // the drift check reports a Samba account without its user
+            if samba
+                .as_ref()
+                .is_some_and(|s| s.iter().any(|x| x.name == u.name))
+                && let Err(e) = self.exec(
+                    AccountOp::SambaDel {
+                        name: u.name.clone(),
+                    },
+                    ctx,
+                )
+            {
+                (ctx.log)(&format!("warning: Samba account of {}: {e}", u.name));
             }
         }
         let keep: BTreeSet<&str> = to.groups.iter().map(|g| g.name.as_str()).collect();

@@ -394,19 +394,68 @@ fn backport_fits(root: &Path) -> bool {
         && std::env::consts::ARCH == BACKPORT_ARCH
 }
 
+/// The files an offer reads besides the report: apt's view of the archive (its lists and
+/// cache, the sources, the pins, the installed packages) and the release of the system.
+const OFFER_INPUTS: &[&str] = &[
+    "/var/lib/apt/lists",
+    "/var/cache/apt/pkgcache.bin",
+    "/var/lib/dpkg/status",
+    "/etc/apt/sources.list",
+    "/etc/apt/sources.list.d",
+    "/etc/apt/preferences",
+    "/etc/apt/preferences.d",
+    "/etc/os-release",
+];
+
+/// What an offer depends on: the last report, whether the system is excluded, and the size
+/// and modification time of [`OFFER_INPUTS`], of the local package folder and of each pinned
+/// package in it. Any change asks apt again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferKey {
+    report_at_ms: Option<u64>,
+    excluded: bool,
+    files: Vec<Option<(u64, i64, i64)>>,
+}
+
+/// The last offer and what it was computed from ([`crate::ups_update::offer_cached`]).
+pub type OfferMemo = Option<(OfferKey, Option<(UpsNutUpdate, Option<Source>)>)>;
+
+pub fn offer_key(root: &Path, excluded: bool, report: Option<&UpsDetectReport>, pinned: &[(&str, &str)]) -> OfferKey {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.size(), m.mtime(), m.mtime_nsec()));
+    let local = files::under_root(root, Path::new(LOCAL_PACKAGES));
+    let mut stamps: Vec<_> = OFFER_INPUTS.iter().map(|p| stamp(&files::under_root(root, Path::new(p)))).collect();
+    stamps.push(stamp(&local));
+    stamps.extend(pinned.iter().map(|(name, _)| stamp(&local.join(name))));
+    OfferKey { report_at_ms: report.map(|r| r.at_ms), excluded, files: stamps }
+}
+
 /// What `GET /v1/ups/device` offers: `None` with a module layer, without NUT, when no
 /// candidate needed a newer NUT, or when neither apt nor rynas's build has one.
-/// Called only when the last report asks for a newer NUT (apt-cache and checksums then).
+/// Asks apt (and checks the packages' checksums) now: the update itself starts from this
+/// one, never from a memo. Keeps the answer for [`offer_cached`].
 pub fn offer(u: &Ups) -> Option<(UpsNutUpdate, Option<Source>)> {
     let report = u.setup.report.lock().unwrap().clone();
-    offer_for(
-        u.layer.is_some() || u.backend() != UpsBackend::Nut,
-        report.as_ref(),
-        u.dry,
-        u.setup.runner.as_ref(),
-        &u.root,
-        PINNED_DEBS,
-    )
+    let excluded = u.layer.is_some() || u.backend() != UpsBackend::Nut;
+    let key = offer_key(&u.root, excluded, report.as_ref(), PINNED_DEBS);
+    let v = offer_for(excluded, report.as_ref(), u.dry, u.setup.runner.as_ref(), &u.root, PINNED_DEBS);
+    *u.setup.offer.lock().unwrap() = Some((key, v.clone()));
+    v
+}
+
+/// [`offer`] for the device view, which asks on every load: the last answer while nothing it
+/// depends on changed ([`offer_key`]). `apt-cache policy` loads the whole apt cache and the
+/// packages are hashed: seconds on a slow NAS, for every look at the UPS page otherwise.
+pub fn offer_cached(u: &Ups) -> Option<(UpsNutUpdate, Option<Source>)> {
+    let report = u.setup.report.lock().unwrap().clone();
+    let excluded = u.layer.is_some() || u.backend() != UpsBackend::Nut;
+    let key = offer_key(&u.root, excluded, report.as_ref(), PINNED_DEBS);
+    if let Some((k, v)) = u.setup.offer.lock().unwrap().as_ref()
+        && *k == key
+    {
+        return v.clone();
+    }
+    offer(u)
 }
 
 /// [`offer`] on its inputs: `excluded` (a module layer, or no NUT), the last report,
@@ -959,6 +1008,29 @@ mod tests {
                 .source,
             Some(UpsNutSource::Rynas)
         );
+    }
+
+    /// The memo of the offer is asked again when the report, apt's files or the local
+    /// packages change, never otherwise.
+    #[test]
+    fn offer_key_follows_its_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let pinned = [("nut-server_x.deb", "00")];
+        let report = UpsDetectReport { at_ms: 1, ..Default::default() };
+        let key = |rep: &UpsDetectReport| offer_key(r, false, Some(rep), &pinned);
+        let first = key(&report);
+        assert_eq!(key(&report), first, "nothing changed");
+        assert_ne!(key(&UpsDetectReport { at_ms: 2, ..Default::default() }), first, "a new detection");
+        assert_ne!(offer_key(r, true, Some(&report), &pinned), first);
+        std::fs::create_dir_all(r.join("var/lib/dpkg")).unwrap();
+        std::fs::write(r.join("var/lib/dpkg/status"), "Package: nut-server\n").unwrap();
+        let installed = key(&report);
+        assert_ne!(installed, first, "packages installed or removed");
+        let pkgs = r.join("var/lib/rynas/packages");
+        std::fs::create_dir_all(&pkgs).unwrap();
+        std::fs::write(pkgs.join("nut-server_x.deb"), b"a").unwrap();
+        assert_ne!(key(&report), installed, "the admin copied rynas's packages");
     }
 
     #[test]

@@ -163,9 +163,31 @@ pub struct Marker {
     /// rynasd task that follows the trial.
     #[serde(default)]
     pub task_id: Option<String>,
+    /// The boot the trial began in (`/proc/sys/kernel/random/boot_id`) and its deadline on
+    /// that boot's `CLOCK_BOOTTIME` (ms): what decides "too late", so a wall clock step during
+    /// the trial (NTP on a board without a real-time clock, synced thanks to the change
+    /// itself) neither ends it early nor stretches it. Empty in a marker written by an older
+    /// version: `deadline_ms` (wall clock) then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boot_id: String,
+    #[serde(default)]
+    pub deadline_boot_ms: u64,
 }
 
 impl Marker {
+    /// Whether the time to confirm is over `grace_ms` after the deadline: on the clock of the
+    /// boot the trial began in (`boot`: this boot's id and `CLOCK_BOOTTIME` ms; another boot
+    /// means the machine restarted meanwhile: over); on the wall clock `now_ms` for a marker
+    /// without boot data or when the boot clock cannot be read.
+    pub fn expired(&self, now_ms: u64, boot: Option<(&str, u64)>, grace_ms: u64) -> bool {
+        match boot {
+            Some((id, ms)) if !self.boot_id.is_empty() => {
+                id != self.boot_id || ms > self.deadline_boot_ms.saturating_add(grace_ms)
+            }
+            _ => now_ms > self.deadline_ms.saturating_add(grace_ms),
+        }
+    }
+
     pub fn view(&self) -> NetTrial {
         NetTrial {
             kind: self.kind,
@@ -232,10 +254,17 @@ impl Store {
         &self.dir
     }
 
+    /// Creates the folder (root only, 0700). It runs before every lock and every write, also
+    /// those of rynasd's minute check, so it writes nothing when the folder is already right:
+    /// a chmod updates the inode's ctime even when the mode does not change, which would be a
+    /// journal commit every minute on an idle NAS (disks that never spin down).
     fn ensure(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(self.dir.join("revisions"))?;
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::create_dir_all(self.dir.join("revisions"))?;
+        let right = std::fs::metadata(&self.dir).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o700);
+        if !right {
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
         Ok(())
     }
 
@@ -424,6 +453,11 @@ impl Store {
 
     /// Takes the queued events.
     pub fn take_events(&self) -> std::io::Result<Vec<NewEvent>> {
+        // nothing queued, the usual case of rynasd's minute check: no lock taken, nothing
+        // touched on disk. An event queued right after this look is collected the next time.
+        if !self.dir.join("outbox.json").exists() {
+            return Ok(Vec::new());
+        }
         let _outbox = self.flock("outbox.lock")?;
         let v: Vec<NewEvent> = self.read_json("outbox.json")?.unwrap_or_default();
         if !v.is_empty() {
@@ -506,5 +540,32 @@ mod tests {
         assert_eq!(ev.len(), OUTBOX_MAX);
         assert_eq!(ev.last().unwrap().title, format!("e{}", OUTBOX_MAX + 2));
         assert!(s.take_events().unwrap().is_empty());
+    }
+
+    /// rynasd's minute check (lock, outbox) writes nothing to an idle store: no chmod of a
+    /// folder that is already 0700, no outbox lock while nothing is queued.
+    #[test]
+    fn an_idle_store_is_not_written() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().join("net"));
+        assert!(s.take_events().unwrap().is_empty());
+        assert!(!s.dir().exists(), "nothing queued: nothing created");
+        drop(s.lock().unwrap());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(s.dir()), 0o700);
+        let ctime = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let before = ctime(s.dir());
+        drop(s.lock().unwrap());
+        assert!(s.take_events().unwrap().is_empty());
+        assert_eq!(ctime(s.dir()), before, "the folder's inode is not touched");
+        assert!(!s.dir().join("outbox.lock").exists());
+        // a folder with a wrong mode is still put right
+        std::fs::set_permissions(s.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(s.lock().unwrap());
+        assert_eq!(mode(s.dir()), 0o700);
     }
 }

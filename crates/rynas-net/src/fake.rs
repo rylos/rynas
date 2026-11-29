@@ -56,6 +56,9 @@ pub struct FakeState {
     pub reachable: Vec<String>,
     /// Hosts that answer pings from a time on (`now_ms`): a router back after a power cut.
     pub reachable_at: Vec<(String, u64)>,
+    /// Hosts that answer ARP but never pings (a firewall without a ping profile, a VRRP
+    /// address): the kernel's neighbour entry resolves (`ip -j neigh show`).
+    pub arp_only: Vec<String>,
     /// Ports whose cable is pulled from a time on (`now_ms`).
     pub unplugged_at: Vec<(String, u64)>,
     /// DNS servers that answer queries.
@@ -66,9 +69,15 @@ pub struct FakeState {
     pub leases: BTreeMap<String, (String, String)>,
     /// networkd ignores reconfigure requests (a broken daemon).
     pub broken_networkd: bool,
+    /// ifupdown brings nothing up (a broken file, a missing package).
+    pub broken_ifupdown: bool,
     /// `--on-active` of the armed rollback timer.
     pub timer: Option<String>,
+    /// The machine's own clock (the boot clock, [`NetOs::boot_ms`]); the wall clock
+    /// ([`NetOs::now_ms`]) is this plus `wall_step_ms`.
     pub now_ms: u64,
+    /// How far the wall clock was stepped (NTP on a board without a real-time clock).
+    pub wall_step_ms: i64,
     /// The switch's MAC when it has a LACP group on the ports (802.3ad bonds find a partner);
     /// `None`: no partner answers, each member ends up in its own aggregator.
     pub lacp_partner: Option<String>,
@@ -387,6 +396,9 @@ impl FakeOs {
 
     /// ifup -a with the current `/etc/network/interfaces`.
     fn ifupdown_apply(&self, s: &mut FakeState) {
+        if s.broken_ifupdown {
+            return;
+        }
         let Some(ifs) = crate::ifupdown::load(self.root()) else {
             return;
         };
@@ -423,6 +435,21 @@ impl NetOs for FakeOs {
             ["ip", "-j", "-d", "addr", "show"] => Ok(out(0, Self::link_json(&s))),
             ["ip", "-j", "-4", "route", ..] => Ok(out(0, Self::route_json(&s))),
             ["ip", "-j", "-6", "route", ..] => Ok(out(0, "[]")),
+            ["ip", "-j", "neigh", "show", host, "dev", _] => {
+                let host: &str = host;
+                let answers = s.reachable.iter().chain(&s.arp_only).any(|t| t == host)
+                    || s.reachable_at
+                        .iter()
+                        .any(|(t, at)| t == host && s.now_ms >= *at);
+                Ok(out(
+                    0,
+                    if answers {
+                        format!(r#"[{{"dst":"{host}","lladdr":"00:00:5e:00:01:01","state":["REACHABLE"]}}]"#)
+                    } else {
+                        format!(r#"[{{"dst":"{host}","state":["FAILED"]}}]"#)
+                    },
+                ))
+            }
             ["ip", "link", "set", "dev", dev, "mtu", m] => {
                 if let Some(l) = s.links.get_mut(*dev) {
                     l.mtu = m.parse().unwrap_or(l.mtu);
@@ -648,7 +675,16 @@ impl NetOs for FakeOs {
     }
 
     fn now_ms(&self) -> u64 {
+        let s = self.state.lock().unwrap();
+        s.now_ms.saturating_add_signed(s.wall_step_ms)
+    }
+
+    fn boot_ms(&self) -> u64 {
         self.state.lock().unwrap().now_ms
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        Some("fake-boot".into())
     }
 
     fn dns_answers(&self, server: &str) -> bool {

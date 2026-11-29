@@ -461,22 +461,47 @@ pub fn verdict(r: &str) -> Option<Result<(), String>> {
     }
 }
 
-/// The current `ups.test.result` (empty when the UPS does not report one).
-async fn current_result(u: &Ups) -> Result<String, String> {
-    if let Some(l) = &u.layer {
+/// Looks in a row without any `ups.test.result` after which a test is no longer followed:
+/// the UPS does not report outcomes (some protocols have no such variable).
+const SILENT_LOOKS: u32 = 3;
+
+/// One look at `ups.test.result` while a test runs: `Some(outcome)` once it is over.
+/// `before` is the result before the test; `seen_running` whether a look saw it running;
+/// `silent` counts the looks in a row without a result (a UPS that reports none ends the
+/// wait at once instead of after the longest test).
+pub fn test_look(before: Option<&str>, now: Option<&str>, seen_running: &mut bool, silent: &mut u32) -> Option<Result<(), String>> {
+    let Some(r) = now else {
+        *silent += 1;
+        return (*silent >= SILENT_LOOKS).then_some(Ok(()));
+    };
+    *silent = 0;
+    match verdict(r) {
+        None => {
+            *seen_running = true;
+            None
+        }
+        Some(v) if *seen_running || before != Some(r) => Some(v),
+        Some(_) => None,
+    }
+}
+
+/// The current `ups.test.result` (`None` when the UPS does not report one).
+async fn current_result(u: &Ups) -> Result<Option<String>, String> {
+    let r = if let Some(l) = &u.layer {
         let c = l.result_cmd();
         let o = c
             .run(None, None)
             .await
             .map_err(|e| format!("{}: {e}", c.display()))?;
-        Ok(l.parse_result(&o.stdout))
+        Some(l.parse_result(&o.stdout))
     } else {
         let s = rynas_nut::read(&u.upsd).await;
         if s.link != UpsLink::Connected {
             return Err("upsd does not answer".into());
         }
-        Ok(s.test_result.unwrap_or_default())
-    }
+        s.test_result
+    };
+    Ok(r.filter(|r| !r.trim().is_empty()))
 }
 
 /// Asks upsd to reload `upsd.users` (Debian's `nut-server.service` runs `upsd -c reload`).
@@ -585,7 +610,7 @@ async fn run_test(u: Arc<Ups>, ctx: TaskCtx, kind: BatteryTest) -> Result<(), St
         return Ok(());
     }
     let before = current_result(&u).await?;
-    ctx.log(&format!("last result: {before}"));
+    ctx.log(&format!("last result: {}", before.as_deref().unwrap_or("none reported")));
     send_test(&u, &ctx, kind).await?;
     if kind == BatteryTest::Stop {
         ctx.log("battery test stopped");
@@ -597,7 +622,7 @@ async fn run_test(u: Arc<Ups>, ctx: TaskCtx, kind: BatteryTest) -> Result<(), St
         QUICK_MAX
     };
     let start = tokio::time::Instant::now();
-    let mut seen_running = false;
+    let (mut seen_running, mut silent) = (false, 0);
     let mut last = before.clone();
     while start.elapsed() < max {
         tokio::select! {
@@ -615,20 +640,23 @@ async fn run_test(u: Arc<Ups>, ctx: TaskCtx, kind: BatteryTest) -> Result<(), St
                 continue;
             }
         };
-        if r != last {
+        if let Some(r) = r.as_ref().filter(|r| last.as_ref() != Some(*r)) {
             ctx.log(&format!("result: {r}"));
-            last = r.clone();
+            last = Some(r.clone());
         }
-        match verdict(&r) {
-            None => seen_running = true,
-            Some(v) if seen_running || r != before => return v,
-            Some(_) => {}
+        if let Some(v) = test_look(before.as_deref(), r.as_deref(), &mut seen_running, &mut silent) {
+            if r.is_none() {
+                // a scheduled shutdown must not wait hours behind a test nobody can follow
+                ctx.log("the UPS reports no test result: the test was sent, its outcome is shown only on the UPS");
+            }
+            return v;
         }
         ctx.progress((start.elapsed().as_secs() * 100 / max.as_secs()).min(99) as u8);
     }
     ctx.log(&format!(
-        "no new result after {} min: {last}",
-        max.as_secs() / 60
+        "no new result after {} min: {}",
+        max.as_secs() / 60,
+        last.as_deref().unwrap_or("none reported")
     ));
     Ok(())
 }
@@ -755,8 +783,8 @@ async fn safe_mode(
 }
 
 /// Before the module layer's shutdown or rynasd's own (NUT): records the reason as a critical
-/// notification, cancels running rynas tasks and stops running scheduler units, within
-/// `budget`.
+/// notification, cancels running and queued rynas tasks and stops running scheduler units,
+/// within `budget`.
 pub async fn stop_work(u: &Arc<Ups>, reason: &str, budget: Duration) -> SafeModeReport {
     tracing::warn!("UPS {reason}: stopping rynas tasks");
     let (title, body) = match &u.layer {
@@ -789,14 +817,22 @@ pub async fn stop_work(u: &Arc<Ups>, reason: &str, budget: Duration) -> SafeMode
 
 async fn stop_everything(u: &Arc<Ups>, budget: Duration) -> SafeModeReport {
     let mut report = SafeModeReport::default();
-    // rynas tasks (configuration applies finish by themselves: a half-done apply rolls back
-    // on cancel, which is worse than letting it end)
-    for t in u.ops.tasks.list(500) {
-        if t.status == TaskStatus::Running
-            && !t.kind.starts_with("config.")
-            && u.ops.tasks.cancel(&t.id).is_ok()
-        {
-            report.cancelled_tasks.push(t.id.clone());
+    // rynas tasks, queued ones too: cancelling a running task frees its slot, and a queued
+    // task would take it and start writing during the shutdown. A running configuration
+    // apply finishes by itself (a half-done apply rolls back on cancel, which is worse than
+    // letting it end); a queued one has done nothing yet
+    let mut open: Vec<_> = u
+        .ops
+        .tasks
+        .list(500)
+        .into_iter()
+        .filter(|t| t.status == TaskStatus::Queued || (t.status == TaskStatus::Running && !t.kind.starts_with("config.")))
+        .collect();
+    // the queued first, while every slot is still taken
+    open.sort_by_key(|t| t.status != TaskStatus::Queued);
+    for t in open {
+        if u.ops.tasks.cancel(&t.id).is_ok() {
+            report.cancelled_tasks.push(t.id);
         }
     }
     // scheduler task units: a clean stop (their own stop timeout), all together
@@ -913,6 +949,12 @@ impl Watch {
     }
 }
 
+/// The shutdown after the time on battery still goes ahead after the stop: the UPS is still on
+/// battery or critical, or upsd does not answer (the battery may be draining meanwhile).
+pub fn still_on_battery(s: &UpsStatus) -> bool {
+    s.link != UpsLink::Connected || s.on_battery() || s.critical()
+}
+
 /// A UPS event with its code (`nev.<code>.*` in the UI) and fields.
 fn notify(u: &Ups, sev: NotifySeverity, key: &str, title: String, body: String, c: &str, fields: &[(&str, String)]) {
     let mut ev = oneshot(NotifyCategory::Ups, sev, "ups", key.to_string(), title);
@@ -1011,8 +1053,13 @@ pub async fn watch(u: Arc<Ups>) {
                 } => {
                     let budget = Duration::from_secs(policy.pre_safemode_timeout_s.into());
                     stop_work(&u, reason, budget).await;
-                    if down {
+                    // the stop can take minutes, with no reading meanwhile: mains may be back,
+                    // and upsmon's forced shutdown would then power the system (and the UPS's
+                    // outlets) off with mains present. The next reading reports the power back
+                    if down && still_on_battery(&rynas_nut::read(&u.upsd).await) {
                         shutdown(&u).await;
+                    } else if down {
+                        tracing::warn!("UPS: mains power came back while rynas's work stopped: no shutdown");
                     }
                 }
             }
@@ -1101,6 +1148,27 @@ mod tests {
         assert!(verdict("Done and error").unwrap().is_err());
         assert!(verdict("Aborted").unwrap().is_err());
         assert!(valid_reason("lowbatt") && !valid_reason("rm -rf") && !valid_reason(""));
+    }
+
+    #[test]
+    fn following_a_test() {
+        let (mut seen, mut silent) = (false, 0);
+        let mut look = |before: Option<&str>, now: Option<&str>| test_look(before, now, &mut seen, &mut silent);
+        // a UPS without ups.test.result: given up after a few looks, not after hours
+        assert_eq!(look(None, None), None);
+        assert_eq!(look(None, None), None);
+        assert_eq!(look(None, None), Some(Ok(())));
+        // the old result stays until the test shows as running, then the new one ends it
+        let (mut seen, mut silent) = (false, 0);
+        let mut look = |now: Option<&str>| test_look(Some("Done and passed"), now, &mut seen, &mut silent);
+        assert_eq!(look(Some("Done and passed")), None);
+        assert_eq!(look(Some("In progress")), None);
+        assert_eq!(look(Some("Done and passed")), Some(Ok(())));
+        // a result that appears only with the test, and a failure
+        let (mut seen, mut silent) = (false, 0);
+        assert_eq!(test_look(None, None, &mut seen, &mut silent), None);
+        assert!(test_look(None, Some("Done and error"), &mut seen, &mut silent).unwrap().is_err());
+        assert_eq!(silent, 0, "a result resets the count");
     }
 
     #[test]
@@ -1227,5 +1295,13 @@ mod tests {
                 shutdown: true
             }]
         );
+    }
+
+    #[test]
+    fn shutdown_after_the_stop() {
+        assert!(still_on_battery(&reading(&["OB", "DISCHRG"])));
+        assert!(still_on_battery(&reading(&["OL", "FSD"])), "critical");
+        assert!(still_on_battery(&UpsStatus::default()), "upsd silent: the battery may be draining");
+        assert!(!still_on_battery(&reading(&["OL", "CHRG"])), "mains came back during the stop");
     }
 }

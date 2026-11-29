@@ -5,7 +5,12 @@
 //! - `/proc` is read directly (no `ps`/`top`). A sample is taken only when a request asks and
 //!   the last one is older than [`FRESH`]; rates are deltas against the previous sample of the
 //!   same process (same PID **and** start time). The previous sample is dropped
-//!   [`IDLE_DROP`] after the last request: nothing runs or stays in memory while nobody looks.
+//!   [`IDLE_DROP`] after the last request by a one-shot timer that ends with it: nothing runs
+//!   or stays in memory while nobody looks.
+//! - A `/proc` read can block for good on a process stuck holding its memory lock (a hung
+//!   network mount, a dying disk). A read that outlives [`SAMPLE_TIMEOUT`] is answered with a
+//!   timeout and never started again while it hangs (the list once, a detail once per PID), so
+//!   polling cannot pile up blocking threads behind it.
 //! - Per sample: `/proc/stat`, `/proc/meminfo`, and per process `stat` and `io`. The command
 //!   line, owner and cgroup are read once per process and again only when its name changes
 //!   (an exec) or while it is younger than [`YOUNG_S`] (sshd and runc move their children).
@@ -19,6 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -305,10 +311,13 @@ struct Prev {
     meta: Arc<Meta>,
 }
 
+/// Cheap to clone: the next sample reads a copy, so a read that blocks never takes the
+/// previous one away.
+#[derive(Clone)]
 struct Sample {
     at: Instant,
     cpu: Option<(u64, u64)>,
-    procs: HashMap<u32, Prev>,
+    procs: Arc<HashMap<u32, Prev>>,
     list: Arc<ProcessList>,
 }
 
@@ -334,6 +343,12 @@ pub struct Processes {
     names: Mutex<Names>,
     /// One sample at a time; the others wait and share it.
     flight: tokio::sync::Mutex<()>,
+    /// The blocking job of a sample is still running (it can outlive [`SAMPLE_TIMEOUT`]).
+    sampling: AtomicBool,
+    /// PIDs whose detail is still being read.
+    reading: Mutex<HashSet<u32>>,
+    /// The one-shot timer that drops an idle sample is waiting ([`Processes::arm_trim`]).
+    trim_armed: AtomicBool,
     pub docker: crate::docker::DkState,
     pub apps: crate::apps::AppsState,
 }
@@ -367,6 +382,9 @@ impl Processes {
             users: Mutex::new(HashMap::new()),
             names: Mutex::new(Names::default()),
             flight: tokio::sync::Mutex::new(()),
+            sampling: AtomicBool::new(false),
+            reading: Mutex::new(HashSet::new()),
+            trim_armed: AtomicBool::new(false),
             docker,
             apps,
         }
@@ -496,7 +514,7 @@ impl Processes {
         };
         out.sort_by_key(|p| p.pid);
         let list = ProcessList { read_at_ms: now_ms, cpus, mem_total_bytes: mem_total, cpu_pct: sys_pct, groups, processes: out, dry: self.dry };
-        Sample { at, cpu, procs, list: Arc::new(list) }
+        Sample { at, cpu, procs: Arc::new(procs), list: Arc::new(list) }
     }
 
     fn group_of(&self, key: &(GroupKind, String), uid: u32) -> ProcessGroup {
@@ -539,23 +557,53 @@ impl Processes {
         if let Some(l) = fresh {
             return Ok(l);
         }
-        let me = self.clone();
+        // the sample that timed out before is still blocked in /proc: answered at once, or
+        // every poll would leave one more blocking thread behind it
+        let Some(slot) = InFlight::claim(self, None) else { return Err(too_slow()) };
         let job = tokio::task::spawn_blocking(move || {
-            let prev = me.last.lock().unwrap().take();
+            let me = slot.p.clone();
+            let _slot = slot;
+            // a copy: a read that blocks for good keeps the previous sample in place
+            let prev = me.last.lock().unwrap().clone();
             let s = me.take(prev.as_ref(), rynas_tasks::now_ms());
             let list = s.list.clone();
             *me.last.lock().unwrap() = Some(s);
+            // here, not after the await: a sample that ends after its request timed out is
+            // dropped when idle too (blocking threads have the runtime's context)
+            me.arm_trim();
             list
         });
-        let list = tokio::time::timeout(SAMPLE_TIMEOUT, job)
-            .await
-            .map_err(|_| Error::new(StatusCode::GATEWAY_TIMEOUT, error_codes::TIMEOUT, "reading /proc took too long".into()))?
-            .map_err(Error::internal)?;
+        let list = tokio::time::timeout(SAMPLE_TIMEOUT, job).await.map_err(|_| too_slow())?.map_err(Error::internal)?;
         let named = Arc::new(self.with_names(&list).await);
         if let Some(s) = self.last.lock().unwrap().as_mut() {
             s.list = named.clone();
         }
         Ok(named)
+    }
+
+    /// Starts the one-shot timer that drops the sample [`IDLE_DROP`] after the last request
+    /// (nothing when one already waits or no sample is held). It ends once the sample is
+    /// gone, so a daemon nobody asks has no timer at all.
+    fn arm_trim(self: &Arc<Self>) {
+        if self.last.lock().unwrap().is_none() || self.trim_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let p = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let idle = p.last_request.lock().unwrap().elapsed();
+                if idle < IDLE_DROP {
+                    tokio::time::sleep(IDLE_DROP - idle).await;
+                    continue;
+                }
+                p.trim_idle();
+                p.trim_armed.store(false, Ordering::Release);
+                // a sample stored meanwhile found the timer still armed: it needs it again
+                if p.last.lock().unwrap().is_none() || p.trim_armed.swap(true, Ordering::AcqRel) {
+                    break;
+                }
+            }
+        });
     }
 
     /// Container groups named from Docker and the catalogue (asked again only when a new
@@ -878,15 +926,44 @@ fn audit(who: &str, action: &str, pid: u32, name: &str, dry: bool) {
     tracing::info!(target: "rynas::audit", "process {action} {pid} ({name}) by {who}{dry}");
 }
 
-/// Drops the previous sample of an idle view every [`IDLE_DROP`].
+/// Arms the one-shot timer that drops an idle sample, when one is held. Each sample arms it
+/// by itself, so at the daemon's start (no sample yet) this does nothing: no periodic timer.
 pub fn spawn_trim(p: Arc<Processes>) {
-    tokio::spawn(async move {
-        let mut t = tokio::time::interval(IDLE_DROP);
-        loop {
-            t.tick().await;
-            p.trim_idle();
+    p.arm_trim();
+}
+
+fn too_slow() -> Error {
+    Error::new(StatusCode::GATEWAY_TIMEOUT, error_codes::TIMEOUT, "reading /proc took too long".into())
+}
+
+/// One blocking `/proc` read in flight (the list sample, or the detail of one PID), released
+/// when the read ends or its job is dropped without running. A read stuck past
+/// [`SAMPLE_TIMEOUT`] keeps its mark, so the same read is not started again behind it.
+struct InFlight {
+    p: Arc<Processes>,
+    pid: Option<u32>,
+}
+
+impl InFlight {
+    /// `None` while the same read is still running.
+    fn claim(p: &Arc<Processes>, pid: Option<u32>) -> Option<Self> {
+        let free = match pid {
+            None => !p.sampling.swap(true, Ordering::AcqRel),
+            Some(pid) => p.reading.lock().unwrap().insert(pid),
+        };
+        free.then(|| InFlight { p: p.clone(), pid })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        match self.pid {
+            None => self.p.sampling.store(false, Ordering::Release),
+            Some(pid) => {
+                self.p.reading.lock().unwrap().remove(&pid);
+            }
         }
-    });
+    }
 }
 
 // ------------------------------------------------------------------ API
@@ -947,12 +1024,14 @@ struct StartQuery {
 
 async fn detail_get(State(st): State<ProcHandle>, UrlPath(pid): UrlPath<u32>, Query(q): Query<StartQuery>) -> Res<Json<ProcessDetail>> {
     let p = api(&st)?.processes.clone();
-    let job = tokio::task::spawn_blocking(move || p.detail(pid, q.start_ms));
-    tokio::time::timeout(SAMPLE_TIMEOUT, job)
-        .await
-        .map_err(|_| Error::new(StatusCode::GATEWAY_TIMEOUT, error_codes::TIMEOUT, "reading /proc took too long".into()))?
-        .map_err(Error::internal)?
-        .map(Json)
+    // a detail read of this PID that timed out is still blocked (the command line and
+    // smaps_rollup wait for the process's memory lock): a new click does not add another
+    let Some(slot) = InFlight::claim(&p, Some(pid)) else { return Err(too_slow()) };
+    let job = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        p.detail(pid, q.start_ms)
+    });
+    tokio::time::timeout(SAMPLE_TIMEOUT, job).await.map_err(|_| too_slow())?.map_err(Error::internal)?.map(Json)
 }
 
 async fn signal_post(
@@ -1134,5 +1213,36 @@ mod tests {
         let s4 = p.take(Some(&s3), 2_000_300);
         let pct = by(&s4.list, 70).cpu_pct.unwrap();
         assert!(pct > 30.0 && pct <= 105.0, "{pct}");
+    }
+
+    /// A read still in flight is not started twice (per PID for details); its end frees it.
+    #[test]
+    fn reads_in_flight() {
+        let root = tempfile::tempdir().unwrap();
+        let p = Arc::new(Processes::with_root(root.path().into(), true, 1, false, None, None));
+        let list = InFlight::claim(&p, None).unwrap();
+        assert!(InFlight::claim(&p, None).is_none());
+        let a = InFlight::claim(&p, Some(10)).unwrap();
+        assert!(InFlight::claim(&p, Some(10)).is_none());
+        assert!(InFlight::claim(&p, Some(11)).is_some());
+        drop(list);
+        drop(a);
+        assert!(InFlight::claim(&p, None).is_some());
+        assert!(InFlight::claim(&p, Some(10)).is_some());
+    }
+
+    /// While a sample that timed out still blocks, a poll is answered at once without a new
+    /// job; once it ends, the next poll samples again and keeps the result.
+    #[tokio::test]
+    async fn stuck_sample_is_not_started_again() {
+        let root = tempfile::tempdir().unwrap();
+        let p = Arc::new(Processes::with_root(root.path().into(), true, 1, false, None, None));
+        let stuck = InFlight::claim(&p, None).unwrap();
+        assert!(p.list().await.is_err());
+        assert!(p.last.lock().unwrap().is_none());
+        drop(stuck);
+        assert!(p.list().await.is_ok());
+        assert!(p.last.lock().unwrap().is_some());
+        assert!(p.trim_armed.load(Ordering::Acquire));
     }
 }

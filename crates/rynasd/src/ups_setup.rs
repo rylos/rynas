@@ -29,6 +29,7 @@
 //! allowed stopping it (`stop_drivers`); stopped units are started again at the end.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -340,8 +341,10 @@ pub struct Setup {
     pub report: Mutex<Option<UpsDetectReport>>,
     /// Installed NUT version, read once.
     pub version: Mutex<Option<String>>,
-    /// One detection at a time.
-    pub busy: Mutex<bool>,
+    /// One detection at a time ([`DetectSlot`]).
+    pub busy: Arc<AtomicBool>,
+    /// The last NUT update offer and its inputs ([`crate::ups_update::offer_cached`]).
+    pub offer: Mutex<crate::ups_update::OfferMemo>,
 }
 
 impl Setup {
@@ -350,8 +353,27 @@ impl Setup {
             runner,
             report: Mutex::new(None),
             version: Mutex::new(None),
-            busy: Mutex::new(false),
+            busy: Arc::new(AtomicBool::new(false)),
+            offer: Mutex::new(None),
         }
+    }
+}
+
+/// The one detection slot, freed when the detection's job ends or is dropped without running
+/// (cancelled while it waited for a free task slot, or never started): the flag can never stay
+/// set with no detection behind it.
+pub struct DetectSlot(Arc<AtomicBool>);
+
+impl DetectSlot {
+    /// `None` while another detection holds the slot.
+    pub fn claim(busy: &Arc<AtomicBool>) -> Option<Self> {
+        (!busy.swap(true, Ordering::AcqRel)).then(|| DetectSlot(busy.clone()))
+    }
+}
+
+impl Drop for DetectSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -1013,7 +1035,7 @@ fn device_state(u: &Ups, owner: &str) -> Res<UpsDeviceState> {
     // each its own statement: the report's lock is released before the offer takes it
     let detect = u.setup.report.lock().unwrap().clone();
     let nut_update = if blocked.is_none() {
-        crate::ups_update::offer(u).map(|(info, _)| info)
+        crate::ups_update::offer_cached(u).map(|(info, _)| info)
     } else {
         None
     };
@@ -1126,22 +1148,20 @@ async fn detect_post(
     if let Some(d) = &req.device {
         nut::check_device(d).map_err(|(f, m)| Error::invalid(f, m))?;
     }
-    {
-        let mut b = u.setup.busy.lock().unwrap();
-        if *b {
-            return Err(Error::new(
-                StatusCode::CONFLICT,
-                error_codes::BUSY,
-                "a UPS detection is already running".into(),
-            ));
-        }
-        *b = true;
-    }
+    let Some(slot) = DetectSlot::claim(&u.setup.busy) else {
+        return Err(Error::new(
+            StatusCode::CONFLICT,
+            error_codes::BUSY,
+            "a UPS detection is already running".into(),
+        ));
+    };
     let u2 = u.clone();
     let spawned = u
         .ops
         .tasks
         .spawn("ups.detect", &who, move |ctx| async move {
+            // freed when the job ends; a job cancelled before it started is dropped, slot too
+            let _slot = slot;
             let u3 = u2.clone();
             let ctx2 = ctx.clone();
             let r = tokio::task::spawn_blocking(move || {
@@ -1161,18 +1181,12 @@ async fn detect_post(
             })
             .await
             .map_err(|e| e.to_string());
-            *u2.setup.busy.lock().unwrap() = false;
             let report = r??;
             *u2.setup.report.lock().unwrap() = Some(report);
             Ok(())
         });
-    let id = match spawned {
-        Ok(id) => id,
-        Err(e) => {
-            *u.setup.busy.lock().unwrap() = false;
-            return Err(e.into());
-        }
-    };
+    // a refused spawn drops the job, and the slot with it
+    let id = spawned?;
     Ok((StatusCode::ACCEPTED, Json(TaskStarted { task_id: id })).into_response())
 }
 
@@ -1568,6 +1582,19 @@ mod tests {
                 .ends_with("usr/libexec/nut/nutdrv_qx")
         );
         assert!(driver_path(root.path(), "../nutdrv_qx").is_none());
+    }
+
+    /// The slot is freed however the detection's job goes: run to its end, or dropped unrun
+    /// (a task cancelled while queued) — a later detection is never refused for good.
+    #[test]
+    fn detection_slot_is_freed_when_the_job_is_dropped() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let slot = DetectSlot::claim(&busy).unwrap();
+        assert!(DetectSlot::claim(&busy).is_none(), "one detection at a time");
+        let job = move || drop(slot);
+        // the task runner drops a job cancelled before it started without calling it
+        drop(job);
+        assert!(DetectSlot::claim(&busy).is_some());
     }
 
     #[test]

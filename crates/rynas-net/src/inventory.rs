@@ -425,6 +425,42 @@ pub fn parse_ip_route(json: &str, family: IpFamily) -> Result<Vec<NetRoute>, Str
         .collect())
 }
 
+/// What the kernel knows of a neighbour (`ip -j neigh show <address> dev <link>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Neighbour {
+    /// It answered ARP (NDP) lately, or is static: it is on the link.
+    Answers,
+    /// An old entry the kernel is checking again (`DELAY`, `PROBE`): ask again shortly.
+    Checking,
+    /// No entry, no answer (`INCOMPLETE`, `FAILED`), or an old entry nobody checks.
+    Silent,
+}
+
+/// Parses `ip -j neigh show <address> dev <link>`: entries with a MAC and their states.
+pub fn parse_neigh(json: &str) -> Neighbour {
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Neighbour::Silent;
+    };
+    let mut seen = Neighbour::Silent;
+    for e in &entries {
+        if json_str(e, "lladdr").is_none() {
+            continue;
+        }
+        let states: Vec<&str> = e
+            .get("state")
+            .and_then(|s| s.as_array())
+            .map(|a| a.iter().filter_map(|s| s.as_str()).collect())
+            .unwrap_or_default();
+        if states.iter().any(|s| matches!(*s, "REACHABLE" | "PERMANENT" | "NOARP")) {
+            return Neighbour::Answers;
+        }
+        if states.iter().any(|s| matches!(*s, "DELAY" | "PROBE")) {
+            seen = Neighbour::Checking;
+        }
+    }
+    seen
+}
+
 /// `KEY=value` lines (networkd link state files, os-release style).
 pub fn parse_kv(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -671,5 +707,25 @@ mod tests {
         );
         assert_eq!(kv[0], ("ADMIN_STATE".into(), "configured".into()));
         assert_eq!(kv.len(), 3);
+    }
+
+    /// `ip -j neigh show <gateway> dev <port>` (iproute2 6.x) in the states a health check meets.
+    #[test]
+    fn parses_neighbours() {
+        let one = |state: &str, mac: bool| {
+            let mac = if mac { r#","lladdr":"00:00:5e:00:01:01""# } else { "" };
+            format!(r#"[{{"dst":"192.0.2.1"{mac},"state":["{state}"]}}]"#)
+        };
+        for s in ["REACHABLE", "PERMANENT", "NOARP"] {
+            assert_eq!(parse_neigh(&one(s, true)), Neighbour::Answers, "{s}");
+        }
+        for s in ["DELAY", "PROBE"] {
+            assert_eq!(parse_neigh(&one(s, true)), Neighbour::Checking, "{s}");
+        }
+        assert_eq!(parse_neigh(&one("STALE", true)), Neighbour::Silent);
+        assert_eq!(parse_neigh(&one("FAILED", false)), Neighbour::Silent);
+        assert_eq!(parse_neigh(&one("INCOMPLETE", false)), Neighbour::Silent);
+        assert_eq!(parse_neigh("[]"), Neighbour::Silent, "no entry");
+        assert_eq!(parse_neigh(""), Neighbour::Silent, "no output");
     }
 }

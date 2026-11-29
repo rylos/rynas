@@ -411,17 +411,38 @@ fn marker_state(root: &Path, host: &str, marker: &str, id: &str) -> MarkerState 
 
 /// How many folders [`foreign_dirs`] looks at, at most.
 const FOREIGN_SCAN: usize = 20_000;
+/// How long a preview's `.stignore` proposals look for other systems' folders, all its
+/// folders together: the preview answers well within the interface's 30 s request timeout,
+/// even for large trees on disks that spin up.
+const FOREIGN_BUDGET: Duration = Duration::from_secs(5);
+
+/// How a plan's `.stignore` proposals look for other systems' folders ([`foreign_dirs`]).
+#[derive(Debug, Clone, Copy)]
+enum ForeignScan {
+    /// Not at all, no proposal: the adoption request only checks, its task plans again.
+    Skip,
+    /// For at most this long, all folders together (a preview someone waits for).
+    Within(Duration),
+    /// Until done ([`FOREIGN_SCAN`] folders each): the adoption task.
+    Full,
+}
 
 /// The names of other systems' folders ([`config::foreign_names`]) found in the folder
-/// `dir` or below it (links not followed, at most [`FOREIGN_SCAN`] folders looked at).
-fn foreign_dirs(dir: &Path) -> BTreeSet<String> {
+/// `dir` or below it (links not followed). `None` when the walk stopped before the end
+/// ([`FOREIGN_SCAN`] folders, or `deadline` passed): a name not found may still be there.
+fn foreign_dirs(dir: &Path, deadline: Option<std::time::Instant>) -> Option<BTreeSet<String>> {
     let names = config::foreign_names();
     let mut found = BTreeSet::new();
     let mut queue = std::collections::VecDeque::from([dir.to_path_buf()]);
     let mut seen = 0;
+    let mut complete = true;
     while let Some(d) = queue.pop_front() {
+        if found.len() == names.len() {
+            break;
+        }
         seen += 1;
-        if seen > FOREIGN_SCAN || found.len() == names.len() {
+        if seen > FOREIGN_SCAN || deadline.is_some_and(|t| std::time::Instant::now() >= t) {
+            complete = false;
             break;
         }
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -433,10 +454,12 @@ fn foreign_dirs(dir: &Path) -> BTreeSet<String> {
                 found.insert(n);
             } else if queue.len() < FOREIGN_SCAN {
                 queue.push_back(e.path());
+            } else {
+                complete = false;
             }
         }
     }
-    found
+    (complete || found.len() == names.len()).then_some(found)
 }
 
 /// Owners of the folder roots and their top-level entries (at most 1000 each).
@@ -456,15 +479,15 @@ fn owners_of(a: &AppsSvc, roots: &[String]) -> Vec<(u32, u32)> {
     v
 }
 
-async fn plan(a: &Arc<AppsSvc>, req: &SyncthingAdoptPreviewRequest) -> Res<Planned> {
+async fn plan(a: &Arc<AppsSvc>, req: &SyncthingAdoptPreviewRequest, foreign: ForeignScan) -> Res<Planned> {
     config::check_volumes(&req.volumes).map_err(|e| Error::invalid("volumes", e))?;
     let containers = container_sources(a).await;
     let (a2, req2) = (a.clone(), req.clone());
-    tokio::task::spawn_blocking(move || plan_sync(&a2, &req2, containers)).await.map_err(Error::internal)?
+    tokio::task::spawn_blocking(move || plan_sync(&a2, &req2, containers, foreign)).await.map_err(Error::internal)?
 }
 
 /// The file reading part of the preview (blocking).
-fn plan_sync(a: &AppsSvc, req: &SyncthingAdoptPreviewRequest, containers: Vec<Resolved>) -> Res<Planned> {
+fn plan_sync(a: &AppsSvc, req: &SyncthingAdoptPreviewRequest, containers: Vec<Resolved>, foreign: ForeignScan) -> Res<Planned> {
     let mut found = app_sources(a);
     found.extend(containers);
     found.extend(service_sources(a));
@@ -589,6 +612,11 @@ fn plan_sync(a: &AppsSvc, req: &SyncthingAdoptPreviewRequest, containers: Vec<Re
     };
     let mut roots = Vec::new();
     let mut used = BTreeSet::new();
+    // one deadline for every folder of a preview
+    let deadline = match foreign {
+        ForeignScan::Within(d) => Some(std::time::Instant::now() + d),
+        ForeignScan::Skip | ForeignScan::Full => None,
+    };
     for f in &cfg.folders {
         let mut af = AdoptFolder {
             id: f.id.clone(),
@@ -605,10 +633,19 @@ fn plan_sync(a: &AppsSvc, req: &SyncthingAdoptPreviewRequest, containers: Vec<Re
             Err(why) => af.unmapped = Some(why),
             Ok(host) => {
                 af.marker = marker_state(&a.docker.root, &host, &f.marker_name, &f.id);
-                af.stignore = std::fs::read_to_string(real(a, &format!("{host}/.stignore"))).ok().and_then(|t| {
-                    let found = foreign_dirs(&real(a, &host));
-                    config::clean_stignore(&t, &|n| found.contains(n))
-                });
+                if !matches!(foreign, ForeignScan::Skip) {
+                    af.stignore = std::fs::read_to_string(real(a, &format!("{host}/.stignore"))).ok().and_then(|t| {
+                        // a walk that stopped early proves no folder absent: every line naming
+                        // one stays (dropping a needed line would sync another system's files),
+                        // left as it is rather than listed as kept for folders found
+                        let found = foreign_dirs(&real(a, &host), deadline);
+                        let mut p = config::clean_stignore(&t, &|n| found.as_ref().is_none_or(|f| f.contains(n)))?;
+                        if found.is_none() {
+                            p.kept.clear();
+                        }
+                        Some(p)
+                    });
+                }
                 match config::share_path(&host, &shares, TARGET) {
                     Ok((share, new_path)) => {
                         used.insert(share.clone());
@@ -776,7 +813,7 @@ async fn preview_post(State(st): State<AppsState>, hd: HeaderMap, body: axum::bo
     let a = svc(&st)?;
     admin(&a, &hd)?;
     let req: SyncthingAdoptPreviewRequest = crate::docker::optional_body(&body)?;
-    Ok(Json(plan(&a, &req).await?.preview))
+    Ok(Json(plan(&a, &req, ForeignScan::Within(FOREIGN_BUDGET)).await?.preview))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -846,7 +883,9 @@ async fn adopt_post(State(st): State<AppsState>, hd: HeaderMap, body: Result<Jso
     let who = admin(&a, &hd)?;
     let Json(req) = body?;
     let slot = take_slot()?;
-    let planned = plan(&a, &preview_request(&req)).await?;
+    // only the checks: the task plans again, `.stignore` proposals included (a walk of large
+    // trees here would outlast the interface's request timeout)
+    let planned = plan(&a, &preview_request(&req), ForeignScan::Skip).await?;
     let r = check_ready(&planned, &req).map_err(|e| {
         if e.contains("stop_source") {
             conflict(e).field("stop_source")
@@ -1372,7 +1411,7 @@ enum Target {
 
 async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req: SyncthingAdoptRequest) -> Result<(), String> {
     // checked again in the task: the world may have changed since the request
-    let planned = plan(a, &preview_request(&req)).await.map_err(|e| e.2)?;
+    let planned = plan(a, &preview_request(&req), ForeignScan::Full).await.map_err(|e| e.2)?;
     let r = check_ready(&planned, &req)?;
     let others = other_stacks(a, stack).await?;
     if !others.is_empty() {
@@ -1983,8 +2022,14 @@ udp   UNCONN 0      0               [::]:21027         [::]:*    users:((\"synct
         std::fs::create_dir_all(d.join("2024/trip/@eaDir/x")).unwrap();
         std::fs::create_dir_all(d.join("#snapshot")).unwrap();
         std::fs::write(d.join(".streams"), "a file, not a folder").unwrap();
-        assert_eq!(foreign_dirs(d), BTreeSet::from(["#snapshot".to_string(), "@eaDir".to_string()]));
-        assert!(foreign_dirs(&d.join("2024/trip/@eaDir")).is_empty());
+        assert_eq!(foreign_dirs(d, None), Some(BTreeSet::from(["#snapshot".to_string(), "@eaDir".to_string()])));
+        assert_eq!(foreign_dirs(&d.join("2024/trip/@eaDir"), None), Some(BTreeSet::new()));
+        // out of time: nothing proven absent, so the proposal keeps every such line
+        let past = std::time::Instant::now();
+        assert_eq!(foreign_dirs(d, Some(past)), None);
+        let found = foreign_dirs(d, Some(past));
+        let p = config::clean_stignore("@eaDir\n#snapshot\n", &|n| found.as_ref().is_none_or(|f| f.contains(n))).unwrap();
+        assert!(p.removed.is_empty() && p.after.starts_with("@eaDir\n#snapshot\n"), "{p:?}");
     }
 
     #[test]

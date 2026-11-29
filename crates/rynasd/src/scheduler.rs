@@ -712,6 +712,11 @@ async fn conflicts(State(st): State<ProtState>, Path(id): Path<String>) -> Res<J
 /// The starts waiting in the queue and the scrubs that gave way (the task panel lists them).
 async fn queue(State(st): State<ProtState>, h: HeaderMap) -> Res<Json<Vec<QueueEntry>>> {
     let (p, owner) = (prot(&st)?, user(&h)?);
+    // the task panel asks every few seconds and the queue is almost always empty: then no
+    // view of every task is built (the same lists `task_views` fills these two fields from)
+    if p.gate.queued().is_empty() && p.gate.yields().is_empty() {
+        return Ok(Json(Vec::new()));
+    }
     let rt = p.runtime().await;
     Ok(Json(
         blocking(&p, move |p| {
@@ -987,9 +992,14 @@ pub(crate) fn record_end(
     // stopped while it waited in the queue (S4): its gate ended the start, nothing ran. When
     // the NAS is shutting down (or this end comes from a boot before, spooled), the start
     // stays kept on disk: recorded and started again after the boot (`gate::parked_tick`)
-    let earlier_boot = p.gate.parked().get(id).is_some_and(|w| w.invocation_id == f.invocation_id && w.boot_id != p.gate.boot());
-    let keep = earlier_boot || crate::gate::shutting_down(p);
-    if p.gate.ended_waiting(id, &f.invocation_id, keep) {
+    // (whether the NAS shuts down is asked only for such a start: not at every end)
+    let mut keep = false;
+    let waited = p.gate.ended_waiting(id, &f.invocation_id, || {
+        let earlier_boot = p.gate.parked().get(id).is_some_and(|w| w.invocation_id == f.invocation_id && w.boot_id != p.gate.boot());
+        keep = earlier_boot || crate::gate::shutting_down(p);
+        keep
+    });
+    if waited {
         tracing::info!(
             "scheduler: task {id}: stopped while waiting in the queue{}",
             if keep { " by a shutdown: it is started again after the boot when it may still run" } else { "" }

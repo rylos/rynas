@@ -1,11 +1,13 @@
 //! The HTTP side of the provider clients: blocking requests with timeouts, answers as
 //! status + text, every error message redacted with the credential's values.
 
+use std::io::Read;
 use std::time::Duration;
 
 use crate::{Creds, DnsError, redact};
 
-/// Largest answer read (zone lists are small; a runaway answer is cut).
+/// Largest answer read (zone lists are small): a longer one is never read whole, it is a
+/// [`DnsError::Network`] (rynasd runs as root, and dyndns2 servers are any HTTPS host).
 const MAX_BODY: usize = 4 << 20;
 
 pub struct Http {
@@ -18,6 +20,9 @@ pub struct Http {
 pub struct Resp {
     pub status: u16,
     pub body: String,
+    /// The `Date` header (the server's clock: Route 53 refuses a request signed more than
+    /// 5 minutes away from it).
+    pub date: Option<String>,
 }
 
 impl Resp {
@@ -129,11 +134,24 @@ impl Http {
                 .and_then(retry_after);
             return Ok(Sent::Throttled(wait));
         }
-        let bytes = resp
-            .bytes()
-            .map_err(|e| DnsError::Network(self.clean(&strip_url(&e))))?;
-        let body = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BODY)]).into_owned();
-        Ok(Sent::Done(Resp { status, body }))
+        let date = resp
+            .headers()
+            .get("date")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        // never more than the cap in memory, whatever the server sends within the timeout
+        let mut bytes = Vec::new();
+        std::io::Read::take(resp, MAX_BODY as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| DnsError::Network(self.clean(&strip_io_url(&e))))?;
+        if bytes.len() > MAX_BODY {
+            return Err(DnsError::Network(format!(
+                "the answer is larger than {} MiB (HTTP {status})",
+                MAX_BODY >> 20
+            )));
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(Sent::Done(Resp { status, body, date }))
     }
 }
 
@@ -157,6 +175,14 @@ fn strip_url(e: &reqwest::Error) -> String {
         s = s.replace(u.as_str(), "<url>");
     }
     s
+}
+
+/// [`strip_url`] for an error of the answer's reader (reqwest's own error inside).
+fn strip_io_url(e: &std::io::Error) -> String {
+    match e.get_ref().and_then(|i| i.downcast_ref::<reqwest::Error>()) {
+        Some(re) => strip_url(re),
+        None => e.to_string(),
+    }
 }
 
 /// Percent-encodes one path segment or query value (RFC 3986 unreserved kept, `*` too).
@@ -223,5 +249,38 @@ mod tests {
             Err(DnsError::RateLimited(m)) if m.contains("60")
         ));
         assert!(t.elapsed() < Duration::from_secs(5), "a long wait is not waited for");
+    }
+
+    /// An answer over the cap is an error, read only up to the cap.
+    #[test]
+    fn a_runaway_answer_is_refused() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if rd.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let big = MAX_BODY + 4096;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {big}\r\nConnection: close\r\n\r\n");
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0;
+            while sent < big {
+                let n = chunk.len().min(big - sent);
+                if s.write_all(&chunk[..n]).is_err() {
+                    return;
+                }
+                sent += n;
+            }
+        });
+        let h = Http::new(Creds::new()).unwrap();
+        assert!(matches!(
+            h.send("GET", &base, &[], None),
+            Err(DnsError::Network(m)) if m.contains("larger than 4 MiB")
+        ));
     }
 }

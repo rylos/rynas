@@ -434,7 +434,8 @@ pub(super) async fn info(State(st): State<SvcState>) -> Res<Json<CryptInfo>> {
 pub(super) async fn install(State(st): State<SvcState>, h: HeaderMap) -> Res<Response> {
     let (s, who) = (svc(&st)?, user(&h)?);
     s.ops.admins.require_admin(&who, "gocryptfs install")?;
-    if s.shares.crypt().info().installed {
+    // (`info` runs `gocryptfs -version` and may ask the TPM: never on the async runtime)
+    if blocking(&s, |s| Ok(s.shares.crypt().info().installed)).await? {
         return Err(conflict(error_codes::ALREADY_EXISTS, "gocryptfs is already installed"));
     }
     audit(&who, "install", crypt::PACKAGE);
@@ -450,7 +451,8 @@ pub(super) async fn install(State(st): State<SvcState>, h: HeaderMap) -> Res<Res
         ctx.log(&format!("installing {} from the Debian archive", crypt::PACKAGE));
         let cmd = crate::updates::apt(&["install", "--", crypt::PACKAGE], Duration::from_secs(1800));
         ctx.run(&cmd).await.map_err(|e| e.to_string())?;
-        if !c.info().installed {
+        let installed = tokio::task::spawn_blocking(move || c.info().installed).await.map_err(|e| e.to_string())?;
+        if !installed {
             return Err(format!("{} is still missing after the install", crypt::GOCRYPTFS));
         }
         Ok(())

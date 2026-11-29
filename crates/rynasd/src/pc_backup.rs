@@ -2209,7 +2209,8 @@ fn freshness_alert(v: &PcTarget, signal: bool, now: u64) -> (bool, bool) {
     let old = hours > 0 && now > since.saturating_add(u64::from(hours) * HOUR_MS);
     match v.state {
         ReceiveState::Late => (old, false),
-        ReceiveState::Ok if !signal => (false, old),
+        // `Waiting`: the folder has nothing yet (a PC set up wrong never sends a first one)
+        ReceiveState::Ok | ReceiveState::Waiting if !signal => (false, old),
         _ => (false, false),
     }
 }
@@ -2726,6 +2727,24 @@ pub fn prune_now(awake: bool, deferred_since: Option<u64>, now_ms: u64) -> bool 
     awake || deferred_since.is_some_and(|s| now_ms.saturating_sub(s) >= PRUNE_ASLEEP_DEADLINE_MS)
 }
 
+/// Deletes each snapshot of a retention pass with `delete`: one that cannot go (busy,
+/// mounted elsewhere) never stops the others, which every later pass would otherwise meet
+/// behind it in the same order, its folder filling meanwhile. Returns those deleted and, when
+/// some failed, how many of all with the first error.
+fn delete_each<'a>(items: &[&'a RetentionItem], mut delete: impl FnMut(&RetentionItem) -> Result<(), String>) -> (Vec<&'a RetentionItem>, Option<String>) {
+    let (mut done, mut failed, mut first) = (Vec::new(), 0usize, None);
+    for &i in items {
+        match delete(i) {
+            Ok(()) => done.push(i),
+            Err(e) => {
+                failed += 1;
+                first.get_or_insert(format!("{}: {e}", i.name));
+            }
+        }
+    }
+    (done, first.map(|e| format!("{failed} of {} not deleted, first {e}", items.len())))
+}
+
 /// Most manifests remembered (a few per device).
 const MANIFEST_CACHE: usize = 256;
 
@@ -2735,6 +2754,9 @@ struct View {
     list: Vec<ReceivedSnapshot>,
     runs: Vec<PcRun>,
     quota: bool,
+    /// The folder's listing the view was made from (`None`: no folder), for what else a
+    /// look needs of it without reading the folder again.
+    entries: Option<Vec<Entry>>,
 }
 
 pub type PbState = Option<Arc<PcBackup>>;
@@ -3034,7 +3056,7 @@ impl PcBackup {
             },
             pc_size,
         };
-        View { target, list: s.list, runs, quota: quota.is_some() }
+        View { target, list: s.list, runs, quota: quota.is_some(), entries: present.then_some(entries) }
     }
 
     /// The space measure of `device` running now.
@@ -3061,14 +3083,13 @@ impl PcBackup {
         wanted.into_iter().filter_map(|(uuid, id)| Some((uuid, *sizes.get(&id)?))).collect()
     }
 
-    /// What Measure would do now for `t` and about how long (`None`: no folder).
-    fn plan_measure(&self, t: &Stored) -> Option<PcMeasurePlan> {
+    /// What Measure would do now for `t` and about how long, from the folder's `entries`.
+    fn plan_measure(&self, t: &Stored, entries: &[Entry]) -> PcMeasurePlan {
         let root = Path::new(&t.path);
-        let (_, entries, _) = self.host.scan(root).ok()??;
-        let lines = space_lines(root, &entries, &t.space);
-        let trees = self.walk_trees(root, &entries, &lines);
+        let lines = space_lines(root, entries, &t.space);
+        let trees = self.walk_trees(root, entries, &lines);
         let rates = self.reg.lock().unwrap().measure_rates;
-        Some(measure_plan(&lines, &trees, &rates, false))
+        measure_plan(&lines, &trees, &rates, false)
     }
 
     /// Starts the space measure of `device` (one task, `pcbackup.usage`), or answers the one
@@ -3438,10 +3459,11 @@ impl PcBackup {
             let (late, quiet) = freshness_alert(&v, missed, now);
             if (late || quiet) != t.alerted {
                 let key = format!("pcbackup:late:{d}");
+                // nothing ever received: counted from when the folder was made, as the alert is
+                let since_h = now.saturating_sub(v.last_received_ms.unwrap_or(v.created_at_ms)) / HOUR_MS;
                 let ev = if quiet {
                     // btrbk (or an agent no longer paired): the NAS cannot tell a PC that is
                     // off from one whose backups stopped, so a notice, not a warning
-                    let since_h = v.last_received_ms.map(|ms| now.saturating_sub(ms) / HOUR_MS).unwrap_or(0);
                     let title = format!("Nothing received from {d} for {since_h} {}", english_plural(since_h, "hour", "hours"));
                     let mut ev = firing(NotifyCategory::Backup, NotifySeverity::Info, "pcbackup", key, title);
                     ev.body = format!(
@@ -3450,7 +3472,6 @@ impl PcBackup {
                     );
                     field(field(field(code(ev, "pcbackup.quiet"), "device", &d), "hours", since_h), "alert_hours", hours)
                 } else if late {
-                    let since_h = v.last_received_ms.map(|ms| now.saturating_sub(ms) / HOUR_MS).unwrap_or(0);
                     let days = since_h / 24;
                     let mut ev = firing(
                         NotifyCategory::Backup,
@@ -3743,14 +3764,19 @@ impl PcBackup {
 
     /// What the NAS would delete of `t`'s folder now with these settings (read only).
     fn preview(&self, t: &Stored, retention: &PcRetention, floor: &DeletePolicy) -> Result<PcRetentionPreview, String> {
-        let root = Path::new(&t.path);
-        let Some((_, entries, _)) = self.host.scan(root)? else {
+        let Some((_, entries, _)) = self.host.scan(Path::new(&t.path))? else {
             return Err(format!("{}: no such folder", t.path));
         };
+        Ok(self.preview_of(t, retention, floor, &entries))
+    }
+
+    /// [`Self::preview`] from the folder's `entries` read already.
+    fn preview_of(&self, t: &Stored, retention: &PcRetention, floor: &DeletePolicy, entries: &[Entry]) -> PcRetentionPreview {
+        let root = Path::new(&t.path);
         let now = rynas_tasks::now_ms();
-        let expected = self.expected_groups(t, root, &entries, now);
-        let items = retention_plan(&entries, &retention.gfs, floor, &expected, self.host.receiving(root), now, &pinned_names(root));
-        let quota = self.host.quota_sizes(root, &entries);
+        let expected = self.expected_groups(t, root, entries, now);
+        let items = retention_plan(entries, &retention.gfs, floor, &expected, self.host.receiving(root), now, &pinned_names(root));
+        let quota = self.host.quota_sizes(root, entries);
         let excl = |name: &str| match &quota {
             Some(q) => q.get(name).map(|x| x.1),
             None => entries
@@ -3761,12 +3787,12 @@ impl PcBackup {
                 .map(|z| z.exclusive_bytes),
         };
         let gone: Vec<&RetentionItem> = items.iter().filter(|i| !i.keep).collect();
-        Ok(PcRetentionPreview {
+        PcRetentionPreview {
             delete: gone.len() as u32,
             frees_at_least_bytes: gone.iter().map(|i| excl(&i.name)).sum(),
             per_pass: PRUNE_MAX as u32,
             items,
-        })
+        }
     }
 
     /// One retention pass of a device whose retention the NAS owns: under the folder's lock
@@ -3793,10 +3819,17 @@ impl PcBackup {
             let expected = self.expected_groups(&t, root, &entries, now);
             // pinned snapshots (Storage › Space) stay, read under the folder's lock
             let plan = retention_plan(&entries, &t.retention.gfs, &t.rules(), &expected, false, now, &pinned_names(root));
+            let todo: Vec<&RetentionItem> = plan.iter().filter(|i| !i.keep).take(PRUNE_MAX).collect();
+            let (done, failed) = delete_each(&todo, |i| {
+                let r = self.host.delete_snapshot(&lock, &i.name);
+                match &r {
+                    Ok(()) => log(&format!("{}: deleted ({})", i.name, if i.reason == RetentionReason::Interrupted { "interrupted receive" } else { "beyond the retention" })),
+                    Err(e) => log(&format!("{}: not deleted: {e}", i.name)),
+                }
+                r
+            });
             let mut gone = Vec::new();
-            for i in plan.iter().filter(|i| !i.keep).take(PRUNE_MAX) {
-                self.host.delete_snapshot(&lock, &i.name)?;
-                log(&format!("{}: deleted ({})", i.name, if i.reason == RetentionReason::Interrupted { "interrupted receive" } else { "beyond the retention" }));
+            for i in &done {
                 run.deleted += 1;
                 if i.reason == RetentionReason::Interrupted {
                     run.interrupted += 1;
@@ -3805,6 +3838,7 @@ impl PcBackup {
                     gone.push(u);
                 }
             }
+            // the sizes of what went, whatever else failed
             if !gone.is_empty() {
                 let _ = self.edit(|r| {
                     if let Some(x) = r.targets.get_mut(device) {
@@ -3812,7 +3846,7 @@ impl PcBackup {
                     }
                 });
             }
-            Ok(())
+            failed.map_or(Ok(()), Err)
         })();
         run.error = result.err();
         run.postponed = postponed;
@@ -4767,8 +4801,30 @@ impl PcBackup {
             return Err(e.2);
         }
         self.host.delete_snapshot(&lock, name)?;
+        drop(lock);
+        self.after_manual_delete(device, &entries, name);
         audit("space", "delete_snapshot", &format!("{device}/{name}"));
         Ok(())
+    }
+
+    /// Snapshot `name` of `device` (listed in `entries` before) was deleted by hand, from
+    /// Backup › PCs or Storage › Space: its measured size is dropped, and the view the hourly
+    /// check reuses while the folder's disks sleep is made again (as after a receive), so it
+    /// never lists the snapshot gone. Space itself is told by the caller.
+    fn after_manual_delete(&self, device: &str, entries: &[Entry], name: &str) {
+        if let Some(u) = entries.iter().find(|e| e.name == name).and_then(|e| e.info.as_ref()?.uuid.clone())
+            && let Err(e) = self.edit(|r| {
+                if let Some(x) = r.targets.get_mut(device) {
+                    x.sizes.remove(&u);
+                }
+            })
+        {
+            tracing::warn!("pc backup: {device}: forgetting the size of {name}: {e}");
+        }
+        if let Ok(t) = self.stored(device) {
+            let v = self.view(device, &t, rynas_tasks::now_ms()).target;
+            self.last_views.lock().unwrap().insert(device.to_string(), v);
+        }
     }
 
     /// Every folder of received snapshots: (device, path). Read from the registry only (no
@@ -4984,25 +5040,36 @@ async fn detail_get(
     let t = s.stored(&device)?;
     Ok(Json(
         blocking(move || {
+            // one read of the folder for the view, the retention plan and the measure plan
             let v = s.view(&device, &t, rynas_tasks::now_ms());
-            let host = snippet_host(&q.host, &s.hostname());
-            let port = receive::sshd_port(&s.host.facts().sshd_config);
-            let key_line = receive::parse_public_key(&t.public_key)
-                .ok()
-                .map(|(k, b)| {
-                    let pins: Vec<String> = pinned_names(Path::new(&t.path)).into_iter().collect();
-                    receive::key_line(&device, &t.path, &t.key_policy(), &pins, &k, &b)
-                });
             let nas = t.retention.owner == RetentionOwner::Nas;
-            let plan = if nas { s.preview(&t, &t.retention, &t.rules()).map(|p| p.items).unwrap_or_default() } else { Vec::new() };
+            // the SSH steps only for a folder btrbk sends into over SSH (the page shows them
+            // for no other): an agent folder asks neither systemd nor `sshd -T`
+            let (key_line, key_commands, client_config, test_commands) = if t.agent {
+                (None, String::new(), String::new(), String::new())
+            } else {
+                let host = snippet_host(&q.host, &s.hostname());
+                let port = receive::sshd_port(&s.host.facts().sshd_config);
+                let key_line = receive::parse_public_key(&t.public_key)
+                    .ok()
+                    .map(|(k, b)| {
+                        let pins: Vec<String> = pinned_names(Path::new(&t.path)).into_iter().collect();
+                        receive::key_line(&device, &t.path, &t.key_policy(), &pins, &k, &b)
+                    });
+                (key_line, receive::client_key_commands(&device), receive::client_config(&device, &host, port, &t.path, nas), receive::client_test_commands(&host, port))
+            };
+            let plan = match &v.entries {
+                Some(e) if nas => s.preview_of(&t, &t.retention, &t.rules(), e).items,
+                _ => Vec::new(),
+            };
             PcTargetDetail {
-                measure_plan: s.plan_measure(&t),
+                measure_plan: v.entries.as_deref().map(|e| s.plan_measure(&t, e)),
                 plan,
                 key_line,
-                key_commands: receive::client_key_commands(&device),
-                client_config: receive::client_config(&device, &host, port, &t.path, nas),
+                key_commands,
+                client_config,
                 manifest_hook: if t.agent { String::new() } else { receive::manifest_hook() },
-                test_commands: receive::client_test_commands(&host, port),
+                test_commands,
                 target: v.target,
                 list: v.list,
                 runs: v.runs,
@@ -5609,7 +5676,12 @@ async fn snapshot_delete(
             if let Some(e) = manual_delete_refusal(&entries, &n3, &d3, false) {
                 return Err(e.2);
             }
-            s3.host.delete_snapshot(&lock, &n3)
+            s3.host.delete_snapshot(&lock, &n3)?;
+            drop(lock);
+            s3.after_manual_delete(&d3, &entries, &n3);
+            // Storage › Space brings the volume's numbers up to date
+            crate::space::snapshots_changed(Some(root));
+            Ok(())
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -5631,6 +5703,24 @@ mod tests {
         assert!(!prune_now(false, Some(now), now));
         assert!(!prune_now(false, Some(now - PRUNE_ASLEEP_DEADLINE_MS + 1), now));
         assert!(prune_now(false, Some(now - PRUNE_ASLEEP_DEADLINE_MS), now));
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_go_never_stops_the_others() {
+        let item = |name: &str| RetentionItem { name: name.into(), group: "home".into(), keep: false, reason: RetentionReason::Expired, until_ms: None };
+        let items = [item("home.1"), item("home.2"), item("home.3")];
+        let todo: Vec<&RetentionItem> = items.iter().collect();
+        let mut tried = Vec::new();
+        // the first one is busy (mounted elsewhere): the two after it still go
+        let (done, err) = delete_each(&todo, |i| {
+            tried.push(i.name.clone());
+            if i.name == "home.1" { Err("Device or resource busy".into()) } else { Ok(()) }
+        });
+        assert_eq!(tried, ["home.1", "home.2", "home.3"]);
+        assert_eq!(done.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["home.2", "home.3"]);
+        assert_eq!(err.as_deref(), Some("1 of 3 not deleted, first home.1: Device or resource busy"));
+        let (done, err) = delete_each(&todo, |_| Ok(()));
+        assert_eq!((done.len(), err), (3, None));
     }
 
     #[test]
@@ -6058,6 +6148,12 @@ mod tests {
         // btrbk: nothing tells, a notice after the alert time
         assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 80 * HOUR_MS)), false, now), (false, true));
         assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 10 * HOUR_MS)), false, now), (false, false));
+        // nothing ever received (a PC set up wrong): the same notice, counted from the folder's
+        // creation; a PC with a live agent that is merely off still never notifies
+        let empty = |made: u64| PcTarget { created_at_ms: made, ..t(ReceiveState::Waiting, None) };
+        assert_eq!(freshness_alert(&empty(now - 80 * HOUR_MS), false, now), (false, true));
+        assert_eq!(freshness_alert(&empty(now - 10 * HOUR_MS), false, now), (false, false));
+        assert_eq!(freshness_alert(&empty(now - 80 * HOUR_MS), true, now), (false, false));
         // alerts off
         let off = PcTarget { alert_hours: 0, ..t(ReceiveState::Late, Some(0)) };
         assert_eq!(freshness_alert(&off, true, now), (false, false));

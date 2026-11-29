@@ -128,7 +128,10 @@ Source: <https://learn.netdata.cloud/docs/collecting-metrics/processes-and-syste
 - **Sampling only on demand**: `GET /processes` takes a sample when the last one is older
   than 1 s (concurrent viewers share it) and computes CPU % and I/O rates against the
   previous sample of the same PID (same start time: no confusion with a reused PID). The
-  previous-sample table is dropped 60 s after the last request. No thread, no timer.
+  previous-sample table is dropped 60 s after the last request by a one-shot timer that ends
+  with it. No thread, and no timer while nobody looks. A `/proc` read that blocks (a process
+  stuck holding its memory lock) is answered with a timeout after 5 s and never started again
+  while it hangs (the list once, a detail once per PID).
 - **Cost per sample**: `/proc/stat`, `/proc/meminfo`, and per PID `stat` and `io`; the command
   line, owner and cgroup are read once per process and kept while it lives. Kernel threads are
   read only when asked for.

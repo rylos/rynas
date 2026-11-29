@@ -1,15 +1,17 @@
 //! The installed Syncthing app, live (`docs/phase2/syncthing.md` §4-6, phases S1b-S1d).
 //!
 //! - Detection: the installed stacks of the catalogue entry (any stack name), from the
-//!   stacks folder, and whether their container runs; again on every Docker change hint and
-//!   every minute. One event loop per running instance, stopped when the app stops.
+//!   stacks folder, and whether their container runs; again on every Docker change hint
+//!   (`docker_changed` only, never the stats) and, while an instance is installed or a source
+//!   guarded, every minute: a NAS without the app runs nothing on a timer. One event loop per
+//!   running instance, stopped when the app stops.
 //! - Event loop: one long-poll of `/rest/events` with the fixed mask [`model::EVENT_MASK`],
 //!   keeping `since`; a full read at start, on an id gap or a smaller id (Syncthing
 //!   restarted), after any connection error and after `ConfigSaved` (then without
 //!   `db/status` for the folders already known); device stats every 10 minutes. No
 //!   `db/status` polling.
 //! - Alerts every 30 s from the model (`syncthing.*` notification codes), respecting
-//!   [`SyncthingSettings`].
+//!   [`SyncthingSettings`], while an instance is installed or an alert is open.
 //! - Encrypted shares: [`before_lock`] pauses the folders inside a share (remembered as
 //!   paused by rynas in `<state>/syncthing/state.json`) and waits for them to be idle;
 //!   [`after_unlock`] resumes them once their marker is back. At every full read a folder
@@ -48,9 +50,9 @@ const POLL_S: u64 = 60;
 const DEVICE_STATS_MS: u64 = 10 * 60 * 1000;
 /// The start time of Syncthing is compared this often (a restart quicker than a request).
 const STATUS_EVERY_MS: u64 = 30 * 1000;
-/// Detection runs at least this often.
+/// Detection runs at least this often while [`Live::detect_timed`].
 const DETECT_EVERY: Duration = Duration::from_secs(60);
-/// Alerts are evaluated this often.
+/// Alerts are evaluated this often while [`Live::alerts_due`].
 const ALERTS_EVERY: Duration = Duration::from_secs(30);
 /// How long a lock waits for Syncthing (pausing, then the folders to stop scanning or
 /// syncing). Short: the app's container is restarted around the lock anyway, and the whole
@@ -359,6 +361,18 @@ impl Duplicate {
             Self::Process { pid, unit: None } => format!("the process {pid}"),
         }
     }
+
+    /// What stays the same while the same duplicate keeps coming back: its container or unit
+    /// (a unit restarted gets a new pid). A process without a unit has only its pid, which a
+    /// supervisor that restarts it changes every time: all such processes are one.
+    fn key(&self) -> String {
+        match self {
+            Self::Container(n) => format!("container:{n}"),
+            Self::Process { unit: Some((u, None)), .. } => format!("unit:{u}"),
+            Self::Process { unit: Some((u, Some(user))), .. } => format!("unit:{user}:{u}"),
+            Self::Process { unit: None, .. } => "process".into(),
+        }
+    }
 }
 
 /// The instances that must not run next to an adopted source's app: running containers
@@ -500,6 +514,22 @@ fn stop_duplicate(d: &Duplicate) -> Result<(), String> {
     }
 }
 
+/// Which duplicates stopped by one guard pass are notified (indexes into `pass`, which holds
+/// `(stack:key, stopped)` in the order found): one seen for the first time, or whose stop's
+/// result changed since its last notification (`reported`, updated); several with one key in
+/// a pass are one. A duplicate the pass did not find is forgotten: new again when it returns.
+pub fn duplicates_to_notify(reported: &mut BTreeMap<String, bool>, pass: &[(String, bool)]) -> BTreeSet<usize> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    for (i, (key, ok)) in pass.iter().enumerate() {
+        if seen.insert(key.as_str()) && reported.insert(key.clone(), *ok) != Some(*ok) {
+            out.insert(i);
+        }
+    }
+    reported.retain(|k, _| seen.contains(k.as_str()));
+    out
+}
+
 /// The systemd unit of a process from its `/proc/<pid>/cgroup` text: a system unit, or a
 /// user unit with the uid of its `user@<uid>.service` (named through `user_of`).
 pub fn unit_of_cgroup(text: &str, user_of: &dyn Fn(u32) -> Option<String>) -> Option<(String, Option<String>)> {
@@ -601,10 +631,18 @@ pub struct Live {
     kept_paused: Mutex<BTreeSet<String>>,
     /// Encrypted shares being locked now: locked for [`Live::reconcile`] until the lock ends.
     locking: Mutex<BTreeSet<String>>,
+    /// `stack:duplicate` ([`Duplicate::key`]) already notified, with whether its stop worked:
+    /// one found again (still shutting down, restarted by a supervisor, a stop that keeps
+    /// failing) is stopped again at every pass but notified again only when the result of
+    /// its stop changes; forgotten once a pass no longer finds it.
+    reported: Mutex<BTreeMap<String, bool>>,
     /// Detection ran once (before it, no stack counts as gone).
     detected_once: std::sync::atomic::AtomicBool,
     handle: tokio::runtime::Handle,
+    /// Detection runs now ([`Live::poke`]).
     wake: tokio::sync::Notify,
+    /// The alerts look again: detection ran (they wait while nothing is installed).
+    alerts_wake: tokio::sync::Notify,
 }
 
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
@@ -641,9 +679,11 @@ impl Live {
             alerts: Mutex::new(alerts),
             kept_paused: Mutex::new(BTreeSet::new()),
             locking: Mutex::new(BTreeSet::new()),
+            reported: Mutex::new(BTreeMap::new()),
             detected_once: std::sync::atomic::AtomicBool::new(false),
             handle: tokio::runtime::Handle::current(),
             wake: tokio::sync::Notify::new(),
+            alerts_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -788,11 +828,13 @@ impl Live {
     /// Every detection pass: for each adopted source of an installed stack, another running
     /// container or host process with its home or identity is stopped for good (`docker
     /// update --restart=no` + `docker stop`, or its unit disabled and stopped, else
-    /// `SIGTERM`), logged and notified (`syncthing.duplicate_stopped`).
+    /// `SIGTERM`), logged and notified (`syncthing.duplicate_stopped`) once
+    /// ([`Live::reported`]).
     async fn guard_pass(&self, apps: &Arc<AppsSvc>, installed: &BTreeSet<String>, gone: &BTreeSet<String>) {
         self.forget_guards(gone);
         let guards: Vec<(String, AdoptedGuard)> = lock(&self.persist).adopted.clone().into_iter().filter(|(k, _)| installed.contains(k)).collect();
         if guards.is_empty() || apps.docker.dry {
+            lock(&self.reported).clear();
             return;
         }
         let Ok(cs) = apps.docker.containers().await else { return };
@@ -829,6 +871,7 @@ impl Live {
         })
         .await
         .unwrap_or_default();
+        let mut stopped = Vec::new();
         for (stack, g, dups) in found {
             for d in dups {
                 let what = d.describe();
@@ -842,20 +885,27 @@ impl Live {
                 if let Err(e) = &r {
                     tracing::warn!("syncthing: {what} not stopped: {e}");
                 }
-                let mut ev = oneshot(
-                    NotifyCategory::App,
-                    NotifySeverity::Error,
-                    SOURCE,
-                    format!("syncthing:duplicate:{stack}:{}", now_ms()),
-                    format!("A second Syncthing with the device id of {stack} was stopped"),
-                );
-                ev.body = format!(
-                    "{what} used the home of the Syncthing adopted as {stack} ({}) or its device id: two instances with one device id must never run. rynas stopped it and turned its restart off; remove it.{}",
-                    g.home,
-                    r.err().map(|e| format!(" The stop failed: {e}")).unwrap_or_default()
-                );
-                self.notifier.emit(field(field(field(code(ev, "syncthing.duplicate_stopped"), "stack", &stack), "what", &what), "home", &g.home));
+                stopped.push((format!("{stack}:{}", d.key()), stack.clone(), g.home.clone(), what, r));
             }
+        }
+        let pass: Vec<(String, bool)> = stopped.iter().map(|(key, _, _, _, r)| (key.clone(), r.is_ok())).collect();
+        let tell = duplicates_to_notify(&mut lock(&self.reported), &pass);
+        for (i, (key, stack, home, what, r)) in stopped.into_iter().enumerate() {
+            if !tell.contains(&i) {
+                continue;
+            }
+            let mut ev = oneshot(
+                NotifyCategory::App,
+                NotifySeverity::Error,
+                SOURCE,
+                format!("syncthing:duplicate:{key}:{}", if r.is_ok() { "stopped" } else { "failed" }),
+                format!("A second Syncthing with the device id of {stack} was stopped"),
+            );
+            ev.body = format!(
+                "{what} used the home of the Syncthing adopted as {stack} ({home}) or its device id: two instances with one device id must never run. rynas stopped it and turned its restart off; remove it.{}",
+                r.err().map(|e| format!(" The stop failed: {e}")).unwrap_or_default()
+            );
+            self.notifier.emit(field(field(field(code(ev, "syncthing.duplicate_stopped"), "stack", &stack), "what", &what), "home", &home));
         }
     }
 
@@ -1701,33 +1751,83 @@ fn event_of(stack: &str, a: Alert) -> rynas_api_types::notify::NewEvent {
     }
 }
 
-/// Starts detection (Docker change hints, every minute) and the alerts.
+/// Waits for a Docker change hint (`docker_changed`: a container started, stopped or changed,
+/// an app installed or removed), from [`crate::docker::DockerSvc::subscribe_changes`]: never
+/// the task stream's channel, whose receivers keep the stats sampler running. Any other event
+/// is skipped all the same (stats say nothing about what is installed or runs). `false`: the
+/// channel closed.
+async fn change_hint(rx: &mut tokio::sync::broadcast::Receiver<(&'static str, Arc<str>)>) -> bool {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match rx.recv().await {
+            Ok((kind, _)) if kind == crate::docker::EV_CHANGED => return true,
+            Ok(_) => {}
+            // hints were missed: one of them may have been a change
+            Err(RecvError::Lagged(_)) => return true,
+            Err(RecvError::Closed) => return false,
+        }
+    }
+}
+
+impl Live {
+    /// Detection also runs every [`DETECT_EVERY`] while something could change without a
+    /// Docker hint: an instance is installed (its `.env`, a Docker that did not answer), a
+    /// source is guarded (a host process), or the stacks folder was never listed (a volume
+    /// mounted late). Otherwise only Docker hints and [`Live::poke`] wake it: a NAS without
+    /// the app does nothing.
+    fn detect_timed(&self, apps: &AppsSvc) -> bool {
+        let listed = self.detected_once.load(std::sync::atomic::Ordering::Acquire);
+        let installed = !lock(&self.detected).is_empty();
+        let guarded = !lock(&self.persist).adopted.is_empty();
+        installed || guarded || (!listed && apps.docker.layout().is_some())
+    }
+
+    /// The alerts have something to look at: an installed instance, or an alert still open
+    /// (of a stack that went away: resolved by the next [`Live::alerts_now`]).
+    fn alerts_due(&self) -> bool {
+        if !self.detected_once.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let installed = !lock(&self.detected).is_empty();
+        installed || !lock(&self.alerts).is_empty()
+    }
+}
+
+/// Starts detection (Docker change hints, [`Live::poke`], and every minute only while
+/// `Live::detect_timed`) and the alerts (every 30 s only while `Live::alerts_due`; otherwise
+/// they wait for detection).
 pub fn spawn(live: Arc<Live>, apps: Arc<AppsSvc>) {
     let l = live.clone();
     tokio::spawn(async move {
-        let mut hints = apps.docker.subscribe();
+        let mut hints = apps.docker.subscribe_changes();
         loop {
             l.detect(&apps).await;
+            // the alerts follow what detection found
+            l.alerts_wake.notify_one();
+            let timed = l.detect_timed(&apps);
             tokio::select! {
-                _ = tokio::time::sleep(DETECT_EVERY) => {}
+                _ = tokio::time::sleep(DETECT_EVERY), if timed => {}
                 _ = l.wake.notified() => {}
-                r = hints.recv() => {
-                    if matches!(r, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                        hints = apps.docker.subscribe();
+                open = change_hint(&mut hints) => {
+                    if !open {
+                        hints = apps.docker.subscribe_changes();
                     }
                     // a compose up sends several hints
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    while hints.try_recv().is_ok() {}
+                    while matches!(hints.try_recv(), Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))) {}
                 }
             }
         }
     });
     tokio::spawn(async move {
-        let mut t = tokio::time::interval(ALERTS_EVERY);
-        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            t.tick().await;
+            if !live.alerts_due() {
+                // nothing installed and nothing open: no alert can fire or end
+                live.alerts_wake.notified().await;
+                continue;
+            }
             live.alerts_now(now_ms());
+            tokio::time::sleep(ALERTS_EVERY).await;
         }
     });
 }
@@ -2115,6 +2215,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alerts_rest_while_nothing_is_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let facts = Arc::new(Facts(Mutex::new(Vec::new())));
+        let live = Live::new(root.path(), state.path(), facts, Arc::new(rynas_notify::NullNotifier));
+        // before the first detection, and with nothing installed: nothing to evaluate
+        assert!(!live.alerts_due());
+        live.detected_once.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!live.alerts_due());
+        // an alert left by a stack that went away: one more evaluation resolves it
+        lock(&live.alerts).insert("old".into(), Alerts::default());
+        assert!(live.alerts_due());
+        live.alerts_now(now_ms());
+        assert!(!live.alerts_due());
+        // an installed instance, running or not: evaluated
+        live.add_instance(Instance::new("sync", Client::new("http://127.0.0.1:9", "k3y").unwrap(), Vec::new()), false);
+        assert!(live.alerts_due());
+    }
+
+    #[tokio::test]
     async fn unreachable_instance_never_blocks_the_lock() {
         let root = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -2247,6 +2367,29 @@ mod tests {
         // a login session: no unit to stop
         assert_eq!(unit_of_cgroup("0::/user.slice/user-1026.slice/session-3.scope\n", &user_of), None);
         assert_eq!(unit_of_cgroup("0::/user.slice/user-1026.slice/user@1026.service/init.scope\n", &user_of), None);
+    }
+
+    #[test]
+    fn a_duplicate_is_notified_once_while_it_keeps_coming_back() {
+        let unit = Duplicate::Process { pid: "41".into(), unit: Some(("syncthing@ann.service".into(), None)) };
+        let restarted = Duplicate::Process { pid: "97".into(), unit: Some(("syncthing@ann.service".into(), None)) };
+        assert_eq!(unit.key(), restarted.key());
+        let (bare, other) = (Duplicate::Process { pid: "5".into(), unit: None }, Duplicate::Process { pid: "6".into(), unit: None });
+        assert_eq!(bare.key(), other.key());
+        let k = |d: &Duplicate| format!("syncthing:{}", d.key());
+        let mut reported = BTreeMap::new();
+        // first sight: notified; the same again (a new pid, still stopping): not
+        assert_eq!(duplicates_to_notify(&mut reported, &[(k(&unit), true)]), BTreeSet::from([0]));
+        assert!(duplicates_to_notify(&mut reported, &[(k(&restarted), true)]).is_empty());
+        // its stop fails now: told; fails again: not; two processes without a unit: one
+        assert_eq!(duplicates_to_notify(&mut reported, &[(k(&unit), false)]), BTreeSet::from([0]));
+        assert!(duplicates_to_notify(&mut reported, &[(k(&unit), false)]).is_empty());
+        assert_eq!(duplicates_to_notify(&mut reported, &[(k(&unit), false), (k(&bare), true), (k(&other), true)]), BTreeSet::from([1]));
+        // a pass without it forgets it: it is new when it comes back
+        assert!(duplicates_to_notify(&mut reported, &[]).is_empty() && reported.is_empty());
+        assert_eq!(duplicates_to_notify(&mut reported, &[(k(&unit), true)]), BTreeSet::from([0]));
+        let c = Duplicate::Container("old-syncthing".into());
+        assert_eq!(c.key(), "container:old-syncthing");
     }
 
     #[tokio::test]

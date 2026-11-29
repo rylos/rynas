@@ -9,8 +9,13 @@
 //!   explicit RO does not hide the RW of one of the user's groups);
 //! - every member of a denied group gets `u:<member>:---` (a group entry cannot take away
 //!   what another group grants). Membership is read at apply time; the SMB lists
-//!   (`invalid users = @group`) follow membership changes at once, the ACL on the next
-//!   apply (the drift check reports the difference meanwhile).
+//!   (`invalid users = @group`) follow membership changes at once, the ACL when the change
+//!   of the users is applied (`shares` follows `users` and rewrites the ACLs that expand a
+//!   denied group).
+//!
+//! The ACL is written in process as the raw `system.posix_acl_access`/`_default` xattrs
+//! ([`acl_xattr`]) and read back the same way ([`acl_lines`]), in the form `getfacl -c -p -E`
+//! prints.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -179,6 +184,113 @@ pub fn parse_getfacl(text: &str) -> BTreeSet<String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(String::from)
         .collect()
+}
+
+/// Tags of a raw POSIX ACL entry (`linux/posix_acl.h`), in the order the kernel wants them.
+const TAG_USER_OBJ: u16 = 0x01;
+const TAG_USER: u16 = 0x02;
+const TAG_GROUP_OBJ: u16 = 0x04;
+const TAG_GROUP: u16 = 0x08;
+const TAG_MASK: u16 = 0x10;
+const TAG_OTHER: u16 = 0x20;
+/// `POSIX_ACL_XATTR_VERSION`.
+const XATTR_VERSION: u32 = 2;
+/// `ACL_UNDEFINED_ID`: the id of the entries that name nobody.
+const NO_ID: u32 = u32::MAX;
+
+/// `rwx`, `r-x`, `---` → permission bits.
+fn perm_bits(p: &str) -> u16 {
+    let b = p.as_bytes();
+    let on = |i: usize, c: u8, bit: u16| if b.get(i) == Some(&c) { bit } else { 0 };
+    on(0, b'r', 4) | on(1, b'w', 2) | on(2, b'x', 1)
+}
+
+/// Permission bits → `rwx`, `r-x`, `---`.
+fn perm_text(bits: u16) -> String {
+    [(4, 'r'), (2, 'w'), (1, 'x')]
+        .iter()
+        .map(|&(b, c)| if bits & b != 0 { c } else { '-' })
+        .collect()
+}
+
+/// The raw value of `system.posix_acl_access` (and `_default`) for a plan: the header, then
+/// the entries in the order the kernel checks (owner, named users, owning group, named groups,
+/// mask, others; named entries by id), names resolved by `uid`/`gid`. An unknown name is an
+/// error, as `setfacl` refuses it.
+pub fn acl_xattr(
+    plan: &AclPlan,
+    uid: &dyn Fn(&str) -> Option<u32>,
+    gid: &dyn Fn(&str) -> Option<u32>,
+) -> Result<Vec<u8>, String> {
+    let mut ents: Vec<(u16, u32, u16)> = Vec::with_capacity(plan.entries.len());
+    for (t, q, p) in &plan.entries {
+        let (tag, id) = match (*t, q.is_empty()) {
+            ('u', true) => (TAG_USER_OBJ, NO_ID),
+            ('u', false) => (TAG_USER, uid(q).ok_or_else(|| format!("unknown user {q}"))?),
+            ('g', true) => (TAG_GROUP_OBJ, NO_ID),
+            ('g', false) => (TAG_GROUP, gid(q).ok_or_else(|| format!("unknown group {q}"))?),
+            ('m', true) => (TAG_MASK, NO_ID),
+            ('o', true) => (TAG_OTHER, NO_ID),
+            _ => return Err(format!("invalid ACL entry {t}:{q}:{p}")),
+        };
+        ents.push((tag, id, perm_bits(p)));
+    }
+    ents.sort_by_key(|e| (e.0, e.1));
+    // two names with one id (an alias in passwd): one entry, the first one listed
+    ents.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    let mut v = Vec::with_capacity(4 + 8 * ents.len());
+    v.extend(XATTR_VERSION.to_le_bytes());
+    for (tag, id, perm) in ents {
+        v.extend(tag.to_le_bytes());
+        v.extend(perm.to_le_bytes());
+        v.extend(id.to_le_bytes());
+    }
+    Ok(v)
+}
+
+/// The lines `getfacl -c -p -E` prints for a raw ACL value (`default`: the default ACL, its
+/// lines prefixed `default:`), ids named by `user`/`group` (an id without a name stays a
+/// number, as getfacl prints it). `None` when the value is no POSIX ACL this code knows.
+pub fn acl_lines(
+    raw: &[u8],
+    default: bool,
+    user: &dyn Fn(u32) -> Option<String>,
+    group: &dyn Fn(u32) -> Option<String>,
+) -> Option<Vec<String>> {
+    if raw.len() < 4
+        || !(raw.len() - 4).is_multiple_of(8)
+        || u32::from_le_bytes(raw[0..4].try_into().ok()?) != XATTR_VERSION
+    {
+        return None;
+    }
+    let prefix = if default { "default:" } else { "" };
+    raw[4..]
+        .as_chunks::<8>().0.iter()
+        .map(|e| {
+            let tag = u16::from_le_bytes([e[0], e[1]]);
+            let perm = perm_text(u16::from_le_bytes([e[2], e[3]]));
+            let id = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+            let (kind, q) = match tag {
+                TAG_USER_OBJ => ("user", String::new()),
+                TAG_USER => ("user", user(id).unwrap_or_else(|| id.to_string())),
+                TAG_GROUP_OBJ => ("group", String::new()),
+                TAG_GROUP => ("group", group(id).unwrap_or_else(|| id.to_string())),
+                TAG_MASK => ("mask", String::new()),
+                TAG_OTHER => ("other", String::new()),
+                _ => return None,
+            };
+            Some(format!("{prefix}{kind}:{q}:{perm}"))
+        })
+        .collect()
+}
+
+/// The lines `getfacl` prints for a file without an access ACL: its mode bits.
+pub fn mode_lines(mode: u32) -> Vec<String> {
+    vec![
+        format!("user::{}", perm_text(((mode >> 6) & 7) as u16)),
+        format!("group::{}", perm_text(((mode >> 3) & 7) as u16)),
+        format!("other::{}", perm_text((mode & 7) as u16)),
+    ]
 }
 
 /// The ACL for a matrix. `groups_of(user)` gives the user's groups, `members_of(group)` the
@@ -374,6 +486,39 @@ mod tests {
              default:other::---\n",
         );
         assert_eq!(from_getfacl, c);
+    }
+
+    #[test]
+    fn raw_acl_round_trip_in_kernel_order() {
+        let plan = acl_plan(&matrix(), &groups_of, &members_of);
+        let ids = [("alice", 1001), ("carol", 1003), ("mallory", 1000)];
+        let gids = [("everyone", 100), ("interns", 1010), ("staff", 1005)];
+        let uid = |n: &str| ids.iter().find(|x| x.0 == n).map(|x| x.1);
+        let gid = |n: &str| gids.iter().find(|x| x.0 == n).map(|x| x.1);
+        let raw = acl_xattr(&plan, &uid, &gid).unwrap();
+        assert_eq!(raw.len(), 4 + 8 * plan.entries.len());
+        assert_eq!(&raw[0..4], &2u32.to_le_bytes());
+        // tags ascending (owner, users, owning group, groups, mask, other), users by uid
+        let ents: Vec<(u16, u16, u32)> = raw[4..]
+            .as_chunks::<8>().0.iter()
+            .map(|e| (u16::from_le_bytes([e[0], e[1]]), u16::from_le_bytes([e[2], e[3]]), u32::from_le_bytes([e[4], e[5], e[6], e[7]])))
+            .collect();
+        assert_eq!(ents[0], (TAG_USER_OBJ, 7, NO_ID));
+        assert_eq!(&ents[1..4], &[(TAG_USER, 0, 1000), (TAG_USER, 7, 1001), (TAG_USER, 0, 1003)]);
+        assert_eq!(ents[4], (TAG_GROUP_OBJ, 0, NO_ID));
+        assert_eq!(&ents[5..8], &[(TAG_GROUP, 5, 100), (TAG_GROUP, 7, 1005), (TAG_GROUP, 0, 1010)]);
+        assert_eq!(ents[8..], [(TAG_MASK, 7, NO_ID), (TAG_OTHER, 0, NO_ID)]);
+        // read back: the getfacl lines of the plan
+        let name = |id: u32| ids.iter().find(|x| x.1 == id).map(|x| x.0.to_string());
+        let gname = |id: u32| gids.iter().find(|x| x.1 == id).map(|x| x.0.to_string());
+        let mut lines: BTreeSet<String> = acl_lines(&raw, false, &name, &gname).unwrap().into_iter().collect();
+        lines.extend(acl_lines(&raw, true, &name, &gname).unwrap());
+        assert_eq!(lines, plan.canonical());
+        // an id without a name stays a number; an unknown name is refused
+        assert!(acl_lines(&raw, false, &|_| None, &gname).unwrap().contains(&"user:1001:rwx".to_string()));
+        assert_eq!(acl_xattr(&plan, &|_| None, &gid).unwrap_err(), "unknown user alice");
+        assert!(acl_lines(&raw[..7], false, &name, &gname).is_none());
+        assert_eq!(mode_lines(0o40750), ["user::rwx", "group::r-x", "other::---"]);
     }
 
     #[test]

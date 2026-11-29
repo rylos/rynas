@@ -601,11 +601,12 @@ fn user_lifecycle_and_password_transaction() {
     stage(&e, USERS_KEY, &doc2).unwrap();
     apply(&e).unwrap();
     let log = e.acc.state().log.clone();
+    // the Samba account goes after the user (a failed userdel keeps it)
     assert_eq!(
         log,
         [
-            "pdbedit: Samba account of bob removed",
             "userdel bob (home removed)",
+            "pdbedit: Samba account of bob removed",
             "groupdel interns"
         ]
     );
@@ -613,6 +614,57 @@ fn user_lifecycle_and_password_transaction() {
         e.acc.state().users.iter().any(|u| u.name == "eve"),
         "unmanaged user kept"
     );
+}
+
+/// userdel refuses a user with processes (an open SMB session): the apply rolls back and the
+/// user keeps the Samba account, which was not touched yet.
+#[test]
+fn a_failed_userdel_keeps_the_samba_account() {
+    let e = env();
+    stage(&e, USERS_KEY, &users_doc()).unwrap();
+    apply(&e).unwrap();
+    set_password(e.acc.as_ref(), "bob", &Secret::new("correct horse"), true, false, &|_| {}).unwrap();
+    let mut doc = users_doc();
+    doc.users.retain(|u| u.name != "bob");
+    stage(&e, USERS_KEY, &doc).unwrap();
+    e.acc.state().fail.push("userdel".into());
+    apply(&e).unwrap_err();
+    let st = e.acc.state();
+    assert!(st.users.iter().any(|u| u.name == "bob"));
+    assert!(st.samba.as_ref().is_some_and(|m| m.contains_key("bob")), "{:?}", st.samba);
+    assert!(!st.log.iter().any(|l| l == "pdbedit: Samba account of bob removed"), "{:?}", st.log);
+}
+
+/// A new account gets one past the highest id in use, so a deleted account's id (on its
+/// files and in copied ACL entries) does not go to the next new one at once.
+#[test]
+fn new_accounts_never_take_a_deleted_accounts_id_at_once() {
+    use crate::users::next_free_id;
+    use rynas_api_types::{LOCAL_ID_MAX, LOCAL_ID_MIN};
+    let set = |v: &[u32]| v.iter().copied().collect::<std::collections::BTreeSet<u32>>();
+    assert_eq!(next_free_id(&set(&[])), Some(LOCAL_ID_MIN));
+    // 1001 was bob's: dave gets 1003, not 1001
+    assert_eq!(next_free_id(&set(&[100, 1000, 1002])), Some(1003));
+    // system ids outside the range do not count
+    assert_eq!(next_free_id(&set(&[0, 65534])), Some(LOCAL_ID_MIN));
+    // the top taken: the lowest free one
+    assert_eq!(next_free_id(&set(&[LOCAL_ID_MIN, LOCAL_ID_MAX])), Some(LOCAL_ID_MIN + 1));
+    let full: std::collections::BTreeSet<u32> = (LOCAL_ID_MIN..=LOCAL_ID_MAX).collect();
+    assert_eq!(next_free_id(&full), None);
+
+    // through the domain: carol (1002) stays, bob (1001) goes, dave comes
+    let e = env();
+    stage(&e, USERS_KEY, &users_doc()).unwrap();
+    apply(&e).unwrap();
+    let mut doc: UsersConfig = serde_json::from_value(e.cfg.current(USERS_KEY).unwrap().unwrap()).unwrap();
+    doc.users.retain(|u| u.name != "bob");
+    stage(&e, USERS_KEY, &doc).unwrap();
+    apply(&e).unwrap();
+    doc.users.push(user("dave", &[]));
+    stage(&e, USERS_KEY, &doc).unwrap();
+    apply(&e).unwrap();
+    let uid = |n: &str| e.acc.state().users.iter().find(|u| u.name == n).map(|u| u.uid);
+    assert_eq!((uid("bob"), uid("carol"), uid("dave")), (None, Some(1002), Some(1003)));
 }
 
 #[test]
@@ -709,7 +761,7 @@ fn an_encrypted_folder_share_follows_its_lock_state() {
     assert!(staged.shares.iter().find(|s| s.name == "secret").unwrap().encrypted);
     apply(&e).unwrap();
     let conf = read(&e.root, "/etc/samba/smb.conf");
-    assert!(conf.contains("root preexec = /usr/bin/mountpoint -q \"/srv/vol1/secret\""), "{conf}");
+    assert!(conf.contains("root preexec = /usr/bin/mountpoint -q '/srv/vol1/secret'"), "{conf}");
     assert!(read(&e.root, "/etc/exports.d/rynas.exports").contains(",mp)"));
     assert!(e.host.state().log.iter().any(|l| l.starts_with("/srv/vol1/secret ")), "unlocked: ACL written");
 
@@ -1048,8 +1100,8 @@ fn validation_errors() {
 fn turning_services_off_removes_the_avahi_file() {
     let e = env();
     stage(&e, SHARES_KEY, &shares_doc()).unwrap();
-    // the matrix names users that do not exist: their ACL entries still render (setfacl on
-    // a real system would refuse unknown names; the API checks principals before staging)
+    // the matrix names users that do not exist: they are left out of the ACLs (the API
+    // checks principals before staging; a restored revision may still name them)
     apply(&e).unwrap();
     assert!(e.root.join("etc/avahi/services/rynas-smb.service").exists());
     let mut d = shares_doc();
@@ -1618,4 +1670,126 @@ fn adoption_and_id_changes() {
     );
     // the guard is gone: the old value of anna no longer passes for the new system state
     assert!(users.normalize(doc.clone()).is_err());
+}
+
+/// The applied shares document, to edit.
+fn applied_shares(e: &Env) -> SharesConfig {
+    serde_json::from_value(e.cfg.current(SHARES_KEY).unwrap().unwrap()).unwrap()
+}
+
+/// A share whose folder went missing (a failed or unplugged volume) blocks nothing: the
+/// others still change, the apply skips its ACL, a deleted user still leaves the matrices,
+/// and a missing exported folder does not fail `exportfs`; a new share still needs its folder.
+#[test]
+fn a_missing_share_folder_blocks_no_other_change() {
+    let e = env();
+    stage(&e, USERS_KEY, &users_doc()).unwrap();
+    stage(&e, SHARES_KEY, &shares_doc()).unwrap();
+    apply(&e).unwrap();
+    for p in ["/srv/vol1/media", "/srv/vol1/docs"] {
+        e.host.state().paths.remove(p);
+    }
+    e.host.state().log.clear();
+    let mut d = applied_shares(&e);
+    d.shares.iter_mut().find(|s| s.name == "TimeMachine").unwrap().description = "backups".into();
+    crate::shares::drop_principal(&mut d, PrincipalKind::User, "carol");
+    stage(&e, SHARES_KEY, &d).unwrap();
+    // exportfs exits 1 for the missing docs (an NFS export) and exports the others
+    e.sys.state().fail_programs.push("exportfs".into());
+    apply(&e).unwrap();
+    let log = e.host.state().log.clone();
+    assert!(log.iter().any(|l| l.starts_with("/srv/vol1/tm ")), "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("/srv/vol1/media ") || l.starts_with("/srv/vol1/docs ")), "{log:?}");
+    let drift = e.cfg.drift().unwrap();
+    assert!(drift.state.iter().any(|s| s.object == "share:media" && s.kind == StateDriftKind::Missing), "{:?}", drift.state);
+    // a new share needs its folder
+    let mut d2 = applied_shares(&e);
+    d2.shares.push(Share { name: "gone".into(), path: "/srv/vol1/gone".into(), ..Default::default() });
+    assert!(stage(&e, SHARES_KEY, &d2).unwrap_err().to_string().contains("does not exist"));
+    // every exported folder there: a failing exportfs fails the apply again
+    e.host.add_dir("/srv/vol1/docs", Some("11111111-2222-4333-8444-555555555555"));
+    let mut d3 = applied_shares(&e);
+    d3.shares.iter_mut().find(|s| s.name == "docs").unwrap().description = "again".into();
+    stage(&e, SHARES_KEY, &d3).unwrap();
+    assert!(apply(&e).is_err());
+}
+
+/// A share folder a user swapped for a symbolic link (to /etc, say) gets no ACL and no NFS
+/// export from rynasd, and the drift check does not read through it; a new share on a link
+/// is refused.
+#[test]
+fn a_share_folder_replaced_by_a_link_gets_no_acl_and_no_export() {
+    let e = env();
+    stage(&e, USERS_KEY, &users_doc()).unwrap();
+    stage(&e, SHARES_KEY, &shares_doc()).unwrap();
+    apply(&e).unwrap();
+    assert!(read(&e.root, "/etc/exports.d/rynas.exports").contains("/srv/vol1/docs"));
+    e.host.state().links.push("/srv/vol1/docs".into());
+    e.host.state().log.clear();
+    let mut d = applied_shares(&e);
+    d.shares.iter_mut().find(|s| s.name == "media").unwrap().description = "films".into();
+    stage(&e, SHARES_KEY, &d).unwrap();
+    apply(&e).unwrap();
+    let log = e.host.state().log.clone();
+    assert!(!log.iter().any(|l| l.starts_with("/srv/vol1/docs ")), "{log:?}");
+    assert!(log.iter().any(|l| l.starts_with("/srv/vol1/media ")), "{log:?}");
+    assert!(!read(&e.root, "/etc/exports.d/rynas.exports").contains("/srv/vol1/docs"));
+    let drift = e.cfg.drift().unwrap();
+    assert!(!drift.state.iter().any(|s| s.object == "share:docs"), "{:?}", drift.state);
+    e.host.add_dir("/srv/vol1/via", None);
+    e.host.state().links.push("/srv/vol1/via".into());
+    let mut d2 = d.clone();
+    d2.shares.push(Share { name: "via".into(), path: "/srv/vol1/via".into(), ..Default::default() });
+    assert!(stage(&e, SHARES_KEY, &d2).unwrap_err().to_string().contains("symbolic link"));
+}
+
+/// Members of a denied group are entries of their own in the ACL: an apply of the users
+/// alone that changes the group rewrites the ACLs of the shares that deny it, only those,
+/// and only when the membership changed.
+#[test]
+fn a_users_apply_rewrites_the_acls_that_deny_a_group() {
+    let e = env();
+    stage(&e, USERS_KEY, &users_doc()).unwrap();
+    stage(&e, SHARES_KEY, &shares_doc()).unwrap();
+    apply(&e).unwrap();
+    let docs = || e.host.state().acls["/srv/vol1/docs"].clone();
+    assert!(docs().contains("user:carol:r-x"));
+    e.host.state().log.clear();
+    // carol joins interns, denied on docs
+    let mut u: UsersConfig = serde_json::from_value(e.cfg.current(USERS_KEY).unwrap().unwrap()).unwrap();
+    u.users.iter_mut().find(|x| x.name == "carol").unwrap().groups = vec!["interns".into()];
+    stage(&e, USERS_KEY, &u).unwrap();
+    apply(&e).unwrap();
+    assert!(docs().contains("user:carol:---"), "{:?}", docs());
+    let log = e.host.state().log.clone();
+    assert_eq!(log.len(), 1, "only docs denies a group: {log:?}");
+    // a change that leaves the groups alone writes nothing
+    e.host.state().log.clear();
+    u.users.iter_mut().find(|x| x.name == "carol").unwrap().full_name = "Carol T.".into();
+    stage(&e, USERS_KEY, &u).unwrap();
+    apply(&e).unwrap();
+    assert!(e.host.state().log.is_empty(), "{:?}", e.host.state().log);
+    // out of interns again: her own entry gives read access back
+    u.users.iter_mut().find(|x| x.name == "carol").unwrap().groups.clear();
+    stage(&e, USERS_KEY, &u).unwrap();
+    apply(&e).unwrap();
+    assert!(docs().contains("user:carol:r-x"), "{:?}", docs());
+}
+
+/// A principal the system does not know (a restored revision, an account removed outside
+/// rynas) is left out of the ACL instead of failing every apply of the shares.
+#[test]
+fn an_unknown_principal_is_left_out_of_the_acl() {
+    let e = env();
+    stage(&e, USERS_KEY, &users_doc()).unwrap();
+    let mut d = shares_doc();
+    d.shares[0].permissions.push(perm(PrincipalKind::User, "ghost", Access::Rw));
+    d.shares[0].permissions.push(perm(PrincipalKind::Group, "gone", Access::Deny));
+    stage(&e, SHARES_KEY, &d).unwrap();
+    apply(&e).unwrap();
+    let acl = e.host.state().acls["/srv/vol1/docs"].clone();
+    assert!(acl.contains("group:office:rwx"), "{acl:?}");
+    assert!(!acl.iter().any(|l| l.contains("ghost") || l.contains("gone")), "{acl:?}");
+    let drift = e.cfg.drift().unwrap();
+    assert!(!drift.state.iter().any(|s| s.object == "share:docs"), "{:?}", drift.state);
 }

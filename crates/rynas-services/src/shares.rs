@@ -10,6 +10,16 @@
 //! Services whose unit is not installed are skipped with a log line: the configuration is
 //! written anyway and takes effect when the package is installed.
 //!
+//! A share whose folder is missing (its volume failed or is unplugged) keeps its place: the
+//! rest of the document can still change, the apply skips its ACL and its snapshot folder,
+//! and the drift report shows it; only a new or moved share must find its folder
+//! ([`Applier::validate_change`]). A folder reached through a symbolic link (one a user put
+//! in its place, or above it) never gets an ACL or an NFS export: rynasd would write them as
+//! root on the link's target. Principals the system does not know are left out of the ACL.
+//!
+//! `shares` follows `users`: members of a denied group are entries of their own in the ACL
+//! (`u:<member>:---`), rewritten when an apply of the users changes them.
+//!
 //! Snapshot folders (`show_snapshots`): one mount unit per share and the target that pulls
 //! them in ([`crate::snapview`]). At the end of a reconcile, shares that went away are either
 //! recorded with their settings ([`crate::removed`]) or, when deleted with their folder
@@ -21,17 +31,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rynas_api_types::{
-    Access, CryptState, PrincipalKind, Share, ShareWarning, ShareWarningArgs, ShareWarningCode, SharesConfig,
-    SmbPreset, SmbSettings, StateDrift, StateDriftArgs, StateDriftCode, StateDriftKind,
+    Access, CryptState, Permission, PrincipalKind, Share, ShareWarning, ShareWarningArgs, ShareWarningCode,
+    SharesConfig, SmbPreset, SmbSettings, StateDrift, StateDriftArgs, StateDriftCode, StateDriftKind,
 };
 use rynas_config::files::HEADER_PREFIX;
 use rynas_config::{Applier, ApplyCtx, Candidate, Invalid, ManagedFile};
 use rynas_tasks::Cmd;
 use serde_json::Value;
 
-use crate::accounts::Accounts;
+use crate::accounts::{Accounts, SysGroup, SysUser};
 use crate::crypt::CryptHost;
-use crate::host::{ShareHost, SubvolumeCreator};
+use crate::host::{PathInfo, ShareHost, SubvolumeCreator};
 use crate::perm::{AclPlan, acl_plan};
 use crate::removed::RemovedShares;
 use crate::validate::{self, account_name, one_line, share_name, share_path};
@@ -77,6 +87,64 @@ fn views(c: &SharesConfig) -> BTreeMap<String, (String, String, String)> {
                 .map(|(p, d)| (snapview::unit_name(&p), (s.name.clone(), p, d)))
         })
         .collect()
+}
+
+/// The system's users and groups, read once for the ACLs of several shares.
+struct Principals {
+    users: Vec<SysUser>,
+    groups: Vec<SysGroup>,
+}
+
+impl Principals {
+    /// The ACL of a share with this group membership, and the principals of its matrix the
+    /// system does not know (`@` before a group): they are left out, they grant nothing and
+    /// an ACL entry cannot name them (a restored revision, an account removed outside rynas).
+    fn acl(&self, s: &Share) -> (AclPlan, Vec<String>) {
+        let (users, groups) = (&self.users, &self.groups);
+        let known = |p: &Permission| match p.kind {
+            PrincipalKind::User => users.iter().any(|u| u.name == p.name),
+            PrincipalKind::Group => groups.iter().any(|g| g.name == p.name),
+        };
+        let (perms, unknown): (Vec<Permission>, Vec<Permission>) =
+            s.permissions.iter().cloned().partition(|p| known(p));
+        let groups_of = |u: &str| -> Vec<String> {
+            let primary = users.iter().find(|x| x.name == u).map(|x| x.gid);
+            groups
+                .iter()
+                .filter(|g| Some(g.gid) == primary || g.members.iter().any(|m| m == u))
+                .map(|g| g.name.clone())
+                .collect()
+        };
+        let members_of = |g: &str| -> Vec<String> {
+            let Some(grp) = groups.iter().find(|x| x.name == g) else {
+                return Vec::new();
+            };
+            let mut m: BTreeSet<String> = grp.members.iter().cloned().collect();
+            m.extend(
+                users
+                    .iter()
+                    .filter(|u| u.gid == grp.gid)
+                    .map(|u| u.name.clone()),
+            );
+            m.into_iter().collect()
+        };
+        let unknown = unknown
+            .into_iter()
+            .map(|p| match p.kind {
+                PrincipalKind::User => p.name,
+                PrincipalKind::Group => format!("@{}", p.name),
+            })
+            .collect();
+        (acl_plan(&perms, &groups_of, &members_of), unknown)
+    }
+}
+
+/// The share denies a group: its members are user entries of the ACL, set from the
+/// membership when the ACL is written.
+fn denies_a_group(s: &Share) -> bool {
+    s.permissions
+        .iter()
+        .any(|p| p.kind == PrincipalKind::Group && p.access == Access::Deny)
 }
 
 fn warn(code: ShareWarningCode) -> ShareWarning {
@@ -286,32 +354,70 @@ impl SharesDomain {
         &self.host
     }
 
-    /// The ACL of a share with the group membership of the system now.
+    /// The ACL of a share with the group membership of the system now (principals the
+    /// system does not know left out).
     pub fn acl_for(&self, s: &Share) -> Result<AclPlan, String> {
-        let groups = self.accounts.groups()?;
-        let users = self.accounts.users()?;
-        let groups_of = |u: &str| -> Vec<String> {
-            let primary = users.iter().find(|x| x.name == u).map(|x| x.gid);
-            groups
-                .iter()
-                .filter(|g| Some(g.gid) == primary || g.members.iter().any(|m| m == u))
-                .map(|g| g.name.clone())
-                .collect()
+        Ok(self.principals()?.acl(s).0)
+    }
+
+    /// The system's users and groups, read once for every share of a pass.
+    fn principals(&self) -> Result<Principals, String> {
+        Ok(Principals {
+            groups: self.accounts.groups()?,
+            users: self.accounts.users()?,
+        })
+    }
+
+    /// Why rynasd must not write the ACL of `s` now (logged), `None` when it can: a locked
+    /// encrypted folder (written at its unlock), a missing folder (its volume failed or is
+    /// unplugged), a folder reached through a symbolic link (the ACL would land on its
+    /// target).
+    fn acl_blocked(&self, s: &Share, info: &PathInfo) -> Option<&'static str> {
+        if self.crypt_closed(s) {
+            Some("the encrypted folder is locked, set at its next unlock")
+        } else if !info.exists || !info.is_dir {
+            Some("the folder is missing, set by an apply once it is back")
+        } else if info.symlink || self.host.through_link(&s.path) {
+            Some("the folder is reached through a symbolic link: not set (share the folder it points to)")
+        } else {
+            None
+        }
+    }
+
+    /// Rewrites the ACLs that expand a denied group into entries of its members when they no
+    /// longer match the membership (an apply of `users` alone changed it); the others, and
+    /// the ones that match, are left alone. Problems are logged, never an error: they must
+    /// not fail the apply of the users.
+    fn refresh_deny_acls(&self, c: &SharesConfig, ctx: &ApplyCtx) {
+        let shares: Vec<&Share> = c.shares.iter().filter(|s| denies_a_group(s)).collect();
+        if shares.is_empty() {
+            return;
+        }
+        let principals = match self.principals() {
+            Ok(p) => p,
+            Err(e) => {
+                (ctx.log)(&format!("warning: ACLs of the shares that deny a group: {e}"));
+                return;
+            }
         };
-        let members_of = |g: &str| -> Vec<String> {
-            let Some(grp) = groups.iter().find(|x| x.name == g) else {
-                return Vec::new();
-            };
-            let mut m: BTreeSet<String> = grp.members.iter().cloned().collect();
-            m.extend(
-                users
-                    .iter()
-                    .filter(|u| u.gid == grp.gid)
-                    .map(|u| u.name.clone()),
-            );
-            m.into_iter().collect()
-        };
-        Ok(acl_plan(&s.permissions, &groups_of, &members_of))
+        for s in shares {
+            if self.acl_blocked(s, &self.host.probe(&s.path)).is_some() {
+                continue;
+            }
+            let (plan, _) = principals.acl(s);
+            match self.host.get_acl(&s.path) {
+                Ok(Some(have)) if have == plan.canonical() => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    (ctx.log)(&format!("warning: {e}"));
+                    continue;
+                }
+            }
+            (ctx.log)(&format!("ACL of {} (group membership changed): {}", s.path, plan.spec()));
+            if let Err(e) = self.host.set_acl(&s.path, &plan) {
+                (ctx.log)(&format!("warning: {e}"));
+            }
+        }
     }
 
     /// Checks and normalizes a document (fills in NFS fsids).
@@ -414,42 +520,49 @@ impl SharesDomain {
             })?;
             // a share that asks for its subvolume: the path is /<volume mount>/<name>; it
             // is created by the apply when it does not exist yet
-            let missing = s.path.is_empty() || !self.host.probe(&s.path).exists;
-            if let (Some(sv), true) = (&s.subvolume, missing) {
-                let c = self.subvolumes.as_ref().ok_or_else(|| {
-                    format!("share {name}: subvolumes cannot be created by this rynasd")
-                })?;
-                let base = c
-                    .volume_path(&sv.volume)
-                    .map_err(|e| Invalid::at("path", format!("share {name}: {e}")))?;
-                let want = format!("{}/{name}", base.trim_end_matches('/'));
-                if s.path.is_empty() {
-                    s.path = want.clone();
-                }
-                if s.path != want {
-                    return Err(Invalid::at(
-                        "path",
-                        format!(
-                            "share {name}: a subvolume on volume {} is created at {want}",
-                            sv.volume
-                        ),
-                    ));
+            let mut info = if s.path.is_empty() {
+                PathInfo::default()
+            } else {
+                self.host.probe(&s.path)
+            };
+            if let (Some(sv), false) = (&s.subvolume, info.exists) {
+                let base = match &self.subvolumes {
+                    Some(c) => c.volume_path(&sv.volume).map_err(|e| format!("share {name}: {e}")),
+                    None => Err(format!("share {name}: subvolumes cannot be created by this rynasd")),
+                };
+                match base {
+                    Ok(base) => {
+                        let want = format!("{}/{name}", base.trim_end_matches('/'));
+                        if s.path.is_empty() {
+                            s.path = want.clone();
+                            info = self.host.probe(&s.path);
+                        }
+                        if s.path != want {
+                            return Err(Invalid::at(
+                                "path",
+                                format!(
+                                    "share {name}: a subvolume on volume {} is created at {want}",
+                                    sv.volume
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if s.path.is_empty() => return Err(Invalid::at("path", e)),
+                    // a share saved before whose volume is missing now (a failed or unplugged
+                    // disk): its folder comes back with the volume; a new share is refused
+                    // without it (`validate_change`)
+                    Err(_) => {}
                 }
             }
             share_path(&s.path).map_err(|e| Invalid::at("path", format!("share {name}: {e}")))?;
             // encrypted folders (D-CRYPT E1): the mount point of a folder made by
-            // `POST /crypt/folders`; a share on one is always marked encrypted
-            let crypt = self.crypt.state(&s.path);
-            if crypt != CryptState::Missing {
+            // `POST /crypt/folders`; a share on one is always marked encrypted. A share
+            // marked by hand must be on one (`validate_change`: a share saved before keeps
+            // its mark while its volume is missing)
+            if self.crypt.state(&s.path) != CryptState::Missing {
                 s.encrypted = true;
             }
             if s.encrypted {
-                if crypt == CryptState::Missing {
-                    return Err(Invalid::at(
-                        "path",
-                        format!("share {name}: {} is not an encrypted folder: create it first", s.path),
-                    ));
-                }
                 if s.subvolume.is_some() {
                     return Err(Invalid::at(
                         "subvolume",
@@ -481,21 +594,10 @@ impl SharesDomain {
                     ));
                 }
             }
-            let info = self.host.probe(&s.path);
-            if !info.exists && s.subvolume.is_some() {
-                // created on apply: nothing more to check now
-            } else if !info.exists {
-                return Err(Invalid::at(
-                    "path",
-                    format!("share {name}: {} does not exist", s.path),
-                ));
-            } else if !info.is_dir {
-                return Err(Invalid::at(
-                    "path",
-                    format!("share {name}: {} is not a directory", s.path),
-                ));
-            }
-            // an unlocked encrypted folder is a FUSE mount
+            // a missing folder, or one that is no folder, is refused for a new or moved share
+            // (`validate_change`); a share saved before keeps its place while its volume is
+            // missing, so the rest of the document can still change (the drift report and
+            // the apply's log show it). An unlocked encrypted folder is a FUSE mount
             if info.remote && !s.encrypted {
                 return Err(Invalid::at(
                     "path",
@@ -687,8 +789,13 @@ impl SharesDomain {
 
     /// Remarks about a share that do not block it, with codes.
     pub fn warning_items(&self, c: &SharesConfig, s: &Share) -> Vec<ShareWarning> {
+        self.warning_items_with(c, s, &self.host.probe(&s.path))
+    }
+
+    /// [`SharesDomain::warning_items`] with the facts of the share's folder the caller has
+    /// already probed (the shares list probes each folder once).
+    pub fn warning_items_with(&self, c: &SharesConfig, s: &Share, info: &PathInfo) -> Vec<ShareWarning> {
         let mut w = Vec::new();
-        let info = self.host.probe(&s.path);
         let at_path = |code| ShareWarning {
             code,
             args: ShareWarningArgs {
@@ -803,7 +910,14 @@ impl SharesDomain {
             return Ok(());
         }
         ctx.system.set_unit_enabled(snapview::TARGET, true)?;
-        for (unit, (name, _, dir)) in &new {
+        for (unit, (name, path, dir)) in &new {
+            // a share whose folder is missing (its volume failed or is unplugged): nothing to
+            // show, and its snapshot directory must not be made on the disk below the
+            // volume's mount point
+            if !self.host.probe(path).exists {
+                (ctx.log)(&format!("snapshot folder of {name}: {path} is missing, {unit} not started"));
+                continue;
+            }
             // the job's directory may come with the same apply (snapshots, after shares)
             self.host.ensure_dir(dir)?;
             if old.get(unit) != new.get(unit) || !ctx.system.unit_active(unit)? {
@@ -874,6 +988,44 @@ impl SharesDomain {
         Ok(())
     }
 
+    /// The folder of a new or moved share: it is a folder (or a subvolume the apply creates,
+    /// on a mounted volume), and no symbolic link is in its place or above it (rynasd writes
+    /// its ACL as root and the kernel exports it: through a link both would reach the target).
+    fn check_new_folder(&self, s: &Share) -> Result<(), Invalid> {
+        let name = &s.name;
+        let info = self.host.probe(&s.path);
+        if !info.exists {
+            let Some(sv) = &s.subvolume else {
+                return Err(Invalid::at(
+                    "path",
+                    format!("share {name}: {} does not exist", s.path),
+                ));
+            };
+            let c = self.subvolumes.as_ref().ok_or_else(|| {
+                Invalid::at("path", format!("share {name}: subvolumes cannot be created by this rynasd"))
+            })?;
+            c.volume_path(&sv.volume)
+                .map_err(|e| Invalid::at("path", format!("share {name}: {e}")))?;
+            return Ok(());
+        }
+        if !info.is_dir {
+            return Err(Invalid::at(
+                "path",
+                format!("share {name}: {} is not a directory", s.path),
+            ));
+        }
+        if info.symlink || self.host.through_link(&s.path) {
+            return Err(Invalid::at(
+                "path",
+                format!(
+                    "share {name}: {} is a symbolic link or inside one: share the folder it points to",
+                    s.path
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn manage_unit(&self, ctx: &ApplyCtx, unit: &str, enabled: bool) -> Result<bool, String> {
         if !self.host.unit_installed(unit) {
             if enabled {
@@ -899,17 +1051,21 @@ impl Applier for SharesDomain {
         20
     }
 
-    /// `smb.conf` names the host (`netbios name`): a new host name writes it again.
+    /// `smb.conf` names the host (`netbios name`): a new host name writes it again. The ACLs
+    /// name the members of a denied group: a change of the users rewrites those.
     fn follows(&self, key: &str) -> bool {
-        key == rynas_config::HOSTNAME_KEY
+        key == rynas_config::HOSTNAME_KEY || key == crate::users::USERS_KEY
     }
 
-    /// A new host name: smbd reads the new `smb.conf`, nmbd and wsdd2 start again to
-    /// announce it. Nothing else of the reconcile (subvolumes, ACLs, snapshot folders,
-    /// exports): a missing volume never stops a rename.
+    /// The ACLs that expand a denied group, when the membership they were written with
+    /// changed (only those that differ are written). A new host name: smbd reads the new
+    /// `smb.conf`, nmbd and wsdd2 start again to announce it. Nothing else of the reconcile
+    /// (subvolumes, other ACLs, snapshot folders, exports): a missing volume never stops a
+    /// rename or a change of the users.
     fn follow_reload(&self, value: &Value, ctx: &ApplyCtx) -> Result<(), String> {
         let c = parse(Some(value))?;
-        if !smb_running(&c) {
+        self.refresh_deny_acls(&c, ctx);
+        if !ctx.hostname_changes() || !smb_running(&c) {
             return Ok(());
         }
         if ctx.system.unit_active(SMBD).unwrap_or(false) {
@@ -935,16 +1091,29 @@ impl Applier for SharesDomain {
     }
 
     /// The folder of a new share, or of a share moved to another folder, is checked for
-    /// what only new input refuses ([`validate::new_share_path`]); a folder already shared
-    /// keeps working, and the rest of the document can still change.
+    /// what only new input refuses ([`validate::new_share_path`]) and must be there
+    /// ([`SharesDomain::check_new_folder`]); a share marked encrypted by hand must be on an
+    /// encrypted folder. A folder already shared keeps working while its volume is missing,
+    /// and the rest of the document can still change.
     fn validate_change(&self, old: Option<&Value>, new: &Value) -> Result<(), Invalid> {
         let old = parse(old).unwrap_or_default();
         let new = parse(Some(new))?;
         for s in &new.shares {
-            if old.shares.iter().any(|o| o.path == s.path) {
+            let before = old.shares.iter().find(|o| o.path == s.path);
+            if s.encrypted
+                && !before.is_some_and(|o| o.encrypted)
+                && self.crypt.state(&s.path) == CryptState::Missing
+            {
+                return Err(Invalid::at(
+                    "path",
+                    format!("share {}: {} is not an encrypted folder: create it first", s.name, s.path),
+                ));
+            }
+            if before.is_some() {
                 continue;
             }
             validate::new_share_path(&s.path).map_err(|e| Invalid::at("path", format!("share {}: {e}", s.name)))?;
+            self.check_new_folder(s)?;
         }
         Ok(())
     }
@@ -992,7 +1161,22 @@ impl Applier for SharesDomain {
             files.push(ManagedFile::absent(smb::AVAHI_SERVICE));
         }
         let exports: Vec<String> = if c.nfs.enabled {
-            c.shares.iter().filter_map(nfs::export_line).collect()
+            c.shares
+                .iter()
+                .filter(|s| {
+                    // the kernel would export the target of a link put in place of the
+                    // folder (or above it), with the share's client rules
+                    let linked = s.nfs.enabled && self.host.through_link(&s.path);
+                    if linked {
+                        (ctx.log)(&format!(
+                            "share {}: {} is reached through a symbolic link: not exported over NFS",
+                            s.name, s.path
+                        ));
+                    }
+                    !linked
+                })
+                .filter_map(nfs::export_line)
+                .collect()
         } else {
             Vec::new()
         };
@@ -1094,6 +1278,12 @@ impl Applier for SharesDomain {
                 .subvolumes
                 .as_ref()
                 .ok_or_else(|| format!("share {}: cannot create its subvolume", s.name))?;
+            // the volume of a share saved before may be missing (failed, unplugged): its
+            // folder comes back with it (a new share was refused without its volume)
+            if let Err(e) = c.volume_path(&sv.volume) {
+                (ctx.log)(&format!("share {}: {e}: its subvolume is not created", s.name));
+                continue;
+            }
             (ctx.log)(&format!(
                 "creating subvolume {} on volume {}",
                 s.path, sv.volume
@@ -1101,16 +1291,26 @@ impl Applier for SharesDomain {
             c.create(&s.path, sv.compression, sv.nocow, ctx.log)?;
         }
 
-        // 1. ACLs first, so a share never appears with the wrong permissions
+        // 1. ACLs first, so a share never appears with the wrong permissions (the users and
+        // groups read once for all of them)
+        let mut principals = None;
         for s in to.shares.iter().filter(|s| !s.permissions.is_empty()) {
-            if self.crypt_closed(s) {
-                (ctx.log)(&format!(
-                    "ACL of {}: the encrypted folder is locked, set at its next unlock",
-                    s.path
-                ));
+            if let Some(why) = self.acl_blocked(s, &self.host.probe(&s.path)) {
+                (ctx.log)(&format!("ACL of {}: {why}", s.path));
                 continue;
             }
-            let plan = self.acl_for(s)?;
+            if principals.is_none() {
+                principals = Some(self.principals()?);
+            }
+            let Some(p) = principals.as_ref() else { continue };
+            let (plan, unknown) = p.acl(s);
+            if !unknown.is_empty() {
+                (ctx.log)(&format!(
+                    "ACL of {}: {} left out (not a user or group of this system)",
+                    s.path,
+                    unknown.join(", ")
+                ));
+            }
             (ctx.log)(&format!("ACL of {}: {}", s.path, plan.spec()));
             self.host.set_acl(&s.path, &plan)?;
         }
@@ -1171,9 +1371,34 @@ impl Applier for SharesDomain {
             }
             if nfs_running(&to) || nfs_running(&from) {
                 (ctx.log)("exportfs -ra");
-                let o = ctx.system.run(&Cmd::new("exportfs").arg("-ra"))?;
-                for l in o.stderr.lines().filter(|l| !l.trim().is_empty()) {
-                    (ctx.log)(&format!("exportfs: {l}"));
+                // exportfs exports the other folders and exits 1 when a folder is missing
+                // ("Failed to stat"): a share whose volume is missing must not fail the apply
+                let missing: Vec<&str> = to
+                    .shares
+                    .iter()
+                    .filter(|s| to.nfs.enabled && s.nfs.enabled && !self.host.probe(&s.path).exists)
+                    .map(|s| s.path.as_str())
+                    .collect();
+                match ctx.system.output(&Cmd::new("exportfs").arg("-ra")) {
+                    Ok(o) => {
+                        for l in o.stderr.lines().filter(|l| !l.trim().is_empty()) {
+                            (ctx.log)(&format!("exportfs: {l}"));
+                        }
+                        if !o.success() {
+                            let why = format!(
+                                "exportfs: exit code {}",
+                                o.code.map_or_else(|| "none (killed)".to_string(), |c| c.to_string())
+                            );
+                            if missing.is_empty() {
+                                return Err(why);
+                            }
+                            (ctx.log)(&format!("{why}: {} missing, the other folders are exported", missing.join(", ")));
+                        }
+                    }
+                    Err(e) if !missing.is_empty() => {
+                        (ctx.log)(&format!("{e}: {} missing, the other folders are exported", missing.join(", ")));
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             // also when it was never rynas's: the Debian package starts it at install, and an
@@ -1215,9 +1440,12 @@ impl Applier for SharesDomain {
         };
         let c = parse(Some(applied))?;
         let mut out = Vec::new();
+        // the users and groups read once for every share
+        let mut principals = None;
         for s in &c.shares {
             let object = format!("share:{}", s.name);
-            if !self.host.probe(&s.path).exists {
+            let info = self.host.probe(&s.path);
+            if !info.exists {
                 out.push(crate::drift(
                     SHARES_KEY,
                     object,
@@ -1230,10 +1458,15 @@ impl Applier for SharesDomain {
                 ));
                 continue;
             }
-            if s.permissions.is_empty() || self.crypt_closed(s) {
+            // a folder reached through a link has no ACL of rynas to compare (none is written)
+            if s.permissions.is_empty() || self.acl_blocked(s, &info).is_some() {
                 continue;
             }
-            let want = self.acl_for(s)?.canonical();
+            if principals.is_none() {
+                principals = Some(self.principals()?);
+            }
+            let Some(p) = principals.as_ref() else { continue };
+            let want = p.acl(s).0.canonical();
             if let Some(have) = self.host.get_acl(&s.path)?
                 && have != want
             {

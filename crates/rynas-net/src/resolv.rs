@@ -49,11 +49,17 @@ impl Owner {
     }
 }
 
-/// `content`: the file (following a link), `link`: the target when it is a symlink.
+/// `content`: the file (following a link), `link`: the target when it is a symlink. A link to
+/// systemd-resolved's files that leads nowhere (resolved stopped, masked or removed) counts
+/// as missing: nobody serves it, and names would stay broken.
 pub fn classify(content: Option<&str>, link: Option<&str>) -> Owner {
     if let Some(t) = link {
         return if t.contains("/run/systemd/resolve/") {
-            Owner::Resolved
+            if content.is_none() {
+                Owner::Missing
+            } else {
+                Owner::Resolved
+            }
         } else {
             Owner::Other(format!("a link to {t}"))
         };
@@ -252,6 +258,10 @@ mod tests {
             classify(Some("nameserver 127.0.0.53\n"), Some(RESOLVED_STUB)),
             Owner::Resolved
         );
+        // resolved gone (stopped, masked, removed): its link leads nowhere and is repaired
+        assert_eq!(classify(None, Some(RESOLVED_STUB)), Owner::Missing);
+        assert!(classify(None, Some("../run/systemd/resolve/stub-resolv.conf")).replaceable());
+        assert!(!classify(None, Some("/run/resolvconf/resolv.conf")).replaceable());
         assert!(matches!(
             classify(Some(""), Some("/run/resolvconf/resolv.conf")),
             Owner::Other(_)

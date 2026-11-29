@@ -8,10 +8,11 @@
 //!   kernel armed for a trial boot by a module's boot layer (its cached status only). The
 //!   administrator may go on after reading them: nothing here refuses because of a warning.
 //! - `POST /v1/system/power` `{action, delay_min}` (0, 1 or 5 minutes): the task
-//!   `system.restart` / `system.shutdown` logs the warnings, writes the audit line, sends the
-//!   notification "NAS restarting/shutting down" with the user, then runs systemd's
-//!   `shutdown -r|-P now|+N "<message>"`. `now` waits a few seconds first, so the answer and
-//!   the notification leave before the network goes down.
+//!   `system.restart` / `system.shutdown` logs the warnings, writes the audit line, runs
+//!   systemd's `shutdown -r|-P now|+N "<message>"` and sends the notification "NAS
+//!   restarting/shutting down" with the user: for `+N` once logind has the action (a refused
+//!   schedule announces nothing), for `now` first, then a few seconds of wait, so the answer
+//!   and the notification leave before the network goes down.
 //! - `POST /v1/system/power/cancel`: `shutdown -c` (204; 409 `nothing_pending`).
 //!
 //! Why `shutdown` and not `systemctl reboot`: a delayed action is kept by systemd-logind
@@ -397,32 +398,47 @@ async fn power_post(
             format!("{body} Interrupted: {}.", list.join("; "))
         };
         let ev = field(code(ev, &format!("power.manual_{}", verb(action))), "user", &who);
-        s.hw.notifier.emit(field(ev, "delay_min", delay));
-        let asked = s.asked_path();
-        if delay > 0 {
-            let a = Asked {
-                action,
-                at_ms,
-                by: who.clone(),
-            };
-            if let Some(d) = asked.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(&asked, serde_json::to_vec(&a).unwrap_or_default());
-        } else {
-            let _ = std::fs::remove_file(&asked);
-            ctx.log(&format!("{} in {} s", verb(action), s.grace.as_secs()));
-            tokio::time::sleep(s.grace).await;
-        }
+        let ev = field(ev, "delay_min", delay);
         let msg = match action {
             SystemPowerAction::Restart => format!("rynas: the NAS restarts (asked by {who})"),
             SystemPowerAction::Shutdown => format!("rynas: the NAS shuts down (asked by {who})"),
         };
         let args = shutdown_args(action, delay, &msg);
+        let asked = s.asked_path();
+        if delay == 0 {
+            // announced first: the grace lets the notification leave before the network goes
+            let _ = std::fs::remove_file(&asked);
+            s.hw.notifier.emit(ev);
+            ctx.log(&format!("{} in {} s", verb(action), s.grace.as_secs()));
+            tokio::time::sleep(s.grace).await;
+            ctx.log(&format!("shutdown {}", args[..2].join(" ")));
+            if let Some(note) = s.run(&args).await? {
+                ctx.log(&note);
+            }
+            return Ok(());
+        }
+        // who asked, written before logind holds the action so the pending one names them
+        // at once; taken back if `shutdown` refuses
+        let a = Asked {
+            action,
+            at_ms,
+            by: who.clone(),
+        };
+        if let Some(d) = asked.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&asked, serde_json::to_vec(&a).unwrap_or_default());
         ctx.log(&format!("shutdown {}", args[..2].join(" ")));
-        if let Some(note) = s.run(&args).await? {
+        let ran = s.run(&args).await;
+        if ran.is_err() {
+            let _ = std::fs::remove_file(&asked);
+        }
+        if let Some(note) = ran? {
             ctx.log(&note);
         }
+        // a delayed action is announced only once it is scheduled: a refused `shutdown` must
+        // not leave every user warned of a restart that never comes
+        s.hw.notifier.emit(ev);
         Ok(())
     })?;
     Ok((StatusCode::ACCEPTED, Json(TaskStarted { task_id: id })).into_response())

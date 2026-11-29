@@ -15,7 +15,9 @@
 //!   (`StateChanged` → `COLLISION`), so a name another device holds only takes itself down.
 //! - **No loop.** A collided or failed name stays reported (route problem `name_collision` /
 //!   `name_unpublished`, check `local_name`) and is retried only when its address changes,
-//!   when Avahi restarts, or on `POST /web-access/sync` ([`LocalNames::retry`]).
+//!   when Avahi restarts, or on `POST /web-access/sync` ([`LocalNames::retry`]). A call
+//!   Avahi did not answer in time (slow at boot or under load) takes every name down until
+//!   its server signals a state, the names change or a sync asks its state again.
 //! - **Avahi restarts** (`NameOwnerChanged` of `org.freedesktop.Avahi`) and server
 //!   re-registrations (host name change, `Server.StateChanged`) republish everything once
 //!   the server is `RUNNING` again.
@@ -488,9 +490,19 @@ async fn session(
                     return Ok(());
                 }
                 names.set_desired(rx.borrow_and_update().clone());
-                names.reconcile(&mut p).await;
+                if stalled(names, owner.as_deref()) {
+                    on_avahi_up(conn, names, &mut p).await;
+                } else {
+                    names.reconcile(&mut p).await;
+                }
             }
-            () = retry.notified() => names.retry(&mut p).await,
+            () = retry.notified() => {
+                if stalled(names, owner.as_deref()) {
+                    on_avahi_up(conn, names, &mut p).await;
+                } else {
+                    names.retry(&mut p).await;
+                }
+            }
             m = owners.next() => {
                 let m = m.ok_or(zbus::Error::Failure("the bus closed".into()))??;
                 let (_name, _old, new): (String, String, String) = m.body().deserialize()?;
@@ -519,9 +531,10 @@ async fn session(
             m = servers.next() => {
                 let m = m.ok_or(zbus::Error::Failure("the bus closed".into()))??;
                 let sender = m.header().sender().map(|s| s.to_string());
+                // also while stalled: a signal from the current owner shows that Avahi
+                // answers again (it was slow at boot or under load)
                 if from_owner(sender.as_deref(), owner.as_deref())
                     && let Ok((state, _)) = m.body().deserialize::<(i32, String)>()
-                    && !matches!(names.avahi, Availability::Down(_))
                 {
                     names.on_server_state(state, &mut p).await;
                 }
@@ -549,6 +562,14 @@ async fn name_owner(conn: &zbus::Connection) -> zbus::Result<Option<String>> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Avahi is on the bus but a call to it failed or timed out (it was slow at boot or under
+/// load): the names are down until its state is asked again ([`on_avahi_up`]), which a
+/// sync, a change of the desired names or a server signal does; a plain reconcile or retry
+/// would do nothing while the names are down.
+fn stalled(names: &Names, owner: Option<&str>) -> bool {
+    owner.is_some() && matches!(names.avahi, Availability::Down(_))
 }
 
 /// A signal counts only when its sender is Avahi's current owner.
@@ -857,9 +878,20 @@ mod tests {
             gone: true,
             ..Default::default()
         };
-        let n = running(&mut p).await;
+        let mut n = running(&mut p).await;
         assert!(matches!(n.report().avahi, Availability::Down(_)));
         assert!(n.report().names.is_empty());
+        // a call that timed out while Avahi stays on the bus: a plain retry does nothing, so
+        // the driver asks the server state again, which publishes once Avahi answers
+        assert!(stalled(&n, Some(":1.7")));
+        assert!(!stalled(&n, None), "Avahi not on the bus: its return republishes");
+        p.gone = false;
+        n.retry(&mut p).await;
+        assert!(p.published.is_empty());
+        n.on_server_state(SERVER_RUNNING, &mut p).await;
+        assert_eq!(n.report().avahi, Availability::Up);
+        assert_eq!(p.published.len(), 2);
+        assert!(!stalled(&n, Some(":1.7")));
     }
 
     #[test]

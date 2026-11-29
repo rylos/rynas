@@ -5,7 +5,8 @@
 //! - zone lookups are kept [`ZONE_TTL`] per (credential key, name);
 //! - record reads are kept [`READ_TTL`], and only for plans: a sync that writes asks the
 //!   provider fresh ([`Cached::fresh_reads`]), so its conflict checks never use an old value;
-//! - every write (or delete) through the cache drops that credential's cached reads.
+//! - every write (or delete) through the cache drops that credential's cached reads, and a
+//!   read that was already under way when it did is not kept (it may hold the old value).
 //!
 //! The cache is small (a few entries per domain) and drops expired entries on each insert.
 
@@ -26,6 +27,9 @@ type ReadKey = (String, String, String, Rtype);
 struct Inner {
     zones: BTreeMap<(String, String), (Zone, Instant)>,
     reads: BTreeMap<ReadKey, (Option<RecordSet>, Instant)>,
+    /// Writes through each credential so far: a read is kept only when none happened while
+    /// the provider answered it.
+    writes: BTreeMap<String, u64>,
 }
 
 /// The shared cache (one per rynasd).
@@ -53,7 +57,9 @@ impl Cache {
     }
 
     fn forget(&self, key: &str) {
-        self.lock().reads.retain(|k, _| k.0 != key);
+        let mut g = self.lock();
+        g.reads.retain(|k, _| k.0 != key);
+        *g.writes.entry(key.to_string()).or_default() += 1;
     }
 
     /// Entries held (tests).
@@ -93,16 +99,24 @@ impl DnsApi for Cached {
 
     fn get(&self, zone: &Zone, fqdn: &str, rtype: Rtype) -> Result<Option<RecordSet>, DnsError> {
         let k = (self.key.clone(), zone.id.clone(), fqdn.to_string(), rtype);
-        if !self.fresh_reads
-            && let Some((v, at)) = self.cache.lock().reads.get(&k)
-            && at.elapsed() < READ_TTL
-        {
-            return Ok(v.clone());
-        }
+        let writes = {
+            let g = self.cache.lock();
+            if !self.fresh_reads
+                && let Some((v, at)) = g.reads.get(&k)
+                && at.elapsed() < READ_TTL
+            {
+                return Ok(v.clone());
+            }
+            g.writes.get(&self.key).copied().unwrap_or(0)
+        };
         let v = self.api.get(zone, fqdn, rtype)?;
         let mut g = self.cache.lock();
         g.reads.retain(|_, (_, at)| at.elapsed() < READ_TTL);
-        g.reads.insert(k, (v.clone(), Instant::now()));
+        // a write through this credential while the provider answered: this value may be
+        // from before it, and kept it would come back for READ_TTL
+        if g.writes.get(&self.key).copied().unwrap_or(0) == writes {
+            g.reads.insert(k, (v.clone(), Instant::now()));
+        }
         Ok(v)
     }
 
@@ -188,5 +202,65 @@ mod tests {
         let other = cache.wrap("cf#2".into(), Box::new(Api(n.clone())), false);
         other.zone("nas.example.com").unwrap();
         assert_eq!(n.zones.load(Ordering::SeqCst), 2);
+    }
+
+    /// A provider's record: a read sees it when it starts, then waits for a go-ahead (`gate`).
+    struct Slow {
+        value: Arc<Mutex<Vec<String>>>,
+        gets: Arc<AtomicUsize>,
+        gate: Option<(std::sync::mpsc::Sender<()>, Mutex<std::sync::mpsc::Receiver<()>>)>,
+    }
+
+    impl DnsApi for Slow {
+        fn zone(&self, _: &str) -> Result<Zone, DnsError> {
+            Ok(Zone {
+                id: "z".into(),
+                name: "example.com".into(),
+                min_ttl: 60,
+            })
+        }
+        fn get(&self, _: &Zone, _: &str, _: Rtype) -> Result<Option<RecordSet>, DnsError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let values = self.value.lock().unwrap().clone();
+            if let Some((started, go)) = &self.gate {
+                let _ = started.send(());
+                let _ = go.lock().unwrap().recv();
+            }
+            Ok(Some(RecordSet { values, ttl: 60 }))
+        }
+        fn set(&self, _: &Zone, _: &str, _: Rtype, values: &[String], _: u32) -> Result<(), DnsError> {
+            *self.value.lock().unwrap() = values.to_vec();
+            Ok(())
+        }
+        fn delete(&self, _: &Zone, _: &str, _: Rtype) -> Result<(), DnsError> {
+            Ok(())
+        }
+    }
+
+    /// A plan's read under way while a sync writes: the old value it brings back is not kept,
+    /// the next plan asks the provider again.
+    #[test]
+    fn a_read_overtaken_by_a_write_is_not_kept() {
+        let value = Arc::new(Mutex::new(vec!["192.0.2.1".to_string()]));
+        let gets = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let cache = Cache::new();
+        let gate = Some((started_tx, Mutex::new(go_rx)));
+        let plan = cache.wrap("cf#1".into(), Box::new(Slow { value: value.clone(), gets: gets.clone(), gate }), false);
+        let sync = cache.wrap("cf#1".into(), Box::new(Slow { value: value.clone(), gets: gets.clone(), gate: None }), true);
+        let z = plan.zone("nas.example.com").unwrap();
+        let old = std::thread::scope(|s| {
+            let read = s.spawn(|| plan.get(&z, "nas.example.com", Rtype::A).unwrap());
+            started.recv().unwrap();
+            sync.set(&z, "nas.example.com", Rtype::A, &["192.0.2.2".into()], 60).unwrap();
+            go.send(()).unwrap();
+            read.join().unwrap()
+        });
+        assert_eq!(old.unwrap().values, ["192.0.2.1"], "read before the write");
+        go.send(()).unwrap();
+        let now = plan.get(&z, "nas.example.com", Rtype::A).unwrap().unwrap();
+        assert_eq!(now.values, ["192.0.2.2"]);
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
     }
 }

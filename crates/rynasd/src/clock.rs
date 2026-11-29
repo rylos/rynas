@@ -4,6 +4,9 @@
 //! The system holds the state, nothing is kept in rynas's configuration:
 //! - the zone and the hardware clock go through timedated (`timedatectl`), which writes
 //!   `/etc/localtime` and `/etc/adjtime` itself: rynasd's sandbox (ProtectClock) needs no change;
+//!   they are read back from those files, not from timedated: asking it starts it through D-Bus
+//!   each time (a process start and journal lines from PID 1 and the bus), which the
+//!   five-minute watch must not do on a NAS whose disks should sleep;
 //! - the time daemon is detected: chrony when installed, else another `ntpd` (ntpsec, OpenNTPD:
 //!   shown read-only, managed outside rynas), else `systemd-timesyncd`; with none, turning sync
 //!   on installs `systemd-timesyncd` (never over another daemon, and apt may remove nothing);
@@ -44,7 +47,16 @@ use crate::ops::{Error, Ops, Res, user};
 const TIMESYNCD_BIN: &str = "/usr/lib/systemd/systemd-timesyncd";
 const CHRONYD_BIN: &str = "/usr/sbin/chronyd";
 const TIMESYNCD_UNIT: &str = "systemd-timesyncd.service";
+/// Touched by timesyncd at every answer it accepts, each of which also sets the kernel's
+/// maximum error back to 0 (`timesyncd-manager.c`).
+const TIMESYNCD_SYNCED: &str = "/run/systemd/timesync/synchronized";
+/// How long the kernel calls the clock synchronized after the last adjustment: its maximum
+/// error grows by 500 µs a second, and timedated's `NTPSynchronized` is "below 16 s". The
+/// flag itself cannot be read here: ProtectClock refuses even a read-only `adjtimex`.
+const KERNEL_SYNC_S: u64 = 32_000;
 const CHRONY_UNIT: &str = "chrony.service";
+const LOCALTIME: &str = "/etc/localtime";
+const ADJTIME: &str = "/etc/adjtime";
 const TIMESYNCD_CONF: &str = "/etc/systemd/timesyncd.conf";
 const TIMESYNCD_DROPIN: &str = "/etc/systemd/timesyncd.conf.d/60-rynas.conf";
 /// Runtime drop-ins: Debian's dhclient hook writes `01-dhclient.conf` here with `NTP=`.
@@ -99,6 +111,20 @@ pub fn parse_show(text: &str) -> Timedate {
         t.timezone = "UTC".into();
     }
     t
+}
+
+/// The zone of an `/etc/localtime` link target as timedated reads it: a valid name below
+/// `/usr/share/zoneinfo/` (absolute or relative to `/etc`); anything else is no zone (UTC).
+pub fn localtime_zone(target: &Path) -> Option<String> {
+    let t = target.to_str()?;
+    let name = t.strip_prefix("/usr/share/zoneinfo/").or_else(|| t.strip_prefix("../usr/share/zoneinfo/"))?;
+    validate::time_zone(name).then(|| name.to_string())
+}
+
+/// `/etc/adjtime` says the hardware clock keeps local time: its third line is `LOCAL`
+/// (missing file or line: UTC, as timedated reads it).
+pub fn adjtime_local(text: &str) -> bool {
+    text.lines().nth(2).is_some_and(|l| l.trim() == "LOCAL")
 }
 
 /// The properties of `org.freedesktop.timesync1.Manager` rynas reads, in this order.
@@ -482,6 +508,8 @@ impl Clock {
         }
     }
 
+    /// timedated's answer, asked only for another daemon: the kernel's sync flag has no other
+    /// reader rynasd's sandbox allows. Asking starts timedated through D-Bus each time.
     fn timedate(&self) -> Timedate {
         if self.dry {
             let d = self.dry_state();
@@ -493,8 +521,35 @@ impl Clock {
         })
     }
 
+    /// The zone and whether the hardware clock keeps local time, from the files timedated
+    /// itself reads and writes (the `/etc/localtime` link, the third line of `/etc/adjtime`).
+    fn zone_and_rtc(&self) -> (String, bool) {
+        if self.dry {
+            let d = self.dry_state();
+            return (d.timezone, d.local_rtc);
+        }
+        let zone = std::fs::read_link(under(&self.root, LOCALTIME)).ok().and_then(|t| localtime_zone(&t));
+        (zone.unwrap_or_else(|| "UTC".into()), self.read(ADJTIME).is_some_and(|t| adjtime_local(&t)))
+    }
+
+    /// timesyncd's last accepted answer is recent enough for the kernel to still call the
+    /// clock synchronized (timedated's `NTPSynchronized` on a timesyncd system).
+    fn timesyncd_synced(&self) -> bool {
+        let Ok(at) = std::fs::metadata(under(&self.root, TIMESYNCD_SYNCED)).and_then(|m| m.modified()) else { return false };
+        // touched "in the future": the clock was set back since (timedated refuses that while
+        // sync is on); timesyncd's next answer touches it again
+        std::time::SystemTime::now().duration_since(at).ok().is_none_or(|age| age.as_secs() < KERNEL_SYNC_S)
+    }
+
     fn active(&self, unit: &str) -> bool {
         self.probe.query(&q("systemctl", &["is-active", unit])).is_ok_and(|t| t.trim() == "active")
+    }
+
+    /// timedated's `NTP` for a unit: neither inactive nor failed (starting counts).
+    fn running(&self, unit: &str) -> bool {
+        self.probe
+            .query(&q("systemctl", &["show", "--property=ActiveState", "--value", unit]))
+            .is_ok_and(|t| !matches!(t.trim(), "" | "inactive" | "failed"))
     }
 
     fn enabled(&self, unit: &str) -> bool {
@@ -566,7 +621,7 @@ impl Clock {
         let now = jiff::Timestamp::now();
         let mut out: Vec<ZoneInfo> =
             self.zone_list().iter().map(|(n, tz)| ZoneInfo { name: n.clone(), offset_s: tz.to_offset(now).seconds() }).collect();
-        let current = self.timedate().timezone;
+        let current = self.zone_and_rtc().0;
         if !out.iter().any(|z| z.name == current)
             && let Some(offset_s) = self.offset_of(&current)
         {
@@ -586,21 +641,29 @@ impl Clock {
         files.iter().flat_map(|p| chrony_sources(&std::fs::read_to_string(p).unwrap_or_default())).collect()
     }
 
+    /// The state, without waking timedated (or a stopped timesyncd) up: the page and the
+    /// five-minute watch read it.
     pub fn state(&self) -> ClockState {
-        let td = self.timedate();
+        let (timezone, local_rtc) = self.zone_and_rtc();
         let daemon = self.daemon();
         let mut s = ClockState {
             now_ms: rynas_tasks::now_ms(),
-            utc_offset_s: self.offset_of(&td.timezone).unwrap_or(0),
-            timezone: td.timezone,
-            local_rtc: td.local_rtc,
+            utc_offset_s: self.offset_of(&timezone).unwrap_or(0),
+            timezone,
+            local_rtc,
             daemon,
-            synchronized: td.synchronized,
             ..Default::default()
         };
         match daemon {
             TimeDaemon::Timesyncd => {
-                s.sync_enabled = td.ntp;
+                // what timedated would say: `NTP` is the unit running, `NTPSynchronized` the
+                // kernel's flag, which follows timesyncd's last accepted answer
+                (s.sync_enabled, s.synchronized) = if self.dry {
+                    let d = self.dry_state();
+                    (d.sync_enabled, d.sync_enabled)
+                } else {
+                    (self.running(TIMESYNCD_UNIT), self.timesyncd_synced())
+                };
                 s.servers = timesyncd_list(&self.read(TIMESYNCD_DROPIN).unwrap_or_default(), "NTP");
                 s.default_servers = timesyncd_list(&self.read(TIMESYNCD_CONF).unwrap_or_default(), "FallbackNTP");
                 // dhclient's hook (01-dhclient.conf): read before rynas's drop-in, whose reset
@@ -652,7 +715,10 @@ impl Clock {
                 }
             }
             TimeDaemon::Other => {
-                // read-only: whatever runs it, the kernel's flag says whether it keeps time
+                // read-only: whatever runs it, the kernel's flag says whether it keeps time,
+                // and only timedated can read that flag here
+                let td = self.timedate();
+                s.synchronized = td.synchronized;
                 s.sync_enabled = td.ntp || NTPD_UNITS.iter().any(|u| self.active(u));
             }
             TimeDaemon::None => {}
@@ -1204,17 +1270,21 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (c, fake) = machine(
             d.path(),
-            &[("timedatectl show", SHOW), ("busctl", BUS)],
+            &[("systemctl show --property=ActiveState --value systemd-timesyncd.service", "active\n"), ("busctl", BUS)],
             &[
                 (TIMESYNCD_BIN, ""),
+                (TIMESYNCD_SYNCED, ""),
+                (ADJTIME, "0.0 0 0\n0\nUTC\n"),
                 (TIMESYNCD_DROPIN, &render_timesyncd(&["ntp.example.lan".into()])),
                 // Debian's dhclient hook
                 ("/run/systemd/timesyncd.conf.d/01-dhclient.conf", "[Time]\nNTP=192.0.2.5 192.0.2.6\n"),
                 ("/run/systemd/timesyncd.conf.d/90-late.conf", "[Time]\nNTP=192.0.2.9\n"),
             ],
         );
+        std::os::unix::fs::symlink("/usr/share/zoneinfo/Europe/Rome", under(d.path(), LOCALTIME)).unwrap();
         let s = c.state();
         assert_eq!(s.daemon, TimeDaemon::Timesyncd);
+        assert_eq!(s.timezone, "Europe/Rome");
         assert!(s.sync_enabled && s.synchronized && !s.local_rtc);
         assert_eq!(s.servers, ["ntp.example.lan"]);
         assert_eq!(s.dhcp_hook_servers, ["192.0.2.5", "192.0.2.6"], "only the files rynas's reset drops");
@@ -1223,6 +1293,30 @@ mod tests {
         assert_eq!(s.source.unwrap().server, "2.debian.pool.ntp.org");
         let asked = fake.asked.lock().unwrap().clone();
         assert!(asked.iter().any(|l| l.contains("--auto-start=no")), "{asked:?}");
+        assert!(!asked.iter().any(|l| l.contains("timedatectl")), "timedated is never started for a look: {asked:?}");
+        // the last accepted answer is older than the kernel's limit: no longer synchronized
+        let old = std::time::SystemTime::now() - Duration::from_secs(KERNEL_SYNC_S + 60);
+        std::fs::File::options().write(true).open(under(d.path(), TIMESYNCD_SYNCED)).unwrap().set_modified(old).unwrap();
+        assert!(!c.state().synchronized);
+        std::fs::remove_file(under(d.path(), TIMESYNCD_SYNCED)).unwrap();
+        assert!(!c.state().synchronized, "no answer since boot");
+    }
+
+    #[test]
+    fn zone_and_rtc_files() {
+        let z = |t: &str| localtime_zone(Path::new(t));
+        assert_eq!(z("/usr/share/zoneinfo/Europe/Rome").as_deref(), Some("Europe/Rome"));
+        assert_eq!(z("../usr/share/zoneinfo/America/Argentina/Buenos_Aires").as_deref(), Some("America/Argentina/Buenos_Aires"));
+        assert_eq!(z("/usr/share/zoneinfo/Etc/GMT-3").as_deref(), Some("Etc/GMT-3"));
+        for bad in ["/etc/zone", "/usr/share/zoneinfo/", "/usr/share/zoneinfo/../../etc/passwd", "/usr/share/zoneinfo/a b"] {
+            assert_eq!(z(bad), None, "{bad}");
+        }
+        assert!(adjtime_local("0.0 0 0\n0\nLOCAL\n"));
+        assert!(!adjtime_local("0.0 0 0\n0\nUTC\n") && !adjtime_local("0.0 0 0\n0\n") && !adjtime_local(""));
+        let d = tempfile::tempdir().unwrap();
+        let (c, fake) = machine(d.path(), &[], &[(ADJTIME, "0.0 0 0\n0\nLOCAL\n")]);
+        assert_eq!(c.zone_and_rtc(), ("UTC".to_string(), true), "no link: UTC, like timedated");
+        assert!(fake.asked.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1284,7 +1378,7 @@ mod tests {
     #[test]
     fn no_daemon_and_sync_off_ask_nothing_more() {
         let d = tempfile::tempdir().unwrap();
-        let (c, fake) = machine(d.path(), &[("timedatectl show", "Timezone=UTC\nNTP=no\n")], &[(TIMESYNCD_BIN, "")]);
+        let (c, fake) = machine(d.path(), &[("systemctl show", "inactive\n")], &[(TIMESYNCD_BIN, "")]);
         let s = c.state();
         assert!(!s.sync_enabled && s.source.is_none());
         assert_eq!(fake.asked.lock().unwrap().len(), 1, "a stopped timesyncd is never woken");
@@ -1309,11 +1403,9 @@ mod tests {
     #[test]
     fn zones_of_the_system() {
         let d = tempfile::tempdir().unwrap();
-        let (c, _) = machine(
-            d.path(),
-            &[("timedatectl show", "Timezone=Etc/GMT-3\n")],
-            &[(TZDATA, "Z Europe/Rome 1\nL Europe/Rome Europe/Vatican\nZ Factory 0\n")],
-        );
+        let (c, _) = machine(d.path(), &[], &[(TZDATA, "Z Europe/Rome 1\nL Europe/Rome Europe/Vatican\nZ Factory 0\n")]);
+        std::fs::create_dir_all(under(d.path(), "/etc")).unwrap();
+        std::os::unix::fs::symlink("../usr/share/zoneinfo/Etc/GMT-3", under(d.path(), LOCALTIME)).unwrap();
         let zone = |n: &str, hours: i32| {
             let f = under(d.path(), &format!("{ZONEINFO}/{n}"));
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();

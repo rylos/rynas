@@ -413,7 +413,7 @@ fn statx_at(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<St> {
     })
 }
 
-fn openat(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+pub(crate) fn openat(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     // SAFETY: valid C string; the descriptor returned is owned here.
     let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC) };
     if fd < 0 {
@@ -453,7 +453,7 @@ fn open_checked(dir: BorrowedFd, name: &CStr, pre: &St) -> io::Result<(OwnedFd, 
 
 /// The parent folder of `root`, opened from `/` one component at a time without following
 /// any symbolic link, and the last component.
-fn open_root(root: &Path) -> io::Result<(OwnedFd, CString)> {
+pub(crate) fn open_root(root: &Path) -> io::Result<(OwnedFd, CString)> {
     let mut parts = Vec::new();
     for c in root.components() {
         match c {

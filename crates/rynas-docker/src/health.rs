@@ -1,5 +1,6 @@
-//! The health check after an automatic update: every container of the stack must be
-//! healthy (when its image has a HEALTHCHECK) or keep running without a restart for
+//! The health check after an automatic update: every container of the stack it is given (the
+//! caller leaves out the ones that were already stopped and that the update did not touch)
+//! must be healthy (when its image has a HEALTHCHECK) or keep running without a restart for
 //! [`STABLE_S`] seconds. A container that exits with code 0 and is not restarted counts as a
 //! finished one-shot job (migrations, init).
 
