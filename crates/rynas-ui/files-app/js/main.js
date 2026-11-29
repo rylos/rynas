@@ -52,6 +52,8 @@ class App {
     $("#open-settings").onclick = () => openSettings();
     addEventListener("rynas-files:auth-lost", () => this.needLogin());
     addEventListener("rynas-files:auth", () => this.sessionBack());
+    // a phone on USB came or went (the shell passes on the server's event)
+    addEventListener("rynas-files:devices", () => this.started && this.loadConns());
     onLangChange(() => this.languageChanged());
     await this.boot();
   }

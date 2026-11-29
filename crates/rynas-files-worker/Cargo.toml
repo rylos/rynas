@@ -56,6 +56,9 @@ ring = "0.17"
 # worker threads; tar without xattrs (the archive keeps names, modes, times and links)
 zstd = { version = "0.14.3", default-features = false, features = ["pkg-config", "zstdmt"] }
 tar = { version = "0.4.46", default-features = false }
+# MTP devices (phones on USB): pure Rust USB, the device handed over by rynasd as an open
+# descriptor; the protocol itself is in src/mtp
+nusb = { version = "0.2.9", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

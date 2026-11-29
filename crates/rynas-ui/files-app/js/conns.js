@@ -12,6 +12,9 @@ export const isRemote = (path) => typeof path === "string" && path.startsWith("/
 /** The connection id of a remote path, or "". */
 export const connId = (path) => (isRemote(path) ? path.slice(2).split("/")[0] : "");
 
+/** A phone or another MTP device on the NAS's USB: listed while plugged in, never saved. */
+export const isDevice = (conn) => conn?.kind === "mtp";
+
 /**
  * A server address as people write it: \\nas\share\folder, //nas/share,
  * smb://user@nas/share, sftp://user@host:2222/path, or a bare host.
@@ -58,6 +61,8 @@ export function parseAddress(text) {
 export function serverAddress(conn, path, style) {
   const rest = path.split("/").filter(Boolean).slice(1);
   const port = conn.port ? `:${conn.port}` : "";
+  // a phone on USB has no address: its name and the folders below it
+  if (conn.kind === "mtp") return [conn.name, ...rest].join("/");
   if (conn.kind === "sftp") return `sftp://${conn.user ? encodeURIComponent(conn.user) + "@" : ""}${conn.host}${port}/${rest.map(encodeURIComponent).join("/")}`;
   if (style === "url") return `smb://${conn.host}${port}/${rest.map(encodeURIComponent).join("/")}`;
   return `\\\\${conn.host}${rest.length ? "\\" + rest.join("\\") : ""}`;

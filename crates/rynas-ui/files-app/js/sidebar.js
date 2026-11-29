@@ -10,7 +10,7 @@ import { svg, glyph, shareGlyph, folderGlyphHTML, isProtectedFolder, isSystemFol
 import { $, toast, errorToast, openMenu, confirmBox, promptBox, copyText } from "./ui.js";
 import * as transfers from "./transfers.js";
 import { pickIcon } from "./iconpick.js";
-import { isRemote, connId, editConnection, renameConnection, parseAddress, serverAddress, startPath } from "./conns.js";
+import { isRemote, connId, isDevice, editConnection, renameConnection, parseAddress, serverAddress, startPath } from "./conns.js";
 import { APPS, APPS_PATH, setAppFolders, appFolders } from "./appdata.js";
 import { BACKUPS, BACKUPS_PATH, setBackupFolders, backupFolders, isBackupTop, pathLabel, backupsDisplay } from "./backups.js";
 
@@ -79,10 +79,54 @@ export const sidebarMethods = {
   },
 
   applyConns(data) {
+    const before = this.conns || [];
     this.conns = data.conns || [];
     this.connKey = data.key || null;
+    // a phone unplugged: the panes that showed it go home
+    const gone = new Set(before.filter((c) => isDevice(c) && !this.conns.some((n) => n.id === c.id)).map((c) => c.id));
+    if (gone.size) for (const p of this.allPanes()) if (gone.has(connId(p.path))) p.go("/");
     this.renderSidebar();
     this.allPanes().forEach((p) => isRemote(p.path) && p.renderChrome());
+  },
+
+  /** The connections the user saved (the phones on USB come and go on their own). */
+  savedConns() {
+    return (this.conns || []).filter((c) => !isDevice(c));
+  },
+
+  devices() {
+    return (this.conns || []).filter(isDevice);
+  },
+
+  deviceMenu(conn, x, y) {
+    const path = startPath(conn);
+    const fav = (prefs.favorites || []).some((f) => f.path === path);
+    openMenu(x, y, [
+      { title: conn.name },
+      { label: t("files.common.open"), icon: "forward", action: () => this.pane.go(path) },
+      { label: t("files.common.open_in_new_tab"), icon: "plus", action: () => this.newTab(path) },
+      this.isSplit() && { label: t("files.common.open_in_other_pane"), icon: "split", action: () => this.other().go(path) },
+      "-",
+      fav ? { label: t("files.common.remove_favorites"), icon: "star", action: () => this.toggleFavorite(path) } : { label: t("files.common.add_favorites"), icon: "star", action: () => this.toggleFavorite(path) },
+      "-",
+      { label: t("files.sidebar.disconnect_device"), icon: "eject", action: () => this.disconnectDevice(conn) },
+    ]);
+  },
+
+  /** Closes a phone's session (route `mtp/disconnect`): it can be unplugged, and comes back when plugged in again. */
+  async disconnectDevice(conn) {
+    const inUse = (p) => connId(p) === conn.id;
+    if (transfers.all().some((j) => !transfers.finished(j) && [...(j.info.sources || []), j.info.dest].some(inUse))) {
+      return toast(t("files.sidebar.transfers_running_on_s_wait", { s: conn.name }), { kind: "error" });
+    }
+    try {
+      await api.disconnectDevice(conn.id);
+    } catch (e) {
+      return errorToast(e);
+    }
+    toast(t("files.sidebar.d_disconnected_can_unplugged", { d: conn.name }), { kind: "ok" });
+    for (const p of this.allPanes()) if (inUse(p.path)) p.go("/");
+    await this.loadConns();
   },
 
   async loadConns() {
@@ -159,12 +203,14 @@ export const sidebarMethods = {
   },
 
   async moveConn(from, to) {
-    const ids = this.conns.map((c) => c.id);
+    const ids = this.savedConns().map((c) => c.id);
     to = Math.max(0, Math.min(ids.length - 1, to));
     if (from === to) return;
     const [moved] = ids.splice(from, 1);
     ids.splice(to, 0, moved);
-    this.conns.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+    // the devices stay after the saved connections
+    const rank = (c) => (isDevice(c) ? ids.length : ids.indexOf(c.id));
+    this.conns.sort((a, b) => rank(a) - rank(b));
     this.renderSidebar();
     try {
       await api.orderConns(ids);
@@ -174,7 +220,9 @@ export const sidebarMethods = {
   },
 
   connMenu(conn, x, y) {
-    const i = this.conns.indexOf(conn);
+    if (isDevice(conn)) return this.deviceMenu(conn, x, y);
+    const saved = this.savedConns();
+    const i = saved.indexOf(conn);
     const path = startPath(conn);
     const fav = (prefs.favorites || []).some((f) => f.path === path);
     openMenu(x, y, [
@@ -187,7 +235,7 @@ export const sidebarMethods = {
       { label: t("files.sidebar.rename"), icon: "rename", action: () => this.renameConn(conn) },
       { label: t("files.sidebar.edit"), icon: "settings", action: () => this.editConn(conn) },
       i > 0 && { label: t("files.sidebar.move_up"), icon: "up", action: () => this.moveConn(i, i - 1) },
-      i < this.conns.length - 1 && { label: t("files.sidebar.move_down"), icon: "up", action: () => this.moveConn(i, i + 1) },
+      i < saved.length - 1 && { label: t("files.sidebar.move_down"), icon: "up", action: () => this.moveConn(i, i + 1) },
       "-",
       fav ? { label: t("files.common.remove_favorites"), icon: "star", action: () => this.toggleFavorite(path) } : { label: t("files.common.add_favorites"), icon: "star", action: () => this.toggleFavorite(path) },
       { label: t("files.common.copy_address"), icon: "link", action: () => copyText(serverAddress(conn, path, "smb")) },
@@ -370,9 +418,22 @@ export const sidebarMethods = {
       // the same icon as its tab
       html += item(BACKUPS_PATH, t("files.common.backups"), folderGlyphHTML(BACKUPS_PATH, t("files.common.backups"), glyph({ kind: "d", name: t("files.common.backups") })), `<span class="si-sub">${t("files.common.read_only")}</span>`);
     }
+    const devices = this.devices();
+    if (devices.length) {
+      html += `<div class="side-title"><span>${t("files.sidebar.devices")}</span></div>`;
+      html += devices
+        .map((c) => {
+          const path = startPath(c);
+          const active = connId(cur) === c.id;
+          const sub = c.auth === "read-only" ? `USB · ${t("files.common.read_only")}` : "USB";
+          return `<button class="side-item ${active ? "active" : ""}" data-path="${esc(path)}" data-device="${esc(c.id)}"><i class="gi">${svg("phone")}</i><span class="si-text"><span class="si-name">${esc(c.name)}</span><span class="si-sub">${esc(sub)}</span></span><span class="si-eject si-disconnect" role="button" data-device="${esc(c.id)}" title="${t("files.sidebar.disconnect_device")}">${svg("eject")}</span></button>`;
+        })
+        .join("");
+    }
     html += `<div class="side-title conn-title"><span>${t("files.sidebar.connections")}</span><button class="side-add" title="${t("files.common.new_connection")}">${svg("plus")}</button></div>`;
-    if (this.conns.length) {
-      html += this.conns
+    const saved = this.savedConns();
+    if (saved.length) {
+      html += saved
         .map((c, i) => {
           const path = startPath(c);
           const active = connId(cur) === c.id;
@@ -395,7 +456,9 @@ export const sidebarMethods = {
     el.querySelectorAll(".si-eject").forEach((b) => {
       b.onclick = (e) => {
         e.stopPropagation();
-        this.eject(b.dataset.share);
+        const device = b.dataset.device && this.devices().find((c) => c.id === b.dataset.device);
+        if (device) this.disconnectDevice(device);
+        else this.eject(b.dataset.share);
       };
     });
     el.querySelectorAll(".side-item").forEach((b) => {
@@ -407,7 +470,8 @@ export const sidebarMethods = {
       b.onauxclick = (e) => e.button === 1 && this.newTab(b.dataset.path, false);
       b.oncontextmenu = (e) => {
         e.preventDefault();
-        if (b.dataset.conn !== undefined) return this.connMenu(this.conns[+b.dataset.conn], e.clientX, e.clientY);
+        if (b.dataset.conn !== undefined) return this.connMenu(this.savedConns()[+b.dataset.conn], e.clientX, e.clientY);
+        if (b.dataset.device !== undefined) return this.deviceMenu(this.devices().find((c) => c.id === b.dataset.device), e.clientX, e.clientY);
         this.sideMenu(b.dataset.path, e.clientX, e.clientY, b.dataset.fav === undefined ? null : +b.dataset.fav);
       };
       this.makeDropTarget(b, () => b.dataset.path);

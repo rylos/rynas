@@ -8428,7 +8428,7 @@ mod tests {
                 || s.ends_with(".log")
                 || s.starts_with("fuse.")
                 || s.contains("example")
-                || matches!(s, "a.b" | "metrics.sample" | "hardware.status" | "task.started" | "task.updated" | "task.finished" | "removable.state" | "docker.stats" | "docker.changed" | "storage.changed" | "config.pending" | "pcbackup.restore_request" | "pcbackup.restore_resolved")
+                || matches!(s, "a.b" | "metrics.sample" | "hardware.status" | "task.started" | "task.updated" | "task.finished" | "removable.state" | "docker.stats" | "docker.changed" | "storage.changed" | "config.pending" | "pcbackup.restore_request" | "pcbackup.restore_resolved" | "files.devices")
                 // task types named to the task store (`tasks::use_task`, `tasks::reports`)
                 || matches!(s, "space.preview" | "space.scan" | "pcbackup.usage" | "crypt.create" | "replication.run" | "updates.status")
         };

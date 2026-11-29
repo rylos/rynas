@@ -36,6 +36,7 @@ pub mod heavy;
 pub mod jobs;
 pub mod kernel_updates;
 pub mod modules;
+pub mod mtp;
 pub mod network;
 pub mod notifications;
 pub mod ops;

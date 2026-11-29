@@ -12,7 +12,8 @@
 //!
 //! rynasd answers itself what belongs to the user's stores and to the transfer jobs:
 //! `whoami`, `prefs`, `conns`, `conns/save|delete|order|key`, `jobs`, `jobs/new`,
-//! `jobs/control`, `eject`, `health`. Transfer jobs are rynas tasks (`files.copy`…), see
+//! `jobs/control`, `eject`, `mtp/disconnect`, `health`. Phones on USB are connections of
+//! kind `mtp` ([`crate::mtp`]). Transfer jobs are rynas tasks (`files.copy`…), see
 //! [`rynas_files::jobs::manager`]. A fork and exec per request costs about a millisecond
 //! on the reference box (measured: see `docs/plugins/files.md`), so no worker is kept warm.
 
@@ -73,6 +74,8 @@ pub struct Files {
     scanners: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Removable drives (see [`RemovableDrives`]).
     drives: Arc<dyn RemovableDrives>,
+    /// Phones and other MTP devices on USB, shown as connections ([`crate::mtp`]).
+    mtp: Option<Arc<crate::mtp::MtpSvc>>,
 }
 
 /// See [`Files::slots`].
@@ -156,13 +159,41 @@ impl Files {
         });
         let manager = Manager::new(JobsConfig { worker: worker.clone(), journal: state.join("journal"), hooks });
         let _ = manager_cell.set(manager.clone());
-        Self { ops, manager, worker, thumbs: cache.join("thumbs"), slots: Arc::new(tokio::sync::Semaphore::new(MAX_WORKERS)), scans: Arc::new(tokio::sync::Semaphore::new(MAX_SCANS)), scanners: Arc::default(), drives: Arc::new(NoDrives) }
+        Self { ops, manager, worker, thumbs: cache.join("thumbs"), slots: Arc::new(tokio::sync::Semaphore::new(MAX_WORKERS)), scans: Arc::new(tokio::sync::Semaphore::new(MAX_SCANS)), scanners: Arc::default(), drives: Arc::new(NoDrives), mtp: None }
     }
 
     /// Wires the removable-drives module (shares on removable drives, `eject`).
     pub fn with_drives(mut self, drives: Arc<dyn RemovableDrives>) -> Self {
         self.drives = drives;
         self
+    }
+
+    /// Wires the MTP devices: listed as connections, their brokers' sockets handed to the
+    /// workers of requests and jobs that name them, for the users of the removable drives.
+    pub fn with_mtp(mut self, mtp: Arc<crate::mtp::MtpSvc>) -> Self {
+        let svc = mtp.clone();
+        let drives = self.drives.clone();
+        rynas_files::jobs::manager::set_links(Box::new(move |user, admin, remotes, cmd| svc.link(remotes, crate::mtp::may_use(user, admin, drives.access_gid()), cmd)));
+        self.mtp = Some(mtp);
+        self
+    }
+
+    /// The devices `w` may use, as connections.
+    fn devices(&self, w: &Who) -> Vec<rynas_files::conns::Conn> {
+        match &self.mtp {
+            Some(m) if may_use_removable(&w.user, w.admin, self.drives.access_gid()) => m.conns(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The user's connections as the interface lists them (`{conns, key}`), the devices
+    /// they may use after their saved ones.
+    fn conns_with_devices(&self, w: &Who, mut list: Value) -> Value {
+        let devices = self.devices(w);
+        if let Some(arr) = list.get_mut("conns").and_then(Value::as_array_mut) {
+            arr.extend(devices.iter().map(|c| json!(c.public())));
+        }
+        list
     }
 }
 
@@ -492,7 +523,12 @@ impl RemovableDrives for NoDrives {
 fn context(files: &Files, w: &Who, conns: bool) -> Res<Context> {
     let (shares, volumes) = shares_for(files, &w.user, w.admin)?;
     let conns = if conns {
-        rynas_files::conns::load(&w.user.name).into_iter().map(|c| rynas_files::conns::with_user_key(&w.user.name, c)).collect()
+        let mut list: Vec<rynas_files::conns::Conn> = rynas_files::conns::load(&w.user.name).into_iter().map(|c| rynas_files::conns::with_user_key(&w.user.name, c)).collect();
+        // a saved connection never stands for a device (saving one is refused); the devices
+        // come from what is plugged in
+        list.retain(|c| c.kind != rynas_files::conns::Kind::Mtp);
+        list.extend(files.devices(w));
+        list
     } else {
         Vec::new()
     };
@@ -641,6 +677,11 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
                 Ok(json_response(&off_thread(move || rynas_files::store::read_prefs(&name)).await?))
             }
         }
+        "conns" if parts.method == Method::GET => {
+            let f = files.clone();
+            let list = off_thread(move || f.conns_with_devices(&w, rynas_files::conn_routes::list(&w.user.name))).await?;
+            Ok(json_response(&list))
+        }
         "conns" | "conns/save" | "conns/delete" | "conns/order" | "conns/key" => {
             let body = own_body(body).await?;
             let name = w.user.name.clone();
@@ -654,6 +695,21 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
             })
             .await??;
             buffered_response(&out)
+        }
+        "mtp/disconnect" => {
+            need_post(&parts.method)?;
+            let body = own_body(body).await?;
+            let id = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(String::from)).unwrap_or_default();
+            let mtp = files.mtp.clone().ok_or_else(|| Error::new(StatusCode::NOT_IMPLEMENTED, error_codes::NOT_AVAILABLE, "no USB devices here".into()))?;
+            if !files.devices(&w).iter().any(|c| c.id == id) {
+                return Err(Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such device".into()));
+            }
+            if files.manager.busy(&w.user.name) {
+                return Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, "transfers are still running".into()));
+            }
+            mtp.disconnect(&id);
+            tracing::info!("{} disconnected USB device {id}", w.user.name);
+            Ok(json_response(&json!({ "ok": true })))
         }
         "jobs" => {
             let since = query.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -727,7 +783,7 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
                     ctx.extra = json!({
                         "whoami": whoami(&w),
                         "prefs": rynas_files::store::read_prefs(&w.user.name),
-                        "conns": rynas_files::conn_routes::list(&w.user.name),
+                        "conns": f.conns_with_devices(&w, rynas_files::conn_routes::list(&w.user.name)),
                     });
                 }
                 Ok(ctx)
@@ -839,7 +895,11 @@ impl Stream for WorkerBody {
 /// streams its answer back.
 async fn run_worker(files: &Files, wr: WorkerRequest, body: Body, deadline: Duration, app_roots: &[PathBuf], share_roots: Option<&[PathBuf]>) -> Res<Response> {
     let slot = files.slot(&wr.route, &wr.ctx.user.name).await?;
-    let std_cmd = rynas_files::jobs::manager::worker_command(&files.worker, &wr.ctx.user, wr.ctx.admin, app_roots, share_roots).map_err(Error::internal)?;
+    let mut std_cmd = rynas_files::jobs::manager::worker_command(&files.worker, &wr.ctx.user, wr.ctx.admin, app_roots, share_roots).map_err(Error::internal)?;
+    // the devices the request names (only those its context holds: the user may use them)
+    if let Some(m) = &files.mtp {
+        m.link(&wr.ctx.conns, true, &mut std_cmd).map_err(Error::internal)?;
+    }
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.arg("serve").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| Error::internal(format!("{}: {e}", files.worker.display())))?;

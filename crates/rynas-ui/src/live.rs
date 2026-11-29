@@ -535,11 +535,16 @@ impl Live {
                 self.storage_gen.update(|n| *n += 1);
             } else if kind.starts_with("pcbackup.") {
                 self.pcbackup_gen.update(|n| *n += 1);
+            } else if kind == "files.devices" {
+                // a phone on USB came or went: the file manager reads its connections again
+                if let (Some(w), Ok(ev)) = (web_sys::window(), web_sys::CustomEvent::new("rynas-files:devices")) {
+                    let _ = w.dispatch_event(&ev);
+                }
             } else {
                 crate::config::config().refresh();
             }
         });
-        for name in ["storage.changed", "config.pending", "pcbackup.restore_request", "pcbackup.restore_resolved"] {
+        for name in ["storage.changed", "config.pending", "pcbackup.restore_request", "pcbackup.restore_resolved", "files.devices"] {
             let _ = es.add_event_listener_with_callback(name, on_hint.as_ref().unchecked_ref());
         }
         // missed events: re-read that collection

@@ -25,6 +25,9 @@ pub enum Kind {
     #[default]
     Smb,
     Sftp,
+    /// A phone or another MTP device on the NAS's USB: never saved, listed by rynasd while
+    /// it is plugged in (`rynasd::mtp`).
+    Mtp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

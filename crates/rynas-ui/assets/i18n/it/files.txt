@@ -876,3 +876,7 @@ files.settings.expand_folders	Cartelle espandibili
 files.settings.expand_folders_hint	Nella vista elenco una freccia apre la cartella sul posto (→ apre, ← chiude)
 files.pane.expand_folder	Espandi
 files.pane.collapse_folder	Comprimi
+files.sidebar.devices	Dispositivi
+files.sidebar.disconnect_device	Scollega
+files.sidebar.d_disconnected_can_unplugged	«{d}» scollegato: si può staccare
+files.err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli Trasferimento file

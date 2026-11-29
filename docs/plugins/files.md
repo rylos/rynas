@@ -566,6 +566,7 @@ The codes the file manager answers (constants in `rynas_api_types::error_codes`,
 | 400 | `share_root` | a shared folder renamed, copied, moved or deleted |
 | 400 | `password_required` | archive needs its password (also the job's `code`) |
 | 400 | `remote_auth_failed` | a server refused the login (never 401) |
+| 403 | `device_locked` | a phone on USB shows no storage: locked, or not set to file transfer |
 | 403 | `permission_denied` | the filesystem refused (user's permissions, ACLs) |
 | 403 | `outside_share` | a symbolic link leads out of its shared folder (listed, never followed); also an item of a job's error list |
 | 403 | `forbidden` | eject by a non-administrator; unknown user |
@@ -668,6 +669,58 @@ drives; `rynasd::removable::FilesDrives` implements it on the removable-drives m
 - `POST eject {share}` → `safely_remove(user, drive)`: starts the task `removable.remove`
   (unmount everything on the drive, power it off); busy or unknown drives keep their 409/404.
 Without the module (`NoDrives`) nothing is removable and `eject` answers 501 `not_available`.
+
+### Phones and other MTP devices
+
+A phone (or a camera, a player) plugged into the NAS in file transfer mode is a connection of
+kind `mtp` in the sidebar's Devices section, with a phone icon, for the users who see the
+removable drives (administrators and the removable access group). It is browsed and copied
+to and from like an SMB server: the first part of a path is a storage of the device (its
+memory, a memory card), as a share is on SMB.
+
+- **Detection** (`rynasd::mtp`): a USB device with an MTP interface (class 6/1/1, or an
+  interface named "MTP" as Android names its vendor-class one), read from sysfs at start and
+  after every settled burst of USB uevents (`SysEvent::Usb` of the system watcher: no loop,
+  nothing runs while nothing is plugged in or out). Id `mtp-<FNV hash of vendor, product,
+  serial>`: the same each time the same phone is plugged in, so tabs and favourites keep
+  working.
+- **Broker** (`rynas-files-worker mtp-broker`, `mtp::broker`): one per device, the only
+  process that talks to it, so the workers (one per request, several at once) share one
+  session and one cache of handles. rynasd opens `/dev/bus/usb/BBB/DDD` and hands it over as
+  fd 3, with a control socket as fd 4, and runs it as `nobody` (`worker_command`: the
+  workers' cgroup, no capability). It loads the time zone, then gives up every access to
+  files with an empty Landlock ruleset (and TCP from ABI 4, signals and abstract sockets from
+  ABI 6): what a device sends is parsed there, never in a process that can reach the users'
+  files. Its first line on stdout is `{"ready": {"name", "writable"}}` or `{"error"}`.
+- **Who reaches it**: rynasd adds the devices to the connections of a request's context
+  only for those users; for each device a request or a job names it makes a socket pair,
+  sends one end to the broker on the control socket (SCM_RIGHTS) and passes the other to the
+  worker (`RYNAS_MTP=id=fd;…`, descriptors from 10, `mtp::hand_over`). Saving a connection of
+  kind `mtp` is refused; no socket path exists that another process could open.
+- **Protocol** (`mtp::ptp`, `mtp::usb` over nusb, `mtp::session`): PTP containers on the
+  bulk endpoints; a header in a packet of its own and the empty packet after a full one are
+  handled. Reads are `GetPartialObject64` in pieces of 2 MiB (the 32-bit one where the device
+  lacks it), so no transfer is ever cancelled half-way (cancelling wedges some phones) and
+  the workers' requests take turns. Listings ask a folder's handles again after 2 s and the
+  names of new handles with one `GetObjectPropList` per property (name, format, size, date)
+  when more than 8 are new, falling back to `GetObjectInfo` one by one; the top of a storage
+  is asked for the parent 0xFFFFFFFF, or (devices that refuse it) every object, keeping those
+  at the top. Names are matched exactly, then ignoring case (a phone's memory ignores it).
+- **Writing** is editing in place (Android's extensions `BeginEditObject`,
+  `SendPartialObject`, `TruncateObject`, `EndEditObject`): a new file is created empty, then
+  written piece by piece at its offsets, so an upload in pieces (each its own request and
+  worker) resumes where it stopped and a replaced file goes through `.rynas-part` and a
+  rename like on a server. A device without those operations is read-only (`USB · read-only`
+  in the sidebar). The date of a written file is the phone's (Android takes no other). A
+  folder is removed only when empty: the device would delete a full one with everything in
+  it.
+- **Locked phone**: a phone that is locked, or not set to file transfer, shows no storage;
+  the listing answers 403 `device_locked` and shows the next time it is opened unlocked.
+- **Disconnect** (`POST mtp/disconnect {id}`, the eject button of the device): refused while
+  the user's transfers run; the control socket closes and the broker ends; the device comes
+  back when it is plugged in again. Unplugging does the same. The interface hears of devices
+  coming and going from `files.devices` on `/api/v1/events` (rynasd's `mtp_devices`, with the
+  removable drives) and reads its connections again.
 
 ### Not done yet
 

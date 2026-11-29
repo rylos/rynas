@@ -980,6 +980,9 @@ fn start_worker(exe: &Path, user: &User, admin: bool, spec: &Spec) -> io::Result
     // journal before write_roots) keeps reading only
     let share_roots = (!spec.write_roots.is_empty()).then_some(&spec.write_roots[..]);
     let mut cmd = worker_command(exe, user, admin, &spec.app_roots, share_roots)?;
+    if let Some(link) = LINKS.get() {
+        link(user, admin, &spec.remotes, &mut cmd)?;
+    }
     cmd.arg("job").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
     let mut child = cmd.spawn()?;
     let sent = serde_json::to_vec(spec).map_err(io::Error::other).and_then(|mut line| {
@@ -993,6 +996,18 @@ fn start_worker(exe: &Path, user: &User, admin: bool, spec: &Spec) -> io::Result
         return Err(e);
     }
     Ok(child)
+}
+
+/// What a job's worker needs from rynasd for its connections beyond the spec: the sockets
+/// of the MTP devices' brokers (`rynasd::mtp`), set on the command for the user (and whether
+/// an administrator).
+pub type Links = dyn Fn(&User, bool, &[crate::conns::Conn], &mut std::process::Command) -> io::Result<()> + Send + Sync;
+
+static LINKS: std::sync::OnceLock<Box<Links>> = std::sync::OnceLock::new();
+
+/// Sets [`Links`], once.
+pub fn set_links(links: Box<Links>) {
+    let _ = LINKS.set(links);
 }
 
 /// `cgroup.procs` of the workers' own cgroup (`rynasd::cgroup`), when rynasd could split its

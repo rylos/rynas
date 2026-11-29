@@ -882,4 +882,8 @@ export default {
   "files.settings.expand_folders_hint": "In the list view an arrow opens the folder in place (→ opens, ← closes)",
   "files.pane.expand_folder": "Expand",
   "files.pane.collapse_folder": "Collapse",
+  "files.sidebar.devices": "Devices",
+  "files.sidebar.disconnect_device": "Disconnect",
+  "files.sidebar.d_disconnected_can_unplugged": "“{d}” disconnected: it can be unplugged",
+  "files.err.device_locked": "The device shows no files: unlock it and choose File transfer",
 };

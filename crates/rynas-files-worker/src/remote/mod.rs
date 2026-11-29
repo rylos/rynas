@@ -1,8 +1,10 @@
-//! Remote servers: SMB and SFTP, browsed and copied to and from like the shared folders.
+//! Remote servers: SMB and SFTP, browsed and copied to and from like the shared folders;
+//! MTP devices on USB the same way ([`mtp`]).
 //! The connections themselves (paths `/:<id>/…`, the store) are the core's
 //! (`rynas_files::conns`); this module adds the clients.
 
 pub mod api;
+pub mod mtp;
 pub mod sftp;
 pub mod smb;
 mod srvsvc;
@@ -24,6 +26,7 @@ impl Connect for Conn {
         Ok(match self.kind {
             Kind::Smb => Box::new(smb::Smb::connect(self)?),
             Kind::Sftp => Box::new(sftp::Sftp::connect(self)?),
+            Kind::Mtp => Box::new(mtp::Mtp::connect(self)?),
         })
     }
 }

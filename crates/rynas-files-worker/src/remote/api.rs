@@ -27,7 +27,7 @@ pub fn test(req: &Request, out: &mut impl Write, conns: &[Conn]) -> Result<(), A
     let c = conns.first().ok_or_else(|| ApiError::bad_request("no connection to test"))?;
     let start = std::time::Instant::now();
     let (fs, home, host_key) = match c.kind {
-        Kind::Smb => (c.connect().map_err(ApiError::from)?, String::new(), String::new()),
+        Kind::Smb | Kind::Mtp => (c.connect().map_err(ApiError::from)?, String::new(), String::new()),
         Kind::Sftp => {
             let s = super::sftp::Sftp::connect(c).map_err(ApiError::from)?;
             let (home, key) = (s.home.clone(), s.host_key.clone());

@@ -206,6 +206,7 @@ const ERRORS = {
   rate_limited: "files.err.too_many_requests_try_again",
   not_supported: "files.err.not_available_here",
   remote_unreachable: "files.err.remote_connection_unreachable",
+  device_locked: "files.err.device_locked",
   backend_unavailable: "files.err.file_service_not_answer",
   bad_gateway: "files.err.file_service_not_answer",
   timeout: "files.err.file_service_did_not_answer",

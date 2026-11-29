@@ -15,7 +15,9 @@
 //!   `docker.stats` (data `DockerStats`, every 5 s while a stream listens, the latest on
 //!   connect), `docker.changed` (data `DockerChanged`: containers, stacks or images changed),
 //!   `storage.changed` (data `{}`: disks, partitions, arrays or block-device mounts changed,
-//!   from rynasd's system watcher; re-read `/storage`), `pcbackup.restore_request` (data
+//!   from rynasd's system watcher; re-read `/storage`), `files.devices` (data `{}`: a phone
+//!   on USB was plugged in, became ready or went away; the file manager reads its
+//!   connections again; with the removable drives), `pcbackup.restore_request` (data
 //!   `RestoreRequestView`: a restore TUI asks for an approval) and `pcbackup.restore_resolved`
 //!   (data `RestoreRequestResolved`), and
 //!   `resync` with data `{"stream":"metrics"|"tasks"|"config"|"notifications"|"hardware"|"ups"|"removable"|"docker"|"storage"|"pcbackup"}` when the
@@ -229,6 +231,8 @@ fn task_event(f: Frame, out: &mut VecDeque<Event>) {
         "config_pending" => out.push_back(Event::default().event("config.pending").data(f.data)),
         "removable" => out.push_back(Event::default().event("removable.state").data(f.data)),
         "removable_resync" => out.push_back(resync("removable")),
+        // phones on USB came or went: the file manager reads its connections again
+        "mtp_devices" => out.push_back(Event::default().event("files.devices").data("{}")),
         "docker_stats" => out.push_back(Event::default().event("docker.stats").data(f.data)),
         "docker_changed" => out.push_back(Event::default().event("docker.changed").data(f.data)),
         "docker_resync" => out.push_back(resync("docker")),
@@ -347,6 +351,9 @@ mod tests {
         assert_eq!(q.len(), 8);
         task_event(f("storage_changed"), &mut q);
         assert_eq!(q.len(), 9);
+        task_event(f("mtp_devices"), &mut q);
+        assert_eq!(q.len(), 10);
+        assert!(format!("{:?}", q.back().unwrap()).contains("files.devices"), "not renamed as a task event");
     }
 
     #[test]

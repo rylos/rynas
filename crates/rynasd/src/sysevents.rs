@@ -42,6 +42,9 @@ pub enum SysEvent {
     Block(Option<BlockEvent>),
     /// An md array changed state.
     Md,
+    /// A USB device came or went (the device's own event, not its interfaces'), or events
+    /// were dropped: the MTP devices are looked at again (`crate::mtp`).
+    Usb,
     /// The watcher thread stopped (an error): no events until [`SysEvent::Restarted`].
     /// Subscribers that need to know fall back to their slow safety net ([`alive`]).
     Lost,
@@ -182,7 +185,7 @@ pub async fn next_burst(rx: &mut broadcast::Receiver<SysEvent>, quiet: Duration,
 async fn storage_burst(rx: &mut broadcast::Receiver<SysEvent>, quiet: Duration, mounts: &mut MountFilter, mountinfo: &(dyn Fn() -> String + Sync)) -> bool {
     let alive = next_burst(rx, quiet, |e| match e {
         SysEvent::Mounts => mounts.changed_with(&mountinfo()),
-        SysEvent::Lost => false,
+        SysEvent::Lost | SysEvent::Usb => false,
         _ => true,
     })
     .await;
@@ -237,19 +240,39 @@ pub fn device_mounts(mountinfo: &str) -> Vec<(String, String, String)> {
     v
 }
 
-/// The `block` uevent in one netlink message (udevd's format or the kernel's).
-pub fn parse_uevent(msg: &[u8]) -> Option<BlockEvent> {
-    let props: &[u8] = if msg.starts_with(b"libudev\0") {
+/// The `KEY=value\0…` properties of one netlink message (udevd's format or the kernel's).
+fn uevent_props(msg: &[u8]) -> Option<&[u8]> {
+    if msg.starts_with(b"libudev\0") {
         // struct udev_monitor_netlink_header: prefix[8], magic, header_size,
         // properties_off, properties_len (native-endian u32 but the magic)
         let word = |at: usize| msg.get(at..at + 4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize);
         let (off, len) = (word(16)?, word(20)?);
-        msg.get(off..off.checked_add(len)?)?
+        msg.get(off..off.checked_add(len)?)
     } else {
         // "action@devpath\0KEY=value\0..."
         let nul = msg.iter().position(|&b| b == 0)?;
-        msg.get(nul + 1..)?
-    };
+        msg.get(nul + 1..)
+    }
+}
+
+/// Whether a netlink message says a USB device (not one of its interfaces) came or went.
+pub fn is_usb_device(msg: &[u8]) -> bool {
+    let Some(props) = uevent_props(msg) else { return false };
+    let (mut usb, mut device, mut action) = (false, false, false);
+    for kv in props.split(|&b| b == 0) {
+        match kv {
+            b"SUBSYSTEM=usb" => usb = true,
+            b"DEVTYPE=usb_device" => device = true,
+            b"ACTION=add" | b"ACTION=remove" | b"ACTION=bind" | b"ACTION=unbind" => action = true,
+            _ => {}
+        }
+    }
+    usb && device && action
+}
+
+/// The `block` uevent in one netlink message (udevd's format or the kernel's).
+pub fn parse_uevent(msg: &[u8]) -> Option<BlockEvent> {
+    let props = uevent_props(msg)?;
     let mut ev = BlockEvent::default();
     let mut block = false;
     for kv in props.split(|&b| b == 0) {
@@ -439,6 +462,7 @@ fn drain_uevents(fd: &OwnedFd, group: u32, buf: &mut [u8]) -> Vec<SysEvent> {
                 // the kernel dropped messages: something changed, unknown what
                 Some(libc::ENOBUFS) => {
                     out.push(SysEvent::Block(None));
+                    out.push(SysEvent::Usb);
                     continue;
                 }
                 _ => break,
@@ -464,6 +488,8 @@ fn drain_uevents(fd: &OwnedFd, group: u32, buf: &mut [u8]) -> Vec<SysEvent> {
         }
         if let Some(e) = parse_uevent(&buf[..n as usize]) {
             out.push(SysEvent::Block(Some(e)));
+        } else if is_usb_device(&buf[..n as usize]) {
+            out.push(SysEvent::Usb);
         }
     }
     out
@@ -472,6 +498,19 @@ fn drain_uevents(fd: &OwnedFd, group: u32, buf: &mut [u8]) -> Vec<SysEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_devices_and_not_their_interfaces() {
+        let phone = b"add@/devices/pci0000:00/usb1/1-9\0ACTION=add\0DEVPATH=/devices/pci0000:00/usb1/1-9\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0DEVNAME=bus/usb/001/012\0";
+        assert!(is_usb_device(phone));
+        assert_eq!(parse_uevent(phone), None, "no block event");
+        let iface = b"add@/devices/pci0000:00/usb1/1-9/1-9:1.0\0ACTION=add\0SUBSYSTEM=usb\0DEVTYPE=usb_interface\0";
+        assert!(!is_usb_device(iface));
+        let changed = b"change@/devices/pci0000:00/usb1/1-9\0ACTION=change\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0";
+        assert!(!is_usb_device(changed));
+        let disk = b"add@/devices/x/block/sdc\0ACTION=add\0SUBSYSTEM=block\0DEVTYPE=disk\0DEVNAME=sdc\0";
+        assert!(!is_usb_device(disk));
+    }
 
     #[test]
     fn kernel_and_udev_messages() {

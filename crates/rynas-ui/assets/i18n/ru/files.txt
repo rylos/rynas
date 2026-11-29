@@ -914,3 +914,7 @@ files.settings.expand_folders	Раскрываемые папки
 files.settings.expand_folders_hint	В виде списка стрелка раскрывает папку на месте (→ раскрывает, ← сворачивает)
 files.pane.expand_folder	Раскрыть
 files.pane.collapse_folder	Свернуть
+files.sidebar.devices	Устройства
+files.sidebar.disconnect_device	Отключить
+files.sidebar.d_disconnected_can_unplugged	Устройство «{d}» отключено: его можно извлечь
+files.err.device_locked	Устройство не показывает файлы: разблокируйте его и выберите «Передача файлов»

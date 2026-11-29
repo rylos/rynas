@@ -857,3 +857,7 @@ files.settings.expand_folders	允许在列表中展开文件夹
 files.settings.expand_folders_hint	列表视图中可用箭头就地展开文件夹（→ 展开，← 收起）
 files.pane.expand_folder	展开
 files.pane.collapse_folder	收起
+files.sidebar.devices	设备
+files.sidebar.disconnect_device	断开连接
+files.sidebar.d_disconnected_can_unplugged	已断开「{d}」，现在可以拔出设备。
+files.err.device_locked	设备未显示文件：请解锁设备并选择“文件传输”

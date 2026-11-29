@@ -732,6 +732,17 @@ fn removable_events(ops: &Ops) -> Option<impl Stream<Item = Result<Event, Infall
     Some(head.chain(tail))
 }
 
+/// The MTP devices half of the task stream (with `?removable=1`): `mtp_devices` (data `{}`)
+/// whenever a phone is plugged in, ready or gone ([`crate::mtp`]); a lag is one more.
+fn device_events() -> impl Stream<Item = Result<Event, Infallible>> {
+    stream::unfold(crate::mtp::changes(), |mut rx| async move {
+        match rx.recv().await {
+            Ok(()) | Err(RecvError::Lagged(_)) => Some((Ok(Event::default().event(crate::mtp::EV_DEVICES).data("{}")), rx)),
+            Err(RecvError::Closed) => None,
+        }
+    })
+}
+
 /// Event of the task stream (with `?removable=1`): the removable drives changed.
 pub const REMOVABLE: &str = "removable";
 /// The subscriber missed removable drive changes: read `/removable` again.
@@ -783,12 +794,14 @@ async fn task_stream(
         .then(|| docker_events(&ops))
         .flatten();
     let storage = matches!(q.storage.as_deref(), Some("1" | "true")).then(storage_events);
+    // the MTP devices go with the removable drives: the file manager lists them again
+    let devices = matches!(q.removable.as_deref(), Some("1" | "true")).then(device_events);
     let events = stream::select(
         tasks,
         stream::select(
             stream::select(
                 stream::iter(config).flatten(),
-                stream::iter(removable).flatten(),
+                stream::select(stream::iter(removable).flatten(), stream::iter(devices).flatten()),
             ),
             stream::select(
                 stream::select(stream::iter(docker).flatten(), stream::iter(storage).flatten()),

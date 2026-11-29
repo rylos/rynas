@@ -54,6 +54,10 @@ struct Edit {
 impl Edit {
     /// The connection this edit describes, with the secrets of the saved one.
     fn apply(self, user: &str, saved: Option<&Conn>) -> Result<Conn, ApiError> {
+        // a device is rynasd's to list while it is plugged in, never a saved connection
+        if self.kind == Kind::Mtp {
+            return Err(ApiError::bad_request(t!("a USB device cannot be saved as a connection")));
+        }
         let name = self.name.trim();
         let host = self.host.trim().trim_start_matches('\\').trim_end_matches(['\\', '/']);
         if name.is_empty() || name.chars().count() > 80 || name.contains(['\0', '\n']) {

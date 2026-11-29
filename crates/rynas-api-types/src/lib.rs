@@ -428,6 +428,9 @@ pub mod error_codes {
     pub const TOOL_MISSING: &str = "tool_missing";
     /// File manager: a remote SMB/SFTP server cannot be reached or broke the connection (502).
     pub const REMOTE_UNREACHABLE: &str = "remote_unreachable";
+    /// File manager: a phone or another MTP device on USB shows no storage: it is locked, or
+    /// not set to transfer files (403).
+    pub const DEVICE_LOCKED: &str = "device_locked";
     /// File manager: a remote server refused the user name, password or key (400; never 401,
     /// which would end the rynas session).
     pub const REMOTE_AUTH_FAILED: &str = "remote_auth_failed";

@@ -1,0 +1,294 @@
+//! A phone (or a camera, a player) on USB, through the broker that holds its MTP session
+//! ([`crate::mtp::broker`]): browsed and copied to and from like a server. rynasd lists a
+//! connected device as a connection of kind `mtp` to the users who may use removable
+//! drives, and hands a worker one socket to the device's broker for each such connection
+//! the request names (`RYNAS_MTP`: `id=fd` pairs separated by `;`).
+//!
+//! The first part of a path names a storage (the phone's memory, a memory card), as the
+//! first part names a share on SMB.
+
+use std::collections::HashMap;
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde::Deserialize;
+
+use super::{Conn, Entry, Fs, Ident};
+use crate::mtp::proto::{self, PIECE, Req, Resp};
+
+/// The environment variable that names the brokers' sockets.
+pub const ENV: &str = "RYNAS_MTP";
+
+struct Link {
+    r: BufReader<UnixStream>,
+    w: BufWriter<UnixStream>,
+}
+
+/// The socket to one device's broker, shared by everything of this worker that uses it.
+pub struct Client {
+    link: Mutex<Option<Link>>,
+}
+
+fn broken(detail: impl std::fmt::Display) -> io::Error {
+    super::lost(io::ErrorKind::ConnectionAborted, detail)
+}
+
+/// The error the broker sent, as the file manager words it.
+fn device_error(e: io::Error) -> io::Error {
+    match proto::errno_of(&e) {
+        Some(libc::ENOMEDIUM) => rynas_files::fsops::coded(io::ErrorKind::PermissionDenied, rynas_api_types::error_codes::DEVICE_LOCKED, t!("the device shows no storage: unlock it and allow file transfer")),
+        Some(libc::ENODEV) => broken(t!("the device was disconnected")),
+        Some(n) => io::Error::from_raw_os_error(n),
+        None => e,
+    }
+}
+
+impl Client {
+    pub fn new(stream: UnixStream) -> io::Result<Self> {
+        let w = stream.try_clone()?;
+        Ok(Self { link: Mutex::new(Some(Link { r: BufReader::new(stream), w: BufWriter::new(w) })) })
+    }
+
+    /// One request and its answer; the socket is dropped after it broke, and every later
+    /// request fails the same way.
+    pub fn call(&self, req: &Req, data: &[u8]) -> io::Result<(serde_json::Value, Vec<u8>)> {
+        let mut guard = self.link.lock().unwrap_or_else(|p| p.into_inner());
+        let link = guard.as_mut().ok_or_else(|| broken(t!("the device was disconnected")))?;
+        let answer = proto::write_frame(&mut link.w, req, data).and_then(|()| proto::read_frame::<Resp>(&mut link.r));
+        match answer {
+            Ok(Some((resp, bytes))) => resp.into_result().map(|v| (v, bytes)).map_err(device_error),
+            Ok(None) => {
+                *guard = None;
+                Err(broken(t!("the device was disconnected")))
+            }
+            Err(e) => {
+                *guard = None;
+                Err(broken(e))
+            }
+        }
+    }
+
+    fn value<T: for<'de> Deserialize<'de>>(&self, req: &Req) -> io::Result<T> {
+        let (v, _) = self.call(req, &[])?;
+        serde_json::from_value(v).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// The brokers this worker was handed, by connection id.
+fn clients() -> &'static HashMap<String, Arc<Client>> {
+    static ALL: OnceLock<HashMap<String, Arc<Client>>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut m = HashMap::new();
+        let list = std::env::var(ENV).unwrap_or_default();
+        for pair in list.split(';').filter(|p| !p.is_empty()) {
+            let Some((id, fd)) = pair.split_once('=') else { continue };
+            let Ok(fd) = fd.parse::<i32>() else { continue };
+            if fd < 3 {
+                continue;
+            }
+            // SAFETY: rynasd put this descriptor there for this id; it is taken once
+            let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            if let Ok(c) = Client::new(stream) {
+                m.insert(id.to_string(), Arc::new(c));
+            }
+        }
+        m
+    })
+}
+
+pub struct Mtp {
+    c: Arc<Client>,
+}
+
+impl Mtp {
+    pub fn connect(conn: &Conn) -> io::Result<Self> {
+        let c = clients().get(&conn.id).cloned().ok_or_else(|| broken(t!("the device is not connected")))?;
+        Ok(Self { c })
+    }
+
+    #[cfg(test)]
+    pub fn over(c: Arc<Client>) -> Self {
+        Self { c }
+    }
+}
+
+fn entry(e: proto::Entry) -> Entry {
+    Entry { name: e.name, kind: if e.dir { 'd' } else { 'f' }, size: e.size, mtime: e.mtime, mode: if e.dir { 0o755 } else { 0o644 }, link: false }
+}
+
+impl Fs for Mtp {
+    fn list(&self, dir: &[String]) -> io::Result<Vec<Entry>> {
+        let list: Vec<proto::Entry> = self.c.value(&Req::List { path: dir.to_vec() })?;
+        Ok(list.into_iter().filter(|e| super::plain_name(&e.name)).map(entry).collect())
+    }
+
+    fn stat(&self, path: &[String]) -> io::Result<Entry> {
+        Ok(entry(self.c.value(&Req::Stat { path: path.to_vec() })?))
+    }
+
+    fn reader(&self, path: &[String]) -> io::Result<Box<dyn super::Reader>> {
+        #[derive(Deserialize)]
+        struct Opened {
+            handle: u32,
+            entry: proto::Entry,
+        }
+        let o: Opened = self.c.value(&Req::Open { path: path.to_vec() })?;
+        Ok(Box::new(MtpReader { c: self.c.clone(), handle: o.handle, size: o.entry.size, mtime: o.entry.mtime, pos: 0 }))
+    }
+
+    fn writer(&self, path: &[String], at: Option<u64>) -> io::Result<Box<dyn super::Writer>> {
+        let (handle, pos) = match at {
+            None => (self.c.value::<u32>(&Req::Create { path: path.to_vec() })?, 0),
+            Some(n) => (self.c.value::<u32>(&Req::Reopen { path: path.to_vec(), at: n })?, n),
+        };
+        Ok(Box::new(MtpWriter { c: self.c.clone(), handle, pos, buf: Vec::with_capacity(PIECE), open: true }))
+    }
+
+    fn mkdir(&self, path: &[String]) -> io::Result<()> {
+        self.c.call(&Req::Mkdir { path: path.to_vec() }, &[]).map(drop)
+    }
+
+    fn rename(&self, from: &[String], to: &[String]) -> io::Result<()> {
+        self.c.call(&Req::Rename { from: from.to_vec(), to: to.to_vec() }, &[]).map(drop)
+    }
+
+    fn remove(&self, path: &[String], dir: bool) -> io::Result<()> {
+        self.c.call(&Req::Remove { path: path.to_vec(), dir }, &[]).map(drop)
+    }
+
+    fn space(&self, path: &[String]) -> Option<(u64, u64)> {
+        #[derive(Deserialize)]
+        struct Space {
+            free: u64,
+            total: u64,
+        }
+        let s: Space = self.c.value(&Req::Space { path: path.to_vec() }).ok()?;
+        Some((s.free, s.total))
+    }
+
+    /// A phone sets the date itself when a file is written (Android's MTP server takes no
+    /// other).
+    fn set_mtime(&self, _path: &[String], _mtime: i64) {}
+
+    fn is_top(&self, path: &[String]) -> bool {
+        path.is_empty()
+    }
+}
+
+struct MtpReader {
+    c: Arc<Client>,
+    handle: u32,
+    size: u64,
+    mtime: i64,
+    pos: u64,
+}
+
+impl Read for MtpReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (buf.len().min(PIECE) as u64).min(self.size - self.pos) as u32;
+        let (_, bytes) = self.c.call(&Req::Read { handle: self.handle, offset: self.pos, len: want }, &[])?;
+        if bytes.is_empty() {
+            // the file got shorter on the phone meanwhile
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, t!("the file changed on the device during the copy")));
+        }
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for MtpReader {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.size.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        Ok(self.pos)
+    }
+}
+
+impl super::Reader for MtpReader {
+    fn len(&self) -> u64 {
+        self.size
+    }
+    fn ident(&self) -> Ident {
+        Ident { size: self.size, mtime: self.mtime, change: 0 }
+    }
+    fn next_block(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        if self.pos >= self.size {
+            buf.clear();
+            return Ok(0);
+        }
+        let want = (PIECE as u64).min(self.size - self.pos) as u32;
+        let (_, bytes) = self.c.call(&Req::Read { handle: self.handle, offset: self.pos, len: want }, &[])?;
+        if bytes.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, t!("the file changed on the device during the copy")));
+        }
+        self.pos += bytes.len() as u64;
+        *buf = bytes;
+        Ok(buf.len())
+    }
+}
+
+struct MtpWriter {
+    c: Arc<Client>,
+    handle: u32,
+    /// where the bytes in `buf` go
+    pos: u64,
+    buf: Vec<u8>,
+    open: bool,
+}
+
+impl MtpWriter {
+    fn send(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.c.call(&Req::Write { handle: self.handle, offset: self.pos }, &self.buf)?;
+        self.pos += self.buf.len() as u64;
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+impl Write for MtpWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let room = PIECE - self.buf.len();
+        let n = data.len().min(room);
+        self.buf.extend_from_slice(&data[..n]);
+        if self.buf.len() >= PIECE {
+            self.send()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.send()
+    }
+}
+
+impl super::Writer for MtpWriter {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        self.send()?;
+        self.open = false;
+        self.c.call(&Req::Close { handle: self.handle }, &[]).map(drop)
+    }
+}
+
+impl Drop for MtpWriter {
+    /// A writer dropped without `finish` (an error, a cancel) still ends the edit, so the
+    /// phone does not keep the file half open; what was written stays, as on a server.
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.c.call(&Req::Close { handle: self.handle }, &[]);
+        }
+    }
+}

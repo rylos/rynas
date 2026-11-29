@@ -404,7 +404,8 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
         let split = crate::conns::split(vpath)?;
         Some(split.and_then(|(id, parts)| {
             let conn = conns.iter().find(|c| c.id == id).ok_or_else(|| ApiError::not_found(t!("no such connection: was it deleted?")))?;
-            let top = parts.is_empty() || (conn.kind == crate::conns::Kind::Smb && parts.len() == 1);
+            // an SMB share, a device's storage: the top of what can be changed
+            let top = parts.is_empty() || (matches!(conn.kind, crate::conns::Kind::Smb | crate::conns::Kind::Mtp) && parts.len() == 1);
             if !remotes.iter().any(|c| c.id == id) {
                 remotes.push(conn.clone());
             }

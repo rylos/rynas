@@ -1389,7 +1389,12 @@ fn main() -> std::io::Result<()> {
                 Err(e) => tracing::info!("file manager workers share rynasd's cgroup: {e}"),
             }
         }
-        let files = rynasd::files::Files::new(ops.clone(), worker, &args.state_dir.join("files"), &cache, notifier.clone());
+        let files = rynasd::files::Files::new(ops.clone(), worker.clone(), &args.state_dir.join("files"), &cache, notifier.clone());
+        // phones and other MTP devices on USB, as connections of the file manager
+        let mtp = rynasd::mtp::MtpSvc::new(worker, args.hw_root.clone());
+        if !args.dry_system {
+            rynasd::mtp::spawn_watch(mtp.clone());
+        }
         // removable drives: read below --hw-root; --dry-system only logs the actions
         {
             if args.removable_demo && args.dry_system && args.hw_root != Path::new("/") {
@@ -1419,7 +1424,7 @@ fn main() -> std::io::Result<()> {
             rynasd::removable::spawn_watch(removable.clone());
             // the file manager lists mounted removable volumes and ejects their drives
             state.files = Some(Arc::new(
-                files.with_drives(Arc::new(rynasd::removable::FilesDrives::new(removable.clone()))),
+                files.with_drives(Arc::new(rynasd::removable::FilesDrives::new(removable.clone()))).with_mtp(mtp),
             ));
             state.removable = Some(removable);
         }

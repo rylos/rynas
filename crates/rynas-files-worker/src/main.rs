@@ -4,7 +4,9 @@
 //!   answered here ([`remote::api`]);
 //! - `job`: one transfer job ([`jobs::worker`]);
 //! - `call`: one SSH chore rynasd keeps out of its own process (learning a server's key,
-//!   making or opening a private key), JSON in, JSON out.
+//!   making or opening a private key), JSON in, JSON out;
+//! - `mtp-broker`: the session of one MTP device (a phone on USB) for every worker, as
+//!   `nobody` and without access to files ([`mtp::broker`]).
 //!
 //! It refuses to run as root or with any capability beyond the set of its level
 //! (`rynas_files::caps::check_worker`: nothing; reading, or reading and writing over owners
@@ -19,6 +21,7 @@ macro_rules! t {
 pub use rynas_files::{archive, edit, fsops, names, shares, transfer, wire, zip};
 
 pub mod jobs;
+pub mod mtp;
 pub mod remote;
 
 use std::io::{BufRead, Write};
@@ -141,8 +144,9 @@ fn main() -> ExitCode {
         },
         "job" => jobs::worker::run(),
         "call" => call(),
+        "mtp-broker" => mtp::broker::run(),
         _ => {
-            eprintln!("usage: rynas-files-worker serve | job | call | version (started by rynasd)");
+            eprintln!("usage: rynas-files-worker serve | job | call | mtp-broker | version (started by rynasd)");
             ExitCode::from(2)
         }
     }

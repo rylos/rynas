@@ -212,4 +212,6 @@ export const api = {
   makeKey: () => call("conns/key", { body: {} }),
   // removable drives (a route rynas adds to the SynoFile contract)
   eject: (share) => call("eject", { body: { share } }),
+  // a phone on USB (an MTP device): its session is closed until it is plugged in again
+  disconnectDevice: (id) => call("mtp/disconnect", { body: { id } }),
 };

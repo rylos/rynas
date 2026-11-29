@@ -638,7 +638,7 @@ pub fn spawn_watch(s: Arc<RemovableSvc>) {
                     }
                 }
                 open = sysevents::next_burst(&mut events, SETTLE, |e| match e {
-                    SysEvent::Md => false,
+                    SysEvent::Md | SysEvent::Usb => false,
                     SysEvent::Mounts => mounts.changed(),
                     _ => true,
                 }), if watching => {
