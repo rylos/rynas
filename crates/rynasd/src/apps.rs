@@ -1097,7 +1097,7 @@ impl AppsSvc {
                 errors.push(err("share_set", FieldErrorKind::UnknownValue, format!("{} has no share set", m.name)));
                 Vec::new()
             }
-            (Some(ss), _) => match resolve_share_set(&self.applied_shares(), &req.share_set) {
+            (Some(ss), _) => match resolve_share_set(&self.applied_shares(), &[], &req.share_set) {
                 Ok(items) => {
                     for it in &items {
                         if !it.follow && !rynas_docker::under(&root, &it.path).is_dir() {
@@ -1797,13 +1797,27 @@ impl AppsSvc {
 
 /// Share set choices → items: each must be a share of `shares` (by name); the item is named
 /// after the share and mounted from its path; `follow` defaults to the share being encrypted
-/// (its plaintext mount comes and goes while the container runs).
+/// (its plaintext mount comes and goes while the container runs). A choice with `keep` is
+/// the item of `installed` (the share set now) with that name, as it is: its path and
+/// `follow` (unless the choice gives one), whether or not a share has that name.
 pub(crate) fn resolve_share_set(
     shares: &[rynas_api_types::Share],
+    installed: &[rynas_apps::render::ShareSetItem],
     choices: &[ShareSetChoice],
 ) -> Result<Vec<rynas_apps::render::ShareSetItem>, String> {
     let mut out: Vec<rynas_apps::render::ShareSetItem> = Vec::new();
     for c in choices {
+        if c.keep {
+            let i = installed
+                .iter()
+                .find(|i| i.name == c.share)
+                .ok_or_else(|| format!("no item {} in the installed share set", c.share))?;
+            if out.iter().any(|o| o.name == i.name) {
+                return Err(format!("share {} is chosen twice", i.name));
+            }
+            out.push(rynas_apps::render::ShareSetItem { follow: c.follow.unwrap_or(i.follow), ..i.clone() });
+            continue;
+        }
         let s = shares
             .iter()
             .find(|s| s.name == c.share)
@@ -2780,75 +2794,106 @@ async fn uninstall_post(
         &stack,
     );
     let (s2, n2) = (a.docker.clone(), stack.clone());
-    let (web, who2, who3) = (a.web.get().cloned(), who.clone(), who.clone());
+    let (web, who2) = (a.web.get().cloned(), who.clone());
     let id = a.docker.ops.tasks.spawn("apps.uninstall", &who, move |ctx| async move {
         let _guard = guard;
-        let s = &s2;
-        ctx.log(&format!("stopping and removing the containers of {n2}"));
-        compose_run(s, &ctx, &n2, &l, ComposeAction::Down).await?;
-        // an uninstalled app (even one whose folder stays) is not updated automatically
-        s.forget_app_candidate(&n2);
-        // the users' Photos folders mounted for the app (never into a folder being deleted)
-        crate::photos::release(s, &ctx, &n2).await;
-        if let Some(w) = web {
-            let (n3, log) = (n2.clone(), ctx.clone());
-            match blocking(move || w.remove_stack_routes(&who2, &n3, &|m| log.log(m))).await {
-                Ok(true) => ctx.log("web access: the route of the app was removed"),
-                Ok(false) => {}
-                Err(e) => ctx.log(&format!("warning: the web access route was not removed: {e}")),
-            }
-        }
-        if req.remove_grants {
-            remove_grants(s, &ctx, &who3, &n2).await;
-        }
-        if !req.delete_data {
-            ctx.log(&format!(
-                "the stack folder {} stays (compose.yaml, .env, data): start it again with POST /api/v1/docker/stacks/{n2}/up, or delete it with POST /api/v1/apps/installed/{n2}/uninstall {{\"delete_data\": true, \"confirm\": \"{n2}\"}}",
-                l.stack(&n2)
-            ));
-            return Ok(());
-        }
-        for (p, why) in &kept {
-            ctx.log(&format!("kept {p}: {why}"));
-        }
-        if s.dry {
-            for p in outside.iter().chain(std::iter::once(&l.stack(&n2))) {
-                ctx.log(&format!("deleting {p} (dry system: not done)"));
-            }
-            return Ok(());
-        }
-        let (s3, l3, n3, log) = (s.clone(), l.clone(), n2.clone(), ctx.clone());
-        blocking(move || {
-            for p in &outside {
-                let real = rynas_docker::under(&s3.root, p);
-                // never through a symlink: a link in its place is removed, not followed
-                match std::fs::symlink_metadata(&real) {
-                    // made without a link on the way; one put there since would lead the
-                    // removal elsewhere
-                    Ok(m) if m.is_dir() && rynas_docker::safefs::open_dir(&s3.root, p).is_err() => {
-                        log.log(&format!("kept {p}: a symbolic link on the way to it"));
-                    }
-                    Ok(m) if m.is_dir() => {
-                        log.log(&format!("removing {p}"));
-                        std::fs::remove_dir_all(&real).map_err(|e| format!("rm {p}: {e}"))?;
-                    }
-                    Ok(_) => log.log(&format!("kept {p}: not a folder any more")),
-                    Err(_) => {}
-                }
-            }
-            for p in &empties {
-                // only when empty (other apps may have put folders there since)
-                let _ = std::fs::remove_dir(rynas_docker::under(&s3.root, p));
-            }
-            s3.fs(None).remove_stack_dir(&l3, &n3, &|m| log.log(m))?;
-            let _ = std::fs::remove_file(made_path(&s3, &n3));
-            Ok(())
-        })
-        .await?;
-        ctx.log(&format!("{n2} and its data deleted"));
-        Ok(())
+        uninstall_run(&s2, web, &ctx, &who2, &n2, &l, &req, (outside, empties, kept)).await
     })?;
     Ok(accepted(id))
+}
+
+/// What an uninstall with `delete_data` deletes outside the stack folder
+/// ([`uninstall_targets`]): trees, empty parents, kept with why.
+type UninstallTargets = (Vec<String>, Vec<String>, Vec<(String, &'static str)>);
+
+/// Takes back an install of `stack` that never served (an adoption into a new stack that
+/// failed): what an uninstall with `delete_data` and `remove_grants` does, the stack's
+/// folder, the folders it made, its share permission entries and its web access route.
+pub(crate) async fn discard_install(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, l: &Layout) -> Result<(), String> {
+    let (s, l2, n) = (a.docker.clone(), l.clone(), stack.to_string());
+    let targets = blocking(move || Ok(uninstall_targets(&read_made(&s, &n), &l2.stack(&n), &|lb| s.volume_mounted(lb), &s.mounts()))).await?;
+    let req = AppUninstallRequest { delete_data: true, confirm: Some(stack.to_string()), remove_grants: true };
+    uninstall_run(&a.docker, a.web.get().cloned(), ctx, who, stack, l, &req, targets).await
+}
+
+/// The work of an uninstall task: `down`, the app's Photos folders, its web access route,
+/// its share permission entries (`remove_grants`), then with `delete_data` the stack folder
+/// and the folders it made outside it.
+#[allow(clippy::too_many_arguments)]
+async fn uninstall_run(
+    s: &Arc<DockerSvc>,
+    web: Option<Arc<WebAccessSvc>>,
+    ctx: &TaskCtx,
+    who: &str,
+    n2: &str,
+    l: &Layout,
+    req: &AppUninstallRequest,
+    (outside, empties, kept): UninstallTargets,
+) -> Result<(), String> {
+    let n2 = n2.to_string();
+    ctx.log(&format!("stopping and removing the containers of {n2}"));
+    compose_run(s, ctx, &n2, l, ComposeAction::Down).await?;
+    // an uninstalled app (even one whose folder stays) is not updated automatically
+    s.forget_app_candidate(&n2);
+    // the users' Photos folders mounted for the app (never into a folder being deleted)
+    crate::photos::release(s, ctx, &n2).await;
+    if let Some(w) = web {
+        let (n3, log, who2) = (n2.clone(), ctx.clone(), who.to_string());
+        match blocking(move || w.remove_stack_routes(&who2, &n3, &|m| log.log(m))).await {
+            Ok(true) => ctx.log("web access: the route of the app was removed"),
+            Ok(false) => {}
+            Err(e) => ctx.log(&format!("warning: the web access route was not removed: {e}")),
+        }
+    }
+    if req.remove_grants {
+        remove_grants(s, ctx, who, &n2).await;
+    }
+    if !req.delete_data {
+        ctx.log(&format!(
+            "the stack folder {} stays (compose.yaml, .env, data): start it again with POST /api/v1/docker/stacks/{n2}/up, or delete it with POST /api/v1/apps/installed/{n2}/uninstall {{\"delete_data\": true, \"confirm\": \"{n2}\"}}",
+            l.stack(&n2)
+        ));
+        return Ok(());
+    }
+    for (p, why) in &kept {
+        ctx.log(&format!("kept {p}: {why}"));
+    }
+    if s.dry {
+        for p in outside.iter().chain(std::iter::once(&l.stack(&n2))) {
+            ctx.log(&format!("deleting {p} (dry system: not done)"));
+        }
+        return Ok(());
+    }
+    let (s3, l3, n3, log) = (s.clone(), l.clone(), n2.clone(), ctx.clone());
+    blocking(move || {
+        for p in &outside {
+            let real = rynas_docker::under(&s3.root, p);
+            // never through a symlink: a link in its place is removed, not followed
+            match std::fs::symlink_metadata(&real) {
+                // made without a link on the way; one put there since would lead the
+                // removal elsewhere
+                Ok(m) if m.is_dir() && rynas_docker::safefs::open_dir(&s3.root, p).is_err() => {
+                    log.log(&format!("kept {p}: a symbolic link on the way to it"));
+                }
+                Ok(m) if m.is_dir() => {
+                    log.log(&format!("removing {p}"));
+                    std::fs::remove_dir_all(&real).map_err(|e| format!("rm {p}: {e}"))?;
+                }
+                Ok(_) => log.log(&format!("kept {p}: not a folder any more")),
+                Err(_) => {}
+            }
+        }
+        for p in &empties {
+            // only when empty (other apps may have put folders there since)
+            let _ = std::fs::remove_dir(rynas_docker::under(&s3.root, p));
+        }
+        s3.fs(None).remove_stack_dir(&l3, &n3, &|m| log.log(m))?;
+        let _ = std::fs::remove_file(made_path(&s3, &n3));
+        Ok(())
+    })
+    .await?;
+    ctx.log(&format!("{n2} and its data deleted"));
+    Ok(())
 }
 
 /// Takes back the share permission entries the stack's record lists (an uninstall with
@@ -2962,6 +3007,26 @@ pub(crate) struct ShareSetJob {
 }
 
 impl AppsSvc {
+    /// The share set installed now in `stack` (empty: none, or an app without one).
+    pub(crate) async fn installed_share_set(&self, stack: &str) -> Res<Vec<rynas_apps::render::ShareSetItem>> {
+        let (cat, _) = self.catalog().await;
+        let (_, d) = self.one_on_disk(stack)?;
+        let Some(ss) = cat.get(&d.meta.app).and_then(|app| app.manifest.share_set.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        match rynas_apps::render::parse_env(&d.env).get(&ss.env).map(String::as_str).unwrap_or("") {
+            "" => Ok(Vec::new()),
+            v => rynas_apps::render::decode_share_set(v).map_err(|e| conflict(format!("the installed share set of {stack}: {e}"))),
+        }
+    }
+
+    /// The items of a share set change: the request's choices, items kept as installed
+    /// included ([`resolve_share_set`]).
+    async fn share_set_of_request(&self, stack: &str, req: &ShareSetRequest) -> Res<Vec<rynas_apps::render::ShareSetItem>> {
+        let installed = if req.items.iter().any(|c| c.keep) { self.installed_share_set(stack).await? } else { Vec::new() };
+        resolve_share_set(&self.applied_shares(), &installed, &req.items).map_err(|e| Error::invalid("items", e))
+    }
+
     /// Renders an installed app with another share set (everything else as stored). 409 for
     /// an app without a share set, or whose installed version differs from the catalogue's
     /// (update it first: the render uses the catalogue entry).
@@ -3064,7 +3129,7 @@ async fn share_set_put(
     let a = asvc(&st)?;
     let who = admin(&a, &hd)?;
     let Json(req) = body?;
-    let items = resolve_share_set(&a.applied_shares(), &req.items).map_err(|e| Error::invalid("items", e))?;
+    let items = a.share_set_of_request(&stack, &req).await?;
     let job = a.prepare_share_set(&stack, items).await?;
     let guard = mark_busy(&a.docker, &stack)?;
     let names: Vec<&str> = job.items.iter().map(|i| i.name.as_str()).collect();
@@ -3088,7 +3153,7 @@ async fn share_set_plan_post(
     let a = asvc(&st)?;
     admin(&a, &hd)?;
     let Json(req) = body?;
-    let items = resolve_share_set(&a.applied_shares(), &req.items).map_err(|e| Error::invalid("items", e))?;
+    let items = a.share_set_of_request(&stack, &req).await?;
     let job = a.prepare_share_set(&stack, items).await?;
     Ok(Json(rynas_api_types::apps::ShareSetPlan {
         items: job.items.iter().map(|i| InstalledShareSetItem { name: i.name.clone(), path: i.path.clone(), follow: i.follow }).collect(),
@@ -3172,6 +3237,33 @@ pub fn router(st: AppsState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_set_changes_keep_installed_items_as_they_are() {
+        use rynas_apps::render::ShareSetItem;
+        let share = |name: &str, path: &str, encrypted: bool| rynas_api_types::Share { name: name.into(), path: path.into(), encrypted, ..Default::default() };
+        let shares = vec![share("photos", "/vol1/photos", false), share("vault", "/vol1/vault", true), share("sync", "/vol2/sync", false)];
+        // the item the older layout's migration kept: a folder of the stack named like a share
+        let installed = vec![
+            ShareSetItem { name: "sync".into(), path: "./sync".into(), follow: false },
+            ShareSetItem { name: "photos".into(), path: "/vol1/photos".into(), follow: true },
+        ];
+        let keep = |s: &str| ShareSetChoice { share: s.into(), keep: true, ..Default::default() };
+        let add = |s: &str| ShareSetChoice { share: s.into(), ..Default::default() };
+        let items = resolve_share_set(&shares, &installed, &[keep("sync"), keep("photos"), add("vault")]).unwrap();
+        assert_eq!(items, vec![
+            ShareSetItem { name: "sync".into(), path: "./sync".into(), follow: false },
+            ShareSetItem { name: "photos".into(), path: "/vol1/photos".into(), follow: true },
+            ShareSetItem { name: "vault".into(), path: "/vol1/vault".into(), follow: true },
+        ]);
+        // follow given with keep wins; a kept item that is not installed is refused
+        let items = resolve_share_set(&shares, &installed, &[ShareSetChoice { follow: Some(false), ..keep("photos") }]).unwrap();
+        assert!(!items[0].follow);
+        assert!(resolve_share_set(&shares, &installed, &[keep("vault")]).unwrap_err().contains("no item vault"));
+        assert!(resolve_share_set(&shares, &installed, &[keep("photos"), add("photos")]).is_err());
+        // without keep a name is a share, as before
+        assert_eq!(resolve_share_set(&shares, &installed, &[add("sync")]).unwrap()[0].path, "/vol2/sync");
+    }
 
     #[test]
     fn update_many_skips_and_outcome() {

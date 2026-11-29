@@ -6504,6 +6504,8 @@ stg.stopped	Fermo
 stg.stopped_text	L'app è ferma: nessuna cartella viene sincronizzata. Avviala in App.
 stg.unreachable_text	Syncthing non risponde: le sue cartelle e i suoi dispositivi non si possono mostrare.
 stg.unreachable_why	Syncthing non risponde ({error}): le sue cartelle e i suoi dispositivi non si possono mostrare.
+stg.unreachable_settings	Syncthing non è raggiungibile: alle impostazioni dell'app mancano la porta o la chiave della sua interfaccia ({error}).
+stg.unreachable_not_yet	Syncthing non ha ancora risposto: le sue cartelle e i suoi dispositivi compaiono appena lo fa.
 stg.this_device	Questo NAS come dispositivo
 stg.version	Versione di Syncthing
 stg.stack	Stack
@@ -6642,6 +6644,29 @@ stg.ad.kept	resta: la cartella contiene cartelle di quel tipo
 stg.ad.stignore_changes	Modifiche a .stignore
 stg.ad.go	Adotta
 stg.ad.done	Syncthing adottato
+stg.ad.p.older_layout_installed	L'app installata {stack} usa la vecchia struttura: adottala prima, oppure aggiornala.
+stg.ad.p.no_home	Non è stata trovata nessuna cartella home di Syncthing per questa istanza.
+stg.ad.p.copied_home_source	rynas non può fermare l'istanza da cui viene questa cartella: fermala per sempre, e non avviarla mai più, prima dell'adozione.
+stg.ad.p.process_uses_home	Un processo Syncthing (pid {pid}) è in esecuzione con questa cartella home: fermalo per sempre prima.
+stg.ad.p.temporary_home	La cartella home {home} è in una cartella temporanea che rynas non può leggere: spostala altrove prima.
+stg.ad.p.identity_missing	cert.pem o key.pem manca, oppure è un collegamento fuori dalla cartella home: i dispositivi vedrebbero un nuovo dispositivo.
+stg.ad.p.database_v1	Un database di Syncthing 1: viene migrato al primo avvio, e può volerci molto.
+stg.ad.p.no_database	Nessun database: ogni cartella viene analizzata di nuovo.
+stg.ad.p.config_invalid	config.xml non si può leggere ({error}).
+stg.ad.p.config_missing	config.xml manca o non si può leggere.
+stg.ad.p.duplicate_folder_ids	config.xml nomina due volte questi ID di cartella: {ids}.
+stg.ad.p.run_as_older_layout	La vecchia struttura viene aggiornata sul posto e continua a girare con l'account delle app: non si può scegliere un altro utente.
+stg.ad.p.older_layout_apps_account	La vecchia struttura continua a girare con l'account delle app; per farla girare come utente del NAS, disinstallala e installala di nuovo.
+stg.ad.p.run_as_invalid	L'app non può girare come {user} ({error}).
+stg.ad.p.uid_not_nas_user	I file sincronizzati appartengono all'uid {uid}, che non è un utente del NAS: dai quell'uid a un utente del NAS (Utenti e gruppi, cambio dei proprietari) oppure scegli con quale utente gira l'app.
+stg.ad.p.no_folders_yet	Ancora nessuna cartella sincronizzata su questo NAS: l'app gira con l'account delle app, a meno che tu non scelga un utente del NAS.
+stg.ad.p.installed_user_differs	L'app installata {stack} gira come {user}: cambiare l'utente non è supportato, disinstallala e installala di nuovo.
+stg.ad.p.installed_apps_account	L'app installata {stack} gira con l'account delle app: cambiare l'utente non è supportato, disinstallala e installala di nuovo.
+stg.ad.p.owner_differs	La maggior parte dei file sincronizzati appartiene a {owner}, non a {user}.
+stg.ad.p.owner_uid_differs	La maggior parte dei file sincronizzati appartiene all'uid {uid}, non a {user}.
+stg.ad.p.source_runs	L'istanza è in esecuzione: l'adozione la ferma prima.
+stg.ad.p.no_unit	L'istanza è in esecuzione senza un'unità systemd: fermala a mano prima.
+stg.ad.p.stack_is_source_project	Lo stack dell'app {stack} ha il nome del progetto compose dell'istanza: compose prenderebbe i container di quel progetto per quelli dell'app. Adotta in uno stack con un altro nome, oppure rinomina il progetto nello strumento che lo gestisce.
 nev.syncthing.conflict.title	Copie in conflitto in {folder}
 nev.syncthing.conflict.body	Nuove copie in conflitto in {folder}: {count} ({files}). Tieni la versione giusta ed elimina le copie; la pagina Syncthing le elenca.
 nev.syncthing.folder_error.title	La cartella Syncthing {folder} è in errore

@@ -70,7 +70,11 @@ const DB_V1: &str = "index-v0.14.0.db";
 /// How long a task waits for the app's REST interface after a start.
 const HEALTH_WAIT: Duration = Duration::from_secs(120);
 /// The prefix of preview lines that do not block the adoption.
-const INFO: &str = "info: ";
+/// A preview line: what (`code`, translated by the interface with `fields`), whether it
+/// `blocks` the adoption, and its English text.
+fn problem(code: AdoptProblemCode, blocks: bool, fields: &[(&str, &str)], message: String) -> AdoptProblem {
+    AdoptProblem { code, blocking: blocks, fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), message }
+}
 
 fn audit(who: &str, action: &str, target: &str) {
     tracing::info!(target: "rynas::audit", "syncthing {action} {target} by {who}");
@@ -99,6 +103,13 @@ fn real_in(root: &Path, p: &str) -> PathBuf {
 
 fn real(a: &AppsSvc, p: &str) -> PathBuf {
     real_in(&a.docker.root, p)
+}
+
+/// The installed stacks on disk, read off the runtime thread: the stacks folder's disks may
+/// sleep, and waking them must not stall the daemon.
+async fn on_disk(a: &Arc<AppsSvc>) -> Result<Vec<crate::apps::OnDisk>, String> {
+    let a = a.clone();
+    blocking(move || Ok(a.on_disk())).await
 }
 
 fn version_lt(v: &rynas_apps::Version, s: &str) -> bool {
@@ -221,13 +232,16 @@ fn app_sources(a: &AppsSvc) -> Vec<Resolved> {
         .collect()
 }
 
-/// Other containers running Syncthing (the catalogue app's own excluded).
-async fn container_sources(a: &AppsSvc) -> Vec<Resolved> {
+/// Other containers running Syncthing (the catalogue app's own excluded: found by their
+/// compose working directory, so that another tool's project with the app's stack name is
+/// still a source).
+async fn container_sources(a: &Arc<AppsSvc>) -> Vec<Resolved> {
     let Ok(cs) = a.docker.containers().await else { return Vec::new() };
-    let ours: BTreeSet<String> = a.on_disk().into_iter().filter(|d| d.meta.app == APP_ID).map(|d| d.stack).collect();
+    let ours: BTreeSet<String> = on_disk(a).await.unwrap_or_default().into_iter().filter(|d| d.meta.app == APP_ID).map(|d| d.stack).collect();
+    let layout = a.docker.layout();
     let mut out = Vec::new();
     for c in cs {
-        if c.c.stack.as_ref().is_some_and(|s| ours.contains(s)) {
+        if rynas_docker::model::rynas_stack(&c, layout.as_ref()).is_some_and(|s| ours.contains(s)) {
             continue;
         }
         let Ok(js) = a.docker.inspect_json(&c.c.id).await else { continue };
@@ -469,21 +483,39 @@ fn plan_sync(a: &AppsSvc, req: &SyncthingAdoptPreviewRequest, containers: Vec<Re
         && let Some(d) = installed
         && version_lt(&d.meta.version, SHARE_SET_VERSION)
     {
-        problems.push(format!("the installed app {} is the older layout: adopt it first, or update it", d.stack));
+        problems.push(problem(
+            AdoptProblemCode::OlderLayoutInstalled,
+            true,
+            &[("stack", &d.stack)],
+            format!("the installed app {} is the older layout: adopt it first, or update it", d.stack),
+        ));
+    }
+    if let (Some(c), Some(d)) = (&r.compose, installed)
+        && c.project == d.stack
+    {
+        problems.push(project_clash(&d.stack));
     }
     let Some(home) = r.home.clone() else {
-        problems.push("no Syncthing home folder found for this source".into());
+        problems.push(problem(AdoptProblemCode::NoHome, true, &[], "no Syncthing home folder found for this source".into()));
         p.problems = problems;
         return Ok(Planned { preview: p, resolved: Some(r), config_xml: None });
     };
     if src.kind == AdoptSourceKind::Path {
-        problems.push(format!(
-            "{INFO}rynas cannot stop the instance this home comes from: it must be stopped for good, and never started again, before the adoption"
+        problems.push(problem(
+            AdoptProblemCode::CopiedHomeSource,
+            false,
+            &[],
+            "rynas cannot stop the instance this home comes from: it must be stopped for good, and never started again, before the adoption".into(),
         ));
         let accs = accounts(a);
         for pr in processes(a) {
             if homes_of(&pr, &accs).iter().any(|h| h.trim_end_matches('/') == home) {
-                problems.push(format!("a Syncthing process (pid {}) runs with this home: stop it for good first", pr.pid));
+                problems.push(problem(
+                    AdoptProblemCode::ProcessUsesHome,
+                    true,
+                    &[("pid", &pr.pid)],
+                    format!("a Syncthing process (pid {}) runs with this home: stop it for good first", pr.pid),
+                ));
             }
         }
     }
@@ -505,32 +537,43 @@ fn plan_sync(a: &AppsSvc, req: &SyncthingAdoptPreviewRequest, containers: Vec<Re
     };
     if ["/tmp", "/var/tmp"].iter().any(|t| home == *t || home.starts_with(&format!("{t}/"))) {
         // rynasd runs with a private /tmp: what other processes keep there is not visible
-        problems.push(format!("the home {home} is in a temporary folder rynas cannot read: move it elsewhere first"));
+        problems.push(problem(
+            AdoptProblemCode::TemporaryHome,
+            true,
+            &[("home", &home)],
+            format!("the home {home} is in a temporary folder rynas cannot read: move it elsewhere first"),
+        ));
     }
     if !p.files.cert || !p.files.key {
-        problems.push("cert.pem or key.pem is missing, or a link out of the home: the devices would see a new device id".into());
+        problems.push(problem(
+            AdoptProblemCode::IdentityMissing,
+            true,
+            &[],
+            "cert.pem or key.pem is missing, or a link out of the home: the devices would see a new device id".into(),
+        ));
     }
     if p.files.database == AdoptDatabase::V1 {
-        problems.push(format!("{INFO}a Syncthing 1 database: it is migrated on the first start, which can take long"));
+        problems.push(problem(AdoptProblemCode::DatabaseV1, false, &[], "a Syncthing 1 database: it is migrated on the first start, which can take long".into()));
     }
     if p.files.database == AdoptDatabase::None {
-        problems.push(format!("{INFO}no database: every folder is scanned again"));
+        problems.push(problem(AdoptProblemCode::NoDatabase, false, &[], "no database: every folder is scanned again".into()));
     }
     let xml = std::fs::read_to_string(hp.join("config.xml")).ok();
     let cfg: StConfig = match xml.as_deref().map(config::parse_config) {
         Some(Ok(c)) => c,
         Some(Err(e)) => {
-            problems.push(e);
+            problems.push(problem(AdoptProblemCode::ConfigInvalid, true, &[("error", &e)], e.clone()));
             StConfig::default()
         }
         None => {
-            problems.push("config.xml is missing or unreadable".into());
+            problems.push(problem(AdoptProblemCode::ConfigMissing, true, &[], "config.xml is missing or unreadable".into()));
             StConfig::default()
         }
     };
     let dup = config::duplicate_ids(&cfg);
     if !dup.is_empty() {
-        problems.push(format!("config.xml names these folder ids twice: {}", dup.join(", ")));
+        let ids = dup.join(", ");
+        problems.push(problem(AdoptProblemCode::DuplicateFolderIds, true, &[("ids", &ids)], format!("config.xml names these folder ids twice: {ids}")));
     }
     p.gui_address = cfg.gui_address.clone();
     // shown from these fields (the interface translates them), not as problem lines
@@ -610,12 +653,12 @@ fn plan_sync(a: &AppsSvc, req: &SyncthingAdoptPreviewRequest, containers: Vec<Re
     p.run_as = run_as;
     problems.extend(run_as_problems);
     if r.candidate.running {
-        problems.push(format!("{INFO}the source runs now: the adoption stops it first (stop_source)"));
+        problems.push(problem(AdoptProblemCode::SourceRuns, false, &[], "the source runs now: the adoption stops it first (stop_source)".into()));
     }
     if r.candidate.running && r.unit.is_none() && src.kind == AdoptSourceKind::Service {
-        problems.push("the source runs without a systemd unit: stop it by hand first".into());
+        problems.push(problem(AdoptProblemCode::NoUnit, true, &[], "the source runs without a systemd unit: stop it by hand first".into()));
     }
-    p.ok = p.files.config && p.files.cert && p.files.key && !problems.iter().any(|m| !m.starts_with(INFO));
+    p.ok = p.files.config && p.files.cert && p.files.key && !problems.iter().any(|m| m.blocking);
     p.problems = problems;
     Ok(Planned { preview: p, resolved: Some(r), config_xml: xml })
 }
@@ -640,14 +683,24 @@ fn propose_run_as(
     owners: Option<&AdoptOwners>,
     installed: Option<(&str, Option<&str>)>,
     passwd: &str,
-) -> (Option<String>, Vec<String>) {
+) -> (Option<String>, Vec<AdoptProblem>) {
     let mut problems = Vec::new();
     let asked = asked.filter(|u| !u.is_empty());
     if kind == AdoptSourceKind::App {
         if app_user(asked).is_some() {
-            problems.push("the older layout is updated in place and keeps the apps' account: run_as is not supported there".into());
+            problems.push(problem(
+                AdoptProblemCode::RunAsOlderLayout,
+                true,
+                &[],
+                "the older layout is updated in place and keeps the apps' account: run_as is not supported there".into(),
+            ));
         } else {
-            problems.push(format!("{INFO}the older layout keeps running as the apps' account; to run it as a NAS user, uninstall it and install again"));
+            problems.push(problem(
+                AdoptProblemCode::OlderLayoutAppsAccount,
+                false,
+                &[],
+                "the older layout keeps running as the apps' account; to run it as a NAS user, uninstall it and install again".into(),
+            ));
         }
         return (Some(RUN_AS_APPS.into()), problems);
     }
@@ -655,7 +708,7 @@ fn propose_run_as(
         (Some(u), _, _) if u == RUN_AS_APPS => Some(RUN_AS_APPS.to_string()),
         (Some(u), _, _) => {
             if let Err(e) = crate::apps::nas_user_ids(passwd, u) {
-                problems.push(format!("run_as: {e}"));
+                problems.push(problem(AdoptProblemCode::RunAsInvalid, true, &[("user", u), ("error", &e)], format!("run_as: {e}")));
             }
             Some(u.to_string())
         }
@@ -664,30 +717,57 @@ fn propose_run_as(
         (None, None, Some(o)) => match &o.user {
             Some(u) => Some(u.clone()),
             None => {
-                problems.push(format!(
-                    "the synchronized files belong to uid {}, which is no NAS user: give a NAS user that uid (Users & Groups, ownership remap) or choose run_as",
-                    o.uid
+                problems.push(problem(
+                    AdoptProblemCode::UidNotNasUser,
+                    true,
+                    &[("uid", &o.uid.to_string())],
+                    format!(
+                        "the synchronized files belong to uid {}, which is no NAS user: give a NAS user that uid (Users & Groups, ownership remap) or choose run_as",
+                        o.uid
+                    ),
                 ));
                 None
             }
         },
         (None, None, None) => {
-            problems.push(format!("{INFO}no synchronized folder on this NAS yet: the app runs as the apps' account unless run_as names a NAS user"));
+            problems.push(problem(
+                AdoptProblemCode::NoFoldersYet,
+                false,
+                &[],
+                "no synchronized folder on this NAS yet: the app runs as the apps' account unless run_as names a NAS user".into(),
+            ));
             Some(RUN_AS_APPS.into())
         }
     };
     if let Some((stack, current)) = installed
         && current != app_user(run_as.as_deref())
     {
-        problems.push(format!(
-            "the installed app {stack} runs as {}: changing the user is not supported, uninstall it and install again",
-            current.unwrap_or("the apps' account")
+        let mut fields = vec![("stack", stack)];
+        fields.extend(current.map(|u| ("user", u)));
+        problems.push(problem(
+            AdoptProblemCode::InstalledUserDiffers,
+            true,
+            &fields,
+            format!(
+                "the installed app {stack} runs as {}: changing the user is not supported, uninstall it and install again",
+                current.unwrap_or("the apps' account")
+            ),
         ));
     }
     if let (Some(o), Some(u)) = (owners, app_user(run_as.as_deref()))
         && o.user.as_deref() != Some(u)
     {
-        problems.push(format!("{INFO}most synchronized files belong to {}, not to {u}", o.user.clone().unwrap_or_else(|| format!("uid {}", o.uid))));
+        let uid = o.uid.to_string();
+        let owner = match &o.user {
+            Some(name) => ("owner", name.as_str()),
+            None => ("uid", uid.as_str()),
+        };
+        problems.push(problem(
+            AdoptProblemCode::OwnerDiffers,
+            false,
+            &[owner, ("user", u)],
+            format!("most synchronized files belong to {}, not to {u}", o.user.clone().unwrap_or_else(|| format!("uid {}", o.uid))),
+        ));
     }
     (run_as, problems)
 }
@@ -706,7 +786,7 @@ async fn preview_post(State(st): State<AppsState>, hd: HeaderMap, body: axum::bo
 /// The source of a plan, when it may be adopted with this request.
 fn check_ready(p: &Planned, req: &SyncthingAdoptRequest) -> Result<Resolved, String> {
     if !p.preview.ok {
-        return Err(p.preview.problems.iter().find(|m| !m.starts_with(INFO)).cloned().unwrap_or_else(|| "the source cannot be adopted".into()));
+        return Err(p.preview.problems.iter().find(|m| m.blocking).map(|m| m.message.clone()).unwrap_or_else(|| "the source cannot be adopted".into()));
     }
     let r = p.resolved.clone().ok_or("no source")?;
     if r.candidate.running && !req.stop_source {
@@ -722,20 +802,39 @@ fn check_ready(p: &Planned, req: &SyncthingAdoptRequest) -> Result<Resolved, Str
     Ok(r)
 }
 
+/// The preview line of a stack named like the source's compose project.
+fn project_clash(stack: &str) -> AdoptProblem {
+    problem(
+        AdoptProblemCode::StackIsSourceProject,
+        true,
+        &[("stack", stack)],
+        format!(
+            "the app's stack {stack} has the name of the source's compose project: compose would take that project's containers for the app's own; adopt into a stack with another name"
+        ),
+    )
+}
+
 /// The stack an adoption lands in: the older layout's own, the installed 2.x app, or a new
-/// one.
-fn target_stack(req: &SyncthingAdoptRequest, p: &SyncthingAdoptPreview) -> String {
-    match (&req.source.kind, &p.installed) {
-        (AdoptSourceKind::App, _) => req.source.id.clone().unwrap_or_default(),
-        (_, Some(s)) => s.clone(),
-        (_, None) => req.stack.clone().unwrap_or_else(|| APP_ID.to_string()),
+/// one. A new stack never takes the name of the source's compose project (compose would
+/// take a container that project's tool recreates for the app's own): the default
+/// `syncthing` becomes `syncthing-2`, `syncthing-3`…, a name asked for is refused.
+fn target_stack(req: &SyncthingAdoptRequest, p: &SyncthingAdoptPreview) -> Result<String, AdoptProblem> {
+    let project = p.compose.as_ref().map(|c| c.project.as_str());
+    match (&req.source.kind, &p.installed, &req.stack) {
+        (AdoptSourceKind::App, _, _) => Ok(req.source.id.clone().unwrap_or_default()),
+        (_, Some(s), _) | (_, None, Some(s)) if project == Some(s.as_str()) => Err(project_clash(s)),
+        (_, Some(s), _) | (_, None, Some(s)) => Ok(s.clone()),
+        (_, None, None) => Ok((1..)
+            .map(|n| if n == 1 { APP_ID.to_string() } else { format!("{APP_ID}-{n}") })
+            .find(|s| project != Some(s.as_str()))
+            .unwrap_or_else(|| APP_ID.to_string())),
     }
 }
 
 /// Installed stacks of the entry other than `stack` (an adoption refuses them: one device id
 /// must run in one place).
-fn other_stacks(a: &AppsSvc, stack: &str) -> Vec<String> {
-    a.on_disk().into_iter().filter(|d| d.meta.app == APP_ID && d.stack != stack).map(|d| d.stack).collect()
+async fn other_stacks(a: &Arc<AppsSvc>, stack: &str) -> Result<Vec<String>, String> {
+    Ok(on_disk(a).await?.into_iter().filter(|d| d.meta.app == APP_ID && d.stack != stack).map(|d| d.stack).collect())
 }
 
 fn preview_request(req: &SyncthingAdoptRequest) -> SyncthingAdoptPreviewRequest {
@@ -757,11 +856,11 @@ async fn adopt_post(State(st): State<AppsState>, hd: HeaderMap, body: Result<Jso
             conflict(e)
         }
     })?;
-    let stack = target_stack(&req, &planned.preview);
+    let stack = target_stack(&req, &planned.preview).map_err(|e| if req.stack.is_some() { Error::invalid("stack", e.message) } else { conflict(e.message) })?;
     if !rynas_apps::render::valid_stack_name(&stack) {
         return Err(Error::invalid("stack", format!("`{stack}` is not a valid stack name")));
     }
-    let others = other_stacks(&a, &stack);
+    let others = other_stacks(&a, &stack).await.map_err(Error::internal)?;
     if !others.is_empty() {
         return Err(conflict(format!("other Syncthing stacks are installed ({}): one device id must run in one place", others.join(", "))));
     }
@@ -900,8 +999,8 @@ fn api_of_env(env_text: &str) -> Result<(String, String), String> {
     Ok((format!("http://127.0.0.1:{port}"), key))
 }
 
-fn api_of(a: &AppsSvc, stack: &str) -> Result<(String, String), String> {
-    let d = a.on_disk().into_iter().find(|d| d.stack == stack).ok_or_else(|| format!("no stack {stack}"))?;
+async fn api_of(a: &Arc<AppsSvc>, stack: &str) -> Result<(String, String), String> {
+    let d = on_disk(a).await?.into_iter().find(|d| d.stack == stack).ok_or_else(|| format!("no stack {stack}"))?;
     api_of_env(&d.env)
 }
 
@@ -971,12 +1070,12 @@ impl Rest {
 }
 
 /// Rescans every mapped folder the adoption leaves running.
-async fn rescan(a: &AppsSvc, ctx: &TaskCtx, stack: &str, folders: &[AdoptFolder]) {
+async fn rescan(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str, folders: &[AdoptFolder]) {
     if a.docker.dry {
         ctx.log("rescanning the folders (dry system: not done)");
         return;
     }
-    let rest = match api_of(a, stack).and_then(Rest::new) {
+    let rest = match api_of(a, stack).await.and_then(Rest::new) {
         Ok(r) => r,
         Err(e) => return ctx.log(&format!("warning: no rescan: {e}")),
     };
@@ -1002,25 +1101,31 @@ fn write_stignore(root: &Path, host: &str, text: &str) -> std::io::Result<()> {
 }
 
 /// Writes the `.stignore` proposals of mapped folders whose marker is verified. Returns the
-/// files written with their previous text, for [`restore_stignore`].
-fn apply_stignore(a: &AppsSvc, ctx: &TaskCtx, folders: &[AdoptFolder]) -> Vec<(String, String)> {
+/// files written with their previous text, for [`restore_stignore`]. Blocking.
+fn apply_stignore(root: &Path, dry: bool, log: &dyn Fn(&str), folders: &[AdoptFolder]) -> Vec<(String, String)> {
     let mut written = Vec::new();
     for f in folders.iter().filter(|f| f.new_path.is_some() && f.marker == MarkerState::Verified) {
         let (Some(host), Some(s)) = (&f.host_path, &f.stignore) else { continue };
         let kept = if s.kept.is_empty() { String::new() } else { format!(", kept because the folder holds such folders: {}", s.kept.join(" ")) };
-        if a.docker.dry {
-            ctx.log(&format!("{host}/.stignore: {} line(s) out, {} in{kept} (dry system: not written)", s.removed.len(), s.added.len()));
+        if dry {
+            log(&format!("{host}/.stignore: {} line(s) out, {} in{kept} (dry system: not written)", s.removed.len(), s.added.len()));
             continue;
         }
-        match write_stignore(&a.docker.root, host, &s.after) {
+        match write_stignore(root, host, &s.after) {
             Ok(()) => {
-                ctx.log(&format!("{host}/.stignore: {} line(s) out, {} in{kept}", s.removed.len(), s.added.len()));
+                log(&format!("{host}/.stignore: {} line(s) out, {} in{kept}", s.removed.len(), s.added.len()));
                 written.push((host.clone(), s.before.clone()));
             }
-            Err(e) => ctx.log(&format!("warning: {host}/.stignore not written: {e}")),
+            Err(e) => log(&format!("warning: {host}/.stignore not written: {e}")),
         }
     }
     written
+}
+
+/// [`apply_stignore`] off the runtime thread.
+async fn apply_stignore_async(a: &AppsSvc, ctx: &TaskCtx, folders: &[AdoptFolder]) -> Vec<(String, String)> {
+    let (root, dry, log, folders) = (a.docker.root.clone(), a.docker.dry, ctx.clone(), folders.to_vec());
+    blocking(move || Ok(apply_stignore(&root, dry, &|m| log.log(m), &folders))).await.unwrap_or_default()
 }
 
 /// Puts the `.stignore` files an adoption wrote back as they were (the adoption failed).
@@ -1033,23 +1138,72 @@ fn restore_stignore(root: &Path, log: &dyn Fn(&str), written: &[(String, String)
     }
 }
 
-fn copy_tree(src: &Path, dst: &Path, owner: (u32, u32)) -> Result<u64, String> {
-    let m = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    if m.is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-        let mut n = 0;
-        for e in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?.flatten() {
-            n += copy_tree(&e.path(), &dst.join(e.file_name()), owner)?;
+/// Copies the open regular file `from` to the new file `to` (its mode, then `owner`).
+fn copy_file(mut from: std::fs::File, to: &Path, owner: (u32, u32)) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mode = from.metadata().map_err(|e| format!("{}: {e}", to.display()))?.mode() & 0o777;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(to)
+        .map_err(|e| format!("{}: {e}", to.display()))?;
+    std::io::copy(&mut from, &mut out).map_err(|e| format!("→ {}: {e}", to.display()))?;
+    std::os::unix::fs::fchown(&out, Some(owner.0), Some(owner.1)).map_err(|e| format!("chown {}: {e}", to.display()))
+}
+
+/// Copies the entry `name` of the open folder `parent` (in a home another user may own) to
+/// `dst`, never following a link: every folder and file is opened through its parent's
+/// descriptor with `O_NOFOLLOW` and checked on the open descriptor, so an entry swapped for
+/// a link while the copy runs is never read through it. Links and special files stay
+/// behind. Returns the files copied.
+fn copy_tree(parent: &std::fs::File, name: &str, dst: &Path, owner: (u32, u32)) -> Result<u64, String> {
+    use rynas_docker::safefs;
+    let link = |e: &std::io::Error| e.raw_os_error() == Some(libc::ELOOP);
+    match safefs::open_dir_at(parent, name) {
+        Ok(dir) => {
+            std::fs::create_dir(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+            let mut n = 0;
+            for entry in safefs::list_at(&dir).map_err(|e| format!("{}: {e}", dst.display()))? {
+                n += copy_tree(&dir, &entry, &dst.join(&entry), owner)?;
+            }
+            std::os::unix::fs::chown(dst, Some(owner.0), Some(owner.1)).map_err(|e| format!("chown {}: {e}", dst.display()))?;
+            Ok(n)
         }
-        std::os::unix::fs::chown(dst, Some(owner.0), Some(owner.1)).map_err(|e| format!("chown {}: {e}", dst.display()))?;
-        Ok(n)
-    } else if m.is_file() {
-        std::fs::copy(src, dst).map_err(|e| format!("{} → {}: {e}", src.display(), dst.display()))?;
-        std::os::unix::fs::chown(dst, Some(owner.0), Some(owner.1)).map_err(|e| format!("chown {}: {e}", dst.display()))?;
-        Ok(1)
-    } else {
-        // links and special files stay behind
-        Ok(0)
+        Err(e) if link(&e) => Ok(0),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => match safefs::open_file_at(parent, name) {
+            Ok(f) => copy_file(f, dst, owner).map(|()| 1),
+            // a link, or not a regular file
+            Err(e) if link(&e) || e.kind() == std::io::ErrorKind::InvalidInput => Ok(0),
+            Err(e) => Err(format!("{}: {e}", dst.display())),
+        },
+        Err(e) => Err(format!("{}: {e}", dst.display())),
+    }
+}
+
+/// Opens the file `name` of the home `home` (canonical) for reading without following a
+/// link out of it: the file itself, or the file a link inside the home points to (as
+/// [`config::home_file`] accepts), opened along its target one component at a time with
+/// `O_NOFOLLOW`.
+fn open_home_file(home: &Path, name: &str) -> std::io::Result<std::fs::File> {
+    use rynas_docker::safefs;
+    let dir = safefs::open_start(home)?;
+    match safefs::open_file_at(&dir, name) {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            let target = std::fs::canonicalize(home.join(name))?;
+            let rel = target
+                .strip_prefix(home)
+                .ok()
+                .and_then(Path::to_str)
+                .filter(|r| !r.is_empty())
+                .ok_or_else(|| std::io::Error::other("a link out of the home"))?;
+            match rel.rsplit_once('/') {
+                Some((folder, file)) => safefs::open_file_at(&safefs::open_dir(home, folder)?, file),
+                None => safefs::open_file_at(&dir, rel),
+            }
+        }
+        r => r,
     }
 }
 
@@ -1098,19 +1252,21 @@ fn copy_home(root: &Path, dry: bool, log: &dyn Fn(&str), home: &str, dest: &str,
         std::fs::create_dir_all(&dst).map_err(|e| format!("{dest}: {e}"))?;
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{dest}: {e}"))?;
         let mut n = 0;
-        for (name, from) in &files {
+        // read through descriptors, never following a link: the home may belong to a user
+        // who could swap a file for a link while root copies it
+        for (name, _) in &files {
             let to = dst.join(name);
-            std::fs::copy(from, &to).map_err(|e| format!("{home}/{name}: {e}"))?;
-            std::os::unix::fs::chown(&to, Some(owner.0), Some(owner.1)).map_err(|e| format!("chown {name}: {e}"))?;
+            let from = open_home_file(&src, name).map_err(|e| format!("{home}/{name}: {e}"))?;
+            copy_file(from, &to, owner).map_err(|e| format!("{home}/{name}: {e}"))?;
             if name.ends_with("key.pem") {
                 std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{name}: {e}"))?;
             }
             n += 1;
         }
+        let home_dir = rynas_docker::safefs::open_start(&src).map_err(|e| format!("{home}: {e}"))?;
         for db in [DB_V2, DB_V1] {
-            let s = src.join(db);
-            if s.exists() {
-                n += copy_tree(&s, &dst.join(db), owner)?;
+            if rynas_docker::safefs::mode_at(&home_dir, db).is_some() {
+                n += copy_tree(&home_dir, db, &dst.join(db), owner)?;
             }
         }
         let cfg = dst.join("config.xml");
@@ -1192,9 +1348,14 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
     // checked again in the task: the world may have changed since the request
     let planned = plan(a, &preview_request(&req)).await.map_err(|e| e.2)?;
     let r = check_ready(&planned, &req)?;
-    let others = other_stacks(a, stack);
+    let others = other_stacks(a, stack).await?;
     if !others.is_empty() {
         return Err(format!("other Syncthing stacks are installed: {}", others.join(", ")));
+    }
+    if let Some(c) = &r.compose
+        && c.project == stack
+    {
+        return Err(project_clash(stack).message);
     }
     let p = planned.preview;
     ctx.log(&format!(
@@ -1220,8 +1381,8 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
     }
     let home = r.home.clone().ok_or("no home")?;
     let layout = a.docker.layout().ok_or("Docker has no volume")?;
-    let choices: Vec<ShareSetChoice> = p.shares.iter().map(|s| ShareSetChoice { share: s.clone(), follow: None }).collect();
-    let target = match a.on_disk().into_iter().find(|d| d.stack == stack) {
+    let choices: Vec<ShareSetChoice> = p.shares.iter().map(|s| ShareSetChoice { share: s.clone(), ..Default::default() }).collect();
+    let target = match on_disk(a).await?.into_iter().find(|d| d.stack == stack) {
         Some(d) => {
             let (owner, dest) = owner_and_home(&layout, stack, &d.env);
             let env = rynas_apps::render::parse_env(&d.env);
@@ -1230,7 +1391,7 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
                 v => rynas_apps::render::decode_share_set(v).map_err(|e| format!("the installed share set: {e}"))?,
             };
             let fresh: Vec<ShareSetChoice> = choices.into_iter().filter(|c| !existing.iter().any(|i| i.name == c.share)).collect();
-            let new = crate::apps::resolve_share_set(&a.applied_shares(), &fresh)?;
+            let new = crate::apps::resolve_share_set(&a.applied_shares(), &[], &fresh)?;
             let job = a.prepare_share_set(stack, merge_share_items(existing, new)).await.map_err(|e| e.2)?;
             Target::Existing { job: Box::new(job), owner, dest }
         }
@@ -1248,9 +1409,15 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
     let dest = match &target {
         Target::Existing { dest, .. } | Target::New { dest, .. } => dest.clone(),
     };
-    if let Some(e) = copy_conflict(&a.docker.root, &home, &dest) {
-        return Err(e);
-    }
+    let (root, h2, d2, sdir) = (a.docker.root.clone(), home.clone(), dest.clone(), layout.stack(stack));
+    // a new stack's folder must not exist yet: only a folder this adoption made is ever
+    // removed by its rollback
+    let fresh_dir = blocking(move || match copy_conflict(&root, &h2, &d2) {
+        Some(e) => Err(e),
+        None => Ok(std::fs::symlink_metadata(real_in(&root, &sdir)).is_err()),
+    })
+    .await?;
+    let new_stack = matches!(target, Target::New { .. });
     ctx.progress(10);
 
     // the old instance off for good, then the files
@@ -1260,10 +1427,24 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
         restore_source(a, ctx, &undo).await;
         return Err(e);
     }
-    let written = if req.apply_stignore { apply_stignore(a, ctx, &p.folders) } else { Vec::new() };
+    let written = if req.apply_stignore { apply_stignore_async(a, ctx, &p.folders).await } else { Vec::new() };
     let mut copied: Option<Option<String>> = None;
-    if let Err(e) = place(a, ctx, who, stack, &layout, target, &home, &new_xml, &mut copied).await {
+    if let Err(mut e) = place(a, ctx, who, stack, &layout, target, &home, &new_xml, &mut copied).await {
         ctx.log(&format!("adoption failed ({e}): rolling back"));
+        if new_stack && fresh_dir {
+            // the stack this adoption installed goes again (its folder, the copied home in
+            // it, the share permission entries it added), once it surely does not run: a
+            // leftover would start later with a new device id next to the old instance
+            if let Err(why) = discard_new_stack(a, ctx, who, stack, &layout, copied.is_some()).await {
+                ctx.log(&format!(
+                    "rollback stopped: {why}. The old instance stays off; remove the stack {stack} in Apps, then turn the old instance on again if needed"
+                ));
+                return Err(format!("{e}; the new stack {stack} could not be removed ({why}): the old instance stays off"));
+            }
+            copied = None;
+        } else if new_stack {
+            e = format!("{e}; the stack {stack} stays: remove it in Apps");
+        }
         if let Some(aside) = copied {
             // the adopted home may only go, and the old instance come back, once the app is
             // surely stopped: two instances with one device id must never run
@@ -1314,13 +1495,33 @@ fn rollback_allowed(stop: &Result<(), String>, running: &Result<bool, String>) -
     }
 }
 
+/// The rollback of an adoption into a new stack: the stack it installed goes (its folder
+/// with the copied home, the folders and share permission entries it added, its route).
+/// When the app may have started (`started`: the home was copied, `up` may have run), only
+/// once it is surely stopped.
+async fn discard_new_stack(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, layout: &Layout, started: bool) -> Result<(), String> {
+    let (root, dir) = (a.docker.root.clone(), layout.stack(stack));
+    if !blocking(move || Ok(std::fs::symlink_metadata(real_in(&root, &dir)).is_ok())).await? {
+        // the install stopped before it made the stack's folder
+        return Ok(());
+    }
+    if started {
+        let stop = compose_run(&a.docker, ctx, stack, layout, ComposeAction::Stop).await;
+        let running = stack_running(a, stack).await;
+        rollback_allowed(&stop, &running)?;
+    }
+    ctx.log(&format!("removing the stack {stack} the adoption installed"));
+    crate::apps::discard_install(a, ctx, who, stack, layout).await
+}
+
 /// A container of the stack runs.
 async fn stack_running(a: &AppsSvc, stack: &str) -> Result<bool, String> {
     if a.docker.dry {
         return Ok(false);
     }
     let cs = a.docker.containers().await.map_err(|e| e.2)?;
-    Ok(cs.iter().any(|c| c.c.stack.as_deref() == Some(stack) && c.c.state == ContainerState::Running))
+    let layout = a.docker.layout();
+    Ok(cs.iter().any(|c| rynas_docker::model::rynas_stack(c, layout.as_ref()) == Some(stack) && c.c.state == ContainerState::Running))
 }
 
 /// After a successful adoption: the old container goes (never its volumes), a compose
@@ -1389,7 +1590,7 @@ async fn place(
         }
         Target::New { job, dest } => {
             crate::apps::install_task(a, ctx, *job).await?;
-            let d = a.on_disk().into_iter().find(|d| d.stack == stack).ok_or("the installed stack is missing")?;
+            let d = on_disk(a).await?.into_iter().find(|d| d.stack == stack).ok_or("the installed stack is missing")?;
             let (owner, _) = owner_and_home(layout, stack, &d.env);
             *copied = Some(copy(owner, dest).await?);
             ctx.log("starting the app");
@@ -1404,7 +1605,7 @@ async fn place(
 /// folder from `/data/...` to `/shares/<share>/...` ([`move_data_folders`]).
 async fn adopt_app_layout(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str, p: &SyncthingAdoptPreview, stignore: bool) -> Result<(), String> {
     let (job, plan) = a.prepare_update_job(stack, &AppUpdateRequest::default()).await.map_err(|e| e.2)?;
-    let written = if stignore { apply_stignore(a, ctx, &p.folders) } else { Vec::new() };
+    let written = if stignore { apply_stignore_async(a, ctx, &p.folders).await } else { Vec::new() };
     ctx.log(&format!("updating {stack} from {} to {} (the share moves to /shares)", plan.from_version, plan.to_version));
     if let Err(e) = crate::apps::update_task(&a.docker, ctx, job).await {
         let (root, log) = (a.docker.root.clone(), ctx.clone());
@@ -1560,7 +1761,7 @@ udp   UNCONN 0      0               [::]:21027         [::]:*    users:((\"synct
     fn run_as_is_the_owner_of_the_files() {
         let passwd = "root:x:0:0::/root:/bin/sh\nann:x:1026:100::/home/ann:/bin/sh\nbob:x:1027:100::/home/bob:/bin/sh\n";
         let own = |uid| AdoptOwners { uid, gid: 100, others: 0, user: user_of_uid(passwd, uid) };
-        let blocking = |v: &[String]| v.iter().filter(|m| !m.starts_with(INFO)).count();
+        let blocking = |v: &[AdoptProblem]| v.iter().filter(|m| m.blocking).count();
         assert_eq!(own(1026).user.as_deref(), Some("ann"));
         assert_eq!(own(0).user, None, "root is no NAS user");
         // the owner of most files, or the request's choice
@@ -1571,7 +1772,10 @@ udp   UNCONN 0      0               [::]:21027         [::]:*    users:((\"synct
         // a uid without a NAS user: a problem with the remap hint
         let (r, pr) = propose_run_as(AdoptSourceKind::Service, None, Some(&own(2001)), None, passwd);
         assert_eq!(r, None);
-        assert!(pr.iter().any(|m| m.contains("uid 2001") && m.contains("ownership remap")), "{pr:?}");
+        assert!(
+            pr.iter().any(|m| m.code == AdoptProblemCode::UidNotNasUser && m.blocking && m.fields["uid"] == "2001" && m.message.contains("ownership remap")),
+            "{pr:?}"
+        );
         // a bad choice
         let (_, pr) = propose_run_as(AdoptSourceKind::Path, Some("root"), None, None, passwd);
         assert_eq!(blocking(&pr), 1);
@@ -1582,7 +1786,18 @@ udp   UNCONN 0      0               [::]:21027         [::]:*    users:((\"synct
         assert_eq!((r.as_deref(), blocking(&pr)), (Some("ann"), 0));
         // another choice than the installed user is refused
         let (_, pr) = propose_run_as(AdoptSourceKind::Container, Some("bob"), None, Some(("syncthing", Some("ann"))), passwd);
-        assert!(pr.iter().any(|m| m.contains("changing the user is not supported")), "{pr:?}");
+        assert!(
+            pr.iter().any(|m| m.code == AdoptProblemCode::InstalledUserDiffers && m.fields["stack"] == "syncthing" && m.fields["user"] == "ann"),
+            "{pr:?}"
+        );
+        // the apps' account is no field: the interface names it
+        let (_, pr) = propose_run_as(AdoptSourceKind::Container, Some("bob"), None, Some(("syncthing", None)), passwd);
+        assert!(pr.iter().any(|m| m.code == AdoptProblemCode::InstalledUserDiffers && !m.fields.contains_key("user")), "{pr:?}");
+        // a file owner other than the app's user: something to know, with the owner
+        let (_, pr) = propose_run_as(AdoptSourceKind::Path, Some("bob"), Some(&own(1026)), None, passwd);
+        let o = pr.iter().find(|m| m.code == AdoptProblemCode::OwnerDiffers).expect("owner line");
+        assert!(!o.blocking);
+        assert_eq!((o.fields["owner"].as_str(), o.fields["user"].as_str()), ("ann", "bob"));
         let (_, pr) = propose_run_as(AdoptSourceKind::Container, Some(RUN_AS_APPS), None, Some(("syncthing", Some("ann"))), passwd);
         assert_eq!(blocking(&pr), 1);
         // the apps' account chosen explicitly stays chosen
@@ -1605,6 +1820,82 @@ udp   UNCONN 0      0               [::]:21027         [::]:*    users:((\"synct
         assert!(rollback_allowed(&Err("compose stop failed".into()), &Ok(false)).unwrap_err().contains("stop failed"));
         assert!(rollback_allowed(&Ok(()), &Ok(true)).unwrap_err().contains("still runs"));
         assert!(rollback_allowed(&Ok(()), &Err("engine down".into())).unwrap_err().contains("unknown"));
+    }
+
+    #[test]
+    fn the_stack_never_takes_the_name_of_the_source_compose_project() {
+        let req = |stack: Option<&str>| SyncthingAdoptRequest {
+            source: AdoptSourceRef { kind: AdoptSourceKind::Container, id: Some("old".into()), path: None },
+            stack: stack.map(str::to_string),
+            ..Default::default()
+        };
+        let preview = |project: Option<&str>, installed: Option<&str>| SyncthingAdoptPreview {
+            compose: project.map(|p| AdoptCompose { project: p.into(), working_dir: Some("/data/compose/3".into()) }),
+            installed: installed.map(str::to_string),
+            ..Default::default()
+        };
+        // the default name, or the next free one when another tool's project has it
+        assert_eq!(target_stack(&req(None), &preview(None, None)), Ok("syncthing".into()));
+        assert_eq!(target_stack(&req(None), &preview(Some("old-st"), None)), Ok("syncthing".into()));
+        assert_eq!(target_stack(&req(None), &preview(Some("syncthing"), None)), Ok("syncthing-2".into()));
+        // a name asked for, or the installed app, with that name: refused
+        assert_eq!(target_stack(&req(Some("sync")), &preview(Some("syncthing"), None)), Ok("sync".into()));
+        let e = target_stack(&req(Some("sync")), &preview(Some("sync"), None)).unwrap_err();
+        assert_eq!((e.code, e.blocking, e.fields["stack"].as_str()), (AdoptProblemCode::StackIsSourceProject, true, "sync"));
+        assert!(target_stack(&req(None), &preview(Some("syncthing"), Some("syncthing"))).is_err());
+        assert_eq!(target_stack(&req(None), &preview(Some("old"), Some("syncthing"))), Ok("syncthing".into()));
+        // the older layout lands in its own stack
+        let app = SyncthingAdoptRequest { source: AdoptSourceRef { kind: AdoptSourceKind::App, id: Some("st".into()), path: None }, ..Default::default() };
+        assert_eq!(target_stack(&app, &preview(None, Some("st"))), Ok("st".into()));
+    }
+
+    #[test]
+    fn preview_lines_are_codes_with_fields() {
+        let p = problem(AdoptProblemCode::ProcessUsesHome, true, &[("pid", "812")], "a Syncthing process (pid 812) runs".into());
+        let js = serde_json::to_value(&p).unwrap();
+        assert_eq!(js["code"], "process_uses_home");
+        assert_eq!(js["fields"]["pid"], "812");
+        // a code from a newer server: known as unknown, its English kept
+        let newer: AdoptProblem = serde_json::from_value(serde_json::json!({"code": "something_new", "message": "x"})).unwrap();
+        assert_eq!((newer.code, newer.blocking, newer.message.as_str()), (AdoptProblemCode::Unknown, false, "x"));
+    }
+
+    #[test]
+    fn home_copy_never_follows_a_link_swapped_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let owner = me(root);
+        let home = root.join("old");
+        std::fs::create_dir_all(home.join("index-v2/sub")).unwrap();
+        std::fs::write(home.join("cert.pem"), "c").unwrap();
+        std::fs::write(home.join("key.pem"), "k").unwrap();
+        std::fs::write(home.join("index-v2/main.db"), "db").unwrap();
+        std::fs::write(home.join("index-v2/sub/wal"), "w").unwrap();
+        // a user's links to files and folders out of the home (/etc/shadow and the like)
+        std::fs::write(root.join("secret"), "s").unwrap();
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        std::fs::write(root.join("private/x"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), home.join("index-v2/shadow")).unwrap();
+        std::os::unix::fs::symlink(root.join("private"), home.join("index-v2/dir")).unwrap();
+        copy_home(root, false, &|_| {}, "/old", "/app/config", "<configuration/>", owner).unwrap();
+        let dst = root.join("app/config/index-v2");
+        assert_eq!(std::fs::read_to_string(dst.join("main.db")).unwrap(), "db");
+        assert_eq!(std::fs::read_to_string(dst.join("sub/wal")).unwrap(), "w");
+        assert!(std::fs::symlink_metadata(dst.join("shadow")).is_err(), "a link to a file stays behind");
+        assert!(std::fs::symlink_metadata(dst.join("dir")).is_err(), "a link to a folder stays behind");
+        // the database folder itself a link: not copied
+        let tmp2 = tempfile::tempdir().unwrap();
+        let root2 = tmp2.path();
+        std::fs::create_dir_all(root2.join("old")).unwrap();
+        std::fs::write(root2.join("old/cert.pem"), "c").unwrap();
+        std::fs::write(root2.join("old/key.pem"), "k").unwrap();
+        std::os::unix::fs::symlink(root2.join("private"), root2.join("old/index-v2")).unwrap();
+        std::fs::create_dir_all(root2.join("private")).unwrap();
+        copy_home(root2, false, &|_| {}, "/old", "/app/config", "<configuration/>", owner).unwrap();
+        assert!(std::fs::symlink_metadata(root2.join("app/config/index-v2")).is_err());
+        // a key file a link inside the home is read along its target
+        let f = open_home_file(&std::fs::canonicalize(&home).unwrap(), "cert.pem").unwrap();
+        assert!(f.metadata().unwrap().is_file());
     }
 
     #[test]

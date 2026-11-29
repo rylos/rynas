@@ -491,6 +491,11 @@ pub struct ShareSetChoice {
     pub share: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<bool>,
+    /// The item of the share set installed now named `share`, kept as it is (its folder,
+    /// path and `follow`, unless `follow` is given): an item that is no share, or a `./`
+    /// folder of the stack, stays mounted from where it is. Only in a share set change.
+    #[serde(default, skip_serializing_if = "not")]
+    pub keep: bool,
 }
 
 /// `PUT /api/v1/apps/installed/{stack}/share-set`: the whole new list (empty: none).

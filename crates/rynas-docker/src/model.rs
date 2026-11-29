@@ -212,6 +212,15 @@ pub fn classify(
     StackManager::Untracked
 }
 
+/// The rynas stack a container belongs to: its compose project, when the project's working
+/// directory is the rynas folder of that name ([`classify`]). A project of another tool
+/// with the same name is not one.
+pub fn rynas_stack<'a>(s: &'a Seen, layout: Option<&Layout>) -> Option<&'a str> {
+    let project = s.c.stack.as_deref()?;
+    (classify(project, s.working_dir.as_deref(), &s.config_files, layout) == StackManager::Rynas)
+        .then_some(project)
+}
+
 /// Stacks from the containers' compose labels plus the rynas folders on disk without
 /// containers. `folders`: stack folder names in the stacks folder; `subvolumes`: those that
 /// are btrfs subvolumes.
@@ -603,6 +612,20 @@ mod tests {
             classify("other", Some("/vol1/docker/stacks/immich"), &[], Some(&l)),
             StackManager::Untracked
         );
+    }
+
+    #[test]
+    fn rynas_stacks_by_working_directory() {
+        let l = Layout::of_label("vol1");
+        let s = seen();
+        assert_eq!(rynas_stack(&s[0], Some(&l)), Some("immich"));
+        assert_eq!(rynas_stack(&s[3], Some(&l)), None, "another tool's project");
+        assert_eq!(rynas_stack(&s[5], Some(&l)), None, "no project");
+        assert_eq!(rynas_stack(&s[0], None), None, "no volume chosen");
+        // a project of another tool with the name of a rynas stack is not that stack
+        let mut twin = s[3].clone();
+        twin.c.stack = Some("immich".into());
+        assert_eq!(rynas_stack(&twin, Some(&l)), None);
     }
 
     #[test]

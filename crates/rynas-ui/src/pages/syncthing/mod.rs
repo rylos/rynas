@@ -17,7 +17,7 @@ mod shares;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::apps::{InstalledApp, InstalledAppDetail, PlannedShareGrant, ShareGrantAction};
-use rynas_api_types::syncthing::{MAX_UNSEEN_DAYS, SyncthingDevice, SyncthingFolder, SyncthingSettings, SyncthingState};
+use rynas_api_types::syncthing::{MAX_UNSEEN_DAYS, SyncthingDevice, SyncthingFolder, SyncthingSettings, SyncthingState, SyncthingUnreachable};
 
 use crate::api;
 use crate::form::{SaveBar, form_error, number_field, save_bar_with, switch};
@@ -241,9 +241,11 @@ fn app_card(s: &SyncthingState) -> AnyView {
         (true, false) => Some(ui::note(
             Tone::Err,
             icons::TRIANGLE_ALERT,
-            ui::text(match &s.error {
-                Some(e) => tf("stg.unreachable_why", &[("error", e)]),
-                None => t("stg.unreachable_text").to_string(),
+            ui::text(match (s.unreachable, &s.error) {
+                (Some(SyncthingUnreachable::Settings), Some(e)) => tf("stg.unreachable_settings", &[("error", e)]),
+                (Some(SyncthingUnreachable::NotAnswered), _) => t("stg.unreachable_not_yet").to_string(),
+                (_, Some(e)) => tf("stg.unreachable_why", &[("error", e)]),
+                (_, None) => t("stg.unreachable_text").to_string(),
             }),
         )),
         _ => None,

@@ -11,6 +11,8 @@
 //! Never in these types: the API key, the GUI password, the keys; device ids only as their
 //! first 7 characters.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 fn not(b: &bool) -> bool {
@@ -253,8 +255,77 @@ pub struct SyncthingAdoptPreview {
     /// The adoption can run (the files are there and nothing blocks it; a running source
     /// still needs `stop_source`).
     pub ok: bool,
-    /// Why not, or what to know (English).
-    pub problems: Vec<String>,
+    /// Why not (`blocking`), or what to know.
+    pub problems: Vec<AdoptProblem>,
+}
+
+/// What a preview found about the source: [`AdoptProblem::code`] says what, the interface
+/// translates it with [`AdoptProblem::fields`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptProblemCode {
+    /// The installed app (`stack`) is the older layout: adopt it first, or update it.
+    OlderLayoutInstalled,
+    /// No Syncthing home folder found for this source.
+    NoHome,
+    /// (info) rynas cannot stop the instance a copied home comes from.
+    CopiedHomeSource,
+    /// A Syncthing process (`pid`) runs with this home.
+    ProcessUsesHome,
+    /// The home (`home`) is in a temporary folder rynas cannot read.
+    TemporaryHome,
+    /// cert.pem or key.pem is missing, or a link out of the home.
+    IdentityMissing,
+    /// (info) A Syncthing 1 database, migrated on the first start.
+    DatabaseV1,
+    /// (info) No database: every folder is scanned again.
+    NoDatabase,
+    /// config.xml cannot be read as a Syncthing configuration (`error`).
+    ConfigInvalid,
+    /// config.xml is missing or unreadable.
+    ConfigMissing,
+    /// config.xml names folder ids twice (`ids`, comma-separated).
+    DuplicateFolderIds,
+    /// The older layout is updated in place: `run_as` is not supported there.
+    RunAsOlderLayout,
+    /// (info) The older layout keeps running as the apps' account.
+    OlderLayoutAppsAccount,
+    /// `run_as` names no usable NAS user (`user`, `error`).
+    RunAsInvalid,
+    /// The synchronized files belong to `uid`, which is no NAS user.
+    UidNotNasUser,
+    /// (info) No synchronized folder on this NAS yet: the app runs as the apps' account.
+    NoFoldersYet,
+    /// The installed app (`stack`) runs as another user (`user`; none: the apps' account).
+    InstalledUserDiffers,
+    /// (info) Most synchronized files belong to another owner (`owner` user, else `uid`)
+    /// than the app's user (`user`).
+    OwnerDiffers,
+    /// (info) The source runs now: the adoption stops it first.
+    SourceRuns,
+    /// The source runs without a systemd unit: stop it by hand first.
+    NoUnit,
+    /// The app's stack (`stack`) has the name of the source's compose project: compose
+    /// would take that project's containers for the app's own.
+    StackIsSourceProject,
+    /// A code this interface does not know: [`AdoptProblem::message`].
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// One preview line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AdoptProblem {
+    pub code: AdoptProblemCode,
+    /// It blocks the adoption; otherwise it is something to know.
+    #[serde(default, skip_serializing_if = "not")]
+    pub blocking: bool,
+    /// The values of the text (names in [`AdoptProblemCode`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    /// The same in English (logs, task errors, clients that do not know the code).
+    pub message: String,
 }
 
 /// `POST /api/v1/syncthing/adopt`: task `syncthing.adopt`.
@@ -428,6 +499,23 @@ impl Default for SyncthingSettings {
 /// Largest [`SyncthingSettings::device_unseen_days`].
 pub const MAX_UNSEEN_DAYS: u32 = 365;
 
+/// Why the installed app's REST interface does not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncthingUnreachable {
+    /// The app is stopped.
+    Stopped,
+    /// The stack's `.env` lacks the interface's port or key ([`SyncthingState::error`]).
+    Settings,
+    /// Syncthing has not answered yet (just started).
+    NotAnswered,
+    /// The last call failed ([`SyncthingState::error`]).
+    Error,
+    /// A reason this interface does not know.
+    #[serde(other)]
+    Unknown,
+}
+
 /// `GET /api/v1/syncthing[?stack=]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SyncthingState {
@@ -439,7 +527,11 @@ pub struct SyncthingState {
     pub other_stacks: Vec<String>,
     /// Its REST interface answers.
     pub reachable: bool,
-    /// Why not (English).
+    /// Why not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<SyncthingUnreachable>,
+    /// The technical detail of [`SyncthingUnreachable::Error`] and
+    /// [`SyncthingUnreachable::Settings`] (the REST error, the missing `.env` value).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

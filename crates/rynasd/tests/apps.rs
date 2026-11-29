@@ -1233,6 +1233,13 @@ async fn share_set_and_syncthing_adoption_of_the_older_layout() {
     let (s, b) = call(&e, "GET", "/v1/apps/installed/syncthing", None).await;
     let i: InstalledAppDetail = json_of(s, &b);
     assert_eq!(i.app.share_set.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["sync"]);
+    // the share set editor sends the items installed now as they are: the migration's
+    // `./sync` folder stays where it is, though no share has its name
+    let (s, b) = call(&e, "POST", "/v1/apps/installed/syncthing/share-set/plan", Some(json!({"items": [{"share": "sync", "keep": true}]}))).await;
+    let ssp: rynas_api_types::apps::ShareSetPlan = json_of(s, &b);
+    assert_eq!((ssp.items[0].name.as_str(), ssp.items[0].path.as_str(), ssp.removed.len()), ("sync", "./sync", 0));
+    let (s, b) = call(&e, "POST", "/v1/apps/installed/syncthing/share-set/plan", Some(json!({"items": [{"share": "sync"}]}))).await;
+    assert_eq!((s, err(&b).field.as_deref()), (StatusCode::BAD_REQUEST, Some("items")));
     // the update itself moved the folders (the step a plain update from 1.x runs too)
     assert!(log.contains("moving the Syncthing folders from /data to /shares/sync (dry system: not done)"), "{log}");
 
@@ -1243,7 +1250,11 @@ async fn share_set_and_syncthing_adoption_of_the_older_layout() {
     assert_eq!((s, err(&b).field.as_deref()), (StatusCode::BAD_REQUEST, Some("volumes")));
     let (s, b) = call(&e, "POST", "/v1/syncthing/adopt/preview", Some(json!({"source": path_src}))).await;
     let pv: rynas_api_types::syncthing::SyncthingAdoptPreview = json_of(s, &b);
-    assert!(pv.problems.iter().any(|m| m.starts_with("info: ") && m.contains("stopped for good")), "{:?}", pv.problems);
+    assert!(
+        pv.problems.iter().any(|m| m.code == rynas_api_types::syncthing::AdoptProblemCode::CopiedHomeSource && !m.blocking && m.message.contains("stopped for good")),
+        "{:?}",
+        pv.problems
+    );
     // two Syncthing stacks: an adoption refuses (one device id runs in one place)
     let (started, _) = install(&e, "syncthing", json!({"stack": "st2", "publish_lan": true})).await;
     assert_eq!(started.stack, "st2");
