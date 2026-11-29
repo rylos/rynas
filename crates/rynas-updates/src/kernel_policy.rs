@@ -10,7 +10,8 @@
 //!   last installed one boots); without one the installed image metapackage is the only
 //!   series (`default`).
 //! - [`KernelDomain`] (key `updates.kernel`, no files): its reconcile holds the metapackages
-//!   (`apt-mark hold`) in every mode but `system`, and lets them go in `system`. The key's
+//!   (`apt-mark hold`) in every mode but `system`, and lets them go when `system` replaces
+//!   a holding mode (never otherwise: a hold made by hand stays). The key's
 //!   value before the user chose one is [`KernelPolicy::default_for`] (its import): rynasd
 //!   puts the holds in place at start too ([`hold_plan`]).
 //! - Versions compare as Debian's (`dpkg --compare-versions`, [`compare_versions`]); feed
@@ -87,11 +88,19 @@ pub fn installed_metas(status: &str) -> Vec<Installed> {
     out
 }
 
-/// `(to hold, to let go)` for `policy`: every installed metapackage held, or none.
-pub fn hold_plan(metas: &[Installed], policy: &KernelPolicy) -> (Vec<String>, Vec<String>) {
-    let hold = policy.holds();
+/// `(to hold, to let go)` for `policy`, coming from the policy `from` (`None`: the policy did
+/// not change). A holding mode holds every installed metapackage. `system` lets them go only
+/// when it replaces a holding mode, whose holds were rynas's: an `apt-mark hold` the
+/// administrator made by hand on a machine that was always in `system` stays.
+pub fn hold_plan(metas: &[Installed], policy: &KernelPolicy, from: Option<&KernelPolicy>) -> (Vec<String>, Vec<String>) {
     let names = |want: bool| metas.iter().filter(|m| m.held != want).map(|m| m.name.clone()).collect();
-    if hold { (names(true), Vec::new()) } else { (Vec::new(), names(false)) }
+    if policy.holds() {
+        (names(true), Vec::new())
+    } else if from.is_some_and(KernelPolicy::holds) {
+        (Vec::new(), names(false))
+    } else {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// `apt-mark hold|unhold -- <packages>` outside rynasd's sandbox (dpkg's database and lock).
@@ -363,12 +372,18 @@ impl Applier for KernelDomain {
         Ok(Vec::new())
     }
 
-    fn reconcile(&self, _from: Option<&Value>, to: Option<&Value>, ctx: &ApplyCtx) -> Result<(), String> {
+    fn reconcile(&self, from: Option<&Value>, to: Option<&Value>, ctx: &ApplyCtx) -> Result<(), String> {
         let p = match to {
             Some(v) => policy_of(v)?,
             None => KernelPolicy::default_for(self.module_kernels),
         };
-        let (hold, unhold) = hold_plan(&read_metas(ctx.root), &p);
+        // never applied: the machine's default was in force (and held at start when it holds);
+        // unreadable: not known to hold, so nothing is let go
+        let before = match from {
+            Some(v) => policy_of(v).ok(),
+            None => Some(KernelPolicy::default_for(self.module_kernels)),
+        };
+        let (hold, unhold) = hold_plan(&read_metas(ctx.root), &p, before.as_ref());
         for (on, list) in [(true, hold), (false, unhold)] {
             if !list.is_empty() {
                 (ctx.log)(&format!("{} {}", if on { "holding" } else { "releasing" }, list.join(", ")));
@@ -431,8 +446,13 @@ Package: bash\nStatus: install ok installed\nVersion: 5.2\n";
             "rc packages are left out"
         );
         let manual = KernelPolicy { mode: KernelMode::Manual, ..Default::default() };
-        assert_eq!(hold_plan(&m, &manual), (vec!["linux-image-synodeb-stable".into()], vec![]));
-        assert_eq!(hold_plan(&m, &KernelPolicy::default()), (vec![], vec!["linux-headers-synodeb-stable".into()]));
+        assert_eq!(hold_plan(&m, &manual, None), (vec!["linux-image-synodeb-stable".into()], vec![]));
+        assert_eq!(hold_plan(&m, &manual, Some(&KernelPolicy::default())), (vec!["linux-image-synodeb-stable".into()], vec![]));
+        // `system` lets go only the holds of a holding mode it replaces
+        let system = KernelPolicy::default();
+        assert_eq!(hold_plan(&m, &system, Some(&manual)), (vec![], vec!["linux-headers-synodeb-stable".into()]));
+        assert_eq!(hold_plan(&m, &system, None), (vec![], vec![]), "a hand-made hold stays");
+        assert_eq!(hold_plan(&m, &system, Some(&system)), (vec![], vec![]));
     }
 
     #[test]
@@ -525,5 +545,38 @@ Package: linux-image-7.4.1-16-synodeb\nStatus: install ok installed\nVersion: 7.
         assert!(calls.iter().any(|c| c.contains("apt-mark hold -- linux-image-synodeb-stable")), "{calls:?}");
         let bad = KernelPolicy { interval_days: 0, ..Default::default() };
         assert!(cfg.stage("admin", KERNEL_KEY, Some(serde_json::to_value(bad).unwrap())).is_err());
+        // auto → system: rynas's holds go
+        cfg.stage("admin", KERNEL_KEY, Some(serde_json::to_value(KernelPolicy::default()).unwrap())).unwrap();
+        cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+        let calls = sys.state().calls.clone();
+        assert!(calls.iter().any(|c| c.contains("apt-mark unhold -- linux-headers-synodeb-stable")), "{calls:?}");
+    }
+
+    #[test]
+    fn system_on_plain_debian_keeps_hand_made_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        std::fs::create_dir_all(root.join("var/lib/dpkg")).unwrap();
+        // linux-headers-synodeb-stable is held by hand
+        std::fs::write(root.join("var/lib/dpkg/status"), STATUS).unwrap();
+        let sys = Arc::new(MemorySystem::new("nas"));
+        let cfg = Config::open(
+            ConfigOptions::new(d.path().join("state"), &root),
+            sys.clone(),
+            vec![Arc::new(KernelDomain { module_kernels: false })],
+        )
+        .unwrap();
+        let p = KernelPolicy { interval_days: 10, ..Default::default() };
+        cfg.stage("admin", KERNEL_KEY, Some(serde_json::to_value(p).unwrap())).unwrap();
+        cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+        let calls = sys.state().calls.clone();
+        assert!(!calls.iter().any(|c| c.contains("apt-mark")), "{calls:?}");
+    }
+
+    #[test]
+    fn stored_policy_reads_unknown_fields() {
+        // a newer version's field after a downgrade: the policy still reads
+        let v = serde_json::json!({"mode": "auto", "interval_days": 7, "min_age_days": 3, "reboot": false, "later": 1});
+        assert_eq!(policy_of(&v).unwrap().mode, KernelMode::Auto);
     }
 }

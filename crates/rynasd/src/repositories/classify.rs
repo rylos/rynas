@@ -158,6 +158,22 @@ pub struct Class {
     pub read_only: Option<ReadOnly>,
     pub manage_url: Option<String>,
     pub last_fetch_ms: Option<u64>,
+    /// suite → the `Codename:` of its cached Release (`stable` → `trixie`).
+    pub release_codenames: Vec<(String, String)>,
+}
+
+/// The release suite apt fetches for `s`: the `stable` alias resolved through its cached
+/// Release (`stable-security` → `trixie-security`); with none cached yet, the running
+/// release's suite of the same suffix. Any other suite is itself.
+pub fn resolved_suite(s: &str, c: &Class, codename: Option<&str>) -> String {
+    let (base, suffix) = split_suite(s);
+    if base != "stable" {
+        return s.to_string();
+    }
+    match c.release_codenames.iter().find(|(x, _)| x == s) {
+        Some((_, cn)) => cn.clone(),
+        None => codename.map_or_else(|| s.to_string(), |cn| format!("{cn}{suffix}")),
+    }
 }
 
 /// The facts the classification needs besides the files.
@@ -210,6 +226,11 @@ pub fn classify(f: &SourceFile, e: &Entry, cx: &Context, lists: &mut Lists) -> C
             let r = lists.release(u, s);
             if c.origin.is_none() {
                 c.origin = r.as_ref().and_then(|(r, _)| r.origin.clone());
+            }
+            if let Some(cn) = r.as_ref().and_then(|(r, _)| r.codename.clone())
+                && !c.release_codenames.iter().any(|(x, _)| x == s)
+            {
+                c.release_codenames.push((s.clone(), cn));
             }
             let ms = r.and_then(|(_, ms)| ms);
             oldest = Some(match oldest {
@@ -418,13 +439,15 @@ pub fn check(root: &Path, scan: &Scan, classes: &[Vec<Class>], codename: Option<
             }
             for s in &e.suites {
                 let (base, suffix) = split_suite(s);
-                if Some(s.as_str()) == codename {
+                // `stable` fetches the running release too: only `use_codename` warns about it
+                let fetched = resolved_suite(s, c, codename);
+                if Some(fetched.as_str()) == codename {
                     has_main = true;
                 }
-                if codename.is_some_and(|c| s == &format!("{c}-security")) {
+                if codename.is_some_and(|c| fetched == format!("{c}-security")) {
                     has_sec = true;
                 }
-                if codename.is_some_and(|c| s == &format!("{c}-updates")) {
+                if codename.is_some_and(|c| fetched == format!("{c}-updates")) {
                     has_upd = true;
                 }
                 if suffix == "-proposed-updates" {

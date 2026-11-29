@@ -279,7 +279,8 @@ pub fn parse_one_line(text: &str) -> Result<Vec<Entry>, String> {
         }
         if let Some(c) = t.strip_prefix('#') {
             let c = c.trim_start_matches('#').trim();
-            match parse_line(c) {
+            // a trailing `# comment` is not part of the entry, as on an enabled line
+            match parse_line(c.split('#').next().unwrap_or("")) {
                 Some(Ok(mut e)) => {
                     e.enabled = false;
                     e.span = Span::Line(i);
@@ -521,6 +522,8 @@ mod tests {
         assert_eq!(e[0].comment, "main archive");
         assert_eq!(e[1].types, ["deb-src"]);
         assert!(!e[2].enabled);
+        // the trailing `# vendor` of a disabled line is a comment, not components
+        assert_eq!(e[2].components, ["main"]);
         assert_eq!(e[2].signed_by(), Some("/etc/apt/keyrings/x.asc"));
         assert_eq!(e[2].option(&["arch"]), Some("amd64"));
         assert_eq!(e[3].span, Span::Line(5));

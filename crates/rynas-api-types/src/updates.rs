@@ -283,9 +283,9 @@ pub enum KernelMode {
 /// The `updates.kernel` configuration key. Its default depends on the machine
 /// ([`KernelPolicy::default_for`]): kernels follow the other updates on a plain Debian; a
 /// machine whose hardware module ships its own kernels (written to a boot flash at every
-/// install) keeps them until the user installs one.
+/// install) keeps them until the user installs one. Stored in the configuration database, so
+/// unknown fields are ignored (a document of a newer version still reads after a downgrade).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct KernelPolicy {
     #[serde(default)]
     pub mode: KernelMode,

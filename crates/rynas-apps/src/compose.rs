@@ -17,6 +17,26 @@ pub fn parse(text: &str) -> Result<Value, String> {
     Ok(v)
 }
 
+/// Whether the top-level mapping of a compose document has `key`, however the YAML writes
+/// it: block, flow or JSON style, indented, quoted, tagged (`!!str include`), as an explicit
+/// key (`? include`) or through a `<<` merge key. `Err`: the text is not a YAML mapping.
+pub fn has_top_level_key(text: &str, key: &str) -> Result<bool, String> {
+    let mut v = parse(text)?;
+    let named = |v: &Value| v.as_mapping().is_some_and(|m| m.keys().any(|k| key_str(k) == Some(key)));
+    if named(&v) {
+        return Ok(true);
+    }
+    v.apply_merge().map_err(|e| e.to_string())?;
+    Ok(named(&v))
+}
+
+fn key_str(k: &Value) -> Option<&str> {
+    match k {
+        Value::Tagged(t) => key_str(&t.value),
+        k => k.as_str(),
+    }
+}
+
 /// A `$` reference found in a string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VarRef {
@@ -550,6 +570,25 @@ pub(crate) fn known_vars(app: &AppManifest, form_props: impl Iterator<Item = Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_level_keys_however_written() {
+        for yes in [
+            "include:\n  - x.yaml\n",
+            "{\"include\": [\"/root/other.yaml\"], \"services\": {}}",
+            "{include: [x], services: {}}",
+            "  include:\n    - x.yaml\n  services: {}\n",
+            "? include\n: [x.yaml]\n",
+            "!!str include: [x.yaml]\n",
+            "x: &a {include: [x.yaml]}\n<<: *a\n",
+        ] {
+            assert_eq!(has_top_level_key(yes, "include"), Ok(true), "{yes}");
+        }
+        for no in ["services:\n  include:\n    image: x\n", "includes: 1\n", "# include: x\nservices: {}\n"] {
+            assert_eq!(has_top_level_key(no, "include"), Ok(false), "{no}");
+        }
+        assert!(has_top_level_key("- a\n", "include").is_err());
+    }
 
     #[test]
     fn var_refs() {

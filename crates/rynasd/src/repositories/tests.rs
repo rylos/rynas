@@ -156,6 +156,30 @@ fn fetch_errors_on_entries() {
 }
 
 #[test]
+fn stable_alias_of_the_running_release_is_its_main_suite() {
+    let list = "deb http://deb.debian.org/debian stable main\ndeb http://deb.debian.org/debian stable-updates main\ndeb http://security.debian.org/debian-security stable-security main\n";
+    // nothing cached yet: taken as the running release, only use_codename warns
+    let d = root(&[("/etc/apt/sources.list", list)]);
+    let s = st(&d, false);
+    let c = codes(&s);
+    assert!(c.contains(&"use_codename"), "{c:?}");
+    assert!(!c.contains(&"no_debian") && !c.contains(&"no_security") && !c.contains(&"no_updates"), "{c:?}");
+    // the only Debian source of the release: guarded
+    let v = View::read(d.path(), false);
+    let req = ToggleRequest { digest: v.scan.digest.clone(), path: "/etc/apt/sources.list".into(), index: 0, enabled: false };
+    assert_eq!(plan_toggle(&v, &req).unwrap_err().code(), error_codes::LAST_DEBIAN_ENTRY);
+    // the cached Release says `stable` is another release: not this one's main suite
+    let d = root(&[
+        ("/etc/apt/sources.list", "deb http://deb.debian.org/debian stable main\n"),
+        ("/var/lib/apt/lists/deb.debian.org_debian_dists_stable_InRelease", "Origin: Debian\nSuite: stable\nCodename: forky\n"),
+    ]);
+    assert!(codes(&st(&d, false)).contains(&"no_debian"));
+    let v = View::read(d.path(), false);
+    let req = ToggleRequest { digest: v.scan.digest.clone(), path: "/etc/apt/sources.list".into(), index: 0, enabled: false };
+    assert!(plan_toggle(&v, &req).is_ok());
+}
+
+#[test]
 fn toggle_digest_and_last_entry() {
     let d = ds920();
     let v = View::read(d.path(), false);
@@ -282,7 +306,7 @@ fn official_rewrite_keeps_mixed_files() {
 fn modernize_converts_one_line_files() {
     let d = root(&[
         ("/etc/apt/sources.list", MAIN_LIST),
-        ("/etc/apt/sources.list.d/vendor.list", "# the vendor\ndeb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/v.asc] https://pkgs.vendor.example/apt stable main\n# deb https://pkgs.vendor.example/apt beta main\n"),
+        ("/etc/apt/sources.list.d/vendor.list", "# the vendor\ndeb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/v.asc] https://pkgs.vendor.example/apt stable main\n# deb https://pkgs.vendor.example/apt beta main # testing\n"),
         ("/usr/share/keyrings/debian-archive-keyring.pgp", "k"),
     ]);
     let v = View::read(d.path(), false);
