@@ -392,7 +392,7 @@ impl Updates {
         }
         s.running_task = self.running_task();
         s.unattended_installed = unattended_installed(&self.config_root);
-        s.kernel_held = self.kernel_held();
+        s.kernel_held = self.kernel_held().await;
     }
 
     pub(crate) fn task_done(&self) {

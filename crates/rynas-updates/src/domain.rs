@@ -141,6 +141,17 @@ pub fn unattended_installed(root: &Path) -> bool {
     root.join(UNATTENDED_BIN.trim_start_matches('/')).exists()
 }
 
+/// A file name apt reads in `apt.conf.d`: no extension or `.conf`, and the part before the
+/// first dot made of letters, digits, `_`, `-` and `:` (so `x.bak`, `x.dpkg-old`, `x~` and
+/// hidden files are skipped, as apt does).
+fn apt_reads_conf_part(name: &str) -> bool {
+    if name.rsplit_once('.').is_some_and(|(_, ext)| ext != "conf") {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+}
+
 /// What the system does today when rynas never applied the key: unattended upgrades on in
 /// some `apt.conf.d` file (Debian's `20auto-upgrades`, synodeb's file) → all, else off.
 pub fn import_from(root: &Path) -> Option<AutoUpdates> {
@@ -149,8 +160,13 @@ pub fn import_from(root: &Path) -> Option<AutoUpdates> {
     }
     let dir = root.join("etc/apt/apt.conf.d");
     let mut on = false;
-    // in apt's order (by file name): the last assignment wins
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    // the files apt reads, in its order (by file name): the last assignment wins
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| apt_reads_conf_part(&e.file_name().to_string_lossy()))
+        .map(|e| e.path())
+        .collect();
     files.sort();
     for p in files {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
@@ -330,5 +346,23 @@ mod tests {
         }
         std::fs::write(conf.join("99off"), "APT::Periodic::Unattended-Upgrade \"0\";\n").unwrap();
         assert_eq!(import_from(root).unwrap().mode, AutoMode::Off, "the last file wins");
+        // copies apt never reads do not count, even when they sort last
+        for n in ["99off.bak", "99off.dpkg-old", "99off~", ".hidden", "99off.ucf-dist", "99 off"] {
+            std::fs::write(conf.join(n), "APT::Periodic::Unattended-Upgrade \"1\";\n").unwrap();
+        }
+        assert_eq!(import_from(root).unwrap().mode, AutoMode::Off, "ignored names are skipped");
+        // a `.conf` part is read
+        std::fs::write(conf.join("99zz.conf"), "APT::Periodic::Unattended-Upgrade \"1\";\n").unwrap();
+        assert_eq!(import_from(root).unwrap().mode, AutoMode::All);
+    }
+
+    #[test]
+    fn apt_conf_part_names() {
+        for ok in ["20auto-upgrades", "50unattended-upgrades", "99zz.conf", "a_b:c", "x.y.conf"] {
+            assert!(apt_reads_conf_part(ok), "{ok}");
+        }
+        for no in ["20auto-upgrades.bak", "x.dpkg-dist", "x~", ".x", "a b", "x.save", "x.conf.orig", ""] {
+            assert!(!apt_reads_conf_part(no), "{no}");
+        }
     }
 }

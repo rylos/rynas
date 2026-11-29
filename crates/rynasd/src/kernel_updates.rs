@@ -183,12 +183,36 @@ impl Updates {
         }
     }
 
-    /// The policy in force (the default for this machine when never applied).
+    /// The policy in force (the default for this machine when never applied, or, with a
+    /// warning, when the stored one cannot be read).
     pub(crate) fn kernel_policy(&self) -> KernelPolicy {
-        match self.ops.config.current(KERNEL_KEY) {
-            Ok(Some(v)) => serde_json::from_value(v).unwrap_or_else(|_| self.kernel_default()),
-            _ => self.kernel_default(),
+        read_policy(&self.ops.config, self.channel.is_some()).unwrap_or_else(|e| {
+            tracing::warn!("{e}: the default applies");
+            self.kernel_default()
+        })
+    }
+
+    /// The stored policy off the runtime thread (a config database query); `Err` when it
+    /// cannot be read.
+    async fn stored_policy(&self) -> Result<KernelPolicy, String> {
+        let (config, module) = (self.ops.config.clone(), self.channel.is_some());
+        tokio::task::spawn_blocking(move || read_policy(&config, module)).await.map_err(|e| e.to_string())?
+    }
+
+    /// [`Self::kernel_policy`] off the runtime thread.
+    async fn policy_now(&self) -> KernelPolicy {
+        self.stored_policy().await.unwrap_or_else(|e| {
+            tracing::warn!("{e}: the default applies");
+            self.kernel_default()
+        })
+    }
+
+    /// [`Self::metas`] off the runtime thread (dpkg's status file).
+    async fn metas_now(&self) -> Vec<Installed> {
+        if self.dry {
+            return self.metas();
         }
+        tokio::task::spawn_blocking(|| read_metas(std::path::Path::new("/"))).await.unwrap_or_default()
     }
 
     fn kernel_default(&self) -> KernelPolicy {
@@ -215,19 +239,24 @@ impl Updates {
     }
 
     /// The newest kernel installed for `meta`, as (package version, release).
-    fn newest_kernel(&self, meta: &Installed) -> (String, Option<String>) {
+    /// Off the runtime thread (dpkg's status file).
+    async fn newest_kernel(&self, meta: &Installed) -> (String, Option<String>) {
+        let fallback = (meta.version.clone(), meta.release.clone());
         if self.dry {
-            return (meta.version.clone(), meta.release.clone());
+            return fallback;
         }
-        read_newest_kernel(std::path::Path::new("/"), meta)
+        let m = meta.clone();
+        tokio::task::spawn_blocking(move || read_newest_kernel(std::path::Path::new("/"), &m))
+            .await
+            .unwrap_or(fallback)
     }
 
     /// Metapackages held now by the policy (none in mode `system`).
-    pub(crate) fn kernel_held(&self) -> Vec<String> {
-        if !self.kernel_policy().holds() {
+    pub(crate) async fn kernel_held(&self) -> Vec<String> {
+        if !self.policy_now().await.holds() {
             return Vec::new();
         }
-        self.metas().into_iter().filter(|m| m.held).map(|m| m.name).collect()
+        self.metas_now().await.into_iter().filter(|m| m.held).map(|m| m.name).collect()
     }
 
     async fn apt_text(&self, args: &[&str]) -> Option<String> {
@@ -286,8 +315,8 @@ impl Updates {
 
     /// The kernels this machine can install.
     pub(crate) async fn channel_state(&self, refresh: bool) -> KernelChannelState {
-        let policy = self.kernel_policy();
-        let metas = self.metas();
+        let policy = self.policy_now().await;
+        let metas = self.metas_now().await;
         let series = series_of(self, &metas);
         let cur = current(&series, &metas);
         let mut st = KernelChannelState {
@@ -303,7 +332,10 @@ impl Updates {
         st.supported = true;
         let cs = &series[ci];
         // the newest kernel of the series, also one installed by name past the metapackage
-        let installed = metas.iter().find(|m| m.name == cs.image).map(|m| self.newest_kernel(m));
+        let installed = match metas.iter().find(|m| m.name == cs.image) {
+            Some(m) => Some(self.newest_kernel(m).await),
+            None => None,
+        };
         let iv = installed.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
         st.installed_version = installed.as_ref().map(|(v, _)| v.clone());
         st.installed_release = installed.and_then(|(_, r)| r);
@@ -401,10 +433,13 @@ impl Updates {
         self.run(ctx, cmd).await
     }
 
-    /// Holds or lets go the metapackages as the policy says.
+    /// Holds the metapackages when the policy holds (at start, at the daily check, after a
+    /// kernel change). It never lets one go: only a change of the policy to `system` does
+    /// (the domain's reconcile), so a hold made by hand in `system` stays. A stored policy
+    /// that cannot be read changes nothing.
     async fn sync_holds(&self, ctx: Option<&TaskCtx>) -> Result<(), String> {
-        let p = self.kernel_policy();
-        let (hold, unhold) = hold_plan(&self.metas(), &p);
+        let p = self.stored_policy().await?;
+        let (hold, unhold) = hold_plan(&self.metas_now().await, &p, None);
         for (on, list) in [(true, hold), (false, unhold)] {
             if list.is_empty() {
                 continue;
@@ -444,8 +479,39 @@ impl Updates {
         *self.kernel.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// The holds again after apt ran: the policy's, and in `system` the ones `released`
+    /// for the change (an administrator's own holds) that are still installed.
+    async fn hold_again(&self, ctx: &TaskCtx, released: &[String]) -> Result<(), String> {
+        let h = self.sync_holds(Some(ctx)).await;
+        let metas = self.metas_now().await;
+        let back: Vec<String> = released.iter().filter(|n| metas.iter().any(|m| m.name == **n && !m.held)).cloned().collect();
+        let b = if back.is_empty() {
+            Ok(())
+        } else {
+            ctx.log(&format!("holding {} again", back.join(", ")));
+            self.krun(ctx, apt_mark(true, &back)).await.map(|_| ())
+        };
+        h.and(b)
+    }
+
+    /// After apt changed the kernel: the module's boot step, the install record and the
+    /// cached status always run; then the boot step's error, else the hold's (`hold`) as a
+    /// warning the caller reports (`Some`).
+    async fn finish_change(&self, ctx: &TaskCtx, hold: Result<(), String>) -> Result<Option<String>, String> {
+        let a = self.after_change(ctx).await;
+        self.kstate_update(|s| s.last_install_ms = Some(now_ms()));
+        self.kernel_changed();
+        a?;
+        Ok(hold.err().map(|e| {
+            let w = format!("the kernel was installed, but its hold could not be set again: {e}");
+            ctx.log(&w);
+            w
+        }))
+    }
+
     /// Installs apt's candidate of the series in use (`expected`: the version the user saw).
-    async fn install_kernel(&self, ctx: &TaskCtx, expected: Option<&str>) -> Result<KernelOffer, String> {
+    /// `Ok((kernel, Some(warning)))`: installed, but a hold could not be set again.
+    async fn install_kernel(&self, ctx: &TaskCtx, expected: Option<&str>) -> Result<(KernelOffer, Option<String>), String> {
         let st = self.channel_state(true).await;
         if !st.supported {
             return Err("no kernel metapackage is installed".into());
@@ -456,7 +522,7 @@ impl Updates {
         {
             return Err(format!("{} would be installed now, not {v}: check again", cand.version));
         }
-        let metas = self.metas();
+        let metas = self.metas_now().await;
         let series = series_of(self, &metas);
         let cs = current(&series, &metas).map(|i| series[i].clone()).ok_or("no series in use")?;
         let pkgs: Vec<String> = metas.iter().filter(|m| cs.owns(&m.name)).map(|m| m.name.clone()).collect();
@@ -467,13 +533,10 @@ impl Updates {
         }
         let r = self.apt_kernel(ctx, &pkgs, &[]).await;
         // held again whatever happened
-        let h = self.sync_holds(Some(ctx)).await;
+        let h = self.hold_again(ctx, &held).await;
         r?;
-        h?;
-        self.after_change(ctx).await?;
-        self.kstate_update(|s| s.last_install_ms = Some(now_ms()));
-        self.kernel_changed();
-        Ok(cand)
+        let warning = self.finish_change(ctx, h).await?;
+        Ok((cand, warning))
     }
 
     /// `apt-get install` of `install` and removal of `remove`, after a simulation that may
@@ -498,7 +561,7 @@ impl Updates {
 
     /// Switches to the series `id`.
     async fn switch_series(&self, ctx: &TaskCtx, id: &str) -> Result<(), String> {
-        let metas = self.metas();
+        let metas = self.metas_now().await;
         let series = series_of(self, &metas);
         let to = series.iter().position(|s| s.id == id).ok_or_else(|| format!("unknown series {id}"))?;
         let from = current(&series, &metas).ok_or("no series in use")?;
@@ -522,18 +585,17 @@ impl Updates {
             self.krun(ctx, apt_mark(false, &held)).await?;
         }
         let r = self.apt_kernel(ctx, &install, &remove).await;
-        let h = self.sync_holds(Some(ctx)).await;
+        let h = self.hold_again(ctx, &held).await;
         r?;
-        h?;
-        self.after_change(ctx).await?;
-        self.kstate_update(|s| s.last_install_ms = Some(now_ms()));
-        self.kernel_changed();
-        Ok(())
+        match self.finish_change(ctx, h).await? {
+            None => Ok(()),
+            Some(w) => Err(w),
+        }
     }
 
     /// Notify mode (and a waiting auto install): the "newer kernel" notification when due.
     pub(crate) async fn kernel_notify(&self) {
-        let p = self.kernel_policy();
+        let p = self.policy_now().await;
         if !matches!(p.mode, KernelMode::Notify) {
             return;
         }
@@ -579,6 +641,16 @@ impl Updates {
             .timeout(Duration::from_secs(30));
         self.krun(ctx, cmd).await?;
         Ok(at)
+    }
+}
+
+/// The stored `updates.kernel` policy, [`KernelPolicy::default_for`] when never applied;
+/// `Err` when it is stored but cannot be read (the holds are then left alone).
+fn read_policy(config: &rynas_config::Config, module_kernels: bool) -> Result<KernelPolicy, String> {
+    match config.current(KERNEL_KEY) {
+        Ok(Some(v)) => serde_json::from_value(v).map_err(|e| format!("the stored kernel policy cannot be read: {e}")),
+        Ok(None) => Ok(KernelPolicy::default_for(module_kernels)),
+        Err(e) => Err(format!("the kernel policy: {e}")),
     }
 }
 
@@ -668,7 +740,7 @@ pub fn spawn_auto(who: &str) -> Res<String> {
     let u = SVC.get().cloned().ok_or_else(|| Error::internal("updates are not enabled in this rynasd"))?;
     let me = u.clone();
     Ok(u.ops.tasks.spawn("updates.kernel", who, move |ctx| async move {
-        let p = me.kernel_policy();
+        let p = me.policy_now().await;
         if p.mode != KernelMode::Auto {
             ctx.log(&format!("kernel policy {}: nothing to do", mode_name(p.mode)));
             return Ok(());
@@ -709,7 +781,7 @@ pub fn spawn_auto(who: &str) -> Res<String> {
         let r = me.install_kernel(&ctx, Some(&c.version)).await;
         me.task_done();
         match r {
-            Ok(k) => {
+            Ok((k, hold_warning)) => {
                 let mut title = format!("Kernel {} installed", k.release);
                 let mut ev_reboot = None;
                 if p.reboot {
@@ -727,7 +799,11 @@ pub fn spawn_auto(who: &str) -> Res<String> {
                     Some(at) => field(ev, "at", at),
                     None => ev,
                 });
-                Ok(())
+                // installed all the same; the daily check holds it again, the task shows why
+                match hold_warning {
+                    None => Ok(()),
+                    Some(w) => Err(w),
+                }
             }
             Err(e) => {
                 let mut ev = oneshot(
@@ -829,7 +905,10 @@ async fn install(
         Some(_) => {}
     }
     u.spawn("updates.kernel", &who, move |u, ctx| async move {
-        u.install_kernel(&ctx, Some(&req.version)).await.map(|_| ())
+        match u.install_kernel(&ctx, Some(&req.version)).await? {
+            (_, None) => Ok(()),
+            (_, Some(w)) => Err(w),
+        }
     })
 }
 

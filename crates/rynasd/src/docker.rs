@@ -1558,18 +1558,34 @@ fn systemctl(verb: &str, units: &[&str]) -> Cmd {
         .timeout(Duration::from_secs(180))
 }
 
-/// Bytes `du -sx` counts in the folders (`None`: unknown, e.g. a dry run).
-/// The bytes `du` measured, or why it could not (the caller logs it: [`space_unmeasured`]).
-pub(crate) async fn measure_du(s: &DockerSvc, ctx: &TaskCtx, du: &Cmd) -> Result<u64, String> {
-    let o = s.run(ctx, du).await?;
-    if !o.success() {
-        let last = o.stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-        return Err(match o.code {
-            Some(c) => format!("du exited with {c}: {last}"),
-            None => format!("du was stopped: {last}"),
-        });
+/// The bytes `du` measured (`None`: not measured on a dry system, the copy goes on), or why
+/// it could not (the caller logs it: [`space_unmeasured`]). A non-zero exit that still
+/// printed a total (GNU du exits 1 after a file vanished during the walk of a running
+/// stack) gives that total, with du's complaint logged.
+pub(crate) async fn measure_du(s: &DockerSvc, ctx: &TaskCtx, du: &Cmd) -> Result<Option<u64>, String> {
+    if s.dry && !s.exec_via_runner.load(Ordering::Relaxed) {
+        ctx.log("space: not measured on a dry system");
+        return Ok(None);
     }
-    du_bytes(&o).ok_or_else(|| "du printed no size".to_string())
+    let o = s.run(ctx, du).await?;
+    let n = du_total(&o)?;
+    if !o.success() {
+        let last = o.stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        ctx.log(&format!("space: du warned ({last}); its total is used"));
+    }
+    Ok(Some(n))
+}
+
+/// The total of a `du` run: see [`measure_du`].
+pub(crate) fn du_total(o: &CmdOutput) -> Result<u64, String> {
+    let last = o.stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    match (o.code, du_bytes(o)) {
+        (Some(0), Some(n)) => Ok(n),
+        (Some(1), Some(n)) => Ok(n),
+        (Some(0), None) => Err("du printed no size".to_string()),
+        (Some(c), _) => Err(format!("du exited with {c}: {last}")),
+        (None, _) => Err(format!("du was stopped: {last}")),
+    }
 }
 
 /// A space check that could not measure: logged (task log and journal), and the copy goes on
@@ -1654,14 +1670,15 @@ pub async fn migrate_task(
         .map(|v| v.avail)
         .ok_or_else(|| format!("the free space of {volume} could not be read"));
         match (need, avail) {
-            (Ok(n), Ok(a)) if n.saturating_add(n / 10) > a => {
+            (Ok(None), _) => {}
+            (Ok(Some(n)), Ok(a)) if n.saturating_add(n / 10) > a => {
                 return Err(format!(
                     "not enough space on {volume}: the engine's folders hold {} MiB, {} MiB are free (10 % margin): nothing was changed",
                     n >> 20,
                     a >> 20
                 ));
             }
-            (Ok(n), Ok(a)) => ctx.log(&format!(
+            (Ok(Some(n)), Ok(a)) => ctx.log(&format!(
                 "space: {} MiB to copy, {} MiB free on {volume}",
                 n >> 20,
                 a >> 20
@@ -1803,14 +1820,21 @@ async fn run_quiet(s: &DockerSvc, cmd: &Cmd) -> Result<Option<CmdOutput>, String
 }
 
 /// The images every stack rynas runs names in its compose model (`docker compose config`):
-/// a stack taken down has no containers but needs its images to start again. A stack whose
-/// model cannot be read stops the cleanup (its images are unknown).
+/// a stack taken down has no containers but needs its images to start again. A service
+/// with `build:` and no `image:` names the image compose builds (`<stack>-<service>`, the
+/// older `<stack>_<service>` too). A read-only adopted stack's model is read from its
+/// recorded files (reading changes nothing). A stack whose model cannot be read stops the
+/// cleanup (its images are unknown).
 async fn stack_image_refs(s: &Arc<DockerSvc>, cs: Vec<Seen>) -> Res<Vec<String>> {
     let Some(l) = s.layout() else { return Ok(Vec::new()) };
     let (stacks, _) = s.summaries_blocking(cs).await?;
     let mut refs = Vec::new();
     for st in stacks.iter().filter(|x| x.manager == StackManager::Rynas) {
-        let Ok((cmd_of, _)) = stack_cmd_of(s, &st.name, &l) else { continue };
+        let cmd_of: Box<dyn Fn(ComposeAction) -> Cmd + Send + Sync> = match (stack_cmd_of(s, &st.name, &l), s.adopted_get(&st.name)) {
+            (Ok((c, _)), _) => c,
+            (Err(_), Some(ad)) if ad.read_only => Box::new(crate::docker_adopt::cmd_of(&s.root, &st.name, &ad)),
+            (Err(e), _) => return Err(conflict(format!("stack {}: {e}: no image is removed", st.name))),
+        };
         let Some(out) = run_quiet(s, &cmd_of(ComposeAction::Config)).await.map_err(Error::internal)? else { continue };
         if !out.success() {
             return Err(conflict(format!(
@@ -1820,7 +1844,12 @@ async fn stack_image_refs(s: &Arc<DockerSvc>, cs: Vec<Seen>) -> Res<Vec<String>>
             )));
         }
         let svcs = parse_config(&out.stdout).map_err(|e| conflict(format!("stack {}: {e}: no image is removed", st.name)))?;
-        refs.extend(svcs.into_iter().filter_map(|x| x.image));
+        for x in svcs {
+            match x.image {
+                Some(i) => refs.push(i),
+                None => refs.extend([format!("{}-{}", st.name, x.name), format!("{}_{}", st.name, x.name)]),
+            }
+        }
     }
     Ok(refs)
 }
@@ -1843,14 +1872,40 @@ pub(crate) async fn removable_now(s: &Arc<DockerSvc>) -> Res<Vec<ImageSummary>> 
     Ok(v)
 }
 
-/// Removes the images nothing needs ([`removable_now`]); the bytes freed. An image the engine
-/// refuses to remove (taken into use meanwhile, several names) is logged and kept.
+/// Removes the images nothing needs ([`removable_now`]); the bytes freed. The image cleanup
+/// the administrator asks for (`POST /docker/images/prune`, after its preview).
 pub(crate) async fn prune_images(s: &Arc<DockerSvc>, ctx: &TaskCtx) -> Result<u64, String> {
     let v = removable_now(s).await.map_err(|e| e.2)?;
     if v.is_empty() {
         ctx.log("no unused image to remove");
         return Ok(0);
     }
+    remove_images(s, ctx, &v).await
+}
+
+/// After an update: removes only the images it replaced, the ones the stack's services ran
+/// `before` it that nothing needs now ([`removable_now`]) and that a registry holds (a
+/// digest: they can be pulled again). Images built or loaded on this machine, those of other
+/// compose projects and any other image the update did not replace stay; the image cleanup
+/// removes them on request.
+pub(crate) async fn prune_replaced(s: &Arc<DockerSvc>, ctx: &TaskCtx, before: &[ServiceImage]) -> Result<u64, String> {
+    let v = replaced_images(removable_now(s).await.map_err(|e| e.2)?, before);
+    if v.is_empty() {
+        ctx.log("no image replaced by the update to remove");
+        return Ok(0);
+    }
+    remove_images(s, ctx, &v).await
+}
+
+/// The removable images an update replaced: see [`prune_replaced`].
+fn replaced_images(removable: Vec<ImageSummary>, before: &[ServiceImage]) -> Vec<ImageSummary> {
+    let old: BTreeSet<&str> = before.iter().map(|i| i.image_id.as_str()).collect();
+    removable.into_iter().filter(|i| old.contains(i.id.as_str()) && !i.digests.is_empty()).collect()
+}
+
+/// Removes `v`; the bytes freed. An image the engine refuses to remove (taken into use
+/// meanwhile, several names) is logged and kept.
+async fn remove_images(s: &Arc<DockerSvc>, ctx: &TaskCtx, v: &[ImageSummary]) -> Result<u64, String> {
     let mut freed = 0u64;
     for (n, i) in v.iter().enumerate() {
         if ctx.is_cancelled() {
@@ -2303,19 +2358,24 @@ pub(crate) struct Extra {
 }
 
 /// Compose features a validation refuses before running compose: a top-level `include:`
-/// (reads or downloads other compose files as root). A plain line check: the key sits at
-/// column 0 of a YAML mapping, quoted or not.
+/// (reads or downloads other compose files as root), found by parsing the YAML, so every
+/// way of writing the key counts (flow and JSON style, indented, quoted, tagged, explicit,
+/// merged). A text that does not parse is refused when `include` followed by a colon
+/// appears anywhere (compose would not read it anyway).
 fn refused_compose_keys(compose: &str) -> Option<String> {
-    compose
-        .lines()
-        .any(|l| {
-            // YAML allows blanks between a key and its colon
-            ["include", "\"include\"", "'include'"].iter().any(|p| {
-                l.strip_prefix(p)
-                    .is_some_and(|rest| rest.trim_start().starts_with(':'))
-            })
-        })
+    rynas_apps::compose::has_top_level_key(compose, "include")
+        .unwrap_or_else(|_| mentions_include_key(compose))
         .then(|| "include: is not supported in a rynas stack (put the services in this file)".into())
+}
+
+/// `include`, maybe quoted, then blanks and a colon, anywhere but in a comment line.
+fn mentions_include_key(text: &str) -> bool {
+    text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| {
+        l.match_indices("include").any(|(i, w)| {
+            let rest = l[i + w.len()..].trim_start_matches(['"', '\'']);
+            rest.trim_start().starts_with(':')
+        })
+    })
 }
 
 async fn stack_create(
@@ -2558,13 +2618,14 @@ pub(crate) fn start_compose(s: &Arc<DockerSvc>, who: &str, name: &str, l: Layout
     let update = matches!(op, StackOp::Update { .. });
     let id = s.ops.tasks.spawn(&op.task(), who, move |ctx| async move {
         let _guard = guard;
+        let before = if update { current_images(&s2, &n2).await } else { Vec::new() };
         stack_task(&s2, &ctx, &n2, &l, op).await?;
-        // after an update the previous images go once nothing needs them (the snapshot
+        // after an update the images it replaced go once nothing needs them (the snapshot
         // taken before it keeps the old ones for a rollback)
         if update {
             drop(_guard);
-            if let Err(e) = prune_images(&s2, &ctx).await {
-                ctx.log(&format!("unused images not removed: {e}"));
+            if let Err(e) = prune_replaced(&s2, &ctx, &before).await {
+                ctx.log(&format!("replaced images not removed: {e}"));
             }
         }
         Ok(())
@@ -2893,20 +2954,15 @@ pub(crate) async fn do_rollback(
     // (the stack is started with what is there, and the trouble is the task's error)
     let mut images_err: Option<String> = None;
     for c in snapshots::retag_cmds(&snap.images, &|id| present.contains(id)) {
-        match s.run(ctx, &c).await {
-            Ok(o) if o.success() => {}
-            Ok(o) => ctx.log(&format!(
-                "warning: {}: {}",
-                c.display(),
-                compose_error(&o.stderr)
-            )),
-            Err(e) => {
-                ctx.log(&format!("warning: {e}"));
-                if images_err.is_none() {
-                    images_err = Some(e);
-                }
-            }
-        }
+        // a tag that did not move back (refused, or the command did not run) leaves `up`
+        // on the newer image: the rollback is not a success
+        let failed = match s.run(ctx, &c).await {
+            Ok(o) if o.success() => continue,
+            Ok(o) => format!("{}: {}", c.display(), compose_error(&o.stderr)),
+            Err(e) => e,
+        };
+        ctx.log(&format!("warning: {failed}"));
+        images_err.get_or_insert(failed);
     }
     let up = compose(s, ctx, name, l, ComposeAction::Up).await;
     match (up, images_err) {
@@ -3923,6 +3979,13 @@ mod tests {
             "services: {}\ninclude : [x.yaml]\n",
             "\"include\": [x.yaml]\n",
             "'include' :\n  - x.yaml\n",
+            "{\"include\": [\"/root/other.yaml\"], \"services\": {}}",
+            "{include: [x], services: {}}",
+            "  include:\n    - x.yaml\n  services: {}\n",
+            "? include\n: [x.yaml]\n",
+            "!!str include: [x.yaml]\n",
+            // not YAML: refused when the key appears anywhere
+            "include: [x\nservices: {\n",
         ] {
             assert!(refused_compose_keys(bad).is_some(), "{bad}");
         }
@@ -3934,5 +3997,34 @@ mod tests {
         ] {
             assert!(refused_compose_keys(ok).is_none(), "{ok}");
         }
+    }
+
+    #[test]
+    fn after_an_update_only_the_replaced_pulled_images_go() {
+        let img = |id: &str, digests: &[&str]| ImageSummary {
+            id: id.into(),
+            digests: digests.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let removable = vec![
+            img("old", &["nginx@sha256:old"]),     // the stack ran it: replaced
+            img("built", &[]),                     // the stack ran it, built here: kept
+            img("other", &["redis@sha256:x"]),     // another project's: kept
+            img("loaded", &[]),                    // `docker load`: kept
+        ];
+        let before = |id: &str| ServiceImage { service: "web".into(), image: "x".into(), image_id: id.into(), digest: None };
+        let v = replaced_images(removable, &[before("old"), before("built")]);
+        assert_eq!(v.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["old"]);
+    }
+
+    #[test]
+    fn du_total_takes_a_total_after_a_vanished_file() {
+        let out = |code: Option<i32>, stdout: &str| CmdOutput { code, stdout: stdout.into(), stderr: "du: cannot access 'x': No such file or directory\n".into() };
+        assert_eq!(du_total(&out(Some(0), "4096\t/a\n8192\t/b\n")), Ok(12288));
+        assert_eq!(du_total(&out(Some(1), "4096\t/a\n")), Ok(4096));
+        assert!(du_total(&out(Some(1), "")).unwrap_err().contains("exited with 1"));
+        assert!(du_total(&out(Some(2), "4096\t/a\n")).is_err());
+        assert_eq!(du_total(&out(Some(0), "")), Err("du printed no size".into()));
+        assert!(du_total(&out(None, "4096\t/a\n")).unwrap_err().contains("stopped"));
     }
 }

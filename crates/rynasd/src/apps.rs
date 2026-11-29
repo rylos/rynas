@@ -1894,33 +1894,39 @@ async fn grant_shares(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, a
             ctx.log(&format!("warning: {} denies {sname}: the app cannot use {}", g.share.as_deref().unwrap_or(&g.path), g.path));
             continue;
         }
-        if let Some(added) = added_grant(&a.applied_shares(), &g.path, &subject, g.write) {
-            ctx.log(&format!(
-                "the share {} gets a permission entry for {sname}: it also opens the share to {sname} over SMB and NFS",
-                added.share
-            ));
-            if let Err(e) = record_made(&a.docker, stack, MadeFolders { grants: vec![added], ..Default::default() }) {
-                ctx.log(&format!("warning: the permission entry is not recorded: {e}"));
-            }
-        }
         let (cfg, log, path, write, who2, sub2) = (a.docker.ops.config.clone(), ctx.clone(), g.path.clone(), g.write, who.to_string(), subject.clone());
         let what = format!(
             "{sname} gets {} access to {} for {app}",
             if g.write { "read and write" } else { "read" },
             g.share.as_deref().unwrap_or(&g.path)
         );
-        blocking(move || {
-            cfg.apply_update(&who2, rynas_services::shares::SHARES_KEY, &what, &|l| log.log(l), |cur| {
-                let Some(cur) = cur else { return Ok(None) };
-                let doc: rynas_api_types::SharesConfig = serde_json::from_value(cur).map_err(|e| e.to_string())?;
-                with_share_grant(&doc, &path, &sub2, write)
-                    .map(|d| serde_json::to_value(d).map_err(|e| e.to_string()))
-                    .transpose()
-            })
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        // the entry this apply adds or raises, from the document it changes: known only once
+        // the apply went through, so the record never lists an entry the app did not make
+        let added = blocking(move || {
+            let mut added = None;
+            let applied = cfg
+                .apply_update(&who2, rynas_services::shares::SHARES_KEY, &what, &|l| log.log(l), |cur| {
+                    let Some(cur) = cur else { return Ok(None) };
+                    let doc: rynas_api_types::SharesConfig = serde_json::from_value(cur).map_err(|e| e.to_string())?;
+                    let next = with_share_grant(&doc, &path, &sub2, write);
+                    if next.is_some() {
+                        added = added_grant(&doc.shares, &path, &sub2, write);
+                    }
+                    next.map(|d| serde_json::to_value(d).map_err(|e| e.to_string())).transpose()
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(applied.and(added))
         })
         .await?;
+        if let Some(added) = added {
+            ctx.log(&format!(
+                "the share {} has a permission entry for {sname}: it also opens the share to {sname} over SMB and NFS",
+                added.share
+            ));
+            if let Err(e) = record_made(&a.docker, stack, MadeFolders { grants: vec![added], ..Default::default() }) {
+                ctx.log(&format!("warning: the permission entry is not recorded: {e}"));
+            }
+        }
         let (dry, root, path, log, write) = (a.docker.dry, a.docker.root.clone(), g.path.clone(), ctx.clone(), g.write);
         let (id, user) = match subject {
             GrantSubject::User(_) => (ids.0, true),
@@ -2409,14 +2415,15 @@ async fn update_post(
         .tasks
         .spawn("apps.update", &who, move |ctx| async move {
             let _guard = guard;
+            let before = crate::docker::current_images(&s2, &stack).await;
             update_task(&s2, &ctx, job).await?;
             // the automatic update must not try it again from the last check's list
             s2.forget_app_candidate(&stack);
-            // the previous images go once nothing needs them (the snapshot taken before the
-            // update keeps the old ones for a rollback)
+            // the images the update replaced go once nothing needs them (the snapshot taken
+            // before the update keeps the old ones for a rollback)
             drop(_guard);
-            if let Err(e) = crate::docker::prune_images(&s2, &ctx).await {
-                ctx.log(&format!("unused images not removed: {e}"));
+            if let Err(e) = crate::docker::prune_replaced(&s2, &ctx, &before).await {
+                ctx.log(&format!("replaced images not removed: {e}"));
             }
             Ok(())
         })?;
@@ -2451,6 +2458,8 @@ async fn update_many_post(
     // one at a time: the check and the start are one step (two clicks never start two)
     let spawned = a.docker.ops.tasks.spawn_once("apps.update-many", UPDATE_MANY_SUBJECT, &who, move |ctx| async move {
         let (mut done, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        // the images the updated apps ran before: the ones the cleanup may remove
+        let mut replaced = Vec::new();
         let n = stacks.len();
         for (i, stack) in stacks.iter().enumerate() {
             if ctx.is_cancelled() {
@@ -2484,14 +2493,16 @@ async fn update_many_post(
                     .map_err(|e| e.2)?;
                 let _guard = mark_busy(&a2.docker, stack).map_err(|e| e.2)?;
                 ctx.log(&format!("{stack}: {} -> {}", plan.from_version, plan.to_version));
-                update_task(&a2.docker, &ctx, job).await.map(|_| ())
+                let before = crate::docker::current_images(&a2.docker, stack).await;
+                update_task(&a2.docker, &ctx, job).await.map(|_| before)
             }
             .await;
             match r {
-                Ok(()) => {
+                Ok(before) => {
                     // the automatic update must not try it again from the last check's list
                     a2.docker.forget_app_candidate(stack);
                     done.push(stack.clone());
+                    replaced.extend(before);
                 }
                 Err(e) => {
                     ctx.log(&format!("{stack}: {e}"));
@@ -2501,9 +2512,9 @@ async fn update_many_post(
         }
         ctx.progress(100);
         if !done.is_empty()
-            && let Err(e) = crate::docker::prune_images(&a2.docker, &ctx).await
+            && let Err(e) = crate::docker::prune_replaced(&a2.docker, &ctx, &replaced).await
         {
-            ctx.log(&format!("unused images not removed: {e}"));
+            ctx.log(&format!("replaced images not removed: {e}"));
         }
         ctx.log(&format!(
             "updated: {}; skipped: {}; failed: {}",
@@ -2845,9 +2856,7 @@ async fn uninstall_run(
             Err(e) => ctx.log(&format!("warning: the web access route was not removed: {e}")),
         }
     }
-    if req.remove_grants {
-        remove_grants(s, ctx, who, &n2).await;
-    }
+    let grants_left = if req.remove_grants { remove_grants(s, ctx, who, &n2).await } else { Vec::new() };
     if !req.delete_data {
         ctx.log(&format!(
             "the stack folder {} stays (compose.yaml, .env, data): start it again with POST /api/v1/docker/stacks/{n2}/up, or delete it with POST /api/v1/apps/installed/{n2}/uninstall {{\"delete_data\": true, \"confirm\": \"{n2}\"}}",
@@ -2888,7 +2897,13 @@ async fn uninstall_run(
             let _ = std::fs::remove_dir(rynas_docker::under(&s3.root, p));
         }
         s3.fs(None).remove_stack_dir(&l3, &n3, &|m| log.log(m))?;
-        let _ = std::fs::remove_file(made_path(&s3, &n3));
+        // the folders are gone; share entries that could not be taken back stay recorded
+        let p = made_path(&s3, &n3);
+        if grants_left.is_empty() {
+            let _ = std::fs::remove_file(&p);
+        } else if let Ok(text) = serde_json::to_vec_pretty(&MadeFolders { grants: grants_left, ..Default::default() }) {
+            let _ = crate::tls::write_atomic(&p, &text, 0o600, None);
+        }
         Ok(())
     })
     .await?;
@@ -2898,12 +2913,13 @@ async fn uninstall_run(
 
 /// Takes back the share permission entries the stack's record lists (an uninstall with
 /// `remove_grants`): each one still as the app left it is removed or set back; the record
-/// keeps none of them afterwards.
-async fn remove_grants(s: &Arc<DockerSvc>, ctx: &TaskCtx, who: &str, stack: &str) {
+/// keeps only those that could not be taken back (a failed apply), for a retry; they are
+/// returned.
+async fn remove_grants(s: &Arc<DockerSvc>, ctx: &TaskCtx, who: &str, stack: &str) -> Vec<rynas_api_types::apps::AppAddedGrant> {
     let mut made = read_made(s, stack);
     if made.grants.is_empty() {
         ctx.log("no share permission entry was added by the app");
-        return;
+        return Vec::new();
     }
     for g in std::mem::take(&mut made.grants) {
         let (cfg, log, who2, g2) = (s.ops.config.clone(), ctx.clone(), who.to_string(), g.clone());
@@ -2920,13 +2936,18 @@ async fn remove_grants(s: &Arc<DockerSvc>, ctx: &TaskCtx, who: &str, stack: &str
         .await;
         match r {
             Ok(()) => ctx.log(&format!("{}: the entry of {} is back as before the app (or changed since: left as it is)", g.share, g.name)),
-            Err(e) => ctx.log(&format!("warning: {}: the entry of {} not taken back: {e}", g.share, g.name)),
+            Err(e) => {
+                ctx.log(&format!("warning: {}: the entry of {} not taken back: {e}", g.share, g.name));
+                // kept, so a retry or a later uninstall can still take it back
+                made.grants.push(g);
+            }
         }
     }
     let p = made_path(s, stack);
     if let Ok(text) = serde_json::to_vec_pretty(&made) {
         let _ = crate::tls::write_atomic(&p, &text, 0o600, None);
     }
+    made.grants
 }
 
 /// "Move behind the proxy": loopback binding (`RYNAS_BIND=127.0.0.1`, then `up`) and the

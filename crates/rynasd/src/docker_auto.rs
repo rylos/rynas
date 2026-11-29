@@ -699,6 +699,7 @@ pub fn start_auto(s: &Arc<DockerSvc>, u: &StackUpdate, who: &str) -> Result<Stri
         .spawn(kind, who, move |ctx| async move {
             let _guard = guard;
             let stack = u2.stack.clone();
+            let before = crate::docker::current_images(&s2, &stack).await;
             let ran = if u2.app.is_some() {
                 app_update(&s2, &ctx, &u2).await
             } else {
@@ -721,12 +722,13 @@ pub fn start_auto(s: &Arc<DockerSvc>, u: &StackUpdate, who: &str) -> Result<Stri
                 return Ok(());
             };
             ctx.log(&format!("result: {outcome:?}{}", detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
-            // the previous images go once no container, stack or kept rollback point needs
-            // them (the snapshot taken before this update keeps the old ones)
+            // the images this update replaced go once no container, stack or kept rollback
+            // point needs them (the snapshot taken before this update keeps the old ones);
+            // nothing else is touched
             if outcome == AutoOutcome::Updated
-                && let Err(e) = crate::docker::prune_images(&s2, &ctx).await
+                && let Err(e) = crate::docker::prune_replaced(&s2, &ctx, &before).await
             {
-                ctx.log(&format!("unused images not removed: {e}"));
+                ctx.log(&format!("replaced images not removed: {e}"));
             }
             s2.notifier.emit(auto_event(outcome, &stack, detail.as_deref(), u2.change.as_deref()));
             s2.record_auto(AutoResult {

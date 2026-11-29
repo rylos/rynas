@@ -10,7 +10,7 @@
 //!   an `updates.repositories` task: the files it changes are copied to
 //!   `<state>/apt-backup/<timestamp>/` first, written atomically (0644), then `apt-get update`
 //!   runs in the rynas-apt unit and its `W:`/`E:` lines are mapped to the entries. A new
-//!   third-party source whose update fails is removed again.
+//!   third-party source whose update fails or does not complete is removed again.
 //! - The Debian entries are changed only on plain Debian without a hardware module's system
 //!   layer (the rule of the backports switch); rynas then writes one deb822
 //!   `debian.sources`, backports stay in rynas's `rynas-backports.sources`.
@@ -76,6 +76,11 @@ pub fn dpkg_arch() -> &'static str {
     }
 }
 
+/// A Debian entry of the running release's main suite (`trixie`, or `stable` while it is trixie).
+fn is_main_entry(e: &Entry, c: &Class, codename: &str) -> bool {
+    c.kind == RepoKind::Debian && e.suites.iter().any(|s| classify::resolved_suite(s, c, Some(codename)) == codename)
+}
+
 /// The files, their classification and the facts both need.
 pub struct View {
     pub scan: Scan,
@@ -120,7 +125,7 @@ impl View {
                 if skip == Some((f.path.as_str(), ei)) {
                     continue;
                 }
-                if e.enabled && e.is_deb() && e.suites.iter().any(|s| s == cn) && self.class(fi, ei).is_some_and(|c| c.kind == RepoKind::Debian) {
+                if e.enabled && e.is_deb() && self.class(fi, ei).is_some_and(|c| is_main_entry(e, c, cn)) {
                     n += 1;
                 }
             }
@@ -354,7 +359,7 @@ pub fn plan_toggle(v: &View, req: &ToggleRequest) -> Result<Vec<Change>, Error> 
     if e.enabled == req.enabled {
         return Err(conflict(if req.enabled { "the entry is already enabled" } else { "the entry is already disabled" }));
     }
-    let main = v.codename.as_deref().is_some_and(|cn| e.suites.iter().any(|s| s == cn)) && c.kind == RepoKind::Debian && e.is_deb();
+    let main = v.codename.as_deref().is_some_and(|cn| is_main_entry(e, c, cn)) && e.is_deb();
     if !req.enabled && main && v.debian_main_count(Some((&req.path, req.index))) == 0 {
         return Err(Error::new(
             StatusCode::CONFLICT,
@@ -655,15 +660,32 @@ async fn add(State(st): State<UpdState>, hd: HeaderMap, body: Result<Json<AddRep
         let (root, state_dir) = (u.config_root.clone(), u.state_dir.clone());
         let ctx2 = ctx.clone();
         let written = changes.clone();
-        tokio::task::spawn_blocking(move || {
+        // Err((true, _)): the write started, so what it wrote is taken back
+        let applied = tokio::task::spawn_blocking(move || {
             if sources::scan(&root).digest != digest {
-                return Err("the apt sources changed meanwhile: nothing done, read them again".to_string());
+                return Err((false, "the apt sources changed meanwhile: nothing done, read them again".to_string()));
             }
-            apply(&root, &state_dir, &changes, &|l| ctx2.log(l)).map(|_| ())
+            apply(&root, &state_dir, &changes, &|l| ctx2.log(l)).map(|_| ()).map_err(|e| (true, e))
         })
         .await
-        .map_err(|e| e.to_string())??;
-        let check = update_after(&u, &ctx).await?;
+        .map_err(|e| e.to_string())?;
+        if let Err((started, e)) = applied {
+            if started {
+                ctx.log("writing the new source failed: removing what was written");
+                rollback(&u.config_root, &written);
+            }
+            return Err(e);
+        }
+        // an update that does not complete (timeout, cancel, unit failure) never verified the source
+        let check = match update_after(&u, &ctx).await {
+            Ok(c) => c,
+            Err(e) => {
+                ctx.log("apt-get update did not complete: removing the new source again");
+                rollback(&u.config_root, &written);
+                notify_now(&u).await;
+                return Err(format!("the new source was removed again: {e}"));
+            }
+        };
         let failed = new_source_failures(&entry, &check);
         if !failed.is_empty() {
             ctx.log("the new source does not work: removing it again");

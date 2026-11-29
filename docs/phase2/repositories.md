@@ -68,7 +68,7 @@ file/entry it is about. Status = the highest level (good / warning / critical).
 | Code | Level | When |
 |---|---|---|
 | `parse_error` | critical | a file does not parse |
-| `no_debian` | critical | no enabled `deb` entry of `<codename>` (no updates) |
+| `no_debian` | critical | no enabled `deb` entry of `<codename>` (no updates). `stable` counts as `<codename>` when the cached Release of that suite says `Codename: <codename>` (or none is cached yet); the same holds for `stable-security`/`stable-updates` below and for the last-entry guard of a toggle |
 | `no_security` | warning | no `<codename>-security` |
 | `no_updates` | info | no `<codename>-updates` |
 | `testing` | critical | `testing`, `unstable`, `sid`, `experimental`, or a codename two releases ahead |
@@ -197,8 +197,9 @@ Comments are kept.
   `/etc/apt/sources.list.d/<name>.sources` with `Signed-By:`. Never `apt-key`,
   `trusted.gpg.d`, `Trusted` or `Allow-Insecure`.
 - If `apt-get update` then reports a problem for the new source (missing or bad key,
-  unsigned, 404, network, expired Release), both files are removed again and the task fails
-  with apt's message.
+  unsigned, 404, network, expired Release), or does not complete (timeout, cancel, unit
+  failure), both files are removed again and the task fails with apt's message; so are the
+  files already written when the write itself fails part way.
 - Remove: a third-party file of `sources.list.d` no package ships; its keyring in
   `/etc/apt/keyrings` goes too when no other source names it. Copies kept.
 - Disable: any third-party entry, from the entries table.

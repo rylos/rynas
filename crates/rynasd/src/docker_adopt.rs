@@ -747,13 +747,14 @@ async fn space_for_copy(
         .map(|v| v.avail)
         .ok_or_else(|| format!("the free space of {} could not be read", l.volume));
     match (need, avail) {
-        (Ok(n), Ok(a)) if n.saturating_add(n / 10) > a => Err(format!(
+        (Ok(None), _) => Ok(()),
+        (Ok(Some(n)), Ok(a)) if n.saturating_add(n / 10) > a => Err(format!(
             "not enough space on {}: the stack folder holds {} MiB, {} MiB are free (10 % margin): nothing was moved",
             l.volume,
             n >> 20,
             a >> 20
         )),
-        (Ok(n), Ok(a)) => {
+        (Ok(Some(n)), Ok(a)) => {
             ctx.log(&format!("space: {} MiB to copy, {} MiB free", n >> 20, a >> 20));
             Ok(())
         }
