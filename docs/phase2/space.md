@@ -89,6 +89,12 @@ folder `/srv/rynas/system` only):
   unowned received snapshots), each with count, oldest, newest, "≈ freed if all removed",
   "freed at least", the method, growth against 7 days ago (daily history per source, 90 days,
   `<state>/space/history.json`), its own retention count and the budget of the settings;
+  the history also holds the low-space state and the automatic cleanup's day counts, pauses
+  and suspension, which other work changes while a scan runs: a scan changes only its own
+  series in the live history (never a copy written back at its end), writers take turns and
+  each writes the newest state through a temporary file of its own, flushed before the
+  rename; a history file that cannot be read is logged and kept aside
+  (`history.json.damaged-<ms>`) instead of being overwritten silently;
 - **categories**: snapshots, recycle bins (shares and homes on the volume), Docker (engine
   `system df` on the Docker volume), system (journal, apt cache, thumbnails, task logs; root
   only), leftovers, data (the rest);
@@ -272,6 +278,11 @@ engine does not answer (images unknown) or the metadata is missing, nothing is i
 - `POST /api/v1/space/review/delete {ids, confirm}` → task `space.review-delete`: each id must
   still be in a fresh review list; folders are deleted by their exact verified path (never from a
   listing of children), a top-level system rollback copy by subvolume id after re-listing it.
+  A leftover folder tree sits where share users can write, so it is removed through directory
+  descriptors: checked whole first (no subvolume, no mount point), then emptied bottom up, every
+  folder opened from its parent's descriptor without following a symlink and checked on that
+  descriptor, every entry unlinked relative to it; a folder swapped for a symlink midway makes
+  the deletion fail and nothing outside the tree is touched.
 - `POST /api/v1/space/actions/{kind}` → task `space.action`.
 
 ### 5.5 Guardrails (phase B)
@@ -300,7 +311,11 @@ Configuration key `space` (`SpaceSettings`, staged and applied like every domain
   oldest ones the clean copies. The next weekly check that is not anomalous resumes it
   (`space.thin_resumed`).
 - **Budgets** per source (`max_count`, `max_age_days`, `max_bytes`): shown in the sources table,
-  "over budget" flagged; the thinning takes the excess first.
+  "over budget" flagged; the thinning takes the excess first. A source's budget dialog and the
+  guardrails form both write the `space` key: the dialog changes only that source's budget in
+  the settings it reads at save time, the form saves its own fields over the budgets the server
+  has at save time, and it is read again after every configuration change (an edited form says
+  it is stale), so neither undoes the other.
 - **journald**: drop-in `/etc/systemd/journald.conf.d/50-rynas-space.conf`,
   `SystemMaxUse` = min(2 GiB, 5 % of the journal's filesystem), at least 64 MiB; a set value in
   MiB, or 0 for journald's own default. On a change journald is restarted (its streams survive
@@ -315,7 +330,7 @@ Configuration key `space` (`SpaceSettings`, staged and applied like every domain
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/v1/space` | — | `SpaceOverview` {volumes: [`VolumeSpace`], safe_actions, review, scanning, scanned_at_ms?} |
-| POST | `/api/v1/space/scan?volume=` | — | 202 `space.scan` (a full measure: on request only); 409 `busy` while one runs |
+| POST | `/api/v1/space/scan?volume=` | — | 202 `space.scan` (a full measure: on request only); 409 `busy` while one runs; the page follows the task type and tells a failed or partial end (with its log), a cancelled one not |
 | GET | `/api/v1/space/plan` | — | `SpaceScanPlan` {pairs, walks, walk_tree_bytes, full_walks, estimate_s, measured_here}: what Measure does and about how long |
 | POST | `/api/v1/space/preview` | `SpacePreviewRequest` {paths} | 202 `space.preview` |
 | GET | `/api/v1/space/previews/{task_id}` | — | `SpacePreview` {paths, refused, freed_bytes?, freed_at_least_bytes?, method, done, error?} |

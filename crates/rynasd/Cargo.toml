@@ -28,7 +28,7 @@ tokio = { workspace = true, features = ["process", "io-util"] }
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["dir"] }
 libc.workspace = true
 pam-client.workspace = true
 rynas-config.workspace = true

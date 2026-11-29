@@ -298,11 +298,14 @@ pub fn status_of(state: &str) -> ArrayStatus {
     let has = |w: &str| state.contains(w);
     if has("degraded") {
         ArrayStatus::Degraded
-    } else if has("fail") || has("inactive") {
+    } else if has("fail") || has("inactive") || has("broken") {
+        // "broken": a RAID0 or linear array that lost a member (no `_` in its map, no
+        // faulty flag: the kernel's array_state is the only sign)
         ArrayStatus::Failed
     } else if ["resync", "recover", "check", "repair", "reshape"].iter().any(|w| has(w)) {
         ArrayStatus::Syncing
-    } else if has("clean") || has("active") || state == "read-auto" || state == "write-pending" {
+    } else if has("clean") || has("active") || matches!(state, "read-auto" | "write-pending" | "readonly" | "read-only") {
+        // read-only (mdadm --readonly): every member there, writes refused
         ArrayStatus::Healthy
     } else {
         ArrayStatus::Unknown
@@ -311,7 +314,7 @@ pub fn status_of(state: &str) -> ArrayStatus {
 
 fn state_rank(s: &str) -> u8 {
     match s {
-        "inactive" => 5,
+        "inactive" | "broken" => 5,
         s if s.contains("degraded") => 4,
         "resyncing" | "recovering" | "reshaping" | "repairing" | "checking" => 2,
         s if s.ends_with("-delayed") || s.ends_with("-pending") => 1,
@@ -821,6 +824,9 @@ mod tests {
             ("read-auto", ArrayStatus::Healthy),
             ("degraded", ArrayStatus::Degraded),
             ("inactive", ArrayStatus::Failed),
+            ("broken", ArrayStatus::Failed),
+            ("readonly", ArrayStatus::Healthy),
+            ("read-only", ArrayStatus::Healthy),
             ("resyncing", ArrayStatus::Syncing),
             ("recovery-delayed", ArrayStatus::Syncing),
             ("checking", ArrayStatus::Syncing),
@@ -828,6 +834,10 @@ mod tests {
         ] {
             assert_eq!(status_of(state), status, "{state}");
         }
+        // a RAID0 that lost a member: no map, no faulty flag, only the kernel's word
+        let raid0 = "Personalities : [raid0]\nmd0 : active raid0 sdb1[1] sda1[0]\n      1953260544 blocks super 1.2 512k chunks\n\nunused devices: <none>\n";
+        let v = arrays_from(raid0, &|_| Some("broken".into()));
+        assert_eq!((v[0].state.as_str(), v[0].status), ("broken", ArrayStatus::Failed));
         // what an older interface gets from a newer server: unknown, never an error
         let a: RaidArray = serde_json::from_str(r#"{"name":"md2","level":"raid1","size":0,"members":[],"state":"x","sync_pct":null,"status":"some_new_status"}"#).unwrap();
         assert_eq!(a.status, ArrayStatus::Unknown);

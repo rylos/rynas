@@ -199,7 +199,8 @@ start. `reveal-recovery-key` hands it only to its creator: the first time freely
 after a fresh sign-in (`POST /api/v1/auth/reauth`: password, TOTP when enabled; rynas-web tells
 rynasd with `x-rynas-auth-fresh`), each reveal raising a security notification
 (`crypt.recovery_revealed`); paired devices may not call it (`NOT_FOR_DEVICES`), nor
-`.../recovery-key`. Expiry is a one-shot timer at the earliest expiry. An entry goes for its
+`.../recovery-key`. Expiry is a one-shot timer at the earliest expiry: one armed timer at a time, replaced (the
+old one aborted) only when the earliest expiry changes, so reads of the pending list add none. An entry goes for its
 folder only when the volume is mounted and the folder's configuration is gone. It is never
 logged nor in a task log, and never listed to other users (`GET
 /api/v1/crypt/recovery-pending` answers the caller's own folders, without keys). The UI shows

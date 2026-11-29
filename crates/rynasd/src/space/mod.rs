@@ -465,6 +465,9 @@ pub struct Space {
     /// Previews by task id, with when they were asked (the oldest finished ones go first).
     previews: Mutex<HashMap<String, (u64, SpacePreview)>>,
     history: Mutex<History>,
+    /// Held while the history is copied and written ([`Space::save_history`]): taken before
+    /// `history`, never while holding it.
+    history_write: Mutex<()>,
     /// The images each app stack runs now, read before a scan and before the identical
     /// snapshots action ([`Space::refresh_stack_images`]).
     stack_images: Mutex<Option<BTreeMap<String, discover::ImageSet>>>,
@@ -780,7 +783,7 @@ impl Space {
     #[allow(clippy::too_many_arguments)]
     pub fn new(ops: Arc<Ops>, notifier: Arc<dyn Notifier>, env: Arc<dyn Env>, state_dir: PathBuf, thumbs: PathBuf, catalog: PathBuf, pins: Arc<pins::Pins>) -> Arc<Self> {
         let dir = state_dir.join("space");
-        let history = std::fs::read(dir.join("history.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let history = load_history(&dir);
         let known = std::fs::read(dir.join("known.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let progress = std::fs::read(dir.join(PROGRESS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Arc::new(Self {
@@ -799,6 +802,7 @@ impl Space {
             thin_stopped: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             history: Mutex::new(history),
+            history_write: Mutex::new(()),
             stack_images: Mutex::new(None),
             known: Mutex::new(known),
             pending: Mutex::new(BTreeSet::new()),
@@ -884,15 +888,20 @@ impl Space {
         }
     }
 
+    /// Writes `<state>/space/<name>` whole: a temporary file of its own (several threads
+    /// write here at once: the scan, the low-space watch, the automatic cleanup), flushed to
+    /// disk, then renamed over the old one, so a reader or a crash sees the old or the new
+    /// file, never a mix.
     fn write_json<T: Serialize>(&self, name: &str, v: &T) {
-        let _ = std::fs::create_dir_all(&self.dir);
-        let tmp = self.dir.join(format!("{name}.new"));
-        if std::fs::write(&tmp, serde_json::to_vec(v).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, self.dir.join(name));
+        if let Err(e) = write_file_atomic(&self.dir, name, &serde_json::to_vec(v).unwrap_or_default()) {
+            tracing::warn!("space: {name} not saved: {e}");
         }
     }
 
+    /// Saves the history as it is now. Writers take turns ([`Space::history_write`]) and each
+    /// copies the history in its turn, so the last file written holds the newest state.
     fn save_history(&self) {
+        let _turn = self.history_write.lock().unwrap();
         let h = self.history.lock().unwrap().clone();
         self.write_json("history.json", &h);
     }
@@ -1253,7 +1262,10 @@ impl Space {
         }
         // the progress: the expected time of the work done so far
         let meter = Meter::new(plan.estimate_s.saturating_mul(1000), pct);
-        let mut hist = self.history.lock().unwrap().clone();
+        // the history is shared with the low-space watch and the automatic cleanup (day
+        // counts, pauses, the low state), which change it while a scan runs: the scan only
+        // touches its series, each change in a short lock on the live history, never a copy
+        // written back at the end
         let mut review: Vec<ReviewItem> = Vec::new();
         let mut recycle_old = (0u64, 0u32);
         let mut stopped: Vec<String> = Vec::new();
@@ -1341,10 +1353,13 @@ impl Space {
                         a
                     }
                 };
-                if let Some(b) = api.freed_bytes {
-                    hist.record(&api.id, now, b);
-                }
-                api.growth_7d_bytes = hist.growth(&api.id, now, 7);
+                api.growth_7d_bytes = {
+                    let mut h = self.history.lock().unwrap();
+                    if let Some(b) = api.freed_bytes {
+                        h.record(&api.id, now, b);
+                    }
+                    h.growth(&api.id, now, 7)
+                };
                 if let Some(b) = settings.budget(&api.id) {
                     api.caps.max_count = b.max_count;
                     api.caps.max_age_days = b.max_age_days;
@@ -1438,7 +1453,11 @@ impl Space {
                 CategoryUsage { category: SpaceCategory::Leftovers, bytes: leftover_bytes, reclaimable_bytes: 0, exact: false },
                 CategoryUsage { category: SpaceCategory::Data, bytes: used.saturating_sub(accounted), reclaimable_bytes: 0, exact: snap_exact },
             ];
-            hist.record(&format!("volume:{label}"), now, snap_bytes);
+            let low_free = {
+                let mut h = self.history.lock().unwrap();
+                h.record(&format!("volume:{label}"), now, snap_bytes);
+                h.low.contains(label)
+            };
             let btrfs = self.env.probe().subvol(mount).is_some() || sources.iter().any(|s| s.count > 0);
             // the age shown is that of the oldest number: an update that kept some last
             // numbers keeps the last time
@@ -1455,7 +1474,7 @@ impl Space {
                 scanned_at_ms,
                 scan_s: started.elapsed().as_secs(),
                 auto_free: settings.auto_free.contains(label),
-                low_free: hist.low.contains(label),
+                low_free,
                 btrfs,
             };
             self.write_json(&format!("{label}.json"), &v);
@@ -1512,7 +1531,6 @@ impl Space {
         }
         if !full {
             // after a change only the volume's review entries and the history move
-            *self.history.lock().unwrap() = hist;
             self.save_history();
             if let Some(o) = only {
                 let mut g = prev_global;
@@ -1552,9 +1570,8 @@ impl Space {
             review.push(ReviewItem { id: format!("volume:{name}"), kind: ReviewKind::UnusedVolume, volume: docker.volume.clone(), label: name.clone(), bytes: Some(*bytes), created_ms: None });
         }
         if only.is_none() {
-            hist.keep_only(&live_ids);
+            self.history.lock().unwrap().keep_only(&live_ids);
         }
-        *self.history.lock().unwrap() = hist;
         self.save_history();
         // a scan of one volume keeps the other volumes' review entries
         let mut g: Global = std::fs::read(self.dir.join("_global.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -2297,7 +2314,7 @@ impl Space {
             if ctx.is_cancelled() {
                 // stopped by a person: no new pass at the next turn of the watch, only the
                 // next day or after a change of the settings
-                s2.thin_stopped_by_user(&subject2);
+                in_thread(move || s2.thin_stopped_by_user(&subject2)).await?;
                 return Err("cancelled".into());
             }
             if stop == Some(model::ThinStop::TimeCap) {
@@ -2596,6 +2613,50 @@ impl Space {
 
 /// Runs `f` in a thread of its own (the scan lowers its priority; the pool's threads must
 /// not keep that).
+/// Writes `dir/name` through a temporary file named for this write alone (process id and a
+/// counter: two writers never share it), flushed before it is renamed over `name`.
+fn write_file_atomic(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{name}.{}.{}.new", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    match written.and_then(|()| std::fs::rename(&tmp, dir.join(name))) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// The history saved in `dir` (`history.json`), empty when there is none. A file that cannot
+/// be read is said in the log and kept aside (`history.json.damaged-<ms>`) rather than
+/// overwritten by the next save, since it holds the cleanup's suspension and day counts.
+fn load_history(dir: &Path) -> History {
+    let path = dir.join("history.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return History::default(),
+        Err(e) => {
+            tracing::warn!("space: {}: not readable, starting with an empty history: {e}", path.display());
+            return History::default();
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            let aside = dir.join(format!("history.json.damaged-{}", now_ms()));
+            let kept = std::fs::rename(&path, &aside).map(|()| format!("kept as {}", aside.display())).unwrap_or_else(|e| format!("not moved aside: {e}"));
+            tracing::warn!("space: {}: damaged ({e}), starting with an empty history; the file is {kept}", path.display());
+            History::default()
+        }
+    }
+}
+
 async fn in_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -2639,7 +2700,9 @@ impl Space {
             })
             .await;
             s.scanning.store(false, Ordering::Release);
-            s.growth_check();
+            // (it reads the overview and may save the history: off the runtime thread)
+            let s2 = s.clone();
+            let _ = in_thread(move || s2.growth_check()).await;
             // changes that came while it ran: their volumes again, when awake
             let left: Vec<String> = s.pending.lock().unwrap().iter().cloned().collect();
             for v in left {
@@ -2749,7 +2812,9 @@ pub fn spawn_loop(s: Arc<Space>) {
             for (label, mount) in low {
                 // a pass is a task (log, Stop, partial at its time limit); none while the
                 // volume's cleanup waits (cooldown, the day's limit, suspended)
-                if let Some(why) = s.thin_waits(&label) {
+                // (it may save the history: off the runtime thread)
+                let (s2, l) = (s.clone(), label.clone());
+                if let Ok(Some(why)) = in_thread(move || s2.thin_waits(&l)).await {
                     tracing::debug!("space: {label}: automatic cleanup waits ({why:?})");
                     continue;
                 }

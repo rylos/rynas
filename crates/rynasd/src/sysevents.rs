@@ -175,6 +175,23 @@ pub async fn next_burst(rx: &mut broadcast::Receiver<SysEvent>, quiet: Duration,
     }
 }
 
+/// One wake-up of [`storage_changes`]: the next burst that touches storage (a mount event
+/// only when the block-device mounts changed). Events taken in during the burst never reach
+/// the filter, so at its end the mount table (`mountinfo`) becomes the reference: a later
+/// unmount of something mounted during the burst is seen as the change it is.
+async fn storage_burst(rx: &mut broadcast::Receiver<SysEvent>, quiet: Duration, mounts: &mut MountFilter, mountinfo: &(dyn Fn() -> String + Sync)) -> bool {
+    let alive = next_burst(rx, quiet, |e| match e {
+        SysEvent::Mounts => mounts.changed_with(&mountinfo()),
+        SysEvent::Lost => false,
+        _ => true,
+    })
+    .await;
+    if alive {
+        mounts.changed_with(&mountinfo());
+    }
+    alive
+}
+
 /// "The storage overview may have changed", debounced ([`STORAGE_SETTLE`]): disks,
 /// partitions, arrays, or the block-device mounts. One task for every subscriber.
 pub fn storage_changes() -> broadcast::Receiver<()> {
@@ -186,13 +203,7 @@ pub fn storage_changes() -> broadcast::Receiver<()> {
             tokio::spawn(async move {
                 let mut mounts = MountFilter::now();
                 loop {
-                    let alive = next_burst(&mut rx, STORAGE_SETTLE, |e| match e {
-                        SysEvent::Mounts => mounts.changed(),
-                        SysEvent::Lost => false,
-                        _ => true,
-                    })
-                    .await;
-                    if !alive {
+                    if !storage_burst(&mut rx, STORAGE_SETTLE, &mut mounts, &read_mountinfo).await {
                         return;
                     }
                     // no subscriber is fine
@@ -538,6 +549,30 @@ mod tests {
         assert_eq!(seen, vec![SysEvent::Lost]);
         drop(tx);
         assert!(!next_burst(&mut rx, Duration::from_millis(50), |_| true).await);
+    }
+
+    #[tokio::test]
+    async fn a_mount_taken_in_by_a_burst_is_the_new_reference() {
+        let vol1 = "36 25 0:32 / /srv/vol1 rw - btrfs /dev/md2 rw\n".to_string();
+        let usb = format!("{vol1}43 25 8:33 / /media/usb rw - exfat /dev/sdc1 rw\n");
+        let table = std::sync::Mutex::new(vol1.clone());
+        let read = || table.lock().unwrap().clone();
+        let mut mounts = MountFilter::default();
+        mounts.changed_with(&vol1);
+        let (tx, mut rx) = broadcast::channel(16);
+        let quiet = Duration::from_millis(50);
+        // a disk comes and is mounted within the same burst: one wake-up
+        let _ = tx.send(SysEvent::Block(None));
+        *table.lock().unwrap() = usb.clone();
+        let _ = tx.send(SysEvent::Mounts);
+        assert!(storage_burst(&mut rx, quiet, &mut mounts, &read).await);
+        // its unmount later is a change (the filter knows the mount from the burst's end)
+        *table.lock().unwrap() = vol1.clone();
+        let _ = tx.send(SysEvent::Mounts);
+        assert!(tokio::time::timeout(Duration::from_secs(2), storage_burst(&mut rx, quiet, &mut mounts, &read)).await.unwrap());
+        // a mount event with nothing changed for block devices wakes nothing
+        let _ = tx.send(SysEvent::Mounts);
+        assert!(tokio::time::timeout(Duration::from_millis(300), storage_burst(&mut rx, quiet, &mut mounts, &read)).await.is_err());
     }
 
     #[tokio::test]

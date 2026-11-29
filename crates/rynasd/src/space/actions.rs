@@ -205,22 +205,102 @@ pub fn receive_running(dir: &Path, proc: &Path) -> bool {
 
 /// Checks that `root` is a plain tree on one device: no subvolume (inode 256 on btrfs, or
 /// another device number) and no mount point anywhere below it. `boundary` decides for each
-/// directory (the default: [`is_boundary`]).
+/// directory (the default: [`is_boundary`]). The walk goes through directory descriptors and
+/// never follows a symlink ([`walk_plain`]).
 pub fn plain_tree(root: &Path, boundary: &dyn Fn(&std::fs::Metadata, &std::fs::Metadata) -> bool) -> Result<(), String> {
-    let top = std::fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    if !top.is_dir() {
-        return Ok(());
+    let (parent, name) = open_parent(root)?;
+    match open_dir_nofollow(&parent, &name) {
+        Ok(top) => {
+            let tm = top.metadata().map_err(|e| format!("{}: {e}", root.display()))?;
+            walk_plain(&top, root, &tm, boundary, false, 0)
+        }
+        Err(e) if not_a_dir(e) => Ok(()),
+        Err(e) => Err(format!("{}: {e}", root.display())),
     }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?.flatten() {
-            let m = std::fs::symlink_metadata(e.path()).map_err(|x| format!("{}: {x}", e.path().display()))?;
-            if m.is_dir() {
-                if boundary(&top, &m) {
-                    return Err(format!("{} is a subvolume or a mount point", e.path().display()));
+}
+
+/// Deepest folder level [`walk_plain`] goes down to.
+const PLAIN_DEPTH: usize = 256;
+
+/// The folder holding `path` (opened by its path: the caller's trusted part) and the last
+/// component of `path`.
+fn open_parent(path: &Path) -> Result<(std::fs::File, std::ffi::CString), String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{}: not a removable path", path.display()));
+    };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|e| format!("{}: {e}", parent.display()))?;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| format!("{}: NUL in the name", path.display()))?;
+    Ok((dir, name))
+}
+
+/// Opens the entry `name` of `dir` as a folder, refusing a symlink (`ELOOP`) and anything
+/// that is not a folder (`ENOTDIR`).
+fn open_dir_nofollow(dir: &std::fs::File, name: &std::ffi::CStr) -> nix::Result<std::fs::File> {
+    use nix::fcntl::OFlag;
+    nix::fcntl::openat(dir, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, nix::sys::stat::Mode::empty()).map(std::fs::File::from)
+}
+
+/// The entry was not opened as a folder because it is a file, a symlink or a device.
+fn not_a_dir(e: nix::Error) -> bool {
+    matches!(e, nix::Error::ENOTDIR | nix::Error::ELOOP)
+}
+
+/// The entry names of the open folder `dir`, read through a fresh descriptor of that same
+/// folder, never through a path.
+fn names_of(dir: &std::fs::File) -> nix::Result<Vec<std::ffi::CString>> {
+    use nix::fcntl::OFlag;
+    let mut d = nix::dir::Dir::openat(dir, c".", OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC, nix::sys::stat::Mode::empty())?;
+    let mut out = Vec::new();
+    for e in d.iter() {
+        let n = e?.file_name().to_owned();
+        if n.as_bytes() != b"." && n.as_bytes() != b".." {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// Walks the open folder `dir` (`shown` is its path, for messages only): each folder below
+/// is opened from its parent's descriptor without following a symlink and `boundary` is
+/// asked about that open descriptor, never a path, so a folder swapped for a symlink midway
+/// cannot lead the walk elsewhere. With `remove`, files and links are unlinked and emptied
+/// folders removed, each relative to its parent's descriptor.
+fn walk_plain(dir: &std::fs::File, shown: &Path, top: &std::fs::Metadata, boundary: &dyn Fn(&std::fs::Metadata, &std::fs::Metadata) -> bool, remove: bool, depth: usize) -> Result<(), String> {
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    use std::os::unix::ffi::OsStrExt;
+    if depth > PLAIN_DEPTH {
+        return Err(format!("{}: folders nested deeper than {PLAIN_DEPTH} levels", shown.display()));
+    }
+    for name in names_of(dir).map_err(|e| format!("{}: {e}", shown.display()))? {
+        let p = shown.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        match open_dir_nofollow(dir, &name) {
+            Ok(sub) => {
+                let m = sub.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+                if boundary(top, &m) {
+                    return Err(format!("{} is a subvolume or a mount point", p.display()));
                 }
-                stack.push(e.path());
+                walk_plain(&sub, &p, top, boundary, remove, depth + 1)?;
+                drop(sub);
+                if remove {
+                    unlinkat(dir, name.as_c_str(), UnlinkatFlags::RemoveDir).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
             }
+            // a file, a symlink, a device: unlinked, never followed
+            Err(e) if not_a_dir(e) => {
+                if remove {
+                    unlinkat(dir, name.as_c_str(), UnlinkatFlags::NoRemoveDir).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+            }
+            // gone meanwhile
+            Err(nix::Error::ENOENT) => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
         }
     }
     Ok(())
@@ -232,32 +312,30 @@ pub fn is_boundary(top: &std::fs::Metadata, m: &std::fs::Metadata) -> bool {
     m.dev() != top.dev() || m.ino() == rynas_btrfs::ioctl::SUBVOL_TOP_INO
 }
 
-/// Removes a plain file or folder tree: checked first with [`plain_tree`], then removed
-/// bottom up, every directory checked again before it is entered, links never followed.
+/// Removes a plain file or folder tree. It runs as root on folders share users can write
+/// into, so everything below `path` goes through directory descriptors ([`walk_plain`]): the
+/// whole tree is checked first (no subvolume, no mount point), then removed bottom up, every
+/// folder opened from its parent's descriptor with `O_NOFOLLOW` and checked again on that
+/// descriptor, every entry unlinked relative to it. A folder swapped for a symlink midway
+/// makes the removal fail; nothing outside the tree is touched.
 pub fn remove_plain_tree(path: &Path) -> Result<(), String> {
-    let m = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !m.is_dir() {
-        return std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()));
-    }
-    plain_tree(path, &is_boundary)?;
-    fn rm(d: &Path, top: &std::fs::Metadata) -> Result<(), String> {
-        for e in std::fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()))?.flatten() {
-            let p = e.path();
-            let m = std::fs::symlink_metadata(&p).map_err(|x| format!("{}: {x}", p.display()))?;
-            if m.is_dir() {
-                if is_boundary(top, &m) {
-                    return Err(format!("{} is a subvolume or a mount point", p.display()));
-                }
-                rm(&p, top)?;
-                std::fs::remove_dir(&p).map_err(|x| format!("{}: {x}", p.display()))?;
-            } else {
-                std::fs::remove_file(&p).map_err(|x| format!("{}: {x}", p.display()))?;
-            }
-        }
-        Ok(())
-    }
-    rm(path, &m)?;
-    std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+    remove_plain_tree_with(path, &is_boundary)
+}
+
+fn remove_plain_tree_with(path: &Path, boundary: &dyn Fn(&std::fs::Metadata, &std::fs::Metadata) -> bool) -> Result<(), String> {
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    let (parent, name) = open_parent(path)?;
+    let top = match open_dir_nofollow(&parent, &name) {
+        Ok(top) => top,
+        // a file or a link: unlinked, never followed
+        Err(e) if not_a_dir(e) => return unlinkat(&parent, name.as_c_str(), UnlinkatFlags::NoRemoveDir).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let tm = top.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    walk_plain(&top, path, &tm, boundary, false, 0)?;
+    walk_plain(&top, path, &tm, boundary, true, 0)?;
+    drop(top);
+    unlinkat(&parent, name.as_c_str(), UnlinkatFlags::RemoveDir).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A command run to completion (logged error text on failure).
@@ -370,6 +448,38 @@ mod tests {
         std::os::unix::fs::symlink(&keep, t.join("link")).unwrap();
         remove_plain_tree(&t).unwrap();
         assert!(keep.join("precious").exists());
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_midway_does_not_lead_the_removal_out() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("docs.rynas-before-restore-20261101T101010");
+        std::fs::create_dir_all(t.join("sub")).unwrap();
+        std::fs::write(t.join("sub/mine"), b"x").unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("precious"), b"x").unwrap();
+        // once the removing walk has opened "sub" (after the check), a share user puts a
+        // link to another folder in its place (the real folder moved aside)
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let sub_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(t.join("sub")).unwrap().ino()
+        };
+        let swap = |top: &std::fs::Metadata, m: &std::fs::Metadata| {
+            use std::os::unix::fs::MetadataExt;
+            if m.ino() == sub_ino && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                std::fs::rename(t.join("sub"), d.path().join("moved")).unwrap();
+                std::os::unix::fs::symlink(&outside, t.join("sub")).unwrap();
+            }
+            is_boundary(top, m)
+        };
+        let r = remove_plain_tree_with(&t, &swap);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(r.is_err(), "the link in place of the folder is not removed as a folder: {r:?}");
+        // what the walk deleted is in the folder it opened, nothing behind the link
+        assert!(outside.join("precious").exists());
+        assert!(!d.path().join("moved/mine").exists());
     }
 
     #[test]

@@ -172,12 +172,25 @@ enum PreviewState {
     Ready(SpacePreview),
 }
 
+/// A scan's end is told on the page when it failed or ended partial; a scan someone
+/// cancelled is not.
+fn scan_needs_report(task: &rynas_api_types::TaskInfo) -> bool {
+    !task.is_full_success() && task.status != rynas_api_types::TaskStatus::Cancelled
+}
+
 #[component]
 pub fn SpacePage() -> impl IntoView {
     let ov = Remote::<SpaceOverview>::new(URL);
     // a scan (asked here, or after snapshots changed): its progress, the numbers at its end
     let scan_task = tasks::use_task("space.scan", Signal::stored(None));
-    scan_task.on_end(move |_| ov.reload());
+    // watching the type keeps the global end-of-task toast quiet: a scan that failed or
+    // stopped part way is said here (with a link to its log)
+    scan_task.on_end(move |task| {
+        ov.reload();
+        if scan_needs_report(&task) {
+            crate::toast::toast_task(tasks::task_tone(&task), tasks::task_error(&task), task.id);
+        }
+    });
     let scan_pct = move || scan_task.task.with(|t| t.as_ref().filter(|_| scan_task.running.get()).and_then(|t| t.progress));
     let scan_busy = RwSignal::new(false);
     let scan_ask = RwSignal::new(None::<SpaceScanPlan>);
@@ -699,11 +712,19 @@ fn BudgetDialog(source: SnapshotSource, on_close: Callback<()>) -> impl IntoView
     }
 }
 
+/// What the guardrails form saves: its own fields from `draft`, the sources' budgets as the
+/// server has them now (`current`), so a budget saved meanwhile is not lost.
+fn with_guardrails(current: SpaceSettings, draft: SpaceSettings) -> SpaceSettings {
+    SpaceSettings { budgets: current.budgets, ..draft }
+}
+
 /// The guardrails (key `space`): notifications, automatic cleanup per volume, journal cap,
 /// recycle bins and thumbnails. Save stages and applies the key.
 #[component]
 fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>) -> impl IntoView {
-    let server = Remote::<SpaceSettings>::new(SETTINGS);
+    // read again after every configuration change (a budget saved from a source's dialog,
+    // another tab or administrator): a clean draft follows, an edited one says it is stale
+    let server = Remote::<SpaceSettings>::with_config(SETTINGS);
     let dr = Draft::new(SpaceSettings::default(), move || server.data.get());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -726,7 +747,14 @@ fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            match api::put::<_, SpaceSettings>(SETTINGS, &v).await {
+            // the budgets belong to the sources' dialogs: the server's current ones are kept,
+            // never the copy this form loaded
+            let r = async {
+                let cur: SpaceSettings = api::get(SETTINGS).await?;
+                api::put::<_, SpaceSettings>(SETTINGS, &with_guardrails(cur, v)).await
+            }
+            .await;
+            match r {
                 Ok(_) => {
                     if crate::config::apply_now(&["space"], error).await {
                         server.reload();
@@ -799,6 +827,38 @@ fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_or_partial_scan_is_told_a_cancelled_one_is_not() {
+        use rynas_api_types::{TaskInfo, TaskStatus};
+        let task = |status, partial: Option<&str>| TaskInfo {
+            id: "t1".into(),
+            kind: "space.scan".into(),
+            user: "admin".into(),
+            start_ms: 0,
+            end_ms: Some(1),
+            status,
+            progress: None,
+            error: None,
+            subject: None,
+            partial: partial.map(str::to_string),
+        };
+        assert!(!scan_needs_report(&task(TaskStatus::Ok, None)));
+        assert!(scan_needs_report(&task(TaskStatus::Ok, Some("vol1: docs"))));
+        assert!(scan_needs_report(&task(TaskStatus::Error, None)));
+        assert!(!scan_needs_report(&task(TaskStatus::Cancelled, None)));
+    }
+
+    #[test]
+    fn saving_the_guardrails_keeps_the_budgets_the_server_has() {
+        let budget = SourceBudget { source: "job:docs".into(), max_count: Some(10), max_age_days: None, max_bytes: None };
+        let current = SpaceSettings { budgets: vec![budget.clone()], low_free_pct: 10, ..SpaceSettings::default() };
+        // the form loaded before the budget was saved, then a guardrail changed
+        let draft = SpaceSettings { budgets: Vec::new(), low_free_pct: 15, auto_free: vec!["vol1".into()], ..SpaceSettings::default() };
+        let saved = with_guardrails(current, draft);
+        assert_eq!(saved.budgets, vec![budget]);
+        assert_eq!((saved.low_free_pct, saved.auto_free), (15, vec!["vol1".to_string()]));
+    }
 
     #[test]
     fn every_enum_has_a_text() {

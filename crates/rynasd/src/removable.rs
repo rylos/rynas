@@ -645,6 +645,9 @@ pub fn spawn_watch(s: Arc<RemovableSvc>) {
                     if !open {
                         watching = false;
                     }
+                    // events the burst took in never reached the filter: the mount table at
+                    // its end is the reference for the next one
+                    mounts.changed();
                     if pace() != every {
                         every = pace();
                         tracing::info!("removable drives: looking every {} s", every.as_secs());

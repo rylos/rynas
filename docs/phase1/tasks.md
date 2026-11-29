@@ -93,7 +93,9 @@ up to 60 s; also when udevd starts after rynasd, to switch to its group): each s
 `SysEvent::Lost`, each restart `SysEvent::Restarted` (a burst for everyone), and
 `sysevents::alive()` says whether events flow, so a subscriber can run its old pace while they
 do not (the removable drives go back to 2 s). Mount changes are filtered with `MountFilter`
-(block-device mounts only). Netlink messages are taken only from the kernel (port id 0) in the
+(block-device mounts only); the filter sees only the event that starts a burst, so after
+every burst its subscriber takes the mount table again as the reference (a mount made during a
+burst and unmounted later is a change). Netlink messages are taken only from the kernel (port id 0) in the
 kernel's group, or from root (`SCM_CREDENTIALS`) in udevd's group. `sysevents::storage_changes()` is the debounced "the
 storage overview may have changed" (block and md events; mount changes only when the set of
 block-device mounts changed), sent on the task stream as `storage_changed` (`?storage=1`) and by
@@ -117,7 +119,7 @@ watches.
 | UI: `/config/pending` every 30 s | on `config.pending` events and when the tab becomes visible | 2/min → 0 per tab |
 | rynas-web: paired devices swept every 10 s, rynasd asked each time | every 60 s, rynasd asked only while a device has a session | 6/min → 1/min (no rynasd call) |
 | rynas-web: metrics sampled every second | every second while a client listens, every 10 s otherwise (history by time; a first client wakes the collector at once) | 60/min → 6/min |
-| QNAP worker 8 Hz (buttons, blink) | 4 Hz when nothing blinks and no button moves, 8 Hz otherwise; a level change is confirmed by a second read 30 ms later (gpio-f7188x has no interrupts), so a 150 ms tap is caught 60 % of the time instead of 20 % | 480/min → 240/min |
+| QNAP worker 8 Hz (buttons, blink) | 4 Hz when nothing blinks and no button moves, 8 Hz otherwise; a level change is confirmed by a second read 30 ms later (gpio-f7188x has no interrupts; the controller's lock is given back for that wait), so a 150 ms tap is caught 60 % of the time instead of 20 % | 480/min → 240/min |
 
 ## A NAS at rest
 
@@ -224,7 +226,7 @@ disk, `/var/lib/rynas`, `/run`, `/proc`, `/sys`):
 | `docker.update-check` (scheduler, daily) | 24 h | registry checks, then read every stack's compose and `.env` for the app updates | the app-update part is skipped while the stacks' disks sleep (last candidates stay) |
 | Syncthing detection | 60 s and Docker hints | read every stack's compose and `.env` (even without Syncthing) | while the stacks' disks sleep the stacks found last stay; Docker still says what runs |
 | Gate: long SMART test follow-up | 5 min while a scheduled long test is held | `smartctl -c -l selftest` (wakes a drive that spun down after its test) | `smartctl -n standby …`; a sleeping drive counts as "test over" |
-| Storage health watch | 5 min | lsblk, ATA power check, SMART (`-n standby`, SG_IO: not block I/O) on awake disks every 10 min; `mdadm --detail` and `--detail --export` every pass with the disks awake: they read each member's superblock with O_DIRECT (measured on the DS920+: 4 reads, 18 sectors on the data disk every 5 minutes), so a spin-down delay above 5 minutes was never reached; `pvs`/`vgs`/`lvs` (flexible RAID) the same | md details read again only when the kernel's view of the array changes (mdstat, sysfs: state, members, sync, degraded, errors) or after 24 h; LVM reports when lsblk shows a change under them or after 24 h; `invalidate` after rynas's own changes as before |
+| Storage health watch | 5 min | lsblk, ATA power check, SMART (`-n standby`, SG_IO: not block I/O) on awake disks every 10 min; `mdadm --detail` and `--detail --export` every pass with the disks awake: they read each member's superblock with O_DIRECT (measured on the DS920+: 4 reads, 18 sectors on the data disk every 5 minutes), so a spin-down delay above 5 minutes was never reached; `pvs`/`vgs`/`lvs` (flexible RAID) the same | md details read again only when the kernel's view of the array changes (mdstat, sysfs: state, members, sync, degraded, errors) or after 24 h; a read with a part missing (a timeout while a member spins up) is not kept that long: tried again after the usual few minutes, the array shown stale meanwhile with the last complete details; LVM reports when lsblk shows a change under them or after 24 h; `invalidate` after rynas's own changes as before |
 | Disk standby watcher | 30 s | `/proc/diskstats`, ATA power check, `smartctl -n standby -c` before a spin-down | unchanged; also tells deferred work about disk I/O |
 | `pc-maintenance`, `docker-auto-update`, dedup, snapshot jobs, replication, scrub, SMART tests, recycle cleanup tasks | user/preset schedule | work on the data on purpose | unchanged (dedup already skips sleeping volumes with "only if awake") |
 | `updates.check`, `apps.catalog-refresh`, `kernel-update` | daily | system disk, network | unchanged |

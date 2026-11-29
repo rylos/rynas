@@ -238,6 +238,26 @@ fn button(g: &mut Inner, reset: bool) -> &mut Button {
     if reset { &mut g.reset } else { &mut g.usb_copy }
 }
 
+/// Whether the button on `line` is pressed now (its active level); `None` when the read fails.
+fn read_button(g: &mut Inner, line: Line) -> Option<bool> {
+    match g.gpio.read(&chip_label(line), line.offset) {
+        Ok(high) => Some(high != line.active_low),
+        Err(e) => {
+            tracing::debug!("qnap: button read: {e}");
+            None
+        }
+    }
+}
+
+/// What a button's first read of a tick found ([`Controller::tick`]).
+enum FirstRead {
+    /// A press was released after this many ms.
+    Held(u32),
+    /// The level just changed: read again [`CONFIRM`] later.
+    Confirm,
+    Nothing,
+}
+
 /// A press has been released: how long it was held. The state of the button decides: a button
 /// found held at start is ignored until it is released.
 fn poll_button(b: &mut Button, raw_pressed: bool, now: Instant) -> Option<u32> {
@@ -617,38 +637,55 @@ impl Controller {
     pub fn tick(&self, now: Instant) -> Duration {
         let n = self.tick_no.fetch_add(1, Ordering::Relaxed);
         let m = self.confirmed.model();
+        let polling = || self.confirmed.gpio_loaded() && !self.paused.load(Ordering::Acquire);
+        let mut buttons = vec![(m.reset_button, true, "reset")];
+        if m.usb_copy_button_fitted {
+            buttons.push((m.usb_copy_button, false, "usb_copy"));
+        }
         let mut events = Vec::new();
         let mut sound = false;
-        let busy;
-        {
-            let mut g = self.inner.lock().unwrap();
-            if self.confirmed.gpio_loaded() && !self.paused.load(Ordering::Acquire) {
-                let reset_action = g.settings.reset_button;
-                let usb_action = g.settings.usb_copy_button;
-                if let Some(ev) = self.poll(&mut g, m.reset_button, true, now, "reset", reset_action) {
-                    events.push(ev);
-                }
-                if m.usb_copy_button_fitted
-                    && let Some(ev) = self.poll(&mut g, m.usb_copy_button, false, now, "usb_copy", usb_action)
-                {
-                    events.push(ev);
-                }
-                g.fast = !g.fast;
-                if n.is_multiple_of(SLOW_TICKS) {
-                    g.slow = !g.slow;
-                }
-                if g.any_blink || (g.write_failed && n.is_multiple_of(RETRY_TICKS)) {
-                    self.write_outputs(&mut g);
+        let mut g = self.inner.lock().unwrap();
+        // a level that just changed is confirmed by a second read a moment later (the chip
+        // has no interrupts): a short tap seen once at the idle pace still counts. The lock
+        // is given back for that moment, so status, apply and reload do not wait behind it.
+        let mut confirm = Vec::new();
+        if polling() {
+            for &(line, reset, name) in &buttons {
+                match self.first_read(&mut g, line, reset, now) {
+                    FirstRead::Held(ms) => events.extend(self.button_event(&mut g, reset, name, ms, now)),
+                    FirstRead::Confirm => confirm.push((line, reset, name)),
+                    FirstRead::Nothing => {}
                 }
             }
-            if g.alarm && g.alarm_at.is_none_or(|t| now.duration_since(t) >= ALARM_REPEAT) {
-                g.alarm_at = Some(now);
-                sound = true;
-            }
-            let polling = self.confirmed.gpio_loaded() && !self.paused.load(Ordering::Acquire);
-            busy = polling
-                && (g.any_blink || g.write_failed || button_moving(&g.reset) || (m.usb_copy_button_fitted && button_moving(&g.usb_copy)));
         }
+        if !confirm.is_empty() {
+            drop(g);
+            std::thread::sleep(CONFIRM);
+            g = self.inner.lock().unwrap();
+            if polling() {
+                for (line, reset, name) in confirm {
+                    if let Some(ms) = read_button(&mut g, line).and_then(|p| poll_button(button(&mut g, reset), p, now + CONFIRM)) {
+                        events.extend(self.button_event(&mut g, reset, name, ms, now));
+                    }
+                }
+            }
+        }
+        if polling() {
+            g.fast = !g.fast;
+            if n.is_multiple_of(SLOW_TICKS) {
+                g.slow = !g.slow;
+            }
+            if g.any_blink || (g.write_failed && n.is_multiple_of(RETRY_TICKS)) {
+                self.write_outputs(&mut g);
+            }
+        }
+        if g.alarm && g.alarm_at.is_none_or(|t| now.duration_since(t) >= ALARM_REPEAT) {
+            g.alarm_at = Some(now);
+            sound = true;
+        }
+        let busy = polling()
+            && (g.any_blink || g.write_failed || button_moving(&g.reset) || (m.usb_copy_button_fitted && button_moving(&g.usb_copy)));
+        drop(g);
         if sound {
             // the vendor's broken-drive alert (mode 0xE); disk failure itself has no pattern in
             // the vendor code
@@ -660,40 +697,28 @@ impl Controller {
         if busy { POLL } else { IDLE_POLL }
     }
 
-    fn poll(
-        &self,
-        g: &mut Inner,
-        line: Line,
-        reset: bool,
-        now: Instant,
-        name: &str,
-        action: ButtonAction,
-    ) -> Option<ButtonEvent> {
+    /// A button's first read of a tick: a press released, a level that changed and wants its
+    /// confirming read, or nothing.
+    fn first_read(&self, g: &mut Inner, line: Line, reset: bool, now: Instant) -> FirstRead {
         if g.wrong_direction.contains(&line) {
-            return None;
+            return FirstRead::Nothing;
         }
-        let read = |g: &mut Inner| match g.gpio.read(&chip_label(line), line.offset) {
-            Ok(high) => Some(high != line.active_low),
-            Err(e) => {
-                tracing::debug!("qnap: button read: {e}");
-                None
-            }
-        };
-        let pressed = read(g)?;
-        let mut held = poll_button(button(g, reset), pressed, now);
-        // a level that just changed is confirmed by a second read a moment later (the chip
-        // has no interrupts): a short tap seen once at the idle pace still counts
-        if held.is_none() && button_moving_level(button(g, reset)) {
-            std::thread::sleep(CONFIRM);
-            if let Some(p) = read(g) {
-                held = poll_button(button(g, reset), p, now + CONFIRM);
-            }
+        let Some(pressed) = read_button(g, line) else { return FirstRead::Nothing };
+        match poll_button(button(g, reset), pressed, now) {
+            Some(ms) => FirstRead::Held(ms),
+            None if button_moving_level(button(g, reset)) => FirstRead::Confirm,
+            None => FirstRead::Nothing,
         }
-        let held_ms = held?;
-        let b = button(g, reset);
+    }
+
+    /// A press of `held_ms` ended: kept in the recent events, and returned for a notification
+    /// when the button's action asks for one (at most one per [`NOTIFY_MIN`]).
+    fn button_event(&self, g: &mut Inner, reset: bool, name: &str, held_ms: u32, now: Instant) -> Option<ButtonEvent> {
+        let action = if reset { g.settings.reset_button } else { g.settings.usb_copy_button };
         if action == ButtonAction::Ignore {
             return None;
         }
+        let b = button(g, reset);
         let notify = action == ButtonAction::Notify && b.last_notified.is_none_or(|t| now.duration_since(t) >= NOTIFY_MIN);
         if notify {
             b.last_notified = Some(now);
@@ -1280,6 +1305,44 @@ pub mod tests {
         assert!(button_moving_level(&b));
         assert_eq!(poll_button(&mut b, false, t + CONFIRM), None);
         assert_eq!(b.pressed, Some(false));
+    }
+
+    /// The confirming read waits [`CONFIRM`] without the controller's lock: status, apply and
+    /// reload are not held up by a button that moves.
+    #[test]
+    fn the_confirming_read_waits_without_the_lock() {
+        let gpio = fake_gpio();
+        let m = &MODELS[0];
+        let label = chip_label(m.reset_button);
+        gpio.set_direction(&label, m.reset_button.offset, Direction::Input);
+        gpio.set_direction(&chip_label(m.usb_copy_button), m.usb_copy_button.offset, Direction::Input);
+        gpio.set_level(&chip_label(m.usb_copy_button), m.usb_copy_button.offset, true);
+        let (c, _, _) = ctl(&gpio);
+        c.apply(QnapSettings::default());
+        let t = Instant::now();
+        gpio.set_level(&label, m.reset_button.offset, true);
+        c.tick(t);
+        // pressed: the first read sees the new level, the confirming one follows CONFIRM later
+        gpio.set_level(&label, m.reset_button.offset, false);
+        let between = std::thread::scope(|s| {
+            s.spawn(|| c.tick(t + IDLE_POLL));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(g) = c.inner.try_lock() {
+                    match (g.reset.seen, g.reset.count) {
+                        // the lock taken between the two reads
+                        (Some(true), 1) => break true,
+                        // both reads done: the lock was never free between them
+                        (Some(true), _) => break false,
+                        _ => {}
+                    }
+                }
+                assert!(Instant::now() < deadline, "the tick did not run");
+                std::hint::spin_loop();
+            }
+        });
+        assert!(between, "the lock was held through the confirming wait");
+        assert_eq!(c.inner.lock().unwrap().reset.pressed, Some(true));
     }
 
     #[test]

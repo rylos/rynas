@@ -69,6 +69,10 @@ struct MdCache {
     read_ms: u64,
     /// What `/proc/mdstat` and sysfs said of the array when it was read ([`md_state_key`]).
     state: String,
+    /// Both reads answered. A read with a part missing (a timeout while a member spins up,
+    /// a passing mdadm error) is tried again after `detail_max_age`, never kept for
+    /// [`MD_UNCHANGED_MAX_AGE_MS`], and the array is shown stale meanwhile.
+    complete: bool,
     export: Option<Export>,
     detail: Option<Detail>,
 }
@@ -768,7 +772,7 @@ impl Storage {
                 // progress changes the key at every pass: then the detail follows it)
                 let fresh = cached.as_ref().is_some_and(|c| {
                     let age = now.saturating_sub(c.read_ms);
-                    age < max_age || (c.state == state && st.sync.is_none() && age < MD_UNCHANGED_MAX_AGE_MS)
+                    age < max_age || (c.complete && c.state == state && st.sync.is_none() && age < MD_UNCHANGED_MAX_AGE_MS)
                 });
                 let mut stale = false;
                 let entry = if fresh || !st.active {
@@ -784,11 +788,14 @@ impl Storage {
                     let detail = self
                         .run_ok("mdadm", &["--detail", &dev], T_MDADM)
                         .map(|s| md::parse_detail(&s));
+                    // a part that did not answer keeps what the last read had
+                    let complete = export.is_some() && detail.is_some();
                     let c = MdCache {
                         read_ms: now,
                         state,
-                        export,
-                        detail,
+                        complete,
+                        export: export.or_else(|| cached.as_ref().and_then(|p| p.export.clone())),
+                        detail: detail.or_else(|| cached.as_ref().and_then(|p| p.detail.clone())),
                     };
                     self.cache
                         .lock()
@@ -798,6 +805,8 @@ impl Storage {
                     Some(c)
                 };
                 let disk_of = |dev: &str| g.disks_under(dev).into_iter().next();
+                // the last read had a part missing: what is shown is older
+                let stale = stale || entry.as_ref().is_some_and(|c| !c.complete);
                 md::build(
                     st,
                     &sys,
@@ -1775,7 +1784,12 @@ mod tests {
     /// again only when the kernel's view or lsblk changed (or rynas changed something).
     #[test]
     fn md_and_lvm_are_not_read_again_while_nothing_changed() {
-        let h = Arc::new(flex_host());
+        let mut h = flex_host();
+        for md in ["md126", "md127"] {
+            h.cmd(&format!("mdadm --detail --export /dev/{md}"), 0, &fx("mdadm-detail-export-md2.txt"));
+            h.cmd(&format!("mdadm --detail /dev/{md}"), 0, &fx("mdadm-detail-md2.txt"));
+        }
+        let h = Arc::new(h);
         let mut s = Storage::new(h.clone());
         s.detail_max_age = Duration::ZERO;
         let disk_reads = |h: &FakeHost| h.ran().iter().filter(|c| c.starts_with("mdadm ") || c.starts_with("pvs ") || c.starts_with("vgs ") || c.starts_with("lvs ")).count();
@@ -1789,6 +1803,39 @@ mod tests {
         s.invalidate();
         s.inventory().unwrap();
         assert_eq!(disk_reads(&h), first * 2);
+    }
+
+    /// A `mdadm --detail` that did not answer (a timeout while a member spins up) is not kept
+    /// for a day as if it were fresh: the array shows stale and the read is tried again.
+    #[test]
+    fn a_failed_md_read_is_not_kept_as_fresh() {
+        // md127 is clean and idle: nothing changes for the kernel between the calls
+        let mut h = flex_host();
+        h.cmd("mdadm --detail --export /dev/md127", 0, &fx("mdadm-detail-export-md2.txt"));
+        let h = Arc::new(h);
+        let mut s = Storage::new(h.clone());
+        s.detail_max_age = Duration::ZERO;
+        let reads = |h: &FakeHost| h.ran().iter().filter(|c| c.starts_with("mdadm ") && c.ends_with("/dev/md127")).count();
+        let md127 = |s: &Storage| s.arrays().unwrap().into_iter().find(|a| a.name == "md127").unwrap();
+        // `mdadm --detail` does not answer (a timeout while a member spins up)
+        let a = md127(&s);
+        assert!(a.stale);
+        assert_eq!(a.events, None);
+        assert_eq!(reads(&h), 2);
+        md127(&s);
+        assert_eq!(reads(&h), 4, "tried again: {:?}", h.ran());
+        // it answers again: fresh, then kept while nothing changes
+        h.commands.lock().unwrap().insert(
+            "mdadm --detail /dev/md127".into(),
+            crate::host::CmdOutput { status: Some(0), stdout: fx("mdadm-detail-md2.txt"), stderr: String::new() },
+        );
+        let a = md127(&s);
+        assert!(!a.stale);
+        assert!(a.events.is_some());
+        assert_eq!(reads(&h), 6);
+        md127(&s);
+        md127(&s);
+        assert_eq!(reads(&h), 6);
     }
 
     #[test]

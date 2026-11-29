@@ -77,6 +77,9 @@ struct TestEnv {
     /// The next comparable line measured loses its newest snapshot meanwhile (a retention
     /// pass): it is deleted and the measure answers as the volume does.
     line_gone: AtomicBool,
+    /// Run once at the next read of the free space (a scan reads it as it starts a volume):
+    /// what other work does while the scan runs.
+    on_space: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A line of [`TestEnv::line_sets`] as a source of numbers: subvolume of snapshot `i` is
@@ -118,6 +121,10 @@ impl Env for TestEnv {
         vec![("vol1".into(), self.vol.clone(), self.vol.clone())]
     }
     fn space(&self, _: &Path) -> Option<(u64, u64)> {
+        let hook = self.on_space.lock().unwrap().take();
+        if let Some(h) = hook {
+            h();
+        }
         Some(*self.space.lock().unwrap())
     }
     fn probe(&self) -> &dyn Probe {
@@ -227,6 +234,7 @@ fn world() -> World {
         line_stop_at: Mutex::new(None),
         line_delays: Mutex::new((Duration::ZERO, Duration::ZERO)),
         line_gone: AtomicBool::new(false),
+        on_space: Mutex::new(None),
     });
     let thumbs = dir.path().join("thumbs");
     std::fs::create_dir_all(thumbs.join("1000")).unwrap();
@@ -755,4 +763,60 @@ async fn a_snapshot_that_goes_away_during_a_measure_is_measured_again() {
     add(4);
     assert_eq!(scan(ScanMode::Full).partial, None);
     assert_eq!(freed(&overview(&w).await), Some(truth(5)));
+}
+
+#[tokio::test]
+async fn a_scan_keeps_what_the_cleanup_and_the_watch_saved_while_it_ran() {
+    let w = world();
+    // while the scan runs, a person stops a cleanup pass (a pause until tomorrow) and the
+    // low-space watch marks the volume low
+    let s = w.space.clone();
+    *w.env.on_space.lock().unwrap() = Some(Box::new(move || {
+        s.thin_stopped_by_user("vol1");
+        s.history.lock().unwrap().low.push("vol1".into());
+        s.save_history();
+    }));
+    w.space.scan(Some("vol1"), ScanMode::Full, &DockerFacts::default(), &|_| {}, &|_| {}, &|| false).unwrap();
+    assert!(w.env.on_space.lock().unwrap().is_none(), "the other work ran during the scan");
+    assert_eq!(w.space.thin_waits("vol1"), Some(super::model::ThinStop::Cooldown), "the pause stays");
+    let h = w.space.history.lock().unwrap().clone();
+    assert!(h.low.iter().any(|l| l == "vol1"), "{h:?}");
+    // the scan's own numbers are there too, and the file holds the same
+    assert!(h.series.contains_key("volume:vol1"), "{h:?}");
+    let disk: super::model::History = serde_json::from_slice(&std::fs::read(w.env.state.join("space/history.json")).unwrap()).unwrap();
+    assert_eq!(disk, h);
+    assert!(overview(&w).await.volumes[0].low_free);
+}
+
+#[tokio::test]
+async fn the_history_file_is_whole_with_writers_at_once_and_a_damaged_one_is_kept_aside() {
+    let w = world();
+    // several threads change and save the history at once: the file is always whole and
+    // ends with the newest state
+    std::thread::scope(|sc| {
+        for t in 0..8u64 {
+            let s = &w.space;
+            sc.spawn(move || {
+                for i in 0..40u64 {
+                    s.history.lock().unwrap().stuck_notified_ms.insert(format!("vol{t}"), i);
+                    s.save_history();
+                }
+            });
+        }
+    });
+    let dir = w.env.state.join("space");
+    let disk: super::model::History = serde_json::from_slice(&std::fs::read(dir.join("history.json")).unwrap()).unwrap();
+    assert_eq!(disk, *w.space.history.lock().unwrap());
+    assert!((0..8).all(|t| disk.stuck_notified_ms.get(&format!("vol{t}")) == Some(&39)), "{disk:?}");
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|n| n.ends_with(".new")), "no temporary file left: {names:?}");
+    // a file that cannot be read: an empty history, the file kept aside for a look
+    std::fs::write(dir.join("history.json"), b"{\"thin_suspended\": [\"vol1\"").unwrap();
+    assert_eq!(super::load_history(&dir), super::model::History::default());
+    let aside: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("history.json.damaged-")).collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read(&aside[0]).unwrap(), b"{\"thin_suspended\": [\"vol1\"");
+    assert!(!dir.join("history.json").exists());
+    // no file: an empty history, nothing said
+    assert_eq!(super::load_history(&dir), super::model::History::default());
 }

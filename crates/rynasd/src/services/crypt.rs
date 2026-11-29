@@ -93,8 +93,18 @@ const OLD_RECOVERY_FILE: &str = "crypt/recovery-pending.json";
 struct RecoveryStore {
     keys: Mutex<HashMap<String, Kept>>,
     file: Mutex<Option<std::path::PathBuf>>,
-    /// Bumped at every arming: an older timer that wakes does nothing.
+    /// Bumped at every arming: tells the armed timer apart from an older one.
     timer: std::sync::atomic::AtomicU64,
+    /// The one armed timer: replaced (the old one aborted) only when the earliest expiry
+    /// changes, so reads that arm again add no task.
+    armed: Mutex<Option<Armed>>,
+}
+
+/// The expiry timer of [`RecoveryStore`]: its generation, the expiry it waits for, its task.
+struct Armed {
+    generation: u64,
+    at: u64,
+    task: tokio::task::AbortHandle,
 }
 
 static STORE: std::sync::LazyLock<RecoveryStore> = std::sync::LazyLock::new(RecoveryStore::default);
@@ -292,22 +302,38 @@ impl RecoveryStore {
         m.values().map(|k| k.expires_ms).min()
     }
 
-    /// One timer at the earliest expiry: it purges and arms the next one. Needs a runtime
-    /// (none: nothing armed, the next change or read purges).
+    /// One timer at the earliest expiry: it purges and arms the next one. A timer already
+    /// armed for that expiry stays (no new task); a different expiry, or none left, aborts
+    /// it. Needs a runtime (none: nothing armed, the next change or read purges).
     fn arm(&'static self) {
-        let Some(at) = self.purge() else {
-            self.timer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let next = self.purge();
+        let mut armed = self.armed.lock().unwrap_or_else(|e| e.into_inner());
+        if armed.as_ref().is_some_and(|a| Some(a.at) == next && !a.task.is_finished()) {
             return;
-        };
-        let generation = self.timer.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        }
+        if let Some(old) = armed.take() {
+            old.task.abort();
+        }
+        let Some(at) = next else { return };
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
-        rt.spawn(async move {
+        let generation = self.timer.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let task = rt.spawn(async move {
             let wait = at.saturating_sub(rynas_tasks::now_ms());
             tokio::time::sleep(Duration::from_millis(wait)).await;
-            if self.timer.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            // still the armed timer: it gives its place up, then purges and arms the next
+            let mine = {
+                let mut a = self.armed.lock().unwrap_or_else(|e| e.into_inner());
+                let mine = a.as_ref().is_some_and(|a| a.generation == generation);
+                if mine {
+                    *a = None;
+                }
+                mine
+            };
+            if mine {
                 self.arm();
             }
         });
+        *armed = Some(Armed { generation, at, task: task.abort_handle() });
     }
 }
 
@@ -1122,6 +1148,37 @@ mod tests {
         assert_eq!(left, ["/vol1/b"]);
         let on_disk = read_kept(&f);
         assert_eq!(on_disk.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), ["/vol1/b"]);
+    }
+
+    /// Reads arm again (every visit of the Shares page): the timer already armed for the
+    /// earliest expiry stays, no task is added; an earlier expiry replaces it.
+    #[tokio::test]
+    async fn arming_again_adds_no_timer() {
+        let s = store();
+        s.keep("/vol1/a", "vol1", "a", "admin", key());
+        s.arm();
+        let spawned = || s.timer.load(std::sync::atomic::Ordering::SeqCst);
+        let first = spawned();
+        assert_eq!(first, 1);
+        for _ in 0..50 {
+            s.arm();
+        }
+        assert_eq!(spawned(), first);
+        let old = s.armed.lock().unwrap().as_ref().map(|a| a.task.clone()).unwrap();
+        s.keys.lock().unwrap().get_mut("/vol1/a").unwrap().expires_ms -= 1000;
+        s.arm();
+        assert_eq!(spawned(), first + 1);
+        for _ in 0..10 {
+            if old.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(old.is_finished(), "the timer it replaced is aborted");
+        // nothing left to expire: no timer
+        s.forget("/vol1/a", None);
+        s.arm();
+        assert!(s.armed.lock().unwrap().is_none());
     }
 
     /// S4: an unmounted volume keeps its entries; a mounted one whose folder is gone drops it.
