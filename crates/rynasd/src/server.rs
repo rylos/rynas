@@ -485,9 +485,24 @@ fn refresh_in_background(st: &DaemonState) {
     });
 }
 
+static INVENTORY_REFRESHED: std::sync::OnceLock<tokio::sync::broadcast::Sender<()>> = std::sync::OnceLock::new();
+
+fn inventory_refreshed_tx() -> &'static tokio::sync::broadcast::Sender<()> {
+    INVENTORY_REFRESHED.get_or_init(|| tokio::sync::broadcast::channel(4).0)
+}
+
+/// "The inventory was read again after a storage event" ([`spawn_inventory_refresher`]):
+/// what follows such an event (the storage alerts) reads the inventory from then, never one
+/// cached before the change. Also sent when that read failed (the next [`inventory`] reads
+/// it anew: nothing is cached).
+pub fn inventory_refreshed() -> tokio::sync::broadcast::Receiver<()> {
+    inventory_refreshed_tx().subscribe()
+}
+
 /// The storage events of the kernel (`sysevents::storage_changes`: a disk came or went, an
 /// array or a block-device mount changed) forget the inventory and read it again at once in
 /// the background, so the next view finds it current; nothing runs while nothing happens.
+/// Then [`inventory_refreshed`] tells.
 pub fn spawn_inventory_refresher(st: DaemonState) {
     tokio::spawn(async move {
         let mut rx = crate::sysevents::storage_changes();
@@ -497,12 +512,16 @@ pub fn spawn_inventory_refresher(st: DaemonState) {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
             st.storage.forget_inventory();
-            let _guard = st.storage_lock.lock().await;
-            let storage = st.storage.clone();
-            let r = tokio::task::spawn_blocking(move || storage.refresh_inventory()).await;
-            if let Ok(Err(e)) = r {
-                tracing::debug!("storage inventory after a storage event: {e}");
+            {
+                let _guard = st.storage_lock.lock().await;
+                let storage = st.storage.clone();
+                let r = tokio::task::spawn_blocking(move || storage.refresh_inventory()).await;
+                if let Ok(Err(e)) = r {
+                    tracing::debug!("storage inventory after a storage event: {e}");
+                }
             }
+            // no subscriber is fine
+            let _ = inventory_refreshed_tx().send(());
         }
     });
 }

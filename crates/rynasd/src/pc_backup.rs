@@ -2186,6 +2186,18 @@ fn bare_metal(
     b
 }
 
+/// The state of an agent folder's last view now, as [`PcBackup::view`] would say it without
+/// reading the folder: `missed` is the agent's word (a backup due while the PC was on), and
+/// a folder that was gone stays gone until it is read again.
+fn sleeping_state(cached: ReceiveState, received: bool, missed: bool) -> ReceiveState {
+    match cached {
+        ReceiveState::Missing => ReceiveState::Missing,
+        _ if missed => ReceiveState::Late,
+        _ if received => ReceiveState::Ok,
+        _ => ReceiveState::Waiting,
+    }
+}
+
 /// The folder's "nothing arrives" notification once nothing arrived for its alert time (or,
 /// never anything, since it was made): `late` (a warning) when its agent missed a backup while
 /// the PC was on (state `Late`); `quiet` (a notice) when nothing tells whether the PC is on
@@ -3086,8 +3098,10 @@ impl PcBackup {
                 let r = tokio::task::spawn_blocking(move || s2.measure(&d, auto, &ctx2)).await.map_err(|e| e.to_string()).and_then(|r| r);
                 let again = {
                     let mut m = s.measuring.lock().unwrap();
+                    // asked again meanwhile: run once more whatever this one gave (a Measure
+                    // asked while the backup's own failed is still owed to the person)
                     match m.get_mut(&dev) {
-                        Some(x) if x.0 == ctx.id() && x.1.is_some() && r.is_ok() && !ctx.is_cancelled() => {
+                        Some(x) if x.0 == ctx.id() && x.1.is_some() && !ctx.is_cancelled() => {
                             auto = !x.1.take().unwrap_or(false);
                             true
                         }
@@ -3410,15 +3424,11 @@ impl PcBackup {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (d, t) in all {
-            // the folder's disks sleep: its last view (refreshed after every agent receive)
-            // still holds and nothing is read, unless it would change an alert: an alert is
-            // never raised or kept from a view that may be old (a btrbk receive over SSH does
-            // not tell rynasd), so the folder is read then
-            let cached = self.last_views.lock().unwrap().get(&d).cloned();
+            // the folder's disks sleep: its last view stands in for a read when it can
             let missed = self.missed(&d).is_some();
-            let v = match cached {
-                Some(v) if !t.alerted && freshness_alert(&v, missed, now) == (false, false) && !self.folder_awake(&t.path) => v,
-                _ => {
+            let v = match self.sleeping_view(&d, &t, now) {
+                Some(v) => v,
+                None => {
                     let v = self.view(&d, &t, now).target;
                     self.last_views.lock().unwrap().insert(d.clone(), v.clone());
                     v
@@ -3480,6 +3490,33 @@ impl PcBackup {
             }
             self.other_alerts(&d, &t, &v);
         }
+    }
+
+    /// The last view of `device` standing in for a read while its folder's disks sleep, with
+    /// what changes without reading the folder brought up to date: the alert time (the
+    /// target's settings now) and whether its agent missed a backup while the PC was on.
+    /// `None` when the folder must be read: its disks spin, no view yet, a folder made anew
+    /// or moved since, or a btrbk folder whose notification is open or would change (a
+    /// receive over SSH does not tell rynasd, so its notification is never raised or kept
+    /// from a view that may be old). An agent folder's view is renewed after every receive
+    /// ([`Self::after_receive`]): a sleeping one received nothing since, open notification
+    /// or not, and is never woken for this.
+    fn sleeping_view(&self, device: &str, t: &Stored, now: u64) -> Option<PcTarget> {
+        if self.folder_awake(&t.path) {
+            return None;
+        }
+        let mut v = self.last_views.lock().unwrap().get(device).cloned()?;
+        if v.path != t.path || v.created_at_ms != t.created_at_ms {
+            return None;
+        }
+        v.alert_hours = t.alert_hours;
+        v.alert_days = t.alert_days;
+        if t.agent {
+            v.state = sleeping_state(v.state, v.last_received_ms.is_some(), self.missed(device) == Some(true));
+            return Some(v);
+        }
+        let quiet = !t.alerted && freshness_alert(&v, self.missed(device).is_some(), now) == (false, false);
+        quiet.then_some(v)
     }
 
     /// The notifications besides "late": key → (code, event) of what is wrong now, compared
@@ -3889,6 +3926,11 @@ impl PcBackup {
     /// A PC measured before: its space follows a new backup (only the pairs of neighbours it
     /// changed, at idle priority; one task per device, once more at its end when one runs).
     fn measure_new_backup(self: &Arc<Self>, device: &str) {
+        if let Err(e) = self.start_measure(device, MEASURE_USER, true) {
+            // still noted when it was (a task queue that is full): the hourly pass takes it up
+            tracing::warn!("pc backup: {device}: measuring the new backup: {}", e.2);
+            return;
+        }
         // the backup noted during its run is taken up now
         if self.stored(device).is_ok_and(|t| t.measure_pending)
             && let Err(e) = self.edit(|reg| {
@@ -3898,9 +3940,6 @@ impl PcBackup {
             })
         {
             tracing::warn!("pc backup: {device}: {e}");
-        }
-        if let Err(e) = self.start_measure(device, MEASURE_USER, true) {
-            tracing::warn!("pc backup: {device}: measuring the new backup: {}", e.2);
         }
     }
 
@@ -5309,6 +5348,7 @@ async fn remove_delete(
             s3.edit(|r| {
                 r.targets.remove(&dev);
             })?;
+            s3.last_views.lock().unwrap().remove(&dev);
             let roots = s3.roots();
             let mut log = Vec::new();
             if roots.is_empty() {

@@ -102,6 +102,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     // a small page cache (the default allows 2 MiB): the working set is a few pages
     conn.pragma_update(None, "cache_size", -256)?;
     migrate(&conn)?;
+    add_columns(&conn)?;
     // a failure leaves the rows as they were and is tried again at the next start
     if let Err(e) = legacy_run_codes_once(&conn) {
         tracing::warn!("notify.db: codes of old run notifications: {e}");
@@ -121,6 +122,25 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", (i + 1) as u32)?;
         tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Columns added to `events` without a schema step: an older rynas names its columns in every
+/// query and insert, so it still opens the database and leaves them at their default.
+/// `quiet`: the event goes to no target, neither when stored nor as a reminder
+/// (`NewEvent::quiet`: its sender delivers it itself).
+const ADDED_EVENT_COLUMNS: &[(&str, &str)] = &[("quiet", "INTEGER NOT NULL DEFAULT 0")];
+
+fn add_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let have: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('events')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (col, ty) in ADDED_EVENT_COLUMNS {
+        if !have.iter().any(|h| h == col) {
+            conn.execute_batch(&format!("ALTER TABLE events ADD COLUMN {col} {ty}"))?;
+        }
     }
     Ok(())
 }
@@ -408,6 +428,28 @@ mod tests {
         );
         drop(c);
         // reopening is a no-op
+        assert!(open(&path).is_ok());
+    }
+
+    /// `quiet` is added once without a schema step, so the version an older rynas checks
+    /// stays the same; its inserts (without the column) store events that are not quiet.
+    #[test]
+    fn quiet_is_added_without_a_schema_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.db");
+        let c = open(&path).unwrap();
+        let v: u32 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        c.execute(
+            "INSERT INTO events (ts_ms, last_ms, source, category, severity, key, state, title, body, fields, actions)
+             VALUES (1, 1, 's', 'system', 'info', 'k', 'firing', 't', '', '{}', '[]')",
+            [],
+        )
+        .unwrap();
+        let q: i64 = c.query_row("SELECT quiet FROM events WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(q, 0);
+        drop(c);
+        // reopening adds nothing twice
         assert!(open(&path).is_ok());
     }
 }

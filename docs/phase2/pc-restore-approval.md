@@ -83,7 +83,7 @@ The usual `PushPayload` (Web Push, aes128gcm), plus `action`:
   list has them all). `title` and `body` are in the device's push language (`lang` of
   `PUT /devices/self/push`); over plain HTTP the title says so.
 - `id` is the notification's id on the NAS (`GET /notifications`). The stored notification is
-  quiet (no copy to any other channel): `category: "backup"`, `code:
+  quiet (no copy to any other channel, reminders of a rule's repeat interval included): `category: "backup"`, `code:
   "pcbackup.restore_request"` (`"pcbackup.restore_request_http"` over plain HTTP), `fields`
   {`request`, `pc`, `from_ip`}; it turns `resolved` when the request ends.
 - `action.device`: the PC the claimed name matches when exactly one does, else `null`.

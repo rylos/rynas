@@ -38,7 +38,7 @@ impl Freeze {
         let dir = std::fs::File::open(mount)?;
         let marker = std::path::Path::new(FROZEN_DIR).join(dir.metadata()?.dev().to_string());
         std::fs::create_dir_all(FROZEN_DIR)?;
-        std::fs::write(&marker, mount)?;
+        std::fs::write(&marker, marker_text(mount, owner_of(std::process::id()).as_deref()))?;
         let mut arg: libc::c_int = 0;
         // SAFETY: FIFREEZE on a directory descriptor we own
         if unsafe { libc::ioctl(dir.as_raw_fd(), FIFREEZE as _, &mut arg) } != 0 {
@@ -89,14 +89,51 @@ pub fn thaw_all_from_signal() {
     }
 }
 
+/// What a marker holds: the mount point, then the run that froze it ([`owner_of`]), so that
+/// another run never thaws a freeze still in progress.
+fn marker_text(mount: &str, owner: Option<&str>) -> String {
+    format!("{mount}\n{}\n", owner.unwrap_or_default())
+}
+
+/// A process as `<pid> <start time>` (field 22 of `/proc/<pid>/stat`, clock ticks since boot):
+/// a PID used again by another process does not match. `None`: no such process.
+fn owner_of(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    owner_from_stat(pid, &stat)
+}
+
+/// [`owner_of`] from the text of `/proc/<pid>/stat` (the command name, in parentheses, may
+/// hold spaces and parentheses itself: the fields are counted after the last `)`).
+fn owner_from_stat(pid: u32, stat: &str) -> Option<String> {
+    let start = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    Some(format!("{pid} {start}"))
+}
+
+/// Whether the run that wrote a marker still lives (it thaws its own filesystems: on drop,
+/// by its watchdog or its signal handler). A marker without an owner (written by an older
+/// agent) has none to wait for.
+fn owner_alive(text: &str) -> bool {
+    let Some(owner) = text.lines().nth(1).map(str::trim).filter(|o| !o.is_empty()) else { return false };
+    let Some(pid) = owner.split_whitespace().next().and_then(|p| p.parse::<u32>().ok()) else { return false };
+    owner_of(pid).as_deref() == Some(owner)
+}
+
 /// Thaws what an earlier run froze and could not thaw (killed while frozen): only the
-/// recorded filesystems, and only when the same one is still mounted there.
+/// recorded filesystems, only when the same one is still mounted there, and never one whose
+/// run still lives (a backup started in a terminal, frozen while the service starts its own):
+/// that run thaws it, and its snapshot stays frozen to the end. Runs before any lock, which a
+/// frozen root would block.
 pub fn thaw_leftovers() {
     let Ok(entries) = std::fs::read_dir(FROZEN_DIR) else { return };
     for e in entries.flatten() {
         let marker = e.path();
         let dev = e.file_name().to_string_lossy().parse::<u64>().ok();
-        if let (Some(dev), Ok(mount)) = (dev, std::fs::read_to_string(&marker))
+        let text = std::fs::read_to_string(&marker);
+        if text.as_deref().is_ok_and(owner_alive) {
+            continue;
+        }
+        let mount = text.ok().and_then(|t| t.lines().next().map(str::to_string));
+        if let (Some(dev), Some(mount)) = (dev, mount)
             && let Ok(dir) = std::fs::File::open(&mount)
             && dir.metadata().is_ok_and(|m| m.dev() == dev)
         {
@@ -110,5 +147,30 @@ pub fn thaw_leftovers() {
             }
         }
         let _ = std::fs::remove_file(&marker);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_owner_is_the_pid_and_its_start_time() {
+        let stat = "4242 (rynas (agent) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        assert_eq!(owner_from_stat(4242, stat).as_deref(), Some("4242 987654"));
+        assert_eq!(owner_from_stat(1, "1 (init) S 1"), None);
+    }
+
+    #[test]
+    fn a_marker_of_a_live_run_is_left_alone() {
+        let me = owner_of(std::process::id()).unwrap();
+        assert!(owner_alive(&marker_text("/", Some(&me))));
+        // the same PID started at another time: another process
+        let other = format!("{} 1", std::process::id());
+        assert!(!owner_alive(&marker_text("/", Some(&other))));
+        // an older agent's marker (the mount alone) and one without an owner: thawed
+        assert!(!owner_alive("/home"));
+        assert!(!owner_alive(&marker_text("/home", None)));
+        assert_eq!(marker_text("/home", Some(&me)).lines().next(), Some("/home"));
     }
 }

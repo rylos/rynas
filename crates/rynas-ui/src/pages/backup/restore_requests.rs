@@ -65,7 +65,10 @@ fn card(r: RestoreRequestView, pcs: Remote<Vec<RestorablePc>>, list: Remote<Vec<
     let typed = RwSignal::new(String::new());
     let id = StoredValue::new(r.id.clone());
     let decide = move |d: Decision| {
+        // only a PC the select lists (and so shows): one gone from the list meanwhile is none
         let device = chosen.get_untracked();
+        let listed = pcs.data.with_untracked(|l| l.as_ref().is_some_and(|l| l.iter().any(|p| p.device == device)));
+        let device = if listed { device } else { String::new() };
         let code: String = typed.get_untracked().chars().filter(char::is_ascii_digit).collect();
         if d == Decision::Approve {
             if code.len() != 6 {
@@ -110,10 +113,13 @@ fn card(r: RestoreRequestView, pcs: Remote<Vec<RestorablePc>>, list: Remote<Vec<
             <dt>{tr("rr.pc_matched")}</dt>
             <dd>
                 <select class="input" aria-label=tr("rr.pc_matched") prop:value=move || chosen.get() on:change=move |ev| chosen.set(event_target_value(&ev))>
-                    <option value="">{tr("rr.pc_none")}</option>
+                    // `selected` too: the options come (and come again) after the select's value
+                    // is set, and the browser would show the first one meanwhile
+                    <option value="" selected=move || chosen.with(String::is_empty)>{tr("rr.pc_none")}</option>
                     {move || pcs.data.get().unwrap_or_default().into_iter().map(|p| {
                         let label = if p.hostname.is_empty() { p.device.clone() } else { format!("{} ({})", p.device, p.hostname) };
-                        view! { <option value=p.device.clone()>{label}</option> }
+                        let device = p.device.clone();
+                        view! { <option value=p.device.clone() selected=move || chosen.with(|c| *c == device)>{label}</option> }
                     }).collect_view()}
                 </select>
                 {suggested.as_ref().map(|_| view! { <p class="muted small">{tr("rr.suggested")}</p> })}

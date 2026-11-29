@@ -194,8 +194,11 @@ pub fn NotificationsPage() -> impl IntoView {
             let r = api::get::<Vec<Notification>>(&url).await;
             busy_more.set(false);
             // the list was read again meanwhile (a filter, a new event): this page no longer
-            // follows its last row
-            if seq.try_get_value() != Some(mine) {
+            // follows its last row. A read started before this page may also answer first and
+            // end elsewhere (newer rows pushed the old last one off its page): appended there,
+            // the rows in between would be missing
+            let follows = items.try_with_untracked(|i| i.as_ref().and_then(|l| l.last().map(|n| n.id)) == Some(last)).unwrap_or(false);
+            if seq.try_get_value() != Some(mine) || !follows {
                 return;
             }
             match r {

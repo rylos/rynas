@@ -670,6 +670,38 @@ async fn reminders_while_firing_until_acked() {
     assert_eq!(e.engine.reminders(T0 + 200 * MIN).unwrap(), 0);
 }
 
+/// A quiet event (a restore request its sender pushes itself) goes to no target by the
+/// rules: neither when stored, nor as a reminder, nor when it escalates quietly; a oneshot
+/// one neither.
+#[tokio::test]
+async fn quiet_events_get_no_reminders() {
+    let e = env();
+    let http = fake_http().await;
+    let t = e.engine.create_target(&webhook("hook", &http.url)).unwrap();
+    let mut r = rule(vec![t.id]);
+    r.min_severity = NotifySeverity::Info;
+    r.repeat_interval_s = 300;
+    e.engine.create_rule(&r).unwrap();
+    let request = |sev| {
+        let mut ev = event::firing(NotifyCategory::Backup, sev, "pcbackup", "pcbackup:restore-request:00ff", "Restore of casa waits for approval");
+        ev.code = "pcbackup.restore_request".into();
+        ev.quiet = true;
+        ev
+    };
+    e.engine.ingest(request(NotifySeverity::Info), false).unwrap().unwrap();
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 0);
+    e.advance(10 * MIN);
+    assert_eq!(e.engine.reminders(T0 + 10 * MIN).unwrap(), 0, "no reminder of a quiet event");
+    e.engine.ingest(request(NotifySeverity::Warning), false).unwrap().unwrap();
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 0, "a quiet escalation is no news");
+    assert_eq!(e.engine.reminders(T0 + 30 * MIN).unwrap(), 0);
+    let mut once = event::oneshot(NotifyCategory::Backup, NotifySeverity::Info, "pcbackup", "pcbackup:once", "Once");
+    once.quiet = true;
+    e.engine.ingest(once, false).unwrap().unwrap();
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 0, "a quiet oneshot goes nowhere");
+    assert!(http.taken().is_empty());
+}
+
 #[tokio::test]
 async fn smtp_delivery() {
     let e = env();

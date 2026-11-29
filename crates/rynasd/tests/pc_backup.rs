@@ -523,6 +523,49 @@ async fn freshness_while_asleep_follows_the_last_receive() {
     assert_eq!((evs[1].code.as_str(), evs[1].state), ("pcbackup.resumed", EventState::Resolved));
 }
 
+/// An agent PC whose backups stop while its folder's disks sleep: the agent's word makes it
+/// late from the last receive's view, with the alert time set now, and the folder is never
+/// read for it, neither to raise the notification nor while it stays open.
+#[tokio::test]
+async fn freshness_while_asleep_follows_the_agent() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let e = env();
+    let path = "/volume1/backup/laptop";
+    e.host.folders.lock().unwrap().insert(path.into(), (true, vec![snap("@home", 3)]));
+    let t = task(&e, "POST", "/v1/pc-backups/targets", Some(json!({"device": "laptop", "path": path, "adopt": true, "agent": true, "alert_days": 7}))).await;
+    assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    let missed = Arc::new(AtomicBool::new(false));
+    let m = missed.clone();
+    let _ = e.svc.agent_missed.set(Box::new(move |_| Some(m.load(SeqCst))));
+    let asleep = Arc::new(AtomicBool::new(false));
+    let a = asleep.clone();
+    e.svc.set_awake_probe(Arc::new(move |_| !a.load(SeqCst)));
+    // the last receive's view, then the disks sleep; the folder read now would look gone
+    e.svc.after_receive("laptop");
+    asleep.store(true, SeqCst);
+    let saved = e.host.folders.lock().unwrap().remove(&PathBuf::from(path)).unwrap();
+    // backups stop while the PC is on: within the 7 days, nothing yet
+    missed.store(true, SeqCst);
+    e.svc.check_freshness();
+    assert!(e.notifier.0.lock().unwrap().is_empty());
+    // the alert time lowered to 2 days: late at the next check, from the same view
+    e.host.folders.lock().unwrap().insert(path.into(), saved);
+    let t = task(&e, "PUT", "/v1/pc-backups/targets/laptop", Some(json!({"agent": true, "alert_days": 2, "delete": {"allowed": false, "keep_last": 1, "min_age_days": 0}}))).await;
+    assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    e.host.folders.lock().unwrap().remove(&PathBuf::from(path));
+    e.svc.check_freshness();
+    e.svc.check_freshness();
+    let evs = e.notifier.0.lock().unwrap().clone();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!((evs[0].code.as_str(), evs[0].state), ("pcbackup.late", EventState::Firing));
+    // the PC turned off (the agent no longer says it missed one): closed without a read
+    missed.store(false, SeqCst);
+    e.svc.check_freshness();
+    let evs = e.notifier.0.lock().unwrap().clone();
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    assert_eq!((evs[1].code.as_str(), evs[1].state), ("pcbackup.resumed", EventState::Resolved));
+}
+
 #[tokio::test]
 async fn sizes_bare_metal_and_the_new_alerts() {
     let e = env();
@@ -696,6 +739,53 @@ async fn pairs_compared_before_a_failure_are_kept() {
     assert!(record(&e, "pc").get("measure_progress").is_none());
     let p = list(&e).await.into_iter().find(|t| t.device == "pc").unwrap();
     assert!(p.usage.is_some() && !p.usage_stale && p.measure.error.is_none(), "{p:?}");
+}
+
+/// A Measure asked while one runs is owed even when the running one fails: it runs at its end.
+#[tokio::test]
+async fn a_measure_asked_during_one_that_fails_still_runs() {
+    use std::sync::mpsc;
+    let e = env();
+    let path = "/volume1/backup/pc";
+    folder(&e, path, (1..=5).map(|d| snap_u("home", d)).collect());
+    task(&e, "POST", "/v1/pc-backups/targets", Some(json!({"device": "pc", "path": path, "adopt": true}))).await;
+    // the first pair waits until the second Measure is asked; the pair after it fails
+    let (in_pair, wait_in_pair) = mpsc::channel::<()>();
+    let (go, wait_go) = mpsc::channel::<()>();
+    let mut first = Some((in_pair, wait_go));
+    *e.host.after_pair.lock().unwrap() = Some(Box::new(move |_| {
+        if let Some((tx, rx)) = first.take() {
+            let _ = tx.send(());
+            let _ = rx.recv();
+        }
+    }));
+    *e.host.fail_after.lock().unwrap() = Some(1);
+    async fn measure(e: &Env) -> String {
+        let (s, b) = call(e, "POST", "/v1/pc-backups/targets/pc/usage", None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+        serde_json::from_slice::<TaskStarted>(&b).unwrap().task_id
+    }
+    let id = measure(&e).await;
+    let mut waited = 0;
+    while wait_in_pair.try_recv().is_err() {
+        waited += 1;
+        assert!(waited < 250, "the measure never reached its first pair");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(measure(&e).await, id, "the running measure answers");
+    go.send(()).unwrap();
+    for _ in 0..250 {
+        if e.ops.tasks.get(&id).is_some_and(|t| t.status.is_finished()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    *e.host.after_pair.lock().unwrap() = None;
+    let t = e.ops.tasks.get(&id).unwrap();
+    assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    assert!(task_log(&e, &id).contains("once more"), "{}", task_log(&e, &id));
+    let p = list(&e).await.into_iter().find(|t| t.device == "pc").unwrap();
+    assert!(p.usage.is_some() && p.measure.error.is_none(), "{p:?}");
 }
 
 /// The space measures rynas started by itself, once there are at least `n` and none runs.
