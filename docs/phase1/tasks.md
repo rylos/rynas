@@ -254,7 +254,9 @@ hardware daemon's temperature reads keep disks awake by their own choice.
   watchdog. btrbk's own progress needs mbuffer (`--progress`): not used, the row shows running.
 - **Restore browsers** (restic jobs, PC agent repositories): `rynasd::read_cache` keeps the
   snapshot lists and folder listings per repository (15 minutes at most), dropped by every task
-  operation on the repository and by an agent's report of a finished run.
+  operation on the repository and by an agent's report of a finished run. Answers are kept as
+  JSON text: one above 2 MiB (a folder of a few hundred thousand files) is not kept, and all of
+  them together stay within 32 MiB, the oldest going first.
 - **Scheduled scrub**: `btrfs scrub start|resume -B -d -c 3` (idle I/O class), progress from
   `btrfs scrub status -R` every 10 s while it runs (in the unit or in rynasd).
 - **Updates page**: `GET /v1/updates` never runs apt's simulations when apt's state changed:

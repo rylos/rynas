@@ -82,6 +82,57 @@ fn hostname(h: &str) -> serde_json::Value {
     json!({ "hostname": h })
 }
 
+/// A rule for new input only (`validate_change`): a value saved before the rule keeps
+/// working and the rest of the document can still change; new input is refused, staged or
+/// applied at once.
+#[test]
+fn a_rule_for_new_input_keeps_what_was_saved_before() {
+    struct Items {
+        strict: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Applier for Items {
+        fn key(&self) -> &str {
+            "t.items"
+        }
+        fn validate(&self, v: serde_json::Value) -> std::result::Result<serde_json::Value, Invalid> {
+            Ok(v)
+        }
+        fn validate_change(&self, old: Option<&serde_json::Value>, new: &serde_json::Value) -> std::result::Result<(), Invalid> {
+            if !self.strict.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            let had = |i: &serde_json::Value| old.and_then(|o| o["items"].as_array()).is_some_and(|a| a.contains(i));
+            match new["items"].as_array().into_iter().flatten().find(|i| i.as_str().is_some_and(|s| s.contains('%')) && !had(i)) {
+                Some(i) => Err(format!("{i}: '%' cannot be used").into()),
+                None => Ok(()),
+            }
+        }
+        fn render(&self, v: &serde_json::Value, _: &ApplyCtx) -> std::result::Result<Vec<ManagedFile>, String> {
+            Ok(vec![ManagedFile::whole("/etc/items.conf", v.to_string(), true)])
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let strict = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cfg = Config::open(
+        ConfigOptions::new(dir.path().join("state"), dir.path()),
+        Arc::new(MemorySystem::new("nas")),
+        vec![Arc::new(Items { strict: strict.clone() })],
+    )
+    .unwrap();
+    // saved by an earlier version, without the rule
+    cfg.stage("admin", "t.items", Some(json!({ "items": ["100%"] }))).unwrap();
+    cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+    strict.store(true, std::sync::atomic::Ordering::Relaxed);
+    // the rest of the document changes around the saved item
+    cfg.stage("admin", "t.items", Some(json!({ "items": ["100%", "b"] }))).unwrap();
+    cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+    // new input is refused, staged or applied at once
+    let e = cfg.stage("admin", "t.items", Some(json!({ "items": ["100%", "b", "50%"] }))).unwrap_err();
+    assert!(e.to_string().contains("'%'"), "{e}");
+    assert!(cfg.apply_value("admin", "t.items", Some(json!({ "items": ["7%"] })), "", &|_| {}).is_err());
+    assert_eq!(cfg.applied("t.items").unwrap(), Some(json!({ "items": ["100%", "b"] })));
+}
+
 /// What a reload starts at once (a timer that fires and asks rynas for its task) sees the
 /// value being applied, before the revision is saved; a rollback's reloads see the applied
 /// value again; after the apply (a failure, a panic included) nothing is applying.

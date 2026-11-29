@@ -240,7 +240,9 @@ fn snapshots_panel(jobs: Remote<Vec<SnapshotJobView>>, system: Remote<SystemSnap
                                                     leptos::task::spawn_local(async move {
                                                         let url = if pinned { "/api/v1/space/unpin" } else { "/api/v1/space/pin" };
                                                         match api::post_empty(url, Some(&rynas_api_types::space::PinRequest { path })).await {
-                                                            Ok(()) => reload.run(()),
+                                                            Ok(()) => {
+                                                                let _ = reload.try_run(());
+                                                            }
                                                             Err(e) => crate::toast::toast(Tone::Err, e.text()),
                                                         }
                                                     });

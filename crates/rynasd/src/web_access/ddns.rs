@@ -42,7 +42,7 @@ const MIN_TTL: u32 = 60;
 const SRC: &str = "web-access";
 
 /// What `<state>/web-access/ddns.json` holds: the last write of each record set.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
     /// `<name>|<A|AAAA>` → (address, ms).
     #[serde(default)]
@@ -67,6 +67,16 @@ fn load(state_dir: &Path) -> Saved {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
+}
+
+/// Writes `now` when it differs from `before` (what the file holds): a check that wrote no
+/// record leaves the disk alone, so a NAS at rest can spin its disks down.
+fn save_changed(state_dir: &Path, before: &Saved, now: &Saved) -> bool {
+    if before == now {
+        return false;
+    }
+    save(state_dir, now);
+    true
 }
 
 fn save(state_dir: &Path, s: &Saved) {
@@ -171,10 +181,11 @@ impl WebAccessSvc {
         let _one = self.ddns_run.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.applied();
         let now = now_ms();
-        let mut saved = {
+        let before = {
             let mut m = self.ddns_mem.lock().unwrap_or_else(|e| e.into_inner());
             m.saved.get_or_insert_with(|| load(&self.state_dir)).clone()
         };
+        let mut saved = before.clone();
         let active: Vec<&DdnsName> = cfg.ddns.iter().filter(|n| n.enabled).collect();
         let (v4, v4_err) = if active.iter().any(|n| n.ipv4) {
             match (self.public_ipv4)() {
@@ -215,7 +226,7 @@ impl WebAccessSvc {
             });
             names.push(st);
         }
-        save(&self.state_dir, &saved);
+        save_changed(&self.state_dir, &before, &saved);
         let view = DdnsView {
             names,
             public_ipv4: v4.map(|a| a.to_string()),
@@ -352,13 +363,21 @@ impl WebAccessSvc {
     }
 }
 
+/// Whether the periodic check has work: a name turned on, or a notification still open (a
+/// name turned off or removed: one more check resolves it). Names that are all turned off do
+/// nothing.
+fn watch_due(cfg: &WebAccessConfig, open: bool) -> bool {
+    open || cfg.ddns.iter().any(|n| n.enabled)
+}
+
 /// Checks the names every [`EVERY`].
 pub fn spawn_watch(svc: Arc<WebAccessSvc>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
             let s = svc.clone();
-            let busy = !s.applied().ddns.is_empty() || !s.ddns_mem.lock().unwrap_or_else(|e| e.into_inner()).open.is_empty();
+            let open = !s.ddns_mem.lock().unwrap_or_else(|e| e.into_inner()).open.is_empty();
+            let busy = watch_due(&s.applied(), open);
             if busy && let Err(e) = tokio::task::spawn_blocking(move || s.ddns_check(false)).await {
                 tracing::error!("dynamic DNS: {e}");
             }
@@ -409,5 +428,27 @@ mod tests {
         let n = DdnsName { ipv4: true, ipv6: true, ..Default::default() };
         let w = wanted(&n, Some("203.0.113.5".parse().unwrap()), None);
         assert_eq!(w, vec![(Rtype::A, Some("203.0.113.5".to_string())), (Rtype::Aaaa, None)]);
+    }
+
+    /// A NAS at rest: names that are all turned off are never checked, and a check that
+    /// wrote no record leaves `ddns.json` alone.
+    #[test]
+    fn rest_means_no_periodic_work() {
+        let off = DdnsName { name: "home.example.com".into(), enabled: false, ..Default::default() };
+        let on = DdnsName { enabled: true, ..off.clone() };
+        let cfg = |ns: Vec<DdnsName>| WebAccessConfig { ddns: ns, ..Default::default() };
+        assert!(!watch_due(&cfg(vec![]), false));
+        assert!(!watch_due(&cfg(vec![off.clone()]), false));
+        assert!(watch_due(&cfg(vec![off.clone()]), true), "an open notification is resolved once");
+        assert!(watch_due(&cfg(vec![off, on]), false));
+
+        let dir = tempfile::tempdir().unwrap();
+        let before = Saved::default();
+        assert!(!save_changed(dir.path(), &before, &before.clone()));
+        assert!(!saved_file(dir.path()).exists());
+        let mut now = before.clone();
+        now.written.insert(key("home.example.com", Rtype::A), ("203.0.113.5".into(), 1));
+        assert!(save_changed(dir.path(), &before, &now));
+        assert_eq!(load(dir.path()), now);
     }
 }

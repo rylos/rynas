@@ -672,7 +672,8 @@ fn kernel_offer(k: &KernelOffer, titles: &std::collections::BTreeMap<String, Str
     let title = view! { <span class="mono">{k.release.clone()}</span>" "{chip}{date.map(|d| view! { <span class="muted small">" "{d}</span> })} }.into_any();
     let body = view! {
         <dl class="kvs">
-            {k.changelog.clone().map(|u| ui::kv("kch.changelog", view! { <a href=u target="_blank" rel="noopener noreferrer">{k.upstream.clone().unwrap_or_else(|| k.release.clone())}</a> }.into_any()))}
+            // the address comes from the publisher's feed: a link only when it is a web one
+            {k.changelog.clone().filter(|u| rynas_api_types::updates::web_link(u)).map(|u| ui::kv("kch.changelog", view! { <a href=u target="_blank" rel="noopener noreferrer">{k.upstream.clone().unwrap_or_else(|| k.release.clone())}</a> }.into_any()))}
             {has_feed.then(|| ui::kv("kch.changes", changes))}
             {cves.map(|c| ui::kv("kch.cves_title", c))}
         </dl>

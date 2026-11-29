@@ -154,8 +154,10 @@ systemd-run --unit=rynas-crypt-<place>-<name> --service-type=forking --quiet
     The names are written to `<state>/crypt/lock-stopped.json` before the stops and leave it
     once started again: if rynasd ends in between, its next start starts them (retrying every
     10 s for 5 minutes while the engine comes up). With `docker.service` and `docker.socket`
-    both inactive no container runs: the lock goes on instead of refusing because Docker
-    cannot be asked.
+    both inactive and no Docker shim left (`containerd-shim… -namespace moby`) no container
+    runs: the lock goes on instead of refusing because Docker cannot be asked. A shim still
+    running means containers kept by `live-restore` without their engine: what they hold
+    cannot be known, so the lock (and a share rollback) is refused until Docker is started.
   Order: the folders of the installed Syncthing app inside the share are paused first
   (`syncthing.md` §2 decision 6) so it comes back paused, not in error; then the stops, the
   unmount, the starts. After the unmount a last check reads `/proc/<State.Pid>/mountinfo` of

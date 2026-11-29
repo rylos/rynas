@@ -328,14 +328,12 @@ impl SharesDomain {
                 ),
             ));
         }
-        g.server_string = g.server_string.trim().to_string();
+        // smb.conf joins a line that ends with a backslash with the next one, which would
+        // swallow the setting written after it: a trailing one is dropped (also from a value
+        // saved before, which is never refused for it)
+        g.server_string = smb::conf_text(g.server_string.trim());
         one_line(&g.server_string, 64)
             .map_err(|e| Invalid::at("server_string", format!("server string {e}")))?;
-        // smb.conf joins a line that ends with a backslash with the next one, which would
-        // swallow the setting written after it
-        if g.server_string.ends_with('\\') {
-            return Err(Invalid::at("server_string", "the server string cannot end with a backslash"));
-        }
         if !["SMB2_10", "SMB3_00", "SMB3_11"].contains(&g.min_protocol.as_str()) {
             return Err(Invalid::at(
                 "min_protocol",
@@ -394,7 +392,8 @@ impl SharesDomain {
         let mut names = BTreeSet::new();
         for s in &mut c.shares {
             s.name = s.name.trim().to_string();
-            s.description = s.description.trim().to_string();
+            // as the server string: a trailing backslash would continue onto the next line
+            s.description = smb::conf_text(s.description.trim());
             let name = s.name.clone();
             if !share_name(&name) {
                 return Err(Invalid::at(
@@ -413,13 +412,6 @@ impl SharesDomain {
             one_line(&s.description, 256).map_err(|e| {
                 Invalid::at("description", format!("share {name}: description {e}"))
             })?;
-            // as the server string: a trailing backslash would continue onto the next line
-            if s.description.ends_with('\\') {
-                return Err(Invalid::at(
-                    "description",
-                    format!("share {name}: the description cannot end with a backslash"),
-                ));
-            }
             // a share that asks for its subvolume: the path is /<volume mount>/<name>; it
             // is created by the apply when it does not exist yet
             let missing = s.path.is_empty() || !self.host.probe(&s.path).exists;
@@ -940,6 +932,21 @@ impl Applier for SharesDomain {
     fn validate(&self, value: Value) -> Result<Value, Invalid> {
         let c = self.normalize(parse(Some(&value))?)?;
         serde_json::to_value(c).map_err(|e| e.to_string().into())
+    }
+
+    /// The folder of a new share, or of a share moved to another folder, is checked for
+    /// what only new input refuses ([`validate::new_share_path`]); a folder already shared
+    /// keeps working, and the rest of the document can still change.
+    fn validate_change(&self, old: Option<&Value>, new: &Value) -> Result<(), Invalid> {
+        let old = parse(old).unwrap_or_default();
+        let new = parse(Some(new))?;
+        for s in &new.shares {
+            if old.shares.iter().any(|o| o.path == s.path) {
+                continue;
+            }
+            validate::new_share_path(&s.path).map_err(|e| Invalid::at("path", format!("share {}: {e}", s.name)))?;
+        }
+        Ok(())
     }
 
     fn render(&self, value: &Value, ctx: &ApplyCtx) -> Result<Vec<ManagedFile>, String> {

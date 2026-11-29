@@ -80,6 +80,13 @@ fn l(k: &str, v: impl Into<String>) -> Line {
     (k.to_string(), v.into())
 }
 
+/// Free text for an smb.conf value: smb.conf joins a line that ends with a backslash with
+/// the next one, which would swallow the setting written after it. The shares domain trims
+/// its input the same way; this also covers a description or server string saved before.
+pub fn conf_text(s: &str) -> String {
+    s.trim_end_matches('\\').trim_end().to_string()
+}
+
 fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
 }
@@ -108,10 +115,9 @@ pub fn global_lines(g: &SmbSettings, hostname: &str) -> Vec<Line> {
         l("workgroup", &g.workgroup),
         l(
             "server string",
-            if g.server_string.is_empty() {
-                "rynas %h".to_string()
-            } else {
-                g.server_string.clone()
+            match conf_text(&g.server_string) {
+                s if s.is_empty() => "rynas %h".to_string(),
+                s => s,
             },
         ),
     ];
@@ -208,8 +214,9 @@ pub fn shadow_prefix(s: &Share) -> String {
 pub fn share_lines(s: &Share, btrfs: bool) -> Vec<Line> {
     let smb = &s.smb;
     let mut v = vec![l("path", &s.path)];
-    if !s.description.is_empty() {
-        v.push(l("comment", &s.description));
+    let comment = conf_text(&s.description);
+    if !comment.is_empty() {
+        v.push(l("comment", comment));
     }
     v.push(l("browseable", yes(smb.browseable)));
     if s.permissions.is_empty() {

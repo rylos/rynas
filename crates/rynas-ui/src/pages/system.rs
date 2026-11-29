@@ -209,14 +209,16 @@ fn model_dialog(close: Callback<()>) -> AnyView {
     let error = RwSignal::new(None::<String>);
     spawn_local(async move {
         match api::get::<ModelNameConfig>("/api/v1/system/model-name").await {
+            // only a name actually read can be saved back: after a failed read the empty field
+            // would reset the administrator's name to the firmware one
             Ok(c) => {
                 let _ = value.try_set(c.name);
+                let _ = loaded.try_set(true);
             }
             Err(e) => {
                 let _ = error.try_set(Some(e.text()));
             }
         }
-        let _ = loaded.try_set(true);
     });
     let invalid = Signal::derive(move || {
         let v = value.get();

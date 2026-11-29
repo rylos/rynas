@@ -205,11 +205,15 @@ pub fn depends_meta(stanza: &str) -> Option<String> {
 
 // ------------------------------------------------------------------ feed
 
-/// A kernel feed; formats other than 1 are refused.
+/// A kernel feed; formats other than 1 are refused. A change log that is not a web address
+/// (`javascript:`, `data:`…) is dropped: the page shows it as a link.
 pub fn parse_feed(text: &str) -> Result<KernelFeed, String> {
-    let f: KernelFeed = serde_json::from_str(text).map_err(|e| format!("kernel feed: {e}"))?;
+    let mut f: KernelFeed = serde_json::from_str(text).map_err(|e| format!("kernel feed: {e}"))?;
     if f.format != 1 {
         return Err(format!("kernel feed: format {} is not known", f.format));
+    }
+    for k in &mut f.kernels {
+        k.changelog = k.changelog.take().filter(|u| rynas_api_types::updates::web_link(u));
     }
     Ok(f)
 }
@@ -491,6 +495,11 @@ Package: linux-image-7.4.1-16-synodeb\nStatus: install ok installed\nVersion: 7.
         assert_eq!(f.kernels[0].series, "stable");
         assert!(f.kernels.iter().any(|k| !k.cves.as_ref().is_none_or(|c| c.is_empty())));
         assert!(parse_feed(r#"{"format":2}"#).is_err());
+        // a change log that is not a web address is dropped, a web one is kept
+        let k = |u: &str| format!(r#"{{"format":1,"kernels":[{{"release":"r","series":"s","version":"1","changelog":"{u}"}}]}}"#);
+        assert_eq!(parse_feed(&k("javascript:alert(1)")).unwrap().kernels[0].changelog, None);
+        assert_eq!(parse_feed(&k("data:text/html,x")).unwrap().kernels[0].changelog, None);
+        assert_eq!(parse_feed(&k("https://cdn.kernel.org/x")).unwrap().kernels[0].changelog.as_deref(), Some("https://cdn.kernel.org/x"));
         assert_eq!(utc_ms("1970-01-02T00:00:00Z"), Some(86_400_000));
         assert_eq!(utc_ms("2026-11-23T00:22:42Z"), Some(1_795_393_362_000));
         assert_eq!(utc_ms("2026-13-01T00:00:00Z"), None);
