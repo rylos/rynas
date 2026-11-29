@@ -5101,6 +5101,8 @@ stg.stopped	已停止
 stg.stopped_text	应用已停止，所有文件夹均停止同步。请前往「应用和插件」启动。
 stg.unreachable_text	Syncthing 未响应，无法显示文件夹和设备。
 stg.unreachable_why	Syncthing 未响应（{error}），无法显示文件夹和设备。
+stg.unreachable_settings	无法连接 Syncthing：应用的设置缺少其界面的端口或密钥（{error}）。
+stg.unreachable_not_yet	Syncthing 尚未响应：一旦响应，就会显示其文件夹和设备。
 stg.this_device	本 NAS 的设备信息
 stg.version	Syncthing 版本
 stg.stack	应用栈
@@ -5236,6 +5238,29 @@ stg.ad.stignore_help	从 .stignore 中移除其他系统的忽略规则，并添
 stg.ad.stignore_changes	.stignore 的变更
 stg.ad.go	接管
 stg.ad.done	已接管 Syncthing
+stg.ad.p.older_layout_installed	已安装的应用 {stack} 使用旧版布局：请先接管它，或更新它。
+stg.ad.p.no_home	未找到此实例的 Syncthing 主文件夹。
+stg.ad.p.copied_home_source	rynas 无法停止此文件夹所属的实例：接管前请将其永久停止，并且不要再启动。
+stg.ad.p.process_uses_home	有一个 Syncthing 进程（pid {pid}）正在使用此主文件夹运行：请先将其永久停止。
+stg.ad.p.temporary_home	主文件夹 {home} 位于 rynas 无法读取的临时文件夹中：请先将其移到别处。
+stg.ad.p.identity_missing	cert.pem 或 key.pem 缺失，或是指向主文件夹之外的链接：设备会看到一个新设备。
+stg.ad.p.database_v1	Syncthing 1 数据库：首次启动时迁移，可能需要很长时间。
+stg.ad.p.no_database	没有数据库：每个文件夹都会重新扫描。
+stg.ad.p.config_invalid	无法读取 config.xml（{error}）。
+stg.ad.p.config_missing	config.xml 缺失或无法读取。
+stg.ad.p.duplicate_folder_ids	config.xml 中这些文件夹 ID 出现了两次：{ids}。
+stg.ad.p.run_as_older_layout	旧版布局就地更新，并继续以应用账号运行：无法选择其他用户。
+stg.ad.p.older_layout_apps_account	旧版布局继续以应用账号运行；要以 NAS 用户运行，请卸载后重新安装。
+stg.ad.p.run_as_invalid	应用无法以 {user} 运行（{error}）。
+stg.ad.p.uid_not_nas_user	同步的文件属于 uid {uid}，它不是 NAS 用户：请将该 uid 分配给一个 NAS 用户（用户和群组，更改所有者），或选择应用的运行用户。
+stg.ad.p.no_folders_yet	此 NAS 上还没有同步的文件夹：除非选择一个 NAS 用户，否则应用以应用账号运行。
+stg.ad.p.installed_user_differs	已安装的应用 {stack} 以 {user} 运行：不支持更改用户，请卸载后重新安装。
+stg.ad.p.installed_apps_account	已安装的应用 {stack} 以应用账号运行：不支持更改用户，请卸载后重新安装。
+stg.ad.p.owner_differs	大多数同步的文件属于 {owner}，而不是 {user}。
+stg.ad.p.owner_uid_differs	大多数同步的文件属于 uid {uid}，而不是 {user}。
+stg.ad.p.source_runs	该实例正在运行：接管会先将其停止。
+stg.ad.p.no_unit	该实例在没有 systemd 单元的情况下运行：请先手动停止。
+stg.ad.p.stack_is_source_project	应用的堆栈 {stack} 与该实例的 compose 项目同名：compose 会把该项目的容器当作应用自己的容器。请接管到另一个名称的堆栈，或在管理该项目的工具中重命名项目。
 nev.syncthing.conflict.title	{folder} 中出现冲突副本
 nev.syncthing.conflict.body	{folder} 中有 {count} 个新的冲突副本（{files}）。可在 Syncthing 页面查看列表，确认要保留的版本后删除多余副本。
 nev.syncthing.folder_error.title	Syncthing 文件夹 {folder} 发生错误

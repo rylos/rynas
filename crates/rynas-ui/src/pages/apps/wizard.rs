@@ -143,7 +143,7 @@ impl W {
             ports: self.ports.get_untracked(),
             publish_lan: self.publish.get_untracked(),
             start: true,
-            share_set: self.share_set.get_untracked().into_iter().map(|share| ShareSetChoice { share, follow: None }).collect(),
+            share_set: self.share_set.get_untracked().into_iter().map(|share| ShareSetChoice { share, ..Default::default() }).collect(),
             run_as: self.run_as_value(),
         }
     }

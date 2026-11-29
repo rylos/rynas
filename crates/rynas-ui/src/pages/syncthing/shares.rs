@@ -24,7 +24,23 @@ fn set_url(stack: &str, plan: bool) -> String {
 struct Change {
     share: String,
     add: bool,
-    items: Vec<String>,
+    items: Vec<ShareSetChoice>,
+}
+
+/// The items installed now, sent back as they are (`keep`): an item that is no share (a
+/// folder of the stack kept by an older layout's migration) stays where it is, and each
+/// keeps its `follow`.
+fn kept(items: &[InstalledShareSetItem]) -> Vec<ShareSetChoice> {
+    items.iter().map(|i| ShareSetChoice { share: i.name.clone(), follow: Some(i.follow), keep: true }).collect()
+}
+
+/// The new list with `share` added (from the applied shares) or removed.
+fn changed_items(items: &[InstalledShareSetItem], share: &str, add: bool) -> Vec<ShareSetChoice> {
+    let mut out: Vec<ShareSetChoice> = kept(items).into_iter().filter(|c| c.share != share).collect();
+    if add {
+        out.push(ShareSetChoice { share: share.to_string(), ..Default::default() });
+    }
+    out
 }
 
 /// The card; `items` is the share set now, `changed` runs after a change (the page reads
@@ -33,8 +49,7 @@ pub(super) fn card(stack: String, items: Vec<InstalledShareSetItem>, changed: Ca
     let shares = Remote::<Vec<ShareView>>::new("/api/v1/shares");
     let pick = RwSignal::new(String::new());
     let ask = RwSignal::new(None::<Change>);
-    let names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-    let current = StoredValue::new(names.clone());
+    let current = StoredValue::new(items.clone());
     let list = if items.is_empty() {
         ui::empty_line("stg.ss.none")
     } else {
@@ -44,7 +59,7 @@ pub(super) fn card(stack: String, items: Vec<InstalledShareSetItem>, changed: Ca
                 let name = i.name.clone();
                 let n2 = name.clone();
                 let remove = move |_| {
-                    let items = current.get_value().into_iter().filter(|x| *x != n2).collect();
+                    let items = current.with_value(|c| changed_items(c, &n2, false));
                     ask.set(Some(Change { share: n2.clone(), add: false, items }));
                 };
                 view! {
@@ -68,7 +83,12 @@ pub(super) fn card(stack: String, items: Vec<InstalledShareSetItem>, changed: Ca
         let cur = current.get_value();
         shares.data.with(|l| {
             l.as_ref()
-                .map(|l| l.iter().filter(|s| !s.share.path.is_empty() && !cur.contains(&s.share.name)).map(|s| s.share.name.clone()).collect::<Vec<_>>())
+                .map(|l| {
+                    l.iter()
+                        .filter(|s| !s.share.path.is_empty() && !cur.iter().any(|i| i.name == s.share.name))
+                        .map(|s| s.share.name.clone())
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default()
         })
     };
@@ -77,8 +97,7 @@ pub(super) fn card(stack: String, items: Vec<InstalledShareSetItem>, changed: Ca
         if share.is_empty() {
             return;
         }
-        let mut items = current.get_value();
-        items.push(share.clone());
+        let items = current.with_value(|c| changed_items(c, &share, true));
         ask.set(Some(Change { share, add: true, items }));
     };
     let fid = crate::form::fid();
@@ -107,7 +126,7 @@ pub(super) fn card(stack: String, items: Vec<InstalledShareSetItem>, changed: Ca
 /// The confirmation of a change, with its plan.
 fn confirm_change(stack: String, c: Change, ask: RwSignal<Option<Change>>, pick: RwSignal<String>, changed: Callback<()>) -> AnyView {
     let plan = RwSignal::new(None::<Result<ShareSetPlan, String>>);
-    let req = ShareSetRequest { items: c.items.iter().map(|s| ShareSetChoice { share: s.clone(), follow: None }).collect() };
+    let req = ShareSetRequest { items: c.items.clone() };
     let (url, r2) = (set_url(&stack, true), req.clone());
     spawn_local(async move {
         let r = api::post::<_, ShareSetPlan>(&url, Some(&r2)).await.map_err(|e| e.text());
@@ -161,4 +180,19 @@ fn confirm_change(stack: String, c: Change, ask: RwSignal<Option<Change>>, pick:
         (tf("stg.ss.remove_title", &[("share", &c.share)]), tf("stg.ss.remove_text", &[("share", &c.share)]), true)
     };
     ui::confirm(Confirm { extra: Some(view! { {extra} }.into_any()), busy, error, ..Confirm::new(title, text, "stg.ss.apply", danger, go, cancel) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_items_go_back_as_they_are() {
+        let item = |name: &str, path: &str, follow: bool| InstalledShareSetItem { name: name.into(), path: path.into(), follow };
+        // the older layout's folder of the stack, and an item that follows host mounts
+        let items = vec![item("sync", "./sync", false), item("vault", "/vol1/vault", true)];
+        let keep = |s: &str, f: bool| ShareSetChoice { share: s.into(), follow: Some(f), keep: true };
+        assert_eq!(changed_items(&items, "photos", true), vec![keep("sync", false), keep("vault", true), ShareSetChoice { share: "photos".into(), ..Default::default() }]);
+        assert_eq!(changed_items(&items, "sync", false), vec![keep("vault", true)]);
+    }
 }

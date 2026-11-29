@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::UserView;
 use rynas_api_types::syncthing::{
-    AdoptCandidate, AdoptDatabase, AdoptFolder, AdoptSourceKind, AdoptSourceRef, AdoptVolume, MarkerState, SyncthingAdoptPreview,
+    AdoptCandidate, AdoptDatabase, AdoptProblem, AdoptProblemCode, AdoptFolder, AdoptSourceKind, AdoptSourceRef, AdoptVolume, MarkerState, SyncthingAdoptPreview,
     SyncthingAdoptPreviewRequest, SyncthingAdoptRequest, RUN_AS_APPS, UnmappedReason,
 };
 
@@ -21,8 +21,41 @@ use crate::ui::{self, DlgKind, Remote, Tone};
 
 const PREVIEW: &str = "/api/v1/syncthing/adopt/preview";
 const ADOPT: &str = "/api/v1/syncthing/adopt";
-/// The prefix of preview lines that do not block the adoption.
-const INFO: &str = "info: ";
+
+/// The text of a preview line, from its code and fields (the server's English only for a
+/// code this interface does not know).
+fn problem_text(p: &AdoptProblem) -> String {
+    use AdoptProblemCode as C;
+    let f = |k: &str| p.fields.get(k).map(String::as_str).unwrap_or_default();
+    let key = match p.code {
+        C::OlderLayoutInstalled => "stg.ad.p.older_layout_installed",
+        C::NoHome => "stg.ad.p.no_home",
+        C::CopiedHomeSource => "stg.ad.p.copied_home_source",
+        C::ProcessUsesHome => "stg.ad.p.process_uses_home",
+        C::TemporaryHome => "stg.ad.p.temporary_home",
+        C::IdentityMissing => "stg.ad.p.identity_missing",
+        C::DatabaseV1 => "stg.ad.p.database_v1",
+        C::NoDatabase => "stg.ad.p.no_database",
+        C::ConfigInvalid => "stg.ad.p.config_invalid",
+        C::ConfigMissing => "stg.ad.p.config_missing",
+        C::DuplicateFolderIds => "stg.ad.p.duplicate_folder_ids",
+        C::RunAsOlderLayout => "stg.ad.p.run_as_older_layout",
+        C::OlderLayoutAppsAccount => "stg.ad.p.older_layout_apps_account",
+        C::RunAsInvalid => "stg.ad.p.run_as_invalid",
+        C::UidNotNasUser => "stg.ad.p.uid_not_nas_user",
+        C::NoFoldersYet => "stg.ad.p.no_folders_yet",
+        C::InstalledUserDiffers if p.fields.contains_key("user") => "stg.ad.p.installed_user_differs",
+        C::InstalledUserDiffers => "stg.ad.p.installed_apps_account",
+        C::OwnerDiffers if p.fields.contains_key("owner") => "stg.ad.p.owner_differs",
+        C::OwnerDiffers => "stg.ad.p.owner_uid_differs",
+        C::SourceRuns => "stg.ad.p.source_runs",
+        C::NoUnit => "stg.ad.p.no_unit",
+        C::StackIsSourceProject => "stg.ad.p.stack_is_source_project",
+        C::Unknown => return p.message.clone(),
+    };
+    let args: Vec<(&str, &str)> = ["stack", "pid", "home", "error", "ids", "user", "uid", "owner"].into_iter().map(|k| (k, f(k))).collect();
+    tf(key, &args)
+}
 
 /// One typed volume line (`key` keeps the inputs while lines are removed).
 #[derive(Clone, Debug, PartialEq)]
@@ -384,9 +417,9 @@ fn preview_view(a: Adopt, p: SyncthingAdoptPreview, users: Remote<Vec<UserView>>
     let problems = p
         .problems
         .iter()
-        .map(|x| match x.strip_prefix(INFO) {
-            Some(rest) => ui::note(Tone::Info, icons::INFO, ui::text(rest.to_string())),
-            None => ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::text(x.clone())),
+        .map(|x| match x.blocking {
+            false => ui::note(Tone::Info, icons::INFO, ui::text(problem_text(x))),
+            true => ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::text(problem_text(x))),
         })
         .collect_view();
     let running = p.source.as_ref().is_some_and(|s| s.running);

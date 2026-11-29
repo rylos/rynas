@@ -785,7 +785,7 @@ async fn restore_one(
                 && let Some(live) = crate::syncthing::live::get()
             {
                 let target = l.subvolume.join(req.path.trim_matches('/')).to_string_lossy().into_owned();
-                let paused = live.pause_for_rollback(&target).await;
+                let paused = live.pause_for_rollback(&target).await.labels;
                 if !paused.is_empty() {
                     ctx.log(&format!(
                         "Syncthing folders paused, and left paused after the restore: {}. Check the files, then resume them in Syncthing: a resume sends the restored version to every device",
@@ -877,9 +877,23 @@ async fn rollback(
             let _lock = JobLock::acquire(&lock_path(&l.job)).map_err(|e| e.to_string())?;
             let sys = ops.config.system();
             let share = l.subvolume.to_string_lossy().into_owned();
+            let paused = std::cell::RefCell::new(None);
             let pause = || match crate::syncthing::live::get() {
-                Some(live) => handle.block_on(live.pause_for_rollback(&share)),
+                Some(live) => {
+                    let p = handle.block_on(live.pause_for_rollback(&share));
+                    let labels = p.labels.clone();
+                    *paused.borrow_mut() = Some(p);
+                    labels
+                }
                 None => Vec::new(),
+            };
+            // the rollback never ran: what was paused for it runs again
+            let resume = || {
+                let p = paused.borrow_mut().take();
+                match (crate::syncthing::live::get(), p) {
+                    (Some(live), Some(p)) => handle.block_on(live.rollback_aborted(&p)),
+                    _ => Vec::new(),
+                }
             };
             let users = || crate::services::running_users(&share);
             let swap = || {
@@ -896,7 +910,7 @@ async fn rollback(
                 }
                 r
             };
-            let r = around_swap(&pause, &users, &DockerAround, &|m| c.log(m), swap)?;
+            let r = around_swap(&pause, &resume, &users, &DockerAround, &|m| c.log(m), swap)?;
 
             c.log(&format!(
                 "done; the previous content is kept as {} next to it (delete it when no longer needed). NFS clients must mount the share again.",
@@ -928,26 +942,23 @@ impl Containers for DockerAround {
     }
 }
 
-/// A share rollback around the subvolume swap: the Syncthing folders inside the share are
-/// paused first and left paused (`pause`, their labels), then the running containers with a
-/// bind of the share (`users`) are stopped (all or none: after a failed stop the stopped
-/// ones start again and nothing is swapped), the swap runs, and they start again whatever
-/// it gave (a container not started is logged).
+/// A share rollback around the subvolume swap: the running containers with a bind of the
+/// share are listed (`users`; Docker not answering: nothing is touched), the Syncthing
+/// folders inside the share are paused (`pause`, their labels), then the containers are
+/// stopped (all or none: after a failed stop the stopped ones start again, nothing is
+/// swapped and the folders paused for it run again through `resume`), the swap runs, and
+/// they start again whatever it gave (a container not started is logged). After a swap the
+/// folders stay paused.
 fn around_swap<T>(
     pause: &dyn Fn() -> Vec<String>,
+    resume: &dyn Fn() -> Vec<String>,
     users: &dyn Fn() -> Result<Vec<String>, String>,
     docker: &dyn Containers,
     log: &dyn Fn(&str),
     swap: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    let names = users().map_err(|e| format!("cannot check the containers using the shared folder: {e}; nothing was rolled back"))?;
     let paused = pause();
-    if !paused.is_empty() {
-        log(&format!(
-            "Syncthing folders on this shared folder paused, and left paused after the rollback: {}. Check the files, then resume them in Syncthing: a resume sends the rolled-back state, deletions included, to every device",
-            paused.join(", ")
-        ));
-    }
-    let names = users().map_err(|e| format!("cannot check the containers using the shared folder: {e}"))?;
     let mut stopped = Vec::new();
     let mut failed = None;
     for n in &names {
@@ -960,7 +971,7 @@ fn around_swap<T>(
             }
         }
     }
-    let r = match failed {
+    let r = match &failed {
         Some(e) => Err(format!("{e}; nothing was rolled back")),
         None => swap(),
     };
@@ -969,6 +980,17 @@ fn around_swap<T>(
             Ok(()) => log(&format!("container {n} started again")),
             Err(e) => log(&format!("warning: the container {n} was not started again: {e}")),
         }
+    }
+    if failed.is_some() {
+        let resumed = resume();
+        if !resumed.is_empty() {
+            log(&format!("Syncthing folders resumed, since nothing was rolled back: {}", resumed.join(", ")));
+        }
+    } else if !paused.is_empty() {
+        log(&format!(
+            "Syncthing folders on this shared folder paused, and left paused after the rollback: {}. Check the files, then resume them in Syncthing: a resume sends the rolled-back state, deletions included, to every device",
+            paused.join(", ")
+        ));
     }
     r
 }
@@ -1215,34 +1237,44 @@ mod tests {
             steps.borrow_mut().push("users".into());
             Ok(vec!["syncthing".to_string(), "photos-app".to_string()])
         };
+        let resume = || {
+            steps.borrow_mut().push("resume".into());
+            vec!["Photos".to_string()]
+        };
         let fake = Fake { steps: &steps, fail_stop: None };
-        let r = around_swap(&pause, &users, &fake, &log, || {
+        let r = around_swap(&pause, &resume, &users, &fake, &log, || {
             steps.borrow_mut().push("swap".into());
             Ok("kept")
         });
         assert_eq!(r, Ok("kept"));
-        assert_eq!(*steps.borrow(), ["pause", "users", "stop syncthing", "stop photos-app", "swap", "start syncthing", "start photos-app"]);
+        assert_eq!(*steps.borrow(), ["users", "pause", "stop syncthing", "stop photos-app", "swap", "start syncthing", "start photos-app"]);
         assert!(lines.borrow().iter().any(|l| l.contains("Photos") && l.contains("left paused")));
 
-        // a failed swap still starts them again
+        // a failed swap still starts them again; the folders stay paused
         steps.borrow_mut().clear();
-        let r: Result<(), String> = around_swap(&pause, &users, &fake, &log, || Err("no space".into()));
+        let r: Result<(), String> = around_swap(&pause, &resume, &users, &fake, &log, || Err("no space".into()));
         assert_eq!(r, Err("no space".into()));
         assert_eq!(steps.borrow().last().map(String::as_str), Some("start photos-app"));
 
         // a container that does not stop: nothing is swapped, the stopped ones start again
+        // and the folders paused for the rollback run again
         steps.borrow_mut().clear();
+        lines.borrow_mut().clear();
         let fake = Fake { steps: &steps, fail_stop: Some("photos-app") };
-        let r: Result<(), String> = around_swap(&pause, &users, &fake, &log, || {
+        let r: Result<(), String> = around_swap(&pause, &resume, &users, &fake, &log, || {
             steps.borrow_mut().push("swap".into());
             Ok(())
         });
         assert!(r.unwrap_err().contains("photos-app could not be stopped"));
-        assert_eq!(*steps.borrow(), ["pause", "users", "stop syncthing", "start syncthing"]);
+        assert_eq!(*steps.borrow(), ["users", "pause", "stop syncthing", "start syncthing", "resume"]);
+        assert!(!lines.borrow().iter().any(|l| l.contains("left paused")), "{:?}", lines.borrow());
+        assert!(lines.borrow().iter().any(|l| l.contains("resumed") && l.contains("Photos")));
 
-        // Docker cannot be asked: no swap
+        // Docker cannot be asked: nothing paused, no swap
+        steps.borrow_mut().clear();
         let no_docker = || Err::<Vec<String>, String>("no answer".into());
-        let r: Result<(), String> = around_swap(&Vec::new, &no_docker, &fake, &log, || panic!("swapped"));
+        let r: Result<(), String> = around_swap(&pause, &resume, &no_docker, &fake, &log, || panic!("swapped"));
         assert!(r.unwrap_err().contains("cannot check the containers"));
+        assert!(steps.borrow().is_empty(), "{:?}", steps.borrow());
     }
 }

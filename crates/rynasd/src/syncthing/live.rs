@@ -29,6 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use rynas_api_types::docker::ContainerState;
 use rynas_api_types::notify::{NotifyCategory, NotifySeverity, english_plural};
 use rynas_api_types::syncthing::*;
+use rynas_docker::Layout;
 use rynas_notify::Notifier;
 use rynas_notify::event::{code, field, firing, oneshot, quietly, resolved};
 use serde::Deserialize;
@@ -265,7 +266,8 @@ impl Instance {
             stack: stack.into(),
             client,
             binds,
-            inner: Mutex::new(Inner { error: Some("Syncthing has not answered yet".into()), ..Default::default() }),
+            // no error yet: not answered yet
+            inner: Mutex::new(Inner::default()),
         })
     }
 
@@ -331,6 +333,17 @@ pub struct HostProc {
     pub unit: Option<(String, Option<String>)>,
 }
 
+/// What [`Live::pause_for_rollback`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RollbackPause {
+    /// The folders inside the path, paused now or found paused (labels).
+    pub labels: Vec<String>,
+    /// `(stack, folder id, label)` paused by this call.
+    pub paused: Vec<(String, String, String)>,
+    /// `(stack, folder id)` found paused by rynas, no longer remembered as such.
+    pub unflagged: Vec<(String, String)>,
+}
+
 /// Another instance with an adopted source's home or identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Duplicate {
@@ -349,7 +362,8 @@ impl Duplicate {
 }
 
 /// The instances that must not run next to an adopted source's app: running containers
-/// (`docker inspect` objects, the app's own `ours` excluded) with a mount of the home or of a
+/// (`docker inspect` objects; `ours`: the names of the rynas stacks' own containers, found by
+/// their compose working directory, excluded) with a mount of the home or of a
 /// folder inside it, Syncthing containers with a mount of a folder holding it, or whose
 /// Syncthing home holds the same certificate
 /// (`cert_of(host home)` → SHA-256 hex, `exists(host file)`); host processes using the home
@@ -370,8 +384,8 @@ pub fn find_duplicates(
     for js in containers {
         let js = js.as_array().and_then(|a| a.first()).unwrap_or(js);
         let name = js.get("Name").and_then(Value::as_str).unwrap_or("").trim_start_matches('/').to_string();
-        let project = js.pointer("/Config/Labels/com.docker.compose.project").and_then(Value::as_str);
-        if name.is_empty() || project.is_some_and(|p| ours.contains(p)) || ours.contains(&name) {
+        // never by compose project name: another tool's project may have the app's name
+        if name.is_empty() || ours.contains(&name) {
             continue;
         }
         let mounts: Vec<config::Mount> = rynas_docker::model::inspect_mounts(js)
@@ -407,6 +421,19 @@ pub fn find_duplicates(
         }
     }
     out
+}
+
+/// The stacks of `guarded` that are surely uninstalled: not among the stacks found
+/// (`found`) and with no folder in the stacks folder (`ENOENT`). A folder that cannot be
+/// read, or whose files failed to read, is no proof.
+pub fn stacks_gone(root: &Path, layout: &Layout, guarded: Vec<String>, found: &BTreeSet<String>) -> BTreeSet<String> {
+    guarded
+        .into_iter()
+        .filter(|s| {
+            !found.contains(s)
+                && std::fs::symlink_metadata(rynas_docker::under(root, &layout.stack(s))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect()
 }
 
 /// The running Syncthing processes of the host's own mount namespace (`<host>/proc`, comm
@@ -492,13 +519,63 @@ struct Loop {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Writes `state.json` off the runtime thread (fsync included): the latest state waits in
+/// `pending`, one blocking writer at a time writes it, so several changes close together
+/// (each folder of a share being locked) make one write, always of the newest state.
+struct Saver {
+    file: PathBuf,
+    pending: Mutex<Option<Persist>>,
+    /// A writer runs, or is about to.
+    busy: std::sync::atomic::AtomicBool,
+}
+
+impl Saver {
+    fn write(&self, p: &Persist) {
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let dir = self.file.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+            std::fs::create_dir_all(dir)?;
+            let tmp = self.file.with_extension("json.tmp");
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(p).map_err(std::io::Error::other)?)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &self.file)
+        };
+        if let Err(e) = write() {
+            tracing::warn!("syncthing: {} not written: {e}", self.file.display());
+        }
+    }
+
+    /// Writes the queued state until none is left (blocking).
+    fn drain(&self) {
+        use std::sync::atomic::Ordering;
+        loop {
+            loop {
+                let next = lock(&self.pending).take();
+                match next {
+                    Some(p) => self.write(&p),
+                    None => break,
+                }
+            }
+            self.busy.store(false, Ordering::Release);
+            // a state queued between the last take and the store above, whose writer saw
+            // `busy` still set: written here, unless another writer took it
+            let queued = lock(&self.pending).is_some();
+            if !queued || self.busy.swap(true, Ordering::AcqRel) {
+                return;
+            }
+        }
+    }
+}
+
 /// The integration: detection, the instances' loops, alerts, the crypt hooks.
 pub struct Live {
     /// The configuration root (`/`, or the dry root): host paths are checked below it.
     root: PathBuf,
     facts: Arc<dyn ShareFacts>,
     notifier: Arc<dyn Notifier>,
-    file: PathBuf,
+    saver: Arc<Saver>,
     persist: Mutex<Persist>,
     detected: Mutex<Vec<Detected>>,
     instances: Mutex<BTreeMap<String, Arc<Instance>>>,
@@ -540,7 +617,7 @@ impl Live {
             root: root.to_path_buf(),
             facts,
             notifier,
-            file,
+            saver: Arc::new(Saver { file, pending: Mutex::new(None), busy: std::sync::atomic::AtomicBool::new(false) }),
             persist: Mutex::new(persist),
             detected: Mutex::new(Vec::new()),
             instances: Mutex::new(BTreeMap::new()),
@@ -563,20 +640,24 @@ impl Live {
         lock(&self.persist).clone()
     }
 
+    /// Queues `p` for [`Saver`]: written off the runtime thread, never blocking a request.
     fn save(&self, p: &Persist) {
-        let write = || -> std::io::Result<()> {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let dir = self.file.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
-            std::fs::create_dir_all(dir)?;
-            let tmp = self.file.with_extension("json.tmp");
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(p).map_err(std::io::Error::other)?)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.file)
-        };
-        if let Err(e) = write() {
-            tracing::warn!("syncthing: {} not written: {e}", self.file.display());
+        *lock(&self.saver.pending) = Some(p.clone());
+        if !self.saver.busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let s = self.saver.clone();
+            self.handle.spawn_blocking(move || s.drain());
+        }
+    }
+
+    /// Waits until the queued state is on disk (tests).
+    #[cfg(test)]
+    pub fn wait_saved(&self) {
+        loop {
+            let pending = lock(&self.saver.pending).is_some();
+            if !pending && !self.saver.busy.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -585,9 +666,8 @@ impl Live {
         let before = g.clone();
         f(&mut g);
         if *g != before {
-            let p = g.clone();
-            drop(g);
-            self.save(&p);
+            // queued while the state is still locked: a later change never queues before it
+            self.save(&g);
         }
     }
 
@@ -650,6 +730,23 @@ impl Live {
         });
     }
 
+    /// Forgets the guards of the stacks in `gone` (their folder is surely missing: see
+    /// [`stacks_gone`]). A stack only missing from one listing keeps its guard.
+    fn forget_guards(&self, gone: &BTreeSet<String>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.update_persist(|p| {
+            p.adopted.retain(|k, _| {
+                let keep = !gone.contains(k);
+                if !keep {
+                    tracing::info!("syncthing: the stack {k} is gone: its adopted source is not guarded any more");
+                }
+                keep
+            })
+        });
+    }
+
     /// The adopted container came from a compose project of another tool (a warning).
     pub fn compose_leftover(&self, stack: &str, project: &str, dir: &str) {
         let mut ev = oneshot(
@@ -669,24 +766,20 @@ impl Live {
     /// container or host process with its home or identity is stopped for good (`docker
     /// update --restart=no` + `docker stop`, or its unit disabled and stopped, else
     /// `SIGTERM`), logged and notified (`syncthing.duplicate_stopped`).
-    async fn guard_pass(&self, apps: &Arc<AppsSvc>, installed: &BTreeSet<String>) {
-        let guards: Vec<(String, AdoptedGuard)> = {
-            let g = lock(&self.persist).adopted.clone();
-            // a stack uninstalled meanwhile: nothing to guard
-            let gone: Vec<String> = g.keys().filter(|k| !installed.contains(*k)).cloned().collect();
-            if !gone.is_empty() && self.detected_once.load(std::sync::atomic::Ordering::Acquire) {
-                self.update_persist(|p| p.adopted.retain(|k, _| !gone.contains(k)));
-            }
-            g.into_iter().filter(|(k, _)| installed.contains(k)).collect()
-        };
+    async fn guard_pass(&self, apps: &Arc<AppsSvc>, installed: &BTreeSet<String>, gone: &BTreeSet<String>) {
+        self.forget_guards(gone);
+        let guards: Vec<(String, AdoptedGuard)> = lock(&self.persist).adopted.clone().into_iter().filter(|(k, _)| installed.contains(k)).collect();
         if guards.is_empty() || apps.docker.dry {
             return;
         }
         let Ok(cs) = apps.docker.containers().await else { return };
-        let mut ours: BTreeSet<String> = installed.clone();
+        let layout = apps.docker.layout();
+        let mut ours: BTreeSet<String> = BTreeSet::new();
         let mut inspected = Vec::new();
         for c in cs.iter().filter(|c| c.c.state == ContainerState::Running) {
-            if c.c.stack.as_ref().is_some_and(|s| installed.contains(s)) {
+            // the app's own containers by their compose working directory, never by the
+            // project name alone: another tool's project may have the stack's name
+            if rynas_docker::model::rynas_stack(c, layout.as_ref()).is_some_and(|s| installed.contains(s)) {
                 ours.insert(c.c.name.clone());
                 continue;
             }
@@ -767,10 +860,10 @@ impl Live {
     /// (forgotten if they were): they stay paused after the rollback until the user checks
     /// the files and resumes them, since a resume sends the rolled-back state everywhere.
     /// Waits until none scans or syncs ([`IDLE_WAIT`]). Returns the folders paused or found
-    /// paused (labels).
-    pub async fn pause_for_rollback(&self, path: &str) -> Vec<String> {
+    /// paused, and what [`Live::rollback_aborted`] takes back when the rollback never runs.
+    pub async fn pause_for_rollback(&self, path: &str) -> RollbackPause {
         let deadline = tokio::time::Instant::now() + IDLE_WAIT;
-        let mut out = Vec::new();
+        let mut out = RollbackPause::default();
         let mut wait = Vec::new();
         for inst in self.instances() {
             let folders = match tokio::time::timeout_at(deadline, inst.client.get("/rest/config/folders")).await {
@@ -789,7 +882,10 @@ impl Live {
                     continue;
                 }
                 // never resumed by rynas
-                self.flag(&inst.stack, &f.id, false);
+                if self.flagged(&inst.stack, &f.id) {
+                    self.flag(&inst.stack, &f.id, false);
+                    out.unflagged.push((inst.stack.clone(), f.id.clone()));
+                }
                 let label = if f.label.is_empty() { f.id.clone() } else { f.label.clone() };
                 if !f.paused {
                     match tokio::time::timeout_at(deadline, inst.client.set_paused(&f.id, true)).await {
@@ -797,12 +893,13 @@ impl Live {
                             tracing::info!("syncthing: {}: folder {} paused before the rollback of {path}", inst.stack, f.id);
                             inst.with(|i| set_paused(&mut i.model, &f.id, true));
                             wait.push((inst.clone(), f.id.clone()));
+                            out.paused.push((inst.stack.clone(), f.id.clone(), label.clone()));
                         }
                         Ok(Err(e)) => tracing::warn!("syncthing: {}: folder {} not paused before the rollback: {e}", inst.stack, f.id),
                         Err(_) => tracing::warn!("syncthing: {}: folder {}: no answer to the pause before the rollback", inst.stack, f.id),
                     }
                 }
-                out.push(label);
+                out.labels.push(label);
             }
         }
         while !wait.is_empty() && tokio::time::Instant::now() + Duration::from_millis(500) < deadline {
@@ -818,6 +915,32 @@ impl Live {
         out
     }
 
+    /// The rollback paused for by [`Live::pause_for_rollback`] never ran (Docker could not be
+    /// asked, a container did not stop): the folders it paused run again and those it found
+    /// paused by rynas are remembered as such again. Returns the labels resumed.
+    pub async fn rollback_aborted(&self, p: &RollbackPause) -> Vec<String> {
+        for (stack, id) in &p.unflagged {
+            self.flag(stack, id, true);
+        }
+        let mut out = Vec::new();
+        for (stack, id, label) in &p.paused {
+            let Some(inst) = self.instance(stack) else {
+                tracing::warn!("syncthing: {stack}: folder {id} stays paused: the app went away");
+                continue;
+            };
+            match tokio::time::timeout(IDLE_WAIT, inst.client.set_paused(id, false)).await {
+                Ok(Ok(())) => {
+                    tracing::info!("syncthing: {stack}: folder {id} resumed: the rollback did not run");
+                    inst.with(|i| set_paused(&mut i.model, id, false));
+                    out.push(label.clone());
+                }
+                Ok(Err(e)) => tracing::warn!("syncthing: {stack}: folder {id} not resumed after the rollback that did not run: {e}"),
+                Err(_) => tracing::warn!("syncthing: {stack}: folder {id}: no answer to the resume after the rollback that did not run"),
+            }
+        }
+        out
+    }
+
     // -----------------------------------------------------------------------------------------
     // detection
     // -----------------------------------------------------------------------------------------
@@ -828,24 +951,50 @@ impl Live {
         // changing one writes there and wakes the disks); Docker still says what runs
         let once = self.detected_once.load(std::sync::atomic::Ordering::Acquire);
         let last: Vec<_> = lock(&self.detected).iter().map(|d| (d.installed.stack.clone(), d.installed.version.clone(), d.binds.clone(), d.api.clone())).collect();
-        let found = tokio::task::spawn_blocking(move || {
-            let Some(l) = a.docker.layout() else { return Vec::new() };
-            if once && !crate::disk_standby::path_awake(&l.stacks()) {
-                return last;
+        let guarded: Vec<String> = lock(&self.persist).adopted.keys().cloned().collect();
+        let listed = tokio::task::spawn_blocking({
+            let last = last.clone();
+            move || -> Option<(Vec<_>, BTreeSet<String>)> {
+                let l = a.docker.layout()?;
+                if once && !crate::disk_standby::path_awake(&l.stacks()) {
+                    return Some((last, BTreeSet::new()));
+                }
+                // a stacks folder that cannot be read (the volume not mounted yet, or
+                // failing) lists nothing: what was found last stays
+                std::fs::read_dir(rynas_docker::under(&a.docker.root, &l.stacks())).ok()?;
+                let found = a
+                    .on_disk()
+                    .into_iter()
+                    .filter(|d| d.meta.app == APP_ID)
+                    .map(|d| {
+                        let binds = binds_of_env(&l.stack(&d.stack), &d.env);
+                        (d.stack, d.meta.version.to_string(), binds, super::api_of_env(&d.env))
+                    })
+                    .collect::<Vec<_>>();
+                let names: BTreeSet<String> = found.iter().map(|f| f.0.clone()).collect();
+                let gone = stacks_gone(&a.docker.root, &l, guarded, &names);
+                Some((found, gone))
             }
-            a.on_disk()
-                .into_iter()
-                .filter(|d| d.meta.app == APP_ID)
-                .map(|d| {
-                    let binds = binds_of_env(&l.stack(&d.stack), &d.env);
-                    (d.stack, d.meta.version.to_string(), binds, super::api_of_env(&d.env))
-                })
-                .collect::<Vec<_>>()
         })
         .await
-        .unwrap_or_default();
+        .ok()
+        .flatten();
+        let listed_ok = listed.is_some();
+        let (found, gone) = match listed {
+            Some(x) => x,
+            None if once => {
+                tracing::debug!("syncthing: the stacks could not be listed: what was found last stays");
+                (last, BTreeSet::new())
+            }
+            None => (Vec::new(), BTreeSet::new()),
+        };
+        let layout = apps.docker.layout();
         let running: BTreeSet<String> = match apps.docker.containers().await {
-            Ok(cs) => cs.into_iter().filter(|c| c.c.state == ContainerState::Running).filter_map(|c| c.c.stack).collect(),
+            Ok(cs) => cs
+                .iter()
+                .filter(|c| c.c.state == ContainerState::Running)
+                .filter_map(|c| rynas_docker::model::rynas_stack(c, layout.as_ref()).map(str::to_string))
+                .collect(),
             // Docker did not answer: what ran keeps running for now
             Err(_) => lock(&self.detected).iter().filter(|d| d.installed.running).map(|d| d.installed.stack.clone()).collect(),
         };
@@ -906,8 +1055,11 @@ impl Live {
         }
         let installed: BTreeSet<String> = det.iter().map(|d| d.installed.stack.clone()).collect();
         *lock(&self.detected) = det;
-        self.detected_once.store(true, std::sync::atomic::Ordering::Release);
-        self.guard_pass(apps, &installed).await;
+        // until the stacks were listed once, nothing counts as gone (alerts, guards)
+        if listed_ok {
+            self.detected_once.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.guard_pass(apps, &installed, &gone).await;
     }
 
     /// The instance's loop: sessions, with a growing pause after a failure.
@@ -1341,15 +1493,16 @@ impl Live {
             }
         }
         if !d.installed.running {
-            out.error = Some("the app is stopped".into());
+            out.unreachable = Some(SyncthingUnreachable::Stopped);
             return out;
         }
         if let Err(e) = &d.api {
+            out.unreachable = Some(SyncthingUnreachable::Settings);
             out.error = Some(e.clone());
             return out;
         }
         let Some(inst) = self.instance(&stack) else {
-            out.error = Some("Syncthing has not answered yet".into());
+            out.unreachable = Some(SyncthingUnreachable::NotAnswered);
             return out;
         };
         let enc = self.facts.encrypted();
@@ -1373,7 +1526,10 @@ impl Live {
                 }
             }
             out.reachable = i.reachable;
-            out.error = i.error.clone();
+            if !i.reachable {
+                out.error = i.error.clone();
+                out.unreachable = Some(if i.error.is_some() { SyncthingUnreachable::Error } else { SyncthingUnreachable::NotAnswered });
+            }
             let m = &i.model;
             out.read_ms = m.read_ms;
             if !m.my_id.is_empty() {
@@ -1960,15 +2116,24 @@ mod tests {
         live.add_instance(Instance::new("sync", Client::new(&base, "k3y").unwrap(), binds), true);
         // a folder rynas paused for a lock: forgotten, never resumed after the rollback
         live.flag("sync", "kept", true);
-        let mut paused = live.pause_for_rollback("/vol1/docs").await;
+        let pause = live.pause_for_rollback("/vol1/docs").await;
+        let mut paused = pause.labels.clone();
         paused.sort();
         assert_eq!(paused, ["KEPT", "WORK"]);
         let log = fake.lock().unwrap().log.clone();
         assert_eq!(log.iter().filter(|l| l.starts_with("pause")).collect::<Vec<_>>(), ["pause work"]);
         assert!(live.persisted().paused_by_rynas.is_empty());
+        // a rollback that never ran: what it paused runs again, what rynas paused is
+        // remembered again
+        fake.lock().unwrap().log.clear();
+        assert_eq!(live.rollback_aborted(&pause).await, ["WORK"]);
+        assert_eq!(fake.lock().unwrap().log.iter().filter(|l| l.starts_with("resume")).collect::<Vec<_>>(), ["resume work"]);
+        assert!(live.flagged("sync", "kept"));
+        let pause = live.pause_for_rollback("/vol1/docs").await;
+        assert_eq!(pause.unflagged, [("sync".to_string(), "kept".to_string())]);
         // an in-place restore of a path inside a folder pauses the folder holding it
         fake.lock().unwrap().log.clear();
-        assert_eq!(live.pause_for_rollback("/vol1/photos/2024/a.jpg").await, ["OTHER"]);
+        assert_eq!(live.pause_for_rollback("/vol1/photos/2024/a.jpg").await.labels, ["OTHER"]);
         // a full read later leaves them paused
         marker(root.path(), "/vol1/docs/work", "work");
         live.resume_inside("/vol1/docs").await;
@@ -1995,6 +2160,8 @@ mod tests {
             inspect("syncthing-syncthing-1", "syncthing/syncthing:2", Some("syncthing"), &[("/vol1/docker/stacks/syncthing/state", "/var/syncthing")]),
             // the old container recreated by its compose project: mounts the home
             inspect("old-st", "lscr.io/linuxserver/syncthing", Some("old"), &[("/vol1/docker/old-st", "/config")]),
+            // another tool's project with the app's stack name, recreated from the old home
+            inspect("twin", "syncthing/syncthing", Some("syncthing"), &[("/vol1/docker/old-st", "/var/syncthing")]),
             // a copy of the home elsewhere: same certificate
             inspect("copy", "syncthing/syncthing", None, &[("/vol2/copy", "/var/syncthing")]),
             // another Syncthing with its own identity, and an unrelated container
@@ -2013,14 +2180,16 @@ mod tests {
             HostProc { pid: "812".into(), homes: vec!["/vol1/docker/old-st/config".into()], unit: Some(("syncthing@ann.service".into(), None)) },
             HostProc { pid: "900".into(), homes: vec!["/home/bob/.local/state/syncthing".into()], unit: None },
         ];
-        let ours = BTreeSet::from(["syncthing".to_string()]);
+        // the app's own containers by name (found by their compose working directory)
+        let ours = BTreeSet::from(["syncthing-syncthing-1".to_string()]);
         let d = find_duplicates(&g, &ours, &cs, &procs, &cert_of, &exists);
         assert_eq!(d, vec![
             Duplicate::Container("old-st".into()),
+            Duplicate::Container("twin".into()),
             Duplicate::Container("copy".into()),
             Duplicate::Process { pid: "812".into(), unit: Some(("syncthing@ann.service".into(), None)) },
         ]);
-        assert_eq!(d[2].describe(), "syncthing@ann.service (pid 812)");
+        assert_eq!(d[3].describe(), "syncthing@ann.service (pid 812)");
         // nothing guarded without a home
         assert!(find_duplicates(&AdoptedGuard::default(), &ours, &cs, &procs, &cert_of, &exists).is_empty());
     }
@@ -2045,8 +2214,29 @@ mod tests {
         let notes = Arc::new(rynas_notify::MemoryNotifier::default());
         let live = Live::new(root.path(), state.path(), Arc::new(Facts(Mutex::new(Vec::new()))), notes.clone());
         live.guard_adopted("sync", AdoptedGuard { home: "/vol1/old".into(), device_short: "ABCDEFG".into(), cert_sha256: "aa".into() });
+        live.wait_saved();
         let again = Live::new(root.path(), state.path(), Arc::new(Facts(Mutex::new(Vec::new()))), notes.clone());
         assert_eq!(again.persisted().adopted["sync"].home, "/vol1/old");
+        // a stack only missing from a listing keeps its guard; one whose folder is surely
+        // gone loses it
+        let layout = Layout::of_label("vol1");
+        std::fs::create_dir_all(root.path().join("vol1/docker/stacks/kept")).unwrap();
+        let guarded = vec!["sync".to_string(), "kept".to_string(), "listed".to_string()];
+        let gone = stacks_gone(root.path(), &layout, guarded, &BTreeSet::from(["listed".to_string()]));
+        assert_eq!(gone, BTreeSet::from(["sync".to_string()]));
+        live.guard_adopted("kept", AdoptedGuard { home: "/vol1/k".into(), ..Default::default() });
+        live.forget_guards(&BTreeSet::new());
+        assert_eq!(live.persisted().adopted.len(), 2);
+        live.forget_guards(&gone);
+        assert_eq!(live.persisted().adopted.keys().collect::<Vec<_>>(), ["kept"]);
+        // many changes close together: the newest state is on disk
+        for i in 0..50 {
+            live.set_settings(SyncthingSettings { device_unseen_days: i, ..live.settings() });
+        }
+        live.wait_saved();
+        let again = Live::new(root.path(), state.path(), Arc::new(Facts(Mutex::new(Vec::new()))), notes.clone());
+        assert_eq!(again.settings().device_unseen_days, 49);
+        assert_eq!(again.persisted().adopted.keys().collect::<Vec<_>>(), ["kept"]);
         live.compose_leftover("sync", "old", "/opt/old");
         let ev = notes.take();
         assert_eq!((ev[0].code.as_str(), ev[0].fields["project"].as_str(), ev[0].fields["dir"].as_str()), ("syncthing.compose_leftover", "old", "/opt/old"));
