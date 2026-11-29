@@ -9,9 +9,13 @@
 //! - `<state>/nas-sid`: this NAS' identity for the app (16 random bytes, b64u), made once.
 //! - The refresh check: the device's signature, the account (it exists, is not locked, PAM
 //!   account management accepts it, it may sign in), rotation with reuse detection.
-//! - Every 10 minutes: devices without a refresh for 180 days expire; devices never refreshed
-//!   after their pairing (`unclaimed`), of removed or disabled accounts, or of a name that now
-//!   belongs to another uid (`account_replaced`) are revoked.
+//! - When due, never on a fixed timer ([`spawn_watch`]): devices without a refresh for 180
+//!   days expire, devices never refreshed after their pairing (`unclaimed`) are revoked,
+//!   tombstones older than 30 days go; the watch sleeps until the earliest of these (without
+//!   a timer when there is no device and no tombstone) and wakes when a device is registered.
+//! - At the start and after the users' configuration is applied ([`users_changed`]), and at
+//!   every refresh for its own device: devices of removed or disabled accounts, or of a name
+//!   that now belongs to another uid (`account_replaced`), are revoked.
 //!
 //! Internal routes (rynas-web only, never public; the user in `x-rynas-user`):
 //!
@@ -19,7 +23,7 @@
 //! |---|---|---|---|
 //! | GET | `/v1/devices/sid` | | `internal::Sid` |
 //! | GET | `/v1/devices/trust` | | `internal::Trust` (sid, base URLs, TLS pins) |
-//! | GET | `/v1/devices/live` | | `Vec<internal::Live>`: the live devices and their user's groups (rynas-web's sweep every 10 s ends the access tokens of the others and of users who lost the role) |
+//! | GET | `/v1/devices/live` | | `Vec<internal::Live>`: the live devices and their user's groups (rynas-web's sweep, every 60 s while it holds device sessions, ends the access tokens of the others and of users who lost the role) |
 //! | POST | `/v1/devices/register` | `internal::Register` | `Device` (the approving user owns it) |
 //! | POST | `/v1/devices/refresh` | `internal::RefreshCheck` | `internal::RefreshOk`; 401 `device_revoked` / `refresh_invalid` (`field` set only for guesses: `internal::GUESS_*`), 400 `clock_skew` |
 //! | GET | `/v1/devices` | | `Vec<Device>`: the user's; administrators everyone's |
@@ -244,6 +248,9 @@ pub struct DevicesSvc {
     skew_open: std::sync::atomic::AtomicBool,
     /// The notification engine: one `device` target per push subscription.
     engine: std::sync::OnceLock<rynas_notify::engine::Engine>,
+    /// A device was registered: the expiry watch ([`spawn_watch`]) works out its next wakeup
+    /// again (it sleeps without a timer while there is nothing to expire).
+    registered: tokio::sync::Notify,
 }
 
 pub type DevState = Option<Arc<DevicesSvc>>;
@@ -494,6 +501,7 @@ impl DevicesSvc {
             sync_probe: Mutex::new(Arc::new(host_clock_synced)),
             skew_open: std::sync::atomic::AtomicBool::new(false),
             engine: std::sync::OnceLock::new(),
+            registered: tokio::sync::Notify::new(),
         });
         Ok(svc)
     }
@@ -692,11 +700,13 @@ impl DevicesSvc {
             let Some(i) = reg.devices.iter().position(|d| d.id == id && d.user == who) else {
                 return Err(reg.missing(id));
             };
-            let r = &mut reg.devices[i];
-            r.push = Some(sub);
-            let view = Self::view(r);
-            self.save(&reg)?;
-            view
+            // a failed save leaves the subscription as it was: nothing delivers to it
+            let old = reg.devices[i].push.replace(sub);
+            if let Err(e) = self.save(&reg) {
+                reg.devices[i].push = old;
+                return Err(e);
+            }
+            Self::view(&reg.devices[i])
         };
         // the endpoint is a capability: never in the log
         audit(format_args!("{who} registered push for {id} ({})", view.name));
@@ -711,8 +721,11 @@ impl DevicesSvc {
             let Some(i) = reg.devices.iter().position(|d| d.id == id && d.user == who) else {
                 return Err(reg.missing(id));
             };
-            if reg.devices[i].push.take().is_some() {
-                self.save(&reg)?;
+            if let Some(old) = reg.devices[i].push.take()
+                && let Err(e) = self.save(&reg)
+            {
+                reg.devices[i].push = Some(old);
+                return Err(e);
             }
         }
         audit(format_args!("{who} removed push of {id}"));
@@ -865,6 +878,7 @@ impl DevicesSvc {
                 return Err(e);
             }
         }
+        self.registered.notify_one();
         audit(format_args!("{} paired {} ({}) from {}", user, view.id, view.name, view.last_ip));
         self.notifier
             .emit(device_paired(user, &view.id, &view.name, &view.last_ip));
@@ -887,7 +901,13 @@ impl DevicesSvc {
                 .ok_or_else(not_found)?;
             let old = std::mem::replace(&mut r.name, name);
             let view = Self::view(r);
-            self.save(&reg)?;
+            if let Err(e) = self.save(&reg) {
+                // the name stays as it was (a later save must not write the refused one)
+                if let Some(r) = reg.devices.iter_mut().find(|d| d.id == id) {
+                    r.name = old;
+                }
+                return Err(e);
+            }
             (view, old)
         };
         if old != view.name {
@@ -1169,11 +1189,40 @@ impl DevicesSvc {
         })
     }
 
-    /// Expires devices without a refresh for [`INACTIVE_EXPIRY_DAYS`], revokes devices never
-    /// refreshed [`UNCLAIMED_AFTER_MS`] after their approval, and the devices of removed or
-    /// disabled accounts or of a name that now belongs to another uid (blocking: PAM, NSS).
-    /// Drops tombstones older than [`REVOKED_KEPT_DAYS`]. Returns the revoked ids.
+    /// Both checks: [`DevicesSvc::check_times`] and [`DevicesSvc::check_accounts`] (rynasd's
+    /// start; blocking: PAM, NSS). Returns the revoked ids.
     pub fn check(&self) -> Vec<String> {
+        let mut out = self.check_times();
+        out.extend(self.check_accounts());
+        out
+    }
+
+    /// When [`DevicesSvc::check_times`] has something to do next (ms, the service's clock):
+    /// the earliest expiry of a device without a refresh, of a device never refreshed after
+    /// its approval, and of a tombstone. `None`: nothing will ever be due until a device is
+    /// registered.
+    pub fn next_due_ms(&self) -> Option<u64> {
+        let reg = self.lock();
+        let inactive = reg
+            .devices
+            .iter()
+            .map(|d| d.last_refresh_ms.saturating_add(INACTIVE_EXPIRY_DAYS * DAY_MS));
+        let unclaimed = reg
+            .devices
+            .iter()
+            .filter(|d| d.last_ts == 0)
+            .map(|d| d.created_ms.saturating_add(UNCLAIMED_AFTER_MS));
+        let tombstones = reg
+            .revoked
+            .iter()
+            .map(|t| t.revoked_ms.saturating_add(REVOKED_KEPT_DAYS * DAY_MS));
+        inactive.chain(unclaimed).chain(tombstones).min()
+    }
+
+    /// Expires devices without a refresh for [`INACTIVE_EXPIRY_DAYS`], revokes devices never
+    /// refreshed [`UNCLAIMED_AFTER_MS`] after their approval, and drops tombstones older than
+    /// [`REVOKED_KEPT_DAYS`] (the store only). Returns the revoked ids.
+    pub fn check_times(&self) -> Vec<String> {
         let now = self.clock.now_ms();
         {
             let mut reg = self.lock();
@@ -1193,6 +1242,15 @@ impl DevicesSvc {
         out.extend(self.revoke_where(revoke_reason::UNCLAIMED, |d| {
             d.last_ts == 0 && now.saturating_sub(d.created_ms) >= UNCLAIMED_AFTER_MS
         }));
+        out
+    }
+
+    /// Revokes the devices of removed or disabled accounts and of a name that now belongs to
+    /// another uid (blocking: PAM, NSS). Runs at rynasd's start and after the users'
+    /// configuration is applied ([`users_changed`]); every refresh checks its own account
+    /// too. Nothing to look at without devices. Returns the revoked ids.
+    pub fn check_accounts(&self) -> Vec<String> {
+        let mut out = Vec::new();
         let users: BTreeSet<String> = self.lock().devices.iter().map(|d| d.user.clone()).collect();
         for u in users {
             match (self.account)(&u) {
@@ -1203,13 +1261,13 @@ impl DevicesSvc {
                         }));
                     }
                     Ok(None) => {}
-                    Err(e) => tracing::warn!("devices: the uid of {u}: {e}: checked again later"),
+                    Err(e) => tracing::warn!("devices: the uid of {u}: {e}: checked again at the next refresh"),
                 },
                 a @ (Account::Gone | Account::Disabled) => {
                     out.extend(self.revoke_where(account_reason(a), |d| d.user == u));
                 }
                 Account::Unknown => {
-                    tracing::warn!("devices: the account check of {u} failed: its devices stay, checked again later");
+                    tracing::warn!("devices: the account check of {u} failed: its devices stay, checked again at their next refresh");
                 }
             }
         }
@@ -1250,14 +1308,53 @@ impl DevicesSvc {
     }
 }
 
-/// The periodic check of [`DevicesSvc::check`].
+/// The users' configuration was applied (accounts removed, locked, made again): the devices
+/// of accounts that may no longer sign in are revoked now rather than at their next refresh
+/// (blocking: PAM, NSS; called on the apply task's blocking thread).
+pub fn users_changed() {
+    if let Some(svc) = RUNNING.get().and_then(std::sync::Weak::upgrade) {
+        svc.check_accounts();
+    }
+}
+
+/// How long the expiry watch sleeps at most before it looks at the clock again: the store's
+/// times are wall-clock times, and a clock set after the start or a suspend moves them
+/// against the timer.
+const LONGEST_SLEEP: Duration = Duration::from_secs(86_400);
+
+/// How long to sleep for a check due at `due` (ms) when it is `now` (ms): at most
+/// [`LONGEST_SLEEP`], nothing when it is due already.
+pub fn sleep_for(due: u64, now: u64) -> Duration {
+    Duration::from_millis(due.saturating_sub(now)).min(LONGEST_SLEEP)
+}
+
+/// Both checks once at the start, then [`DevicesSvc::check_times`] when its next step is due
+/// ([`DevicesSvc::next_due_ms`]). With no device and no tombstone it sleeps without a timer
+/// until a device is registered: a NAS without paired devices never wakes for them.
 pub fn spawn_watch(svc: Arc<DevicesSvc>) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(CHECK_EVERY);
+        let s = svc.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || s.check()).await {
+            tracing::error!("devices: {e}");
+        }
         loop {
-            tick.tick().await;
+            match svc.next_due_ms() {
+                None => {
+                    svc.registered.notified().await;
+                    continue;
+                }
+                Some(due) => {
+                    let wait = sleep_for(due, svc.clock.now_ms());
+                    if !wait.is_zero() {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = svc.registered.notified() => continue,
+                        }
+                    }
+                }
+            }
             let s = svc.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || s.check()).await {
+            if let Err(e) = tokio::task::spawn_blocking(move || s.check_times()).await {
                 tracing::error!("devices: {e}");
             }
         }
@@ -2164,5 +2261,78 @@ mod tests {
             .unwrap();
         assert_eq!(files(t.id).len(), 1);
         assert!(again.lock().devices.iter().find(|x| x.id == d.id).unwrap().files_rule_added);
+    }
+
+    /// The expiry watch sleeps without a timer while nothing can expire, and otherwise until
+    /// the earliest step due (unclaimed, inactive, a tombstone); a registration wakes it.
+    #[tokio::test]
+    async fn the_expiry_watch_wakes_only_when_something_is_due() {
+        let r = rig();
+        assert_eq!(r.svc.next_due_ms(), None, "no device, no tombstone: no timer");
+        let key = Key::new();
+        let d = register(&r, "alice", &key, "A1");
+        tokio::time::timeout(Duration::from_secs(1), r.svc.registered.notified())
+            .await
+            .expect("a registration wakes the watch");
+        assert_eq!(r.svc.next_due_ms(), Some(r.clock.now_ms() + UNCLAIMED_AFTER_MS));
+        check(&r, &key, &d.id, "A1", "A2").unwrap();
+        let refreshed = r.clock.now_ms();
+        assert_eq!(r.svc.next_due_ms(), Some(refreshed + INACTIVE_EXPIRY_DAYS * DAY_MS));
+        r.clock.advance_ms(INACTIVE_EXPIRY_DAYS * DAY_MS - 1);
+        assert!(r.svc.check_times().is_empty(), "not due yet: nothing done");
+        r.clock.advance_ms(1);
+        assert_eq!(r.svc.check_times(), vec![d.id.clone()]);
+        // the tombstone is all that is left, then nothing
+        assert_eq!(r.svc.next_due_ms(), Some(r.clock.now_ms() + REVOKED_KEPT_DAYS * DAY_MS));
+        r.clock.advance_ms(REVOKED_KEPT_DAYS * DAY_MS);
+        assert!(r.svc.check_times().is_empty());
+        assert_eq!(r.svc.next_due_ms(), None);
+        assert_eq!(sleep_for(10, 20), Duration::ZERO);
+        assert_eq!(sleep_for(1_500, 1_000), Duration::from_millis(500));
+        assert_eq!(sleep_for(u64::MAX, 0), LONGEST_SLEEP);
+    }
+
+    /// A rename or a push change whose save fails changes nothing in memory either: a later
+    /// save never writes what the client was told failed.
+    #[test]
+    fn a_failed_save_changes_nothing() {
+        let r = rig();
+        let d = register(&r, "alice", &Key::new(), "A1");
+        let store = r._dir.path().join("devices/devices.json");
+        let unwritable = || {
+            std::fs::remove_file(&store).unwrap();
+            std::fs::create_dir_all(store.join("x")).unwrap();
+        };
+        let writable = || std::fs::remove_dir_all(&store).unwrap();
+        unwritable();
+        r.events.take();
+        assert!(r.svc.rename("alice", &d.id, "Tablet").is_err());
+        assert!(r.svc.set_push("alice", &d.id, sub(), None).is_err());
+        assert!(r.events.take().is_empty(), "no rename notification");
+        assert_eq!(r.svc.list("alice")[0].name, "Phone");
+        assert!(!r.svc.list("alice")[0].push);
+        writable();
+        assert!(r.svc.set_push("alice", &d.id, sub(), None).unwrap().push);
+        let saved = std::fs::read_to_string(&store).unwrap();
+        assert!(saved.contains("\"name\": \"Phone\"") && !saved.contains("Tablet"), "{saved}");
+        // a removal whose save fails keeps the subscription
+        unwritable();
+        assert!(r.svc.clear_push("alice", &d.id).is_err());
+        assert!(r.svc.list("alice")[0].push);
+        writable();
+        r.svc.clear_push("alice", &d.id).unwrap();
+        assert!(!r.svc.list("alice")[0].push);
+    }
+
+    /// The account checks run apart from the expiry: a removed account's devices go when the
+    /// users change (or at their refresh), never on a timer.
+    #[test]
+    fn account_checks_are_separate_from_the_expiry() {
+        let r = rig();
+        let d = register(&r, "alice", &Key::new(), "A1");
+        r.gone.lock().unwrap().push("alice".into());
+        assert!(r.svc.check_times().is_empty(), "the expiry looks at no account");
+        assert_eq!(r.svc.check_accounts(), vec![d.id.clone()]);
+        assert!(r.svc.check_accounts().is_empty(), "no device: nothing to look at");
     }
 }

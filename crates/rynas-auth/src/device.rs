@@ -26,6 +26,9 @@ use crate::{Clock, random_bytes, random_token};
 /// Undelivered approved pairings are kept this long after their expiry, for a phone whose
 /// last poll was slow.
 pub const DELIVERY_GRACE_MS: u64 = 120_000;
+/// A pairing whose approval is still under way is kept at most this long after the delivery
+/// grace: an approval that never ends (a bug) cannot hold its entry for good.
+pub const APPROVING_KEPT_MS: u64 = 600_000;
 
 /// The DER prefix of a P-256 SubjectPublicKeyInfo (id-ecPublicKey, prime256v1, BIT STRING of
 /// 66 bytes): the uncompressed point follows.
@@ -211,6 +214,7 @@ pub struct Pairings {
     clock: Arc<dyn Clock>,
     map: Mutex<HashMap<String, Pairing>>,
     changed: tokio::sync::Notify,
+    opened: tokio::sync::Notify,
 }
 
 impl Pairings {
@@ -219,7 +223,19 @@ impl Pairings {
             clock,
             map: Mutex::new(HashMap::new()),
             changed: tokio::sync::Notify::new(),
+            opened: tokio::sync::Notify::new(),
         }
+    }
+
+    /// No pairing is kept (nothing for [`Pairings::purge`] to do).
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// A pairing was opened (one permit is kept until someone waits): rynas-web's sweeper
+    /// sleeps on it while there is nothing to purge.
+    pub fn opened(&self) -> &tokio::sync::Notify {
+        &self.opened
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pairing>> {
@@ -266,6 +282,8 @@ impl Pairings {
                 device_id: None,
             },
         );
+        drop(map);
+        self.opened.notify_one();
         Ok((id, code, expires_ms))
     }
 
@@ -350,10 +368,10 @@ impl Pairings {
         })
     }
 
-    /// Starts approving the claimed pairing `id` of `user`: returns the claim; the pairing
-    /// cannot be approved twice meanwhile. End with [`Pairings::approved`] or
-    /// [`Pairings::approve_failed`].
-    pub fn begin_approve(&self, id: &str, user: &str, realm: &str) -> Result<Claim, PairingError> {
+    /// Starts approving the claimed pairing `id` of `user`: the pairing cannot be approved
+    /// twice meanwhile. The [`Approval`] ends it: [`Approval::approved`], or dropped (an
+    /// error, a cancelled request) the pairing can be approved again.
+    pub fn begin_approve(&self, id: &str, user: &str, realm: &str) -> Result<Approval<'_>, PairingError> {
         let now = self.clock.now_ms();
         let mut map = self.lock();
         let p = map
@@ -364,18 +382,24 @@ impl Pairings {
         if state != PairingState::Claimed || p.approving {
             return Err(PairingError::WrongState(state));
         }
+        let claim = p.claim.clone().ok_or(PairingError::WrongState(state))?;
         p.approving = true;
-        p.claim.clone().ok_or(PairingError::WrongState(state))
+        Ok(Approval {
+            pairings: self,
+            id: id.to_string(),
+            claim,
+            done: false,
+        })
     }
 
-    pub fn approve_failed(&self, id: &str) {
+    fn approve_failed(&self, id: &str) {
         if let Some(p) = self.lock().get_mut(id) {
             p.approving = false;
         }
     }
 
     /// The device exists: its tokens wait for the phone's poll.
-    pub fn approved(&self, id: &str, answer: PollApproved) {
+    fn approved(&self, id: &str, answer: PollApproved) {
         if let Some(p) = self.lock().get_mut(id) {
             p.approving = false;
             p.state = PairingState::Approved;
@@ -457,7 +481,9 @@ impl Pairings {
         let now = self.clock.now_ms();
         let mut orphans = Vec::new();
         self.lock().retain(|_, p| {
-            let keep = now < p.expires_ms + DELIVERY_GRACE_MS || p.approving;
+            // an approval under way is waited for, but never forever
+            let end = p.expires_ms + DELIVERY_GRACE_MS;
+            let keep = now < end || (p.approving && now < end + APPROVING_KEPT_MS);
             if !keep
                 && p.approved.is_some()
                 && let Some(d) = &p.device_id
@@ -467,6 +493,37 @@ impl Pairings {
             keep
         });
         orphans
+    }
+}
+
+/// An approval under way ([`Pairings::begin_approve`]). Dropped without
+/// [`Approval::approved`] (an error, a request cancelled midway, a panic) the pairing is
+/// claimed again and can be approved again: never stuck as "approving".
+pub struct Approval<'a> {
+    pairings: &'a Pairings,
+    id: String,
+    claim: Claim,
+    done: bool,
+}
+
+impl Approval<'_> {
+    /// The phone's claim being approved.
+    pub fn claim(&self) -> &Claim {
+        &self.claim
+    }
+
+    /// The device exists: its tokens wait for the phone's poll.
+    pub fn approved(mut self, answer: PollApproved) {
+        self.done = true;
+        self.pairings.approved(&self.id, answer);
+    }
+}
+
+impl Drop for Approval<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.pairings.approve_failed(&self.id);
+        }
     }
 }
 
@@ -592,10 +649,13 @@ pub(crate) mod tests {
         assert_eq!(ps.poll("garbage"), PollOutcome::Unknown);
         // approval: once
         assert!(ps.begin_approve(&id, "bob", "pam").is_err());
-        let claim = ps.begin_approve(&id, "alice", "pam").unwrap();
-        assert_eq!(claim.public_key, phone.spki());
+        let approval = ps.begin_approve(&id, "alice", "pam").unwrap();
+        assert_eq!(approval.claim().public_key, phone.spki());
         assert!(matches!(ps.begin_approve(&id, "alice", "pam"), Err(PairingError::WrongState(_))));
-        ps.approved(&id, approved("d_1"));
+        // an approval dropped midway (an error, a cancelled request) can be made again
+        drop(approval);
+        let approval = ps.begin_approve(&id, "alice", "pam").unwrap();
+        approval.approved(approved("d_1"));
         match ps.poll(&r.claim_token) {
             PollOutcome::Approved(a) => assert_eq!(a.device_id, "d_1"),
             o => panic!("{o:?}"),
@@ -634,9 +694,44 @@ pub(crate) mod tests {
         // approved but never picked up: an orphan
         let (id, code, _) = ps.create("dave", "pam").unwrap();
         ps.claim("s", &phone.claim("s", &code, ts), "ip").unwrap();
-        ps.begin_approve(&id, "dave", "pam").unwrap();
-        ps.approved(&id, approved("d_9"));
+        ps.begin_approve(&id, "dave", "pam").unwrap().approved(approved("d_9"));
         clock.advance_ms(300_000 + DELIVERY_GRACE_MS);
         assert_eq!(ps.purge(), vec![("d_9".to_string(), "dave".to_string())]);
+    }
+
+    /// The sweeper's wakeup: an opened pairing leaves a permit, and the purge empties the
+    /// pairings again once they are over.
+    #[tokio::test]
+    async fn an_opened_pairing_wakes_the_sweeper() {
+        let clock = Arc::new(ManualClock::new(T0));
+        let ps = Pairings::new(clock.clone());
+        assert!(ps.is_empty());
+        ps.create("alice", "pam").unwrap();
+        assert!(!ps.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(1), ps.opened().notified())
+            .await
+            .expect("woken");
+        clock.advance_ms(300_000 + DELIVERY_GRACE_MS);
+        ps.purge();
+        assert!(ps.is_empty());
+    }
+
+    /// An approval still under way keeps its pairing past the expiry, but not for good.
+    #[test]
+    fn an_endless_approval_is_dropped_in_the_end() {
+        let clock = Arc::new(ManualClock::new(T0));
+        let ps = Pairings::new(clock.clone());
+        let phone = Phone::new();
+        let (id, code, _) = ps.create("erin", "pam").unwrap();
+        ps.claim("s", &phone.claim("s", &code, (T0 / 1000) as i64), "ip").unwrap();
+        let approval = ps.begin_approve(&id, "erin", "pam").unwrap();
+        // a leaked approval: its drop never runs
+        std::mem::forget(approval);
+        clock.advance_ms(300_000 + DELIVERY_GRACE_MS);
+        assert!(ps.purge().is_empty());
+        assert!(ps.status(&id, "erin", "pam").is_some(), "the approval is waited for");
+        clock.advance_ms(APPROVING_KEPT_MS);
+        assert!(ps.purge().is_empty(), "never approved: no device to revoke");
+        assert!(ps.status(&id, "erin", "pam").is_none());
     }
 }

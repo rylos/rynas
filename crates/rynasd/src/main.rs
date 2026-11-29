@@ -940,6 +940,10 @@ fn main() -> std::io::Result<()> {
             {
                 st.set_records(r);
             }
+            // accounts removed, locked or made again: their paired devices go now
+            if keys.iter().any(|k| k == rynas_services::USERS_KEY) {
+                rynasd::devices::users_changed();
+            }
         }));
         let ops = Arc::new(ops);
         state.services = Some(Arc::new(Services {

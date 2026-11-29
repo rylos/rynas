@@ -120,10 +120,11 @@ only goes to the debug log (A13).
 | 403 | `pairing_rejected` | mobile devices: the user rejected the claim (the phone's poll) |
 | 410 | `pairing_expired` | mobile devices: the pairing expired before its approval (the phone's poll) |
 | 403 | `reauth_required` | the action needs a password (and TOTP) check in the last 10 minutes: `POST /auth/reauth` |
-| 403 | `not_for_devices` | a route refused to paired devices (the list is empty in v1) |
+| 403 | `not_for_devices` | a route refused to paired devices (in v1 only the encryption secrets: an encrypted folder's recovery key, an encrypted volume's one-time recovery key and its LUKS header backup) |
 | 401 | `device_revoked` | mobile devices: the device is unknown or revoked; the app forgets the pairing. `reason` in the body (`ApiError::reason`, one of `devices::revoke_reason`) for 30 days after the revocation |
 | 401 | `refresh_invalid` | mobile devices: a refresh with a bad signature, a `ts` not newer than the last accepted one, an account that may not sign in, or the token replaced most recently after its grace window (the device stays) |
 | 400 | `clock_skew` | mobile devices: the signed `ts` of a claim (valid code and signature) or refresh (valid device signature) is more than 120 s from the NAS' clock |
+| 403 | `devices_system_accounts_only` | mobile devices: a user of the web-only realm opens or approves a pairing; only system (PAM) accounts own paired devices |
 
 ## API v1 (steps 2–3)
 | Method | Path | Response |
@@ -2084,9 +2085,9 @@ Unix seconds.
 | POST | `/api/v1/devices/pairing/poll` | none (device limiter) | `PollRequest` {claim_token} | 202 `PollPending` (after at most 25 s), 200 `PollApproved` (once), 403 `pairing_rejected`, 410 `pairing_expired`, 400 `pairing_invalid` |
 | POST | `/api/v1/auth/device/refresh` | none (device limiter) | `RefreshRequest` {device_id, refresh_token, ts, sig} | `RefreshResponse` {access_token, access_expires_in, refresh_token}; 401 `device_revoked` / `refresh_invalid`, 400 `clock_skew` |
 | POST | `/api/v1/auth/reauth` | session | `ReauthRequest` {password, totp?} | 204; the login's errors |
-| POST | `/api/v1/devices/pairing` | session (recent check) | `{}` | `PairingCreated` {pairing_id, expires_ms, qr}; 403 `reauth_required`, 409 `conflict` (3 open) |
+| POST | `/api/v1/devices/pairing` | session (recent check) | `{}` | `PairingCreated` {pairing_id, expires_ms, qr}; 403 `reauth_required` / `devices_system_accounts_only`, 409 `conflict` (3 open) |
 | GET / DELETE | `/api/v1/devices/pairing/{id}` | session (owner) | — | `PairingStatus` {state, expires_ms, claim?} / 204 |
-| POST | `/api/v1/devices/pairing/{id}/approve` | session (owner) | `PairingApprove` {name?} | `Device`; 409 `conflict` unless claimed |
+| POST | `/api/v1/devices/pairing/{id}/approve` | session (owner) | `PairingApprove` {name?} | `Device`; 403 `devices_system_accounts_only`, 409 `conflict` unless claimed |
 | POST | `/api/v1/devices/pairing/{id}/reject` | session (owner) | — | 204 |
 | GET | `/api/v1/devices` | session | — | `Vec<Device>` (own; administrators everyone's) |
 | GET | `/api/v1/devices/android-app` | session | — | `AndroidApp`: `{state: "available", version, size, sha256, signer_sha256, url}` or `{state: "unavailable"}` (never an error; read by rynasd from the `android` release's `android.json`, kept 6 h, a failure 10 min) |

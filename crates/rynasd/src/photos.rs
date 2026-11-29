@@ -144,18 +144,26 @@ fn store_path(d: &DockerSvc, stack: &str) -> PathBuf {
     photos_dir(d).join(format!("{stack}.json"))
 }
 
-pub fn load_store(path: &Path) -> Store {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// The choices of a stack: none when the file does not exist yet. A file that cannot be read
+/// or does not hold choices is an error, never "nobody chosen": a sync would unmount every
+/// user and write the empty choices over the file, and the apps would move the photos to
+/// their trash.
+pub fn load_store(path: &Path) -> Result<Store, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(e) => return Err(format!("the choices {} cannot be read ({e}): the mounts stay as they are", path.display())),
+    };
+    serde_json::from_slice(&bytes).map_err(|e| format!("the choices {} are damaged ({e}): the mounts stay as they are; choose the users again after removing the file", path.display()))
 }
 
+/// Writes the choices (root 0600 from the start) and syncs them to disk before they replace
+/// the old file, so a power cut leaves the old or the new choices, never an empty file.
 pub fn save_store(path: &Path, s: &Store) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let data = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    rynas_config::files::write_synced(&tmp, &data, 0o600).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    rynas_config::files::rename_synced(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Makes the staging folder (0755, rynasd's: root) with a folder per chosen user and the
@@ -439,9 +447,15 @@ async fn helper(d: &Arc<DockerSvc>, args: Vec<String>) -> Result<String, String>
 /// Mounts one user's folder (and lets the apps' account read it); `Err`: why it is not
 /// mounted, or why the mount there stays as it was.
 async fn mount_user(d: &Arc<DockerSvc>, root: &Path, u: &NasUser, gid: Option<u32>) -> Result<String, String> {
-    let home = real_home(&d.root, u)?;
     let target = root.join(&u.name);
-    ensure_staging(root, [u.name.as_str()])?;
+    // off the runtime thread: the home is resolved on its volume, which may spin up
+    let (sys_root, staging, user) = (d.root.clone(), root.to_path_buf(), u.clone());
+    let home = blocking(move || {
+        let home = real_home(&sys_root, &user)?;
+        ensure_staging(&staging, [user.name.as_str()])?;
+        Ok(home)
+    })
+    .await?;
     if d.dry {
         return Ok("dry system: not mounted".into());
     }
@@ -595,9 +609,15 @@ pub fn spawn(apps: Arc<AppsSvc>) {
         restore(&p.apps, false).await;
         // a burst of changes (a container starting) is one check
         while crate::sysevents::next_burst(&mut rx, MOUNTS_SETTLE, |e| *e == crate::sysevents::SysEvent::Mounts).await {
-            let Ok(users) = users_checked(&passwd(&p.apps)) else { continue };
-            let worth = missing_anywhere(&photos_dir(&p.apps.docker), &p.apps.docker.root, &users, &FAILURES.lock().unwrap());
-            if worth {
+            // off the runtime thread: a chosen user's home may sit on a disk that spins up
+            let (dir, root) = (photos_dir(&p.apps.docker), p.apps.docker.root.clone());
+            let failures = FAILURES.lock().unwrap().clone();
+            let worth = blocking(move || {
+                let users = users_checked(&passwd_at(&root))?;
+                Ok(missing_anywhere(&dir, &root, &users, &failures))
+            })
+            .await;
+            if worth.unwrap_or(false) {
                 restore(&p.apps, true).await;
             }
         }
@@ -611,7 +631,13 @@ pub fn missing_anywhere(dir: &Path, root: &Path, users: &[NasUser], failures: &F
     std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
         let p = e.path();
         let Some(stack) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else { return false };
-        let store = load_store(&p);
+        let store = match load_store(&p) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("photos: {e}");
+                return false;
+            }
+        };
         installed(&store, root)
             && to_restore(&store, &mounted_users(&mi, &dir.join(stack)))
                 .iter()
@@ -623,7 +649,7 @@ pub fn missing_anywhere(dir: &Path, root: &Path, users: &[NasUser], failures: &F
 /// The last failed mount of each (stack, user) with the identity its source had then: a
 /// change of the mount table does not try again (and spawn a helper) until the source
 /// changes. A start of rynasd or a sync tries everything again.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Failures(BTreeMap<(String, String), String>);
 
 impl Failures {
@@ -679,7 +705,7 @@ async fn restore(a: &Arc<AppsSvc>, event: bool) {
         FAILURES.lock().unwrap().clear();
     }
     let (cat, _) = a.catalog().await;
-    let Ok(users) = users_checked(&passwd(a)) else { return };
+    let Ok(users) = checked_users(a).await else { return };
     let gid = a.apps_ids().map(|i| i.1);
     for d in a.on_disk() {
         let Some(app) = cat.get(&d.meta.app) else { continue };
@@ -687,16 +713,32 @@ async fn restore(a: &Arc<AppsSvc>, event: bool) {
             continue;
         }
         let Ok(_guard) = mark_busy(&a.docker, &d.stack) else { continue };
-        // the choices and the mount table read under the busy mark
-        let store = load_store(&store_path(&a.docker, &d.stack));
-        let root = staging_root(&a.docker, &d.stack);
-        for name in to_restore(&store, &mounted_users(&mountinfo(), &root)) {
-            let Some(u) = users.iter().find(|u| u.name == name) else { continue };
-            let id = source_id(&a.docker.root, u);
+        // the choices, the mount table and the sources read under the busy mark, off the
+        // runtime thread (a home may sit on a disk that spins up)
+        let (path, root, home_root, all) = (store_path(&a.docker, &d.stack), staging_root(&a.docker, &d.stack), a.docker.root.clone(), users.clone());
+        let staging = root.clone();
+        let todo = blocking(move || {
+            let store = load_store(&path)?;
+            Ok(to_restore(&store, &mounted_users(&mountinfo(), &staging))
+                .iter()
+                .filter_map(|n| all.iter().find(|u| &u.name == n))
+                .map(|u| (u.clone(), source_id(&home_root, u)))
+                .collect::<Vec<_>>())
+        })
+        .await;
+        let todo = match todo {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("photos: {}: {e}", d.stack);
+                continue;
+            }
+        };
+        for (u, id) in todo {
+            let name = u.name.clone();
             if event && FAILURES.lock().unwrap().skip(&d.stack, &name, &id) {
                 continue;
             }
-            match mount_user(&a.docker, &root, u, gid).await {
+            match mount_user(&a.docker, &root, &u, gid).await {
                 Ok(out) => {
                     FAILURES.lock().unwrap().ok(&d.stack, &name);
                     tracing::info!("photos: {}: {name}: {out}", d.stack);
@@ -729,7 +771,13 @@ pub fn boot_restore(docker_state: &Path, root: &Path) -> Vec<String> {
             continue;
         }
         let staging = dir.join(&stack);
-        let store = load_store(&p);
+        let store = match load_store(&p) {
+            Ok(s) => s,
+            Err(e) => {
+                log.push(format!("{stack}: {e}: nothing mounted"));
+                continue;
+            }
+        };
         if !installed(&store, root) {
             log.push(format!("{stack}: not installed: nothing mounted"));
             continue;
@@ -769,7 +817,14 @@ async fn rescan(a: &Arc<AppsSvc>, user: &str) {
     for d in a.on_disk() {
         let Some(app) = cat.get(&d.meta.app) else { continue };
         let Some(up) = &app.manifest.user_photos else { continue };
-        let store = load_store(&store_path(&a.docker, &d.stack));
+        let path = store_path(&a.docker, &d.stack);
+        let store = match blocking(move || load_store(&path)).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("photos: {}: {e}", d.stack);
+                continue;
+            }
+        };
         let Some(account) = store.users.get(user).filter(|m| m.blocked.is_none()).and_then(|m| m.account.clone()) else { continue };
         let env = rynas_apps::render::parse_env(&d.env);
         let Some(Ok(c)) = client_of(app, &env) else { continue };
@@ -819,7 +874,17 @@ fn emails(a: &AppsSvc) -> BTreeMap<String, String> {
 }
 
 fn passwd(a: &AppsSvc) -> String {
-    std::fs::read_to_string(rynas_docker::under(&a.docker.root, "/etc/passwd")).unwrap_or_default()
+    passwd_at(&a.docker.root)
+}
+
+fn passwd_at(root: &Path) -> String {
+    std::fs::read_to_string(rynas_docker::under(root, "/etc/passwd")).unwrap_or_default()
+}
+
+/// [`users_checked`] of the passwd file, read off the runtime thread.
+async fn checked_users(a: &AppsSvc) -> Result<Vec<NasUser>, String> {
+    let root = a.docker.root.clone();
+    blocking(move || users_checked(&passwd_at(&root))).await
 }
 
 /// The NAS users, or why nothing may be changed: an unreadable or empty user list would
@@ -840,22 +905,32 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
     let app = cat.get(&d.meta.app).ok_or_else(|| Error::not_found("no such app"))?;
     let up = app.manifest.user_photos.clone().ok_or_else(|| Error::internal("no user_photos"))?;
     let env = rynas_apps::render::parse_env(&d.env);
-    let store = load_store(&store_path(&a.docker, &stack));
-    let mounted = mounted_users(&mountinfo(), &staging_root(&a.docker, &stack));
-    let root = a.docker.root.clone();
-    let mut out = PhotosState { users: Vec::new(), api: None, allow_list: (d.meta.app == "pigallery2").then(|| ALLOW_LIST.to_string()) };
-    for u in nas_users(&passwd(&a)) {
-        let m = store.users.get(&u.name);
-        let folder = real_home(&root, &u).map(|h| h.join(FOLDER).to_string_lossy().into_owned()).unwrap_or_else(|_| format!("{}/{FOLDER}", u.home));
-        out.users.push(PhotosUser {
-            included: m.is_some(),
-            mounted: mounted.contains(&u.name),
-            problem: m.and_then(|m| m.blocked.clone()),
-            user: u.name,
-            folder,
-            ..Default::default()
-        });
-    }
+    // the choices, the mount table and every home resolved off the runtime thread (a home may
+    // sit on a disk that spins up)
+    let (path, staging, root) = (store_path(&a.docker, &stack), staging_root(&a.docker, &stack), a.docker.root.clone());
+    let (store, rows) = blocking(move || {
+        let store = load_store(&path)?;
+        let mounted = mounted_users(&mountinfo(), &staging);
+        let rows: Vec<PhotosUser> = nas_users(&passwd_at(&root))
+            .into_iter()
+            .map(|u| {
+                let m = store.users.get(&u.name);
+                let folder = real_home(&root, &u).map(|h| h.join(FOLDER).to_string_lossy().into_owned()).unwrap_or_else(|_| format!("{}/{FOLDER}", u.home));
+                PhotosUser {
+                    included: m.is_some(),
+                    mounted: mounted.contains(&u.name),
+                    problem: m.and_then(|m| m.blocked.clone()),
+                    user: u.name,
+                    folder,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Ok((store, rows))
+    })
+    .await
+    .map_err(Error::internal)?;
+    let mut out = PhotosState { users: rows, api: None, allow_list: (d.meta.app == "pigallery2").then(|| ALLOW_LIST.to_string()) };
     if up.key_env.is_some() {
         let mut api = PhotosApi::default();
         if let Some(c) = client_of(app, &env) {
@@ -919,7 +994,8 @@ async fn user_post(
         return Err(Error::invalid("user", format!("{user} is not a NAS user with a home")));
     }
     let path = store_path(&a.docker, &stack);
-    let mut store = load_store(&path);
+    let p = path.clone();
+    let mut store = blocking(move || load_store(&p)).await.map_err(conflict)?;
     match (req.include, api, req.account.as_deref().filter(|s| !s.is_empty())) {
         (false, _, _) => {
             store.users.remove(&user);
@@ -940,7 +1016,7 @@ async fn user_post(
     }
     store.api = api;
     store.stack_dir = Some(l.stack(&stack));
-    save_store(&path, &store).map_err(Error::internal)?;
+    blocking(move || save_store(&path, &store)).await.map_err(Error::internal)?;
     audit(&who, if req.include { "photos-user-chosen" } else { "photos-user-left-out" }, &format!("{stack} {user}"));
     start_sync(&a, &who, stack, guard)
 }
@@ -993,14 +1069,21 @@ pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> R
         },
         None => None,
     };
-    let path = store_path(&a.docker, stack);
-    let store = load_store(&path);
-    let users = users_checked(&passwd(a))?;
-    let mounted = mounted_users(&mountinfo(), &root);
     let api = up.key_env.is_some();
-    let (steps, mut kept) = plan(&store, &users, &mounted, api, view.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice())), &up.target);
-    kept.stack_dir = Some(l.stack(stack));
-    save_store(&path, &kept)?;
+    // the choices, the user list and the mount table read (and the choices written) off the
+    // runtime thread; damaged choices stop the sync before anything is unmounted
+    let (path, staging, sys_root, stack_dir, target) = (store_path(&a.docker, stack), root.clone(), a.docker.root.clone(), l.stack(stack), up.target.clone());
+    let view_c = view.clone();
+    let (steps, kept, users, mounted) = blocking(move || {
+        let store = load_store(&path)?;
+        let users = users_checked(&passwd_at(&sys_root))?;
+        let mounted = mounted_users(&mountinfo(), &staging);
+        let (steps, mut kept) = plan(&store, &users, &mounted, api, view_c.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice())), &target);
+        kept.stack_dir = Some(stack_dir);
+        save_store(&path, &kept)?;
+        Ok((steps, kept, users, mounted))
+    })
+    .await?;
     let gid = a.apps_ids().map(|i| i.1);
     let mut ready = Vec::new();
     for (name, step) in steps {
@@ -1008,7 +1091,8 @@ pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> R
             Step::Mount => {
                 let Some(u) = users.iter().find(|u| u.name == name) else { continue };
                 // a sync always tries; a failure is remembered for the mount table's changes
-                let id = source_id(&a.docker.root, u);
+                let (sys_root, user) = (a.docker.root.clone(), u.clone());
+                let id = blocking(move || Ok(source_id(&sys_root, &user))).await?;
                 match mount_user(&a.docker, &root, u, gid).await {
                     Ok(out) => {
                         FAILURES.lock().unwrap().ok(stack, &name);
@@ -1159,9 +1243,38 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("photos/immich.json");
         save_store(&p, &kept).unwrap();
-        assert_eq!(load_store(&p), kept);
+        assert_eq!(load_store(&p).unwrap(), kept);
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
+        assert!(!p.with_extension("json.tmp").exists());
+    }
+
+    /// Damaged or unreadable choices are an error, never "nobody chosen" (a sync would unmount
+    /// every user and write the empty choices over the file); only a missing file is empty.
+    #[test]
+    fn damaged_choices_are_never_read_as_empty() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("photos/immich.json");
+        assert_eq!(load_store(&p).unwrap(), Store::default());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        for bad in ["", "{\"users\": {\"ann\": {}", "[1, 2]"] {
+            std::fs::write(&p, bad).unwrap();
+            let e = load_store(&p).unwrap_err();
+            assert!(e.contains("damaged") && e.contains("the mounts stay as they are"), "{e}");
+        }
+        // a folder where the file should be: cannot be read
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(load_store(&p).unwrap_err().contains("cannot be read"));
+        // missing_anywhere and the boot unit leave such a stack alone
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, "{").unwrap();
+        std::fs::create_dir_all(t.path().join("etc")).unwrap();
+        std::fs::write(t.path().join("etc/passwd"), "ann:x:1000:100::/home/ann:/bin/sh\n").unwrap();
+        let users = users_checked("ann:x:1000:100::/home/ann:/bin/sh\n").unwrap();
+        assert!(!missing_anywhere(&t.path().join("photos"), t.path(), &users, &Failures::new()));
+        let log = boot_restore(t.path(), t.path());
+        assert!(log.len() == 1 && log[0].starts_with("immich: the choices") && log[0].ends_with("nothing mounted"), "{log:?}");
     }
 
     /// Review M3: a library of another account on the user's path keeps the user unmounted
