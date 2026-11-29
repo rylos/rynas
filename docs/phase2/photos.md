@@ -167,6 +167,14 @@ Review 2026-11-26 (M2, M5): nobody is mounted at install. Every account of a fre
 (`admin`/`admin` first) would otherwise see every user's photos, and matching Immich accounts
 by name is spoofable (users rename themselves). The choices are kept per stack in
 `<state>/docker/photos/<stack>.json` (root, 0600): `{users: {<user>: {account?, blocked?}}}`.
+The file is written to a temporary file made 0600, synced to disk, then renamed over the old one
+(and the folder synced), so a power cut leaves the old or the new choices. A missing file means
+nobody chosen; a file that cannot be read or does not hold choices is an error, never "nobody
+chosen": a sync, a choice and the page refuse with it, the start, the mount watcher and the boot
+unit skip that stack, and the mounts stay as they are (a sync would otherwise unmount every user,
+whose photos the app then moves to its trash, and write the empty choices over the file).
+The choices, the mount table and the users' homes (a home may sit on a disk that has to spin
+up) are read off rynasd's runtime thread.
 
 - PiGallery2 (no API): the administrator shows a user in the app or leaves them out
   (`POST …/photos/users/{user}` `{include}`); the page says that every gallery account sees
