@@ -648,7 +648,12 @@ mod tests {
         assert!(!prod(Method::GET, "/api/v1/pcbackup/devices"));
         assert!(!prod(Method::POST, "/api/v1/pcbackup/restore-requests/0123456789abcdef/approve"));
         assert!(!prod(Method::POST, "/api/v1/pcbackup/restore-requests/0123456789abcdef/deny"));
-        assert!(!prod(Method::POST, "/storage/volumes/vol1/reveal-recovery-key"));
+        // nor an encrypted volume's one-time recovery key or its LUKS header backup
+        assert!(prod(Method::POST, "/storage/volumes/vol1/reveal-recovery-key"));
+        assert!(prod(Method::POST, "/api/v1/storage/volumes/vol1/reveal-recovery-key"));
+        assert!(prod(Method::GET, "/api/v1/storage/volumes/vol1/luks-header"));
+        assert!(!prod(Method::GET, "/storage/volumes/vol1/settings"));
+        assert!(!prod(Method::POST, "/storage/volumes/vol1/unlock"));
         let list = [("*", "/updates"), ("POST", "/system/power")];
         let r = |m: Method, p: &str| refused_to_devices(&list, &m, p);
         assert!(r(Method::GET, "/updates"));

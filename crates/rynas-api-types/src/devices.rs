@@ -78,10 +78,14 @@ pub mod revoke_reason {
 /// Routes a device may not call (403 `not_for_devices`): `(method, path prefix)` relative to
 /// `/api/v1`, `"*"` for any method, a `*` path segment for any one segment. A device acts as
 /// its user in v1 (everything a bare-metal PC restore needs stays allowed, the restore code
-/// included), except showing an encrypted folder's recovery key: only in the web interface.
+/// included), except the secrets of encryption: an encrypted folder's recovery key, an
+/// encrypted volume's one-time recovery key and its LUKS header backup are only shown in the
+/// web interface.
 pub const NOT_FOR_DEVICES: &[(&str, &str)] = &[
     ("*", "/crypt/folders/*/*/reveal-recovery-key"),
     ("*", "/crypt/folders/*/*/recovery-key"),
+    ("*", "/storage/volumes/*/reveal-recovery-key"),
+    ("GET", "/storage/volumes/*/luks-header"),
 ];
 
 /// `GET /api/v1/ping` (no session): who answers on this address.
