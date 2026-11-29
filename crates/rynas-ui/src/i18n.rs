@@ -1074,6 +1074,7 @@ dict! { BLOB, LENS;
     "err.device_revoked" => "This device was revoked: pair it again.";
     "err.refresh_invalid" => "The device could not renew its access: pair it again.";
     "err.clock_skew" => "The device's clock differs from the NAS' by more than 2 minutes: set the right time and try again.";
+    "err.devices_system_accounts_only" => "Only system accounts can pair a device: sign in with a system account.";
     "err.last_debian_entry" => "This is the last enabled Debian source of the release: without it the system gets no updates.";
     "err.key_invalid" => "The key is not a usable OpenPGP public key, or its fingerprints are not the ones confirmed.";
     "err.request_expired" => "The request expired before anyone decided.";

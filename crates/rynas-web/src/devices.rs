@@ -46,7 +46,7 @@ use crate::app::AppState;
 use crate::auth::{CurrentSession, client_ip};
 use crate::conn::Client;
 use crate::error::Error;
-use crate::rynasd_client::UpstreamError;
+use crate::rynasd_client::{PAM_REALM, UpstreamError};
 
 /// How often finished pairings are dropped and access tokens of devices revoked by rynasd
 /// itself (expired, removed accounts, reuse) or of users who lost the role are ended. rynasd
@@ -69,6 +69,9 @@ pub struct DeviceHub {
     /// revocations only end sessions ([`apply_live`]). With the reason and when: the reason
     /// goes with a `device_revoked` answer for [`REVOKED_KEPT_DAYS`], like rynasd's tombstones.
     revoked: Mutex<std::collections::VecDeque<Revoked>>,
+    /// A device session was made (one permit kept until someone waits): the sweeper sleeps
+    /// on it while there is no device session and no pairing.
+    issued: tokio::sync::Notify,
 }
 
 struct Revoked {
@@ -90,6 +93,7 @@ impl DeviceHub {
             seen: Mutex::new(HashMap::new()),
             poll_wait,
             revoked: Mutex::new(std::collections::VecDeque::new()),
+            issued: tokio::sync::Notify::new(),
         }
     }
 
@@ -148,6 +152,7 @@ impl DeviceHub {
             sessions.remove_device(&device.id);
             return None;
         }
+        self.issued.notify_one();
         Some(token)
     }
 
@@ -474,7 +479,7 @@ async fn refresh(
     limiter.record_success(ip, &key);
     let user = UserInfo {
         username: ok.device.user.clone(),
-        realm: "pam".into(),
+        realm: PAM_REALM.into(),
         role,
     };
     let Some(access) = st.devices.issue(st.auth.sessions(), user, &ok.device) else {
@@ -509,6 +514,9 @@ async fn pairing_create(
     State(st): State<AppState>,
     Extension(CurrentSession(s)): Extension<CurrentSession>,
 ) -> Response {
+    if let Some(refused) = system_accounts_only(&s) {
+        return refused;
+    }
     let now = st.auth.pairings().now_ms();
     if now.saturating_sub(s.auth_ms) > REAUTH_WINDOW_S * 1000 {
         return err(
@@ -555,20 +563,49 @@ async fn pairing_get(
         .ok_or_else(|| Error::not_found("no such pairing"))
 }
 
+/// Devices belong to system (PAM) accounts, which rynasd checks at every refresh: a user of
+/// another realm (the web-only users file) pairs none (403
+/// [`error_codes::DEVICES_SYSTEM_ACCOUNTS_ONLY`]).
+fn system_accounts_only(s: &SessionData) -> Option<Response> {
+    (s.user.realm != PAM_REALM).then(|| {
+        err(
+            StatusCode::FORBIDDEN,
+            error_codes::DEVICES_SYSTEM_ACCOUNTS_ONLY,
+            "only system accounts can pair a device",
+        )
+    })
+}
+
 async fn pairing_approve(
     State(st): State<AppState>,
     Extension(CurrentSession(s)): Extension<CurrentSession>,
     Path(id): Path<String>,
     body: Result<Json<PairingApprove>, JsonRejection>,
 ) -> Response {
+    if let Some(refused) = system_accounts_only(&s) {
+        return refused;
+    }
     let req = match body {
         Ok(Json(b)) => b,
         Err(e) => return Error::from(e).into_response(),
     };
-    let claim = match st.auth.pairings().begin_approve(&id, &s.user.username, &s.user.realm) {
-        Ok(c) => c,
+    // a task of its own: a client that goes away midway never cuts the approval between the
+    // device's registration and its tokens (the device would stay unknown here)
+    match tokio::spawn(approve(st, s, id, req)).await {
+        Ok(r) => r,
+        Err(e) => Error::internal(format!("the approval stopped: {e}")).into_response(),
+    }
+}
+
+/// The approval itself: registers the device in rynasd and leaves its tokens for the phone's
+/// poll. Any early return drops the [`rynas_auth::device::Approval`]: the pairing can be
+/// approved again.
+async fn approve(st: AppState, s: SessionData, id: String, req: PairingApprove) -> Response {
+    let approval = match st.auth.pairings().begin_approve(&id, &s.user.username, &s.user.realm) {
+        Ok(a) => a,
         Err(e) => return pairing_error(e),
     };
+    let claim = approval.claim().clone();
     let name = req
         .name
         .as_deref()
@@ -576,7 +613,6 @@ async fn pairing_approve(
         .or_else(|| clean_name(&claim.device.name))
         .or_else(|| clean_name(&claim.device.model));
     let Some(name) = name else {
-        st.auth.pairings().approve_failed(&id);
         let mut e = Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, "a name is needed");
         e.1.field = Some("name".into());
         return e.into_response();
@@ -595,31 +631,24 @@ async fn pairing_approve(
         .await
     {
         Ok(d) => d,
-        Err(e) => {
-            st.auth.pairings().approve_failed(&id);
-            return Error::from(e).into_response();
-        }
+        Err(e) => return Error::from(e).into_response(),
     };
     let sid = sid(&st).await.unwrap_or_default();
     let Some(access) = st.devices.issue(st.auth.sessions(), s.user.clone(), &device) else {
-        st.auth.pairings().approve_failed(&id);
         return revoked_answer(st.devices.revoked_reason(&device.id));
     };
-    st.auth.pairings().approved(
-        &id,
-        PollApproved {
-            device_id: device.id.clone(),
-            name: device.name.clone(),
-            user: device.user.clone(),
-            nas: NasRef {
-                sid,
-                name: hostname(),
-            },
-            refresh_token,
-            access_token: access,
-            access_expires_in: ACCESS_TTL_S,
+    approval.approved(PollApproved {
+        device_id: device.id.clone(),
+        name: device.name.clone(),
+        user: device.user.clone(),
+        nas: NasRef {
+            sid,
+            name: hostname(),
         },
-    );
+        refresh_token,
+        access_token: access,
+        access_expires_in: ACCESS_TTL_S,
+    });
     Json(device).into_response()
 }
 
@@ -807,16 +836,29 @@ async fn push_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Every [`SWEEP_EVERY`]: finished pairings dropped (devices approved and never picked up
-/// revoked), access tokens of devices rynasd no longer has ended.
+/// Every [`SWEEP_EVERY`] while there is a pairing or a device session: finished pairings
+/// dropped (devices approved and never picked up revoked), access tokens of devices rynasd no
+/// longer has ended. With neither it sleeps without a timer until a pairing is opened or a
+/// device session made: a NAS nobody pairs with never wakes for it.
 pub fn spawn_sweeper(st: AppState) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(SWEEP_EVERY);
         loop {
-            tick.tick().await;
+            if idle(&st) {
+                tokio::select! {
+                    _ = st.auth.pairings().opened().notified() => {}
+                    _ = st.devices.issued.notified() => {}
+                }
+                continue;
+            }
+            tokio::time::sleep(SWEEP_EVERY).await;
             sweep(&st).await;
         }
     });
+}
+
+/// Nothing for [`sweep`] to do: no pairing to purge, no device session to compare.
+pub fn idle(st: &AppState) -> bool {
+    st.auth.pairings().is_empty() && st.auth.sessions().device_ids().is_empty()
 }
 
 pub async fn sweep(st: &AppState) {

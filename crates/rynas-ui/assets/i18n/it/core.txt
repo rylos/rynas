@@ -6673,6 +6673,7 @@ err.not_for_devices	Un dispositivo abbinato non può farlo: usa l'interfaccia we
 err.device_revoked	Questo dispositivo è stato revocato: abbinalo di nuovo.
 err.refresh_invalid	Il dispositivo non ha potuto rinnovare l'accesso: abbinalo di nuovo.
 err.clock_skew	L'orologio del dispositivo differisce da quello del NAS di più di 2 minuti: imposta l'ora corretta e riprova.
+err.devices_system_accounts_only	Solo gli account di sistema possono abbinare un dispositivo: accedi con un account di sistema.
 err.last_debian_entry	È l'ultima sorgente Debian attiva della versione: senza di essa il sistema non riceve aggiornamenti.
 err.key_invalid	La chiave non è una chiave pubblica OpenPGP utilizzabile, oppure le sue impronte non sono quelle confermate.
 nav.devices	Dispositivi mobili

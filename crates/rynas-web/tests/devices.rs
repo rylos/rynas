@@ -703,3 +703,66 @@ async fn a_device_restarts_the_nas_and_downloads_files() {
     app.auth.sessions().retain_devices(|_| false);
     assert_eq!(bearer(&app, Method::GET, "/api/v1/system", &token, None).await.status, StatusCode::UNAUTHORIZED);
 }
+
+/// Devices belong to system accounts: a user of the web-only realm opens and approves no
+/// pairing, with a code the interface translates.
+#[tokio::test]
+async fn only_system_accounts_pair_devices() {
+    let rig = rig().await;
+    let app = &rig.app;
+    let user = rynas_api_types::UserInfo {
+        username: "admin".into(),
+        realm: "rynas".into(),
+        role: rynas_api_types::Role::Admin,
+    };
+    let (token, s) = app.auth.sessions().create(user, false);
+    let creds = Creds {
+        cookie: Some(token),
+        csrf: Some(s.csrf_token),
+    };
+    for uri in ["/api/v1/devices/pairing", "/api/v1/devices/pairing/p_0123/approve"] {
+        let r = app.send(Method::POST, uri, &creds, Some(json!({}))).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::FORBIDDEN, error_codes::DEVICES_SYSTEM_ACCOUNTS_ONLY.to_string()),
+            "{uri}"
+        );
+    }
+    assert!(rig.svc.ids().is_empty());
+}
+
+/// An approval whose request goes away midway still finishes: the phone gets its tokens and
+/// the device is known here (never stuck "approving", never an orphan of rynasd).
+#[tokio::test]
+async fn an_approval_finishes_when_its_request_goes_away() {
+    let rig = rig().await;
+    let app = &rig.app;
+    let creds = app.login().await;
+    let p: PairingCreated = app.send(Method::POST, "/api/v1/devices/pairing", &creds, Some(json!({}))).await.json();
+    let (code, sid) = (qr_param(&p.qr, "c"), qr_param(&p.qr, "sid"));
+    let phone = Phone::new();
+    let c: ClaimResponse = public(app, "/api/v1/devices/pairing/claim", serde_json::to_value(phone.claim(&sid, &code, rig.ts())).unwrap())
+        .await
+        .json();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/devices/pairing/{}/approve", p.pairing_id))
+        .header(header::COOKIE, format!("rynas_session={}", creds.cookie.clone().unwrap()))
+        .header("x-csrf-token", creds.csrf.clone().unwrap())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    // polled once, then dropped: the client went away while the approval was under way
+    let _ = tokio::time::timeout(Duration::ZERO, app.router.clone().oneshot(req)).await;
+    let mut r = public(app, "/api/v1/devices/pairing/poll", json!({"claim_token": c.claim_token})).await;
+    for _ in 0..50 {
+        if r.status != StatusCode::ACCEPTED {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r = public(app, "/api/v1/devices/pairing/poll", json!({"claim_token": c.claim_token})).await;
+    }
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let a: PollApproved = r.json();
+    assert_eq!(rig.svc.ids(), vec![a.device_id]);
+}

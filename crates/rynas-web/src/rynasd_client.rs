@@ -451,9 +451,13 @@ fn user_path(user: &str, tail: &str) -> Result<String, TotpError> {
 
 const NONE: Option<&()> = None;
 
+/// The realm of the system (PAM) accounts rynasd checks: the only accounts that own paired
+/// devices.
+pub const PAM_REALM: &str = "pam";
+
 impl Authenticator for RynasdClient {
     fn realm(&self) -> &str {
-        "pam"
+        PAM_REALM
     }
 
     fn authenticate<'a>(

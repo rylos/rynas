@@ -18,11 +18,11 @@ by push (Web Push to its UnifiedPush endpoint, e.g. an ntfy server), never by po
 | Topic | Proposal | rynas |
 |---|---|---|
 | Times in responses | RFC 3339 strings | Unix milliseconds in `*_ms` fields, like every rynas API (`expires_ms`, `claimed_ms`, `created_ms`, `last_seen_ms`); `ts` in signed messages stays Unix seconds |
-| Error codes | names in the text | constants in `rynas_api_types::error_codes`: `pairing_invalid`, `pairing_rejected`, `pairing_expired`, `reauth_required`, `not_for_devices`, `device_revoked`, `refresh_invalid`, `clock_skew`, `rate_limited` (existing) |
-| Who may pair | every user | the users who may sign in to the web interface today (administrators); other users when the login opens to them |
+| Error codes | names in the text | constants in `rynas_api_types::error_codes`: `pairing_invalid`, `pairing_rejected`, `pairing_expired`, `reauth_required`, `not_for_devices`, `device_revoked`, `refresh_invalid`, `clock_skew`, `devices_system_accounts_only`, `rate_limited` (existing) |
+| Who may pair | every user | the system (PAM) accounts that may sign in to the web interface today (administrators); other users when the login opens to them. A user of the web-only realm (`--users-file`) opens and approves no pairing (403 `devices_system_accounts_only`): rynasd checks the PAM account of the device's owner at every refresh |
 | TLS pins (`p`, `tls_pins`) | leaf key hashes | the SPKI hash of rynas's local CA first, then the leaf's (current and staged); the app accepts a pin anywhere in the chain, so leaf renewals change nothing. Omitted for URLs with a publicly trusted certificate |
 | Storage | JSON under `/var/lib/rynas/devices/` | `<state>/devices/devices.json`, 0600, written atomically: metadata, public key, SHA-256 of the refresh token (current and previous, for the grace window), push subscription. Access tokens in memory only |
-| Admin routes from a device | open question | a device acts as its user, with that user's role, and **no excluded route in v1** (restart and shutdown included; system updates too). The `not_for_devices` mechanism stays — one constant (`rynas_api_types::devices::NOT_FOR_DEVICES`, empty), the check in `require_session`, the 403 code — for per-device scopes later. Risk: a stolen unlocked phone acts as its user. Mitigations: revoke from the web interface (immediate), 15-minute access tokens, refresh bound to the device key (non-exportable), reuse detection revokes the device, every write of a device in the audit log with its id and name, a security notification for restarts and shutdowns, and the app's own biometric confirmation before destructive actions |
+| Admin routes from a device | open question | a device acts as its user, with that user's role, and **no excluded route in v1** (restart and shutdown included; system updates too) except the secrets of encryption: an encrypted folder's recovery key, an encrypted volume's one-time recovery key (`POST /storage/volumes/{name}/reveal-recovery-key`: a device taking it would also leave the web interface without it) and its LUKS header backup (`GET /storage/volumes/{name}/luks-header`) are shown only in the web interface. The `not_for_devices` mechanism — one constant (`rynas_api_types::devices::NOT_FOR_DEVICES`), the check in `require_session`, the 403 code — also serves per-device scopes later. Risk: a stolen unlocked phone acts as its user. Mitigations: revoke from the web interface (immediate), 15-minute access tokens, refresh bound to the device key (non-exportable), reuse detection revokes the device, every write of a device in the audit log with its id and name, a security notification for restarts and shutdowns, and the app's own biometric confirmation before destructive actions |
 
 ## 3. API
 
@@ -38,7 +38,9 @@ Session (cookie + CSRF for writes):
 
 - `POST /api/v1/devices/pairing` (a sign-in or TOTP check in the last 10 minutes, else 403
   `reauth_required`), `GET /api/v1/devices/pairing/{id}`, `POST …/{id}/approve` `{name?}`,
-  `POST …/{id}/reject`, `DELETE …/{id}`. At most 3 open pairings per user; code 32 bytes, 300 s,
+  `POST …/{id}/reject`, `DELETE …/{id}`. An approval runs to its end even when the browser goes
+  away midway (registration in rynasd and tokens for the phone in a task of its own); one that
+  fails leaves the pairing claimed, to be approved again. At most 3 open pairings per user; code 32 bytes, 300 s,
   single use, only its SHA-256 stored. A paired device may open pairings too (a device acts as
   its user; its refresh counts as the recent check).
 - `POST /api/v1/auth/reauth` `{password, totp?}` → 204: the password (and TOTP code) of the
@@ -60,7 +62,7 @@ Bearer (device):
   (English without it); a later `PUT` with another `lang` changes the target's language, one
   without `lang` keeps it.
 - Every other route a web session may call, as the device's user with that user's role (no
-  excluded route in v1: the `not_for_devices` list is empty). SSE, downloads with Range,
+  excluded route in v1 but the encryption secrets of the `not_for_devices` list, §2). SSE, downloads with Range,
   thumbnails and uploads accept the bearer too. Every write of a device is written to the audit
   log (`rynas::audit`) with the device's id and name; a restart, shutdown or its cancellation
   also raises the security notification `device.power` (info).
@@ -76,8 +78,11 @@ synchronized (kernel `adjtimex`; phones take their time from the network), else
 `nas_clock` opens the `device.clock_skew` alarm (one for all the devices, with a link to
 Date and time); the next accepted time closes it. A refresh also checks that the Linux account still exists
 and may sign in (PAM account management through rynasd); a removed or disabled account revokes
-its devices. Devices without a refresh for 180 days expire. rynasd looks for both every 10
-minutes too, so a removed account loses its devices without waiting for their next refresh.
+its devices. Devices without a refresh for 180 days expire. rynasd also checks the accounts at
+its start and whenever the users' configuration is applied, so a removed account loses its
+devices without waiting for their next refresh, and expires devices when they are due: its
+watch sleeps until the earliest expiry (no timer at all without devices and tombstones) and
+wakes when a device is registered. Nothing runs every few minutes.
 
 Details of the implementation:
 
@@ -106,12 +111,12 @@ Details of the implementation:
   takes them (once), at most 2 minutes past the pairing's expiry; then the device is revoked
   (`unclaimed`). rynasd backs this up: a device never refreshed (`last_ts` 0) 22 minutes after
   its approval (code lifetime 300 s + delivery grace 120 s + first access token 900 s:
-  `UNCLAIMED_AFTER_MS`) is revoked `unclaimed` by the 10-minute check (a restart of rynas-web
+  `UNCLAIMED_AFTER_MS`) is revoked `unclaimed` by rynasd's expiry watch when that time comes (a restart of rynas-web
   loses the waiting tokens). **The app refreshes once right after pairing**, before its first
   access token runs out.
 - Revocation reason: whenever rynasd revokes a device it keeps a tombstone `{id, reason,
-  revoked_ms}` in `devices.json` for 30 days (`REVOKED_KEPT_DAYS`; dropped by the 10-minute
-  check; no key, no token hash). A refresh of that id, or a call of the app that rynasd
+  revoked_ms}` in `devices.json` for 30 days (`REVOKED_KEPT_DAYS`; dropped by the expiry watch
+  when due; no key, no token hash). A refresh of that id, or a call of the app that rynasd
   answers for it (`devices/self`, push), is 401 with
   `{"code": "device_revoked", "message": "…", "reason": "<reason>"}` (`ApiError::reason`).
   Reasons (`rynas_api_types::devices::revoke_reason`): `self`, `user`, `unclaimed`,
@@ -121,8 +126,8 @@ Details of the implementation:
   permanent list: web interface, app unpairing, unclaimed pairings) it adds the reason it
   recorded when rynasd's answer has none.
 - Replaced accounts: the owner's uid is kept with the device at the pairing (records from
-  before get it at their next successful refresh). A refresh or the 10-minute check that finds
-  the name under another uid (the account removed and made again) revokes the device
+  before get it at their next successful refresh). A refresh, or the account check at rynasd's start
+  and after the users' configuration is applied, that finds the name under another uid (the account removed and made again) revokes the device
   (`account_replaced`).
 - Limiter: the public routes have their own limiter (`AuthService::device_limiter`: own tables
   per client address, the sign-in's delays): a client guessing codes cannot lock out the
@@ -156,7 +161,8 @@ Bearer checks happen where `require_session` runs, without a round trip to rynas
   id: an access token issued while the revocation was on its way is dropped right after it is
   made (only revocations made through rynas-web — the web interface, the app's unpairing,
   unclaimed pairings — are remembered). Revocations rynasd makes on its own (expiry, removed
-  or replaced accounts, unclaimed, reuse) and role changes reach rynas-web within 10 s: it
+  or replaced accounts, unclaimed, reuse) and role changes reach rynas-web within a minute (its sweep, every 60 s while it holds a
+  device session or a pairing, and asleep without a timer otherwise): it
   compares its device sessions with `GET /v1/devices/live` (the live devices and their users'
   groups) and ends the sessions of devices not listed and of users who lost the role (a failed
   group lookup decides nothing). Only sessions made before the list was asked for are judged

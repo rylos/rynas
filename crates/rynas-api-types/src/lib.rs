@@ -490,6 +490,9 @@ pub mod error_codes {
     /// NAS' clock (400); the app tells the user to fix the phone's (or the NAS') time. Only
     /// sent for a valid code or a valid device signature.
     pub const CLOCK_SKEW: &str = "clock_skew";
+    /// Mobile devices: only system accounts own paired devices; a user of the web-only
+    /// realm cannot open or approve a pairing (403).
+    pub const DEVICES_SYSTEM_ACCOUNTS_ONLY: &str = "devices_system_accounts_only";
     /// Software repositories: the change would leave no enabled Debian main suite (409).
     pub const LAST_DEBIAN_ENTRY: &str = "last_debian_entry";
     /// Software repositories: the key is not a usable OpenPGP public key, or its
@@ -598,6 +601,7 @@ pub mod error_codes {
         DEVICE_REVOKED,
         REFRESH_INVALID,
         CLOCK_SKEW,
+        DEVICES_SYSTEM_ACCOUNTS_ONLY,
         LAST_DEBIAN_ENTRY,
         KEY_INVALID,
         REQUEST_EXPIRED,
