@@ -3006,12 +3006,25 @@ pub(crate) async fn do_rollback(
     // (the stack is started with what is there, and the trouble is the task's error)
     let mut images_err: Option<String> = None;
     // a service the engine listed by image id (its tag had moved) gets back the reference
-    // the restored compose file names
+    // the restored compose file names, when that surely is its image's repository; one that
+    // gets none cannot be put back by tag, and the rollback is not a success
     let images = if snapshots::has_bare_ids(&snap.images) {
         match stack_services(s, ctx, name, l).await {
-            Ok(svcs) => snapshots::with_compose_refs(&snap.images, name, &svcs),
+            Ok(svcs) => {
+                let local = s.call(|e| async move { e.images().await }).await.unwrap_or_default();
+                let digests = |id: &str| local.iter().find(|i| i.id == id).map(|i| i.digests.clone()).unwrap_or_default();
+                let (images, unresolved) = snapshots::with_compose_refs(&snap.images, name, &svcs, &digests);
+                if !unresolved.is_empty() {
+                    let e = format!("the image of {} cannot be tagged back: the compose file names no reference of its repository", unresolved.join(", "));
+                    ctx.log(&format!("warning: {e}"));
+                    images_err.get_or_insert(e);
+                }
+                images
+            }
             Err(e) => {
-                ctx.log(&format!("warning: the image references of the compose file are unknown: {e}"));
+                let e = format!("the image references of the compose file are unknown, so the images listed by id cannot be tagged back: {e}");
+                ctx.log(&format!("warning: {e}"));
+                images_err.get_or_insert(e);
                 snap.images.clone()
             }
         }

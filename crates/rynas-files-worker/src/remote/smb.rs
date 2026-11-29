@@ -202,21 +202,31 @@ fn entry(name: String, attrs: &FileAttributes, size: u64, mtime: FileTime, repar
         (false, true) => 0o444,
         (false, false) => 0o644,
     };
-    // a link (a symbolic link, a junction or mount point) is listed as what it leads to and
-    // marked: copies, zip downloads and usage never go into it (a junction to an ancestor,
-    // like a profile's `Application Data`, would be walked without end). Other reparse
-    // points hold their own data (cloud placeholders, deduplicated or projected files) and
-    // are listed as they are
+    // a link (a symbolic link, a junction or mount point, any other name surrogate) is
+    // listed as what it leads to and marked: copies, zip downloads and usage never go into
+    // it (a junction to an ancestor, like a profile's `Application Data`, would be walked
+    // without end: the walks keep no set of folders seen). Other reparse points hold their
+    // own data (cloud placeholders, deduplicated or projected files) and are listed as they
+    // are
     let link = attrs.reparse_point() && is_link_tag(reparse_tag);
     Entry { name, kind: if dir { 'd' } else { 'f' }, size: if dir { 0 } else { size }, mtime: unix(mtime), mode, link }
 }
 
 /// Reparse tags of links (MS-FSCC 2.1.2.1): a symbolic link, and a mount point (a junction).
+#[cfg(test)]
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+#[cfg(test)]
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+/// The name-surrogate bit of a reparse tag (MS-FSCC 2.1.2.1): the entry stands for another
+/// named entity of the file system, a link (symbolic links, junctions and vendors' links
+/// alike). Cloud placeholders, deduplicated and projected files do not have it.
+const NAME_SURROGATE: u32 = 0x2000_0000;
 
+/// Whether a reparse point's tag is a link's: a name surrogate, or no tag at all (a server
+/// that left the field empty: the walks would loop through a junction to an ancestor, so a
+/// tag it does not tell counts as a link).
 fn is_link_tag(tag: u32) -> bool {
-    matches!(tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+    tag & NAME_SURROGATE != 0 || tag == 0
 }
 
 /// One entry of a folder's listing, FileFullDirectoryInformation (MS-FSCC 2.4.17), read by
@@ -1064,10 +1074,11 @@ mod tests {
         }
     }
 
-    /// Only symbolic links and junctions are links: cloud placeholders, deduplicated files
-    /// and any other reparse point are listed as what they are, gone into and copied.
+    /// Name surrogates (symbolic links, junctions, vendors' links) and reparse points without
+    /// a tag are links: cloud placeholders, deduplicated files and other reparse points are
+    /// listed as what they are, gone into and copied.
     #[test]
-    fn only_symbolic_links_and_junctions_are_listed_as_links() {
+    fn only_name_surrogates_and_untagged_reparse_points_are_listed_as_links() {
         let dir = || FileAttributes::new().with_directory(true);
         let reparse_dir = || dir().with_reparse_point(true);
         let listing = vec![
@@ -1080,6 +1091,9 @@ mod tests {
             dir_entry("ProjFS", reparse_dir(), 0x9000_001C),
             dir_entry("dedup.bin", FileAttributes::new().with_archive(true).with_reparse_point(true), 0x8000_0013),
             dir_entry("Vendor", reparse_dir(), 0x0000_1234),
+            // a vendor's link (name surrogate), and a server that sends no tag
+            dir_entry("VendorLink", reparse_dir(), 0x2000_1234),
+            dir_entry("NoTag", reparse_dir(), 0),
             // not a reparse point: the field is the extended attributes' size
             dir_entry("Documents", dir(), IO_REPARSE_TAG_MOUNT_POINT),
             dir_entry("a.txt", FileAttributes::new().with_archive(true), 0),
@@ -1101,13 +1115,15 @@ mod tests {
                 ("ProjFS", false),
                 ("dedup.bin", false),
                 ("Vendor", false),
+                ("VendorLink", true),
+                ("NoTag", true),
                 ("Documents", false),
                 ("a.txt", false),
             ]
         );
         let e = back[0].entry();
         assert!(e.is_dir() && e.size == 0 && e.mtime == 1_700_000_000);
-        let f = back[8].entry();
+        let f = back[10].entry();
         assert!(!f.is_dir() && f.size == 3 && f.mode == 0o644);
     }
 

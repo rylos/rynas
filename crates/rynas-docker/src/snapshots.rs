@@ -303,25 +303,45 @@ fn is_bare_id(image: &str) -> bool {
 
 /// `images` with the reference the compose file of the stack names for each service the
 /// engine listed by bare image id (`services`: `docker compose config`'s services and
-/// images; a service with only `build:` runs `<stack>-<service>`). A service the compose
-/// file no longer has keeps its bare id (nothing to tag).
+/// images), and the services whose bare id could not be given one (the rollback cannot put
+/// their image back by tag). A reference is taken only when it surely names that image's
+/// repository: the repository of the digest recorded with it, or of one of the image's
+/// registry digests (`repo_digests(image_id)`); a reference pinned by digest needs no tag,
+/// and a service with only `build:` runs `<stack>-<service>`, the stack's own name. A
+/// service the compose file no longer has keeps its bare id (nothing runs it, nothing to
+/// tag).
 pub fn with_compose_refs(
     images: &[ServiceImage],
     stack: &str,
     services: &[(String, Option<String>)],
-) -> Vec<ServiceImage> {
-    images
+    repo_digests: &dyn Fn(&str) -> Vec<String>,
+) -> (Vec<ServiceImage>, Vec<String>) {
+    let mut unresolved = Vec::new();
+    let out = images
         .iter()
         .map(|i| {
             let mut i = i.clone();
-            if is_bare_id(&i.image)
-                && let Some((name, image)) = services.iter().find(|(n, _)| *n == i.service)
-            {
-                i.image = image.clone().unwrap_or_else(|| format!("{stack}-{name}"));
+            if !is_bare_id(&i.image) {
+                return i;
+            }
+            let Some((name, image)) = services.iter().find(|(n, _)| *n == i.service) else { return i };
+            match image {
+                None => i.image = format!("{stack}-{name}"),
+                Some(r) if r.contains('@') => i.image = r.clone(),
+                Some(r) => {
+                    let repo = crate::updates::split_ref(r).0;
+                    let known = i.digest.iter().cloned().chain(repo_digests(&i.image_id));
+                    if known.into_iter().any(|d| crate::updates::split_ref(&d).0 == repo) {
+                        i.image = r.clone();
+                    } else {
+                        unresolved.push(format!("{} ({r} is not the repository of image {})", i.service, i.image_id));
+                    }
+                }
             }
             i
         })
-        .collect()
+        .collect();
+    (out, unresolved)
 }
 
 /// Does any service of `images` need [`with_compose_refs`]?
@@ -443,35 +463,64 @@ mod tests {
 
     #[test]
     fn digest_references_get_no_tag_and_bare_ids_take_the_compose_reference() {
-        let si = |service: &str, image: &str, id: &str| ServiceImage {
+        let si = |service: &str, image: &str, id: &str, digest: Option<&str>| ServiceImage {
             service: service.into(),
             image: image.into(),
             image_id: id.into(),
-            digest: Some(format!("x@sha256:{service}")),
+            digest: digest.map(str::to_string),
         };
         let imgs = vec![
             // pinned by digest: the restored compose file runs it as it is
-            si("pinned", "nginx:1.27@sha256:p1", "sha256:p"),
-            si("bare-pinned", "nginx@sha256:p2", "sha256:q"),
+            si("pinned", "nginx:1.27@sha256:p1", "sha256:p", Some("nginx@sha256:p1")),
+            si("bare-pinned", "nginx@sha256:p2", "sha256:q", Some("nginx@sha256:p2")),
             // the tag moved after the container was made: the engine lists the id
-            si("web", "sha256:w", "sha256:w"),
-            si("built", "sha256:b", "sha256:b"),
-            si("dropped", "sha256:d", "sha256:d"),
-            si("db", "sha256:dd", "sha256:dd"),
+            si("web", "sha256:w", "sha256:w", Some("nginx@sha256:dw")),
+            si("built", "sha256:b", "sha256:b", None),
+            si("dropped", "sha256:d", "sha256:d", None),
+            si("db", "sha256:dd", "sha256:dd", None),
+            // known only from the image's registry digests
+            si("cache", "sha256:c", "sha256:c", None),
+            // the compose file names another repository than the image's, or one it cannot
+            // tell: never tagged onto that image
+            si("other", "sha256:o", "sha256:o", Some("redis@sha256:do")),
+            si("unknown", "sha256:u", "sha256:u", None),
         ];
         assert!(has_bare_ids(&imgs));
         let services = vec![
-            ("web".to_string(), Some("nginx:1.26".to_string())),
+            ("web".to_string(), Some("docker.io/library/nginx:1.26".to_string())),
             ("built".to_string(), None),
             ("db".to_string(), Some("postgres:16@sha256:z".to_string())),
+            ("cache".to_string(), Some("ghcr.io/x/cache:2".to_string())),
+            ("other".to_string(), Some("nginx:1.26".to_string())),
+            ("unknown".to_string(), Some("app:1".to_string())),
         ];
-        let imgs = with_compose_refs(&imgs, "app", &services);
+        let digests = |id: &str| if id == "sha256:c" { vec!["ghcr.io/x/cache@sha256:dc".to_string()] } else { Vec::new() };
+        let (imgs, unresolved) = with_compose_refs(&imgs, "app", &services, &digests);
         assert_eq!(
             imgs.iter().map(|i| i.image.as_str()).collect::<Vec<_>>(),
-            ["nginx:1.27@sha256:p1", "nginx@sha256:p2", "nginx:1.26", "app-built", "sha256:d", "postgres:16@sha256:z"]
+            [
+                "nginx:1.27@sha256:p1",
+                "nginx@sha256:p2",
+                "docker.io/library/nginx:1.26",
+                "app-built",
+                "sha256:d",
+                "postgres:16@sha256:z",
+                "ghcr.io/x/cache:2",
+                "sha256:o",
+                "sha256:u"
+            ]
         );
+        assert_eq!(unresolved.len(), 2);
+        assert!(unresolved[0].starts_with("other ") && unresolved[1].starts_with("unknown "), "{unresolved:?}");
         let cmds: Vec<String> = retag_cmds(&imgs, &|_| true).iter().map(|c| c.display()).collect();
-        assert_eq!(cmds, ["docker image tag sha256:w nginx:1.26", "docker image tag sha256:b app-built"]);
+        assert_eq!(
+            cmds,
+            [
+                "docker image tag sha256:w docker.io/library/nginx:1.26",
+                "docker image tag sha256:b app-built",
+                "docker image tag sha256:c ghcr.io/x/cache:2"
+            ]
+        );
         assert!(!has_bare_ids(&imgs[..4]));
     }
 }
