@@ -221,7 +221,7 @@ Owner decision: when a PC is dead and its disk wiped, the person at it should no
   | vfat ESP | copied as files (small), never frozen |
   | BIOS boot partition, unknown filesystems | raw copy, unmounted only, stored as a file in the version |
 
-  Freeze safety comes from abb-agent: thaw on every signal and on exit, a list of frozen mounts in `/run` thawed by the next start, and no logging to a frozen filesystem.
+  Freeze safety comes from abb-agent: thaw on every signal and on exit, a list of frozen mounts in `/run` thawed by the next start (each record names the run that froze it, PID and start time, and a run that still lives is left to thaw its own: a backup started in a terminal stays frozen while the service starts or ends its own run), and no logging to a frozen filesystem.
 - **Layout manifest** `/.rynas/manifest.json`, stored in every version:
   - disks by model, serial, `by-id`, size and sector size; the GPT (label-id, every entry with type, PARTUUID, name and attributes);
   - md (`mdadm --detail --export`), LVM (`vgs/lvs --reportformat json`);

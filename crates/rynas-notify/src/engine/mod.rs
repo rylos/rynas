@@ -571,7 +571,7 @@ impl Engine {
                     if ev.severity != sev {
                         tx.execute(
                             "UPDATE events SET severity = ?2, title = ?3, body = ?4, fields = ?5,
-                               code = ?6, body_format = ?7 WHERE id = ?1",
+                               code = ?6, body_format = ?7, quiet = ?8 WHERE id = ?1",
                             params![
                                 n.id as i64,
                                 ev.severity.as_str(),
@@ -580,14 +580,16 @@ impl Engine {
                                 serde_json::to_string(&ev.fields).unwrap_or_default(),
                                 ev.code,
                                 ev.body_format.as_str(),
+                                ev.quiet,
                             ],
                         )?;
                         tx.execute(
                             "UPDATE keys SET severity = ?2 WHERE key = ?1",
                             params![key, ev.severity.as_str()],
                         )?;
-                        // an escalation is news; a lower level is not
-                        if ev.severity > sev && !n.silenced && !silenced {
+                        // an escalation is news; a lower level is not, nor a quiet one (the
+                        // event takes the new one's word on that, for its reminders too)
+                        if ev.severity > sev && !n.silenced && !silenced && !ev.quiet {
                             deliver.push(n.id);
                         }
                     }
@@ -671,7 +673,7 @@ impl Engine {
                     }
                     None => {
                         let id = insert_event(&tx, &ev, now, silenced, ev.severity)?;
-                        if !silenced {
+                        if !silenced && !ev.quiet {
                             deliver.push(id);
                         }
                         changes.push((NotificationChangeKind::Created, id));
@@ -1002,7 +1004,11 @@ impl Engine {
         let tx = c.transaction()?;
         let open: Vec<(String, i64, i64, String)> = {
             let mut st = tx.prepare(
-                "SELECT key, event_id, since_ms, reminders FROM keys WHERE firing = 1 LIMIT 1000",
+                // a quiet event goes to no target, reminders included (its sender delivers
+                // it itself: a restore request's push)
+                "SELECT k.key, k.event_id, k.since_ms, k.reminders FROM keys k
+                 JOIN events e ON e.id = k.event_id
+                 WHERE k.firing = 1 AND e.quiet = 0 LIMIT 1000",
             )?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<_>>()?
@@ -1876,8 +1882,8 @@ fn insert_event(
 ) -> rusqlite::Result<u64> {
     tx.execute(
         "INSERT INTO events (ts_ms, last_ms, count, source, category, severity, key, state, title,
-           body, fields, actions, silenced, code, body_format)
-         VALUES (?1, ?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+           body, fields, actions, silenced, code, body_format, quiet)
+         VALUES (?1, ?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             now as i64,
             ev.source,
@@ -1892,6 +1898,7 @@ fn insert_event(
             silenced,
             ev.code,
             ev.body_format.as_str(),
+            ev.quiet,
         ],
     )?;
     Ok(tx.last_insert_rowid() as u64)

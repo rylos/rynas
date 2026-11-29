@@ -1005,7 +1005,7 @@ Model (types in `rynas_api_types::notify`):
   crossing midnight allowed; non-critical events are **held** and sent as one message when the
   window ends, `critical` never waits), targets, group_window_s (events for the same target
   within the window go out as one message), repeat_interval_s (reminders while a condition is
-  firing, unacknowledged and not silenced; 0 or 5 min–30 days)}. Each target receives an event
+  firing, unacknowledged, not silenced and not quiet; 0 or 5 min–30 days)}. A quiet event (`NewEvent::quiet`, kept as the `quiet` column of `notify.db`, added without a schema step so the previous release still opens the database) goes to no rule's target: not when stored, not as a reminder, not when it escalates quietly, oneshot or not. Each target receives an event
   once even when several rules match. Category `files` (a user's own file transfers) is
   opt-in: only rules that name it select its events, and a `device` target receives them only
   when its device belongs to the event's `user` (`../phase2/mobile-devices.md` §4a).

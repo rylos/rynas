@@ -237,6 +237,7 @@ fn lvm_of(m: &Mount) -> Option<(String, String)> {
 
 /// Leftovers of an interrupted run: frozen filesystems, snapshots, LVM snapshots.
 pub fn cleanup_leftovers() {
+    // before the lock (a frozen root would block it); a run still frozen is left alone
     freeze::thaw_leftovers();
     // the snapshots of a run in progress (the service's child, a backup in a terminal) are
     // not leftovers: that run holds the lock

@@ -378,8 +378,9 @@ pub fn spawn_storage_watch(
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // a disk that went or an array that changed is told at once (the kernel's storage
-        // events); the timer stays for what has no event (SMART verdicts, fill levels)
-        let mut changes = Some(crate::sysevents::storage_changes());
+        // events, once the inventory was read again after them: never the one cached before
+        // the change); the timer stays for what has no event (SMART verdicts, fill levels)
+        let mut changes = Some(crate::server::inventory_refreshed());
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
