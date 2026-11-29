@@ -232,6 +232,13 @@ Admin only, under `/api/v1/apps/installed/{stack}/photos` (409 for an app withou
   planned (`photos::plan`), then the libraries.
 - `POST …/key` `{key}` → 204.
 
+When the file of the choices (`<state>/photos/<stack>.json`) is damaged, `GET` and
+`POST …/users/{user}` answer 409 `photos_choices_damaged` (the message names the file): the
+page says the file is damaged, the folders stay mounted as they are, and the users are chosen
+again once the file is removed on the NAS. rynas does not remove it itself: with no choices,
+the next sync would unmount every user not chosen again and the apps would move their photos
+to the trash. A file that cannot be read at all is 500 `internal`.
+
 `InstalledApp.user_photos` tells the UI to show the section ("Photos from the RyNAS app" in
 the installed app's drawer: users wired, one line per user with its state and a button to
 show, confirm or leave out, the key field for Immich, the allow-list hint for PiGallery2,

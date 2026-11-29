@@ -527,6 +527,9 @@ struct Saver {
     pending: Mutex<Option<Persist>>,
     /// A writer runs, or is about to.
     busy: std::sync::atomic::AtomicBool,
+    /// Held while a state is taken from `pending` and written: writes never overlap, and
+    /// the state taken later (newer) is always written later ([`Saver::flush`] too).
+    writing: Mutex<()>,
 }
 
 impl Saver {
@@ -547,17 +550,30 @@ impl Saver {
         }
     }
 
+    /// Takes the queued state and writes it; `false` when none was queued (blocking).
+    fn write_next(&self) -> bool {
+        let _w = lock(&self.writing);
+        let next = lock(&self.pending).take();
+        match next {
+            Some(p) => {
+                self.write(&p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Writes the queued state now, after a write already running (blocking): the way out
+    /// of the daemon, whose runtime drops a queued writer that has not started.
+    fn flush(&self) {
+        self.write_next();
+    }
+
     /// Writes the queued state until none is left (blocking).
     fn drain(&self) {
         use std::sync::atomic::Ordering;
         loop {
-            loop {
-                let next = lock(&self.pending).take();
-                match next {
-                    Some(p) => self.write(&p),
-                    None => break,
-                }
-            }
+            while self.write_next() {}
             self.busy.store(false, Ordering::Release);
             // a state queued between the last take and the store above, whose writer saw
             // `busy` still set: written here, unless another writer took it
@@ -617,7 +633,7 @@ impl Live {
             root: root.to_path_buf(),
             facts,
             notifier,
-            saver: Arc::new(Saver { file, pending: Mutex::new(None), busy: std::sync::atomic::AtomicBool::new(false) }),
+            saver: Arc::new(Saver { file, pending: Mutex::new(None), busy: std::sync::atomic::AtomicBool::new(false), writing: Mutex::new(()) }),
             persist: Mutex::new(persist),
             detected: Mutex::new(Vec::new()),
             instances: Mutex::new(BTreeMap::new()),
@@ -647,6 +663,13 @@ impl Live {
             let s = self.saver.clone();
             self.handle.spawn_blocking(move || s.drain());
         }
+    }
+
+    /// Writes a state still queued now (blocking: off the runtime thread). The daemon calls
+    /// it on the way out, after the server stopped: a queued writer that has not started
+    /// would be dropped with the runtime, and the change lost.
+    pub fn flush(&self) {
+        self.saver.flush();
     }
 
     /// Waits until the queued state is on disk (tests).
@@ -1922,6 +1945,25 @@ mod tests {
         let d = root.join(host.trim_start_matches('/')).join(".stfolder");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(config::marker_file_name(id)), "").unwrap();
+    }
+
+    #[test]
+    fn a_flush_writes_the_state_no_writer_took_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("syncthing/state.json");
+        let s = Saver { file: file.clone(), pending: Mutex::new(None), busy: std::sync::atomic::AtomicBool::new(true), writing: Mutex::new(()) };
+        // queued, its writer never started (the runtime went away): the flush writes it
+        let mut p = Persist::default();
+        p.settings.device_unseen_days = 30;
+        *lock(&s.pending) = Some(p.clone());
+        s.flush();
+        let back: Persist = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert!(lock(&s.pending).is_none());
+        // nothing queued: nothing written
+        std::fs::remove_file(&file).unwrap();
+        s.flush();
+        assert!(!file.exists());
     }
 
     #[test]

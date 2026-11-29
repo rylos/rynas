@@ -117,7 +117,8 @@ watches.
 | Photos mount watcher (its own thread) | a subscriber of `sysevents` (one thread for all) | 0 → 0, one thread less |
 | UI: storage overview every 30 s | on `storage.changed`; fill levels every 5 min while visible | 2/min → 0.2/min per tab |
 | UI: `/config/pending` every 30 s | on `config.pending` events and when the tab becomes visible | 2/min → 0 per tab |
-| rynas-web: paired devices swept every 10 s, rynasd asked each time | every 60 s, rynasd asked only while a device has a session | 6/min → 1/min (no rynasd call) |
+| rynas-web: paired devices swept every 10 s, rynasd asked each time | every 60 s while a pairing or a device session exists, no timer otherwise; rynasd asked only while a device has a session | 6/min → 0 |
+| rynasd: device expiry and account check every 10 min | when the next expiry is due, at least daily while devices are paired (the accounts checked at each wake); no timer without devices | 6/h → 0 (≤ 1/day with devices) |
 | rynas-web: metrics sampled every second | every second while a client listens, every 10 s otherwise (history by time; a first client wakes the collector at once) | 60/min → 6/min |
 | QNAP worker 8 Hz (buttons, blink) | 4 Hz when nothing blinks and no button moves, 8 Hz otherwise; a level change is confirmed by a second read 30 ms later (gpio-f7188x has no interrupts; the controller's lock is given back for that wait), so a 150 ms tap is caught 60 % of the time instead of 20 % | 480/min → 240/min |
 

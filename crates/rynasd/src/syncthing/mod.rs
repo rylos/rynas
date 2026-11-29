@@ -1182,29 +1182,54 @@ fn copy_tree(parent: &std::fs::File, name: &str, dst: &Path, owner: (u32, u32)) 
     }
 }
 
-/// Opens the file `name` of the home `home` (canonical) for reading without following a
-/// link out of it: the file itself, or the file a link inside the home points to (as
-/// [`config::home_file`] accepts), opened along its target one component at a time with
-/// `O_NOFOLLOW`.
-fn open_home_file(home: &Path, name: &str) -> std::io::Result<std::fs::File> {
+/// Opens the home `src` (canonical) once, every component from `/` with `O_NOFOLLOW`: a
+/// folder on the way swapped for a link (by the home's owner, between the check and the
+/// copy) is refused, never followed to another home. Every file is then read through this
+/// one descriptor.
+fn open_home(src: &Path) -> std::io::Result<std::fs::File> {
+    rynas_docker::safefs::open_dir(Path::new("/"), &src.to_string_lossy())
+}
+
+/// Opens the file `name` of the open home `home` for reading without following a link out
+/// of it: the file itself, or the file a link inside the home points to (as
+/// [`config::home_file`] accepts; `src`: the home's canonical path, for a link written as an
+/// absolute path), opened along its target from `home` one component at a time with
+/// `O_NOFOLLOW` (a link along the target is refused).
+fn open_home_file(home: &std::fs::File, src: &Path, name: &str) -> std::io::Result<std::fs::File> {
     use rynas_docker::safefs;
-    let dir = safefs::open_start(home)?;
-    match safefs::open_file_at(&dir, name) {
+    match safefs::open_file_at(home, name) {
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            let target = std::fs::canonicalize(home.join(name))?;
-            let rel = target
-                .strip_prefix(home)
-                .ok()
-                .and_then(Path::to_str)
-                .filter(|r| !r.is_empty())
-                .ok_or_else(|| std::io::Error::other("a link out of the home"))?;
-            match rel.rsplit_once('/') {
-                Some((folder, file)) => safefs::open_file_at(&safefs::open_dir(home, folder)?, file),
-                None => safefs::open_file_at(&dir, rel),
+            let target = safefs::read_link_at(home, name)?;
+            let rel = link_in_home(src, &target).ok_or_else(|| std::io::Error::other("a link out of the home"))?;
+            let (folders, file) = rel.split_at(rel.len() - 1);
+            let mut dir: Option<std::fs::File> = None;
+            for f in folders {
+                dir = Some(safefs::open_dir_at(dir.as_ref().unwrap_or(home), f)?);
             }
+            safefs::open_file_at(dir.as_ref().unwrap_or(home), &file[0])
         }
         r => r,
     }
+}
+
+/// The path inside the home `src` (its components, never empty) that a link found directly
+/// in it names: relative to the home, or absolute below it. `None`: out of the home, or the
+/// home itself.
+fn link_in_home(src: &Path, target: &Path) -> Option<Vec<String>> {
+    use std::path::Component;
+    let rel = if target.is_absolute() { target.strip_prefix(src).ok()? } else { target };
+    let mut parts: Vec<String> = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(p) => parts.push(p.to_str()?.to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// The real path of `p` (canonical when it exists, else as given).
@@ -1253,17 +1278,18 @@ fn copy_home(root: &Path, dry: bool, log: &dyn Fn(&str), home: &str, dest: &str,
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{dest}: {e}"))?;
         let mut n = 0;
         // read through descriptors, never following a link: the home may belong to a user
-        // who could swap a file for a link while root copies it
+        // who could swap a file or a folder for a link while root copies it. The home is
+        // opened once, and every file and folder is read through that one descriptor
+        let home_dir = open_home(&src).map_err(|e| format!("{home}: {e}"))?;
         for (name, _) in &files {
             let to = dst.join(name);
-            let from = open_home_file(&src, name).map_err(|e| format!("{home}/{name}: {e}"))?;
+            let from = open_home_file(&home_dir, &src, name).map_err(|e| format!("{home}/{name}: {e}"))?;
             copy_file(from, &to, owner).map_err(|e| format!("{home}/{name}: {e}"))?;
             if name.ends_with("key.pem") {
                 std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{name}: {e}"))?;
             }
             n += 1;
         }
-        let home_dir = rynas_docker::safefs::open_start(&src).map_err(|e| format!("{home}: {e}"))?;
         for db in [DB_V2, DB_V1] {
             if rynas_docker::safefs::mode_at(&home_dir, db).is_some() {
                 n += copy_tree(&home_dir, db, &dst.join(db), owner)?;
@@ -1418,6 +1444,12 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
     })
     .await?;
     let new_stack = matches!(target, Target::New { .. });
+    // a new stack in a folder made for it is removed again when the adoption fails (below):
+    // its install error must not say it stays for inspection
+    let mut target = target;
+    if let Target::New { job, .. } = &mut target {
+        job.removed_on_failure = fresh_dir;
+    }
     ctx.progress(10);
 
     // the old instance off for good, then the files
@@ -1893,9 +1925,44 @@ udp   UNCONN 0      0               [::]:21027         [::]:*    users:((\"synct
         std::fs::create_dir_all(root2.join("private")).unwrap();
         copy_home(root2, false, &|_| {}, "/old", "/app/config", "<configuration/>", owner).unwrap();
         assert!(std::fs::symlink_metadata(root2.join("app/config/index-v2")).is_err());
-        // a key file a link inside the home is read along its target
-        let f = open_home_file(&std::fs::canonicalize(&home).unwrap(), "cert.pem").unwrap();
-        assert!(f.metadata().unwrap().is_file());
+        // a key file a link inside the home is read along its target, from the home's
+        // descriptor; a link out of it is refused
+        let src = std::fs::canonicalize(&home).unwrap();
+        std::fs::create_dir_all(home.join("keys")).unwrap();
+        std::fs::write(home.join("keys/https-key.pem"), "hk").unwrap();
+        std::os::unix::fs::symlink("keys/https-key.pem", home.join("https-key.pem")).unwrap();
+        std::os::unix::fs::symlink(src.join("keys/https-key.pem"), home.join("abs.pem")).unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), home.join("out.pem")).unwrap();
+        std::os::unix::fs::symlink("../secret", home.join("up.pem")).unwrap();
+        let dir = open_home(&src).unwrap();
+        let read = |name: &str| open_home_file(&dir, &src, name).map(|f| std::io::read_to_string(f).unwrap());
+        assert_eq!(read("cert.pem").unwrap(), "c");
+        assert_eq!(read("https-key.pem").unwrap(), "hk");
+        assert_eq!(read("abs.pem").unwrap(), "hk");
+        assert!(read("out.pem").is_err());
+        assert!(read("up.pem").is_err());
+        // a folder above the home swapped for a link after the home was looked up: refused,
+        // never followed to another home
+        let other = root.join("other-home");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::rename(&home, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &home).unwrap();
+        // (a link opened with O_NOFOLLOW and O_DIRECTORY: ENOTDIR, or ELOOP)
+        let e = open_home(&src).unwrap_err().raw_os_error();
+        assert!(matches!(e, Some(libc::ENOTDIR | libc::ELOOP)), "{e:?}");
+    }
+
+    #[test]
+    fn a_link_in_the_home_names_a_path_inside_it() {
+        let home = Path::new("/h/ann/.local/state/syncthing");
+        let v = |t: &str| link_in_home(home, Path::new(t)).map(|p| p.join("/"));
+        assert_eq!(v("cert.pem").as_deref(), Some("cert.pem"));
+        assert_eq!(v("./keys/../keys/key.pem").as_deref(), Some("keys/key.pem"));
+        assert_eq!(v("/h/ann/.local/state/syncthing/keys/key.pem").as_deref(), Some("keys/key.pem"));
+        assert_eq!(v("../syncthing/cert.pem"), None);
+        assert_eq!(v("/h/bob/cert.pem"), None);
+        assert_eq!(v("/h/ann/.local/state/syncthing"), None);
+        assert_eq!(v("keys/.."), None);
     }
 
     #[test]

@@ -975,6 +975,11 @@ fn a_trailing_backslash_is_dropped() {
     assert!(lines.iter().any(|(k, v)| k == "comment" && v == "archive"), "{lines:?}");
     let g = crate::smb::global_lines(&d.smb, "nas");
     assert!(g.iter().any(|(k, v)| k == "server string" && v == "nas"), "{g:?}");
+    // backslashes and blanks mixed at the end: none of them stays
+    for s in ["x\\ \\", "x\\ \\ ", "x \\\t\\"] {
+        assert_eq!(crate::smb::conf_text(s), "x", "{s:?}");
+    }
+    assert_eq!(crate::smb::conf_text("a\\b"), "a\\b");
 }
 
 #[test]

@@ -118,10 +118,11 @@ fn parts(path: &Path) -> Vec<String> {
 }
 
 /// Whether a job stays out of a server's folder because it is a link to one. Inside a tree,
-/// when the listing says so (`Meta::link`: it may lead back above itself). Where going into
-/// it removes things (`removing`: a move, a deletion) the server is asked too (one request a
-/// folder), for the item picked itself as well: an SMB listing does not tell a junction, and
-/// what it leads to is another folder's. A link picked itself to be copied is followed.
+/// when the listing says so (`Meta::link`, on SMB and SFTP alike: it may lead back above
+/// itself). Where going into it removes things (`removing`: a move, a deletion) the server
+/// is asked too (one request a folder, [`End::is_link`]), for the item picked itself as well
+/// (its own stat follows the link on SFTP) and as a check of its own where a wrong answer
+/// would remove another folder's items. A link picked itself to be copied is followed.
 fn linked(end: &End, path: &Path, meta: Meta, top: bool, removing: bool) -> bool {
     meta.dir && ((!top && meta.link) || (removing && end.is_link(path)))
 }

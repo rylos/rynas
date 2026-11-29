@@ -38,6 +38,9 @@ path = "src/main.rs"
 rynas-files = { path = "../rynas-files" }
 rynas-api-types = { path = "../rynas-api-types" }
 libc = "0.2"
+# a listed entry's reparse tag read as a plain number (smb's own type knows only the
+# documented tags and refuses a whole listing holding another one)
+binrw = "0.15.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

@@ -122,7 +122,10 @@ rescanned. For the rynas app with the older layout the home stays where it is an
 changed with `PATCH /rest/config/folders/{id}` after the container is recreated.
 
 The copy reads the old home through descriptors (`O_NOFOLLOW` at every step), never through a
-link a user could swap in. A failure after the copy rolls back only when the app was stopped
+link a user could swap in: the home is opened once, every component of its real path from `/`
+without following a link (a folder above it swapped for a link is refused), and every file and
+folder is read through that one descriptor; a key file that is a link inside the home is
+opened along its target from the home's descriptor. A failure after the copy rolls back only when the app was stopped
 and none of its containers runs; a stack the adoption installed is then removed again (its
 folder, the folders and share permission entries it added), so no Syncthing with a new device
 id is left next to the old one; otherwise the adopted home stays and the old instance stays

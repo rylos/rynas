@@ -516,6 +516,10 @@ pub mod error_codes {
     /// A snapshot job's subvolume is not a clean absolute path below `/` (400, `field`
     /// `subvolume`).
     pub const SNAPSHOT_SOURCE_INVALID: &str = "snapshot_source_invalid";
+    /// The users chosen for an app's photos cannot be read: the file holding them is damaged.
+    /// The mounts stay as they are; removing the file (the message names it) and choosing the
+    /// users again gets past it (409).
+    pub const PHOTOS_CHOICES_DAMAGED: &str = "photos_choices_damaged";
 
     /// The code of a status when nothing more precise applies: used to turn framework
     /// rejections (bad query string, 405, 413...) into an `ApiError`.
@@ -610,6 +614,7 @@ pub mod error_codes {
         SNAPSHOT_SHARE_MISSING,
         SNAPSHOT_DIRECTORY_INVALID,
         SNAPSHOT_SOURCE_INVALID,
+        PHOTOS_CHOICES_DAMAGED,
     ];
 }
 

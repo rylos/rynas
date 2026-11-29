@@ -1568,6 +1568,21 @@ pub(crate) struct InstallJob {
     route: Option<AppRouteSpec>,
     who: String,
     share_grants: Vec<PlannedShareGrant>,
+    /// The caller removes the stack again when the install fails (an adoption into a new
+    /// stack rolls back): the error does not say the stack stays for inspection.
+    pub(crate) removed_on_failure: bool,
+}
+
+/// The error of an install that failed once its stack was created in `dir`: the stack stays
+/// for inspection, and the error says how to start or remove it, unless the caller removes
+/// it again ([`InstallJob::removed_on_failure`]).
+fn install_failure(e: String, dir: &str, st: &str, removed_on_failure: bool) -> String {
+    if removed_on_failure {
+        return e;
+    }
+    format!(
+        "{e}. The stack stays in {dir} for inspection: start it again with POST /api/v1/docker/stacks/{st}/up, or remove it with POST /api/v1/apps/installed/{st}/uninstall {{\"delete_data\": true, \"confirm\": \"{st}\"}}"
+    )
 }
 
 pub(crate) async fn install_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, j: InstallJob) -> Result<(), String> {
@@ -1625,12 +1640,7 @@ pub(crate) async fn install_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, j: InstallJob)
     })
     .await?;
     ctx.progress(20);
-    let keep = |e: String| {
-        format!(
-            "{e}. The stack stays in {dir} for inspection: start it again with POST /api/v1/docker/stacks/{st}/up, or remove it with POST /api/v1/apps/installed/{st}/uninstall {{\"delete_data\": true, \"confirm\": \"{st}\"}}",
-            st = j.stack
-        )
-    };
+    let keep = |e: String| install_failure(e, &dir, &j.stack, j.removed_on_failure);
     let (s2, folders, log, n2) = (s.clone(), r.folders.clone(), ctx.clone(), j.stack.clone());
     blocking(move || {
         // a stale record of an earlier stack with the same name never applies
@@ -2349,6 +2359,7 @@ pub(crate) async fn install_job_freeing(
         route: p.route,
         who: who.clone(),
         share_grants: p.plan.share_grants.clone(),
+        removed_on_failure: false,
     };
     let started = AppInstallStarted {
         task_id: String::new(),
@@ -3258,6 +3269,15 @@ pub fn router(st: AppsState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_install_says_the_stack_stays_only_when_it_does() {
+        let kept = install_failure("up failed".into(), "/vol1/docker/stacks/st", "st", false);
+        assert!(kept.starts_with("up failed. The stack stays in /vol1/docker/stacks/st for inspection"), "{kept}");
+        assert!(kept.contains("/api/v1/apps/installed/st/uninstall"));
+        // an adoption removes its new stack again: no advice about a stack that is gone
+        assert_eq!(install_failure("up failed".into(), "/vol1/docker/stacks/st", "st", true), "up failed");
+    }
 
     #[test]
     fn share_set_changes_keep_installed_items_as_they_are() {

@@ -81,8 +81,11 @@ and may sign in (PAM account management through rynasd); a removed or disabled a
 its devices. Devices without a refresh for 180 days expire. rynasd also checks the accounts at
 its start and whenever the users' configuration is applied, so a removed account loses its
 devices without waiting for their next refresh, and expires devices when they are due: its
-watch sleeps until the earliest expiry (no timer at all without devices and tombstones) and
-wakes when a device is registered. Nothing runs every few minutes.
+watch sleeps until the earliest expiry, at most a day (no timer at all without devices and
+tombstones), wakes when a device is registered, and checks the accounts again at every wake,
+so an account removed or made again outside the users' configuration (a shell, a directory)
+loses devices that never refresh within a day (PAM and NSS only: no data disk). Nothing runs
+every few minutes.
 
 Details of the implementation:
 
@@ -98,8 +101,8 @@ Details of the implementation:
   not a thief; it has to pair again. Only an older token is a reuse and revokes the device.
 - Account check: only definite answers revoke (a user NSS cleanly reports as unknown, a `!`/`*`
   lock in `/etc/shadow`, `PAM_ACCT_EXPIRED`). Any other NSS or PAM failure refuses the refresh
-  with 503 `backend_unavailable` and keeps the devices; the periodic check skips that user with
-  a warning. The NAS id is read once at start and made only when the file does not exist; an
+  with 503 `backend_unavailable` and keeps the devices; the watch's account check skips that user
+  with a warning. The NAS id is read once at start and made only when the file does not exist; an
   unreadable or damaged file answers 503 to refreshes, trust and `/ping`, and is never
   rewritten (a new id would unpair every phone).
 - rynas-web sends its administrator groups with each refresh, and rynasd rotates only for a
@@ -155,7 +158,7 @@ Bearer checks happen where `require_session` runs, without a round trip to rynas
 - **rynasd** (root): the device store `<state>/devices/devices.json` (0600, atomic) and
   `<state>/nas-sid`, as the TOTP secrets live there; every refresh (signature with the stored
   key, account check through PAM account management and `/etc/shadow`, role, rotation, grace,
-  reuse); the TLS pins and base URLs; the periodic expiry. rynasd never sees a token: rynas-web
+  reuse); the TLS pins and base URLs; the expiry and account watch (when due, at least daily while devices are paired). rynasd never sees a token: rynas-web
   generates them and sends their SHA-256.
 - Revocation: a revoke through rynas-web ends the device's sessions at once and remembers the
   id: an access token issued while the revocation was on its way is dropped right after it is

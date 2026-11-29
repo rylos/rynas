@@ -148,13 +148,47 @@ fn store_path(d: &DockerSvc, stack: &str) -> PathBuf {
 /// or does not hold choices is an error, never "nobody chosen": a sync would unmount every
 /// user and write the empty choices over the file, and the apps would move the photos to
 /// their trash.
-pub fn load_store(path: &Path) -> Result<Store, String> {
+pub fn load_store(path: &Path) -> Result<Store, StoreError> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
-        Err(e) => return Err(format!("the choices {} cannot be read ({e}): the mounts stay as they are", path.display())),
+        Err(e) => return Err(StoreError::Unreadable(format!("the choices {} cannot be read ({e}): the mounts stay as they are", path.display()))),
     };
-    serde_json::from_slice(&bytes).map_err(|e| format!("the choices {} are damaged ({e}): the mounts stay as they are; choose the users again after removing the file", path.display()))
+    serde_json::from_slice(&bytes).map_err(|e| StoreError::Damaged(format!("the choices {} are damaged ({e}): the mounts stay as they are; choose the users again after removing the file", path.display())))
+}
+
+/// Why [`load_store`] gives no choices (the English message names the file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// The file cannot be read.
+    Unreadable(String),
+    /// The file does not hold choices: only removing it (then choosing the users again) gets
+    /// past it, so the page says that (`photos_choices_damaged`) instead of "try again".
+    Damaged(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Unreadable(m) | StoreError::Damaged(m) => f.write_str(m),
+        }
+    }
+}
+
+impl From<StoreError> for String {
+    fn from(e: StoreError) -> String {
+        e.to_string()
+    }
+}
+
+impl StoreError {
+    /// The API answer: 409 `photos_choices_damaged` for a damaged file, else 500 `internal`.
+    fn api(self) -> Error {
+        match self {
+            StoreError::Damaged(m) => Error::new(axum::http::StatusCode::CONFLICT, rynas_api_types::error_codes::PHOTOS_CHOICES_DAMAGED, m),
+            StoreError::Unreadable(m) => Error::internal(m),
+        }
+    }
 }
 
 /// Writes the choices (root 0600 from the start) and syncs them to disk before they replace
@@ -818,7 +852,7 @@ async fn rescan(a: &Arc<AppsSvc>, user: &str) {
         let Some(app) = cat.get(&d.meta.app) else { continue };
         let Some(up) = &app.manifest.user_photos else { continue };
         let path = store_path(&a.docker, &d.stack);
-        let store = match blocking(move || load_store(&path)).await {
+        let store = match blocking(move || Ok(load_store(&path)?)).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("photos: {}: {e}", d.stack);
@@ -908,7 +942,7 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
     // the choices, the mount table and every home resolved off the runtime thread (a home may
     // sit on a disk that spins up)
     let (path, staging, root) = (store_path(&a.docker, &stack), staging_root(&a.docker, &stack), a.docker.root.clone());
-    let (store, rows) = blocking(move || {
+    let (store, rows) = tokio::task::spawn_blocking(move || {
         let store = load_store(&path)?;
         let mounted = mounted_users(&mountinfo(), &staging);
         let rows: Vec<PhotosUser> = nas_users(&passwd_at(&root))
@@ -926,10 +960,11 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
                 }
             })
             .collect();
-        Ok((store, rows))
+        Ok::<_, StoreError>((store, rows))
     })
     .await
-    .map_err(Error::internal)?;
+    .map_err(Error::internal)?
+    .map_err(StoreError::api)?;
     let mut out = PhotosState { users: rows, api: None, allow_list: (d.meta.app == "pigallery2").then(|| ALLOW_LIST.to_string()) };
     if up.key_env.is_some() {
         let mut api = PhotosApi::default();
@@ -995,7 +1030,7 @@ async fn user_post(
     }
     let path = store_path(&a.docker, &stack);
     let p = path.clone();
-    let mut store = blocking(move || load_store(&p)).await.map_err(conflict)?;
+    let mut store = tokio::task::spawn_blocking(move || load_store(&p)).await.map_err(Error::internal)?.map_err(StoreError::api)?;
     match (req.include, api, req.account.as_deref().filter(|s| !s.is_empty())) {
         (false, _, _) => {
             store.users.remove(&user);
@@ -1260,12 +1295,17 @@ mod tests {
         for bad in ["", "{\"users\": {\"ann\": {}", "[1, 2]"] {
             std::fs::write(&p, bad).unwrap();
             let e = load_store(&p).unwrap_err();
-            assert!(e.contains("damaged") && e.contains("the mounts stay as they are"), "{e}");
+            assert!(matches!(e, StoreError::Damaged(_)), "{e}");
+            let m = e.to_string();
+            assert!(m.contains("damaged") && m.contains("the mounts stay as they are"), "{m}");
+            // the page is told the file is damaged, not "reload and try again"
+            assert_eq!(e.api().1, rynas_api_types::error_codes::PHOTOS_CHOICES_DAMAGED);
         }
         // a folder where the file should be: cannot be read
         std::fs::remove_file(&p).unwrap();
         std::fs::create_dir(&p).unwrap();
-        assert!(load_store(&p).unwrap_err().contains("cannot be read"));
+        let e = load_store(&p).unwrap_err();
+        assert!(matches!(e, StoreError::Unreadable(_)) && e.to_string().contains("cannot be read"), "{e}");
         // missing_anywhere and the boot unit leave such a stack alone
         std::fs::remove_dir(&p).unwrap();
         std::fs::write(&p, "{").unwrap();

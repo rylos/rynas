@@ -84,7 +84,8 @@ fn l(k: &str, v: impl Into<String>) -> Line {
 /// the next one, which would swallow the setting written after it. The shares domain trims
 /// its input the same way; this also covers a description or server string saved before.
 pub fn conf_text(s: &str) -> String {
-    s.trim_end_matches('\\').trim_end().to_string()
+    // backslashes and blanks together: `x\ \` must not end as `x\`
+    s.trim_end_matches(|c: char| c == '\\' || c.is_whitespace()).to_string()
 }
 
 fn yes(b: bool) -> &'static str {

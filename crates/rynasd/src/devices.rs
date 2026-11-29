@@ -81,8 +81,6 @@ use crate::roles::AdminPolicy;
 
 type Res<T> = Result<T, Error>;
 
-/// How often expired devices and removed accounts are looked for.
-pub const CHECK_EVERY: Duration = Duration::from_secs(600);
 const DAY_MS: u64 = 86_400_000;
 /// Devices kept at most (a registration beyond is refused).
 pub const MAX_DEVICES: usize = 500;
@@ -1190,7 +1188,7 @@ impl DevicesSvc {
     }
 
     /// Both checks: [`DevicesSvc::check_times`] and [`DevicesSvc::check_accounts`] (rynasd's
-    /// start; blocking: PAM, NSS). Returns the revoked ids.
+    /// start and every wake of [`spawn_watch`]; blocking: PAM, NSS). Returns the revoked ids.
     pub fn check(&self) -> Vec<String> {
         let mut out = self.check_times();
         out.extend(self.check_accounts());
@@ -1246,9 +1244,10 @@ impl DevicesSvc {
     }
 
     /// Revokes the devices of removed or disabled accounts and of a name that now belongs to
-    /// another uid (blocking: PAM, NSS). Runs at rynasd's start and after the users'
-    /// configuration is applied ([`users_changed`]); every refresh checks its own account
-    /// too. Nothing to look at without devices. Returns the revoked ids.
+    /// another uid (blocking: PAM, NSS). Runs at rynasd's start, after the users'
+    /// configuration is applied ([`users_changed`]) and at every wake of the expiry watch (at
+    /// least daily while devices are paired, [`spawn_watch`]); every refresh checks its own
+    /// account too. Nothing to look at without devices. Returns the revoked ids.
     pub fn check_accounts(&self) -> Vec<String> {
         let mut out = Vec::new();
         let users: BTreeSet<String> = self.lock().devices.iter().map(|d| d.user.clone()).collect();
@@ -1328,9 +1327,13 @@ pub fn sleep_for(due: u64, now: u64) -> Duration {
     Duration::from_millis(due.saturating_sub(now)).min(LONGEST_SLEEP)
 }
 
-/// Both checks once at the start, then [`DevicesSvc::check_times`] when its next step is due
-/// ([`DevicesSvc::next_due_ms`]). With no device and no tombstone it sleeps without a timer
-/// until a device is registered: a NAS without paired devices never wakes for them.
+/// Both checks once at the start, then again whenever it wakes: when the next step of
+/// [`DevicesSvc::check_times`] is due ([`DevicesSvc::next_due_ms`]), and at least every
+/// [`LONGEST_SLEEP`] while devices are paired, so an account removed or made again outside
+/// the users' configuration (a shell, a directory) loses its devices within a day even when
+/// they never refresh (the account check reads PAM and NSS: no data disk). With no device
+/// and no tombstone it sleeps without a timer until a device is registered: a NAS without
+/// paired devices never wakes for them.
 pub fn spawn_watch(svc: Arc<DevicesSvc>) {
     tokio::spawn(async move {
         let s = svc.clone();
@@ -1354,7 +1357,7 @@ pub fn spawn_watch(svc: Arc<DevicesSvc>) {
                 }
             }
             let s = svc.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || s.check_times()).await {
+            if let Err(e) = tokio::task::spawn_blocking(move || s.check()).await {
                 tracing::error!("devices: {e}");
             }
         }
@@ -2334,5 +2337,23 @@ mod tests {
         assert!(r.svc.check_times().is_empty(), "the expiry looks at no account");
         assert_eq!(r.svc.check_accounts(), vec![d.id.clone()]);
         assert!(r.svc.check_accounts().is_empty(), "no device: nothing to look at");
+    }
+
+    /// An account removed outside the users' configuration (a shell, a directory) loses its
+    /// devices at the watch's next wake, at most a day later, even when they never refresh.
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_checks_the_accounts_at_least_daily() {
+        let r = rig();
+        let key = Key::new();
+        let d = register(&r, "alice", &key, "A1");
+        check(&r, &key, &d.id, "A1", "A2").unwrap();
+        spawn_watch(r.svc.clone());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(r.svc.list("alice").len(), 1, "the start's check keeps a live account");
+        r.gone.lock().unwrap().push("alice".into());
+        tokio::time::sleep(LONGEST_SLEEP - Duration::from_secs(120)).await;
+        assert_eq!(r.svc.list("alice").len(), 1, "nothing before the wake");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(r.svc.list("alice").is_empty(), "revoked at the daily wake");
     }
 }

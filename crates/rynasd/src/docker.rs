@@ -1897,6 +1897,51 @@ pub(crate) async fn prune_replaced(s: &Arc<DockerSvc>, ctx: &TaskCtx, before: &[
     remove_images(s, ctx, &v).await
 }
 
+/// After snapshots of a stack are deleted (the retention after a new one, or by hand):
+/// removes the images they recorded that nothing needs now ([`removable_now`]: no container,
+/// stack or kept rollback point) and that a registry holds. A snapshot taken before an
+/// update holds the images that update replaced, so [`prune_replaced`] leaves them; they go
+/// here once the retention lets that rollback point go.
+pub(crate) async fn prune_released(s: &Arc<DockerSvc>, ctx: &TaskCtx, gone: &[StackSnapshot]) -> Result<u64, String> {
+    let released = released_images(gone);
+    if released.is_empty() {
+        return Ok(0);
+    }
+    let v = replaced_images(removable_now(s).await.map_err(|e| e.2)?, &released);
+    if v.is_empty() {
+        ctx.log("no image of the deleted snapshots to remove");
+        return Ok(0);
+    }
+    remove_images(s, ctx, &v).await
+}
+
+/// [`prune_released`] whose trouble is only logged: the cleanup never fails the task that
+/// deleted the snapshots.
+async fn prune_released_logged(s: &Arc<DockerSvc>, ctx: &TaskCtx, gone: &[StackSnapshot]) {
+    if let Err(e) = prune_released(s, ctx, gone).await {
+        ctx.log(&format!("images of the deleted snapshots not removed: {e}"));
+    }
+}
+
+/// [`prune_released`] in a task of its own, for snapshots deleted outside a task (by hand,
+/// or the retention after a manual snapshot). Nothing starts when they held no image.
+fn spawn_prune_released(s: &Arc<DockerSvc>, who: &str, gone: Vec<StackSnapshot>) {
+    if released_images(&gone).is_empty() {
+        return;
+    }
+    let s2 = s.clone();
+    if let Err(e) = s.ops.tasks.spawn("docker.image-prune", who, move |ctx| async move {
+        prune_released(&s2, &ctx, &gone).await.map(|_| ())
+    }) {
+        tracing::warn!("docker: images of the deleted snapshots not removed: {e:?}");
+    }
+}
+
+/// The images the snapshots `gone` recorded.
+fn released_images(gone: &[StackSnapshot]) -> Vec<ServiceImage> {
+    gone.iter().flat_map(|g| g.images.iter().cloned()).filter(|i| !i.image_id.is_empty()).collect()
+}
+
 /// The removable images an update replaced: see [`prune_replaced`].
 fn replaced_images(removable: Vec<ImageSummary>, before: &[ServiceImage]) -> Vec<ImageSummary> {
     let old: BTreeSet<&str> = before.iter().map(|i| i.image_id.as_str()).collect();
@@ -2838,9 +2883,10 @@ pub(crate) async fn all_current_images(s: &DockerSvc) -> Option<BTreeMap<String,
 }
 
 /// A pre-update snapshot (stack stopped first when asked); `None` when the folder is not a
-/// subvolume.
+/// subvolume. The retention then deletes the oldest snapshots, and the images only they
+/// held go ([`prune_released`]).
 pub(crate) async fn pre_snapshot(
-    s: &DockerSvc,
+    s: &Arc<DockerSvc>,
     ctx: &TaskCtx,
     name: &str,
     l: &Layout,
@@ -2874,29 +2920,33 @@ pub(crate) async fn pre_snapshot(
     let log = ctx.clone();
     let snap = tokio::task::spawn_blocking(move || {
         let snap = snapshots::take(&root, &l2, &n2, &r2, images, rynas_docker::now_s())?;
-        for id in snapshots::prune(&root, &l2, &n2, keep as usize, &|p, _| crate::space::pins::is_pinned(p), &|m| log.log(m)) {
-            log.log(&format!("old snapshot {id} deleted (keep {keep})"));
+        let gone = snapshots::prune(&root, &l2, &n2, keep as usize, &|p, _| crate::space::pins::is_pinned(p), &|m| log.log(m));
+        for g in &gone {
+            log.log(&format!("old snapshot {} deleted (keep {keep})", g.id));
         }
-        Ok::<_, String>(snap)
+        Ok::<_, String>((snap, gone))
     })
     .await
     .map_err(|e| e.to_string())?;
-    let r = match snap {
-        Ok(sn) => {
+    let (r, gone) = match snap {
+        Ok((sn, gone)) => {
             ctx.log(&format!("snapshot {} of {name} taken", sn.id));
-            Ok(Some(sn))
+            (Ok(Some(sn)), gone)
         }
-        Err(e) => Err(e),
+        Err(e) => (Err(e), Vec::new()),
     };
     if stop_first {
         compose(s, ctx, name, l, ComposeAction::Start).await?;
     }
+    prune_released_logged(s, ctx, &gone).await;
     r
 }
 
-/// Restores the folder from a snapshot, puts the images back and starts the stack.
+/// Restores the folder from a snapshot, puts the images back and starts the stack. The
+/// retention then deletes the oldest snapshots, and the images only they held go
+/// ([`prune_released`]).
 pub(crate) async fn do_rollback(
-    s: &DockerSvc,
+    s: &Arc<DockerSvc>,
     ctx: &TaskCtx,
     name: &str,
     l: &Layout,
@@ -2914,6 +2964,7 @@ pub(crate) async fn do_rollback(
     }
     let now = current_images(s, name).await;
     compose(s, ctx, name, l, ComposeAction::Down).await?;
+    let mut gone = Vec::new();
     if s.dry {
         ctx.log(&format!(
             "restore of {} from snapshot {id} (dry system: not done)",
@@ -2928,16 +2979,17 @@ pub(crate) async fn do_rollback(
             ctx.clone(),
             s.settings().keep_snapshots,
         );
-        tokio::task::spawn_blocking(move || {
+        gone = tokio::task::spawn_blocking(move || {
             let before = snapshots::rollback(&root, &l2, &n2, &i2, now, rynas_docker::now_s(), &|m| {
                 log.log(m)
             })?;
             // the retention applies to the "before rollback" snapshot too: never that one nor
             // the snapshot just gone back to
-            for id in snapshots::prune(&root, &l2, &n2, keep as usize, &|p, id| id == before.id || id == i2 || crate::space::pins::is_pinned(p), &|m| log.log(m)) {
-                log.log(&format!("old snapshot {id} deleted (keep {keep})"));
+            let gone = snapshots::prune(&root, &l2, &n2, keep as usize, &|p, id| id == before.id || id == i2 || crate::space::pins::is_pinned(p), &|m| log.log(m));
+            for g in &gone {
+                log.log(&format!("old snapshot {} deleted (keep {keep})", g.id));
             }
-            Ok::<_, String>(())
+            Ok::<_, String>(gone)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -2953,7 +3005,20 @@ pub(crate) async fn do_rollback(
     // the folder is restored: an image that cannot be put back never leaves the stack down
     // (the stack is started with what is there, and the trouble is the task's error)
     let mut images_err: Option<String> = None;
-    for c in snapshots::retag_cmds(&snap.images, &|id| present.contains(id)) {
+    // a service the engine listed by image id (its tag had moved) gets back the reference
+    // the restored compose file names
+    let images = if snapshots::has_bare_ids(&snap.images) {
+        match stack_services(s, ctx, name, l).await {
+            Ok(svcs) => snapshots::with_compose_refs(&snap.images, name, &svcs),
+            Err(e) => {
+                ctx.log(&format!("warning: the image references of the compose file are unknown: {e}"));
+                snap.images.clone()
+            }
+        }
+    } else {
+        snap.images.clone()
+    };
+    for c in snapshots::retag_cmds(&images, &|id| present.contains(id)) {
         // a tag that did not move back (refused, or the command did not run) leaves `up`
         // on the newer image: the rollback is not a success
         let failed = match s.run(ctx, &c).await {
@@ -2965,6 +3030,7 @@ pub(crate) async fn do_rollback(
         images_err.get_or_insert(failed);
     }
     let up = compose(s, ctx, name, l, ComposeAction::Up).await;
+    prune_released_logged(s, ctx, &gone).await;
     match (up, images_err) {
         (Ok(()), None) => Ok(()),
         (Ok(()), Some(e)) => Err(format!(
@@ -3214,17 +3280,19 @@ async fn snapshot_take(
     audit(&who, "stack.snapshot", &name);
     let images = current_images(&s, &name).await;
     let (root, n2, keep) = (s.root.clone(), name.clone(), s.settings().keep_snapshots);
-    let snap = tokio::task::spawn_blocking(move || {
+    let (snap, gone) = tokio::task::spawn_blocking(move || {
         let snap = snapshots::take(&root, &l, &n2, "manual", images, rynas_docker::now_s())?;
         // the retention applies to manual snapshots too (never the one just taken: the newest)
-        for id in snapshots::prune(&root, &l, &n2, keep as usize, &|p, id| id == snap.id || crate::space::pins::is_pinned(p), &|_| {}) {
-            tracing::info!("stack {n2}: old snapshot {id} deleted (keep {keep})");
+        let gone = snapshots::prune(&root, &l, &n2, keep as usize, &|p, id| id == snap.id || crate::space::pins::is_pinned(p), &|_| {});
+        for g in &gone {
+            tracing::info!("stack {n2}: old snapshot {} deleted (keep {keep})", g.id);
         }
-        Ok::<_, String>(snap)
+        Ok::<_, String>((snap, gone))
     })
     .await
     .map_err(Error::internal)?
     .map_err(Error::internal)?;
+    spawn_prune_released(&s, &who, gone);
     Ok(crate::error::created(
         &format!("/api/v1/docker/stacks/{name}/snapshots"),
         &snap.id.clone(),
@@ -3240,9 +3308,9 @@ async fn snapshot_delete(
     let (s, who) = (dsvc(&st)?, user(&hd)?);
     s.ops.admins.require_admin(&who, "Docker snapshots")?;
     let l = s.managed(&name).await?;
-    if snapshots::get(&s.root, &l, &name, &id).is_none() {
+    let Some(snap) = snapshots::get(&s.root, &l, &name, &id) else {
         return Err(Error::not_found(format!("no snapshot {id} of {name}")));
-    }
+    };
     audit(&who, "stack.snapshot-delete", &format!("{name}/{id}"));
     let root = s.root.clone();
     tokio::task::spawn_blocking(move || {
@@ -3251,6 +3319,8 @@ async fn snapshot_delete(
     .await
     .map_err(Error::internal)?
     .map_err(Error::internal)?;
+    // the images only that rollback point held are not needed any more
+    spawn_prune_released(&s, &who, vec![snap]);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4015,6 +4085,31 @@ mod tests {
         let before = |id: &str| ServiceImage { service: "web".into(), image: "x".into(), image_id: id.into(), digest: None };
         let v = replaced_images(removable, &[before("old"), before("built")]);
         assert_eq!(v.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["old"]);
+    }
+
+    #[test]
+    fn images_go_once_the_retention_lets_their_last_rollback_point_go() {
+        let img = |id: &str| ImageSummary { id: id.into(), digests: vec![format!("nginx@sha256:{id}")], ..Default::default() };
+        let si = |id: &str| ServiceImage { service: "web".into(), image: "nginx:1".into(), image_id: id.into(), digest: None };
+        let snap = |id: &str, images: &[&str]| StackSnapshot {
+            id: id.into(),
+            created_s: 0,
+            reason: "update".into(),
+            images: images.iter().map(|i| si(i)).collect(),
+        };
+        let images = [img("v1"), img("v2"), img("v3"), img("v4"), img("other")];
+        // v4 runs; the snapshots kept hold v2 and v3
+        let used = BTreeSet::from(["v4".to_string()]);
+        let kept = BTreeSet::from(["v2".to_string(), "v3".to_string()]);
+        let removable = updates::removable_images(&images, &used, &kept, &[]);
+        // the update itself replaced v3: held by the snapshot taken before it
+        assert!(replaced_images(removable.clone(), &[si("v3")]).is_empty());
+        // the retention deleted the snapshots of v1 and v2: v1 goes, v2 is still a rollback
+        // point of a kept snapshot, and an image no snapshot of the stack held stays
+        let gone = [snap("20261101T000000", &["v1"]), snap("20261102T000000", &["v2"])];
+        let v = replaced_images(removable, &released_images(&gone));
+        assert_eq!(v.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["v1"]);
+        assert!(released_images(&[snap("20261103T000000", &[""])]).is_empty());
     }
 
     #[test]

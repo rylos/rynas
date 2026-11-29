@@ -2611,8 +2611,6 @@ impl Space {
     }
 }
 
-/// Runs `f` in a thread of its own (the scan lowers its priority; the pool's threads must
-/// not keep that).
 /// Writes `dir/name` through a temporary file named for this write alone (process id and a
 /// counter: two writers never share it), flushed before it is renamed over `name`.
 fn write_file_atomic(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
@@ -2657,6 +2655,8 @@ fn load_history(dir: &Path) -> History {
     }
 }
 
+/// Runs `f` in a thread of its own (the scan lowers its priority; the pool's threads must
+/// not keep that).
 async fn in_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()

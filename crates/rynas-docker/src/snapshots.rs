@@ -152,9 +152,11 @@ pub fn delete(
     Ok(())
 }
 
-/// Deletes the oldest snapshots beyond `keep`; the ids deleted. `kept(path, id)` names
-/// snapshots never deleted (pinned ones, the one a rollback just went back to); they do not
-/// count against `keep`. The newest snapshot always stays (`keep` is at least 1).
+/// Deletes the oldest snapshots beyond `keep`; the snapshots deleted (with the images they
+/// recorded: once no other rollback point holds them, nothing needs them for a rollback).
+/// `kept(path, id)` names snapshots never deleted (pinned ones, the one a rollback just went
+/// back to); they do not count against `keep`. The newest snapshot always stays (`keep` is at
+/// least 1).
 pub fn prune(
     root: &Path,
     layout: &Layout,
@@ -162,13 +164,13 @@ pub fn prune(
     keep: usize,
     kept: &dyn Fn(&Path, &str) -> bool,
     log: &dyn Fn(&str),
-) -> Vec<String> {
+) -> Vec<StackSnapshot> {
     let dir = snap_dir(root, layout, stack);
     list(root, layout, stack)
         .into_iter()
         .filter(|s| !kept(&dir.join(&s.id), &s.id))
         .skip(keep.max(1))
-        .filter_map(|s| delete(root, layout, stack, &s.id, log).ok().map(|_| s.id))
+        .filter(|s| delete(root, layout, stack, &s.id, log).is_ok())
         .collect()
 }
 
@@ -252,12 +254,20 @@ pub fn rollback(
 /// Commands that give each service's image reference back the image it ran when the
 /// snapshot was taken: `docker image tag <image_id> <image>`; when the image is gone,
 /// `docker pull <repo>@<digest>` first (only with a known digest). `present` tells whether an
-/// image id still exists locally.
+/// image id still exists locally. A reference that names its image by itself (pinned by
+/// digest, `repo:tag@sha256:…`, or a bare image id) has no tag to move back: the restored
+/// compose file runs that image as it is (`up` pulls a missing pinned digest), so it gets
+/// no command ([`with_compose_refs`] first gives bare ids the reference the compose file
+/// names).
 pub fn retag_cmds(images: &[ServiceImage], present: &dyn Fn(&str) -> bool) -> Vec<Cmd> {
     let mut v = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for i in images {
-        if i.image.is_empty() || i.image_id.is_empty() || !seen.insert(i.image.clone()) {
+        if i.image.is_empty()
+            || i.image_id.is_empty()
+            || names_itself(&i.image)
+            || !seen.insert(i.image.clone())
+        {
             continue;
         }
         if !present(&i.image_id) {
@@ -277,6 +287,46 @@ pub fn retag_cmds(images: &[ServiceImage], present: &dyn Fn(&str) -> bool) -> Ve
         }
     }
     v
+}
+
+/// Does `image` name its image by itself (a digest reference, or a bare image id)? Such a
+/// reference cannot be tagged (`docker image tag` refuses a digest) and needs no tag.
+fn names_itself(image: &str) -> bool {
+    image.contains('@') || is_bare_id(image)
+}
+
+/// The engine lists a container's image by its id (`sha256:…`) once the tag the container
+/// was made from points to another image.
+fn is_bare_id(image: &str) -> bool {
+    image.starts_with("sha256:")
+}
+
+/// `images` with the reference the compose file of the stack names for each service the
+/// engine listed by bare image id (`services`: `docker compose config`'s services and
+/// images; a service with only `build:` runs `<stack>-<service>`). A service the compose
+/// file no longer has keeps its bare id (nothing to tag).
+pub fn with_compose_refs(
+    images: &[ServiceImage],
+    stack: &str,
+    services: &[(String, Option<String>)],
+) -> Vec<ServiceImage> {
+    images
+        .iter()
+        .map(|i| {
+            let mut i = i.clone();
+            if is_bare_id(&i.image)
+                && let Some((name, image)) = services.iter().find(|(n, _)| *n == i.service)
+            {
+                i.image = image.clone().unwrap_or_else(|| format!("{stack}-{name}"));
+            }
+            i
+        })
+        .collect()
+}
+
+/// Does any service of `images` need [`with_compose_refs`]?
+pub fn has_bare_ids(images: &[ServiceImage]) -> bool {
+    images.iter().any(|i| is_bare_id(&i.image))
 }
 
 fn tag_cmd(src: &str, dst: &str) -> Cmd {
@@ -318,13 +368,21 @@ mod tests {
         assert_eq!(v[1].reason, "manual");
         // a pinned snapshot stays and does not count against keep
         let pinned = dir.join("20261101T100000");
+        let ids = |v: Vec<StackSnapshot>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
         assert_eq!(
-            prune(d.path(), &l, "app", 1, &|p, _| p == pinned, &|_| {}),
+            ids(prune(d.path(), &l, "app", 1, &|p, _| p == pinned, &|_| {})),
             ["20261102T100000"]
         );
         assert_eq!(list(d.path(), &l, "app").len(), 2);
-        // keep 0 still keeps the newest
-        assert_eq!(prune(d.path(), &l, "app", 0, &|_, _| false, &|_| {}), ["20261101T100000"]);
+        // keep 0 still keeps the newest; a deleted snapshot comes back with the images it held
+        std::fs::write(
+            dir.join("20261101T100000.json"),
+            r#"{"reason":"update","created_s":1,"images":[{"service":"a","image":"x:0","image_id":"sha256:0","digest":"x@sha256:d0"}]}"#,
+        )
+        .unwrap();
+        let gone = prune(d.path(), &l, "app", 0, &|_, _| false, &|_| {});
+        assert_eq!(gone.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["20261101T100000"]);
+        assert_eq!(gone[0].images[0].image_id, "sha256:0");
         assert_eq!(list(d.path(), &l, "app").len(), 1);
         assert!(delete(d.path(), &l, "app", "../x", &|_| {}).is_err());
         assert!(delete(d.path(), &l, "app", "20200101T000000", &|_| {}).is_err());
@@ -381,5 +439,39 @@ mod tests {
                 "docker image tag redis@sha256:d2 redis:7",
             ]
         );
+    }
+
+    #[test]
+    fn digest_references_get_no_tag_and_bare_ids_take_the_compose_reference() {
+        let si = |service: &str, image: &str, id: &str| ServiceImage {
+            service: service.into(),
+            image: image.into(),
+            image_id: id.into(),
+            digest: Some(format!("x@sha256:{service}")),
+        };
+        let imgs = vec![
+            // pinned by digest: the restored compose file runs it as it is
+            si("pinned", "nginx:1.27@sha256:p1", "sha256:p"),
+            si("bare-pinned", "nginx@sha256:p2", "sha256:q"),
+            // the tag moved after the container was made: the engine lists the id
+            si("web", "sha256:w", "sha256:w"),
+            si("built", "sha256:b", "sha256:b"),
+            si("dropped", "sha256:d", "sha256:d"),
+            si("db", "sha256:dd", "sha256:dd"),
+        ];
+        assert!(has_bare_ids(&imgs));
+        let services = vec![
+            ("web".to_string(), Some("nginx:1.26".to_string())),
+            ("built".to_string(), None),
+            ("db".to_string(), Some("postgres:16@sha256:z".to_string())),
+        ];
+        let imgs = with_compose_refs(&imgs, "app", &services);
+        assert_eq!(
+            imgs.iter().map(|i| i.image.as_str()).collect::<Vec<_>>(),
+            ["nginx:1.27@sha256:p1", "nginx@sha256:p2", "nginx:1.26", "app-built", "sha256:d", "postgres:16@sha256:z"]
+        );
+        let cmds: Vec<String> = retag_cmds(&imgs, &|_| true).iter().map(|c| c.display()).collect();
+        assert_eq!(cmds, ["docker image tag sha256:w nginx:1.26", "docker image tag sha256:b app-built"]);
+        assert!(!has_bare_ids(&imgs[..4]));
     }
 }

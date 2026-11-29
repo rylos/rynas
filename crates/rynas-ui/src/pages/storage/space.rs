@@ -724,14 +724,21 @@ fn with_guardrails(current: SpaceSettings, draft: SpaceSettings) -> SpaceSetting
     SpaceSettings { budgets: current.budgets, ..draft }
 }
 
+/// The settings as the guardrails form edits them: without the sources' budgets.
+fn without_budgets(s: SpaceSettings) -> SpaceSettings {
+    SpaceSettings { budgets: Vec::new(), ..s }
+}
+
 /// The guardrails (key `space`): notifications, automatic cleanup per volume, journal cap,
 /// recycle bins and thumbnails. Save stages and applies the key.
 #[component]
 fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>) -> impl IntoView {
-    // read again after every configuration change (a budget saved from a source's dialog,
-    // another tab or administrator): a clean draft follows, an edited one says it is stale
+    // read again after every configuration change (another tab or administrator): a clean
+    // draft follows, an edited one says it is stale. The budgets are not this form's (the
+    // sources' dialogs save them, and Save takes the server's current ones): they stay out
+    // of the draft, so a budget saved meanwhile neither marks it stale nor keeps it dirty
     let server = Remote::<SpaceSettings>::with_config(SETTINGS);
-    let dr = Draft::new(SpaceSettings::default(), move || server.data.get());
+    let dr = Draft::new(SpaceSettings::default(), move || server.data.get().map(without_budgets));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let num_field = move |label: &'static str, help: Option<&'static str>, get: fn(&SpaceSettings) -> u32, set: fn(&mut SpaceSettings, u32), max: i64| {
@@ -753,8 +760,7 @@ fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            // the budgets belong to the sources' dialogs: the server's current ones are kept,
-            // never the copy this form loaded
+            // the budgets belong to the sources' dialogs: the server's current ones are kept
             let r = async {
                 let cur: SpaceSettings = api::get(SETTINGS).await?;
                 api::put::<_, SpaceSettings>(SETTINGS, &with_guardrails(cur, v)).await
@@ -864,6 +870,20 @@ mod tests {
         let saved = with_guardrails(current, draft);
         assert_eq!(saved.budgets, vec![budget]);
         assert_eq!((saved.low_free_pct, saved.auto_free), (15, vec!["vol1".to_string()]));
+    }
+
+    #[test]
+    fn a_budget_change_is_not_a_guardrails_change() {
+        let budget = SourceBudget { source: "job:docs".into(), max_count: Some(10), max_age_days: None, max_bytes: None };
+        let loaded = SpaceSettings { low_free_pct: 10, ..SpaceSettings::default() };
+        // what the form compares: a budget saved from a source's dialog changes nothing in it
+        let after_budget = SpaceSettings { budgets: vec![budget.clone()], ..loaded.clone() };
+        assert_eq!(without_budgets(after_budget.clone()), without_budgets(loaded.clone()));
+        // after its own save the server's settings read back equal to the draft saved
+        let draft = SpaceSettings { low_free_pct: 15, ..without_budgets(loaded) };
+        let saved = with_guardrails(after_budget, draft.clone());
+        assert_eq!(saved.budgets, vec![budget]);
+        assert_eq!(without_budgets(saved), draft);
     }
 
     #[test]

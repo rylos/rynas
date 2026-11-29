@@ -103,9 +103,15 @@ fn owner_of(pid: u32) -> Option<String> {
 }
 
 /// [`owner_of`] from the text of `/proc/<pid>/stat` (the command name, in parentheses, may
-/// hold spaces and parentheses itself: the fields are counted after the last `)`).
+/// hold spaces and parentheses itself: the fields are counted after the last `)`). A dead
+/// process its parent has not reaped yet (state `Z`, or `X`) is none: killed, it can no
+/// longer thaw what it froze.
 fn owner_from_stat(pid: u32, stat: &str) -> Option<String> {
-    let start = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    let start = fields.nth(18)?;
     Some(format!("{pid} {start}"))
 }
 
@@ -159,6 +165,10 @@ mod tests {
         let stat = "4242 (rynas (agent) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
         assert_eq!(owner_from_stat(4242, stat).as_deref(), Some("4242 987654"));
         assert_eq!(owner_from_stat(1, "1 (init) S 1"), None);
+        // killed and not reaped yet: no longer a live run
+        for state in ["Z", "X"] {
+            assert_eq!(owner_from_stat(4242, &stat.replacen(") S ", &format!(") {state} "), 1)), None, "{state}");
+        }
     }
 
     #[test]

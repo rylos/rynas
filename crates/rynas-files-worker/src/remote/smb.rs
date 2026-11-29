@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use smb::{
-    Client, ClientConfig, CreateOptions, FileAccessMask, FileAttributes, FileBasicInformation, FileCreateArgs, FileDirectoryInformation,
+    Client, ClientConfig, CreateOptions, FileAccessMask, FileAttributes, FileBasicInformation, FileCreateArgs,
     FileDispositionInformation, FileFsFullSizeInformation, FileRenameInformation, IoctlBuffer, PipeTransceiveRequest, Resource,
     UncPath,
 };
@@ -195,17 +195,129 @@ impl Smb {
     }
 }
 
-fn entry(name: String, attrs: &FileAttributes, size: u64, mtime: FileTime) -> Entry {
+fn entry(name: String, attrs: &FileAttributes, size: u64, mtime: FileTime, reparse_tag: u32) -> Entry {
     let dir = attrs.directory();
     let mode = match (dir, attrs.readonly()) {
         (true, _) => 0o755,
         (false, true) => 0o444,
         (false, false) => 0o644,
     };
-    // a reparse point (a junction, a symbolic link, a mount point) is listed as what it leads
-    // to and marked: copies, zip downloads and usage never go into it (a junction to an
-    // ancestor, like a profile's `Application Data`, would be walked without end)
-    Entry { name, kind: if dir { 'd' } else { 'f' }, size: if dir { 0 } else { size }, mtime: unix(mtime), mode, link: attrs.reparse_point() }
+    // a link (a symbolic link, a junction or mount point) is listed as what it leads to and
+    // marked: copies, zip downloads and usage never go into it (a junction to an ancestor,
+    // like a profile's `Application Data`, would be walked without end). Other reparse
+    // points hold their own data (cloud placeholders, deduplicated or projected files) and
+    // are listed as they are
+    let link = attrs.reparse_point() && is_link_tag(reparse_tag);
+    Entry { name, kind: if dir { 'd' } else { 'f' }, size: if dir { 0 } else { size }, mtime: unix(mtime), mode, link }
+}
+
+/// Reparse tags of links (MS-FSCC 2.1.2.1): a symbolic link, and a mount point (a junction).
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+fn is_link_tag(tag: u32) -> bool {
+    matches!(tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+}
+
+/// One entry of a folder's listing, FileFullDirectoryInformation (MS-FSCC 2.4.17), read by
+/// rynas: for a reparse point the field after the name's length holds the reparse tag (its
+/// EaSize otherwise), read here as a plain number. smb's own type parses it into the
+/// documented tags only and would refuse a whole listing holding another one (a third-party
+/// filter's tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirEntry {
+    file_index: u32,
+    creation_time: u64,
+    last_access_time: u64,
+    last_write_time: u64,
+    change_time: u64,
+    end_of_file: u64,
+    allocation_size: u64,
+    file_attributes: FileAttributes,
+    /// the reparse tag of a reparse point, else the size of the extended attributes
+    ea_size_or_tag: u32,
+    name: String,
+}
+
+impl DirEntry {
+    /// The reparse tag; 0 when the entry is no reparse point.
+    fn reparse_tag(&self) -> u32 {
+        if self.file_attributes.reparse_point() { self.ea_size_or_tag } else { 0 }
+    }
+
+    fn entry(&self) -> Entry {
+        entry(self.name.clone(), &self.file_attributes, self.end_of_file, FileTime::from(self.last_write_time), self.reparse_tag())
+    }
+}
+
+impl binrw::BinRead for DirEntry {
+    type Args<'a> = ();
+
+    fn read_options<R: io::Read + io::Seek>(r: &mut R, endian: binrw::Endian, _: ()) -> binrw::BinResult<Self> {
+        let u32_ = |r: &mut R| <u32 as binrw::BinRead>::read_options(r, endian, ());
+        let u64_ = |r: &mut R| <u64 as binrw::BinRead>::read_options(r, endian, ());
+        let file_index = u32_(r)?;
+        let (creation_time, last_access_time, last_write_time, change_time) = (u64_(r)?, u64_(r)?, u64_(r)?, u64_(r)?);
+        let (end_of_file, allocation_size) = (u64_(r)?, u64_(r)?);
+        let file_attributes = <FileAttributes as binrw::BinRead>::read_options(r, endian, ())?;
+        let name_len = u32_(r)?;
+        let ea_size_or_tag = u32_(r)?;
+        let units = (0..name_len / 2).map(|_| <u16 as binrw::BinRead>::read_options(r, endian, ())).collect::<binrw::BinResult<Vec<u16>>>()?;
+        Ok(DirEntry {
+            file_index,
+            creation_time,
+            last_access_time,
+            last_write_time,
+            change_time,
+            end_of_file,
+            allocation_size,
+            file_attributes,
+            ea_size_or_tag,
+            name: String::from_utf16_lossy(&units),
+        })
+    }
+}
+
+impl binrw::BinWrite for DirEntry {
+    type Args<'a> = ();
+
+    fn write_options<W: io::Write + io::Seek>(&self, w: &mut W, endian: binrw::Endian, _: ()) -> binrw::BinResult<()> {
+        let units: Vec<u16> = self.name.encode_utf16().collect();
+        let name_len = u32::try_from(units.len() * 2).map_err(|_| binrw::Error::AssertFail { pos: 0, message: "name too long".into() })?;
+        binrw::BinWrite::write_options(&self.file_index, w, endian, ())?;
+        for v in [self.creation_time, self.last_access_time, self.last_write_time, self.change_time, self.end_of_file, self.allocation_size] {
+            binrw::BinWrite::write_options(&v, w, endian, ())?;
+        }
+        binrw::BinWrite::write_options(&self.file_attributes, w, endian, ())?;
+        for v in [name_len, self.ea_size_or_tag] {
+            binrw::BinWrite::write_options(&v, w, endian, ())?;
+        }
+        for u in units {
+            binrw::BinWrite::write_options(&u, w, endian, ())?;
+        }
+        Ok(())
+    }
+}
+
+// what smb asks of a listing's entry type: the information class it is the answer to, and
+// conversions with its enum of every class, which rynas never uses (the answer is read
+// straight into `DirEntry`)
+impl smb::QueryDirectoryInfoValue for DirEntry {
+    const CLASS_ID: smb::QueryDirectoryInfoClass = smb::QueryDirectoryInfoClass::FullDirectoryInformation;
+}
+
+impl TryFrom<smb::QueryDirectoryInfo> for DirEntry {
+    type Error = smb::SmbFsccError;
+
+    fn try_from(_: smb::QueryDirectoryInfo) -> Result<Self, Self::Error> {
+        Err(smb::SmbFsccError::UnexpectedInformationType("FullDirectoryInformation", smb::QueryDirectoryInfoClass::FullDirectoryInformation as u8, 0))
+    }
+}
+
+impl From<DirEntry> for smb::QueryDirectoryInfo {
+    fn from(e: DirEntry) -> Self {
+        smb::QueryDirectoryInfo::NamesInformation(smb::FileNamesInformation { file_index: e.file_index, file_name: e.name.as_str().into() })
+    }
 }
 
 fn unix(t: FileTime) -> i64 {
@@ -306,13 +418,12 @@ impl Fs for Smb {
         self.with(dir, read_only(), |r| {
             let Resource::Directory(d) = r else { return Err(errno(libc::ENOTDIR)) };
             let mut out = Vec::new();
-            for item in d.query::<FileDirectoryInformation>("*").map_err(map)? {
+            for item in d.query::<DirEntry>("*").map_err(map)? {
                 let item = item.map_err(map)?;
-                let name = item.file_name.to_string();
-                if !super::plain_name(&name) {
+                if !super::plain_name(&item.name) {
                     continue;
                 }
-                out.push(entry(name, &item.file_attributes, item.end_of_file, item.last_write_time));
+                out.push(item.entry());
             }
             Ok(out)
         })
@@ -329,11 +440,11 @@ impl Fs for Smb {
         let (name, parent) = path.split_last().unwrap();
         let found = self.with(parent, read_only(), |r| {
             let Resource::Directory(d) = r else { return Err(errno(libc::ENOTDIR)) };
-            let found = d.query::<FileDirectoryInformation>(name).map_err(map).and_then(|mut it| match it.next() {
+            let found = d.query::<DirEntry>(name).map_err(map).and_then(|mut it| match it.next() {
                 Some(item) => item.map_err(map),
                 None => Err(errno(libc::ENOENT)),
             });
-            found.map(|item| entry(item.file_name.to_string(), &item.file_attributes, item.end_of_file, item.last_write_time))
+            found.map(|item| item.entry())
         });
         match found {
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) || e.kind() == io::ErrorKind::Other => Err(errno(libc::ENOENT)),
@@ -440,7 +551,7 @@ impl Fs for Smb {
         path.is_empty()
     }
 
-    /// A reparse point (a symbolic link, a junction, a mount point), from the parent's listing.
+    /// A link (a symbolic link, a junction or mount point), from the parent's listing.
     fn is_link(&self, path: &[String]) -> bool {
         if path.len() < 2 {
             return false;
@@ -448,11 +559,11 @@ impl Fs for Smb {
         let (name, parent) = path.split_last().unwrap();
         self.with(parent, read_only(), |r| {
             let Resource::Directory(d) = r else { return Err(errno(libc::ENOTDIR)) };
-            let found = d.query::<FileDirectoryInformation>(name).map_err(map).and_then(|mut it| match it.next() {
+            let found = d.query::<DirEntry>(name).map_err(map).and_then(|mut it| match it.next() {
                 Some(item) => item.map_err(map),
                 None => Err(errno(libc::ENOENT)),
             });
-            found.map(|item| item.file_attributes.reparse_point())
+            found.map(|item| item.entry().link)
         })
         .unwrap_or(false)
     }
@@ -938,14 +1049,82 @@ mod tests {
         assert_eq!(unix(FileTime::ZERO), 0);
     }
 
+    fn dir_entry(name: &str, attrs: FileAttributes, tag: u32) -> DirEntry {
+        DirEntry {
+            file_index: 0,
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: *filetime(1_700_000_000),
+            change_time: 0,
+            end_of_file: 3,
+            allocation_size: 4096,
+            file_attributes: attrs,
+            ea_size_or_tag: tag,
+            name: name.into(),
+        }
+    }
+
+    /// Only symbolic links and junctions are links: cloud placeholders, deduplicated files
+    /// and any other reparse point are listed as what they are, gone into and copied.
     #[test]
-    fn a_junction_is_listed_as_a_link() {
-        let junction = entry("Application Data".into(), &FileAttributes::new().with_directory(true).with_reparse_point(true), 0, FileTime::ZERO);
-        assert!(junction.is_dir() && junction.link);
-        let plain = entry("Documents".into(), &FileAttributes::new().with_directory(true), 0, FileTime::ZERO);
-        assert!(plain.is_dir() && !plain.link);
-        let file = entry("a.txt".into(), &FileAttributes::new().with_archive(true), 3, FileTime::ZERO);
-        assert!(!file.link && file.size == 3);
+    fn only_symbolic_links_and_junctions_are_listed_as_links() {
+        let dir = || FileAttributes::new().with_directory(true);
+        let reparse_dir = || dir().with_reparse_point(true);
+        let listing = vec![
+            dir_entry("Application Data", reparse_dir(), IO_REPARSE_TAG_MOUNT_POINT),
+            dir_entry("link", reparse_dir(), IO_REPARSE_TAG_SYMLINK),
+            dir_entry("file-link", FileAttributes::new().with_reparse_point(true), IO_REPARSE_TAG_SYMLINK),
+            // OneDrive files on demand, a projected folder, a deduplicated file, a tag of a
+            // filter the library does not know
+            dir_entry("OneDrive", reparse_dir(), 0x9000_601A),
+            dir_entry("ProjFS", reparse_dir(), 0x9000_001C),
+            dir_entry("dedup.bin", FileAttributes::new().with_archive(true).with_reparse_point(true), 0x8000_0013),
+            dir_entry("Vendor", reparse_dir(), 0x0000_1234),
+            // not a reparse point: the field is the extended attributes' size
+            dir_entry("Documents", dir(), IO_REPARSE_TAG_MOUNT_POINT),
+            dir_entry("a.txt", FileAttributes::new().with_archive(true), 0),
+        ];
+        // as a server sends it: one buffer of chained entries, read back without a failure
+        let mut buf = io::Cursor::new(Vec::new());
+        binrw::BinWrite::write_le(&smb::ChainedItemList::<DirEntry, { smb::QueryDirectoryInfo::CHAINED_ALIGNMENT }>::from(listing.clone()), &mut buf).unwrap();
+        buf.set_position(0);
+        let back: Vec<DirEntry> = <smb::ChainedItemList<DirEntry, { smb::QueryDirectoryInfo::CHAINED_ALIGNMENT }> as binrw::BinRead>::read_le(&mut buf).unwrap().into();
+        assert_eq!(back, listing);
+        let links: Vec<(&str, bool)> = back.iter().map(|e| (e.name.as_str(), e.entry().link)).collect();
+        assert_eq!(
+            links,
+            [
+                ("Application Data", true),
+                ("link", true),
+                ("file-link", true),
+                ("OneDrive", false),
+                ("ProjFS", false),
+                ("dedup.bin", false),
+                ("Vendor", false),
+                ("Documents", false),
+                ("a.txt", false),
+            ]
+        );
+        let e = back[0].entry();
+        assert!(e.is_dir() && e.size == 0 && e.mtime == 1_700_000_000);
+        let f = back[8].entry();
+        assert!(!f.is_dir() && f.size == 3 && f.mode == 0o644);
+    }
+
+    /// `DirEntry` reads the same bytes as the library's FileFullDirectoryInformation, where
+    /// that one can read them (a documented tag).
+    #[test]
+    fn a_listing_entry_has_the_layout_of_the_full_directory_information() {
+        let junction = dir_entry("Application Data", FileAttributes::new().with_directory(true).with_reparse_point(true), IO_REPARSE_TAG_MOUNT_POINT);
+        let plain = dir_entry("Documents", FileAttributes::new().with_directory(true), 0);
+        let mut buf = io::Cursor::new(Vec::new());
+        binrw::BinWrite::write_le(&smb::ChainedItemList::<DirEntry, { smb::QueryDirectoryInfo::CHAINED_ALIGNMENT }>::from(vec![junction, plain]), &mut buf).unwrap();
+        buf.set_position(0);
+        let theirs: Vec<smb::FileFullDirectoryInformation> = <smb::ChainedItemList<smb::FileFullDirectoryInformation, { smb::QueryDirectoryInfo::CHAINED_ALIGNMENT }> as binrw::BinRead>::read_le(&mut buf).unwrap().into();
+        assert_eq!(theirs[0].file_name.to_string(), "Application Data");
+        assert_eq!(theirs[0].reparse_tag, Some(smb::ReparseTag::MountPoint));
+        assert_eq!((theirs[0].end_of_file, *theirs[0].last_write_time), (3, *filetime(1_700_000_000)));
+        assert_eq!((theirs[1].file_name.to_string().as_str(), theirs[1].ea_size), ("Documents", Some(0)));
     }
 
     #[test]

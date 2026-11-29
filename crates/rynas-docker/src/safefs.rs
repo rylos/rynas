@@ -332,10 +332,32 @@ pub fn mode_at(dir: &File, name: &str) -> Option<u32> {
     (r == 0).then_some(st.st_mode & 0o7777)
 }
 
+/// The target of the symlink `name` of `dir`, as written in the link (not resolved).
+pub fn read_link_at(dir: &File, name: &str) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let c = cstr(name)?;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: valid descriptor, C string and buffer of the given length
+    let n = unsafe { libc::readlinkat(dir.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    buf.truncate(n);
+    Ok(std::ffi::OsString::from_vec(buf).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn a_link_target_is_read_through_the_folder() {
+        let t = tempfile::tempdir().unwrap();
+        symlink("sub/x", t.path().join("l")).unwrap();
+        std::fs::write(t.path().join("f"), "").unwrap();
+        let d = open_start(t.path()).unwrap();
+        assert_eq!(read_link_at(&d, "l").unwrap(), Path::new("sub/x"));
+        assert_eq!(read_link_at(&d, "f").unwrap_err().raw_os_error(), Some(libc::EINVAL));
+    }
 
     #[test]
     fn writes_never_follow_symlinks() {

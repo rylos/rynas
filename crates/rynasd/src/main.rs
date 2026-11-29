@@ -1744,6 +1744,11 @@ fn main() -> std::io::Result<()> {
         if let Some(a) = &pc_agent {
             a.flush();
         }
+        // Syncthing's state.json: a change queued in the last moments (a share locked as the
+        // daemon stops) is written before the runtime, and its queued writer, goes away
+        if let Some(live) = rynasd::syncthing::live::get() {
+            let _ = tokio::task::spawn_blocking(move || live.flush()).await;
+        }
         opened.modules.stop();
         if own_socket {
             let _ = std::fs::remove_file(&args.socket);

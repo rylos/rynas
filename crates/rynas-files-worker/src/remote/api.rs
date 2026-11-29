@@ -333,7 +333,9 @@ fn zip(out: &mut impl Write, fs: &dyn Fs, roots: &[Vec<String>]) -> Result<(), A
     let mut none = |_n: u64| Ok(());
     for root in roots {
         let base = root.len().saturating_sub(1);
-        let Ok(top) = fs.stat(root) else { continue };
+        let Ok(mut top) = fs.stat(root) else { continue };
+        // a link picked itself is followed (as copies do): only the links below it are not
+        top.link = false;
         let mut stack = vec![(root.clone(), top)];
         while let Some((path, e)) = stack.pop() {
             let rel = path[base..].join("/");
@@ -431,5 +433,58 @@ impl transfer::UploadStore for RemoteUpload<'_> {
                 let _ = self.fs.remove(&child(&self.dir, &e.name), false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `J` a junction picked itself; inside it `sub` a folder and `loop` another link.
+    struct Junction {
+        listed: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn dir(name: &str, link: bool) -> Entry {
+        Entry { name: name.into(), kind: 'd', size: 0, mtime: 0, mode: 0, link }
+    }
+
+    impl Fs for Junction {
+        fn list(&self, p: &[String]) -> io::Result<Vec<Entry>> {
+            self.listed.lock().unwrap().push(p.join("/"));
+            Ok(if p == ["J"] { vec![dir("sub", false), dir("loop", true)] } else { Vec::new() })
+        }
+        fn stat(&self, p: &[String]) -> io::Result<Entry> {
+            Ok(dir(p.last().unwrap(), true))
+        }
+        fn reader(&self, _: &[String]) -> io::Result<Box<dyn super::super::Reader>> {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+        fn writer(&self, _: &[String], _: Option<u64>) -> io::Result<Box<dyn super::super::Writer>> {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+        fn mkdir(&self, _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+        fn rename(&self, _: &[String], _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _: &[String], _: bool) -> io::Result<()> {
+            Ok(())
+        }
+        fn space(&self, _: &[String]) -> Option<(u64, u64)> {
+            None
+        }
+        fn set_mtime(&self, _: &[String], _: i64) {}
+    }
+
+    #[test]
+    fn a_link_picked_itself_is_zipped_with_its_items_and_links_below_it_are_not_gone_into() {
+        let fs = Junction { listed: Default::default() };
+        let mut out = Vec::new();
+        zip(&mut out, &fs, &[vec!["J".to_string()]]).unwrap();
+        assert_eq!(*fs.listed.lock().unwrap(), ["J", "J/sub"]);
+        let has = |s: &str| out.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(has("J/sub/") && has("J/loop/"));
     }
 }
