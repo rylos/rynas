@@ -341,9 +341,15 @@ async fn apply(
             let c = ctx.clone();
             tokio::task::spawn_blocking(move || {
                 let log = |l: &str| c.log(l);
-                let rev = cfg.apply_expanded(&owner, &owner, &req.comment, &keys, &log, &|| {
-                    c.is_cancelled()
-                })?;
+                let rev = match cfg.apply_expanded(&owner, &owner, &req.comment, &keys, &log, &|| c.is_cancelled()) {
+                    // checked above, gone since: an apply started at the same moment (a
+                    // second click, a second tab) or a discard took them; nothing failed
+                    Err(ConfigError::NothingPending) => {
+                        log("nothing left to apply: these changes were applied or discarded meanwhile");
+                        return Ok(());
+                    }
+                    r => r?,
+                };
                 log(&format!("revision {rev}"));
                 if let Some(after) = after {
                     let keys = cfg

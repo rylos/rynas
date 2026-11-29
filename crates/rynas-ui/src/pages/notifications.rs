@@ -108,7 +108,7 @@ fn state_pill(n: &Notification) -> Option<AnyView> {
     use rynas_api_types::notify::EventState;
     if n.acked_ms.is_some() {
         Some(ui::status(Tone::Ok, t("nt.acked").to_string()))
-    } else if n.resolved_ms.is_some() || n.state == EventState::Resolved {
+    } else if n.resolved_ms.is_some() {
         Some(ui::status(Tone::Ok, t("nt.resolved").to_string()))
     } else if n.state == EventState::Firing {
         Some(ui::status(Tone::Warn, t("nt.active").to_string()))
@@ -117,8 +117,13 @@ fn state_pill(n: &Notification) -> Option<AnyView> {
     }
 }
 
-fn severity_pill(s: NotifySeverity) -> AnyView {
-    ui::status(severity_tone(s), t(severity_key(s)).to_string())
+/// Severity pill of a notification; the end of a problem ("… succeeded") keeps the
+/// problem's severity for the rules that route it, but shows as resolved, never as an error.
+fn severity_pill(n: &Notification) -> AnyView {
+    if n.state == rynas_api_types::notify::EventState::Resolved {
+        return ui::status(Tone::Ok, t("nt.resolved").to_string());
+    }
+    ui::status(severity_tone(n.severity), t(severity_key(n.severity)).to_string())
 }
 
 /// A select bound to a string signal, for filters (no label row: `aria-label`).
@@ -275,7 +280,7 @@ fn center_row(n: Notification, detail: RwSignal<Option<Notification>>, silence: 
     let (source, raw_source) = source_label(&n.source);
     ui::row_class(
         vec![
-            ui::cell("nt.col.severity", "", view! { {severity_pill(n.severity)} }.into_any()),
+            ui::cell("nt.col.severity", "", view! { {severity_pill(&n)} }.into_any()),
             ui::cell("nt.col.event", "wrap-cell", view! {
                 <div class="cell-main">
                     <button class="link-strong" aria-label=open_label on:click=move |_| detail.set(Some(n2.clone()))>{title}</button>
@@ -371,7 +376,7 @@ fn detail_drawer(n: Notification, close: Callback<()>, silence: RwSignal<Option<
         .flatten()
         .map(|id| crate::pages::backup::restore_requests::restore_requests(Some(id), "status-card"));
     let body = view! {
-        <div class="chips">{severity_pill(n.severity)}{state_pill(&n)}</div>
+        <div class="chips">{severity_pill(&n)}{state_pill(&n)}</div>
         {(!body_text.is_empty()).then(|| view! { <p class=if log { "pre-text log-text" } else { "pre-text" }>{body_text}</p> })}
         {restore}
         {(!actions.is_empty()).then(|| view! { <div class="card-actions">{actions}</div> })}

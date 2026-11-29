@@ -973,6 +973,11 @@ fn main() -> std::io::Result<()> {
         }
         tokio::spawn(engine.clone().run());
         let notifier: Arc<dyn Notifier> = Arc::new(engine.clone());
+        // PC restore requests live in memory: one a restart left waiting is over
+        match engine.firing_with_prefix(rynasd::pc_agent::approval::KEY_PREFIX) {
+            Ok(left) => left.iter().for_each(|n| notifier.emit(rynasd::pc_agent::approval::left_open_resolved(n))),
+            Err(e) => tracing::warn!("notifications: the restore requests left open: {e}"),
+        }
         rynasd::notifications::spawn_task_watch(&ops.tasks, notifier.clone());
         state.notifier = notifier.clone();
         // after an update of rynas: managed files this build renders differently are written

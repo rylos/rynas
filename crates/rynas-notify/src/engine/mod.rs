@@ -1204,6 +1204,18 @@ impl Engine {
         Ok(unacked(&self.conn())?)
     }
 
+    /// The notifications still firing whose key starts with `prefix` (a source whose
+    /// conditions live in memory resolves what a restart of rynasd left open).
+    pub fn firing_with_prefix(&self, prefix: &str) -> Result<Vec<Notification>> {
+        let c = self.conn();
+        let mut st = c.prepare(&format!(
+            "SELECT {} FROM events WHERE id IN \
+             (SELECT event_id FROM keys WHERE firing = 1 AND substr(key, 1, length(?1)) = ?1)",
+            db::EVENT_COLS
+        ))?;
+        Ok(st.query_map([prefix], db::event_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn ack(&self, id: u64, user: &str) -> Result<Notification> {
         let c = self.conn();
         let now = self.now() as i64;

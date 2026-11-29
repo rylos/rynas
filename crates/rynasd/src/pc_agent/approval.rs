@@ -293,6 +293,22 @@ impl Approvals {
         x.keep_until = now + KEEP_ENDED_MS;
         Ok((x.view.clone(), x.source.clone()))
     }
+
+    /// The expiry timer of `id`: a revealed request still pending ends as expired (its
+    /// deadline has passed, so [`Self::end`] would answer 410 and leave it, and its
+    /// notification, open). `None` when it was decided, withdrawn or dropped meanwhile.
+    fn expire(&self, id: &str) -> Option<RestoreRequestView> {
+        let now = now_ms();
+        let mut r = self.lock();
+        let x = r.iter_mut().find(|x| x.id == id)?;
+        // an approval still issuing its code sees the request expired and revokes that code
+        if x.state != RestoreRequestState::Pending || x.code.is_none() {
+            return None;
+        }
+        x.state = RestoreRequestState::Expired;
+        x.keep_until = now + KEEP_ENDED_MS;
+        Some(x.view.clone())
+    }
 }
 
 fn not_found() -> Error {
@@ -386,8 +402,29 @@ fn over_tls(h: &HeaderMap) -> bool {
     h.get(rynas_auth::ipc::CLIENT_TLS_HEADER).is_some_and(|v| v == "1")
 }
 
+/// The key prefix of the requests' notifications.
+pub const KEY_PREFIX: &str = "pcbackup:restore-request:";
+
 fn key_of(id: &str) -> String {
-    format!("pcbackup:restore-request:{id}")
+    format!("{KEY_PREFIX}{id}")
+}
+
+/// The end of a request's notification that a restart of rynasd left firing: the requests
+/// live in memory, so none of them waits any more.
+pub fn left_open_resolved(n: &rynas_api_types::notify::Notification) -> NewEvent {
+    NewEvent {
+        source: n.source.clone(),
+        category: n.category,
+        severity: n.severity,
+        key: Some(n.key.clone()),
+        state: EventState::Resolved,
+        title: n.title.clone(),
+        body: n.body.clone(),
+        code: n.code.clone(),
+        fields: n.fields.clone(),
+        quiet: true,
+        ..Default::default()
+    }
 }
 
 /// The request's notification (English; clients translate it from the code and fields).
@@ -491,7 +528,7 @@ fn timer(svc: &Arc<PcAgent>, id: String, at_ms: u64, unrevealed: bool) {
             svc.approvals.changed.notify_waiters();
             return;
         }
-        if let Ok((v, _)) = svc.approvals.end(&id, RestoreRequestState::Expired) {
+        if let Some(v) = svc.approvals.expire(&id) {
             tracing::info!(target: "rynas::audit", "pc backup: restore request {id} for \"{}\" expired", v.pc);
             ended(&svc, &v, RestoreRequestState::Expired);
         }
@@ -773,6 +810,9 @@ pub async fn cancel_delete(State(st): State<PaState>, h: HeaderMap, UrlPath(id):
         let Some(i) = r.iter().position(|x| x.id == id) else { return Ok(StatusCode::NO_CONTENT) };
         let x = &mut r[i];
         let was = x.state_at(now);
+        // past its deadline but not ended yet (the timer comes a moment late): it ends as
+        // expired here, so that its notification is resolved
+        let late = x.state == RestoreRequestState::Pending && was == RestoreRequestState::Expired;
         let sha = x.code_sha.take();
         let view = x.view.clone();
         let shown = x.code.is_some();
@@ -782,7 +822,7 @@ pub async fn cancel_delete(State(st): State<PaState>, h: HeaderMap, UrlPath(id):
         } else {
             r.remove(i);
         }
-        (if shown { Some(was) } else { None }, sha, view)
+        (if shown { Some((was, late)) } else { None }, sha, view)
     };
     if let Some(sha) = sha {
         svc.edit(|r| {
@@ -792,9 +832,13 @@ pub async fn cancel_delete(State(st): State<PaState>, h: HeaderMap, UrlPath(id):
         tracing::info!(target: "rynas::audit", "pc backup: restore request {id} withdrawn after its approval: its code is revoked");
     }
     match was {
-        Some(RestoreRequestState::Pending) => {
+        Some((RestoreRequestState::Pending, _)) => {
             tracing::info!(target: "rynas::audit", "pc backup: restore request {id} for \"{}\" withdrawn", view.pc);
             ended(&svc, &view, RestoreRequestState::Canceled);
+        }
+        Some((_, true)) => {
+            tracing::info!(target: "rynas::audit", "pc backup: restore request {id} for \"{}\" expired", view.pc);
+            ended(&svc, &view, RestoreRequestState::Expired);
         }
         _ => svc.approvals.changed.notify_waiters(),
     }
@@ -955,6 +999,43 @@ pub async fn deny_post(State(st): State<PaState>, h: HeaderMap, UrlPath(id): Url
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_expiry_timer_ends_a_request_past_its_deadline() {
+        let a = Approvals::default();
+        let now = now_ms();
+        let req = |id: &str, code: Option<&str>| Req {
+            id: id.into(),
+            poll_sha: String::new(),
+            source: "192.168.1.10".into(),
+            commit: String::new(),
+            nonce: String::new(),
+            fp: String::new(),
+            code: code.map(Into::into),
+            view: RestoreRequestView {
+                id: id.into(),
+                expires_ms: now - 1,
+                ..Default::default()
+            },
+            state: RestoreRequestState::Pending,
+            busy: false,
+            wrong: 0,
+            polls: 0,
+            approval: None,
+            code_sha: None,
+            keep_until: now + KEEP_ENDED_MS,
+        };
+        a.lock().extend([req("a1", Some("123456")), req("a2", None)]);
+        // a decision past the deadline is refused (410)…
+        assert!(a.end("a1", RestoreRequestState::Expired).is_err());
+        // …the timer still ends it, once, so that its notification is resolved
+        assert_eq!(a.expire("a1").map(|v| v.id), Some("a1".to_string()));
+        assert_eq!(a.lock().iter().find(|x| x.id == "a1").map(|x| x.state), Some(RestoreRequestState::Expired));
+        assert!(a.expire("a1").is_none());
+        // never revealed: nobody was told, nothing to resolve
+        assert!(a.expire("a2").is_none());
+        assert!(a.expire("nope").is_none());
+    }
 
     fn pc(device: &str, hostname: &str) -> RestorablePc {
         RestorablePc {

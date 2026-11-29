@@ -367,6 +367,20 @@ async fn a_resolution_never_doubles_the_unread_list() {
 }
 
 #[tokio::test]
+async fn firing_by_key_prefix() {
+    let e = env();
+    let f = |key: &str| event::firing(NotifyCategory::Backup, NotifySeverity::Info, "pcbackup", key, "Restore waits");
+    for k in ["pcbackup:restore-request:a1", "pcbackup:restore-request:a2", "pcbackup:other"] {
+        e.engine.ingest(f(k), false).unwrap();
+    }
+    e.engine.ingest(event::resolved(NotifyCategory::Backup, "pcbackup", "pcbackup:restore-request:a2", "Restore over"), false).unwrap();
+    let keys = |p: &str| e.engine.firing_with_prefix(p).unwrap().into_iter().map(|n| n.key).collect::<Vec<_>>();
+    assert_eq!(keys("pcbackup:restore-request:"), ["pcbackup:restore-request:a1"]);
+    // a prefix is literal text, never a pattern
+    assert!(keys("pcbackup:restore-request%").is_empty());
+}
+
+#[tokio::test]
 async fn oneshot_dedup_and_force() {
     let e = env();
     let ev = || {
