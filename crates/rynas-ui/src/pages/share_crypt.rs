@@ -198,7 +198,7 @@ pub fn RecoveryDialog(volume: String, name: String, key: String, on_done: Callba
         // a failed confirmation leaves the key listed as "to save": nothing is lost
         spawn_local(async move {
             let _ = api::post_empty::<()>(&u, None).await;
-            on_done.run(());
+            let _ = on_done.try_run(());
         });
     });
     view! {
@@ -293,8 +293,8 @@ fn ReauthDialog(on_close: Callback<()>, on_done: Callback<()>) -> impl IntoView 
             match r {
                 Ok(()) => {
                     let _ = password.try_set(String::new());
-                    on_close.run(());
-                    on_done.run(());
+                    let _ = on_close.try_run(());
+                    let _ = on_done.try_run(());
                 }
                 Err(e) => {
                     let _ = error.try_set(Some(e.text()));

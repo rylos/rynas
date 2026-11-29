@@ -223,8 +223,12 @@ pub fn SpacePage() -> impl IntoView {
             let r = api::get::<SpaceScanPlan>(&format!("{URL}/plan")).await;
             let _ = scan_busy.try_set(false);
             match r {
-                Ok(p) if p.walks > 0 || p.full_walks > 0 || p.estimate_s >= 600 => scan_ask.set(Some(p)),
-                Ok(_) => start_scan.run(()),
+                Ok(p) if p.walks > 0 || p.full_walks > 0 || p.estimate_s >= 600 => {
+                    let _ = scan_ask.try_set(Some(p));
+                }
+                Ok(_) => {
+                    let _ = start_scan.try_run(());
+                }
                 Err(e) => toast(Tone::Err, e.text()),
             }
         });
@@ -692,12 +696,14 @@ fn BudgetDialog(source: SnapshotSource, on_close: Callback<()>) -> impl IntoView
             match r {
                 Ok(_) => {
                     if crate::config::apply_now(&["space"], error).await {
-                        on_close.run(());
+                        let _ = on_close.try_run(());
                     }
                 }
-                Err(e) => error.set(Some(e.text())),
+                Err(e) => {
+                    let _ = error.try_set(Some(e.text()));
+                }
             }
-            busy.set(false);
+            let _ = busy.try_set(false);
         });
     });
     let foot = move || form::save_bar_with(SaveBar { error: Some(error), ..SaveBar::new(busy, "save", on_close, save) });

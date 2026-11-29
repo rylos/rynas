@@ -71,15 +71,17 @@ impl Pg {
             let _ = self.busy.try_set(false);
             match r {
                 Ok(t) => {
-                    on_ok.run(());
-                    self.run.set(Some((i18n::t(title).to_string(), t.task_id)));
+                    let _ = on_ok.try_run(());
+                    let _ = self.run.try_set(Some((i18n::t(title).to_string(), t.task_id)));
                 }
                 Err(e) => {
                     match err {
                         Some(s) => {
                             let _ = s.try_set(Some(e.text()));
                         }
-                        None => self.err.set(Some((Tone::Err, e.text()))),
+                        None => {
+                            let _ = self.err.try_set(Some((Tone::Err, e.text())));
+                        }
                     }
                     if e.code() == rynas_api_types::error_codes::CONFLICT {
                         self.st.reload();

@@ -1297,10 +1297,16 @@ pub(crate) fn inspect_containers(running: bool) -> Result<Vec<Value>, String> {
         return Ok(Vec::new());
     }
     let t = std::time::Duration::from_secs(10);
-    // the engine and its socket both off: no container runs (and asking would fail)
+    // the engine and its socket both off: asking would fail. No container runs, unless the
+    // engine keeps them across its stop (live-restore): their shims still run then, and what
+    // they hold cannot be known, so the callers refuse (a lock, a rollback) rather than
+    // act on "none"
     if let Ok(o) = rynas_tasks::Cmd::new("systemctl").args(["is-active", "docker.service", "docker.socket"]).timeout(t).output_blocking()
         && docker_off(&o.stdout)
     {
+        if docker_shims_running() {
+            return Err("the Docker engine is stopped while its containers still run: start Docker to check them".into());
+        }
         return Ok(Vec::new());
     }
     let ids = rynas_tasks::Cmd::new("docker")
@@ -1326,6 +1332,24 @@ pub(crate) fn inspect_containers(running: bool) -> Result<Vec<Value>, String> {
         }
     }
     Ok(out)
+}
+
+/// A containerd shim of Docker's containers runs (`containerd-shim-runc-v2 -namespace moby`):
+/// a container lives on without its engine (live-restore).
+fn docker_shims_running() -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+    dir.flatten().any(|e| {
+        let p = e.path();
+        let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+        comm.starts_with("containerd-shim") && moby_shim(&std::fs::read(p.join("cmdline")).unwrap_or_default())
+    })
+}
+
+/// The command line of a containerd shim (NUL-separated) serves Docker's namespace.
+fn moby_shim(cmdline: &[u8]) -> bool {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.windows(2).any(|w| matches!(w[0], b"-namespace" | b"--namespace") && w[1] == b"moby")
+        || args.iter().any(|a| matches!(*a, b"-namespace=moby" | b"--namespace=moby"))
 }
 
 /// `systemctl is-active docker.service docker.socket` output: both units are known and
@@ -2022,6 +2046,16 @@ mod tests {
         // systemd did not answer as expected: ask Docker
         assert!(!docker_off(""));
         assert!(!docker_off("inactive\n"));
+    }
+
+    /// The engine off but Docker's shims still running (live-restore): containers live on,
+    /// so "none" would be a lie; another containerd user's shim is not Docker's.
+    #[test]
+    fn a_docker_shim_means_containers_live_on() {
+        assert!(moby_shim(b"/usr/bin/containerd-shim-runc-v2\0-namespace\0moby\0-id\0abc\0-address\0/run/containerd/containerd.sock\0"));
+        assert!(moby_shim(b"containerd-shim-runc-v2\0--namespace=moby\0-id\0abc\0"));
+        assert!(!moby_shim(b"/usr/bin/containerd-shim-runc-v2\0-namespace\0k8s.io\0-id\0abc\0"));
+        assert!(!moby_shim(b""));
     }
 
     #[test]

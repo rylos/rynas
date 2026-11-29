@@ -202,6 +202,46 @@ impl Route53 {
         Ok(r.body)
     }
 
+    /// The id of the public hosted zone named `apex`. Zones come in name order, then by id:
+    /// a split-horizon setup has a private zone of the same name that may come first, so
+    /// every zone of that name is looked at, page after page while the next one still has it.
+    fn public_zone(&self, apex: &str) -> Result<Option<String>, DnsError> {
+        let mut from: Option<String> = None;
+        loop {
+            let body = {
+                let mut q = vec![("dnsname", apex), ("maxitems", "10")];
+                if let Some(id) = &from {
+                    q.push(("hostedzoneid", id));
+                }
+                self.call("GET", &format!("{API}/hostedzonesbyname"), &q, None)?
+            };
+            for z in tags(&body, "HostedZone") {
+                let name = tag(&z, "Name").map(|n| plain_name(&n)).unwrap_or_default();
+                if name != apex {
+                    // past the zones of that name
+                    return Ok(None);
+                }
+                if tag(&z, "PrivateZone").is_some_and(|p| p == "true") {
+                    continue;
+                }
+                let id = tag(&z, "Id").unwrap_or_default();
+                let id = id.trim_start_matches("/hostedzone/").to_string();
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Err(DnsError::Api(format!("unreadable hosted zone id for {apex}")));
+                }
+                return Ok(Some(id));
+            }
+            let truncated = tag(&body, "IsTruncated").is_some_and(|t| t == "true");
+            let next_name = tag(&body, "NextDNSName").map(|n| plain_name(&n));
+            let next_id = tag(&body, "NextHostedZoneId").map(|i| i.trim_start_matches("/hostedzone/").to_string());
+            match (truncated, next_name, next_id) {
+                // a next page that still starts with this name (and moves on)
+                (true, Some(n), Some(id)) if n == apex && from.as_deref() != Some(id.as_str()) => from = Some(id),
+                _ => return Ok(None),
+            }
+        }
+    }
+
     fn zone_path(zone: &Zone) -> String {
         format!("{API}/hostedzone/{}/rrset", zone.id)
     }
@@ -210,18 +250,8 @@ impl Route53 {
 impl DnsApi for Route53 {
     fn zone(&self, fqdn: &str) -> Result<Zone, DnsError> {
         for apex in zone_candidates(fqdn) {
-            let body = self.call("GET", &format!("{API}/hostedzonesbyname"), &[("dnsname", &apex), ("maxitems", "1")], None)?;
-            for z in tags(&body, "HostedZone") {
-                let name = tag(&z, "Name").map(|n| plain_name(&n)).unwrap_or_default();
-                let private = tag(&z, "PrivateZone").is_some_and(|p| p == "true");
-                if name == apex && !private {
-                    let id = tag(&z, "Id").unwrap_or_default();
-                    let id = id.trim_start_matches("/hostedzone/").to_string();
-                    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                        return Err(DnsError::Api(format!("unreadable hosted zone id for {apex}")));
-                    }
-                    return Ok(Zone { id, name, min_ttl: 60 });
-                }
+            if let Some(id) = self.public_zone(&apex)? {
+                return Ok(Zone { id, name: apex, min_ttl: 60 });
             }
         }
         Err(DnsError::NoZone(fqdn.into()))

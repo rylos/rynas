@@ -202,7 +202,10 @@ fn entry(name: String, attrs: &FileAttributes, size: u64, mtime: FileTime) -> En
         (false, true) => 0o444,
         (false, false) => 0o644,
     };
-    Entry { name, kind: if dir { 'd' } else { 'f' }, size: if dir { 0 } else { size }, mtime: unix(mtime), mode, link: false }
+    // a reparse point (a junction, a symbolic link, a mount point) is listed as what it leads
+    // to and marked: copies, zip downloads and usage never go into it (a junction to an
+    // ancestor, like a profile's `Application Data`, would be walked without end)
+    Entry { name, kind: if dir { 'd' } else { 'f' }, size: if dir { 0 } else { size }, mtime: unix(mtime), mode, link: attrs.reparse_point() }
 }
 
 fn unix(t: FileTime) -> i64 {
@@ -933,6 +936,16 @@ mod tests {
     fn converts_times() {
         assert_eq!(unix(filetime(1_700_000_000)), 1_700_000_000);
         assert_eq!(unix(FileTime::ZERO), 0);
+    }
+
+    #[test]
+    fn a_junction_is_listed_as_a_link() {
+        let junction = entry("Application Data".into(), &FileAttributes::new().with_directory(true).with_reparse_point(true), 0, FileTime::ZERO);
+        assert!(junction.is_dir() && junction.link);
+        let plain = entry("Documents".into(), &FileAttributes::new().with_directory(true), 0, FileTime::ZERO);
+        assert!(plain.is_dir() && !plain.link);
+        let file = entry("a.txt".into(), &FileAttributes::new().with_archive(true), 3, FileTime::ZERO);
+        assert!(!file.link && file.size == 3);
     }
 
     #[test]

@@ -345,6 +345,13 @@ pub struct KernelPolicyState {
     pub pending: Option<KernelPolicy>,
 }
 
+/// A link from a remote feed that may be shown as one: an `https://` or `http://` address
+/// without spaces or control characters (never `javascript:`, `data:` or the like).
+pub fn web_link(url: &str) -> bool {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
 /// One kernel of a kernel feed ([`KernelFeed`], format 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FeedKernel {

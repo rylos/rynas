@@ -120,11 +120,6 @@ pub fn share_path(p: &str) -> Result<(), String> {
     if p.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
         return Err(format!("{p:?} has characters that are not allowed"));
     }
-    // Samba reads `%U`, `%S`, … in a share's path as variables, with no way to write a
-    // literal '%': the share would open another folder
-    if p.contains('%') {
-        return Err(format!("{p:?}: '%' cannot be used in the folder of a share (rename the folder)"));
-    }
     if p.len() > 1 && p.ends_with('/') {
         return Err(format!("{p:?}: remove the trailing '/'"));
     }
@@ -154,6 +149,17 @@ pub fn share_path(p: &str) -> Result<(), String> {
         } else {
             format!("{p} is inside {RYNAS_DIR}, which cannot be shared (use a folder in the system volume, {sys})")
         });
+    }
+    Ok(())
+}
+
+/// The folder of a new share, or of a share moved to another folder, on top of
+/// [`share_path`]: Samba reads `%U`, `%S`, … in a share's path as variables, with no way to
+/// write a literal '%', so the share would open another folder. Only new input is refused
+/// (`Applier::validate_change`): a share saved before keeps its folder.
+pub fn new_share_path(p: &str) -> Result<(), String> {
+    if p.contains('%') {
+        return Err(format!("{p:?}: '%' cannot be used in the folder of a share (rename the folder)"));
     }
     Ok(())
 }
@@ -306,8 +312,11 @@ mod tests {
     fn paths() {
         assert!(share_path("/srv/vol1/photos").is_ok());
         assert!(share_path("/home/alice/shared").is_ok());
-        assert!(share_path("/srv/vol1/100%").is_err());
-        assert!(share_path("/srv/vol1/%U").is_err());
+        // '%' is a rule for new input only: a saved share keeps its folder
+        assert!(share_path("/srv/vol1/100%").is_ok());
+        assert!(new_share_path("/srv/vol1/100%").is_err());
+        assert!(new_share_path("/srv/vol1/%U").is_err());
+        assert!(new_share_path("/srv/vol1/photos").is_ok());
         for bad in [
             "srv/x",
             "/",

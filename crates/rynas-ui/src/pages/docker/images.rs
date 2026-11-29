@@ -70,7 +70,8 @@ fn prune_dialog(images: Remote<Vec<ImageSummary>>, close: Callback<()>) -> AnyVi
             let _ = busy.try_set(false);
             done_toast(r);
             images.reload();
-            close.run(());
+            // the page may have been left during a long removal: its callback is gone then
+            let _ = close.try_run(());
         });
     };
     let body = move || match plan.get() {

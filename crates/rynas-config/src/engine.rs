@@ -464,6 +464,9 @@ impl Config {
             None => None,
         };
         let current = self.current(key)?;
+        if let Some(v) = &value {
+            a.validate_change(current.as_ref(), v).map_err(ConfigError::Invalid)?;
+        }
         let db = self.db();
         let base: Option<Option<String>> = db
             .query_row(
@@ -835,6 +838,9 @@ impl Config {
             None => None,
         };
         let old = self.current(key)?;
+        if let Some(v) = &new {
+            applier.validate_change(old.as_ref(), v).map_err(ConfigError::Invalid)?;
+        }
         let steps = vec![Step {
             key: key.to_string(),
             applier,

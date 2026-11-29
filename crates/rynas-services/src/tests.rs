@@ -936,6 +936,47 @@ fn deleted_shares_are_recorded_or_removed_with_their_folder() {
     assert!(!c.iter().any(|x| x.contains("rm -rf") || x.contains("subvolume delete")), "{c:?}");
 }
 
+/// A share saved before '%' was refused keeps its folder, and the rest of the document can
+/// still change; a new share, or a share moved, into such a folder is refused.
+#[test]
+fn a_saved_share_with_percent_keeps_its_folder() {
+    use rynas_config::Applier;
+    let d = SharesDomain::new(Arc::new(MemoryShares::new()), Arc::new(MemoryAccounts::new()));
+    let mut old = shares_doc();
+    old.shares[1].path = "/srv/vol1/100%".into();
+    let old_v = serde_json::to_value(&old).unwrap();
+    let mut edited = old.clone();
+    edited.shares[0].description = "changed".into();
+    edited.smb.workgroup = "OFFICE".into();
+    edited.shares[1].name = "renamed".into();
+    assert!(d.validate_change(Some(&old_v), &serde_json::to_value(&edited).unwrap()).is_ok());
+    let mut moved = old.clone();
+    moved.shares[1].path = "/srv/vol1/%U".into();
+    let e = d.validate_change(Some(&old_v), &serde_json::to_value(&moved).unwrap()).unwrap_err();
+    assert!(e.to_string().contains("'%'"), "{e}");
+    assert!(d.validate_change(None, &old_v).is_err());
+}
+
+/// A trailing backslash would join the next smb.conf line to the comment or the server
+/// string: it is dropped, never a reason to refuse a document saved with it.
+#[test]
+fn a_trailing_backslash_is_dropped() {
+    let e = env();
+    let mut d = shares_doc();
+    d.shares[0].description = "archive \\\\".into();
+    d.smb.server_string = "nas\\".into();
+    stage(&e, SHARES_KEY, &d).unwrap();
+    let staged: SharesConfig =
+        serde_json::from_value(e.cfg.pending_value("admin", SHARES_KEY).unwrap().unwrap().unwrap()).unwrap();
+    assert_eq!(staged.shares[0].description, "archive");
+    assert_eq!(staged.smb.server_string, "nas");
+    // a value saved before is written without it too
+    let lines = crate::smb::share_lines(&d.shares[0], false);
+    assert!(lines.iter().any(|(k, v)| k == "comment" && v == "archive"), "{lines:?}");
+    let g = crate::smb::global_lines(&d.smb, "nas");
+    assert!(g.iter().any(|(k, v)| k == "server string" && v == "nas"), "{g:?}");
+}
+
 #[test]
 fn validation_errors() {
     let e = env();
@@ -955,13 +996,11 @@ fn validation_errors() {
     let mut d = shares_doc();
     d.shares[0].path = "/etc".into();
     assert!(bad(d).contains("cannot be shared"));
-    // a trailing backslash would join the next smb.conf line to the comment
+    // a new share in a folder with '%' (Samba would read `%U` & co. as variables)
+    e.host.add_dir("/srv/vol1/100%", None);
     let mut d = shares_doc();
-    d.shares[0].description = "archive\\".into();
-    assert!(bad(d).contains("backslash"));
-    let mut d = shares_doc();
-    d.smb.server_string = "nas\\".into();
-    assert!(bad(d).contains("backslash"));
+    d.shares[1].path = "/srv/vol1/100%".into();
+    assert!(bad(d).contains("'%'"));
     // the snapshot folder's mount unit names the directory, also without previous versions
     let mut d = shares_doc();
     d.shares[1].show_snapshots = true;

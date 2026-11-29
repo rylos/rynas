@@ -185,6 +185,14 @@ pub trait Applier: Send + Sync {
     /// field of the value it is about when it can ([`Invalid::at`]).
     fn validate(&self, value: Value) -> Result<Value, Invalid>;
 
+    /// Checks a [validated](Applier::validate) value against the one in force (`old`: the
+    /// applied value, or the imported one), when it is staged or applied: rules for new
+    /// input only. A value already saved under an earlier, looser rule keeps working, and
+    /// the rest of the document can still change around it. Default: no such rule.
+    fn validate_change(&self, _old: Option<&Value>, _new: &Value) -> Result<(), Invalid> {
+        Ok(())
+    }
+
     /// Files for `value`.
     fn render(&self, value: &Value, ctx: &ApplyCtx) -> Result<Vec<ManagedFile>, String>;
 

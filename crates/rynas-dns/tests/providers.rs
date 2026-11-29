@@ -799,6 +799,39 @@ fn route53_records() {
     }
 }
 
+/// Split horizon: private zones of the same name come before the public one (by id), more
+/// than one page of them; the public zone is still found, and a name with only private zones
+/// has none.
+#[test]
+fn route53_finds_the_public_zone_behind_private_ones() {
+    let fake = Fake::start(Box::new(|r: &Req, _st: &mut State| {
+        let mut zones: Vec<(String, String, bool)> = (0..11).map(|i| ("split.net.".to_string(), format!("ZA{i:02}"), true)).collect();
+        zones.push(("split.net.".into(), "ZB1".into(), false));
+        zones.push(("tight.org.".into(), "ZC1".into(), true));
+        zones.push(("zz.org.".into(), "ZD1".into(), false));
+        let q = query_of(&r.path);
+        let name = format!("{}.", q.get("dnsname").cloned().unwrap_or_default());
+        let from = q.get("hostedzoneid").cloned().unwrap_or_default();
+        let max: usize = q.get("maxitems").and_then(|m| m.parse().ok()).unwrap_or(100);
+        let rest: Vec<_> = zones.iter().filter(|(n, id, _)| (n.as_str(), id.as_str()) >= (name.as_str(), from.as_str())).collect();
+        let page: String = rest
+            .iter()
+            .take(max)
+            .map(|(n, id, p)| format!("<HostedZone><Id>/hostedzone/{id}</Id><Name>{n}</Name><Config><PrivateZone>{p}</PrivateZone></Config></HostedZone>"))
+            .collect();
+        let more = match rest.get(max) {
+            Some((n, id, _)) => format!("<IsTruncated>true</IsTruncated><NextDNSName>{n}</NextDNSName><NextHostedZoneId>{id}</NextHostedZoneId>"),
+            None => "<IsTruncated>false</IsTruncated>".into(),
+        };
+        (200, format!("<ListHostedZonesByNameResponse><HostedZones>{page}</HostedZones>{more}</ListHostedZonesByNameResponse>"))
+    }));
+    let api = fake.api(DnsProvider::Route53, &[("access_key_id", "AKIDTEST"), ("secret_access_key", "s3cret/key")]);
+    let z = api.zone("home.split.net").unwrap();
+    assert_eq!((z.id.as_str(), z.name.as_str()), ("ZB1", "split.net"));
+    assert!(fake.reqs.lock().unwrap().iter().any(|r| r.path.contains("hostedzoneid=ZA10")), "the second page was asked");
+    assert!(matches!(api.zone("home.tight.org"), Err(DnsError::NoZone(_))));
+}
+
 #[test]
 fn dyndns2_updates() {
     let fake = Fake::start(Box::new(|r: &Req, _st: &mut State| {

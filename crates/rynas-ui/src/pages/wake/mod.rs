@@ -394,22 +394,35 @@ pub(crate) fn sleep_menu(w: Wol, id: String) -> AnyView {
     // would clip it; it closes when the page scrolls or resizes (it would float away)
     let pos = RwSignal::new(String::new());
     let listeners: StoredValue<Vec<WindowListenerHandle>, LocalStorage> = StoredValue::new_local(Vec::new());
+    // on a desktop `.main` scrolls, not the window, and an element's scroll event does not
+    // bubble: the scroll listener sits on the window in the capture phase, so any scrolling
+    // area (the page, a table sideways) closes the menu
+    let on_scroll: StoredValue<Option<wasm_bindgen::closure::Closure<dyn FnMut()>>, LocalStorage> = StoredValue::new_local(None);
     let drop_listeners = move || {
         if let Some(v) = listeners.try_update_value(std::mem::take) {
             for h in v {
                 h.remove();
             }
         }
+        if let Some(Some(cb)) = on_scroll.try_update_value(Option::take) {
+            use wasm_bindgen::JsCast;
+            let _ = window().remove_event_listener_with_callback_and_bool("scroll", cb.as_ref().unchecked_ref(), true);
+        }
     };
     Effect::new(move |_| {
         if open.get() {
-            let a = window_event_listener(leptos::ev::scroll, move |_| {
+            use wasm_bindgen::JsCast;
+            // opened again while open: the earlier listeners go first
+            drop_listeners();
+            let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
                 let _ = open.try_set(false);
             });
+            let _ = window().add_event_listener_with_callback_and_bool("scroll", cb.as_ref().unchecked_ref(), true);
+            on_scroll.set_value(Some(cb));
             let b = window_event_listener(leptos::ev::resize, move |_| {
                 let _ = open.try_set(false);
             });
-            listeners.update_value(|v| v.extend([a, b]));
+            listeners.update_value(|v| v.push(b));
         } else {
             drop_listeners();
         }
