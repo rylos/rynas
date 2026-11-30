@@ -8,7 +8,9 @@
 //! - **Events**: one fanotify group reporting the folder's handle and the entry's name
 //!   (`FAN_REPORT_DFID_NAME`; else `FAN_REPORT_FID`: the folder only), with a filesystem mark on
 //!   the filesystem of every library's folder (personal: the user's real `Photos`, not the
-//!   plugin's read-only mount; shared: the share's folder). Creations, deletions, moves and
+//!   plugin's read-only mount; shared: the share's folder; a btrfs subvolume, which the kernel
+//!   refuses with `EXDEV`, through a detached mount of the filesystem's top level, closed once
+//!   the mark is placed: [`btrfs_top`]). Creations, deletions, moves and
 //!   files closed after writing. The kernel queues them: while nothing changes rynasd does no
 //!   I/O at all (no polling, no timer).
 //! - **Paths**: a folder's handle is opened through a descriptor of a library on the same
@@ -306,6 +308,60 @@ fn is_dir(fd: RawFd) -> bool {
     unsafe { libc::fstat(fd, st.as_mut_ptr()) == 0 && st.assume_init().st_mode & libc::S_IFMT == libc::S_IFDIR }
 }
 
+/// The block device a descriptor's filesystem was mounted from (`/proc/self/fdinfo` gives its
+/// mount, `/proc/self/mountinfo` that mount's source).
+fn mount_source(fd: RawFd) -> Option<String> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:"))?.trim().to_string();
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mountinfo_source(&mounts, &id)
+}
+
+/// The source of mount `id` in a `mountinfo` text (the field after the ` - ` separator and the
+/// type), a `/dev/...` path only.
+fn mountinfo_source(mounts: &str, id: &str) -> Option<String> {
+    let line = mounts.lines().find(|l| l.split(' ').next() == Some(id))?;
+    let (_, tail) = line.split_once(" - ")?;
+    let src = tail.split(' ').nth(1)?;
+    src.starts_with("/dev/").then(|| src.replace("\\040", " "))
+}
+
+/// A detached, read-only mount of the btrfs top level (subvolume 5) of the filesystem behind
+/// `fd`: it is in no mount table and the descriptor is closed once the mark is placed (a
+/// filesystem mark lives on the superblock, which the mount only reaches). The kernel refuses
+/// a filesystem mark through a subvolume whose id differs from the superblock's (`EXDEV`); the
+/// top level carries the superblock's own id, and events still report the subvolume's.
+fn btrfs_top(fd: RawFd) -> std::io::Result<OwnedFd> {
+    const FSOPEN_CLOEXEC: libc::c_uint = 1;
+    const FSCONFIG_SET_STRING: libc::c_uint = 1;
+    const FSCONFIG_CMD_CREATE: libc::c_uint = 6;
+    const FSMOUNT_CLOEXEC: libc::c_uint = 1;
+    const MOUNT_ATTR: libc::c_uint = 0x1 | 0x2 | 0x4 | 0x8; // read-only, nosuid, nodev, noexec
+    let src = mount_source(fd).ok_or_else(|| std::io::Error::other("its block device is unknown"))?;
+    let src = CString::new(src).map_err(std::io::Error::other)?;
+    // SAFETY: plain system calls with NUL-terminated strings; every descriptor is owned at once
+    unsafe {
+        let fs = libc::syscall(libc::SYS_fsopen, c"btrfs".as_ptr(), FSOPEN_CLOEXEC);
+        if fs < 0 {
+            return Err(os_err());
+        }
+        let fs = OwnedFd::from_raw_fd(fs as RawFd);
+        for (k, v) in [(c"source", src.as_c_str()), (c"subvolid", c"5")] {
+            if libc::syscall(libc::SYS_fsconfig, fs.as_raw_fd(), FSCONFIG_SET_STRING, k.as_ptr(), v.as_ptr(), 0) < 0 {
+                return Err(os_err());
+            }
+        }
+        if libc::syscall(libc::SYS_fsconfig, fs.as_raw_fd(), FSCONFIG_CMD_CREATE, std::ptr::null::<libc::c_char>(), std::ptr::null::<libc::c_void>(), 0) < 0 {
+            return Err(os_err());
+        }
+        let m = libc::syscall(libc::SYS_fsmount, fs.as_raw_fd(), FSMOUNT_CLOEXEC, MOUNT_ATTR);
+        if m < 0 {
+            return Err(os_err());
+        }
+        Ok(OwnedFd::from_raw_fd(m as RawFd))
+    }
+}
+
 /// Opens a handle (`struct file_handle` bytes) through `mount` (`O_PATH`).
 fn open_handle(mount: RawFd, handle: &[u8]) -> std::io::Result<OwnedFd> {
     // aligned for the struct's ints
@@ -424,7 +480,12 @@ impl Watch {
             let fan = fan.get_ref().as_raw_fd();
             let _ = mark(fan, libc::FAN_MARK_FLUSH | libc::FAN_MARK_FILESYSTEM, 0, None);
             for s in &mut srcs {
-                match mark(fan, libc::FAN_MARK_ADD | libc::FAN_MARK_FILESYSTEM, MASK, Some(s.fd.as_raw_fd())) {
+                let mut r = mark(fan, libc::FAN_MARK_ADD | libc::FAN_MARK_FILESYSTEM, MASK, Some(s.fd.as_raw_fd()));
+                if s.btrfs && r.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EXDEV)) {
+                    // a subvolume: the mark through the filesystem's top level
+                    r = btrfs_top(s.fd.as_raw_fd()).and_then(|top| mark(fan, libc::FAN_MARK_ADD | libc::FAN_MARK_FILESYSTEM, MASK, Some(top.as_raw_fd())));
+                }
+                match r {
                     Ok(()) => s.watched = true,
                     Err(e) => failures.push(format!("{} ({}): {}", s.key, s.path, mark_error(&e))),
                 }
@@ -575,7 +636,9 @@ fn handle(inner: &Inner, events: &[RawEvent]) -> bool {
         ckey.extend_from_slice(&d.fsid[1].to_ne_bytes());
         ckey.extend_from_slice(&d.handle);
         let dir = match st.cache.get(&ckey) {
-            Some(p) => Some(p.clone()),
+            // "": a folder that could not be opened or named (another subvolume of a marked
+            // filesystem, say): not tried again for each of its events
+            Some(p) => (!p.is_empty()).then(|| p.clone()),
             None => {
                 let found = cands.iter().find_map(|&i| {
                     let fd = open_handle(st.sources[i].fd.as_raw_fd(), &d.handle).ok()?;
@@ -583,12 +646,10 @@ fn handle(inner: &Inner, events: &[RawEvent]) -> bool {
                     // folders only (`FAN_REPORT_FID` names the file of a write)
                     Some(if is_dir(fd.as_raw_fd()) { p } else { Path::new(&p).parent()?.to_string_lossy().into_owned() })
                 });
-                if let Some(p) = &found {
-                    if st.cache.len() >= CACHE_MAX {
-                        st.cache.clear();
-                    }
-                    st.cache.insert(ckey, p.clone());
+                if st.cache.len() >= CACHE_MAX {
+                    st.cache.clear();
                 }
+                st.cache.insert(ckey, found.clone().unwrap_or_default());
                 found
             }
         };
@@ -763,6 +824,17 @@ mod tests {
         ev.extend_from_slice(&42i32.to_ne_bytes());
         ev.extend_from_slice(&info);
         ev
+    }
+
+    #[test]
+    fn the_block_device_of_a_mount() {
+        let mi = "29 1 0:26 /@rootfs / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,ssd,subvol=/@rootfs\n\
+                  71 29 0:46 / /volume1 rw,noatime shared:40 - btrfs /dev/md127 rw,compress=zstd:1\n\
+                  80 29 0:50 / /mnt/x rw - fuse.sshfs host:/a rw\n";
+        assert_eq!(mountinfo_source(mi, "29").as_deref(), Some("/dev/nvme0n1p2"));
+        assert_eq!(mountinfo_source(mi, "71").as_deref(), Some("/dev/md127"));
+        assert_eq!(mountinfo_source(mi, "80"), None);
+        assert_eq!(mountinfo_source(mi, "7"), None);
     }
 
     #[test]

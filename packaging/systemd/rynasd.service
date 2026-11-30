@@ -121,6 +121,10 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# the Photos libraries' change recorder: fanotify filesystem marks, folder handles opened
+# back to names (in @privileged, which stays out); fsopen/fsconfig/fsmount for a detached
+# mount of a btrfs top level, which carries the mark of a subvolume's filesystem
+SystemCallFilter=fanotify_init fanotify_mark open_by_handle_at fsopen fsconfig fsmount
 SystemCallErrorNumber=EPERM
 # AF_INET/AF_INET6 for PAM/NSS modules talking to LDAP, sssd or Kerberos over the network,
 # and for the notification channels (SMTP, ntfy, Telegram, Gotify, webhooks)
