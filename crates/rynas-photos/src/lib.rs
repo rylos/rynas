@@ -8,6 +8,7 @@
 pub mod activation;
 pub mod db;
 pub mod fsafe;
+pub mod heif;
 pub mod meta;
 pub mod scan;
 pub mod server;

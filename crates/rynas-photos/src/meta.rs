@@ -202,20 +202,35 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
     let ext = crate::scan::ext(name).unwrap_or_default();
     let mut m = Meta { mime: mime(&ext), ..Default::default() };
     let mut taken: Option<(i64, Option<i32>, &'static str)> = None;
+    // a HEIF whose metadata the library cannot reach (written after the image data) is read
+    // again through its `meta` box (crate::heif)
+    let heif = matches!(ext.as_str(), "heic" | "heif" | "hif" | "avif");
+    let spare = if heif { file.try_clone().ok() } else { None };
+    let mut found = false;
     if let Ok(ms) = MediaSource::seekable(file) {
         let mut parser = MediaParser::new();
         match ms.kind() {
             MediaKind::Image => {
                 if let Ok(iter) = parser.parse_exif(ms) {
                     taken = exif(&nom_exif::Exif::from(iter), &mut m);
+                    found = true;
                 }
             }
             MediaKind::Track => {
                 if let Ok(t) = parser.parse_track(ms) {
                     taken = track(&t, &mut m);
+                    found = true;
                 }
             }
         }
+    }
+    if !found
+        && let Some(mut f) = spare
+        && let Some(tiff) = crate::heif::exif_tiff(&mut f)
+        && let Ok(ms) = MediaSource::seekable(std::io::Cursor::new(tiff))
+        && let Ok(iter) = MediaParser::new().parse_exif(ms)
+    {
+        taken = exif(&nom_exif::Exif::from(iter), &mut m);
     }
     let taken = taken
         .or_else(|| name_date(name, mtime, now_s()))
@@ -420,5 +435,20 @@ pub(crate) mod tests {
         assert_eq!((m.taken_at_utc, m.taken_tz, m.taken_src), (at(2023, 1, 2, 3, 4, 5), None, "name"));
         let m = read(File::open(&p).unwrap(), "IMG_1.jpg", 1_700_000_000);
         assert_eq!((m.taken_at_utc, m.taken_src), (1_700_000_000, "mtime"));
+    }
+
+    /// A phone's HEIC with its metadata after the image data: read through the `meta` box.
+    #[test]
+    fn reads_heic_with_meta_at_the_end() {
+        let jpeg = jpeg_with_exif("samsung", "Galaxy S25", "2026:11:26 15:35:12", "+01:00");
+        // the TIFF bytes of the JPEG's APP1: after SOI, the marker, the length and "Exif\0\0"
+        let app1 = u16::from_be_bytes([jpeg[4], jpeg[5]]) as usize;
+        let tiff = &jpeg[12..4 + app1];
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("20261126_153513.heic");
+        std::fs::write(&p, crate::heif::tests::heic_with_tiff(tiff)).unwrap();
+        let m = read(File::open(&p).unwrap(), "20261126_153513.heic", 5);
+        assert_eq!((m.camera_make.as_deref(), m.camera_model.as_deref()), (Some("samsung"), Some("Galaxy S25")));
+        assert_eq!((m.taken_at_utc, m.taken_tz, m.taken_src), (at(2026, 11, 26, 14, 35, 12), Some(60), "exif"));
     }
 }

@@ -95,6 +95,13 @@ const MIGRATIONS: &[&str] = &[
     DELETE FROM job WHERE rowid NOT IN (SELECT MIN(rowid) FROM job GROUP BY asset_id, kind);
     CREATE UNIQUE INDEX job_asset ON job (asset_id, kind);
     CREATE INDEX job_next ON job (state, kind, id);",
+    // 3: HEIF files whose metadata sits after the image data are read through their `meta` box
+    // now (crate::heif): read again the ones that got no camera date
+    "INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset
+        WHERE (taken_src IS NULL OR taken_src != 'exif')
+          AND (lower(rel_path) LIKE '%.heic' OR lower(rel_path) LIKE '%.heif' OR lower(rel_path) LIKE '%.hif' OR lower(rel_path) LIKE '%.avif')
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.
