@@ -26,7 +26,24 @@ struct Args {
 }
 
 fn main() -> std::process::ExitCode {
-    tracing_subscriber::fmt().with_target(false).without_time().init();
+    // the plugin's own lines from INFO; libraries only from WARN (the metadata reader logs
+    // every tag it walks at INFO: a line per tag per photo)
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let filter = Targets::new()
+        .with_target("rynas_photos", LevelFilter::INFO)
+        .with_target("rynas_photosd", LevelFilter::INFO)
+        .with_default(LevelFilter::WARN);
+    use std::io::IsTerminal;
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .without_time()
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .finish()
+        .with(filter)
+        .init();
     match run(Args::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
