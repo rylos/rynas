@@ -1038,6 +1038,8 @@ fn main() -> std::io::Result<()> {
             if keys.iter().any(|k| k == rynas_services::USERS_KEY) {
                 rynasd::devices::users_changed();
             }
+            // the photo libraries' readers, writers and folders follow users and shares
+            rynasd::photos_plugin::config_changed(keys);
         }));
         let ops = Arc::new(ops);
         state.services = Some(Arc::new(Services {

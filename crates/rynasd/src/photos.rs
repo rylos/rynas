@@ -892,7 +892,7 @@ pub fn uploaded(user: &str, dir: &str) {
     if dir != APP_DIR && !dir.starts_with(&format!("{APP_DIR}/")) {
         return;
     }
-    crate::photos_plugin::uploaded();
+    crate::photos_plugin::uploaded(user, dir);
     if let Some(p) = PHOTOS.get() {
         p.queue.lock().unwrap().poke(user, Instant::now());
         p.queued.notify_one();

@@ -14,11 +14,24 @@
 //!   keep it) and a read ACL on the tree (walked once per start per share). Readers and writers
 //!   are the NAS users whose effective permission on the share is RO or RW.
 //! - **Sync**: one at a time; a request during a sync queues one more. Triggers: rynasd's start,
-//!   the administrators' routes, an upload into a user's `Photos` (at most once a minute).
-//!   No polling. After writing the file rynasd pokes the plugin's socket (systemd starts it).
+//!   the plugin installed or removed (an inotify watch on the plugins' folders, [`follow_install`]),
+//!   an applied change of the users and groups or of the shares ([`config_changed`]), the
+//!   administrators' routes, an upload into a user's `Photos` (at most once a minute). No
+//!   polling. After writing the file rynasd pokes the plugin's socket (systemd starts it).
+//!   Users and groups from a directory service change without an apply: the next sync sees
+//!   them.
+//! - **Changes**: each sync hands the libraries' folders to the recorder
+//!   ([`crate::photos_watch`]), which tells the plugin which folders changed; the first sync
+//!   after rynasd's start also queues a walk of every library once its disks are awake.
+//! - **Removed**: a sync that finds the plugin gone stops the recorder, unmounts the personal
+//!   libraries and removes the libraries file. The share entries and read ACLs of the plugin's
+//!   group stay: the group stays with the package removed (system ids are not reused), nobody
+//!   is in it, and taking them back would walk every share's tree again; a new install finds
+//!   them in place.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -216,14 +229,21 @@ pub fn write_libraries(path: &Path, libraries: Vec<LibrarySpec>) -> Result<u64, 
 /// Tells the plugin the file changed: `POST INTERNAL_SYNC` on its socket (only when the socket
 /// exists). Returns the answer's status (`None`: no socket).
 pub fn poke(socket: &Path) -> Result<Option<u16>, String> {
+    post_json(socket, INTERNAL_SYNC, b"")
+}
+
+/// `POST <path>` with a JSON `body` on the plugin's socket (only when the socket exists; systemd
+/// starts the daemon). Returns the answer's status (`None`: no socket).
+pub fn post_json(socket: &Path, path: &str, body: &[u8]) -> Result<Option<u16>, String> {
     if !socket.exists() {
         return Ok(None);
     }
     let mut s = std::os::unix::net::UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     s.set_read_timeout(Some(POKE_TIMEOUT)).map_err(|e| e.to_string())?;
     s.set_write_timeout(Some(POKE_TIMEOUT)).map_err(|e| e.to_string())?;
-    let req = format!("POST {INTERNAL_SYNC} HTTP/1.1\r\nHost: rynasd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    let req = format!("POST {path} HTTP/1.1\r\nHost: rynasd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(body).map_err(|e| e.to_string())?;
     let mut head = Vec::new();
     let mut buf = [0u8; 512];
     while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 4096 {
@@ -270,6 +290,12 @@ pub struct Plugin {
     upload: Mutex<UploadGate>,
     /// The libraries of the last sync.
     last: Mutex<Option<Vec<LibrarySpec>>>,
+    /// The change recorder.
+    watch: crate::photos_watch::Watch,
+    /// The catch-up walk after rynasd's start is queued.
+    caught_up: std::sync::atomic::AtomicBool,
+    /// For the triggers that come from blocking threads ([`config_changed`]).
+    rt: tokio::runtime::Handle,
 }
 
 /// What a sync reads before it changes anything (off the runtime thread).
@@ -284,22 +310,198 @@ struct Facts {
     warnings: Vec<String>,
 }
 
+/// Where a library's own folder is, for the change recorder.
+enum WatchAt {
+    /// The user's real `Photos` (not the plugin's read-only mount of it).
+    Personal(NasUser),
+    /// The share's real folder.
+    Shared(PathBuf),
+}
+
+/// A line for the log and the task's log.
+fn tell(ctx: Option<&TaskCtx>, m: &str) {
+    tracing::info!("photos plugin: {m}");
+    if let Some(c) = ctx {
+        c.log(m);
+    }
+}
+
+/// The plugins' folders whose entries tell an install or a removal, with the names that
+/// matter in each (`None`: any): `<share>/plugins` and its parent, the plugin's own folder
+/// (its manifest), `<run>/plugins` and its parent (the plugin's socket, made by the package's
+/// last step once its system user exists).
+pub fn install_dirs(p: &Paths) -> Vec<(PathBuf, Option<&'static str>)> {
+    let plugin_dir = p.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+    let share = plugin_dir.parent().map(Path::to_path_buf).unwrap_or_default();
+    let run = p.socket.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut out = vec![(plugin_dir, Some("manifest.toml")), (share.clone(), Some("photos")), (run.clone(), Some("photos.sock"))];
+    for d in [share, run] {
+        if let Some(parent) = d.parent() {
+            out.push((parent.to_path_buf(), Some("plugins")));
+        }
+    }
+    out
+}
+
+/// Follows the plugin's install and removal: an inotify watch on [`install_dirs`] (folders of
+/// the system disk and of `/run`: no data disk is touched); after an event that matters and two
+/// quiet seconds, a sync (which sets the plugin up, or tears it down when it is gone).
+async fn follow_install(p: Arc<Plugin>) {
+    use tokio::io::unix::AsyncFd;
+    // SAFETY: plain system call; the descriptor is owned below
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        tracing::warn!("photos plugin: inotify: {}: an install or a removal is seen at rynasd's next start", std::io::Error::last_os_error());
+        return;
+    }
+    // SAFETY: a fresh descriptor nobody else owns
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // SAFETY: the `OwnedFd` keeps its descriptor open, unchanged, until the `AsyncFd` drops it
+    let fd = match unsafe { AsyncFd::register(fd) } {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!("photos plugin: inotify: {e}");
+            return;
+        }
+    };
+    let dirs = install_dirs(&p.paths);
+    let raw = std::os::fd::AsRawFd::as_raw_fd(fd.get_ref());
+    let mut wds: std::collections::HashMap<i32, Option<&'static str>> = std::collections::HashMap::new();
+    let add = |wds: &mut std::collections::HashMap<i32, Option<&'static str>>| {
+        for (d, name) in &dirs {
+            let Ok(c) = std::ffi::CString::new(d.as_os_str().as_encoded_bytes()) else { continue };
+            let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_ONLYDIR;
+            // SAFETY: plain system call with a NUL-terminated path
+            let wd = unsafe { libc::inotify_add_watch(raw, c.as_ptr(), mask) };
+            if wd >= 0 {
+                wds.insert(wd, *name);
+            }
+        }
+    };
+    add(&mut wds);
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut hit = false;
+        loop {
+            let mut guard = match fd.readable().await {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::warn!("photos plugin: inotify: {e}");
+                    return;
+                }
+            };
+            match guard.try_io(|f| {
+                // SAFETY: read into a buffer of that length
+                let n = unsafe { libc::read(std::os::fd::AsRawFd::as_raw_fd(f.get_ref()), buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+            }) {
+                Ok(Ok(n)) => {
+                    hit |= install_events(&buf[..n], &wds);
+                    if hit {
+                        break;
+                    }
+                }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(Err(e)) => {
+                    tracing::warn!("photos plugin: inotify: {e}");
+                    return;
+                }
+                Err(_would_block) => {}
+            }
+        }
+        // the package's steps (files, system user, socket) come in a burst
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        loop {
+            // SAFETY: read into a buffer of that length (non-blocking: drains what came)
+            let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+        // folders made or removed since: watch what exists now
+        wds.clear();
+        add(&mut wds);
+        p.kick();
+    }
+}
+
+/// Whether a batch of inotify events names an entry that matters (`wds`: watch → name).
+pub fn install_events(buf: &[u8], wds: &std::collections::HashMap<i32, Option<&'static str>>) -> bool {
+    let mut off = 0;
+    let mut hit = false;
+    while off + 16 <= buf.len() {
+        let wd = i32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let mask = u32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+        let len = u32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]) as usize;
+        let end = (off + 16 + len).min(buf.len());
+        let name = &buf[off + 16..end];
+        let name = &name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())];
+        if mask & libc::IN_Q_OVERFLOW != 0 {
+            hit = true;
+        } else if let Some(want) = wds.get(&wd) {
+            hit |= want.is_none_or(|w| w.as_bytes() == name);
+        }
+        off += 16 + len;
+    }
+    hit
+}
+
 /// Starts the service and its first sync (`state`: rynasd's `<state>/photos`).
 pub fn spawn(apps: Arc<AppsSvc>, state: PathBuf) {
     let paths = Paths::new(&apps.docker.root, &state);
-    let p = Arc::new(Plugin { apps, paths, lock: tokio::sync::Mutex::new(()), queued: Mutex::new(false), upload: Mutex::new(UploadGate::default()), last: Mutex::new(None) });
+    let watch = crate::photos_watch::Watch::start(paths.socket.clone(), !apps.docker.dry);
+    let p = Arc::new(Plugin {
+        apps,
+        paths,
+        lock: tokio::sync::Mutex::new(()),
+        queued: Mutex::new(false),
+        upload: Mutex::new(UploadGate::default()),
+        last: Mutex::new(None),
+        watch,
+        caught_up: std::sync::atomic::AtomicBool::new(false),
+        rt: tokio::runtime::Handle::current(),
+    });
     if PLUGIN.set(p.clone()).is_err() {
         return;
+    }
+    if !p.apps.docker.dry {
+        tokio::spawn(follow_install(p.clone()));
     }
     p.kick();
 }
 
-/// A user's upload landed in their `Photos` ([`crate::photos::uploaded`]): a sync within a
-/// minute (one for a whole batch).
-pub fn uploaded() {
+/// The users and groups or the shares were applied (rynasd's `after_apply`, on a blocking
+/// thread): the libraries' readers, writers and folders may have changed.
+pub fn config_changed(keys: &[String]) {
+    if !keys.iter().any(|k| k == rynas_services::USERS_KEY || k == rynas_services::SHARES_KEY) {
+        return;
+    }
+    let Some(p) = PLUGIN.get().cloned() else { return };
+    let rt = p.rt.clone();
+    rt.spawn(async move { p.kick() });
+}
+
+/// The folder (relative to the library) of a files API path below the app folder
+/// (`/home/Photos/…`); `None`: not below it.
+pub fn upload_dir(dir: &str) -> Option<String> {
+    let rest = dir.trim_end_matches('/').strip_prefix(crate::photos::APP_DIR)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_matches('/').to_string())
+}
+
+/// A user's upload landed in `dir` (files API path) of their `Photos`
+/// ([`crate::photos::uploaded`]): a sync within a minute (one for a whole batch; a `Photos`
+/// made by the upload gets mounted), and the folder is told to the plugin when the kernel does
+/// not record that library.
+pub fn uploaded(user: &str, dir: &str) {
     let Some(p) = PLUGIN.get().cloned() else { return };
     if tokio::runtime::Handle::try_current().is_err() || !p.paths.manifest.exists() {
         return;
+    }
+    let key = format!("personal:{user}");
+    if let Some(rel) = upload_dir(dir)
+        && !p.watch.watched(&key)
+    {
+        p.watch.changed(&key, &rel);
     }
     let wait = {
         let mut g = p.upload.lock().unwrap();
@@ -393,10 +595,7 @@ impl Plugin {
             }
         };
         let Some(f) = self.facts().await? else {
-            tracing::debug!("photos plugin: not installed: nothing to do");
-            if let Some(c) = ctx {
-                c.log("the Photos plugin is not installed: nothing to do");
-            }
+            self.teardown(ctx).await;
             return Ok(());
         };
         for w in &f.warnings {
@@ -421,9 +620,14 @@ impl Plugin {
             }
         }
         let mut libs = Vec::new();
+        // the libraries' own folders, for the change recorder
+        let mut watched: Vec<(String, WatchAt)> = Vec::new();
         for u in &f.users {
             let (root, error) = match self.personal_root(&d, u, f.gid, cancel.as_ref()).await {
-                Ok(r) => (Some(r), None),
+                Ok(r) => {
+                    watched.push((format!("personal:{}", u.name), WatchAt::Personal(u.clone())));
+                    (Some(r), None)
+                }
                 Err(e) => (None, Some(e)),
             };
             libs.push(personal_spec(&u.name, root, error));
@@ -432,10 +636,33 @@ impl Plugin {
         for name in &f.chosen {
             let Some(share) = f.shares.shares.iter().find(|s| &s.name == name) else { continue };
             let (root, error) = match self.shared_root(&d, who, share, f.gid, ctx).await {
-                Ok(r) => (Some(r), None),
+                Ok(r) => {
+                    watched.push((format!("shared:{}", share.name), WatchAt::Shared(PathBuf::from(&r))));
+                    (Some(r), None)
+                }
                 Err(e) => (None, Some(e)),
             };
             libs.push(shared_spec(share, &f.groups, root, error));
+        }
+        let (sys_root, watch) = (d.root.clone(), self.watch.clone());
+        blocking(move || {
+            let sources = watched
+                .into_iter()
+                .filter_map(|(key, at)| {
+                    let fd = match at {
+                        WatchAt::Personal(u) => crate::photos::real_home(&sys_root, &u).and_then(|h| crate::photos_mount::open_photos(&h, u.uid)).ok()?,
+                        WatchAt::Shared(p) => std::os::fd::OwnedFd::from(std::fs::File::open(p).ok()?),
+                    };
+                    Some(crate::photos_watch::Source { key, fd })
+                })
+                .collect();
+            watch.set_sources(sources);
+            Ok(())
+        })
+        .await?;
+        if !self.caught_up.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // events may have been missed while rynasd was not running
+            self.watch.catch_up();
         }
         for l in libs.iter().filter(|l| l.error.is_some()) {
             tracing::debug!("photos plugin: {}: {}", l.key, l.error.as_deref().unwrap_or_default());
@@ -452,6 +679,37 @@ impl Plugin {
             Err(e) => tracing::warn!("photos plugin: the plugin was not told: {e}"),
         }
         Ok(())
+    }
+
+    /// The plugin is not installed: the recorder stops, the personal libraries are unmounted
+    /// and the libraries file goes (nothing at all when none of it is there).
+    async fn teardown(&self, ctx: Option<&TaskCtx>) {
+        self.watch.clear();
+        self.caught_up.store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.last.lock().unwrap() = None;
+        let (roots, file) = (self.paths.roots.clone(), self.paths.libraries.clone());
+        let (mounted, had_file) = blocking(move || Ok((crate::photos::mounted_users(&crate::photos::mountinfo(), &roots), file.exists()))).await.unwrap_or_default();
+        if mounted.is_empty() && !had_file {
+            tracing::debug!("photos plugin: not installed: nothing to do");
+            if let Some(c) = ctx {
+                c.log("the Photos plugin is not installed: nothing to do");
+            }
+            return;
+        }
+        tell(ctx, "the Photos plugin is no longer installed: its libraries are taken down");
+        let d = self.docker().clone();
+        for name in mounted {
+            match crate::photos::unmount_user(&d, &self.paths.roots, &name).await {
+                Ok(()) => tell(ctx, &format!("{name}'s Photos folder unmounted")),
+                Err(e) => tell(ctx, &format!("warning: {name}'s Photos folder: {e}")),
+            }
+        }
+        if had_file {
+            let file = self.paths.libraries.clone();
+            if let Err(e) = blocking(move || std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))).await {
+                tell(ctx, &format!("warning: {e}"));
+            }
+        }
     }
 
     /// Mounts a user's `Photos` at `<roots>/<user>` and opens it to the plugin's group; `Err`:
@@ -730,5 +988,76 @@ mod tests {
         let req = h.join().unwrap();
         assert!(req.starts_with(&format!("POST {INTERNAL_SYNC} HTTP/1.1\r\n")), "{req}");
         assert!(req.contains("Content-Length: 0"));
+    }
+
+    #[test]
+    fn changes_are_posted_with_their_body() {
+        use rynas_api_types::photos::internal::INTERNAL_CHANGED;
+        let t = tempfile::tempdir().unwrap();
+        let sock = t.path().join("photos.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !String::from_utf8_lossy(&req).ends_with("}]}") {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        let body = br#"{"changes":[{"library":"personal:ann","dirs":["2024"]}]}"#;
+        assert_eq!(post_json(&sock, INTERNAL_CHANGED, body).unwrap(), Some(202));
+        let req = h.join().unwrap();
+        assert!(req.starts_with(&format!("POST {INTERNAL_CHANGED} HTTP/1.1\r\n")), "{req}");
+        assert!(req.contains(&format!("Content-Length: {}", body.len())) && req.contains("application/json"), "{req}");
+        assert!(req.ends_with(std::str::from_utf8(body).unwrap()), "{req}");
+    }
+
+    #[test]
+    fn uploads_name_their_folder_in_the_library() {
+        assert_eq!(upload_dir("/home/Photos"), Some(String::new()));
+        assert_eq!(upload_dir("/home/Photos/"), Some(String::new()));
+        assert_eq!(upload_dir("/home/Photos/2024/05/"), Some("2024/05".into()));
+        assert_eq!(upload_dir("/home/Photos2024"), None);
+        assert_eq!(upload_dir("/home/Documents"), None);
+    }
+
+    #[test]
+    fn install_and_removal_are_seen_in_the_plugins_folders() {
+        let paths = Paths::new(Path::new("/"), Path::new("/var/lib/rynas/photos"));
+        let dirs = install_dirs(&paths);
+        let names: Vec<(String, Option<&str>)> = dirs.iter().map(|(d, n)| (d.to_string_lossy().into_owned(), *n)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("/usr/share/rynas/plugins/photos".to_string(), Some("manifest.toml")),
+                ("/usr/share/rynas/plugins".to_string(), Some("photos")),
+                ("/run/rynas/plugins".to_string(), Some("photos.sock")),
+                ("/usr/share/rynas".to_string(), Some("plugins")),
+                ("/run/rynas".to_string(), Some("plugins")),
+            ]
+        );
+        let ev = |wd: i32, mask: u32, name: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&wd.to_ne_bytes());
+            b.extend_from_slice(&mask.to_ne_bytes());
+            b.extend_from_slice(&0u32.to_ne_bytes());
+            let mut n = name.as_bytes().to_vec();
+            n.resize(n.len().div_ceil(16).max(1) * 16, 0);
+            b.extend_from_slice(&(n.len() as u32).to_ne_bytes());
+            b.extend_from_slice(&n);
+            b
+        };
+        let wds: std::collections::HashMap<i32, Option<&'static str>> = [(1, Some("manifest.toml")), (2, Some("plugins"))].into_iter().collect();
+        assert!(install_events(&ev(1, libc::IN_MOVED_TO, "manifest.toml"), &wds));
+        assert!(!install_events(&ev(1, libc::IN_CREATE, "manifest.toml.dpkg-new"), &wds));
+        assert!(!install_events(&[ev(2, libc::IN_CREATE, "rynasd.pid"), ev(9, libc::IN_CREATE, "plugins")].concat(), &wds));
+        assert!(install_events(&[ev(2, libc::IN_CREATE, "other"), ev(2, libc::IN_DELETE, "plugins")].concat(), &wds));
+        assert!(install_events(&ev(-1, libc::IN_Q_OVERFLOW, ""), &wds));
     }
 }

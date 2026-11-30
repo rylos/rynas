@@ -101,12 +101,50 @@ originals for download/delete/move ──▶ rynasd ─▶ rynas-files-worker (u
   it starts anyway).
 - **Sync**: one at a time, off the async threads for the walks; requests during a sync queue
   one more. Triggers: rynasd's start, the routes below, an upload into a user's `Photos`
-  (`/home/Photos`, at most one sync a minute). No polling, no timers. Changes of users, groups
-  or share permissions do not trigger one yet (later milestone): "Sync now" covers them.
+  (`/home/Photos`, at most one sync a minute). No polling, no timers. M1c adds the triggers
+  below.
 - **Routes** (rynasd, administrators; forwarded by rynas-web as `/api/v1/...`, reads included
   in its administrator-only reads): `GET /v1/photos/libraries` (`PhotosAdmin`),
   `PUT /v1/photos/libraries/shared` (`SharedLibraries`, task `photos.libraries`),
   `POST /v1/photos/sync` (same task).
+
+**Built in M1c (rynasd's side, `photos_plugin.rs`, `photos_watch.rs`)**:
+
+- **Install and removal**: one inotify watch on the plugins' folders (`/usr/share/rynas/plugins`
+  and the plugin's folder for the manifest, `/run/rynas/plugins` for the socket the package
+  starts once its system user exists, and their parents for folders made or removed): system
+  disk and `/run` only. An entry that matters, then two quiet seconds, then a sync. A sync that
+  finds the plugin gone stops the recorder, unmounts the personal libraries and removes the
+  libraries file. The group's share entries and read ACLs stay: the group stays with the
+  package removed (system ids are not reused), nobody is in it, taking them back would walk
+  every share's tree again, and a new install finds them in place.
+- **More sync triggers**: an applied change of `users` (users and groups) or `shares`
+  (rynasd's `after_apply`). Users and groups of a directory service change without an apply:
+  the next sync sees them.
+- **Change recorder**: the plugin exits when idle, so rynasd records changes. One fanotify
+  group (`FAN_REPORT_DFID_NAME`, else `FAN_REPORT_FID`, folder only) with a filesystem mark on
+  the filesystem of every library's own folder (the user's real `Photos`, the share's folder),
+  set again by each sync when the libraries moved. Events: create, delete, moved from/to,
+  close after write. The folder's handle is opened through a descriptor of a library on the
+  same filesystem (`open_by_handle_at`, matched by filesystem id; on btrfs a subvolume may
+  report another id, then the btrfs libraries are tried) and named through `/proc/self/fd`;
+  names are cached (4096, emptied when a folder moves or goes). Events outside the libraries
+  and in or about skipped entries (hidden names, `@…`, `#snapshot`, `#recycle`, `lost+found`,
+  `*.part`, `*.tmp`, `*.crdownload`, `~$…`) are dropped. A folder that appears is walked
+  itself; any other event walks the entry's folder.
+- **Debounce**: per library, 3 s after its last event, at most 30 s after its first; a folder
+  below one already queued is merged; past 256 folders the whole library. Then
+  `POST /v1/plugins/photos/internal/changed` (`Changed`: per library the folders, each walked
+  again with what is below it, `""` = all; root only; systemd starts the plugin). With nothing
+  queued there is no timer at all.
+- **Missed events**: after rynasd's start (the first sync that finds the plugin installed) and
+  after a full kernel queue, every library is queued whole once its disks are awake
+  (`disk_standby::when_awake`: woken by the standby watcher's own turns that saw disk I/O, no
+  loop of its own): never a spin-up for it.
+- **Without fanotify** (old kernel, a filesystem that refuses the mark or has no file
+  handles): the outcome is logged when it changes; uploads through the files API queue their
+  folder directly, the catch-up after a start still runs. Folders mounted from another machine
+  never produce events.
 
 ## 3. Storage layout (D-PH-DB, D-PH-CACHE)
 
