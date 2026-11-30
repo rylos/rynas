@@ -174,6 +174,8 @@ nev.storage.volume_ok.title	Volume {volume} di nuovo sotto soglia: {used_pct}% (
 nev.task.failed.title	Attività non riuscita: {type}
 nev.task.succeeded.title	Attività riuscita: {type}
 nev.task.partial.title	Attività completata solo in parte: {type}
+nev.task.per_stack.title	{type}: ora notificata per ogni stack
+nev.task.per_subject.title	{type}: ora notificata per ogni elemento
 nev.config.apply_failed.title	Applicazione della configurazione non riuscita
 nev.config.apply_ok.title	Applicazione della configurazione riuscita
 nev.backup.job_failed.title	Job di backup {name} non riuscito

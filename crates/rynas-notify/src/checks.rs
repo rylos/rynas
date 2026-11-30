@@ -852,12 +852,14 @@ impl StorageWatch {
     /// start of rynasd: tracked as firing, with a resolution made from what their notification
     /// said, so an item that left the inventory while rynasd was down is closed after two
     /// passes without it, like one that leaves while watched; the first pass that finds the
-    /// item rewrites both as usual. Keys this watch does not make are left alone.
+    /// item rewrites both as usual. Keys this watch does not make are left alone. Such a
+    /// closing is quiet (no target, nothing unread): the problem is old, often weeks (a disk
+    /// replaced long ago), and its item is gone, not repaired.
     pub fn adopt_firing(&mut self, firing: &[rynas_api_types::notify::Notification]) {
         for n in firing {
             if let Some(gone) = gone_of(n) {
                 self.t.observe(&n.key, Some(n.severity));
-                self.gone.insert(n.key.clone(), gone);
+                self.gone.insert(n.key.clone(), crate::event::quietly(gone));
             }
         }
     }
@@ -1468,7 +1470,7 @@ mod tests {
         let still = [DiskSummary { name: "sdc".into(), serial: "Y".into(), health: HealthVerdict::Failing, ..Default::default() }];
         assert!(w.check(&still, &[], &[], &[]).is_empty(), "one pass is not enough, and sdc keeps its level");
         let ev = w.check(&still, &[], &[], &[]);
-        assert!(ev.iter().all(|e| e.state == EventState::Resolved), "{ev:?}");
+        assert!(ev.iter().all(|e| e.state == EventState::Resolved && e.quiet), "{ev:?}");
         let mut keys: Vec<(&str, &str)> = ev.iter().map(|e| (e.key.as_deref().unwrap_or_default(), e.code.as_str())).collect();
         keys.sort();
         assert_eq!(

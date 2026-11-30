@@ -364,6 +364,12 @@ async fn a_resolution_never_doubles_the_unread_list() {
     let r2 = e.engine.ingest(res("raid"), false).unwrap().unwrap();
     assert!(r2.acked_ms.is_none());
     assert_eq!(e.engine.unacked().unwrap(), 2);
+    // ...unless it is quiet: housekeeping (a leftover closed at start), nothing to read
+    let w3 = e.engine.ingest(event::firing(NotifyCategory::Storage, NotifySeverity::Error, "storage", "md127", "RAID md127 inactive"), false).unwrap().unwrap();
+    e.engine.ack(w3.id, "admin").unwrap();
+    let r3 = e.engine.ingest(event::quietly(res("md127")), false).unwrap().unwrap();
+    assert!(r3.acked_ms.is_some());
+    assert_eq!(e.engine.unacked().unwrap(), 2);
 }
 
 #[tokio::test]

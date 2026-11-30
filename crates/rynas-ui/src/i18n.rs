@@ -716,6 +716,8 @@ dict! { BLOB, LENS;
     "nev.task.failed.title" => "Task failed: {type}";
     "nev.task.succeeded.title" => "Task succeeded: {type}";
     "nev.task.partial.title" => "Task finished only in part: {type}";
+    "nev.task.per_stack.title" => "{type}: now notified for each stack";
+    "nev.task.per_subject.title" => "{type}: now notified for each item";
     "nev.config.apply_failed.title" => "Applying the configuration failed";
     "nev.config.apply_ok.title" => "Configuration apply succeeded";
     "nev.backup.job_failed.title" => "Backup job {name} failed";

@@ -662,6 +662,14 @@ impl Engine {
                                 params![n.id as i64, now as i64, AUTO_ACK],
                             )?;
                         }
+                    } else if ev.quiet {
+                        // a quiet resolution is housekeeping (a leftover from before a start
+                        // closed, an item gone with its owner, a repeat of a line already
+                        // shown): kept in the list, nothing new to read
+                        tx.execute(
+                            "UPDATE events SET acked_ms = ?2, acked_by = ?3 WHERE id = ?1",
+                            params![id as i64, now as i64, AUTO_ACK],
+                        )?;
                     }
                     tx.execute(
                         "UPDATE keys SET firing = 0, event_id = ?2 WHERE key = ?1",

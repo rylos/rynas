@@ -168,6 +168,8 @@ nev.storage.volume_ok.title	存储卷 {volume} 的使用率已低于 {limit_pct}
 nev.task.failed.title	任务失败：{type}
 nev.task.succeeded.title	任务已成功：{type}
 nev.task.partial.title	任务仅部分完成：{type}
+nev.task.per_stack.title	{type}：现在按每个堆栈通知
+nev.task.per_subject.title	{type}：现在按每个项目通知
 nev.config.apply_failed.title	应用配置失败
 nev.config.apply_ok.title	配置已成功应用
 nev.backup.job_failed.title	备份任务「{name}」失败

@@ -186,6 +186,8 @@ nev.storage.volume_ok.title	Заполнение тома {volume} снова н
 nev.task.failed.title	Ошибка задачи: {type}
 nev.task.succeeded.title	Задача выполнена: {type}
 nev.task.partial.title	Задача выполнена частично: {type}
+nev.task.per_stack.title	{type}: теперь уведомления по каждому стеку
+nev.task.per_subject.title	{type}: теперь уведомления по каждому объекту
 nev.config.apply_failed.title	Не удалось применить конфигурацию
 nev.config.apply_ok.title	Конфигурация применена
 nev.backup.job_failed.title	Ошибка задания резервного копирования «{name}»

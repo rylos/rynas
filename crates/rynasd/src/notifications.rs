@@ -362,7 +362,8 @@ fn generic_task_notice(t: &rynas_api_types::TaskInfo) -> bool {
 /// names one ([`leftover_resolved`]).
 pub fn spawn_task_watch(tasks: &rynas_tasks::TaskManager, notifier: Arc<dyn Notifier>, firing: Vec<Notification>) {
     for kind in NOTIFIED_PER_SUBJECT {
-        let ev = rynas_notify::event::resolved(rynas_api_types::notify::NotifyCategory::Task, "task", format!("task:{kind}"), format!("Task {kind} is notified per stack"));
+        let ev = rynas_notify::event::resolved(rynas_api_types::notify::NotifyCategory::Task, "task", format!("task:{kind}"), format!("Task {kind}: now notified for each stack"));
+        let ev = rynas_notify::event::field(rynas_notify::event::code(ev, "task.per_stack"), "type", kind);
         notifier.emit(rynas_notify::event::quietly(ev));
     }
     let mut leftover = std::collections::HashSet::new();
@@ -405,8 +406,8 @@ fn has_subject(t: &rynas_api_types::TaskInfo) -> bool {
 
 /// The quiet resolution of an old `task:<type>` whose type now notifies per subject.
 fn per_subject_resolved(kind: &str) -> NewEvent {
-    let ev = rynas_notify::event::resolved(NotifyCategory::Task, "task", format!("task:{kind}"), format!("Task {kind} is notified per subject"));
-    rynas_notify::event::quietly(ev)
+    let ev = rynas_notify::event::resolved(NotifyCategory::Task, "task", format!("task:{kind}"), format!("Task {kind}: now notified for each item"));
+    rynas_notify::event::quietly(rynas_notify::event::field(rynas_notify::event::code(ev, "task.per_subject"), "type", kind))
 }
 
 /// A finished task against the `task:<type>` keys an older rynas left firing (`leftover`,
