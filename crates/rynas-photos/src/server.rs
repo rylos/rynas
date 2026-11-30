@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -32,6 +32,8 @@ pub struct Ctx {
     pub version: &'static str,
     pub activity: Arc<Activity>,
     pub work: crate::work::Handle,
+    /// Where the renditions live (`--cache-dir`).
+    pub cache: Arc<std::path::PathBuf>,
 }
 
 /// When the last request ended and how many are running (the index work counts as one while
@@ -144,6 +146,68 @@ async fn libraries(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Re
     Ok(Json(LibraryList { libraries }))
 }
 
+/// Whether an `If-None-Match` names `etag` (or is `*`); weak tags compare equal.
+fn etag_matches(header: Option<&axum::http::HeaderValue>, etag: &str) -> bool {
+    let Some(v) = header.and_then(|v| v.to_str().ok()) else { return false };
+    v.split(',').map(str::trim).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag)
+}
+
+/// A rendition of an asset the user reads: 404 when the asset is not theirs or the file is
+/// not made yet; streamed from the cache, immutable (the name holds the hash and the recipe).
+async fn rendition(ctx: Ctx, headers: axum::http::HeaderMap, id: i64, which: crate::thumb::Which) -> Result<Response, Fail> {
+    use axum::http::header;
+    let user = user_of(&headers)?;
+    let found = with_db(&ctx, move |c| {
+        use rusqlite::OptionalExtension;
+        c.prepare_cached(
+            "SELECT a.hash_b3, a.thumb_rev FROM asset a
+             JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
+             WHERE a.id = ?1",
+        )
+        .and_then(|mut st| st.query_row(rusqlite::params![id, user], |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<i64>>(1)?))).optional())
+        .map_err(|e| e.to_string())
+    })
+    .await?;
+    let Some((hash, rev)) = found else {
+        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()));
+    };
+    let not_yet = || Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "not generated yet".into());
+    let hash: [u8; 32] = match hash.as_deref().map(<[u8; 32]>::try_from) {
+        Some(Ok(h)) if rev == Some(crate::thumb::RECIPE) => h,
+        _ => return Err(not_yet()),
+    };
+    let etag = crate::thumb::etag(&hash, which);
+    let cache_control = "private, max-age=31536000, immutable";
+    if etag_matches(headers.get(header::IF_NONE_MATCH), &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, cache_control.to_string())]).into_response());
+    }
+    let path = crate::thumb::cache_path(&ctx.cache, which, &hash);
+    let file = tokio::fs::File::open(&path).await.map_err(|_| not_yet())?;
+    let len = file.metadata().await.map_err(|_| not_yet())?.len();
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/jpeg".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, cache_control.to_string()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// `GET asset/{id}/thumb`
+async fn thumb(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    rendition(ctx, headers, id, crate::thumb::Which::Thumb).await
+}
+
+/// `GET asset/{id}/preview`
+async fn preview(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    rendition(ctx, headers, id, crate::thumb::Which::Preview).await
+}
+
 async fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such route")
 }
@@ -176,6 +240,8 @@ pub fn router(ctx: Ctx) -> Router {
     Router::new()
         .route(&format!("{base}/status"), get(status))
         .route(&format!("{base}/libraries"), get(libraries))
+        .route(&format!("{base}/asset/{{id}}/thumb"), get(thumb))
+        .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
         .merge(internal)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(ctx.clone(), track))
@@ -283,8 +349,8 @@ mod tests {
         // the library counts as walked: no work at start (and no libraries file)
         c.execute("UPDATE library SET scanned_root = root", []).unwrap();
         let activity: Arc<Activity> = Arc::default();
-        let work = crate::work::start(db, d.path().join("libraries.json"), activity.clone()).unwrap();
-        let ctx = Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity, work };
+        let work = crate::work::start(db, d.path().join("libraries.json"), d.path().join("cache"), activity.clone()).unwrap();
+        let ctx = Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity, work, cache: Arc::new(d.path().join("cache")) };
         let sock = d.path().join("photos.sock");
         let listener = PeerChecked { listener: UnixListener::bind(&sock).unwrap(), allowed: allowed_uids() };
         let started = Instant::now();
@@ -312,6 +378,83 @@ mod tests {
         // requests keep it alive; then it leaves on its own
         tokio::time::timeout(Duration::from_secs(5), server).await.expect("left when idle").unwrap().unwrap();
         assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    /// A raw request: status, the headers asked for, the body's length.
+    async fn fetch(sock: &std::path::Path, path: &str, user: &str, inm: Option<&str>) -> (StatusCode, axum::http::HeaderMap, usize) {
+        let s = UnixStream::connect(sock).await.unwrap();
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.unwrap();
+        tokio::spawn(conn);
+        let mut req = axum::http::Request::builder().method("GET").uri(path).header("host", "photos").header(USER_HEADER, user);
+        if let Some(t) = inm {
+            req = req.header("if-none-match", t);
+        }
+        let r = tx.send_request(req.body(http_body_util::Empty::<axum::body::Bytes>::new()).unwrap()).await.unwrap();
+        let (status, headers) = (r.status(), r.headers().clone());
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, body.len())
+    }
+
+    #[tokio::test]
+    async fn serves_renditions_to_readers_only() {
+        use crate::thumb::{RECIPE, Which, cache_path, etag};
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("index.db");
+        let cache = d.path().join("cache");
+        let c = crate::db::open(&db).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/home/alice/Photos").unwrap();
+        c.execute("UPDATE library SET scanned_root = root", []).unwrap();
+        let hash = [5u8; 32];
+        c.execute(
+            "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, hash_b3, thumb_rev)
+             VALUES (1, ?1, 'a.jpg', 1, 1, 1, 1, 'photo', ?2, ?3), (2, ?1, 'b.jpg', 1, 2, 1, 1, 'photo', ?2, NULL)",
+            rusqlite::params![lib as i64, &hash[..], RECIPE],
+        )
+        .unwrap();
+        let t = cache_path(&cache, Which::Thumb, &hash);
+        std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+        std::fs::write(&t, vec![0xAB; 1234]).unwrap();
+        let activity: Arc<Activity> = Arc::default();
+        let work = crate::work::start(db, d.path().join("libraries.json"), cache.clone(), activity.clone()).unwrap();
+        let ctx = Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity, work, cache: Arc::new(cache) };
+        let sock = d.path().join("photos.sock");
+        let listener = PeerChecked { listener: UnixListener::bind(&sock).unwrap(), allowed: allowed_uids() };
+        let server = tokio::spawn(serve(listener, ctx, Duration::from_secs(30)));
+
+        let base = "/v1/plugins/photos/asset";
+        let (s, h, n) = fetch(&sock, &format!("{base}/1/thumb"), "alice", None).await;
+        assert_eq!((s, n), (StatusCode::OK, 1234));
+        let tag = etag(&hash, Which::Thumb);
+        assert_eq!(h.get("etag").and_then(|v| v.to_str().ok()), Some(tag.as_str()));
+        assert_eq!(h.get("content-type").and_then(|v| v.to_str().ok()), Some("image/jpeg"));
+        assert_eq!(h.get("cache-control").and_then(|v| v.to_str().ok()), Some("private, max-age=31536000, immutable"));
+        // the browser's copy is current
+        let (s, h, n) = fetch(&sock, &format!("{base}/1/thumb"), "alice", Some(&format!("W/\"x\", {tag}"))).await;
+        assert_eq!((s, n), (StatusCode::NOT_MODIFIED, 0));
+        assert!(h.get("etag").is_some());
+        // not a reader: as if it did not exist
+        let (s, ..) = fetch(&sock, &format!("{base}/1/thumb"), "bob", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // not made yet: the preview file is missing, asset 2 has no recipe
+        let (s, ..) = fetch(&sock, &format!("{base}/1/preview"), "alice", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, ..) = fetch(&sock, &format!("{base}/2/thumb"), "alice", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, v) = get(&sock, &format!("{base}/2/thumb"), Some("alice")).await;
+        assert_eq!((s, v["message"].as_str()), (StatusCode::NOT_FOUND, Some("not generated yet")));
+        let (s, ..) = fetch(&sock, &format!("{base}/99/thumb"), "alice", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[test]
+    fn etags_compare() {
+        let v = axum::http::HeaderValue::from_static("\"a\", W/\"b\"");
+        assert!(etag_matches(Some(&v), "\"a\""));
+        assert!(etag_matches(Some(&v), "\"b\""));
+        assert!(!etag_matches(Some(&v), "\"c\""));
+        assert!(etag_matches(Some(&axum::http::HeaderValue::from_static("*")), "\"c\""));
+        assert!(!etag_matches(None, "\"a\""));
     }
 
     #[test]

@@ -15,7 +15,8 @@ rynas-api-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "sync", "signal", "macros"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "signal", "macros", "fs"] }
+tokio-util = { workspace = true, features = ["io"] }
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -24,6 +25,11 @@ nix = { workspace = true, features = ["dir"] }
 libc.workspace = true
 nom-exif = "3.8.0"
 blake3.workspace = true
+jpeg-decoder.workspace = true
+jpeg-encoder.workspace = true
+fast_image_resize.workspace = true
+image.workspace = true
+thumbhash.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -41,6 +47,10 @@ section = "admin"
 priority = "optional"
 # `rynas (= <same version>)` is set by packaging/build-deb.sh (cargo-deb has no variable for it)
 depends = "$auto, rynas, systemd"
+# video posters (ffmpeg) and HEIC/HEIF/AVIF renditions (heif-thumbnailer; libheif1 already
+# depends on the libde265 and dav1d/aom decoder plugins); without them those items get no
+# thumbnail
+recommends = "ffmpeg, libheif-examples"
 extended-description = """\
 The Photos plugin of rynas: a timeline of the photos and videos in each user's Photos \
 folder and in the shared folders an administrator marks as photo libraries. Its daemon, \

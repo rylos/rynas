@@ -6,12 +6,15 @@
 //! `/api/v1/plugins/photos/…` to it with the session user (`rynas_web::plugins`).
 
 pub mod activation;
+pub mod child;
 pub mod db;
 pub mod fsafe;
 pub mod heif;
 pub mod meta;
+pub mod raw;
 pub mod scan;
 pub mod server;
 pub mod stacks;
 pub mod sync;
+pub mod thumb;
 pub mod work;

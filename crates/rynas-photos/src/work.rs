@@ -1,16 +1,17 @@
 //! The indexing engine: one coordinator thread owns the writing connection to the index;
 //! a pool of low-priority worker threads (half the cores, at least one) walks libraries and
-//! runs the jobs (`meta`, `hash`) on files opened beneath their library's root. Nothing runs
-//! on the async runtime and nothing polls: the coordinator sleeps on its channel, with a
-//! timer only while a failed job waits for its retry.
+//! runs the jobs (`meta`, `hash`, `thumb`) on files opened beneath their library's root.
+//! Nothing runs on the async runtime and nothing polls: the coordinator sleeps on its
+//! channel, with a timer only while a failed job waits for its retry.
 //!
 //! While anything is queued or running the daemon counts as busy ([`Activity`]): the idle
-//! exit starts counting when the queue drains.
+//! exit starts counting when the queue drains. Once idle after a walk that changed or removed
+//! files, the cache files no asset references are swept in the background.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,12 +22,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::meta::Meta;
 use crate::scan::{self, Walk};
 use crate::server::Activity;
-use crate::{fsafe, stacks, sync};
+use crate::{child, fsafe, stacks, sync, thumb};
 
 /// Attempts before a job is left failed.
 const MAX_ATTEMPTS: i64 = 3;
 /// Read size of the hash stage.
 const HASH_BUF: usize = 1 << 20;
+/// Cache entries one sweep looks at.
+const SWEEP_BUDGET: usize = 1_000_000;
 
 /// Talks to the coordinator.
 #[derive(Clone)]
@@ -45,12 +48,14 @@ enum Msg {
     Sync,
     Scanned { library: i64, root: String, walk: std::io::Result<Result<Walk, scan::Stopped>> },
     Done { job: i64, asset: i64, kind: Kind, size: i64, mtime: i64, out: Result<Out, String> },
+    Swept { removed: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Meta,
     Hash,
+    Thumb,
 }
 
 impl Kind {
@@ -58,6 +63,7 @@ impl Kind {
         match self {
             Kind::Meta => "meta",
             Kind::Hash => "hash",
+            Kind::Thumb => "thumb",
         }
     }
 }
@@ -65,6 +71,24 @@ impl Kind {
 enum Out {
     Meta(Box<Meta>),
     Hash([u8; 32]),
+    /// The hash the renditions were made for, and how it went.
+    Thumb([u8; 32], thumb::Outcome),
+}
+
+/// A due job, with what the thumb stage needs of its asset.
+struct Row {
+    job: i64,
+    asset: i64,
+    library: i64,
+    rel: String,
+    root: String,
+    size: i64,
+    mtime: i64,
+    orientation: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
+    duration_ms: Option<i64>,
+    hash: Option<Vec<u8>>,
 }
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -124,9 +148,31 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Starts the coordinator on the index at `db_path`; it syncs the libraries at once.
-pub fn start(db_path: PathBuf, libraries_file: PathBuf, activity: Arc<Activity>) -> Result<Handle, String> {
+/// Starts the coordinator on the index at `db_path`, keeping renditions in `cache_dir`; it
+/// syncs the libraries at once.
+pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, activity: Arc<Activity>) -> Result<Handle, String> {
     let c = crate::db::open(&db_path)?;
+    thumb::clean_tmp(&cache_dir);
+    // renditions of an older recipe are made again (and their files swept once idle)
+    let stale = c
+        .execute(
+            "INSERT INTO job (kind, asset_id)
+                SELECT 'thumb', id FROM asset WHERE hash_b3 IS NOT NULL AND thumb_rev IS NOT NULL AND thumb_rev != ?1
+                ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0",
+            params![thumb::RECIPE],
+        )
+        .map_err(|e| e.to_string())?;
+    // a helper program installed since: the items it was missing for are tried again
+    for (prog, missing) in [(child::HEIF_THUMBNAILER, thumb::HEIF_MISSING), (child::FFMPEG, thumb::FFMPEG_MISSING)] {
+        if child::installed(prog) {
+            c.execute(
+                "UPDATE job SET state = 'queued', attempts = 0, not_before = 0
+                 WHERE kind = 'thumb' AND state = 'failed' AND asset_id IN (SELECT id FROM asset WHERE thumb_error = ?1)",
+                params![missing],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     let pool = Pool::new(pool_size())?;
     let (tx, rx) = mpsc::channel();
     let handle = Handle { tx: tx.clone() };
@@ -141,11 +187,22 @@ pub fn start(db_path: PathBuf, libraries_file: PathBuf, activity: Arc<Activity>)
         rescan: HashSet::new(),
         in_flight: 0,
         meta_in_flight: 0,
+        thumb_in_flight: 0,
+        thumb_slots: thumb::slots(),
+        cache: Arc::new(cache_dir),
+        sweep_due: stale > 0,
+        sweeping: false,
         roots: HashMap::new(),
         stop: Arc::new(AtomicBool::new(false)),
     };
-    // jobs a stopped daemon left running run again
-    co.c.execute("UPDATE job SET state = 'queued' WHERE state = 'running'", []).map_err(|e| e.to_string())?;
+    // jobs a stopped daemon left running run again; that counts as an attempt, so a file that
+    // brings the daemon down (panic = abort) is left failed instead of crashing every start
+    co.c.execute(
+        "UPDATE job SET attempts = attempts + 1, state = CASE WHEN attempts + 1 >= ?1 THEN 'failed' ELSE 'queued' END
+         WHERE state = 'running'",
+        params![MAX_ATTEMPTS],
+    )
+    .map_err(|e| e.to_string())?;
     std::thread::Builder::new().name("photos-index".into()).spawn(move || co.run(rx)).map_err(|e| e.to_string())?;
     handle.sync();
     Ok(handle)
@@ -164,6 +221,14 @@ struct Coordinator {
     rescan: HashSet<i64>,
     in_flight: usize,
     meta_in_flight: usize,
+    /// Thumb jobs running, at most `thumb_slots` (big images allocate a lot).
+    thumb_in_flight: usize,
+    thumb_slots: usize,
+    /// Where the renditions live.
+    cache: Arc<PathBuf>,
+    /// A walk or a sync left cache files nobody may need: sweep them once idle.
+    sweep_due: bool,
+    sweeping: bool,
     /// Root descriptors of the libraries with jobs running, opened once.
     roots: HashMap<i64, Arc<OwnedFd>>,
     /// Never set yet: the process ends with the daemon, and an interrupted walk applies nothing.
@@ -212,10 +277,19 @@ impl Coordinator {
                 Msg::Scanned { library, root, walk } => self.scanned(library, &root, walk),
                 Msg::Done { job, asset, kind, size, mtime, out } => {
                     self.in_flight -= 1;
-                    if kind == Kind::Meta {
-                        self.meta_in_flight -= 1;
+                    match kind {
+                        Kind::Meta => self.meta_in_flight -= 1,
+                        Kind::Thumb => self.thumb_in_flight -= 1,
+                        Kind::Hash => {}
                     }
                     done.push((job, asset, kind, size, mtime, out));
+                    Ok(())
+                }
+                Msg::Swept { removed } => {
+                    self.sweeping = false;
+                    if removed > 0 {
+                        tracing::info!("cache: {removed} files no item needs removed");
+                    }
                     Ok(())
                 }
             };
@@ -237,6 +311,8 @@ impl Coordinator {
                     tracing::info!("libraries: revision {} applied ({} libraries)", f.revision, f.libraries.len());
                     // roots may have changed: open them again when needed
                     self.roots.clear();
+                    // a library may be gone with its assets
+                    self.sweep_due = true;
                 }
             }
             Ok(None) => tracing::info!("no libraries file: the libraries stay as they are"),
@@ -271,15 +347,20 @@ impl Coordinator {
         self.scanning.remove(&library);
         match walk {
             Ok(Ok(w)) => match scan::apply(&mut self.c, library, root, &w)? {
-                Some(a) => tracing::info!(
-                    "library {library}: {} files, {} new, {} changed, {} renamed, {} removed{}",
-                    w.files.len(),
-                    a.added,
-                    a.changed,
-                    a.renamed,
-                    a.removed,
-                    if w.failed.is_empty() { String::new() } else { format!(", {} folders not readable", w.failed.len()) }
-                ),
+                Some(a) => {
+                    if a.changed > 0 || a.removed > 0 {
+                        self.sweep_due = true;
+                    }
+                    tracing::info!(
+                        "library {library}: {} files, {} new, {} changed, {} renamed, {} removed{}",
+                        w.files.len(),
+                        a.added,
+                        a.changed,
+                        a.renamed,
+                        a.removed,
+                        if w.failed.is_empty() { String::new() } else { format!(", {} folders not readable", w.failed.len()) }
+                    );
+                }
                 None => tracing::info!("library {library}: changed during the walk, walked again"),
             },
             Ok(Err(scan::Stopped)) => {}
@@ -304,18 +385,27 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Hands due jobs to the pool, the metadata first, up to twice the pool size in flight.
+    /// Hands due jobs to the pool, the metadata first, up to twice the pool size in flight;
+    /// thumbnails at most `thumb_slots` at once.
     fn fill(&mut self) -> Result<(), String> {
         let cap = self.pool.size * 2;
-        for kind in [Kind::Meta, Kind::Hash] {
+        for kind in [Kind::Meta, Kind::Hash, Kind::Thumb] {
             if self.in_flight >= cap {
                 return Ok(());
             }
-            let rows: Vec<(i64, i64, i64, String, String, i64, i64)> = {
+            let room = match kind {
+                Kind::Thumb => (cap - self.in_flight).min(self.thumb_slots.saturating_sub(self.thumb_in_flight)),
+                _ => cap - self.in_flight,
+            };
+            if room == 0 {
+                continue;
+            }
+            let rows: Vec<Row> = {
                 let mut st = self
                     .c
                     .prepare_cached(
-                        "SELECT j.id, j.asset_id, a.library_id, a.rel_path, l.root, a.size, a.mtime
+                        "SELECT j.id, j.asset_id, a.library_id, a.rel_path, l.root, a.size, a.mtime,
+                                a.orientation, a.width, a.height, a.duration_ms, a.hash_b3
                          FROM job j JOIN asset a ON a.id = j.asset_id JOIN library l ON l.id = a.library_id
                          WHERE j.state = 'queued' AND j.kind = ?1 AND j.not_before <= ?2
                            AND l.root IS NOT NULL AND l.state != 'missing'
@@ -323,8 +413,21 @@ impl Coordinator {
                     )
                     .map_err(|e| e.to_string())?;
                 let rows = st
-                    .query_map(params![kind.name(), now(), (cap - self.in_flight) as i64], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                    .query_map(params![kind.name(), now(), room as i64], |r| {
+                        Ok(Row {
+                            job: r.get(0)?,
+                            asset: r.get(1)?,
+                            library: r.get(2)?,
+                            rel: r.get(3)?,
+                            root: r.get(4)?,
+                            size: r.get(5)?,
+                            mtime: r.get(6)?,
+                            orientation: r.get(7)?,
+                            width: r.get(8)?,
+                            height: r.get(9)?,
+                            duration_ms: r.get(10)?,
+                            hash: r.get(11)?,
+                        })
                     })
                     .map_err(|e| e.to_string())?;
                 rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
@@ -332,19 +435,43 @@ impl Coordinator {
             if kind == Kind::Meta && rows.is_empty() && self.meta_in_flight == 0 {
                 self.stacks()?;
             }
-            for (job, asset, library, rel, root, size, mtime) in rows {
-                let fd = match self.root(library, &root) {
+            for row in rows {
+                // renditions are named by the hash: without one (the file changed since), the
+                // hash job queues the thumb job again
+                let input = match kind {
+                    Kind::Thumb => match row.hash.as_deref().and_then(|h| <[u8; 32]>::try_from(h).ok()) {
+                        Some(hash) => Some(thumb::Input {
+                            rel: row.rel.clone(),
+                            orientation: row.orientation.and_then(|o| u8::try_from(o).ok()),
+                            width: row.width.and_then(|w| u32::try_from(w).ok()),
+                            height: row.height.and_then(|h| u32::try_from(h).ok()),
+                            duration_ms: row.duration_ms,
+                            mtime: row.mtime,
+                            hash,
+                        }),
+                        None => {
+                            self.c.execute("DELETE FROM job WHERE id = ?1", params![row.job]).map_err(|e| e.to_string())?;
+                            continue;
+                        }
+                    },
+                    _ => None,
+                };
+                let fd = match self.root(row.library, &row.root) {
                     Some(fd) => fd,
                     None => continue,
                 };
-                self.c.execute("UPDATE job SET state = 'running' WHERE id = ?1", params![job]).map_err(|e| e.to_string())?;
+                self.c.execute("UPDATE job SET state = 'running' WHERE id = ?1", params![row.job]).map_err(|e| e.to_string())?;
                 self.in_flight += 1;
-                if kind == Kind::Meta {
-                    self.meta_in_flight += 1;
+                match kind {
+                    Kind::Meta => self.meta_in_flight += 1,
+                    Kind::Thumb => self.thumb_in_flight += 1,
+                    Kind::Hash => {}
                 }
                 let tx = self.tx.clone();
+                let cache = self.cache.clone();
+                let Row { job, asset, rel, size, mtime, .. } = row;
                 self.pool.run(move || {
-                    let out = run_job(kind, &fd, &rel, mtime);
+                    let out = run_job(kind, &fd, &rel, mtime, input.as_ref(), &cache);
                     let _ = tx.send(Msg::Done { job, asset, kind, size, mtime, out });
                 });
             }
@@ -384,8 +511,33 @@ impl Coordinator {
                      WHERE id = ?1 AND size = ?19 AND mtime = ?20",
                 )
                 .map_err(|e| e.to_string())?;
+            // a new hash names other renditions: the old recipe and placeholder are dropped
             let mut hash = tx
-                .prepare_cached("UPDATE asset SET hash_b3 = ?2 WHERE id = ?1 AND size = ?3 AND mtime = ?4")
+                .prepare_cached(
+                    "UPDATE asset SET hash_b3 = ?2,
+                        thumb_rev = CASE WHEN hash_b3 IS ?2 THEN thumb_rev END,
+                        thumbhash = CASE WHEN hash_b3 IS ?2 THEN thumbhash END
+                     WHERE id = ?1 AND size = ?3 AND mtime = ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut queue_thumb = tx
+                .prepare_cached(
+                    "INSERT INTO job (kind, asset_id) VALUES ('thumb', ?1)
+                     ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut thumb_made = tx
+                .prepare_cached(
+                    "UPDATE asset SET thumbhash = ?2, thumb_w = ?3, thumb_h = ?4, preview_w = ?5, preview_h = ?6,
+                        thumb_rev = ?7, thumb_error = NULL
+                     WHERE id = ?1 AND hash_b3 = ?8",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut thumb_failed = tx
+                .prepare_cached("UPDATE asset SET thumb_error = ?2, thumb_rev = NULL WHERE id = ?1 AND hash_b3 = ?3")
+                .map_err(|e| e.to_string())?;
+            let mut give_up = tx
+                .prepare_cached("UPDATE job SET state = 'failed', attempts = attempts + 1 WHERE id = ?1 AND state = 'running'")
                 .map_err(|e| e.to_string())?;
             let mut ok = tx.prepare_cached("DELETE FROM job WHERE id = ?1 AND state = 'running'").map_err(|e| e.to_string())?;
             let mut retry = tx
@@ -429,8 +581,22 @@ impl Coordinator {
                         ok.execute(params![job]).map_err(|e| e.to_string())?;
                     }
                     Ok(Out::Hash(h)) => {
-                        hash.execute(params![asset, &h[..], size, mtime]).map_err(|e| e.to_string())?;
+                        if hash.execute(params![asset, &h[..], size, mtime]).map_err(|e| e.to_string())? > 0 {
+                            queue_thumb.execute(params![asset]).map_err(|e| e.to_string())?;
+                        }
                         ok.execute(params![job]).map_err(|e| e.to_string())?;
+                    }
+                    Ok(Out::Thumb(h, thumb::Outcome::Made(m))) => {
+                        thumb_made
+                            .execute(params![asset, m.thumbhash, m.thumb.0, m.thumb.1, m.preview.0, m.preview.1, thumb::RECIPE, &h[..]])
+                            .map_err(|e| e.to_string())?;
+                        ok.execute(params![job]).map_err(|e| e.to_string())?;
+                    }
+                    // the file cannot be rendered: no retry, the reason kept on the asset
+                    Ok(Out::Thumb(h, thumb::Outcome::Failed(why))) => {
+                        tracing::debug!("thumb of asset {asset}: {why}");
+                        thumb_failed.execute(params![asset, why, &h[..]]).map_err(|e| e.to_string())?;
+                        give_up.execute(params![job]).map_err(|e| e.to_string())?;
                     }
                     Err(e) => {
                         tracing::warn!("{} of asset {asset}: {e}", kind.name());
@@ -454,6 +620,38 @@ impl Coordinator {
             tracing::debug!("library {id}: stacks, {n} assets changed");
         }
         Ok(())
+    }
+
+    /// Deletes, in the background, the cache files of hashes no asset has (idle only: the
+    /// files a job writes meanwhile are young and stay).
+    fn sweep(&mut self) {
+        let keep: Result<HashSet<[u8; 32]>, String> = (|| {
+            let mut st = self.c.prepare("SELECT DISTINCT hash_b3 FROM asset WHERE hash_b3 IS NOT NULL").map_err(|e| e.to_string())?;
+            let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(|e| e.to_string())?;
+            let mut keep = HashSet::new();
+            for h in rows {
+                if let Ok(h) = <[u8; 32]>::try_from(h.map_err(|e| e.to_string())?.as_slice()) {
+                    keep.insert(h);
+                }
+            }
+            Ok(keep)
+        })();
+        let keep = match keep {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!("cache: {e}");
+                return;
+            }
+        };
+        self.sweep_due = false;
+        self.sweeping = true;
+        let cache = self.cache.clone();
+        let tx = self.tx.clone();
+        let started = std::time::SystemTime::now();
+        self.pool.run(move || {
+            let removed = thumb::sweep(&cache, &keep, started, SWEEP_BUDGET);
+            let _ = tx.send(Msg::Swept { removed });
+        });
     }
 
     /// Marks the daemon busy or idle and the libraries ready once their work is done. Returns
@@ -485,6 +683,9 @@ impl Coordinator {
                 }
             }
         };
+        if !busy && self.sweep_due && !self.sweeping {
+            self.sweep();
+        }
         if busy != self.busy {
             self.busy = busy;
             if busy {
@@ -498,14 +699,17 @@ impl Coordinator {
     }
 }
 
-fn run_job(kind: Kind, root: &OwnedFd, rel: &str, mtime: i64) -> Result<Out, String> {
+fn run_job(kind: Kind, root: &OwnedFd, rel: &str, mtime: i64, thumb_input: Option<&thumb::Input>, cache: &Path) -> Result<Out, String> {
+    if kind == Kind::Thumb {
+        let input = thumb_input.ok_or("no thumb input")?;
+        return thumb::make(root, cache, input).map(|o| Out::Thumb(input.hash, o)).map_err(|e| format!("{rel}: {e}"));
+    }
     let f = fsafe::open_beneath(root.as_fd(), rel).map_err(|e| format!("{rel}: {e}"))?;
-    match kind {
-        Kind::Meta => {
-            let name = rel.rsplit('/').next().unwrap_or(rel);
-            Ok(Out::Meta(Box::new(crate::meta::read(f, name, mtime))))
-        }
-        Kind::Hash => hash(f).map(Out::Hash).map_err(|e| format!("{rel}: {e}")),
+    if kind == Kind::Meta {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        Ok(Out::Meta(Box::new(crate::meta::read(f, name, mtime))))
+    } else {
+        hash(f).map(Out::Hash).map_err(|e| format!("{rel}: {e}"))
     }
 }
 
@@ -591,10 +795,12 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&f).unwrap()).unwrap();
         let db = d.path().join("index.db");
         let activity = Arc::new(Activity::default());
-        let h = start(db.clone(), file.clone(), activity).unwrap();
+        let h = start(db.clone(), file.clone(), d.path().join("cache"), activity).unwrap();
         let c = crate::db::open(&db).unwrap();
         wait_for(&c, "SELECT COUNT(*) FROM asset", 3);
-        wait_for(&c, "SELECT COUNT(*) FROM job", 0);
+        // these test files cannot be rendered: their thumb jobs end failed
+        wait_for(&c, "SELECT COUNT(*) FROM job WHERE state != 'failed'", 0);
+        wait_for(&c, "SELECT COUNT(*) FROM job WHERE kind = 'thumb'", 3);
         wait_for(&c, "SELECT COUNT(*) FROM library WHERE state = 'ready' AND stacks_dirty = 0", 1);
         let (src, tz, hash): (String, i64, Vec<u8>) = c
             .query_row("SELECT taken_src, taken_tz, hash_b3 FROM asset WHERE rel_path = '2024/05/DSC_0001.JPG'", [], |r| {
@@ -621,5 +827,43 @@ mod tests {
         wait_for(&c, "SELECT COUNT(*) FROM asset WHERE rel_path = 'new.png' AND hash_b3 IS NOT NULL", 1);
         wait_for(&c, "SELECT COUNT(*) FROM asset", 3);
         wait_for(&c, "SELECT COUNT(*) FROM asset WHERE rel_path LIKE '%.HEIC' AND kind = 'photo' AND stack_id IS NULL", 1);
+    }
+
+    #[test]
+    fn makes_thumbnails_after_the_hash() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("a.jpg"), crate::thumb::tests::halves_jpeg(640, 480)).unwrap();
+        let file = d.path().join("libraries.json");
+        let f = LibrariesFile {
+            revision: 1,
+            libraries: vec![LibrarySpec {
+                key: "personal:alice".into(),
+                kind: LibraryKind::Personal,
+                name: "alice".into(),
+                root: Some(lib.to_str().unwrap().into()),
+                readers: vec!["alice".into()],
+                writers: vec!["alice".into()],
+                error: None,
+            }],
+        };
+        std::fs::write(&file, serde_json::to_vec(&f).unwrap()).unwrap();
+        let db = d.path().join("index.db");
+        let cache = d.path().join("cache");
+        let _h = start(db.clone(), file, cache.clone(), Arc::new(Activity::default())).unwrap();
+        let c = crate::db::open(&db).unwrap();
+        wait_for(&c, &format!("SELECT COUNT(*) FROM asset WHERE thumb_rev = {}", thumb::RECIPE), 1);
+        wait_for(&c, "SELECT COUNT(*) FROM job", 0);
+        let (hash, tw, th, pw, ph, th_len): (Vec<u8>, u32, u32, u32, u32, i64) = c
+            .query_row("SELECT hash_b3, thumb_w, thumb_h, preview_w, preview_h, length(thumbhash) FROM asset", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap();
+        assert_eq!((tw, th, pw, ph), (480, 360, 640, 480));
+        assert!(th_len > 0);
+        let hash: [u8; 32] = hash.try_into().unwrap();
+        assert!(thumb::cache_path(&cache, thumb::Which::Thumb, &hash).is_file());
+        assert!(thumb::cache_path(&cache, thumb::Which::Preview, &hash).is_file());
     }
 }

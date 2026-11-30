@@ -13,6 +13,9 @@ struct Args {
     /// Where the index lives (systemd's StateDirectory).
     #[arg(long, default_value = "/var/lib/rynas-photos")]
     state_dir: PathBuf,
+    /// Where thumbnails and previews are kept (systemd's CacheDirectory; disposable).
+    #[arg(long, default_value = "/var/cache/rynas-photos")]
+    cache_dir: PathBuf,
     /// Socket to bind when systemd passes none (a manual run).
     #[arg(long, default_value = "/run/rynas/plugins/photos.sock")]
     socket: PathBuf,
@@ -62,8 +65,14 @@ fn run(args: Args) -> Result<(), String> {
     let conn = db::open(&index)?;
     let activity: Arc<server::Activity> = Arc::default();
     // the index work: its own threads, never the async runtime's
-    let work = work::start(index, args.libraries_file, activity.clone())?;
-    let ctx = server::Ctx { db: Arc::new(std::sync::Mutex::new(conn)), version: env!("CARGO_PKG_VERSION"), activity, work };
+    let work = work::start(index, args.libraries_file, args.cache_dir.clone(), activity.clone())?;
+    let ctx = server::Ctx {
+        db: Arc::new(std::sync::Mutex::new(conn)),
+        version: env!("CARGO_PKG_VERSION"),
+        activity,
+        work,
+        cache: Arc::new(args.cache_dir),
+    };
     // one thread is plenty for the API
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async move {

@@ -13,7 +13,7 @@ After=rynas-photosd.socket local-fs.target
 Type=simple
 User=rynas-photos
 Group=rynas-photos
-ExecStart=/usr/libexec/rynas/rynas-photosd --state-dir /var/lib/rynas-photos --idle-exit 120
+ExecStart=/usr/libexec/rynas/rynas-photosd --state-dir /var/lib/rynas-photos --cache-dir /var/cache/rynas-photos --idle-exit 120
 # the idle exit is a clean stop; a crash restarts on the next request through the socket
 Restart=no
 StateDirectory=rynas-photos
@@ -22,8 +22,10 @@ CacheDirectory=rynas-photos
 CacheDirectoryMode=0700
 UMask=0077
 
-# Below Samba and the interface whatever it does (indexing comes in later milestones);
-# limits for a 4 GB NAS.
+# Below Samba and the interface whatever it does; limits for a 4 GB NAS. The helper programs
+# of the renditions (ffmpeg, ffprobe, heif-thumbnailer) are children in this cgroup: they
+# count against these limits and inherit the worker's nice 19 and best-effort I/O level 7; at most
+# max(1, cores/2) thumbnail jobs run at once (1 below 3 GiB of memory).
 Nice=10
 CPUWeight=20
 IOWeight=20
@@ -33,6 +35,12 @@ TasksMax=64
 OOMPolicy=stop
 Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=262144:glibc.malloc.trim_threshold=1048576:glibc.malloc.arena_max=2
 
+# The sandbox below applies to the children too, and they work under it: they get the
+# original as descriptor 3 and open it as /proc/self/fd/3 (allowed with ProtectProc=invisible
+# and ProcSubset=pid: a process sees its own entries); heif-thumbnailer writes its PNG to
+# the cache's tmp/ (CacheDirectory is writable, PrivateTmp stays private); ffmpeg and
+# libde265/dav1d decode in software without JIT, so MemoryDenyWriteExecute and the
+# @system-service filter are fine; PrivateDevices hides /dev/dri: no VAAPI here.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

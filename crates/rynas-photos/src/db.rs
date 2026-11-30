@@ -102,6 +102,18 @@ const MIGRATIONS: &[&str] = &[
         WHERE (taken_src IS NULL OR taken_src != 'exif')
           AND (lower(rel_path) LIKE '%.heic' OR lower(rel_path) LIKE '%.heif' OR lower(rel_path) LIKE '%.hif' OR lower(rel_path) LIKE '%.avif')
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 4: thumbnails and previews (M1b, crate::thumb): their sizes, the thumbhash, the recipe of
+    // the cached files, why they could not be made; every hashed asset gets a `thumb` job
+    "ALTER TABLE asset ADD COLUMN thumbhash BLOB;
+    ALTER TABLE asset ADD COLUMN thumb_w INTEGER;
+    ALTER TABLE asset ADD COLUMN thumb_h INTEGER;
+    ALTER TABLE asset ADD COLUMN preview_w INTEGER;
+    ALTER TABLE asset ADD COLUMN preview_h INTEGER;
+    ALTER TABLE asset ADD COLUMN thumb_rev INTEGER;
+    ALTER TABLE asset ADD COLUMN thumb_error TEXT;
+    INSERT INTO job (kind, asset_id)
+        SELECT 'thumb', id FROM asset WHERE hash_b3 IS NOT NULL
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.
@@ -306,5 +318,41 @@ mod tests {
         meta_set(&c, "k", "2").unwrap();
         assert_eq!(meta_get(&c, "k").unwrap().as_deref(), Some("2"));
         assert_eq!(meta_get(&c, "none").unwrap(), None);
+    }
+
+    #[test]
+    fn migration_4_queues_thumbs_of_hashed_assets() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            // as migrate() runs them: foreign keys off while tables are rebuilt
+            c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            for (i, step) in MIGRATIONS[..3].iter().enumerate() {
+                c.execute_batch(&format!("BEGIN; {}; PRAGMA user_version = {}; COMMIT;", step.trim_end().trim_end_matches(';'), i + 1)).unwrap();
+            }
+            add_personal(&c, "alice", "/home/alice/Photos").unwrap();
+            c.execute(
+                "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, hash_b3)
+                 VALUES (1, 1, 'a.jpg', 1, 1, 1, 1, 'photo', x'00'), (2, 1, 'b.jpg', 1, 2, 1, 1, 'photo', NULL),
+                        (3, 1, 'c.mp4', 1, 3, 1, 1, 'video', x'01')",
+                [],
+            )
+            .unwrap();
+            // a thumb job left failed by hand: queued again
+            c.execute("INSERT INTO job (kind, asset_id, state, attempts) VALUES ('thumb', 3, 'failed', 3)", []).unwrap();
+        }
+        let c = open(&p).unwrap();
+        assert_eq!(schema(&c).unwrap(), SCHEMA);
+        let queued: Vec<i64> = c
+            .prepare("SELECT asset_id FROM job WHERE kind = 'thumb' AND state = 'queued' AND attempts = 0 ORDER BY asset_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(queued, [1, 3]);
+        let (rev, err): (Option<i64>, Option<String>) = c.query_row("SELECT thumb_rev, thumb_error FROM asset WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((rev, err), (None, None));
     }
 }

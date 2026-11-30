@@ -123,6 +123,13 @@ tempfile = "3.27.0"
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }
 tokio-util = "0.7.20"
 pam-client = { version = "0.5.0", default-features = false }
+# Photos plugin renditions (crates/rynas-photos): JPEG decode with DCT scaling, SIMD resize,
+# JPEG encode, the other still formats without their default codecs, placeholders
+jpeg-decoder = { version = "0.3.2", default-features = false }
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+fast_image_resize = "5.5.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "gif", "webp", "tiff"] }
+thumbhash = "0.1.0"
 # web UI (crates/rynas-ui)
 leptos = { version = "0.8.23", features = ["csr"] }
 leptos_router = "0.8"

@@ -113,8 +113,8 @@ originals for download/delete/move ──▶ rynasd ─▶ rynas-files-worker (u
 | What | Where | Size for 53 000 photos |
 |---|---|---|
 | Index (SQLite, WAL) | `/var/lib/rynas-photos/index.db` (system disk / SSD) | ~150–300 MB with faces |
-| Thumbnails | `/var/cache/rynas-photos/t/<aa>/<hash>.jpg`, 360 px long side | ~1 GB (≈ 20 KB) |
-| Previews | `/var/cache/rynas-photos/p/<aa>/<hash>.jpg`, 1440 px long side | ~10 GB (≈ 200 KB) |
+| Thumbnails | `/var/cache/rynas-photos/t/<aa>/<hash>-r<recipe>.jpg`, 360 px short side | ~1 GB (≈ 20 KB) |
+| Previews | `/var/cache/rynas-photos/p/<aa>/<hash>-r<recipe>.jpg`, 1440 px short side | ~10 GB (≈ 200 KB) |
 | Video posters + short previews | `/var/cache/rynas-photos/v/` | depends |
 | Encoded videos (on demand, optional) | `/var/cache/rynas-photos/x/`, LRU with a cap | capped |
 
@@ -230,6 +230,54 @@ looking at):
 - Schema 2: `library.key/error/scanned_root/stacks_dirty` (root nullable, table rebuilt with
   foreign keys off), `library_reader`, `meta`, `asset.stack_kind/taken_src`, one job per
   asset and kind.
+
+**Built in M1b (`thumb.rs`, `raw.rs`, `child.rs`)**:
+
+- **Job** `thumb`, queued when a `hash` job stores a hash (migration 4 queued one for every
+  hashed asset); FIFO after `meta` and `hash`, at most max(1, cores / 2) at once (1 below
+  3 GiB of memory). The hidden video of a live photo gets its poster too (one cheap frame,
+  useful when it is shown). A job whose renditions already exist for that hash (the same
+  content elsewhere) only reads the small file back for its sizes and thumbhash.
+- **Renditions**: thumb short side 360 px (long side ≤ 1440), preview short side 1440 px
+  (long side ≤ 4096), never upscaled, nothing cropped; baseline JPEG q80 4:2:0
+  (`jpeg-encoder`), Lanczos3 resize (`fast_image_resize`, SIMD chosen at run time), upright
+  pixels, no metadata but the source ICC profile when ≤ 8 KiB (larger ones dropped, no color
+  conversion yet). `thumbhash` of a ≤ 100x100 downscale of the thumb, on the asset.
+- **Decoders**: JPEG with `jpeg-decoder` (zune-jpeg has no DCT scaling): 1/8, 1/4 or 1/2 when
+  the shrink factor is ≥ 16, 8 or 4, CMYK/YCCK converted, ≤ 150 MP (≤ 50 MP and ≤ 256 scans
+  when progressive), 12-bit refused; detected by content, not by name. PNG/WebP/GIF/TIFF with
+  `image` (those codecs only): first frame, ≤ 50 MP (25 MP at 16 bits), 16 bits resized then
+  reduced, alpha flattened onto #808080. EXIF orientation (all 8 values) from the metadata
+  stage, applied after the resize. RAW: the largest embedded JPEG (TIFF IFDs, SubIFDs, Exif
+  IFD, JpgFromRaw, JPEG strips; RAF's header) whose aspect ratio is the sensor's within 2% and
+  short side ≥ 360, turned as the RAW says; CR3 and files without one fail with a reason (no
+  RAW development). HEIC/HEIF/AVIF: `heif-thumbnailer -p -s <N>` (grids, `irot`/`imir`,
+  10 bits; N = twice the preview's long side, the full size when close, since it scales by
+  nearest neighbor), no EXIF orientation on top. Video: `ffmpeg` keyframe at 1 s (0 under
+  2 s, then 0 when nothing came), autorotated, bounded to 4096 px, PQ/HLG tone mapped
+  (`zscale` + `tonemap=hable`) when `ffprobe` says so.
+- **Helpers** (`child.rs`): the original goes to the child as descriptor 3 (`/proc/self/fd/3`),
+  never by a path; own process group killed after 60 s (photo) / 120 s (video), empty
+  environment, stdout/stderr bounded, the worker's low priority inherited; heif-thumbnailer's
+  PNG in `<cache>/tmp/`, removed always (and emptied at start). A missing tool fails the job
+  (`thumb_error` "… not installed"); installing the package (`Recommends`) requeues those at
+  the next start. A file that crashes the daemon (panic = abort) counts as an attempt at each
+  start and is left failed after 3.
+- **`@eaDir`**: `<dir>/@eaDir/<name>/SYNOPHOTO_THUMB_XL.jpg` (opened beneath the root) is the
+  source of both renditions, and the original is not read, when it is newer than the original,
+  its aspect ratio is the upright original's within 2% (a video's either way round) and its
+  short side ≥ 1280 (the preview is then 1280). The format of `SYNOINDEX_MEDIA_INFO` is not
+  known: it is not read.
+- **Cache**: `<cache>/t|p/<h0h1>/<blake3>-r<recipe>.jpg`, written to a temporary name and
+  renamed, 0600; `--cache-dir` (default `/var/cache/rynas-photos`). A recipe bump requeues
+  every asset of an older one at start. Swept once the queue is idle after a walk that changed
+  or removed files or a new libraries file: files of hashes no asset has, of other recipes,
+  and stale temporaries; files younger than a minute stay.
+- **Routes**: `GET asset/{id}/thumb` and `/preview`: 404 unless the user reads the asset's
+  library, 404 `not generated yet` until made; streamed, `image/jpeg`,
+  `ETag: "<hash>-r<recipe>-t|p"`, `Cache-Control: private, max-age=31536000, immutable`, 304
+  on a matching `If-None-Match`.
+- Schema 4: `asset.thumbhash/thumb_w/thumb_h/preview_w/preview_h/thumb_rev/thumb_error`.
 
 Target throughput to verify in M1 on the DS920+ (estimate, not measured): JPEG 12 MP with
 DCT-scaled decode ~25–40 photos/s over 4 cores; HEIC via ffmpeg ~5–10/s; first pass of 53k
