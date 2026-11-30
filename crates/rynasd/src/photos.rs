@@ -237,7 +237,7 @@ pub fn mounted_users(mountinfo: &str, root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-fn mountinfo() -> String {
+pub(crate) fn mountinfo() -> String {
     std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
 }
 
@@ -515,7 +515,8 @@ async fn helper(d: &Arc<DockerSvc>, args: Vec<String>) -> Result<String, String>
 /// mounted already is walked again only once per start (a repair of what the default ACLs
 /// did not reach), never at every sync: including users one at a time would walk every chosen
 /// user's whole tree at each click. A new mount (a newly chosen user, a new `Photos`) is
-/// always walked.
+/// always walked. Keyed by target: the Photos plugin's mounts ([`crate::photos_plugin`], below
+/// its own folder, opened to its own group) are entries of their own.
 static OPENED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// What `rynasd photos-mount` prints when the same folder was mounted there before (main.rs).
@@ -524,7 +525,7 @@ const ALREADY_MOUNTED: &str = "already mounted";
 /// Mounts one user's folder (and lets the apps' account read it, see [`OPENED`]; the walk
 /// stops when `cancel` fires); `Err`: why it is not mounted, or why the mount there stays as
 /// it was.
-async fn mount_user(d: &Arc<DockerSvc>, root: &Path, u: &NasUser, gid: Option<u32>, cancel: Option<&rynas_tasks::CancellationToken>) -> Result<String, String> {
+pub(crate) async fn mount_user(d: &Arc<DockerSvc>, root: &Path, u: &NasUser, gid: Option<u32>, cancel: Option<&rynas_tasks::CancellationToken>) -> Result<String, String> {
     let target = root.join(&u.name);
     // off the runtime thread: the home is resolved on its volume, which may spin up
     let (sys_root, staging, user) = (d.root.clone(), root.to_path_buf(), u.clone());
@@ -569,7 +570,7 @@ pub fn open_to_apps(fs: &dyn rynas_services::idremap::RemapFs, home: &Path, uid:
     Ok(grant_fd(fs, std::os::fd::AsFd::as_fd(&fd), &label, GroupGrant { gid, user: false, write: false, owner: Some(uid) }, cancelled))
 }
 
-async fn unmount_user(d: &Arc<DockerSvc>, root: &Path, user: &str) -> Result<(), String> {
+pub(crate) async fn unmount_user(d: &Arc<DockerSvc>, root: &Path, user: &str) -> Result<(), String> {
     let target = root.join(user);
     if !d.dry {
         helper(d, vec!["photos-unmount".into(), "--target".into(), target.to_string_lossy().into_owned()]).await?;
@@ -884,12 +885,14 @@ pub fn boot_restore(docker_state: &Path, root: &Path) -> Vec<String> {
 }
 
 /// The files gateway saw `user` upload into `dir` (files API path): an upload into the
-/// RyNAS app's folder queues a scan of that user's library.
+/// RyNAS app's folder queues a scan of that user's library (and a sync of the Photos plugin's
+/// libraries, [`crate::photos_plugin::uploaded`]).
 pub fn uploaded(user: &str, dir: &str) {
     let dir = dir.trim_end_matches('/');
     if dir != APP_DIR && !dir.starts_with(&format!("{APP_DIR}/")) {
         return;
     }
+    crate::photos_plugin::uploaded();
     if let Some(p) = PHOTOS.get() {
         p.queue.lock().unwrap().poke(user, Instant::now());
         p.queued.notify_one();

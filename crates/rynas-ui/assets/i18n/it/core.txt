@@ -4601,6 +4601,7 @@ task.apps.auto-update	Aggiornamento automatico dell'app
 task.apps.catalog-update	Controllo del catalogo delle app
 task.apps.share-set	Modifica delle cartelle condivise di un'app
 task.apps.photos-sync	Collegamento delle cartelle Photos degli utenti a un'app
+task.photos.libraries	Aggiornamento delle librerie di Photos
 task.syncthing.adopt	Adozione di un Syncthing esistente
 apps.subtitle	App selezionate in container e i moduli che aggiungono funzioni a rynas
 apps.docker_first	Le app girano in container Docker: installa prima Docker, poi ogni app del catalogo si installa in pochi passaggi.

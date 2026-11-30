@@ -7,4 +7,10 @@
 
 pub mod activation;
 pub mod db;
+pub mod fsafe;
+pub mod meta;
+pub mod scan;
 pub mod server;
+pub mod stacks;
+pub mod sync;
+pub mod work;

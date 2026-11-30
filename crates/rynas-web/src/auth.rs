@@ -289,6 +289,9 @@ fn admin_read(path: &str) -> bool {
             // replication: the NAS' public key, remote hosts and replica contents
             "/api/v1/snapshots/replication",
             "/snapshots/replication",
+            // the Photos plugin's libraries: folders and who may read them
+            "/api/v1/photos/",
+            "/photos/",
         ]
         .iter()
         .any(|p| path.starts_with(p))

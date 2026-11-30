@@ -20,7 +20,10 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rusqlite.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["dir"] }
+libc.workspace = true
+nom-exif = "3.8.0"
+blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -47,7 +50,7 @@ changelog = "../../packaging/deb/changelog"
 maintainer-scripts = "../../packaging/photos/maintainer-scripts"
 assets = [
     ["target/release/rynas-photosd", "usr/libexec/rynas/", "755"],
-    ["../../packaging/photos/manifest.toml", "usr/share/rynas/plugins/photos/manifest.toml", "644"],
+    ["../../target/deb-stage/photos-manifest.toml", "usr/share/rynas/plugins/photos/manifest.toml", "644"],
     ["../../packaging/photos/rynas-photos.sysusers", "usr/lib/sysusers.d/rynas-photos.conf", "644"],
     ["../../target/deb-stage/copyright", "usr/share/doc/rynas-photos/copyright", "644"],
 ]

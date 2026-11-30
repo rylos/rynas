@@ -5840,6 +5840,7 @@ dict! { BLOB, LENS;
     "task.apps.catalog-update" => "Check the app catalog";
     "task.apps.share-set" => "Change the shared folders of an app";
     "task.apps.photos-sync" => "Wire the users' Photos folders into an app";
+    "task.photos.libraries" => "Update the Photos libraries";
     "task.syncthing.adopt" => "Adopt an existing Syncthing";
     // Syncthing page (pages/syncthing) and its notifications
     "nav.syncthing" => "Syncthing";

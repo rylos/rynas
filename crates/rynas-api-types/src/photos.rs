@@ -18,6 +18,9 @@ pub struct PhotosStatus {
     pub libraries: u32,
     /// Photos and videos in those libraries.
     pub assets: u64,
+    /// Indexing work left in those libraries (jobs queued or running).
+    #[serde(default)]
+    pub queued: u64,
 }
 
 /// Kind of a library (D-PH-SPACE).
@@ -59,4 +62,75 @@ pub struct Library {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LibraryList {
     pub libraries: Vec<Library>,
+}
+
+/// What rynasd tells the plugin, and the administrators' routes of rynasd about it
+/// (`docs/photos/01-architecture.md` §2, M1).
+///
+/// rynasd decides which libraries exist and who may read them: every NAS user's `~/Photos`
+/// (personal) and every shared folder an administrator marked (shared). It makes each one
+/// readable by the plugin's account and writes [`internal::LIBRARIES_FILE`]; then it pokes the
+/// plugin (`POST /v1/plugins/photos/internal/sync`, as root). The plugin never decides rights
+/// by itself: it filters by [`internal::LibrarySpec::readers`] on every request.
+pub mod internal {
+    use serde::{Deserialize, Serialize};
+
+    /// Written by rynasd (root, 0644, atomically replaced), read by the plugin.
+    pub const LIBRARIES_FILE: &str = "/run/rynas/photos/libraries.json";
+    /// Where rynasd mounts the personal libraries read-only: `<ROOTS_DIR>/<user>` (root
+    /// 0755). The homes are 0700, so the plugin reaches a user's `Photos` only through its
+    /// mount, made from a descriptor (a `Photos` replaced by a link changes nothing).
+    pub const ROOTS_DIR: &str = "/run/rynas/photos/roots";
+    /// The plugin's system user and group: the subject of the read ACLs rynasd grants.
+    pub const PLUGIN_USER: &str = "rynas-photos";
+    /// The plugin's internal routes (`<prefix>/internal/...`): accepted only from root.
+    pub const INTERNAL_SYNC: &str = "/v1/plugins/photos/internal/sync";
+
+    /// One library as rynasd sees it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LibrarySpec {
+        /// Stable key: `personal:<user>` or `shared:<share>`.
+        pub key: String,
+        pub kind: super::LibraryKind,
+        /// The owner (personal) or the shared folder (shared).
+        pub name: String,
+        /// The folder the plugin reads: the mount below [`ROOTS_DIR`] (personal), the share's
+        /// real path (shared). `None` while it cannot be read (see `error`).
+        pub root: Option<String>,
+        /// Users who may see it: the owner (personal); the users with read or write on the
+        /// share, groups expanded, denials applied (shared).
+        pub readers: Vec<String>,
+        /// Users who may change it (upload, edit, delete), a subset of `readers`.
+        pub writers: Vec<String>,
+        /// Why `root` is missing (no `Photos` folder yet, a link instead of a folder, the share
+        /// has no folder...), English, for the log and the administrators' page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+    }
+
+    /// [`LIBRARIES_FILE`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct LibrariesFile {
+        /// Grows at every write: the plugin skips a file it has already applied.
+        pub revision: u64,
+        pub libraries: Vec<LibrarySpec>,
+    }
+
+    /// `GET /api/v1/photos/libraries` (rynasd, administrators): the plugin's libraries.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct PhotosAdmin {
+        /// The plugin package is installed (its manifest and its user exist).
+        pub installed: bool,
+        /// The shared folders marked as photo libraries.
+        pub shared: Vec<String>,
+        pub libraries: Vec<LibrarySpec>,
+    }
+
+    /// `PUT /api/v1/photos/libraries/shared` (rynasd, administrators): the shared folders that
+    /// are photo libraries. Answers a task (granting read access walks the folders).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct SharedLibraries {
+        pub shares: Vec<String>,
+    }
 }

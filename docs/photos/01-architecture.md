@@ -77,6 +77,37 @@ originals for download/delete/move ──▶ rynasd ─▶ rynas-files-worker (u
   edit, delete). rynasd tells the plugin the effective rights on every change of users,
   groups or share permissions (event, not polling).
 
+**Built in M1a (rynasd's side, `crates/rynasd/src/photos_plugin.rs`)**:
+
+- **Installed** = `/usr/share/rynas/plugins/photos/manifest.toml` exists and the system group
+  `rynas-photos` resolves. Not installed: rynasd does nothing at all (no mount, no ACL, no
+  file); its two changing routes answer 409 `plugin_not_installed`.
+- **Personal libraries**: every NAS user with a home. rynasd checks `~/Photos` itself (a
+  user without one gets `root: null`, `error: "no Photos folder yet"`), then mounts it
+  read-only at `/run/rynas/photos/roots/<user>` (root 0755) with the photo apps' helper
+  (`rynasd photos-mount` in a transient unit, from a descriptor) and gives the group
+  `rynas-photos` read on the user's own files (owner-only walk, once per start per target).
+  A user who left passwd is unmounted and dropped. Readers and writers: the user.
+- **Shared libraries**: the shares an administrator chose, kept in `<state>/photos/shared.json`
+  (a share deleted from the configuration leaves the choice at the next sync). For each one
+  rynasd adds a read entry for the group `rynas-photos` to the share's permissions (an apply of
+  `shares`, so later applies keep it; administrators see it among the share's entries), then
+  a read ACL on the tree (once per start per share). Readers and writers: the NAS users whose
+  effective permission (`perm::effective`, groups from NSS) is RO/RW, writers RW only; an empty
+  matrix names nobody.
+- **The file**: `/run/rynas/photos/libraries.json` (root 0644, tmp + rename, revision + 1 at
+  every write), then `POST /v1/plugins/photos/internal/sync` on the plugin's socket when it
+  exists (systemd starts the plugin; a failure is only logged, the plugin reads the file when
+  it starts anyway).
+- **Sync**: one at a time, off the async threads for the walks; requests during a sync queue
+  one more. Triggers: rynasd's start, the routes below, an upload into a user's `Photos`
+  (`/home/Photos`, at most one sync a minute). No polling, no timers. Changes of users, groups
+  or share permissions do not trigger one yet (later milestone): "Sync now" covers them.
+- **Routes** (rynasd, administrators; forwarded by rynas-web as `/api/v1/...`, reads included
+  in its administrator-only reads): `GET /v1/photos/libraries` (`PhotosAdmin`),
+  `PUT /v1/photos/libraries/shared` (`SharedLibraries`, task `photos.libraries`),
+  `POST /v1/photos/sync` (same task).
+
 ## 3. Storage layout (D-PH-DB, D-PH-CACHE)
 
 | What | Where | Size for 53 000 photos |
@@ -159,6 +190,46 @@ looking at):
   present.
 - *faces*: on the 1440 px preview (never the original), see §5.
 - *search embedding*: later milestone, see §6.
+
+**Built in M1a (the plugin's side, `crates/rynas-photos`)**:
+
+- **Library sync** (`sync.rs`): at every start and on `POST internal/sync` (root only: the
+  peer's uid comes from `SO_PEERCRED` through axum's connect info; anyone else gets 403)
+  the daemon reads `/run/rynas/photos/libraries.json` and applies it when its revision differs
+  from the last applied (kept in `meta`): libraries upserted by key, readers replaced,
+  libraries no longer listed deleted with their assets, `root: null` = `missing`. A missing
+  file changes nothing (`/run` is empty for a moment after a boot). The route answers 202 at
+  once; a library is walked when its root differs from the root of its last complete walk
+  (`scanned_root`), so a new library or a moved root is walked, an unchanged one is not.
+- **Visibility**: `libraries` and `status` count the libraries where the user is a reader;
+  `status.queued` is the indexing work left in them.
+- **Engine** (`work.rs`): one coordinator thread owns the writing connection; a pool of
+  max(1, cores / 2) worker threads at nice 19 and best-effort I/O level 7 walks and runs the
+  jobs; nothing on the async runtime. Jobs (`job` table, one per asset and kind) run metadata
+  first, at most twice the pool size in flight; a failure retries after 30 s, then 120 s, and
+  is left `failed` after 3 attempts. While anything is queued, running or being walked the
+  daemon counts as busy: the idle exit starts when the queue drains. No polling: the
+  coordinator sleeps on its channel, with a timer only while a retry waits.
+- **discover** (`scan.rs`, `fsafe.rs`): from the root's descriptor (`O_DIRECTORY|O_NOFOLLOW`),
+  each folder `openat(O_NOFOLLOW)`, links never followed, folders on another device skipped;
+  names starting with `.`, `@eaDir`, `#snapshot`, `#recycle`, `@Recycle`, `lost+found` never
+  walked; media by extension (photos, RAW, videos). The difference with the index is applied in
+  one transaction: same `(dev, ino, size, mtime)` = nothing to do, changed or new = `meta` +
+  `hash` jobs, a new path with the inode, size and time of a vanished one = a rename (same
+  asset id), vanished = deleted — never below a folder that could not be read, and an
+  interrupted walk applies nothing. Jobs open files with `openat2(RESOLVE_BENEATH |
+  RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`, by hand when it is missing.
+- **meta** (`meta.rs`): `nom-exif`; date from `DateTimeOriginal` + `OffsetTimeOriginal` (the
+  offset guessed from the GPS time when missing), else GPS time (UTC), else the container date
+  of a video, else the file name, else mtime; `taken_src` says which.
+- **hash**: BLAKE3 of the whole file, 1 MiB reads, dropped from the page cache behind.
+- **stacks** (`stacks.rs`): recomputed per library when its metadata changed and no `meta`
+  job is left: RAW+JPEG, live photo (photo + video with one base name, the photo of kind
+  `live` on top), bursts (`_BURST<id>`, `YYYYMMDD_HHMMSS_NNN`, or same camera + numbers in
+  sequence + at most 1 s apart); `stack_id` = the top asset's id, `stack_kind` raw/live/burst.
+- Schema 2: `library.key/error/scanned_root/stacks_dirty` (root nullable, table rebuilt with
+  foreign keys off), `library_reader`, `meta`, `asset.stack_kind/taken_src`, one job per
+  asset and kind.
 
 Target throughput to verify in M1 on the DS920+ (estimate, not measured): JPEG 12 MP with
 DCT-scaled decode ~25–40 photos/s over 4 cores; HEIC via ffmpeg ~5–10/s; first pass of 53k

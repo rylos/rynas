@@ -98,6 +98,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi"] }
 libc = "0.2.191"
 sha2 = "0.11.1"
+# content hash of the Photos plugin (identity for moves, exact duplicates, upload checks)
+blake3 = { version = "1.8.2", default-features = false, features = ["std"] }
 base64 = "0.23.1"
 hyper = { version = "1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }

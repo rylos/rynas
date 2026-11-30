@@ -114,3 +114,25 @@ Candidates worth a later test there: YuNet 2026may (dynamic input, removes the f
 workaround) and EdgeFace-S (better than SFace at lower cost) if its weight license is
 confirmed and it holds up on IR. Decision deferred to the maintainer after the photo
 plugin's tests.
+
+## 3. Indexing rules of other libraries (2026-11-30, for M1)
+
+Read from current sources and docs (Immich `server/src/services/metadata.service.ts`,
+`library.service.ts`, `repositories/metadata.repository.ts` and `asset.repository.ts`; the
+exiftool-vendored `Timezones.ts`; PhotoPrism `internal/meta/resolver.go`, `exif.go`,
+`pkg/txt/datetime.go`, `pkg/fs/filepath.go`, `internal/photoprism/mediafile.go`; Ente
+`web/packages/gallery/services/upload/date.ts`, `upload-service.ts`; digiKam
+`metaengine_item.cpp`, `dimgloader.cpp`; Google's Motion Photo format 1.0; ExifTool's Apple and
+QuickTime tag tables; Synology's similar-photos post).
+
+| Topic | What others do | rynas (M1a) |
+|---|---|---|
+| Capture date | Immich: SubSec/DateTimeOriginal → CreateDate → MediaCreateDate → GPSDateTime…, no file-name date, fallback min(mtime, birthtime). PhotoPrism: metadata (year > 1000) → path → metadata modify date → mtime, with a source label. Ente and PhotoPrism read dates from file names (camera, WhatsApp, Screenshot, signal), plausible years only | DateTimeOriginal (+ OffsetTimeOriginal) → CreateDate → GPS time → file name (1990 to tomorrow) → EXIF ModifyDate → mtime; source stored (`taken_src`) |
+| Time zone | exiftool-vendored: offset tags (not plain OffsetTime) → GPS position → GPS time difference → videos as UTC; PhotoPrism puts GPS position first (wrong near borders) | offset tag → GPS time difference (15-minute steps) → unknown (wall clock kept). Zone from the GPS position: M3, from the offline GeoNames table (it has a zone per place) |
+| File-name quirks | Pixel `PXL_` names are UTC; WhatsApp names carry a date only | `PXL_` read as UTC; a date-only name takes the file's time when it falls on that day |
+| Live photos | Immich pairs by Apple ContentIdentifier only and hides the video; PhotoPrism by same name in the folder; Ente by base name, both ≤ 20 MiB, dates within a day. Samsung/Google motion photos: video embedded (XMP MotionPhoto/MicroVideo, Container directory), the flag alone is not proof | same base name in the folder and within a day; video hidden behind the photo. ContentIdentifier and embedded motion videos: with the maker notes / video milestone |
+| Stacks | PhotoPrism: same name always (RAW+JPEG, live); sequence, unique ID and place-and-time stacks optional and off by default. Immich: manual stacks only (burst ids stored, not used). Synology: perceptual "similar" grouping within ±12 h | RAW+JPEG, live, Apple edits (`IMG_E…`), Pixel variants, named bursts (`_BURST…`, `YYYYMMDD_HHMMSS_NNN`); no stack from sequence or time alone |
+| Rescans and moves | Immich: mtime only, path identity, moved files become new assets, missing files offline then trash after 30 days. PhotoPrism: size + mtime; unknown path looked up by whole-file SHA-1 (rename if the old path is gone) | (dev, inode, size, mtime); a new path with the inode, size and time of a missing one is a rename (identity kept); missing files deleted after a complete walk (no user data yet: "offline with a grace period" when albums and favorites exist) |
+| Exclusions | Immich: `@eaDir`, `._*`, `#recycle`, `#snapshot`, `.stversions`, `.stfolder`, hidden; PhotoPrism: names starting with `.`, `@`, `_.`, `__`, `.ppignore` | hidden names, every `@…`, `#snapshot`, `#recycle`, `lost+found`; links never followed, one file system |
+| Hash | Immich and PhotoPrism: SHA-1 of the whole file (Immich external libraries: of the path); digiKam: partial MD5 (collisions on TIFF) | BLAKE3 of the whole file, after the metadata |
+| Easy to miss | GPS 0,0 is "no GPS"; HEIF rotation instead of EXIF Orientation; dates of 0000/1970 and in the future; leftover motion-photo flags | 0,0 and out-of-range GPS dropped; dates before 1990 dropped; HEIF rotation with the thumbnails (M1b) |

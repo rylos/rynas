@@ -120,6 +120,9 @@ rm -f "$STAGE/ofl.txt"
 # binaries are already stripped by the release profile
 mkdir -p "$ROOT/target/debian"
 cargo deb -p rynas-web --no-build --no-strip -o "$ROOT/target/debian/"
+# the Photos plugin's manifest with the package version (GET /api/v1/plugins shows it)
+VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+{ cat packaging/photos/manifest.toml; echo "version = \"$VERSION\""; } > "$STAGE/photos-manifest.toml"
 # the Photos plugin: same version as rynas, and only with it (cargo-deb cannot write that
 # dependency, so it is set in the built package's control file)
 cargo deb -p rynas-photos --no-build --no-strip -o "$ROOT/target/debian/"

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use rynas_photos::{activation, db, server};
+use rynas_photos::{activation, db, server, work};
 
 #[derive(Parser)]
 #[command(version, about = "Photos plugin daemon of rynas")]
@@ -16,9 +16,13 @@ struct Args {
     /// Socket to bind when systemd passes none (a manual run).
     #[arg(long, default_value = "/run/rynas/plugins/photos.sock")]
     socket: PathBuf,
-    /// Seconds without requests before leaving (systemd starts it again on the next one).
+    /// Seconds without requests or index work before leaving (systemd starts it again on
+    /// the next request).
     #[arg(long, default_value_t = 120)]
     idle_exit: u64,
+    /// The libraries rynasd decides (read at start and on `POST internal/sync`).
+    #[arg(long, default_value = rynas_api_types::photos::internal::LIBRARIES_FILE)]
+    libraries_file: PathBuf,
 }
 
 fn main() -> std::process::ExitCode {
@@ -37,13 +41,13 @@ fn run(args: Args) -> Result<(), String> {
         Some(l) => l,
         None => activation::bind(&args.socket)?,
     };
-    let conn = db::open(&args.state_dir.join("index.db"))?;
-    let ctx = server::Ctx {
-        db: Arc::new(std::sync::Mutex::new(conn)),
-        version: env!("CARGO_PKG_VERSION"),
-        activity: Arc::default(),
-    };
-    // one thread is plenty for the API; the index work gets its own pools in later milestones
+    let index = args.state_dir.join("index.db");
+    let conn = db::open(&index)?;
+    let activity: Arc<server::Activity> = Arc::default();
+    // the index work: its own threads, never the async runtime's
+    let work = work::start(index, args.libraries_file, activity.clone())?;
+    let ctx = server::Ctx { db: Arc::new(std::sync::Mutex::new(conn)), version: env!("CARGO_PKG_VERSION"), activity, work };
+    // one thread is plenty for the API
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let listener = server::PeerChecked {

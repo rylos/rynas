@@ -60,6 +60,41 @@ const MIGRATIONS: &[&str] = &[
         not_before INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX job_due ON job (state, not_before);",
+    // 2: libraries from rynasd (M1): a stable key, a root that may be missing, readers; the
+    // table is rebuilt to drop root's NOT NULL and UNIQUE (foreign keys are off meanwhile)
+    "CREATE TABLE library_new (
+        id INTEGER PRIMARY KEY,
+        -- LibrarySpec.key: personal:<user> or shared:<share>
+        key TEXT UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('personal', 'shared')),
+        name TEXT NOT NULL,
+        -- NULL while rynasd cannot hand out a readable folder
+        root TEXT,
+        state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready', 'indexing', 'missing')),
+        -- rynasd's reason when root is NULL
+        error TEXT,
+        -- the root of the last complete walk: a different root is walked again
+        scanned_root TEXT,
+        stacks_dirty INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO library_new (id, kind, name, root, state) SELECT id, kind, name, root, state FROM library;
+    DROP TABLE library;
+    ALTER TABLE library_new RENAME TO library;
+    CREATE TABLE library_reader (
+        library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+        user TEXT NOT NULL,
+        write INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (library_id, user)
+    ) WITHOUT ROWID;
+    CREATE INDEX library_reader_user ON library_reader (user, library_id);
+    -- the libraries of schema 1 were personal ones: their owner reads them until rynasd says
+    INSERT INTO library_reader (library_id, user, write) SELECT id, name, 1 FROM library WHERE kind = 'personal';
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+    ALTER TABLE asset ADD COLUMN stack_kind TEXT CHECK (stack_kind IN ('raw', 'live', 'burst', 'edit'));
+    ALTER TABLE asset ADD COLUMN taken_src TEXT;
+    DELETE FROM job WHERE rowid NOT IN (SELECT MIN(rowid) FROM job GROUP BY asset_id, kind);
+    CREATE UNIQUE INDEX job_asset ON job (asset_id, kind);
+    CREATE INDEX job_next ON job (state, kind, id);",
 ];
 
 /// The schema version this build writes.
@@ -84,17 +119,33 @@ fn migrate(c: &Connection) -> Result<(), String> {
     if at > SCHEMA {
         return Err(format!("index schema {at} is newer than this rynas-photos ({SCHEMA}): update the plugin"));
     }
-    for (i, step) in MIGRATIONS.iter().enumerate().skip(at as usize) {
-        let v = i + 1;
-        let step = step.trim_end().trim_end_matches(';');
-        c.execute_batch(&format!("BEGIN; {step}; PRAGMA user_version = {v}; COMMIT;"))
-            .map_err(|e| {
+    if at == SCHEMA {
+        return Ok(());
+    }
+    // foreign keys off while tables are rebuilt (a dropped table would take its rows'
+    // children with it), checked before each commit; the pragma is a no-op inside a transaction
+    c.execute_batch("PRAGMA foreign_keys = OFF").map_err(|e| e.to_string())?;
+    let r = (|| {
+        for (i, step) in MIGRATIONS.iter().enumerate().skip(at as usize) {
+            let v = i + 1;
+            let step = step.trim_end().trim_end_matches(';');
+            let fail = |e: String| {
                 let _ = c.execute_batch("ROLLBACK");
                 format!("migration {v}: {e}")
-            })?;
-        tracing::info!("index schema {v}");
-    }
-    Ok(())
+            };
+            c.execute_batch(&format!("BEGIN; {step};")).map_err(|e| fail(e.to_string()))?;
+            let broken: i64 =
+                c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).map_err(|e| fail(e.to_string()))?;
+            if broken > 0 {
+                return Err(fail(format!("{broken} broken references")));
+            }
+            c.execute_batch(&format!("PRAGMA user_version = {v}; COMMIT;")).map_err(|e| fail(e.to_string()))?;
+            tracing::info!("index schema {v}");
+        }
+        Ok(())
+    })();
+    c.execute_batch("PRAGMA foreign_keys = ON").map_err(|e| e.to_string())?;
+    r
 }
 
 /// The schema version of an open index.
@@ -102,14 +153,13 @@ pub fn schema(c: &Connection) -> Result<u32, String> {
     c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())
 }
 
-/// The libraries `user` can see, with their asset counts. Personal libraries are their
-/// owner's; shared ones follow the shared folder's rights, which rynasd tells the plugin from
-/// M1 on: until then none is listed.
+/// The libraries `user` can see (a reader in rynasd's list, personal and shared alike),
+/// with their asset counts.
 pub fn libraries(c: &Connection, user: &str) -> Result<Vec<Library>, String> {
     let mut st = c
-        .prepare(
+        .prepare_cached(
             "SELECT l.id, l.kind, l.name, l.state, (SELECT COUNT(*) FROM asset a WHERE a.library_id = l.id)
-             FROM library l WHERE l.kind = 'personal' AND l.name = ?1 ORDER BY l.id",
+             FROM library_reader r JOIN library l ON l.id = r.library_id WHERE r.user = ?1 ORDER BY l.id",
         )
         .map_err(|e| e.to_string())?;
     let rows = st
@@ -133,17 +183,41 @@ pub fn libraries(c: &Connection, user: &str) -> Result<Vec<Library>, String> {
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-/// Adds a personal library (tests; M1 makes them from rynasd's list).
+/// Work left (queued or running jobs) in the libraries `user` can see.
+pub fn queued(c: &Connection, user: &str) -> Result<u64, String> {
+    c.prepare_cached(
+        "SELECT COUNT(*) FROM job j JOIN asset a ON a.id = j.asset_id
+         WHERE j.state != 'failed' AND a.library_id IN (SELECT library_id FROM library_reader WHERE user = ?1)",
+    )
+    .and_then(|mut st| st.query_row(params![user], |r| r.get::<_, i64>(0)))
+    .map(|n| n as u64)
+    .map_err(|e| e.to_string())
+}
+
+/// A value of the `meta` table.
+pub fn meta_get(c: &Connection, key: &str) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional().map_err(|e| e.to_string())
+}
+
+/// Sets a value of the `meta` table.
+pub fn meta_set(c: &Connection, key: &str, value: &str) -> Result<(), String> {
+    c.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, value])
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// Adds a personal library read by its owner (tests; the daemon makes them from rynasd's list).
 #[cfg(test)]
 pub fn add_personal(c: &Connection, user: &str, root: &str) -> Result<u64, String> {
-    use rusqlite::OptionalExtension;
-    c.execute("INSERT INTO library (kind, name, root) VALUES ('personal', ?1, ?2)", params![user, root])
-        .map_err(|e| e.to_string())?;
-    let id: Option<i64> = c
-        .query_row("SELECT id FROM library WHERE root = ?1", params![root], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
-    id.map(|i| i as u64).ok_or_else(|| "library not stored".into())
+    c.execute(
+        "INSERT INTO library (key, kind, name, root) VALUES ('personal:' || ?1, 'personal', ?1, ?2)",
+        params![user, root],
+    )
+    .map_err(|e| e.to_string())?;
+    let id = c.last_insert_rowid();
+    c.execute("INSERT INTO library_reader (library_id, user, write) VALUES (?1, ?2, 1)", params![id, user]).map_err(|e| e.to_string())?;
+    Ok(id as u64)
 }
 
 #[cfg(test)]
@@ -180,5 +254,50 @@ mod tests {
         drop(c);
         let e = open(&p).unwrap_err();
         assert!(e.contains("newer"), "{e}");
+    }
+
+    #[test]
+    fn migration_2_keeps_schema_1_data() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(&format!("PRAGMA foreign_keys = ON; BEGIN; {}; PRAGMA user_version = 1; COMMIT;", MIGRATIONS[0].trim_end().trim_end_matches(';')))
+                .unwrap();
+            c.execute("INSERT INTO library (id, kind, name, root) VALUES (7, 'personal', 'alice', '/home/alice/Photos')", []).unwrap();
+            c.execute(
+                "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind) VALUES (3, 7, 'a.jpg', 1, 2, 3, 4, 'photo')",
+                [],
+            )
+            .unwrap();
+            c.execute("INSERT INTO job (kind, asset_id) VALUES ('meta', 3), ('meta', 3)", []).unwrap();
+        }
+        let c = open(&p).unwrap();
+        assert_eq!(schema(&c).unwrap(), SCHEMA);
+        // the asset survived the rebuild of its library, and still cascades
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM asset WHERE library_id = 7", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let (key, root): (Option<String>, Option<String>) = c.query_row("SELECT key, root FROM library WHERE id = 7", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((key, root.as_deref()), (None, Some("/home/alice/Photos")));
+        // the owner reads it; duplicate jobs were folded
+        let mine = libraries(&c, "alice").unwrap();
+        assert_eq!((mine.len(), mine[0].assets), (1, 1));
+        let jobs: i64 = c.query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0)).unwrap();
+        assert_eq!(jobs, 1);
+        assert_eq!(queued(&c, "alice").unwrap(), 1);
+        assert_eq!(queued(&c, "bob").unwrap(), 0);
+        // root may be missing now, twice
+        c.execute("INSERT INTO library (key, kind, name) VALUES ('shared:a', 'shared', 'a'), ('shared:b', 'shared', 'b')", []).unwrap();
+        let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1);
+        c.execute("DELETE FROM library WHERE id = 7", []).unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM asset", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM library_reader", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        meta_set(&c, "k", "1").unwrap();
+        meta_set(&c, "k", "2").unwrap();
+        assert_eq!(meta_get(&c, "k").unwrap().as_deref(), Some("2"));
+        assert_eq!(meta_get(&c, "none").unwrap(), None);
     }
 }

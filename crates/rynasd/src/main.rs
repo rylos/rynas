@@ -1572,6 +1572,9 @@ fn main() -> std::io::Result<()> {
             }
             // photos from the RyNAS app: a scan of the user's library after an upload batch
             rynasd::photos::spawn(apps.clone());
+            // the Photos plugin's libraries (nothing at all while it is not installed): synced
+            // once now, then on the administrators' routes and after uploads
+            rynasd::photos_plugin::spawn(apps.clone(), args.state_dir.join("photos"));
             state.apps = Some(apps);
             state.docker = Some(docker);
         }

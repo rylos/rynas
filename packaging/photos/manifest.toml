@@ -2,3 +2,4 @@
 id = "photos"
 name = "Photos"
 api = 1
+# version: added by packaging/build-deb.sh

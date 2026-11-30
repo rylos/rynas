@@ -91,6 +91,7 @@ only goes to the debug log (A13).
 | 404 | `plugin_not_installed` | a route of an optional plugin (`/api/v1/plugins/<id>/…`) while that plugin is not installed |
 | 405 | `method_not_allowed` | known path, wrong method (`Allow` header kept) |
 | 409 | `conflict`, `busy`, `nothing_pending`, `apply_group_split`, `task_finished`, `already_exists`, `not_applied`, `totp_already_enabled`, `totp_not_enrolled` | state conflicts |
+| 409 | `plugin_not_installed` | a change to an optional plugin's settings in rynasd (`PUT /api/v1/photos/libraries/shared`, `POST /api/v1/photos/sync`) while that plugin is not installed |
 | 413 | `payload_too_large` | body over the limit (1 MiB unless documented) |
 | 415 | `unsupported_media_type` | JSON endpoint without a JSON body |
 | 429 | `rate_limited` | with `Retry-After` |

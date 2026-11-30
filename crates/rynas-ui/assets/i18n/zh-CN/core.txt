@@ -6936,6 +6936,7 @@ wol.pc.not_linked	此电脑尚未关联网络唤醒设备。
 wol.pc.add_link	在「网络唤醒」页面添加此电脑
 wol.pc.add_hint	（在新标签页打开）
 task.apps.photos-sync	将用户的 Photos 文件夹连接到应用
+task.photos.libraries	更新 Photos 图库
 apps.ph.title	来自 RyNAS 应用的照片
 apps.ph.text	手机会把照片备份到每个用户的 Photos 文件夹。请选择应用要显示哪些用户的文件夹：应用以只读方式读取，绝不会修改或删除其中的内容。
 apps.ph.wired	已连接用户：{n} / {total}
