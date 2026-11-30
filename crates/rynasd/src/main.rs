@@ -1068,7 +1068,12 @@ fn main() -> std::io::Result<()> {
             Ok(left) => left.iter().for_each(|n| notifier.emit(rynasd::pc_agent::approval::left_open_resolved(n))),
             Err(e) => tracing::warn!("notifications: the restore requests left open: {e}"),
         }
-        rynasd::notifications::spawn_task_watch(&ops.tasks, notifier.clone());
+        // `task:<type>` keys an older rynas left firing for types that now notify per subject
+        let task_firing = engine.firing_with_prefix("task:").unwrap_or_else(|e| {
+            tracing::warn!("notifications: the task notifications left open: {e}");
+            Vec::new()
+        });
+        rynasd::notifications::spawn_task_watch(&ops.tasks, notifier.clone(), task_firing);
         state.notifier = notifier.clone();
         // after an update of rynas: managed files this build renders differently are written
         // again (never one changed by hand); a failed rewrite is rolled back and notified
@@ -1546,19 +1551,9 @@ fn main() -> std::io::Result<()> {
                 rynas_apps::online::TRUSTED_KEYS,
             ));
             apps.log_catalog_key();
-            // the catalogue is parsed on the first apps request and dropped when idle
-            {
-                let apps = apps.clone();
-                tokio::spawn(async move {
-                    let mut t = tokio::time::interval(std::time::Duration::from_secs(300));
-                    loop {
-                        t.tick().await;
-                        if apps.trim_idle(std::time::Duration::from_secs(600)) {
-                            tracing::debug!("apps: idle catalog dropped");
-                        }
-                    }
-                });
-            }
+            // the catalogue is parsed on the first apps request and dropped 10 minutes after
+            // its last use (a one-shot sleep armed by the load, nothing while none is held)
+            tokio::spawn(apps.clone().trim_idle_loop(std::time::Duration::from_secs(600)));
             // Syncthing integrated (S1b-S1d): the installed app's state from its events, its
             // alerts, and the pause of its folders while an encrypted share is locked
             if let Some(s) = &state.services {
@@ -1773,11 +1768,18 @@ fn main() -> std::io::Result<()> {
             }
         }
         if args.storage_check_interval > 0 {
+            // the storage conditions a restart left firing: one whose disk, array or volume
+            // went while rynasd was down is closed like one that leaves while watched
+            let storage_firing = engine.firing_with_prefix("storage:").unwrap_or_else(|e| {
+                tracing::warn!("notifications: the storage notifications left open: {e}");
+                Vec::new()
+            });
             rynasd::notifications::spawn_storage_watch(
                 state.clone(),
                 notifier.clone(),
                 std::time::Duration::from_secs(args.storage_check_interval),
                 opened.modules.clone(),
+                storage_firing,
             );
         }
         let forward = opened.modules.event_forward();

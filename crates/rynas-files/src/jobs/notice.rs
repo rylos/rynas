@@ -185,6 +185,7 @@ mod tests {
             errors: Vec::new(),
             msg: String::new(),
             code: String::new(),
+            path: String::new(),
             verify: false,
             limit: 0,
             policy: Policy::default(),

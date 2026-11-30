@@ -34,6 +34,14 @@ const isRemovable = (s) => s.removable === true || REMOVABLE.test(s.volume || ""
 // a moment within which the shared folders just read are not read again
 const SHARES_FRESH_MS = 1500;
 
+// the phones on USB followed (followDevices): the stream is opened again after this pause when
+// it ends or fails, the pause doubling up to the longest while the NAS does not answer
+const DEVICES_RETRY_MS = 3000;
+const DEVICES_RETRY_MAX_MS = 60_000;
+// a phone that is not ready: what its line under the name says (`state`, or `error` once failed)
+const DEVICE_STATES = { starting: "files.sidebar.device_starting", disconnected: "files.sidebar.device_disconnected" };
+const DEVICE_ERRORS = { timeout: "files.sidebar.device_timeout", permission_denied: "files.sidebar.device_permission_denied", remote_unreachable: "files.sidebar.device_unreachable" };
+
 export const sidebarMethods = {
   /** The name a volume is shown with: the one given to it (the system volume's reserved
    * label "system" translated), else "Volume 1" from its mount; `plain` is the latter. */
@@ -89,6 +97,9 @@ export const sidebarMethods = {
     const before = this.conns || [];
     this.conns = data.conns || [];
     this.connKey = data.key || null;
+    // every phone the user may use, ready or not ({id, name, writable, state, error}): the ready
+    // ones are connections already, the others show their state (an older NAS has none)
+    this.deviceStates = Array.isArray(data.devices) ? data.devices : [];
     // a phone unplugged: the panes that showed it go home
     const gone = new Set(before.filter((c) => isDevice(c) && !this.conns.some((n) => n.id === c.id)).map((c) => c.id));
     if (gone.size) for (const p of this.allPanes()) if (gone.has(connId(p.path))) p.go("/");
@@ -103,6 +114,73 @@ export const sidebarMethods = {
 
   devices() {
     return (this.conns || []).filter(isDevice);
+  },
+
+  /** The phones plugged in that cannot be opened now: still starting, failed (`error`), or disconnected by a user. */
+  offDevices() {
+    const ready = new Set(this.devices().map((c) => c.id));
+    return (this.deviceStates || []).filter((d) => !ready.has(d.id) && (d.state === "starting" || d.state === "failed" || d.state === "disconnected"));
+  },
+
+  /** The line under a phone that is not ready: its state, or why it failed. */
+  deviceStateText(d) {
+    if (d.state === "failed") return t(DEVICE_ERRORS[d.error] || "files.sidebar.device_unreachable");
+    return t(DEVICE_STATES[d.state] || "files.sidebar.device_unreachable");
+  },
+
+  /**
+   * Connect again (route `mtp/connect`): a phone that failed or was disconnected, still
+   * plugged in, gets a new session; it shows as starting at once, then ready or failed (the
+   * devices' stream, or the NAS's event, says when).
+   */
+  async connectDevice(d) {
+    try {
+      await api.connectDevice(d.id);
+    } catch (e) {
+      // unplugged meanwhile: the list as it is now
+      if (e.code === "not_found") return void this.loadConns();
+      return errorToast(e);
+    }
+    await this.loadConns();
+  },
+
+  deviceOffMenu(d, x, y) {
+    if (!d || d.state === "starting") return;
+    openMenu(x, y, [{ title: d.name }, { label: t("files.sidebar.connect_device_again"), icon: "refresh", action: () => this.connectDevice(d) }]);
+  },
+
+  /**
+   * Follows the phones on USB (route `devices/stream`): a line `{"devices":true}` when it
+   * opens, which covers what changed meanwhile, and at every change (plugged in, ready,
+   * failed, gone) reads the connections again, for every user who may use the devices (the
+   * shell's event `rynas-files:devices` reaches administrators only). Opened again after a
+   * pause when it ends or fails; never again after a 204 (no devices for this user) or a 404
+   * (a NAS without the route); after a 401 or 403, when the session is back (sessionBack).
+   */
+  async followDevices() {
+    if (this.devicesFollow) return;
+    const follow = (this.devicesFollow = {});
+    let pause = DEVICES_RETRY_MS;
+    for (;;) {
+      let stop = false;
+      try {
+        const streamed = await api.devicesStream((line) => {
+          if (!this.devicesLive) {
+            this.devicesLive = true;
+            pause = DEVICES_RETRY_MS;
+          }
+          if (line?.devices) this.loadConns();
+        });
+        stop = streamed === false;
+      } catch (e) {
+        stop = e?.status === 404 || e?.status === 401 || e?.status === 403;
+      }
+      this.devicesLive = false;
+      if (stop) break;
+      await new Promise((r) => setTimeout(r, pause));
+      pause = Math.min(pause * 2, DEVICES_RETRY_MAX_MS);
+    }
+    if (this.devicesFollow === follow) this.devicesFollow = null;
   },
 
   deviceMenu(conn, x, y) {
@@ -456,7 +534,8 @@ export const sidebarMethods = {
       html += item(BACKUPS_PATH, t("files.common.backups"), folderGlyphHTML(BACKUPS_PATH, t("files.common.backups"), glyph({ kind: "d", name: t("files.common.backups") })), `<span class="si-sub">${t("files.common.read_only")}</span>`);
     }
     const devices = this.devices();
-    if (devices.length) {
+    const off = this.offDevices();
+    if (devices.length || off.length) {
       html += `<div class="side-title"><span>${t("files.sidebar.devices")}</span></div>`;
       html += devices
         .map((c) => {
@@ -464,6 +543,19 @@ export const sidebarMethods = {
           const active = connId(cur) === c.id;
           const sub = c.auth === "read-only" ? `USB · ${t("files.common.read_only")}` : "USB";
           return `<button class="side-item ${active ? "active" : ""}" data-path="${esc(path)}" data-device="${esc(c.id)}"><i class="gi">${connGlyph(c)}</i><span class="si-text"><span class="si-name">${esc(c.name)}</span><span class="si-sub">${esc(sub)}</span></span><span class="si-eject si-disconnect" role="button" data-device="${esc(c.id)}" title="${t("files.sidebar.disconnect_device")}">${svg("eject")}</span></button>`;
+        })
+        .join("");
+      // not ready: a turning ring while it opens; failed (with why) or disconnected, a click
+      // connects it again
+      html += off
+        .map((d) => {
+          const starting = d.state === "starting";
+          const state = this.deviceStateText(d);
+          const again = t("files.sidebar.connect_device_again");
+          const icon = starting ? `<span class="si-spin" aria-hidden="true"></span>` : svg("phone");
+          const action = starting ? "" : `<span class="si-again" aria-hidden="true">${svg("refresh")}</span>`;
+          const attrs = starting ? ` aria-disabled="true"` : ` title="${esc(again)}" aria-label="${esc(`${d.name} · ${state} · ${again}`)}"`;
+          return `<button class="side-item device-off${starting ? "" : " gone"}" data-device-off="${esc(d.id)}"${attrs}><i class="gi">${icon}</i><span class="si-text"><span class="si-name">${esc(d.name)}</span><span class="si-sub">${esc(state)}</span></span>${action}</button>`;
         })
         .join("");
     }
@@ -498,7 +590,16 @@ export const sidebarMethods = {
         else this.eject(b.dataset.share);
       };
     });
-    el.querySelectorAll(".side-item").forEach((b) => {
+    // a phone that is not ready opens nothing: a click connects it again (not while it starts)
+    el.querySelectorAll("[data-device-off]").forEach((b) => {
+      const d = this.offDevices().find((x) => x.id === b.dataset.deviceOff);
+      b.onclick = () => d && d.state !== "starting" && this.connectDevice(d);
+      b.oncontextmenu = (e) => {
+        e.preventDefault();
+        this.deviceOffMenu(d, e.clientX, e.clientY);
+      };
+    });
+    el.querySelectorAll(".side-item[data-path]").forEach((b) => {
       b.onclick = () => {
         // laid over the panes (narrow widths): out of the way of the folder opened
         this.sideOverlay(false);

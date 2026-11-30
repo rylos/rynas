@@ -323,6 +323,11 @@ pub fn owner_class(o: OverviewOwner) -> &'static str {
     }
 }
 
+/// The owner of a task as its coloured tag (the owner column, or under the task's name).
+fn owner_tag(o: OverviewOwner) -> AnyView {
+    view! { <span class=format!("owner-tag own-{}", owner_class(o))>{owner_text(o)}</span> }.into_any()
+}
+
 /// Where a task managed by another page is changed (`None`: edited here).
 fn managed_href(a: &TaskAction) -> Option<String> {
     match a {
@@ -782,7 +787,7 @@ fn tasks_panel(tasks: Remote<Vec<TaskView>>, edit: RwSignal<Option<(ScheduledTas
             };
         }
         view! {
-            {ui::table("", &["sch.col.enabled", "sch.col.task", "sch.col.owner", "sch.col.action", "sch.col.schedule", "sch.col.last", ""], rows.into_iter().map(|v| task_row(v, tasks, edit, history, del, pausing, asking)).collect::<Vec<_>>())}
+            {ui::table("sch-table", &["sch.col.enabled", "sch.col.task", "sch.col.owner", "sch.col.action", "sch.col.schedule", "sch.col.last", ""], rows.into_iter().map(|v| task_row(v, tasks, edit, history, del, pausing, asking)).collect::<Vec<_>>())}
         }
         .into_any()
     };
@@ -945,10 +950,13 @@ fn task_row(
                     })}
                     <span class="cell-sub mono">{task.id.clone()}</span>
                     {(!own_job && !task.description.is_empty()).then(|| view! { <span class="cell-sub">{task.description.clone()}</span> })}
+                    // at medium widths the owner column is hidden (it pushed the actions out
+                    // of the card) and the owner shows here instead
+                    <span class="cell-sub sch-owner-sub">{owner_tag(owner_of(&task.action))}</span>
                 </div>
             }
             .into_any()),
-            ui::cell("sch.col.owner", "", view! { <span class=format!("owner-tag own-{}", owner_class(owner_of(&task.action)))>{owner_text(owner_of(&task.action))}</span> }.into_any()),
+            ui::cell("sch.col.owner", "sch-owner", owner_tag(owner_of(&task.action))),
             ui::cell("sch.col.action", "sch-action", view! {
                 <div class="cell-main">
                     <span>{akind}</span>

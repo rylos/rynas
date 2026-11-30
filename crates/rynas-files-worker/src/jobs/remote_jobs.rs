@@ -104,6 +104,13 @@ pub(super) fn size_changed(got: u64, want: u64) -> io::Error {
     rynas_files::fsops::coded(io::ErrorKind::Other, c::CONFLICT, t!("the file changed during the copy ({} of {} bytes read): copy it again", got, want))
 }
 
+/// The error of a file whose copy, read back, differs from the original: that file fails
+/// with `verify_failed` (its temporary copy goes, the existing target stays, a move keeps
+/// its source), never retried as a connection's fault.
+pub(super) fn verify_failed() -> io::Error {
+    rynas_files::fsops::coded(io::ErrorKind::Other, c::VERIFY_FAILED, t!("verification failed: the copy differs from the original"))
+}
+
 /// How often a job looks at pause and cancel while the server finishes a file.
 const FINISH_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 /// A server taking longer than this to finish a file shows in the progress (`method`).
@@ -489,7 +496,8 @@ impl Engine {
         }
         for s in &sources {
             if dest.starts_with(s) && ends.src.stat(s).is_ok_and(|m| m.dir) {
-                self.fail(c::INVALID_VALUE, t!("“{}” cannot be copied or moved into itself", self.display(s)));
+                let name = self.display(s);
+                self.fail_about(c::INTO_ITSELF, t!("“{}” cannot be copied or moved into itself", name), name);
                 return Ok(());
             }
         }
@@ -1021,7 +1029,7 @@ impl Engine {
         result?;
         self.p.phase = phase;
         if check.digest128() != want {
-            return Err(io::Error::other(t!("verification failed: the copy differs from the original")));
+            return Err(verify_failed());
         }
         Ok(())
     }
@@ -1082,6 +1090,9 @@ impl Engine {
             Ok(_) => return,
             Err(e) => {
                 eprintln!("rynas-files-worker: clean-up of {}: cannot connect: {}", self.display(&dest), describe(&e));
+                // said in the end too: rynasd keeps the clean-up of a phone not plugged in
+                // and runs it again once the phone is ready
+                self.fail(c::REMOTE_UNREACHABLE, t!("clean-up: cannot connect: {}", describe(&e)));
                 return;
             }
         };

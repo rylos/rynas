@@ -100,7 +100,7 @@ fn watch_cancel(shared: Arc<Shared>) {
     // a copy to a server: its temporary file and empty folders, over a new connection
     // (the engine's may be the one that hangs); bounded, logged
     std::mem::take(&mut *shared.remote.lock().unwrap()).clean(REMOTE_CLEANUP);
-    emit(&Event::Done { status: Status::Cancelled, msg: t!("cancelled").to_string(), code: String::new() });
+    emit(&Event::Done { status: Status::Cancelled, msg: t!("cancelled").to_string(), code: String::new(), path: String::new() });
     std::process::exit(0);
 }
 
@@ -118,7 +118,7 @@ pub fn run() -> std::process::ExitCode {
     let spec: Spec = match serde_json::from_str(&first) {
         Ok(spec) => spec,
         Err(e) => {
-            emit(&Event::Done { status: Status::Failed, msg: t!("invalid request: {}", e), code: c::INTERNAL.into() });
+            emit(&Event::Done { status: Status::Failed, msg: t!("invalid request: {}", e), code: c::INTERNAL.into(), path: String::new() });
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -132,7 +132,7 @@ pub fn run() -> std::process::ExitCode {
     let (spec, refused) = match confine_spec(spec) {
         Ok(confined) => confined,
         Err(e) => {
-            emit(&Event::Done { status: Status::Failed, msg: describe(&e), code: crate::fsops::io_code(&e).into() });
+            emit(&Event::Done { status: Status::Failed, msg: describe(&e), code: crate::fsops::io_code(&e).into(), path: String::new() });
             return std::process::ExitCode::SUCCESS;
         }
     };
@@ -196,12 +196,12 @@ pub fn run() -> std::process::ExitCode {
         }
     };
     let status = if status == Status::Ok && engine.fatal.is_some() { Status::Failed } else { status };
-    let (code, msg) = match engine.fatal.take() {
-        Some((code, msg)) => (code.to_string(), msg),
-        None => (String::new(), msg),
+    let (code, msg, path) = match engine.fatal.take() {
+        Some((code, msg)) => (code.to_string(), msg, std::mem::take(&mut engine.fatal_path)),
+        None => (String::new(), msg, String::new()),
     };
     engine.emit_progress(true);
-    emit(&Event::Done { status, msg, code });
+    emit(&Event::Done { status, msg, code, path });
     std::process::ExitCode::SUCCESS
 }
 
@@ -273,6 +273,8 @@ struct Engine {
     clone_works: Option<bool>,
     /// what stopped the job: an error code and the message
     fatal: Option<(&'static str, String)>,
+    /// the item that stopped it, for the interface's own words ([`Engine::fail_about`])
+    fatal_path: String,
     /// folders this job made: on cancel the ones left empty go
     made_dirs: Vec<PathBuf>,
 }
@@ -293,6 +295,7 @@ impl Engine {
             buf: Vec::new(),
             clone_works: None,
             fatal: None,
+            fatal_path: String::new(),
             made_dirs: Vec::new(),
         }
     }
@@ -381,6 +384,14 @@ impl Engine {
     /// Stops the job with this error.
     fn fail(&mut self, code: &'static str, msg: String) {
         self.fatal = Some((code, msg));
+        self.fatal_path.clear();
+    }
+
+    /// [`Engine::fail`] about one item (a folder), named apart from the English message
+    /// (`Event::Done::path`) so the interface can say it in its own language.
+    fn fail_about(&mut self, code: &'static str, msg: String, path: String) {
+        self.fatal = Some((code, msg));
+        self.fatal_path = path;
     }
 
     /// Between two chunks: honours pause, cancel and the speed limit, and
@@ -586,7 +597,8 @@ impl Engine {
         for src in &sources {
             let src_real = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
             if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) && dest_real.starts_with(&src_real) {
-                self.fail(c::INVALID_VALUE, t!("“{}” cannot be copied or moved into itself", self.display(src)));
+                let name = self.display(src);
+                self.fail_about(c::INTO_ITSELF, t!("“{}” cannot be copied or moved into itself", name), name);
                 return Ok(());
             }
         }
@@ -802,7 +814,7 @@ impl Engine {
             return true;
         }
         let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dest.display().to_string());
-        self.fail(c::PERMISSION_DENIED, t!("you are not allowed to write to the folder “{}”", name));
+        self.fail_about(c::PERMISSION_DENIED, t!("you are not allowed to write to the folder “{}”", name), name);
         false
     }
 
@@ -1292,7 +1304,7 @@ impl Engine {
         }
         self.p.phase = phase;
         if check.digest128() != hash.digest128() {
-            return Err(io::Error::other(t!("verification failed: the copy differs from the original")));
+            return Err(remote_jobs::verify_failed());
         }
         Ok(())
     }
@@ -2631,6 +2643,41 @@ mod tests {
             fs::set_permissions(dest.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A folder copied into itself stops the job before anything is touched, with a code of
+    /// its own and the folder named apart from the English message (the interface's words).
+    #[test]
+    fn a_folder_into_itself_is_refused_with_its_name() {
+        let dir = scratch("itself");
+        let src = dir.join("photos");
+        fs::create_dir_all(src.join("2024")).unwrap();
+        fs::write(src.join("a.jpg"), b"jpg").unwrap();
+        for op in ["copy", "move"] {
+            let spec: Spec = serde_json::from_value(serde_json::json!({ "op": op, "sources": [src], "dest": src.join("2024") })).unwrap();
+            let mut e = engine(spec);
+            let _ = e.run();
+            assert_eq!(e.fatal.as_ref().map(|f| f.0), Some(c::INTO_ITSELF), "{op}");
+            assert_eq!(e.fatal_path, "photos", "{op}");
+            assert!(!src.join("2024/photos").exists() && src.join("a.jpg").is_file(), "{op}");
+        }
+        // a later failure of another kind names no item
+        let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "copy", "sources": [src], "dest": src.join("2024") })).unwrap();
+        let mut e = engine(spec);
+        let _ = e.run();
+        e.fail(c::INTERNAL, "x".into());
+        assert!(e.fatal_path.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A copy that differs from its original once read back fails with its own code, and is
+    /// never taken for a connection's fault (no new connection, no retry).
+    #[test]
+    fn a_failed_verification_has_its_own_code() {
+        let e = remote_jobs::verify_failed();
+        assert_eq!(crate::fsops::io_code(&e), c::VERIFY_FAILED);
+        assert!(!crate::remote::retryable(&e));
+        assert_eq!(describe(&e), "verification failed: the copy differs from the original");
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! The scheduler tasks of rynas's own recurring jobs (S3 of `docs/research/scheduling.md`):
 //! the "updates available" check, the Docker image check and automatic updates, the app
-//! catalog refresh, the PC backup maintenance and retention, and the deduplication windows.
-//! Before S3 most of them were loops inside rynasd; now each is a task owned by its feature
+//! catalog refresh, the PC backup maintenance, and the deduplication windows. Before S3 most
+//! of them were loops inside rynasd; now each is a task owned by its feature
 //! (`rynas_api_types::scheduler::system`), so it goes through the scheduling gate, shows on
-//! the Task Scheduler page with its history, and is paused with the others.
+//! the Task Scheduler page with its history, and is paused with the others. The PC folders'
+//! retention was one (hourly) until it moved to rynasd's own timer, armed at its next
+//! deadline: its stored task is removed ([`RETIRED`]).
 //!
 //! - **Migration** ([`ensure`], at every start of rynasd): the tasks the features want are
 //!   built from their applied settings (the same times, windows and intervals the loops had)
@@ -35,7 +37,7 @@ pub struct Wanted {
     pub pc_hour: Option<u8>,
     /// The deduplication settings (`None`: not touched).
     pub dedup: Option<DedupConfig>,
-    /// The updates check and the PC folders' retention.
+    /// The updates check.
     pub always: bool,
     /// The automatic system updates' window and the kernel policy (`None`: not touched).
     pub kernel: Option<(AutoUpdates, KernelPolicy)>,
@@ -46,7 +48,6 @@ pub fn tasks(w: &Wanted) -> Vec<(ScheduledTask, bool)> {
     let mut out = Vec::new();
     if w.always {
         out.push((system::updates_check(), false));
-        out.push((system::pc_retention(), false));
     }
     if let Some((a, k)) = &w.kernel {
         out.push((system::kernel_update(a, k), true));
@@ -67,12 +68,23 @@ pub fn tasks(w: &Wanted) -> Vec<(ScheduledTask, bool)> {
     out
 }
 
+/// Jobs of rynas that left the Task Scheduler: their stored tasks are removed. The PC folders'
+/// retention runs on rynasd's own timer, armed at the next deadline
+/// ([`crate::pc_backup::spawn_retention_timer`]), instead of every hour.
+const RETIRED: &[&str] = &[system::PC_RETENTION];
+
 /// Puts the wanted tasks into `doc`; `true` when something changed. A task the user made
 /// earlier with the id of one of rynas's jobs (another action) is renamed (`<id>-user`,
 /// schedule and everything else kept) and the job takes its id. A deduplication task is only
-/// rewritten when it exists (its settings create it).
+/// rewritten when it exists (its settings create it). The tasks of [`RETIRED`] jobs go.
 pub fn merge(doc: &mut SchedulerConfig, wanted: Vec<(ScheduledTask, bool)>, log: &dyn Fn(&str)) -> bool {
     let mut changed = false;
+    let retired = |t: &ScheduledTask| RETIRED.contains(&t.id.as_str()) && t.action == system_action(&t.id);
+    for t in doc.tasks.iter().filter(|t| retired(t)) {
+        log(&format!("task {}: removed (rynasd runs this job on its own timer now)", t.id));
+        changed = true;
+    }
+    doc.tasks.retain(|t| !retired(t));
     // the users' tasks on the ids of rynas's jobs move aside
     // (the automatic system updates are never stored: a task with their id is always a user's)
     let clash = |t: &ScheduledTask| system::RESERVED.contains(&t.id.as_str()) && t.action != system_action(&t.id);
@@ -249,10 +261,7 @@ mod tests {
         let w = Wanted { docker: Some(DockerSettings::default()), pc_hour: Some(3), always: true, ..Default::default() };
         assert!(merge(&mut doc, tasks(&w), &|_| {}));
         let ids: Vec<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            ["updates-check", "pcbackup-retention", "docker-update-check", "docker-auto-update", "apps-catalog-refresh", "pc-maintenance"]
-        );
+        assert_eq!(ids, ["updates-check", "docker-update-check", "docker-auto-update", "apps-catalog-refresh", "pc-maintenance"]);
         // a second pass changes nothing (no apply at every start)
         assert!(!merge(&mut doc, tasks(&w), &|_| {}));
         // the user's options stay; a new hour moves the task
@@ -280,10 +289,28 @@ mod tests {
         let mut mine = SchedulerConfig { tasks: vec![user.clone(), apt] };
         assert!(merge(&mut mine, tasks(&Wanted { always: true, ..Default::default() }), &|_| {}));
         let ids: Vec<&str> = mine.tasks.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, ["updates-check-user", "apt-upgrade-user", "updates-check", "pcbackup-retention"]);
+        assert_eq!(ids, ["updates-check-user", "apt-upgrade-user", "updates-check"]);
         assert_eq!(mine.tasks[0].trigger, user.trigger);
         assert_eq!(mine.tasks[2].action, TaskAction::UpdatesCheck);
         assert!(!merge(&mut mine, tasks(&Wanted { always: true, ..Default::default() }), &|_| {}));
+    }
+
+    /// The hourly retention task an older rynas stored goes (rynasd's own timer runs the
+    /// retention now); a user's task on its id is only moved aside, never removed.
+    #[test]
+    fn the_retired_retention_task_is_removed() {
+        let mut doc = SchedulerConfig { tasks: vec![system::updates_check(), system::pc_retention()] };
+        let lines = std::cell::RefCell::new(Vec::<String>::new());
+        assert!(merge(&mut doc, tasks(&Wanted { always: true, ..Default::default() }), &|l| lines.borrow_mut().push(l.to_string())));
+        assert_eq!(doc.tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["updates-check"]);
+        let lines = lines.into_inner();
+        assert!(lines.iter().any(|l| l.contains("pcbackup-retention: removed")), "{lines:?}");
+        assert!(!merge(&mut doc, tasks(&Wanted { always: true, ..Default::default() }), &|_| {}));
+        let mut user = system::pc_retention();
+        user.action = TaskAction::Command { command: "true".into(), user: "root".into() };
+        let mut doc = SchedulerConfig { tasks: vec![user] };
+        assert!(merge(&mut doc, tasks(&Wanted::default()), &|_| {}));
+        assert_eq!(doc.tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["pcbackup-retention-user"]);
     }
 
     #[test]
@@ -324,7 +351,7 @@ mod tests {
         .unwrap();
         assert!(ensure(&cfg, Some(3), &|_| {}).unwrap().is_some());
         let doc: SchedulerConfig = serde_json::from_value(cfg.applied(SCHEDULER_KEY).unwrap().unwrap()).unwrap();
-        assert_eq!(doc.tasks.len(), 6);
+        assert_eq!(doc.tasks.len(), 5);
         let timer = std::fs::read_to_string(root.join("etc/systemd/system/rynas-task-pc-maintenance.timer")).unwrap();
         assert!(timer.contains("OnCalendar=*-*-* 03:00:00\nPersistent=true\n"), "{timer}");
         assert!(sys.state().calls.iter().any(|c| c.contains("rynas-task-updates-check.timer")));

@@ -3,6 +3,7 @@ nt.src.qnap	硬件按钮
 nev.qnap.button_reset.title	已按下重置按钮
 nev.qnap.button_usb_copy.title	已按下 USB 复制按钮
 qnap.tab	前面板
+qnap.provider	机型专用模块
 qnap.not_verified	此型号的指示灯、按钮和蜂鸣器映射来自厂商配置，尚未在此硬件上验证。请先完成首次启动检查。
 qnap.leds	指示灯
 qnap.led_control	允许 rynas 控制指示灯

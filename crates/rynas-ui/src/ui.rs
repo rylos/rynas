@@ -193,7 +193,8 @@ pub fn WidgetHead(icon: &'static str, title: &'static str, #[prop(optional)] chi
 }
 
 /// What went wrong (from the `ApiError` code, `err.<code>` in i18n) and a Retry button.
-/// Replaces the skeleton of a card whose fetch failed (rule G2).
+/// Replaces the skeleton of a card whose fetch failed (rule G2). A permission error has no
+/// Retry: asking again with the same account can only get the same answer.
 #[component]
 pub fn ErrorBox(#[prop(into)] code: Signal<String>, on_retry: Callback<()>) -> impl IntoView {
     view! {
@@ -203,11 +204,20 @@ pub fn ErrorBox(#[prop(into)] code: Signal<String>, on_retry: Callback<()>) -> i
                 <strong>{tr("error.load")}</strong>
                 <p class="muted small">{move || crate::i18n::err_text(&code.get())}</p>
             </div>
-            <button class="btn ghost sm" on:click=move |_| on_retry.run(())>
-                <Icon icon=icons::REFRESH_CW size=14 />{tr("err.retry")}
-            </button>
+            {move || retry_helps(&code.get()).then(|| view! {
+                <button class="btn ghost sm" on:click=move |_| on_retry.run(())>
+                    <Icon icon=icons::REFRESH_CW size=14 />{tr("err.retry")}
+                </button>
+            })}
         </div>
     }
+}
+
+/// Whether Retry can change the outcome of a read that failed with `code`: not for an account
+/// without the right (403) or without a session (401, which goes back to the login anyway).
+pub fn retry_helps(code: &str) -> bool {
+    use rynas_api_types::error_codes::{FORBIDDEN, UNAUTHENTICATED};
+    !matches!(code, FORBIDDEN | UNAUTHENTICATED)
 }
 
 /// [`ErrorBox`] for a read whose failure is already a message ([`crate::api::ApiErr::text`]:
@@ -1227,6 +1237,15 @@ mod tests {
         assert_eq!(window_len(0), 2);
         assert_eq!(span_minutes(300), 5);
         assert_eq!(span_minutes(60), 1);
+    }
+
+    #[test]
+    fn no_retry_for_permission_errors() {
+        assert!(!retry_helps("forbidden"));
+        assert!(!retry_helps("unauthenticated"));
+        assert!(retry_helps("network"));
+        assert!(retry_helps("timeout"));
+        assert!(retry_helps(""));
     }
 
     #[test]

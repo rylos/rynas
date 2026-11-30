@@ -97,6 +97,11 @@ pub fn net_user_ok(u: &str) -> bool {
         && !["monuser", "admin"].contains(&u)
 }
 
+/// The module's hardware provider (`HardwareStatus.provider`).
+pub fn provider_label(id: &str) -> Option<&'static str> {
+    (id == "synology").then(|| t("syn.provider"))
+}
+
 /// Every synodeb sender (`synodeb:<source>`) is one neutral label.
 pub fn source_label(source: &str) -> Option<&'static str> {
     source.starts_with("synodeb:").then(|| t("nt.src.synodeb"))

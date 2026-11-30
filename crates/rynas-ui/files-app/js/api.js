@@ -127,7 +127,8 @@ export async function call(route, opts = {}) {
  * A call whose answer is JSON lines arriving over time (`application/x-ndjson`):
  * each goes to `onLine` as it comes; with a `body`, a POST of it as JSON. Errors before the stream starts throw as
  * `call`'s; a line `{"error", "code"}` is the server's error mid-way and is
- * handed over like the others.
+ * handed over like the others. Resolves false for an answer without a body (204: nothing to
+ * follow), true once the stream ended.
  */
 export async function stream(route, params, onLine, signal, body) {
   let res;
@@ -155,6 +156,7 @@ export async function stream(route, params, onLine, signal, body) {
     throw errorOf(status, data);
   }
   sessionBack();
+  if (status === 204 || !res.body) return false;
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
   for (;;) {
@@ -174,10 +176,11 @@ export async function stream(route, params, onLine, signal, body) {
       last = JSON.parse(rest);
     } catch {
       // the connection ended in the middle of a line: the caller misses its result and says so
-      return;
+      return true;
     }
     onLine(last);
   }
+  return true;
 }
 
 export const api = {
@@ -219,4 +222,9 @@ export const api = {
   eject: (share) => call("eject", { body: { share } }),
   // a phone on USB (an MTP device): its session is closed until it is plugged in again
   disconnectDevice: (id) => call("mtp/disconnect", { body: { id } }),
+  // …or opened again (one that failed or was disconnected, still plugged in)
+  connectDevice: (id) => call("mtp/connect", { body: { id } }),
+  // JSON lines: {"devices":true} when it opens and at every change of the devices; false
+  // (204) for a user with no devices to follow
+  devicesStream: (onLine, signal) => stream("devices/stream", {}, onLine, signal),
 };

@@ -882,3 +882,10 @@ files.sidebar.devices	Dispositivi
 files.sidebar.disconnect_device	Scollega
 files.sidebar.d_disconnected_can_unplugged	«{d}» scollegato: si può staccare
 files.err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli «Trasferimento file»
+files.err.into_itself	Una cartella non può essere copiata o spostata dentro sé stessa
+files.sidebar.device_starting	Connessione…
+files.sidebar.device_disconnected	Scollegato
+files.sidebar.device_timeout	Non ha risposto
+files.sidebar.device_permission_denied	Nessun permesso per aprirlo
+files.sidebar.device_unreachable	Impossibile aprirlo
+files.sidebar.connect_device_again	Ricollega

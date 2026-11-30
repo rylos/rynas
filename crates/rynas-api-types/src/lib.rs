@@ -443,6 +443,12 @@ pub mod error_codes {
     /// File manager: a phone or another MTP device on USB shows no storage: it is locked, or
     /// not set to transfer files (403).
     pub const DEVICE_LOCKED: &str = "device_locked";
+    /// File manager: a transfer with verification read the copy back and it differs from the
+    /// original (an item of the job's error list): the copy is not kept.
+    pub const VERIFY_FAILED: &str = "verify_failed";
+    /// File manager: a folder copied or moved into itself or one of its subfolders (the job's
+    /// `code`, before anything is touched); the job's `path` names the folder.
+    pub const INTO_ITSELF: &str = "into_itself";
     /// File manager: a remote server refused the user name, password or key (400; never 401,
     /// which would end the rynas session).
     pub const REMOTE_AUTH_FAILED: &str = "remote_auth_failed";
@@ -599,6 +605,8 @@ pub mod error_codes {
         TOOL_MISSING,
         REMOTE_UNREACHABLE,
         DEVICE_LOCKED,
+        VERIFY_FAILED,
+        INTO_ITSELF,
         REMOTE_AUTH_FAILED,
         HOST_KEY_CHANGED,
         NOT_AVAILABLE,

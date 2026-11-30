@@ -2423,6 +2423,11 @@ async fn plan_get(
                     x.contact(seen);
                 }
             });
+            // whether a backup was missed while the PC was on changes with its contacts: the
+            // PC folders' retention timer decides its late notification again (memory only)
+            if let Some(b) = svc.btrfs.get() {
+                b.rearm();
+            }
         }
         let plan = plan_of(&d, svc.paused_all());
         if q.rev != Some(plan.rev) || Instant::now() >= deadline {

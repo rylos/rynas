@@ -83,6 +83,7 @@ nev.synodeb.boot_stalled.body	开机 10 分钟后，系统仍在等待 {jobs} �
 nev.synodeb.boot_stalled.body_2	开机 10 分钟后，系统仍未完成启动。当前允许登录。
 cfg.key.synology.hw	硬件设置
 syn.tab	Synology
+syn.provider	Synology 模块
 syn.not_running	synohwd 当前未运行。硬件状态暂停更新，暂时无法鸣响蜂鸣器或定位盘位。可保存设置，应用时会重新启动 synohwd。
 syn.foreign	/etc/synohwd.toml 含有在 rynas 之外设置的按钮命令（{cmds}）。应用后将覆盖这些命令。
 syn.platform	{bays} 个盘位 · {fans} 个风扇

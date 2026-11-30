@@ -173,8 +173,24 @@ impl Files {
 
     /// Wires the MTP devices: listed as connections, their brokers' sockets handed to the
     /// workers of requests that name them, for the users of the removable drives (the jobs'
-    /// workers get theirs through [`link_jobs`]).
+    /// workers get theirs through [`link_jobs`]). At every change of the devices the jobs'
+    /// manager hears which are ready: the clean-up of a job on a phone that was not plugged
+    /// in runs once it is ([`Manager::devices_ready`]; nothing runs while nothing changes).
     pub fn with_mtp(mut self, mtp: Arc<crate::mtp::MtpSvc>) -> Self {
+        let (manager, devices) = (self.manager.clone(), mtp.clone());
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            let mut rx = crate::mtp::changes();
+            loop {
+                match rx.recv().await {
+                    Ok(()) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+                let ready: Vec<String> = devices.list().into_iter().filter(|d| d.state == crate::mtp::DevState::Ready).map(|d| d.id).collect();
+                let m = manager.clone();
+                let _ = tokio::task::spawn_blocking(move || m.devices_ready(&ready)).await;
+            }
+        });
         self.mtp = Some(mtp);
         self
     }

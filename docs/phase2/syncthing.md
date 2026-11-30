@@ -153,7 +153,10 @@ Page "Syncthing" (Services), shown when the app is installed:
 
 - folders: label, share and subfolder, type, state (idle, scanning, syncing with %, error,
   paused, paused while the share is locked), errors (first lines of `/rest/folder/errors`), last
-  scan, devices with their completion, conflict copies count with the list;
+  scan, devices with their completion, conflict copies count with the list (a copy deleted
+  elsewhere leaves the list with Syncthing's `ItemFinished`, one deleted on the NAS once
+  Syncthing reports a change of its folder or at a full read: the page's own reads never look
+  on the disks);
 - devices: name, connected (address, local or relay), last seen, folders;
 - actions: pause/resume a folder, rescan, open Syncthing; settings: devices unseen alert days
   (default 7), conflicts alert on/off;

@@ -1581,9 +1581,21 @@ fn mount_hdds_in(inv: &Inventory, mountpoint: &str) -> Vec<String> {
     out
 }
 
-/// [`VolumeHdds`] of a mounted volume (blocking: docker inspect, sysfs). Nothing when it is
-/// not mounted; no blockers in a dry run (they read the machine).
-fn volume_hdds(s: &StorageOps, inv: &Inventory, v: &VolumeRef) -> VolumeHdds {
+/// Every container as Docker's own service lists them, for what keeps a volume's disks awake
+/// ([`crate::disk_standby::blockers`]): one request to the engine, no command. `None` when
+/// Docker is not managed by this rynasd or does not answer, and in a dry run.
+async fn docker_containers(s: &StorageOps) -> Option<Vec<rynas_docker::model::Seen>> {
+    if s.dry {
+        return None;
+    }
+    let d = s.ops.docker.get()?.clone();
+    d.containers().await.ok()
+}
+
+/// [`VolumeHdds`] of a mounted volume (blocking: the configuration, sysfs; `containers` from
+/// [`docker_containers`]). Nothing when it is not mounted; no blockers in a dry run (they
+/// read the machine).
+fn volume_hdds(s: &StorageOps, inv: &Inventory, v: &VolumeRef, containers: Option<&[rynas_docker::model::Seen]>) -> VolumeHdds {
     let Some(mnt) = v.mounted().and_then(|f| f.mountpoint.clone()) else {
         return VolumeHdds { hdds: Vec::new(), blockers: None };
     };
@@ -1594,7 +1606,7 @@ fn volume_hdds(s: &StorageOps, inv: &Inventory, v: &VolumeRef) -> VolumeHdds {
             (k, serial)
         })
         .collect();
-    let blockers = (!hdds.is_empty() && !s.dry).then(|| crate::disk_standby::blockers(&s.ops, &mnt));
+    let blockers = (!hdds.is_empty() && !s.dry).then(|| crate::disk_standby::blockers(&s.ops, &mnt, containers));
     VolumeHdds { hdds, blockers }
 }
 
@@ -1652,9 +1664,10 @@ async fn volume_settings_get(
 ) -> Res<Json<VolumeSettingsState>> {
     let (s, user) = (sto(&st)?, user(&h)?);
     let (inv, v) = volume(&s, &name, false).await?;
+    let containers = docker_containers(&s).await;
     let c = s.config().clone();
     tokio::task::spawn_blocking(move || {
-        let h = volume_hdds(&s, &inv, &v);
+        let h = volume_hdds(&s, &inv, &v, containers.as_deref());
         volume_settings_state(&c, &user, &v, &h)
     })
     .await
@@ -1685,9 +1698,10 @@ async fn volume_settings_put(
         Some(m) => Some(m.uuid.clone().ok_or_else(|| Error::internal("the array has no UUID"))?),
         None => None,
     };
+    let containers = docker_containers(&s).await;
     let c = s.config().clone();
     tokio::task::spawn_blocking(move || -> Res<VolumeSettingsState> {
-        let h = volume_hdds(&s, &inv, &v);
+        let h = volume_hdds(&s, &inv, &v, containers.as_deref());
         let (mut doc, _, _) = tuning_for(&c, &user).map_err(Error::internal)?;
         if let Some(uuid) = uuid {
             doc.arrays.retain(|a| a.md_uuid != uuid);
@@ -1743,8 +1757,8 @@ fn set_standby<'a>(doc: &mut StorageTuning, serials: impl IntoIterator<Item = &'
 }
 
 /// What keeps the volume holding the hard disk `d` awake (`None`: no hard disk of a mounted
-/// volume, or a dry run). Blocking.
-fn disk_blockers(s: &StorageOps, inv: &Inventory, d: &DiskSummary) -> Option<StandbyBlockers> {
+/// volume, or a dry run). Blocking; `containers` from [`docker_containers`].
+fn disk_blockers(s: &StorageOps, inv: &Inventory, d: &DiskSummary, containers: Option<&[rynas_docker::model::Seen]>) -> Option<StandbyBlockers> {
     if s.dry || d.kind != DiskKind::Hdd {
         return None;
     }
@@ -1752,7 +1766,7 @@ fn disk_blockers(s: &StorageOps, inv: &Inventory, d: &DiskSummary) -> Option<Sta
         .into_iter()
         .map(|(label, path)| if label == rynas_api_types::storage::SYSTEM_VOLUME { "/".to_string() } else { path })
         .find(|m| mount_hdds_in(inv, m).contains(&d.name))
-        .map(|m| crate::disk_standby::blockers(&s.ops, &m))
+        .map(|m| crate::disk_standby::blockers(&s.ops, &m, containers))
 }
 
 /// The hard disk `d` holds the running system (it is under the filesystem mounted at `/`).
@@ -1820,9 +1834,10 @@ async fn disk_settings_get(
 ) -> Res<Json<DiskSettingsState>> {
     let (s, user) = (sto(&st)?, user(&h)?);
     let (inv, d) = disk_of(&s, &name).await?;
+    let containers = if d.kind == DiskKind::Hdd { docker_containers(&s).await } else { None };
     let c = s.config().clone();
     tokio::task::spawn_blocking(move || {
-        let b = disk_blockers(&s, &inv, &d);
+        let b = disk_blockers(&s, &inv, &d, containers.as_deref());
         disk_settings_state(&c, &user, &d, b, disk_on_system(&inv, &d))
     })
     .await
@@ -1860,6 +1875,7 @@ async fn disk_settings_put(
             "APM and spin-down apply to hard disks only",
         ));
     }
+    let containers = if d.kind == DiskKind::Hdd { docker_containers(&s).await } else { None };
     let c = s.config().clone();
     tokio::task::spawn_blocking(move || -> Res<DiskSettingsState> {
         let (mut doc, _, _) = tuning_for(&c, &user).map_err(Error::internal)?;
@@ -1872,7 +1888,7 @@ async fn disk_settings_put(
         }
         let value = serde_json::to_value(doc).map_err(Error::internal)?;
         c.stage(&user, TUNING_KEY, Some(value))?;
-        let b = disk_blockers(&s, &inv, &d);
+        let b = disk_blockers(&s, &inv, &d, containers.as_deref());
         disk_settings_state(&c, &user, &d, b, disk_on_system(&inv, &d)).map_err(Error::internal)
     })
     .await

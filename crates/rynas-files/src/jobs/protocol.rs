@@ -206,12 +206,17 @@ pub enum Event {
         #[serde(default)]
         code: String,
     },
-    /// `code`: empty when the job went well, else why it stopped (`password_required`…).
+    /// `code`: empty when the job went well, else why it stopped (`password_required`…);
+    /// `path`: the item that code is about, apart from the English `msg`, so the interface
+    /// words it in its own language (the folder of `into_itself`, the destination folder of
+    /// `permission_denied`); empty otherwise.
     Done {
         status: Status,
         msg: String,
         #[serde(default)]
         code: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        path: String,
     },
 }
 

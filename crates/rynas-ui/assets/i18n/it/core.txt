@@ -785,6 +785,7 @@ hw.duty	Velocità ventole
 hw.fan_fail	Rilevato un guasto alle ventole
 hw.alarm	Allarme
 hw.provider	Sorgente hardware
+hw.provider.other	Sensori integrati
 hw.test_beep	Prova il cicalino
 hw.stale	Dati non aggiornati
 hw.updated	Ultimo aggiornamento
@@ -1712,7 +1713,9 @@ err.outside_share	Questo collegamento porta fuori dalla cartella condivisa: non 
 err.password_required	L'archivio richiede la sua password.
 err.tool_missing	Un programma necessario a questa funzione non è installato.
 err.remote_unreachable	Il server remoto non è raggiungibile.
-err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli Trasferimento file.
+err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli «Trasferimento file».
+err.verify_failed	Verifica non riuscita: la copia è diversa dall'originale.
+err.into_itself	Una cartella non può essere copiata o spostata dentro sé stessa.
 err.remote_auth_failed	Il server remoto ha rifiutato l'accesso.
 err.not_available	Non è disponibile su questo sistema.
 err.docker_not_installed	Docker non è installato.
@@ -5672,7 +5675,7 @@ bkpc.short.shared_folder	In una cartella condivisa
 bkpc.f.owner	Chi elimina i vecchi snapshot
 bkpc.owner.nas	Questo NAS
 bkpc.owner.pc	Il PC
-bkpc.owner.nas_help	Il PC può solo aggiungere snapshot, quindi un PC rubato o guasto non può eliminare i suoi backup. Il NAS conserva per ogni sottovolume quello che dicono i numeri qui sotto, e sempre lo snapshot più recente (la base del prossimo invio incrementale). Controlla ogni ora.
+bkpc.owner.nas_help	Il PC può solo aggiungere snapshot, quindi un PC rubato o guasto non può eliminare i suoi backup. Il NAS conserva per ogni sottovolume quello che dicono i numeri qui sotto, e sempre lo snapshot più recente (la base del prossimo invio incrementale). Controlla dopo ogni backup e quando uno snapshot deve essere eliminato.
 bkpc.owner.pc_help	btrbk sul PC elimina quello che il suo target_preserve non tiene più, entro le regole del NAS qui sotto.
 bkpc.f.keep_nas_help	Per sottovolume, secondo quando il NAS li ha ricevuti, qualunque cosa dicano i numeri.
 bkpc.f.min_age_nas_help	Contati da quando il NAS ha ricevuto lo snapshot.
@@ -6852,7 +6855,7 @@ nev.files.job_failed.error_code.tool_missing	Manca il programma necessario sul N
 nev.files.job_failed.error_code.remote_unreachable	Connessione remota non raggiungibile
 nev.files.job_failed.error_code.remote_auth_failed	Accesso al server remoto rifiutato
 nev.files.job_failed.error_code.host_key_changed	La chiave del server remoto è cambiata
-nev.files.job_failed.error_code.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli Trasferimento file
+nev.files.job_failed.error_code.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli «Trasferimento file»
 nt.kind.device	Dispositivo mobile
 nt.kind.device_help	Creata dall'app rynas su un telefono abbinato: gli eventi gli arrivano come notifiche push. Si rimuove insieme al telefono in Sicurezza › Dispositivi mobili.
 nt.device_summary	Push al telefono abbinato

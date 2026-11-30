@@ -185,8 +185,9 @@ pub fn AppsPage() -> impl IntoView {
         }
     });
     // web access state only decides defaults and "Move behind the proxy": rynasd without web
-    // access answers 503 (inactive); any other failure is shown
-    // the translated reason (it goes into a sentence) and the server's English detail apart
+    // access answers 503 (inactive); a non-administrator (403) already sees the page's own
+    // no-access state, so only other failures are shown here, with the translated reason (it
+    // goes into a sentence) and the server's English detail apart
     let proxy_err = RwSignal::new(None::<(String, String)>);
     leptos::task::spawn_local(async move {
         let r = crate::api::get::<WebAccess>("/api/v1/web-access").await;
@@ -199,7 +200,7 @@ pub fn AppsPage() -> impl IntoView {
             Err(e) if e.status() == 503 => {
                 let _ = a.external.try_set(true);
             }
-            Err(e) if e.status() == 401 => {}
+            Err(e) if matches!(e.status(), 401 | 403) => {}
             Err(e) => {
                 let _ = proxy_err.try_set(Some((i18n::err_text(e.code()).to_string(), e.message().to_string())));
             }

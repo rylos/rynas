@@ -849,6 +849,7 @@ hw.duty	风扇占空比
 hw.fan_fail	检测到风扇故障
 hw.alarm	警报
 hw.provider	硬件监控来源
+hw.provider.other	内置传感器
 hw.test_beep	测试蜂鸣器
 hw.stale	数据未更新
 hw.updated	上次更新
@@ -1856,6 +1857,8 @@ err.password_required	打开压缩包需要密码。
 err.tool_missing	NAS 缺少执行此操作所需的程序。
 err.remote_unreachable	无法连接到远程服务器。
 err.device_locked	设备未显示文件：请解锁设备并选择“文件传输”。
+err.verify_failed	校验失败：副本与原文件不一致。
+err.into_itself	无法将文件夹复制或移动到其自身中。
 err.remote_auth_failed	远程服务器拒绝登录。
 err.not_available	该系统没有这个功能。
 err.docker_not_installed	Docker没有安装。
@@ -6379,7 +6382,7 @@ bkpc.short.shared_folder	与共享文件夹重叠
 bkpc.f.owner	旧快照清理方
 bkpc.owner.nas	此 NAS
 bkpc.owner.pc	电脑端
-bkpc.owner.nas_help	电脑只能添加快照。NAS 每小时按下方策略清理每个子卷的旧快照，并始终保留最新快照，作为下一次增量备份的基础。
+bkpc.owner.nas_help	电脑只能添加快照。每次备份后以及有快照到期时，NAS 按下方策略清理每个子卷的旧快照，并始终保留最新快照，作为下一次增量备份的基础。
 bkpc.owner.pc_help	电脑端的 btrbk 按 target_preserve 清理旧快照，同时受下方 NAS 保留规则限制。
 bkpc.f.keep_nas_help	按 NAS 接收时间，为每个子卷保留指定数量的最新快照。即使超出各周期设置的保留数量，这些快照也会保留。
 bkpc.f.min_age_nas_help	从 NAS 收到快照时开始计算保留期限。

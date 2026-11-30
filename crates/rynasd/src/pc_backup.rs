@@ -2280,6 +2280,82 @@ struct HealthFacts<'a> {
     now_ms: u64,
 }
 
+/// The newest complete snapshot of each subvolume, by its receive time (else its creation).
+fn newest_by_group(list: &[ReceivedSnapshot]) -> BTreeMap<&str, u64> {
+    let mut newest: BTreeMap<&str, u64> = BTreeMap::new();
+    for s in list.iter().filter(|s| !s.incomplete && !s.not_subvolume) {
+        if let Some(t) = s.received_at_ms.or(s.created_ms) {
+            let n = newest.entry(s.group.as_str()).or_insert(t);
+            *n = (*n).max(t);
+        }
+    }
+    newest
+}
+
+/// The times the alert time of [`issues`] counts from: the newest complete snapshot (the PC
+/// late) and the newest of each expected subvolume (one that stopped), ascending. With an
+/// alert time of `h` hours each one changes the alerts at `anchor + h + 1 ms`.
+fn alert_anchors(f: &HealthFacts) -> Vec<u64> {
+    let newest = newest_by_group(f.list);
+    let mut v: Vec<u64> = newest
+        .values()
+        .max()
+        .copied()
+        .into_iter()
+        .chain(f.expected.iter().filter_map(|g| newest.get(g.as_str()).copied()))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// When the interrupted receive [`issues`] looks at turns into an alert by time alone:
+/// failed (none running) or stuck (one running).
+fn receive_alert_at(f: &HealthFacts) -> Option<u64> {
+    let incomplete = f.list.iter().filter(|s| s.incomplete);
+    let pick = if f.receiving {
+        incomplete.max_by_key(|s| s.received_at_ms.unwrap_or(0))
+    } else {
+        incomplete.min_by_key(|s| s.received_at_ms.unwrap_or(0))
+    };
+    let since = pick?.received_at_ms.unwrap_or(0);
+    Some(since.saturating_add(if f.receiving { STUCK_AFTER_MS } else { FAILED_AFTER_MS }).saturating_add(1))
+}
+
+/// The next time after `now` a device's alerts change by time alone: its alert time of
+/// `hours` (0: none) reached from one of its `anchors` or from `since` (the last receive, else
+/// when the folder was made: the "nothing arrives" notification), or `receive_at`.
+fn next_alert_ms(anchors: &[u64], since: u64, receive_at: Option<u64>, hours: u32, now: u64) -> Option<u64> {
+    let limit = u64::from(hours) * HOUR_MS;
+    let by_time: Vec<u64> = if hours > 0 { anchors.iter().copied().chain([since]).map(|a| a.saturating_add(limit).saturating_add(1)).collect() } else { Vec::new() };
+    by_time.into_iter().chain(receive_at).filter(|&t| t > now).min()
+}
+
+/// The next time after `now` a retention pass could delete more of a folder by time alone,
+/// from the `plan` made at `now` (`floor`: the NAS floor it was made with): a kept snapshot's
+/// period ends (`until_ms`), the floor's age passes, an interrupted receive gets old enough, a
+/// name dated ahead or in a period still to come is reached. Too early costs one pass that
+/// finds nothing; `None`: only a new snapshot or other settings change it.
+fn retention_due_of(plan: &[RetentionItem], entries: &[Entry], floor: &DeletePolicy, now: u64) -> Option<u64> {
+    let by_name: BTreeMap<&str, &Entry> = entries.iter().map(|e| (e.name.as_str(), e)).collect();
+    let otime = |name: &str| by_name.get(name).and_then(|e| receive::otime_ms(e));
+    plan.iter()
+        .filter(|i| i.keep)
+        .filter_map(|i| match i.reason {
+            RetentionReason::Interrupted => otime(&i.name).map(|t| t.saturating_add(CLEAN_INTERRUPTED_AFTER_MS)),
+            RetentionReason::Floor if floor.min_age_days > 0 => {
+                otime(&i.name).or_else(|| receive::name_ms(&i.name)).map(|t| t.saturating_add(u64::from(floor.min_age_days) * 24 * HOUR_MS))
+            }
+            RetentionReason::Future => receive::name_ms(&i.name).map(|t| t.saturating_sub(24 * HOUR_MS).saturating_add(1)),
+            // a snapshot in a period still to come (a clock that went back): counted once that
+            // period begins
+            RetentionReason::Recent if i.until_ms.is_none() => by_name.get(i.name.as_str()).and_then(|e| snap_ms(e)),
+            _ => i.until_ms,
+        })
+        .filter(|&t| t > now)
+        .min()
+}
+
 /// What is wrong now: late PC, a subvolume that stopped, a failed or stuck receive, low
 /// space.
 fn issues(f: &HealthFacts) -> Vec<PcIssue> {
@@ -2291,13 +2367,7 @@ fn issues(f: &HealthFacts) -> Vec<PcIssue> {
         needed_bytes: None,
     };
     let mut out = Vec::new();
-    let mut newest: BTreeMap<&str, u64> = BTreeMap::new();
-    for s in f.list.iter().filter(|s| !s.incomplete && !s.not_subvolume) {
-        if let Some(t) = s.received_at_ms.or(s.created_ms) {
-            let n = newest.entry(s.group.as_str()).or_insert(t);
-            *n = (*n).max(t);
-        }
-    }
+    let newest = newest_by_group(f.list);
     let limit = u64::from(f.alert_hours) * HOUR_MS;
     if f.alert_hours > 0 && let Some(&last) = newest.values().max() {
         if f.now_ms > last + limit {
@@ -2392,7 +2462,7 @@ struct Stored {
     measure_progress: rynas_btrfs::pcspace::Checkpoint,
     /// An agent run received a snapshot and its space is not measured for it yet: the run's
     /// report takes it up ([`PcBackup::agent_run_ended`]); a report that never comes (the
-    /// agent stopped, the PC went away) leaves it to the hourly pass once no run goes on and
+    /// agent stopped, the PC went away) leaves it to a retention pass once no run goes on and
     /// the folder's disks are awake ([`PcBackup::measure_left_backups`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     measure_pending: bool,
@@ -2752,26 +2822,52 @@ pub struct PcBackup {
     /// Space measures running, by device: the task, and whether it was asked again meanwhile
     /// (it then measures once more at its end; `true`: someone asked, full searches allowed).
     measuring: Mutex<BTreeMap<String, (String, Option<bool>)>>,
-    /// The hourly freshness check's last view of each device's folder: used while the
-    /// folder's disks sleep (nothing arrived then: a receive wakes them), so the check reads
-    /// nothing from a sleeping volume.
+    /// The freshness check's last view of each device's folder: used while the folder's
+    /// disks sleep (nothing arrived then: a receive wakes them), so the check reads nothing
+    /// from a sleeping volume; and what the retention timer predicts from.
     last_views: Mutex<BTreeMap<String, PcTarget>>,
-    /// Since when the hourly retention pass of a device waits for its folder's disks.
+    /// Since when the retention pass of a device waits for its folder's disks.
     prune_deferred: Mutex<BTreeMap<String, u64>>,
     /// Whether a folder's disks spin (`None`: [`crate::disk_standby::path_awake`]; tests set
     /// their own).
     awake_probe: Mutex<Option<AwakeProbe>>,
+    /// What changes each device's alerts and retention by time alone, from the last look at
+    /// its folder ([`Self::keep_view`], [`Self::prune`]): the retention timer sleeps until
+    /// the earliest ([`Self::next_pass_ms`]).
+    due: Mutex<BTreeMap<String, Due>>,
+    /// A pass is wanted as soon as the timer allows (the disks of a folder waiting for them
+    /// woke up); cleared when a pass starts.
+    pass_wanted: std::sync::atomic::AtomicBool,
+    /// Re-arms the retention timer ([`spawn_retention_timer`]): a change of the records, a
+    /// new view of a folder, an agent's contact.
+    retention_wake: tokio::sync::Notify,
+}
+
+/// What changes one device's alerts and retention by time alone ([`PcBackup::next_pass_ms`]).
+#[derive(Debug, Clone, Default)]
+struct Due {
+    /// The times its alert time counts from, from the last view: the newest complete snapshot
+    /// and the newest of each expected subvolume ([`alert_anchors`]).
+    anchors: Vec<u64>,
+    /// An interrupted receive counts as failed, or a running one as stuck, at this time.
+    receive_at: Option<u64>,
+    /// The retention lets one more snapshot go at this time (from the last pass's plan).
+    retention: Option<u64>,
+    /// The retention settings that plan was made with: other settings now make it unknown.
+    retention_for: Option<(PcRetention, DeletePolicy)>,
+    /// When the folder was last looked at.
+    seen_ms: u64,
 }
 
 /// See [`PcBackup::set_awake_probe`].
 pub type AwakeProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// How long the hourly retention pass of a folder waits for its sleeping disks before it runs
-/// anyway (a receive runs the pass at once: this is the backstop).
+/// How long the retention pass of a folder waits for its sleeping disks before it runs anyway
+/// (a receive runs the pass at once, and the timer follows the disks: this is the backstop).
 pub const PRUNE_ASLEEP_DEADLINE_MS: u64 = 24 * 3_600_000;
 
-/// Whether the hourly retention pass runs now: the folder's disks are awake, or it has waited
-/// for them since `deferred_since` for [`PRUNE_ASLEEP_DEADLINE_MS`].
+/// Whether the retention pass of a folder runs now: its disks are awake, or it has waited for
+/// them since `deferred_since` for [`PRUNE_ASLEEP_DEADLINE_MS`].
 pub fn prune_now(awake: bool, deferred_since: Option<u64>, now_ms: u64) -> bool {
     awake || deferred_since.is_some_and(|s| now_ms.saturating_sub(s) >= PRUNE_ASLEEP_DEADLINE_MS)
 }
@@ -2806,6 +2902,10 @@ struct View {
     /// The folder's listing the view was made from (`None`: no folder), for what else a
     /// look needs of it without reading the folder again.
     entries: Option<Vec<Entry>>,
+    /// What the alert time counts from ([`alert_anchors`]) and when an interrupted receive
+    /// turns into an alert ([`receive_alert_at`]): kept with the view for the retention timer.
+    anchors: Vec<u64>,
+    receive_at: Option<u64>,
 }
 
 pub type PbState = Option<Arc<PcBackup>>;
@@ -2852,6 +2952,9 @@ impl PcBackup {
             last_views: Mutex::new(BTreeMap::new()),
             prune_deferred: Mutex::new(BTreeMap::new()),
             awake_probe: Mutex::new(None),
+            due: Mutex::new(BTreeMap::new()),
+            pass_wanted: std::sync::atomic::AtomicBool::new(false),
+            retention_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -2882,6 +2985,10 @@ impl PcBackup {
             .and_then(|()| write_file(&p, &serde_json::to_string_pretty(&*g).unwrap_or_default(), 0o600));
         if r.is_err() {
             *g = before;
+        } else {
+            // a folder made, moved or removed, new alert or retention settings: the retention
+            // timer looks at its next time again
+            self.retention_wake.notify_one();
         }
         r
     }
@@ -3010,21 +3117,20 @@ impl PcBackup {
         let increments = &runs[..runs.len().saturating_sub(1)];
         let recent_bytes = increments.iter().filter(|r| !r.incomplete).take(3).map(|r| r.exclusive_bytes).collect::<Option<Vec<u64>>>().and_then(|v| v.into_iter().max());
         let alert_hours = alert_hours(t.alert_hours, t.alert_days);
-        let mut issues = if present {
-            issues(&HealthFacts {
-                list: &s.list,
-                expected: &expected,
-                alert_hours,
-                receiving,
-                space,
-                full_set_bytes,
-                recent_bytes,
-                was_low: t.open_alerts.get("space").map(String::as_str) == Some("pcbackup.low_space"),
-                now_ms,
-            })
-        } else {
-            Vec::new()
+        let facts = HealthFacts {
+            list: &s.list,
+            expected: &expected,
+            alert_hours,
+            receiving,
+            space,
+            full_set_bytes,
+            recent_bytes,
+            was_low: t.open_alerts.get("space").map(String::as_str) == Some("pcbackup.low_space"),
+            now_ms,
         };
+        let mut issues = if present { issues(&facts) } else { Vec::new() };
+        // what changes the alerts by time alone (the retention timer's next look)
+        let (anchors, receive_at) = if present { (alert_anchors(&facts), receive_alert_at(&facts)) } else { (Vec::new(), None) };
         // a folder that overlaps a shared folder (made before rynas refused it): said, never
         // left silent; the file manager keeps that share read-only for administrators
         // the same with a user's home or the apps' data (the homes folder or Docker moved
@@ -3105,7 +3211,7 @@ impl PcBackup {
             },
             pc_size,
         };
-        View { target, list: s.list, runs, quota: quota.is_some(), entries: present.then_some(entries) }
+        View { target, list: s.list, runs, quota: quota.is_some(), entries: present.then_some(entries), anchors, receive_at }
     }
 
     /// The space measure of `device` running now.
@@ -3485,9 +3591,9 @@ impl PcBackup {
         }
     }
 
-    /// Opens or closes the notifications of each device (hourly): late PC, a subvolume that
-    /// stopped, a failed or stuck receive, low space. Each fires once and is closed when it
-    /// is over.
+    /// Opens or closes the notifications of each device (each retention pass): late PC, a
+    /// subvolume that stopped, a failed or stuck receive, low space. Each fires once and is
+    /// closed when it is over.
     pub fn check_freshness(&self) {
         let now = rynas_tasks::now_ms();
         let all: Vec<(String, Stored)> = self
@@ -3500,71 +3606,225 @@ impl PcBackup {
             .collect();
         for (d, t) in all {
             // the folder's disks sleep: its last view stands in for a read when it can
-            let missed = self.missed(&d).is_some();
             let v = match self.sleeping_view(&d, &t, now) {
                 Some(v) => v,
-                None => {
-                    let v = self.view(&d, &t, now).target;
-                    self.last_views.lock().unwrap().insert(d.clone(), v.clone());
-                    v
-                }
+                None => self.keep_view(&d, self.view(&d, &t, now)),
             };
-            let hours = v.alert_after_hours();
-            let (late, quiet) = freshness_alert(&v, missed, now);
-            if (late || quiet) != t.alerted {
-                let key = format!("pcbackup:late:{d}");
-                // nothing ever received: counted from when the folder was made, as the alert is
-                let since_h = now.saturating_sub(v.last_received_ms.unwrap_or(v.created_at_ms)) / HOUR_MS;
-                let ev = if quiet {
-                    // btrbk (or an agent no longer paired): the NAS cannot tell a PC that is
-                    // off from one whose backups stopped, so a notice, not a warning
-                    let title = format!("Nothing received from {d} for {since_h} {}", english_plural(since_h, "hour", "hours"));
-                    let mut ev = firing(NotifyCategory::Backup, NotifySeverity::Info, "pcbackup", key, title);
-                    ev.body = format!(
-                        "The NAS cannot tell whether {d} is off or its backups stopped (notice after {hours} {}).",
-                        english_plural(u64::from(hours), "hour", "hours")
-                    );
-                    field(field(field(code(ev, "pcbackup.quiet"), "device", &d), "hours", since_h), "alert_hours", hours)
-                } else if late {
-                    let days = since_h / 24;
-                    let mut ev = firing(
-                        NotifyCategory::Backup,
-                        NotifySeverity::Warning,
-                        "pcbackup",
-                        key,
-                        if since_h >= 48 {
-                            format!("No backup from {d} for {days} days")
-                        } else {
-                            format!("No backup from {d} for {since_h} {}", english_plural(since_h, "hour", "hours"))
-                        },
-                    );
-                    ev.body = format!(
-                        "A backup was due while {d} was on, and nothing received in {} for {since_h} {} (alert after {hours} h).",
-                        t.path,
-                        english_plural(since_h, "hour", "hours")
-                    );
-                    // days only from two days on: the texts use hours below that
-                    let ev = field(code(ev, "pcbackup.late"), "device", &d);
-                    let ev = field(ev, "days", if since_h >= 48 { days.to_string() } else { String::new() });
-                    field(field(field(ev, "hours", since_h), "alert_hours", hours), "alert_days", t.alert_days)
-                } else {
-                    let mut ev = resolved(NotifyCategory::Backup, "pcbackup", key, format!("Backups from {d} arrive again"));
-                    ev.body = format!("{d} sent a snapshot to {}.", t.path);
-                    field(code(ev, "pcbackup.resumed"), "device", &d)
-                };
-                if self
-                    .edit(|r| {
-                        if let Some(x) = r.targets.get_mut(&d) {
-                            x.alerted = late || quiet;
+            self.alerts_of(&d, &t, &v, now);
+        }
+    }
+
+    /// Keeps `view` of `device` as the freshness check's last view (the stand-in while the
+    /// folder's disks sleep) with what changes its alerts by time alone, and re-arms the
+    /// retention timer; returns the view's target.
+    fn keep_view(&self, device: &str, view: View) -> PcTarget {
+        {
+            let mut due = self.due.lock().unwrap();
+            let d = due.entry(device.to_string()).or_default();
+            d.anchors = view.anchors;
+            d.receive_at = view.receive_at;
+            d.seen_ms = rynas_tasks::now_ms();
+        }
+        self.last_views.lock().unwrap().insert(device.to_string(), view.target.clone());
+        self.retention_wake.notify_one();
+        view.target
+    }
+
+    /// Re-arms the retention timer. The agent's side calls it at each contact of a PC:
+    /// whether its agent missed a backup while the PC was on (the late notification) changes
+    /// with them.
+    pub fn rearm(&self) {
+        self.retention_wake.notify_one();
+    }
+
+    /// When the next retention and freshness pass is due (`None`: nothing changes by time
+    /// alone until a receive, a change of the records or an agent's contact re-arms the
+    /// timer). Reads no folder: the last views and the last plans stand in for them.
+    ///
+    /// At once for a pass wanted, a folder never looked at (or moved, or made anew), a
+    /// notification its last view says should open or close now (an agent's word on a missed
+    /// backup included), or a retention whose settings changed since its plan; else the
+    /// earliest of each folder's next alert time ([`next_alert_ms`]), the next snapshot its
+    /// retention lets go ([`retention_due_of`]), the end of a pass's day of waiting for
+    /// sleeping disks, an hour after the last look at a btrbk folder whose notification is
+    /// open (its receives over SSH tell rynasd nothing), and every few minutes while an agent
+    /// run with a backup to measure goes on.
+    pub fn next_pass_ms(&self, now: u64) -> Option<u64> {
+        if self.pass_wanted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(now);
+        }
+        struct Facts {
+            device: String,
+            path: String,
+            created: u64,
+            agent: bool,
+            alerted: bool,
+            alert_hours: u32,
+            alert_days: u32,
+            nas: bool,
+            retention: PcRetention,
+            delete: DeletePolicy,
+            measure_pending: bool,
+        }
+        let all: Vec<Facts> = self
+            .reg
+            .lock()
+            .unwrap()
+            .targets
+            .iter()
+            .map(|(d, t)| Facts {
+                device: d.clone(),
+                path: t.path.clone(),
+                created: t.created_at_ms,
+                agent: t.agent,
+                alerted: t.alerted,
+                alert_hours: t.alert_hours,
+                alert_days: t.alert_days,
+                nas: t.retention.owner == RetentionOwner::Nas,
+                retention: t.retention.clone(),
+                delete: t.delete,
+                measure_pending: t.measure_pending,
+            })
+            .collect();
+        let due = self.due.lock().unwrap().clone();
+        let deferred = self.prune_deferred.lock().unwrap().clone();
+        let mut next: Option<u64> = None;
+        let mut at = |t: u64| next = Some(next.map_or(t, |n| n.min(t)));
+        for f in all {
+            let Some(mut v) = self.last_views.lock().unwrap().get(&f.device).cloned() else {
+                return Some(now);
+            };
+            if v.path != f.path || v.created_at_ms != f.created {
+                return Some(now);
+            }
+            // the notification as the pass would decide it from this view (what changes
+            // without reading the folder brought up to date, as [`Self::sleeping_view`] does)
+            v.alert_hours = f.alert_hours;
+            v.alert_days = f.alert_days;
+            let missed = self.missed(&f.device);
+            if f.agent {
+                v.state = sleeping_state(v.state, v.last_received_ms.is_some(), missed == Some(true));
+            }
+            let (late, quiet) = freshness_alert(&v, missed.is_some(), now);
+            if (late || quiet) != f.alerted {
+                return Some(now);
+            }
+            let d = due.get(&f.device).cloned().unwrap_or_default();
+            let since = v.last_received_ms.unwrap_or(v.created_at_ms);
+            if let Some(t) = next_alert_ms(&d.anchors, since, d.receive_at, alert_hours(f.alert_hours, f.alert_days), now) {
+                at(t);
+            }
+            if f.nas {
+                match &d.retention_for {
+                    Some((r, del)) if *r == f.retention && *del == f.delete => {
+                        if let Some(t) = d.retention {
+                            at(t);
                         }
-                    })
-                    .is_ok()
-                {
-                    self.notifier.emit(ev);
+                    }
+                    // no plan yet, or one made with other settings: a pass makes one (a
+                    // folder waiting for its sleeping disks keeps waiting)
+                    _ if !deferred.contains_key(&f.device) => return Some(now),
+                    _ => {}
                 }
             }
-            self.other_alerts(&d, &t, &v);
+            if !f.agent && f.alerted {
+                at(d.seen_ms.saturating_add(HOUR_MS));
+            }
+            if let Some(&s) = deferred.get(&f.device) {
+                at(s.saturating_add(PRUNE_ASLEEP_DEADLINE_MS));
+            }
+            if f.agent && f.measure_pending && self.running_since(&f.device).is_some() {
+                at(now.saturating_add(LEFT_RUN_RECHECK_MS));
+            }
         }
+        next
+    }
+
+    /// The folders a pass waits for until their disks wake: a retention waiting for them,
+    /// a backup an agent run left unmeasured (no run going). Registry and memory only.
+    fn waiting_paths(&self) -> Vec<String> {
+        let deferred = self.prune_deferred.lock().unwrap().clone();
+        let candidates: Vec<(String, String)> = self
+            .reg
+            .lock()
+            .unwrap()
+            .targets
+            .iter()
+            .filter(|(d, t)| deferred.contains_key(d.as_str()) || (t.agent && t.measure_pending))
+            .map(|(d, t)| (d.clone(), t.path.clone()))
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|(d, _)| deferred.contains_key(d) || self.running_since(d).is_none())
+            .map(|(_, p)| p)
+            .collect()
+    }
+
+    /// One of [`Self::waiting_paths`] has its disks awake now (blocking: the disks' power
+    /// state).
+    fn waiting_awake(&self) -> bool {
+        self.waiting_paths().iter().any(|p| self.folder_awake(p))
+    }
+
+    /// Opens or closes the notifications of `d` from its view `v` ([`Self::check_freshness`],
+    /// and right after a receive).
+    fn alerts_of(&self, d: &str, t: &Stored, v: &PcTarget, now: u64) {
+        let missed = self.missed(d).is_some();
+        let hours = v.alert_after_hours();
+        let (late, quiet) = freshness_alert(v, missed, now);
+        if (late || quiet) != t.alerted {
+            let key = format!("pcbackup:late:{d}");
+            // nothing ever received: counted from when the folder was made, as the alert is
+            let since_h = now.saturating_sub(v.last_received_ms.unwrap_or(v.created_at_ms)) / HOUR_MS;
+            let ev = if quiet {
+                // btrbk (or an agent no longer paired): the NAS cannot tell a PC that is off
+                // from one whose backups stopped, so a notice, not a warning
+                let title = format!("Nothing received from {d} for {since_h} {}", english_plural(since_h, "hour", "hours"));
+                let mut ev = firing(NotifyCategory::Backup, NotifySeverity::Info, "pcbackup", key, title);
+                ev.body = format!(
+                    "The NAS cannot tell whether {d} is off or its backups stopped (notice after {hours} {}).",
+                    english_plural(u64::from(hours), "hour", "hours")
+                );
+                field(field(field(code(ev, "pcbackup.quiet"), "device", d), "hours", since_h), "alert_hours", hours)
+            } else if late {
+                let days = since_h / 24;
+                let mut ev = firing(
+                    NotifyCategory::Backup,
+                    NotifySeverity::Warning,
+                    "pcbackup",
+                    key,
+                    if since_h >= 48 {
+                        format!("No backup from {d} for {days} days")
+                    } else {
+                        format!("No backup from {d} for {since_h} {}", english_plural(since_h, "hour", "hours"))
+                    },
+                );
+                ev.body = format!(
+                    "A backup was due while {d} was on, and nothing received in {} for {since_h} {} (alert after {hours} h).",
+                    t.path,
+                    english_plural(since_h, "hour", "hours")
+                );
+                // days only from two days on: the texts use hours below that
+                let ev = field(code(ev, "pcbackup.late"), "device", d);
+                let ev = field(ev, "days", if since_h >= 48 { days.to_string() } else { String::new() });
+                field(field(field(ev, "hours", since_h), "alert_hours", hours), "alert_days", t.alert_days)
+            } else {
+                let mut ev = resolved(NotifyCategory::Backup, "pcbackup", key, format!("Backups from {d} arrive again"));
+                ev.body = format!("{d} sent a snapshot to {}.", t.path);
+                field(code(ev, "pcbackup.resumed"), "device", d)
+            };
+            if self
+                .edit(|r| {
+                    if let Some(x) = r.targets.get_mut(d) {
+                        x.alerted = late || quiet;
+                    }
+                })
+                .is_ok()
+            {
+                self.notifier.emit(ev);
+            }
+        }
+        self.other_alerts(d, t, v);
     }
 
     /// The last view of `device` standing in for a read while its folder's disks sleep, with
@@ -3860,10 +4120,14 @@ impl PcBackup {
         let mut run = PruneRun { at_ms: rynas_tasks::now_ms(), ..Default::default() };
         let root = Path::new(&t.path);
         let mut postponed = false;
+        // when the retention timer should come back for this folder
+        let mut next_due = None;
         let result = (|| -> Result<(), String> {
             let Some(lock) = self.host.lock(root)? else {
-                // not a failure: the next pass (within the hour) goes on
+                // not a failure: the end of an agent's receive runs the pass again; a receive
+                // over SSH tells nothing, so the timer comes back within the hour
                 postponed = true;
+                next_due = Some(run.at_ms.saturating_add(HOUR_MS));
                 return Ok(());
             };
             let Some((_, entries, _)) = self.host.scan(root)? else {
@@ -3873,6 +4137,13 @@ impl PcBackup {
             let expected = self.expected_groups(&t, root, &entries, now);
             // pinned snapshots (Storage › Space) stay, read under the folder's lock
             let plan = retention_plan(&entries, &t.retention.gfs, &t.rules(), &expected, false, now, &pinned_names(root));
+            // more than one pass deletes: the next pass goes on soon (the timer's gap bounds
+            // it); else when the plan lets one more snapshot go
+            next_due = if plan.iter().filter(|i| !i.keep).count() > PRUNE_MAX {
+                Some(now.saturating_add(1))
+            } else {
+                retention_due_of(&plan, &entries, &t.rules(), now)
+            };
             let todo: Vec<&RetentionItem> = plan.iter().filter(|i| !i.keep).take(PRUNE_MAX).collect();
             let (done, failed) = delete_each(&todo, |i| {
                 let r = self.host.delete_snapshot(&lock, &i.name);
@@ -3904,6 +4175,12 @@ impl PcBackup {
         })();
         run.error = result.err();
         run.postponed = postponed;
+        {
+            let mut due = self.due.lock().unwrap();
+            let d = due.entry(device.to_string()).or_default();
+            d.retention = next_due;
+            d.retention_for = Some((t.retention.clone(), t.delete));
+        }
         // a postponed pass keeps the last real one and is noted apart
         self.edit(|r| {
             if let Some(x) = r.targets.get_mut(device) {
@@ -3918,26 +4195,31 @@ impl PcBackup {
         Ok(run)
     }
 
-    /// Retention passes of every device whose retention the NAS owns (hourly).
+    /// Retention passes of every device whose retention the NAS owns (each retention pass).
     pub fn prune_all(&self) {
-        let devices: Vec<(String, String)> = self
+        let devices: Vec<(String, String, PcRetention, DeletePolicy)> = self
             .reg
             .lock()
             .unwrap()
             .targets
             .iter()
             .filter(|(_, t)| t.retention.owner == RetentionOwner::Nas)
-            .map(|(d, t)| (d.clone(), t.path.clone()))
+            .map(|(d, t)| (d.clone(), t.path.clone(), t.retention.clone(), t.delete))
             .collect();
         let now = rynas_tasks::now_ms();
-        for (d, path) in devices {
+        for (d, path, retention, delete) in devices {
             // asleep: nothing arrived by the agent (its receive runs the pass at once), so the
-            // pass waits for the first hourly turn with the disks awake, and runs anyway after
-            // a day (a btrbk receive over SSH does not tell rynasd)
+            // pass waits for the folder's disks to wake ([`spawn_retention_timer`] follows
+            // them), and runs anyway after a day (a btrbk receive over SSH does not tell rynasd)
             let awake = self.folder_awake(&path);
             let since = (!awake).then(|| *self.prune_deferred.lock().unwrap().entry(d.clone()).or_insert(now));
             if !prune_now(awake, since, now) {
                 tracing::debug!("pc backup {d}: the folder's disks sleep, retention left for when they are awake");
+                // the wait stands for the plan of these settings
+                let mut due = self.due.lock().unwrap();
+                let x = due.entry(d.clone()).or_default();
+                x.retention = None;
+                x.retention_for = Some((retention, delete));
                 continue;
             }
             self.prune_deferred.lock().unwrap().remove(&d);
@@ -3946,9 +4228,10 @@ impl PcBackup {
     }
 
     /// Backups received during an agent run whose report never came (the agent stopped, the
-    /// network went, the PC was retired after it): measured from the hourly pass once no run
+    /// network went, the PC was retired after it): measured from a retention pass once no run
     /// of that PC goes on and the folder's disks are awake for another reason (never woken
-    /// for it; until then it waits, the next run's report takes it up too).
+    /// for it: the retention timer follows those disks; until then it waits, the next run's
+    /// report takes it up too).
     pub fn measure_left_backups(self: &Arc<Self>) {
         let left: Vec<(String, String)> = self
             .reg
@@ -4000,7 +4283,9 @@ impl PcBackup {
 
     /// After a receive of `device` ended, received or not (its disks are awake): the retention
     /// pass (a new backup is what puts old ones past the counts; one that failed for lack of
-    /// room wants it), then the view the hourly freshness check reuses while the disks sleep.
+    /// room wants it), then the view the freshness check reuses while the disks sleep, and
+    /// the device's notifications from it at once (backups that arrive again, a receive that
+    /// failed or no longer fails).
     pub fn after_receive(&self, device: &str) {
         let Ok(t) = self.stored(device) else { return };
         if t.retention.owner == RetentionOwner::Nas {
@@ -4008,8 +4293,9 @@ impl PcBackup {
             self.prune_logged(device, &t.path);
         }
         if let Ok(t) = self.stored(device) {
-            let v = self.view(device, &t, rynas_tasks::now_ms()).target;
-            self.last_views.lock().unwrap().insert(device.to_string(), v);
+            let now = rynas_tasks::now_ms();
+            let v = self.keep_view(device, self.view(device, &t, now));
+            self.alerts_of(device, &t, &v, now);
         }
     }
 
@@ -4017,7 +4303,7 @@ impl PcBackup {
     /// changed, at idle priority; one task per device, once more at its end when one runs).
     fn measure_new_backup(self: &Arc<Self>, device: &str) {
         if let Err(e) = self.start_measure(device, MEASURE_USER, true) {
-            // still noted when it was (a task queue that is full): the hourly pass takes it up
+            // still noted when it was (a task queue that is full): a retention pass takes it up
             tracing::warn!("pc backup: {device}: measuring the new backup: {}", e.2);
             return;
         }
@@ -4189,23 +4475,35 @@ pub fn adopt_refusal(path: &str, shares: &[String], homes: &[String]) -> Option<
     None
 }
 
-/// At the start: what receives cut off by a stop of rynasd left in the staging folders. The
-/// hourly retention and alerts are the scheduler task `pcbackup-retention` ([`spawn_retention`]).
+/// At the start: what receives cut off by a stop of rynasd left in the staging folders, then
+/// the retention and freshness passes on rynasd's own timer ([`spawn_retention_timer`]).
 pub fn spawn_watch(svc: Arc<PcBackup>) {
+    let s = svc.clone();
     tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || svc.clear_all_staging()).await;
+        let _ = tokio::task::spawn_blocking(move || s.clear_all_staging()).await;
     });
+    spawn_retention_timer(svc);
 }
 
-/// The scheduled retention (scheduler task `pcbackup-retention`: two minutes after boot, then
-/// every hour; before S3 a loop of rynasd): the task `pcbackup.retention` runs the retention
-/// passes of the devices whose retention the NAS owns, then the freshness alerts.
-pub fn spawn_retention(p: &crate::protection::Protection, who: &str) -> Result<String, String> {
-    let svc = p.ops.pc_backup.get().cloned().ok_or("PC backups are not enabled in this rynasd")?;
+/// The first retention pass after rynasd starts (as the scheduler task did two minutes after
+/// boot): the views it keeps stand in for the folders while their disks sleep.
+const FIRST_PASS_MS: u64 = 2 * 60_000;
+/// Passes never come closer than this; a pass wanted again at once (more to delete than one
+/// pass does, a notification that could not be recorded) doubles it each time, up to an hour.
+const PASS_GAP_MS: u64 = 60_000;
+/// While an agent run with a backup to measure goes on, whether it ended without its report
+/// is looked at this often.
+const LEFT_RUN_RECHECK_MS: u64 = 5 * 60_000;
+
+/// One retention and freshness pass, as the task `pcbackup.retention`: the retention passes
+/// of the folders whose retention the NAS owns, the backups a run left unmeasured, then the
+/// notifications of every folder.
+fn run_pass(svc: &Arc<PcBackup>, who: &str) -> Result<String, String> {
     let s = svc.clone();
     svc.ops
         .tasks
         .spawn("pcbackup.retention", who, move |ctx| async move {
+            s.pass_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
             {
                 let _g = s.change.lock().await;
                 let s2 = s.clone();
@@ -4222,6 +4520,70 @@ pub fn spawn_retention(p: &crate::protection::Protection, who: &str) -> Result<S
             Ok(())
         })
         .map_err(|e| e.to_string())
+}
+
+/// One pass now ([`run_pass`]): the scheduler task `pcbackup-retention` of an older
+/// configuration not migrated yet, or `rynasctl job run`. rynasd's own timer runs them
+/// otherwise ([`spawn_retention_timer`]).
+pub fn spawn_retention(p: &crate::protection::Protection, who: &str) -> Result<String, String> {
+    let svc = p.ops.pc_backup.get().cloned().ok_or("PC backups are not enabled in this rynasd")?;
+    run_pass(&svc, who)
+}
+
+/// The retention and freshness passes on rynasd's own timer: a one-shot sleep until the next
+/// time something changes by time alone ([`PcBackup::next_pass_ms`]: an alert time reached, a
+/// snapshot the retention lets go), armed again by every change of the records, new look at
+/// a folder ([`PcBackup::keep_view`]: every receive) and agent contact. While a pass waits
+/// for a folder's sleeping disks it also rides on the standby watcher's turns that saw disk
+/// I/O ([`crate::disk_standby::disk_activity`]), never a loop of its own. A NAS whose PCs send
+/// nothing and whose notifications are settled runs nothing: no journal line, no task record,
+/// no disk woken (before, the scheduler task `pcbackup-retention` ran every hour).
+pub fn spawn_retention_timer(svc: Arc<PcBackup>) {
+    tokio::spawn(async move {
+        let mut not_before = rynas_tasks::now_ms().saturating_add(FIRST_PASS_MS);
+        let mut gap = PASS_GAP_MS;
+        loop {
+            let now = rynas_tasks::now_ms();
+            let due = svc.next_pass_ms(now).map(|d| d.max(not_before));
+            // registry and memory only: no blocking thread needed
+            let waiting = !svc.waiting_paths().is_empty();
+            let timer = async {
+                match due {
+                    Some(d) => tokio::time::sleep(Duration::from_millis(d.saturating_sub(now))).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let woke = async {
+                if !waiting {
+                    std::future::pending::<()>().await;
+                }
+                crate::disk_standby::disk_activity().await;
+            };
+            tokio::select! {
+                _ = timer => {}
+                // a change: the next time is worked out again (a wake during a pass left a
+                // permit: one more look, nothing lost)
+                _ = svc.retention_wake.notified() => continue,
+                _ = woke => {
+                    let s = svc.clone();
+                    if tokio::task::spawn_blocking(move || s.waiting_awake()).await.unwrap_or(false) {
+                        svc.pass_wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            }
+            let started = rynas_tasks::now_ms();
+            match run_pass(&svc, MEASURE_USER) {
+                Ok(id) => {
+                    let _ = svc.ops.tasks.wait(&id).await;
+                }
+                Err(e) => tracing::warn!("pc backup: retention pass: {e}"),
+            }
+            let after = rynas_tasks::now_ms();
+            gap = if svc.next_pass_ms(after).is_some_and(|d| d <= after) { gap.saturating_mul(2).min(HOUR_MS) } else { PASS_GAP_MS };
+            not_before = started.saturating_add(gap);
+        }
+    });
 }
 
 // ------------------------------------------------------------------ routes
@@ -4704,7 +5066,7 @@ impl PcBackup {
         let in_run = self.running_since(device).is_some();
         let measure = out.is_ok() && !in_run;
         // kept in the record before the agent hears back, so the run's report finds it, and a
-        // report that never comes leaves it to the hourly pass
+        // report that never comes leaves it to a retention pass
         if out.is_ok()
             && in_run
             && !self.stored(device).is_ok_and(|t| t.measure_pending)
@@ -4717,7 +5079,7 @@ impl PcBackup {
             tracing::warn!("pc backup: {device}: noting the backup to measure: {e}");
         }
         // received or not: the retention pass and the freshness view (one change at a time,
-        // like the hourly pass), then the space when no run goes on
+        // like the timer's passes), then the space when no run goes on
         let (s, d) = (self.clone(), device.to_string());
         tokio::spawn(async move {
             let _g = s.change.lock().await;
@@ -4864,9 +5226,9 @@ impl PcBackup {
     }
 
     /// Snapshot `name` of `device` (listed in `entries` before) was deleted by hand, from
-    /// Backup › PCs or Storage › Space: its measured size is dropped, and the view the hourly
-    /// check reuses while the folder's disks sleep is made again (as after a receive), so it
-    /// never lists the snapshot gone. Space itself is told by the caller.
+    /// Backup › PCs or Storage › Space: its measured size is dropped, and the view the
+    /// freshness check reuses while the folder's disks sleep is made again (as after a
+    /// receive), so it never lists the snapshot gone. Space itself is told by the caller.
     fn after_manual_delete(&self, device: &str, entries: &[Entry], name: &str) {
         if let Some(u) = entries.iter().find(|e| e.name == name).and_then(|e| e.info.as_ref()?.uuid.clone())
             && let Err(e) = self.edit(|r| {
@@ -4878,8 +5240,7 @@ impl PcBackup {
             tracing::warn!("pc backup: {device}: forgetting the size of {name}: {e}");
         }
         if let Ok(t) = self.stored(device) {
-            let v = self.view(device, &t, rynas_tasks::now_ms()).target;
-            self.last_views.lock().unwrap().insert(device.to_string(), v);
+            self.keep_view(device, self.view(device, &t, rynas_tasks::now_ms()));
         }
     }
 
@@ -5472,6 +5833,8 @@ async fn remove_delete(
                 r.targets.remove(&dev);
             })?;
             s3.last_views.lock().unwrap().remove(&dev);
+            s3.due.lock().unwrap().remove(&dev);
+            s3.prune_deferred.lock().unwrap().remove(&dev);
             let roots = s3.roots();
             let mut log = Vec::new();
             if roots.is_empty() {
@@ -5641,7 +6004,7 @@ fn not_nas_owned(device: &str) -> Error {
     )
 }
 
-/// A retention pass now (the hourly one does the same).
+/// A retention pass now (the timer's passes do the same).
 async fn prune_post(State(st): State<PbState>, hd: HeaderMap, UrlPath(device): UrlPath<String>) -> Res<Response> {
     let (s, who) = (pb(&st)?, user(&hd)?);
     if s.stored(&device)?.retention.owner != RetentionOwner::Nas {
@@ -5663,7 +6026,7 @@ async fn prune_post(State(st): State<PbState>, hd: HeaderMap, UrlPath(device): U
             return Err(e);
         }
         if run.postponed {
-            ctx.log(&format!("{device}: a backup is being received; the pass is postponed to the next one, within the hour"));
+            ctx.log(&format!("{device}: a backup is being received; the pass is postponed to the next one, at the end of the receive or within the hour"));
             return Ok(());
         }
         ctx.log(&format!("{device}: {} snapshots deleted", run.deleted));
@@ -6191,6 +6554,126 @@ mod tests {
         let i = codes(issues(&f(true, 1, None)));
         assert_eq!(i, [(PcIssueCode::Late, None)]);
         assert!(issues(&f(true, 0, None)).is_empty());
+    }
+
+    /// The retention timer sleeps until an alert changes by time alone: nothing before that
+    /// time, the alert from then.
+    #[test]
+    fn the_timer_knows_when_alerts_change_by_time() {
+        let now = now_s();
+        let e = vec![entry("home", now - 4000, true), entry("root", now - 3 * 86_400, true), entry("home", now - 2 * 3600, false)];
+        let l = listed(&e);
+        let expected = BTreeSet::from(["home".to_string(), "root".to_string()]);
+        let facts = |now_ms, receiving| HealthFacts {
+            list: &l,
+            expected: &expected,
+            alert_hours: 96,
+            receiving,
+            space: None,
+            full_set_bytes: None,
+            recent_bytes: None,
+            was_low: false,
+            now_ms,
+        };
+        let t0 = now as u64 * 1000;
+        let f = facts(t0, false);
+        // the newest of root and of home (the newest of all), ascending, once each
+        let anchors = alert_anchors(&f);
+        assert_eq!(anchors.len(), 2);
+        // the interrupted receive counts as failed long ago: nothing ahead from it
+        let at = receive_alert_at(&f);
+        assert!(at.is_some_and(|a| a < t0));
+        let next = next_alert_ms(&anchors, anchors[1], at, 96, t0).unwrap();
+        let codes = |ms| issues(&facts(ms, false)).into_iter().map(|i| i.code).collect::<Vec<_>>();
+        assert!(!codes(next - 1).contains(&PcIssueCode::SubvolumeLate));
+        assert!(codes(next).contains(&PcIssueCode::SubvolumeLate));
+        // a receive running: stuck a day after it began
+        let running = receive_alert_at(&facts(t0, true)).unwrap();
+        assert_eq!(running, (now - 2 * 3600) as u64 * 1000 + STUCK_AFTER_MS + 1);
+        // alerts off: only the receive counts
+        assert_eq!(next_alert_ms(&anchors, anchors[1], at, 0, t0), None);
+        assert_eq!(next_alert_ms(&anchors, anchors[1], Some(t0 + 5), 0, t0), Some(t0 + 5));
+    }
+
+    /// ... and until the retention lets one more snapshot go.
+    #[test]
+    fn the_timer_knows_when_the_next_snapshot_may_go() {
+        let now = now_s();
+        let day = 86_400;
+        let e: Vec<Entry> = (1..=10).map(|d| entry("home", now - d * day, true)).collect();
+        let gfs = Retention { preset: None, hourly: 0, daily: 7, weekly: 0, monthly: 0, yearly: 0, min: "latest".into() };
+        let floor = DeletePolicy { allowed: true, keep_last: 1, min_age_days: 0 };
+        let t0 = now as u64 * 1000;
+        let plan_at = |ms: u64, floor: &DeletePolicy| retention_plan(&e, &gfs, floor, &BTreeSet::new(), false, ms, &BTreeSet::new());
+        let gone = |p: &[RetentionItem]| p.iter().filter(|i| !i.keep).count();
+        let plan = plan_at(t0, &floor);
+        let due = retention_due_of(&plan, &e, &floor, t0).expect("a daily snapshot goes within a day");
+        // the next day's start (a day of 25 hours when the clocks go back)
+        assert!(due > t0 && due <= t0 + 2 * day as u64 * 1000, "{due}");
+        assert_eq!(gone(&plan_at(due - 1, &floor)), gone(&plan));
+        assert_eq!(gone(&plan_at(due, &floor)), gone(&plan) + 1);
+        // a floor of 30 days keeps everything until the oldest is 30 days old
+        let old = DeletePolicy { min_age_days: 30, ..floor };
+        let plan = plan_at(t0, &old);
+        assert!(plan.iter().all(|i| i.keep));
+        assert_eq!(retention_due_of(&plan, &e, &old, t0), Some((now - 10 * day) as u64 * 1000 + 30 * 86_400_000));
+    }
+
+    /// The next pass, from the records and the last views only.
+    #[test]
+    fn the_next_pass_comes_when_something_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("r")).unwrap();
+        let config = Arc::new(
+            rynas_config::Config::open(rynas_config::ConfigOptions::new(dir.path().join("s"), dir.path().join("r")), Arc::new(rynas_config::MemorySystem::new("nas")), Vec::new()).unwrap(),
+        );
+        let tasks = rynas_tasks::TaskManager::new(dir.path().join("t"), "nas", rynas_tasks::TaskConfig::default()).unwrap();
+        let svc = PcBackup::new(
+            Arc::new(crate::ops::Ops::new(config, tasks)),
+            Arc::new(MemoryReceive::new()),
+            Arc::new(rynas_notify::MemoryNotifier::default()),
+            dir.path().join("s"),
+            AdminPolicy::default(),
+            "nas".into(),
+        );
+        let t0 = 1_800_000_000_000;
+        assert_eq!(svc.next_pass_ms(t0), None, "no folder: nothing ever");
+        let path = "/volume1/pc/laptop".to_string();
+        svc.edit(|r| {
+            r.targets.insert("laptop".into(), Stored { path: path.clone(), created_at_ms: t0 - HOUR_MS, alert_hours: 24, agent: true, ..Default::default() });
+        })
+        .unwrap();
+        assert_eq!(svc.next_pass_ms(t0), Some(t0), "never looked at: at once");
+        let view = PcTarget { path: path.clone(), created_at_ms: t0 - HOUR_MS, last_received_ms: Some(t0), state: ReceiveState::Ok, alert_hours: 24, ..Default::default() };
+        svc.last_views.lock().unwrap().insert("laptop".into(), view);
+        svc.due.lock().unwrap().insert("laptop".into(), Due { anchors: vec![t0], ..Default::default() });
+        // nothing tells whether the PC is on: the notice once nothing arrived for the alert time
+        let notice = t0 + 24 * HOUR_MS + 1;
+        assert_eq!(svc.next_pass_ms(t0 + HOUR_MS), Some(notice));
+        assert_eq!(svc.next_pass_ms(notice), Some(notice), "due now: the notice opens");
+        // a shorter alert time counts at once, without a new look at the folder
+        svc.edit(|r| r.targets.get_mut("laptop").unwrap().alert_hours = 2).unwrap();
+        assert_eq!(svc.next_pass_ms(t0 + HOUR_MS), Some(t0 + 2 * HOUR_MS + 1));
+        // the NAS's retention: a pass makes its plan, then its time counts too; other
+        // settings ask for a new plan
+        svc.edit(|r| r.targets.get_mut("laptop").unwrap().retention.owner = RetentionOwner::Nas).unwrap();
+        assert_eq!(svc.next_pass_ms(t0 + HOUR_MS), Some(t0 + HOUR_MS), "no plan yet");
+        let t = svc.stored("laptop").unwrap();
+        {
+            let mut due = svc.due.lock().unwrap();
+            let d = due.get_mut("laptop").unwrap();
+            d.retention = Some(t0 + 90 * 60_000);
+            d.retention_for = Some((t.retention.clone(), t.delete));
+        }
+        assert_eq!(svc.next_pass_ms(t0 + HOUR_MS), Some(t0 + 90 * 60_000));
+        svc.edit(|r| r.targets.get_mut("laptop").unwrap().retention.gfs.daily = 3).unwrap();
+        assert_eq!(svc.next_pass_ms(t0 + HOUR_MS), Some(t0 + HOUR_MS), "new settings");
+        // waiting for sleeping disks: the plan of these settings stands for that wait
+        svc.prune_deferred.lock().unwrap().insert("laptop".into(), t0);
+        assert_eq!(svc.next_pass_ms(t0 + HOUR_MS), Some(t0 + 2 * HOUR_MS + 1));
+        // a pass asked for: at once
+        svc.pass_wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(svc.next_pass_ms(t0 + HOUR_MS), Some(t0 + HOUR_MS));
     }
 
     #[test]

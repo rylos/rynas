@@ -90,7 +90,8 @@ fn overview(_active: Signal<bool>) -> AnyView {
     let has_provider = move || hw.with(|h| h.as_ref().is_some_and(|h| h.provider.is_some()));
     // each field is read in place: the status changes with every reading, and a clone of all
     // of it per field would be wasted
-    let provider = move || hw.with(|h| h.as_ref().and_then(|h| h.provider.clone()).unwrap_or_default());
+    // the provider id ("synology") is the backend's: shown by the module's own label
+    let provider = move || hw.with(|h| crate::modules::provider_label(h.as_ref().and_then(|h| h.provider.as_deref()).unwrap_or_default()));
     let model = move || hw.with(|h| h.as_ref().map(|h| h.model.clone()).unwrap_or_default());
     let duty = move || hw.with(|h| h.as_ref().and_then(|h| h.fan_duty));
     let age = move || hw.with(|h| h.as_ref().and_then(|h| h.age_s));

@@ -941,9 +941,9 @@ threw away the pair it had compared (results were written only at the very end).
   sees the whole backup and what the retention deleted. A run that received nothing (the PC
   failed before sending) touches nothing, since the folder's disks may sleep. A report that
   never comes (the agent stopped, the network went, the PC was retired after its last backup)
-  leaves the note to the hourly retention pass: once no run of that PC reports progress and the
+  leaves the note to a retention pass: once no run of that PC reports progress and the
   folder's disks are awake for another reason it starts the measure (the disks are never woken
-  for it, and no timer is added). A receive with no run reported (an agent that does not report
+  for it: the retention timer rides on the standby watcher's turns that saw disk I/O). A receive with no run reported (an agent that does not report
   progress) is measured after its own retention pass.
 - *Notifications.* An automatic measure (user `rynas`) that ends partial because the folder kept
   changing raises nothing (`pcbackup.usage` is a resuming task type for the notification check,

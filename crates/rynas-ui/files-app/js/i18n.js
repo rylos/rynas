@@ -217,6 +217,8 @@ const ERRORS = {
   not_supported: "files.err.not_available_here",
   remote_unreachable: "files.err.remote_connection_unreachable",
   device_locked: "files.err.device_locked",
+  verify_failed: "files.transfers.copy_verification_failed",
+  into_itself: "files.err.into_itself",
   backend_unavailable: "files.err.file_service_not_answer",
   bad_gateway: "files.err.file_service_not_answer",
   timeout: "files.err.file_service_did_not_answer",

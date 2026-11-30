@@ -150,10 +150,10 @@ fn smb_form(init: SmbSettings, server: Signal<Option<SmbSettings>>, shares: Remo
         <form class="form" on:submit=move |ev| { ev.prevent_default(); save(); }>
             {switch("smb.enabled", Some("smb.enabled_help"), enabled, set_enabled)}
             <div class="form" hidden=move || !enabled.get()>
-                <div class="form-row">
-                    {text_field("smb.workgroup", wg, set_wg, wg_err, In { help: Some("smb.workgroup_help"), mono: true, maxlength: 15, ..In::default() })}
-                    {select_field("smb.min_protocol", Some("smb.min_protocol_help"), MIN_PROTOCOLS, proto, set_proto)}
-                </div>
+                // one per row: in two columns of the card the protocol's longer labels were cut
+                // by the select's arrow
+                {text_field("smb.workgroup", wg, set_wg, wg_err, In { help: Some("smb.workgroup_help"), mono: true, maxlength: 15, ..In::default() })}
+                {select_field("smb.min_protocol", Some("smb.min_protocol_help"), MIN_PROTOCOLS, proto, set_proto)}
                 {text_field("smb.server_string", ss, set_ss, none, In { help: Some("smb.server_string_help"), placeholder: "rynas %h", ..In::default() })}
                 {switch("smb.wsdd", Some("smb.wsdd_help"), wsdd, set_wsdd)}
                 {switch("smb.mdns", Some("smb.mdns_help"), mdns, set_mdns)}

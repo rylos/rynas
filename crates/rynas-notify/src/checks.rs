@@ -848,6 +848,20 @@ impl StorageWatch {
         });
     }
 
+    /// The conditions of this watch the notification store still holds firing from before a
+    /// start of rynasd: tracked as firing, with a resolution made from what their notification
+    /// said, so an item that left the inventory while rynasd was down is closed after two
+    /// passes without it, like one that leaves while watched; the first pass that finds the
+    /// item rewrites both as usual. Keys this watch does not make are left alone.
+    pub fn adopt_firing(&mut self, firing: &[rynas_api_types::notify::Notification]) {
+        for n in firing {
+            if let Some(gone) = gone_of(n) {
+                self.t.observe(&n.key, Some(n.severity));
+                self.gone.insert(n.key.clone(), gone);
+            }
+        }
+    }
+
     /// Keeps the resolution of the condition `key` for when its item leaves the inventory
     /// while it fires, or drops it once the condition is fine.
     fn keep_gone(&mut self, key: &str, make: impl FnOnce() -> NewEvent) {
@@ -874,6 +888,43 @@ impl StorageWatch {
         }
         self.missing = absent.into_iter().filter(|k| self.gone.contains_key(k)).collect();
     }
+}
+
+/// The `storage.*_gone` resolution of a firing condition of [`StorageWatch`], from its
+/// notification (the names it carried when it fired); `None` for a key the watch does not make
+/// (the degraded start and mount, the initramfs and other `storage:` sources).
+fn gone_of(n: &rynas_api_types::notify::Notification) -> Option<NewEvent> {
+    let k = n.key.as_str();
+    let f = |name: &str| n.fields.get(name).cloned().unwrap_or_default();
+    let ev = if k.starts_with("storage:disk:") && k.ends_with(":health") {
+        let label = n.fields.get("disk_label").or_else(|| n.fields.get("disk")).cloned().unwrap_or_default();
+        let mut e = code(resolved(Cat::Storage, ST, k, format!("Disk {label} no longer present")), "storage.disk_gone");
+        for name in ["disk", "disk_label", "serial", "bay"] {
+            if let Some(v) = n.fields.get(name) {
+                e.fields.insert(name.into(), v.clone());
+            }
+        }
+        e
+    } else if k.starts_with("storage:md:") && k.ends_with(":health") {
+        let a = f("array");
+        field(code(resolved(Cat::Storage, ST, k, format!("RAID {a} no longer present")), "storage.raid_gone"), "array", &a)
+    } else if k.starts_with("storage:flex:") && k.ends_with(":health") {
+        let a = f("array");
+        field(code(resolved(Cat::Storage, ST, k, format!("Flexible RAID {a} no longer present")), "storage.raid_gone"), "array", &a)
+    } else if k.starts_with("storage:btrfs:") && (k.ends_with(":errors") || k.ends_with(":missing")) {
+        // storage:btrfs:<uuid>:<devid>:errors
+        let (v, devid) = (f("volume"), k.rsplit(':').nth(1).unwrap_or_default());
+        let e = resolved(Cat::Storage, ST, k, format!("Volume {v}: device {devid} no longer present"));
+        field(field(code(e, "storage.btrfs_device_gone"), "volume", &v), "devid", devid)
+    } else if (k.starts_with("storage:btrfs:") && [":unmounted", ":scrub", ":weak"].iter().any(|s| k.ends_with(s)))
+        || (k.starts_with("storage:volume:") && k.ends_with(":usage"))
+    {
+        let v = f("volume");
+        field(code(resolved(Cat::Storage, ST, k, format!("Volume {v} no longer present")), "storage.volume_gone"), "volume", &v)
+    } else {
+        return None;
+    };
+    Some(ev)
 }
 
 // ---------------------------------------------------------------------------------- tasks
@@ -1388,6 +1439,53 @@ mod tests {
         w.check(&[disk("Z", HealthVerdict::Healthy)], &[], &[], &[]);
         w.check(&[], &[], &[], &[]);
         assert!(w.check(&[], &[], &[], &[]).is_empty());
+    }
+
+    /// Conditions a restart left firing whose item went while rynasd was down are closed
+    /// like those of items that leave while watched; one whose item is still there follows it.
+    #[test]
+    fn conditions_left_firing_by_a_restart_are_closed_when_their_item_is_gone() {
+        use rynas_api_types::notify::Notification;
+        let n = |key: &str, sev: Sev, fields: &[(&str, &str)]| Notification {
+            key: key.into(),
+            severity: sev,
+            fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        let firing = vec![
+            n("storage:disk:X:health", Sev::Critical, &[("disk", "sdb"), ("disk_label", "sdb (WD)"), ("serial", "X")]),
+            n("storage:md:md3:health", Sev::Critical, &[("array", "md3")]),
+            n("storage:volume:u2:usage", Sev::Error, &[("volume", "vol2")]),
+            n("storage:btrfs:u2:1:missing", Sev::Error, &[("volume", "vol2")]),
+            // still there and still failing: no new event, no resolution
+            n("storage:disk:Y:health", Sev::Critical, &[("disk", "sdc")]),
+            // other sources: never touched
+            n("storage:degraded-start:vol1", Sev::Warning, &[]),
+            n("storage:btrfs-split-brain:vol1", Sev::Critical, &[]),
+        ];
+        let mut w = StorageWatch::default();
+        w.adopt_firing(&firing);
+        let still = [DiskSummary { name: "sdc".into(), serial: "Y".into(), health: HealthVerdict::Failing, ..Default::default() }];
+        assert!(w.check(&still, &[], &[], &[]).is_empty(), "one pass is not enough, and sdc keeps its level");
+        let ev = w.check(&still, &[], &[], &[]);
+        assert!(ev.iter().all(|e| e.state == EventState::Resolved), "{ev:?}");
+        let mut keys: Vec<(&str, &str)> = ev.iter().map(|e| (e.key.as_deref().unwrap_or_default(), e.code.as_str())).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                ("storage:btrfs:u2:1:missing", "storage.btrfs_device_gone"),
+                ("storage:disk:X:health", "storage.disk_gone"),
+                ("storage:md:md3:health", "storage.raid_gone"),
+                ("storage:volume:u2:usage", "storage.volume_gone"),
+            ]
+        );
+        let disk = ev.iter().find(|e| e.code == "storage.disk_gone").unwrap();
+        assert_eq!((disk.fields["disk"].as_str(), disk.fields["serial"].as_str()), ("sdb", "X"));
+        assert_eq!(disk.title, "Disk sdb (WD) no longer present");
+        let dev = ev.iter().find(|e| e.code == "storage.btrfs_device_gone").unwrap();
+        assert_eq!((dev.fields["volume"].as_str(), dev.fields["devid"].as_str()), ("vol2", "1"));
+        assert!(w.check(&still, &[], &[], &[]).is_empty(), "closed once");
     }
 
     /// A RAID event carries its state and its members as codes next to mdadm's words.

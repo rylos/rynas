@@ -71,8 +71,10 @@ export const healthMethods = {
     if (!(await this.sameUser())) return;
     if (!this.started) return void this.boot();
     this.loadShares?.();
-    // a phone plugged in while the session was gone is there now
+    // a phone plugged in while the session was gone is there now; its stream, ended by the
+    // session's end, is followed again
     this.loadConns?.();
+    this.followDevices?.();
     for (const p of this.allPanes?.() || []) if (this.current?.panes.includes(p)) p.reload();
   },
 

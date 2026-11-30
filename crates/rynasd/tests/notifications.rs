@@ -565,7 +565,7 @@ async fn failed_tasks_are_emitted() {
     let dir = tempfile::tempdir().unwrap();
     let tasks = rynas_tasks::TaskManager::new(dir.path(), "nas", Default::default()).unwrap();
     let sink = Arc::new(MemoryNotifier::default());
-    rynasd::notifications::spawn_task_watch(&tasks, sink.clone());
+    rynasd::notifications::spawn_task_watch(&tasks, sink.clone(), Vec::new());
     // a `task:<type>` an older rynas left firing for the types notified per stack: resolved
     // at start, sent to nobody
     let left = sink.take();

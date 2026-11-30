@@ -504,9 +504,13 @@ interface shows in English and switches when the file arrives.
 - S2 MUST: charts on `<canvas>`; series data and sizes read once per sample (or layout change),
   theme colors once per theme (`getComputedStyle` forces a style recalculation of the page), and
   nothing read from the DOM inside the animation loop: `clientWidth` in a frame forces a layout.
-  Live charts scroll continuously by timestamp (decided 2026-11-05 by Marco: smooth, not per sample) at
-  30–60 fps, starting 1.2 s after the chart appears (the first page is still loading then), paused in
-  hidden tabs and when the chart leaves the page, static with reduced motion.
+  Live charts scroll continuously by timestamp (decided 2026-11-05 by Marco: smooth, not per sample),
+  starting 1.2 s after the chart appears (the first page is still loading then), paused in hidden
+  tabs, when the chart leaves the page and while the edge waits for the next sample, static with
+  reduced motion. A frame is cheap: grid, labels and curves are drawn off the page once per sample
+  (or scale step, size, theme) and the frame copies them, the curves moved by the time passed, and
+  draws the heads. Frames come as often as the motion needs, about a quarter pixel each: a few a
+  second on a flat curve, up to 60 while a head climbs a steep piece or the scale changes.
   Other animations ≤ 200 ms (the plan's 120–200 ms rule).
 - S2b MUST: anything that animates for long (skeletons, the live indicator) animates `transform` and
   `opacity` only, in its own layer. `box-shadow`, `background-position` and the like repaint on the

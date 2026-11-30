@@ -6,6 +6,7 @@ crate::i18n::dict! { BLOB, LENS;
     "nev.qnap.button_reset.title" => "Reset button pressed";
     "nev.qnap.button_usb_copy.title" => "USB copy button pressed";
     "qnap.tab" => "Front panel";
+    "qnap.provider" => "Model-specific module";
     "qnap.not_verified" => "This model's LED, button and beeper mapping comes from the vendor's configuration and has not been tested on this hardware yet. Follow the first-boot test before relying on it.";
     "qnap.leds" => "LEDs";
     "qnap.led_control" => "Let rynas drive the LEDs";

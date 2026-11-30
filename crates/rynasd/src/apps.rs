@@ -85,6 +85,9 @@ pub struct AppsSvc {
     /// The catalogue folder (`apps/<id>/...`).
     pub dir: PathBuf,
     cache: Mutex<Option<Loaded>>,
+    /// Told when a catalogue is parsed into `cache`: the idle trim ([`AppsSvc::trim_idle_loop`])
+    /// sleeps on it while no catalogue is held.
+    loaded: tokio::sync::Notify,
     /// Web access, when this rynasd runs it (routes for apps, the proxy's ports).
     pub web: std::sync::OnceLock<Arc<WebAccessSvc>>,
     /// Signed online catalogue updates (`<state>/catalog`), when this rynasd runs them.
@@ -632,6 +635,7 @@ impl AppsSvc {
             docker,
             dir,
             cache: Mutex::new(None),
+            loaded: tokio::sync::Notify::new(),
             web: std::sync::OnceLock::new(),
             online: std::sync::OnceLock::new(),
         })
@@ -646,6 +650,30 @@ impl AppsSvc {
             return true;
         }
         false
+    }
+
+    /// Runs [`Self::trim_idle`] for good: asleep until a catalogue is parsed, then a one-shot
+    /// sleep until its last use + `idle`, armed again while requests keep using it. Nothing
+    /// wakes while no catalogue is held (no interval timer).
+    pub async fn trim_idle_loop(self: Arc<Self>, idle: Duration) {
+        loop {
+            // a load while the catalogue was still held left a permit: the inner loop then
+            // finds the catalogue (or none) and waits again
+            self.loaded.notified().await;
+            loop {
+                let used = self.cache.lock().unwrap().as_ref().map(|l| l.used);
+                let Some(used) = used else { break };
+                let left = idle.saturating_sub(used.elapsed());
+                if left.is_zero() {
+                    if self.trim_idle(idle) {
+                        tracing::debug!("apps: idle catalog dropped");
+                    }
+                    // read meanwhile: its new deadline; dropped: the next iteration finds none
+                    continue;
+                }
+                tokio::time::sleep(left).await;
+            }
+        }
     }
 
     /// Web access serves apps (built-in mode, the engine installed).
@@ -697,6 +725,8 @@ impl AppsSvc {
                 };
                 let r = (l.catalog.clone(), l.issues.clone());
                 *g = Some(l);
+                // the idle trim follows this catalogue from now on
+                self.loaded.notify_one();
                 r
             }
         }

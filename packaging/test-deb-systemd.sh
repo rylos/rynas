@@ -396,10 +396,13 @@ echo "queue and Debian timers: OK"
 
 echo "=== the jobs of rynas are scheduler tasks (S3)"
 api GET /scheduler/tasks; expect 200 "tasks"
-for id in updates-check docker-update-check docker-auto-update apps-catalog-refresh pcbackup-retention; do
+for id in updates-check docker-update-check docker-auto-update apps-catalog-refresh; do
     echo "$BODY" | jq -e --arg id "$id" 'any(.[]; .task.id == $id and .task.owner.kind == "feature")' >/dev/null \
         || fail "no task $id owned by its feature: $BODY"
 done
+# the PC backup retention runs on rynasd's own timer at its next deadline: no scheduler task
+! echo "$BODY" | jq -e 'any(.[]; .task.id == "pcbackup-retention")' >/dev/null || fail "pcbackup-retention is still a scheduler task: $BODY"
+[ ! -e $U/rynas-task-pcbackup-retention.timer ] || fail "pcbackup-retention: its timer is still there"
 echo "$BODY" | jq -e 'any(.[]; .task.id == "apt-upgrade" and .status.system and .status.unit == "apt-daily-upgrade.service")' >/dev/null \
     || fail "the automatic system updates are not listed: $BODY"
 echo "$BODY" | jq -e 'any(.[]; .task.id == "docker-auto-update" and (.task.enabled | not))' >/dev/null \
@@ -414,8 +417,6 @@ systemctl stop rynas-task-updates-check.timer
 systemctl start rynas-task-updates-check.timer
 sleep 5
 [ "$(rows updates-check 'true')" = 0 ] || fail "updates-check: a start that was not due left a row"
-echo "--- the retention (2 min after rynasd's start) is started by the watch loop when due"
-wait_rows pcbackup-retention '.ok and .trigger == "timer"' 1 400
 echo "--- run now runs the check (lists refreshed when old, notification)"
 api POST /scheduler/tasks/updates-check/run; expect 204 "run updates-check"
 wait_rows updates-check '.ok and .trigger == "manual"' 1 240
@@ -492,9 +493,9 @@ sleep 30
 curl -s -c /tmp/j -H 'Content-Type: application/json' -o /tmp/session.json \
     -d '{"username":"alice","password":"Al1ce-test-pw"}' "$B/auth/login"
 hist() { curl -s -b /tmp/j "$B/scheduler/tasks/$1/history?limit=100"; }
-for id in updates-check docker-update-check apps-catalog-refresh pcbackup-retention; do
+for id in updates-check docker-update-check apps-catalog-refresh; do
     h=$(hist "$id")
-    # no run: none of them is due yet (10, 5 and 2 minutes after rynasd's start; the catalog a
+    # no run: none of them is due yet (10 and 5 minutes after rynasd's start; the catalog a
     # day after its last check), and nothing failed
     [ "$(echo "$h" | jq '[.[] | select(.skipped == null)] | length')" = 0 ] || fail "$id ran right after the upgrade: $h"
     ! systemctl is-failed -q "rynas-task-$id.service" || fail "$id: unit failed"
@@ -503,13 +504,9 @@ done
 ! journalctl --since "@$T" --no-pager -o cat | grep -E 'not in the (applied )?configuration|answered 404' \
     || fail "a timer started before its task was known"
 [ -z "$(systemctl list-units --failed --plain --no-legend 'rynas-task-*')" ] || fail "failed task units: $(systemctl list-units --failed --plain --no-legend)"
-echo "--- the retention (2 min after rynasd's start) then runs"
-for _ in $(seq 200); do
-    n=$(hist pcbackup-retention | jq '[.[] | select(.ok)] | length')
-    [ "$n" -ge 1 ] && break
-    sleep 1
-done
-[ "$n" -ge 1 ] || fail "pcbackup-retention did not run when due"
+echo "--- the hourly retention task an older rynas stored is gone with its units"
+[ ! -e /etc/systemd/system/rynas-task-pcbackup-retention.timer ] || fail "pcbackup-retention: its timer is still there after the upgrade"
+[ ! -e /etc/systemd/system/rynas-task-pcbackup-retention.service ] || fail "pcbackup-retention: its service is still there after the upgrade"
 [ "$(hist apps-catalog-refresh | jq 'length')" = 0 ] || fail "the catalog was refreshed although checked an hour ago"
 echo "UPGRADE CHECKS PASSED"
 UPGRADE

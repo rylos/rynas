@@ -90,6 +90,11 @@ pub struct JobView {
     /// why it ended, for the interface to translate: "" (done), `cancelled`,
     /// `interrupted`, `password_required`, or an `error_codes` constant
     pub code: String,
+    /// the item `code` is about, apart from the English `msg`: the folder copied into itself
+    /// (`into_itself`), the destination folder the user may not write to
+    /// (`permission_denied`); empty otherwise
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
     pub verify: bool,
     pub limit: u64,
     pub policy: Policy,
@@ -411,6 +416,30 @@ struct Inner {
     jobs: Mutex<VecDeque<Job>>,
     cfg: Config,
     next_id: Mutex<u64>,
+    /// clean-ups whose destination is on a phone that was not there ([`Manager::devices_ready`])
+    waiting: Mutex<Vec<Waiting>>,
+}
+
+/// The clean-up of a job cut short whose destination is on a phone (an MTP device) that could
+/// not be reached: not plugged in, or not ready. Its journal entry stays (as a clean-up only)
+/// and it runs again once the device is ready, not dropped with the temporary files left on
+/// the phone.
+struct Waiting {
+    id: u64,
+    user: User,
+    admin: bool,
+    /// the clean-up as the journal gives it (no secrets: a phone has none)
+    clean: Spec,
+    /// the device's connection id (`mtp-…`)
+    device: String,
+    /// running now: a job may not start writing into its destination, nor the device be let go
+    running: bool,
+}
+
+/// The phone a clean-up's destination is on (an MTP connection of the job): its id.
+fn phone_of(spec: &Spec) -> Option<String> {
+    let (id, _) = crate::conns::split_path(spec.dest.as_deref()?)?;
+    spec.remotes.iter().any(|c| c.id == id && c.kind == crate::conns::Kind::Mtp).then_some(id)
 }
 
 /// The job table. Cheap to clone.
@@ -455,7 +484,7 @@ impl Manager {
     pub fn new(cfg: Config) -> Self {
         let _ = std::fs::create_dir_all(&cfg.journal);
         let _ = std::fs::set_permissions(&cfg.journal, std::fs::Permissions::from_mode(0o700));
-        let m = Self { inner: Arc::new(Inner { jobs: Mutex::new(VecDeque::new()), cfg, next_id: Mutex::new(now_ms()) }) };
+        let m = Self { inner: Arc::new(Inner { jobs: Mutex::new(VecDeque::new()), cfg, next_id: Mutex::new(now_ms()), waiting: Mutex::new(Vec::new()) }) };
         let cleanups = m.load_journal();
         if !cleanups.is_empty() {
             let m2 = m.clone();
@@ -493,6 +522,13 @@ impl Manager {
                 return Err(ApiError::new(409, t!("the temporary files are still being cleaned up: try again shortly")).code(error_codes::BUSY));
             }
         }
+        // …and so does one that waited for its phone and runs now (its job may be gone)
+        if let Some(dest) = spec.dest.as_deref().map(|d| d.to_string_lossy().into_owned()) {
+            let waiting = self.inner.waiting.lock().unwrap();
+            if waiting.iter().any(|w| w.running && w.clean.dest.as_deref().is_some_and(|d| overlaps(&d.to_string_lossy(), &dest))) {
+                return Err(ApiError::new(409, t!("the temporary files are still being cleaned up: try again shortly")).code(error_codes::BUSY));
+            }
+        }
         // An SFTP server with no key known yet gets it pinned now, by rynasd: the worker
         // runs as the user and takes no unknown key. A server out of reach fails in the job.
         let start = Instant::now();
@@ -516,6 +552,7 @@ impl Manager {
             errors: Vec::new(),
             msg: String::new(),
             code: String::new(),
+            path: String::new(),
             verify: spec.verify,
             limit: spec.limit,
             policy: spec.conflict,
@@ -526,7 +563,7 @@ impl Manager {
             stalled_s: 0,
             cancelling: false,
         };
-        journal(self.journal(), &JournalEntry { id, user: user.clone(), admin, spec: spec.without_secrets(), info: view.info.clone(), created: view.created });
+        journal(self.journal(), &JournalEntry { id, user: user.clone(), admin, spec: spec.without_secrets(), info: view.info.clone(), created: view.created, cleanup_only: false });
         // deletions are quick and should not wait behind a big copy
         let force = spec.op == Op::Delete;
         let job = Job {
@@ -586,7 +623,9 @@ impl Manager {
     /// short, goes through the connection `id` (a phone's broker serves every user allowed to
     /// use it: rynasd's Disconnect asks this, not [`Manager::busy`]).
     pub fn uses_conn(&self, id: &str) -> bool {
-        self.inner.jobs.lock().unwrap().iter().any(|j| (j.cleaning || !j.view.state.finished()) && j.spec.remotes.iter().any(|c| c.id == id))
+        // one lock at a time: `devices_ready` takes the waiting clean-ups' before the jobs'
+        let jobs = self.inner.jobs.lock().unwrap().iter().any(|j| (j.cleaning || !j.view.state.finished()) && j.spec.remotes.iter().any(|c| c.id == id));
+        jobs || self.inner.waiting.lock().unwrap().iter().any(|w| w.running && w.device == id)
     }
 
     /// The rynas task of a job was cancelled (task panel): the job is cancelled too.
@@ -809,9 +848,10 @@ impl Manager {
                         job.view.errors.push(ErrorItem { path, msg, code });
                     }
                 }
-                Event::Done { status, msg, code } => {
+                Event::Done { status, msg, code, path } => {
                     job.sample(true);
                     job.view.msg = msg;
+                    job.view.path = path;
                     job.view.code = match status {
                         Status::Cancelled => CODE_CANCELLED.into(),
                         _ => code,
@@ -904,6 +944,15 @@ impl Manager {
         let journal = self.journal().to_path_buf();
         let mut list = self.inner.jobs.lock().unwrap();
         for e in entries.into_iter().rev() {
+            // a clean-up that waited for its phone: tried again (and waits again while the phone
+            // is away); its job was shown already, before the restart
+            if e.cleanup_only {
+                let mut clean = e.spec;
+                clean.cleanup_of = Some(clean.cleanup_of.unwrap_or(clean.op));
+                clean.op = Op::Cleanup;
+                cleanups.push((e.id, e.user, e.admin, clean));
+                continue;
+            }
             tracing::info!("file job {} of {} was interrupted by a restart", e.id, e.user.name);
             let needs_cleanup = e.spec.op != Op::Delete && e.spec.dest.is_some();
             if needs_cleanup {
@@ -920,30 +969,88 @@ impl Manager {
     }
 
     fn clean_up(&self, cleanups: Vec<(u64, User, bool, Spec)>) {
-        for (id, user, admin, mut clean) in cleanups {
-            // with the powers of the job it cleans after (an administrator's temporary files
-            // lie where only those powers write), guarded with the PCs' folders of now
-            clean.pc_roots = admin.then(|| self.inner.cfg.hooks.pc_roots());
-            // remote destinations: the connections as saved, secrets included
-            if !clean.remotes.is_empty() {
-                clean.remotes = crate::conns::with_secrets(&user.name, &clean.remotes);
-            }
-            match start_worker(&self.inner.cfg.worker, &user, admin, &clean) {
-                Ok(mut child) => {
-                    drop(child.stdin.take());
-                    // the events are not wanted, but the pipe must not fill up
-                    if let Some(out) = child.stdout.take() {
-                        let _ = io::copy(&mut BufReader::new(out), &mut io::sink());
-                    }
-                    let _ = child.wait();
-                }
-                Err(err) => tracing::warn!("clean-up of file job {id} failed: {err}"),
-            }
+        for (id, user, admin, clean) in cleanups {
+            let phone = phone_of(&clean);
+            let unreachable = self.run_clean_up(id, &user, admin, clean.clone());
             let mut list = self.inner.jobs.lock().unwrap();
             if let Some(job) = list.iter_mut().find(|j| j.view.id == id) {
                 job.cleaning = false;
             }
+            drop(list);
+            // its phone not there (unplugged, not ready): kept until the phone is ready, not
+            // dropped with its temporary files left on it; Retry and Dismiss stay possible
+            if let Some(device) = phone.filter(|_| unreachable) {
+                tracing::info!("clean-up of file job {id}: the device {device} cannot be reached: again once it is ready");
+                journal_cleanup_only(self.journal(), id);
+                let mut waiting = self.inner.waiting.lock().unwrap();
+                waiting.retain(|w| w.id != id);
+                waiting.push(Waiting { id, user, admin, clean, device, running: false });
+                continue;
+            }
+            self.inner.waiting.lock().unwrap().retain(|w| w.id != id);
             let _ = std::fs::remove_file(journal_path(self.journal(), id));
+        }
+    }
+
+    /// One clean-up run; true when it could not reach its remote destination (the worker's
+    /// end says `remote_unreachable`).
+    fn run_clean_up(&self, id: u64, user: &User, admin: bool, mut clean: Spec) -> bool {
+        // with the powers of the job it cleans after (an administrator's temporary files
+        // lie where only those powers write), guarded with the PCs' folders of now
+        clean.pc_roots = admin.then(|| self.inner.cfg.hooks.pc_roots());
+        // remote destinations: the connections as saved, secrets included
+        if !clean.remotes.is_empty() {
+            clean.remotes = crate::conns::with_secrets(&user.name, &clean.remotes);
+        }
+        match start_worker(&self.inner.cfg.worker, user, admin, &clean) {
+            Ok(mut child) => {
+                drop(child.stdin.take());
+                // only the end is wanted, but the pipe must not fill up: read to the end
+                let mut unreachable = false;
+                if let Some(out) = child.stdout.take() {
+                    for line in BufReader::new(out).split(b'\n') {
+                        let Ok(line) = line else { break };
+                        if let Ok(Event::Done { status, code, .. }) = serde_json::from_slice::<Event>(&line) {
+                            unreachable = status == Status::Failed && code == error_codes::REMOTE_UNREACHABLE;
+                        }
+                    }
+                }
+                let _ = child.wait();
+                unreachable
+            }
+            Err(err) => {
+                tracing::warn!("clean-up of file job {id} failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// The phones (MTP connection ids) ready now, after a change of the devices (rynasd):
+    /// the clean-ups that waited for one of them run, one after another, in this thread.
+    /// One whose destination a job not finished writes into waits for the next change (that
+    /// job's own copies replace their leftovers). Nothing to do, nothing done.
+    pub fn devices_ready(&self, ready: &[String]) {
+        let due: Vec<(u64, User, bool, Spec)> = {
+            let mut waiting = self.inner.waiting.lock().unwrap();
+            if waiting.is_empty() {
+                return;
+            }
+            let list = self.inner.jobs.lock().unwrap();
+            let busy = |w: &Waiting| {
+                let dest = w.clean.dest.as_deref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                list.iter().any(|j| !j.view.state.finished() && j.spec.dest.as_deref().is_some_and(|d| overlaps(&d.to_string_lossy(), &dest)))
+            };
+            let mut due = Vec::new();
+            for w in waiting.iter_mut().filter(|w| !w.running && ready.contains(&w.device)) {
+                if !busy(&*w) {
+                    w.running = true;
+                    due.push((w.id, w.user.clone(), w.admin, w.clean.clone()));
+                }
+            }
+            due
+        };
+        if !due.is_empty() {
+            self.clean_up(due);
         }
     }
 }
@@ -1137,6 +1244,20 @@ struct JournalEntry {
     spec: Spec,
     info: Info,
     created: u64,
+    /// only its clean-up is left, waiting for the phone its destination is on
+    /// ([`Waiting`]): after a restart the job is not shown again, the clean-up runs
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cleanup_only: bool,
+}
+
+/// Marks the journal entry `id` as a clean-up only ([`JournalEntry::cleanup_only`]).
+fn journal_cleanup_only(dir: &Path, id: u64) {
+    let path = journal_path(dir, id);
+    let Some(mut entry) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<JournalEntry>(&b).ok()) else { return };
+    if !entry.cleanup_only {
+        entry.cleanup_only = true;
+        journal(dir, &entry);
+    }
 }
 
 fn journal_path(dir: &Path, id: u64) -> PathBuf {
@@ -1173,6 +1294,7 @@ fn interrupted(e: JournalEntry, cleaning: bool, journal: &Path) -> Job {
         errors: Vec::new(),
         msg: t!("interrupted by a restart"),
         code: CODE_INTERRUPTED.into(),
+        path: String::new(),
         verify: e.spec.verify,
         limit: e.spec.limit,
         policy: e.spec.conflict,
@@ -1349,6 +1471,53 @@ mod tests {
         assert_eq!(job["interrupted"], true);
         assert_eq!(std::fs::read_to_string(&seen).unwrap_or_default().lines().count(), 1, "no clean-up while it is gone");
         assert!(!journal_path(&journal, id).exists());
+    }
+
+    /// The clean-up of a job on a phone that is not plugged in is kept, not dropped with the
+    /// temporary files left on the phone: its journal entry becomes a clean-up only (after a
+    /// restart the job is not shown again), Retry and Dismiss stay possible, and it runs once
+    /// that phone is ready.
+    #[test]
+    fn a_clean_up_on_a_phone_away_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (seen, ready) = (dir.path().join("seen"), dir.path().join("ready"));
+        // the worker's end when it cannot reach the phone
+        let away = serde_json::to_string(&Event::Done { status: Status::Failed, msg: "cannot connect".into(), code: error_codes::REMOTE_UNREACHABLE.into(), path: String::new() }).unwrap();
+        let worker = dir.path().join("worker");
+        std::fs::write(&worker, format!("#!/bin/sh\nread spec\nif [ -e {ready} ]; then echo cleanup >> {seen}; else echo '{away}'; fi\n", ready = ready.display(), seen = seen.display())).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let journal_dir = dir.path().join("journal");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        let user = crate::identity::current().expect("the test user has a passwd entry");
+        let spec: Spec = serde_json::from_value(json!({ "op": "copy", "sources": [dir.path().join("a")], "dest": "/:mtp-1/Internal/DCIM", "remotes": [{ "id": "mtp-1", "name": "Phone", "kind": "mtp", "host": "usb" }] })).unwrap();
+        assert_eq!(phone_of(&spec).as_deref(), Some("mtp-1"));
+        let info = Info { sources: vec!["/s/a".into()], dest: Some("Phone/Internal/DCIM".into()), permanent: false };
+        journal(&journal_dir, &JournalEntry { id: 7, user: user.clone(), admin: false, spec, info, created: 1, cleanup_only: false });
+        let start = || {
+            let m = Manager::new(Config { worker: worker.clone(), journal: journal_dir.clone(), hooks: Arc::new(NoHooks) });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while m.inner.waiting.lock().unwrap().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(m.inner.waiting.lock().unwrap().len(), 1, "waits for the phone");
+            m
+        };
+        let m = start();
+        assert!(!m.inner.jobs.lock().unwrap()[0].cleaning, "Retry and Dismiss stay possible");
+        let entry: JournalEntry = serde_json::from_slice(&std::fs::read(journal_path(&journal_dir, 7)).unwrap()).unwrap();
+        assert!(entry.cleanup_only);
+        // another phone ready: nothing runs
+        m.devices_ready(&["mtp-2".into()]);
+        assert!(!seen.exists() && m.inner.waiting.lock().unwrap().len() == 1);
+        // a restart meanwhile: the job is not shown again, its clean-up waits again
+        let m = start();
+        assert!(m.list(&user.name, 0)["jobs"].as_array().is_none_or(|a| a.is_empty()));
+        // the phone ready: cleaned once, the entry gone
+        std::fs::write(&ready, "").unwrap();
+        m.devices_ready(&["mtp-1".into()]);
+        assert_eq!(std::fs::read_to_string(&seen).unwrap_or_default().lines().count(), 1);
+        assert!(m.inner.waiting.lock().unwrap().is_empty());
+        assert!(!journal_path(&journal_dir, 7).exists());
     }
 
     /// The same with the real worker (`RYNAS_TEST_WORKER=…/rynas-files-worker cargo test --

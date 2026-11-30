@@ -76,6 +76,15 @@ fn mount_in<'a>(mounts: &'a [rynas_storage::mounts::Mount], path: &str) -> Optio
         .map(|m| m.mountpoint.as_str())
 }
 
+/// Completes at the next turn of the standby watcher that saw block I/O on a rotational disk
+/// (never without a watcher): for work waiting on several folders' disks, which then asks
+/// about its own ([`disks_awake`]). No loop of its own, like [`when_awake`].
+pub async fn disk_activity() {
+    let mut rx = ACTIVITY.subscribe();
+    // the sender is a static: it never closes
+    let _ = rx.changed().await;
+}
+
 /// What [`when_awake`] waited for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Woke {
@@ -186,30 +195,23 @@ fn tasks_between(ops: &Ops, from_ms: u64, to_ms: u64) -> Vec<String> {
 // what keeps a volume awake (asked by the settings views, never on a timer)
 // ---------------------------------------------------------------------------------------------
 
-/// The stack of a container (compose project), else its name.
-fn app_name(c: &serde_json::Value) -> Option<String> {
-    c.pointer("/Config/Labels/com.docker.compose.project")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .or_else(|| crate::services::container_name(c))
-}
-
-/// `(apps writing, apps reading media)` among running containers (`docker inspect`): a
-/// writable mount on the volume outside the shared folders is the app's own data (settings,
-/// databases, caches, sync state), written all the time; a shared folder, or anything mounted
-/// read-only, is read when the app is used.
-fn classify(containers: &[serde_json::Value], on_volume: &dyn Fn(&str) -> bool, shares: &[String]) -> (Vec<String>, Vec<String>) {
+/// `(apps writing, apps reading media)` among running containers (as `docker ps` lists
+/// them), by their stack (compose project) or else their name: a writable mount on the
+/// volume outside the shared folders is the app's own data (settings, databases, caches,
+/// sync state), written all the time; a shared folder, or anything mounted read-only, is
+/// read when the app is used.
+fn classify(containers: &[rynas_docker::model::Seen], on_volume: &dyn Fn(&str) -> bool, shares: &[String]) -> (Vec<String>, Vec<String>) {
+    use rynas_api_types::docker::ContainerState;
     let (mut writes, mut media) = (Vec::new(), Vec::new());
-    for c in containers {
-        let Some(name) = app_name(c) else { continue };
-        for m in c.get("Mounts").and_then(serde_json::Value::as_array).into_iter().flatten() {
-            let Some(src) = m.get("Source").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) else { continue };
-            if !on_volume(src) {
-                continue;
-            }
-            let rw = m.get("RW").and_then(serde_json::Value::as_bool).unwrap_or(true);
-            let shared = shares.iter().any(|p| rynas_services::folders::is_within(src, p));
-            if rw && !shared { &mut writes } else { &mut media }.push(name.clone());
+    let running = |c: &&rynas_docker::model::Seen| matches!(c.c.state, ContainerState::Running | ContainerState::Paused | ContainerState::Restarting);
+    for c in containers.iter().filter(running) {
+        let name = c.c.stack.clone().unwrap_or_else(|| c.c.name.clone());
+        if name.is_empty() {
+            continue;
+        }
+        for m in c.mounts.iter().filter(|m| on_volume(&m.source)) {
+            let shared = shares.iter().any(|p| rynas_services::folders::is_within(&m.source, p));
+            if m.rw && !shared { &mut writes } else { &mut media }.push(name.clone());
         }
     }
     for v in [&mut writes, &mut media] {
@@ -222,8 +224,11 @@ fn classify(containers: &[serde_json::Value], on_volume: &dyn Fn(&str) -> bool, 
 
 /// What keeps the hard disks under the filesystem mounted at `mount` awake, as rynas knows
 /// it: Docker's data root, apps' own data, apps reading media; where Docker could go instead.
-/// Blocking (docker inspect, the configuration, sysfs): asked by a settings view.
-pub fn blockers(ops: &Ops, mount: &str) -> rynas_api_types::storage::StandbyBlockers {
+/// `containers`: every container as the engine lists them, which the caller asks Docker's
+/// service for ([`crate::docker::DockerSvc::containers`]: one request to the engine, no
+/// command); `None` when Docker is not managed here or does not answer. Blocking (the
+/// configuration, mountinfo, sysfs): asked by a settings view.
+pub fn blockers(ops: &Ops, mount: &str, containers: Option<&[rynas_docker::model::Seen]>) -> rynas_api_types::storage::StandbyBlockers {
     let docker = Path::new("/usr/bin/docker").exists();
     // one parse of mountinfo for every path asked below (Docker's data root, each container
     // mount, each place): with Docker's overlay mounts it is long
@@ -235,8 +240,8 @@ pub fn blockers(ops: &Ops, mount: &str) -> rynas_api_types::storage::StandbyBloc
     let shares: Vec<String> = crate::services::from_value::<rynas_api_types::SharesConfig>(ops.config.applied(rynas_services::SHARES_KEY).ok().flatten())
         .map(|d| d.shares.into_iter().map(|s| s.path).filter(|p| !p.is_empty()).collect())
         .unwrap_or_default();
-    let list = if docker { crate::services::inspect_containers(true).unwrap_or_default() } else { Vec::new() };
-    let (apps, media_apps) = classify(&list, &here, &shares);
+    let list: &[rynas_docker::model::Seen] = if docker { containers.unwrap_or_default() } else { &[] };
+    let (apps, media_apps) = classify(list, &here, &shares);
     let settings: rynas_api_types::docker::DockerSettings =
         ops.config.applied(crate::docker::DOCKER_KEY).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let mut ssd: Vec<_> = crate::places::host_described()
@@ -627,19 +632,21 @@ mod tests {
 
     #[test]
     fn apps_that_write_are_told_from_apps_that_read_media() {
-        let list: Vec<serde_json::Value> = serde_json::from_str(
-            r#"[
-            {"Name":"/jellyfin-jellyfin-1","Config":{"Labels":{"com.docker.compose.project":"jellyfin"}},
-             "Mounts":[{"Source":"/ssd/docker/stacks/jellyfin/config","RW":true},
-                       {"Source":"/vol1/Movies","RW":false}]},
-            {"Name":"/syncthing","Config":{"Labels":{}},
-             "Mounts":[{"Source":"/vol1/docker/stacks/syncthing/state","RW":true},
-                       {"Source":"/vol1/Photos","RW":true}]},
-            {"Name":"/browser","Mounts":[{"Source":"/vol1","RW":false}]},
-            {"Name":"/beets","Mounts":[{"Source":"/vol1/Music","RW":true}]}
-            ]"#,
-        )
-        .unwrap();
+        use rynas_api_types::docker::{ContainerState, ContainerSummary};
+        use rynas_docker::model::{MountSeen, Seen as Container};
+        let c = |name: &str, stack: Option<&str>, state: ContainerState, mounts: &[(&str, bool)]| Container {
+            c: ContainerSummary { name: name.into(), stack: stack.map(str::to_string), state, ..Default::default() },
+            mounts: mounts.iter().map(|(s, rw)| MountSeen { source: s.to_string(), rw: *rw }).collect(),
+            ..Default::default()
+        };
+        let list = vec![
+            c("jellyfin-jellyfin-1", Some("jellyfin"), ContainerState::Running, &[("/ssd/docker/stacks/jellyfin/config", true), ("/vol1/Movies", false)]),
+            c("syncthing", None, ContainerState::Running, &[("/vol1/docker/stacks/syncthing/state", true), ("/vol1/Photos", true)]),
+            c("browser", None, ContainerState::Running, &[("/vol1", false)]),
+            c("beets", None, ContainerState::Restarting, &[("/vol1/Music", true)]),
+            // a stopped container keeps nothing awake
+            c("old-db", None, ContainerState::Exited, &[("/vol1/docker/stacks/old/db", true)]),
+        ];
         let on = |p: &str| p.starts_with("/vol1");
         let shares = vec!["/vol1/Movies".to_string(), "/vol1/Photos".into(), "/vol1/Music".into()];
         let (writes, media) = classify(&list, &on, &shares);

@@ -557,7 +557,7 @@ Shapes added to SynoFile's (optional fields, nothing removed): `Share.removable`
 | errors `{"error": "<translated sentence>"}`, 403/404/5xx sent as 422 + `X-Synofile-Status` | rynas `ApiError {code, message, field?}` with the **real status** | rynas rules A8–A11; no web server hides bodies here |
 | 401 with `X-Synofile-Auth` | rynas-web's 401 `unauthenticated` (session), 403 `csrf` | rynas session |
 | messages in the user's language (`lang` parameter) | English `message`, stable `code` (the `lang` parameter is ignored) | the interface translates codes |
-| job `msg` translated, `msg = "need_password"` | `msg` English (`"need_password"` kept as is) + `code` (`password_required`, `cancelled`, `interrupted`, an error code; `""` when done) | same |
+| job `msg` translated, `msg = "need_password"` | `msg` English (`"need_password"` kept as is) + `code` (`password_required`, `cancelled`, `interrupted`, an error code; `""` when done) + `path` (the item that code is about, when there is one) | same |
 | `whoami.setup` / `daemon` reflect setup and daemon state | always `true` | no setup step, no separate daemon |
 | `eject` through the host's own API | `POST eject {share}` | new route |
 | shares from the host's share list, `homes` share | applied `shares` configuration + the user's home as `home` | rynas config |
@@ -598,13 +598,19 @@ The codes the file manager answers (constants in `rynas_api_types::error_codes`,
 | 504 | `timeout` | worker did not answer in time |
 | 507 | `insufficient_storage` | volume full or quota used up |
 | 500 | `internal` | anything else (log) |
+| — | `verify_failed` | a transfer with verification read the copy back and it differs from the original (an item of the job's error list; the copy is not kept) |
+| — | `into_itself` | a folder copied or moved into itself (the job's `code`, before anything is touched) |
+
+A job that stopped because of one item names it apart from its English `msg`, in `path`: the
+folder of `into_itself`, the destination folder of a `permission_denied` (the user may not
+write there); the interface words it in its own language (`transfers.js` `jobMsg`). Its
+records of a NAS older than these codes are still read from the English message.
 
 Differences with the interface's table (`files-app/js/i18n.js` `ERRORS`): the backend never
 sends `exists`, `invalid_name`, `no_space`, `quota_exceeded`, `too_large`, `not_supported`
 (it sends `already_exists`, `invalid_value` + `field: name`, `insufficient_storage` for both
-full volume and quota, `payload_too_large`, `invalid_value`); the interface has no text yet for
-`share_root`, `password_required`, `tool_missing`, `remote_auth_failed`, `host_key_changed`,
-`unsupported_media_type` (it falls back to the English `message`).
+full volume and quota, `payload_too_large`, `invalid_value`); `internal` and `invalid_value`
+show the English `message`, which says more than the code.
 
 ### rynas-web
 
@@ -715,15 +721,29 @@ memory, a memory card), as a share is on SMB.
   sends one end to the broker on the control socket (SCM_RIGHTS) and passes the other to the
   worker (`RYNAS_MTP=id=fd;…`, descriptors from 10, `mtp::hand_over`): a request's worker gets
   only the devices its `path`, `dir` or `paths` name (`usage`, with its paths in the body,
-  every device of the context). Saving a connection of kind `mtp` is refused; no socket path
+  every device of the context). The worker marks them close-on-exec first thing
+  (`remote::mtp::close_on_exec`), so no program it runs (ffmpeg, ffprobe, 7z, tar) inherits
+  them. Saving a connection of kind `mtp` is refused; no socket path
   exists that another process could open. The jobs' links are registered before the jobs'
   manager starts, and at rynasd's start a job's worker waits (40 s at most) for the devices
-  found then to open, so the clean-up of a job a restart cut short on a phone reaches it.
+  found then to open, so the clean-up of a job a restart cut short on a phone reaches it. A
+  clean-up that cannot reach its phone all the same (not plugged in, not ready) is not
+  dropped: its journal entry stays, marked as a clean-up only (after a restart the job is
+  not shown again), and it runs again at the first change of the devices that finds the
+  phone ready (`Manager::devices_ready`, told by rynasd from `mtp::changes`), unless a job
+  not finished writes into that destination then; while it runs, a new job into its
+  destination is refused (`busy`) and so is Disconnect.
 - **States**: `conns` also answers `devices: [{id, name, writable, state, error}]`, every
   device the user may use: `starting` (its broker is opening it), `ready` (also listed in
   `conns`), `failed` with `error` = `timeout` (no answer), `permission_denied` (its node could
   not be opened) or `remote_unreachable` (the session could not be opened, or ended), and
-  `disconnected` (Disconnect).
+  `disconnected` (Disconnect). The sidebar lists them under Devices: a starting one with a
+  turning ring, a failed one with its reason in words, a failed or disconnected one with
+  Connect again (`POST mtp/connect {id}`, also in its menu). The File app follows
+  `devices/stream` once started (a line `{"devices":true}` when it opens and at every change
+  reads the connections again; opened again 3 s after it ends or fails, the pause doubling up
+  to a minute; never again after a 204, for a user with no devices to follow), so every user
+  who may use the devices, not only administrators, sees them come and go.
 - **Protocol** (`mtp::ptp`, `mtp::usb` over nusb, `mtp::session`): PTP containers on the
   bulk endpoints; a header in a packet of its own and the empty packet after a full one are
   handled. Reads are `GetPartialObject64` in pieces of 2 MiB (the 32-bit one where the device

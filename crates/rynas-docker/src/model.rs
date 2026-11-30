@@ -29,6 +29,18 @@ pub struct Seen {
     pub config_files: Vec<String>,
     /// `com.docker.compose.project.environment_file` (`--env-file`, comma-separated).
     pub env_files: Vec<String>,
+    /// The host side of each mount, as the list reports it: what the container reads and
+    /// writes on the host's disks (the disks' standby view in rynasd).
+    pub mounts: Vec<MountSeen>,
+}
+
+/// One mount of a container ([`Seen::mounts`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MountSeen {
+    /// The path on the host (a bind mount's folder, a volume's data folder).
+    pub source: String,
+    /// Mounted writable (the engine's default when it does not say).
+    pub rw: bool,
 }
 
 fn state_of(s: Option<bm::ContainerSummaryStateEnum>) -> ContainerState {
@@ -148,6 +160,17 @@ pub fn container_of(c: &bm::ContainerSummary) -> Seen {
         working_dir: labels.get(LABEL_WORKING_DIR).cloned(),
         config_files: list_label(labels.get(LABEL_CONFIG_FILES)),
         env_files: list_label(labels.get(LABEL_ENV_FILE)),
+        mounts: c
+            .mounts
+            .iter()
+            .flatten()
+            .filter_map(|m| {
+                Some(MountSeen {
+                    source: m.source.clone().filter(|s| !s.is_empty())?,
+                    rw: m.rw.unwrap_or(true),
+                })
+            })
+            .collect(),
     }
 }
 
@@ -498,6 +521,9 @@ mod tests {
        "Labels":{"com.docker.compose.project":"immich","com.docker.compose.service":"server",
          "com.docker.compose.project.working_dir":"/vol1/docker/stacks/immich",
          "com.docker.compose.project.config_files":"/vol1/docker/stacks/immich/compose.yaml","homepage.href":"http://nas:2283"},
+       "Mounts":[{"Type":"bind","Source":"/vol1/docker/stacks/immich/upload","Destination":"/data","Mode":"","RW":true,"Propagation":"rprivate"},
+         {"Type":"bind","Source":"/vol1/photos","Destination":"/photos","Mode":"ro","RW":false,"Propagation":"rprivate"},
+         {"Type":"tmpfs","Source":"","Destination":"/tmp","RW":true}],
        "Health":{"Status":"healthy","FailingStreak":0}},
       {"Id":"aaa2","Names":["/immich_db"],"Image":"postgres:16","ImageID":"sha256:i2","State":"exited","Status":"Exited (1) 3 minutes ago","Health":{"Status":"unhealthy"},
        "Labels":{"com.docker.compose.project":"immich","com.docker.compose.service":"db",
@@ -546,6 +572,15 @@ mod tests {
         assert_eq!(s[1].c.health, None, "a stopped container has no health");
         assert_eq!(s[2].c.manager, Some(ManagerKind::Portainer));
         assert_eq!(first_tcp_port(&s[2].c), Some(9443));
+        // the host side of each mount, a tmpfs (no source) left out
+        assert_eq!(
+            s[0].mounts,
+            vec![
+                MountSeen { source: "/vol1/docker/stacks/immich/upload".into(), rw: true },
+                MountSeen { source: "/vol1/photos".into(), rw: false },
+            ]
+        );
+        assert!(s[2].mounts.is_empty());
     }
 
     #[test]

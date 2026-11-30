@@ -199,6 +199,10 @@ pub struct Applied {
     pub full_read: bool,
     /// New conflict copies: (folder id, path inside the folder).
     pub conflicts: Vec<(String, String)>,
+    /// Folders (ids) with remembered conflict copies that Syncthing reported changed (a scan
+    /// may have seen one deleted on the NAS): their copies are looked for on disk now, never
+    /// when a page reads the state.
+    pub recheck: Vec<String>,
 }
 
 /// Whether a batch of events follows `last` without a hole: `(read again, new last id)`.
@@ -339,6 +343,9 @@ impl Model {
             "FolderSummary" => {
                 if let (Some(f), Some(sum)) = (self.folders.iter_mut().find(|f| f.id == s(&data, "folder")), data.get("summary")) {
                     f.set_status(sum);
+                    if !f.conflict_files.is_empty() {
+                        out.recheck.push(f.id.clone());
+                    }
                 }
             }
             "FolderErrors" => {
@@ -385,8 +392,17 @@ impl Model {
             }
             "ItemFinished" => {
                 let item = s(&data, "item");
-                let ok = data.get("error").is_none_or(Value::is_null) && s(&data, "action") != "delete";
-                if ok
+                let clean = data.get("error").is_none_or(Value::is_null);
+                let deleted = s(&data, "action") == "delete";
+                // a copy deleted on another device and removed here is forgotten at once
+                if clean
+                    && deleted
+                    && let Some(f) = self.folder_mut(&s(&data, "folder"))
+                {
+                    f.conflict_files.retain(|p| *p != item);
+                }
+                if clean
+                    && !deleted
                     && is_conflict_copy(&item)
                     && let Some(f) = self.folder_mut(&s(&data, "folder"))
                     && f.add_conflict(&item)
@@ -671,6 +687,14 @@ mod tests {
         assert!(m.apply(&ev("ItemFinished", json!({"folder": "docs", "item": "c.sync-conflict-1.txt", "error": "denied", "action": "update"})), 0).conflicts.is_empty());
         assert!(m.apply(&ev("ItemFinished", json!({"folder": "docs", "item": "x.sync-conflict-1/plain.txt", "action": "update"})), 0).conflicts.is_empty());
         assert_eq!(m.folders[0].conflicts(), 1);
+        // a change of a folder holding remembered copies asks for a look on disk; one without, not
+        let sum = |m: &mut Model| m.apply(&ev("FolderSummary", json!({"folder": "docs", "summary": {"state": "idle"}})), 0).recheck;
+        assert_eq!(sum(&mut m), ["docs"]);
+        // a copy deleted elsewhere and removed here is forgotten, its count kept
+        m.apply(&ev("ItemFinished", json!({"folder": "docs", "item": "a/r.sync-conflict-20261124-101010-ABCDEFG.odt", "error": null, "action": "delete"})), 0);
+        assert!(m.folders[0].conflict_files.is_empty());
+        assert_eq!(m.folders[0].conflicts(), 1);
+        assert!(sum(&mut m).is_empty());
         assert!(m.apply(&ev("ConfigSaved", json!({})), 0).full_read);
         m.apply(&ev("StateChanged", json!({"folder": "docs", "to": "error", "error": "folder path missing"})), 0);
         assert_eq!(m.folders[0].error.as_deref(), Some("folder path missing"));

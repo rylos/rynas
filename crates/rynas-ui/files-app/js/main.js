@@ -56,8 +56,9 @@ class App {
     addEventListener("rynas-files:auth", () => this.sessionBack());
     // a new token from the shell: signed in again, maybe as someone else
     addEventListener("rynas-files:session", () => this.sameUser());
-    // a phone on USB came or went (the shell passes on the server's event)
-    addEventListener("rynas-files:devices", () => this.started && this.loadConns());
+    // a phone on USB came or went (the shell passes on the server's event, administrators
+    // only): told already while the devices' own stream is open (followDevices)
+    addEventListener("rynas-files:devices", () => this.started && !this.devicesLive && this.loadConns());
     onLangChange(() => this.languageChanged());
     await this.boot(early);
   }
@@ -90,9 +91,11 @@ class App {
     this.started = true;
     for (const m of asked) this.openFromShell(m.path, m.select);
     // the sidebar's open trees are read once the folder shown is: never ahead of it
+    // …and so are the phones on USB followed: their stream never delays the first listing
     const trees = () => {
       this.treesReady = true;
       this.renderSidebar();
+      this.followDevices();
     };
     Promise.resolve(this.current?.ready).then(trees, trees);
   }

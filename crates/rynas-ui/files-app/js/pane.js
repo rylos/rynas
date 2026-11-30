@@ -57,6 +57,9 @@ function fullDateWidth(pane) {
   fullDate = { key, w: Math.max(128, w + 2) };
   return fullDate.w;
 }
+// a share's volume badge beside its name: only when the Name column has this many px, so a
+// phone (Name about 120 px) or a narrow pane keeps the room for the name itself
+const NAME_ROOM_FOR_BADGE = 240;
 /** A column's default width in px (before a saved one). */
 const colDefault = (key, pane) => (key === "mtime" && prefs.fullDates ? fullDateWidth(pane) : parseInt(COLS[key].width, 10));
 
@@ -1043,6 +1046,8 @@ export class Pane {
       cols.push({ key, ...COLS[key], width: `minmax(0, ${w}px)`, resizable: true });
     }
     this.colLeft = left;
+    // the Name column's room: its minimum plus its share of what is left (Folder takes .6 of it)
+    this.nameRoom = Number.isFinite(left) ? nameMin + Math.max(0, left) / (this.search ? 1.6 : 1) : Infinity;
     return cols;
   }
 
@@ -1205,8 +1210,10 @@ export class Pane {
     switch (c.key) {
       case "name": {
         const link = e.kind === "l" ? `<span class="link-target">→</span>` : "";
-        // the volume by its name (never its mount path); the home is under "Personal" already
-        const share = e.share?.volume && !e.share.home ? `<span class="si-badge" style="margin-left:6px">${esc(this.app.volumeTitle(e.share.volume).title)}</span>` : "";
+        // the volume by its name (never its mount path); the home is under "Personal" already.
+        // Only where Name has room for both: on a phone or in a narrow pane the badge would
+        // squeeze the name to a letter, and the name is what tells the shares apart
+        const share = e.share?.volume && !e.share.home && !(this.nameRoom < NAME_ROOM_FOR_BADGE) ? `<span class="si-badge" style="margin-left:6px">${esc(this.app.volumeTitle(e.share.volume).title)}</span>` : "";
         const m = this.matches?.get(e.path);
         // a PC's snapshot: its subvolume, then its short date (the real name in the tooltip)
         const parts = !m && entryParts(e);

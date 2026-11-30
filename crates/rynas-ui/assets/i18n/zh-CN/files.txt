@@ -863,3 +863,10 @@ files.sidebar.devices	设备
 files.sidebar.disconnect_device	断开连接
 files.sidebar.d_disconnected_can_unplugged	已断开「{d}」，现在可以拔出设备。
 files.err.device_locked	设备未显示文件：请解锁设备并选择“文件传输”
+files.err.into_itself	无法将文件夹复制或移动到其自身中
+files.sidebar.device_starting	正在连接…
+files.sidebar.device_disconnected	已断开
+files.sidebar.device_timeout	未响应
+files.sidebar.device_permission_denied	没有打开权限
+files.sidebar.device_unreachable	无法打开
+files.sidebar.connect_device_again	重新连接

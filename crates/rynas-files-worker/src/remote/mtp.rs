@@ -78,18 +78,46 @@ impl Client {
     }
 }
 
+/// The `id=fd` pairs of a [`ENV`] value, descriptors from 3 on (never the standard ones).
+fn parse_links(list: &str) -> Vec<(&str, i32)> {
+    list.split(';')
+        .filter_map(|pair| {
+            let (id, fd) = pair.split_once('=')?;
+            let fd = fd.parse::<i32>().ok()?;
+            (fd >= 3).then_some((id, fd))
+        })
+        .collect()
+}
+
+/// Marks the brokers' sockets close-on-exec, first thing at the worker's start: rynasd hands
+/// them over inheritable (they cross its exec of the worker), and no program the worker runs
+/// (ffmpeg and ffprobe for thumbnails, 7z, tar…) may get a line to a phone.
+pub fn close_on_exec() {
+    let list = std::env::var(ENV).unwrap_or_default();
+    for (_, fd) in parse_links(&list) {
+        mark_close_on_exec(fd);
+    }
+}
+
+/// Sets `FD_CLOEXEC` on `fd`; a descriptor that is not open is left alone.
+fn mark_close_on_exec(fd: i32) {
+    // SAFETY: reading and setting the descriptor flags of a number touches no memory; one
+    // that is not open fails with EBADF
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
 /// The brokers this worker was handed, by connection id.
 fn clients() -> &'static HashMap<String, Arc<Client>> {
     static ALL: OnceLock<HashMap<String, Arc<Client>>> = OnceLock::new();
     ALL.get_or_init(|| {
         let mut m = HashMap::new();
         let list = std::env::var(ENV).unwrap_or_default();
-        for pair in list.split(';').filter(|p| !p.is_empty()) {
-            let Some((id, fd)) = pair.split_once('=') else { continue };
-            let Ok(fd) = fd.parse::<i32>() else { continue };
-            if fd < 3 {
-                continue;
-            }
+        for (id, fd) in parse_links(&list) {
             // SAFETY: rynasd put this descriptor there for this id; it is taken once
             let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
             if let Ok(c) = Client::new(stream) {
@@ -328,5 +356,36 @@ impl Drop for MtpWriter {
         if self.open {
             let _ = self.c.call(&Req::Close { handle: self.handle }, &[]);
         }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn links_name_descriptors_past_the_standard_ones() {
+        assert_eq!(parse_links("mtp-1=10;mtp-2=11"), vec![("mtp-1", 10), ("mtp-2", 11)]);
+        assert_eq!(parse_links(";mtp-1=2;mtp-2=x;bare;mtp-3=12;"), vec![("mtp-3", 12)]);
+        assert!(parse_links("").is_empty());
+    }
+
+    /// A broker's socket handed over inheritable is made close-on-exec, so no program the
+    /// worker runs gets it.
+    #[test]
+    fn broker_sockets_are_not_inherited() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let fd = a.as_raw_fd();
+        // SAFETY: the flags of a descriptor this test holds open
+        let flags = || unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        // as rynasd hands it over: inheritable
+        // SAFETY: as above
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags() & !libc::FD_CLOEXEC) };
+        assert_eq!(flags() & libc::FD_CLOEXEC, 0);
+        mark_close_on_exec(fd);
+        assert_ne!(flags() & libc::FD_CLOEXEC, 0);
+        // a number that is not open: nothing happens
+        mark_close_on_exec(1 << 20);
     }
 }

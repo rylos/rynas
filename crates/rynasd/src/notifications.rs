@@ -350,21 +350,44 @@ fn generic_task_notice(t: &rynas_api_types::TaskInfo) -> bool {
 }
 
 /// Finished tasks: a failure opens `task:<type>` (`config:apply` for configuration
-/// applies), the next success of the same type resolves it. Tasks of user
-/// [`crate::scheduler::SCHEDULER_USER`] are left to the scheduler's run notification, the
-/// types of [`NOTIFIED_PER_SUBJECT`] to their own; a `task:<type>` of those that an older
-/// rynas left firing is resolved at start, quietly.
-pub fn spawn_task_watch(tasks: &rynas_tasks::TaskManager, notifier: Arc<dyn Notifier>) {
+/// applies; `task:<type>:<subject>` for a task about one thing), the next success of the same
+/// type (and subject) resolves it. Tasks of user [`crate::scheduler::SCHEDULER_USER`] are left
+/// to the scheduler's run notification, the types of [`NOTIFIED_PER_SUBJECT`] to their own; a
+/// `task:<type>` of those that an older rynas left firing is resolved at start, quietly.
+///
+/// `firing`: the `task:` notifications still firing at start. An older rynas opened
+/// `task:<type>` for every failure; a type whose tasks name their subject now opens
+/// `task:<type>:<subject>`, so its old key would never close. It is resolved quietly: at start
+/// when the failed task's record names a subject, else at the first run of that type that
+/// names one ([`leftover_resolved`]).
+pub fn spawn_task_watch(tasks: &rynas_tasks::TaskManager, notifier: Arc<dyn Notifier>, firing: Vec<Notification>) {
     for kind in NOTIFIED_PER_SUBJECT {
         let ev = rynas_notify::event::resolved(rynas_api_types::notify::NotifyCategory::Task, "task", format!("task:{kind}"), format!("Task {kind} is notified per stack"));
         notifier.emit(rynas_notify::event::quietly(ev));
+    }
+    let mut leftover = std::collections::HashSet::new();
+    for n in &firing {
+        let Some(kind) = n.key.strip_prefix("task:").filter(|k| !k.is_empty() && !k.contains(':')) else { continue };
+        if NOTIFIED_PER_SUBJECT.contains(&kind) {
+            continue;
+        }
+        if n.fields.get("task_id").and_then(|id| tasks.get(id)).is_some_and(|t| has_subject(&t)) {
+            notifier.emit(per_subject_resolved(kind));
+        } else {
+            leftover.insert(kind.to_string());
+        }
     }
     let mut rx = tasks.subscribe();
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
-                Ok(ev) if ev.kind == rynas_api_types::TaskEventKind::Finished && generic_task_notice(&ev.task) => {
-                    if let Some(n) = task_event(&ev.task) {
+                Ok(ev) if ev.kind == rynas_api_types::TaskEventKind::Finished => {
+                    if let Some(n) = leftover_resolved(&mut leftover, &ev.task) {
+                        notifier.emit(n);
+                    }
+                    if generic_task_notice(&ev.task)
+                        && let Some(n) = task_event(&ev.task)
+                    {
                         notifier.emit(n);
                     }
                 }
@@ -375,18 +398,45 @@ pub fn spawn_task_watch(tasks: &rynas_tasks::TaskManager, notifier: Arc<dyn Noti
     });
 }
 
+/// The task names a subject (its notification key is `task:<type>:<subject>`).
+fn has_subject(t: &rynas_api_types::TaskInfo) -> bool {
+    t.subject.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// The quiet resolution of an old `task:<type>` whose type now notifies per subject.
+fn per_subject_resolved(kind: &str) -> NewEvent {
+    let ev = rynas_notify::event::resolved(NotifyCategory::Task, "task", format!("task:{kind}"), format!("Task {kind} is notified per subject"));
+    rynas_notify::event::quietly(ev)
+}
+
+/// A finished task against the `task:<type>` keys an older rynas left firing (`leftover`,
+/// types): a run of that type naming a subject shows the type notifies per subject now, so
+/// the old key is resolved quietly; a run without one first takes the key over (its own
+/// success or failure decides it from then on).
+fn leftover_resolved(leftover: &mut std::collections::HashSet<String>, t: &rynas_api_types::TaskInfo) -> Option<NewEvent> {
+    if !leftover.remove(&t.kind) || !has_subject(t) {
+        return None;
+    }
+    Some(per_subject_resolved(&t.kind))
+}
+
 /// Every `interval`: disk verdicts, md arrays, btrfs device errors and volume usage from
 /// the shared storage inventory (the same 5 s snapshot and single-flight lock as the
 /// storage pages; nothing in it wakes a disk: SMART is only the cached on-demand reading,
-/// md details and btrfs usage are skipped while a disk sleeps).
+/// md details and btrfs usage are skipped while a disk sleeps). `firing`: the `storage:`
+/// notifications still firing at start: the watch takes up its own among them, so a disk,
+/// array or volume that left while rynasd was down is resolved like one that leaves while
+/// watched ([`StorageWatch::adopt_firing`]).
 pub fn spawn_storage_watch(
     st: crate::server::DaemonState,
     notifier: Arc<dyn Notifier>,
     interval: Duration,
     modules: rynas_module::Modules,
+    firing: Vec<Notification>,
 ) {
     tokio::spawn(async move {
         let mut watch = StorageWatch::default();
+        watch.adopt_firing(&firing);
         // let the system settle after boot (arrays assembling, mounts)
         tokio::time::sleep(Duration::from_secs(60).min(interval)).await;
         let mut tick = tokio::time::interval(interval);
@@ -826,6 +876,27 @@ mod tests {
 
     fn fields(ev: &NewEvent) -> String {
         serde_json::to_string(ev).unwrap()
+    }
+
+    /// An old `task:<type>` left firing closes quietly at the first run of its type that names
+    /// a subject; a run without one takes the key over, and nothing else is touched.
+    #[test]
+    fn old_task_keys_of_types_now_per_subject_close_quietly() {
+        let task = |kind: &str, subject: Option<&str>| rynas_api_types::TaskInfo {
+            kind: kind.into(),
+            subject: subject.map(str::to_string),
+            ..Default::default()
+        };
+        let mut left: std::collections::HashSet<String> = ["replication.run", "updates.check"].into_iter().map(String::from).collect();
+        // another type: nothing
+        assert!(leftover_resolved(&mut left, &task("scrub", Some("vol1"))).is_none());
+        let ev = leftover_resolved(&mut left, &task("replication.run", Some("job/target"))).unwrap();
+        assert_eq!((ev.key.as_deref(), ev.state, ev.quiet), (Some("task:replication.run"), EventState::Resolved, true));
+        assert!(leftover_resolved(&mut left, &task("replication.run", Some("job/target"))).is_none(), "once");
+        // a run without a subject: its own key from now on, never closed behind its back
+        assert!(leftover_resolved(&mut left, &task("updates.check", None)).is_none());
+        assert!(leftover_resolved(&mut left, &task("updates.check", Some("x"))).is_none());
+        assert!(left.is_empty());
     }
 
     /// The notification says on how many of how many drives each array started.

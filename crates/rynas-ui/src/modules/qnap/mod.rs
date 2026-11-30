@@ -48,6 +48,11 @@ pub fn present() -> Memo<Option<bool>> {
     })
 }
 
+/// The module's hardware provider (`HardwareStatus.provider`).
+pub fn provider_label(id: &str) -> Option<&'static str> {
+    (id == "qnap").then(|| t("qnap.provider"))
+}
+
 /// The module's notification sources.
 pub fn source_label(source: &str) -> Option<&'static str> {
     source.starts_with("qnap:").then(|| t("nt.src.qnap"))

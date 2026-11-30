@@ -1757,8 +1757,10 @@ pub mod system {
         t
     }
 
-    /// The retention of the PC backup folders the NAS owns: two minutes after boot, then
-    /// every hour.
+    /// The retention of the PC backup folders the NAS owns, as rynas stored it until the
+    /// retention moved to rynasd's own timer, armed at its next deadline: two minutes after
+    /// boot, then every hour. No longer stored (rynasd removes it); kept to recognize it and
+    /// as an interval task in tests.
     pub fn pc_retention() -> ScheduledTask {
         task(
             PC_RETENTION,

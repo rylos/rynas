@@ -1228,13 +1228,18 @@ impl Live {
             let now = now_ms();
             let mut full = false;
             let mut conflicts = Vec::new();
+            let mut recheck = BTreeSet::new();
             inst.with(|i| {
                 for ev in &evs {
                     let a = i.model.apply(ev, now);
                     full |= a.full_read;
                     conflicts.extend(a.conflicts);
+                    recheck.extend(a.recheck);
                 }
             });
+            if !recheck.is_empty() && !full {
+                self.forget_gone_conflicts(inst, Some(&recheck)).await;
+            }
             if !conflicts.is_empty() {
                 let mut al = lock(&self.alerts);
                 let a = al.entry(inst.stack.clone()).or_default();
@@ -1317,7 +1322,51 @@ impl Live {
             i.error = None;
             i.error_kind = None;
         });
+        self.forget_gone_conflicts(inst, None).await;
         Ok(())
+    }
+
+    /// Forgets the remembered conflict copies that are no longer on disk, in the folders
+    /// `only` (ids) or in every folder: after a full read and when Syncthing reports a change
+    /// of a folder that holds some (its scan may have seen one deleted on the NAS), never
+    /// when a page reads the state, so a page that polls never touches the data disks.
+    async fn forget_gone_conflicts(&self, inst: &Instance, only: Option<&BTreeSet<String>>) {
+        let files: Vec<(String, String, Vec<String>)> = inst.with(|i| {
+            i.model
+                .folders
+                .iter()
+                .filter(|f| !f.conflict_files.is_empty() && only.is_none_or(|o| o.contains(&f.id)))
+                .map(|f| (f.id.clone(), f.path.clone(), f.conflict_files.iter().cloned().collect()))
+                .collect()
+        });
+        let checks: Vec<(String, String, Vec<String>)> = files.into_iter().filter_map(|(id, path, list)| Some((id, inst.host(&path)?, list))).collect();
+        if checks.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        let gone: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
+            checks
+                .iter()
+                .flat_map(|(id, host, list)| {
+                    list.iter()
+                        .filter(|p| !p.contains("..") && std::fs::symlink_metadata(super::real_in(&root, &config::join(host, p))).is_err())
+                        .map(|p| (id.clone(), p.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        if gone.is_empty() {
+            return;
+        }
+        inst.with(|i| {
+            for (id, p) in &gone {
+                if let Some(f) = i.model.folders.iter_mut().find(|f| f.id == *id) {
+                    f.conflict_files.retain(|x| x != p);
+                }
+            }
+        });
     }
 
     /// The encrypted shares; one being locked now counts as locked.
@@ -1615,24 +1664,9 @@ impl Live {
         };
         let enc = self.facts.encrypted();
         let flagged: BTreeSet<String> = lock(&self.persist).paused_by_rynas.get(&stack).cloned().unwrap_or_default();
-        // conflict copies that no longer exist are forgotten
-        let files: Vec<(String, Vec<String>)> = inst.with(|i| i.model.folders.iter().map(|f| (f.path.clone(), f.conflict_files.iter().cloned().collect())).collect());
-        let gone: Vec<(String, String)> = files
-            .iter()
-            .filter_map(|(path, list)| Some((path, list, inst.host(path)?)))
-            .flat_map(|(path, list, host)| {
-                list.iter()
-                    .filter(|p| !p.contains("..") && std::fs::symlink_metadata(super::real_in(&self.root, &config::join(&host, p))).is_err())
-                    .map(|p| (path.clone(), p.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // conflict copies deleted meanwhile were forgotten on Syncthing's events and full reads
+        // ([`Self::forget_gone_conflicts`]): a page that polls reads nothing on the disks
         inst.with(|i| {
-            for (path, p) in &gone {
-                if let Some(f) = i.model.folders.iter_mut().find(|f| f.path == *path) {
-                    f.conflict_files.retain(|x| x != p);
-                }
-            }
             out.reachable = i.reachable;
             if !i.reachable {
                 out.error = i.error.clone();
@@ -2074,6 +2108,34 @@ mod tests {
 
     fn folder(id: &str, path: &str, paused: bool) -> Value {
         json!({"id": id, "label": id.to_uppercase(), "path": path, "type": "sendreceive", "paused": paused, "devices": []})
+    }
+
+    #[tokio::test]
+    async fn conflict_copies_gone_from_the_disk_are_forgotten_on_events_not_on_page_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let live = Live::new(root.path(), state.path(), Arc::new(Facts(Mutex::new(Vec::new()))), Arc::new(rynas_notify::NullNotifier));
+        let binds = vec![Bind { container: "/shares/docs".into(), host: "/vol1/docs".into(), share: Some("docs".into()) }];
+        // never asked: the look on disk needs no Syncthing
+        let inst = Instance::new("sync", Client::new("http://127.0.0.1:9", "k3y").unwrap(), binds);
+        let (kept, gone) = ("kept.sync-conflict-20261124-101010-ABCDEFG.txt", "gone.sync-conflict-20261124-101010-ABCDEFG.txt");
+        inst.with(|i| {
+            i.model.replace_config(model::folders_of_config(&json!([folder("docs", "/shares/docs/work", false)])), Vec::new());
+            let f = i.model.folder_mut("docs").unwrap();
+            f.add_conflict(kept);
+            f.add_conflict(gone);
+        });
+        let dir = root.path().join("vol1/docs/work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(kept), "x").unwrap();
+        let files = |inst: &Instance| inst.with(|i| i.model.folders[0].conflict_files.iter().cloned().collect::<Vec<_>>());
+        // a change reported for another folder looks at nothing here
+        live.forget_gone_conflicts(&inst, Some(&BTreeSet::from(["other".to_string()]))).await;
+        assert_eq!(files(&inst).len(), 2);
+        live.forget_gone_conflicts(&inst, Some(&BTreeSet::from(["docs".to_string()]))).await;
+        assert_eq!(files(&inst), [kept]);
+        // the count stays: the copies Syncthing made, not the ones still there
+        assert_eq!(inst.with(|i| i.model.folders[0].conflicts()), 2);
     }
 
     fn marker(root: &Path, host: &str, id: &str) {

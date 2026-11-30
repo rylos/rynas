@@ -1636,10 +1636,11 @@ kbd {
   .cpu-body { grid-template-columns: 1fr; }
   .threads { height: 40px; }
   .chassis { flex-direction: column; gap: var(--s-3); padding: var(--s-3); }
-  .chassis-brand { flex-direction: row; min-width: 0; padding: 0 var(--s-1); }
-  .chassis-model { writing-mode: horizontal-tb; transform: none; }
-  .chassis-top { flex-direction: row; gap: var(--s-3); }
-  .chassis-led { flex-direction: row; }
+  /* a long model wraps instead of pushing the STATUS dot into the POWER label */
+  .chassis-brand { flex-direction: row; gap: var(--s-3); min-width: 0; padding: 0 var(--s-1); }
+  .chassis-model { writing-mode: horizontal-tb; transform: none; min-width: 0; }
+  .chassis-top { flex-direction: row; gap: var(--s-3); min-width: 0; }
+  .chassis-led { flex-direction: row; flex: none; }
   .bay { min-height: 0; }
   .hw-mini { grid-template-columns: 1fr; }
   .palette { top: var(--s-2); }
@@ -1962,6 +1963,13 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 /* Task Scheduler at medium widths: the command gives way to a running task's wider status
    ("In esecuzione") so the table fits its card */
 @media (min-width: 768px) and (max-width: 1279px) { .sch-action .ellipsis-cell { max-width: 160px; } }
+/* ...and its owner column goes under the task's name, or the five row actions fell out of the
+   card behind an inner scrollbar (Italian, 768-1100 px) */
+.sch-owner-sub { display: none; }
+@media (min-width: 768px) and (max-width: 1279px) {
+  .sch-table th:nth-child(3), .sch-table td.sch-owner { display: none; }
+  .sch-table .sch-owner-sub { display: block; }
+}
 .cell-sub.ellipsis-cell { display: block; }
 .pre-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-13); }
 /* a notification body that is command output (body_format log) */

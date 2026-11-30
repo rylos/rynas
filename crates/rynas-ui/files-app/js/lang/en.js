@@ -888,4 +888,11 @@ export default {
   "files.sidebar.disconnect_device": "Disconnect",
   "files.sidebar.d_disconnected_can_unplugged": "“{d}” disconnected: it can be unplugged",
   "files.err.device_locked": "The device shows no files: unlock it and choose “File transfer”",
+  "files.err.into_itself": "A folder cannot be copied or moved into itself",
+  "files.sidebar.device_starting": "Connecting…",
+  "files.sidebar.device_disconnected": "Disconnected",
+  "files.sidebar.device_timeout": "Did not answer",
+  "files.sidebar.device_permission_denied": "No permission to open it",
+  "files.sidebar.device_unreachable": "Could not be opened",
+  "files.sidebar.connect_device_again": "Connect again",
 };

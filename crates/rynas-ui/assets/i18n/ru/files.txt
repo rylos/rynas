@@ -920,3 +920,10 @@ files.sidebar.devices	Устройства
 files.sidebar.disconnect_device	Отключить
 files.sidebar.d_disconnected_can_unplugged	Устройство «{d}» отключено: его можно извлечь
 files.err.device_locked	Устройство не показывает файлы: разблокируйте его и выберите «Передача файлов»
+files.err.into_itself	Папку нельзя скопировать или переместить в саму себя
+files.sidebar.device_starting	Подключение…
+files.sidebar.device_disconnected	Отключено
+files.sidebar.device_timeout	Не отвечает
+files.sidebar.device_permission_denied	Нет прав на открытие
+files.sidebar.device_unreachable	Не удалось открыть
+files.sidebar.connect_device_again	Подключить снова

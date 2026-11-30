@@ -3,6 +3,7 @@ nt.src.qnap	Pulsanti hardware
 nev.qnap.button_reset.title	Pulsante di reset premuto
 nev.qnap.button_usb_copy.title	Pulsante copia USB premuto
 qnap.tab	Pannello frontale
+qnap.provider	Modulo specifico del modello
 qnap.not_verified	La mappatura di LED, pulsanti e cicalino di questo modello deriva dalla configurazione del produttore e non è ancora stata provata su questo hardware. Esegui la prova del primo avvio prima di farvi affidamento.
 qnap.leds	LED
 qnap.led_control	Lascia che rynas comandi i LED

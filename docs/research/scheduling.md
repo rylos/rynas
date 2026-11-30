@@ -334,7 +334,7 @@ Config-domain migrations in `rynas-config`. Old fields stay readable for one rel
 | Docker auto-update `hour/minute/window_min` | task `docker-auto-update`, `Recurrence daily at hh:mm`, `start_window_min = window_min`, missed **Skip**, claim `system:packages` | same window. The loop goes away |
 | catalogue refresh | task `apps-catalog-refresh`, `Interval 24h`, jitter | same |
 | PC maintenance `maintenance_hour` | task `pc-maintenance`, `Recurrence daily at HH:00`, missed **Skip** (today) or RunOnce (D5), claim heavy-io on the PC folder's volume (**new: only after D4**) | same hour. The DST gap is now handled the systemd way |
-| B1 retention hourly loop | task `pcbackup-retention`, `Recurrence hourly` | same |
+| B1 retention hourly loop | task `pcbackup-retention`, `Recurrence hourly` | same (later retired: rynasd's own timer at the next deadline, see below) |
 | agent `interval_hours + start_delay_min` | `TaskTrigger::Interval { hours, after_boot_min }` in `AgentPlan`. Old agents keep reading the two old fields, which the NAS still sends | identical |
 | quiet hours `QuietWindow[]` | `WeekWindow` (grid), converted losslessly (hour granularity; *see risk R4*) | same windows |
 | restic prune/check "every N days" | stay as job maintenance options (they are part of the backup run, not separate jobs). They are shown in the overview as "with the backup run" | same |
@@ -378,7 +378,7 @@ Config-domain migrations in `rynas-config`. Old fields stay readable for one rel
 | `docker-auto-update` (`docker_auto_update`) | `Calendar *-*-* HH:MM`, catch-up, random delay ⅓ of the window (≤ 20 min), `window_min` = length | the loop's window: random start in its first third, waits while maintenance runs, starts stacks only until the end. A boot inside the window still runs it (catch-up within the start window), one after it is skipped (`window`). On only while a stack takes updates |
 | `apps-catalog-refresh` (`apps_catalog`) | `Interval { 24 h, after_boot 2 min }`, random part 3 h | 24 h + up to 3 h after the last check; a download error retried after 3 h (`Retry::CATALOG`). On only with the online catalog. Task kind `apps.catalog-update` (the one "Check now" starts) |
 | `pc-maintenance` (`pc_maintenance`) | `Calendar *-*-* HH:00`, catch-up within 6 h | the loop's hour and 6 h late window; the run (`pcbackup.nightly`) starts each group, retries a busy one every 5 min (a late one gives way to a PC about to back up) and waits for them |
-| `pcbackup-retention` (`pc_retention`) | `Interval { 1 h, after_boot 2 min }` | 2 min after boot, then hourly (`pcbackup.retention`) |
+| `pcbackup-retention` (`pc_retention`) | `Interval { 1 h, after_boot 2 min }` | 2 min after boot, then hourly (`pcbackup.retention`). Retired (2026-11-30, rule S1c "a NAS at rest"): no longer stored, rynasd removes it at start; the passes run on rynasd's own timer, armed at the next deadline ([tasks.md](../phase1/tasks.md) "A NAS at rest") |
 | `dedup-<key>` (`dedup`) | `Window { window, stop_at_end }`, no catch-up | the window itself (below) |
 
 - **Interval triggers** run: timer `OnBootSec=` + `OnUnitInactiveSec=`; the policy's `jitter_s` is a random part added to each interval (`gate::interval_due_ms`, stable per run), not `RandomizedDelaySec=`. The gate skips a timer start whose interval has not passed (`SkipReason::NotDue`, no history row); rynasd's watch loop starts a due task (`gate::due_intervals`: last run's end + interval + random part, or, never run, boot + delay), at most once every 10 min, not while paused or with a retry chain.

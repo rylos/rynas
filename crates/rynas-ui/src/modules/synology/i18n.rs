@@ -95,6 +95,7 @@ crate::i18n::dict! { BLOB, LENS;
     "cfg.key.synology.hw" => "Hardware settings";
     // Hardware › Synology
     "syn.tab" => "Synology";
+    "syn.provider" => "Synology module";
     "syn.not_running" => "synohwd is not running: the status is not up to date and beeps or identify are unavailable. Settings can still be saved; applying them restarts synohwd.";
     "syn.foreign" => "/etc/synohwd.toml has button commands rynas does not manage ({cmds}): applying these settings replaces them.";
     "syn.platform" => "{bays} bays · {fans} fans";

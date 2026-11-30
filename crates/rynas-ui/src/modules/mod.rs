@@ -81,6 +81,12 @@ pub fn reset_button(b: &rynas_api_types::network::ResetButton) -> Option<leptos:
     }
 }
 
+/// The label of a hardware provider id (`HardwareStatus.provider`), by the module that owns it;
+/// an id no module here knows is the core's neutral label.
+pub fn provider_label(id: &str) -> &'static str {
+    synology::provider_label(id).or_else(|| qnap::provider_label(id)).unwrap_or_else(|| crate::i18n::t("hw.provider.other"))
+}
+
 /// The label of a notification source sent by a module's tools, if it is one.
 pub fn source_label(source: &str) -> Option<&'static str> {
     synology::source_label(source).or_else(|| qnap::source_label(source))

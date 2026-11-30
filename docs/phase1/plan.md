@@ -107,6 +107,8 @@ only goes to the debug log (A13).
 | 503 | `tool_missing` | file manager: an optional program (7z, unrar, tar) is not installed |
 | 502 | `remote_unreachable` | file manager: an SMB/SFTP server cannot be reached |
 | 403 | `device_locked` | file manager: a phone on USB shows no storage (locked, or not set to file transfer) |
+| — | `verify_failed` | file manager: a transfer's verification read the copy back and it differs from the original (an item of the job's error list) |
+| — | `into_itself` | file manager: a folder copied or moved into itself (the job's `code`; its `path` names the folder) |
 | 400 | `remote_auth_failed` | file manager: a remote server refused the login (never 401) |
 | 409 | `host_key_changed` | file manager: an SFTP server key differs from the pinned one |
 | 501 | `not_available` | the feature is not available on this system (eject without the removable-drives module) |
@@ -1409,7 +1411,7 @@ shows the Hardware › Synology tab only when the live provider is `synology` or
 | GET | `/api/v1/pc-backups/targets/{device}/browse?snapshot=&path=` | — | `SnapshotListing`; 400 `invalid_value` (`snapshot`, `path`) |
 | POST | `/api/v1/pc-backups/targets/{device}/copy-out` | `CopyOutRequest` {snapshot, path, destination} | 202 (`pcbackup.copy_out`, reflink or copy, never overwrites); 400 `invalid_value` (`destination`, `path`) |
 | POST | `/api/v1/pc-backups/plan/retention` | `PcRetentionPlanRequest` {device, retention, delete} | `PcRetentionPreview` {items [{name, group, keep, reason parent\|floor\|recent\|hourly\|daily\|weekly\|monthly\|yearly\|future\|interrupted\|expired}], delete, frees_at_least_bytes?}; read only; 400 `invalid_value` (`retention.gfs.*`), 404 (`device`). See `../research/pc-backup.md` §11.8 |
-| POST | `/api/v1/pc-backups/targets/{device}/prune` | — | 202 (`pcbackup.prune`: one retention pass now, under the folder's lock, at most 50 deletes; also hourly); 409 `conflict` when the PC owns retention |
+| POST | `/api/v1/pc-backups/targets/{device}/prune` | — | 202 (`pcbackup.prune`: one retention pass now, under the folder's lock, at most 50 deletes; also after every receive and on rynasd's own timer when a snapshot is due to go); 409 `conflict` when the PC owns retention |
 | POST | `/api/v1/pc-backups/targets/{device}/sizes?again=` | — | 202 (`pcbackup.sizes`: `btrfs filesystem du -s` of each snapshot not measured yet, idle I/O, cancellable; nothing to do with quota groups on) |
 | DELETE | `/api/v1/pc-backups/targets/{device}/snapshots/{name}` | — | 202 (`pcbackup.delete_snapshot`, under the folder's lock); 409 `conflict` (`snapshot`: the parent of the next incremental send), 409 `busy` (an interrupted receive while a receive runs), 404 |
 

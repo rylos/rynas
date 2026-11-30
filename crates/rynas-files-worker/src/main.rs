@@ -137,6 +137,9 @@ fn main() -> ExitCode {
     // same as Samba with its create masks of 0666/0777)
     // SAFETY: umask has no preconditions
     unsafe { libc::umask(0o022) };
+    // the phones' broker sockets rynasd handed over stay this process's: no program it runs
+    // (ffmpeg, ffprobe, 7z, tar…) inherits them
+    remote::mtp::close_on_exec();
     match mode.as_str() {
         "serve" => match rynas_files::api::serve(&Remote) {
             Ok(()) => ExitCode::SUCCESS,

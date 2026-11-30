@@ -284,6 +284,9 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .gi { font-family: "eza-icons"; font-style: normal; display: inline-block; width: 1.25em; text-align: center; flex: none; --lh: 1; }
 .no-icons .gi:not(.keep) { display: none; }
 .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a share's volume beside its name gives way first: its text is cut before the name's
+   (pane.js leaves it out where Name is narrow) */
+.name-cell .si-badge { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* a PC's snapshot: its subvolume in bold, then its short date, muted */
 .nm-when { color: var(--muted); font-size: .92em; font-variant-numeric: tabular-nums; }
 .link-target { color: var(--t-cyan); opacity: .8; margin-left: 4px; }
@@ -994,6 +997,15 @@ dialog.dlg.space { max-width: min(96vw, 940px); }
 .si-eject { display: grid; place-items: center; width: 20px; height: 20px; margin-left: 4px; border-radius: 5px; color: var(--faint); flex: none; cursor: pointer; }
 .si-eject svg { width: 13px; height: 13px; }
 .si-eject:hover { color: var(--text); background: var(--surface-3); }
+/* a phone on USB that is not ready (sidebar.js offDevices): a ring that turns while it opens;
+   failed or disconnected, the arrow of "Connect again" (the whole entry is the button) */
+.si-spin { display: inline-block; width: 13px; height: 13px; border-radius: 50%; border: 2px solid var(--surface-3); border-top-color: var(--accent); vertical-align: -2px; animation: si-spin .8s linear infinite; }
+@keyframes si-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .si-spin { animation: none; } }
+.si-again { display: grid; place-items: center; width: 20px; height: 20px; margin-left: 4px; border-radius: 5px; color: var(--faint); flex: none; }
+.si-again svg { width: 13px; height: 13px; }
+.side-item.device-off:hover .si-again { color: var(--text); background: var(--surface-3); }
+.side-item.device-off[aria-disabled="true"] { cursor: default; }
 
 /* ---------- the text editor, in micro's look (github-dark-tc / github-light-tc) ---------- */
 .editor {

@@ -62,15 +62,16 @@ const shownState = (j) => (allFailed(j) ? "failed" : j.state);
 const PERM_HINT = "files.transfers.check_shared_folder_permissions";
 // The NAS writes its messages in English, with a code: the code is what is shown, in the
 // interface's language, and the message only where there is no text for the code. "internal"
-// and "invalid_value" cover reasons of their own (a verification that failed, a folder into
-// itself): there the message says more than the code.
+// and "invalid_value" are general: there the message says more than the code.
 const OWN_MSG = new Set(["", "internal", "invalid_value"]);
-function codeText(code, msg) {
-  // The worker still gives these reasons only in its message, under a general code (a failed
-  // verification: `internal`; a folder into itself: `invalid_value`, the folder in the text):
-  // matched here until it sends codes of their own with the folder apart (then kept only for
-  // the records of older jobs).
-  if (msg === "verification failed: the copy differs from the original") {
+// `path`: the item a job's code is about, sent apart from its message (the folder of
+// `into_itself`)
+function codeText(code, msg, path) {
+  if (code === "into_itself" && path) return t("files.transfers.folder_into_itself", { path });
+  // A NAS older than the codes `verify_failed` and `into_itself` gives these reasons only in
+  // its message, under a general code (`internal`; `invalid_value`, the folder in the text):
+  // matched here for its jobs only.
+  if (code === "internal" && msg === "verification failed: the copy differs from the original") {
     return t("files.transfers.copy_verification_failed");
   }
   const folder = code === "invalid_value" && msg?.match(/^“(.+)” cannot be copied or moved into itself$/s);
@@ -96,13 +97,14 @@ const firstError = (j) => errorLine(j.errors?.[0]);
 function jobMsg(j) {
   if (j.state === "done" && !j.code) return "";
   if (JOB_CODES[j.code]) return JOB_CODES[j.code]();
-  if (j.code === "permission_denied" && j.msg) {
-    // the folder only in the worker's English text, for now (codeText)
-    const folder = j.msg.match(/^you are not allowed to write to the folder “(.+)”$/s);
-    const reason = folder ? t("files.transfers.cannot_write_folder", { path: folder[1] }) : j.msg;
+  if (j.code === "permission_denied") {
+    // the destination folder apart (`path`); a NAS older than that field has it only in its
+    // English text
+    const folder = j.path || j.msg?.match(/^you are not allowed to write to the folder “(.+)”$/s)?.[1];
+    const reason = folder ? t("files.transfers.cannot_write_folder", { path: folder }) : t("files.transfers.permission_denied");
     return reason + " · " + t(PERM_HINT);
   }
-  return codeText(j.code, j.msg);
+  return codeText(j.code, j.msg, j.path);
 }
 const active = (j) => !finished(j);
 

@@ -205,6 +205,7 @@ pub fn router(state: DaemonState) -> Router {
         .as_ref()
         .map(|o| o.admins.clone())
         .unwrap_or_default();
+    let warm = admins.clone();
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/ui/sections", get(ui_sections))
@@ -264,6 +265,9 @@ pub fn router(state: DaemonState) -> Router {
         .merge(crate::android_app::router())
         .merge(crate::space::router(state.space))
         .fallback(|| async { Error::not_found("no such endpoint") })
+        // the forwarded user's groups kept before any handler checks the role (NSS on the
+        // blocking pool, never on the event loop)
+        .layer(axum::middleware::from_fn_with_state(warm, crate::roles::warm_groups))
         // 405, query string and path rejections: ApiError bodies too
         .layer(axum::middleware::from_fn(crate::error::json_errors))
 }
