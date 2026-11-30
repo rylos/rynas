@@ -1,0 +1,225 @@
+# Photos plugin — Phase 0: architecture
+
+Date: 2026-11-30. Status: design draft. Decisions referenced as D-PH-* are in
+`04-decisions.md`.
+
+## 1. Packaging and footprint (D-PH-PKG)
+
+```
+rynas (core .deb)                         rynas-photos (.deb, optional)
+├── rynas-web   ── /api/v1/plugins/ ──┐    ├── /usr/libexec/rynas/rynas-photosd
+│   (proxy only when the plugin is    │    ├── /usr/share/rynas/plugins/photos/manifest.toml
+│    installed; 404 otherwise)        │    ├── /usr/share/rynas/plugins/photos/ui/  (wasm + js)
+└── rynasd                            │    ├── rynas-photosd.socket / .service
+    grants read ACLs, keeps the       └──▶ └── models: downloaded on first use (D-PH-MODELS)
+    library list, fires file events
+```
+
+- A plugin in the sense of `../phase0/01-architecture.md` ("Plugin system"): own process, own
+  `.deb`, socket-activated (`rynas-photosd.socket`, `/run/rynas/plugins/photos.sock`), listed in
+  "Apps & Plugins".
+- **Not installed**: no binary, no unit, no menu entry; the core only carries the few lines
+  of proxy and file-event hook, inert without the socket (cost: bytes, not RAM).
+- **Installed, idle**: no resident process. systemd starts `rynas-photosd` on the first API
+  call or file event; it exits after `idle_exit` (default 120 s) with an empty queue.
+  The face and search models are loaded lazily by the worker that needs them and dropped
+  with it.
+- **Installed, working**: a hard memory ceiling from systemd (`MemoryHigh=`/`MemoryMax=`,
+  default 384 MiB / 768 MiB on 4 GB, half on 2 GB), `CPUWeight=20`, `IOWeight=20`,
+  `Nice=10`: Samba and the UI always win.
+- Uninstall (`apt remove`): units, binary and UI go; the index and cache stay until purge
+  (`apt purge` or "Delete library data" in the UI).
+- **The plugin contract** (built in M0, `rynas_api_types::plugins`, `rynas_web::plugins`):
+  rynas-web lists `/usr/share/rynas/plugins/<id>/manifest.toml` (`GET /api/v1/plugins`) and
+  forwards `/api/v1/plugins/<id>/…` to `/run/rynas/plugins/<id>.sock` as
+  `/v1/plugins/<id>/…` with `x-rynas-user`, after its own session, CSRF and device checks,
+  streaming both ways like the file manager; no socket → 404 `plugin_not_installed`. The
+  folder is root's (0755) and the socket root:rynas 0660, so only root places sockets there;
+  rynas-photosd accepts only root and rynas-web's uid (`SO_PEERCRED`). The package's
+  `Depends` pins rynas of the same version (set by `packaging/build-deb.sh`).
+- State in `/var/lib/rynas-photos` and `/var/cache/rynas-photos`, the plugin's own systemd
+  state and cache folders: `/var/lib/rynas` is root's 0700 and the plugin's user could not
+  reach a folder inside it.
+- Roles: the plugin is given the user name only. The administrator rule (rynasd's
+  `roles.rs`) moves to a crate both share in M1, with the first administrator route (shared
+  libraries).
+
+## 2. Processes and identities (D-PH-PROC)
+
+```
+browser / app ─HTTPS─ rynas-web (rynas) ─Unix─ rynas-photosd (user rynas-photos)
+                         session, device token     │  API, index, queue, thumbnails
+                         x-rynas-user: alice        │
+                                                    ├─ indexer threads (read-only)
+                                                    ├─ face worker (lazy, own thread pool)
+                                                    └─ ffmpeg (HEIC, video), spawned per job
+originals for download/delete/move ──▶ rynasd ─▶ rynas-files-worker (uid alice)
+```
+
+- `rynas-photosd` runs as the system user **`rynas-photos`**, never root, with the rynasd-style
+  hardening (`ProtectSystem=strict`, `ProtectHome=read-only`, `ReadWritePaths=` its state and
+  cache only, `NoNewPrivileges`, seccomp `@system-service`, `PrivateNetwork=yes` unless the
+  remote helper is enabled), plus self-applied Landlock.
+- **Reading**: rynasd grants `rynas-photos` a read-only ACL (`r-x` on folders, default ACL
+  `r--` on files) on every library root: each user's `Photos` and each shared photo library.
+  Without that ACL the plugin cannot read a folder: no root needed, nothing to escalate.
+- **Path safety** (the H1 lesson of `../phase2/photos.md` §3): every walk and open uses
+  `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` from the
+  library root fd; a user replacing `Photos` with a link to `/` makes the library "missing",
+  not a window on the host.
+- **Writing originals** (delete, move to an album folder, rotate in place, upload): never by
+  the plugin. It asks rynasd, which runs `rynas-files-worker` as the requesting user: the
+  kernel's permissions decide, deletes go to the share's recycle bin, the audit line is the
+  usual one.
+- **Who may see what** is decided per request from rynas' own data, not from the cached
+  index: personal library → its owner (plus albums and links they share); shared library →
+  users and groups with read on that share in rynas' configuration (write → may upload,
+  edit, delete). rynasd tells the plugin the effective rights on every change of users,
+  groups or share permissions (event, not polling).
+
+## 3. Storage layout (D-PH-DB, D-PH-CACHE)
+
+| What | Where | Size for 53 000 photos |
+|---|---|---|
+| Index (SQLite, WAL) | `/var/lib/rynas-photos/index.db` (system disk / SSD) | ~150–300 MB with faces |
+| Thumbnails | `/var/cache/rynas-photos/t/<aa>/<hash>.jpg`, 360 px long side | ~1 GB (≈ 20 KB) |
+| Previews | `/var/cache/rynas-photos/p/<aa>/<hash>.jpg`, 1440 px long side | ~10 GB (≈ 200 KB) |
+| Video posters + short previews | `/var/cache/rynas-photos/v/` | depends |
+| Encoded videos (on demand, optional) | `/var/cache/rynas-photos/x/`, LRU with a cap | capped |
+
+- Index and cache on the **system disk or an SSD pool**, chosen at setup with a size
+  estimate; the HDD volumes are read only to index new files and to serve originals. Result:
+  timeline, people, map, search and full-screen previews never wake a sleeping HDD.
+- The cache is disposable: deleting it costs a rebuild, never data. The index holds user
+  data (albums, favorites, names of people, edits): it is included in the rynas configuration
+  backup (`.rynasbak`) as an optional part and snapshotted before plugin updates.
+- `@eaDir` on volumes migrated from another NAS: its `SYNOPHOTO_THUMB_XL` (1280 px) and `_M`
+  are taken as preview and thumbnail sources when present and newer than the original
+  (read only), so a 53k migrated library gets its timeline in minutes, not hours.
+
+### Schema (sketch)
+
+```
+library(id, kind: personal|shared, owner_uid?, share_id?, root, state)
+asset(id, library_id, rel_path, dev, ino, size, mtime, hash_b3, kind: photo|video|live,
+      mime, width, height, orientation, taken_at_utc, taken_tz, duration_ms,
+      camera_make, camera_model, lens, iso, fnum, exposure, focal,
+      lat, lon, place_id?, flags: favorite|archived|hidden|trashed, stack_id?, indexed_rev)
+album(id, owner_uid, name, cover_asset, kind: manual|smart, rule_json?)
+album_asset(album_id, asset_id, added_by, added_at)
+album_member(album_id, uid|gid, role: viewer|contributor)
+link(id, album_id|asset_set, token_hash, expires_at, password_hash?, allow_download)
+face(id, asset_id, bbox, landmarks, quality, embedding BLOB, person_id?, assigned_by)
+person(id, library_scope, name?, cover_face, hidden, merged_into?)
+place(id, name, admin1, country)           -- offline reverse geocoding
+tag(id, name) · asset_tag(asset_id, tag_id)
+job(id, kind, asset_id, state, attempts, not_before)   -- the work queue
+```
+
+- Timeline query = covering index on `(library_id, taken_at_utc DESC, id)`; cursor paging by
+  `(taken_at, id)`; a precomputed bucket table (per month: count, first id) for the scrubber.
+- Embeddings stored as little-endian f32 (or f16) blobs; similarity search loaded in RAM by
+  the face worker only (see §5).
+
+## 4. Indexing pipeline (D-PH-WATCH, D-PH-DECODE)
+
+```
+event ─▶ discover ─▶ metadata ─▶ hash ─▶ thumbnail/preview ─▶ faces ─▶ (search embedding)
+          stat/ino    nom-exif    BLAKE3   decode·resize·encode  detect·align·embed·cluster
+```
+
+**Events, not polling.** Sources in order of preference:
+1. rynasd file events: every write by the files API (uploads from the app, copies, moves,
+   deletes, renames) already passes through rynasd; the existing `photos::uploaded` batching
+   (45 s window, 10 min cap) becomes a generic `photos::changed(library, paths)` sent to the
+   plugin socket (which wakes it).
+2. Samba writes: `vfs_full_audit` is too heavy; use fanotify on the library mount
+   (`FAN_REPORT_DFID_NAME`, filesystem or mount mark, kernel ≥ 6.8 on btrfs subvolumes)
+   from a tiny watcher in rynasd, which only forwards paths. Fallback when not available:
+   rescan on demand.
+3. Rescan: on the user's request, after a library is added, and at most once a day **only
+   if the volume is already awake** (rynas knows disk power state). The rescan compares
+   `(dev, ino, size, mtime)` with the index; on btrfs it can first ask for the changed
+   files since the last generation (`BTRFS_IOC_TREE_SEARCH`, metadata only).
+
+**Stages** (each a job kind in the queue, resumable, idempotent, priority to what the user is
+looking at):
+- *metadata*: `nom-exif` (already used by `rynas-files::media`) for EXIF/XMP/QuickTime; date
+  with time zone (OffsetTimeOriginal, GPS time, file name patterns `IMG_20240101_…`, mtime as
+  last resort); live photo pairing (same base name + content identifier, Samsung/Google
+  motion photos with the video inside the JPEG); bursts and RAW+JPEG as stacks.
+- *hash*: BLAKE3 of the whole file (multi-threaded, ~1 GB/s per core on a J4125 class CPU
+  is not reached: disk bound) — identity for moves/renames, exact duplicates, and the
+  checksum the app can send to skip uploads (D-PH-UPLOAD).
+- *thumbnail/preview* (pure Rust path): `zune-jpeg` decode with DCT scaling (decode at 1/2,
+  1/4, 1/8 directly), `fast_image_resize` (SSE4.1 on J4125, AVX2 elsewhere), `jpeg-encoder`
+  out; PNG/WebP/GIF/TIFF via `image`/`zune-*`; RAW: the embedded JPEG preview from the
+  TIFF/DNG structure (no development). HEIC/HEIF and AVIF from phones and videos go through
+  **ffmpeg**, as `rynas-files::thumbs` already does (D-PH-DECODE); VAAPI on the iGPU when
+  present.
+- *faces*: on the 1440 px preview (never the original), see §5.
+- *search embedding*: later milestone, see §6.
+
+Target throughput to verify in M1 on the DS920+ (estimate, not measured): JPEG 12 MP with
+DCT-scaled decode ~25–40 photos/s over 4 cores; HEIC via ffmpeg ~5–10/s; first pass of 53k
+photos well under an hour without faces when `@eaDir` thumbnails exist.
+
+## 5. Faces (D-PH-FDET, D-PH-FREC, D-PH-FCLUST, D-PH-WEAK)
+
+Stack (decisions of 2026-11-30, research in `../research/photos-native.md`, "Faces"):
+- one recognizer, **EdgeFace-XS** (512-d, 154 MFLOPs), downloaded on first use with pinned
+  SHA-256 (its weight license is conflicting, so it never ships in the package);
+- detector by profile: **light** = YuNet everywhere + YOLOv5n-face second pass on photos with
+  small or low-score faces; **standard** = YOLOv5n-face; **quality** (helper) = YOLOv5s-face.
+  The recognizer is the same in every profile: switching profile never re-embeds;
+- profile chosen from the hardware (light under 3 GB RAM), faces off by default under 3 GB,
+  face jobs in a night window there, optional desktop helper for the first pass (D-PH-WEAK);
+- alignment, cosine and tract plumbing from ryface's `ryface-vision`;
+- estimates to measure in M5: ~2–4 h for 53 000 photos on a J4125 (standard), ~3–5 h of CPU
+  on a J1800 (light, spread over nights), 15–30 min with the helper.
+
+Fixed independently of the models:
+- detection on the preview, resized to the detector's input; faces below a minimum size or
+  quality (blur, pose from landmarks) are kept but excluded from clustering;
+- embeddings L2-normalized; similarity = dot product with SIMD over a flat in-RAM matrix
+  (100 000 faces × 512 × f16 = ~100 MB, × 128 × f32 = ~50 MB): brute force answers in
+  milliseconds at this scale, no vector database;
+- **incremental clustering**: a new face joins the nearest person when above a threshold and
+  close to enough members; otherwise it waits in a pool clustered in batches; user actions
+  (name, merge, "not this person", hide) are constraints the clustering never overrides;
+- people are **per library scope**: a personal library's people are private to its owner;
+  a shared library has its own people, visible to who can see the library.
+
+## 6. Search
+
+- Phase 1: structured search with no model: date ranges, place (offline reverse geocoding
+  from an embedded GeoNames cities table with a k-d tree), camera/lens, file type, album,
+  person, favorites, text in file names and EXIF/XMP descriptions; SQLite FTS5.
+- Later (D-PH-SEARCH): text-to-image search with a multilingual SigLIP-class model, same
+  lazy-worker pattern, optional because of its weight; can run on the remote helper.
+
+## 7. Remote helper (D-PH-REMOTE)
+
+A `rynas-photos-helper` binary (same crate, other entry point) that a desktop with a big CPU
+or a GPU runs during a first indexing: the NAS sends previews (never originals) over the
+rynas TLS channel with a device token, the helper returns face boxes and embeddings (and
+later search embeddings). Optional, off by default; the NAS always works alone.
+
+## 8. API (served by `rynas-photosd`, proxied at `/api/v1/plugins/photos`)
+
+| Route | Use |
+|---|---|
+| `GET timeline?space&cursor&limit&filter` | cursor-paged items `{id, taken_at, w, h, kind, duration, flags}` |
+| `GET buckets?space&filter` | months with counts for the scrubber |
+| `GET asset/{id}` · `GET asset/{id}/thumb|preview|original|video` | metadata and bytes (ETag, immutable cache headers on hash-addressed thumbs) |
+| `PATCH asset/{id}` | favorite, archive, hide, date/place/description fix |
+| `POST assets/delete` · `POST assets/move` | through rynasd + files worker as the user |
+| `albums*`, `links*` | albums, members, shared links |
+| `people*` | list, rename, merge, split, hide, faces of a person |
+| `search?q&…` | structured search |
+| `libraries*` (admin) | add/remove shared libraries, state, rescan |
+| `upload/check` | which BLAKE3 hashes already exist (for the app) |
+| `events` (SSE) | indexing progress, new items |
+
+Thumbnails and previews accept the same session cookie or device bearer token as the files
+API, so the Android app reuses its authenticated image loader.

@@ -1,0 +1,26 @@
+# Photos plugin — Phase 1 roadmap
+
+Date: 2026-11-30. Milestones are small and end with something testable on the DS920+ and the
+QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a `.deb` from
+`rbuild`. Order can change after the maintainer answers the open questions of
+`04-decisions.md`.
+
+| M | Content | Done when |
+|---|---|---|
+| M0 | Workspace crate `rynas-photos` (the core and UI crates split off when they get code: M1, M2), `.deb` with socket + service units and hardening, manifest, proxy in rynas-web (404 without the plugin), API types, SQLite schema + migrations, idle exit | `apt install` / `apt remove` leave rynas unchanged; with the plugin idle `systemctl status` shows no process; RSS measured |
+| M1 | Libraries: rynasd grants ACLs, personal `~/Photos` per user, shared libraries marked by the admin; indexer (discover, `nom-exif` metadata, dates with zones, BLAKE3, stacks RAW+JPEG/live/burst), thumbnails + previews (zune-jpeg DCT scaling, fast_image_resize, ffmpeg for HEIC/video, `@eaDir` reuse), job queue, events from rynasd (`photos::changed`) + fanotify, rescan when awake | 53 k photo test library indexed, throughput measured on DS920+ and QNAP; disks sleep while idle |
+| M2 | Web UI: timeline (justified grid, virtualized, month scrubber), viewer (zoom, swipe, video, live photo, info panel), folder view, spaces toggle, select + favorite/archive/hide/delete (recycle bin), download | smooth scroll over 53 k items on a weak laptop; first page < 100 ms end to end on LAN |
+| M3 | Albums (manual, smart, from folder), rating, metadata edit (date/zone/place/description) + optional XMP write-back, search (filters + `filter:value`, FTS5), places (offline geocoding) + map (MapLibre + PMTiles) | search answers < 50 ms on 53 k; map shows clusters offline |
+| M4 | Sharing: album members with roles, public links (password, expiry, download, upload, location off), exposure through web access, notifications on shares | link opened from outside via Caddy without login, no GPS in what it serves |
+| M5 | Faces: detector + recognizer per D-PH-FDET/FREC (benchmarks first: tract load, speed, accuracy on a labelled sample of the maintainer's photos), quality gate, incremental clustering, people UI (name, merge, split, not this person, hide, min faces) | first pass of 53 k on the DS920+ within one night; precision/recall measured on the sample |
+| M6 | RyNAS app: Photos tab (month buckets + columnar detail, thumbhash placeholders, offline cache with delta sync), `upload/check` BLAKE3 dedup, share/album actions | timeline on the phone over the 53 k library; backup skips files already on the NAS by hash |
+| M7 | Video: posters, short hover previews, on-demand transcode for browsers that cannot play the original (VAAPI), LRU cache | iPhone HEVC plays in Firefox through the transcode |
+| M8 | Migration from the previous NAS photo app (albums, people names, favorites), similar duplicates, memories ("on this day"), locked folder | home library moved with its albums and names |
+| M9 | Optional heavy features: desktop helper (`ort` + CUDA), OCR, multilingual semantic search, partner sharing filtered by person/date | helper indexes 53 k in < 1 h; search "beach at sunset" in Italian works |
+
+## Benchmarks to run before committing to a model (start of M5)
+
+1. Load YOLOv5n-face, YOLOv5s-face, EdgeFace-S, AdaFace R18 in tract 0.23 (`tract … dump`).
+2. Speed on DS920+ (J4125), QNAP (J1800) and Ryzen 1800X, with and without `ort`.
+3. Accuracy on ~500 of the maintainer's photos with ~20 labelled people (group shots,
+   children over years, profiles), against the YuNet + SFace baseline.
