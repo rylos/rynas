@@ -78,7 +78,9 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: nas
-          path: target/debian/rynas_*_amd64.deb
+          path: |
+            target/debian/rynas_*_amd64.deb
+            target/debian/rynas-photos_*_amd64.deb
           if-no-files-found: error
 
   agent:

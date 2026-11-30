@@ -1,0 +1,4 @@
+# The Photos plugin, as rynas-web lists it (GET /api/v1/plugins; rynas_api_types::plugins::Manifest).
+id = "photos"
+name = "Photos"
+api = 1

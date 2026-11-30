@@ -296,6 +296,7 @@ fn main() -> std::io::Result<()> {
             ups: rynas_web::ups::UpsMonitor::new(&args.upsd),
             tls: tls.clone(),
             devices: Default::default(),
+            plugins: Default::default(),
         };
         state.ups.spawn();
         rynas_web::devices::spawn_sweeper(state.clone());

@@ -1738,6 +1738,7 @@ err.decode	Impossibile leggere la risposta del NAS.
 err.snapshot_share_missing	Cartella condivisa non trovata. Scegli un'altra cartella per questo job di snapshot.
 err.snapshot_directory_invalid	Inserisci un percorso assoluto valido per la cartella degli snapshot.
 err.snapshot_source_invalid	Inserisci un percorso assoluto valido per il sottovolume di origine.
+err.plugin_not_installed	Questo plugin non è installato sul NAS.
 err.photos_choices_damaged	Il file con gli utenti scelti per le foto di questa app è danneggiato. Le loro cartelle restano montate come sono. Rimuovi il file sul NAS (indicato sotto), poi scegli di nuovo gli utenti.
 pca.description_example	Portatile dell'ufficio
 err.generic	Qualcosa è andato storto. Riprova.

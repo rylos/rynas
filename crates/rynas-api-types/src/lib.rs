@@ -19,6 +19,8 @@ pub mod network;
 pub mod notify;
 pub mod pcagent;
 pub mod pcbackup;
+pub mod photos;
+pub mod plugins;
 pub mod power;
 pub mod processes;
 pub mod removable;
@@ -541,6 +543,9 @@ pub mod error_codes {
     /// The mounts stay as they are; removing the file (the message names it) and choosing the
     /// users again gets past it (409).
     pub const PHOTOS_CHOICES_DAMAGED: &str = "photos_choices_damaged";
+    /// A plugin's route while that plugin is not installed (no socket in
+    /// [`crate::plugins::RUN_DIR`]) (404).
+    pub const PLUGIN_NOT_INSTALLED: &str = "plugin_not_installed";
 
     /// The code of a status when nothing more precise applies: used to turn framework
     /// rejections (bad query string, 405, 413...) into an `ApiError`.
@@ -640,6 +645,7 @@ pub mod error_codes {
         SNAPSHOT_DIRECTORY_INVALID,
         SNAPSHOT_SOURCE_INVALID,
         PHOTOS_CHOICES_DAMAGED,
+        PLUGIN_NOT_INSTALLED,
     ];
 }
 

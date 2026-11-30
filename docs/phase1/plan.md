@@ -88,6 +88,7 @@ only goes to the debug log (A13).
 | 401 | `invalid_credentials`, `totp_required` | login |
 | 403 | `csrf`, `forbidden` | missing CSRF header; no role |
 | 404 | `not_found` | no such object or endpoint |
+| 404 | `plugin_not_installed` | a route of an optional plugin (`/api/v1/plugins/<id>/…`) while that plugin is not installed |
 | 405 | `method_not_allowed` | known path, wrong method (`Allow` header kept) |
 | 409 | `conflict`, `busy`, `nothing_pending`, `apply_group_split`, `task_finished`, `already_exists`, `not_applied`, `totp_already_enabled`, `totp_not_enrolled` | state conflicts |
 | 413 | `payload_too_large` | body over the limit (1 MiB unless documented) |

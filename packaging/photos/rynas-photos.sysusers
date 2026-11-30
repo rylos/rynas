@@ -1,0 +1,2 @@
+# the user of rynas-photosd (Photos plugin): reads the photo libraries through the ACLs rynasd grants
+u rynas-photos - "rynas Photos plugin" /var/lib/rynas-photos /usr/sbin/nologin

@@ -1,0 +1,12 @@
+#!/bin/sh
+# rynas-photos postrm: purge removes the index and the thumbnails. The system user stays
+# (Debian policy: user ids are not recycled).
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "purge" ]; then
+    rm -rf /var/lib/rynas-photos /var/cache/rynas-photos
+fi
+
+exit 0

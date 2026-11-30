@@ -51,6 +51,8 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::devices::routes())
         // the file manager: every signed-in user, as their own Linux user
         .merge(crate::files::routes())
+        // optional plugins: every signed-in user, the plugin decides per user
+        .merge(crate::plugins::routes())
         // the user's own preferences of the interface (sidebar layout)
         .merge(crate::proxy::own_routes())
         // Wake-on-LAN overview, wake and sleep: rynasd authorizes per device

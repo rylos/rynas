@@ -1,0 +1,10 @@
+//! rynas-photos: the optional Photos plugin of rynas (`docs/photos/`).
+//!
+//! `rynas-photosd` is socket-activated on `/run/rynas/plugins/photos.sock`, runs as the system
+//! user `rynas-photos`, keeps its index in `/var/lib/rynas-photos/index.db` and leaves after
+//! two idle minutes: installed and unused, it takes no memory (D-PH-PKG). rynas-web forwards
+//! `/api/v1/plugins/photos/…` to it with the session user (`rynas_web::plugins`).
+
+pub mod activation;
+pub mod db;
+pub mod server;

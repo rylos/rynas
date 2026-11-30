@@ -1,0 +1,14 @@
+#!/bin/sh
+# rynas-photos postinst. The system user (sysusers), the enabled socket, the restart of a
+# running daemon on upgrade and the stop on removal come from the generated part; only the
+# socket is started here: the daemon starts on the first request, so an installed, unused
+# plugin runs no process.
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    systemctl start rynas-photosd.socket || true
+fi
+
+exit 0

@@ -104,6 +104,13 @@ pub fn build(hw: Arc<dyn HardwareProvider>, authenticator: Arc<dyn Authenticator
     build_with_rynasd(hw, authenticator, socket)
 }
 
+/// Where the app built with the rynasd socket `socket` looks for plugins: sockets in
+/// `<this>/run/<id>.sock`, manifests in `<this>/share/<id>/manifest.toml`.
+#[allow(dead_code)]
+pub fn plugins_dir(socket: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.plugins", socket.display()))
+}
+
 /// Like [`build`], with the rynasd endpoints going to the socket at `socket`.
 pub fn build_with_rynasd(
     hw: Arc<dyn HardwareProvider>,
@@ -144,6 +151,7 @@ pub fn build_with_rynasd(
         cfg,
         clock.clone(),
     ));
+    let plugins = Arc::new(rynas_web::plugins::Plugins::new(plugins_dir(&socket).join("run"), plugins_dir(&socket).join("share")));
     let state = AppState {
         store: store.clone(),
         hw,
@@ -157,6 +165,8 @@ pub fn build_with_rynasd(
         ups: rynas_web::ups::UpsMonitor::new("127.0.0.1:9"),
         tls: None,
         devices: Arc::new(rynas_web::devices::DeviceHub::with_poll_wait(Duration::from_millis(1500))),
+        // `<socket>.plugins/run` and `.../share`: a test makes a plugin's socket and manifest there
+        plugins,
     };
     let streams = state.streams.clone();
     TestApp {

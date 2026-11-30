@@ -35,6 +35,7 @@ members = [
     "crates/rynas-dedup",
     "crates/rynas-tz",
     "crates/rynas-schedule",
+    "crates/rynas-photos",
 ]
 
 [workspace.package]

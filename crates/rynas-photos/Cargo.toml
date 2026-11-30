@@ -1,0 +1,58 @@
+[package]
+name = "rynas-photos"
+description = "Photos plugin of the rynas NAS manager: the photo libraries' index and API (rynas-photosd)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rynas-photosd"
+path = "src/main.rs"
+
+[dependencies]
+rynas-api-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "signal", "macros"] }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rusqlite.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+
+# Debian package `rynas-photos`, the optional Photos plugin (D-PH-PKG). Built by
+# packaging/build-deb.sh after the rynas package, with the same version.
+[package.metadata.deb]
+name = "rynas-photos"
+maintainer = "Marco Ziliani <508111+rylos@users.noreply.github.com>"
+copyright = "2026 Marco Ziliani"
+section = "admin"
+priority = "optional"
+# `rynas (= <same version>)` is set by packaging/build-deb.sh (cargo-deb has no variable for it)
+depends = "$auto, rynas, systemd"
+extended-description = """\
+The Photos plugin of rynas: a timeline of the photos and videos in each user's Photos \
+folder and in the shared folders an administrator marks as photo libraries. Its daemon, \
+rynas-photosd, runs as its own system user, starts on the first request and stops when \
+idle: installed and unused, it takes no memory."""
+changelog = "../../packaging/deb/changelog"
+maintainer-scripts = "../../packaging/photos/maintainer-scripts"
+assets = [
+    ["target/release/rynas-photosd", "usr/libexec/rynas/", "755"],
+    ["../../packaging/photos/manifest.toml", "usr/share/rynas/plugins/photos/manifest.toml", "644"],
+    ["../../packaging/photos/rynas-photos.sysusers", "usr/lib/sysusers.d/rynas-photos.conf", "644"],
+    ["../../target/deb-stage/copyright", "usr/share/doc/rynas-photos/copyright", "644"],
+]
+systemd-units = [
+    # enabled socket; started by the postinst (the socket only: the service starts on the
+    # first connection and leaves when idle)
+    { unit-scripts = "../../packaging/photos", unit-name = "rynas-photosd", enable = true, start = false },
+]

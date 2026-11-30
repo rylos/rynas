@@ -20,6 +20,8 @@ rynas-hw-synology.workspace = true
 rynas-hw-qnap = { workspace = true, features = ["identify"] }
 serde.workspace = true
 serde_json.workspace = true
+# plugin manifests (manifest.toml, crate::plugins)
+toml.workspace = true
 axum = { workspace = true, features = ["query"] }
 tokio.workspace = true
 tower-http = { version = "0.7.1", features = ["fs", "compression-gzip", "set-header"] }

@@ -6,7 +6,9 @@
 # Steps: (optionally) build the web UI with trunk on the host, then inside a Debian 13
 # container: cargo build --release of rynasd, rynas-web, rynas-files-worker and rynas-backup-worker for x86-64-v2, stage the UI with
 # precompressed .br/.gz siblings, generate the DEP-5 copyright file, run cargo deb.
-# Output: target/debian/rynas_<version>-1_amd64.deb
+# Output: target/debian/rynas_<version>-1_amd64.deb and the optional Photos plugin,
+# target/debian/rynas-photos_<version>-1_amd64.deb (D-PH-PKG), which depends on rynas of the
+# same version.
 #
 # The container build matters: the host may have a newer glibc than trixie, and
 # dpkg-shlibdeps (for the $auto dependencies) exists only on Debian.
@@ -63,14 +65,14 @@ export CARGO_TARGET_DIR="$ROOT/target/deb-build"
 # NAS CPUs (Celeron J4125 and up) all have x86-64-v2; set here only, not globally
 export RUSTFLAGS="-C target-cpu=x86-64-v2 --remap-path-prefix=$ROOT=/build/rynas"
 
-cargo build --release --locked -p rynasd -p rynas-web
+cargo build --release --locked -p rynasd -p rynas-web -p rynas-photos
 # the file manager worker: a crate with its own lock file (crates/rynas-files-worker)
 cargo build --release --locked --manifest-path crates/rynas-files-worker/Cargo.toml
 # the backup worker: rustic_core and its backends, a crate with its own lock file
 # (crates/rynas-backup-worker, D-BACKUP; needs Rust 1.91)
 cargo build --release --locked --manifest-path crates/rynas-backup-worker/Cargo.toml
 # the release profile strips symbols; drop the compiler version notes too (lintian)
-for b in rynasd rynasctl rynas-btrbk-filter rynas-web rynas-files-worker rynas-backup-worker; do
+for b in rynasd rynasctl rynas-btrbk-filter rynas-web rynas-files-worker rynas-backup-worker rynas-photosd; do
     objcopy --remove-section=.comment "$CARGO_TARGET_DIR/release/$b"
 done
 
@@ -118,4 +120,16 @@ rm -f "$STAGE/ofl.txt"
 # binaries are already stripped by the release profile
 mkdir -p "$ROOT/target/debian"
 cargo deb -p rynas-web --no-build --no-strip -o "$ROOT/target/debian/"
+# the Photos plugin: same version as rynas, and only with it (cargo-deb cannot write that
+# dependency, so it is set in the built package's control file)
+cargo deb -p rynas-photos --no-build --no-strip -o "$ROOT/target/debian/"
+PHOTOS_DEB=$(ls -t "$ROOT"/target/debian/rynas-photos_*_amd64.deb | head -1)
+DEB_VERSION=$(dpkg-deb -f "$PHOTOS_DEB" Version)
+FIX="$ROOT/target/deb-photos-fix"
+rm -rf "$FIX"
+dpkg-deb -R "$PHOTOS_DEB" "$FIX"
+sed -i -E "s/^(Depends: .*)\brynas(,|$)/\1rynas (= $DEB_VERSION)\2/" "$FIX/DEBIAN/control"
+grep -q "rynas (= $DEB_VERSION)" "$FIX/DEBIAN/control" || { echo "rynas-photos: Depends not set" >&2; exit 1; }
+dpkg-deb --root-owner-group -Zxz -b "$FIX" "$PHOTOS_DEB" >/dev/null
+rm -rf "$FIX"
 ls -l "$ROOT"/target/debian/*.deb

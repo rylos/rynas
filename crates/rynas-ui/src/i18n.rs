@@ -2525,6 +2525,7 @@ dict! { BLOB, LENS;
     "err.snapshot_share_missing" => "The shared folder was not found. Choose another folder for this snapshot job.";
     "err.snapshot_directory_invalid" => "Enter a valid absolute path for the snapshot directory.";
     "err.snapshot_source_invalid" => "Enter a valid absolute path for the source subvolume.";
+    "err.plugin_not_installed" => "This plugin is not installed on the NAS.";
     "err.photos_choices_damaged" => "The file with the users chosen for this app's photos is damaged. Their folders stay mounted as they are. Remove the file on the NAS (named below), then choose the users again.";
     "pca.description_example" => "Office laptop";
     "err.generic" => "Something went wrong. Try again.";

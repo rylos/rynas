@@ -1,0 +1,62 @@
+# rynas-photosd: the Photos plugin's daemon. Started by rynas-photosd.socket on the first
+# request, it leaves by itself after two idle minutes: installed and unused, no process.
+# Own system user, no capabilities; it reads the photo libraries only where rynasd granted
+# it a read ACL (D-PH-PROC). Writes to originals never happen here (rynasd's files worker,
+# as the user).
+[Unit]
+Description=rynas Photos plugin
+Documentation=https://github.com/rylos/rynas
+Requires=rynas-photosd.socket
+After=rynas-photosd.socket local-fs.target
+
+[Service]
+Type=simple
+User=rynas-photos
+Group=rynas-photos
+ExecStart=/usr/libexec/rynas/rynas-photosd --state-dir /var/lib/rynas-photos --idle-exit 120
+# the idle exit is a clean stop; a crash restarts on the next request through the socket
+Restart=no
+StateDirectory=rynas-photos
+StateDirectoryMode=0700
+CacheDirectory=rynas-photos
+CacheDirectoryMode=0700
+UMask=0077
+
+# Below Samba and the interface whatever it does (indexing comes in later milestones);
+# limits for a 4 GB NAS.
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryHigh=384M
+MemoryMax=768M
+TasksMax=64
+OOMPolicy=stop
+Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=262144:glibc.malloc.trim_threshold=1048576:glibc.malloc.arena_max=2
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=

@@ -52,6 +52,9 @@ pub const FILES_DEADLINE: Duration = Duration::from_secs(130);
 /// File manager uploads and saves: the body travels before the answer starts (16 MiB
 /// chunks on a slow link; rynasd allows 600 s).
 pub const FILES_UPLOAD_DEADLINE: Duration = Duration::from_secs(610);
+/// An optional plugin's daemon ([`crate::plugins`]): its start by socket activation on a slow
+/// NAS, its database opening, then the answer head (long work runs in the plugin's queue).
+pub const PLUGINS_DEADLINE: Duration = Duration::from_secs(130);
 /// Backup reads (snapshot lists and folders of a cloud repository, connection tests;
 /// rynasd gives the worker 110 s).
 pub const BACKUP_DEADLINE: Duration = Duration::from_secs(120);
@@ -99,6 +102,8 @@ pub fn deadline(path: &str) -> Duration {
         FILES_UPLOAD_DEADLINE
     } else if path.starts_with("/v1/files/") {
         FILES_DEADLINE
+    } else if path.starts_with("/v1/plugins/") {
+        PLUGINS_DEADLINE
     } else {
         DEFAULT_DEADLINE
     }
