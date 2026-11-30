@@ -1,6 +1,6 @@
 <h1 align="center">rynas</h1>
 
-<h3 align="center">A complete NAS on plain Debian, in about 33 MB of RAM.</h3>
+<h3 align="center">A complete NAS on plain Debian, in about 16 MB of its own memory.</h3>
 
 <p align="center">
 Flexible RAID, shares, snapshots, backups, Docker apps and HTTPS from one web interface.<br>
@@ -37,14 +37,15 @@ browser. Underneath it is all plain Debian: mdadm, LVM, btrfs, Samba, NFS, syste
 
 | | |
 |---|---|
-| **Idle memory** | **~33 MB** for the whole manager: daemon 23 MB + web server 10 MB (resident) |
+| **Idle memory** | **~16 MB** of its own memory for the whole manager: daemon 10 MB + web server 6 MB (~51 MB resident with the program code: 40 + 11) |
 | **API answers** | **0.5 ms** for the full storage tree (median of 20 requests) |
 | **Download** | one **33 MB** `.deb`; the whole interface loads as **~2 MB** of compressed WebAssembly |
 | **Runs daily on** | a 2014 dual-core Celeron J1800 with **2 GB of RAM**, daily, with room to spare |
 
-<sub>Measured on rynas 0.9.11, idle: a DS920+ (Celeron J4125, 4 GB) running Debian 13 through
-synodeb, and a QNAP HS-251 (Celeron J1800, 2 GB). Memory is resident set size (`ps`/`smaps_rollup`);
-the optional HTTPS proxy, rynas-caddy, adds 26 MB. API time: `curl` on rynasd's Unix socket.</sub>
+<sub>Measured on rynas 0.9.26, idle: a DS920+ (Celeron J4125, 4 GB) running Debian 13 through
+synodeb, and a QNAP HS-251 (Celeron J1800, 2 GB). Own memory is the anonymous memory in `smaps_rollup`; the
+rest of the resident size is the program code mapped from disk, which the kernel can drop and
+reload. The optional HTTPS proxy, rynas-caddy, adds 17 MB of its own (61 MB resident). API time: `curl` on rynasd's Unix socket.</sub>
 
 ## Why rynas
 
