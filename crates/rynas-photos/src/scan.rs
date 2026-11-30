@@ -55,11 +55,10 @@ pub fn media(name: &str) -> Option<Media> {
     })
 }
 
-/// Names never walked: hidden ones, other NAS systems' thumbnails, snapshots and recycle bins.
+/// Names never walked ([`rynas_api_types::photos::internal::skipped_name`], the same rules as
+/// rynasd's change recorder).
 pub fn skipped(name: &[u8]) -> bool {
-    // hidden names, every `@…` (a NAS's own folders: `@eaDir`, `@Recycle`, `@__thumb`...), the
-    // snapshot and recycle folders of shares
-    name.starts_with(b".") || name.starts_with(b"@") || matches!(name, b"#snapshot" | b"#recycle" | b"lost+found")
+    rynas_api_types::photos::internal::skipped_name(name)
 }
 
 /// A media file found by the walk.

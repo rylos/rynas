@@ -89,6 +89,17 @@ pub mod internal {
     /// only): the plugin walks again only those folders.
     pub const INTERNAL_CHANGED: &str = "/v1/plugins/photos/internal/changed";
 
+    /// Names the libraries never contain, for the plugin's walks and rynasd's change recorder
+    /// alike: hidden names, every `@…` (a NAS's own folders: `@eaDir`, `@Recycle`...), the
+    /// snapshot and recycle folders of shares, and the temporary names of copies in progress.
+    pub fn skipped_name(name: &[u8]) -> bool {
+        name.starts_with(b".")
+            || name.starts_with(b"@")
+            || name.starts_with(b"~$")
+            || matches!(name, b"#snapshot" | b"#recycle" | b"lost+found")
+            || [&b".part"[..], b".tmp", b".crdownload", b".partial"].iter().any(|s| name.len() > s.len() && name.ends_with(s))
+    }
+
     /// Body of [`INTERNAL_CHANGED`].
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
     pub struct Changed {

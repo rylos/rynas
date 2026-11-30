@@ -59,13 +59,7 @@ const BTRFS_MAGIC: i64 = 0x9123_683e;
 /// copy tools and sync clients too), every `@…` (a NAS's own folders: thumbnails, recycle
 /// bins), the snapshot and recycle folders of shares, partial downloads. The plugin's walk
 /// skips the same folders.
-pub fn skipped_name(name: &[u8]) -> bool {
-    name.starts_with(b".")
-        || name.starts_with(b"@")
-        || name.starts_with(b"~$")
-        || matches!(name, b"#snapshot" | b"#recycle" | b"lost+found")
-        || [&b".part"[..], b".tmp", b".crdownload", b".partial"].iter().any(|s| name.len() > s.len() && name.ends_with(s))
-}
+pub use rynas_api_types::photos::internal::skipped_name;
 
 /// `d` is `anc` or below it (`/`-separated, relative).
 fn within(d: &str, anc: &str) -> bool {
