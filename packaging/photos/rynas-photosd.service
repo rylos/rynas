@@ -23,7 +23,7 @@ CacheDirectoryMode=0700
 UMask=0077
 
 # Below Samba and the interface whatever it does; limits for a 4 GB NAS. The helper programs
-# of the renditions (ffmpeg, ffprobe, heif-thumbnailer) are children in this cgroup: they
+# of the renditions (ffmpeg, ffprobe, heif-dec) are children in this cgroup: they
 # count against these limits and inherit the worker's nice 19 and best-effort I/O level 7; at most
 # max(1, cores/2) thumbnail jobs run at once (1 below 3 GiB of memory).
 Nice=10
@@ -37,8 +37,8 @@ Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=262144:glibc.malloc.trim_
 
 # The sandbox below applies to the children too, and they work under it: they get the
 # original as descriptor 3 and open it as /proc/self/fd/3 (allowed with ProtectProc=invisible
-# and ProcSubset=pid: a process sees its own entries); heif-thumbnailer writes its PNG to
-# the cache's tmp/ (CacheDirectory is writable, PrivateTmp stays private); ffmpeg and
+# and ProcSubset=pid: a process sees its own entries); heif-dec writes its JPEG to the
+# private /tmp (PrivateTmp; in memory on Debian 13); ffmpeg and
 # libde265/dav1d decode in software without JIT, so MemoryDenyWriteExecute and the
 # @system-service filter are fine; PrivateDevices hides /dev/dri: no VAAPI here.
 NoNewPrivileges=yes

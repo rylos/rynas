@@ -163,7 +163,7 @@ pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, acti
         )
         .map_err(|e| e.to_string())?;
     // a helper program installed since: the items it was missing for are tried again
-    for (prog, missing) in [(child::HEIF_THUMBNAILER, thumb::HEIF_MISSING), (child::FFMPEG, thumb::FFMPEG_MISSING)] {
+    for (prog, missing) in [(child::HEIF_DEC, thumb::HEIF_MISSING), (child::FFMPEG, thumb::FFMPEG_MISSING)] {
         if child::installed(prog) {
             c.execute(
                 "UPDATE job SET state = 'queued', attempts = 0, not_before = 0

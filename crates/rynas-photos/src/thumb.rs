@@ -12,8 +12,9 @@
 //!   alpha flattened onto #808080 (readable on light and dark backgrounds). EXIF orientation
 //!   (from the metadata stage) applied after the resize.
 //! - RAW: the largest embedded JPEG preview ([`crate::raw`]), turned as the RAW says.
-//! - HEIC/HEIF/AVIF: `heif-thumbnailer` (grids, `irot`/`imir`, 10 bits); EXIF orientation is
-//!   never applied on top. Video: one ffmpeg keyframe 1 s in (autorotated; PQ/HLG tone mapped).
+//! - HEIC/HEIF/AVIF: `heif-dec` to a full-size JPEG in the private /tmp (grids, `irot`/`imir`,
+//!   10 bits; 0.5 s for 12 MP on a J4125), then the JPEG path; EXIF orientation is never
+//!   applied on top. Video: one ffmpeg keyframe 1 s in (autorotated; PQ/HLG tone mapped).
 //! - The thumbnails another NAS left in `@eaDir` are the source when they qualify
 //!   ([`eadir_usable`]): the original is then not read at all.
 
@@ -30,7 +31,7 @@ use fast_image_resize::pixels::U16x3;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::ImageDecoder;
 
-use crate::child::{self, FFMPEG, FFPROBE, HEIF_THUMBNAILER};
+use crate::child::{self, FFMPEG, FFPROBE, HEIF_DEC};
 use crate::scan::{self, Media};
 use crate::{fsafe, raw};
 
@@ -63,7 +64,7 @@ const GRAY: u8 = 0x80;
 pub const EADIR_MIN_SHORT: u32 = 1280;
 const EADIR_XL: &str = "SYNOPHOTO_THUMB_XL.jpg";
 
-pub const HEIF_MISSING: &str = "heif-thumbnailer not installed";
+pub const HEIF_MISSING: &str = "heif-dec not installed";
 pub const FFMPEG_MISSING: &str = "ffmpeg not installed";
 
 /// Which rendition.
@@ -531,19 +532,6 @@ fn eadir_source(root: &OwnedFd, job: &Input, video: bool) -> Option<Src> {
     decode_jpeg(&data, 1).ok()
 }
 
-/// The size asked of heif-thumbnailer: twice the preview's long side (it scales by nearest
-/// neighbor; the Lanczos resize here smooths that), the full size when that is close anyway.
-pub fn heif_size(width: Option<u32>, height: Option<u32>) -> u32 {
-    match (width, height) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => {
-            let (pw, ph) = fit(w, h, PREVIEW_SHORT, PREVIEW_LONG);
-            let want = 2 * pw.max(ph);
-            let long = w.max(h);
-            if u64::from(want) * 4 >= u64::from(long) * 3 { long.min(16384) } else { want }
-        }
-        _ => PREVIEW_LONG,
-    }
-}
 
 /// Removes a file when dropped.
 struct TempFile(PathBuf);
@@ -560,22 +548,22 @@ fn tid() -> i64 {
 }
 
 fn heif(f: &File, cache: &Path, job: &Input) -> Result<Src, Error> {
-    if !child::installed(HEIF_THUMBNAILER) {
+    if !child::installed(HEIF_DEC) {
         return Err(fail(HEIF_MISSING));
     }
-    let dir = tmp_dir(cache);
-    std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir).map_err(retry)?;
-    let out = TempFile(dir.join(format!("{}-{}-{}.png", &hex(&job.hash)[..16], std::process::id(), tid())));
-    let size = heif_size(job.width, job.height);
-    let r = child::run(HEIF_THUMBNAILER, &child::heif_args(size, &out.0), f, child::PHOTO_TIMEOUT, 64 << 10).map_err(retry)?;
+    // the full-size JPEG in /tmp: the unit's private /tmp, in memory on Debian 13 (tmpfs)
+    let _ = cache;
+    let out = TempFile(std::env::temp_dir().join(format!("rynas-photos-{}-{}-{}.jpg", &hex(&job.hash)[..16], std::process::id(), tid())));
+    let r = child::run(HEIF_DEC, &child::heif_args(&out.0), f, child::PHOTO_TIMEOUT, 64 << 10).map_err(retry)?;
     if r.timed_out {
-        return Err(retry(r.why(HEIF_THUMBNAILER)));
+        return Err(retry(r.why(HEIF_DEC)));
     }
     if !r.ok {
-        return Err(fail(r.why(HEIF_THUMBNAILER)));
+        return Err(fail(r.why(HEIF_DEC)));
     }
-    let png = File::open(&out.0).map_err(retry)?;
-    decode_image(io::BufReader::new(png), Some(image::ImageFormat::Png))
+    let data = std::fs::read(&out.0).map_err(retry)?;
+    // upright already (heif-dec applies irot/imir and writes orientation 1)
+    decode_jpeg(&data, 1)
 }
 
 fn video(f: &File, job: &Input) -> Result<Src, Error> {
@@ -785,9 +773,6 @@ pub(crate) mod tests {
         assert_eq!((dct_denominator(20.0), dct_denominator(9.0), dct_denominator(4.0), dct_denominator(3.9)), (8, 4, 2, 1));
         // a 24 MP JPEG for a 1440 preview: 4000/1440 = 2.8, decoded at full size
         assert_eq!(dct_denominator(4000.0 / 1440.0), 1);
-        assert_eq!(heif_size(Some(4032), Some(3024)), 4032);
-        assert_eq!(heif_size(Some(8064), Some(6048)), 3840);
-        assert_eq!(heif_size(None, None), PREVIEW_LONG);
     }
 
     #[test]

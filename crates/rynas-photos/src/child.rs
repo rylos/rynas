@@ -1,4 +1,4 @@
-//! Helper programs for the renditions (ffmpeg, ffprobe, heif-thumbnailer): the original is
+//! Helper programs for the renditions (ffmpeg, ffprobe, heif-dec): the original is
 //! handed over as an open descriptor (fd 3, opened beneath the library root), never as a path
 //! under the library; each child runs in its own process group with nothing of the daemon's
 //! environment, is killed with its group after a time limit, and its output is bounded. The
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 pub const FFMPEG: &str = "/usr/bin/ffmpeg";
 pub const FFPROBE: &str = "/usr/bin/ffprobe";
-pub const HEIF_THUMBNAILER: &str = "/usr/bin/heif-thumbnailer";
+pub const HEIF_DEC: &str = "/usr/bin/heif-dec";
 
 /// The name a child opens its input by: descriptor 3 through procfs (works with
 /// `ProtectProc=invisible` and `ProcSubset=pid`; `/dev/fd` may be absent with `PrivateDevices`).
@@ -221,10 +221,15 @@ pub fn ffmpeg_args(at: f64, tonemap: bool) -> Vec<OsString> {
     .collect()
 }
 
-/// heif-thumbnailer's arguments: the primary image (not the small embedded thumbnail), at
-/// most `size` px on its long side, grids stitched and `irot`/`imir` applied, as PNG.
-pub fn heif_args(size: u32, output: &Path) -> Vec<OsString> {
-    vec!["-p".into(), "-s".into(), size.to_string().into(), INPUT.into(), output.as_os_str().to_owned()]
+/// heif-dec's arguments: the primary image at full size, grids stitched and `irot`/`imir`
+/// applied, as a JPEG of quality 92 (its EXIF orientation reset to 1, the ICC profile kept):
+/// on a J4125 0.5 s for 12 MP, where a PNG costs 3 s of compression. Two tiles at a time, as
+/// two renditions may run at once on four cores.
+pub fn heif_args(output: &Path) -> Vec<OsString> {
+    let mut v: Vec<OsString> = ["--quiet", "--tile-threads", "2", "-q", "92", "-o"].iter().map(OsString::from).collect();
+    v.push(output.as_os_str().to_owned());
+    v.push(INPUT.into());
+    v
 }
 
 #[cfg(test)]
@@ -251,7 +256,7 @@ mod tests {
         assert!(vf.starts_with("zscale=t=linear") && vf.ends_with("force_original_aspect_ratio=decrease"), "{vf}");
         assert_eq!(a[a.iter().position(|x| x == "-ss").unwrap() + 1], "0");
 
-        assert_eq!(s(&heif_args(2880, Path::new("/c/tmp/1.png"))), ["-p", "-s", "2880", INPUT, "/c/tmp/1.png"]);
+        assert_eq!(s(&heif_args(Path::new("/tmp/1.jpg"))), ["--quiet", "--tile-threads", "2", "-q", "92", "-o", "/tmp/1.jpg", INPUT]);
         assert_eq!(s(&ffprobe_args()).last().map(String::as_str), Some(INPUT));
         assert!(is_hdr("arib-std-b67\n") && is_hdr("smpte2084") && !is_hdr("bt709") && !is_hdr(""));
         assert_eq!((poster_time(Some(1500)), poster_time(Some(2000)), poster_time(None)), (0.0, 1.0, 1.0));

@@ -113,8 +113,8 @@ originals for download/delete/move ──▶ rynasd ─▶ rynas-files-worker (u
 | What | Where | Size for 53 000 photos |
 |---|---|---|
 | Index (SQLite, WAL) | `/var/lib/rynas-photos/index.db` (system disk / SSD) | ~150–300 MB with faces |
-| Thumbnails | `/var/cache/rynas-photos/t/<aa>/<hash>-r<recipe>.jpg`, 360 px short side | ~1 GB (≈ 20 KB) |
-| Previews | `/var/cache/rynas-photos/p/<aa>/<hash>-r<recipe>.jpg`, 1440 px short side | ~10 GB (≈ 200 KB) |
+| Thumbnails | `/var/cache/rynas-photos/t/<aa>/<hash>-r<recipe>.jpg`, 360 px short side | ~2 GB (≈ 39 KB measured on 12 MP phone photos) |
+| Previews | `/var/cache/rynas-photos/p/<aa>/<hash>-r<recipe>.jpg`, 1440 px short side | ~24 GB (≈ 450 KB measured, quality 80, 4:2:0: the size of the other libraries' previews) |
 | Video posters + short previews | `/var/cache/rynas-photos/v/` | depends |
 | Encoded videos (on demand, optional) | `/var/cache/rynas-photos/x/`, LRU with a cap | capped |
 
@@ -251,15 +251,16 @@ looking at):
   stage, applied after the resize. RAW: the largest embedded JPEG (TIFF IFDs, SubIFDs, Exif
   IFD, JpgFromRaw, JPEG strips; RAF's header) whose aspect ratio is the sensor's within 2% and
   short side ≥ 360, turned as the RAW says; CR3 and files without one fail with a reason (no
-  RAW development). HEIC/HEIF/AVIF: `heif-thumbnailer -p -s <N>` (grids, `irot`/`imir`,
-  10 bits; N = twice the preview's long side, the full size when close, since it scales by
-  nearest neighbor), no EXIF orientation on top. Video: `ffmpeg` keyframe at 1 s (0 under
+  RAW development). HEIC/HEIF/AVIF: `heif-dec` to a full-size JPEG of quality 92 in the
+  private /tmp (grids, `irot`/`imir`, 10 bits, ICC kept, orientation reset to 1; on the DS920+
+  0.5 s for a 12 MP phone photo, where `heif-thumbnailer`'s PNG took 1.9 s), then the JPEG
+  path, no EXIF orientation on top. Video: `ffmpeg` keyframe at 1 s (0 under
   2 s, then 0 when nothing came), autorotated, bounded to 4096 px, PQ/HLG tone mapped
   (`zscale` + `tonemap=hable`) when `ffprobe` says so.
 - **Helpers** (`child.rs`): the original goes to the child as descriptor 3 (`/proc/self/fd/3`),
   never by a path; own process group killed after 60 s (photo) / 120 s (video), empty
-  environment, stdout/stderr bounded, the worker's low priority inherited; heif-thumbnailer's
-  PNG in `<cache>/tmp/`, removed always (and emptied at start). A missing tool fails the job
+  environment, stdout/stderr bounded, the worker's low priority inherited; heif-dec's
+  JPEG in the private /tmp, removed always. A missing tool fails the job
   (`thumb_error` "… not installed"); installing the package (`Recommends`) requeues those at
   the next start. A file that crashes the daemon (panic = abort) counts as an attempt at each
   start and is left failed after 3.

@@ -47,7 +47,7 @@ section = "admin"
 priority = "optional"
 # `rynas (= <same version>)` is set by packaging/build-deb.sh (cargo-deb has no variable for it)
 depends = "$auto, rynas, systemd"
-# video posters (ffmpeg) and HEIC/HEIF/AVIF renditions (heif-thumbnailer; libheif1 already
+# video posters (ffmpeg) and HEIC/HEIF/AVIF renditions (heif-dec; libheif1 already
 # depends on the libde265 and dav1d/aom decoder plugins); without them those items get no
 # thumbnail
 recommends = "ffmpeg, libheif-examples"
