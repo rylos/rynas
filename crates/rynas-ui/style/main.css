@@ -2312,6 +2312,8 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 /* ---- Apps & Plugins (D-APPCAT) */
 .apps-first { margin-bottom: var(--s-3); }
 .apps-first-note { margin-bottom: var(--s-3); }
+.plg-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-2); }
+.plg-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); overflow-wrap: anywhere; }
 .apps-sec { display: flex; flex-direction: column; gap: var(--s-2); }
 .apps-sec-title { font-size: var(--fs-16); font-weight: 600; margin: 0; }
 .app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: var(--s-3); }

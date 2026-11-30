@@ -5341,6 +5341,10 @@ nev.syncthing.compose_leftover.body	接管为 {stack} 的 Syncthing 实例原属
 apps.subtitle	浏览精选容器应用和可扩展 rynas 功能的插件
 apps.docker_first	应用在 Docker 容器中运行。请先安装 Docker，再从应用目录选择并安装应用。
 apps.plg.docker_above	请先在页面顶部安装 Docker 插件，之后才能安装应用。
+apps.plg.installed	已安装的插件
+apps.plg.ready	已安装
+apps.plg.no_socket	已安装，但其服务未在监听：请重新安装软件包
+apps.plg.incompatible	需要更新版本的 rynas：请更新 rynas
 apps.tab.featured	精选
 apps.tab.apps	应用
 apps.tab.plugins	插件

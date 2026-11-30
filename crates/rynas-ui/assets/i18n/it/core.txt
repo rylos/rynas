@@ -4606,6 +4606,10 @@ task.syncthing.adopt	Adozione di un Syncthing esistente
 apps.subtitle	App selezionate in container e i moduli che aggiungono funzioni a rynas
 apps.docker_first	Le app girano in container Docker: installa prima Docker, poi ogni app del catalogo si installa in pochi passaggi.
 apps.plg.docker_above	Il modulo Docker è in cima a questa pagina: installalo prima di qualsiasi app.
+apps.plg.installed	Plugin installati
+apps.plg.ready	Installato
+apps.plg.no_socket	Installato, ma il suo servizio non è in ascolto: reinstalla il pacchetto
+apps.plg.incompatible	Fatto per una versione più recente di rynas: aggiorna rynas
 apps.tab.featured	In evidenza
 apps.tab.apps	App
 apps.tab.plugins	Plugin

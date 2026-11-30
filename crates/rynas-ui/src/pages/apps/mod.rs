@@ -259,7 +259,7 @@ fn updates_tab() -> AnyView {
     .into_any()
 }
 
-/// Plugins: the Docker module (install, then its page) and the system plugins to come.
+/// Plugins: the Docker module (install, then its page) and the installed system plugins.
 fn plugins() -> AnyView {
     let d = docker();
     let a = apps();
@@ -273,6 +273,7 @@ fn plugins() -> AnyView {
                 Some(false) => view! { <div class="card w-12">{ui::note(Tone::Info, icons::CONTAINER, ui::text(t("apps.plg.docker_above").to_string()))}</div> }.into_any(),
                 None => view! { <div class="card w-12">{ui::loading(d.status_err.into(), Callback::new(move |_| d.refresh()), 4)}</div> }.into_any(),
             }}
+            {installed_plugins()}
             <div class="card soon w-12">
                 <EmptyState icon=icons::PUZZLE title=Signal::derive(move || t("soon").to_string()) text=Signal::derive(move || t("soon.plugins").to_string())>
                     <span class="chip accent2"><Icon icon=icons::SPARKLES size=14 />{tr("soon")}</span>
@@ -281,6 +282,42 @@ fn plugins() -> AnyView {
         </div>
     }
     .into_any()
+}
+
+/// The system plugins installed as packages (`GET /api/v1/plugins`): name, version and whether
+/// rynas can reach them. Nothing while none is installed.
+fn installed_plugins() -> impl IntoView {
+    let list = Remote::<rynas_api_types::plugins::PluginList>::new("/api/v1/plugins");
+    move || {
+        list.data.with(|l| {
+            let l = l.as_ref().filter(|l| !l.plugins.is_empty())?;
+            let rows = l
+                .plugins
+                .iter()
+                .map(|p| {
+                    let (tone, key) = match (p.compatible, p.available) {
+                        (false, _) => (Tone::Warn, "apps.plg.incompatible"),
+                        (true, false) => (Tone::Warn, "apps.plg.no_socket"),
+                        (true, true) => (Tone::Ok, "apps.plg.ready"),
+                    };
+                    view! {
+                        <li class="plg-row">
+                            <Icon icon=icons::PUZZLE size=16 />
+                            <strong>{p.name.clone()}</strong>
+                            <span class="muted mono">{p.version.clone()}</span>
+                            {ui::status(tone, t(key).to_string())}
+                        </li>
+                    }
+                })
+                .collect_view();
+            Some(view! {
+                <section class="card widget w-12">
+                    <ui::WidgetHead icon=icons::PUZZLE title="apps.plg.installed" />
+                    <ul class="plg-list">{rows}</ul>
+                </section>
+            })
+        })
+    }
 }
 
 // ------------------------------------------------------------------ texts of closed sets
