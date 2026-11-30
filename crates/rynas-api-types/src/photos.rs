@@ -85,6 +85,27 @@ pub mod internal {
     pub const PLUGIN_USER: &str = "rynas-photos";
     /// The plugin's internal routes (`<prefix>/internal/...`): accepted only from root.
     pub const INTERNAL_SYNC: &str = "/v1/plugins/photos/internal/sync";
+    /// rynasd tells the plugin which folders of which libraries changed ([`Changed`], root
+    /// only): the plugin walks again only those folders.
+    pub const INTERNAL_CHANGED: &str = "/v1/plugins/photos/internal/changed";
+
+    /// Body of [`INTERNAL_CHANGED`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct Changed {
+        pub changes: Vec<LibraryChanges>,
+    }
+
+    /// Changed folders of one library.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LibraryChanges {
+        /// [`LibrarySpec::key`].
+        pub library: String,
+        /// Folders relative to the library's root, `/`-separated, without a leading `/`; each
+        /// one is walked again with what is below it. `""` is the whole library. Empty: the
+        /// whole library too.
+        #[serde(default)]
+        pub dirs: Vec<String>,
+    }
 
     /// One library as rynasd sees it.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
