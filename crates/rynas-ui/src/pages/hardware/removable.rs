@@ -43,7 +43,8 @@ pub fn panel(_active: Signal<bool>) -> AnyView {
 }
 
 fn form(settings: Remote<RemovableSettingsState>, st: &RemovableSettingsState) -> AnyView {
-    let smb = st.smb_available;
+    // read where it is shown: the form is built once, and Samba may be installed meanwhile
+    let smb = Memo::new(move |_| settings.data.with(|s| s.as_ref().is_none_or(|s| s.smb_available)));
     let init = st.pending.clone().unwrap_or_else(|| st.applied.clone());
     let draft = Draft::new(init, move || settings.data.with(|s| s.as_ref().map(|s| s.pending.clone().unwrap_or_else(|| s.applied.clone()))));
     let d = draft.d;
@@ -87,7 +88,7 @@ fn form(settings: Remote<RemovableSettingsState>, st: &RemovableSettingsState) -
             group_err.into(),
             In { help: Some("rm.set.group_help"), maxlength: 32, ..In::default() },
         )}
-        {(!smb).then(|| view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("rm.set.no_smb")}</p> })}
+        {move || (!smb.get()).then(|| view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("rm.set.no_smb")}</p> })}
         {switch("rm.set.share", Some("rm.set.share_help"), share_on, Callback::new(move |v| d.update(|s| s.share.enabled = v)))}
         <Show when=move || share_on.get()>
             {segmented(

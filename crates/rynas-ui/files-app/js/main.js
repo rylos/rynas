@@ -3,7 +3,7 @@
 // subject in tabs.js, sidebar.js, actions.js, dnd.js, menus.js, keys.js and
 // health.js. rynas-files.js mounts it in the shell and imports this module.
 
-import { api } from "./api.js";
+import { api, authLost } from "./api.js";
 import { prefs, save, loadLocal, loadRemote, onChange } from "./prefs.js";
 import { t, loadTable, onLangChange } from "./i18n.js";
 import { emit } from "./host.js";
@@ -135,7 +135,14 @@ class App {
     try {
       return await (early || api.init());
     } catch (e) {
-      if (e.status === 401) return null; // the shell's login screen is up already
+      if (e.status === 401) {
+        // the shell's login screen is up already. The early request was refused before the page
+        // listened for the session's end: its note now, or, signed in again meanwhile (the
+        // page missed that too), the request again under the new session
+        if (early && !authLost()) return this.loadInit();
+        if (early) this.needLogin();
+        return null;
+      }
       if (e.status === 403) {
         this.adminOnly();
         return null;

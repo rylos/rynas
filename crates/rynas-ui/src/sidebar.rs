@@ -465,7 +465,8 @@ fn decode_local(stored: &str, user: &str) -> Option<SidebarPrefs> {
     if who != user {
         return None;
     }
-    serde_json::from_str(json).ok()
+    // the UI's one JSON reader (wasm size), as for the NAS's answer
+    crate::api::decode(json).ok()
 }
 
 /// Remembers `layout` as the signed-in user's (read from the NAS or saved to it).

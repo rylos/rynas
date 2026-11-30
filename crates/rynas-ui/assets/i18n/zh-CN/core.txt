@@ -4669,6 +4669,7 @@ rm.remove	安全移除
 rm.hint.power_off	卸载设备上的所有卷，锁定加密卷，并切断设备电源
 rm.hint.eject	卸载设备上的所有卷，锁定加密卷，并弹出介质
 rm.hint.release	卸载设备上的所有卷并锁定加密卷，完成后即可拔出存储卡
+rm.hint.release_usb	卸载设备上的所有卷，锁定加密卷并停止该硬盘；USB 端口为其上的另一块硬盘保持供电
 rm.bus.sd	SD 卡
 rm.bus.optical	光驱
 rm.bus.other	可移动存储设备

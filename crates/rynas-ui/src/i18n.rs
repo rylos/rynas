@@ -5356,6 +5356,7 @@ dict! { BLOB, LENS;
     "rm.hint.power_off" => "Unmounts everything, locks encrypted volumes and powers the drive off";
     "rm.hint.eject" => "Unmounts everything, locks encrypted volumes and ejects the medium";
     "rm.hint.release" => "Unmounts everything and locks encrypted volumes: then the card can be pulled out";
+    "rm.hint.release_usb" => "Unmounts everything, locks encrypted volumes and stops the disk; the USB port stays on for another disk on it";
     "rm.bus.sd" => "SD card";
     "rm.bus.optical" => "Optical drive";
     "rm.bus.other" => "Removable drive";

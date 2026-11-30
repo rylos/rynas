@@ -122,15 +122,20 @@ fn put<T: serde::de::DeserializeOwned + PartialEq + Send + Sync + 'static>(sig: 
     }
 }
 
-/// The disks list differs from `cur` only in SMART ages that grew with time (no new reading).
-/// rynasd computes `smart_age_s` on every read, so without this an unchanged list would be set
-/// again on every 30 s refresh and every view of the drives built again (an open form loses
-/// its focus and its edits).
-fn only_ages_grew(cur: &[DiskSummary], new: &[DiskSummary]) -> bool {
+/// How far (s) a SMART age may fall behind the time that passed before it counts as a new
+/// reading: the answer's own delay and whole seconds (readings are minutes apart).
+const AGE_SLACK_S: u64 = 60;
+
+/// The disks list differs from `cur` only in SMART ages that grew with time (no new reading),
+/// `since_s` seconds after `cur` was set. rynasd computes `smart_age_s` on every read, so
+/// without this an unchanged list would be set again on every 30 s refresh and every view of
+/// the drives built again (an open form loses its focus and its edits). A new reading is
+/// younger than the old one grown by `since_s`, even when it is older than the old one was.
+fn only_ages_grew(cur: &[DiskSummary], new: &[DiskSummary], since_s: u64) -> bool {
     cur.len() == new.len()
         && cur.iter().zip(new).all(|(a, b)| {
             let aged = match (a.smart_age_s, b.smart_age_s) {
-                (Some(x), Some(y)) => y >= x,
+                (Some(x), Some(y)) => y + AGE_SLACK_S >= x + since_s,
                 (x, y) => x == y,
             };
             aged && *a == DiskSummary { smart_age_s: a.smart_age_s, ..b.clone() }
@@ -142,7 +147,8 @@ fn only_ages_grew(cur: &[DiskSummary], new: &[DiskSummary]) -> bool {
 fn put_disks(sig: RwSignal<Option<Vec<DiskSummary>>>, text: &str) -> bool {
     match crate::api::decode::<Vec<DiskSummary>>(text) {
         Ok(v) => {
-            if !sig.with_untracked(|cur| cur.as_deref().is_some_and(|c| only_ages_grew(c, &v))) {
+            let since = ((js_sys::Date::now() - DISKS_AT.with(Cell::get)) / 1000.0).max(0.0) as u64;
+            if !sig.with_untracked(|cur| cur.as_deref().is_some_and(|c| only_ages_grew(c, &v, since))) {
                 DISKS_AT.with(|c| c.set(js_sys::Date::now()));
                 sig.set(Some(v));
             }
@@ -497,14 +503,18 @@ fn serial_of_trims_padding() {
 fn disks_kept_when_only_smart_ages_grow() {
     let d = |name: &str, age: Option<u64>, temp: Option<f32>| DiskSummary { name: name.into(), smart_age_s: age, temperature_c: temp, ..Default::default() };
     let cur = vec![d("sda", Some(60), Some(30.0)), d("sdb", None, None)];
-    // the same disks a refresh later: kept
-    assert!(only_ages_grew(&cur, &cur));
-    assert!(only_ages_grew(&cur, &[d("sda", Some(90), Some(30.0)), d("sdb", None, None)]));
+    // the same disks a refresh later (30 s): kept, also when the answer took a while
+    assert!(only_ages_grew(&cur, &cur, 0));
+    assert!(only_ages_grew(&cur, &[d("sda", Some(90), Some(30.0)), d("sdb", None, None)], 30));
+    assert!(only_ages_grew(&cur, &[d("sda", Some(80), Some(30.0)), d("sdb", None, None)], 30));
     // a new reading (the age went back), another value, a disk more or gone: set
-    assert!(!only_ages_grew(&cur, &[d("sda", Some(5), Some(30.0)), d("sdb", None, None)]));
-    assert!(!only_ages_grew(&cur, &[d("sda", Some(90), Some(31.0)), d("sdb", None, None)]));
-    assert!(!only_ages_grew(&cur, &[d("sda", Some(90), Some(30.0)), d("sdb", Some(1), None)]));
-    assert!(!only_ages_grew(&cur, &cur[..1]));
+    assert!(!only_ages_grew(&cur, &[d("sda", Some(5), Some(30.0)), d("sdb", None, None)], 30));
+    assert!(!only_ages_grew(&cur, &[d("sda", Some(90), Some(31.0)), d("sdb", None, None)], 30));
+    assert!(!only_ages_grew(&cur, &[d("sda", Some(90), Some(30.0)), d("sdb", Some(1), None)], 30));
+    assert!(!only_ages_grew(&cur, &cur[..1], 0));
+    // half an hour on, a reading of ten minutes ago: older than the first one was, but new
+    assert!(!only_ages_grew(&cur, &[d("sda", Some(600), Some(30.0)), d("sdb", None, None)], 1800));
+    assert!(only_ages_grew(&cur, &[d("sda", Some(1860), Some(30.0)), d("sdb", None, None)], 1800));
 }
 
 // ------------------------------------------------------------------ shared pieces

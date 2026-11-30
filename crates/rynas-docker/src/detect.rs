@@ -268,6 +268,8 @@ const STAMPED: &[&str] = &[
     "/usr/lib/docker/cli-plugins",
     "/usr/local/libexec/docker/cli-plugins",
     "/usr/local/lib/docker/cli-plugins",
+    // the CLI looks in its user's folder first: root's, as rynasd runs it without HOME
+    "/root/.docker/cli-plugins",
     crate::install::SOURCES,
     crate::install::PREFERENCES,
     "/etc/passwd",

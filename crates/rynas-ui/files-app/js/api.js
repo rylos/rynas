@@ -32,6 +32,9 @@ export function tokenChanged(renewed = false) {
   sessionBack();
 }
 
+/** Whether the session is known to be gone: a 401 that no working request or new token followed yet. */
+export const authLost = () => unauthSent;
+
 /** The session is gone: tells the shell (login screen) and the page, once until it comes back. */
 export function notifyUnauth() {
   if (unauthSent) return;

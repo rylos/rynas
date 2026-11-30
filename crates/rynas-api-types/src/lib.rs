@@ -584,6 +584,7 @@ pub mod error_codes {
         NOTHING_PENDING,
         APPLY_GROUP_SPLIT,
         CONFLICT,
+        SELF_LOCKOUT,
         BUSY,
         TASK_FINISHED,
         BACKEND_UNAVAILABLE,

@@ -47,10 +47,13 @@ fn mounted_text(n: usize) -> String {
     i18n::tn("rm.mounted", n as u64, &[])
 }
 
-fn remove_hint(m: RemoveMethod) -> &'static str {
-    match m {
+fn remove_hint(d: &RemovableDrive) -> &'static str {
+    match d.remove_method {
         RemoveMethod::PowerOff => "rm.hint.power_off",
         RemoveMethod::Eject => "rm.hint.eject",
+        // a USB disk whose USB device also carries a disk that is not listed (a RAID member
+        // in the same dock): only this disk is stopped, the port stays powered
+        RemoveMethod::Release if d.bus == DriveBus::Usb => "rm.hint.release_usb",
         RemoveMethod::Release => "rm.hint.release",
     }
 }
@@ -375,7 +378,7 @@ fn drive_card(drives: Memo<Vec<RemovableDrive>>, name: String, p: Panel) -> AnyV
                 </div>
                 <button
                     class="btn ghost sm usb-remove"
-                    title=move || t(remove_hint(get().remove_method))
+                    title=move || t(remove_hint(&get()))
                     disabled=move || pending().is_some()
                     on:click=remove
                 >

@@ -4171,6 +4171,12 @@ impl PcBackup {
                     }
                 });
             }
+            // a snapshot that could not go (busy, mounted elsewhere) is tried again within the
+            // hour: its plan says nothing of it, and a btrbk folder may get no receive to retry
+            if failed.is_some() {
+                let retry = now.saturating_add(HOUR_MS);
+                next_due = Some(next_due.map_or(retry, |d| d.min(retry)));
+            }
             failed.map_or(Ok(()), Err)
         })();
         run.error = result.err();

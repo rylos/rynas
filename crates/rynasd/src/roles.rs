@@ -28,6 +28,10 @@ use crate::ops::{Error, Res};
 /// at every use (a `stat`), so a change made on this box (the Users page, `gpasswd`) counts
 /// at once; this only bounds how stale a directory's answer (LDAP, sssd, winbind) can get.
 const GROUPS_TTL: Duration = Duration::from_secs(60);
+/// How long a user NSS did not find stays "not found": enough for the handler of the request
+/// that asked first ([`AdminPolicy::warm`]), and short, because a directory that failed for a
+/// moment answers the same and must not keep an administrator out for [`GROUPS_TTL`].
+const MISS_TTL: Duration = Duration::from_secs(5);
 /// Users remembered at most: past it the cache starts again. Only the names rynas-web
 /// forwards land here, so a real NAS never gets near it.
 const CACHE_MAX: usize = 1024;
@@ -85,8 +89,9 @@ impl AdminPolicy {
         self
     }
 
-    /// The kept answer for `user` while it is valid (`Some(None)`: no such user). A change of
-    /// the account files since the answers were taken drops them all.
+    /// The kept answer for `user` while it is valid (`Some(None)`: no such user, kept only for
+    /// [`MISS_TTL`]). A change of the account files since the answers were taken drops them
+    /// all.
     fn cached(&self, user: &str, stamp: &FilesStamp) -> Option<Option<Vec<String>>> {
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.stamp.as_ref() != Some(stamp) {
@@ -94,11 +99,15 @@ impl AdminPolicy {
             c.stamp = Some(*stamp);
             return None;
         }
-        c.users.get(user).filter(|(at, _)| at.elapsed() < self.ttl).map(|(_, g)| g.clone())
+        c.users
+            .get(user)
+            .filter(|(at, g)| at.elapsed() < if g.is_some() { self.ttl } else { MISS_TTL.min(self.ttl) })
+            .map(|(_, g)| g.clone())
     }
 
-    /// Asks NSS for the groups of `user` and keeps the answer. `stamp` is taken before
-    /// asking: an answer that crossed a change of the files is not kept.
+    /// Asks NSS for the groups of `user` and keeps the answer (a user it did not find only for
+    /// [`MISS_TTL`]). `stamp` is taken before asking: an answer that crossed a change of the
+    /// files is not kept.
     fn refresh(&self, user: &str, stamp: FilesStamp) -> Option<Vec<String>> {
         let groups = (self.lookup)(user);
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());

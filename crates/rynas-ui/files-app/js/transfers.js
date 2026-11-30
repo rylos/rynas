@@ -69,9 +69,9 @@ const OWN_MSG = new Set(["", "internal", "invalid_value"]);
 function codeText(code, msg, path) {
   if (code === "into_itself" && path) return t("files.transfers.folder_into_itself", { path });
   // A NAS older than the codes `verify_failed` and `into_itself` gives these reasons only in
-  // its message, under a general code (`internal`; `invalid_value`, the folder in the text):
-  // matched here for its jobs only.
-  if (code === "internal" && msg === "verification failed: the copy differs from the original") {
+  // its message, under a general code (`internal`, or none in records older than the codes;
+  // `invalid_value`, the folder in the text): matched here for its jobs only.
+  if ((!code || code === "internal") && msg === "verification failed: the copy differs from the original") {
     return t("files.transfers.copy_verification_failed");
   }
   const folder = code === "invalid_value" && msg?.match(/^“(.+)” cannot be copied or moved into itself$/s);

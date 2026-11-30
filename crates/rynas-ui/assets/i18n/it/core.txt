@@ -4127,6 +4127,7 @@ rm.remove	Rimuovi in sicurezza
 rm.hint.power_off	Smonta tutto, blocca i volumi cifrati e spegne l'unità
 rm.hint.eject	Smonta tutto, blocca i volumi cifrati ed espelle il supporto
 rm.hint.release	Smonta tutto e blocca i volumi cifrati: poi la scheda si può estrarre
+rm.hint.release_usb	Smonta tutto, blocca i volumi cifrati e ferma il disco; la porta USB resta accesa per un altro disco collegato
 rm.bus.sd	Scheda SD
 rm.bus.optical	Unità ottica
 rm.bus.other	Unità rimovibile

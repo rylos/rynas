@@ -706,7 +706,7 @@ fn priority_form(d: &ProcessDetail, pid: u32, start_ms: u64, reload: impl Fn() +
     let apply = move |_| {
         busy.set(true);
         error.set(None);
-        let (nice, io_class) = priority_change(&level0, &level.get_untracked(), io0, &io.get_untracked());
+        let (nice, io_class) = priority_change(&nice0, &level0, &level.get_untracked(), io0, &io.get_untracked());
         spawn_local(async move {
             let body = PriorityRequest { start_ms, nice, io_class, io_level: 4 };
             match api::post_empty(&format!("{URL}/{pid}/priority"), Some(&body)).await {
@@ -737,10 +737,13 @@ fn priority_form(d: &ProcessDetail, pid: u32, start_ms: u64, reload: impl Fn() +
 }
 
 /// What Apply sends: only the selects the admin changed, `None` for the rest, so a custom
-/// nice (shown as Normal) or a best-effort level other than 4 (shown as normal) is left as it is.
-fn priority_change(level0: &str, level: &str, io0: &str, io: &str) -> (Option<i32>, Option<IoClass>) {
-    let nice = (level != level0).then(|| level.parse::<i32>().ok()).flatten();
+/// nice (shown as Normal) or a best-effort level other than 4 (shown as normal) is left as it is
+/// when only the other select changes. Apply with neither changed sets what the form shows: a
+/// custom nice `nice0` goes back to Normal (`level0`), which no change of the select can ask
+/// for, as it shows Normal already.
+fn priority_change(nice0: &str, level0: &str, level: &str, io0: &str, io: &str) -> (Option<i32>, Option<IoClass>) {
     let io_class = (io != io0).then(|| if io == "idle" { IoClass::Idle } else { IoClass::BestEffort });
+    let nice = (level != level0 || (io_class.is_none() && level != nice0)).then(|| level.parse::<i32>().ok()).flatten();
     (nice, io_class)
 }
 
@@ -750,10 +753,12 @@ mod tests {
 
     #[test]
     fn priority_sends_only_changes() {
-        assert_eq!(priority_change("0", "0", "best_effort", "idle"), (None, Some(IoClass::Idle)), "a custom nice shown as Normal stays");
-        assert_eq!(priority_change("0", "10", "best_effort", "best_effort"), (Some(10), None), "the I/O class and level stay");
-        assert_eq!(priority_change("10", "10", "idle", "best_effort"), (None, Some(IoClass::BestEffort)));
-        assert_eq!(priority_change("-5", "-5", "idle", "idle"), (None, None));
+        assert_eq!(priority_change("5", "0", "0", "best_effort", "idle"), (None, Some(IoClass::Idle)), "a custom nice shown as Normal stays");
+        assert_eq!(priority_change("0", "0", "10", "best_effort", "best_effort"), (Some(10), None), "the I/O class and level stay");
+        assert_eq!(priority_change("10", "10", "10", "idle", "best_effort"), (None, Some(IoClass::BestEffort)));
+        assert_eq!(priority_change("-5", "-5", "-5", "idle", "idle"), (None, None));
+        // Apply alone on a custom nice: Normal, as the form shows it
+        assert_eq!(priority_change("5", "0", "0", "best_effort", "best_effort"), (Some(0), None));
     }
 
     fn p(pid: u32, ppid: u32, group: u32, cpu: f32, mem: u64, name: &str) -> ProcessInfo {

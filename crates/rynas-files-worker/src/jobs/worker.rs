@@ -1599,13 +1599,15 @@ impl Engine {
             },
         };
         let mut cmd = tool_command(tool, input.as_ref().map_or(archive.as_path(), |i| i.name()), &work.tmp, list.as_deref(), password.is_empty());
-        if let Some(input) = input {
-            input.give(&mut cmd);
-        }
         // the tool writes below its folder only, whatever links the archive holds
         let rules = super::landlock::writes_below(&work.tmp);
         if let Some(rules) = &rules {
             rules.apply(&mut cmd);
+        }
+        // after the ruleset (the steps between fork and exec run in this order): the archive
+        // put on descriptor 3 can never take the place of the ruleset's descriptor
+        if let Some(input) = input {
+            input.give(&mut cmd);
         }
         let (code, out) = match self.run_tool(cmd, tool, &archive, size, &password) {
             Ok(Ok(done)) => done,
