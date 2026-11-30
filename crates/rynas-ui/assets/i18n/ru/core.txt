@@ -373,6 +373,11 @@ nev.ups.on_battery.body	Пропало сетевое питание. Систе
 nev.ups.on_battery.body_2	Пропало сетевое питание. Система выключится при низком заряде батареи.
 nev.ups.power_back.title	ИБП снова работает от сети
 nev.ups.power_back.body	Сетевое питание восстановлено.
+nev.ups.unreachable.title	ИБП недоступен
+nev.ups.unreachable.body	Нет связи с {ups} не менее {minutes} мин.
+nev.ups.reachable.title	ИБП снова доступен
+nev.ups.reachable.body	Связь с {ups} восстановлена.
+nev.ups.removed.title	ИБП удалён из конфигурации
 nev.ups.upsmon_failed.title	ИБП: upsmon не принял запрос на выключение
 nev.ups.upsmon_failed.body	upsmon -c fsd: {error}. rynas выключает систему самостоятельно.
 nev.ups.shutdown.title	Выключение по сигналу ИБП: {reason}

@@ -210,20 +210,27 @@ fn valid_fields(raw: impl IntoIterator<Item = (String, String)>) -> BTreeMap<Str
     out
 }
 
-/// synohwd notifications that are conditions of `rynas_notify::checks::HardwareWatch`: by event
-/// code (`fan_failure`, `fans_ok`), or by title for senders without codes. synohwd sends
-/// with source `hw` (older builds: `synohwd`).
-pub fn synohwd_condition(
+/// synodeb notifications that are conditions rynas already tracks, with the severity they fire
+/// at:
+/// - synohwd's fan alarms, of `rynas_notify::checks::HardwareWatch`: by event code
+///   (`fan_failure`, `fans_ok`), or by title for senders without codes. synohwd sends with
+///   source `hw` (older builds: `synohwd`).
+/// - upsmon's `ups_unreachable` (source `ups`), of rynasd's UPS link watch
+///   (`ups:unreachable`), which closes it when the UPS answers again: synodeb sends no
+///   counterpart.
+pub fn synodeb_condition(
     source: &str,
     event: &str,
     title: &str,
-) -> Option<(&'static str, EventState)> {
-    if source != "hw" && source != "synohwd" {
-        return None;
-    }
-    match (event, title.trim()) {
-        ("fan_failure", _) | ("", "fan failure") => Some(("hardware:fan_fail", EventState::Firing)),
-        ("fans_ok", _) | ("", "fans ok again") => Some(("hardware:fan_fail", EventState::Resolved)),
+) -> Option<(&'static str, EventState, Sev)> {
+    match (source, event, title.trim()) {
+        ("hw" | "synohwd", "fan_failure", _) | ("hw" | "synohwd", "", "fan failure") => {
+            Some(("hardware:fan_fail", EventState::Firing, Sev::Critical))
+        }
+        ("hw" | "synohwd", "fans_ok", _) | ("hw" | "synohwd", "", "fans ok again") => {
+            Some(("hardware:fan_fail", EventState::Resolved, Sev::Info))
+        }
+        ("ups", "ups_unreachable", _) => Some(("ups:unreachable", EventState::Firing, Sev::Warning)),
         _ => None,
     }
 }
@@ -272,18 +279,11 @@ pub fn parse_forward(content_type: Option<&str>, body: &[u8]) -> Result<(NewEven
     let src = source_word(&f.source);
     let digest = Sha256::digest(format!("{}\n{}", f.title, f.message).as_bytes());
     let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    // synohwd's fan alarms are the conditions rynas's hardware watch already tracks: same key,
-    // so the engine counts them as one (no duplicate notification)
+    // synohwd's fan alarms and upsmon's lost UPS are conditions rynas already tracks: same
+    // key, so the engine counts them as one (no duplicate notification)
     let event = f.event().to_string();
-    let (key, state, sev) = match synohwd_condition(&src, &event, &f.title) {
-        Some((key, state)) => (
-            key.to_string(),
-            state,
-            match state {
-                EventState::Resolved => Sev::Info,
-                _ => Sev::Critical,
-            },
-        ),
+    let (key, state, sev) = match synodeb_condition(&src, &event, &f.title) {
+        Some((key, state, sev)) => (key.to_string(), state, sev),
         None => (
             format!("synodeb:{src}:{hash}"),
             EventState::Oneshot,
@@ -504,7 +504,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(e.state, EventState::Oneshot);
-        assert_eq!(synohwd_condition("smartd", "", "fan failure"), None);
+        assert_eq!(synodeb_condition("smartd", "", "fan failure"), None);
         // current synohwd: source hw, matched by event code whatever the title
         let (e, _) = parse_forward(
             Some("application/x-www-form-urlencoded"),
@@ -528,6 +528,28 @@ mod tests {
         .unwrap();
         assert_eq!(e.key.as_deref(), Some("hardware:fan_fail"));
         assert_eq!(e.code, "");
+    }
+
+    #[test]
+    fn upsmon_unreachable_is_the_ups_link_condition() {
+        let (e, _) = parse_forward(
+            Some("application/x-www-form-urlencoded"),
+            b"title=UPS+unreachable&message=No+communication&priority=high&source=ups\
+              &event=ups_unreachable&field.ups=ups%40localhost&field.minutes=5",
+        )
+        .unwrap();
+        assert_eq!(e.key.as_deref(), Some("ups:unreachable"));
+        assert_eq!((e.state, e.severity), (EventState::Firing, Sev::Warning));
+        assert_eq!(e.category, Cat::Ups);
+        assert_eq!(e.code, "synodeb.ups_unreachable");
+        // the other UPS notices stay oneshot facts
+        let (e, _) = parse_forward(
+            Some("application/x-www-form-urlencoded"),
+            b"title=UPS+on+battery&priority=high&source=ups&event=ups_on_battery",
+        )
+        .unwrap();
+        assert_eq!(e.state, EventState::Oneshot);
+        assert_eq!(synodeb_condition("smart", "ups_unreachable", ""), None);
     }
 
     #[test]

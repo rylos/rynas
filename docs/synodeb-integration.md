@@ -173,7 +173,10 @@ its line breaks (two lines in the bell, the whole text in the detail drawer). Ch
 target language is Italian get the same translated title and body; English targets get the text
 as sent. synohwd's `fan_failure` / `fans_ok` (source `hw`) are the condition
 `hardware:fan_fail` of rynas' hardware watch (matched by event code, by title for senders without
-codes), so the two sources make one notification.
+codes), so the two sources make one notification. upsmon's `ups_unreachable` (source `ups`) is likewise the condition
+`ups:unreachable` of rynasd's UPS link watch, which opens it after 5 minutes without a reading
+of a UPS it knew and closes it ("UPS reachable again") at the next reading: synodeb sends no
+counterpart, and the notice no longer stays open after the UPS is back.
 
 **Event codes sent by synodeb** (synodeb commit 810cccd; translations in
 `crates/rynas-ui/src/i18n.rs`, `nev.synodeb.*`):

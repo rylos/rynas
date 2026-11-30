@@ -353,6 +353,11 @@ nev.ups.on_battery.body	Manca la corrente. Il sistema si spegne dopo {minutes} m
 nev.ups.on_battery.body_2	Manca la corrente. Il sistema si spegne quando la batteria si scarica.
 nev.ups.power_back.title	UPS di nuovo sulla corrente
 nev.ups.power_back.body	La corrente è tornata.
+nev.ups.unreachable.title	UPS non raggiungibile
+nev.ups.unreachable.body	Nessuna comunicazione con {ups} da almeno {minutes} minuti.
+nev.ups.reachable.title	UPS di nuovo raggiungibile
+nev.ups.reachable.body	La comunicazione con {ups} è tornata.
+nev.ups.removed.title	UPS tolto dalla configurazione
 nev.ups.upsmon_failed.title	UPS: upsmon non ha accettato la richiesta di spegnimento
 nev.ups.upsmon_failed.body	upsmon -c fsd: {error}. rynas spegne il sistema da solo.
 nev.ups.shutdown.title	Spegnimento per l'UPS: {reason}

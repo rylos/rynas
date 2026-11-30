@@ -51,7 +51,7 @@ use rynas_config::files::{self, FileKind};
 use rynas_module::UpsLayer;
 use rynas_config::{Applier, ApplyCtx, Invalid, ManagedFile};
 use rynas_notify::Notifier;
-use rynas_notify::event::{code, field, oneshot};
+use rynas_notify::event::{code, field, firing, oneshot, resolved};
 use rynas_tasks::{Cmd, TaskCtx};
 use serde_json::Value;
 
@@ -955,6 +955,99 @@ pub fn still_on_battery(s: &UpsStatus) -> bool {
     s.link != UpsLink::Connected || s.on_battery() || s.critical()
 }
 
+/// How long a UPS upsd knew may give no reading before "UPS unreachable" opens: as long as
+/// upsmon's own notice waits, longer than a USB re-plug or a driver restart.
+const UNREACHABLE_AFTER: Duration = Duration::from_secs(300);
+
+/// The notification key of a lost UPS link, also the one synodeb's `ups_unreachable` forward
+/// fires (`rynas_hw_synology::notify::synodeb_condition`): one condition for both.
+pub const UNREACHABLE_KEY: &str = "ups:unreachable";
+
+/// What the link watcher reports.
+#[derive(Debug, PartialEq)]
+pub enum LinkAction {
+    /// No reading of `ups` for [`UNREACHABLE_AFTER`].
+    Lost { ups: String, minutes: u64 },
+    /// `ups` answers (again, or for the first time in this run).
+    Back { ups: String },
+    /// upsd answers without any UPS: nothing left to reach.
+    Gone,
+}
+
+/// The link to the UPS between readings: a condition that opens after [`UNREACHABLE_AFTER`]
+/// without a reading and closes by itself at the next one.
+#[derive(Debug, Default)]
+pub struct LinkWatch {
+    /// The UPS upsd last answered for; none yet in this run means no alarm (a NAS without UPS,
+    /// or NUT still starting: synodeb's notice covers a UPS lost before rynasd started).
+    ups: Option<String>,
+    down_since: Option<tokio::time::Instant>,
+    lost: bool,
+    /// A UPS answered at least once in this run.
+    seen: bool,
+}
+
+impl LinkWatch {
+    pub fn step(&mut self, s: &UpsStatus, now: tokio::time::Instant) -> Option<LinkAction> {
+        match s.link {
+            UpsLink::Connected => {
+                let ups = s.name.clone().unwrap_or_else(|| "ups".into());
+                self.ups = Some(ups.clone());
+                self.lost = false;
+                let was_down = self.down_since.take().is_some();
+                // the first answer also closes a condition left open before a restart, or one
+                // synodeb opened: a "resolved" for a condition that is not firing is ignored
+                let first = !std::mem::replace(&mut self.seen, true);
+                (first || was_down).then_some(LinkAction::Back { ups })
+            }
+            UpsLink::NotConfigured => {
+                self.ups = None;
+                self.down_since = None;
+                std::mem::take(&mut self.lost).then_some(LinkAction::Gone)
+            }
+            UpsLink::Unreachable => {
+                let ups = self.ups.clone()?;
+                let since = *self.down_since.get_or_insert(now);
+                if self.lost || now.duration_since(since) < UNREACHABLE_AFTER {
+                    return None;
+                }
+                self.lost = true;
+                Some(LinkAction::Lost {
+                    ups,
+                    minutes: UNREACHABLE_AFTER.as_secs() / 60,
+                })
+            }
+        }
+    }
+}
+
+/// The notification of a [`LinkAction`].
+fn link_notice(u: &Ups, a: LinkAction) {
+    let ev = match a {
+        LinkAction::Lost { ups, minutes } => {
+            let mut e = firing(
+                NotifyCategory::Ups,
+                NotifySeverity::Warning,
+                "ups",
+                UNREACHABLE_KEY,
+                "UPS unreachable",
+            );
+            e.body = format!("No communication with {ups} for at least {minutes} minutes.");
+            field(field(code(e, "ups.unreachable"), "ups", ups), "minutes", minutes)
+        }
+        LinkAction::Back { ups } => {
+            let mut e = resolved(NotifyCategory::Ups, "ups", UNREACHABLE_KEY, "UPS reachable again");
+            e.body = format!("Communication with {ups} is back.");
+            field(code(e, "ups.reachable"), "ups", ups)
+        }
+        LinkAction::Gone => code(
+            resolved(NotifyCategory::Ups, "ups", UNREACHABLE_KEY, "UPS removed from the configuration"),
+            "ups.removed",
+        ),
+    };
+    u.notifier.emit(ev);
+}
+
 /// A UPS event with its code (`nev.<code>.*` in the UI) and fields.
 fn notify(u: &Ups, sev: NotifySeverity, key: &str, title: String, body: String, c: &str, fields: &[(&str, String)]) {
     let mut ev = oneshot(NotifyCategory::Ups, sev, "ups", key.to_string(), title);
@@ -1007,8 +1100,12 @@ async fn shutdown(u: &Ups) {
 /// rynasd; one upsd conversation every 5 s (30 s while no UPS answers).
 pub async fn watch(u: Arc<Ups>) {
     let mut w = Watch::default();
+    let mut lw = LinkWatch::default();
     loop {
         let s = rynas_nut::read(&u.upsd).await;
+        if let Some(a) = lw.step(&s, tokio::time::Instant::now()) {
+            link_notice(&u, a);
+        }
         let policy = if s.on_battery() || s.critical() {
             let u2 = u.clone();
             tokio::task::spawn_blocking(move || u2.policy())
@@ -1295,6 +1392,45 @@ mod tests {
                 shutdown: true
             }]
         );
+    }
+
+    #[test]
+    fn link_watcher() {
+        let t0 = tokio::time::Instant::now();
+        let min = Duration::from_secs(60);
+        let down = UpsStatus::default();
+        let none = UpsStatus {
+            link: UpsLink::NotConfigured,
+            ..Default::default()
+        };
+        let back = || Some(LinkAction::Back { ups: "ups".into() });
+        let mut w = LinkWatch::default();
+        // no UPS answered yet in this run: no alarm, however long
+        assert_eq!(w.step(&down, t0), None);
+        assert_eq!(w.step(&down, t0 + 60 * min), None);
+        // the first answer closes whatever was left open
+        assert_eq!(w.step(&reading(&["OL"]), t0 + 61 * min), back());
+        assert_eq!(w.step(&reading(&["OL"]), t0 + 62 * min), None);
+        // a short gap (USB re-plug) opens nothing; its "resolved" is ignored by the engine
+        assert_eq!(w.step(&down, t0 + 63 * min), None);
+        assert_eq!(w.step(&reading(&["OL"]), t0 + 64 * min), back());
+        // five minutes without a reading open the condition, once
+        assert_eq!(w.step(&down, t0 + 70 * min), None);
+        assert_eq!(w.step(&down, t0 + 74 * min), None);
+        assert_eq!(
+            w.step(&down, t0 + 75 * min),
+            Some(LinkAction::Lost {
+                ups: "ups".into(),
+                minutes: 5
+            })
+        );
+        assert_eq!(w.step(&down, t0 + 90 * min), None);
+        assert_eq!(w.step(&reading(&["OL"]), t0 + 91 * min), back());
+        // lost, then removed from the configuration: the condition closes
+        assert_eq!(w.step(&down, t0 + 92 * min), None);
+        assert!(matches!(w.step(&down, t0 + 97 * min), Some(LinkAction::Lost { .. })));
+        assert_eq!(w.step(&none, t0 + 98 * min), Some(LinkAction::Gone));
+        assert_eq!(w.step(&down, t0 + 200 * min), None);
     }
 
     #[test]

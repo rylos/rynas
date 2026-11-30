@@ -412,6 +412,11 @@ nev.ups.on_battery.body	市电已中断。电池供电达到 {minutes} 分钟后
 nev.ups.on_battery.body_2	市电已中断。电池达到低电量阈值时，系统将关机。
 nev.ups.power_back.title	UPS 已恢复市电供电
 nev.ups.power_back.body	市电供电已恢复。
+nev.ups.unreachable.title	无法连接 UPS
+nev.ups.unreachable.body	已至少 {minutes} 分钟无法与 {ups} 通信。
+nev.ups.reachable.title	UPS 已恢复连接
+nev.ups.reachable.body	与 {ups} 的通信已恢复。
+nev.ups.removed.title	UPS 已从配置中移除
 nev.ups.upsmon_failed.title	UPS 的 upsmon 未接受关机请求
 nev.ups.upsmon_failed.body	upsmon -c fsd 执行失败（{error}）。rynas 将直接关闭系统。
 nev.ups.shutdown.title	UPS 触发关机（{reason}）
