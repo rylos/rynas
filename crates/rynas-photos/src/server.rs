@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use rusqlite::Connection;
-use rynas_api_types::photos::internal::INTERNAL_SYNC;
+use rynas_api_types::photos::internal::{Changed, INTERNAL_CHANGED, INTERNAL_SYNC};
 use rynas_api_types::photos::{LibraryList, PLUGIN_ID, PhotosStatus};
 use rynas_api_types::{ApiError, error_codes};
 use tokio::net::{UnixListener, UnixStream};
@@ -219,6 +219,13 @@ async fn sync(State(ctx): State<Ctx>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
+/// `POST internal/changed` (rynasd, root): folders of libraries changed. They are recorded
+/// and walked in the background.
+async fn changed(State(ctx): State<Ctx>, Json(body): Json<Changed>) -> StatusCode {
+    ctx.work.changed(body);
+    StatusCode::ACCEPTED
+}
+
 /// Whether the connection's peer may use the internal routes: root only.
 fn root_peer(peer: Option<&ConnectInfo<Peer>>) -> bool {
     peer.is_some_and(|p| p.0.uid == 0)
@@ -236,7 +243,10 @@ async fn root_only(req: Request, next: Next) -> Response {
 
 pub fn router(ctx: Ctx) -> Router {
     let base = format!("/v1/plugins/{PLUGIN_ID}");
-    let internal = Router::new().route(INTERNAL_SYNC, post(sync)).route_layer(middleware::from_fn(root_only));
+    let internal = Router::new()
+        .route(INTERNAL_SYNC, post(sync))
+        .route(INTERNAL_CHANGED, post(changed))
+        .route_layer(middleware::from_fn(root_only));
     Router::new()
         .route(&format!("{base}/status"), get(status))
         .route(&format!("{base}/libraries"), get(libraries))
@@ -371,6 +381,13 @@ mod tests {
         let (s, v) = call(&sock, "POST", INTERNAL_SYNC, None).await;
         if nix::unistd::getuid().is_root() {
             assert_eq!(s, StatusCode::ACCEPTED);
+        } else {
+            assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(error_codes::FORBIDDEN)));
+        }
+        // refused before its body is even read
+        let (s, v) = call(&sock, "POST", INTERNAL_CHANGED, None).await;
+        if nix::unistd::getuid().is_root() {
+            assert_ne!(s, StatusCode::FORBIDDEN);
         } else {
             assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(error_codes::FORBIDDEN)));
         }

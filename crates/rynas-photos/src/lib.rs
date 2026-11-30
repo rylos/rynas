@@ -8,6 +8,7 @@
 pub mod activation;
 pub mod child;
 pub mod db;
+pub mod dirty;
 pub mod fsafe;
 pub mod heif;
 pub mod meta;
