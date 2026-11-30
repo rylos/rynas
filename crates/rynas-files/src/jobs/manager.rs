@@ -582,6 +582,13 @@ impl Manager {
         self.inner.jobs.lock().unwrap().iter().any(|j| j.owner == user && !j.view.state.finished())
     }
 
+    /// Whether a job that is not finished, whoever's, or the clean-up of one a restart cut
+    /// short, goes through the connection `id` (a phone's broker serves every user allowed to
+    /// use it: rynasd's Disconnect asks this, not [`Manager::busy`]).
+    pub fn uses_conn(&self, id: &str) -> bool {
+        self.inner.jobs.lock().unwrap().iter().any(|j| (j.cleaning || !j.view.state.finished()) && j.spec.remotes.iter().any(|c| c.id == id))
+    }
+
     /// The rynas task of a job was cancelled (task panel): the job is cancelled too.
     pub fn cancel_task(&self, task_id: &str) {
         let found = {

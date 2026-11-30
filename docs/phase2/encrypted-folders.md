@@ -102,7 +102,9 @@ unlocking an encrypted shared folder" (docs.qnap.com); TrueNAS SCALE "Encrypting
   `in_use` (not mounted for rynas any more but the gocryptfs unit still runs: a container or
   service holds its own copy of the mount and reads the plaintext; never shown as locked),
   `missing` (no `gocryptfs.conf`). Nothing about the state is stored: it is read from the
-  system (mountinfo and `systemctl is-active` of the unit).
+  system (mountinfo, and whether systemd's `/run/systemd/units/invocation:<unit>.service` link
+  exists, which it keeps only while the unit runs: no `systemctl` process per look, and no
+  "Failed to open /run/systemd/transient/…" in the journal for a collected transient unit).
 - **Key check**: SHA-256 over a label and the master key, in
   `<cipher>/gocryptfs.longname.rynas-key-check.name` (0600) so snapshots, replicas and backups
   carry it. The name has the form of a gocryptfs long-name side file: gocryptfs skips such
@@ -181,11 +183,17 @@ systemd-run --unit=rynas-crypt-<place>-<name> --service-type=forking --quiet
   automatically and waits for the answer (never asks Docker, never fails the unit: `Before=`
   without `Requires=` only orders).
 - **Services follow the state without a configuration apply**: the share's Samba section
-  carries `root preexec = /usr/bin/mountpoint -q <path>` with `root preexec close = yes`
+  carries `root preexec = /usr/bin/mountpoint -q '<path>'` (single-quoted, a `'` written
+  `'\''`, so the shell never expands anything in a folder name) with `root preexec close = yes`
   (connections are refused while locked), the NFS export carries `mp` (exported only while
   mounted) and rynas runs `exportfs -ra` after each lock and unlock. The ACL matrix of a
   locked folder is skipped during an apply (logged) and written right after the next unlock;
   state drift ignores it while locked.
+- **Only rynas's own folders count**: a ciphertext counts as an encrypted folder only when
+  `.rynas-crypt`, the ciphertext directory and its `gocryptfs.conf` are root's and writable by
+  root only (none a symbolic link); a gocryptfs mount counts only when root mounted it
+  (`user_id=0`). Creating a folder refuses an existing `.rynas-crypt` that is not root's
+  (writable by root only), so a user who can write the place cannot plant one.
 
 ### 2.2 Recovery key
 

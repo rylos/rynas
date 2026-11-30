@@ -2,7 +2,8 @@
 //! `syno:orange:diskN`, drivers leds-synology-lp3943 / leds-atmega1608), not microcontroller
 //! commands. synohwd's LED loop rewrites a bay only when the state it wants changes, so rynas
 //! can borrow the LEDs of a bay: green off, orange blinking (kernel `timer` trigger, else a
-//! software blink), then restore exactly the triggers and brightness it found.
+//! software blink), then restore exactly the triggers and brightness it found, also when rynasd
+//! stops in the middle of a blink ([`Identifier::restore_all`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -72,11 +73,21 @@ fn restore(led: &Path, s: &Saved) {
     }
 }
 
-/// Blinking bays and their deadlines (at most one entry per bay: M1).
+/// A blinking bay: its deadline and the LED states it gives back.
+struct Active {
+    deadline: Instant,
+    green: Option<Saved>,
+    orange: Option<Saved>,
+}
+
+/// Blinking bays, their deadlines and what their LEDs showed before (at most one entry per
+/// bay: M1). The saved states live here, not in the blink thread, so that whoever ends a blink
+/// (its thread, a failed start, rynasd stopping: [`Identifier::restore_all`]) can give the
+/// LEDs back: synohwd would not, it rewrites a bay only when its own state for it changes.
 #[derive(Clone, Default)]
 pub struct Identifier {
     root: PathBuf,
-    active: Arc<Mutex<HashMap<u32, Instant>>>,
+    active: Arc<Mutex<HashMap<u32, Active>>>,
 }
 
 impl Identifier {
@@ -106,22 +117,26 @@ impl Identifier {
             return Err(ControlError::NotFound(format!("bay {bay} has no LED")));
         }
         let deadline = Instant::now() + duration;
-        {
-            let mut a = self.active.lock().unwrap();
-            if let Some(d) = a.get_mut(&bay) {
-                *d = deadline;
-                return Ok(());
-            }
-            a.insert(bay, deadline);
+        // the LEDs change under the lock: restore_all never runs between the save and the
+        // change, which would leave a bay blinking after it
+        let mut a = self.active.lock().unwrap();
+        if let Some(e) = a.get_mut(&bay) {
+            e.deadline = deadline;
+            return Ok(());
         }
-        let saved_green = green.is_dir().then(|| save(&green));
-        let saved_orange = orange.is_dir().then(|| save(&orange));
+        a.insert(
+            bay,
+            Active {
+                deadline,
+                green: green.is_dir().then(|| save(&green)),
+                orange: orange.is_dir().then(|| save(&orange)),
+            },
+        );
         // the LED that blinks: orange if the bay has one
-        let blink = if orange.is_dir() { &orange } else { &green };
-        let other = (orange.is_dir() && green.is_dir()).then_some(&green);
-        if let Some(o) = other {
-            let _ = write(&o.join("trigger"), "none");
-            let _ = write(&o.join("brightness"), "0");
+        let blink = if orange.is_dir() { orange.clone() } else { green.clone() };
+        if orange.is_dir() && green.is_dir() {
+            let _ = write(&green.join("trigger"), "none");
+            let _ = write(&green.join("brightness"), "0");
         }
         let (_, triggers) = parse_trigger(&read(&blink.join("trigger")));
         let hw_timer = triggers.iter().any(|t| t == "timer");
@@ -133,46 +148,76 @@ impl Identifier {
             write(&blink.join("trigger"), "none")
                 .and_then(|_| write(&blink.join("brightness"), "255"))
         };
-        let me = self.clone();
-        let blink = blink.clone();
-        let finish = move || {
-            if let (Some(s), true) = (&saved_orange, orange.is_dir()) {
-                restore(&orange, s);
-            }
-            if let (Some(s), true) = (&saved_green, green.is_dir()) {
-                restore(&green, s);
-            }
-            me.active.lock().unwrap().remove(&bay);
-        };
         if let Err(e) = started {
-            finish();
+            self.give_back(&mut a, bay);
             return Err(ControlError::Failed(e));
         }
+        drop(a);
         let me = self.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("identify-bay{bay}"))
             .stack_size(64 << 10)
-            .spawn(move || {
-                let mut on = true;
-                loop {
-                    let due = me.active.lock().unwrap().get(&bay).copied();
-                    let Some(due) = due else { break };
-                    let now = Instant::now();
-                    if now >= due {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(BLINK_MS).min(due - now));
-                    if !hw_timer {
-                        on = !on;
-                        let _ = write(&blink.join("brightness"), if on { "255" } else { "0" });
-                    }
-                }
-                finish();
-            });
+            .spawn(move || me.blink_until_due(bay, &blink, hw_timer));
         spawned.map(|_| ()).map_err(|e| {
-            self.active.lock().unwrap().remove(&bay);
+            // the thread never ran: nothing else would put the LEDs back
+            self.give_back(&mut self.active.lock().unwrap(), bay);
             ControlError::Failed(format!("identify thread: {e}"))
         })
+    }
+
+    /// The blink thread: software blink when there is no `timer` trigger, the LEDs given back
+    /// at the deadline (which a second identify may move). It ends without touching anything
+    /// when the bay was already given back ([`Identifier::restore_all`]).
+    fn blink_until_due(&self, bay: u32, blink: &Path, hw_timer: bool) {
+        let mut on = true;
+        loop {
+            let due = {
+                let mut a = self.active.lock().unwrap();
+                let Some(due) = a.get(&bay).map(|e| e.deadline) else { return };
+                if Instant::now() >= due {
+                    self.give_back(&mut a, bay);
+                    return;
+                }
+                due
+            };
+            std::thread::sleep(Duration::from_millis(BLINK_MS).min(due.saturating_duration_since(Instant::now())));
+            if !hw_timer {
+                // under the lock and only while the bay is still ours: a toggle after
+                // restore_all would undo the brightness it put back
+                let a = self.active.lock().unwrap();
+                if !a.contains_key(&bay) {
+                    return;
+                }
+                on = !on;
+                let _ = write(&blink.join("brightness"), if on { "255" } else { "0" });
+            }
+        }
+    }
+
+    /// Takes `bay` out of the blinking ones and puts its LEDs back as they were found.
+    fn give_back(&self, active: &mut HashMap<u32, Active>, bay: u32) {
+        if let Some(e) = active.remove(&bay) {
+            self.restore_bay(bay, &e);
+        }
+    }
+
+    fn restore_bay(&self, bay: u32, e: &Active) {
+        let (green, orange) = (self.led("green", bay), self.led("orange", bay));
+        if let (Some(s), true) = (&e.orange, orange.is_dir()) {
+            restore(&orange, s);
+        }
+        if let (Some(s), true) = (&e.green, green.is_dir()) {
+            restore(&green, s);
+        }
+    }
+
+    /// Puts the LEDs of every blinking bay back at once (rynasd stopping, through
+    /// `Module::stop`): a blink thread that dies with the process restores nothing.
+    pub fn restore_all(&self) {
+        let mut a = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for (bay, e) in a.drain() {
+            self.restore_bay(bay, &e);
+        }
     }
 }
 
@@ -249,6 +294,41 @@ mod tests {
         assert_eq!(read(&g.join("brightness")), "64");
         assert_eq!(read(&o.join("brightness")), "0");
         assert_eq!(read(&o.join("trigger")), "none");
+    }
+
+    /// rynasd stopping in the middle of a blink: the LEDs come back at once, and the blink
+    /// thread, still running, never touches them again.
+    #[test]
+    fn restore_all_gives_the_leds_back_before_the_deadline() {
+        let d = tempfile::tempdir().unwrap();
+        let g = led(d.path(), "green", 1, "none [ata1] timer", "255");
+        let o = led(d.path(), "orange", 1, "[none]", "0");
+        let g2 = led(d.path(), "green", 2, "[none]", "64");
+        let o2 = led(d.path(), "orange", 2, "[none] timer", "0");
+        let id = Identifier::new(d.path());
+        id.identify(1, Duration::from_secs(30)).unwrap();
+        id.identify(2, Duration::from_secs(30)).unwrap();
+        assert_eq!(id.blinking(), vec![1, 2]);
+        assert_eq!(read(&o2.join("trigger")), "timer");
+        id.restore_all();
+        assert!(id.blinking().is_empty());
+        let check = || {
+            assert_eq!(read(&g.join("trigger")), "ata1");
+            assert_eq!(read(&g.join("brightness")), "255");
+            assert_eq!(read(&o.join("trigger")), "none");
+            assert_eq!(read(&o.join("brightness")), "0");
+            assert_eq!(read(&g2.join("brightness")), "64");
+            assert_eq!(read(&o2.join("trigger")), "none");
+            assert_eq!(read(&o2.join("brightness")), "0");
+        };
+        check();
+        // bay 1 blinked in software: its thread wakes up and finds the bay given back
+        std::thread::sleep(Duration::from_millis(3 * BLINK_MS));
+        check();
+        // and a new identify starts from the restored state
+        id.identify(1, Duration::from_millis(100)).unwrap();
+        wait_idle(&id);
+        check();
     }
 
     #[test]

@@ -310,7 +310,7 @@ async fn a_run_its_command_line_history_and_notification() {
     // only the enabled share that can be deduplicated, after `--`
     assert!(argv.ends_with("-- /vol1/docs"), "{argv}");
     assert!(started[0].properties.contains(&"KillSignal=SIGINT".to_string()));
-    assert!(started[0].properties.contains(&"ReadWritePaths=-/vol1/docs".to_string()));
+    assert!(started[0].properties.contains(&"ReadWritePaths=\"-/vol1/docs\"".to_string()));
     let h = history(&e).await;
     assert_eq!(h[0].outcome, DedupOutcome::Done);
     assert_eq!(h[0].reclaimed_bytes, 512 << 20);
@@ -566,4 +566,70 @@ async fn a_scheduled_run_without_the_engine_is_recorded_and_notified_once() {
     assert!(h[0].message.contains("not installed"));
     assert_eq!(codes(&e), ["dedup.failed"]);
     assert!(e.host.started().is_empty());
+}
+
+#[tokio::test]
+async fn a_scheduled_run_with_sleeping_disks_is_skipped_before_planning() {
+    let e = env();
+    shares(&e, false);
+    // only_if_awake is on
+    set_up(&e, &"1".repeat(168)).await;
+    e.host.set_asleep(true);
+    e.host.clear_looked_at();
+    let id = e.svc.start_scheduled("vol1", "root").await.unwrap();
+    assert_eq!(e.ops.tasks.wait(&id).await.unwrap().status, TaskStatus::Ok);
+    // no share folder was looked at: on a real machine that reads the disks
+    assert!(e.host.looked_at().is_empty(), "{:?}", e.host.looked_at());
+    assert!(e.host.started().is_empty());
+    let h = history(&e).await;
+    assert_eq!(h[0].outcome, DedupOutcome::Skipped);
+    assert_eq!(h[0].message, "the disks are in standby");
+    assert!(h[0].shares.contains(&"docs".to_string()) && !h[0].shares.contains(&"media".to_string()), "{:?}", h[0].shares);
+    // awake: the run plans only the shares of its own volume, vol2's disks are left alone
+    e.host.set_asleep(false);
+    e.host.clear_looked_at();
+    let id = e.svc.start_scheduled("vol1", "root").await.unwrap();
+    assert_eq!(e.ops.tasks.wait(&id).await.unwrap().status, TaskStatus::Ok);
+    assert_eq!(e.host.started().len(), 1);
+    let looked = e.host.looked_at();
+    assert!(looked.iter().any(|p| p == "/vol1/docs"), "{looked:?}");
+    assert!(!looked.iter().any(|p| p.starts_with("/vol2/")), "{looked:?}");
+}
+
+#[tokio::test]
+async fn a_run_cancelled_while_queued_does_not_stay_running() {
+    let e = env();
+    shares(&e, false);
+    set_up(&e, &"1".repeat(168)).await;
+    // other work holds every task slot: the run waits in the queue
+    let gate = rynas_tasks::CancellationToken::new();
+    let mut blockers = Vec::new();
+    for _ in 0..TaskConfig::default().max_concurrent {
+        let g = gate.clone();
+        blockers.push(e.ops.tasks.spawn("block", "admin", move |_| async move {
+            g.cancelled().await;
+            Ok(())
+        }).unwrap());
+    }
+    for _ in 0..50 {
+        if blockers.iter().all(|b| e.ops.tasks.get(b).is_some_and(|i| i.status == TaskStatus::Running)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = start(&e, "run", json!({"until_ms": in_an_hour()})).await;
+    assert_eq!(e.ops.tasks.get(&id).unwrap().status, TaskStatus::Queued);
+    assert!(overview(&e).await.jobs[0].running.is_some());
+    // cancelled from the task list: its job never runs, yet the run is gone
+    e.ops.tasks.cancel(&id).unwrap();
+    assert_eq!(e.ops.tasks.wait(&id).await.unwrap().status, TaskStatus::Cancelled);
+    assert!(overview(&e).await.jobs[0].running.is_none());
+    gate.cancel();
+    for b in blockers {
+        e.ops.tasks.wait(&b).await.unwrap();
+    }
+    // and the job can run again
+    let id = start(&e, "run", json!({"until_ms": in_an_hour()})).await;
+    assert_eq!(e.ops.tasks.wait(&id).await.unwrap().status, TaskStatus::Ok);
+    assert_eq!(e.host.started().len(), 1);
 }

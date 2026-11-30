@@ -40,11 +40,14 @@ pub fn Hardware() -> impl IntoView {
             tab.set(RM_TAB);
         }
     });
-    let syn = synology::present();
-    let qn = qnap::present();
-    // a selected tab that stops existing falls back to the overview
+    let syn_known = synology::present();
+    let qn_known = qnap::present();
+    let syn = Memo::new(move |_| syn_known.get() == Some(true));
+    let qn = Memo::new(move |_| qn_known.get() == Some(true));
+    // a selected tab whose module is known to be absent falls back to the overview; while
+    // presence is not known yet (a reload on the tab, the probe in flight) the tab is kept
     Effect::new(move || {
-        let gone = (!syn.get() && tab.get_untracked() == SYN_TAB) || (!qn.get() && tab.get_untracked() == QNAP_TAB);
+        let gone = (syn_known.get() == Some(false) && tab.get_untracked() == SYN_TAB) || (qn_known.get() == Some(false) && tab.get_untracked() == QNAP_TAB);
         if gone {
             tab.set(0);
         }
@@ -85,9 +88,22 @@ fn overview(_active: Signal<bool>) -> AnyView {
     let hw = live.hardware;
     let loaded = move || hw.with(Option::is_some);
     let has_provider = move || hw.with(|h| h.as_ref().is_some_and(|h| h.provider.is_some()));
-    let h = move || hw.get().unwrap_or_default();
+    // each field is read in place: the status changes with every reading, and a clone of all
+    // of it per field would be wasted
+    let provider = move || hw.with(|h| h.as_ref().and_then(|h| h.provider.clone()).unwrap_or_default());
+    let model = move || hw.with(|h| h.as_ref().map(|h| h.model.clone()).unwrap_or_default());
+    let duty = move || hw.with(|h| h.as_ref().and_then(|h| h.fan_duty));
+    let age = move || hw.with(|h| h.as_ref().and_then(|h| h.age_s));
+    let fan_fail = Memo::new(move |_| hw.with(|h| h.as_ref().is_some_and(|h| h.fan_fail)));
+    let events = Memo::new(move |_| hw.with(|h| h.as_ref().map(|h| h.events.clone()).unwrap_or_default()));
     // the status changes with every reading: the LED pill is built again only when it changes
     let led = Memo::new(move |_| hw.with(|h| h.as_ref().and_then(|h| h.status_led.clone())));
+    // the fans and sensors present, not their readings: a reading changes the numbers of a
+    // card or row, not the card (its fan keeps spinning) nor the list
+    let fan_names = Memo::new(move |_| hw.with(|h| h.as_ref().map(|h| h.fans.iter().map(|f| f.label.clone()).enumerate().collect::<Vec<_>>()).unwrap_or_default()));
+    // every temperature once per sample, shared by the rows
+    let temps = Memo::new(move |_| hw.with(|h| live.sample.with(|s| alerts::all_temps(s.as_ref(), h.as_ref()))));
+    let temp_names = Memo::new(move |_| temps.with(|v| v.iter().map(|t| (t.0.clone(), t.1.clone())).collect::<Vec<_>>()));
 
     view! {
         <div class="hw-panel">
@@ -109,11 +125,11 @@ fn overview(_active: Signal<bool>) -> AnyView {
                     <div class="hw-summary card" style="--i:0">
                         <div class="hw-sum-item">
                             <span class="muted small">{tr("hw.provider")}</span>
-                            <strong>{move || h().provider.unwrap_or_default()}</strong>
+                            <strong>{provider}</strong>
                         </div>
                         <div class="hw-sum-item">
                             <span class="muted small">{tr("f.model")}</span>
-                            <strong>{move || h().model}</strong>
+                            <strong>{model}</strong>
                         </div>
                         <div class="hw-sum-item">
                             <span class="muted small">{tr("hw.led")}</span>
@@ -132,12 +148,12 @@ fn overview(_active: Signal<bool>) -> AnyView {
                         </div>
                         <div class="hw-sum-item">
                             <span class="muted small">{tr("hw.duty")}</span>
-                            <strong class="tnum">{move || h().fan_duty.map(|d| i18n::pct(f64::from(d))).unwrap_or_else(|| ui::DASH.into())}</strong>
+                            <strong class="tnum">{move || duty().map(|d| i18n::pct(f64::from(d))).unwrap_or_else(|| ui::DASH.into())}</strong>
                         </div>
                         <div class="hw-sum-item">
                             <span class="muted small">{tr("hw.updated")}</span>
                             {move || {
-                                let age = h().age_s;
+                                let age = age();
                                 let stale = age.is_some_and(|a| a > 30);
                                 let txt = age.map(i18n::ago).unwrap_or_else(|| ui::DASH.into());
                                 if stale {
@@ -148,7 +164,7 @@ fn overview(_active: Signal<bool>) -> AnyView {
                             }}
                         </div>
                     </div>
-                    {move || h().fan_fail.then(|| view! {
+                    {move || fan_fail.get().then(|| view! {
                         {ui::note(Tone::Err, icons::TRIANGLE_ALERT, view! { {t("hw.fan_fail")} }.into_any())}
                     })}
                     <div class="grid">
@@ -158,21 +174,27 @@ fn overview(_active: Signal<bool>) -> AnyView {
                                 <h2 class="w-title">{tr("hw.fans")}</h2>
                             </div>
                             <div class="fans">
-                                {move || h().fans.into_iter().map(|f| {
-                                    let rpm = f.rpm.unwrap_or(0);
-                                    // spin speed follows rpm (purely decorative)
-                                    let dur = if rpm > 0 { format!("{:.2}s", 60.0 / rpm as f64 * 12.0) } else { "0s".into() };
-                                    view! {
-                                        <div class=if f.alarm { "fan-card alarm" } else { "fan-card" }>
-                                            <span class="fan-big spin" style:animation-duration=dur><Icon icon=icons::FAN size=32 /></span>
-                                            <div>
-                                                <div class="fan-label">{fan_label(&f.label)}</div>
-                                                <div class="fan-rpm tnum">{f.rpm.map(|r| r.to_string()).unwrap_or_else(|| ui::DASH.into())}<span class="kpi-unit">" "{crate::i18n::t("fmt.unit.rpm")}</span></div>
+                                <For each=move || fan_names.get() key=|f| f.clone() let:fan>
+                                    {
+                                        let (i, label) = fan;
+                                        let f = Memo::new(move |_| hw.with(|h| h.as_ref().and_then(|h| h.fans.get(i)).map(|f| (f.rpm, f.alarm))).unwrap_or_default());
+                                        // spin speed follows rpm (purely decorative)
+                                        let dur = move || match f.get().0 {
+                                            Some(rpm) if rpm > 0 => format!("{:.2}s", 60.0 / rpm as f64 * 12.0),
+                                            _ => "0s".into(),
+                                        };
+                                        view! {
+                                            <div class=move || if f.get().1 { "fan-card alarm" } else { "fan-card" }>
+                                                <span class="fan-big spin" style:animation-duration=dur><Icon icon=icons::FAN size=32 /></span>
+                                                <div>
+                                                    <div class="fan-label">{move || fan_label(&label)}</div>
+                                                    <div class="fan-rpm tnum">{move || f.get().0.map(|r| r.to_string()).unwrap_or_else(|| ui::DASH.into())}<span class="kpi-unit">" "{move || t("fmt.unit.rpm")}</span></div>
+                                                </div>
+                                                {move || f.get().1.then(|| view! { <Status tone=Tone::Err text=t("hw.alarm").to_string() /> })}
                                             </div>
-                                            {f.alarm.then(|| view! { <Status tone=Tone::Err text=t("hw.alarm").to_string() /> })}
-                                        </div>
+                                        }
                                     }
-                                }).collect_view()}
+                                </For>
                             </div>
                         </section>
                         <section class="card widget w-6" style="--i:2">
@@ -181,21 +203,22 @@ fn overview(_active: Signal<bool>) -> AnyView {
                                 <h2 class="w-title">{tr("hw.temps")}</h2>
                             </div>
                             <ul class="temps">
-                                {move || {
-                                    let hw = hw.get();
-                                    let v = live.sample.with(|s| alerts::all_temps(s.as_ref(), hw.as_ref()));
-                                    v.into_iter().map(|(id, l, c)| {
-                                        let l = temp_label(&id, &l);
-                                        let tone = temp_tone(&id, c);
+                                <For each=move || temp_names.get() key=|t| t.0.clone() let:sensor>
+                                    {
+                                        let (id, label) = sensor;
+                                        let (id2, id3, id4) = (id.clone(), id.clone(), id.clone());
+                                        let c = Memo::new(move |_| temps.with(|v| v.iter().find(|t| t.0 == id2).map(|t| t.2).unwrap_or(f32::NAN)));
+                                        let tone = Signal::derive(move || temp_tone(&id3, c.get()));
+                                        let pct = Signal::derive(move || (c.get() as f64 / temp_limits(&id4, cpu_offset()).1 as f64 * 100.0).min(100.0));
                                         view! {
                                             <li class="temp-row">
-                                                <span>{l}</span>
-                                                <Meter pct={(c as f64 / temp_limits(&id, cpu_offset()).1 as f64 * 100.0).min(100.0)} tone=Signal::derive(move || tone) />
-                                                <span class=format!("tnum temp-val {}", tone.class())>{i18n::celsius(c)}</span>
+                                                <span>{move || temp_label(&id, &label)}</span>
+                                                <Meter pct=pct tone=tone />
+                                                <span class=move || format!("tnum temp-val {}", tone.get().class())>{move || i18n::celsius(c.get())}</span>
                                             </li>
                                         }
-                                    }).collect_view()
-                                }}
+                                    }
+                                </For>
                             </ul>
                         </section>
                         <section class="card widget w-12" style="--i:3">
@@ -205,12 +228,14 @@ fn overview(_active: Signal<bool>) -> AnyView {
                             </div>
                             <ul class="events">
                                 {move || {
-                                    let ev = h().events;
+                                    let ev = events.get();
                                     if ev.is_empty() {
                                         return view! { <li class="muted">{t("hw.no_events")}</li> }.into_any();
                                     }
+                                    // the provider's local time, shown like the dashboard's
+                                    // (today as the time, in the 12/24 h format chosen)
                                     ev.into_iter().rev().map(|(ts, txt)| view! {
-                                        <li><span class="mono small muted">{ts}</span><span>{txt}</span></li>
+                                        <li><span class="mono small muted">{i18n::wall_when(&ts)}</span><span>{txt}</span></li>
                                     }).collect_view().into_any()
                                 }}
                             </ul>

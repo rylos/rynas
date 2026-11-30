@@ -227,8 +227,8 @@ pub fn plan(
     Ok((zone, out))
 }
 
-/// Writes the `create`/`update`/`delete` changes; a failed one keeps its action and gets the
-/// error in `detail`. Returns whether every change went through.
+/// Writes the `create`/`update`/`delete` changes; a failed one keeps its action, is marked
+/// `failed` and gets the error in `detail`. Returns whether every change went through.
 pub fn apply(api: &dyn DnsApi, zone: &Zone, changes: &mut [DnsChange]) -> bool {
     let mut ok = true;
     for c in changes.iter_mut() {
@@ -248,6 +248,7 @@ pub fn apply(api: &dyn DnsApi, zone: &Zone, changes: &mut [DnsChange]) -> bool {
         };
         if let Err(e) = r {
             ok = false;
+            c.failed = true;
             c.detail = format!("failed: {e}");
         }
     }
@@ -453,6 +454,7 @@ mod tests {
         let w = wanted("nas.example.com", true, false, &[], v4(), None);
         let (zone, mut changes) = plan("nas.example.com", &api, &w, &[], &[]).unwrap();
         assert!(!apply(&api, &zone, &mut changes));
+        assert!(changes[0].failed);
         assert!(
             changes[0]
                 .detail

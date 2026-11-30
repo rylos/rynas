@@ -303,6 +303,9 @@ fn hostname_dialog(current: String, net: Net, renamed: RwSignal<Option<Renamed>>
         }
         busy.set(true);
         error.set(None);
+        // the new address is worked out now: the dialog's stored values may be gone when the
+        // answer comes (Back pressed during the wait unmounts the page)
+        let (url, moves) = target(&h);
         spawn_local(async move {
             let body = HostnameConfig { hostname: h.clone() };
             match api::put::<_, HostnameState>("/api/v1/system/hostname", &body).await {
@@ -312,7 +315,6 @@ fn hostname_dialog(current: String, net: Net, renamed: RwSignal<Option<Renamed>>
                     // while means the rename most likely went through
                     let r = crate::config::apply_now_or_lost(&[crate::config::keys::HOSTNAME], error, Some(RENAME_LOST_MS)).await;
                     if r != Applied::No {
-                        let (url, moves) = target(&h);
                         renamed.set(Some(Renamed { name: h, url, moves, lost: r == Applied::Lost }));
                         if r == Applied::Yes {
                             net.reload();

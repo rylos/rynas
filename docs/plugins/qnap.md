@@ -19,8 +19,9 @@ a real machine: treat every line in the support matrix as untested until the
 - Registration: one line each in `rynasd::modules::detect`, `rynas-web`'s provider detection, the
   web interface's tab and dictionary list, and the `rynasctl qnap` subcommand.
 - Generic extension points the module uses: `Module::attach` (the notification engine),
-  `Module::storage_update` (the verdicts of rynasd's periodic storage check, so that no second
-  reader of SMART exists), `Module::stop`, and `HardwareStatus.board_temps`.
+  `Module::storage_update` (the verdicts and serials of rynasd's storage check, so that no second
+  reader of SMART exists; handed to a thread of the module's own, since the hook runs on the async
+  runtime), `Module::stop`, and `HardwareStatus.board_temps`.
 
 ## Identification
 
@@ -83,7 +84,11 @@ register gives the bank directly (checked by a unit test, `vendor_registers_are_
 | LED brightness | register `0xA1` bits 0-3 | bank 5 lines 0-3, output | raw levels below | HAL, web interface |
 
 Chips are found by label through `/dev/gpiochip*` (uAPI v2): no GPIO numbers are hardcoded.
-`gpio-f7188x` has no interrupt support, so the buttons are polled every 125 ms.
+`gpio-f7188x` has no interrupt support, so the buttons are polled: 4 times a second at rest, every
+125 ms while a button moves or an LED blinks. With no usable button that has an action (every button
+on `ignore`, the driver missing, lines in the wrong direction), nothing blinking and no alarm, the
+worker sleeps until a setting or the disks change; an alarm wakes it only for its repeat, and a
+write that keeps failing is tried again after 1 s, then twice as long each time up to a minute.
 
 Bays: bay 1 is AHCI port 1 and bay 2 AHCI port 0 of `0000:00:13.0` (the vendor's `DEV_PORT`, taken
 as 0-based: to be checked against `/sys/class/ata_port/ataN/port_no` on first boot).
@@ -146,7 +151,7 @@ been tested on a real HS-251.
 | Power button | ACPI (a separate vendor path via LDN 6 reg 0xB2 exists) | not this module | ACPI input device, handled by systemd-logind |
 | Buzzer | PC speaker: PIT channel 2, divisor 0x05D3 (about 800 Hz), gated by port 0x61, in `sub_83340` of the HAL | implemented | `pcspkr` input device, `EV_SND`/`SND_TONE`; no port access |
 | Buzzer patterns | vendor modes: short 500 ms, long 1 s; 0 short, 1 long, 2 three short, 3-7 two long, 8-9 three long, 12-13 long-short-short, 14 three quick short | implemented | `beep::pattern` |
-| Disk-failure alarm | the vendor code ties no pattern to disk failure as such (broken drive plugged in uses mode 14) | implemented | mode 14 pattern, repeated every 5 minutes until muted; a mute lasts across restarts until that disk's failure clears |
+| Disk-failure alarm | the vendor code ties no pattern to disk failure as such (broken drive plugged in uses mode 14) | implemented | mode 14 pattern, repeated every 5 minutes until muted; a mute lasts across restarts until that disk's failure clears (the disk is known by its serial, since kernel names can swap between the bays at boot); no tone starts once rynasd is stopping |
 | Temperatures | `CPU_TEMP_UNIT=SIO:1` (temp1), `SYSTEM_TEMP_UNIT=SIO:3` (temp3), via hwmon | implemented | the provider reports temp3 as "System" (`board_temps`); CPU from `coretemp` |
 | Fan | `MAX_FAN_NUM=0` | not applicable | fanless |
 | Power recovery after outage | LDN 0x0A reg 0xF4 bits 2:1, BIOS copy in CMOS 0x61 | implemented, on request only | `rynasctl qnap power-recovery` in a transient unit (rynasd's seccomp forbids `ioperm`): read-modify-write of those bits, ids checked, read back; CMOS through the kernel's `cmos_nvram`; never at start |

@@ -132,6 +132,12 @@ pub trait Fs: Send {
         let _ = path;
         false
     }
+    /// Whether what is at `path` can be written at all (a read-only device or storage
+    /// cannot): the listing's `writable`. A server's own permissions answer per request.
+    fn writable(&self, path: &[String]) -> bool {
+        let _ = path;
+        true
+    }
 }
 
 /// Whether a name a server lists is one a path can be made of: a single plain component.

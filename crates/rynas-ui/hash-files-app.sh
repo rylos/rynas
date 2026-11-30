@@ -9,4 +9,6 @@ cd "$TRUNK_STAGING_DIR"
 # hash of the file paths and contents (the first path component must not depend on an earlier run)
 hash=$(cd files-app && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
 mv files-app "files-app-$hash"
-sed -i "s#</head>#<meta name=rynas-files-app content=/files-app-$hash/rynas-files.js></head>#" index.html
+# right after the title, before the inline script that reads it to start the module early on a
+# /files address (the minified page has no <head> start tag; </title> is always there)
+sed -i "s#</title>#</title><meta name=rynas-files-app content=/files-app-$hash/rynas-files.js>#" index.html

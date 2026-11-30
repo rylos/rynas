@@ -83,11 +83,21 @@ struct Adopt {
     /// Set custom sync listen addresses back to `default`.
     reset_listen: RwSignal<bool>,
     checking: RwSignal<bool>,
+    /// Bumped by every check and every change that drops the preview: an answer whose
+    /// number is no longer current was asked for another source, user or volume lines.
+    round: StoredValue<u32>,
     busy: RwSignal<bool>,
     error: RwSignal<Option<String>>,
 }
 
 impl Adopt {
+    /// Forgets the preview and any answer still on its way (what it was asked for changed).
+    fn drop_preview(self) {
+        self.round.set_value(self.round.get_value().wrapping_add(1));
+        self.checking.set(false);
+        self.preview.set(None);
+    }
+
     fn source(self) -> Option<AdoptSourceRef> {
         if self.path_mode.get_untracked() {
             let p = self.path.get_untracked().trim().to_string();
@@ -113,10 +123,17 @@ impl Adopt {
     fn check(self) {
         let Some(source) = self.source() else { return };
         let req = SyncthingAdoptPreviewRequest { source: Some(source), volumes: self.volumes(), run_as: self.run_as.get_untracked() };
+        let round = self.round.get_value().wrapping_add(1);
+        self.round.set_value(round);
         self.checking.set(true);
         self.error.set(None);
         spawn_local(async move {
             let r = api::post::<_, SyncthingAdoptPreview>(PREVIEW, Some(&req)).await;
+            // asked for an earlier choice (or the dialog is gone): its preview and its proposed
+            // user would not match what Adopt sends
+            if self.round.try_get_value() != Some(round) {
+                return;
+            }
             let _ = self.checking.try_set(false);
             match r {
                 Ok(p) => {
@@ -138,7 +155,7 @@ impl Adopt {
     fn pick(self, i: Option<usize>, path: bool) {
         self.chosen.set(i);
         self.path_mode.set(path);
-        self.preview.set(None);
+        self.drop_preview();
         self.run_as.set(None);
         self.stop_source.set(false);
         self.reset_listen.set(false);
@@ -176,6 +193,7 @@ pub(super) fn dialog(close: Callback<()>, done: Callback<()>) -> AnyView {
         stignore: RwSignal::new(false),
         reset_listen: RwSignal::new(false),
         checking: RwSignal::new(false),
+        round: StoredValue::new(0),
         busy: RwSignal::new(false),
         error: RwSignal::new(None),
     };
@@ -307,10 +325,10 @@ fn path_form(a: Adopt) -> AnyView {
         let key = a.next_key.get_value();
         a.next_key.set_value(key + 1);
         a.lines.update(|l| l.push(Line { key, container: String::new(), host: String::new() }));
-        a.preview.set(None);
+        a.drop_preview();
     };
     let set = move |key: u32, host: bool, v: String| {
-        a.preview.set(None);
+        a.drop_preview();
         a.lines.update(|l| {
             if let Some(x) = l.iter_mut().find(|x| x.key == key) {
                 if host {
@@ -325,7 +343,7 @@ fn path_form(a: Adopt) -> AnyView {
         <div class="form">
             {text_field("users.home", a.path.into(), Callback::new(move |v: String| {
                 a.path.set(v);
-                a.preview.set(None);
+                a.drop_preview();
             }), Signal::stored(None), In { mono: true, help: Some("stg.ad.home_help"), maxlength: 1024, ..In::default() })}
             <div class="field">
                 <span class="field-label">{tr("stg.ad.volumes")}</span>
@@ -342,7 +360,7 @@ fn path_form(a: Adopt) -> AnyView {
                                     on:input=move |ev| set(k, true, event_target_value(&ev)) />
                                 {ui::icon_btn(icons::TRASH_2, t("stg.ad.vol_remove").to_string(), true, Signal::stored(false), Callback::new(move |_| {
                                     a.lines.update(|v| v.retain(|x| x.key != k));
-                                    a.preview.set(None);
+                                    a.drop_preview();
                                 }))}
                             </div>
                         }

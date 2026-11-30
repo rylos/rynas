@@ -293,7 +293,7 @@ pub struct PruneRun {
     /// Interrupted receives removed (part of `deleted`).
     #[serde(default)]
     pub interrupted: u32,
-    /// Why it stopped (a delete failed).
+    /// The deletes that failed: how many of all and the first error (the others still went).
     #[serde(default)]
     pub error: Option<String>,
     /// The pass did not run, a receive was running: the next one (within the hour) goes on,
@@ -536,7 +536,8 @@ pub struct PcTargetDetail {
     /// The line rynas wrote in the account's `authorized_keys` (none without a key).
     pub key_line: Option<String>,
     /// For the PC: commands that make its key, its `btrbk.conf` lines, the first
-    /// connection and a dry run (with `?host=`, the name the PC reaches the NAS by).
+    /// connection and a dry run (with `?host=`, the name the PC reaches the NAS by). All
+    /// three are empty for an agent folder (no SSH steps).
     pub key_commands: String,
     pub client_config: String,
     pub test_commands: String,

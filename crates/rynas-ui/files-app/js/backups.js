@@ -9,6 +9,7 @@ import { dateFormat } from "./format.js";
 import { toast } from "./ui.js";
 import { readOnlyToast } from "./archive.js";
 import { APPS_PATH } from "./appdata.js";
+import { isDevice } from "./conns.js";
 
 export const BACKUPS = "@backups";
 export const BACKUPS_PATH = "/" + BACKUPS;
@@ -44,13 +45,25 @@ export function setBackupFolders(list) {
 
 export const backupFolders = () => folders;
 
-/** A pane where nothing may be written: an archive, or a read-only folder (the listing says so). */
-export const isReadOnly = (pane) => !!pane.archive || !!pane.readOnly || atBackups(pane.path);
+/**
+ * A phone on USB that takes no changes (no editing operations: its connection's `auth` is
+ * "read-only", the sidebar's badge). Its listings say writable inside a storage: the device
+ * refuses every change all the same.
+ */
+const readOnlyDevice = (pane) => {
+  const conn = pane.app?.connOf?.(pane.path);
+  return isDevice(conn) && conn.auth === "read-only";
+};
 
-/** Tells why nothing can be written here. */
+/** A pane where nothing may be written: an archive, a read-only folder (the listing says so), a read-only phone. */
+export const isReadOnly = (pane) => !!pane.archive || !!pane.readOnly || atBackups(pane.path) || readOnlyDevice(pane);
+
+/** Tells why nothing can be written here: an archive, a PC's backup, or any other read-only folder. */
 export function readOnlyHere(pane) {
   if (pane?.archive) return readOnlyToast();
-  backupsToast();
+  if (!pane || atBackups(pane.path)) return backupsToast();
+  // a shared folder that overlaps a PC's backup folder (its badge says why), a read-only phone
+  toast(t("files.backups.folder_read_only"));
 }
 
 export function backupsToast() {

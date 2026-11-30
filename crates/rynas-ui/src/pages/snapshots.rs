@@ -85,6 +85,7 @@ fn deletion_reason(d: SnapshotDeletion) -> Option<&'static str> {
         SnapshotDeletion::Latest => Some("snap.del.latest"),
         SnapshotDeletion::Writable => Some("snap.del.writable"),
         SnapshotDeletion::NotSubvolume => Some("snap.del.not_subvolume"),
+        SnapshotDeletion::ReplicaBase => Some("snap.del.replica_base"),
     }
 }
 
@@ -160,6 +161,17 @@ fn snapshots_panel(jobs: Remote<Vec<SnapshotJobView>>, system: Remote<SystemSnap
         crate::config::generation();
         load();
     });
+    // a run of a job (its Run now, or one a later read of the jobs shows) changes its count or
+    // its latest time: the list is read again although the filter stayed the same. The jobs'
+    // first answer is no change: the list was asked with the page.
+    let runs = Memo::new(move |_| jobs.data.with(|l| l.as_ref().map(|l| l.iter().map(|j| (j.job.name.clone(), j.snapshots, j.latest_ms)).collect::<Vec<_>>())));
+    Effect::new(move |had: Option<bool>| {
+        let has = runs.with(Option::is_some);
+        if had == Some(true) {
+            load();
+        }
+        has
+    });
     let reload = Callback::new(move |_| load());
     let sys_prefix = move || system.data.with(|s| s.as_ref().map(|s| s.prefix.clone()));
     let job_options = move || {
@@ -190,6 +202,11 @@ fn snapshots_panel(jobs: Remote<Vec<SnapshotJobView>>, system: Remote<SystemSnap
         }
         let prefix = sys_prefix();
         view! {
+            // a failed read again keeps the rows of the last one: say they may be old
+            {move || err.get().map(|code| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+                <span>{tr("snap.refresh_failed")}" "{i18n::err_text(&code)}</span>
+                <button class="btn ghost sm row-end" type="button" on:click=move |_| reload.run(())>{tr("err.retry")}</button>
+            }.into_any()))}
             {ui::table("", &["snap.col.snapshot", "snap.col.job", "snap.col.created", "col.status", ""], rows.into_iter().map(|s| {
                             let is_system = s.reason.is_some() || prefix.as_deref() == Some(s.job.as_str());
                             let why_not = deletion_reason(s.deletion);
@@ -744,7 +761,7 @@ fn job_row(
             match r {
                 Ok(()) => {
                     toast(Tone::Info, tf("snap.run.started", &[("name", &n)]));
-                    let done = crate::pages::scheduler::follow_run(&tid, before).await;
+                    let done = crate::pages::scheduler::follow_run(&tid, before, move || jobs.data.try_with_untracked(|_| ()).is_some()).await;
                     running.try_set(false);
                     match done {
                         Some(r) if r.ok => toast(Tone::Ok, tf("snap.run.ok", &[("name", &n)])),

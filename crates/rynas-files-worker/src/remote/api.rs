@@ -77,7 +77,8 @@ fn route(req: &Request, out: &mut impl Write, conns: &[Conn], vpath: &str) -> Re
             let entries = fs.list(&parts)?;
             let top = fs.is_top(&parts);
             let space = if top { None } else { fs.space(&parts) }.map(|(free, total)| json!({"free": free, "total": total}));
-            reply(out, &json!({ "entries": entries, "writable": !top, "space": space, "recycle": false, "remote": { "kind": conn.kind, "top": top } }))
+            let writable = !top && fs.writable(&parts);
+            reply(out, &json!({ "entries": entries, "writable": writable, "space": space, "recycle": false, "remote": { "kind": conn.kind, "top": top } }))
         }
         "stat" => {
             let (conn, fs, parts) = open(conns, vpath)?;
@@ -113,7 +114,7 @@ fn route(req: &Request, out: &mut impl Write, conns: &[Conn], vpath: &str) -> Re
             let mut buf = Vec::new();
             fs.reader(&parts)?.read_to_end(&mut buf)?;
             let text = crate::edit::as_text(buf)?;
-            reply(out, &json!({ "text": text, "stamp": format!("{}-{}", e.mtime, e.size), "writable": true }))
+            reply(out, &json!({ "text": text, "stamp": format!("{}-{}", e.mtime, e.size), "writable": fs.writable(&parts) }))
         }
         "edit/save" => {
             post(req)?;

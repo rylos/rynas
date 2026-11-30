@@ -30,6 +30,10 @@ use crate::ui::{self, Confirm, DlgKind, EmptyState, Remote, Tone, when};
 
 const URL: &str = "/api/v1/pcbackup";
 
+/// The agent of the latest release, without its architecture suffix (`-x86_64`, `-aarch64`:
+/// what `uname -m` prints on the PC).
+const AGENT_DOWNLOAD: &str = "https://github.com/rylos/rynas/releases/latest/download/rynas-agent";
+
 #[derive(Clone, Copy)]
 struct Tab {
     data: Remote<PcBackupOverview>,
@@ -215,11 +219,14 @@ pub fn header_buttons(pair: RwSignal<Option<bool>>) -> AnyView {
     .into_any()
 }
 
-/// The tab. `header` is set by the page header's buttons: `Some(true)` add a PC,
-/// `Some(false)` the settings. `to_btrfs` opens the tab of the btrfs snapshots.
-pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>) -> AnyView {
+/// The tab, built when it is first shown. `header` is set by the page header's buttons:
+/// `Some(true)` add a PC, `Some(false)` the settings. `to_btrfs` opens the tab of the btrfs
+/// snapshots. `overview`: `GET /pcbackup`, shared with that tab (read again here). `active`:
+/// the tab is the one shown (a hidden tab does not poll).
+pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>, overview: Remote<PcBackupOverview>, active: Signal<bool>) -> AnyView {
+    overview.reload();
     let tab = Tab {
-        data: Remote::new(URL),
+        data: overview,
         open: RwSignal::new(None),
         pair: RwSignal::new(false),
         settings: RwSignal::new(false),
@@ -237,16 +244,18 @@ pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>) -> AnyView 
             tab.pair.set(true);
             header.set(None);
         }
-        Some(false) => {
+        // the dialog starts from the saved settings: it waits for the overview (a dialog on the
+        // defaults would save them over the real ones), and opens once it has arrived
+        Some(false) if tab.data.ready() => {
             tab.settings.set(true);
             header.set(None);
         }
-        None => {}
+        Some(false) | None => {}
     });
-    // live progress: read again every 5 s while a PC backs up and the page is visible
+    // live progress: read again every 5 s while a PC backs up and the page and this tab are shown
     crate::live::poll_while(
         5000,
-        move || tab.data.data.with(|d| d.as_ref().is_some_and(|d| d.devices.iter().any(|x| x.state == PcState::Running || backup_command(&x.command)))),
+        move || active.get() && tab.data.data.with(|d| d.as_ref().is_some_and(|d| d.devices.iter().any(|x| x.state == PcState::Running || backup_command(&x.command)))),
         move || tab.data.reload(),
     );
     let content = move || {
@@ -338,7 +347,12 @@ pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>) -> AnyView 
                     ui::actions(view! { <button class="icon-btn sm" title=tr("pca.pairing_cancel") aria-label=label on:click=move |_| {
                         let u = format!("{URL}/pairings/{}", api::encode(&id));
                         spawn_local(async move {
-                            if api::delete_empty(&u).await.is_ok() { tab.data.reload(); }
+                            // a failure says why (the code may be used or gone already); the list
+                            // is read again either way
+                            if let Err(e) = api::delete_empty(&u).await {
+                                toast(Tone::Err, e.text());
+                            }
+                            tab.data.reload();
                         });
                     }><Icon icon=icons::X size=16 /></button> }.into_any()),
                 ])
@@ -374,6 +388,23 @@ pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>) -> AnyView 
 
 // ------------------------------------------------------------------ groups
 
+/// Why the last scheduled maintenance did not run, in the page's language; the server's
+/// English for a reason this build cannot say (`other`, or a server without the codes).
+fn maint_postponed(m: &PcMaintenance) -> Option<String> {
+    let key = match m.postponed_code.as_ref() {
+        Some(PcMaintPostponed::OverBudget { need_bytes, budget_bytes }) => {
+            return Some(tf("pca.maint.postponed.over_budget", &[("need", &i18n::bytes(*need_bytes)), ("budget", &i18n::bytes(*budget_bytes))]));
+        }
+        Some(PcMaintPostponed::BudgetBusy) => "pca.maint.postponed.budget_busy",
+        Some(PcMaintPostponed::PcBusy) => "pca.maint.postponed.pc_busy",
+        Some(PcMaintPostponed::MaintenanceRunning) => "pca.maint.postponed.maintenance_running",
+        Some(PcMaintPostponed::Uploading) => "pca.maint.postponed.uploading",
+        Some(PcMaintPostponed::PcAboutToBackUp) => "pca.maint.postponed.pc_about_to_back_up",
+        Some(PcMaintPostponed::Other) | None => return m.postponed.clone(),
+    };
+    Some(t(key).to_string())
+}
+
 fn group_row(tab: Tab, g: PcGroup, budget: u64, all_revoked: bool) -> AnyView {
     // the row is rebuilt by every reload of the tab: what must survive lives in `tab`
     let name = StoredValue::new(g.group.clone());
@@ -386,7 +417,7 @@ fn group_row(tab: Tab, g: PcGroup, budget: u64, all_revoked: bool) -> AnyView {
             <span>{match m.last_ms { Some(ms) => tf(if m.ok { "pca.maint.ok" } else { "pca.maint.failed" }, &[("when", &i18n::datetime(ms))]), None => t("pca.maint.never").to_string() }}</span>
             <span class=if over { "cell-sub small warn-text" } else { "cell-sub small" }>{tf("pca.maint.estimate", &[("mem", &i18n::bytes(m.estimate_bytes))])}</span>
             {(g.chunk_mib > 0).then(|| view! { <span class="cell-sub small">{tf("pca.chunk_line", &[("mib", &g.chunk_mib.to_string())])}</span> })}
-            {m.postponed.clone().map(|p| view! { <span class="cell-sub small warn-text">{p}</span> })}
+            {maint_postponed(m).map(|p| view! { <span class="cell-sub small warn-text">{p}</span> })}
             {m.error.clone().map(|p| view! { <span class="cell-sub small err-text">{p}</span> })}
         </div>
     }
@@ -430,14 +461,25 @@ fn group_row(tab: Tab, g: PcGroup, budget: u64, all_revoked: bool) -> AnyView {
 
 /// The recovery kit: shown once, printable.
 fn kit_dialog(k: RecoveryKit, close: Callback<()>) -> AnyView {
-    let text = format!(
-        "rynas recovery kit\n\nGroup: {}\nPCs: {}\nRepository (on the NAS): {}\nPassword: {}\nMade: {}\n\nWith stock restic on any machine that has a copy of the folder:\n  restic -r <folder> snapshots\n  restic -r <folder> restore <id> --target /restore\n",
-        k.group,
-        k.devices.join(", "),
-        k.repository,
-        k.password,
-        i18n::datetime(k.created_ms)
-    );
+    // the text kept or printed in the interface's language, as the dialog shows it (the
+    // commands stay as restic reads them)
+    let line = |key: &'static str, value: &str| format!("{}: {value}", t(key));
+    let folder = t("pca.kitdoc.folder");
+    let text = [
+        format!("rynas · {}", t("pca.kit")),
+        String::new(),
+        line("pca.col.group", &k.group),
+        line("pca.col.pcs", &k.devices.join(", ")),
+        line("pca.kit.repo", &k.repository),
+        line("pca.kit.password", &k.password),
+        line("pca.kitdoc.made", &i18n::datetime(k.created_ms)),
+        String::new(),
+        t("pca.kitdoc.restic").to_string(),
+        format!("  restic -r <{folder}> snapshots"),
+        format!("  restic -r <{folder}> restore <id> --target /restore"),
+        String::new(),
+    ]
+    .join("\n");
     let body = view! {
         {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(t("pca.kit_once").to_string()))}
         <dl class="kvs">
@@ -463,7 +505,8 @@ fn kit_dialog(k: RecoveryKit, close: Callback<()>) -> AnyView {
 /// fingerprint, the install and pair commands (also the btrfs tab's pairing).
 pub(super) fn pairing_steps(c: &PairingCreated) -> AnyView {
     let cmd = c.command.replace("{url}", &origin());
-    let install = "curl -fLO https://github.com/rylos/rynas/releases/latest/download/rynas-agent-x86_64 && chmod +x rynas-agent-x86_64 && sudo install rynas-agent-x86_64 /usr/local/bin/rynas-agent".to_string();
+    // the release names each build after `uname -m` (x86_64, aarch64): the PC picks its own
+    let install = format!("A=$(uname -m) && curl -fLO {AGENT_DOWNLOAD}-$A && chmod +x rynas-agent-$A && sudo install rynas-agent-$A /usr/local/bin/rynas-agent");
     view! {
         {ui::note(Tone::Ok, icons::CIRCLE_CHECK, ui::text(tf("pca.code_valid", &[("until", &i18n::datetime(c.expires_ms))])))}
         <dl class="kvs">
@@ -514,10 +557,12 @@ pub(super) fn pinned_fingerprint(o: &PcBackupOverview) -> Option<String> {
 pub(super) fn restore_code_view(c: &RestoreCodeCreated, fingerprint: Option<String>) -> AnyView {
     let (nas, local) = restore_nas_url();
     let fingerprint = fingerprint.filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit() || b == b':'));
-    let download = "curl -fLO https://github.com/rylos/rynas/releases/latest/download/rynas-agent-x86_64 && chmod +x rynas-agent-x86_64".to_string();
+    // the build for the PC's own architecture (`uname -m`), in each command: they may be
+    // pasted into different shells
+    let download = format!("curl -fLO {AGENT_DOWNLOAD}-$(uname -m) && chmod +x rynas-agent-$(uname -m)");
     let restore = match &fingerprint {
-        Some(f) => format!("sudo ./rynas-agent-x86_64 restore --nas {nas} --fingerprint {f}"),
-        None => format!("sudo ./rynas-agent-x86_64 restore --nas {nas}"),
+        Some(f) => format!("sudo ./rynas-agent-$(uname -m) restore --nas {nas} --fingerprint {f}"),
+        None => format!("sudo ./rynas-agent-$(uname -m) restore --nas {nas}"),
     };
     let host = window().location().hostname().unwrap_or_default();
     view! {
@@ -776,6 +821,8 @@ fn drawer(tab: Tab, device: String) -> AnyView {
             detail.reload();
         }));
     });
+    // which folds are open, kept while the progress polls build the body again
+    let folds = ui::Folds::new();
     let content = move || {
         let Some(d) = detail.data.get() else { return ().into_any() };
         let p = d.device.clone();
@@ -849,9 +896,9 @@ fn drawer(tab: Tab, device: String) -> AnyView {
                 </div>
             })}
             {progress}
-            {captures.map(|c| view! { {ui::fold(None, "pca.how_read", false, None, view! { <ul class="small">{c}</ul> }.into_any())} })}
+            {captures.map(|c| view! { {ui::fold(Some(folds), "pca.how_read", false, None, view! { <ul class="small">{c}</ul> }.into_any())} })}
             {run.as_ref().filter(|r| !r.changed_during.is_empty()).map(|r| view! {
-                {ui::fold(None, "pca.changed", false, None, view! { 
+                {ui::fold(Some(folds), "pca.changed", false, None, view! { 
                     <p class="small muted">{tr("pca.changed_note")}</p>
                     {changed_view(&r.changed_during, r.changed_count)}
                  }.into_any())}
@@ -909,7 +956,6 @@ fn drawer(tab: Tab, device: String) -> AnyView {
                 <h3 class="mini-title">{tr("pca.history")}</h3>
                 {ui::table("pca-history", &["pca.col.when", "pca.col.what", "col.status", "#pca.col.added", "#tasks.col_duration"], history)}
             })}
-            {move || edit.get().then(|| device_settings(p.clone(), Callback::new(move |_| { detail.reload(); tab.data.reload(); }), Callback::new(move |_| edit.set(false))))}
         }
         .into_any()
     };
@@ -932,6 +978,9 @@ fn drawer(tab: Tab, device: String) -> AnyView {
         {ui::detail_drawer(Signal::stored(device.clone()), close, true, body, Some(revoke_btn), Some(settings))}
         {move || ask_revoke.get().then(|| ui::confirm(Confirm { busy, error, ..Confirm::new(tf("pca.revoke_title", &[("device", &dev.get_value())]), t("pca.revoke_text").to_string(), "pca.revoke", true, revoke, Callback::new(move |_| ask_revoke.set(false))) }))}
         {move || browse.get().map(|v| browse_drawer(dev.get_value(), v, Callback::new(move |_| browse.set(None))))}
+        // outside what the progress polls rebuild: the dialog is made once from the PC as read
+        // when it opens, so a reload while a backup runs does not throw the edits away
+        {move || edit.get().then(|| detail.data.with_untracked(|d| d.as_ref().map(|d| d.device.clone()))).flatten().map(|p| device_settings(p, Callback::new(move |_| { detail.reload(); tab.data.reload(); }), Callback::new(move |_| edit.set(false))))}
     }
     .into_any()
 }
@@ -1429,6 +1478,11 @@ fn device_settings(p: PcDevice, saved: Callback<()>, close: Callback<()>) -> Any
             error.set(Some(t(k).to_string()));
             return;
         }
+        // a cleared field is not "off" (0 says that): asked again instead of saved as 0
+        let (Some(alert_h), Some(critical_h)) = (super::pcs::alert_hours_of(&alert.get_untracked()), super::pcs::alert_hours_of(&critical.get_untracked())) else {
+            error.set(Some(t("pca.f.alert_invalid").to_string()));
+            return;
+        };
         let mut plan = PcPlan {
             excludes: excludes.get_untracked().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
             freeze: if freeze.get_untracked() == "freeze" { FreezeMode::Freeze } else { FreezeMode::Hot },
@@ -1443,8 +1497,8 @@ fn device_settings(p: PcDevice, saved: Callback<()>, close: Callback<()>) -> Any
             // hourly has no field here: kept as it is set
             retention: Retention { last: n(last), hourly: r.hourly, daily: n(daily), weekly: n(weekly), monthly: n(monthly), yearly: n(yearly) },
             min_age_days: n(min_age),
-            alert_hours: n(alert),
-            critical_hours: n(critical),
+            alert_hours: alert_h,
+            critical_hours: critical_h,
             method,
         };
         busy.set(true);

@@ -126,7 +126,7 @@
 
 ## 4. Configuration
 
-- **Source of truth: `/var/lib/rynas/config.db`, SQLite** with WAL and `synchronous=NORMAL`.
+- **Source of truth: `/var/lib/rynas/config.db`, SQLite** with WAL and `synchronous=FULL` (an apply's commit must be as durable as the system files it has just fsynced; commits are rare).
   - **rusqlite** + `refinery` for migrations: a single writer (`rynasd`) in `spawn_blocking` is more than enough.
   - `sqlx` brings more dependencies and an async runtime that is not needed here.
   - `redb` is a key-value store: no joins or constraints, rejected for configuration.

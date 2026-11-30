@@ -57,6 +57,8 @@ thread_local! {
     static OPEN: Cell<u32> = const { Cell::new(0) };
     /// A refresh asked while a round ran (with the filesystems or not): done when it ends.
     static AGAIN: Cell<Option<bool>> = const { Cell::new(None) };
+    /// When the disks list was last set (`Date.now()`): its SMART ages grow from then on.
+    static DISKS_AT: Cell<f64> = const { Cell::new(0.0) };
 }
 
 /// The store, created on first use under the app's root owner (it outlives the pages).
@@ -120,6 +122,43 @@ fn put<T: serde::de::DeserializeOwned + PartialEq + Send + Sync + 'static>(sig: 
     }
 }
 
+/// The disks list differs from `cur` only in SMART ages that grew with time (no new reading).
+/// rynasd computes `smart_age_s` on every read, so without this an unchanged list would be set
+/// again on every 30 s refresh and every view of the drives built again (an open form loses
+/// its focus and its edits).
+fn only_ages_grew(cur: &[DiskSummary], new: &[DiskSummary]) -> bool {
+    cur.len() == new.len()
+        && cur.iter().zip(new).all(|(a, b)| {
+            let aged = match (a.smart_age_s, b.smart_age_s) {
+                (Some(x), Some(y)) => y >= x,
+                (x, y) => x == y,
+            };
+            aged && *a == DiskSummary { smart_age_s: a.smart_age_s, ..b.clone() }
+        })
+}
+
+/// Set the disks from `text` unless only their SMART ages moved on (see [`only_ages_grew`]):
+/// [`smart_age`] adds the time since then.
+fn put_disks(sig: RwSignal<Option<Vec<DiskSummary>>>, text: &str) -> bool {
+    match crate::api::decode::<Vec<DiskSummary>>(text) {
+        Ok(v) => {
+            if !sig.with_untracked(|cur| cur.as_deref().is_some_and(|c| only_ages_grew(c, &v))) {
+                DISKS_AT.with(|c| c.set(js_sys::Date::now()));
+                sig.set(Some(v));
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Age of a disk's SMART data now: its age in the list plus the time since the list was set
+/// (the list keeps its value while only the ages grow).
+pub fn smart_age(d: &DiskSummary) -> Option<u64> {
+    let since = ((js_sys::Date::now() - DISKS_AT.with(Cell::get)) / 1000.0).max(0.0) as u64;
+    d.smart_age_s.map(|a| a + since)
+}
+
 impl Sto {
     /// Read the inventory again (at most one round at a time): drives, arrays and the block
     /// tree, and with `fs` also the filesystems (btrfs usage and subvolumes: rynasd reads
@@ -136,7 +175,7 @@ impl Sto {
         let err = Rc::new(Cell::new(None));
         fetch("/api/v1/storage/tree", |s, t| put(s.tree, t), left.clone(), err.clone(), self);
         fetch("/api/v1/storage/arrays", |s, t| put(s.arrays, t), left.clone(), err.clone(), self);
-        fetch("/api/v1/storage/disks", |s, t| put(s.disks, t), left.clone(), err.clone(), self);
+        fetch("/api/v1/storage/disks", |s, t| put_disks(s.disks, t), left.clone(), err.clone(), self);
         if fs {
             fetch("/api/v1/storage/filesystems", |s, t| put(s.fss, t), left, err, self);
         }
@@ -152,7 +191,7 @@ impl Sto {
     pub fn reload_disks(self) {
         spawn_local(async move {
             if let Ok(text) = api::get_text("/api/v1/storage/disks").await {
-                put(self.disks, &text);
+                put_disks(self.disks, &text);
             }
         });
     }
@@ -438,9 +477,34 @@ pub fn pct_of(used: u64, size: u64) -> f64 {
     if size == 0 { 0.0 } else { used as f64 * 100.0 / size as f64 }
 }
 
-/// Serial a destructive request names a disk by (its kernel name when it has none).
+/// Serial a destructive request names a disk by (its kernel name when it has none), trimmed
+/// as rynasd's check does: a padded sysfs serial is confirmed by typing it as shown.
 pub fn serial_of(d: &DiskSummary) -> String {
-    if d.serial.trim().is_empty() { d.name.clone() } else { d.serial.clone() }
+    if d.serial.trim().is_empty() { d.name.clone() } else { d.serial.trim().to_string() }
+}
+
+#[cfg(test)]
+#[test]
+fn serial_of_trims_padding() {
+    let d = |name: &str, serial: &str| DiskSummary { name: name.into(), serial: serial.into(), ..Default::default() };
+    assert_eq!(serial_of(&d("sdc", "  WD-123  ")), "WD-123");
+    assert_eq!(serial_of(&d("sdc", "WD-123")), "WD-123");
+    assert_eq!(serial_of(&d("vda", "   ")), "vda");
+}
+
+#[cfg(test)]
+#[test]
+fn disks_kept_when_only_smart_ages_grow() {
+    let d = |name: &str, age: Option<u64>, temp: Option<f32>| DiskSummary { name: name.into(), smart_age_s: age, temperature_c: temp, ..Default::default() };
+    let cur = vec![d("sda", Some(60), Some(30.0)), d("sdb", None, None)];
+    // the same disks a refresh later: kept
+    assert!(only_ages_grew(&cur, &cur));
+    assert!(only_ages_grew(&cur, &[d("sda", Some(90), Some(30.0)), d("sdb", None, None)]));
+    // a new reading (the age went back), another value, a disk more or gone: set
+    assert!(!only_ages_grew(&cur, &[d("sda", Some(5), Some(30.0)), d("sdb", None, None)]));
+    assert!(!only_ages_grew(&cur, &[d("sda", Some(90), Some(31.0)), d("sdb", None, None)]));
+    assert!(!only_ages_grew(&cur, &[d("sda", Some(90), Some(30.0)), d("sdb", Some(1), None)]));
+    assert!(!only_ages_grew(&cur, &cur[..1]));
 }
 
 // ------------------------------------------------------------------ shared pieces

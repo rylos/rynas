@@ -378,9 +378,9 @@ impl Collector {
             let counters = procfs::parse_net_dev(&self.buf);
             let mut seen = HashMap::with_capacity(counters.len());
             for c in counters {
-                if !self.net.shown(&c.name, now) {
+                let Some(physical) = self.net.classify(&c.name, now) else {
                     continue;
-                }
+                };
                 let (rx_bps, tx_bps) = match self.prev_net.get(&c.name) {
                     Some(&(rx, tx)) => (rate(c.rx_bytes, rx, dt), rate(c.tx_bytes, tx, dt)),
                     None => (0, 0),
@@ -400,6 +400,7 @@ impl Collector {
                     tx_bps,
                     up,
                     speed_mbps,
+                    physical,
                 });
                 seen.insert(c.name, (c.rx_bytes, c.tx_bytes));
             }

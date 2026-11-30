@@ -2,7 +2,7 @@
 // menu, modal dialogs and the folder picker.
 
 import { esc, isDirLike } from "./format.js";
-import { svg, FOLDER_GLYPH, shareGlyph } from "./icons.js";
+import { svg, FOLDER_GLYPH, shareGlyph, connGlyph } from "./icons.js";
 import { t, keyText } from "./i18n.js";
 import { api } from "./api.js";
 import { host, mount, realTarget, place, bounds } from "./host.js";
@@ -186,9 +186,10 @@ export function promptBox({ title, label, value = "", ok = t("files.ui.ok"), sel
 /**
  * Lets the user choose a folder on the NAS: resolves its path or null. A
  * click picks a folder of the list, a double click opens it; OK takes the
- * one picked, else the folder shown.
+ * one picked, else the folder shown. `label`: a path as people read it (the
+ * app's displayPath: a phone or a server by its name, never "/:<id>").
  */
-export function pickFolder({ title, start, ok }) {
+export function pickFolder({ title, start, ok, label = (p) => p }) {
   return new Promise((resolve) => {
     const dlg = dialog(`
       <div class="dlg-head"><div class="dlg-icon">${svg("move")}</div><h2>${esc(title)}</h2></div>
@@ -206,7 +207,7 @@ export function pickFolder({ title, start, ok }) {
     const showPath = () => {
       const p = picked || current;
       okBtn.disabled = p === "/";
-      pathEl.innerHTML = `${svg("drive")} ${esc(p === "/" ? t("files.common.shared_folders") : p)}`;
+      pathEl.innerHTML = `${svg("drive")} ${esc(p === "/" ? t("files.common.shared_folders") : label(p))}`;
     };
     async function go(path) {
       const mine = ++seq;
@@ -221,10 +222,11 @@ export function pickFolder({ title, start, ok }) {
           const { shares } = await api.shares();
           if (mine !== seq) return;
           rows = shares.filter((s) => s.writable).map((s) => ({ name: s.name, path: "/" + s.name, glyph: shareGlyph(s.name) }));
-          // the remote connections after the shared folders
+          // the remote connections after the shared folders; like a share that takes nothing, a
+          // phone that allows no changes is no place to put anything
           const { conns } = await api.conns().catch(() => ({ conns: [] }));
           if (mine !== seq) return;
-          rows.push(...conns.map((c) => ({ name: c.name, path: "/:" + c.id, glyph: svg("server") })));
+          rows.push(...conns.filter((c) => !(c.kind === "mtp" && c.auth === "read-only")).map((c) => ({ name: c.name, path: "/:" + c.id, glyph: connGlyph(c) })));
         } else {
           const { entries } = await api.list(path);
           if (mine !== seq) return;

@@ -492,6 +492,9 @@
         "encoder": {
           "format": "json"
         },
+        "exclude": [
+          "admin.api"
+        ],
         "writer": {
           "output": "stderr"
         }

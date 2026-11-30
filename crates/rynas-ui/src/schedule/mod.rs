@@ -48,9 +48,30 @@ pub struct ScheduleEditor {
     persistent: RwSignal<bool>,
     random_s: RwSignal<String>,
     boot_s: RwSignal<String>,
-    preview: RwSignal<Option<SchedulePreview>>,
+    /// The server's last answer and the expression it checked: it speaks for that expression
+    /// only (an answer for an earlier draft must neither block a save nor give its conversion).
+    preview: RwSignal<Option<(String, SchedulePreview)>>,
+    /// The last check could not be made (the NAS did not answer): not an invalid schedule.
+    preview_err: RwSignal<Option<String>>,
+    /// Bumped by Retry after a failed check.
+    again: RwSignal<u32>,
     checking: RwSignal<bool>,
     seq: StoredValue<u32>,
+}
+
+/// The answer in `stored` when it is the one for `expr`.
+fn answer_for<'a>(stored: &'a Option<(String, SchedulePreview)>, expr: &str) -> Option<&'a SchedulePreview> {
+    stored.as_ref().filter(|(e, _)| e == expr).map(|(_, p)| p)
+}
+
+/// The calendar the server made of the crontab line `line` (its answer in `stored`), or the
+/// i18n key of why there is none: not valid, or not checked yet.
+fn converted(stored: &Option<(String, SchedulePreview)>, line: &str) -> Result<String, &'static str> {
+    match answer_for(stored, line) {
+        Some(p) if p.valid && !p.on_calendar.is_empty() => Ok(p.on_calendar.clone()),
+        Some(_) => Err("sch.v.calendar"),
+        None => Err("sch.v.checking"),
+    }
 }
 
 impl ScheduleEditor {
@@ -77,20 +98,25 @@ impl ScheduleEditor {
             random_s: RwSignal::new(random_s),
             boot_s: RwSignal::new(boot_s),
             preview: RwSignal::new(None),
+            preview_err: RwSignal::new(None),
+            again: RwSignal::new(0),
             checking: RwSignal::new(false),
             seq: StoredValue::new(0),
         };
-        // live preview of the next runs, 300 ms after the last change
+        // live preview of the next runs, 300 ms after the last change (or a Retry)
         Effect::new(move |_| {
+            e.again.track();
             let is_cal = e.kind.with(|k| k == "calendar");
             let expr = e.draft.with(Draft::expression);
             e.seq.update_value(|s| *s += 1);
             let mine = e.seq.get_value();
             let Some((expression, syntax)) = expr.ok().filter(|_| is_cal) else {
                 e.preview.set(None);
+                e.preview_err.set(None);
                 e.checking.set(false);
                 return;
             };
+            e.preview_err.set(None);
             e.checking.set(true);
             set_timeout(
                 move || {
@@ -99,15 +125,16 @@ impl ScheduleEditor {
                         return;
                     }
                     spawn_local(async move {
-                        let req = SchedulePreviewRequest { expression: Some(expression), syntax, count: Some(PREVIEW_RUNS), ..Default::default() };
+                        let req = SchedulePreviewRequest { expression: Some(expression.clone()), syntax, count: Some(PREVIEW_RUNS), ..Default::default() };
                         let r = api::post::<_, SchedulePreview>("/api/v1/scheduler/preview", Some(&req)).await;
                         if e.seq.try_get_value() != Some(mine) {
                             return;
                         }
                         e.checking.set(false);
                         match r {
-                            Ok(p) => e.preview.set(Some(p)),
-                            Err(err) => e.preview.set(Some(SchedulePreview { valid: false, error: Some(err.text()), ..Default::default() })),
+                            Ok(p) => e.preview.set(Some((expression, p))),
+                            // the NAS was not reached or failed: nothing is known of the schedule
+                            Err(err) => e.preview_err.set(Some(err.text())),
                         }
                     });
                 },
@@ -125,7 +152,9 @@ impl ScheduleEditor {
             "manual" => Ok(TaskTrigger::Manual),
             _ => {
                 let (expr, syntax) = self.draft.with_untracked(Draft::expression).map_err(DraftError::key)?;
-                if self.preview.with_untracked(|p| p.as_ref().is_some_and(|p| !p.valid)) {
+                // only the answer for this very expression counts; none yet (still checking, the
+                // NAS not reached) leaves the check to the save itself
+                if self.preview.with_untracked(|p| answer_for(p, &expr).is_some_and(|p| !p.valid)) {
                     return Err("sch.v.calendar");
                 }
                 let (on_calendar, cron) = if syntax == CalendarSyntax::Cron { (String::new(), Some(expr)) } else { (expr, None) };
@@ -154,14 +183,12 @@ impl ScheduleEditor {
     }
 
     /// The calendar to store (`OnCalendar=` text; a crontab line as the preview converted it),
-    /// or the i18n key of what is wrong. For editors made from a calendar trigger.
+    /// or the i18n key of what is wrong (a crontab line whose answer has not come yet: not
+    /// checked). For editors made from a calendar trigger.
     pub fn on_calendar(self) -> Result<String, &'static str> {
         match self.trigger()? {
             TaskTrigger::Calendar { on_calendar, cron: None, .. } => Ok(on_calendar),
-            TaskTrigger::Calendar { cron: Some(_), .. } => self
-                .preview
-                .with_untracked(|p| p.as_ref().filter(|p| p.valid && !p.on_calendar.is_empty()).map(|p| p.on_calendar.clone()))
-                .ok_or("sch.v.calendar"),
+            TaskTrigger::Calendar { cron: Some(line), .. } => self.preview.with_untracked(|p| converted(p, &line)),
             _ => Err("sch.v.calendar"),
         }
     }
@@ -387,12 +414,14 @@ fn notice(icon: &'static str, tone: &'static str, text: String) -> AnyView {
 /// it, and what systemd would refuse or never run.
 fn preview(e: ScheduleEditor) -> impl IntoView {
     move || {
-        let p = e.preview.get();
-        let checking = e.checking.get();
-        let local_ok = e.draft.with(|d| d.expression().is_ok());
-        if !local_ok {
+        let Ok((expr, _)) = e.draft.with(Draft::expression) else {
             return ().into_any();
-        }
+        };
+        let checking = e.checking.get();
+        // while a check runs the last answer stays in view (no flicker as one types); once it
+        // is over, an answer for another expression says nothing (the check failed)
+        let p = e.preview.with(|p| if checking { p.as_ref().map(|(_, p)| p.clone()) } else { answer_for(p, &expr).cloned() });
+        let failed = e.preview_err.get();
         let spinner = move || checking.then(|| view! { " " <span class="btn-spinner" aria-hidden="true"></span> });
         let body = match p {
             Some(p) if p.valid => {
@@ -435,8 +464,31 @@ fn preview(e: ScheduleEditor) -> impl IntoView {
             }
             .into_any(),
             None if checking => view! { <span class="muted small">{tr("sch.checking")}</span> }.into_any(),
-            None => ().into_any(),
+            // the NAS did not answer: the schedule is not known to be wrong, it can be checked again
+            None => match failed {
+                Some(msg) => ui::error_box_text(msg, Callback::new(move |_| e.again.update(|n| *n += 1))),
+                None => ().into_any(),
+            },
         };
         view! { <div class="cal-preview" aria-live="polite">{body}</div> }.into_any()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_speaks_only_for_its_expression() {
+        let ok = SchedulePreview { valid: true, on_calendar: "*-*-* 03:00:00".into(), ..Default::default() };
+        let stored = Some(("0 3 * * *".to_string(), ok));
+        assert!(answer_for(&stored, "0 3 * * *").is_some());
+        // the draft moved on: the old answer says nothing about it
+        assert!(answer_for(&stored, "0 4 * * *").is_none());
+        assert_eq!(converted(&stored, "0 3 * * *"), Ok("*-*-* 03:00:00".to_string()));
+        assert_eq!(converted(&stored, "0 4 * * *"), Err("sch.v.checking"));
+        assert_eq!(converted(&None, "0 3 * * *"), Err("sch.v.checking"));
+        let bad = Some(("0 3 * *".to_string(), SchedulePreview { valid: false, ..Default::default() }));
+        assert_eq!(converted(&bad, "0 3 * *"), Err("sch.v.calendar"));
     }
 }

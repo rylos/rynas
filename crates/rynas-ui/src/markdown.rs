@@ -93,8 +93,11 @@ pub fn spans(s: &str) -> Vec<Span> {
             rest = &rest[end + 4..];
             continue;
         }
+        // a link only when the `]` that closes this bracket is followed by `(`: a bracketed
+        // word before a later link stays text
         if c == '['
-            && let Some(close) = rest.find("](")
+            && let Some(close) = rest[1..].find(']').map(|i| i + 1)
+            && rest[close..].starts_with("](")
             && let Some(end) = rest[close + 2..].find(')')
         {
             let label = &rest[1..close];
@@ -171,6 +174,14 @@ mod tests {
                 Span::Text("bad".into()),
                 Span::Text(") `open".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_bracketed_word_is_not_a_link() {
+        assert_eq!(
+            spans("Supports [beta] builds. See [docs](https://x.org)"),
+            vec![Span::Text("Supports [beta] builds. See ".into()), Span::Link("docs".into(), "https://x.org".into())]
         );
     }
 }

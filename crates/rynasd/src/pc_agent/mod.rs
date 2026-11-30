@@ -821,9 +821,9 @@ impl PcAgent {
         }
     }
 
+    /// The fingerprint of the interface's active certificate (read from its file alone).
     pub fn fingerprint(&self) -> Option<String> {
-        let st = self.tls.as_ref()?.status().ok()?;
-        Some(st.certificate.fingerprint_sha256)
+        Some(self.tls.as_ref()?.active_certificate()?.fingerprint_sha256)
     }
 
     /// Every certificate this NAS presents to clients ([`ServedCertificate`]): the web access
@@ -837,11 +837,11 @@ impl PcAgent {
         }
         self.tls
             .as_ref()
-            .and_then(|t| t.status().ok())
-            .map(|st| {
-                let mut names = st.certificate.dns_names;
-                names.extend(st.certificate.ip_addresses);
-                vec![ServedCertificate { fingerprint: st.certificate.fingerprint_sha256, names }]
+            .and_then(|t| t.active_certificate())
+            .map(|c| {
+                let mut names = c.dns_names;
+                names.extend(c.ip_addresses);
+                vec![ServedCertificate { fingerprint: c.fingerprint_sha256, names }]
             })
             .unwrap_or_default()
     }
@@ -1856,7 +1856,7 @@ async fn group_delete(
     }
     // the group is taken like a maintenance (no upload, no maintenance, no read meanwhile),
     // and the pairings that would join it go now
-    let guard = maint::take(&svc, &group).map_err(|e| Error::new(StatusCode::CONFLICT, error_codes::BUSY, e))?;
+    let guard = maint::take(&svc, &group).map_err(|e| Error::new(StatusCode::CONFLICT, error_codes::BUSY, maint::postponed_text(&e)))?;
     svc.edit(|r| {
         r.pairings.retain(|p| p.group.as_deref() != Some(group.as_str()));
         Ok(())

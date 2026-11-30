@@ -88,12 +88,21 @@ pub fn Devices() -> impl IntoView {
                             {
                                 let id = id3.clone();
                                 let id_b = id3.clone();
+                                // focused with its text selected once mounted: only a dialog honours
+                                // `data-autofocus`, and the name button that opened it is gone
+                                let field = NodeRef::<leptos::html::Input>::new();
+                                Effect::new(move |_| {
+                                    if let Some(el) = field.get() {
+                                        let _ = el.focus();
+                                        el.select();
+                                    }
+                                });
                                 view! {
                                     <input
+                                        node_ref=field
                                         class="input"
                                         maxlength="64"
                                         aria-label=tr("dev.col.name")
-                                        data-autofocus=""
                                         prop:value=move || draft.get()
                                         on:input=move |ev| draft.set(event_target_value(&ev))
                                         on:keydown=move |ev: leptos::ev::KeyboardEvent| match ev.key().as_str() {

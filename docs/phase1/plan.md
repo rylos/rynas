@@ -106,6 +106,7 @@ only goes to the debug log (A13).
 | 400 | `password_required` | file manager: the archive needs its password |
 | 503 | `tool_missing` | file manager: an optional program (7z, unrar, tar) is not installed |
 | 502 | `remote_unreachable` | file manager: an SMB/SFTP server cannot be reached |
+| 403 | `device_locked` | file manager: a phone on USB shows no storage (locked, or not set to file transfer) |
 | 400 | `remote_auth_failed` | file manager: a remote server refused the login (never 401) |
 | 409 | `host_key_changed` | file manager: an SFTP server key differs from the pinned one |
 | 501 | `not_available` | the feature is not available on this system (eject without the removable-drives module) |
@@ -133,8 +134,8 @@ only goes to the debug log (A13).
 | GET | `/api/v1/system` | `SystemInfo` |
 | GET | `/api/v1/metrics/history?minutes=N` | `Vec<MetricsSample>` (max 60 min, 1 sample/s, downsampled if needed); only the newest point has `cpu_per_thread` and `temps` (what the live numbers read: the charts plot CPU, memory, network and disk rates) ; `MetricsSample.zram` (initialized `/sys/block/zram*`: name, algorithm, disksize, data, compressed, mem_used, huge_pages from `mm_stat`/`comp_algorithm`, D-ZRAM) is sent only when there is zram and, in the history, only on the newest point |
 | GET | `/api/v1/metrics/stream` | SSE, `sample` event with a `MetricsSample` every second |
-| GET | `/api/v1/events` | SSE, one stream per tab: `metrics.sample` (`MetricsSample`), `task.started` / `task.updated` / `task.finished` (`TaskEvent`), `notification` (`NotificationEvent`, since P3), `hardware.status` (`HardwareStatus`: the latest on connect, then on change — `age_s` ignored — and at least every 60 s; replaces polling `/hardware`), `config.pending` (`PendingEvent` {generation}: some changeset may have changed — stage, discard, apply — re-read `/config/pending` with `If-None-Match`; replaces polling it), `storage.changed` (`{}`: disks, partitions, arrays or block-device mounts changed, from rynasd's system watcher; re-read `/storage`; 0.9.13), `resync` {"stream": "metrics"\|"tasks"\|"config"\|"notifications"\|"hardware"\|"storage"\|…} after missed events (re-read that collection). Capped at 6 streams per session (`/events`, `/metrics/stream`, `/tasks/stream` together; a new one closes the session's oldest) and 128 in total (then `429 rate_limited` + `Retry-After`) |
-| GET | `/api/v1/storage` | `StorageOverview` (each array: `state` as a detail, `status` = `ArrayStatus` healthy/degraded/failed/syncing/unknown, read by the interface) |
+| GET | `/api/v1/events` | SSE, one stream per tab: `metrics.sample` (`MetricsSample`), `task.started` / `task.updated` / `task.finished` (`TaskEvent`), `notification` (`NotificationEvent`, since P3), `hardware.status` (`HardwareStatus`: the latest on connect, then on change — `age_s` ignored — and at least every 60 s; replaces polling `/hardware`), `config.pending` (`PendingEvent` {generation}: some changeset may have changed — stage, discard, apply — re-read `/config/pending` with `If-None-Match`; replaces polling it), `storage.changed` (`{}`: disks, partitions, arrays or block-device mounts changed, from rynasd's system watcher; re-read `/storage`; 0.9.13), `resync` {"stream": "metrics"\|"tasks"\|"config"\|"notifications"\|"hardware"\|"storage"\|…} after missed events (re-read that collection). A new connection carries no `resync` of its own: the UI re-reads every collection when its stream opens again after a gap (the browser's reconnect, or a stream opened anew after an error). Capped at 6 streams per session over a direct connection, 32 through the reverse proxy (HTTP/2 and HTTP/3 to the browser: no limit of 6 connections, so every open tab keeps its stream) (`/events`, `/metrics/stream`, `/tasks/stream` together; a new one closes the session's oldest) and 128 in total (then `429 rate_limited` + `Retry-After`) |
+| GET | `/api/v1/storage` | `StorageOverview` (each array: `state` as a detail, `status` = `ArrayStatus` healthy/degraded/failed/syncing/unknown, read by the interface; each filesystem: `unresponsive` when its `statvfs` did not answer in time, its sizes then the last known ones) |
 | GET | `/api/v1/hardware` | `HardwareStatus` (empty if there is no provider) |
 
 Types in `crates/rynas-api-types`. Development: `cargo run -p rynas-web -- --listen 0.0.0.0:8080`
@@ -721,9 +722,9 @@ applied it), next to the system state. Session, CSRF and error rules are those o
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/v1/users` | — | `Vec<UserView>` {user: `LocalUser`, status: `UserStatus` {managed, on_system, in_samba?, needs_password, pending?, badges}}; users created outside rynas included (`managed: false`, badge `unmanaged`) |
-| POST | `/api/v1/users` | `LocalUser` (uid 0: next free; `home_volume`: empty = the default volume while user homes are on, else `/home`; `system` = `/home/<name>`; a mount point = that volume, service on) | 201 `UserView`; 409 `already_exists`; 400 `invalid_value` on `home_volume` (service off, not a volume that can hold homes) |
+| POST | `/api/v1/users` | `LocalUser` (uid 0: one past the highest id in use in 1000–59999 (as useradd), the lowest free one only when the top is taken; retired ids (`retired_ids`: an account's id before an id change, a deleted account's id) count as in use; `home_volume`: empty = the default volume while user homes are on, else `/home`; `system` = `/home/<name>`; a mount point = that volume, service on) | 201 `UserView`; 409 `already_exists`; 400 `invalid_value` on `home_volume` (service off, not a volume that can hold homes) |
 | GET/PUT | `/api/v1/users/{name}` | `LocalUser` (name, uid, home and home_volume cannot change: 400 `invalid_value` on `home`/`home_volume`; your own account: 409 `self_lockout` with `field` `disabled`, `expires` (today or earlier) or `admin` (off while no other admin group makes you an administrator)) | `UserView` |
-| DELETE | `/api/v1/users/{name}?remove_home=true&confirm={name}` | — | `StagedChanges` (the user leaves the share matrices in the same changeset); 400 `confirmation_required` without `confirm`; 409 `conflict` while a home move of the user waits for confirmation |
+| DELETE | `/api/v1/users/{name}?remove_home=true&confirm={name}` | — | `StagedChanges` (the user leaves the share matrices in the same changeset; its uid is retired, `new_id` 0, so no new account gets it while its files still carry it; the same for a deleted group's gid); 400 `confirmation_required` without `confirm`; 409 `conflict` while a home move of the user waits for confirmation |
 | POST | `/api/v1/users/{name}/password` | `PasswordRequest` {password} | 202 `TaskStarted` (task `user.password`); 409 `not_applied` while the user is only staged |
 | POST | `/api/v1/users/adopt`, `/api/v1/groups/adopt` | `AdoptRequest` {names; empty = all} | 200 `StagedChanges`: accounts of the system (1000–59999) not in the configuration staged as they are; 400 for a name that is not one. `PUT` of such an account adopts it too |
 | POST | `/api/v1/ids/plan` | `IdRemapRequest` {kind, name, new_id \| from_id, paths, acls} | 200 `IdRemapPlan` {from, to, change, roots, paths, allowed, blockers, scan: `RemapCounts`}: guards and a dry run of at most 5 s (`scan.partial`) |
@@ -741,7 +742,7 @@ applied it), next to the system state. Session, CSRF and error rules are those o
 | GET/POST | `/api/v1/shares` | `Share` | `Vec<ShareView>` {share, status: {pending?, path_ok, fs_type, subvolume, warnings, warning_items [{code, args}]}} / 201 `ShareView` |
 | GET/PUT/DELETE | `/api/v1/shares/{name}` | `Share` (name cannot change; a new path gets a new fsid). DELETE `?remove_folder=true&confirm={name}` also stages the deletion of the folder (with its snapshots and recycle bin, at the end of the apply) and of its snapshot jobs and their scheduler tasks | `ShareView` / `StagedChanges`; 400 `confirmation_required`, 409 `conflict` when the plan forbids it |
 | POST | `/api/v1/shares/plan/delete` | `ShareDeletePlanRequest` {share} | `FolderDeletePlan` {path, share?, subvolume, size_bytes, size_partial, snapshots, recycle_bin, usages [{kind, name}], allowed, blockers} (no side effect) |
-| GET | `/api/v1/folders?sizes=` | — | `Vec<UnsharedFolder>` {volume, name, path, subvolume, size_bytes?, size_partial, size_at_ms?, size_standby, snapshots, removed_at_ms?, previous?}: top-level folders of the rynas volumes no share uses. Without `sizes` only the sizes already known (quick, nothing read); `sizes=true` measures the unknown ones and those older than 1 h (btrfs quota group of a subvolume when quotas are on, else a walk of 0.5 s per folder, 3 s in all), never on a volume with a disk in standby (`size_standby`, last known size kept); sizes are cleared by every apply of `shares` and every folder deletion |
+| GET | `/api/v1/folders?sizes=` | — | `Vec<UnsharedFolder>` {volume, name, path, subvolume, size_bytes?, size_partial, size_at_ms?, size_standby, snapshots, removed_at_ms?, previous?}: top-level folders of the rynas volumes no share uses. Without `sizes` only the sizes already known (quick, nothing read); `sizes=true` measures the unknown ones and those older than 1 h (btrfs quota group of a subvolume when quotas are on, else a walk of 0.5 s per folder, 3 s in all), never on a volume with a disk in standby (`size_standby`, last known size kept); sizes are cleared by every apply of `shares` and every folder deletion. A volume with a disk in standby is not read, for either list: its folders and snapshot counts come from its last listing (forgotten by every apply of `shares` and every folder deletion; read once when none is known) |
 | GET | `/api/v1/share-sizes` | — | `ShareSizes` {shares: [{name, path, volume?, bytes?, partial, exact, at_ms?, standby, measuring}], measuring}: each share's folder size, answered at once from the cache; unknown or old sizes (walk 1 h, btrfs quota group 1 min) are queued and measured by one background thread at idle IO priority (quota group of a subvolume when quotas are on and consistent, else a walk in slices of 60 s that resumes where it stopped, the folder going to the back of the queue after each slice so no share starves the others; `partial` ("at least") only while a walk without an earlier complete size is still going, or when the walk had to leave folders out over its bound of 100 000 pending folders; a file with several hard links is counted once, up to 200 000 such files), never on a filesystem with a disk in standby (`standby`, last size kept); an encrypted folder is measured on its ciphertext; folders not created yet are left out; the client asks again while `measuring`. Sizes survive applies |
 | POST | `/api/v1/folders/plan/delete` | `FolderRef` {volume, name} | `FolderDeletePlan` |
 | DELETE | `/api/v1/folders/{volume}/{name}?confirm={name}` | — | 202 `TaskStarted` (task `shares.folder-delete`: snapshots, folder, recycle bin); 400 `confirmation_required`, 409 `conflict` |
@@ -761,6 +762,8 @@ Users and groups (`users` key, `UsersConfig` {users, groups, remove_homes}):
   [-r]`, `groupdel` (argv only, behind the `Accounts` trait; `MemoryAccounts` for tests and
   `--dry-system`). Only accounts of the configuration are touched, deletions only for those of the
   previous value; memberships only among the groups rynas manages (`sudo`, `docker`... stay).
+  A deleted user's Samba account goes after `userdel` (a failed userdel, e.g. a user with an
+  open SMB session, keeps it; a failed `pdbedit -x` is only logged, the drift check reports it).
 - `admin` = member of `rynas-admin` (role mapping unchanged: `rynas-admin`/`sudo`); `shell`:
   `none` (`/usr/sbin/nologin`, default), `sftp` (group `rynas-sftp`), `shell` (`/bin/bash`, group
   `rynas-ssh`; an existing login shell such as zsh is kept). The sshd side (`AllowGroups`,
@@ -851,7 +854,9 @@ Shares (`shares` key, `SharesConfig` {smb, nfs, shares, remove_folders}):
   (non-zero exit, unknown parameters and global parameters in share sections abort the apply and
   restore the files).
 - The share × principal matrix (`permissions`: user/group × rw/ro/deny) becomes POSIX ACLs on the
-  share root, access and default (`setfacl --set` / `-d --set`; owner `rwx`, owning group and
+  share root, access and default, written in process as the `system.posix_acl_access`/`_default`
+  xattrs through the folder's descriptor, opened from `/` without following any symbolic link
+  (what `setfacl --set` / `-d --set` would set; owner `rwx`, owning group and
   others nothing, users with an explicit entry get their effective permission, members of a denied
   group get `u:<member>:---`), `create mask = 0666`/`directory mask = 0777` so the default ACL
   decides, and `valid users`/`write list`/`read list`/`invalid users`. Effective permission: deny >
@@ -862,8 +867,14 @@ Shares (`shares` key, `SharesConfig` {smb, nfs, shares, remove_folders}):
   keep their meaning). The UI starts a new folder with the signed-in user (when a local user) and
   the group `rynas-admin` at read and write, and asks before saving an empty matrix there;
   for an existing folder it offers "Keep the folder's own permissions" (empty matrix).
-  The drift report compares the ACL with `getfacl` (group membership changes show up there until
-  the next apply of `shares`).
+  The drift report compares the ACL read back the same way (the lines of `getfacl -c -p -E`).
+  `shares` follows `users`: an apply of the users that changes the members of a denied group
+  rewrites the ACLs of the shares that deny it (only those that differ). Principals the system
+  does not know are left out of the ACL (logged). A share whose folder is missing (volume failed
+  or unplugged) never blocks the document: the apply skips its ACL, its subvolume creation and
+  its snapshot folder, and an `exportfs -ra` that exits 1 for it is logged; only new or moved
+  shares must find their folder. A folder that is a symbolic link or inside one gets no ACL and
+  no NFS export (logged) and is refused for new or moved shares.
 - Avahi `/etc/avahi/services/rynas-smb.service` (`_smb._tcp`, `_device-info._tcp` model RackMac,
   `_adisk._tcp` for Time Machine shares; removed when SMB or mDNS is off), wsdd2 and nmbd enabled or
   disabled, smbd reloaded (restarted when interfaces, NetBIOS or the minimum protocol change).
@@ -1028,7 +1039,7 @@ Model (types in `rynas_api_types::notify`):
 Sources wired in phase 1:
 | Source | Where | Keys / behaviour |
 |---|---|---|
-| Task failures | rynasd, task events | `task:<type>` firing on error, resolved by the next success; `config.apply` → `config:apply`, category system |
+| Task failures | rynasd, task events | `task:<type>` firing on error (`task:<type>:<subject>` for a task about one thing, so another subject's success never closes it), resolved by the next success of the same type and subject; `config.apply` → `config:apply`, category system; never for `docker.auto-update` and `apps.auto-update`, which notify each stack themselves (`docker.auto_*`) |
 | TOTP enabled/disabled | rynasd | oneshot `auth:totp:<user>:<on>` (security; disabling is a warning) |
 | Login lockouts | rynas-web login (rate limit hit) | oneshot `auth:lockout:<user>`, at most once per 10 min per account |
 | Hardware (synohwd provider + live temperatures) | rynas-web, every 30 s | `hardware:fan:<n>` (error), `hardware:fan_fail` (critical), `hardware:temp:<sensor>` (CPU 85/95 °C, NVMe 70/80, bays 50/58, 3 °C hysteresis), `hardware:provider:stale` (> 300 s) |
@@ -1074,11 +1085,13 @@ at 2, so an older rynasd still opens the db. No text is ever parsed afterwards.
 | `storage.btrfs_scrub_needed` / `storage.btrfs_scrub_needed_ok` | `volume` | Volume {volume}: run a data scrub / copies up to date |
 | `storage.btrfs_guard_unreadable` | `error` | Degraded btrfs mounts stopped: their record is unreadable (oneshot) |
 | `storage.volume_full` / `storage.volume_ok` | `volume`, `used_pct`, `used_gib`, `free_gib` / `limit_pct` | Volume {volume} {used_pct}% full / back under {limit_pct}% |
-| `task.failed` / `task.succeeded` | `type`, `task_id`, `user` | Task failed / succeeded: {type} (body: the task error, not translated) |
+| `storage.disk_gone` / `storage.raid_gone` / `storage.volume_gone` / `storage.btrfs_device_gone` | the fields of the condition's own resolution (`disk_label`…, `array`, `volume`, `volume` + `devid`) | Disk {disk_label} / RAID {array} / Volume {volume} / Volume {volume}: device {devid} no longer present (resolves a firing condition whose item left the inventory two passes in a row) |
+| `task.failed` / `task.succeeded` | `type`, `task_id`, `user`, `subject` (a task about one thing: its key is then `task:<type>:<subject>`) | Task failed / succeeded: {type} (body: the task error, not translated) |
 | `config.apply_failed` / `config.apply_ok` | `type`, `task_id`, `user` | Configuration apply failed / succeeded |
 | `sched.task_failed` / `sched.task_ok` / `sched.task_finished` | `task`, `name`, `result`, `exit_code`, `signal` | Task {name} failed / succeeded / finished (body: output as `log`, or "Result: …") |
 | `snapshot.job_failed` / `snapshot.job_ok` / `snapshot.job_finished` | same, `name` = job | Snapshot job {name} failed / succeeded / finished |
 | `replication.failed` / `replication.ok` | `job`, `target`, `name`, `hint` (failed) | Replication {name} failed / works again (body: btrbk's or ssh's error, not translated) |
+| `replication.removed` | `job`, `target`, `name` | Replication {name} removed (resolves an open `replication.failed` after an apply that removed the target or its job; its status file goes too) |
 | `dedup.ok` / `dedup.partial` / `dedup.failed` | `volume`, `reclaimed`, `shares` | Deduplication of {volume} done: {reclaimed} freed (info, oneshot) / covered only part of its folders (warning; body: the roots not covered) / failed (error; body: the error, not translated) |
 | `auth.lockout` | `user`, `ip`, `retry_after_s` | Login locked for {user} after failed attempts |
 | `auth.totp_enabled` / `auth.totp_disabled` | `user` | Two-factor authentication enabled / disabled for {user} |
@@ -1089,8 +1102,8 @@ at 2, so an older rynasd still opens the db. No text is ever parsed afterwards.
 | `device.power` | `user`, `device`, `action` (`restart`, `shutdown`, `cancel`) | System power by device {device}: {action} |
 | `device.password_kept` | `user`, `n`, `devices` | Password of {user} changed: {n} paired devices keep access |
 | `device.clock_skew` / `device.clock_ok` | `user`, `device` | Device {device} refused: the NAS clock is not synchronized / Mobile devices accepted again: the clocks agree |
-| `files.job_done` / `files.job_failed` | `job_id`, `state` (`done`, `failed`, `canceled`), `user`, `kind`, `op`, `name` or `count`, `dest`, `size`, `minutes`, `error` (failed) | Copy finished / Copy failed (per kind; category `files`; only transfers longer than 30 s; body "Film.mkv → /Video · 45.8 GiB in 7 min", or the first error, not translated) |
-| `power.shutdown` / `power.shutdown_skipped` | `rule`, `reasons` (skipped) | Scheduled shutdown {rule} (skipped) |
+| `files.job_done` / `files.job_failed` | `job_id`, `state` (`done`, `failed`, `canceled`), `user`, `kind`, `op`, `name` or `count`, `dest`, `size`, `minutes`, `error` (failed), `error_code` and `error_path` (failed with a worded code) | Copy finished / Copy failed (per kind; category `files`; only transfers longer than 30 s; body "Film.mkv → /Video · 45.8 GiB in 7 min", or the first error: translated from `error_code`, the English `error` for other codes) |
+| `power.shutdown` / `power.shutdown_skipped` | `rule`, `reasons` (skipped: the English list), `reasons_json` (skipped: the same as `PowerWarning`s with codes, from which the web interface writes `{reasons}` in its language; fields named `*_json` stay out of the text of e-mails) | Scheduled shutdown {rule} (skipped) |
 | `net.confirmed` | `revision`, `interfaces` | Network change confirmed (revision {revision}) |
 | `net.rolled_back` / `net.rollback_unverified` | `reason`, `revision`, `problems` | Network change rolled back / rollback could not be verified |
 | `net.adopted` | — | Network migrated to rynas (systemd-networkd) |
@@ -1206,12 +1219,12 @@ domain (apply with `POST /api/v1/config/apply`); actions on the system are tasks
 | GET/PUT/DELETE | `/api/v1/snapshots/jobs/{name}` | `SnapshotJobRequest` (name cannot change) | `SnapshotJobView` / `StagedChanges` (the task and the previous versions go with the job; snapshots on disk stay) |
 | POST | `/api/v1/snapshots/jobs/preview-retention` | `RetentionPreviewRequest` {job} | `RetentionPreview` {keep, delete}: `btrbk prune -n` with that retention on the job's snapshots now (job saved or not) |
 | GET/PUT | `/api/v1/snapshots/system` | `SystemSnapshots` {enabled, subvolume, snapshot_dir, prefix, keep} | `SystemSnapshots` (stages; the apt hook appears or goes on apply) |
-| GET | `/api/v1/snapshots?share=&job=` | — | `Vec<SnapshotInfo>` {id, job, share?, path, created_ms, readonly, uuid?, parent_uuid?, received_uuid?, deletion: allowed\|latest\|writable\|not_subvolume, reason?}, newest first, of the applied jobs and system restore points |
+| GET | `/api/v1/snapshots?share=&job=` | — | `Vec<SnapshotInfo>` {id, job, share?, path, created_ms, readonly, uuid?, parent_uuid?, received_uuid?, deletion: allowed\|latest\|writable\|not_subvolume\|replica_base (a replica target still needs it: its latest replica and every newer snapshot, all of them while an enabled target has none), reason?}, newest first, of the applied jobs and system restore points |
 | GET | `/api/v1/snapshots/{id}/browse?path=` | — | `SnapshotListing` {id, path, entries: [{name, kind, size_bytes, mtime_ms, mode, uid, gid, link?}], truncated} (10 000 entries max) |
 | POST | `/api/v1/snapshots/{id}/restore` | `RestoreRequest` {path, mode: copy\|replace} | 202 (task `snapshot.restore`) |
 | POST | `/api/v1/snapshots/{id}/rollback` | `RollbackRequest` {confirm: id} | 202 (task `snapshot.rollback`). A share rollback pauses the Syncthing folders inside the share (not remembered as paused by rynas: never resumed automatically, a resume sends the rolled-back state to every device), stops the running containers with a bind of the share or inside it (all or none; Docker not answering refuses the rollback), swaps the subvolume and starts them again in every case. An in-place restore (`mode: replace`) pauses the Syncthing folders holding the path the same way; 400 `confirmation_required`; 409 for system restore points unless synodeb (root rollback, see `docs/synodeb-integration.md`, S6) |
 | GET | `/api/v1/snapshots/{id}/preview-rollback` | — | `RollbackPreview` {id, system, allowed, refusal?: no_boot_layer\|no_kernel\|no_modules\|not_readonly, kernel?, running_kernel?, modules, subvolume?, syncthing_folders [labels], restart_containers [names]}; no side effect. `syncthing_folders`: Syncthing folders inside the share (paused before a rollback and left paused; a rollback that never runs, Docker not answering or a container not stopping, checks the containers before it pauses anything and resumes the folders it paused); `restart_containers`: running containers with a bind of the share or inside it (stopped around the swap). `no_boot_layer`: no hardware module boot layer (`rynas_module::BootLayer`) points the boot entry at a restore point's kernel, a root rollback is a console procedure |
-| DELETE | `/api/v1/snapshots/{id}?confirm={id}` | — | 202 (task `snapshot.delete`); 400 `confirmation_required`; 409 `conflict` when the chain needs it |
+| DELETE | `/api/v1/snapshots/{id}?confirm={id}` | — | 202 (task `snapshot.delete`); 400 `confirmation_required`; 409 `conflict` when the chain or a replica target needs it |
 
 Internal only (rynasd, never forwarded by rynas-web, called as root by `rynasctl`; the route
 layer `require_root_peer` refuses with 403 `forbidden` any connection whose `SO_PEERCRED` uid is

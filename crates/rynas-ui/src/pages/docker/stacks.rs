@@ -98,11 +98,17 @@ pub fn panel() -> AnyView {
         })
     };
     let none = Memo::new(move |_| list.data.with(|l| l.as_ref().is_none_or(Vec::is_empty)));
+    // every group hides itself without a match: then say so (as the Containers tab does)
+    let no_match = Memo::new(move |_| cx.q.with(|q| list.data.with(|l| !l.as_ref().is_some_and(|l| l.iter().any(|s| shown(s, q))))));
     let groups = move || {
         if none.get() {
             return empty(icons::LAYERS, "dk.s.none", Some("dk.s.none_text"));
         }
-        GROUPS.iter().map(|(m, key)| group(*m, key, cx)).collect_view().into_any()
+        view! {
+            <p class="muted small dk-pad" hidden=move || !no_match.get()>{tr("dk.s.no_match")}</p>
+            {GROUPS.iter().map(|(m, key)| group(*m, key, cx)).collect_view()}
+        }
+        .into_any()
     };
     view! {
         <section class="card widget w-12">
@@ -472,7 +478,7 @@ fn ask_dialog(a: Ask, name: String, can_snap: bool, adopted: bool, dir: String, 
                 </div>
             }
             .into_any();
-            ui::confirm(Confirm { extra: Some(extra), busy, error, ..Confirm::new(tf("dk.upd.ask", &[("name", &name)]), t("dk.upd.text").to_string(), "dk.a.update", false, go, cancel) })
+            ui::confirm(Confirm { extra: Some(extra), busy, error, ..Confirm::new(tf("dk.upd.ask", &[("name", &name)]), t("dk.upd.text").to_string(), "dk.upd.go", false, go, cancel) })
         }
         Ask::Remove => {
             let files = RwSignal::new(false);
@@ -597,8 +603,9 @@ fn auto_section(name: String, settings: Remote<DockerSettingsState>) -> AnyView 
     let save = move |next: StackAutoUpdate| {
         let Some(st) = settings.data.get_untracked() else { return };
         let mut body = st.pending.clone().unwrap_or_else(|| st.applied.clone());
-        // never apply a staged engine move from here
-        if body.volume != st.applied.volume {
+        // never apply from here a staged change that restarts the engine (a move, the logs to
+        // the journal): that one goes through the engine plan of the settings
+        if body.volume != st.applied.volume || body.logs_to_journal != st.applied.logs_to_journal {
             error.set(Some(t("dk.au.pending").to_string()));
             return;
         }

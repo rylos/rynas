@@ -338,6 +338,9 @@ struct Stable {
     tiered: bool,
     /// A btrfs data volume of several devices: the UUID its degraded-mount setting is for.
     btrfs_boot: Option<String>,
+    /// The deduplication card (unlocked and mounted): it fetches its overview and holds its
+    /// dialogs, so a scrub's progress or a change of the used bytes must not build it again.
+    dedup: bool,
 }
 
 /// How often the page reads a running scrub's progress.
@@ -373,6 +376,7 @@ pub fn VolumePage() -> impl IntoView {
                     .filter(|f| super::btrfs::multi_device(f) && !f.mountpoints.iter().any(|m| m == "/"))
                     .filter(|f| f.repair.as_ref().is_none_or(|r| !r.system))
                     .map(|f| f.uuid.clone()),
+                dedup: !v.locked && v.mountpoint.is_some(),
             })
         })
     });
@@ -426,6 +430,7 @@ pub fn VolumePage() -> impl IntoView {
                 }}
                 {move || stable.get().map(|st| view! {
                     <div class="grid vol-detail">
+                        {st.dedup.then(|| view! { <super::dedup::DedupCard key=st.id.clone() /> })}
                         {st.encrypted.then(|| crypt_card(&st.id, st.locked, st.managed, modal))}
                         {st.settings.then(|| view! { <VolSettings id=st.id.clone() raid56=st.raid56 tiered=st.tiered /> })}
                         {st.subvolumes.then(|| view! { <Subvolumes id=st.id.clone() /> })}
@@ -542,7 +547,6 @@ fn volume_view(vol: Vol, modal: RwSignal<Open>, selected: RwSignal<Option<String
             })}
             {(!vol.locked && !waiting && vol.fs.is_some()).then(|| scrub_card(&vol, modal, stop))}
             {(!vol.locked).then(|| super::btrfs::errors_card(&vol, Callback::new(move |_| modal.set(Open::ResetErrors)), selected))}
-            {(!vol.locked && vol.mountpoint.is_some()).then(|| view! { <super::dedup::DedupCard key=vol.id.clone() /> })}
         </div>
     }
     .into_any()
@@ -1371,8 +1375,9 @@ fn ReplaceDialog(vol: Vol, on_close: Callback<()>) -> impl IntoView {
             let mut v: Vec<(String, String)> = members
                 .into_iter()
                 .map(|m| {
-                    let role = format!("{:?}", m.role).to_lowercase();
-                    let label = format!("{} · {}", m.device, i18n::try_t(&format!("sto.r.{role}")).unwrap_or(&role));
+                    // the same words as the RAID card, an unknown role included
+                    let (_, key) = member_role(m.role);
+                    let label = format!("{} · {}", m.device, t(key));
                     (m.device, label)
                 })
                 .collect();

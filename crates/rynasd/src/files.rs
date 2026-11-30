@@ -12,7 +12,8 @@
 //!
 //! rynasd answers itself what belongs to the user's stores and to the transfer jobs:
 //! `whoami`, `prefs`, `conns`, `conns/save|delete|order|key`, `jobs`, `jobs/new`,
-//! `jobs/control`, `eject`, `mtp/disconnect`, `health`. Phones on USB are connections of
+//! `jobs/control`, `eject`, `mtp/disconnect`, `mtp/connect`, `devices/stream`, `health`.
+//! Phones on USB are connections of
 //! kind `mtp` ([`crate::mtp`]). Transfer jobs are rynas tasks (`files.copy`…), see
 //! [`rynas_files::jobs::manager`]. A fork and exec per request costs about a millisecond
 //! on the reference box (measured: see `docs/plugins/files.md`), so no worker is kept warm.
@@ -76,6 +77,8 @@ pub struct Files {
     drives: Arc<dyn RemovableDrives>,
     /// Phones and other MTP devices on USB, shown as connections ([`crate::mtp`]).
     mtp: Option<Arc<crate::mtp::MtpSvc>>,
+    /// The apps' data folders an administrator sees ([`app_shares`]).
+    app_shares: std::sync::Mutex<AppShares>,
 }
 
 /// See [`Files::slots`].
@@ -159,7 +162,7 @@ impl Files {
         });
         let manager = Manager::new(JobsConfig { worker: worker.clone(), journal: state.join("journal"), hooks });
         let _ = manager_cell.set(manager.clone());
-        Self { ops, manager, worker, thumbs: cache.join("thumbs"), slots: Arc::new(tokio::sync::Semaphore::new(MAX_WORKERS)), scans: Arc::new(tokio::sync::Semaphore::new(MAX_SCANS)), scanners: Arc::default(), drives: Arc::new(NoDrives), mtp: None }
+        Self { ops, manager, worker, thumbs: cache.join("thumbs"), slots: Arc::new(tokio::sync::Semaphore::new(MAX_WORKERS)), scans: Arc::new(tokio::sync::Semaphore::new(MAX_SCANS)), scanners: Arc::default(), drives: Arc::new(NoDrives), mtp: None, app_shares: Default::default() }
     }
 
     /// Wires the removable-drives module (shares on removable drives, `eject`).
@@ -169,32 +172,50 @@ impl Files {
     }
 
     /// Wires the MTP devices: listed as connections, their brokers' sockets handed to the
-    /// workers of requests and jobs that name them, for the users of the removable drives.
+    /// workers of requests that name them, for the users of the removable drives (the jobs'
+    /// workers get theirs through [`link_jobs`]).
     pub fn with_mtp(mut self, mtp: Arc<crate::mtp::MtpSvc>) -> Self {
-        let svc = mtp.clone();
-        let drives = self.drives.clone();
-        rynas_files::jobs::manager::set_links(Box::new(move |user, admin, remotes, cmd| svc.link(remotes, crate::mtp::may_use(user, admin, drives.access_gid()), cmd)));
         self.mtp = Some(mtp);
         self
+    }
+
+    /// Whether `w` may use the MTP devices (there are some here, and the removable drives'
+    /// rule allows it).
+    fn may_use_devices(&self, w: &Who) -> bool {
+        self.mtp.is_some() && may_use_removable(&w.user, w.admin, self.drives.access_gid())
     }
 
     /// The devices `w` may use, as connections.
     fn devices(&self, w: &Who) -> Vec<rynas_files::conns::Conn> {
         match &self.mtp {
-            Some(m) if may_use_removable(&w.user, w.admin, self.drives.access_gid()) => m.conns(),
+            Some(m) if self.may_use_devices(w) => m.conns(),
             _ => Vec::new(),
         }
     }
 
-    /// The user's connections as the interface lists them (`{conns, key}`), the devices
-    /// they may use after their saved ones.
+    /// The user's connections as the interface lists them (`{conns, key, devices}`), the
+    /// devices they may use after their saved ones; `devices` holds every device they may
+    /// use, ready or not (`state`: starting, ready, failed with an error code, disconnected),
+    /// so that a phone still opening or one that could not be opened shows as such.
     fn conns_with_devices(&self, w: &Who, mut list: Value) -> Value {
         let devices = self.devices(w);
         if let Some(arr) = list.get_mut("conns").and_then(Value::as_array_mut) {
             arr.extend(devices.iter().map(|c| json!(c.public())));
         }
+        if let (Some(m), Some(obj)) = (self.mtp.as_ref().filter(|_| self.may_use_devices(w)), list.as_object_mut()) {
+            obj.insert("devices".into(), json!(m.list()));
+        }
         list
     }
+}
+
+/// Registers the sockets of the jobs' workers to the MTP devices' brokers
+/// ([`rynas_files::jobs::manager::set_links`], for the users of the removable drives). Called
+/// before [`Files::new`]: its manager starts at once the clean-up of the jobs a restart cut
+/// short, and one on a phone needs its broker ([`crate::mtp::MtpSvc::link_job`] waits for the
+/// devices found at start).
+pub fn link_jobs(mtp: Arc<crate::mtp::MtpSvc>, drives: Arc<dyn RemovableDrives>) {
+    rynas_files::jobs::manager::set_links(Box::new(move |user, admin, remotes, cmd| mtp.link_job(remotes, may_use_removable(user, admin, drives.access_gid()), cmd)));
 }
 
 type FilesState = Option<Arc<Files>>;
@@ -354,11 +375,53 @@ fn shares_for(files: &Files, user: &User, admin: bool) -> Res<(Vec<Share>, BTree
 /// (`<volume>/docker/stacks/<stack>`), and the folders the install wizard put on another
 /// place (`<place>/docker/appdata/<stack>`, named `<stack> (<place>)`). Real folders only:
 /// a link is never a root. Empty when the setting is off or Docker is not set up.
+///
+/// Every request of an administrator needs them (its context), a folder of photos dozens at
+/// once: they are read once ([`AppShares`]) and again after [`APP_SHARES_TTL`], a change of
+/// Docker (`docker_changed`: a stack installed or removed) or of its volume, never per request
+/// (each reading parses every stack's compose file and lists `docker/appdata` on every volume).
 fn app_shares(files: &Files) -> Vec<Share> {
     let Some(docker) = files.ops.docker.get() else { return Vec::new() };
-    if !docker.settings().files_app_data {
+    let settings = docker.settings();
+    if !settings.files_app_data {
         return Vec::new();
     }
+    // one reading at a time: the requests that come meanwhile wait for it and take it
+    let mut cache = files.app_shares.lock().unwrap_or_else(|p| p.into_inner());
+    let hints = cache.hints.get_or_insert_with(|| docker.subscribe_changes());
+    let mut changed = false;
+    while let Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) = hints.try_recv() {
+        changed = true;
+    }
+    if !changed
+        && let Some((volume, at)) = &cache.read
+        && *volume == settings.volume
+        && at.elapsed() < APP_SHARES_TTL
+    {
+        return cache.shares.clone();
+    }
+    let shares = read_app_shares(docker);
+    cache.read = Some((settings.volume.clone(), std::time::Instant::now()));
+    cache.shares = shares.clone();
+    shares
+}
+
+/// How long [`app_shares`] keeps what it read when Docker says nothing changed (folders
+/// made by hand, a volume mounted).
+const APP_SHARES_TTL: Duration = Duration::from_secs(30);
+
+/// What [`app_shares`] read last.
+#[derive(Default)]
+struct AppShares {
+    /// Docker's change hints, taken on first use (Docker is set up after the file manager)
+    hints: Option<tokio::sync::broadcast::Receiver<(&'static str, Arc<str>)>>,
+    /// the Docker volume they were read for, and when
+    read: Option<(Option<String>, std::time::Instant)>,
+    shares: Vec<Share>,
+}
+
+/// The reading behind [`app_shares`].
+fn read_app_shares(docker: &crate::docker::DockerSvc) -> Vec<Share> {
     let Some(layout) = docker.layout() else { return Vec::new() };
     let mut out = Vec::new();
     let stacks = rynas_docker::under(&docker.root, &layout.stacks());
@@ -704,13 +767,39 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
             if !files.devices(&w).iter().any(|c| c.id == id) {
                 return Err(Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such device".into()));
             }
-            if files.manager.busy(&w.user.name) {
-                return Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, "transfers are still running".into()));
+            // the broker is every allowed user's: refused while any job, whoever's, goes
+            // through the device (and only then: the caller's other jobs do not matter)
+            let (m, dev) = (files.manager.clone(), id.clone());
+            if off_thread(move || m.uses_conn(&dev)).await? {
+                return Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, "transfers to or from the device are still running".into()));
             }
             mtp.disconnect(&id);
             tracing::info!("{} disconnected USB device {id}", w.user.name);
             Ok(json_response(&json!({ "ok": true })))
         }
+        "mtp/connect" => {
+            need_post(&parts.method)?;
+            let body = own_body(body).await?;
+            let id = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(String::from)).unwrap_or_default();
+            let mtp = files.mtp.clone().ok_or_else(|| Error::new(StatusCode::NOT_IMPLEMENTED, error_codes::NOT_AVAILABLE, "no USB devices here".into()))?;
+            if !files.may_use_devices(&w) || !mtp.list().iter().any(|d| d.id == id) {
+                return Err(Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such device".into()));
+            }
+            let dev = id.clone();
+            if !off_thread(move || mtp.connect(&dev)).await? {
+                return Err(Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such device".into()));
+            }
+            tracing::info!("{} connected USB device {id} again", w.user.name);
+            Ok(json_response(&json!({ "ok": true })))
+        }
+        "devices/stream" => Ok(if files.may_use_devices(&w) {
+            device_stream()
+        } else {
+            // nothing to follow for this user: an empty answer, not a stream left open
+            let mut r = Response::new(Body::empty());
+            *r.status_mut() = StatusCode::NO_CONTENT;
+            r
+        }),
         "jobs" => {
             let since = query.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
             let m = files.manager.clone();
@@ -842,6 +931,34 @@ fn json_response(v: &impl serde::Serialize) -> Response {
     r
 }
 
+/// An empty line on a quiet [`device_stream`] this often, so that a proxy in front does not
+/// close it (only while a file manager has it open: nothing runs otherwise).
+const DEVICE_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// `devices/stream`: JSON lines (`application/x-ndjson`), `{"devices":true}` now and after
+/// every change of the USB devices (plugged in, ready, failed, gone: [`crate::mtp::changes`]),
+/// so that the file manager of every user who may use them, not only of administrators
+/// (whose `/api/v1/events` carries `files.devices`), reads its connections again; the first
+/// line also covers what changed while it was not connected.
+fn device_stream() -> Response {
+    use tokio::sync::broadcast::error::RecvError;
+    const CHANGED: &[u8] = b"{\"devices\":true}\n";
+    let head = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(CHANGED))]);
+    let tail = futures_util::stream::unfold(crate::mtp::changes(), |mut rx| async move {
+        let line: &'static [u8] = match tokio::time::timeout(DEVICE_KEEPALIVE, rx.recv()).await {
+            Ok(Ok(())) | Ok(Err(RecvError::Lagged(_))) => CHANGED,
+            Ok(Err(RecvError::Closed)) => return None,
+            Err(_) => b"\n",
+        };
+        Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(line)), rx))
+    });
+    let mut r = Response::new(Body::from_stream(head.chain(tail)));
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
+    r
+}
+
 /// A response written in the gateway form into memory (the routes rynasd answers itself).
 fn buffered_response(out: &[u8]) -> Res<Response> {
     let end = out.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| Error::internal("malformed answer"))?;
@@ -896,9 +1013,12 @@ impl Stream for WorkerBody {
 async fn run_worker(files: &Files, wr: WorkerRequest, body: Body, deadline: Duration, app_roots: &[PathBuf], share_roots: Option<&[PathBuf]>) -> Res<Response> {
     let slot = files.slot(&wr.route, &wr.ctx.user.name).await?;
     let mut std_cmd = rynas_files::jobs::manager::worker_command(&files.worker, &wr.ctx.user, wr.ctx.admin, app_roots, share_roots).map_err(Error::internal)?;
-    // the devices the request names (only those its context holds: the user may use them)
+    // the devices the request names (only those its context holds: the user may use them);
+    // never a socket to a device it does not name
     if let Some(m) = &files.mtp {
-        m.link(&wr.ctx.conns, true, &mut std_cmd).map_err(Error::internal)?;
+        let named = named_conns(&wr.route, &wr.query);
+        let conns: Vec<rynas_files::conns::Conn> = wr.ctx.conns.iter().filter(|c| named.as_ref().is_none_or(|ids| ids.contains(&c.id))).cloned().collect();
+        m.link(&conns, true, &mut std_cmd).map_err(Error::internal)?;
     }
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.arg("serve").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).kill_on_drop(true);
@@ -947,6 +1067,31 @@ async fn run_worker(files: &Files, wr: WorkerRequest, body: Body, deadline: Dura
     *r.status_mut() = status;
     *r.headers_mut() = headers;
     Ok(r)
+}
+
+/// The connections a request names in its query (`path`, `dir`, `paths`), by id; `None` when
+/// they may be in its body (`usage`): every connection of its context then.
+fn named_conns(route: &str, query: &HashMap<String, String>) -> Option<Vec<String>> {
+    if route == "usage" {
+        return None;
+    }
+    let mut ids: Vec<String> = Vec::new();
+    let mut add = |p: &str| {
+        if let Some(Ok((id, _))) = rynas_files::conns::split(p)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    };
+    for key in ["path", "dir"] {
+        if let Some(p) = query.get(key) {
+            add(p);
+        }
+    }
+    if let Some(list) = query.get("paths").and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()) {
+        list.iter().for_each(|p| add(p));
+    }
+    Some(ids)
 }
 
 async fn read_head(reader: &mut BufReader<ChildStdout>) -> std::io::Result<String> {
@@ -1168,6 +1313,18 @@ mod tests {
         assert!(!may_use_removable(&user(100, vec![100]), false, Some(990)));
         assert!(may_use_removable(&user(100, vec![100, 990]), false, Some(990)));
         assert!(may_use_removable(&user(990, vec![]), false, Some(990)));
+    }
+
+    /// A request's worker gets the sockets of the devices its query names, no other.
+    #[test]
+    fn requests_link_only_the_devices_they_name() {
+        let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<String, String>>();
+        assert_eq!(named_conns("list", &q(&[("path", "/:mtp-1/Internal storage/DCIM")])), Some(vec!["mtp-1".to_string()]));
+        assert_eq!(named_conns("list", &q(&[("path", "/photos/2024")])), Some(Vec::new()));
+        assert_eq!(named_conns("thumb", &q(&[("path", "/:sftp1/a.jpg"), ("dir", "/:mtp-2/x")])), Some(vec!["sftp1".to_string(), "mtp-2".to_string()]));
+        assert_eq!(named_conns("download", &q(&[("paths", r#"["/:mtp-1/a","/:mtp-1/b","/:mtp-3/c"]"#)])), Some(vec!["mtp-1".to_string(), "mtp-3".to_string()]));
+        // its paths are in the body: every device of the context
+        assert_eq!(named_conns("usage", &q(&[])), None);
     }
 
     #[test]

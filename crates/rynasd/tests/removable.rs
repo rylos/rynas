@@ -585,13 +585,20 @@ async fn task_stream_carries_the_state() {
     // a change comes as the next event
     e.fx.lock().unwrap().unplug("mmcblk0");
     e.svc.refresh(false).await.unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
-    assert!(text.contains("event: removable"));
+    // the MTP devices ride on the same stream (their first event comes at once): skipped
+    let mut text = String::new();
+    for _ in 0..4 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        if text.contains("event: removable") {
+            break;
+        }
+    }
+    assert!(text.contains("event: removable"), "{text}");
     assert!(!text.contains("mmcblk0"));
 }
 

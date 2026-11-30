@@ -235,6 +235,20 @@ pub fn non_empty_dir(root: &Path, path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `true` when a filesystem is mounted at `path` (below `root`): it sits on another device
+/// than its parent directory. An empty filesystem mounted there looks like a free directory.
+pub fn is_mount_point(root: &Path, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let p: PathBuf = root.join(path.trim_start_matches('/'));
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    match (std::fs::metadata(&p), std::fs::metadata(parent)) {
+        (Ok(a), Ok(b)) => a.dev() != b.dev(),
+        _ => false,
+    }
+}
+
 /// The commands that mount `dev` at `dir`: a transient systemd mount unit (bound to the
 /// device: unplugging stops it) or, without systemd as PID 1, plain `mount`.
 pub fn mount_argv(systemd: bool, dev: &str, dir: &str, spec: &MountSpec) -> Vec<String> {

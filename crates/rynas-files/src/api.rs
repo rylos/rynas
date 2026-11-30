@@ -622,7 +622,7 @@ fn send_member(out: &mut impl Write, real: &std::path::Path, inline: bool) -> Re
         return Ok(false);
     }
     let m = archive::find(&members, &inner).ok_or_else(|| ApiError::not_found(t!("item not found in the archive")))?;
-    transfer::send_command(out, archive::cat(&file, m), &inner, m.size, m.mtime, inline)?;
+    transfer::send_command(out, archive::cat(&file, m)?, &inner, m.size, m.mtime, inline)?;
     Ok(true)
 }
 
@@ -917,7 +917,7 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
             let size = match in_archive(&path)? {
                 Some((file, inner, members)) if !inner.is_empty() => {
                     let m = archive::find(&members, &inner).ok_or_else(|| ApiError::not_found(t!("item not found in the archive")))?;
-                    let mut child = archive::cat(&file, m).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+                    let mut child = archive::cat(&file, m)?.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
                     child.stdout.take().unwrap().take(512 * 1024).read_to_end(&mut buf)?;
                     let _ = child.kill();
                     let _ = child.wait();

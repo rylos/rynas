@@ -5,8 +5,10 @@
 //! [`UpsMonitor`] keeps the last reading and broadcasts it, serialized once, as
 //! `ups.status` on `/api/v1/events` when it changes (ignoring `read_at_ms`) or every
 //! [`REPEAT`]. upsd is asked only while some event stream listens, every [`POLL`] (every
-//! [`POLL_IDLE`] while no UPS answers); `GET /api/v1/ups` reads it on demand when the last
-//! reading is older than [`POLL`]. Talking to upsd never touches a disk.
+//! [`POLL_IDLE`] while no UPS answers); with no listener the poller waits without a timer
+//! until [`UpsMonitor::subscribe`] wakes it, so an idle NAS is not woken for nothing.
+//! `GET /api/v1/ups` reads it on demand when the last reading is older than [`POLL`].
+//! Talking to upsd never touches a disk.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +38,8 @@ pub struct UpsMonitor {
     tx: broadcast::Sender<Arc<str>>,
     /// One reading at a time (single flight between the poller and `GET`).
     flight: tokio::sync::Mutex<()>,
+    /// A new subscriber: wakes the poller parked while nobody listened.
+    wake: tokio::sync::Notify,
 }
 
 fn same(a: &UpsStatus, b: &UpsStatus) -> bool {
@@ -56,11 +60,16 @@ impl UpsMonitor {
             last: Mutex::new(None),
             tx,
             flight: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
         })
     }
 
+    /// A receiver of the readings; the poller starts asking upsd at once.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<str>> {
-        self.tx.subscribe()
+        let rx = self.tx.subscribe();
+        // stores a permit when the poller is not parked yet: it never misses the wake-up
+        self.wake.notify_one();
+        rx
     }
 
     /// The last broadcast reading, serialized.
@@ -124,20 +133,21 @@ impl UpsMonitor {
         s
     }
 
-    /// The poller: asks upsd only while some stream listens.
+    /// The poller: asks upsd only while some stream listens; parked without a timer while
+    /// nobody does (a new subscriber wakes it).
     pub fn spawn(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move {
             loop {
-                let period = if me.tx.receiver_count() == 0 {
+                if me.tx.receiver_count() == 0 {
+                    me.wake.notified().await;
+                    continue;
+                }
+                let s = me.status().await;
+                let period = if s.link == UpsLink::Connected {
                     POLL
                 } else {
-                    let s = me.status().await;
-                    if s.link == UpsLink::Connected {
-                        POLL
-                    } else {
-                        POLL_IDLE
-                    }
+                    POLL_IDLE
                 };
                 tokio::time::sleep(period).await;
             }
@@ -176,5 +186,15 @@ mod tests {
         assert!(rx.try_recv().unwrap().contains("DISCHRG"));
         assert!(rx.try_recv().unwrap().contains("\"LB\""));
         assert!(m.latest_json().unwrap().contains("\"LB\""));
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_wakes_the_parked_poller() {
+        let m = UpsMonitor::new(UPSD);
+        let _rx = m.subscribe();
+        // subscribed before the poller parks: the permit waits for it, no wake-up is lost
+        tokio::time::timeout(Duration::from_millis(100), m.wake.notified())
+            .await
+            .expect("woken by the subscriber");
     }
 }

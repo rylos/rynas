@@ -55,24 +55,35 @@ fn fs_for(path: &str, fss: &[rynas_api_types::Filesystem]) -> Option<(String, u6
         .map(|f| (f.mountpoint.clone(), f.used, f.size))
 }
 
-/// The sizes of the shares' folders (`/api/v1/share-sizes`): asked when the list arrives or
-/// changes, then again while rynasd still measures some in the background (every 2 s, slower
-/// up to 15 s), until the page is left. The list never waits for them. A failed request is
-/// kept as the error (shown in the size column) instead of stopping in silence; the next
-/// change of the list asks again.
+/// The sizes of the shares' folders (`/api/v1/share-sizes`): asked when the page opens,
+/// together with the list (rynasd answers from its cache, so the sizes need not wait for the
+/// rows), and again when the list changes later; then again while rynasd still measures some
+/// in the background (every 2 s, slower up to 15 s, nothing while the tab is hidden), until
+/// the page is left. The list never waits for them. A failed request is kept as the error
+/// (shown in the size column) instead of stopping in silence; the next change of the list
+/// asks again.
 fn share_sizes(shares: Remote<Vec<ShareView>>) -> (RwSignal<Option<ShareSizes>>, RwSignal<Option<String>>) {
     let sizes = RwSignal::new(None::<ShareSizes>);
     let failed = RwSignal::new(None::<String>);
     let polling = StoredValue::new(false);
     // the list changed while a request was out: ask once more at the end
     let again = StoredValue::new(false);
-    Effect::new(move |_| {
-        if !shares.data.with(|d| d.as_ref().is_some_and(|v| !v.is_empty())) {
-            return;
+    // the value carried from run to run: the list had arrived before this run
+    Effect::new(move |had_list: Option<bool>| {
+        let has_list = shares.data.with(Option::is_some);
+        let listed = shares.data.with(|d| d.as_ref().is_some_and(|v| !v.is_empty()));
+        // the first run asks at once; the list's first answer is covered by that request, so
+        // only a later change of a list that has shares asks again
+        let ask = match had_list {
+            None => true,
+            Some(had) => had && listed,
+        };
+        if !ask {
+            return has_list;
         }
         if polling.get_value() {
             again.set_value(true);
-            return;
+            return has_list;
         }
         polling.set_value(true);
         spawn_local(async move {
@@ -93,9 +104,17 @@ fn share_sizes(shares: Remote<Vec<ShareView>>) -> (RwSignal<Option<ShareSizes>>,
                 }
                 api::sleep(wait).await;
                 wait = (wait * 3 / 2).min(15_000);
+                // a hidden tab asks nothing: it waits until it is seen again or left
+                while !crate::live::should_poll() {
+                    if polling.try_get_value().is_none() {
+                        return;
+                    }
+                    api::sleep(wait).await;
+                }
             }
             let _ = polling.try_set_value(false);
         });
+        has_list
     });
     (sizes, failed)
 }
@@ -512,7 +531,9 @@ fn share_editor(e: ShareEdit, users: Remote<Vec<UserView>>, groups: Remote<Vec<G
             return;
         }
         show.set(true);
-        let crypt_new = is_new && encrypted.get_untracked();
+        // only a new subvolume with "Encrypt" on makes a folder: a folder shared again that
+        // already is encrypted (`encrypted` copied from its old share) has nothing to create
+        let crypt_new = is_new && cf.on.get_untracked() && d.with_untracked(|s| s.subvolume.is_some());
         let problem = d.with_untracked(|s| {
             let general_bad = (is_new && !valid_share_name(&s.name))
                 || (s.subvolume.as_ref().is_some_and(|v| v.volume.is_empty()) && s.path.is_empty())
@@ -559,6 +580,16 @@ fn share_editor(e: ShareEdit, users: Remote<Vec<UserView>>, groups: Remote<Vec<G
                 body.subvolume = None;
                 body.encrypted = true;
                 body.show_snapshots = false;
+                // the folder exists now: a retry after a failed share request only posts the
+                // share on it, it does not make the folder again
+                let path = body.path.clone();
+                let _ = d.try_update(|s| {
+                    s.path = path;
+                    s.subvolume = None;
+                    s.encrypted = true;
+                    s.show_snapshots = false;
+                });
+                let _ = cf.on.try_set(false);
             }
             let r = if is_new {
                 api::post::<_, ShareView>("/api/v1/shares", Some(&body)).await

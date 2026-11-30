@@ -155,12 +155,8 @@ fn json_event(name: &str, v: &impl serde::Serialize) -> Event {
 }
 
 /// `failed` codes (the interface says them in its language; `message` is the technical
-/// detail, in English): the unit's state could not be read …
-pub const FAILED_STATE_UNREADABLE: &str = "state_unreadable";
-/// … `journalctl` could not be started …
-pub const FAILED_JOURNAL_UNAVAILABLE: &str = "journal_unavailable";
-/// … or it stopped while the run went on.
-pub const FAILED_JOURNAL_STOPPED: &str = "journal_stopped";
+/// detail, in English), shared with the interface through `live_event`.
+pub use rynas_api_types::scheduler::live_event::{FAILED_JOURNAL_STOPPED, FAILED_JOURNAL_UNAVAILABLE, FAILED_STATE_UNREADABLE};
 
 fn failed_event(code: &str, msg: &str) -> Event {
     json_event(live_event::FAILED, &serde_json::json!({ "code": code, "message": msg }))

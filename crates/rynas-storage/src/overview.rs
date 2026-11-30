@@ -168,10 +168,19 @@ pub fn disks(
 
 // ---------------------------------------------------------------- md arrays
 
-/// The overview's one-word state of an array: the running action if any ("resyncing",
-/// "recovering", "checking"...; "resync-delayed" while waiting), else "inactive",
-/// "degraded", or the sysfs `array_state` ("clean", "active", "read-auto"...).
+/// The overview's one-word state of an array: "degraded" while a member is missing or
+/// faulty (only a running rebuild, "recovering", stands in for it), else the running action
+/// if any ("resyncing", "checking"...; "resync-delayed" while waiting), else "inactive" or
+/// the sysfs `array_state` ("clean", "active", "read-auto"...).
 fn overview_state(a: &StatArray, array_state: Option<&str>) -> String {
+    let degraded = a.active
+        && (a.members.iter().any(|m| m.faulty) || a.map.as_deref().is_some_and(|m| m.contains('_')));
+    // a check or resync on a degraded array (a scheduled scrub, the monthly check) runs for
+    // hours: the missing disk must stay in sight
+    let rebuilding = a.sync.as_ref().is_some_and(|s| s.action == "recovery" && s.pct.is_some());
+    if degraded && !rebuilding {
+        return "degraded".into();
+    }
     if let Some(s) = &a.sync {
         match (s.pct, &s.waiting) {
             (Some(_), _) => {
@@ -191,11 +200,6 @@ fn overview_state(a: &StatArray, array_state: Option<&str>) -> String {
     }
     if !a.active {
         return "inactive".into();
-    }
-    let degraded =
-        a.members.iter().any(|m| m.faulty) || a.map.as_deref().is_some_and(|m| m.contains('_'));
-    if degraded {
-        return "degraded".into();
     }
     match array_state {
         Some(s) if !s.is_empty() => s.to_string(),
@@ -713,6 +717,8 @@ pub fn filesystem(m: &Mount, sizes: Option<FsSizes>, removable: bool) -> Filesys
         used: s.used,
         avail: s.avail,
         removable,
+        // rynas-web's mount prober knows (crates/rynas-web/src/storage.rs)
+        unresponsive: false,
     }
 }
 
@@ -800,6 +806,17 @@ mod tests {
     fn mdstat_delayed() {
         let s = "md5 : active raid1 sdb2[1] sda2[0]\n      1048512 blocks [2/2] [UU]\n        resync=DELAYED\n";
         assert_eq!(arrays_from(s, &|_| None)[0].state, "resync-delayed");
+    }
+
+    /// A check or a resync on a degraded array (a scheduled scrub, the monthly check) keeps it
+    /// "degraded"; only a running rebuild stands in for it.
+    #[test]
+    fn a_check_does_not_hide_a_missing_disk() {
+        let s = "md6 : active raid6 sdm1[3] sdl1[2] sdk1[1]\n      7813772288 blocks super 1.2 level 6, 512k chunk, algorithm 2 [4/3] [_UUU]\n      [>....................]  check =  2.1% (82051200/3906886144) finish=388.5min speed=164082K/sec\n";
+        let v = arrays_from(s, &|_| None);
+        assert_eq!((v[0].state.as_str(), v[0].status), ("degraded", ArrayStatus::Degraded));
+        let delayed = "md1 : active raid1 sdb2[1] sda2[2]\n      2097088 blocks [2/1] [U_]\n        resync=DELAYED\n";
+        assert_eq!(arrays_from(delayed, &|_| None)[0].state, "degraded");
     }
 
     /// The 4+8+8 flexible RAID fixture as the unprivileged overview sees it.

@@ -509,8 +509,14 @@ pub enum SyncthingUnreachable {
     Settings,
     /// Syncthing has not answered yet (just started).
     NotAnswered,
-    /// The last call failed ([`SyncthingState::error`]).
+    /// The last call failed for another reason ([`SyncthingState::error`]).
     Error,
+    /// Syncthing does not accept connections (not listening, or still starting).
+    Refused,
+    /// Syncthing did not answer in time.
+    Timeout,
+    /// Syncthing refused the API key of the app (401, 403).
+    KeyRefused,
     /// A reason this interface does not know.
     #[serde(other)]
     Unknown,
@@ -530,8 +536,9 @@ pub struct SyncthingState {
     /// Why not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable: Option<SyncthingUnreachable>,
-    /// The technical detail of [`SyncthingUnreachable::Error`] and
-    /// [`SyncthingUnreachable::Settings`] (the REST error, the missing `.env` value).
+    /// The technical detail of a failed call ([`SyncthingUnreachable::Error`], `Refused`,
+    /// `Timeout`, `KeyRefused`) and of [`SyncthingUnreachable::Settings`] (the REST error, the
+    /// missing `.env` value), in English.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

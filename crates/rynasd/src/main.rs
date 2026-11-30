@@ -435,6 +435,8 @@ fn open_config(
             Box::new(rynasd::web_access::diag::SystemProbe),
         );
         svc.state_dir = args.state_dir.clone();
+        // the routes' names and URLs need the host name alone: no `ip` runs for them
+        svc.host_probe = Some(rynasd::web_access::WebAccessSvc::system_host());
         if args.dry_system {
             // DNS providers are never called in development, nor the public address services
             svc.dns = rynasd::web_access::domains::offline_factory();
@@ -717,6 +719,75 @@ fn systemd_listener() -> Option<std::os::unix::net::UnixListener> {
 /// First descriptor systemd passes with socket activation.
 const SD_LISTEN_FDS_START: std::os::fd::RawFd = 3;
 
+/// systemd's notification socket (`Type=notify`) and the unit's watchdog period
+/// (`WatchdogSec=`), taken out of the environment at start like the listening socket: the
+/// daemon's children never see them.
+struct SdNotify {
+    socket: std::ffi::OsString,
+    watchdog: Option<std::time::Duration>,
+}
+
+/// Called from `main` before any other thread exists. `None` outside systemd.
+fn systemd_notify() -> Option<SdNotify> {
+    let socket = std::env::var_os("NOTIFY_SOCKET")?;
+    // WATCHDOG_PID, when set, names the process the watchdog is meant for
+    let mine = std::env::var("WATCHDOG_PID")
+        .ok()
+        .and_then(|p| p.parse::<u32>().ok())
+        .is_none_or(|p| p == std::process::id());
+    let watchdog = std::env::var("WATCHDOG_USEC")
+        .ok()
+        .and_then(|u| u.parse::<u64>().ok())
+        .filter(|&u| u > 0 && mine)
+        .map(std::time::Duration::from_micros);
+    // SAFETY: called from `main` before any other thread exists.
+    unsafe {
+        std::env::remove_var("NOTIFY_SOCKET");
+        std::env::remove_var("WATCHDOG_USEC");
+        std::env::remove_var("WATCHDOG_PID");
+    }
+    Some(SdNotify { socket, watchdog })
+}
+
+impl SdNotify {
+    /// Sends `state` ("READY=1", "WATCHDOG=1") as one datagram, without blocking (a full
+    /// socket drops it: the next ping follows anyway).
+    fn send(&self, state: &str) {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let addr = match self.socket.as_encoded_bytes().strip_prefix(b"@") {
+            // an abstract socket
+            Some(name) => SocketAddr::from_abstract_name(name),
+            None => SocketAddr::from_pathname(&self.socket),
+        };
+        let sent = addr.and_then(|a| {
+            let s = UnixDatagram::unbound()?;
+            s.set_nonblocking(true)?;
+            s.send_to_addr(state.as_bytes(), &a)
+        });
+        if let Err(e) = sent {
+            tracing::warn!("systemd notification {state}: {e}");
+        }
+    }
+
+    /// READY=1 now; then, with a watchdog, WATCHDOG=1 at half its period from a task on the
+    /// event loop: a runtime thread blocked by a bug (a deadlock, a blocking call) stops the
+    /// pings and systemd restarts the daemon instead of leaving the NAS without it. One
+    /// wake-up a minute with `WatchdogSec=120s`, CPU only, no disk.
+    fn ready(self) {
+        self.send("READY=1");
+        let Some(period) = self.watchdog else { return };
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(period / 2);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                self.send("WATCHDOG=1");
+            }
+        });
+    }
+}
+
 /// Sets `FD_CLOEXEC` on the `count` descriptors from `first` (the sockets systemd passed).
 fn set_cloexec_range(first: std::os::fd::RawFd, count: u32) -> nix::Result<()> {
     use nix::fcntl::{F_GETFD, F_SETFD, FdFlag, fcntl};
@@ -827,11 +898,30 @@ const BLOCKING_RESERVE: usize = 4;
 fn main() -> std::io::Result<()> {
     tune_malloc();
     let activated = systemd_listener();
+    let sd_notify = systemd_notify();
     let args = Args::parse();
     init_logging();
 
     if let Some(cmd) = &args.command {
         return run_command(&args, cmd);
+    }
+
+    // the file manager's workers in a cgroup of their own (rynasd::cgroup), so that a big job
+    // does not throttle rynasd under its own memory.high. First of all: the split moves every
+    // process of rynasd's cgroup into daemon/, and a child started meanwhile (by a module, a
+    // service watcher) would make the kernel refuse it
+    if !args.dry_system {
+        match rynasd::cgroup::split_own() {
+            Ok((base, procs)) => {
+                rynas_files::jobs::manager::set_worker_cgroup(procs);
+                tracing::info!("file manager workers in {}/{}", base.display(), rynasd::cgroup::WORKERS);
+            }
+            // no delegation, not root: one cgroup, as designed for such systems
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound) => {
+                tracing::info!("file manager workers share rynasd's cgroup: {e}")
+            }
+            Err(e) => tracing::warn!("file manager workers share rynasd's cgroup: {e}"),
+        }
     }
 
     let allowed = allowed_uids(&args);
@@ -1378,20 +1468,9 @@ fn main() -> std::io::Result<()> {
         } else {
             args.files_cache.clone()
         };
-        // the workers in a cgroup of their own (rynasd::cgroup), so that a big job does not
-        // throttle rynasd under its own memory.high
-        if !args.dry_system {
-            match rynasd::cgroup::split_own() {
-                Ok((base, procs)) => {
-                    rynas_files::jobs::manager::set_worker_cgroup(procs);
-                    tracing::info!("file manager workers in {}/{}", base.display(), rynasd::cgroup::WORKERS);
-                }
-                Err(e) => tracing::info!("file manager workers share rynasd's cgroup: {e}"),
-            }
-        }
-        let files = rynasd::files::Files::new(ops.clone(), worker.clone(), &args.state_dir.join("files"), &cache, notifier.clone());
+        // (the workers' cgroup was split off at the very start of main)
         // phones and other MTP devices on USB, as connections of the file manager
-        let mtp = rynasd::mtp::MtpSvc::new(worker, args.hw_root.clone());
+        let mtp = rynasd::mtp::MtpSvc::new(worker.clone(), args.hw_root.clone());
         if !args.dry_system {
             rynasd::mtp::spawn_watch(mtp.clone());
         }
@@ -1422,10 +1501,13 @@ fn main() -> std::io::Result<()> {
             );
             let _ = ops.removable.set(removable.clone());
             rynasd::removable::spawn_watch(removable.clone());
-            // the file manager lists mounted removable volumes and ejects their drives
-            state.files = Some(Arc::new(
-                files.with_drives(Arc::new(rynasd::removable::FilesDrives::new(removable.clone()))).with_mtp(mtp),
-            ));
+            // the file manager lists mounted removable volumes and ejects their drives; the
+            // jobs' links to the phones exist before its manager starts the clean-up of the
+            // jobs a restart cut short (one on a phone needs its broker)
+            let drives: Arc<dyn rynasd::files::RemovableDrives> = Arc::new(rynasd::removable::FilesDrives::new(removable.clone()));
+            rynasd::files::link_jobs(mtp.clone(), drives.clone());
+            let files = rynasd::files::Files::new(ops.clone(), worker, &args.state_dir.join("files"), &cache, notifier.clone());
+            state.files = Some(Arc::new(files.with_drives(drives).with_mtp(mtp)));
             state.removable = Some(removable);
         }
         // Docker: status, stacks, tasks; the event watcher and the stats sampler
@@ -1548,8 +1630,8 @@ fn main() -> std::io::Result<()> {
         }
         // processes: sampled only while a page asks (D-PROCESSES)
         {
+            // each sample arms the one-shot timer that drops it once idle: nothing runs at start
             let p = rynasd::processes::Processes::new(args.dry_system, state.docker.clone(), state.apps.clone());
-            rynasd::processes::spawn_trim(p.clone());
             state.processes = Some(Arc::new(rynasd::processes::ProcessesApi { processes: p, ops: ops.clone() }));
         }
         // preferences of the web interface, per user (the sidebar layout)
@@ -1686,7 +1768,9 @@ fn main() -> std::io::Result<()> {
             // configured btrfs volumes left unmounted after boot by a missing device
             rynasd::notifications::spawn_btrfs_degraded_mount(state.clone(), notifier.clone());
             // an initramfs refresh after a change of the arrays that failed or was rejected
-            rynasd::notifications::spawn_initramfs_alerts(notifier.clone());
+            if let Some(o) = &state.ops {
+                rynasd::notifications::spawn_initramfs_alerts(notifier.clone(), &o.tasks);
+            }
         }
         if args.storage_check_interval > 0 {
             rynasd::notifications::spawn_storage_watch(
@@ -1740,6 +1824,10 @@ fn main() -> std::io::Result<()> {
         };
         // the PC backup registry's touched counters are written on the way out
         let pc_agent = state.pc_agent.clone();
+        // systemd (Type=notify): ready now that the socket is served; the watchdog pings start
+        if let Some(n) = sd_notify {
+            n.ready();
+        }
         let server = rynasd::server::serve(PeerCheckedListener::new(listener, allowed), router(state), signal);
         tokio::select! {
             r = server => r?,
@@ -1809,5 +1897,32 @@ mod tests {
         assert!(cloexec(&a) && cloexec(&b));
         // a descriptor that is not open is an error, not a silent success
         assert!(super::set_cloexec_range(100_000, 1).is_err());
+    }
+
+    #[test]
+    fn systemd_notifications_reach_its_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let read = |rx: &UnixDatagram| {
+            let mut buf = [0u8; 32];
+            let n = rx.recv(&mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        // a path, as systemd names it in NOTIFY_SOCKET
+        let dir = std::env::temp_dir().join(format!("rynasd-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notify.sock");
+        let _ = std::fs::remove_file(&path);
+        let rx = UnixDatagram::bind(&path).unwrap();
+        let n = super::SdNotify { socket: path.clone().into_os_string(), watchdog: None };
+        n.send("READY=1");
+        assert_eq!(read(&rx), b"READY=1");
+        let _ = std::fs::remove_dir_all(&dir);
+        // an abstract socket ("@name")
+        let name = format!("rynasd-notify-test-{}", std::process::id());
+        let rx = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap()).unwrap();
+        let n = super::SdNotify { socket: format!("@{name}").into(), watchdog: None };
+        n.send("WATCHDOG=1");
+        assert_eq!(read(&rx), b"WATCHDOG=1");
     }
 }

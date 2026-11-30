@@ -63,6 +63,9 @@ struct Page {
     /// Local time of the deadline of my own trial (`Date.now()` + timeout at the answer).
     local_deadline: RwSignal<Option<f64>>,
     now: RwSignal<f64>,
+    /// NAS clock minus browser clock (ms) at the last state: a trial's `deadline_ms` is on
+    /// the NAS clock (another admin's trial, or mine after a page reload).
+    skew: RwSignal<f64>,
     /// The account of the keys card: kept across the reloads that rebuild the card.
     key_user: RwSignal<Option<String>>,
 }
@@ -73,8 +76,22 @@ pub fn SshPage() -> impl IntoView {
         st: Remote::<SshState>::new(URL),
         local_deadline: RwSignal::new(None),
         now: RwSignal::new(js_sys::Date::now()),
+        skew: RwSignal::new(0.0),
         key_user: RwSignal::new(None),
     };
+    // a state without a trial ends my own too (kept or undone in another tab, rolled back by
+    // rynasd at the deadline or after a failed Keep): the poll below stops with it instead of
+    // reading the service every 5 s for as long as the tab stays open. The NAS clock is read
+    // from the same answer
+    Effect::new(move || {
+        let Some(no_trial) = pg.st.data.with(|s| s.as_ref().map(|s| s.trial.is_none())) else { return };
+        if no_trial && pg.local_deadline.get_untracked().is_some() {
+            pg.local_deadline.set(None);
+        }
+        if let Some(d) = api::last_server_date() {
+            pg.skew.set(d - js_sys::Date::now());
+        }
+    });
     // the accounts of the keys card: a reload after a key change (other counts, same names)
     // does not rebuild it
     let key_names = Memo::new(move |_| {
@@ -84,7 +101,7 @@ pub fn SshPage() -> impl IntoView {
                 .unwrap_or_default()
         })
     });
-    // the countdown and a read every 5 s while a change waits
+    // the countdown and a read every 5 s while a change waits, never in a hidden tab
     let tick = StoredValue::new(0u32);
     if let Ok(h) = set_interval_with_handle(
         move || {
@@ -92,7 +109,7 @@ pub fn SshPage() -> impl IntoView {
                 pg.now.set(js_sys::Date::now());
                 let n = tick.get_value().wrapping_add(1);
                 tick.set_value(n);
-                if n.is_multiple_of(5) {
+                if n.is_multiple_of(5) && !document().hidden() {
                     pg.st.reload();
                 }
             }
@@ -156,8 +173,14 @@ fn clock(secs: u64) -> String {
 fn trial_banner(pg: Page) -> Option<AnyView> {
     let trial = pg.st.data.with(|s| s.as_ref().and_then(|s| s.trial.clone()))?;
     let mine = !trial.token.is_empty();
-    let deadline = pg.local_deadline.get().filter(|_| mine).unwrap_or(trial.deadline_ms as f64);
-    let left = Memo::new(move |_| ((deadline - pg.now.get()) / 1000.0).max(0.0).ceil() as u64);
+    let local = pg.local_deadline.get().filter(|_| mine);
+    let server_deadline = trial.deadline_ms as f64;
+    // my own deadline is on the browser clock; the server's is moved onto it with the skew
+    // (read here, not above: a new skew only moves the count, it does not rebuild the banner)
+    let left = Memo::new(move |_| {
+        let deadline = local.unwrap_or_else(|| server_deadline - pg.skew.get());
+        ((deadline - pg.now.get()) / 1000.0).max(0.0).ceil() as u64
+    });
     let timeout = trial.timeout_s.max(1) as f64;
     let pct = Signal::derive(move || left.get() as f64 * 100.0 / timeout);
     let tone = Signal::derive(move || if left.get() <= 30 { Tone::Err } else { Tone::Warn });

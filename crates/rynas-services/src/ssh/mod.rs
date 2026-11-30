@@ -210,6 +210,9 @@ pub struct Ssh {
     /// A disk under this path sleeps ([`crate::folders::AsleepFn`]): the page's view leaves
     /// homes there unread.
     asleep: Option<crate::folders::AsleepFn>,
+    /// The last login summary, the journal's stamp it was read under and when
+    /// ([`Ssh::logins`]).
+    logins: std::sync::Mutex<Option<(Vec<logins::JournalFile>, std::time::Instant, SshLogins)>>,
 }
 
 fn under(root: &Path, p: &str) -> PathBuf {
@@ -275,7 +278,7 @@ impl Ssh {
     /// `root`: where `/etc`, `/proc` and the homes are ("/" on the machine); `state`: rynasd's
     /// state directory (the engine uses `<state>/ssh`).
     pub fn new(root: impl Into<PathBuf>, state: impl Into<PathBuf>, run: Arc<dyn SshRunner>) -> Self {
-        Ssh { root: root.into(), state: state.into().join("ssh"), run, rynasctl: RYNASCTL.into(), asleep: None }
+        Ssh { root: root.into(), state: state.into().join("ssh"), run, rynasctl: RYNASCTL.into(), asleep: None, logins: std::sync::Mutex::new(None) }
     }
 
     pub fn with_rynasctl(mut self, path: &str) -> Self {
@@ -1000,10 +1003,21 @@ impl Ssh {
         .map_err(|e| if e == "no such key" { SshError::NotFound(e) } else { SshError::Failed(e) })
     }
 
-    /// `GET /services/ssh/logins`.
+    /// `GET /services/ssh/logins`. The day's scan of the journal (about 0.1 s on a slow NAS)
+    /// runs again only when the journal got an entry since the last one
+    /// ([`logins::journal_stamp`]), or after [`logins::KEEP`].
     pub fn logins(&self) -> SshLogins {
+        let stamp = logins::journal_stamp(&self.root);
+        if let Some(st) = &stamp
+            && let Some((_, _, l)) = self.logins.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(s, at, _)| s == st && at.elapsed() < logins::KEEP)
+        {
+            return l.clone();
+        }
         let argv = logins::argv();
-        logins::summarize(&self.run(&argv).stdout)
+        let l = logins::summarize(&self.run(&argv).stdout);
+        // the stamp taken before the read: an entry written during it makes the next one read again
+        *self.logins.lock().unwrap_or_else(|e| e.into_inner()) = stamp.map(|s| (s, std::time::Instant::now(), l.clone()));
+        l
     }
 }
 

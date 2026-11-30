@@ -135,6 +135,7 @@ fn a_device_that_refuses_the_top_listing_and_one_without_extras() {
     assert_eq!((d.read(h, 0, 10).unwrap(), e.size), (b"22".to_vec(), 2));
     // without Android's editing operations it is read-only
     assert!(!d.writable());
+    assert!(!d.writable_at(&p(&["Internal storage", "DCIM"])).unwrap(), "no write actions in its folders");
     assert_eq!(errno(d.create(&p(&["Internal storage", "new.txt"])).unwrap_err()), libc::EROFS);
     assert_eq!(errno(d.remove(&p(&["Internal storage", "top.txt"]), false).unwrap_err()), libc::EROFS);
 }
@@ -149,6 +150,77 @@ fn sizes_over_4_gib_and_names() {
     let (mut d, _) = device(st);
     assert_eq!(d.stat(&p(&["Internal storage", "film.mkv"])).unwrap().size, 5 << 30);
     assert_eq!(d.display_name(), "Google Pixel 9", "maker and model without a name of its own");
+}
+
+/// rynasd restarted while a broker read a piece: the next broker finds the rest of that
+/// transaction on the pipe, before the answers to its own commands.
+#[test]
+fn what_an_earlier_broker_left_unread_never_stops_the_next_one() {
+    use super::ptp::{Container, TYPE_DATA, TYPE_RESPONSE, rc};
+    for no_drain in [false, true] {
+        let mut st = State::android();
+        st.no_drain = no_drain;
+        let fake = Fake::new(st);
+        fake.leave(Container { kind: TYPE_DATA, code: op::GET_PARTIAL_OBJECT_64, transaction: 57, payload: vec![7; 64] });
+        fake.leave(Container { kind: TYPE_RESPONSE, code: rc::OK, transaction: 57, payload: Vec::new() });
+        let s = Session::open(fake.clone()).unwrap_or_else(|e| panic!("drained or passed over ({no_drain}): {e}"));
+        assert!(s.info.supports(op::GET_OBJECT_INFO));
+    }
+}
+
+#[test]
+fn names_longer_than_a_ptp_string_are_refused_not_cut() {
+    let (mut d, _) = device(State::android());
+    let s = "Internal storage";
+    // 254 UTF-16 units fit; one more, or a character of two units at the end, does not
+    let fits = "è".repeat(254);
+    let (one_more, two_units) = ("è".repeat(255), format!("{}😀", "a".repeat(253)));
+    d.mkdir(&p(&[s, fits.as_str()])).unwrap();
+    assert!(d.stat(&p(&[s, fits.as_str()])).unwrap().dir);
+    assert_eq!(errno(d.create(&p(&[s, one_more.as_str()])).unwrap_err()), libc::ENAMETOOLONG);
+    assert_eq!(errno(d.mkdir(&p(&[s, two_units.as_str()])).unwrap_err()), libc::ENAMETOOLONG);
+}
+
+#[test]
+fn a_file_past_4_gib_of_unknown_size_is_never_read_short() {
+    let mut st = State::android();
+    let h = st.add(0, "clip.mov", false, b"");
+    st.objects.get_mut(&h).unwrap().fake_size = Some(5 << 30);
+    // a PTP-only device: the object's info says 0xFFFFFFFF and nothing tells the rest
+    st.no_props = true;
+    st.prop_list = false;
+    let (mut d, _) = device(st);
+    let path = p(&["Internal storage", "clip.mov"]);
+    assert_eq!(d.stat(&path).unwrap().size, u64::from(u32::MAX), "listed as the device says: 4 GiB or more");
+    assert_eq!(errno(d.open(&path).unwrap_err()), libc::EFBIG, "a copy would end at 4 GiB and look complete");
+}
+
+/// Disconnect (rynasd closes the control socket): an upload cut short is ended on the phone
+/// and the session closed before the broker goes.
+#[test]
+fn letting_go_of_the_device_ends_the_edits_and_the_session() {
+    let fake = Fake::new(State::android());
+    let state = fake.state.clone();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker_tx = tx.clone();
+    let device = std::thread::spawn(move || {
+        let mut d = Device::new(Session::open(fake).unwrap(), |_| None);
+        super::broker::serve(&mut d, rx);
+    });
+    std::thread::spawn(move || super::broker::client(theirs, worker_tx));
+    let fs = crate::remote::mtp::Mtp::over(Arc::new(crate::remote::mtp::Client::new(ours).unwrap()));
+    let half = fs.writer(&p(&["Internal storage", "half.bin"]), None).unwrap();
+    assert_eq!(state.lock().unwrap().edits.len(), 1, "an upload in progress");
+    super::broker::stop(&tx, std::time::Duration::from_secs(5));
+    {
+        let st = state.lock().unwrap();
+        assert!(st.edits.is_empty(), "the file in edit was ended");
+        assert!(!st.open_session, "the session was closed");
+    }
+    device.join().unwrap();
+    // the worker's next request finds the device closed
+    drop(half);
 }
 
 /// A worker's `Fs` over a socket to a broker's threads, as in production but for the USB.
@@ -168,6 +240,7 @@ fn the_file_manager_side_through_the_broker() {
     let fs = crate::remote::mtp::Mtp::over(Arc::new(crate::remote::mtp::Client::new(ours).unwrap()));
     assert!(fs.is_top(&[]));
     assert_eq!(fs.list(&[]).unwrap()[0].name, "Internal storage");
+    assert!(fs.writable(&p(&["Internal storage", "Music"])) && !fs.writable(&[]));
     let song = p(&["Internal storage", "Music", "song.flac"]);
     let big: Vec<u8> = (0..(5 << 20)).map(|i| (i % 251) as u8).collect();
     let mut w = fs.writer(&song, None).unwrap();
@@ -178,6 +251,20 @@ fn the_file_manager_side_through_the_broker() {
     let mut back = Vec::new();
     r.read_to_end(&mut back).unwrap();
     assert!(back == big, "the same bytes back");
+    // reads smaller than a piece (a zip's 256 KiB) cost one request per piece of 2 MiB
+    state.lock().unwrap().ops.clear();
+    let mut r = fs.reader(&song).unwrap();
+    let (mut small, mut again) = (vec![0u8; 256 << 10], Vec::new());
+    loop {
+        let n = r.read(&mut small).unwrap();
+        if n == 0 {
+            break;
+        }
+        again.extend_from_slice(&small[..n]);
+    }
+    assert!(again == big, "the same bytes back in small reads");
+    let reads = state.lock().unwrap().ops.iter().filter(|o| **o == op::GET_PARTIAL_OBJECT_64).count();
+    assert_eq!(reads, 3, "5 MiB in pieces of 2 MiB");
     // a writer that goes away without finishing still ends the edit on the phone
     let w = fs.writer(&p(&["Internal storage", "half.bin"]), None).unwrap();
     drop(w);

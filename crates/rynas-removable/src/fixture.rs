@@ -256,6 +256,18 @@ impl Fixture {
         std::fs::create_dir_all(self.p(path)).expect("fixture dir");
     }
 
+    /// `source` (`/dev/sdc1`) mounted at `path` the way btrfs shows it: an anonymous device
+    /// number (`0:N`) in the mount table, the block device only as the source.
+    pub fn mount_anon(&mut self, source: &str, path: &str, fs: &str) {
+        let id = 100 + self.mountinfo.len();
+        let esc = path.replace(' ', "\\040");
+        self.mountinfo.push(format!(
+            "{id} 22 0:{id} / {esc} rw,nosuid,nodev,noexec,noatime shared:{id} - {fs} {source} rw,space_cache=v2"
+        ));
+        self.flush_mounts();
+        std::fs::create_dir_all(self.p(path)).expect("fixture dir");
+    }
+
     /// Writes into the disk's `stat` (sectors written, requests in flight).
     pub fn io(&self, disk: &str, written: u64, in_flight: u64) {
         self.put(

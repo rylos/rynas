@@ -150,9 +150,11 @@ ended "ok").
   10 minutes or more, and shows the task's progress (by expected time of each part);
 - incrementally (`ScanMode::Changes`, subject = the volume) after `space::snapshots_changed`:
   a snapshot job or a replication ended (scheduler `task-finished`), a PC retention pass deleted
-  snapshots, an agent receive ended, Space deleted snapshots. Changes settle 30 s, the volume is
+  snapshots, an agent receive ended, Space deleted snapshots, a snapshot was deleted or a share
+  rolled back on the Snapshots page, a transfer to a local replica target ended. Changes settle 30 s, the volume is
   marked pending (`SpaceOverview.pending`, shown on the page) and updated once its disks are
-  awake (no deadline: the numbers are not urgent). It only compares the pairs not compared
+  awake (no deadline: the numbers are not urgent); an update whose volume went to sleep while
+  it waited for a task slot reads nothing on it and waits for the disks again. It only compares the pairs not compared
   before, going on from the checkpoint of a pass that stopped (below); Docker, the leftovers and
   the recycle bins keep their last sizes.
 
@@ -264,8 +266,10 @@ hardware daemon's temperature reads keep disks awake by their own choice.
   `btrfs scrub status -R` every 10 s while it runs (in the unit or in rynasd).
 - **Updates page**: `GET /v1/updates` never runs apt's simulations when apt's state changed:
   it answers the last status marked `refreshing` and task `updates.status` computes the new one
-  (the page reads it again when that task ends). Only the first answer after rynasd's start,
-  before anything was computed, waits for them. While an update task runs (dpkg changes the
+  (the page reads it again when that task ends). Each computed status is saved with the times
+  of apt's and dpkg's files (`<state>/updates-status.json`), so after a start of rynasd (every
+  upgrade of rynas) the first answer is the saved one, as it is when those files are unchanged,
+  else marked `refreshing`; only a first answer with nothing saved (a new install) waits. While an update task runs (dpkg changes the
   state at every package) no refresh starts: the task's end computes the status and the
   notification once apt is done. Outside of them (unattended-upgrades, apt on the console) a
   refresh starts at least 30 s after the previous one ended, so an open page never runs the
@@ -293,6 +297,8 @@ hardware daemon's temperature reads keep disks awake by their own choice.
 | rynas-web hardware notification check (30 s) | 60 s: temperatures and fans have no event source; it reads the metrics store and the provider's state | 2/min → 1/min |
 | Automatic Docker update tick (60 s) | unchanged, now cancellable: it only waits inside an open update window while rynas maintenance runs | 0 outside windows |
 | Disk standby watcher (30 s) | unchanged and cheap: one read of `/proc/diskstats`, sysfs `rotational`, one configuration read; the ATA power check and `smartctl -n standby -c` only for a disk past its spin-down delay | 2/min, no device I/O |
+| Scheduler gate watch (5 s: spool, `config.db`, `scheduler.db`, interval due times) | every 5 s only while something moves (a lease, a start waiting or kept on disk, a scrub that gave way, a drive's long test, a start rynasd asked for); else asleep until the next interval or retry due time or the end of a pause that holds a task back, at most 5 min; a gate answer, a run's end, an armed retry, a request or a pause change wakes it | 12/min → at most 1 per 5 min |
+| Date and time watch (5 min: `systemctl` and `busctl`; timedated for another daemon) | timesyncd: inotify on `/run/systemd/timesync` (each accepted answer) and the deadlines of the state (the kernel's 32000 s, the unsynchronized hour), an apply wakes it; 5 min while an alarm is open or with chrony; 30 min with another daemon (each look starts timedated) | 1 per 5 min → one per answer of the time server |
 
 ## Not converted yet
 

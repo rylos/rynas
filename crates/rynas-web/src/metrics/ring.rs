@@ -53,9 +53,10 @@ impl Series {
     }
 }
 
-/// `NetRate::up` and `speed_mbps` in one word: bit 32 = up, bit 33 = speed known.
+/// `NetRate::up`, `speed_mbps` and `physical` in one word: bit 32 = up, bit 33 = speed known,
+/// bit 34 = physical.
 fn net_meta(n: &NetRate) -> u64 {
-    let mut m = u64::from(n.up) << 32;
+    let mut m = u64::from(n.up) << 32 | u64::from(n.physical) << 34;
     if let Some(s) = n.speed_mbps {
         m |= 1 << 33 | u64::from(s);
     }
@@ -144,6 +145,7 @@ impl Packed {
                     tx_bps: v[1],
                     up: v[2] & (1 << 32) != 0,
                     speed_mbps: (v[2] & (1 << 33) != 0).then_some(v[2] as u32),
+                    physical: v[2] & (1 << 34) != 0,
                 })
                 .collect(),
             disks: sr
@@ -201,6 +203,7 @@ mod tests {
                     tx_bps: 7,
                     up: *n != "eth1",
                     speed_mbps: (*n != "bond0").then_some(1000),
+                    physical: *n != "bond0",
                 })
                 .collect(),
             disks: [

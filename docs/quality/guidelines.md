@@ -265,7 +265,8 @@ first, reviewed, then used.
   helper on every page.
 - G9a MUST: one locale for the whole interface (core, modules, File app). `i18n::locale()` is the UI
   language with the region of the browser's own tag when the languages match (`en-GB`, `en-US`,
-  `it-CH`), else `en-US` / `it-IT`; it is published on `<html lang>`, and the time format preference
+  `it-CH`), else `en-US` / `it-IT` (a code with its own region, `zh-CN`, takes only a tag that
+  keeps it, never `zh-TW`); it is published on `<html lang>`, and the time format preference
   (System › Preferences, "Time format": automatic / 24-hour / 12-hour = `hourCycle` `h23`/`h12`,
   localStorage `rynas.hour`) on `<html data-hour-cycle>`. The File app reads both (`i18n.js` `LOCALE`,
   `HOUR_CYCLE`, `format.js` `dateFormat`); never `Lang::code()`, `undefined` or a hard-coded

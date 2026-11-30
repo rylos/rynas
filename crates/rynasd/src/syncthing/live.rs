@@ -146,48 +146,48 @@ impl Client {
         Ok(Self { http, base: base.trim_end_matches('/').to_string(), key: key.to_string() })
     }
 
-    async fn send(&self, rb: reqwest::RequestBuilder) -> Result<String, String> {
+    async fn send(&self, rb: reqwest::RequestBuilder) -> Result<String, RestError> {
         let r = rb.header("X-API-Key", &self.key).send().await.map_err(|e| {
             if e.is_timeout() {
-                "Syncthing did not answer in time".to_string()
+                RestError::new(SyncthingUnreachable::Timeout, "Syncthing did not answer in time")
             } else if e.is_connect() {
-                "Syncthing does not accept connections".to_string()
+                RestError::new(SyncthingUnreachable::Refused, "Syncthing does not accept connections")
             } else {
-                format!("Syncthing: {e}")
+                RestError::other(format!("Syncthing: {e}"))
             }
         })?;
         let status = r.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err("Syncthing refused the API key of the app".into());
+            return Err(RestError::new(SyncthingUnreachable::KeyRefused, "Syncthing refused the API key of the app"));
         }
         if !status.is_success() {
-            return Err(format!("Syncthing answered {status}"));
+            return Err(RestError::other(format!("Syncthing answered {status}")));
         }
-        r.text().await.map_err(|e| e.to_string())
+        r.text().await.map_err(|e| RestError::other(e.to_string()))
     }
 
-    async fn text(&self, path: &str) -> Result<String, String> {
+    async fn text(&self, path: &str) -> Result<String, RestError> {
         self.send(self.http.get(format!("{}{path}", self.base))).await
     }
 
-    async fn get(&self, path: &str) -> Result<Value, String> {
+    async fn get(&self, path: &str) -> Result<Value, RestError> {
         let t = self.text(path).await?;
-        serde_json::from_str(&t).map_err(|e| format!("Syncthing answered something unexpected: {e}"))
+        serde_json::from_str(&t).map_err(|e| RestError::other(format!("Syncthing answered something unexpected: {e}")))
     }
 
     /// Events after `since` (waits up to `timeout` s for one).
-    async fn events(&self, since: u64, timeout: u64, limit: Option<u32>) -> Result<Vec<Value>, String> {
+    async fn events(&self, since: u64, timeout: u64, limit: Option<u32>) -> Result<Vec<Value>, RestError> {
         let mut url = format!("{}/rest/events?since={since}&timeout={timeout}&events={}", self.base, model::EVENT_MASK);
         if let Some(l) = limit {
             url.push_str(&format!("&limit={l}"));
         }
         let t = self.send(self.http.get(url).timeout(Duration::from_secs(timeout + 15))).await?;
-        let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| RestError::other(e.to_string()))?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }
 
     /// The id of the latest event of the subscription (0: none yet).
-    async fn position(&self) -> Result<u64, String> {
+    async fn position(&self) -> Result<u64, RestError> {
         Ok(self.events(0, 1, Some(1)).await?.iter().filter_map(|e| e.get("id").and_then(Value::as_u64)).max().unwrap_or(0))
     }
 
@@ -197,15 +197,46 @@ impl Client {
             .patch(format!("{}/rest/config/folders/{}", self.base, enc(id)))
             .header("Content-Type", "application/json")
             .body(serde_json::json!({ "paused": paused }).to_string());
-        self.send(rb).await.map(|_| ())
+        self.send(rb).await.map(|_| ()).map_err(String::from)
     }
 
     pub async fn scan(&self, id: &str) -> Result<(), String> {
-        self.send(self.http.post(format!("{}/rest/db/scan?folder={}", self.base, enc(id)))).await.map(|_| ())
+        self.send(self.http.post(format!("{}/rest/db/scan?folder={}", self.base, enc(id)))).await.map(|_| ()).map_err(String::from)
     }
 
     async fn folder_state(&self, id: &str) -> Result<String, String> {
-        self.get(&format!("/rest/db/status?folder={}", enc(id))).await.map(|v| st(&v, "state"))
+        self.get(&format!("/rest/db/status?folder={}", enc(id))).await.map(|v| st(&v, "state")).map_err(String::from)
+    }
+}
+
+/// A failed call to the REST interface: why, for the page (`Refused`, `Timeout`,
+/// `KeyRefused`, or `Error` for anything else), and the English detail. Turns into its
+/// message where a plain text error is wanted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestError {
+    pub kind: SyncthingUnreachable,
+    pub message: String,
+}
+
+impl RestError {
+    fn new(kind: SyncthingUnreachable, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self::new(SyncthingUnreachable::Error, message)
+    }
+}
+
+impl std::fmt::Display for RestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<RestError> for String {
+    fn from(e: RestError) -> String {
+        e.message
     }
 }
 
@@ -249,6 +280,8 @@ struct Inner {
     model: Model,
     reachable: bool,
     error: Option<String>,
+    /// Why the last call failed, with `error`.
+    error_kind: Option<SyncthingUnreachable>,
     device_stats_ms: u64,
     /// `startTime` of `/rest/system/status` at the last full read.
     start_time: String,
@@ -277,10 +310,11 @@ impl Instance {
         f(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn unreachable(&self, e: &str) {
+    fn unreachable(&self, e: &RestError) {
         self.with(|i| {
             i.reachable = false;
-            i.error = Some(e.to_string());
+            i.error = Some(e.message.clone());
+            i.error_kind = Some(e.kind);
             for d in &mut i.model.devices {
                 d.connected = false;
             }
@@ -1155,7 +1189,7 @@ impl Live {
     }
 
     /// One connection: position, full read, then events until an error.
-    async fn session(&self, inst: &Arc<Instance>) -> Result<(), String> {
+    async fn session(&self, inst: &Arc<Instance>) -> Result<(), RestError> {
         let c = inst.client.clone();
         let mut last = c.position().await?;
         self.full_read(inst, true).await?;
@@ -1217,7 +1251,7 @@ impl Live {
 
     /// Reads configuration and state; `db/status` and completions for every folder with
     /// `all`, else only for folders not known yet.
-    async fn full_read(&self, inst: &Instance, all: bool) -> Result<(), String> {
+    async fn full_read(&self, inst: &Instance, all: bool) -> Result<(), RestError> {
         let c = &inst.client;
         let status = c.get("/rest/system/status").await?;
         let version = c.get("/rest/system/version").await.map(|v| st(&v, "version")).unwrap_or_default();
@@ -1281,6 +1315,7 @@ impl Live {
             i.start_time = start_time;
             i.reachable = true;
             i.error = None;
+            i.error_kind = None;
         });
         Ok(())
     }
@@ -1601,7 +1636,7 @@ impl Live {
             out.reachable = i.reachable;
             if !i.reachable {
                 out.error = i.error.clone();
-                out.unreachable = Some(if i.error.is_some() { SyncthingUnreachable::Error } else { SyncthingUnreachable::NotAnswered });
+                out.unreachable = Some(if i.error.is_some() { i.error_kind.unwrap_or(SyncthingUnreachable::Error) } else { SyncthingUnreachable::NotAnswered });
             }
             let m = &i.model;
             out.read_ms = m.read_ms;
@@ -2247,6 +2282,19 @@ mod tests {
         live.pause_inside("/vol1/secret").await;
         assert!(t.elapsed() < Duration::from_secs(10));
         assert!(live.persisted().paused_by_rynas.is_empty());
+    }
+
+    /// Why the interface does not answer reaches the page as a reason it translates; the
+    /// English stays the detail, without the key.
+    #[tokio::test]
+    async fn a_failed_call_says_why_for_the_page() {
+        // nothing listens on port 9 of localhost
+        let inst = Instance::new("sync", Client::new("http://127.0.0.1:9", "k3y").unwrap(), Vec::new());
+        let e = inst.client.get("/rest/system/status").await.unwrap_err();
+        assert_eq!(e.kind, SyncthingUnreachable::Refused, "{e}");
+        assert!(!e.message.contains("k3y"));
+        inst.unreachable(&e);
+        assert_eq!(inst.with(|i| (i.reachable, i.error_kind, i.error.clone())), (false, Some(SyncthingUnreachable::Refused), Some(e.message.clone())));
     }
 
     #[test]

@@ -20,7 +20,7 @@ SynoFile is MIT and by the same author; its Rust code was moved, not rewritten.
 | Undo (Ctrl+Z, 30 steps): rename, new folder (only while empty), move (back to each item's folder), copy (only the names the destination did not hold, to the recycle bin after asking, or deleted for good when the share's bin is off); refused while the job runs | interface only (`undo.js`), with `exists` before each move or copy |
 | Batch rename (F2 on several items, "Rename N…"): name and extension masks with `[N] [E] [C] [D] [T] [P] [N2-5]`, find/replace (regex, match case), case, counter; before → after preview of the first 500; duplicate, taken, invalid and over-255-byte names flagged; swaps and chains (1→2→3→4) work; remote servers one by one, swaps refused there | `renames` |
 | Flat view: the 4th button of the view group (icon `layers`; lit instead of the view under it; off at the top, in archives, on remote servers and a PC's whole backup) and Ctrl+Shift+F: every file below the folder in one list with its Folder column, fuzzy filter on the results; Esc clears the filter, then leaves the view; reload recomputes it, opening another folder closes it; turned on from the columns view it switches to the list, Ctrl+3 (columns) turns it off. Name starts at 120 px and Folder at 70 px, the other columns narrow and ellipsize: nothing is cut off a narrow pane | `search` with `files=1` (folders walked, not listed; up to 50000 rows) |
-| Folder tree in the sidebar: an arrow on each shared folder opens its subfolders (read on first open, without the NAS's own and other systems' folders, hidden ones per the preference); inside an open share the tree follows the folder shown, a closed branch stays closed; open branches kept in this browser (`rynas.files.tree`); tree items take clicks, menus and drops like the other sidebar items | interface only (`list`) |
+| Folder tree in the sidebar: an arrow on each shared folder opens its subfolders (read on first open, without the NAS's own and other systems' folders, hidden ones per the preference); inside an open share the tree follows the folder shown, a closed branch stays closed; open branches kept in this browser for each user (`rynas.files.tree:<user>`); at start the trees are read after the folder shown, and a tree that could not be read for a passing reason (a busy NAS, the network) is asked again at a later drawing (10 s on) or when its arrow is used, never kept as empty; tree items take clicks, menus and drops like the other sidebar items | interface only (`list`) |
 | Expandable folders in the list view (setting, on by default): an arrow on each folder opens it in place (→ opens or enters, ← closes or goes up; a click on the arrow leaves the selection alone), its items read with `list` as the user; the fuzzy filter keeps a folder when something inside matches; actions, the selection's size and copies take the outermost items only (a folder carries its content); two items with one name from different branches are refused for a copy, a move or an archive; a folder and items inside it rename together (the deepest first; the undo the other way round). Not in searches or the flat view; never on a PC's whole backup or a recycle bin; the indent stops at 6 levels, deeper names ellipsize | interface only (`list`) |
 | Find duplicates (⋯, background and folder menus): by content (size, then xxh3-128 of the first and last 64 KiB, then of the whole file for those still alike) or by name and size; minimum size; hard links counted once; quick picks (all but the oldest / newest / shortest path), one copy of each group always stays; Show in folder; to the recycle bin, or a permanent-deletion warning when the share's bin is off | `duplicates` (JSON lines) |
 | Synchronize folders (dual pane, both panes on writable folders of the NAS, neither inside the other): the two trees compared on the NAS, each difference with its own arrow and checkbox; Update → (new or newer on the left), Mirror → (extras on the right to the recycle bin, or a permanent-deletion warning when the bin is off), Both ↔ (newer wins; same date and another size left to the user); up to three jobs: sync A→B, sync B→A, delete | `compare` (JSON lines), job `files.sync` (task kind `files.copy`), `delete` |
@@ -224,7 +224,13 @@ browser ──HTTPS── rynas-web (user rynas) ──Unix socket── rynasd 
     without Landlock the tools' own guards apply (GNU tar delays links that go up or are
     absolute), and what they made is moved into place without following links.
   - External programs (7z, unrar, tar, ffmpeg) run without the administrator's powers over owners
-    (only reading is ambient): the worst a race gets them is what the administrator may read.
+    (only reading is ambient). They read the archive or media file as the descriptor the worker
+    opened and checked (`/proc/self/fd/3`, `archive::Input`; tar's stdin when extracting), never a
+    path they would open after the checks, so a link swapped in meanwhile is not followed with that
+    reading power. Two kinds keep their path: a volume of a split archive (`x.7z.001`,
+    `x.part2.rar`, `x.r00`, `x.rar` with `x.r00` beside it, …: `archive::split_volume`), whose
+    other volumes the tool finds by name, and a compressed file of no archive format extracted
+    with 7z (`x.txt.xz`), whose content 7z names after the file.
 - **Stores** (`/var/lib/rynas/files/`, root 0700, only rynasd reads them): `<user>/prefs.json`,
   `<user>/conns.json` (passwords and imported keys sealed with AES-256-GCM under `conns.key`, made
   once under a lock and never replaced), `<user>/id_ed25519{,.pub}`, `journal/`. A worker gets
@@ -338,9 +344,9 @@ little and would keep processes with the reading capability alive between reques
   keepalives, window adjusts and rekeys never wait for a caller.
 - A copy is complete only at the size the file had when it was opened (`remote::Ident.size`,
   for a local source its `fstat`): reads that end early or run past it (an EOF status or empty
-  reply mid-file from a server, a file that shrank or grew, on SMB or SFTP, up- or download) fail
-  that file with `conflict`. The temporary file goes, the existing target stays, a move keeps
-  its source.
+  reply mid-file from a server, a file that shrank or grew, on SMB or SFTP, up- or download,
+  and between two local folders too) fail that file with `conflict`. The temporary file goes,
+  the existing target stays, a move keeps its source.
 - Overwriting a target (`Fs::replace`): in one step where the side can (local `rename`, SMB
   rename with replace, SFTP `posix-rename@openssh.com`). Otherwise the old file is moved
   aside to `.name.rynas-aside`, the part takes the name, the old file is removed, and it is
@@ -454,6 +460,10 @@ The Compress dialog offers two formats; the name's extension follows the choice.
   without threads compresses in the worker's own thread. The archive carries zstd's checksum.
 - Remote destinations and sources: refused for both formats (`invalid_value`, "copy the files
   to the NAS first"), as before.
+- Entry names, in both formats: each selected item and what is below it are named from the
+  folder that item is in, so items picked in several folders (flat view, search hits) sit side
+  by side under their own names, never under a real path of the NAS. Progress and error lines
+  of every job name paths the same way.
 
 ### Recycle bin
 
@@ -516,7 +526,10 @@ administrators sign in). Route names, query parameters and JSON bodies are SynoF
 | POST | `upload/abort` | `dir`, `name`, `id` | `{ok}` | worker |
 | POST | `exists` | `path`; body = `[names]` | `{taken: [{name, size, mtime, dir, ino}]}` (`ino`: the undo of a copy or a move takes back only the very items the job made) | worker |
 | GET/POST | `prefs` | POST body = the document | the document / `{ok}`; 413 over 256 KiB | rynasd |
-| GET | `conns` | — | `{conns: [Public], key}` (no secrets) | rynasd |
+| GET | `conns` | — | `{conns: [Public], key, devices}` (no secrets; `devices`: the USB devices the user may use, with their state, see "Phones and other MTP devices") | rynasd |
+| POST | `mtp/disconnect` | `{id}` | `{ok}`; 409 `busy` while a job goes through the device | rynasd |
+| POST | `mtp/connect` | `{id}` | `{ok}`; 404 when the device is not plugged in | rynasd |
+| GET | `devices/stream` | — | JSON lines `{"devices":true}` (now and after every change of the USB devices); 204 for a user who may not use them | rynasd |
 | POST | `conns/save` | connection form | `{conn}` | rynasd (key work in a worker) |
 | POST | `conns/test` | connection form | `{ok, items, ms, home, host_key, path}` | rynasd + worker |
 | POST | `conns/delete` | `{id}` | `{ok}` | rynasd |
@@ -683,7 +696,9 @@ memory, a memory card), as a share is on SMB.
   after every settled burst of USB uevents (`SysEvent::Usb` of the system watcher: no loop,
   nothing runs while nothing is plugged in or out). Id `mtp-<FNV hash of vendor, product,
   serial>`: the same each time the same phone is plugged in, so tabs and favourites keep
-  working.
+  working. Two devices plugged in at once that tell the same serial (a placeholder many
+  low-cost devices share) both show: the one plugged in later takes an id from the serial
+  and its place (sysfs name), and each keeps its id while it stays plugged in.
 - **Broker** (`rynas-files-worker mtp-broker`, `mtp::broker`): one per device, the only
   process that talks to it, so the workers (one per request, several at once) share one
   session and one cache of handles. rynasd opens `/dev/bus/usb/BBB/DDD` and hands it over as
@@ -691,12 +706,24 @@ memory, a memory card), as a share is on SMB.
   workers' cgroup, no capability). It loads the time zone, then gives up every access to
   files with an empty Landlock ruleset (and TCP from ABI 4, signals and abstract sockets from
   ABI 6): what a device sends is parsed there, never in a process that can reach the users'
-  files. Its first line on stdout is `{"ready": {"name", "writable"}}` or `{"error"}`.
+  files. Its first line on stdout is `{"ready": {"name", "writable"}}` or `{"error"}`. A
+  broker that could not open its device (an error, no answer in 30 s) or that ended by itself
+  while the device stays plugged in (a phone that resets its USB function) is started again
+  3 s later, twice at most per plug; then the device waits for a new plug or Connect again.
 - **Who reaches it**: rynasd adds the devices to the connections of a request's context
   only for those users; for each device a request or a job names it makes a socket pair,
   sends one end to the broker on the control socket (SCM_RIGHTS) and passes the other to the
-  worker (`RYNAS_MTP=id=fd;…`, descriptors from 10, `mtp::hand_over`). Saving a connection of
-  kind `mtp` is refused; no socket path exists that another process could open.
+  worker (`RYNAS_MTP=id=fd;…`, descriptors from 10, `mtp::hand_over`): a request's worker gets
+  only the devices its `path`, `dir` or `paths` name (`usage`, with its paths in the body,
+  every device of the context). Saving a connection of kind `mtp` is refused; no socket path
+  exists that another process could open. The jobs' links are registered before the jobs'
+  manager starts, and at rynasd's start a job's worker waits (40 s at most) for the devices
+  found then to open, so the clean-up of a job a restart cut short on a phone reaches it.
+- **States**: `conns` also answers `devices: [{id, name, writable, state, error}]`, every
+  device the user may use: `starting` (its broker is opening it), `ready` (also listed in
+  `conns`), `failed` with `error` = `timeout` (no answer), `permission_denied` (its node could
+  not be opened) or `remote_unreachable` (the session could not be opened, or ended), and
+  `disconnected` (Disconnect).
 - **Protocol** (`mtp::ptp`, `mtp::usb` over nusb, `mtp::session`): PTP containers on the
   bulk endpoints; a header in a packet of its own and the empty packet after a full one are
   handled. Reads are `GetPartialObject64` in pieces of 2 MiB (the 32-bit one where the device
@@ -706,21 +733,46 @@ memory, a memory card), as a share is on SMB.
   when more than 8 are new, falling back to `GetObjectInfo` one by one; the top of a storage
   is asked for the parent 0xFFFFFFFF, or (devices that refuse it) every object, keeping those
   at the top. Names are matched exactly, then ignoring case (a phone's memory ignores it).
+  A file past 4 GiB is sized by its `ObjectSize` property; one whose info says 0xFFFFFFFF on a
+  device without object properties (PTP only: cameras, iPhones) is listed as 4 GiB and never
+  read, since a copy would stop there and look complete (413 `payload_too_large`, the error a
+  device's `OBJECT_TOO_LARGE` gets too). The device's refusals reach the workers with their
+  error numbers (`STORE_FULL` → 507 `insufficient_storage`, a handle gone → 404, access
+  denied → 403, busy → 409); a memory card taken out answers as gone, not as the device
+  unplugged. What an earlier broker left unread on the pipe (rynasd restarted in the middle of
+  a read) is drained before the session opens (until the device is quiet for 300 ms), and
+  containers of other transactions are passed over while it opens; the rest of a transaction
+  that timed out or came back malformed is drained before the next one. A data phase the host
+  stopped half-way while sending is not recovered yet: such a device needs to be plugged in
+  again.
 - **Writing** is editing in place (Android's extensions `BeginEditObject`,
   `SendPartialObject`, `TruncateObject`, `EndEditObject`): a new file is created empty, then
   written piece by piece at its offsets, so an upload in pieces (each its own request and
   worker) resumes where it stopped and a replaced file goes through `.rynas-part` and a
-  rename like on a server. A device without those operations is read-only (`USB · read-only`
-  in the sidebar). The date of a written file is the phone's (Android takes no other). A
-  folder is removed only when empty: the device would delete a full one with everything in
-  it.
+  rename like on a server. A piece reopens the file at most at its end (a piece sent again
+  cuts it there), so the browser sends a device's pieces one after another, not four at once
+  as to the NAS or a server (`uploads.js`, paths `/:mtp-…`). A device without those
+  operations is read-only (`USB · read-only` in the sidebar), and its folders, like those of
+  a read-only storage, list as not writable (`Fs::writable`, the broker's `writable`
+  request), so the pane offers no write actions. The date of a written file is the phone's
+  (Android takes no other). A folder is removed only when empty: the device would delete a
+  full one with everything in it. A name longer than a PTP string (254 UTF-16 units) is
+  refused (`ENAMETOOLONG`, 400 `invalid_value`), never cut on the way.
 - **Locked phone**: a phone that is locked, or not set to file transfer, shows no storage;
   the listing answers 403 `device_locked` and shows the next time it is opened unlocked.
-- **Disconnect** (`POST mtp/disconnect {id}`, the eject button of the device): refused while
-  the user's transfers run; the control socket closes and the broker ends; the device comes
-  back when it is plugged in again. Unplugging does the same. The interface hears of devices
-  coming and going from `files.devices` on `/api/v1/events` (rynasd's `mtp_devices`, with the
-  removable drives) and reads its connections again.
+- **Disconnect** (`POST mtp/disconnect {id}`, the eject button of the device): refused (409
+  `busy`) while a job of any user goes through the device (the broker is every allowed user's);
+  the control socket closes; the broker answers the requests already queued, ends any file
+  left in edit (an upload cut short), closes the session (5 s at most: `broker::stop`) and
+  ends; the device comes back when it is plugged in
+  again, or with **Connect again** (`POST mtp/connect {id}`: a failed or disconnected device
+  still plugged in gets a new broker and its tries back). Unplugging does the same. The
+  interface hears of devices coming and going from `devices/stream` (JSON lines,
+  `{"devices":true}` at once and after every change, an empty line every 30 s while quiet;
+  204 for a user who may not use the devices), open to every user who may use them, and from
+  `files.devices` on `/api/v1/events` (rynasd's `mtp_devices`, with the removable drives,
+  administrators only; sent at once on every subscription too); it then reads its
+  connections again.
 
 ### Not done yet
 
@@ -763,14 +815,22 @@ Files page; it needs the files API (`/api/v1/files/*`) from the backend part to 
 - **Lazy**: the wasm bundle does not grow. `pages/files.rs` adds
   `<script type="module" src="/files-app-<hash>/rynas-files.js">` the first time the Files page
   opens (skeleton while it loads, an error box whose Retry reloads the page if it fails: after an
-  upgrade only the new page knows the new folder). `rynas-files.js` preloads the
-  app's modules (`modulepreload`) so they come in parallel, not one import level at a time.
+  upgrade only the new page knows the new folder). A page loaded on a `/files` address by a
+  browser that was signed in starts the same module from `index.html`'s early script, beside
+  the wasm (the address is the `rynas-files-app` meta, placed before that script by
+  `hash-files-app.sh`); the Files page's own script then reuses the browser's modules.
+  `rynas-files.js` preloads the
+  app's modules (`modulepreload`) so they come in parallel, not one import level at a time
+  (every module of `main.js`'s static import graph), and the translation file of the shell's
+  language (taken by `i18n.js`); `main.js` sends `init` while the texts load, so the first
+  folder waits for two round trips (texts and `init` together, then `list`), not three.
 - **One shadow root for the life of the page**: `<rynas-files>` hosts a single element that
   carries the shadow root. Leaving the Files page and coming back finds the same tabs, transfers,
   open editor and quick look. Styles are isolated both ways (rynas `.sidebar`, `.menu`, `.btn`
   and SynoFile's same class names never meet).
 - **Deep links**: `/files/<share>/<folder>` (attribute `path`) opens that folder: the tab that
-  shows it, or a new one. rynas-web answers `index.html` for `/files/…` even when the last segment
+  shows it, or a new one; at start only that folder is listed (the tab that was current comes
+  back unread until shown). rynas-web answers `index.html` for `/files/…` even when the last segment
   has a dot (a folder `photos.2024`).
 - **Own window**: the "open in a window of its own" button opens `/files/<current folder>?window`;
   with `?window` the shell hides its bars (`.app.bare`), so the window is the file manager only.
@@ -786,7 +846,10 @@ Files page; it needs the files API (`/api/v1/files/*`) from the backend part to 
 - **Layout**: `.sf` (the app root) is a size container: SynoFile's breakpoints follow the room
   the shell leaves, not the window, and fixed overlays (context menu, transfers drawer, toasts,
   editor) stay inside the Files page; dialogs are in the top layer as before. The page fills the
-  height under the app bar and above the dock (task panel) and, on phones, the bottom bar.
+  height under the app bar and above the dock (task panel) and, on phones, the bottom bar. At
+  760 px and below the panes take the whole width and the sidebar is laid over them from the
+  button at the start of the tab bar (Ctrl+B; a tap on the panes, a place opened or Esc takes it
+  away): shares, phones on USB, connections, the apps' data and the PCs' backups stay reachable.
 - **Keyboard**: the app's shortcuts listen on its shadow root, so they work only while the focus
   is in the file manager and never fight the shell's (Ctrl K, Esc, forms); the shell's Ctrl K
   still works from inside the file manager.
@@ -800,7 +863,14 @@ Files page; it needs the files API (`/api/v1/files/*`) from the backend part to 
   login). Requests made while the user is away carry `X-Rynas-Background: 1` (A24b), so the
   transfers' polling does not keep an unattended session alive.
 - A 401 fires `rynas-files:unauth`: the shell shows its login screen over the page (route and
-  file manager state kept); after the new login every pane reloads.
+  file manager state kept); after the new login every pane reloads. A new token after the first
+  one (any sign-in on the tab, the shell neither reloads nor empties the page when it signs out)
+  is checked with `whoami` before anything is read or saved: another user than the page's
+  preferences' gets the page loaded again (none of the previous user's tabs, listings,
+  favourites, connections, clipboard or Ctrl+Z steps shown, nor saved as theirs; the
+  preferences are held during the check, then dropped). The preferences' local copy (first
+  paint) is one per user of the browser (`rynas.files.prefs:<user>`, the shell's `rynas.user`
+  until `init` says who is there); the single copy of older versions is removed unread.
 - Errors: the server's stable `code` is translated (`i18n.js` `ERRORS`, it/en), falling back to
   the server's `message` (rynas) or `error` (SynoFile), then to the status. Both real status codes
   and SynoFile's `422 + X-Synofile-Status` are understood.

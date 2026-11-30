@@ -609,6 +609,7 @@ files.editor.go_line_prompt	转到行号：
 files.editor.word_wrap	自动换行
 files.editor.find	查找
 files.editor.copy_line	复制当前行
+files.editor.undo	撤销
 files.editor.redo	重做
 files.editor.previous_match	上一处匹配
 files.editor.next_match	下一处匹配
@@ -689,6 +690,7 @@ files.common.backups	电脑备份
 files.backups.root	@（根子卷）
 files.sidebar.overlaps_backup_folder_pc_pc	与电脑 {pc} 的备份文件夹重叠。在为备份指定独立文件夹前，此处为只读。
 files.backups.backups_read_only_change_file	备份为只读。请先将文件复制到共享文件夹，再编辑副本。
+files.backups.folder_read_only	此文件夹为只读。
 files.appdata.s_may_need_restart_see	可能需要重启 {s}，应用才能读取更改后的文件。
 files.appdata.restart	重启
 files.appdata.restarting_s	正在重启 {s}

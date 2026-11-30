@@ -61,6 +61,12 @@ pub trait Host: Send + Sync {
     fn has_lvm(&self) -> bool {
         true
     }
+    /// The btrfs `compression` property of `path` read as its `btrfs.compression` extended
+    /// attribute, what `btrfs property get` reads, without starting a process: `Some(None)`
+    /// when unset, `None` when it cannot be read that way (then the command answers; fakes).
+    fn btrfs_compression(&self, _path: &str) -> Option<Option<String>> {
+        None
+    }
 }
 
 /// The real machine.
@@ -111,6 +117,22 @@ impl Host for SystemHost {
 
     fn has_lvm(&self) -> bool {
         ["/usr/sbin/lvm", "/sbin/lvm"].iter().any(|p| Path::new(p).is_file())
+    }
+
+    fn btrfs_compression(&self, path: &str) -> Option<Option<String>> {
+        let p = std::ffi::CString::new(path).ok()?;
+        let mut buf = [0u8; 64];
+        // SAFETY: valid C strings and a buffer of `buf.len()` bytes; the link itself, never
+        // what it points to
+        let n = unsafe {
+            libc::lgetxattr(p.as_ptr(), c"btrfs.compression".as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        if n < 0 {
+            // ENODATA: no property set (the subvolume follows the mount option)
+            return (std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA)).then_some(None);
+        }
+        let v = String::from_utf8_lossy(&buf[..n as usize]).trim_matches(char::from(0)).trim().to_string();
+        Some((!v.is_empty()).then_some(v))
     }
 
     fn now_ms(&self) -> u64 {

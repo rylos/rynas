@@ -63,12 +63,33 @@ const MIN_LEFT_MS: u64 = 5 * 60 * 1000;
 /// Engine output lines kept in a task log (progress lines are not logged).
 const LOG_LINES: usize = 400;
 const LOG_LINE_CHARS: usize = 400;
+/// Why a scheduled run with `only_if_awake` did not start.
+const STANDBY: &str = "the disks are in standby";
 
 /// A job running or waiting.
 struct Live {
     view: DedupRunning,
     /// An administrator's stop (or the task's cancel).
     stop: CancellationToken,
+}
+
+/// A job's place in [`DedupSvc::live`], held by its task's job: dropping it (the run ended,
+/// panicked, or the task was cancelled while queued and its job dropped without running)
+/// takes the job out, so it never stays "running" until rynasd restarts.
+struct LiveEntry {
+    svc: Arc<DedupSvc>,
+    key: String,
+    live: Arc<Mutex<Live>>,
+}
+
+impl Drop for LiveEntry {
+    fn drop(&mut self) {
+        // may run while unwinding: a poisoned map must not panic again
+        let mut m = self.svc.live.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(&self.key).is_some_and(|l| Arc::ptr_eq(l, &self.live)) {
+            m.remove(&self.key);
+        }
+    }
 }
 
 pub struct DedupSvc {
@@ -382,7 +403,13 @@ impl DedupSvc {
         let shares: SharesConfig = self.applied(SHARES_KEY)?;
         let snaps: SnapshotsConfig = self.applied(SNAPSHOTS_KEY)?;
         let configured: Vec<String> = cfg.jobs.keys().cloned().collect();
-        let (jobs, _) = self.discover(&shares.shares, &snaps, &configured);
+        // a volume's job holds only the shares in its folder: the others are not looked at,
+        // so planning reads nothing on volumes this run does not touch (their disks may sleep)
+        let mine: Vec<Share> = match self.host.places().into_iter().find(|(l, _)| l == key) {
+            Some((_, dir)) => shares.shares.into_iter().filter(|s| within(&s.path, &dir)).collect(),
+            None => shares.shares,
+        };
+        let (jobs, _) = self.discover(&mine, &snaps, &configured);
         let job = jobs
             .into_iter()
             .find(|j| j.key == key)
@@ -519,23 +546,19 @@ impl DedupSvc {
             DedupKind::Run => "storage.dedup",
             DedupKind::Estimate => "storage.dedup-estimate",
         };
-        let s = self.clone();
-        let l2 = live.clone();
-        let k2 = key.to_string();
+        // the entry leaves `live` with the job however its task ends: also cancelled while
+        // queued (the task manager drops the job unrun), after a panic, or not started at all
+        let entry = LiveEntry { svc: self.clone(), key: key.to_string(), live: live.clone() };
         let r = self.prot.ops.tasks.spawn(task_kind, who, move |ctx| async move {
-            let res = s.run_task(&ctx, plan, kind, until_ms, scheduled, &l2).await;
-            s.live.lock().unwrap().remove(&k2);
-            res
+            let entry = entry;
+            entry.svc.run_task(&ctx, plan, kind, until_ms, scheduled, &entry.live).await
         });
         match r {
             Ok(id) => {
                 live.lock().unwrap().view.task_id = id.clone();
                 Ok(id)
             }
-            Err(e) => {
-                self.live.lock().unwrap().remove(key);
-                Err(e.into())
-            }
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -590,7 +613,7 @@ impl DedupSvc {
                 return skip("less than 5 minutes of the window left".into(), None);
             }
             if scheduled && plan.settings.only_if_awake && self.host.asleep(&plan.mountpoint) {
-                return skip("the disks are in standby".into(), None);
+                return skip(STANDBY.into(), None);
             }
             // the filesystem lock: wait for other work, until the deadline or a stop
             let deadline = tokio::time::Instant::now() + Duration::from_millis(until_ms.saturating_sub(now_ms()));
@@ -739,6 +762,7 @@ impl DedupSvc {
             let (engine, done, live, ctx, corrupt) = (self.engine.clone(), done.clone(), live.clone(), ctx.clone(), corrupt.clone());
             tokio::spawn(async move {
                 let mut logged = 0usize;
+                let mut unmatched = 0usize;
                 let mut last_pct = None;
                 let mut last_note = Instant::now();
                 while let Some(line) = rx.recv().await {
@@ -759,6 +783,9 @@ impl DedupSvc {
                         Some(EngineLine::Done { reclaimed_bytes, files_scanned }) => {
                             *done.lock().unwrap() = Some((reclaimed_bytes, files_scanned));
                         }
+                        // the default excludes name folders most shares do not have: one
+                        // line in the end instead of a warning for each that needs no action
+                        None if unmatched_exclude(l) => unmatched += 1,
                         None if !l.trim().is_empty() => {
                             if engine.corrupt_hashfile(l) {
                                 corrupt.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -772,6 +799,9 @@ impl DedupSvc {
                         }
                         None => {}
                     }
+                }
+                if unmatched > 0 {
+                    ctx.log(&format!("{unmatched} exclude patterns matched nothing (folders the shares do not have)"));
                 }
             })
         };
@@ -972,6 +1002,13 @@ pub fn overall_pct(p: &DedupProgress) -> u8 {
     v.round().clamp(0.0, 100.0) as u8
 }
 
+/// The engine's warning for an exclude pattern that matched no path
+/// (`WARNING: --exclude pattern "…" matched nothing.`).
+fn unmatched_exclude(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("WARNING: --exclude pattern ") && t.trim_end_matches('.').ends_with(" matched nothing")
+}
+
 /// The `dedup` domain's hook (`rynas_dedup::DedupDomain::with_removed`): a job an apply
 /// removed is forgotten in the background ([`DedupSvc::forget_job`]).
 pub fn job_removed(key: &str) {
@@ -1018,58 +1055,120 @@ pub fn job_task(key: &str, s: &VolumeDedup) -> ScheduledTask {
 /// Started by a job's scheduler task (`rynasctl job run`): runs until the end of the
 /// window block. Outside the window, or while the job already runs, a task that only says
 /// so (the timer may fire inside a block or outside the window: one calendar expression).
+/// With `only_if_awake` and the volume's disks in standby, a task that records the skip
+/// before anything is planned (planning would read the shares' folders and wake them).
 pub async fn spawn_scheduled(key: &str, who: &str) -> Res<String> {
     let s = SVC
         .get()
         .cloned()
         .ok_or_else(|| Error::internal("deduplication is not enabled in this rynasd"))?;
-    let (k, w) = (key.to_string(), who.to_string());
-    let s2 = s.clone();
-    let decided: Result<(DedupKind, u64), String> = tokio::task::spawn_blocking(move || {
-        let cfg: DedupConfig = s2.applied(DEDUP_KEY).map_err(|e| e.2)?;
-        let Some(set) = cfg.jobs.get(&k) else {
-            return Err(format!("deduplication of {k} is not set up"));
-        };
-        if !set.enabled {
-            return Err(format!("deduplication of {k} is off"));
-        }
-        if s2.running(&k) {
-            return Err(format!("deduplication of {k} is already running"));
-        }
-        let now = Zoned::now();
-        match window::block_end(&set.window, &now) {
-            Some(end) => Ok((DedupKind::Run, window::ms(&end))),
-            None => Err(format!("outside the window of {k}: nothing to do")),
-        }
-    })
-    .await
-    .map_err(Error::internal)?;
-    match decided {
-        Ok((kind, until)) => {
-            let s3 = s.clone();
-            let k2 = key.to_string();
-            let problem = {
-                let s4 = s.clone();
-                tokio::task::spawn_blocking(move || s4.engine_problem()).await.map_err(Error::internal)?
+    s.start_scheduled(key, who).await
+}
+
+impl DedupSvc {
+    /// [`spawn_scheduled`] on this service.
+    pub async fn start_scheduled(self: &Arc<Self>, key: &str, who: &str) -> Res<String> {
+        let s = self.clone();
+        let (k, w) = (key.to_string(), who.to_string());
+        let s2 = s.clone();
+        // (kind, end, the place's folder when only_if_awake and its disks are in standby)
+        let decided: Result<(DedupKind, u64, Option<String>), String> = tokio::task::spawn_blocking(move || {
+            let cfg: DedupConfig = s2.applied(DEDUP_KEY).map_err(|e| e.2)?;
+            let Some(set) = cfg.jobs.get(&k) else {
+                return Err(format!("deduplication of {k} is not set up"));
             };
-            if let Some((_, msg)) = problem {
-                // recorded and notified (once), the task fails
-                let (s5, k3) = (s.clone(), key.to_string());
-                return Ok(s.prot.ops.tasks.spawn("storage.dedup", who, move |ctx| async move {
-                    ctx.log(&msg);
-                    let (m2, id) = (msg.clone(), ctx.id().to_string());
-                    let _ = tokio::task::spawn_blocking(move || s5.engine_missing_run(&k3, m2, &id)).await;
-                    Err(msg)
-                })?);
+            if !set.enabled {
+                return Err(format!("deduplication of {k} is off"));
             }
-            tokio::task::spawn_blocking(move || s3.start(&k2, kind, until, &[], &w, true))
-                .await
-                .map_err(Error::internal)?
+            if s2.running(&k) {
+                return Err(format!("deduplication of {k} is already running"));
+            }
+            let now = Zoned::now();
+            let Some(end) = window::block_end(&set.window, &now) else {
+                return Err(format!("outside the window of {k}: nothing to do"));
+            };
+            // standby is looked at before planning, from the mount table and the disks' power
+            // state only: planning opens every share's folder and would wake the disks
+            let asleep = if set.only_if_awake {
+                s2.host.places().into_iter().find(|(l, _)| *l == k).map(|(_, d)| d).filter(|d| s2.host.asleep(d))
+            } else {
+                None
+            };
+            Ok((DedupKind::Run, window::ms(&end), asleep))
+        })
+        .await
+        .map_err(Error::internal)?;
+        match decided {
+            Ok((kind, until, asleep)) => {
+                let s3 = s.clone();
+                let k2 = key.to_string();
+                let problem = {
+                    let s4 = s.clone();
+                    tokio::task::spawn_blocking(move || s4.engine_problem()).await.map_err(Error::internal)?
+                };
+                if let Some((_, msg)) = problem {
+                    // recorded and notified (once), the task fails
+                    let (s5, k3) = (s.clone(), key.to_string());
+                    return Ok(s.prot.ops.tasks.spawn("storage.dedup", who, move |ctx| async move {
+                        ctx.log(&msg);
+                        let (m2, id) = (msg.clone(), ctx.id().to_string());
+                        let _ = tokio::task::spawn_blocking(move || s5.engine_missing_run(&k3, m2, &id)).await;
+                        Err(msg)
+                    })?);
+                }
+                if let Some(dir) = asleep {
+                    // skipped as the run itself would, without having planned it
+                    let (s5, k3) = (s.clone(), key.to_string());
+                    return Ok(s.prot.ops.tasks.spawn("storage.dedup", who, move |ctx| async move {
+                        ctx.log(&format!("skipped: {STANDBY}"));
+                        let id = ctx.id().to_string();
+                        let _ = tokio::task::spawn_blocking(move || s5.standby_skip(&k3, &dir, &id)).await;
+                        Ok(())
+                    })?);
+                }
+                tokio::task::spawn_blocking(move || s3.start(&k2, kind, until, &[], &w, true))
+                    .await
+                    .map_err(Error::internal)?
+            }
+            Err(msg) => Ok(s.prot.ops.tasks.spawn("storage.dedup", who, move |ctx| async move {
+                ctx.log(&msg);
+                Ok(())
+            })?),
         }
-        Err(msg) => Ok(s.prot.ops.tasks.spawn("storage.dedup", who, move |ctx| async move {
-            ctx.log(&msg);
-            Ok(())
-        })?),
+    }
+
+    /// The record of a scheduled run skipped because its disks sleep, found before planning:
+    /// its shares come from the configuration (the enabled ones in the place's folder).
+    fn standby_skip(&self, key: &str, dir: &str, task_id: &str) {
+        let shares: Vec<String> = self
+            .applied::<SharesConfig>(SHARES_KEY)
+            .map(|c| {
+                c.shares
+                    .into_iter()
+                    .filter(|s| {
+                        s.dedup.as_ref().is_some_and(|d| d.enabled)
+                            && within(&s.path, dir)
+                            && !s.encrypted
+                            && !s.subvolume.as_ref().is_some_and(|v| v.nocow)
+                    })
+                    .map(|s| s.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let now = now_ms();
+        let rec = DedupRecord {
+            kind: DedupKind::Run,
+            start_ms: now,
+            end_ms: now,
+            outcome: DedupOutcome::Skipped,
+            message: STANDBY.into(),
+            shares,
+            task_id: Some(task_id.to_string()),
+            ..Default::default()
+        };
+        self.record(key, |st| {
+            st.push(rec);
+        });
     }
 }
 
@@ -1356,4 +1455,17 @@ async fn install_post(State(st): State<DedupState>, h: HeaderMap) -> Res<Respons
         Ok(())
     })?;
     Ok((StatusCode::ACCEPTED, Json(TaskStarted { task_id: id })).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmatched_exclude_warnings_are_recognized() {
+        assert!(unmatched_exclude(r#"WARNING: --exclude pattern "/vol1/docs/\#recycle/" matched nothing."#));
+        assert!(unmatched_exclude("  WARNING: --exclude pattern \"@eaDir/\" matched nothing\n"));
+        assert!(!unmatched_exclude("WARNING: cannot open /vol1/docs/a: Permission denied"));
+        assert!(!unmatched_exclude("ERROR: preparing statement: 11 (database disk image is malformed)"));
+    }
 }

@@ -5,8 +5,10 @@
 //! subvolume one folder at a time with `O_DIRECTORY|O_NOFOLLOW` and the same `st_dev`, so a
 //! symlink planted in the share cannot redirect the restore elsewhere. Files are reflinked
 //! (`FICLONE`: instant, no extra space) and fall back to a copy; owner, permissions, extended
-//! attributes (POSIX ACLs) and times are kept. Nothing existing is overwritten: a "replace"
-//! first renames the current version, a "copy" picks a new name.
+//! attributes (POSIX ACLs) and times are kept. Nothing existing is overwritten: the copy is
+//! written under a hidden temporary name and moved in place only once complete (a failed or
+//! cancelled restore removes it and leaves the current version alone); then a "replace"
+//! renames the current version aside, a "copy" picks a new name.
 //!
 //! [`restore_foreign`] copies out of a snapshot another machine wrote (a PC's received
 //! snapshot): its owners, set-id bits and `security.*`/`trusted.*`/ACL attributes mean
@@ -163,12 +165,16 @@ fn copy_meta(src: &File, dst: &File, meta: &std::fs::Metadata, own: Owner) {
         Owner::Keep => (meta.uid(), meta.gid()),
         Owner::Foreign(u, g) => (u, g),
     };
-    copy_xattrs(src, dst, own);
     // SAFETY: plain syscalls on valid descriptors; failures are ignored (best effort, e.g.
-    // a filesystem without xattrs) except for what the caller checks. The mode goes after
-    // the owner: chown clears set-id bits
+    // a filesystem without xattrs) except for what the caller checks. The owner goes first:
+    // chown of a file drops `security.capability` (even for root) and clears set-id bits,
+    // so the attributes and then the mode come after it
     unsafe {
         libc::fchown(fd, uid, gid);
+    }
+    copy_xattrs(src, dst, own);
+    // SAFETY: as above
+    unsafe {
         libc::fchmod(fd, copy_mode(meta.mode(), own) as libc::mode_t);
     }
     let times = [
@@ -455,16 +461,7 @@ fn restore_as(
         RestoreMode::Copy if exists_at(&parent, name) => {
             restored_name(&parent, name, item.meta.is_file(), now_s)
         }
-        RestoreMode::Copy => name.to_string(),
-        RestoreMode::Replace => {
-            if exists_at(&parent, name) {
-                let saved = format!("{name}.rynas-before-restore-{}", stamp_seconds(now_s));
-                ioctl::rename_noreplace(&parent, name, &saved)
-                    .map_err(|e| SnapError::Failed(format!("saving the current {name}: {e}")))?;
-                out.saved_as = Some(rel_of(&saved));
-            }
-            name.to_string()
-        }
+        RestoreMode::Copy | RestoreMode::Replace => name.to_string(),
     };
     let mut c = Copier {
         dev: snap_root.meta.dev(),
@@ -472,9 +469,86 @@ fn restore_as(
         cancelled,
         out,
     };
-    c.copy(&item.handle, &item.meta, &parent, &target, 0)?;
+    let saved = place(
+        &parent,
+        &target,
+        mode == RestoreMode::Replace,
+        now_s,
+        |tmp| c.copy(&item.handle, &item.meta, &parent, tmp, 0),
+    )?;
+    c.out.saved_as = saved.as_deref().map(rel_of);
     c.out.restored_to = rel_of(&target);
     Ok(c.out)
+}
+
+/// Puts a restored copy in place as `target` in `parent`. `copy` writes it under a hidden
+/// temporary name first, so a failed or cancelled copy leaves the current version alone and
+/// nothing half done under a real name (what it wrote is removed). With `replace`, the
+/// current `target` is then renamed `<target>.rynas-before-restore-<stamp>` (returned) and
+/// the copy takes its name; when that last step fails, the current version is put back.
+fn place(
+    parent: &File,
+    target: &str,
+    replace: bool,
+    now_s: i64,
+    copy: impl FnOnce(&str) -> Result<(), SnapError>,
+) -> Result<Option<String>, SnapError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = stamp_seconds(now_s);
+    // a name nobody else uses: what a failed copy wrote there is removed
+    let tmp = loop {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t = format!(".rynas-restoring-{stamp}-{}-{n}", std::process::id());
+        if !exists_at(parent, &t) {
+            break t;
+        }
+    };
+    if let Err(e) = copy(&tmp) {
+        return Err(drop_partial(e, parent, &tmp));
+    }
+    if !exists_at(parent, &tmp) {
+        // the copier skips special files and nested subvolumes
+        return Err(SnapError::Refused(format!(
+            "{target} is a special file or a nested subvolume: nothing to restore"
+        )));
+    }
+    let saved = if replace && exists_at(parent, target) {
+        let saved = format!("{target}.rynas-before-restore-{stamp}");
+        if let Err(e) = ioctl::rename_noreplace(parent, target, &saved) {
+            let e = SnapError::Failed(format!("saving the current {target}: {e}"));
+            return Err(drop_partial(e, parent, &tmp));
+        }
+        Some(saved)
+    } else {
+        None
+    };
+    if let Err(e) = ioctl::rename_noreplace(parent, &tmp, target) {
+        if let Some(saved) = &saved
+            && let Err(back) = ioctl::rename_noreplace(parent, saved, target)
+        {
+            return Err(SnapError::Failed(format!(
+                "moving the restored copy in place: {e}; the current {target} is now {saved} and could not be renamed back ({back}); the restored copy is {tmp}"
+            )));
+        }
+        let e = SnapError::Failed(format!("moving the restored copy in place: {e}"));
+        return Err(drop_partial(e, parent, &tmp));
+    }
+    Ok(saved)
+}
+
+/// `e`, after removing what a failed restore wrote at `tmp` in `dir` (through the
+/// directory's descriptor, never following a symlink); names the copy when it stays.
+fn drop_partial(e: SnapError, dir: &File, tmp: &str) -> SnapError {
+    let p = fd_path(dir).join(tmp);
+    let r = match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
+        Ok(_) => std::fs::remove_file(&p),
+        Err(_) => return e,
+    };
+    match r {
+        Ok(()) => e,
+        Err(err) => SnapError::Failed(format!("{e}; the incomplete copy is left as {tmp}: {err}")),
+    }
 }
 
 /// What a rollback did.
@@ -635,6 +709,58 @@ mod tests {
         assert!(foreign_xattr_dropped(b"security.capability"));
         assert!(foreign_xattr_dropped(b"system.posix_acl_access"));
         assert!(!foreign_xattr_dropped(b"user.comment"));
+    }
+
+    #[test]
+    fn replace_moves_the_current_version_only_after_a_complete_copy() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("docs")).unwrap();
+        std::fs::write(d.path().join("docs/now.txt"), "current").unwrap();
+        let dir = ioctl::open_dir(d.path()).unwrap();
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(d.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        // a copy that fails halfway (cancelled, disk full): the current folder stays where it
+        // is and the half copy goes
+        let r = place(&dir, "docs", true, 0, |tmp| {
+            std::fs::create_dir(d.path().join(tmp)).unwrap();
+            std::fs::write(d.path().join(tmp).join("half"), "x").unwrap();
+            Err(SnapError::Failed("cancelled".into()))
+        });
+        assert_eq!(r, Err(SnapError::Failed("cancelled".into())));
+        assert_eq!(names(), ["docs"]);
+        assert_eq!(std::fs::read_to_string(d.path().join("docs/now.txt")).unwrap(), "current");
+        // a complete copy takes the name, the current version is kept aside
+        let saved = place(&dir, "docs", true, 0, |tmp| {
+            std::fs::create_dir(d.path().join(tmp)).unwrap();
+            std::fs::write(d.path().join(tmp).join("old.txt"), "snapshot").unwrap();
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert!(saved.starts_with("docs.rynas-before-restore-"), "{saved}");
+        assert_eq!(std::fs::read_to_string(d.path().join("docs/old.txt")).unwrap(), "snapshot");
+        assert_eq!(std::fs::read_to_string(d.path().join(&saved).join("now.txt")).unwrap(), "current");
+        assert_eq!(names().len(), 2);
+        // a copy never replaces: a name taken meanwhile fails and the copy goes
+        let r = place(&dir, "docs", false, 0, |tmp| {
+            std::fs::write(d.path().join(tmp), "f").unwrap();
+            Ok(())
+        });
+        assert!(matches!(r, Err(SnapError::Failed(_))), "{r:?}");
+        assert_eq!(names().len(), 2);
+        // nothing copied (a special file): refused, nothing moved
+        assert!(matches!(
+            place(&dir, "docs", true, 0, |_| Ok(())),
+            Err(SnapError::Refused(_))
+        ));
+        assert_eq!(names().len(), 2);
     }
 
     #[test]

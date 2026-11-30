@@ -215,6 +215,9 @@ pub const RESCUE_STREAK: u32 = 6;
 const SIGNAL_MARK: &str = "net-signal";
 /// ifupdown's folder of extra stanzas.
 const INTERFACES_D: &str = "/etc/network/interfaces.d";
+/// rynasd's task type of an adoption (`POST /network/adopt`), whose failure alarm has the key
+/// `task:network.adopt`.
+pub const ADOPT_TASK: &str = "network.adopt";
 
 /// What a revision expects of one interface.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -2572,6 +2575,21 @@ impl Engine {
                     "The migration done at boot came up with a routable address and working name resolution, and is kept."
                         .into(),
                 ));
+                // an earlier "migrate now" whose trial failed left its task's alarm open, and
+                // no task of that type follows a migration done at boot: this success resolves
+                // it, quietly (the notice above says it)
+                self.emit(NewEvent {
+                    source: "task".into(),
+                    category: NotifyCategory::Task,
+                    severity: NotifySeverity::Info,
+                    key: Some(format!("task:{ADOPT_TASK}")),
+                    state: EventState::Resolved,
+                    title: format!("Task {ADOPT_TASK} succeeded"),
+                    code: "task.succeeded".into(),
+                    fields: [("type".to_string(), ADOPT_TASK.to_string())].into_iter().collect(),
+                    quiet: true,
+                    ..Default::default()
+                });
                 log("migration at boot confirmed: a port has a routable address, names resolve");
                 return Ok(None);
             }

@@ -115,7 +115,9 @@ impl Refused {
             rc::OBJECT_WRITE_PROTECTED | rc::ACCESS_DENIED => libc::EACCES,
             rc::DEVICE_BUSY => libc::EBUSY,
             rc::OPERATION_NOT_SUPPORTED | rc::SPECIFICATION_BY_FORMAT_UNSUPPORTED => libc::ENOTSUP,
-            rc::STORE_NOT_AVAILABLE => libc::ENODEV,
+            // a memory card taken out: its paths are gone, the device is still there (ENODEV
+            // would end the broker as if it were unplugged)
+            rc::STORE_NOT_AVAILABLE => libc::ENOENT,
             rc::OBJECT_TOO_LARGE => libc::EFBIG,
             rc::INVALID_PARAMETER | rc::INVALID_OBJECT_PROP_VALUE | rc::INVALID_OBJECT_FORMAT => libc::EINVAL,
             _ => libc::EIO,
@@ -301,13 +303,16 @@ pub enum Value {
     Other,
 }
 
-/// A PTP string, written.
+/// The most UTF-16 units a PTP string holds (a count byte of 255 with the final zero).
+pub const MAX_STRING: usize = 254;
+
+/// A PTP string, written; one longer than [`MAX_STRING`] is cut (names are checked before).
 pub fn put_string(b: &mut Vec<u8>, s: &str) {
     if s.is_empty() {
         b.push(0);
         return;
     }
-    let mut units: Vec<u16> = s.encode_utf16().take(254).collect();
+    let mut units: Vec<u16> = s.encode_utf16().take(MAX_STRING).collect();
     units.push(0);
     b.push(units.len() as u8);
     for u in units {

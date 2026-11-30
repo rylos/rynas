@@ -18,6 +18,9 @@ import { svg } from "./icons.js";
 const CHUNK = 16 * 1024 * 1024;
 // chunks in flight at once
 const PARALLEL = 4;
+// a phone on USB (`/:mtp-…`, rynasd's device ids) is written by editing one file in place,
+// from its end: its chunks go one after another
+const inOrder = (dest) => dest.startsWith("/:mtp-");
 // attempts at one chunk, for the failures worth another go
 const TRIES = 5;
 
@@ -28,8 +31,15 @@ function uploadId() {
 
 // a dropped connection, a timeout, a busy or broken server: sent again
 const retryable = (e) => e.network || e.status === 408 || e.status === 429 || (e.status >= 500 && e.status !== 507);
-// no permission, no room: every other file would fail the same way
-const fatal = (e) => e.status === 403 || e.status === 507;
+// no permission, no room, nothing may be written there (a read-only share or phone): every
+// other file would fail the same way
+const fatal = (e) => e.status === 403 || e.status === 507 || e.code === "read_only";
+// A 409 says which trouble by its code (a server without codes: by the chunk alone). At the
+// first chunk, `already_exists` is the name taken, nothing written; at a later one, `conflict`
+// is the hidden file gone (cleaned up meanwhile), the file to send again from the start.
+const is409 = (e, code) => e.status === 409 && (e.code === code || !e.code);
+const nameTaken = (e) => e.offset === 0 && is409(e, "already_exists");
+const partGone = (e) => e.offset > 0 && is409(e, "conflict");
 const aborted = () => Object.assign(new Error("abort"), { abort: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -385,7 +395,7 @@ export async function upload(dest, items, onDone) {
               }
             }
           };
-          await Promise.all(Array.from({ length: PARALLEL }, worker));
+          await Promise.all(Array.from({ length: inOrder(dest) ? 1 : PARALLEL }, worker));
           if (run.error) throw run.error;
           if (cancelled) throw aborted();
           await sendRetrying(run, last);
@@ -393,10 +403,9 @@ export async function upload(dest, items, onDone) {
         return "done";
       } catch (e) {
         // a name taken at the first chunk: nothing was written
-        const taken = e.status === 409 && e.offset === 0;
-        if (!taken) dropPart(run);
+        if (!nameTaken(e)) dropPart(run);
         // the hidden file went missing (cleaned up meanwhile): once more from the start
-        if (e.status === 409 && e.offset > 0 && attempt === 1 && !cancelled) {
+        if (partGone(e) && attempt === 1 && !cancelled) {
           p.bytes_done -= p.current_done;
           p.current_done = 0;
           continue;
@@ -426,7 +435,8 @@ export async function upload(dest, items, onDone) {
         } catch (e) {
           if (e.fatal) stopJob(e);
           else if (!e.abort) {
-            const exists = e.status === 409 && e.offset === 0 && policy !== "overwrite" && policy !== "newer";
+            // only the name taken is "already exists": a refusal (read-only, busy) is an error
+            const exists = nameTaken(e) && policy !== "overwrite" && policy !== "newer";
             if (exists && policy === "skip") outcome = "skipped";
             else error = exists ? new Error(t("files.uploads.already_exists")) : e;
           }

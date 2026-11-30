@@ -8,7 +8,7 @@
 //! Temperatures and volume usage use hysteresis so that a value hovering around a limit
 //! does not flap.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rynas_api_types::storage::{
     ArrayHealth, BtrfsFilesystem, DiskSummary, FlexLayout, HealthVerdict, MdArray,
@@ -40,6 +40,11 @@ pub enum Transition {
 impl Tracker {
     pub fn level(&self, key: &str) -> Option<Sev> {
         self.levels.get(key).copied().flatten()
+    }
+
+    /// Forgets a condition (its item is gone).
+    pub fn forget(&mut self, key: &str) {
+        self.levels.remove(key);
     }
 
     pub fn observe(&mut self, key: &str, level: Option<Sev>) -> Transition {
@@ -336,12 +341,21 @@ pub fn usage_level(prev: Option<Sev>, pct: f32) -> Option<Sev> {
 }
 
 /// Disk verdicts, md arrays, btrfs device errors and volume usage, from the storage
-/// inventory (which never wakes a disk: SMART is only the cached on-demand reading).
+/// inventory (which never wakes a disk: SMART is only the cached on-demand reading). A
+/// condition whose disk, array or volume leaves the inventory (missing from two passes in a
+/// row) is closed with a `storage.*_gone` resolution.
 #[derive(Debug, Default)]
 pub struct StorageWatch {
     t: Tracker,
     /// Last error total per btrfs device, to report increases.
     btrfs_errors: HashMap<String, u64>,
+    /// The resolution of each firing condition for when its disk, array or volume leaves the
+    /// inventory (built while it is there: its name goes with it). Without it the condition
+    /// of a disk pulled out while failing, or of a deleted volume, would stay open for good.
+    gone: HashMap<String, NewEvent>,
+    /// Conditions whose item was missing from the last pass: closed when it is still missing
+    /// from this one (a tool that failed once must not close and reopen them).
+    missing: HashSet<String>,
 }
 
 const ST: &str = "storage";
@@ -363,18 +377,21 @@ impl StorageWatch {
         flex: &[FlexLayout],
     ) -> Vec<NewEvent> {
         let mut out = Vec::new();
+        // the conditions whose item is in this inventory, whatever its state
+        let mut seen: HashSet<String> = HashSet::new();
         let tier_arrays: Vec<&str> = flex
             .iter()
             .flat_map(|l| l.tiers.iter().filter_map(|t| t.array.as_deref()))
             .collect();
         for d in disks {
+            let key = format!("storage:disk:{}:health", disk_id(d));
+            seen.insert(key.clone());
             let level = match d.health {
                 HealthVerdict::Unknown => continue,
                 HealthVerdict::Healthy => None,
                 HealthVerdict::Warning => Some(Sev::Warning),
                 HealthVerdict::Failing => Some(Sev::Critical),
             };
-            let key = format!("storage:disk:{}:health", disk_id(d));
             let name = if d.model.is_empty() {
                 d.name.clone()
             } else {
@@ -415,8 +432,14 @@ impl StorageWatch {
                     with_fields(code(e, "storage.disk_ok"))
                 },
             );
+            self.keep_gone(&key, || {
+                let e = resolved(Cat::Storage, ST, &key, format!("Disk {name} no longer present"));
+                with_fields(code(e, "storage.disk_gone"))
+            });
         }
         // a flexible RAID reports once for all its tiers (below)
+        // every array present counts as seen (one that became a tier of a flexible RAID too)
+        seen.extend(arrays.iter().map(|a| format!("storage:md:{}:health", a.name)));
         for a in arrays.iter().filter(|a| !tier_arrays.contains(&a.name.as_str())) {
             let level = match a.health {
                 ArrayHealth::Unknown => continue,
@@ -488,8 +511,13 @@ impl StorageWatch {
                     field(code(e, "storage.raid_ok"), "array", &a.name)
                 },
             );
+            self.keep_gone(&key, || {
+                let e = resolved(Cat::Storage, ST, &key, format!("RAID {} no longer present", a.name));
+                field(code(e, "storage.raid_gone"), "array", &a.name)
+            });
         }
         for l in flex {
+            seen.insert(format!("storage:flex:{}:health", l.vg));
             self.check_flex(&mut out, l);
         }
         for fs in filesystems {
@@ -503,6 +531,18 @@ impl StorageWatch {
                 let total = e.write_io + e.read_io + e.flush_io + e.corruption + e.generation;
                 let id = format!("{}:{}", fs.uuid, dev.devid);
                 let key = format!("storage:btrfs:{id}:errors");
+                seen.insert(key.clone());
+                seen.insert(format!("storage:btrfs:{id}:missing"));
+                let device_gone = |key: &str| {
+                    let ev = resolved(
+                        Cat::Storage,
+                        ST,
+                        key,
+                        format!("Volume {name}: device {} no longer present", dev.devid),
+                    );
+                    let ev = field(code(ev, "storage.btrfs_device_gone"), "volume", &name);
+                    field(ev, "devid", dev.devid)
+                };
                 let before = self.btrfs_errors.insert(id.clone(), total);
                 if self.btrfs_errors.len() > MAX_TRACKED {
                     self.btrfs_errors.clear();
@@ -553,6 +593,7 @@ impl StorageWatch {
                     let ev = field(code(ev, "storage.btrfs_errors_cleared"), "volume", &name);
                     field(ev, "device", &dev.path)
                 });
+                self.keep_gone(&key, || device_gone(&key));
                 let key = format!("storage:btrfs:{id}:missing");
                 self.t.emit(
                     &mut out,
@@ -580,7 +621,17 @@ impl StorageWatch {
                         field(ev, "devid", dev.devid)
                     },
                 );
+                self.keep_gone(&key, || device_gone(&key));
             }
+            let volume_gone = |key: &str| {
+                let ev = resolved(Cat::Storage, ST, key, format!("Volume {name} no longer present"));
+                field(code(ev, "storage.volume_gone"), "volume", &name)
+            };
+            // the volume is here, mounted or not, watched or not
+            for what in ["unmounted", "scrub", "weak"] {
+                seen.insert(format!("storage:btrfs:{}:{what}", fs.uuid));
+            }
+            seen.insert(format!("storage:volume:{}:usage", fs.uuid));
             // a configured volume that cannot be mounted because devices are missing (only
             // filesystems of several devices are watched for it)
             let repair = fs.repair.as_ref();
@@ -610,6 +661,7 @@ impl StorageWatch {
                     field(code(ev, "storage.btrfs_unmounted_ok"), "volume", &name)
                 },
             );
+            self.keep_gone(&key, || volume_gone(&key));
             // every device back after a degraded mount, no clean scrub since
             let key = format!("storage:btrfs:{}:scrub", fs.uuid);
             self.t.emit(
@@ -626,6 +678,7 @@ impl StorageWatch {
                     field(code(ev, "storage.btrfs_scrub_needed_ok"), "volume", &name)
                 },
             );
+            self.keep_gone(&key, || volume_gone(&key));
             // chunks a degraded mount wrote with a weaker profile, once no device is missing
             let key = format!("storage:btrfs:{}:weak", fs.uuid);
             let weak = repair.filter(|r| r.mounted && !r.degraded() && !r.convert.is_empty());
@@ -646,6 +699,7 @@ impl StorageWatch {
                     field(code(ev, "storage.btrfs_weak_chunks_ok"), "volume", &name)
                 },
             );
+            self.keep_gone(&key, || volume_gone(&key));
             }
             // usage: only for mounted volumes with sizes
             // counted once (a RAID1 holds every byte twice: `used` is raw)
@@ -692,7 +746,9 @@ impl StorageWatch {
                     field(e, "limit_pct", format!("{limit:.0}"))
                 },
             );
+            self.keep_gone(&key, || volume_gone(&key));
         }
+        self.close_gone(&mut out, &seen);
         out
     }
 
@@ -786,6 +842,37 @@ impl StorageWatch {
                 field(code(e, "storage.flex_ok"), "array", &name)
             },
         );
+        self.keep_gone(&key, || {
+            let e = resolved(Cat::Storage, ST, &key, format!("Flexible RAID {name} no longer present"));
+            field(code(e, "storage.raid_gone"), "array", &name)
+        });
+    }
+
+    /// Keeps the resolution of the condition `key` for when its item leaves the inventory
+    /// while it fires, or drops it once the condition is fine.
+    fn keep_gone(&mut self, key: &str, make: impl FnOnce() -> NewEvent) {
+        if self.t.level(key).is_some() {
+            self.gone.insert(key.to_string(), make());
+        } else {
+            self.gone.remove(key);
+        }
+    }
+
+    /// Closes the conditions of disks, arrays and volumes missing from two passes in a row
+    /// (`seen`: the conditions whose item is in this one).
+    fn close_gone(&mut self, out: &mut Vec<NewEvent>, seen: &HashSet<String>) {
+        let absent: Vec<String> = self.gone.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+        for k in &absent {
+            if self.missing.contains(k)
+                && let Some(e) = self.gone.remove(k)
+            {
+                if self.t.level(k).is_some() {
+                    out.push(e);
+                }
+                self.t.forget(k);
+            }
+        }
+        self.missing = absent.into_iter().filter(|k| self.gone.contains_key(k)).collect();
     }
 }
 
@@ -796,10 +883,13 @@ impl StorageWatch {
 /// space after a new backup when its snapshots kept changing under the measure).
 const RESUMING_KINDS: &[&str] = &["space.scan", "pcbackup.usage"];
 
-/// The event of a finished task: a failure opens `task:<type>` (config applies:
-/// `config:apply`, category system), the next success of the same type closes it;
-/// cancellations say nothing.
+/// The event of a finished task: a failure opens `task:<type>`, or `task:<type>:<subject>`
+/// for a task about one thing (a replication, a volume's scrub, a backup job: another
+/// subject's success must not close it), and the next success of the same type (and
+/// subject) closes it; config applies: `config:apply`, category system; cancellations say
+/// nothing.
 pub fn task_event(t: &TaskInfo) -> Option<NewEvent> {
+    let subject = t.subject.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let (cat, source, key, what) = if t.kind == "config.apply" {
         (
             Cat::System,
@@ -811,7 +901,10 @@ pub fn task_event(t: &TaskInfo) -> Option<NewEvent> {
         (
             Cat::Task,
             "task",
-            format!("task:{}", t.kind),
+            match subject {
+                Some(s) => format!("task:{}:{s}", t.kind),
+                None => format!("task:{}", t.kind),
+            },
             format!("Task {}", t.kind),
         )
     };
@@ -852,11 +945,11 @@ pub fn task_event(t: &TaskInfo) -> Option<NewEvent> {
         ),
         _ => return None,
     };
-    Some(field(
-        field(field(e, "task_id", &t.id), "type", &t.kind),
-        "user",
-        &t.user,
-    ))
+    let e = field(field(field(e, "task_id", &t.id), "type", &t.kind), "user", &t.user);
+    Some(match subject {
+        Some(s) => field(e, "subject", s),
+        None => e,
+    })
 }
 
 // ------------------------------------------------------------------------------- security
@@ -1249,6 +1342,54 @@ mod tests {
         assert_eq!(ev[0].key.as_deref(), Some("storage:btrfs:u1:1:errors"));
     }
 
+    /// A condition whose disk, array or volume leaves the inventory is closed once it is
+    /// missing from two passes in a row (one reading that missed it closes nothing).
+    #[test]
+    fn conditions_of_items_that_went_are_closed() {
+        let disk = |serial: &str, h| DiskSummary { name: "sdb".into(), serial: serial.into(), model: "WD".into(), health: h, ..Default::default() };
+        let fs = |used: u64| BtrfsFilesystem {
+            uuid: "u2".into(),
+            label: Some("vol2".into()),
+            mountpoint: Some("/vol2".into()),
+            used: used * 2,
+            free_estimated: 100 - used,
+            data_ratio: 2.0,
+            profiles: vec![BtrfsProfile { kind: "data".into(), profile: "raid1".into(), size: 100, used }],
+            devices: vec![BtrfsDevice { devid: 1, path: "/dev/md3".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let md = |h| MdArray { name: "md3".into(), level: "raid1".into(), health: h, raid_disks: 2, ..Default::default() };
+        let gone = |ev: &[NewEvent]| {
+            assert!(ev.iter().filter(|e| e.code.ends_with("_gone")).all(|e| e.state == EventState::Resolved));
+            ev.iter().filter(|e| e.code.ends_with("_gone")).map(|e| e.code.clone()).collect::<Vec<_>>()
+        };
+        let mut w = StorageWatch::default();
+        let ev = w.check(&[disk("X", HealthVerdict::Failing)], &[md(ArrayHealth::Degraded)], &[fs(96)], &[]);
+        assert!(ev.iter().any(|e| e.code == "storage.disk_failing"), "{ev:?}");
+        assert!(ev.iter().any(|e| e.code == "storage.volume_full"), "{ev:?}");
+        // the failing disk pulled out and a new one in, the array and the volume deleted
+        let new = [disk("Y", HealthVerdict::Healthy)];
+        assert!(gone(&w.check(&new, &[], &[], &[])).is_empty(), "one pass is not enough");
+        let mut closed = gone(&w.check(&new, &[], &[], &[]));
+        closed.sort();
+        assert_eq!(closed, ["storage.disk_gone", "storage.raid_gone", "storage.volume_gone"]);
+        assert!(w.check(&new, &[], &[], &[]).is_empty(), "closed once");
+        // missing from one pass only (a reading that failed), or present with an unknown
+        // verdict: nothing is closed
+        let mut w = StorageWatch::default();
+        w.check(&[disk("X", HealthVerdict::Failing)], &[], &[], &[]);
+        assert!(w.check(&[], &[], &[], &[]).is_empty());
+        assert!(w.check(&[disk("X", HealthVerdict::Failing)], &[], &[], &[]).is_empty());
+        assert!(w.check(&[], &[], &[], &[]).is_empty());
+        assert!(w.check(&[disk("X", HealthVerdict::Unknown)], &[], &[], &[]).is_empty());
+        assert!(w.check(&[disk("X", HealthVerdict::Unknown)], &[], &[], &[]).is_empty());
+        // a disk that is fine has nothing to close
+        let mut w = StorageWatch::default();
+        w.check(&[disk("Z", HealthVerdict::Healthy)], &[], &[], &[]);
+        w.check(&[], &[], &[], &[]);
+        assert!(w.check(&[], &[], &[], &[]).is_empty());
+    }
+
     /// A RAID event carries its state and its members as codes next to mdadm's words.
     #[test]
     fn raid_event_codes() {
@@ -1439,6 +1580,18 @@ mod tests {
             task_event(&t).unwrap().key.as_deref(),
             Some("task:smb.recycle-cleanup")
         );
+        // a task about one thing: its own condition, which another one's success leaves open
+        let mut a = TaskInfo { kind: "replication.run".into(), subject: Some("job-a".into()), ..t.clone() };
+        let failed = task_event(&a).unwrap();
+        assert_eq!(failed.key.as_deref(), Some("task:replication.run:job-a"));
+        assert_eq!(failed.fields["subject"], "job-a");
+        a.subject = Some("job-b".into());
+        a.status = TaskStatus::Ok;
+        let ok = task_event(&a).unwrap();
+        assert_eq!((ok.state, ok.key.as_deref()), (EventState::Resolved, Some("task:replication.run:job-b")));
+        // an empty subject is none
+        a.subject = Some(" ".into());
+        assert_eq!(task_event(&a).unwrap().key.as_deref(), Some("task:replication.run"));
     }
 
     #[test]

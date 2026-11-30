@@ -138,13 +138,6 @@ impl SizeCache {
     }
 }
 
-/// Measure the sizes the cache does not have fresh ([`unshared`]).
-pub struct Measure<'a> {
-    pub now_ms: u64,
-    /// A disk of the volume mounted there sleeps ([`crate::SubvolumeCreator::asleep`]).
-    pub asleep: &'a dyn Fn(&str) -> bool,
-}
-
 fn measure_one(host: &dyn ShareHost, path: &str, subvolume: bool, now_ms: u64) -> Option<CachedSize> {
     measure_within(host, path, subvolume, now_ms, LIST_SIZE_BUDGET)
 }
@@ -172,25 +165,6 @@ fn measure_within(
             at_ms: now_ms,
             exact: false,
         })
-}
-
-/// [`unshared_folders`] for a caller that knows the power state only when it measures:
-/// without `measure` every volume is listed, sleeping or not.
-pub fn unshared(
-    host: &dyn ShareHost,
-    volumes: &[(String, String)],
-    share_paths: &[String],
-    removed: &[RemovedShare],
-    snapshots_of: &dyn Fn(&str) -> Vec<SnapshotSource>,
-    sizes: &SizeCache,
-    measure: Option<&Measure>,
-) -> Vec<UnsharedFolder> {
-    let awake = |_: &str| false;
-    let asleep: &dyn Fn(&str) -> bool = match measure {
-        Some(m) => m.asleep,
-        None => &awake,
-    };
-    unshared_folders(host, volumes, share_paths, removed, snapshots_of, sizes, asleep, measure.map(|m| m.now_ms))
 }
 
 /// The top-level folders of the volumes that no share uses. `share_paths`: paths of the
@@ -765,18 +739,15 @@ mod tests {
         }];
         let cache = SizeCache::default();
         let awake = |_: &str| false;
-        let m = Measure {
-            now_ms: 1000,
-            asleep: &awake,
-        };
-        let l = unshared(
+        let l = unshared_folders(
             &h,
             &vols(),
             &["/vol1/data/inner".into()],
             &removed,
             &|p| if p == "/vol1/photos" { src() } else { Vec::new() },
             &cache,
-            Some(&m),
+            &awake,
+            Some(1000),
         );
         let names: Vec<&str> = l.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["old", "photos"], "data holds a share, system names stay out");
@@ -793,7 +764,12 @@ mod tests {
         let h = host();
         let cache = SizeCache::default();
         let none = |_: &str| Vec::new();
-        let list = |m: Option<&Measure>| unshared(&h, &vols(), &[], &[], &none, &cache, m);
+        // (now, the disks' power state) of a sized list; None: the quick list, disks awake
+        type SizedAt<'a> = Option<(u64, &'a dyn Fn(&str) -> bool)>;
+        let list = |m: SizedAt| match m {
+            Some((now_ms, asleep)) => unshared_folders(&h, &vols(), &[], &[], &none, &cache, asleep, Some(now_ms)),
+            None => unshared_folders(&h, &vols(), &[], &[], &none, &cache, &awake, None),
+        };
         let walks = || std::mem::take(&mut h.state().size_log);
         fn awake(_: &str) -> bool {
             false
@@ -801,7 +777,7 @@ mod tests {
         fn asleep(m: &str) -> bool {
             m == "/vol1"
         }
-        let at = |now_ms, asleep: &'static dyn Fn(&str) -> bool| Measure { now_ms, asleep };
+        let at = |now_ms: u64, asleep: &'static dyn Fn(&str) -> bool| -> (u64, &'static dyn Fn(&str) -> bool) { (now_ms, asleep) };
         let size_of = |l: &[UnsharedFolder], n: &str| {
             let f = l.iter().find(|f| f.name == n).unwrap();
             (f.size_bytes, f.size_at_ms, f.size_standby)
@@ -811,37 +787,37 @@ mod tests {
         assert_eq!(size_of(&l, "photos"), (None, None, false));
         assert!(walks().is_empty());
         // disks asleep: nothing is read, sizes unknown and marked
-        let l = list(Some(&at(1000, &asleep)));
+        let l = list(Some(at(1000, &asleep)));
         assert_eq!(size_of(&l, "photos"), (None, None, true));
         assert!(walks().is_empty());
         // awake: measured once (quota group of a subvolume when quotas are on), then cached
         h.state().qgroups.insert("/vol1/photos".into(), 7000);
-        let l = list(Some(&at(1000, &awake)));
+        let l = list(Some(at(1000, &awake)));
         assert_eq!(size_of(&l, "photos"), (Some(7000), Some(1000), false));
         assert_eq!(size_of(&l, "old").0, Some(0));
         let w = walks();
         assert!(w.contains(&"qgroup /vol1/photos".to_string()), "{w:?}");
         assert!(!w.contains(&"walk /vol1/photos".to_string()), "{w:?}");
         assert!(w.contains(&"walk /vol1/old".to_string()), "{w:?}");
-        let l = list(Some(&at(1000 + SIZE_TTL_MS - 1, &awake)));
+        let l = list(Some(at(1000 + SIZE_TTL_MS - 1, &awake)));
         assert_eq!(size_of(&l, "photos").0, Some(7000));
         assert!(walks().is_empty());
         assert_eq!(size_of(&list(None), "photos"), (Some(7000), Some(1000), false));
         // expired while the disks sleep: the last size with its age, nothing read
         let late = 1000 + SIZE_TTL_MS;
-        let l = list(Some(&at(late, &asleep)));
+        let l = list(Some(at(late, &asleep)));
         assert_eq!(size_of(&l, "photos"), (Some(7000), Some(1000), true));
         assert!(walks().is_empty());
         // expired and awake: measured again
         h.state().qgroups.insert("/vol1/photos".into(), 8000);
-        let l = list(Some(&at(late, &awake)));
+        let l = list(Some(at(late, &awake)));
         assert_eq!(size_of(&l, "photos"), (Some(8000), Some(late), false));
         assert!(!walks().is_empty());
         // cleared (apply of shares, folder deletion): measured on the next sized list
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(size_of(&list(None), "photos").0, None);
-        list(Some(&at(late, &awake)));
+        list(Some(at(late, &awake)));
         assert!(walks().contains(&"qgroup /vol1/photos".to_string()));
     }
 

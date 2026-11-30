@@ -566,6 +566,18 @@ async fn failed_tasks_are_emitted() {
     let tasks = rynas_tasks::TaskManager::new(dir.path(), "nas", Default::default()).unwrap();
     let sink = Arc::new(MemoryNotifier::default());
     rynasd::notifications::spawn_task_watch(&tasks, sink.clone());
+    // a `task:<type>` an older rynas left firing for the types notified per stack: resolved
+    // at start, sent to nobody
+    let left = sink.take();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.iter().all(|e| e.state == EventState::Resolved && e.quiet), "{left:?}");
+    // an automatic update notifies its stack itself: no `task:apps.auto-update` beside it
+    let auto = tasks
+        .spawn("apps.auto-update", "rynas", |_| async {
+            Err("the health check failed".to_string())
+        })
+        .unwrap();
+    tasks.wait(&auto).await;
     let id = tasks
         .spawn("config.apply", "alice", |_| async {
             Err("testparm failed".to_string())

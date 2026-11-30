@@ -100,7 +100,7 @@ fn changed() -> io::Error {
 /// The error of a file whose reading ended before (or went past) the size it had when it was
 /// opened: a server that answered "end of file" early, a file that shrank or grew. That file
 /// fails: the temporary copy goes, the existing target stays, a move keeps its source.
-fn size_changed(got: u64, want: u64) -> io::Error {
+pub(super) fn size_changed(got: u64, want: u64) -> io::Error {
     rynas_files::fsops::coded(io::ErrorKind::Other, c::CONFLICT, t!("the file changed during the copy ({} of {} bytes read): copy it again", got, want))
 }
 

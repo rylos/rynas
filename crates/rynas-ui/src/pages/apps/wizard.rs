@@ -185,8 +185,16 @@ impl W {
 
     /// Plans the current answers; `then` runs with the plan when it arrived.
     fn replan(self, then: Option<Callback<()>>) {
+        self.plan_now(then, false);
+    }
+
+    /// [`W::replan`]; `keep_error` keeps the message on screen (a refused install: the new
+    /// plan only adds the refusals tied to a field, the others would vanish with it).
+    fn plan_now(self, then: Option<Callback<()>>, keep_error: bool) {
         self.planning.set(true);
-        self.error.set(None);
+        if !keep_error {
+            self.error.set(None);
+        }
         let body = self.request();
         let url = format!("/api/v1/apps/catalog/{}/plan", api::encode(&self.id.get_value()));
         spawn_local(async move {
@@ -200,7 +208,10 @@ impl W {
                     }
                 }
                 Err(e) => {
-                    let _ = self.error.try_set(Some(e.text()));
+                    // a kept refusal says more than the failed plan after it
+                    if !keep_error || self.error.try_with_untracked(Option::is_none).unwrap_or(false) {
+                        let _ = self.error.try_set(Some(e.text()));
+                    }
                 }
             }
         });
@@ -246,9 +257,9 @@ impl W {
                 }
                 Err(e) => {
                     // the refusal may name a field: plan again to show it in place (not when
-                    // the wizard was closed meanwhile)
+                    // the wizard was closed meanwhile); the refusal itself stays on screen
                     if self.error.try_set(Some(e.text())).is_none() {
-                        self.replan(None);
+                        self.plan_now(None, true);
                     }
                 }
             }
@@ -304,7 +315,13 @@ pub fn wizard(id: String) -> AnyView {
         }
     });
     let body = move || wizard_body(w);
-    let foot = move || wizard_foot(w, a, close);
+    // first/last step apart: the footer is drawn again only when they change (not on every
+    // plan), so the focused button stays
+    let pos = Memo::new(move |_| {
+        let i = w.step.get();
+        (i == 0, i + 1 == w.steps().len())
+    });
+    let foot = move || wizard_foot(w, a, close, pos);
     ui::dialog(DlgKind::Wide, title, close, view! { {body} }.into_any(), Some(view! { {foot} }.into_any()))
 }
 
@@ -345,7 +362,8 @@ fn wizard_body(w: W) -> AnyView {
 }
 
 /// The wizard's buttons: Back/Next/Install, or Close/Manage once the install started.
-fn wizard_foot(w: W, a: super::Apps, close: Callback<()>) -> AnyView {
+/// `pos`: the current step is the first / the last one.
+fn wizard_foot(w: W, a: super::Apps, close: Callback<()>, pos: Memo<(bool, bool)>) -> AnyView {
     if w.started.with(Option::is_some) {
         let stack = w.started.with(|s| s.as_ref().map(|s| s.stack.clone())).unwrap_or_default();
         let finished = w.done.with(Option::is_some);
@@ -358,9 +376,9 @@ fn wizard_foot(w: W, a: super::Apps, close: Callback<()>) -> AnyView {
         }
         .into_any();
     }
-    let last = w.step.get() + 1 == w.steps().len();
-    let first = w.step.get() == 0;
-    let ok = w.plan.with(|p| p.as_ref().is_some_and(|p| p.ok));
+    let (first, last) = pos.get();
+    // read where it is used: a new plan only enables or disables Install
+    let ok = move || w.plan.with(|p| p.as_ref().is_some_and(|p| p.ok));
     view! {
         {form_error(w.error)}
         <button type="button" class="btn ghost" on:click=move |_| if first { a.wizard.set(None) } else { w.reveal.set(false); w.step.update(|i| *i -= 1) }>
@@ -368,7 +386,7 @@ fn wizard_foot(w: W, a: super::Apps, close: Callback<()>) -> AnyView {
         </button>
         {if last {
             view! {
-                <button type="button" class="btn primary" disabled=move || w.planning.get() || !ok || !a.can_install() on:click=move |_| w.install()>
+                <button type="button" class="btn primary" disabled=move || w.planning.get() || !ok() || !a.can_install() on:click=move |_| w.install()>
                     {spinner(w.planning)}<Icon icon=icons::DOWNLOAD size=16 />{tr("apps.install")}
                 </button>
             }
@@ -410,11 +428,13 @@ fn options(w: W) -> AnyView {
             {text_field("dk.ed.name", w.stack.into(), Callback::new(move |v: String| {
                 let new = v.trim().to_lowercase();
                 // folders already placed on a volume carry the stack's name: they follow it
-                let (from, to) = (format!("/docker/appdata/{}/", w.stack.get_untracked()), format!("/docker/appdata/{new}/"));
-                if from != to && w.folders.with_untracked(|m| m.values().any(|p| p.contains(&from))) {
+                // (the entry's id while the name is empty, as the server names the stack)
+                let id = w.id.get_value();
+                let (old, eff) = (effective_stack(&w.stack.get_untracked(), &id), effective_stack(&new, &id));
+                if old != eff && w.folders.with_untracked(|m| m.values().any(|p| follow_rename(p, &old, &eff) != *p)) {
                     w.folders.update(|m| {
                         for p in m.values_mut() {
-                            *p = p.replacen(&from, &to, 1);
+                            *p = follow_rename(p, &old, &eff);
                         }
                     });
                 }
@@ -433,11 +453,32 @@ fn placement(vol_path: &str, stack: &str, path: &str) -> String {
     format!("{}/docker/appdata/{stack}/{path}", vol_path.trim_end_matches('/'))
 }
 
+/// The stack's name as the server uses it: the typed one, else the entry's id (an empty
+/// name is sent as `None`, see [`W::request`]).
+fn effective_stack(typed: &str, id: &str) -> String {
+    if typed.is_empty() { id.to_string() } else { typed.to_string() }
+}
+
+/// A folder [`placement`] after the stack was renamed from `old` to `new` (effective names):
+/// other paths stay as they are.
+fn follow_rename(path: &str, old: &str, new: &str) -> String {
+    path.replacen(&format!("/docker/appdata/{old}/"), &format!("/docker/appdata/{new}/"), 1)
+}
+
+/// How a port is reached, as the Network step and the Review say it.
+fn reach_text(bind: Option<&str>) -> String {
+    match bind {
+        Some("127.0.0.1") => t("apps.bind.proxy").to_string(),
+        Some(_) => t("apps.bind.lan").to_string(),
+        None => t("apps.host_network").to_string(),
+    }
+}
+
 fn folders(w: W) -> AnyView {
     let Some(d) = w.detail.data.get_untracked() else { return ().into_any() };
     let server = Signal::derive(move || w.server_errors());
     let stacks_dir = apps().cat.data.with_untracked(|c| c.as_ref().and_then(|c| c.stacks_dir.clone())).unwrap_or_default();
-    let stack_dir = Signal::derive(move || format!("{stacks_dir}/{}", w.stack.get()));
+    let stack_dir = Signal::derive(move || format!("{stacks_dir}/{}", effective_stack(&w.stack.get(), &w.id.get_value())));
     let folder_rows = d
         .folders
         .iter()
@@ -447,7 +488,7 @@ fn folders(w: W) -> AnyView {
             let suggested = Memo::new(move |_| w.plan.with(|p| p.as_ref().and_then(|p| p.folders.iter().find(|x| x.env == env.get_value()).and_then(|x| x.suggested.clone()))));
             let hint = (f.intent == FolderIntent::Db || f.ssd == FolderSsd::Preferred).then_some("apps.w.ssd_hint");
             let options = move || {
-                let stack = w.stack.get();
+                let stack = effective_stack(&w.stack.get(), &w.id.get_value());
                 let cur = w.folders.with(|m| m.get(&env.get_value()).cloned()).unwrap_or_default();
                 let sug = suggested.get();
                 let vols = w.settings.data.with(|s| s.as_ref().map(|s| s.volumes.clone()).unwrap_or_default());
@@ -660,11 +701,7 @@ fn network(w: W) -> AnyView {
                     }
                 });
                 let proto = if pp.protocol == rynas_api_types::apps::PortProtocol::Udp { "udp" } else { "tcp" };
-                let reach = match pp.bind.as_deref() {
-                    Some("127.0.0.1") => t("apps.bind.proxy").to_string(),
-                    Some(_) => t("apps.bind.lan").to_string(),
-                    None => t("apps.host_network").to_string(),
-                };
+                let reach = reach_text(pp.bind.as_deref());
                 ui::row(vec![
                     ui::cell("apps.col.purpose", "wrap", view! { <div class="cell-main">{w.texts().span(|t| t.ports.get(&pp.name), &pp.purpose)}<span class="cell-sub mono">{format!("{} · {proto}", pp.env)}</span></div> }.into_any()),
                     ui::cell("apps.col.port", "", view! {
@@ -761,7 +798,7 @@ fn review(w: W) -> AnyView {
         let list = |items: Vec<String>| view! { <ul class="small app-list mono">{items.into_iter().map(|i| view! { <li>{i}</li> }).collect_view()}</ul> };
         let texts = w.texts();
         let ports = p.ports.iter().map(|x| {
-            format!("{} → {} ({})", x.port, texts.plain(|t| t.ports.get(&x.name), &x.purpose), x.bind.as_deref().unwrap_or("host"))
+            format!("{} → {} ({})", x.port, texts.plain(|t| t.ports.get(&x.name), &x.purpose), reach_text(x.bind.as_deref()))
         }).collect::<Vec<_>>();
         view! {
             {has_errors.then(|| ui::note(Tone::Err, icons::CIRCLE_X, view! { {tr("apps.w.errors")}<ul class="small app-list">{errors}</ul> }.into_any()))}
@@ -868,4 +905,25 @@ fn running(w: W) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placed_folders_follow_the_effective_stack_name() {
+        let p = placement("/vol1/", &effective_stack("immich", "immich"), "upload");
+        assert_eq!(p, "/vol1/docker/appdata/immich/upload");
+        // a cleared name means the entry's id (as the server names the stack): the folder
+        // stays in the stack's own folder, never right below `appdata`
+        let cleared = effective_stack("", "immich");
+        assert_eq!(cleared, "immich");
+        assert_eq!(follow_rename(&p, "immich", &cleared), p);
+        let renamed = follow_rename(&p, "immich", "photos");
+        assert_eq!(renamed, "/vol1/docker/appdata/photos/upload");
+        assert_eq!(follow_rename(&renamed, "photos", &effective_stack("", "immich")), p);
+        // a folder of the stack's own folder (no volume chosen) is not touched
+        assert_eq!(follow_rename("", "immich", "photos"), "");
+    }
 }

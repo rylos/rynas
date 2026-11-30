@@ -870,6 +870,22 @@ fn a_share_only_root_can_use_is_called_out() {
     assert!(!crate::host::root_only(1000, 0o40700));
 }
 
+#[test]
+fn warnings_use_the_crypt_state_already_read() {
+    use rynas_api_types::{CryptState, ShareWarningCode as W};
+    let e = env();
+    // the default backend knows no encrypted folder: read here, the state is Missing
+    let domain = crate::SharesDomain::new(e.host.clone(), e.acc.clone());
+    let d = shares_doc();
+    let s = Share { name: "cassaforte".into(), path: "/srv/vol1/cassaforte".into(), encrypted: true, ..Default::default() };
+    let info = crate::host::PathInfo::default();
+    let codes = |crypt| -> Vec<W> { domain.warning_items_with(&d, &s, &info, crypt).into_iter().map(|w| w.code).collect() };
+    assert!(codes(Some(CryptState::Locked)).contains(&W::CryptLocked));
+    assert!(codes(Some(CryptState::InUse)).contains(&W::CryptLocked));
+    assert!(!codes(Some(CryptState::Unlocked)).contains(&W::CryptLocked));
+    assert!(!codes(None).contains(&W::CryptLocked));
+}
+
 fn calls(e: &Env) -> Vec<String> {
     std::mem::take(&mut e.sys.state().calls)
 }

@@ -1,10 +1,11 @@
 //! The snapshots of one prefix in a snapshot directory, and the chain-safe delete.
 //!
 //! From btrbk-nas `snapshot.rs` (MIT, same author), adapted to snapshots taken on the NAS
-//! itself: there is no received chain to protect yet (replication is the `backup` plugin of
-//! phase 2), so the rules are those btrbk relies on locally: the newest snapshot of a job is
-//! the parent of the next incremental send and the base of `snapshot_create onchange`, and
-//! only read-only subvolumes with the job's names are ever deleted. Deletions re-check on a
+//! itself, with the rules btrbk relies on locally: the newest snapshot of a job is the parent
+//! of the next incremental send and the base of `snapshot_create onchange`, and only
+//! read-only subvolumes with the job's names are ever deleted. A job with replica targets
+//! also keeps what a target still needs ([`replica_needed`]): the last snapshot it received
+//! (the parent of its next incremental send) and every newer one. Deletions re-check on a
 //! fresh scan under the job's lock, the same lock file btrbk uses, so a running `btrbk run`
 //! and a delete never overlap.
 
@@ -96,6 +97,28 @@ pub fn mark_deletion(snaps: &mut [Snapshot]) {
     }
 }
 
+/// Whether a replica target may still need snapshot `name`, by the newest replica each
+/// enabled target received (`latest`, from [`crate::replication::latest_replicas`]): its
+/// latest replica (the parent of the next incremental send) and every newer snapshot (not
+/// received yet); all of them while a target has none or its state is unknown. The rule of
+/// rynas's own prune and of btrbk, which keeps them.
+pub fn replica_needed(name: &str, latest: &[Option<String>]) -> bool {
+    latest.iter().any(|l| match l {
+        None => true,
+        Some(l) => compare_names(name, l) != std::cmp::Ordering::Less,
+    })
+}
+
+/// Marks the snapshots that may otherwise go but a replica target still needs
+/// ([`replica_needed`]) as [`SnapshotDeletion::ReplicaBase`].
+pub fn mark_replicas(snaps: &mut [Snapshot], latest: &[Option<String>]) {
+    for s in snaps {
+        if s.deletion == SnapshotDeletion::Allowed && replica_needed(&s.name, latest) {
+            s.deletion = SnapshotDeletion::ReplicaBase;
+        }
+    }
+}
+
 /// Why a snapshot was not deleted (or restored, rolled back).
 #[derive(Debug, PartialEq, Eq)]
 pub enum SnapError {
@@ -170,19 +193,30 @@ pub fn refusal(d: SnapshotDeletion) -> &'static str {
             "it is not read-only: not a snapshot taken by btrbk (or an interrupted receive)"
         }
         SnapshotDeletion::NotSubvolume => "it is not a btrfs subvolume",
+        SnapshotDeletion::ReplicaBase => {
+            "a replica target still needs it: the base of its next incremental send, or newer than what it received"
+        }
     }
 }
 
 /// Deletes snapshot `name` of `prefix` in `dir` after checking again, on a fresh scan under
-/// the job lock, that it may go.
-pub fn delete(dir: &Path, prefix: &str, name: &str, lock: &Path) -> Result<(), SnapError> {
+/// the job lock, that it may go. `replicas`: the newest replica of each enabled target of the
+/// job ([`crate::replication::latest_replicas`]; empty without targets).
+pub fn delete(
+    dir: &Path,
+    prefix: &str,
+    name: &str,
+    lock: &Path,
+    replicas: &[Option<String>],
+) -> Result<(), SnapError> {
     if name.contains('/') || split_snapshot_name(name).is_none_or(|(p, _)| p != prefix) {
         return Err(SnapError::Invalid(format!(
             "{name:?} is not a snapshot of {prefix}"
         )));
     }
     let _lock = JobLock::acquire(lock)?;
-    let snaps = scan(dir, prefix)?;
+    let mut snaps = scan(dir, prefix)?;
+    mark_replicas(&mut snaps, replicas);
     let s = snaps
         .iter()
         .find(|s| s.name == name)
@@ -237,6 +271,40 @@ mod tests {
         );
     }
 
+    /// A replica target that was offline for a while: its latest replica and everything
+    /// newer stay; a target with no replica yet keeps them all.
+    #[test]
+    fn what_a_replica_target_needs_stays() {
+        let fresh = || {
+            let mut s = vec![
+                snap("d.20261105T1300", Some((true, 4))),
+                snap("d.20261105T1200", Some((true, 3))),
+                snap("d.20261105T1100", Some((true, 2))),
+                snap("d.20261105T1000", Some((true, 1))),
+            ];
+            mark_deletion(&mut s);
+            s
+        };
+        let verdicts = |latest: &[Option<String>]| {
+            let mut s = fresh();
+            mark_replicas(&mut s, latest);
+            s.iter().map(|s| s.deletion).collect::<Vec<_>>()
+        };
+        use SnapshotDeletion::{Allowed, Latest, ReplicaBase};
+        assert_eq!(verdicts(&[]), [Latest, Allowed, Allowed, Allowed]);
+        assert_eq!(
+            verdicts(&[Some("d.20261105T1100".into())]),
+            [Latest, ReplicaBase, ReplicaBase, Allowed]
+        );
+        // two targets: the one further behind counts
+        assert_eq!(
+            verdicts(&[Some("d.20261105T1200".into()), Some("d.20261105T1000".into())]),
+            [Latest, ReplicaBase, ReplicaBase, ReplicaBase]
+        );
+        assert_eq!(verdicts(&[None]), [Latest, ReplicaBase, ReplicaBase, ReplicaBase]);
+        assert!(!replica_needed("d.20261105T1000", &[Some("d.20261105T1100".into())]));
+    }
+
     #[test]
     fn names_of_one_prefix_newest_first() {
         let d = tempfile::tempdir().unwrap();
@@ -266,15 +334,15 @@ mod tests {
         );
         let lock = d.path().join("lock");
         assert!(matches!(
-            delete(d.path(), "docs", "docs.20261105T1000", &lock),
+            delete(d.path(), "docs", "docs.20261105T1000", &lock, &[]),
             Err(SnapError::Refused(_))
         ));
         assert!(matches!(
-            delete(d.path(), "docs", "photos.20261105T1300", &lock),
+            delete(d.path(), "docs", "photos.20261105T1300", &lock, &[]),
             Err(SnapError::Invalid(_))
         ));
         assert!(matches!(
-            delete(d.path(), "docs", "docs.20261105T0900", &lock),
+            delete(d.path(), "docs", "docs.20261105T0900", &lock, &[]),
             Err(SnapError::NotFound(_))
         ));
         assert!(scan(&d.path().join("missing"), "docs").unwrap().is_empty());

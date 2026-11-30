@@ -74,7 +74,9 @@ keeps every open session (`KillMode=process`).
   `sshd-auth`): accepted, failed, unknown accounts, top failing addresses. Bans stay with
   fail2ban. The address is read anchored at the end of the line (the word before the last
   ` port `), never from the client-chosen user name; at most the newest 20000 lines are
-  read, and a day with more says from when it counts (`since_ms`).
+  read, and a day with more says from when it counts (`since_ms`). The summary is kept while
+  journald has written nothing since (inode, size and time of `system.journal`, persistent and
+  volatile), at most 5 minutes: opening the page again does not scan the day again.
 - **Sleeping disks**: the page's account list leaves homes on a sleeping disk unread
   (`keys_unread`); the guards of a change read them anyway.
 

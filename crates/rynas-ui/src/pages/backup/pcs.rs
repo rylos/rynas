@@ -181,15 +181,14 @@ struct Stamp<'a> {
 }
 
 /// A snapshot name's time in the current language ("13 Nov 2026, 15:43"; the date alone for
-/// btrbk's `short` names), the `_N` suffix as "#N"; `None` when the name is not btrbk's.
+/// btrbk's `short` names), the `_N` suffix as "#N"; `None` when the name is not btrbk's. The
+/// PC's wall clock as written: never through the browser's time zone, where a time in its
+/// clock change gap would move an hour.
 pub(super) fn stamp_text(name: &str) -> Option<String> {
     let Stamp { date: [y, mo, d], hm, n, .. } = snapshot_stamp(name)?;
     let text = match hm {
-        Some((h, mi)) => {
-            let at = js_sys::Date::new_with_year_month_day_hr_min(y, mo as i32 - 1, d as i32, h as i32, mi as i32);
-            i18n::datetime(at.get_time() as u64)
-        }
-        None => i18n::date(js_sys::Date::new_with_year_month_day(y, mo as i32 - 1, d as i32).get_time() as u64),
+        Some((h, mi)) => i18n::civil_datetime(i64::from(y), mo, d, h, mi),
+        None => i18n::wall_date(&format!("{y:04}-{mo:02}-{d:02}")),
     };
     Some(match n {
         Some(n) => format!("{text} #{n}"),
@@ -521,8 +520,10 @@ pub fn header_buttons(add: RwSignal<Option<bool>>) -> AnyView {
     .into_any()
 }
 
-/// The PCs tab.
-pub fn panel(add: RwSignal<Option<bool>>) -> AnyView {
+/// The PCs tab, built when it is first shown. `agents`: `GET /pcbackup`, shared with the file
+/// backups' tab (read again here). `active`: the tab is the one shown (a hidden tab does not
+/// poll).
+pub fn panel(add: RwSignal<Option<bool>>, agents: Remote<rynas_api_types::pcagent::PcBackupOverview>, active: Signal<bool>) -> AnyView {
     let pcs = Pcs {
         list: Remote::new(URL),
         setup: Remote::new("/api/v1/pc-backups/setup"),
@@ -543,13 +544,14 @@ pub fn panel(add: RwSignal<Option<bool>>) -> AnyView {
         })
     };
     // the agents' live progress: both lists read again every 5 s while one PC backs up and
-    // the page is visible
-    let agents = Remote::<rynas_api_types::pcagent::PcBackupOverview>::new("/api/v1/pcbackup");
+    // the page and this tab are shown
+    agents.reload();
     crate::live::poll_while(
         5000,
         move || {
-            pcs.list.data.with(|l| l.as_ref().is_some_and(|l| l.iter().any(|p| p.receiving)))
-                || agents.data.with(|o| o.as_ref().is_some_and(|o| o.devices.iter().any(|d| d.state == rynas_api_types::pcagent::PcState::Running)))
+            active.get()
+                && (pcs.list.data.with(|l| l.as_ref().is_some_and(|l| l.iter().any(|p| p.receiving)))
+                    || agents.data.with(|o| o.as_ref().is_some_and(|o| o.devices.iter().any(|d| d.state == rynas_api_types::pcagent::PcState::Running))))
         },
         move || {
             pcs.list.reload();
@@ -692,6 +694,12 @@ pub fn panel(add: RwSignal<Option<bool>>) -> AnyView {
 const OWNERS: &[(&str, &str)] = &[("nas", "bkpc.owner.nas"), ("pc", "bkpc.owner.pc")];
 const PRESETS: &[(&str, &str)] = &[("standard", "snap.preset.standard"), ("light", "snap.preset.light"), ("long", "snap.preset.long"), ("custom", "snap.preset.custom")];
 
+/// Hours typed in an alert field (also the file backups' alert and critical hours): whole
+/// hours from 0 (off) to a year, `None` for anything else, an empty field included.
+pub(super) fn alert_hours_of(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|h| *h <= 8760)
+}
+
 /// Shared fields of the add and settings dialogs.
 #[derive(Clone, Copy)]
 struct Fields {
@@ -753,7 +761,13 @@ impl Fields {
     }
 
     fn alert_hours(self) -> u32 {
-        self.alert.get_untracked().trim().parse().unwrap_or(0)
+        alert_hours_of(&self.alert.get_untracked()).unwrap_or(0)
+    }
+
+    /// The i18n key of what is wrong with the alert hours (a cleared field is not "off": 0
+    /// says that), if anything.
+    fn alert_problem(self) -> Option<&'static str> {
+        alert_hours_of(&self.alert.get_untracked()).is_none().then_some("pca.f.alert_invalid")
     }
 
     /// The days of older clients: the hours rounded up (the hours win on the NAS).
@@ -960,6 +974,10 @@ fn add_dialog(pcs: Pcs, adopt_first: bool) -> AnyView {
         });
     };
     let save = move |_| {
+        if let Some(k) = f.alert_problem() {
+            error.set(Some(t(k).to_string()));
+            return;
+        }
         let adopt = mode.get_untracked() == "adopt";
         let is_agent = how.get_untracked() == "agent";
         // a linked PC keeps its name: the folder takes it
@@ -1190,6 +1208,10 @@ fn settings_dialog(pcs: Pcs, p: PcTarget, agent_dev: Option<PcDevice>) -> AnyVie
         s
     });
     let save = move |_| {
+        if let Some(k) = f.alert_problem() {
+            error.set(Some(t(k).to_string()));
+            return;
+        }
         let is_agent = how.get_untracked() == "agent";
         let mut retention = f.retention();
         if is_agent {
@@ -2040,8 +2062,11 @@ fn drawer(pcs: Pcs, device: String) -> AnyView {
     // the PC's name; its description is the first line of the body
     let title = Signal::derive(move || dev.get_value());
     let body = view! { {move || detail.view(8, content)} }.into_any();
+    // a folder fed by rynas-agent opens its Settings once its agent is read (or known to be
+    // missing): before, the dialog would come without the schedule and say nothing
+    let agent_known = move || is_agent.get() != Some(true) || ctl.detail.ready() || ctl.detail.err.with(|e| e.as_deref() == Some("not_found"));
     let secondary = view! {
-        <button type="button" class="btn ghost" disabled=move || detail.data.with(Option::is_none) on:click=move |_| settings()><Icon icon=icons::SETTINGS size=16 />{tr("bk.settings")}</button>
+        <button type="button" class="btn ghost" disabled=move || detail.data.with(Option::is_none) || !agent_known() on:click=move |_| settings()><Icon icon=icons::SETTINGS size=16 />{tr("bk.settings")}</button>
     }
     .into_any();
     let remove_btn = ui::Danger::new("bk.remove", Callback::new(move |_| {
@@ -2089,5 +2114,24 @@ mod tests {
         assert_eq!(s("x.20261110T0300"), Some(("x", [2026, 11, 10], Some((3, 0)), None)));
         assert_eq!(s("not-a-snapshot"), None);
         assert_eq!(s("@data.2026111"), None);
+    }
+
+    #[test]
+    fn snapshot_times_are_the_pcs_wall_clock() {
+        // a time in a spring-forward gap stays as written (off the browser: the stored form)
+        assert_eq!(stamp_text("@home.20260329T0230").as_deref(), Some("2026-03-29 02:30"));
+        assert_eq!(stamp_text("@data.20261112_3").as_deref(), Some("2026-11-12 #3"));
+        assert_eq!(stamp_text("plain"), None);
+    }
+
+    #[test]
+    fn alert_hours_are_whole_hours_in_range() {
+        assert_eq!(alert_hours_of(" 24 "), Some(24));
+        assert_eq!(alert_hours_of("0"), Some(0));
+        assert_eq!(alert_hours_of("8760"), Some(8760));
+        assert_eq!(alert_hours_of(""), None);
+        assert_eq!(alert_hours_of("8761"), None);
+        assert_eq!(alert_hours_of("1.5"), None);
+        assert_eq!(alert_hours_of("-1"), None);
     }
 }

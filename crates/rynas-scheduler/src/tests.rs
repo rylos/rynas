@@ -13,7 +13,7 @@ use rynas_config::{Config, ConfigError, ConfigOptions, MemorySystem};
 use tempfile::TempDir;
 
 use crate::domain::{
-    SCHEDULER_KEY, SchedulerDomain, normalize_task, root_only, root_task_changes, valid_task_id,
+    SCHEDULER_KEY, SchedulerDomain, normalize_task, root_only, root_only_program, root_task_changes, valid_task_id,
 };
 use crate::units::Paths;
 
@@ -410,8 +410,22 @@ fn root_tasks_only_run_root_owned_files() {
         != 0
     {
         assert!(root_only(&f).is_err());
+        // a program that does not exist yet in a folder a user can write: they create it
+        assert!(root_only_program(&d.path().join("later.sh")).is_err());
+        // a link to it: the folder of its target counts, wherever the link is
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(d.path().join("missing/later.sh"), &link).unwrap();
+        assert!(root_only_program(&link).is_err());
     }
     assert!(root_only(Path::new("/bin/sh")).is_ok());
+    assert!(root_only_program(Path::new("/bin/sh")).is_ok());
+    // not there yet below folders only root can write: still fine
+    assert!(root_only_program(Path::new("/rynas-test-missing/bin/later.sh")).is_ok());
+    // a loop of links ends
+    let a = d.path().join("a");
+    std::os::unix::fs::symlink(d.path().join("b"), &a).unwrap();
+    std::os::unix::fs::symlink(&a, d.path().join("b")).unwrap();
+    let _ = root_only_program(&a);
 }
 
 #[test]

@@ -215,8 +215,12 @@ pub fn panel(active: Signal<bool>) -> AnyView {
             curves.reload();
         }
     });
+    // only "the module is gone" decides what the tab shows: a reload that fails for another
+    // reason (and the next one that works) must not build the tab again, which would drop the
+    // unsaved edits
+    let gone = Memo::new(move |_| settings.err.with(|e| e.as_deref() == Some("not_found")));
     (move || {
-        if settings.err.with(|e| e.as_deref() == Some("not_found")) {
+        if gone.get() {
             return view! {
                 <div class="card soon">
                     <EmptyState icon=icons::CPU title=Signal::derive(|| t("hw.none_title").to_string()) text=Signal::derive(|| t("hw.none_text").to_string()) />
@@ -243,7 +247,10 @@ fn body(s: SynologySettingsState, settings: Remote<SynologySettingsState>, st: R
     let error = RwSignal::new(None::<String>);
     let dirty = draft.dirty();
     let pending = Signal::derive(move || settings.data.with(|s| s.as_ref().is_some_and(|s| s.pending.is_some())));
-    let running = s.platform.synohwd_running;
+    // synohwd runs: the polled status says it (started by an apply, stopped since), the
+    // settings until the first status comes
+    let running_then = s.platform.synohwd_running;
+    let running: Signal<bool> = Memo::new(move |_| st.data.with(|v| v.as_ref().map_or(running_then, |v| v.running))).into();
     // synodeb ≥ 4.8 with the front LED chip: the schedule card (hidden otherwise). The last
     // answer stays while synohwd is not running (restarted by a save: its status is empty for a
     // moment), so the card does not vanish with its dialog; only a running synohwd hides it.
@@ -278,7 +285,7 @@ fn body(s: SynologySettingsState, settings: Remote<SynologySettingsState>, st: R
         error.set(None);
     });
     view! {
-        {(!running).then(|| view! {
+        {move || (!running.get()).then(|| view! {
             {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {t("syn.not_running")} }.into_any())}
         })}
         {(!s.foreign_commands.is_empty()).then(|| view! {
@@ -404,7 +411,7 @@ fn pct_text(p: Option<u8>) -> String {
 
 /// The shared chassis drawing with synohwd's bays, the M.2 slots of the hardware status and the
 /// drives of the storage inventory; identify and the disk-LED switch are the Synology parts.
-fn chassis(st: Remote<SynologyStatus>, d: RwSignal<SynologySettings>, running: bool) -> AnyView {
+fn chassis(st: Remote<SynologyStatus>, d: RwSignal<SynologySettings>, running: Signal<bool>) -> AnyView {
     let live = crate::live::use_live();
     let sto = crate::pages::storage::sto();
     if sto.disks.with_untracked(Option::is_none) {
@@ -435,7 +442,7 @@ fn chassis(st: Remote<SynologyStatus>, d: RwSignal<SynologySettings>, running: b
         m2,
         status_led: led.into(),
         on_select: None,
-        identify: Some(crate::chassis::Identify { running: Signal::derive(move || running), disk_leds: disk_leds.into() }),
+        identify: Some(crate::chassis::Identify { running, disk_leds: disk_leds.into() }),
     })
 }
 
@@ -623,7 +630,7 @@ fn thermal_card(d: RwSignal<SynologySettings>, curves: Remote<FanCurves>) -> Any
 
 // ------------------------------------------------------------------ LEDs and beeper
 
-fn leds_card(d: RwSignal<SynologySettings>, running: bool) -> AnyView {
+fn leds_card(d: RwSignal<SynologySettings>, running: Signal<bool>) -> AnyView {
     let (leds, set_leds) = lens_bool(d, |s| s.disk_leds, |s, v| s.disk_leds = v);
     let (start, set_start) = lens_bool(d, |s| s.beep_on_start, |s, v| s.beep_on_start = v);
     let (err, set_err) = lens_bool(d, |s| s.beep_on_error, |s, v| s.beep_on_error = v);
@@ -670,7 +677,7 @@ fn leds_card(d: RwSignal<SynologySettings>, running: bool) -> AnyView {
                 {switch("syn.beep_start", None, start, set_start)}
                 {switch("syn.beep_error", Some("syn.beep_error_help"), err, set_err)}
                 <div class="btn-row">
-                    <button type="button" class="btn ghost" disabled=move || beeping.get() || !running on:click=beep>
+                    <button type="button" class="btn ghost" disabled=move || beeping.get() || !running.get() on:click=beep>
                         {crate::form::spinner(beeping)}<Icon icon=icons::BELL_RING size=16 />{tr("hw.test_beep")}
                     </button>
                     <button type="button" class="btn ghost" disabled=move || muting.get() on:click=mute>

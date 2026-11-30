@@ -90,8 +90,9 @@ fn parse_hhmm(v: &str) -> Option<(u8, u8)> {
 }
 
 
-async fn stage(rules: Vec<PowerRule>) -> Result<(), api::ApiErr> {
-    api::put::<_, PowerScheduleState>(URL, &PowerSchedule { rules }).await.map(|_| ())
+/// Stages the whole schedule; the answer is the state with it pending.
+async fn stage(rules: Vec<PowerRule>) -> Result<PowerScheduleState, api::ApiErr> {
+    api::put::<_, PowerScheduleState>(URL, &PowerSchedule { rules }).await
 }
 
 fn staged() {
@@ -111,6 +112,9 @@ pub fn panel(_active: Signal<bool>) -> AnyView {
     let edit = RwSignal::new(None::<Option<PowerRule>>);
     let del = RwSignal::new(None::<String>);
     let rules = Signal::derive(move || st.data.with(|s| s.as_ref().map(effective).unwrap_or_default()));
+    // a switch stages the whole schedule: while one does, the others wait, so a second toggle
+    // never starts from the rules before the first
+    let staging = RwSignal::new(false);
     let wake_ok = Signal::derive(move || st.data.with(|s| s.as_ref().is_none_or(|s| s.next.wake.supported)));
     let list = move || {
         if let Some(v) = st.gate(4) {
@@ -126,7 +130,7 @@ pub fn panel(_active: Signal<bool>) -> AnyView {
             }
             .into_any();
         }
-        let rows = rs.iter().map(|r| rule_row(r.clone(), &s, rules, edit, del)).collect();
+        let rows = rs.iter().map(|r| rule_row(r.clone(), &s, rules, edit, del, st.data, staging)).collect();
         table("ps-table", &["ps.col_on", "ps.col_action", "sch.f.weekdays", "sch.f.time", "ps.col_busy", ""], rows)
     };
     let deleter = move || {
@@ -151,7 +155,7 @@ pub fn panel(_active: Signal<bool>) -> AnyView {
                         let r = stage(rs).await;
                         busy.set(false);
                         match r {
-                            Ok(()) => {
+                            Ok(_) => {
                                 staged();
                                 close.try_run(());
                             }
@@ -274,9 +278,17 @@ fn next_card(st: Remote<PowerScheduleState>) -> AnyView {
     .into_any()
 }
 
-fn rule_row(r: PowerRule, s: &PowerScheduleState, rules: Signal<Vec<PowerRule>>, edit: RwSignal<Option<Option<PowerRule>>>, del: RwSignal<Option<String>>) -> AnyView {
+/// One rule of the table. `staging` is the panel's: true while any switch stages the schedule.
+fn rule_row(
+    r: PowerRule,
+    s: &PowerScheduleState,
+    rules: Signal<Vec<PowerRule>>,
+    edit: RwSignal<Option<Option<PowerRule>>>,
+    del: RwSignal<Option<String>>,
+    data: RwSignal<Option<PowerScheduleState>>,
+    staging: RwSignal<bool>,
+) -> AnyView {
     let pending = s.rules.iter().find(|x| x.id == r.id).and_then(|x| x.pending);
-    let toggling = RwSignal::new(false);
     let id = r.id.clone();
     // a refused change puts the switch back
     let toggle = move |el: web_sys::HtmlInputElement| {
@@ -290,12 +302,17 @@ fn rule_row(r: PowerRule, s: &PowerScheduleState, rules: Signal<Vec<PowerRule>>,
             el.set_checked(!on);
             return;
         }
-        toggling.set(true);
+        staging.set(true);
         spawn_local(async move {
             let res = stage(rs).await;
-            toggling.set(false);
+            let _ = staging.try_set(false);
             match res {
-                Ok(()) => staged(),
+                Ok(state) => {
+                    // the answer holds the staged schedule: the next toggle starts from it,
+                    // not from the rules before this one (the reload comes later)
+                    let _ = data.try_set(Some(state));
+                    staged();
+                }
                 Err(e) => {
                     el.set_checked(!on);
                     toast(Tone::Err, e.text());
@@ -333,7 +350,7 @@ fn rule_row(r: PowerRule, s: &PowerScheduleState, rules: Signal<Vec<PowerRule>>,
             "",
             view! {
                 <input type="checkbox" role="switch" class="switch" aria-label=format!("{}: {label}", t("ps.col_on"))
-                    prop:checked=enabled disabled=move || toggling.get()
+                    prop:checked=enabled disabled=move || staging.get()
                     on:change=move |ev| toggle(event_target::<web_sys::HtmlInputElement>(&ev)) />
             }
             .into_any(),
@@ -461,7 +478,7 @@ fn editor(orig: Option<PowerRule>, rules: Signal<Vec<PowerRule>>, wake_ok: Signa
         spawn_local(async move {
             let r = stage(rs).await;
             match r {
-                Ok(()) => {
+                Ok(_) => {
                     // the power schedule also writes its scheduler tasks
                     let keys = [crate::config::keys::POWER, crate::config::keys::SCHEDULER];
                     if crate::config::apply_now(&keys, error).await {

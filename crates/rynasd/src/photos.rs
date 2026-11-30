@@ -41,7 +41,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rynas_api_types::apps::{PhotosAccount, PhotosApi, PhotosKeyRequest, PhotosLibrary, PhotosState, PhotosUser, PhotosUserRequest};
+use rynas_api_types::apps::{PhotosAccount, PhotosApi, PhotosApiError, PhotosKeyRequest, PhotosLibrary, PhotosState, PhotosUser, PhotosUserRequest};
 use rynas_apps::CatalogApp;
 use rynas_docker::Layout;
 use rynas_docker::stacks::{COMPOSE_FILE, ComposeAction};
@@ -336,35 +336,35 @@ impl Immich {
         Ok(Self { http, base: base.trim_end_matches('/').to_string(), key: key.to_string() })
     }
 
-    async fn send(&self, rb: reqwest::RequestBuilder) -> Result<String, String> {
+    async fn send(&self, rb: reqwest::RequestBuilder) -> Result<String, ImmichError> {
         let r = rb.header("x-api-key", &self.key).header("Accept", "application/json").send().await.map_err(|e| {
             if e.is_timeout() {
-                "Immich did not answer in time".to_string()
+                ImmichError::new(PhotosApiError::Timeout, "Immich did not answer in time")
             } else if e.is_connect() {
-                "Immich does not accept connections (is it running?)".to_string()
+                ImmichError::new(PhotosApiError::Unreachable, "Immich does not accept connections (is it running?)")
             } else {
-                "Immich could not be reached".to_string()
+                ImmichError::new(PhotosApiError::Unreachable, "Immich could not be reached")
             }
         })?;
         let status = r.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err("Immich refused the API key".into());
+            return Err(ImmichError::new(PhotosApiError::KeyRefused, "Immich refused the API key"));
         }
         if status == reqwest::StatusCode::FORBIDDEN {
-            return Err("the API key is not an administrator's, or lacks a permission (adminUser.read, library.read, library.create, library.update)".into());
+            return Err(ImmichError::new(PhotosApiError::Forbidden, "the API key is not an administrator's, or lacks a permission (adminUser.read, library.read, library.create, library.update)"));
         }
         if !status.is_success() {
-            return Err(format!("Immich answered {status}"));
+            return Err(ImmichError::new(PhotosApiError::Unexpected, format!("Immich answered {status}")));
         }
-        r.text().await.map_err(|_| "Immich's answer was cut short".to_string())
+        r.text().await.map_err(|_| ImmichError::new(PhotosApiError::Unexpected, "Immich's answer was cut short"))
     }
 
-    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, ImmichError> {
         let t = self.send(self.http.get(format!("{}{path}", self.base))).await?;
-        serde_json::from_str(&t).map_err(|e| format!("Immich answered something unexpected: {e}"))
+        serde_json::from_str(&t).map_err(ImmichError::unexpected)
     }
 
-    async fn post(&self, path: &str, body: Option<Value>) -> Result<String, String> {
+    async fn post(&self, path: &str, body: Option<Value>) -> Result<String, ImmichError> {
         let mut rb = self.http.post(format!("{}{path}", self.base));
         if let Some(b) = body {
             rb = rb.header("Content-Type", "application/json").body(b.to_string());
@@ -372,32 +372,64 @@ impl Immich {
         self.send(rb).await
     }
 
-    pub async fn accounts(&self) -> Result<Vec<Account>, String> {
+    pub async fn accounts(&self) -> Result<Vec<Account>, ImmichError> {
         self.get("/api/admin/users").await
     }
 
-    pub async fn libraries(&self) -> Result<Vec<Library>, String> {
+    pub async fn libraries(&self) -> Result<Vec<Library>, ImmichError> {
         self.get("/api/libraries").await
     }
 
     /// Accounts and libraries together, asked at the same time: a slow or starting app makes
     /// the page wait for one call's timeout, not for the sum of both.
-    pub async fn view(&self) -> Result<(Vec<Account>, Vec<Library>), String> {
+    pub async fn view(&self) -> Result<(Vec<Account>, Vec<Library>), ImmichError> {
         tokio::try_join!(self.accounts(), self.libraries())
     }
 
     /// A new external library of `owner` reading only `path`.
-    pub async fn create_library(&self, owner: &str, path: &str) -> Result<Library, String> {
+    pub async fn create_library(&self, owner: &str, path: &str) -> Result<Library, ImmichError> {
         let t = self.post("/api/libraries", Some(json!({ "ownerId": owner, "name": LIBRARY_NAME, "importPaths": [path], "exclusionPatterns": [] }))).await?;
-        serde_json::from_str(&t).map_err(|e| format!("Immich answered something unexpected: {e}"))
+        serde_json::from_str(&t).map_err(ImmichError::unexpected)
     }
 
     /// Queues a scan of a library (new files are imported).
-    pub async fn scan(&self, id: &str) -> Result<(), String> {
+    pub async fn scan(&self, id: &str) -> Result<(), ImmichError> {
         if !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-            return Err("Immich returned an unexpected library id".into());
+            return Err(ImmichError::new(PhotosApiError::Unexpected, "Immich returned an unexpected library id"));
         }
         self.post(&format!("/api/libraries/{id}/scan"), None).await.map(|_| ())
+    }
+}
+
+/// A failed call to Immich's API: what went wrong, for the interface
+/// ([`PhotosApi::error_code`]), and the English detail (never the key). Turns into its
+/// message where a plain text error is wanted (tasks, logs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImmichError {
+    pub kind: PhotosApiError,
+    pub message: String,
+}
+
+impl ImmichError {
+    fn new(kind: PhotosApiError, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    /// An answer that is not the JSON expected.
+    fn unexpected(e: serde_json::Error) -> Self {
+        Self::new(PhotosApiError::Unexpected, format!("Immich answered something unexpected: {e}"))
+    }
+}
+
+impl std::fmt::Display for ImmichError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<ImmichError> for String {
+    fn from(e: ImmichError) -> String {
+        e.message
     }
 }
 
@@ -993,8 +1025,14 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
         let mut api = PhotosApi::default();
         if let Some(c) = client_of(app, &env) {
             api.key = true;
-            match async { c?.view().await }.await {
+            let view = match c {
+                Ok(c) => c.view().await,
+                Err(e) => Err(ImmichError::new(PhotosApiError::Unexpected, e)),
+            };
+            match view {
                 Ok((accounts, libs)) => {
+                    // every live account, for an administrator who confirms another one
+                    api.accounts = accounts.iter().filter(|x| x.deleted_at.is_none()).map(Account::view).collect();
                     let mails = emails(&a);
                     for row in &mut out.users {
                         let account = store.users.get(&row.user).and_then(|m| m.account.clone());
@@ -1005,7 +1043,10 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
                         }
                     }
                 }
-                Err(e) => api.error = Some(e),
+                Err(e) => {
+                    api.error_code = Some(e.kind);
+                    api.error = Some(e.message);
+                }
             }
         }
         out.api = Some(api);
@@ -1623,10 +1664,13 @@ mod tests {
         assert!(scan_target(&libs, "/mnt/photos/bob", "u-ann").is_none());
         // a wrong key: a plain message, never the key
         let bad = Immich::new(&base, "s3cret-wrong").unwrap();
-        assert_eq!(bad.accounts().await.unwrap_err(), "Immich refused the API key");
-        // nothing listening
+        let refused = bad.accounts().await.unwrap_err();
+        assert_eq!((refused.kind, refused.message.as_str()), (PhotosApiError::KeyRefused, "Immich refused the API key"));
+        // nothing listening: said as a code for the interface, the detail without the key
         let gone = Immich::new("http://127.0.0.1:9", "k3y").unwrap();
-        assert!(!gone.libraries().await.unwrap_err().contains("k3y"));
+        let e = gone.libraries().await.unwrap_err();
+        assert_eq!(e.kind, PhotosApiError::Unreachable, "{e}");
+        assert!(!e.message.contains("k3y"));
         // a library id that could change the path is refused before any request
         assert!(c.scan("../admin").await.is_err());
     }

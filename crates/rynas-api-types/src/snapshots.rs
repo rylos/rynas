@@ -269,6 +269,10 @@ pub enum SnapshotDeletion {
     Writable,
     /// A directory with a snapshot name that is not a subvolume.
     NotSubvolume,
+    /// A replica target still needs it: the last snapshot it received (the parent of its
+    /// next incremental send) or a newer one it has not received yet; all of them while an
+    /// enabled target has received none.
+    ReplicaBase,
 }
 
 /// `GET /api/v1/snapshots/{id}/browse?path=`: a directory inside a snapshot.

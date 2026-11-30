@@ -157,11 +157,24 @@ pub trait Module: Send + Sync {
     /// The core's notification engine, once it is running.
     fn attach(&self, _notifier: Arc<dyn rynas_notify::Notifier>) {}
 
-    /// The verdicts of the core's periodic storage check, `(kernel name, verdict)`.
-    fn storage_update(&self, _health: &[(String, HealthVerdict)]) {}
+    /// The verdicts of the core's storage check (periodic, and after the kernel's storage
+    /// events). Called on the async runtime: it must not block (no sysfs walk, no lock a
+    /// hardware thread holds); slow work goes to a thread of the module's own.
+    fn storage_update(&self, _disks: &[DiskHealth]) {}
 
     /// rynasd is stopping.
     fn stop(&self) {}
+}
+
+/// One disk of the core's storage check ([`Module::storage_update`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskHealth {
+    /// Kernel name (`sda`): it follows the probe order, so a reboot can give it to another disk.
+    pub name: String,
+    /// The drive's serial number, empty when it reports none: unlike the kernel name it stays
+    /// with the drive.
+    pub serial: String,
+    pub verdict: HealthVerdict,
 }
 
 /// The wake clock of a machine (the power schedule's startups).
@@ -295,9 +308,9 @@ impl Modules {
     }
 
     /// Hands the storage check's verdicts to every module.
-    pub fn storage_update(&self, health: &[(String, HealthVerdict)]) {
+    pub fn storage_update(&self, disks: &[DiskHealth]) {
         for m in &self.0 {
-            m.storage_update(health);
+            m.storage_update(disks);
         }
     }
 

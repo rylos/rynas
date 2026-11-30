@@ -102,6 +102,30 @@ thread_local! {
     static POLLING: Cell<bool> = const { Cell::new(false) };
     /// When the last sample arrived (browser clock, ms).
     static LAST_SAMPLE: Cell<f64> = const { Cell::new(0.0) };
+    /// When the system info arrived (browser clock, ms): the uptime counts on from there.
+    static SYSTEM_AT: Cell<f64> = const { Cell::new(0.0) };
+    /// The pending session check of the offline screen (at most one: Retry replaces it).
+    static RETRY: Cell<Option<TimeoutHandle>> = const { Cell::new(None) };
+}
+
+/// Whole seconds from `at_ms` to `now_ms` (browser clock; never negative).
+fn elapsed_s(now_ms: f64, at_ms: f64) -> u64 {
+    ((now_ms - at_ms) / 1000.0).max(0.0) as u64
+}
+
+/// Cancels the pending session check of the offline screen, if any.
+fn clear_retry() {
+    if let Some(h) = RETRY.with(Cell::take) {
+        h.clear();
+    }
+}
+
+/// A phone on USB came or went, or such an event may have been missed: the file manager
+/// reads its connections again.
+fn files_devices_changed() {
+    if let (Some(w), Ok(ev)) = (web_sys::window(), web_sys::CustomEvent::new("rynas-files:devices")) {
+        let _ = w.dispatch_event(&ev);
+    }
 }
 
 fn close_stream() {
@@ -226,13 +250,18 @@ impl Live {
         });
     }
 
-    /// Ask for the session again now (offline screen's Retry).
+    /// Ask for the session again now (offline screen's Retry). The pending automatic retry
+    /// is dropped, so that each press does not add one more retry loop.
     pub fn retry_now(self) {
+        clear_retry();
         self.check_session();
     }
 
     pub fn set_system(self, info: SystemInfo) {
         crate::ui::set_cpu_model(&info.cpu_model);
+        // the fresh uptime already holds the time since the last answer: count from now
+        SYSTEM_AT.with(|c| c.set(js_sys::Date::now()));
+        self.uptime_offset.set(0);
         self.system.set(Some(info));
     }
 
@@ -261,9 +290,12 @@ impl Live {
     /// Boot: `?demo` → demo data without sign-in; otherwise ask for the session (401 shows the
     /// login screen, an unreachable API falls back to demo data when the feature is built in).
     pub fn start(self) {
-        // local uptime counter, so the system widget ticks without polling
+        // local uptime counter, so the system widget ticks without polling: the seconds since
+        // the system info came, by the browser's clock rather than by counting ticks (a
+        // hidden tab runs this timer as rarely as once a minute)
+        SYSTEM_AT.with(|c| c.set(js_sys::Date::now()));
         let off = self.uptime_offset;
-        set_interval(move || off.update(|o| *o += 1), Duration::from_secs(1));
+        set_interval(move || off.set(elapsed_s(js_sys::Date::now(), SYSTEM_AT.with(Cell::get))), Duration::from_secs(1));
         self.follow_page_lifecycle();
 
         let forced_demo = window().location().search().unwrap_or_default().contains("demo");
@@ -310,12 +342,22 @@ impl Live {
         self.start_demo();
     }
 
-    /// Without the demo feature, keep retrying until the API answers.
+    /// Without the demo feature, keep retrying until the API answers: one pending retry at
+    /// most, also when Retry and the timer each start a check.
     #[cfg(not(feature = "demo"))]
     fn unreachable(self) {
         self.conn.set(Conn::Offline);
         auth().unreachable.set(true);
-        set_timeout(move || self.check_session(), Duration::from_secs(5));
+        clear_retry();
+        if let Ok(h) = set_timeout_with_handle(
+            move || {
+                RETRY.with(|r| r.set(None));
+                self.check_session();
+            },
+            Duration::from_secs(5),
+        ) {
+            RETRY.with(|r| r.set(Some(h)));
+        }
     }
 
     #[cfg(feature = "demo")]
@@ -340,7 +382,8 @@ impl Live {
         spawn_local(async move {
             self.load_history().await;
             if auth().is_ready() && !stream_open() {
-                self.open_stream();
+                // everything was just read: only a later reconnect has a gap to fill
+                self.open_stream(false);
             }
         });
         crate::tasks::tasks().reload();
@@ -451,7 +494,28 @@ impl Live {
         }
     }
 
-    fn open_stream(self) {
+    /// Everything the stream may have told while it was away, read again: rynas-web starts
+    /// each new `/events` connection without a `resync` of its own, so the events of the gap
+    /// (a task that ended, a notification, a restore request, a phone on USB) are lost. The
+    /// hardware, UPS, removable drives and Docker readings come again on connect by themselves.
+    fn resync_all(self) {
+        crate::tasks::tasks().reload();
+        crate::config::changed();
+        if let Some(n) = crate::notify::server() {
+            n.reload();
+        }
+        self.reload_history();
+        self.refresh_storage();
+        self.storage_gen.update(|n| *n += 1);
+        self.pcbackup_gen.update(|n| *n += 1);
+        crate::docker::docker().resync();
+        files_devices_changed();
+    }
+
+    /// Opens the event stream. `reconnect`: it replaces one that was lost, so the first
+    /// opening already reads again what was missed ([`Live::resync_all`]); every later one
+    /// (the browser's own reconnect after a dropped connection) does so in any case.
+    fn open_stream(self, reconnect: bool) {
         let Ok(es) = EventSource::new("/api/v1/events") else {
             self.conn.set(Conn::Offline);
             return;
@@ -536,10 +600,7 @@ impl Live {
             } else if kind.starts_with("pcbackup.") {
                 self.pcbackup_gen.update(|n| *n += 1);
             } else if kind == "files.devices" {
-                // a phone on USB came or went: the file manager reads its connections again
-                if let (Some(w), Ok(ev)) = (web_sys::window(), web_sys::CustomEvent::new("rynas-files:devices")) {
-                    let _ = w.dispatch_event(&ev);
-                }
+                files_devices_changed();
             } else {
                 crate::config::config().refresh();
             }
@@ -564,7 +625,10 @@ impl Live {
             } else if data.contains("\"ups\"") {
                 self.refresh_ups();
             } else if data.contains("\"removable\"") {
+                // every resync of rynasd's stream comes with this one: the phones on USB
+                // ride on the same stream, so their events may be lost too
                 self.refresh_removable();
+                files_devices_changed();
             } else if data.contains("\"docker\"") {
                 crate::docker::docker().resync();
             } else if data.contains("\"storage\"") {
@@ -576,7 +640,15 @@ impl Live {
         });
         let _ = es.add_event_listener_with_callback("resync", on_resync.as_ref().unchecked_ref());
         let conn = self.conn;
-        let on_open = Closure::<dyn Fn()>::new(move || conn.set(Conn::Live));
+        // `true` once this stream has opened (or from the start for a replacement): each
+        // opening after that follows a gap
+        let opened = std::rc::Rc::new(Cell::new(reconnect));
+        let on_open = Closure::<dyn Fn()>::new(move || {
+            conn.set(Conn::Live);
+            if opened.replace(true) {
+                self.resync_all();
+            }
+        });
         es.set_onopen(Some(on_open.as_ref().unchecked_ref()));
         // EventSource reconnects by itself after a dropped connection; an error answer (401 when
         // the session ended, 5xx) closes it for good: ask for the session to tell which.
@@ -615,7 +687,9 @@ impl Live {
                             crate::sections::from_session(&s);
                             auth().session.set(Some(s));
                             if !stream_open() {
-                                self.open_stream();
+                                // events of the time without a stream are lost: read again
+                                // once it opens
+                                self.open_stream(true);
                             }
                         }
                         // 401: the API layer shows the login screen
@@ -626,5 +700,19 @@ impl Live {
             },
             Duration::from_secs(3),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elapsed_s;
+
+    #[test]
+    fn uptime_counts_by_the_clock() {
+        // an hour in a throttled tab is an hour, however few ticks ran meanwhile
+        assert_eq!(elapsed_s(3_600_000.0 + 10_000.0, 10_000.0), 3600);
+        assert_eq!(elapsed_s(10_999.0, 10_000.0), 0);
+        // a clock set back never gives a negative (wrapped) offset
+        assert_eq!(elapsed_s(5_000.0, 10_000.0), 0);
     }
 }

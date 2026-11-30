@@ -433,6 +433,31 @@ fn logins_come_from_the_journal() {
     assert_eq!(l.events[2].kind, SshLoginKind::InvalidUser);
 }
 
+/// The day's scan runs again only when journald wrote since the last one; without a journal
+/// file to look at, every request reads the journal.
+#[test]
+fn logins_are_read_again_only_after_a_journal_write() {
+    let f = Fx::new();
+    f.fake.set_journal("1700000000.100000 nas sshd-session[10]: Accepted publickey for admin from 192.0.2.5 port 50000 ssh2: ED25519 SHA256:x\n");
+    let scans = || f.fake.calls().iter().filter(|c| c.starts_with("journalctl")).count();
+    f.ssh.logins();
+    f.ssh.logins();
+    assert_eq!(scans(), 2, "no journal file: read each time");
+    let id = "0123456789abcdef0123456789abcdef";
+    std::fs::create_dir_all(f.root.join("etc")).unwrap();
+    std::fs::write(f.root.join("etc/machine-id"), format!("{id}\n")).unwrap();
+    let journal = f.root.join(format!("var/log/journal/{id}/system.journal"));
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, "a").unwrap();
+    assert_eq!(f.ssh.logins().accepted, 1);
+    assert_eq!(f.ssh.logins().accepted, 1);
+    assert_eq!(scans(), 3, "kept while the journal is unchanged");
+    // journald wrote an entry
+    std::fs::write(&journal, "ab").unwrap();
+    f.ssh.logins();
+    assert_eq!(scans(), 4);
+}
+
 #[test]
 fn listening_ports_from_proc() {
     let t = "  sl  local_address rem_address   st\n   0: 0100007F:0CEA 00000000:0000 0A 0\n   1: 00000000:0016 0100007F:9C40 01 0\n";

@@ -359,15 +359,17 @@ fn detail_drawer(n: Notification, close: Callback<()>, silence: RwSignal<Option<
     let actions: Vec<AnyView> = n
         .actions
         .iter()
-        .filter(|a| a.url.starts_with('/') || a.url.starts_with("https://") || a.url.starts_with("http://"))
-        .map(|a| {
-            let external = !a.url.starts_with('/');
-            view! {
-                <a class="btn ghost sm" href=a.url.clone() target=external.then_some("_blank") rel=external.then_some("noopener noreferrer")>
-                    <Icon icon=icons::LINK size=14 />{a.label.clone()}
-                </a>
-            }
-            .into_any()
+        .filter_map(|a| {
+            let external = action_external(&a.url)?;
+            let label = action_label(&a.url, external).unwrap_or_else(|| a.label.clone());
+            Some(
+                view! {
+                    <a class="btn ghost sm" href=a.url.clone() target=external.then_some("_blank") rel=external.then_some("noopener noreferrer")>
+                        <Icon icon=icons::LINK size=14 />{label}
+                    </a>
+                }
+                .into_any(),
+            )
         })
         .collect();
     // a restore waiting for an approval: Approve / Deny right here while it waits
@@ -395,6 +397,33 @@ fn detail_drawer(n: Notification, close: Callback<()>, silence: RwSignal<Option<
     }
     .into_any();
     drawer(Signal::stored(event_title(&n)), close, body, foot)
+}
+
+/// How an event action's address opens: `Some(false)` a page of this interface in the same tab,
+/// `Some(true)` an http(s) page in a new one, `None` not at all. `//host` and `/\host` are other
+/// sites to a browser, and it drops tabs and newlines (`/<TAB>/host`), so neither is a path here.
+fn action_external(url: &str) -> Option<bool> {
+    if let Some(rest) = url.strip_prefix('/') {
+        let path = !rest.starts_with(['/', '\\']) && !url.chars().any(char::is_control);
+        return path.then_some(false);
+    }
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(true)
+}
+
+/// The label of an action that opens a page of this interface, in the interface's language
+/// ("Open Updates"): the page as the palette or the navigation names it. `None` for another
+/// site or a page neither knows (a plugin's), which keep the label the source sent.
+fn action_label(url: &str, external: bool) -> Option<String> {
+    if external {
+        return None;
+    }
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    // a page of its own among the palette's entries (not one of its tabs or cards)
+    let deep = crate::palette::DEEP.iter().find(|(_, p, _)| *p == path).and_then(|(keys, _, _)| keys.last().copied());
+    let key = deep
+        .or_else(|| crate::shell::NAV.iter().find(|n| n.path == path).map(|n| n.key))
+        .or_else(|| (path == "/system/time").then_some("time.title"))?;
+    Some(tf("nt.action_open", &[("page", t(key))]))
 }
 
 const SILENCE_FOR: &[(&str, &str)] = &[
@@ -1014,8 +1043,22 @@ fn target_editor(init: TargetDraft, targets: Remote<Vec<NotifyTarget>>, close: C
                 }
                 .into_any()
             }
+            "device" => view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("nt.kind.device_help")}</p> }.into_any(),
             _ => view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("nt.kind.ui_help")}</p> }.into_any(),
         }
+    };
+    // a phone's target follows the phone: its kind is shown, never chosen (it is not in KINDS)
+    let device = d.with_untracked(|d| d.kind == "device");
+    let kind_view = if device {
+        view! {
+            <div class="field">
+                <span class="field-label">{tr("nt.col.kind")}</span>
+                <span>{ui::chip(Tone::Info, view! { {tr("nt.kind.device")} }.into_any())}</span>
+            </div>
+        }
+        .into_any()
+    } else {
+        select_field("nt.col.kind", None, KINDS, kind_s, set_kind)
     };
 
     let save = Callback::new(move |_| {
@@ -1056,7 +1099,7 @@ fn target_editor(init: TargetDraft, targets: Remote<Vec<NotifyTarget>>, close: C
         <form class="form" on:submit=move |ev| { ev.prevent_default(); save.run(()); }>
             {text_field("nt.col.name", name, set_name, none, In { maxlength: 64, ..In::default() })}
             <div class="form-row">
-                {select_field("nt.col.kind", None, KINDS, kind_s, set_kind)}
+                {kind_view}
                 {form::language_select("nt.f.language", Some("nt.f.language_help"), None, lang, set_lang)}
             </div>
             {switch("nt.f.enabled", None, enabled, set_enabled)}
@@ -1496,6 +1539,24 @@ mod tests {
             secrets: secrets.iter().map(|s| s.to_string()).collect(),
             status: TargetStatus::default(),
         }
+    }
+
+    #[test]
+    fn action_links() {
+        assert_eq!(action_external("/system/updates"), Some(false));
+        assert_eq!(action_external("https://example.org/x"), Some(true));
+        // another site to a browser, never a same-tab internal link
+        assert_eq!(action_external("//evil.example"), None);
+        assert_eq!(action_external("/\\evil.example/login"), None);
+        assert_eq!(action_external("/\t/evil.example"), None);
+        assert_eq!(action_external("javascript:alert(1)"), None);
+        // internal pages are named in the interface's language, the rest keep the source's label
+        assert_eq!(action_label("/system/updates", false).as_deref(), Some("Open Updates"));
+        assert_eq!(action_label("/storage/space", false).as_deref(), Some("Open Space"));
+        assert_eq!(action_label("/backup?restore=abc", false).as_deref(), Some("Open Backup"));
+        assert_eq!(action_label("/system/time", false).as_deref(), Some("Open Date and time"));
+        assert_eq!(action_label("/plugins/x/page", false), None);
+        assert_eq!(action_label("https://example.org/system/updates", true), None);
     }
 
     #[test]

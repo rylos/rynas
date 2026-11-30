@@ -883,6 +883,19 @@ fn drift_detection_import_and_overwrite() {
     assert!(read(&e.root, "/etc/app/app.conf").contains("port = 1\n"));
     assert!(e.cfg.drift().unwrap().entries.is_empty());
     assert_eq!(e.cfg.revisions(10).unwrap().len(), 2);
+    // the backups of old overwrites do not pile up: past the age limit they go, only the
+    // newest one always stays
+    for ms in 1..=12u64 {
+        std::fs::create_dir_all(e.state.join(format!("backup/overwrite-{ms}"))).unwrap();
+    }
+    e.cfg.drift_overwrite("test.app", &|_| {}).unwrap();
+    let overwrites = std::fs::read_dir(e.state.join("backup"))
+        .unwrap()
+        .flatten()
+        .filter(|d| d.file_name().to_string_lossy().starts_with("overwrite-"))
+        .count();
+    assert!(overwrites <= 2, "{overwrites}");
+    assert!(!e.state.join("backup/overwrite-1").exists());
     // a domain without import support cannot import
     assert!(e.cfg.drift_import("alice", "test.app").is_err());
 }

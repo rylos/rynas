@@ -146,12 +146,19 @@ pub fn render_final(kind: &FileKind, content: &str, existing: Option<&str>) -> (
                 begin_marker(id),
                 end_marker(id)
             );
+            let lines: Vec<&str> = existing.unwrap_or("").lines().collect();
+            let orphans = orphan_begins(&lines, id);
+            // after a BEGIN whose END is gone the old body stays (nothing tells it from what
+            // follows), but not its lines the new block has again (no duplicate mounts)
+            let body_lines: std::collections::HashSet<&str> =
+                body.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+            let mut after_orphan = false;
             let mut out = String::new();
             let mut placed = false;
             let mut inside = false;
             // inside an ini section listed as `[name]` in `drop_outside`
             let mut dropping = false;
-            for line in existing.unwrap_or("").lines() {
+            for (i, line) in lines.iter().copied().enumerate() {
                 if inside {
                     if line.trim_end() == end_marker(id) {
                         inside = false;
@@ -163,14 +170,20 @@ pub fn render_final(kind: &FileKind, content: &str, existing: Option<&str>) -> (
                     dropping = t.starts_with('[') && drop_outside.iter().any(|d| d == t);
                 }
                 if line.starts_with(&begin_marker(id)) {
-                    inside = true;
+                    // a BEGIN without its END (edited away by hand) opens no block: skipping
+                    // to an END that never comes would delete the rest of the file
+                    if orphans.contains(&i) {
+                        after_orphan = true;
+                    } else {
+                        inside = true;
+                    }
                     if !placed {
                         out.push_str(&block);
                         placed = true;
                     }
                     continue;
                 }
-                if dropping {
+                if dropping || (after_orphan && body_lines.contains(t)) {
                     continue;
                 }
                 let first = line.split_whitespace().next().unwrap_or("");
@@ -194,6 +207,23 @@ pub fn render_final(kind: &FileKind, content: &str, existing: Option<&str>) -> (
         }
     };
     (text, hash)
+}
+
+/// The lines (indexes) of `# BEGIN rynas <id>` markers that no `# END rynas <id>` closes
+/// before the next BEGIN of the block or the end of the file.
+fn orphan_begins(lines: &[&str], id: &str) -> Vec<usize> {
+    let (begin, end) = (begin_marker(id), end_marker(id));
+    let mut orphans = Vec::new();
+    let mut open = None;
+    for (i, l) in lines.iter().enumerate() {
+        if l.starts_with(&begin) {
+            orphans.extend(open.replace(i));
+        } else if l.trim_end() == end {
+            open = None;
+        }
+    }
+    orphans.extend(open);
+    orphans
 }
 
 /// Hash of the generated part of a file as found on disk; `None` when the header or the
@@ -338,5 +368,25 @@ mod tests {
         // the block itself is not a dropped section, and a second apply keeps it
         let (t2, _) = render_final(&k, "[ups]\n\tdriver = nutdrv_qx\n", Some(&t));
         assert_eq!(t2, t);
+    }
+
+    /// A block whose END line was deleted by hand never takes the rest of the file with it.
+    #[test]
+    fn a_block_without_its_end_keeps_the_rest_of_the_file() {
+        let k = FileKind::Block { id: "storage".into(), drop_outside: Vec::new() };
+        let (t, _) = render_final(&k, "UUID=a /srv/vol1 btrfs defaults,nofail 0 0\n", Some("UUID=r / ext4 defaults 0 1\n"));
+        let broken = format!("{}UUID=x /mnt/admin ext4 defaults 0 2\n", t.replace("# END rynas storage\n", ""));
+        let (t2, h2) = render_final(&k, "UUID=a /srv/vol1 btrfs defaults,nofail 0 0\nUUID=b /srv/vol2 btrfs defaults,nofail 0 0\n", Some(&broken));
+        assert!(t2.starts_with("UUID=r / ext4 defaults 0 1\n"), "{t2}");
+        assert!(t2.contains("UUID=x /mnt/admin ext4 defaults 0 2\n"), "the admin's mount is kept: {t2}");
+        assert_eq!(t2.matches("/srv/vol1").count(), 1, "no duplicate of the old body: {t2}");
+        assert_eq!(t2.matches("# BEGIN rynas storage").count(), 1, "{t2}");
+        assert_eq!(current_hash(&k, &t2), Some(h2.clone()));
+        // the next apply sees a whole block again
+        let (t3, _) = render_final(&k, "UUID=b /srv/vol2 btrfs defaults,nofail 0 0\n", Some(&t2));
+        assert!(t3.contains("/mnt/admin") && !t3.contains("/srv/vol1"), "{t3}");
+        // a BEGIN closed only after a later BEGIN is an orphan too
+        assert_eq!(orphan_begins(&["# BEGIN rynas s x", "a", "# BEGIN rynas s y", "b", "# END rynas s"], "s"), [0]);
+        assert_eq!(orphan_begins(&["# BEGIN rynas s x", "# END rynas s", "# BEGIN rynas s y"], "s"), [2]);
     }
 }

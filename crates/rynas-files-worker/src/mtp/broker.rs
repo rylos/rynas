@@ -26,12 +26,18 @@ use super::usb::{Transport, Usb};
 
 const DEVICE_FD: RawFd = 3;
 const CONTROL_FD: RawFd = 4;
+/// How long the broker, let go by rynasd, waits for the requests before it and the closing
+/// of the session before it ends anyway.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One request of a worker, and where its answer goes.
 pub(crate) struct Job {
     req: Req,
     data: Vec<u8>,
     reply: mpsc::Sender<(Resp, Vec<u8>)>,
+    /// rynasd let go of the device: the session is closed and the device's thread ends
+    /// (never a worker's request: a worker cannot end the session of the others)
+    stop: bool,
 }
 
 /// Every access to files refused from now on (Landlock with no rule); TCP too where the
@@ -125,6 +131,12 @@ pub fn run() -> ExitCode {
 /// The device's thread: one request after another, until every worker and rynasd are gone.
 pub(crate) fn serve<T: Transport>(dev: &mut Device<T>, rx: mpsc::Receiver<Job>) -> ExitCode {
     while let Ok(job) = rx.recv() {
+        if job.stop {
+            // files still in edit (an upload cut short) are ended, then the session
+            dev.close_session();
+            let _ = job.reply.send((Resp::ok(serde_json::Value::Null), Vec::new()));
+            return ExitCode::SUCCESS;
+        }
         let (resp, data) = answer(dev, job.req, &job.data);
         let lost = resp.errno == Some(libc::ENODEV);
         let _ = job.reply.send((resp, data));
@@ -178,6 +190,7 @@ pub fn answer<T: Transport>(dev: &mut Device<T>, req: Req, data: &[u8]) -> (Resp
                 let (free, total) = dev.space(&path)?;
                 v(serde_json::json!({ "free": free, "total": total }))
             }
+            Req::Writable { path } => v(serde_json::json!(dev.writable_at(&path)?)),
         }
     })();
     match r {
@@ -187,8 +200,9 @@ pub fn answer<T: Transport>(dev: &mut Device<T>, req: Req, data: &[u8]) -> (Resp
     }
 }
 
-/// Takes the workers' sockets rynasd sends, one thread each; returns when rynasd closes its
-/// end (the jobs channel then closes once the workers' threads end too).
+/// Takes the workers' sockets rynasd sends, one thread each, until rynasd closes its end;
+/// then the session is closed (after the requests already queued, [`CLOSE_WAIT`] at most)
+/// and the process ends.
 fn accept(control: OwnedFd, tx: mpsc::Sender<Job>) {
     loop {
         match recv_fd(&control) {
@@ -201,9 +215,19 @@ fn accept(control: OwnedFd, tx: mpsc::Sender<Job>) {
             Err(_) => break,
         }
     }
-    // rynasd let go of the device: end, whatever the workers still do (their next request
-    // fails, the device being closed)
+    // rynasd let go of the device (Disconnect, unplugged): the session is closed, so a file an
+    // upload left in edit is ended and the phone shows it is free, then the process ends,
+    // whatever the workers still do (their next request fails, the device being closed)
+    stop(&tx, CLOSE_WAIT);
     std::process::exit(0);
+}
+
+/// Asks the device's thread to close the session and waits for it, `wait` at most.
+pub(crate) fn stop(tx: &mpsc::Sender<Job>, wait: std::time::Duration) {
+    let (reply, done) = mpsc::channel();
+    if tx.send(Job { req: Req::Hello, data: Vec::new(), reply, stop: true }).is_ok() {
+        let _ = done.recv_timeout(wait);
+    }
 }
 
 /// One worker's requests in turn; files it left open for writing are closed when it goes.
@@ -213,7 +237,7 @@ pub(crate) fn client(stream: UnixStream, tx: mpsc::Sender<Job>) {
     let mut open: Vec<u32> = Vec::new();
     let call = |req: Req, data: Vec<u8>| -> Option<(Resp, Vec<u8>)> {
         let (reply, rx) = mpsc::channel();
-        tx.send(Job { req, data, reply }).ok()?;
+        tx.send(Job { req, data, reply, stop: false }).ok()?;
         rx.recv().ok()
     };
     while let Ok(Some((req, data))) = proto::read_frame::<Req>(&mut r) {

@@ -51,12 +51,6 @@ use crate::ops::{Error, Ops, Res, user};
 use crate::services::{docs, stage};
 
 pub const DOCKER_KEY: &str = "docker";
-/// How long the install facts (packages, compose version) are reused.
-const FACTS_TTL: Duration = Duration::from_secs(30);
-/// Older than this, the install facts are read again before answering when the files they
-/// come from changed (nobody looked for a while: Docker may have been installed or removed
-/// outside rynas meanwhile); unchanged, they are answered at once as before.
-const STALE_MAX: Duration = Duration::from_secs(600);
 
 /// Runs its function when dropped, also when the task holding it panics.
 struct OnDrop<F: FnOnce()>(Option<F>);
@@ -294,13 +288,11 @@ pub fn initial_settings(cfg: &rynas_config::Config) -> DockerSettings {
 // the service
 // ---------------------------------------------------------------------------------------------
 
-/// The install facts (packages, compose and buildx versions) and their background refresh,
-/// see [`DockerSvc::facts`].
+/// The install facts (packages, compose and buildx versions), see [`DockerSvc::facts`].
 #[derive(Default)]
 struct FactsCache {
     /// When the facts were read, the facts, and the host's [`FactsStamp`] taken just before.
     slot: Mutex<Option<(Instant, InstallFacts, FactsStamp)>>,
-    refreshing: AtomicBool,
     /// Bumped by [`DockerSvc::invalidate`]: a read started before it stores nothing.
     generation: AtomicU64,
 }
@@ -606,36 +598,17 @@ impl DockerSvc {
         }
     }
 
-    /// The install facts (cached for [`FACTS_TTL`]); detection only reads the host. Older
-    /// facts are answered at once and read again in the background; past [`STALE_MAX`] only
-    /// while the files they come from are unchanged ([`facts_stamp`]: a few stats), else they
-    /// are read again before answering.
+    /// The install facts; detection only reads the host. Kept for as long as the files they
+    /// come from are unchanged ([`facts_stamp`]: a few stats on each call, no command): the
+    /// read runs dpkg-query, docker compose and docker buildx (a second on a slow CPU, at
+    /// every sign-in otherwise), and Docker installed, removed or upgraded outside rynas
+    /// rewrites the dpkg database, a binary or a plugin folder. A changed stamp, rynas's own
+    /// installs ([`DockerSvc::invalidate`]) and `fresh` read them again before answering.
     pub async fn facts(&self, fresh: bool) -> InstallFacts {
         let cached = if fresh { None } else { self.facts.slot.lock().unwrap().clone() };
-        if let Some((t, f, stamp)) = cached {
-            // nobody looked for a while: Docker may have been installed or removed outside
-            // rynas meanwhile, which a package operation or a new binary shows
-            let valid = t.elapsed() < STALE_MAX || {
-                let host = self.host_root.clone();
-                tokio::task::spawn_blocking(move || facts_stamp(&host))
-                    .await
-                    .is_ok_and(|now| now == stamp)
-            };
-            if valid {
-                // stale: answered at once, read again in the background (the reads run docker
-                // compose and docker buildx: seconds on a slow CPU, on every page that shows
-                // Docker, and the interface's sections have a short deadline)
-                if t.elapsed() >= FACTS_TTL && !self.facts.refreshing.swap(true, Ordering::AcqRel) {
-                    let (runner, host, cache) =
-                        (self.runner.clone(), self.host_root.clone(), self.facts.clone());
-                    let generation = cache.generation.load(Ordering::Acquire);
-                    tokio::task::spawn_blocking(move || {
-                        let c = cache.clone();
-                        let _unflag = OnDrop(Some(move || c.refreshing.store(false, Ordering::Release)));
-                        let (f, stamp) = stamped_facts(&host, runner.as_ref());
-                        cache.store(generation, f, stamp);
-                    });
-                }
+        if let Some((_, f, stamp)) = cached {
+            let host = self.host_root.clone();
+            if tokio::task::spawn_blocking(move || facts_stamp(&host)).await.is_ok_and(|now| now == stamp) {
                 return f;
             }
         }

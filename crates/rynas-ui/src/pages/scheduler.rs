@@ -332,15 +332,21 @@ fn managed_href(a: &TaskAction) -> Option<String> {
 }
 
 /// Follows a run started with "Run now": polls the task until it is no longer running and a run newer
-/// than `before` is recorded. `None` when the run cannot be followed (gone, or still running after ~30 min).
-pub async fn follow_run(id: &str, before: Option<u64>) -> Option<TaskRun> {
+/// than `before` is recorded. `None` when the run cannot be followed (gone, still running after
+/// ~30 min, or `alive` says the page that asked is gone). Nothing is asked while the browser tab
+/// is hidden.
+pub async fn follow_run(id: &str, before: Option<u64>, alive: impl Fn() -> bool) -> Option<TaskRun> {
     let url = format!("/api/v1/scheduler/tasks/{}", api::encode(id));
     for i in 0..1000u32 {
         // fast at first (most runs take seconds), then every 2 s
         api::sleep(if i < 20 { 500 } else { 2000 }).await;
-        // signed out meanwhile: no more requests from the login screen
-        if crate::auth::auth().session.with_untracked(Option::is_none) {
+        // signed out meanwhile: no more requests from the login screen; the page was left:
+        // nobody waits for the toast
+        if crate::auth::auth().session.with_untracked(Option::is_none) || !alive() {
             return None;
+        }
+        if !crate::live::should_poll() {
+            continue;
         }
         match api::get::<TaskView>(&url).await {
             Ok(v) if !v.status.running => {
@@ -395,6 +401,13 @@ pub fn run_status(r: &TaskRun) -> (Tone, String) {
     (Tone::Err, text)
 }
 
+/// The detail of an interrupted start says rynas started it again: the server's code
+/// ([`rynas_api_types::scheduler::INTERRUPTED_AGAIN`]); rows recorded before the codes kept
+/// the server's sentence, which ended so.
+fn interrupted_again(detail: &str) -> bool {
+    detail == rynas_api_types::scheduler::INTERRUPTED_AGAIN || detail.ends_with(": started again")
+}
+
 /// How a recorded start came about, when it was not simply its schedule ("Catch-up",
 /// "Retry 2", "Run now"), with the detail of its outcome.
 pub fn run_origin(r: &TaskRun) -> Option<String> {
@@ -415,7 +428,7 @@ pub fn run_origin(r: &TaskRun) -> Option<String> {
         // the server names what it waited for in English (the journal's words): the chip says
         // enough
         (Some(SkipReason::Busy | SkipReason::Maintenance), _) => None,
-        (Some(SkipReason::Interrupted), Some(d)) => Some(t(if d.ends_with(": started again") { "sch.interrupted.again" } else { "sch.interrupted.not_again" }).to_string()),
+        (Some(SkipReason::Interrupted), Some(d)) => Some(t(if interrupted_again(d) { "sch.interrupted.again" } else { "sch.interrupted.not_again" }).to_string()),
         (_, Some(d)) if !d.is_empty() => Some(d.to_string()),
         _ => None,
     };
@@ -513,7 +526,8 @@ async fn start_run(id: String, name: String, before: Option<u64>, skip_queue: bo
         Ok(()) => {
             toast(Tone::Info, tf("sch.started", &[("name", &name)]));
             set_timeout(move || tasks.reload(), Duration::from_millis(800));
-            let done = follow_run(&id, before).await;
+            // the page's own list: gone with the page
+            let done = follow_run(&id, before, move || tasks.data.try_with_untracked(|_| ()).is_some()).await;
             running.try_set(false);
             match done {
                 Some(r) if r.yielded => {}
@@ -1317,6 +1331,18 @@ pub(crate) fn history_drawer(task: ScheduledTask, tasks: Remote<Vec<TaskView>>, 
         });
     };
     load(None);
+    // whether the task runs, as of now: the Schedule page does not poll its list (and the
+    // Task Scheduler's may be 15 s old), so a run that began since then gets its live row
+    tasks.reload();
+    // a run that ends while a recorded run is shown (the live view reads the history itself
+    // when it is the one shown): the finished run joins the list
+    Effect::new(move |was: Option<bool>| {
+        let now = running.get();
+        if was == Some(true) && !now && !live.get_untracked() {
+            load(None);
+        }
+        now
+    });
     // the live run ended: it becomes the newest history entry (recorded by the unit's last
     // step, its output copied a moment later); nothing was running: the newest entry
     let after_live = Callback::new(move |ran: bool| {
@@ -1556,6 +1582,15 @@ fn cron_panel(edit: RwSignal<Option<(ScheduledTask, bool)>>) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_starts_read_the_servers_code() {
+        assert!(interrupted_again(rynas_api_types::scheduler::INTERRUPTED_AGAIN));
+        assert!(!interrupted_again(rynas_api_types::scheduler::INTERRUPTED_NOT_AGAIN));
+        // a row recorded before the codes
+        assert!(interrupted_again("stopped by a shutdown: started again"));
+        assert!(!interrupted_again("stopped by a shutdown"));
+    }
 
     #[test]
     fn schedules_in_words() {

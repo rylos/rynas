@@ -8,13 +8,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rynas_api_types::storage::HealthVerdict;
 use rynas_config::{Applier, Config};
-use rynas_module::Module;
+use rynas_module::{DiskHealth, Module};
 use rynas_notify::{EventState, NewEvent, Notifier, NotifyCategory as Cat, NotifySeverity as Sev};
 
 use crate::api::{ButtonEvent, PowerRecovery, PowerRecoveryState};
@@ -109,6 +109,10 @@ pub struct QnapModule {
     shared: Cell,
     runner: Arc<dyn Runner>,
     notifier: Arc<Mutex<Option<Arc<dyn Notifier>>>>,
+    /// The storage check's verdicts go to the `qnap-disks` thread (set once the controller
+    /// runs): mapping them to bays walks sysfs and takes the controller's lock, which the
+    /// async runtime calling [`Module::storage_update`] must not wait for.
+    disks: Arc<OnceLock<Sender<Vec<DiskHealth>>>>,
 }
 
 fn module_file(root: &Path) -> PathBuf {
@@ -143,6 +147,7 @@ impl QnapModule {
             shared,
             runner,
             notifier: Arc::default(),
+            disks: Arc::default(),
         })
     }
 
@@ -267,8 +272,32 @@ impl QnapModule {
             if let Err(e) = std::thread::Builder::new().name("qnap-disks".into()).stack_size(128 << 10).spawn(demo) {
                 tracing::warn!("qnap: disk thread: {e}");
             }
+        } else {
+            self.spawn_disks(ctl.clone());
         }
         control::spawn(ctl);
+    }
+
+    /// The thread that turns the storage check's verdicts into bay states: it waits on its
+    /// channel (nothing runs between two checks) and applies only the newest of the updates
+    /// that queued up meanwhile.
+    fn spawn_disks(&self, ctl: Arc<Controller>) {
+        let (tx, rx) = channel::<Vec<DiskHealth>>();
+        let (root, m) = (self.hw_root.clone(), self.model);
+        let worker = move || {
+            while let Ok(mut health) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    health = newer;
+                }
+                ctl.set_bays(disks::bay_states(&root, m, &health));
+            }
+        };
+        match std::thread::Builder::new().name("qnap-disks".into()).stack_size(128 << 10).spawn(worker) {
+            Ok(_) => {
+                let _ = self.disks.set(tx);
+            }
+            Err(e) => tracing::warn!("qnap: disk thread: {e}"),
+        }
     }
 
     /// Button events go to the notification engine through one small queue, so that the
@@ -348,6 +377,7 @@ impl Module for QnapModule {
             shared: self.shared.clone(),
             runner: self.runner.clone(),
             notifier: self.notifier.clone(),
+            disks: self.disks.clone(),
         };
         let spawned = std::thread::Builder::new().name("qnap-start".into()).stack_size(256 << 10).spawn(move || me.bring_up(state_dir));
         if let Err(e) = spawned {
@@ -359,12 +389,11 @@ impl Module for QnapModule {
         *self.notifier.lock().unwrap() = Some(notifier);
     }
 
-    fn storage_update(&self, health: &[(String, HealthVerdict)]) {
-        if self.dry {
-            return;
-        }
-        if let Some(ctl) = self.shared.ctl.get() {
-            ctl.set_bays(disks::bay_states(&self.hw_root, self.model, health));
+    /// Only a copy goes to the `qnap-disks` thread (the async runtime calls this); nothing
+    /// before the controller runs, and nothing on a dry system (its demo thread sets the bays).
+    fn storage_update(&self, health: &[DiskHealth]) {
+        if let Some(tx) = self.disks.get() {
+            let _ = tx.send(health.to_vec());
         }
     }
 
@@ -397,8 +426,9 @@ fn demo_gpio(m: &Model) -> MemoryGpio {
     g
 }
 
-/// Dry instance: the health of the fake disks, `<root>/run/qnap-fake-disks` lines `sda failing`.
-fn demo_health(root: &Path) -> Vec<(String, HealthVerdict)> {
+/// Dry instance: the health of the fake disks, `<root>/run/qnap-fake-disks` lines `sda failing`
+/// (no serial: the mute falls back to the kernel name).
+fn demo_health(root: &Path) -> Vec<DiskHealth> {
     model::read(root, "/run/qnap-fake-disks")
         .lines()
         .filter_map(|l| {
@@ -409,7 +439,7 @@ fn demo_health(root: &Path) -> Vec<(String, HealthVerdict)> {
                 "healthy" => HealthVerdict::Healthy,
                 _ => HealthVerdict::Unknown,
             };
-            Some((d.to_string(), h))
+            Some(DiskHealth { name: d.to_string(), serial: String::new(), verdict: h })
         })
         .collect()
 }
@@ -538,6 +568,26 @@ mod tests {
         assert!(wait_for(|| m.shared.ctl.get().is_some()));
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(counting.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// The storage check's verdicts reach the bays through the module's own thread, never on
+    /// the caller's (the async runtime).
+    #[test]
+    fn storage_updates_go_through_the_disk_thread() {
+        let hw = tempfile::tempdir().unwrap();
+        fake_hs251(hw.path(), Some("f71869a"));
+        crate::model::testing::hs251_disks(hw.path());
+        let m = QnapModule::detect(hw.path(), hw.path(), true).unwrap();
+        let mut gpio = control::tests::fake_gpio();
+        let c = control::confirm(hw.path(), m.model, &mut gpio).unwrap();
+        let ctl = Arc::new(Controller::new(c, hw.path(), Box::new(gpio), Arc::new(SilentSpeaker), Box::new(|_| {}), None, None));
+        let failing = [DiskHealth { name: "sdb".into(), serial: "WD-1".into(), verdict: HealthVerdict::Failing }];
+        // before the controller runs: dropped
+        m.storage_update(&failing);
+        assert!(!ctl.status().alarm);
+        m.spawn_disks(ctl.clone());
+        m.storage_update(&failing);
+        assert!(wait_for(|| ctl.status().alarm), "bay 1 (sdb) failing");
     }
 
     #[test]

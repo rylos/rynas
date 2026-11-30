@@ -22,8 +22,8 @@ const BODY: &str =
 {% if e.count > 1 %} | {{ e.count }}x{% endif %}
 {{ e.prefix }}{{ e.title }}
 {% if e.body %}{{ e.body }}
-{% endif %}{% for k, v in e.fields|items %}  {{ k }}: {{ v }}
-{% endfor %}
+{% endif %}{% for k, v in e.fields|items %}{% if k is not endingwith(\"_json\") %}  {{ k }}: {{ v }}
+{% endif %}{% endfor %}
 {% endfor %}-- {{ '' }}
 {{ t.footer }} {{ hostname }}
 ";
@@ -346,6 +346,17 @@ mod tests {
             fields: [("array".to_string(), "md2".to_string())].into(),
             ..Default::default()
         }
+    }
+
+    /// A field for the interface (`*_json`, the warnings of a skipped shutdown) stays out of
+    /// the text: the English field next to it says the same.
+    #[test]
+    fn machine_fields_stay_out_of_the_text() {
+        let t = Templates::new("nas");
+        let mut e = n(1, EventState::Firing);
+        e.fields.insert("reasons_json".into(), "[{\"code\":\"raid_busy\"}]".into());
+        let m = t.render(vec![t.event_ctx(&e, false, NotifyLanguage::EN, utc)], NotifyLanguage::EN);
+        assert!(m.text.contains("  array: md2\n") && !m.text.contains("reasons_json"), "{}", m.text);
     }
 
     #[test]

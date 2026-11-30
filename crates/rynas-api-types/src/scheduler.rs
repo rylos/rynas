@@ -912,7 +912,8 @@ pub enum SkipReason {
     /// deadline (the same deadline as the queue's).
     Maintenance,
     /// It was waiting (in the queue or for the maintenance window) when the NAS restarted;
-    /// rynas starts it again when it may still run (the detail says).
+    /// rynas starts it again when it may still run (detail `started_again` or
+    /// `not_started_again`).
     Interrupted,
 }
 
@@ -971,6 +972,14 @@ pub struct TaskRun {
 fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
+
+/// [`TaskRun::detail`] of a start recorded as [`SkipReason::Interrupted`] that rynas started
+/// again (rows written before these codes carry an English sentence ending in
+/// ": started again").
+pub const INTERRUPTED_AGAIN: &str = "started_again";
+/// [`TaskRun::detail`] of a start recorded as [`SkipReason::Interrupted`] that was not started
+/// again (too late for it).
+pub const INTERRUPTED_NOT_AGAIN: &str = "not_started_again";
 
 /// A resource that scheduled work holds or waits for (S4 of `docs/research/scheduling.md`).
 /// Derived from the action: the user never sets them.
@@ -1327,9 +1336,17 @@ pub mod live_event {
     pub const RUN: &str = "run";
     pub const LINES: &str = "lines";
     pub const END: &str = "end";
-    /// The journal could not be read (data `{"message": …}`); the stream ends after it.
-    /// (Not `error`: that name is the browser's own connection error event.)
+    /// The output could not be read (data `{"code", "message"}`: `code` is one of the
+    /// `FAILED_*` below, for the interface to say in its language, `message` the technical
+    /// detail); the stream ends after it. (Not `error`: that name is the browser's own
+    /// connection error event.)
     pub const FAILED: &str = "failed";
+    /// `failed` code: the state of the task's unit could not be read.
+    pub const FAILED_STATE_UNREADABLE: &str = "state_unreadable";
+    /// `failed` code: `journalctl` could not run.
+    pub const FAILED_JOURNAL_UNAVAILABLE: &str = "journal_unavailable";
+    /// `failed` code: `journalctl` stopped before the run ended.
+    pub const FAILED_JOURNAL_STOPPED: &str = "journal_stopped";
 }
 
 /// `POST /api/v1/scheduler/tasks/preview-calendar`.

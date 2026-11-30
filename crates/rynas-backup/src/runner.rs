@@ -111,14 +111,15 @@ pub fn write_paths(req: &WorkerRequest) -> Vec<String> {
     v
 }
 
-/// A path as one quoted word of a systemd list (refused with quotes, backslashes or
-/// control characters, which rynas never puts in such a folder).
+/// A path as one double-quoted word of a systemd list: inside double quotes a `'` is
+/// literal and `\` and `"` are escaped (folder names may hold them: "dell'ufficio").
+/// Refused only when not absolute or with control characters.
 fn unit_path_word(p: &str) -> Result<String, String> {
-    if !p.starts_with('/') || p.contains(['"', '\\', '\'']) || p.chars().any(char::is_control) {
+    if !p.starts_with('/') || p.chars().any(char::is_control) {
         return Err(format!("unsupported folder name for the worker unit: {p:?}"));
     }
     // "-": a missing folder does not stop the unit (the write then fails clearly)
-    Ok(format!("\"-{p}\""))
+    Ok(format!("\"-{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
 pub fn command(
@@ -496,10 +497,23 @@ echo '{"event":"stats","bytes":1,"files":1}'"#,
         assert!(argv.contains(
             &"--property=ReadWritePaths=\"-/var/cache/rynas/backup/docs\" \"-/volume1/restore\"".to_string()
         ));
+        // quotes and backslashes a folder name may hold: one double-quoted word, `'` literal,
+        // `\` and `"` escaped
         r.op = WorkerOp::Restore {
             snapshot: "latest".into(),
             paths: vec![],
-            target: Some("/volume1/a\"b".into()),
+            target: Some(r#"/volume1/Foto dell'estate/a\b"c"#.into()),
+            scope: None,
+        };
+        let (argv, _) = command(&launch, "docs", &r, None).unwrap();
+        assert!(argv.contains(
+            &r#"--property=ReadWritePaths="-/var/cache/rynas/backup/docs" "-/volume1/Foto dell'estate/a\\b\"c""#.to_string()
+        ));
+        // only control characters and relative paths are refused
+        r.op = WorkerOp::Restore {
+            snapshot: "latest".into(),
+            paths: vec![],
+            target: Some("/volume1/a\nb".into()),
             scope: None,
         };
         assert!(command(&launch, "docs", &r, None).is_err());

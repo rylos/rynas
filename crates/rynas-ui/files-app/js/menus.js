@@ -182,7 +182,7 @@ export const menuMethods = {
       { label: (prefs.foldersFirst ? "✓ " : "") + t("files.common.folders_first"), action: () => save({ foldersFirst: !prefs.foldersFirst }) },
       { label: t("files.dupes.find_duplicates"), icon: "copy", action: () => this.startDuplicates(pane) },
       "-",
-      { label: (prefs.sidebar ? "✓ " : "") + t("files.common.sidebar"), icon: "sidebar", key: "Ctrl+B", action: () => save({ sidebar: !prefs.sidebar }) },
+      { label: (prefs.sidebar ? "✓ " : "") + t("files.common.sidebar"), icon: "sidebar", key: "Ctrl+B", action: () => this.toggleSidebar() },
       !isBackupTop(pane.path) && { label: t("files.menus.compute_folder_sizes"), icon: "drive", action: () => this.computeSizes(pane, pane.visible) },
       pane.path !== "/" && !pane.archive && !isRemote(pane.path) && !isBackupTop(pane.path) && { label: t("files.common.space_analysis"), icon: "pie", action: () => this.analyseSpace(pane.path) },
       pane.path !== "/" && { label: fav ? t("files.common.remove_favorites") : t("files.common.add_favorites"), icon: "star", key: "Ctrl+D", action: () => this.toggleFavorite(pane.path) },

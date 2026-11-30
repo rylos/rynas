@@ -780,6 +780,10 @@ pub struct DnsChange {
     /// English detail (the provider's error...).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// The write of this change failed: it keeps its action and `detail` holds the error (the
+    /// pages read this flag, never the wording of `detail`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub failed: bool,
 }
 
 /// `POST /api/v1/web-access/domains/{id}/records`, and the last sync in [`DomainView`].

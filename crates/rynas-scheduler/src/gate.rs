@@ -76,7 +76,8 @@ pub struct GateRequest {
     /// answer decided later says "run" and records no skip: the start may already be running.
     #[serde(default)]
     pub answer_by_ms: u64,
-    /// `$TRIGGER_TIMER_REALTIME_USEC` in ms: when the timer elapsed (0: not set).
+    /// When the timer elapsed, in ms (0: not known): [`timer_elapse_ms`], the timer's own last
+    /// elapse when the start names it, else `$TRIGGER_TIMER_REALTIME_USEC`.
     #[serde(default)]
     pub trigger_timer_ms: u64,
     /// rynasctl can wait in the queue (S4: it asks again while the answer says `wait`). An
@@ -113,11 +114,23 @@ pub const WAITER_STALE: Duration = Duration::from_secs(30);
 /// A timer's activation details older than this are not this start's.
 pub const STALE_TRIGGER_MS: u64 = 15 * 60_000;
 
+/// When the timer elapsed for this start (ms; 0: not known): the timer's own `LastTriggerUSec`
+/// (`last_trigger_ms`, updated on every elapse) when known, else the environment's
+/// `$TRIGGER_TIMER_REALTIME_USEC` (`env_ms`). systemd (257) keeps a unit's first activation
+/// details until the next reload ("older details object wins" in `unit_start`), so on every
+/// later timer start the variable still holds the first elapse after the reload, hours old:
+/// alone it would make those starts `other` ones that skip the pause, the window and the
+/// policies.
+pub fn timer_elapse_ms(env_ms: u64, last_trigger_ms: Option<u64>) -> u64 {
+    last_trigger_ms.map_or(env_ms, |l| l.max(env_ms))
+}
+
 /// The task's own timer started this start. systemd keeps a unit's activation details
 /// (`$TRIGGER_UNIT`, `$TRIGGER_TIMER_*`) across later starts that bring none, so a start
 /// rynasd asked for (`request_ms`: when) after a timer start still names the timer: the
-/// timer's elapse time tells them apart (a real timer start elapsed after the request, and
-/// moments ago). Without that time (an older systemd) a request wins.
+/// timer's elapse time (`trigger_timer_ms`, see [`timer_elapse_ms`]) tells them apart (a real
+/// timer start elapsed after the request, and moments ago). Without that time (an older
+/// systemd) a request wins.
 pub fn started_by_timer(names_timer: bool, trigger_timer_ms: u64, request_ms: Option<u64>, now_ms: u64) -> bool {
     if !names_timer {
         return false;
@@ -236,6 +249,9 @@ pub fn spool_append(state: &Path, e: &SpoolEntry) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
+    // a line written after rynasd read the spool would land in a removed file: never at once
+    // with a take (no lock at all still appends, as before)
+    let _lock = spool_lock(&path).ok();
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > (SPOOL_MAX as u64) * 512) {
         return Ok(());
     }
@@ -249,9 +265,25 @@ pub fn spool_append(state: &Path, e: &SpoolEntry) -> std::io::Result<()> {
         .write_all(&line)
 }
 
+/// The exclusive lock of the spool, held by [`spool_append`] and [`spool_take`] (a sibling
+/// file: the spool itself is renamed away by a take); released when the file is dropped.
+fn spool_lock(spool: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(spool.with_extension("lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
 /// Takes the spooled outcomes (the file is removed); unreadable lines are dropped.
 pub fn spool_take(state: &Path) -> Vec<SpoolEntry> {
     let path = spool_path(state);
+    // an append holds it from its open to its write: none can straddle the take
+    let _lock = spool_lock(&path).ok();
     let taking = path.with_extension("jsonl.taking");
     if std::fs::rename(&path, &taking).is_err() {
         return Vec::new();
@@ -562,10 +594,8 @@ pub fn decide(s: &Start) -> Decision {
                     if !within_window(s) {
                         return skip(trigger, SkipReason::Window, Some(format!("{} min", policy.window_min)));
                     }
-                    return Decision::Run {
-                        trigger: RunTrigger::Queued,
-                        attempt,
-                    };
+                    // still meets the last check: a run of the task going on in rynasd
+                    trigger = RunTrigger::Queued;
                 }
                 TimerStart::CatchUp => {
                     if let MissedPolicy::RunOnce { within_h: Some(h) } = policy.missed
@@ -768,7 +798,9 @@ pub fn queue_deadline_ms(t: &ScheduledTask, since_ms: u64, tz: &TimeZone) -> u64
             let mut at = since_ms.saturating_sub(reach);
             while let Some(n) = next_ms(at).filter(|n| *n <= since_ms) {
                 slot = Some(n);
-                at = n;
+                // a time with a fraction of a millisecond (`03:00:00.0005`) comes back as the
+                // same millisecond: always move on, or this never ends
+                at = n.max(at + 1);
             }
             if slot.is_some() || reach >= back {
                 break;
@@ -958,6 +990,10 @@ mod tests {
         assert_eq!(old.effective_policy().overlap, Overlap::Queue);
         s2.task = &old;
         assert_eq!(decide(&s2), Decision::Run { trigger: RunTrigger::Queued, attempt: 0 });
+        // the queued start of a run that still goes on in rynasd (its unit was stopped by its
+        // time limit, the end not reported yet) is skipped like any other
+        s2.running_elsewhere = true;
+        assert_eq!(decide(&s2), Decision::Skip { trigger: RunTrigger::Queued, reason: SkipReason::Running, detail: None });
         // a boot long after the last run is a catch-up, not an overlap
         let mut s3 = start(&t, "2026-11-16T09:15:00", &none, &tz);
         s3.last_run = Some((at("2026-11-16T05:00:00"), at("2026-11-16T05:01:00")));
@@ -1026,6 +1062,23 @@ mod tests {
         assert!(!started_by_timer(false, now, None, now));
     }
 
+    /// systemd keeps the first activation details until a reload: the variable's elapse time
+    /// is hours old on later timer starts, the timer's own last elapse is not.
+    #[test]
+    fn the_timers_last_elapse_wins_over_stale_details() {
+        let now = 1_000_000_000_000;
+        let stale = now - 3 * 3_600_000;
+        assert!(!started_by_timer(true, timer_elapse_ms(stale, None), None, now));
+        assert!(started_by_timer(true, timer_elapse_ms(stale, Some(now - 50)), None, now));
+        // a request after that elapse still wins (run now right after a timer start)
+        assert!(!started_by_timer(true, timer_elapse_ms(stale, Some(now - 300)), Some(now - 10), now));
+        // a timer start after a request left behind
+        assert!(started_by_timer(true, timer_elapse_ms(stale, Some(now - 50)), Some(now - 60_000), now));
+        // unknown last elapse: the variable as before
+        assert_eq!(timer_elapse_ms(now - 5, None), now - 5);
+        assert_eq!(timer_elapse_ms(0, None), 0);
+    }
+
     #[test]
     fn run_now_across_a_scheduled_time_keeps_the_scheduled_run_with_queue() {
         let tz = utc();
@@ -1080,6 +1133,9 @@ mod tests {
         // without a window: a day after it began waiting
         let d = task("*-*-* 02:30:00", RunPolicy::default());
         assert_eq!(queue_deadline_ms(&d, at("2026-11-16T03:10:00"), &tz), at("2026-11-17T03:10:00"));
+        // a time with a fraction of a millisecond ends (it used to loop forever)
+        let f = task("*-*-* 03:00:00.0005", RunPolicy { window_min: Some(60), ..Default::default() });
+        assert_eq!(queue_deadline_ms(&f, at("2026-11-16T03:10:00"), &tz), at("2026-11-16T04:00:00"));
         // the md RAID check: six days
         let mut md = rynas_api_types::scheduler::system::md_check(false);
         md.migrate();

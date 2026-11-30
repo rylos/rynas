@@ -9,7 +9,7 @@
 use leptos::prelude::*;
 use serde_json::{Value, json};
 
-use super::{access_radios, put, s_at, b_at, save_config, wa, WaState};
+use super::{access_radios, put, s_at, b_at, save_staged, wa, WaState};
 use crate::form::{In, SaveBar, form_error, save_bar_with, switch, text_field};
 use crate::i18n::{t, tr};
 use crate::icons;
@@ -243,6 +243,19 @@ pub fn new_id(label: &str, taken: &[String]) -> String {
     (2..).map(|n| format!("{base}-{n}")).find(|i| !taken.contains(i)).unwrap_or(base)
 }
 
+/// Puts route `r` into `cfg.routes`: in place of the route with its id (one an earlier try
+/// staged), else at the end.
+fn put_route(cfg: &mut Value, r: Value) {
+    let id = r.get("id").cloned();
+    match cfg.get_mut("routes").and_then(Value::as_array_mut) {
+        Some(a) => match a.iter_mut().find(|x| x.get("id").is_some() && x.get("id") == id.as_ref()) {
+            Some(x) => *x = r,
+            None => a.push(r),
+        },
+        None => put(cfg, "routes", json!([r])),
+    }
+}
+
 const ADD_FORM: &str = "wa-add-form";
 
 /// "Add an address": a `custom` route to another device or service.
@@ -254,6 +267,9 @@ pub fn add_drawer(open: RwSignal<bool>) -> AnyView {
     let access = RwSignal::new("lan".to_string());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    // the id of the route a save staged although its apply failed: a retry replaces that
+    // route instead of adding a second one with the same label
+    let staged = StoredValue::new(None::<String>);
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         if busy.get_untracked() || !f.check(true) {
@@ -266,20 +282,19 @@ pub fn add_drawer(open: RwSignal<bool>) -> AnyView {
             error.set(Some(t(k).to_string()));
             return;
         }
-        let id = new_id(&s_at(&r, "/label", ""), &taken);
-        put(&mut r, "id", Value::String(id));
-        if let Some(a) = cfg.get_mut("routes").and_then(Value::as_array_mut) {
-            a.push(r);
-        } else {
-            put(&mut cfg, "routes", json!([r]));
-        }
+        let id = staged.get_value().unwrap_or_else(|| new_id(&s_at(&r, "/label", ""), &taken));
+        put(&mut r, "id", Value::String(id.clone()));
+        put_route(&mut cfg, r);
         busy.set(true);
         error.set(None);
         leptos::task::spawn_local(async move {
-            let ok = save_config(cfg, error).await;
+            let res = save_staged(cfg, error).await;
             let _ = busy.try_set(false);
+            if res.is_some() {
+                let _ = staged.try_set_value(Some(id));
+            }
             w.state.reload();
-            if ok {
+            if res == Some(true) {
                 let _ = open.try_set(false);
             }
         });
@@ -321,5 +336,18 @@ mod tests {
         assert_eq!(parse_ports("70000"), None);
         assert!(label_ok("router-2") && !label_ok("-x") && !label_ok("Router") && !label_ok(""));
         assert_eq!(new_id("router", &["custom-router".into()]), "custom-router-2");
+    }
+
+    #[test]
+    fn a_retried_route_replaces_the_staged_one() {
+        let mut cfg = json!({"settings": {}});
+        put_route(&mut cfg, json!({"id": "custom-router", "label": "router"}));
+        put_route(&mut cfg, json!({"id": "custom-nas2", "label": "nas2"}));
+        // the retry after a failed apply: same id, other values
+        put_route(&mut cfg, json!({"id": "custom-router", "label": "router", "access": "lan_vpn"}));
+        let routes = cfg["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0]["access"], "lan_vpn");
+        assert_eq!(routes[1]["id"], "custom-nas2");
     }
 }

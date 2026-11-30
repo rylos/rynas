@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use rynas_api_types::removable::{DriveBus, RemoveMethod};
 
 use crate::fixture::{Fixture, Fs};
-use crate::host::{Call, FakeHost, Output};
+use crate::host::{Call, FakeHost, Host, Output};
 use crate::ops::{Ctx, Removable, RemovableError};
 use crate::{Scanner, Tree, mounts};
 
@@ -94,6 +96,75 @@ fn unlocked_luks_follows_the_cleartext_device() {
     assert_eq!(v.clear.as_ref().unwrap().name, "dm-3");
     assert_eq!(v.display_label(), Some("Secret"));
     assert_eq!(v.mount_point.as_deref(), Some("/media/Secret"));
+}
+
+/// btrfs shows an anonymous device number (`0:N`) in the mount table: the mount is found by
+/// the device path, plain and inside LUKS, and safe removal unmounts it.
+#[test]
+fn btrfs_mounts_are_found_by_device_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(dir.path());
+    f.usb_disk("sdc", 32, "2-1", "WD", "Passport", "7", 2_000_000_000_000, 5000, false);
+    f.partition(
+        "sdc",
+        "sdc1",
+        8,
+        33,
+        1_000_000_000_000,
+        Fs {
+            fs_type: "btrfs",
+            label: "Bk",
+            uuid: "b7",
+        },
+    );
+    f.mount_anon("/dev/sdc1", "/media/Bk", "btrfs");
+    f.partition(
+        "sdc",
+        "sdc2",
+        8,
+        34,
+        1_000_000_000_000,
+        Fs {
+            fs_type: "crypto_LUKS",
+            label: "",
+            uuid: "l7",
+        },
+    );
+    f.unlock(
+        "sdc",
+        "sdc2",
+        4,
+        Fs {
+            fs_type: "btrfs",
+            label: "Vault",
+            uuid: "v7",
+        },
+    );
+    f.mount_anon("/dev/mapper/luks-4", "/media/Vault", "btrfs");
+    let drives = scan(&f);
+    let d = drives.iter().find(|d| d.name == "sdc").unwrap();
+    assert_eq!(d.volumes[0].mount_point.as_deref(), Some("/media/Bk"));
+    assert_eq!(d.volumes[1].mount_point.as_deref(), Some("/media/Vault"));
+    assert_eq!(mounts(&drives).len(), 2);
+
+    let host = Arc::new(FakeHost::new(f.root()));
+    let r = Removable::new(host.clone(), None);
+    let (log, hook) = (|_: &str| {}, |_: &str| {});
+    // already mounted: not mounted a second time
+    assert_eq!(
+        r.mount(&drives, "sdc1", false, &ctx(&log, &hook)).unwrap().mount_point,
+        "/media/Bk"
+    );
+    assert!(host.commands().is_empty());
+    r.safely_remove(&drives, "sdc", &ctx(&log, &hook)).unwrap();
+    assert_eq!(
+        host.commands(),
+        [
+            "systemd-mount --umount /media/Bk",
+            "systemd-mount --umount /media/Vault",
+            "cryptsetup close luks-4"
+        ]
+    );
 }
 
 #[test]
@@ -343,6 +414,103 @@ fn dirty_ntfs_is_mounted_read_only() {
     assert!(cmds[1].starts_with("mount -t ntfs3 -o ro,"), "{cmds:?}");
 }
 
+/// Holds each mount command until two run at the same time (5 s at most), so two mounts
+/// overlap the way auto-mount tasks do.
+struct Overlap {
+    inner: FakeHost,
+    running: AtomicUsize,
+}
+
+impl Host for Overlap {
+    fn root(&self) -> &std::path::Path {
+        self.inner.root()
+    }
+    fn run(&self, argv: &[String], stdin: Option<&[u8]>, t: Duration) -> Result<Output, String> {
+        if argv.first().is_some_and(|a| a == "systemd-mount") {
+            self.running.fetch_add(1, Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            while self.running.load(Ordering::SeqCst) < 2 && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.inner.run(argv, stdin, t)
+    }
+    fn write_sysfs(&self, path: &str, value: &str) -> Result<(), String> {
+        self.inner.write_sysfs(path, value)
+    }
+    fn write_file(&self, path: &str, content: &str) -> Result<(), String> {
+        self.inner.write_file(path, content)
+    }
+    fn make_dir(&self, path: &str) -> Result<(), String> {
+        self.inner.make_dir(path)
+    }
+    fn remove_empty_dir(&self, path: &str) {
+        self.inner.remove_empty_dir(path)
+    }
+    fn flush_device(&self, dev: &str) -> Result<(), String> {
+        self.inner.flush_device(dev)
+    }
+    fn scsi_stop(&self, dev: &str, eject: bool) -> Result<(), String> {
+        self.inner.scsi_stop(dev, eject)
+    }
+    fn cdrom_eject(&self, dev: &str) -> Result<(), String> {
+        self.inner.cdrom_eject(dev)
+    }
+    fn systemd(&self) -> bool {
+        self.inner.systemd()
+    }
+    fn has_program(&self, name: &str) -> bool {
+        self.inner.has_program(name)
+    }
+}
+
+/// Two sticks with the same label mounted at the same time (auto-mount): the second does
+/// not pick the path the first is still mounting.
+#[test]
+fn parallel_mounts_of_one_label_get_their_own_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(dir.path());
+    for (disk, minor, port) in [("sdc", 32, "2-1"), ("sdd", 48, "2-2")] {
+        f.usb_disk(disk, minor, port, "Generic", "Stick", disk, 8_000_000_000, 480, false);
+        f.partition(
+            disk,
+            &format!("{disk}1"),
+            8,
+            minor + 1,
+            8_000_000_000,
+            Fs {
+                fs_type: "vfat",
+                label: "NO NAME",
+                uuid: disk,
+            },
+        );
+    }
+    let drives = scan(&f);
+    let r = Removable::new(
+        Arc::new(Overlap {
+            inner: FakeHost::new(f.root()),
+            running: AtomicUsize::new(0),
+        }),
+        None,
+    );
+    let mount = |volume: &str| {
+        let (log, hook) = (|_: &str| {}, |_: &str| {});
+        r.mount(&drives, volume, false, &ctx(&log, &hook))
+            .unwrap()
+            .mount_point
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| mount("sdc1"));
+        let b = s.spawn(|| mount("sdd1"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let mut both = vec![a.clone(), b];
+    both.sort();
+    assert_eq!(both, ["/media/NO NAME", "/media/NO NAME-2"]);
+    // both mounts ended: nothing stays claimed, the first stick gets its own path again
+    assert_eq!(mount("sdc1"), a);
+}
+
 #[test]
 fn unlock_passes_the_passphrase_on_stdin() {
     let dir = tempfile::tempdir().unwrap();
@@ -558,6 +726,61 @@ fn card_reader_slots_are_released_together() {
             "systemd-mount --umount /media/SD"
         ]
     );
+}
+
+/// A dual-bay USB dock (one USB device, two LUNs): one bay holds a RAID member, never
+/// listed. Powering off the USB device would cut it too, so the listed disk is only stopped.
+#[test]
+fn usb_device_with_a_hidden_disk_is_not_powered_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new(dir.path());
+    f.usb_disk("sdb", 16, "2-1", "JMicron", "Dock", "D1", 4_000_000_000_000, 5000, false);
+    f.partition(
+        "sdb",
+        "sdb1",
+        8,
+        17,
+        4_000_000_000_000,
+        Fs {
+            fs_type: "linux_raid_member",
+            label: "",
+            uuid: "r9",
+        },
+    );
+    f.usb_disk("sdc", 32, "2-1", "JMicron", "Dock", "D1", 2_000_000_000_000, 5000, false);
+    f.partition(
+        "sdc",
+        "sdc1",
+        8,
+        33,
+        2_000_000_000_000,
+        Fs {
+            fs_type: "ext4",
+            label: "Bk",
+            uuid: "e9",
+        },
+    );
+    f.mount("8:33", "/media/Bk", "ext4", false);
+    let drives = scan(&f);
+    assert_eq!(drives.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["sdc"]);
+    assert_eq!(drives[0].remove_method, RemoveMethod::Release);
+
+    let host = Arc::new(FakeHost::new(f.root()));
+    let r = Removable::new(host.clone(), None);
+    let (log, hook) = (|_: &str| {}, |_: &str| {});
+    assert_eq!(
+        r.safely_remove(&drives, "sdc", &ctx(&log, &hook)).unwrap(),
+        RemoveMethod::Release
+    );
+    let calls = host.calls();
+    assert_eq!(host.commands(), ["systemd-mount --umount /media/Bk"]);
+    assert!(calls.contains(&Call::ScsiStop("/dev/sdc".into(), false)));
+    assert!(!calls.iter().any(|c| matches!(c, Call::Sysfs(..))));
+    assert!(!calls.iter().any(|c| matches!(c, Call::ScsiStop(p, _) if p == "/dev/sdb")));
+
+    // the RAID disk gone: the dock is powered off again
+    f.unplug("sdb");
+    assert_eq!(scan(&f)[0].remove_method, RemoveMethod::PowerOff);
 }
 
 #[test]

@@ -194,6 +194,10 @@ scans compare only the pairs that changed (a new snapshot: two pairs; a deleted 
 - A pair needs both snapshots read-only; a line with a writable snapshot, without UUIDs, or a
   lone snapshot of a live folder falls back to the full walk (§5.2.2) on request, and keeps its
   last numbers after a change.
+- A scan never runs side by side with a PC's space measure (`pc_backup::MeasureTurn`, one turn
+  for both: each holds extent sets of up to hundreds of MB in rynasd's own memory budget, and
+  both start after a nightly backup): the later one waits, says so in its log, and reads the PC
+  numbers after the wait. The deletion preview (budgeted, on request) does not wait.
 
 #### 5.2.2 Full walk (scan fallback, preview fallback)
 

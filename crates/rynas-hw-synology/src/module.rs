@@ -321,6 +321,14 @@ impl Module for SynologyModule {
             .clone()
             .map(|s| s as Arc<dyn HardwareControl>)
     }
+
+    /// A bay still blinking for identify gets its LEDs back: synohwd rewrites a bay only when
+    /// its own state for it changes, so a blink left behind would look like a disk fault.
+    fn stop(&self) {
+        if let Some(s) = &self.hardware {
+            s.identifier().restore_all();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -418,6 +426,27 @@ mod tests {
         assert_eq!(m.disk_standby_s(&cfg), None, "staged only");
         cfg.apply("admin", "admin", "standby", &|_| {}, &|| false).unwrap();
         assert_eq!(m.disk_standby_s(&cfg), Some(1200));
+    }
+
+    #[test]
+    fn stopping_hands_a_blinking_bay_back() {
+        let hw = tempfile::tempdir().unwrap();
+        let h = hw.path();
+        std::fs::create_dir_all(h.join("sys/devices/platform/synology-nas")).unwrap();
+        std::fs::create_dir_all(h.join("sys/class/dmi/id")).unwrap();
+        std::fs::write(h.join("sys/class/dmi/id/sys_vendor"), "Synology Inc.\n").unwrap();
+        std::fs::write(h.join("sys/class/dmi/id/product_name"), "DS920+\n").unwrap();
+        let orange = h.join("sys/class/leds/syno:orange:disk2");
+        std::fs::create_dir_all(&orange).unwrap();
+        std::fs::write(orange.join("trigger"), "[none] timer").unwrap();
+        std::fs::write(orange.join("brightness"), "0").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let m = SynologyModule::detect(h, root.path(), true).unwrap();
+        m.hardware_control().unwrap().identify(2, std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(std::fs::read_to_string(orange.join("trigger")).unwrap(), "timer");
+        m.stop();
+        assert_eq!(std::fs::read_to_string(orange.join("trigger")).unwrap(), "none");
+        assert!(m.hardware.as_ref().unwrap().identifier().blinking().is_empty());
     }
 
     #[test]

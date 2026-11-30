@@ -620,6 +620,10 @@ dict! { BLOB, LENS;
     "nev.storage.disk_warning.title" => "Disk {disk_label} needs attention";
     "nev.storage.disk_failing.title" => "Disk {disk_label} failing";
     "nev.storage.disk_ok.title" => "Disk {disk_label} healthy again";
+    "nev.storage.disk_gone.title" => "Disk {disk_label} no longer present";
+    "nev.storage.raid_gone.title" => "RAID {array} no longer present";
+    "nev.storage.volume_gone.title" => "Volume {volume} no longer present";
+    "nev.storage.btrfs_device_gone.title" => "Volume {volume}: device {devid} no longer present";
     "nev.storage.raid_degraded.title" => "RAID {array} degraded";
     "nev.storage.raid_degraded.body.degraded.one" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
     "nev.storage.raid_degraded.body.degraded.other" => "{array} ({level}) is running without redundancy: {degraded} of {raid_disks} members missing, state “{state_codes}”. Members: {member_roles}.";
@@ -762,7 +766,7 @@ dict! { BLOB, LENS;
     "nev.device.power.title" => "System power by device {device}: {action}";
     "nev.device.power.action.restart" => "restart";
     "nev.device.power.action.shutdown" => "shut down";
-    "nev.device.power.action.cancel" => "cancelled";
+    "nev.device.power.action.cancel" => "canceled";
     // file transfers (Files), longer than 30 s
     "nev.files.job_done.title" => "{kind}";
     "nev.files.job_done.kind.copy" => "Copy finished";
@@ -786,7 +790,23 @@ dict! { BLOB, LENS;
     "nev.files.job_failed.kind.compress" => "Compression failed";
     "nev.files.job_failed.kind.extract" => "Extraction failed";
     "nev.files.job_failed.kind.sync" => "Sync failed";
-    "nev.files.job_failed.body" => "{error}";
+    "nev.files.job_failed.body" => "{error_path} · {error_code}";
+    "nev.files.job_failed.body_2" => "{error_code}";
+    "nev.files.job_failed.body_3" => "{error}";
+    "nev.files.job_failed.error_code.permission_denied" => "You are not allowed to do this";
+    "nev.files.job_failed.error_code.not_found" => "Not found: it may have been moved or deleted";
+    "nev.files.job_failed.error_code.already_exists" => "An item with this name already exists";
+    "nev.files.job_failed.error_code.conflict" => "The file changed in the meantime";
+    "nev.files.job_failed.error_code.busy" => "Busy: try again shortly";
+    "nev.files.job_failed.error_code.insufficient_storage" => "The volume is full";
+    "nev.files.job_failed.error_code.read_only" => "Read-only";
+    "nev.files.job_failed.error_code.outside_share" => "This link leads out of the shared folder: it is not followed";
+    "nev.files.job_failed.error_code.password_required" => "The archive needs its password";
+    "nev.files.job_failed.error_code.tool_missing" => "The program needed is missing on the NAS";
+    "nev.files.job_failed.error_code.remote_unreachable" => "Remote connection unreachable";
+    "nev.files.job_failed.error_code.remote_auth_failed" => "The remote server refused the login";
+    "nev.files.job_failed.error_code.host_key_changed" => "The remote server's key has changed";
+    "nev.files.job_failed.error_code.device_locked" => "The device shows no files: unlock it and choose File transfer";
     // power
     "nev.power.shutdown_skipped.title" => "Scheduled shutdown {rule} skipped";
     "nev.power.shutdown_skipped.body" => "The NAS stayed on: {reasons}.";
@@ -1393,6 +1413,7 @@ dict! { BLOB, LENS;
     "d.write" => "Write";
     "d.busy" => "utilization";
     "v.free" => "free";
+    "v.unresponsive" => "Not responding";
     "v.none" => "No volumes";
     "v.none_text" => "No mounted file systems were found.";
     "v.network" => "{n} network mounts";
@@ -2284,7 +2305,7 @@ dict! { BLOB, LENS;
     "sto.bt.convert_title" => "Restore the redundancy of {name}";
     "sto.bt.mount_text" => "The volume is mounted on the drives present. Data written while it is degraded may get less redundancy until the missing device is replaced or removed.";
     "sto.bt.replace_text" => "The missing device is rebuilt on the new drive from the copies on the others: the whole drive is used and erased. Afterward, chunks written with less redundancy are converted back.";
-    "sto.bt.remove_text" => "The missing device leaves the volume for good: its data is copied from the remaining copies onto the other drives. This takes hours and needs free space on them.";
+    "sto.bt.remove_text" => "The missing device leaves the volume permanently: its data is copied from the remaining copies onto the other drives. This takes hours and needs free space on them.";
     "sto.bt.convert_text" => "A balance rewrites the chunks written with a weaker profile with the volume's profile; the rest is left alone.";
     "sto.bt.missing_device" => "Missing device";
     "sto.bt.choose_disk" => "Choose a drive";
@@ -2460,6 +2481,7 @@ dict! { BLOB, LENS;
     "err.nothing_pending" => "There are no pending changes.";
     "err.apply_group_split" => "This change includes a deletion (such as a folder's), which is applied only together with all the pending changes: review it and apply it from the pending changes bar.";
     "err.conflict" => "Something changed meanwhile. Reload and try again.";
+    "err.self_lockout" => "This change to your own account would lock you out of rynas.";
     "err.busy" => "Another operation is running. Try again shortly.";
     "err.task_finished" => "The task has already finished.";
     "err.already_exists" => "It already exists.";
@@ -2476,6 +2498,7 @@ dict! { BLOB, LENS;
     "err.password_required" => "The archive needs its password.";
     "err.tool_missing" => "A program this feature needs is not installed.";
     "err.remote_unreachable" => "The remote server can't be reached.";
+    "err.device_locked" => "The device shows no files: unlock it and choose File transfer.";
     "err.remote_auth_failed" => "The remote server refused the login.";
     "err.not_available" => "This is not available on this system.";
     "err.docker_not_installed" => "Docker is not installed.";
@@ -2558,6 +2581,7 @@ dict! { BLOB, LENS;
     "users.shell_shell" => "Shell";
     "users.disabled" => "Disable account";
     "users.disabled_help" => "The user can't sign in or open shared folders; nothing is deleted.";
+    "users.own_account_help" => "Not on your own account: it would lock you out of rynas.";
     "users.expires" => "Expires on";
     "users.expires_help" => "The account stops working on this day. Empty: never.";
     "users.set_password" => "Set password";
@@ -2618,7 +2642,7 @@ dict! { BLOB, LENS;
     "homes.batch_no_space" => "{n} homes, {size} in all: they do not fit together in the {free} free at the destination. Move fewer at a time or free some space.";
     "homes.batch_partial" => "Some sizes are only partly measured: before copying, the move measures every home in full and stops if they do not fit.";
     "homes.finish" => "Confirm move";
-    "homes.finish_title" => "Confirm the move of {name}?";
+    "homes.finish_title" => "Delete the old home folder of {name}?";
     "homes.finish_text" => "The old folder {path} is deleted permanently.";
     "homes.finish_btn" => "Delete old folder";
     "homes.finished" => "Old home folder of {name} deleted";
@@ -2693,7 +2717,9 @@ dict! { BLOB, LENS;
     "ids.walked" => "Folders checked:";
     "ids.retired" => "IDs retired by earlier changes (never given to new accounts):";
     "ids.retired_item" => "{id}: {name}, now {new}";
+    "ids.retired_deleted" => "{id}: {name}, deleted";
     "ids.target_retired" => "ID {id} was retired when {name} changed ID: files still under it (snapshots, folders left out then) may belong to {name}.";
+    "ids.target_deleted" => "ID {id} was retired when {name} was deleted: files still under it (snapshots, backups, folders) were {name}'s.";
     "ids.resumes" => "This completes the previous ID change of this account: files of ID {from} become {to}'s, with their setuid and setgid bits kept.";
     "ids.complete_text" => "This account had ID {id} before an earlier change: files that still have it can follow.";
     "ids.complete" => "Complete: take the files from ID {id}";
@@ -3251,6 +3277,7 @@ dict! { BLOB, LENS;
     "wg.fill_day" => "{day}: all hours to {level}";
     "wg.fill_hour" => "{from}–{to} every day to {level}";
     "wg.all_week" => "All week: {level}";
+    "wg.all_day" => "all day";
     "wg.invalid" => "The saved schedule could not be read: it shows as {level} until you save it.";
     "wg.help" => "Pick a level, then click or drag over the hours; a day or an hour heading fills its row or column. Touch: tap an hour to apply the level, hold it a moment and then drag to fill a rectangle, swipe to scroll the page. Keyboard: arrows move, Space applies the level, Shift+Space fills the day, Shift+Enter fills the hour on every day, 1–{n} pick the level, Esc cancels a drag.";
     "wgd.title" => "Weekly schedule grid";
@@ -3332,6 +3359,7 @@ dict! { BLOB, LENS;
     "nt.first" => "First seen";
     "nt.last" => "Last seen";
     "nt.fields" => "Fields";
+    "nt.action_open" => "Open {page}";
     "nt.silence_title" => "Silence these notifications?";
     "nt.silence_text" => "Events with this key are still recorded but not sent, and reminders stop. Critical events are silenced too.";
     "nt.silence_for" => "For";
@@ -3382,6 +3410,7 @@ dict! { BLOB, LENS;
     "nt.kind.ui" => "Web interface";
     "nt.kind.device" => "Mobile device";
     "nt.device_summary" => "Push to the paired phone";
+    "nt.kind.device_help" => "Made by the rynas app on a paired phone: events reach it as push messages. It is removed with the phone in Security › Mobile devices.";
     "nt.kind.ui_help" => "Events are always listed in the notification center: as a rule target this means no external delivery.";
     "nt.sec.starttls" => "STARTTLS (port 587)";
     "nt.sec.tls" => "TLS (port 465)";
@@ -3502,6 +3531,9 @@ dict! { BLOB, LENS;
     "sch.live.ended" => "The run ended";
     "sch.live.idle" => "Nothing is running";
     "sch.live.failed" => "The output cannot be read: {why}";
+    "sch.live.failed.state_unreadable" => "The state of the task could not be read.";
+    "sch.live.failed.journal_unavailable" => "The system journal could not be opened.";
+    "sch.live.failed.journal_stopped" => "The system journal stopped sending the output.";
     "sch.live.waiting" => "Waiting for output…";
     "sch.live.cr_note" => "A line that rewrites itself (rsync -P, curl) shows its last state when it ends.";
     "sch.live.dropped" => "Earlier lines are not shown here: the history keeps the end of the output.";
@@ -3959,6 +3991,7 @@ dict! { BLOB, LENS;
     "sch.v.days" => "The days must be a number.";
     "sch.v.delay" => "The delay must be a number of seconds.";
     "sch.v.calendar" => "The schedule is not valid.";
+    "sch.v.checking" => "The schedule has not been checked yet.";
     "snap.title" => "Snapshots";
     "snap.subtitle" => "Point-in-time copies of shared folders, file restore and rollback";
     "snap.tab.snapshots" => "Snapshots";
@@ -3967,6 +4000,7 @@ dict! { BLOB, LENS;
     "snap.create_job" => "Create snapshot job";
     "snap.all_jobs" => "All jobs";
     "snap.refresh" => "Refresh";
+    "snap.refresh_failed" => "Couldn't refresh the snapshot list: it may be out of date.";
     "snap.none" => "No snapshots";
     "snap.none_text" => "Snapshots appear here once a job has run. Jobs are applied with the pending changes.";
     "snap.col.snapshot" => "Snapshot";
@@ -4034,6 +4068,7 @@ dict! { BLOB, LENS;
     "snap.del.latest" => "The newest snapshot of a job is kept: it is the base of the next one";
     "snap.del.writable" => "Not a read-only snapshot: left alone";
     "snap.del.not_subvolume" => "Not a subvolume: left alone";
+    "snap.del.replica_base" => "Kept for a replica target: the base of its next transfer, or not sent to it yet";
     "snap.jobs_help" => "Each job snapshots one shared folder or subvolume on its schedule and keeps hourly, daily, weekly, monthly and yearly snapshots. A shared folder with SMB also gets Windows “Previous versions”.";
     "snap.no_jobs" => "No snapshot jobs";
     "snap.no_jobs_text" => "Protect a shared folder against deleted files and ransomware with hourly snapshots.";
@@ -4094,6 +4129,7 @@ dict! { BLOB, LENS;
     "task.replication.promote" => "Promote a replica";
     "nev.replication.failed.title" => "Replication {name} failed";
     "nev.replication.ok.title" => "Replication {name} works again";
+    "nev.replication.removed.title" => "Replication {name} removed";
     "repl.intro" => "A second copy of a job's snapshots on another btrfs volume or another server, with its own retention. Snapshots on the same disks are not a backup.";
     "repl.add" => "Add replica target";
     "repl.none" => "No replica targets";
@@ -4383,16 +4419,16 @@ dict! { BLOB, LENS;
     "net.hn.address" => "New address of this page";
     "net.hn.keeps" => "You opened this page at {addr}: that address keeps working.";
     "net.hn.warn_title" => "Before you rename";
-    "net.hn.w_browser" => "This page moves to the new address: open it there once the name has changed and log in again (a login holds for one address only).";
+    "net.hn.w_browser" => "This page moves to the new address: open it there once the name has changed and sign in again (a session holds for one address only).";
     "net.hn.w_devices" => "Computers, phones and mapped drives that reach the NAS by its old name must use the new one.";
     "net.hn.w_agents" => "PCs with the backup agent trust this NAS' local certificate authority, not its name: they carry on by themselves while one of the NAS' addresses they know still answers (otherwise run rynas-agent set-server <new address> on the PC). Only agents older than 0.8.13 need Pair again, once (backups and settings are kept). PCs that send btrfs snapshots with btrbk and other NAS that back up or replicate here by name need the new name.";
     "net.hn.w_apps" => "Apps installed earlier keep the old name in their settings.";
     "net.hn.auto" => "Updated by themselves: the HTTPS certificate, the local web names (.local), the Windows network name and the notifications.";
     "net.hn.save" => "Rename";
-    "net.hn.done" => "The host name is now {name}. At the new address you log in again.";
-    "net.hn.done_moves" => "The host name is now {name}. The old address no longer works: continue at the new one and log in again.";
+    "net.hn.done" => "The host name is now {name}. At the new address you sign in again.";
+    "net.hn.done_moves" => "The host name is now {name}. The old address no longer works: continue at the new one and sign in again.";
     "net.hn.open" => "Open {url}";
-    "net.hn.lost" => "The page lost contact with the NAS during the rename: the name most likely changed and the NAS now answers at its new address. Open it there and log in again; if it does not answer, open the page at the old address or at the IP address.";
+    "net.hn.lost" => "The page lost contact with the NAS during the rename: the name most likely changed and the NAS now answers at its new address. Open it there and sign in again; if it does not answer, open the page at the old address or at the IP address.";
     "net.mgmt" => "This session comes through";
     "net.mgmt_unknown" => "Unknown (local or proxied connection)";
     "net.gateway" => "Default gateway";
@@ -4513,6 +4549,10 @@ dict! { BLOB, LENS;
     "net.half_duplex" => "half duplex";
     "net.dynamic" => "dynamic";
     "net.configured" => "configured";
+    "net.scope.global" => "global";
+    "net.scope.site" => "site-local";
+    "net.scope.link" => "link-local";
+    "net.scope.host" => "this host only";
     "net.no_address" => "No address";
     "net.read_only" => "Read-only";
     "net.this_connection" => "This connection";
@@ -4547,7 +4587,6 @@ dict! { BLOB, LENS;
     "net.mtu_help_max" => "Empty: the driver default (usually 1500). This port accepts up to {max}.";
     "net.mtu_default" => "default";
     "net.max" => "max";
-    "net.stage" => "Stage change";
     "net.staged" => "Change pending: apply it from the Network page";
     "net.revert" => "Discard the pending change";
     "net.no_changes" => "No changes.";
@@ -4788,7 +4827,6 @@ dict! { BLOB, LENS;
     "sp.sort.size" => "Size";
     "sp.sort.growth" => "Growth";
     "sp.no_sources" => "No snapshots on these volumes.";
-    "sp.kind.share_job" => "Snapshot job";
     "sp.kind.orphan_job" => "Job no longer configured";
     "sp.kind.app_stack" => "App";
     "sp.kind.pc_backup" => "PC backup";
@@ -4850,7 +4888,7 @@ dict! { BLOB, LENS;
     "sp.act.recycle_bins" => "Old items in recycle bins";
     "sp.act.recycle_bins_text" => "Items older than each recycle bin's retention, shares and homes.";
     "sp.act.thumbnails" => "Thumbnails";
-    "sp.act.thumbnails_text" => "The file manager's thumbnail cache (made again when needed).";
+    "sp.act.thumbnails_text" => "The thumbnail cache of Files (made again when needed).";
     "sp.act.catalog_serials" => "Old app catalogs";
     "sp.act.catalog_serials_text" => "Downloaded catalogs older than the current and the previous one.";
     "sp.act.identical_app_snapshots" => "Unchanged app snapshots";
@@ -4860,10 +4898,10 @@ dict! { BLOB, LENS;
     "sp.review_empty" => "Nothing to review.";
     "sp.remove_selected" => "Remove selected";
     "sp.review_ask_title" => "Remove the selected items?";
-    "sp.review_ask.one" => "{n} item is deleted for good.";
-    "sp.review_ask.other" => "{n} items are deleted for good.";
-    "sp.review_ask_volumes.one" => "{n} item is deleted for good. A Docker volume goes with the data an app kept in it.";
-    "sp.review_ask_volumes.other" => "{n} items are deleted for good. Docker volumes go with the data apps kept in them.";
+    "sp.review_ask.one" => "{n} item is permanently deleted.";
+    "sp.review_ask.other" => "{n} items are permanently deleted.";
+    "sp.review_ask_volumes.one" => "{n} item is permanently deleted. A Docker volume goes with the data an app kept in it.";
+    "sp.review_ask_volumes.other" => "{n} items are permanently deleted. Docker volumes go with the data apps kept in them.";
     "sp.removed" => "Removed";
     "sp.rev.rollback_copy" => "Copy kept by a rollback";
     "sp.rev.restore_copy" => "Copy kept by a restore";
@@ -4875,7 +4913,7 @@ dict! { BLOB, LENS;
     "sp.rev.old_kernel" => "Old kernel";
     "sp.rev.unused_image" => "Unused Docker image";
     "sp.rev.unused_volume" => "Unused Docker volume";
-    "sp.volume_data_note" => "Removing a Docker volume deletes the data an app kept in it, for good.";
+    "sp.volume_data_note" => "Removing a Docker volume permanently deletes the data an app kept in it.";
     "sp.guardrails" => "Guardrails";
     "sp.notify_low_free" => "Notify when free space is low";
     "sp.notify_low_free_help" => "Below the low limit, until free space is back above the recovery limit.";
@@ -5547,7 +5585,7 @@ dict! { BLOB, LENS;
     "place.system" => "System";
     "place.system_note" => "The system volume is the folder {path} on the system disk. It shares that disk's space: if it fills up, the system can stop working, and a failure of that disk takes this data with it.";
     "place.not_btrfs" => "The system disk is not btrfs: a plain folder is made, without subvolume, snapshots or NOCOW.";
-    "place.unavailable" => "{name} cannot be used now: {why}";
+    "place.unavailable" => "{name} cannot be used now.";
     "place.unavailable_short" => "not available";
     "place.low_space" => "Little free space on {name}: {free} left.";
     "dk.col.name" => "Name";
@@ -5600,6 +5638,7 @@ dict! { BLOB, LENS;
     "dk.log.ended" => "The container stopped logging";
     "dk.log.paused" => "Paused";
     "dk.log.lost" => "Connection lost";
+    "dk.log.failed" => "The engine could not read the logs";
     "dk.log.download" => "Download";
     "dk.upd.available" => "Update available";
     "dk.upd.never" => "Images never checked";
@@ -5607,6 +5646,7 @@ dict! { BLOB, LENS;
     "dk.upd.stack" => "Newer images in the registry: {images}";
     "dk.upd.title" => "Update {name}";
     "dk.upd.ask" => "Update {name}?";
+    "dk.upd.go" => "Update";
     "dk.upd.text" => "Downloads the newer images and recreates the containers. If the update fails, the stack goes back to the snapshot.";
     "dk.upd.snapshot" => "Take a snapshot first";
     "dk.upd.snapshot_help" => "Needed for the rollback.";
@@ -5626,7 +5666,7 @@ dict! { BLOB, LENS;
     "dk.au.p_calver" => "Same month (2026.11.0 → 2026.11.1)";
     "dk.au.p_notify" => "Never: notify only";
     "dk.au.next" => "Next window: {when}";
-    "dk.au.pending" => "The Docker settings have a pending change of the engine volume: apply or discard it first.";
+    "dk.au.pending" => "The Docker settings have a pending change that restarts the engine (its volume or where the logs go): apply or discard it first.";
     "dk.au.v_hold" => "Update {what}: notification only ({why}).";
     "dk.au.v_off" => "Update {what}: automatic updates are off for this stack.";
     "dk.au.v_auto" => "Update {what}: installed in the next window.";
@@ -5660,6 +5700,7 @@ dict! { BLOB, LENS;
     "dk.s.create" => "Create stack";
     "dk.s.none" => "No stacks";
     "dk.s.none_text" => "Create a stack from a compose file, or install an app.";
+    "dk.s.no_match" => "No stack matches the search.";
     "dk.s.unhealthy_n" => "{n} unhealthy";
     "dk.s.title" => "Stack {name}";
     "dk.s.folder" => "Folder";
@@ -5803,6 +5844,9 @@ dict! { BLOB, LENS;
     "stg.unreachable_why" => "Syncthing is not answering ({error}): its folders and devices cannot be shown.";
     "stg.unreachable_settings" => "Syncthing cannot be reached: the app's settings lack the port or key of its interface ({error}).";
     "stg.unreachable_not_yet" => "Syncthing has not answered yet: its folders and devices show as soon as it does.";
+    "stg.unreachable_refused" => "Syncthing does not accept connections (stopped, or still starting): its folders and devices cannot be shown.";
+    "stg.unreachable_timeout" => "Syncthing did not answer in time: its folders and devices cannot be shown.";
+    "stg.unreachable_key" => "Syncthing refused the API key in the app's settings: its folders and devices cannot be shown.";
     "stg.this_device" => "This NAS as a device";
     "stg.version" => "Syncthing version";
     "stg.stack" => "Stack";
@@ -6193,7 +6237,7 @@ dict! { BLOB, LENS;
     "apps.fe.share_missing" => "The shared folder does not exist";
     "apps.fe.bad_path" => "Not a folder on a mounted volume";
     "apps.fe.bad_port" => "This port cannot be used";
-    "apps.fe.bad_stack" => "Not a valid stack name, or the stack folder exists";
+    "apps.fe.bad_stack" => "Not a valid stack name, or a stack folder or compose project of that name exists";
     "apps.bind.lan" => "LAN";
     "apps.bind.proxy" => "Web access only";
     "apps.inst.none" => "No app installed";
@@ -6225,6 +6269,15 @@ dict! { BLOB, LENS;
     "apps.ph.key_hint" => "To make each user's library, give rynas an API key of an Immich administrator (Account settings, API keys) with the permissions adminUser.read, library.read, library.create and library.update.";
     "apps.ph.key_set" => "rynas has an API key. Enter a new one to replace it.";
     "apps.ph.key_save" => "Save key";
+    "apps.ph.api_error" => "The app did not answer or refused the API key.";
+    "apps.ph.problem" => "Needs attention.";
+    "apps.ph.pick_account" => "Choose an account";
+    "apps.ph.pick_for" => "Account in the app for {user}";
+    "apps.ph.err.unreachable" => "The app does not accept connections: is it running?";
+    "apps.ph.err.timeout" => "The app did not answer in time.";
+    "apps.ph.err.key_refused" => "The app refused the API key.";
+    "apps.ph.err.forbidden" => "The API key is not an administrator's, or lacks a permission.";
+    "apps.ph.err.unexpected" => "The app gave an answer rynas could not use.";
     "apps.in_docker" => "Show in Docker";
     "apps.proxy" => "Move behind the proxy";
     "apps.proxy_title" => "Move the app behind the proxy?";
@@ -7257,6 +7310,12 @@ dict! { BLOB, LENS;
     "pca.maint.ok" => "Maintained {when}";
     "pca.maint.failed" => "Maintenance failed {when}";
     "pca.maint.estimate" => "Needs about {mem} of memory";
+    "pca.maint.postponed.over_budget" => "Prune and check postponed: they need about {need} of memory, over the budget of {budget}";
+    "pca.maint.postponed.budget_busy" => "Prune and check postponed: downloads and browsing kept the memory budget busy for 30 minutes";
+    "pca.maint.postponed.pc_busy" => "Maintenance postponed: a PC of the group was backing up";
+    "pca.maint.postponed.maintenance_running" => "Maintenance postponed: a maintenance of the group was running";
+    "pca.maint.postponed.uploading" => "Maintenance postponed: a PC of the group had uploaded in the last ten minutes";
+    "pca.maint.postponed.pc_about_to_back_up" => "Maintenance postponed: a PC of the group was about to back up";
     "pca.maint.run" => "Maintain now";
     "pca.maint.done" => "Group {group} maintained";
     "pca.kit" => "Recovery kit";
@@ -7265,6 +7324,9 @@ dict! { BLOB, LENS;
     "pca.kit.repo" => "Repository";
     "pca.kit.password" => "Password";
     "pca.kit.print" => "Print";
+    "pca.kitdoc.made" => "Made";
+    "pca.kitdoc.restic" => "With stock restic on any machine that has a copy of the folder:";
+    "pca.kitdoc.folder" => "folder";
     "pca.group_delete" => "Delete the group";
     "pca.group_delete_title" => "Delete group {group}?";
     "pca.group_delete_text" => "The repository and every version in it are deleted from the NAS. This cannot be undone.";
@@ -7365,6 +7427,7 @@ dict! { BLOB, LENS;
     "pca.f.paused" => "Paused";
     "pca.f.interval" => "Every (hours)";
     "pca.f.interval_help" => "1–168.";
+    "pca.f.interval_invalid" => "Enter a number of hours from 1 to 168.";
     "pca.f.delay" => "After start-up (minutes)";
     "pca.f.delay_help" => "A due backup waits this long after the PC starts.";
     "pca.f.delay_calendar_help" => "A due backup waits this long after the PC starts. A time missed while the PC was off is caught up once, this long after it starts.";
@@ -7397,6 +7460,7 @@ dict! { BLOB, LENS;
     "pca.f.alert_help" => "Only when a backup was due while the PC was on and none ran, once the last good version is older than this. A PC that is off is never late. 0: no notifications.";
     "pca.f.critical" => "Much too late after (hours)";
     "pca.f.critical_help" => "Late with no good version for this long: critical. A PC that stays off this long only shows “Not seen for…”.";
+    "pca.f.alert_invalid" => "Enter whole hours from 0 to 8760 for the alerts (0 turns them off).";
     "pca.download" => "Download";
     "pca.zip_folder" => "Download this folder (zip)";
     "pca.zip_selected" => "Download {n} selected (zip)";
@@ -7451,6 +7515,7 @@ dict! { BLOB, LENS;
     "fmt.unit.rpm" => "rpm";
     "fmt.rate" => "{size}/s";
     "fmt.rpm" => "{n} rpm";
+    "fmt.celsius" => "{n} °C";
     "hour_cycle" => "Time format";
     "hour_cycle.auto" => "Automatic";
     "hour_cycle.h23" => "24-hour";
@@ -7680,14 +7745,22 @@ fn default_locale(lang: Lang) -> &'static str {
 }
 
 /// The locale for `lang`: the first of the browser's tags (most preferred first) of the same
-/// language that names a region or script (`en-GB`), else the language's default.
+/// language that names a region or script (`en-GB`), else the language's default. A language
+/// whose code names its own region or script (`zh-CN`, `pt-BR`) takes only a tag that keeps
+/// them (`zh-Hans-CN`): `zh-TW` would write the dates of a Simplified Chinese interface in
+/// Traditional characters, and no code may test for a language to tell the scripts apart.
 fn locale_for(lang: Lang, tags: &[String]) -> String {
+    let own: Vec<&str> = lang.code().split('-').skip(1).collect();
     tags.iter()
         .map(|t| t.trim())
         .find(|t| {
             t.len() <= 35
                 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                && t.split_once('-').is_some_and(|(l, rest)| l.eq_ignore_ascii_case(&primary(lang.code())) && rest.split('-').all(valid_subtag))
+                && t.split_once('-').is_some_and(|(l, rest)| {
+                    l.eq_ignore_ascii_case(&primary(lang.code()))
+                        && rest.split('-').all(valid_subtag)
+                        && own.iter().all(|o| rest.split('-').any(|s| s.eq_ignore_ascii_case(o)))
+                })
         })
         .map(str::to_string)
         .unwrap_or_else(|| default_locale(lang).to_string())
@@ -7808,6 +7881,16 @@ pub fn wall_datetime(s: &str) -> String {
         return format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}");
     }
     date_with(civil_ms(y, mo, d, h, m), &[("timeZone", "UTC"), ("weekday", "short"), ("day", "numeric"), ("month", "short"), ("year", "numeric"), ("hour", "2-digit"), ("minute", "2-digit")])
+}
+
+/// A wall-clock date and time in parts with no zone (the PC's clock in a snapshot name) as
+/// [`datetime`] writes moments, shown as written: no conversion through the browser's zone,
+/// where a time in a clock change gap would move an hour.
+pub fn civil_datetime(y: i64, mo: u32, d: u32, h: u32, mi: u32) -> String {
+    if cfg!(not(target_arch = "wasm32")) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return format!("{y:04}-{mo:02}-{d:02} {:02}:{:02}", h % 24, mi % 60);
+    }
+    date_with(civil_ms(y, mo, d, h % 24, mi % 60), &[("timeZone", "UTC"), ("dateStyle", "medium"), ("timeStyle", "short")])
 }
 
 /// A local date written by the server (`YYYY-MM-DD`), shown as written.
@@ -8076,8 +8159,10 @@ pub fn pct(v: f64) -> String {
     numbers().percent.replacen("{}", &num(v, if v < 10.0 { 1 } else { 0 }), 1)
 }
 
+/// A temperature in whole degrees, "45 °C": the unit and its spacing come from the dictionary
+/// (`fmt.celsius`), the same as the event texts that show `{celsius} °C`.
 pub fn celsius(v: f32) -> String {
-    format!("{}°C", num(v as f64, 0))
+    tf("fmt.celsius", &[("n", &num(v as f64, 0))])
 }
 
 /// Uptime-style duration: "12 d 4 h 7 min" / "12 g 4 h 7 min", "4 h 7 min", "7 min", "42 s".
@@ -8239,6 +8324,12 @@ mod tests {
         assert_eq!(locale_for(Lang::EN, &tags(&["en-x", "en-1", "en-abc", "en-12", "en-GB-"])), "en-US");
         assert_eq!(locale_for(Lang::EN, &tags(&["en-419"])), "en-419");
         assert_eq!(locale_for(Lang::EN, &tags(&["en-Latn-GB"])), "en-Latn-GB");
+        // a code with its own region keeps it: no Traditional dates in a Simplified interface
+        let zh = Lang::from_code("zh-CN").expect("Simplified Chinese in the language table");
+        assert_eq!(locale_for(zh, &tags(&["zh-TW", "zh"])), "zh-CN");
+        assert_eq!(locale_for(zh, &tags(&["zh-Hant-HK"])), "zh-CN");
+        assert_eq!(locale_for(zh, &tags(&["zh-Hans-CN"])), "zh-Hans-CN");
+        assert_eq!(locale_for(zh, &tags(&["zh-cn"])), "zh-cn");
         assert_eq!(HourCycle::from_code("h12"), HourCycle::H12);
         assert_eq!(HourCycle::from_code(""), HourCycle::Auto);
         assert_eq!(HourCycle::from_code(HourCycle::H23.code()), HourCycle::H23);
@@ -8279,6 +8370,8 @@ mod tests {
         assert_eq!(count(1_234_567), "1,234,567");
         assert_eq!(count(1000), "1,000");
         assert_eq!(pct(45.2), "45%");
+        // the same spacing as the event texts ("{celsius} °C")
+        assert_eq!(celsius(45.4), "45 °C");
     }
 
     #[test]
@@ -8428,9 +8521,9 @@ mod tests {
                 || s.ends_with(".log")
                 || s.starts_with("fuse.")
                 || s.contains("example")
-                || matches!(s, "a.b" | "metrics.sample" | "hardware.status" | "task.started" | "task.updated" | "task.finished" | "removable.state" | "docker.stats" | "docker.changed" | "storage.changed" | "config.pending" | "pcbackup.restore_request" | "pcbackup.restore_resolved" | "files.devices")
+                || matches!(s, "a.b" | "metrics.sample" | "hardware.status" | "task.started" | "task.updated" | "task.finished" | "removable.state" | "docker.stats" | "docker.changed" | "storage.changed" | "config.pending" | "pcbackup.restore_request" | "pcbackup.restore_resolved" | "files.devices" | "eth0.10")
                 // task types named to the task store (`tasks::use_task`, `tasks::reports`)
-                || matches!(s, "space.preview" | "space.scan" | "pcbackup.usage" | "crypt.create" | "replication.run" | "updates.status")
+                || matches!(s, "config.apply" | "space.preview" | "space.scan" | "pcbackup.usage" | "crypt.create" | "replication.run" | "updates.status")
         };
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).expect("src dir").flatten() {

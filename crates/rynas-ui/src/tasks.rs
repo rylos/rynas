@@ -61,6 +61,17 @@ fn first_tab_to_tell(id: &str) -> bool {
     true
 }
 
+/// A fresh task list from the server, merged with the one shown: a task the current list
+/// already knows as ended stays ended, even if the answer was built before its end.
+fn keep_finished(mut fresh: Vec<TaskInfo>, current: &[TaskInfo]) -> Vec<TaskInfo> {
+    for t in fresh.iter_mut().filter(|t| !t.status.is_finished()) {
+        if let Some(done) = current.iter().find(|c| c.id == t.id && c.status.is_finished()) {
+            *t = done.clone();
+        }
+    }
+    fresh
+}
+
 thread_local! {
     static TASKS: Cell<Option<Tasks>> = const { Cell::new(None) };
 }
@@ -101,6 +112,7 @@ impl Tasks {
             match api::get::<Vec<TaskInfo>>(&format!("/api/v1/tasks?limit={CAP}")).await {
                 Ok(mut l) => {
                     l.truncate(CAP);
+                    let l = self.list.with_untracked(|cur| keep_finished(l, cur));
                     self.list.set(l);
                     self.loaded.set(true);
                     self.err.set(None);
@@ -157,8 +169,13 @@ impl Tasks {
         );
     }
 
-    /// A `task.*` event (or a fresh `GET /tasks/{id}`): insert or replace by id.
+    /// A `task.*` event (or a fresh `GET /tasks/{id}`): insert or replace by id. The end of
+    /// a task is final: an older snapshot of it still running (a GET answered before its
+    /// `task.finished`, read after it) is dropped, as no later event would correct it.
     pub fn upsert(self, task: TaskInfo) {
+        if !task.status.is_finished() && self.list.with_untracked(|l| l.iter().any(|t| t.id == task.id && t.status.is_finished())) {
+            return;
+        }
         let finished_config = task.status.is_finished() && task.kind.starts_with("config.");
         let finished_docker = task.status.is_finished() && (task.kind.starts_with("docker.") || task.kind.starts_with("apps."));
         let known = finished_docker && self.list.with_untracked(|l| l.iter().any(|t| t.id == task.id && t.status.is_finished()));
@@ -709,6 +726,9 @@ pub fn LogTail(id: String, #[prop(into)] running: Signal<bool>, #[prop(optional)
                                     request_animation_frame(move || p.set_scroll_top(p.scroll_height()));
                                 }
                             }
+                            // the server answers at once and cuts a chunk at its last line end:
+                            // read on without a pause only while a backlog fills the chunks
+                            let backlog = c.next.saturating_sub(offset) >= api::TASK_LOG_CHUNK / 2;
                             offset = c.next;
                             if c.complete {
                                 complete.set(true);
@@ -716,6 +736,9 @@ pub fn LogTail(id: String, #[prop(into)] running: Signal<bool>, #[prop(optional)
                             }
                             if !got {
                                 api::sleep(2000).await;
+                            } else if !backlog {
+                                // a task that writes all the time: a few reads a second
+                                api::sleep(500).await;
                             }
                         }
                         Err(e) => {
@@ -864,5 +887,23 @@ pub fn TaskRun(id: String, on_done: Callback<TaskInfo>) -> impl IntoView {
                 </div>
             })}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: &str, status: TaskStatus) -> TaskInfo {
+        TaskInfo { id: id.into(), kind: "config.apply".into(), status, ..Default::default() }
+    }
+
+    #[test]
+    fn a_stale_list_never_brings_an_ended_task_back() {
+        let current = vec![task("a", TaskStatus::Ok), task("b", TaskStatus::Running)];
+        // built before "a" ended; "b" ended meanwhile, "c" is new
+        let fresh = vec![task("c", TaskStatus::Queued), task("a", TaskStatus::Running), task("b", TaskStatus::Error)];
+        let got: Vec<(String, TaskStatus)> = keep_finished(fresh, &current).into_iter().map(|t| (t.id, t.status)).collect();
+        assert_eq!(got, vec![("c".into(), TaskStatus::Queued), ("a".into(), TaskStatus::Ok), ("b".into(), TaskStatus::Error)]);
     }
 }

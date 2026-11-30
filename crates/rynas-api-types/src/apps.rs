@@ -767,7 +767,7 @@ pub enum FieldErrorKind {
     BadPath,
     /// The port cannot be moved, or 0.
     BadPort,
-    /// Not a valid stack name, or the stack folder exists.
+    /// Not a valid stack name, or a stack folder or a compose project of that name exists.
     BadStack,
 }
 
@@ -1028,9 +1028,36 @@ pub struct PhotosState {
 pub struct PhotosApi {
     /// rynas has an API key for the app.
     pub key: bool,
-    /// The app did not answer or refused the key (English, from rynasd).
+    /// Why the app's API did not answer as it should (the interface says it in its language);
+    /// set together with `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<PhotosApiError>,
+    /// The app did not answer or refused the key: the technical detail (English, from rynasd).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The app's accounts (deleted ones left out), to confirm another account for a user than
+    /// the one rynas proposes, or one for a user it proposes none for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<PhotosAccount>,
+}
+
+/// What went wrong with a photo app's API ([`PhotosApi::error_code`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotosApiError {
+    /// The app does not accept connections (not running, or starting).
+    Unreachable,
+    /// The app did not answer in time.
+    Timeout,
+    /// The app refused the API key (401).
+    KeyRefused,
+    /// The key is not an administrator's, or lacks a permission (403).
+    Forbidden,
+    /// Another status, or an answer rynas could not read.
+    Unexpected,
+    /// A code this version does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One NAS user's `Photos` folder in a photo app.

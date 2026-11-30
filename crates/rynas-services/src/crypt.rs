@@ -200,6 +200,12 @@ pub fn unit_name(path: &str) -> String {
     format!("{UNIT_PREFIX}-{}", escape_path(path))
 }
 
+/// systemd's link for the running service `unit` (no `.service`): there from the start of a
+/// run (activating) to its end (deactivating included), gone once inactive or failed.
+pub fn invocation_link(unit: &str) -> PathBuf {
+    PathBuf::from(format!("/run/systemd/units/invocation:{unit}.service"))
+}
+
 /// A file-name-safe stem for the folder's credential and key files.
 pub fn file_stem(path: &str) -> String {
     let h = Sha256::digest(path.trim_end_matches('/').as_bytes());
@@ -546,8 +552,14 @@ pub trait CryptHost: Send + Sync {
 
     /// [`rynas_api_types::ShareStatus::crypt`] of an encrypted share.
     fn status(&self, path: &str) -> CryptStatus {
+        self.status_with(path, self.state(path))
+    }
+
+    /// [`CryptHost::status`] with the folder's `state` the caller has already read (the
+    /// shares list reads it once per share).
+    fn status_with(&self, path: &str, state: CryptState) -> CryptStatus {
         CryptStatus {
-            state: self.state(path),
+            state,
             auto_unlock: self.auto_unlock(path),
             cipher_dir: cipher_dir(path).unwrap_or_default(),
         }
@@ -615,9 +627,14 @@ impl HostCrypt {
 
     /// The folder's gocryptfs unit is running (activating or deactivating included). It
     /// outlives rynasd's view of the mount when another mount namespace holds a copy.
+    ///
+    /// Read from systemd's `invocation:<unit>` link, which it makes when the unit starts and
+    /// removes when it ends (inactive or failed), not with `systemctl is-active`: a state
+    /// is read several times per share list and validation, each a process, and for a
+    /// transient unit already collected systemd logs "Failed to open /run/systemd/transient/…"
+    /// at every question.
     fn unit_active(&self, path: &str) -> bool {
-        let svc = format!("{}.service", unit_name(path));
-        self.systemctl(&["is-active", "--quiet", &svc]).is_ok_and(|o| o.success())
+        std::fs::symlink_metadata(invocation_link(&unit_name(path))).is_ok()
     }
 
     /// Waits up to `wait` for the unit to end; `true` when it did.
@@ -1491,6 +1508,8 @@ mod tests {
         assert_eq!(cipher_dir("relative/x"), None);
         assert_eq!(unit_name("/vol1/docs"), "rynas-crypt-vol1-docs");
         assert_eq!(unit_name("/srv/rynas/system/my-docs"), "rynas-crypt-srv-rynas-system-my\\x2ddocs");
+        // the running unit's link systemd keeps (read instead of asking systemctl)
+        assert_eq!(invocation_link(&unit_name("/vol1/docs")), Path::new("/run/systemd/units/invocation:rynas-crypt-vol1-docs.service"));
         assert_eq!(escape_path("/a b/.c"), "a\\x20b-.c");
         assert_eq!(escape_path("/.x"), "\\x2ex");
         let s = file_stem("/vol1/docs");

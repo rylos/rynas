@@ -3,7 +3,8 @@
 //! [`rynas_api_types::ui_prefs`]), so it follows the account across browsers; merged on load
 //! with the default of this release ([`ui_prefs::merge`]): entries of a later release show up
 //! in their default place. Entries the system hides (Docker while it is not installed,
-//! [`nav_shown`]) stay hidden whatever the layout says.
+//! [`nav_shown`]) stay hidden whatever the layout says. The browser remembers the last layout
+//! of the user (localStorage, forgotten at sign-out) to draw it at once on the next load.
 //!
 //! Edited in place, like the dashboard's Customize mode: "Customize sidebar" turns the entries
 //! into rows with a drag handle (pointer drag, or the arrow keys on the focused handle), a
@@ -446,6 +447,40 @@ pub fn nav_layout() -> NavLayout {
     expect_context::<NavLayout>()
 }
 
+/// Where this browser keeps the last layout read or saved: `<user>\n<SidebarPrefs JSON>`.
+/// The next load draws it at once instead of the default, until the NAS answers.
+const LOCAL_KEY: &str = "rynas.nav_layout";
+
+fn signed_in_user() -> Option<String> {
+    crate::auth::auth().session.with_untracked(|s| s.as_ref().map(|s| s.user.username.clone()))
+}
+
+/// The layout this browser remembers for `user`, if any.
+fn local_layout(user: &str) -> Option<SidebarPrefs> {
+    decode_local(&crate::prefs::storage_get(LOCAL_KEY)?, user)
+}
+
+fn decode_local(stored: &str, user: &str) -> Option<SidebarPrefs> {
+    let (who, json) = stored.split_once('\n')?;
+    if who != user {
+        return None;
+    }
+    serde_json::from_str(json).ok()
+}
+
+/// Remembers `layout` as the signed-in user's (read from the NAS or saved to it).
+fn remember_local(layout: Option<&SidebarLayout>) {
+    let Some(user) = signed_in_user() else { return };
+    if let Ok(json) = serde_json::to_string(&SidebarPrefs { layout: layout.cloned() }) {
+        crate::prefs::storage_set(LOCAL_KEY, &format!("{user}\n{json}"));
+    }
+}
+
+/// Signed out: this browser forgets the layout.
+pub fn forget_local() {
+    crate::prefs::storage_set(LOCAL_KEY, "");
+}
+
 /// Entries on screen while editing: shown by the system and not hidden.
 fn vis_of(b: &Board) -> impl Fn(&str) -> bool + '_ {
     move |id: &str| shown(id) && !b.is_hidden(id)
@@ -515,10 +550,15 @@ impl NavLayout {
 
     /// The user's layout from the NAS (after sign-in); merged with this release's default.
     /// A failed read is tried again (2 s, then up to every 60 s) while the same session lasts:
-    /// until then the sidebar shows the default and cannot be edited.
+    /// until then the sidebar shows the layout this browser remembers for the user (or the
+    /// default) and cannot be edited.
     pub fn load(self) {
         self.epoch.update_value(|e| *e += 1);
         let epoch = self.epoch.get_value();
+        // drawn at once, so that the sidebar does not jump when the answer comes
+        if let Some(p) = signed_in_user().and_then(|u| local_layout(&u)) {
+            self.board.set(Board::new(ui_prefs::merge(p.layout.as_ref())));
+        }
         leptos::task::spawn_local(async move {
             let mut wait = 2_000u32;
             loop {
@@ -529,7 +569,11 @@ impl NavLayout {
                 }
                 match r {
                     Ok(p) => {
-                        self.board.set(Board::new(ui_prefs::merge(p.layout.as_ref())));
+                        remember_local(p.layout.as_ref());
+                        let board = Board::new(ui_prefs::merge(p.layout.as_ref()));
+                        if self.board.with_untracked(|b| b.layout != board.layout) {
+                            self.board.set(board);
+                        }
                         self.loaded.set(true);
                         return;
                     }
@@ -643,6 +687,9 @@ impl NavLayout {
             }
             if self.epoch.try_get_value() != Some(epoch) {
                 return;
+            }
+            if r.is_ok() {
+                remember_local(Some(&layout));
             }
             if let Err(e) = r {
                 // kept pending (unless a newer change is): Done or the next change tries again
@@ -955,13 +1002,22 @@ fn entry_row(nav: NavLayout, id: String, current: Memo<Option<String>>) -> AnyVi
     .into_any()
 }
 
+/// The address a pin keeps for the page at `path` with the router's `search` (its raw query,
+/// given without the `?`; one with it is taken as is).
+fn page_address(path: &str, search: &str) -> String {
+    match search.strip_prefix('?').unwrap_or(search) {
+        "" => path.to_string(),
+        q => format!("{path}?{q}"),
+    }
+}
+
 /// The bottom of the sidebar while editing: hint, hidden entries, Pin this page, Reset, Done.
 #[component]
 pub fn EditBar() -> impl IntoView {
     let nav = nav_layout();
     let location = use_location();
     let hidden = Memo::new(move |_| nav.board.with(|b| b.layout.hidden.iter().filter(|h| shown(h)).cloned().collect::<Vec<_>>()));
-    let here = move || format!("{}{}", location.pathname.get(), location.search.get().strip_prefix('?').map(|q| format!("?{q}")).unwrap_or_default());
+    let here = move || page_address(&location.pathname.get(), &location.search.get());
     let pinned = move || nav.board.with(|b| b.pinned(&here()));
     let full = move || nav.board.with(|b| b.layout.pins.len() >= MAX_PINS);
     let pin_title = move || {
@@ -1060,8 +1116,7 @@ pub fn PinDialog() -> impl IntoView {
                 let (path0, label0, icon0) = match &existing {
                     Some(p) => (p.path.clone(), p.label.clone(), p.icon.clone()),
                     None => {
-                        let search = location.search.get_untracked();
-                        let path = format!("{}{}", location.pathname.get_untracked(), if search.is_empty() || search.starts_with('?') { search } else { format!("?{search}") });
+                        let path = page_address(&location.pathname.get_untracked(), &location.search.get_untracked());
                         let icon = nav.board.with_untracked(|b| default_icon(&b.layout, &path)).to_string();
                         (path.clone(), page_title(&path), icon)
                     }
@@ -1210,6 +1265,23 @@ mod tests {
 
     fn flat(b: &Board) -> Vec<Vec<&str>> {
         b.layout.groups.iter().map(|g| g.iter().map(String::as_str).collect()).collect()
+    }
+
+    #[test]
+    fn a_page_address_keeps_its_query() {
+        // the router gives the query without its `?`
+        assert_eq!(page_address("/docker", "stack=web"), "/docker?stack=web");
+        assert_eq!(page_address("/docker", "?stack=web"), "/docker?stack=web");
+        assert_eq!(page_address("/system/scheduler", ""), "/system/scheduler");
+    }
+
+    #[test]
+    fn the_remembered_layout_is_only_its_users() {
+        let l = SidebarLayout::default_layout();
+        let stored = format!("alice\n{}", serde_json::to_string(&SidebarPrefs { layout: Some(l.clone()) }).unwrap());
+        assert_eq!(decode_local(&stored, "alice").and_then(|p| p.layout), Some(l));
+        assert!(decode_local(&stored, "bob").is_none());
+        assert!(decode_local("alice\nnot json", "alice").is_none());
     }
 
     #[test]

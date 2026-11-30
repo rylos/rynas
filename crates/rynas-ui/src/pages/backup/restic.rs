@@ -195,8 +195,9 @@ fn job_row(
     let st = v.status.clone();
     let warnings = st.last_warnings.clone();
     let last = match (&v.last_run, &st.last_error) {
-        // rynasd stopped in the middle of a run and put the system back at its next start
-        (_, Some(err)) if err.starts_with("interrupted") => {
+        // rynasd stopped in the middle of a run and put the system back at its next start (the
+        // flag says so; the server's English sentence is only the tooltip)
+        (_, Some(err)) if st.interrupted => {
             let when = st.last_end_ms.map(i18n::short_when).unwrap_or_default();
             view! { <div class="cell-main">{ui::status(Tone::Warn, t("bk.interrupted").to_string())}<span class="cell-sub bk-wrap" title=err.clone()>{tf("bk.interrupted_text", &[("when", &when)])}</span></div> }.into_any()
         }

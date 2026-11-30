@@ -510,10 +510,14 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                         let n = r.get_all_snapshots().map_err(err)?.len() as u32;
                         (TestOutcome::Opens, Some(n))
                     }
-                    Err(e) => {
+                    // only a password that opens no key is "give its password": a keys/ folder
+                    // that cannot be listed, a dropped connection or a refused read is a failed
+                    // test with its own text
+                    Err(e) if e.is_incorrect_password() => {
                         log(format!("open: {e}"));
                         (TestOutcome::Locked, None)
                     }
+                    Err(e) => return Err(err(e)),
                 },
             };
             let host_key = private

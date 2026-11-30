@@ -926,12 +926,6 @@ fn audit(who: &str, action: &str, pid: u32, name: &str, dry: bool) {
     tracing::info!(target: "rynas::audit", "process {action} {pid} ({name}) by {who}{dry}");
 }
 
-/// Arms the one-shot timer that drops an idle sample, when one is held. Each sample arms it
-/// by itself, so at the daemon's start (no sample yet) this does nothing: no periodic timer.
-pub fn spawn_trim(p: Arc<Processes>) {
-    p.arm_trim();
-}
-
 fn too_slow() -> Error {
     Error::new(StatusCode::GATEWAY_TIMEOUT, error_codes::TIMEOUT, "reading /proc took too long".into())
 }

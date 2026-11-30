@@ -19,9 +19,22 @@ After=time-set.target
 # The boot mounts of the users' Photos folders first (D-PHOTOS): rynasd then only mounts
 # what that unit could not (ordering only: it never fails, and rynasd starts without it).
 After=rynas-photos-mounts.service
+# Stopped before Avahi and the bus at a shutdown (ordering only: neither is required): its local
+# names go with its bus connection, instead of a warning that Avahi left the bus at every
+# shutdown and reboot.
+After=avahi-daemon.service dbus.service
 
 [Service]
-Type=simple
+# rynasd says READY=1 once its socket is served, then pings the watchdog every 60 s from its
+# event loop (crates/rynasd/src/main.rs SdNotify): one runtime thread serves everything, so a
+# bug that blocks it (a deadlock) would leave the NAS without its daemon until someone
+# restarted it. Without pings for 120 s systemd aborts it (SIGABRT, a core dump) and
+# Restart=on-failure starts it again. The start may take a while on a slow NAS (configuration,
+# notification and scheduler databases): more room than the default 90 s.
+Type=notify
+NotifyAccess=main
+WatchdogSec=120s
+TimeoutStartSec=5min
 ExecStart=/usr/libexec/rynas/rynasd --socket /run/rynas/rynasd.sock --state-dir /var/lib/rynas
 Restart=on-failure
 RestartSec=2s

@@ -20,9 +20,11 @@ pub struct Answer {
 
 impl<T: Transport> Session<T> {
     /// Asks the device what it is and opens session 1 (one left open by an earlier user of
-    /// the device is closed first).
+    /// the device is closed first). What an earlier broker left unread (it ended in the middle
+    /// of a transaction: a restart of rynasd) is drained first.
     pub fn open(t: T) -> io::Result<Self> {
         let mut s = Self { t, tid: 0, info: DeviceInfo::default() };
+        s.t.drain();
         let info = s.transact_at(0, op::GET_DEVICE_INFO, &[], None)?;
         s.info = DeviceInfo::parse(&info.data)?;
         match s.transact_at(0, op::OPEN_SESSION, &[1], None) {
@@ -44,7 +46,14 @@ impl<T: Transport> Session<T> {
 
     pub fn transact(&mut self, code: u16, params: &[u32], out: Option<&[u8]>) -> io::Result<Answer> {
         self.tid = self.tid.wrapping_add(1).max(1);
-        self.transact_at(self.tid, code, params, out)
+        let r = self.transact_at(self.tid, code, params, out);
+        if let Err(e) = &r
+            && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::InvalidData)
+        {
+            // what is left of this transaction would be read as the answer to the next one
+            self.t.drain();
+        }
+        r
     }
 
     fn transact_at(&mut self, tid: u32, code: u16, params: &[u32], out: Option<&[u8]>) -> io::Result<Answer> {
@@ -55,11 +64,12 @@ impl<T: Transport> Session<T> {
             self.t.send(&c)?;
         }
         let mut data = Vec::new();
-        // answers of an earlier transaction (one that timed out) are passed over
+        // answers of an earlier transaction (one that timed out) are passed over, and while
+        // the session opens (transaction 0) those of an earlier broker's session
         for _ in 0..16 {
             let c = self.t.recv()?;
             if c.transaction != tid && !(c.kind == ptp::TYPE_RESPONSE && c.transaction == 0 && tid == 0) {
-                if c.transaction < tid {
+                if c.transaction < tid || tid == 0 {
                     continue;
                 }
                 return Err(ptp::malformed("answer to a transaction not sent"));
@@ -97,14 +107,16 @@ impl<T: Transport> Session<T> {
         ObjectInfo::parse(&self.transact(op::GET_OBJECT_INFO, &[handle], None)?.data)
     }
 
-    /// The real size, also over 4 GiB.
-    pub fn object_size(&mut self, handle: u32, info: &ObjectInfo) -> u64 {
+    /// The real size, also over 4 GiB; `None` when the object's info says only "4 GiB or
+    /// more" (0xFFFFFFFF) and the device cannot tell the rest (a PTP-only device, a camera,
+    /// has no object properties): read up to 4 GiB, such a file would be cut short.
+    pub fn object_size(&mut self, handle: u32, info: &ObjectInfo) -> Option<u64> {
         if info.size32 != u32::MAX {
-            return u64::from(info.size32);
+            return Some(u64::from(info.size32));
         }
         match self.object_prop(handle, prop::OBJECT_SIZE, 0x0008) {
-            Ok(Value::Int(n)) => n,
-            _ => u64::from(u32::MAX),
+            Ok(Value::Int(n)) => Some(n),
+            _ => None,
         }
     }
 

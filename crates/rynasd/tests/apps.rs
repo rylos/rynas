@@ -1077,7 +1077,7 @@ async fn user_photos_are_chosen_by_an_administrator() {
     assert_eq!(s, StatusCode::CONFLICT, "no key yet");
     let (s, b) = call(&e, "GET", "/v1/apps/installed/immich/photos", None).await;
     let st: PhotosState = json_of(s, &b);
-    assert_eq!(st.api, Some(PhotosApi { key: false, error: None }));
+    assert_eq!(st.api, Some(PhotosApi { key: false, ..Default::default() }));
     // uninstall with the data: the staging folder and the choices go
     let (s, b) = call(&e, "POST", "/v1/apps/installed/pigallery2/uninstall", Some(json!({"delete_data": true, "confirm": "pigallery2"}))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));

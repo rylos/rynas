@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use axum::routing::{any, get, post};
 use axum::{Json, Router, middleware};
 
-use rynas_api_types::{HardwareStatus, MetricsSample, StorageOverview, SystemInfo, error_codes};
+use rynas_api_types::{HardwareStatus, StorageOverview, SystemInfo, error_codes};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::app::AppState;
@@ -101,15 +102,25 @@ async fn system(State(st): State<AppState>) -> ApiResult<SystemInfo> {
     ))
 }
 
-async fn history(
-    State(st): State<AppState>,
-    RawQuery(q): RawQuery,
-) -> ApiResult<Vec<MetricsSample>> {
+/// The `Vec<MetricsSample>` of the window as JSON. Up to an hour of samples is unpacked,
+/// averaged and serialized (hundreds of KB) on the blocking pool: the runtime has a single
+/// thread, and every other request and event stream would wait meanwhile.
+async fn history(State(st): State<AppState>, RawQuery(q): RawQuery) -> Result<Response, Error> {
     let minutes = parse_minutes(q.as_deref()).map_err(Error::bad_request)?;
-    Ok(Json(st.store.history(
-        std::time::Duration::from_secs(u64::from(minutes) * 60),
-        MAX_POINTS,
-    )))
+    let store = st.store.clone();
+    let json = blocking(move || {
+        serde_json::to_vec(&store.history(
+            std::time::Duration::from_secs(u64::from(minutes) * 60),
+            MAX_POINTS,
+        ))
+    })
+    .await?
+    .map_err(|e| Error::internal(format!("metrics history: {e}")))?;
+    Ok((
+        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        json,
+    )
+        .into_response())
 }
 
 async fn hardware(State(st): State<AppState>) -> ApiResult<HardwareStatus> {
@@ -155,7 +166,12 @@ async fn storage_overview(State(st): State<AppState>) -> ApiResult<StorageOvervi
         .iter()
         .zip(sizes)
         .zip(removable)
-        .map(|((m, p), r)| overview::filesystem(m, p.sizes, r))
+        .map(|((m, p), r)| {
+            // a hung mount says so: its sizes are the last known ones, not current
+            let mut f = overview::filesystem(m, p.sizes, r);
+            f.unresponsive = p.unresponsive;
+            f
+        })
         .collect();
     Ok(Json(StorageOverview {
         disks,

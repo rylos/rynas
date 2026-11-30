@@ -151,6 +151,9 @@ async fn serve(listener: TcpListener, app: Router, mut stop: oneshot::Receiver<(
                 }
             },
         };
+        // as on the HTTPS port: without it Nagle holds a response body's write until the
+        // reverse proxy's delayed ACK, about 40 ms on every static file and streamed body
+        let _ = tcp.set_nodelay(true);
         let addrs = ConnAddrs {
             remote: crate::tls::canonical(remote),
             local: tcp.local_addr().ok().map(crate::tls::canonical),

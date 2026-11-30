@@ -403,7 +403,7 @@ async fn user_put(
                 })
             {
                 return Err(conflict(
-                    SELF_LOCKOUT,
+                    error_codes::SELF_LOCKOUT,
                     format!("this change to your own account would lock you out of rynas ({field})"),
                 )
                 .field(field));
@@ -452,10 +452,6 @@ async fn user_put(
     ))
 }
 
-/// 409: a change to the signed-in user's own account that would lock them out of rynas
-/// (disabled, expired, no longer an administrator); the interface translates the code.
-const SELF_LOCKOUT: &str = "self_lockout";
-
 /// The field of `u`, the signed-in user's own account as it would be saved, that would keep
 /// them out of rynas: disabled, expired by `today` (days since the epoch, as the shadow file
 /// counts them: an account stops working on its expiry day), or out of the admin group while
@@ -501,6 +497,10 @@ async fn user_delete(
     let staged = blocking(&s, move |s| {
         homes::check_no_waiting_move(s, &name)?;
         stage_users(s, &owner, |doc| {
+            let uid = doc.users.iter().find(|u| u.name == name).map(|u| u.uid);
+            if let Some(uid) = uid {
+                retire_deleted(doc, rynas_api_types::IdKind::User, uid, &name);
+            }
             let before = doc.users.len();
             doc.users.retain(|u| u.name != name);
             if doc.users.len() == before {
@@ -517,6 +517,23 @@ async fn user_delete(
     })
     .await?;
     Ok(Json(StagedChanges { staged }))
+}
+
+/// Keeps the id of an account this change deletes from going to the next new account: its
+/// files (and the ACL entries default ACLs copied below the share roots) still carry it, so
+/// a new account given it would own them. Listed with `new_id` 0 (deleted) unless the id is
+/// already retired; a discarded change takes the entry away with the deletion.
+fn retire_deleted(doc: &mut UsersConfig, kind: rynas_api_types::IdKind, id: u32, name: &str) {
+    if id == 0 || doc.retired_ids.iter().any(|r| r.kind == kind && r.id == id) {
+        return;
+    }
+    doc.retired_ids.push(rynas_api_types::RetiredId {
+        kind,
+        id,
+        name: name.to_string(),
+        new_id: 0,
+        date: rynas_services::validate::days_to_date(rynas_services::validate::today_days()),
+    });
 }
 
 /// Removes a deleted user or group from the permission matrices (staged with it).
@@ -766,6 +783,10 @@ async fn group_delete(
     let (s, owner) = (svc(&st)?, user(&h)?);
     let staged = blocking(&s, move |s| {
         stage_users(s, &owner, |doc| {
+            let gid = doc.groups.iter().find(|g| g.name == name).map(|g| g.gid);
+            if let Some(gid) = gid {
+                retire_deleted(doc, rynas_api_types::IdKind::Group, gid, &name);
+            }
             let before = doc.groups.len();
             doc.groups.retain(|g| g.name != name);
             if doc.groups.len() == before {
@@ -1000,8 +1021,11 @@ fn share_views_of(s: &Services, owner: &str, want: impl Fn(&Share) -> bool) -> R
     let snaps: SnapshotsConfig = docs::<SnapshotsConfig>(&s.ops.config, owner, SNAPSHOTS_KEY).map(|d| d.0).unwrap_or_default();
     let pc_folders = s.ops.pc_backup.get().map(|pc| pc.snapshot_folders()).unwrap_or_default();
     let view = |sh: &Share, pending| {
+        // the folder and, for an encrypted share, its lock state are read once for the
+        // warnings and the status
         let info = host.probe(&sh.path);
-        let mut items = s.shares.warning_items(&eff, sh);
+        let crypt = sh.encrypted.then(|| s.shares.crypt().state(&sh.path));
+        let mut items = s.shares.warning_items_with(&eff, sh, &info, crypt);
         // snapshots of a folder without copy-on-write: they work, rewrites cost space
         let path = sh.path.trim_end_matches('/');
         if info.nocow == Some(true) && snaps.jobs.iter().any(|j| j.subvolume.trim_end_matches('/') == path) {
@@ -1025,7 +1049,7 @@ fn share_views_of(s: &Services, owner: &str, want: impl Fn(&Share) -> bool) -> R
                 nocow: info.nocow,
                 warnings: items.iter().map(rynas_services::shares::warning_text).collect(),
                 warning_items: items,
-                crypt: sh.encrypted.then(|| s.shares.crypt().status(&sh.path)),
+                crypt: crypt.map(|state| s.shares.crypt().status_with(&sh.path, state)),
             },
         }
     };
@@ -1690,19 +1714,18 @@ async fn folders_list(
                 v.dedup();
                 v
             };
+            // a volume whose disk sleeps is not read, for the quick list either: its last
+            // listing answers (read once when none is known)
             let asleep = |m: &str| s.shares.asleep(m);
-            let measure = folders::Measure {
-                now_ms: rynas_tasks::now_ms(),
-                asleep: &asleep,
-            };
-            Ok(folders::unshared(
+            Ok(folders::unshared_folders(
                 s.shares.host().as_ref(),
                 &s.shares.volumes(),
                 &paths,
                 &removed,
                 &of,
                 s.shares.sizes(),
-                q.sizes.then_some(&measure),
+                &asleep,
+                q.sizes.then(rynas_tasks::now_ms),
             ))
         })
         .await?,
@@ -2060,6 +2083,25 @@ mod tests {
         let plain = LocalUser { admin: false, ..me.clone() };
         assert_eq!(self_lockout(&plain, today, || false), Some("admin"));
         assert_eq!(self_lockout(&plain, today, || true), None, "an administrator through another group");
+    }
+
+    /// A deleted account's id is retired once (new_id 0), so the next new account does not
+    /// get it; an id retired already (an earlier id change) stays as it was.
+    #[test]
+    fn a_deleted_account_retires_its_id() {
+        use rynas_api_types::IdKind;
+        let mut doc = UsersConfig::default();
+        retire_deleted(&mut doc, IdKind::User, 1005, "bob");
+        retire_deleted(&mut doc, IdKind::User, 1005, "bob");
+        retire_deleted(&mut doc, IdKind::Group, 1005, "team");
+        retire_deleted(&mut doc, IdKind::User, 0, "new");
+        assert_eq!(doc.retired_ids.len(), 2);
+        let r = &doc.retired_ids[0];
+        assert_eq!((r.kind, r.id, r.name.as_str(), r.new_id), (IdKind::User, 1005, "bob", 0));
+        assert_eq!(r.date.len(), 10, "{}", r.date);
+        doc.retired_ids[1].new_id = 1100;
+        retire_deleted(&mut doc, IdKind::Group, 1005, "team");
+        assert_eq!(doc.retired_ids[1].new_id, 1100);
     }
 
     fn inspect(name: &str, source: &str, propagation: &str, pid: u64) -> Value {

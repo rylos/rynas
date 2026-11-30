@@ -719,9 +719,34 @@ pub struct PcMaintenance {
     /// Blobs in the index when it was last counted.
     #[serde(default)]
     pub blobs: u64,
-    /// Why the last scheduled maintenance did not run (over the memory budget, PC busy).
+    /// Why the last scheduled maintenance did not run (over the memory budget, PC busy), in
+    /// English: for older clients and the reasons `postponed_code` leaves as `other`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postponed: Option<String>,
+    /// The same reason as a code, which the interface says in its language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postponed_code: Option<PcMaintPostponed>,
+}
+
+/// Why a scheduled maintenance of a group did not run ([`PcMaintenance::postponed_code`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "code")]
+pub enum PcMaintPostponed {
+    /// Prune and check need about `need_bytes` of memory, over the budget.
+    OverBudget { need_bytes: u64, budget_bytes: u64 },
+    /// Downloads and browsing kept the memory budget busy for 30 minutes.
+    BudgetBusy,
+    /// A PC of the group is backing up.
+    PcBusy,
+    /// A maintenance of the group is running.
+    MaintenanceRunning,
+    /// A PC of the group uploaded in the last ten minutes.
+    Uploading,
+    /// A PC of the group is about to back up (a late maintenance gives way).
+    PcAboutToBackUp,
+    /// Another reason (`postponed` says it), or one this version does not know.
+    #[serde(other)]
+    Other,
 }
 
 /// A command waiting for the agent's next poll.

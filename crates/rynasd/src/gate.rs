@@ -69,8 +69,12 @@ use crate::protection::Protection;
 
 /// How long a start rynasd asked for waits for its gate.
 const REQUEST_TTL: Duration = Duration::from_secs(120);
-/// Period of the watch loop.
+/// Period of the watch loop while something moves ([`Gate::busy`]).
 const WATCH: Duration = Duration::from_secs(5);
+/// Its longest sleep with nothing to follow: a configuration applied (a task added, changed
+/// or deleted) or a spooled record waits at most this long; the rest wakes it ([`Gate::poke`])
+/// or is a deadline of the last tick ([`Gate::next_wait`]).
+const WATCH_IDLE: Duration = Duration::from_secs(300);
 
 struct Lease {
     invocation_id: String,
@@ -194,6 +198,7 @@ pub fn hold_disk_test(p: &Protection, task: &ScheduledTask, disk: &str) {
         disk.to_string(),
         DiskTest { task: task.id.clone(), name: task.name.clone(), disk: disk.to_string(), until_ms, checked: Instant::now() },
     );
+    p.gate.poke();
     p.invalidate();
 }
 
@@ -272,6 +277,11 @@ pub struct Gate {
     /// in the queue) is taken: each `rynasctl gate` is answered on a blocking thread of its
     /// own, and two starts checked at once would each miss the other's claims and both run.
     decide: Mutex<()>,
+    /// Wakes the watch loop before its deadline ([`Gate::poke`]).
+    wake: tokio::sync::Notify,
+    /// The earliest deadline the last tick saw (ms since the epoch): an interval task due, a
+    /// retry due, a held-back task's pause ending; 0 until a tick got that far.
+    next_due_ms: std::sync::atomic::AtomicU64,
 }
 
 /// The watch loop's last start of an interval task: when, the last run's end it saw then, how
@@ -306,7 +316,40 @@ impl Gate {
             known: Mutex::new(None),
             interval_started: Mutex::new(HashMap::new()),
             decide: Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
+            next_due_ms: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Something the watch loop follows changed (a start let through or queued, a run's end,
+    /// a request, a pause): it ticks now instead of at its deadline. Kept when it is not
+    /// waiting (the tick after the running one sees it).
+    pub fn poke(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Something the watch loop follows every [`WATCH`]: a lease (its run's end, the overlap
+    /// policy `replace`, a lost unit), a start waiting or kept on disk, a scrub that gave way,
+    /// a drive's long test, a start rynasd asked for that has not come yet.
+    fn busy(&self) -> bool {
+        !self.leases.lock().unwrap().is_empty()
+            || !self.waiting.lock().unwrap().is_empty()
+            || !self.parked.lock().unwrap().is_empty()
+            || !self.yields.lock().unwrap().is_empty()
+            || !self.disk_tests.lock().unwrap().is_empty()
+            || self.requested.lock().unwrap().values().any(|q| q.at.elapsed() < REQUEST_TTL)
+    }
+
+    /// How long the watch loop sleeps after a tick: [`WATCH`] while [`Gate::busy`], else until
+    /// the earliest deadline the tick saw, between [`WATCH`] and [`WATCH_IDLE`]. A NAS at rest
+    /// (no run, no queue, no retry, intervals hours away) ticks every five minutes, not every
+    /// five seconds.
+    pub fn next_wait(&self, now: u64) -> Duration {
+        if self.busy() {
+            return WATCH;
+        }
+        let due = self.next_due_ms.load(std::sync::atomic::Ordering::Relaxed);
+        Duration::from_millis(due.saturating_sub(now)).clamp(WATCH, WATCH_IDLE)
     }
 
     /// The pauses in force (ended ones dropped, and the file rewritten then).
@@ -327,6 +370,8 @@ impl Gate {
         next.expire(now_ms());
         save_pause(&self.state, &next).map_err(Error::internal)?;
         *p = next.clone();
+        // its end is a deadline of the next tick, a resume lets due intervals start
+        self.poke();
         Ok(next)
     }
 
@@ -359,6 +404,7 @@ impl Gate {
             id.to_string(),
             Request { trigger, attempt, at: Instant::now(), at_ms: now_ms(), skip_queue },
         );
+        self.poke();
     }
 
     /// Takes the request of `id` (used once, whoever started the unit).
@@ -427,6 +473,10 @@ impl Gate {
             );
             changed
         };
+        // a new waiter (its next questions, every 5 s, are no news)
+        if changed {
+            self.poke();
+        }
         // kept on disk once per start (and when what it waits for changes kind)
         let want = Parked {
             invocation_id: invocation_id.to_string(),
@@ -555,6 +605,7 @@ impl Gate {
             return Err(e);
         }
         *m = next;
+        self.poke();
         Ok(())
     }
 
@@ -643,6 +694,7 @@ impl Gate {
             .lock()
             .unwrap()
             .insert(id.to_string(), Lease::new(id, invocation_id, holder, kind));
+        self.poke();
     }
 
     /// Drops the leases whose unit no longer runs (its end report never came: rynasctl and
@@ -758,6 +810,8 @@ impl Gate {
         if let Some(t) = lease.and_then(|mut x| x.tracker.take()) {
             let _ = t.send(result.to_string());
         }
+        // a retry armed by this end, a waiter whose turn it is
+        self.poke();
     }
 
     /// An earlier start of `id` still runs in rynasd (its rynasd task).
@@ -1311,7 +1365,11 @@ pub fn after_run(p: &Protection, task: &ScheduledTask, run: &NewRun) -> bool {
             );
             let armed = ArmedRetry { retry, after_ms: run.end_ms, started_ms: None };
             match p.history.set_retry(&task.id, &armed) {
-                Ok(()) => false,
+                Ok(()) => {
+                    // its due time is a deadline of the watch loop's next tick
+                    p.gate.poke();
+                    false
+                }
                 Err(e) => {
                     tracing::warn!("scheduler: retry of {}: {e}", task.id);
                     true
@@ -1353,15 +1411,36 @@ pub fn drop_retry(p: &Protection, id: &str, why: &str) {
 }
 
 /// The watch loop: due retries, the overlap policy `replace`, pauses that end by themselves.
+/// Every [`WATCH`] while something moves, else at the next deadline (at most [`WATCH_IDLE`])
+/// or when [`Gate::poke`] says something changed.
 pub async fn watch(p: Arc<Protection>) {
     let _ = started_ms();
     let _ = RUNNING.set(p.gate.clone());
     Gate::rebuild(&p).await;
+    let mut wait = WATCH;
     loop {
-        tokio::time::sleep(WATCH).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = p.gate.wake.notified() => {}
+        }
         let p2 = p.clone();
-        let _ = tokio::task::spawn_blocking(move || tick(&p2)).await;
+        // (the wait looks at the gate's locks: off the runtime thread too)
+        wait = tokio::task::spawn_blocking(move || {
+            tick(&p2);
+            p2.gate.next_wait(now_ms())
+        })
+        .await
+        .unwrap_or(WATCH);
     }
+}
+
+/// When the pauses that hold `id` back at `now` end (`None`: one lasts until resumed).
+fn pause_end(pause: &SchedulerPause, id: &str, now: u64) -> Option<u64> {
+    [pause.all.as_ref(), pause.tasks.get(id)]
+        .into_iter()
+        .flatten()
+        .filter(|x| x.active(now))
+        .try_fold(0u64, |end, x| x.until_ms.map(|u| end.max(u)))
 }
 
 /// Tasks gone from the applied configuration since the last tick (deleted): their pause and
@@ -1403,19 +1482,36 @@ fn boot_ms(now: u64) -> u64 {
 /// boot or rynasd's start has. Not while paused, a retry chain waits, or a start rynasd asked
 /// for is on its way. Their timer's own starts go through the gate, which skips those that
 /// are not due; this is what starts them at the right time after such a skip. Also keeps the
-/// Docker page's next check.
+/// Docker page's next check, and lowers `soonest` to when the loop has something to do for
+/// one of them next.
 fn due_intervals<'a>(
     p: &Protection,
     applied: &'a [ScheduledTask],
     retries: &[(String, ArmedRetry)],
     pause: &SchedulerPause,
     now: u64,
+    soonest: &mut u64,
 ) -> Vec<&'a ScheduledTask> {
     let mut out = Vec::new();
     for t in applied.iter().filter(|t| matches!(t.trigger, TaskTrigger::Interval { .. })) {
-        // a history that cannot be read: nothing is started (no extra runs)
-        let Ok(last) = interval_last(p, t) else { continue };
+        // a history that cannot be read: nothing is started (no extra runs), looked at again
+        let Ok(last) = interval_last(p, t) else {
+            *soonest = (*soonest).min(now.saturating_add(WATCH_IDLE.as_millis() as u64));
+            continue;
+        };
         let due = interval_due(p, t, last, now);
+        if t.enabled {
+            // its due time; due but held back: the end of its pause (none while paused until
+            // resumed), else a minute (a retry chain, a start on its way, a start just made)
+            let next = if due > now {
+                due
+            } else if pause.blocks(&t.id, now).is_some() {
+                pause_end(pause, &t.id, now).unwrap_or(u64::MAX)
+            } else {
+                now.saturating_add(60_000)
+            };
+            *soonest = (*soonest).min(next);
+        }
         // the Docker page shows the next check: the same time the loop starts it at
         if matches!(t.action, TaskAction::DockerImageCheck)
             && let Some(d) = p.ops.docker.get()
@@ -1692,10 +1788,10 @@ pub fn shutting_down(p: &Protection) -> bool {
 
 /// The detail of a start recorded as [`SkipReason::Interrupted`] that rynas started again
 /// (rows written before these tokens carry an English sentence ending in ": started again").
-pub const INTERRUPTED_AGAIN: &str = "started_again";
+pub const INTERRUPTED_AGAIN: &str = rynas_api_types::scheduler::INTERRUPTED_AGAIN;
 /// The detail of a start recorded as [`SkipReason::Interrupted`] that was not started again
 /// (too late for it).
-pub const INTERRUPTED_NOT_AGAIN: &str = "not_started_again";
+pub const INTERRUPTED_NOT_AGAIN: &str = rynas_api_types::scheduler::INTERRUPTED_NOT_AGAIN;
 
 /// The waiting starts kept on disk: one from an earlier boot was stopped by the restart (its
 /// timer has moved on and `Persistent=` will not catch it up): recorded as interrupted, and
@@ -1754,6 +1850,9 @@ fn parked_tick(p: &Protection, applied: &[ScheduledTask], now: u64) {
 
 /// One turn of the watch loop (public for the tests).
 pub fn tick(p: &Protection) {
+    // no deadline known until this tick has looked at the retries and the intervals: a tick
+    // that ends before (the configuration unreadable) comes back after [`WATCH`]
+    p.gate.next_due_ms.store(0, std::sync::atomic::Ordering::Relaxed);
     import_spool(p);
     let now = now_ms();
     let applied: Vec<ScheduledTask> = match p.ops.config.applied(rynas_scheduler::SCHEDULER_KEY) {
@@ -1786,7 +1885,11 @@ pub fn tick(p: &Protection) {
         })
         .collect();
     let pause = p.gate.pause();
-    let due = due_intervals(p, &applied, &retries, &pause, now);
+    // the watch loop's next deadline: a retry due (a started one is followed at once: its
+    // start may be lost), an interval due
+    let mut soonest = retries.iter().map(|(_, a)| if a.started_ms.is_some() { now } else { a.retry.due_ms }).min().unwrap_or(u64::MAX);
+    let due = due_intervals(p, &applied, &retries, &pause, now, &mut soonest);
+    p.gate.next_due_ms.store(soonest, std::sync::atomic::Ordering::Relaxed);
     // a retry that is neither due nor started waits whatever runs: no systemd question for it
     // (a chain armed for hours never asks every turn of the loop)
     let retry_due = retries.iter().any(|(_, a)| a.started_ms.is_some() || a.retry.due_ms <= now);
@@ -1944,6 +2047,39 @@ mod tests {
         assert!(load_parked(dir.path()).is_empty());
         // the end of a start that never waited: not one of them, and no shutdown question
         assert!(!g.ended_waiting("scrub-a", "inv3", || panic!("asked for a start that never waited")));
+    }
+
+    /// At rest the watch loop sleeps until its next deadline (at most [`WATCH_IDLE`]); a lease,
+    /// a waiting start or a fresh request brings back the five-second turns; the end of a
+    /// pause that holds a task back is a deadline, one until resumed is none.
+    #[test]
+    fn the_watch_loop_rests() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = Gate::new(dir.path().to_path_buf());
+        let now = 1_000_000u64;
+        assert_eq!(g.next_wait(now), WATCH, "no tick yet: soon");
+        g.next_due_ms.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(g.next_wait(now), WATCH_IDLE, "nothing due");
+        g.next_due_ms.store(now + 90_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(g.next_wait(now), Duration::from_secs(90));
+        g.next_due_ms.store(now + 1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(g.next_wait(now), WATCH, "never closer than a turn");
+        g.next_due_ms.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        g.request("scrub-a", RunTrigger::Manual, 0);
+        assert_eq!(g.next_wait(now), WATCH, "a start rynasd asked for");
+        assert!(g.take_request("scrub-a").is_some());
+        assert_eq!(g.next_wait(now), WATCH_IDLE);
+        let me = Waiter { task: "scrub-a".into(), claims: Vec::new(), priority: 30, since_ms: 1000 };
+        g.wait("scrub-a", "inv1", me, None, None, RunTrigger::Timer, 0, 9000);
+        assert_eq!(g.next_wait(now), WATCH, "a start in the queue");
+        let info = |until_ms| PauseInfo { since_ms: 0, until_ms, reason: String::new(), by: String::new() };
+        let mut pause = SchedulerPause::default();
+        pause.tasks.insert("a".into(), info(Some(now + 5_000)));
+        assert_eq!(pause_end(&pause, "a", now), Some(now + 5_000));
+        pause.all = Some(info(Some(now + 9_000)));
+        assert_eq!(pause_end(&pause, "a", now), Some(now + 9_000), "the later end");
+        pause.all = Some(info(None));
+        assert_eq!(pause_end(&pause, "a", now), None, "until resumed");
     }
 
     /// The first due time of a never-run interval task is kept: a restart of rynasd (another

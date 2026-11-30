@@ -225,9 +225,12 @@ then it sleeps only until the next batch is due (no periodic timer).
 Admin only, under `/api/v1/apps/installed/{stack}/photos` (409 for an app without
 `[user_photos]`):
 - `GET` → `PhotosState { users: [{user, folder, included, mounted, problem?, library?,
-  account?, proposed?}], api?: {key, error?}, allow_list? }` (`library`: `linked`, `missing`,
-  `unconfirmed`, `no-account`, `other-owner`; `allow_list` is PiGallery2's per-user value,
-  `/{user}/*`). A user kept unmounted by the last sync (another account's library on the
+  account?, proposed?}], api?: {key, error_code?, error?, accounts}, allow_list? }` (`library`: `linked`, `missing`,
+  `unconfirmed`, `no-account`, `other-owner`; `error_code`: `unreachable`, `timeout`,
+  `key_refused`, `forbidden`, `unexpected`, which the page translates, `error` its English
+  detail; `accounts`: the app's accounts without the deleted ones, so the page can confirm
+  another account than the proposed one, or one for a user without a proposal; `allow_list`
+  is PiGallery2's per-user value, `/{user}/*`). A user kept unmounted by the last sync (another account's library on the
   path) is `library: other-owner` even while the app does not answer; `problem` is no longer
   filled (the page translates the state, never rynasd's English).
 - `POST …/users/{user}` `{include, account?}` → task `apps.photos-sync` (400 for a user who is

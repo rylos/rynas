@@ -43,10 +43,20 @@ pub fn is_shown(name: &str, f: &IfaceFacts) -> bool {
         || matches!(f.devtype, Some("vlan" | "bond" | "bridge"))
 }
 
-/// Caches [`is_shown`] per interface (sysfs probes once a minute, not every second).
+/// A NIC of its own (hardware or paravirtual): not a bond, bridge or VLAN, whose bytes its
+/// members or its parent carry again (`NetRate::physical`, what a total of the traffic sums).
+pub fn is_physical(f: &IfaceFacts) -> bool {
+    f.has_device
+        && !f.is_bond
+        && !f.is_bridge
+        && !matches!(f.devtype, Some("vlan" | "bond" | "bridge"))
+}
+
+/// Caches [`is_shown`] and [`is_physical`] per interface (sysfs probes once a minute, not
+/// every second).
 pub struct NetClassifier {
     root: PathBuf,
-    cache: HashMap<String, bool>,
+    cache: HashMap<String, Option<bool>>,
     since: Instant,
 }
 
@@ -59,7 +69,8 @@ impl NetClassifier {
         }
     }
 
-    pub fn shown(&mut self, name: &str, now: Instant) -> bool {
+    /// `None` for an interface the dashboard does not show, else whether it is physical.
+    pub fn classify(&mut self, name: &str, now: Instant) -> Option<bool> {
         if now.duration_since(self.since) > Duration::from_secs(60) {
             self.cache.clear();
             self.since = now;
@@ -76,7 +87,7 @@ impl NetClassifier {
             is_bond: dir.join("bonding").is_dir(),
             is_bridge: dir.join("bridge").is_dir(),
         };
-        let v = is_shown(name, &facts);
+        let v = is_shown(name, &facts).then(|| is_physical(&facts));
         self.cache.insert(name.to_string(), v);
         v
     }
@@ -127,5 +138,14 @@ mod tests {
         assert!(!is_shown("br-0123456789ab", &bridge));
         assert!(!is_shown("tailscale0", &virt));
         assert!(!is_shown("wg0", &wg));
+        // a total of the traffic counts the NICs, not the bond, bridge or VLAN over them
+        assert!(is_physical(&phys));
+        assert!(!is_physical(&bridge));
+        assert!(!is_physical(&vlan));
+        assert!(!is_physical(&IfaceFacts {
+            has_device: true,
+            is_bond: true,
+            ..Default::default()
+        }));
     }
 }

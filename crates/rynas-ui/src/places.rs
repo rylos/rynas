@@ -38,8 +38,7 @@ pub fn option_text(p: &VolumePlace) -> String {
 pub fn note(p: Option<&VolumePlace>, btrfs_note: bool) -> Option<AnyView> {
     let p = p?;
     if let Some(why) = p.unavailable.as_deref() {
-        let text = tf("place.unavailable", &[("name", &name(&p.label)), ("why", why)]);
-        return Some(ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(text)));
+        return Some(unavailable_note(&p.label, why));
     }
     let low = p.low_space.then(|| {
         let free = i18n::bytes(p.avail_bytes.unwrap_or(0));
@@ -55,16 +54,19 @@ pub fn note(p: Option<&VolumePlace>, btrfs_note: bool) -> Option<AnyView> {
     Some(view! { {ui::note(Tone::Info, icons::INFO, ui::text(text))}{low} }.into_any())
 }
 
+/// The warning for a place that cannot be used now: a translated sentence, with rynasd's
+/// reason (English prose) as the technical detail under it.
+fn unavailable_note(label: &str, why: &str) -> AnyView {
+    let text = tf("place.unavailable", &[("name", &name(label))]);
+    ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {ui::text(text)}{ui::tech_detail(why.to_string())} }.into_any())
+}
+
 /// Why the places that cannot be used now are not offered (their reason from rynasd), one
 /// warning each; nothing when all can be used.
 pub fn unavailable_notes(places: &[VolumePlace]) -> Option<AnyView> {
     let v: Vec<AnyView> = places
         .iter()
-        .filter_map(|p| {
-            let why = p.unavailable.as_deref()?;
-            let text = tf("place.unavailable", &[("name", &name(&p.label)), ("why", why)]);
-            Some(ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(text)))
-        })
+        .filter_map(|p| Some(unavailable_note(&p.label, p.unavailable.as_deref()?)))
         .collect();
     (!v.is_empty()).then(|| v.into_any())
 }
@@ -81,7 +83,9 @@ pub fn picker(label: &'static str, places: Vec<VolumePlace>, on: Callback<Volume
             <div class="segmented wrap" role="radiogroup" aria-labelledby=id>
                 {places.into_iter().map(|p| {
                     let (p1, p2) = (p.clone(), p.clone());
-                    let (off, why, text) = (p.unavailable.is_some(), p.unavailable.clone(), name(&p.label));
+                    // the reason itself is in the note below, as a technical detail
+                    let (off, text) = (p.unavailable.is_some(), name(&p.label));
+                    let why = off.then(|| t("place.unavailable_short"));
                     view! {
                         <button
                             type="button"

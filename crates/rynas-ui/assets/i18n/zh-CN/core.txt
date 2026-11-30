@@ -79,6 +79,10 @@ nev.hw.thermal_ok.title	{label} 已降温（{celsius} °C）
 nev.storage.disk_warning.title	硬盘 {disk_label} 需要检查
 nev.storage.disk_failing.title	硬盘 {disk_label} 发生故障
 nev.storage.disk_ok.title	硬盘 {disk_label} 已恢复正常
+nev.storage.disk_gone.title	硬盘 {disk_label} 已不在系统中
+nev.storage.raid_gone.title	RAID 阵列 {array} 已不在系统中
+nev.storage.volume_gone.title	存储卷 {volume} 已不在系统中
+nev.storage.btrfs_device_gone.title	存储卷 {volume} 的设备 {devid} 已不在系统中
 nev.storage.raid_degraded.title	RAID 阵列 {array} 已降级
 nev.storage.raid_degraded.body.degraded.other	{array}（{level}）正在降级运行。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。阵列成员：{member_roles}。
 nev.storage.raid_degraded.body_2.degraded.other	{array}（{level}）正在降级运行。共 {raid_disks} 个成员设备，其中 {degraded} 个缺失。当前状态为「{state_codes}」。
@@ -236,7 +240,23 @@ nev.files.job_failed.kind.delete	删除失败
 nev.files.job_failed.kind.compress	压缩失败
 nev.files.job_failed.kind.extract	解压失败
 nev.files.job_failed.kind.sync	同步失败
-nev.files.job_failed.body	{error}
+nev.files.job_failed.body	{error_path} · {error_code}
+nev.files.job_failed.body_2	{error_code}
+nev.files.job_failed.body_3	{error}
+nev.files.job_failed.error_code.permission_denied	没有权限执行此操作
+nev.files.job_failed.error_code.not_found	找不到项目，可能已被移动或删除
+nev.files.job_failed.error_code.already_exists	已存在同名项目
+nev.files.job_failed.error_code.conflict	文件已被修改
+nev.files.job_failed.error_code.busy	服务繁忙，请稍后重试
+nev.files.job_failed.error_code.insufficient_storage	存储卷空间不足
+nev.files.job_failed.error_code.read_only	只读
+nev.files.job_failed.error_code.outside_share	此链接指向共享文件夹之外，无法访问目标
+nev.files.job_failed.error_code.password_required	打开压缩包需要密码
+nev.files.job_failed.error_code.tool_missing	NAS 缺少此操作所需的程序
+nev.files.job_failed.error_code.remote_unreachable	无法连接远程服务器
+nev.files.job_failed.error_code.remote_auth_failed	远程服务器拒绝登录
+nev.files.job_failed.error_code.host_key_changed	远程服务器的主机密钥已更改
+nev.files.job_failed.error_code.device_locked	设备未显示文件：请解锁设备并选择“文件传输”
 nev.power.shutdown_skipped.title	已跳过计划关机「{rule}」
 nev.power.shutdown_skipped.body	NAS 保持开机，原因为 {reasons}。
 nev.power.shutdown.title	正在执行计划关机「{rule}」
@@ -798,6 +818,7 @@ d.read	读取
 d.write	写入
 d.busy	磁盘繁忙度
 v.free	可用
+v.unresponsive	无响应
 v.none	暂无存储卷
 v.none_text	未检测到已挂载的文件系统。
 v.network	{n} 个网络挂载
@@ -1817,6 +1838,7 @@ err.invalid_value	输入值无效。
 err.nothing_pending	没有待应用的更改。
 err.apply_group_split	本次更改包含删除操作，必须与其他待应用的更改一起提交。请在「待应用的更改」中检查后应用。
 err.conflict	数据已被其他操作更改，请刷新页面后重试。
+err.self_lockout	对您自己账户的此项更改将使您无法登录 rynas。
 err.busy	另一个操作正在进行，请稍后重试。
 err.task_finished	任务已经完成。
 err.already_exists	已存在同名项目。
@@ -1833,6 +1855,7 @@ err.outside_share	此链接指向共享文件夹之外，无法访问目标。
 err.password_required	打开压缩包需要密码。
 err.tool_missing	NAS 缺少执行此操作所需的程序。
 err.remote_unreachable	无法连接到远程服务器。
+err.device_locked	设备未显示文件：请解锁设备并选择“文件传输”。
 err.remote_auth_failed	远程服务器拒绝登录。
 err.not_available	该系统没有这个功能。
 err.docker_not_installed	Docker没有安装。
@@ -1913,6 +1936,7 @@ users.shell_sftp	仅允许 SFTP
 users.shell_shell	允许 SSH 终端
 users.disabled	禁用账号
 users.disabled_help	用户将无法登录或访问共享文件夹，现有数据会保留。
+users.own_account_help	不能用于您自己的账户：这会使您无法登录 rynas。
 users.expires	到期日期
 users.expires_help	账号将从此日期起停用。留空表示永久有效。
 users.set_password	设置密码
@@ -1973,7 +1997,7 @@ homes.batch_total	共 {n} 个主目录，占用 {size}。目标位置可用 {fre
 homes.batch_no_space	{n} 个主目录共占用 {size}，目标位置仅剩 {free}。请减少本次迁移的目录数量或释放空间。
 homes.batch_partial	部分主目录的大小尚未统计完毕。系统会在复制前重新统计所有主目录，空间不足时将停止迁移。
 homes.finish	确认迁移
-homes.finish_title	确认「{name}」的主目录迁移？
+homes.finish_title	删除「{name}」的旧主目录？
 homes.finish_text	旧主目录 {path} 将被永久删除。
 homes.finish_btn	删除旧主目录
 homes.finished	已删除「{name}」的旧主目录
@@ -2046,7 +2070,9 @@ ids.other_fs	已跳过的其他文件系统
 ids.walked	已检查的文件夹
 ids.retired	因以往更改而停用的 ID（不会分配给新账号）
 ids.retired_item	{id} 原属 {name}，现用 ID 为 {new}
+ids.retired_deleted	{id} 原属 {name}，已删除
 ids.target_retired	ID {id} 在「{name}」更改 ID 时已停用。仍使用此 ID 的文件可能属于「{name}」，例如快照中的文件或上次未选中的文件夹。
+ids.target_deleted	ID {id} 在删除「{name}」时已停用。仍使用此 ID 的文件（快照、备份、文件夹）原属于「{name}」。
 ids.resumes	此操作将补做该账号上一次的 ID 更改。归 ID {from} 所有的文件将改归 ID {to}，并保留 setuid 和 setgid 位。
 ids.complete_text	该账号在上一次更改前使用 ID {id}。可以将仍归此 ID 所有的文件一并转移。
 ids.complete	补做 ID {id} 的文件所有权转移
@@ -2592,6 +2618,7 @@ wg.cell	{day} {from}–{to}，{level}
 wg.fill_day	将{day}的所有时段设为「{level}」
 wg.fill_hour	将每天的 {from}–{to} 设为「{level}」
 wg.all_week	整周：{level}
+wg.all_day	全天
 wg.invalid	无法读取已保存的日程。重新保存前，整周暂按「{level}」显示。
 wg.help	先选择级别，再单击或拖过时段格子。点击星期或时段标题可设置整行或整列。触屏上，轻点可设置单个时段，稍加按住后拖动可设置矩形区域，滑动可滚动页面。使用键盘时，按方向键移动，按空格键设置当前时段，按 Shift+空格键设置当天所有时段，按 Shift+Enter 设置每天的同一时段，按数字键 1–{n} 选择级别，按 Esc 取消拖动。
 wgd.title	每周调度网格
@@ -2673,6 +2700,7 @@ nt.key_required	请输入事件键。
 nt.first	首次出现
 nt.last	最近出现
 nt.fields	字段
+nt.action_open	打开{page}
 nt.silence_title	静默匹配的通知？
 nt.silence_text	匹配此事件键的事件仍会记录，通知和重复提醒会停止。严重事件也会静默。
 nt.silence_for	静默时长
@@ -2722,6 +2750,7 @@ nt.kind.gotify	Gotify
 nt.kind.webhook	Webhook
 nt.kind.ui	网页通知中心
 nt.kind.device	移动设备
+nt.kind.device_help	由已配对手机上的 rynas 应用创建：事件以推送通知发送到该手机。在“安全 › 移动设备”中删除手机时一并删除。
 nt.device_summary	向已配对的手机发送推送通知
 nt.kind.ui_help	事件始终显示在通知中心。选择此投递目标表示仅在网页中显示通知。
 nt.sec.starttls	STARTTLS（端口 587）
@@ -2843,6 +2872,9 @@ sch.live.following	实时跟踪中
 sch.live.ended	运行结束
 sch.live.idle	当前无任务运行
 sch.live.failed	无法读取输出（{why}）
+sch.live.failed.state_unreadable	无法读取任务的状态。
+sch.live.failed.journal_unavailable	无法打开系统日志。
+sch.live.failed.journal_stopped	系统日志已停止发送输出。
 sch.live.waiting	正在等待输出…
 sch.live.cr_note	对于会覆盖同一行的进度输出（例如 rsync -P 或 curl），此处显示该行的最终状态。
 sch.live.dropped	较早的行已滚出视图。运行记录保留输出的末尾部分。
@@ -3296,6 +3328,7 @@ sch.v.disk	请输入磁盘设备名，例如 sda 或 nvme0n1。
 sch.v.days	天数必须是数字。
 sch.v.delay	延迟必须使用以秒为单位的数字。
 sch.v.calendar	计划无效。
+sch.v.checking	计划尚未检查完毕。
 snap.title	快照
 snap.subtitle	为共享文件夹创建快照、恢复文件或回滚整个共享文件夹
 snap.tab.snapshots	快照
@@ -3304,6 +3337,7 @@ snap.tab.system	系统还原点
 snap.create_job	创建快照任务
 snap.all_jobs	所有任务
 snap.refresh	刷新
+snap.refresh_failed	无法刷新快照列表：列表可能已过时。
 snap.none	暂无快照
 snap.none_text	首次运行快照任务后，此处会显示快照。请先应用待生效更改以启用任务。
 snap.col.snapshot	快照
@@ -3371,6 +3405,7 @@ snap.deleted	已删除快照 {id}
 snap.del.latest	保留任务的最新快照，作为下一次快照的基础
 snap.del.writable	跳过可写快照
 snap.del.not_subvolume	跳过非子卷条目
+snap.del.replica_base	为复制目标保留：它是下一次传输的基础，或尚未发送到该目标
 snap.jobs_help	每个任务按计划为一个共享文件夹或子卷创建快照，按小时、天、周、月或年保留。启用了 SMB 的共享也可使用 Windows 的「以前的版本」。
 snap.no_jobs	暂无快照任务
 snap.no_jobs_text	使用每小时快照保护共享文件夹，应对误删和勒索软件。
@@ -3430,6 +3465,7 @@ task.replication.restore	从快照副本恢复
 task.replication.promote	创建可写副本
 nev.replication.failed.title	快照复制任务「{name}」失败
 nev.replication.ok.title	快照复制任务「{name}」已恢复正常
+nev.replication.removed.title	快照复制任务「{name}」已移除
 repl.intro	将任务创建的快照复制到另一个 Btrfs 存储卷或另一台服务器，目标端可设置独立的保留策略。原磁盘损坏时，仅保存在原磁盘上的快照也会丢失。
 repl.add	添加复制目标
 repl.none	暂无复制目标
@@ -3845,6 +3881,10 @@ net.st_unknown	未知
 net.half_duplex	半双工
 net.dynamic	动态
 net.configured	已配置
+net.scope.global	全局
+net.scope.site	站点本地
+net.scope.link	链路本地
+net.scope.host	仅本机
 net.no_address	无地址
 net.read_only	只读
 net.this_connection	当前连接
@@ -3879,7 +3919,6 @@ net.mtu_help	留空时使用驱动默认值，通常为 1500。
 net.mtu_help_max	留空时使用驱动默认值，通常为 1500。此接口允许的最大值为 {max}。
 net.mtu_default	默认
 net.max	最大值
-net.stage	保存待应用更改
 net.staged	已保存待应用更改，请在「网络」页面应用。
 net.revert	丢弃待应用更改
 net.no_changes	暂无更改。
@@ -4118,7 +4157,6 @@ sp.sort	排序依据
 sp.sort.size	大小
 sp.sort.growth	增长量
 sp.no_sources	这些存储卷上没有快照。
-sp.kind.share_job	快照任务
 sp.kind.orphan_job	已移除配置的任务
 sp.kind.app_stack	应用
 sp.kind.pc_backup	电脑备份
@@ -4853,7 +4891,7 @@ dk.vol_free	可用 {free}
 place.system	系统
 place.system_note	系统存储卷是系统磁盘上的文件夹 {path},它分享了该磁盘的空间：如果它填满了，系统可以停止工作，而该磁盘的失败会带去这个数据。
 place.not_btrfs	系统磁盘不是btrfs:制作一个平版文件夹，没有子卷，快照或NOCOW.
-place.unavailable	{name} 现在不能使用：{why}
+place.unavailable	{name} 现在不能使用。
 place.unavailable_short	不详
 place.low_space	{name}上的小空闲地：{free}左。
 dk.col.name	名称
@@ -4906,6 +4944,7 @@ dk.log.following	实时
 dk.log.ended	容器已停止输出日志
 dk.log.paused	已暂停
 dk.log.lost	连接已丢失
+dk.log.failed	引擎无法读取日志
 dk.log.download	下载
 dk.upd.available	有可用更新
 dk.upd.never	镜像从未检查
@@ -4913,6 +4952,7 @@ dk.upd.checked	检查于 {when}
 dk.upd.stack	镜像仓库有更新：{images}
 dk.upd.title	更新 {name}
 dk.upd.ask	更新「{name}」？
+dk.upd.go	更新
 dk.upd.text	下载更新的镜像并重新创建容器。如果更新失败，堆栈会回到快照上。
 dk.upd.snapshot	更新前创建快照
 dk.upd.snapshot_help	创建快照后，可在需要时回滚。
@@ -4932,7 +4972,7 @@ dk.au.p_minor	微量释放(1.4-1.5;0.x:补丁)
 dk.au.p_calver	同一月份（2026.11.0 → 2026.11.1）
 dk.au.p_notify	从未：仅通知
 dk.au.next	下个窗口：{when}
-dk.au.pending	Docker 设置有引擎存储卷的待决更改：先应用或丢弃。
+dk.au.pending	Docker 设置有一项会重启引擎的待决更改（其存储卷或日志的去向）：请先应用或丢弃。
 dk.au.v_hold	更新{what}:仅发出通知({why}.
 dk.au.v_off	更新 {what}:此堆自动更新被关闭。
 dk.au.v_auto	更新 {what}:安装于下个窗口。
@@ -4966,6 +5006,7 @@ dk.s.search	搜索堆栈
 dk.s.create	创建堆栈
 dk.s.none	无堆栈
 dk.s.none_text	通过 Compose 文件创建应用栈，或直接安装应用。
+dk.s.no_match	没有与搜索匹配的堆栈。
 dk.s.unhealthy_n	{n} 不健康
 dk.s.title	堆叠 {name}
 dk.s.folder	文件夹
@@ -5105,6 +5146,9 @@ stg.unreachable_text	Syncthing 未响应，无法显示文件夹和设备。
 stg.unreachable_why	Syncthing 未响应（{error}），无法显示文件夹和设备。
 stg.unreachable_settings	无法连接 Syncthing：应用的设置缺少其界面的端口或密钥（{error}）。
 stg.unreachable_not_yet	Syncthing 尚未响应：一旦响应，就会显示其文件夹和设备。
+stg.unreachable_refused	Syncthing 不接受连接（已停止或仍在启动）：无法显示其文件夹和设备。
+stg.unreachable_timeout	Syncthing 未能及时响应：无法显示其文件夹和设备。
+stg.unreachable_key	Syncthing 拒绝了应用设置中的 API 密钥：无法显示其文件夹和设备。
 stg.this_device	本 NAS 的设备信息
 stg.version	Syncthing 版本
 stg.stack	应用栈
@@ -5488,7 +5532,7 @@ apps.fe.unsafe_value	包含换行符、单引号或 NUL 字符，或以反斜线
 apps.fe.share_missing	共享文件夹不存在
 apps.fe.bad_path	请选择已挂载存储卷中的文件夹
 apps.fe.bad_port	无法使用此端口
-apps.fe.bad_stack	应用栈名称无效，或同名目录已存在
+apps.fe.bad_stack	应用栈名称无效，或同名的应用栈目录或 compose 项目已存在
 apps.bind.lan	局域网
 apps.bind.proxy	仅通过网页访问代理
 apps.inst.none	暂无已安装的应用
@@ -6524,6 +6568,12 @@ pca.maint.never	尚未运行维护
 pca.maint.ok	{when} 维护完成
 pca.maint.failed	{when} 维护失败
 pca.maint.estimate	预计需要 {mem} 内存
+pca.maint.postponed.over_budget	清理和检查已推迟：大约需要 {need} 内存，超出 {budget} 的限额
+pca.maint.postponed.budget_busy	清理和检查已推迟：下载和浏览占用内存限额已达 30 分钟
+pca.maint.postponed.pc_busy	维护已推迟：该组有一台电脑正在备份
+pca.maint.postponed.maintenance_running	维护已推迟：该组的维护正在进行
+pca.maint.postponed.uploading	维护已推迟：该组有一台电脑在最近十分钟内上传了数据
+pca.maint.postponed.pc_about_to_back_up	维护已推迟：该组有一台电脑即将开始备份
 pca.maint.run	立即维护
 pca.maint.done	备份组「{group}」维护完成
 pca.kit	恢复资料
@@ -6532,6 +6582,9 @@ pca.kit_text	生成新的恢复资料会替换原资料，原密码将失效。
 pca.kit.repo	存储库
 pca.kit.password	密码
 pca.kit.print	打印
+pca.kitdoc.made	创建时间
+pca.kitdoc.restic	在任何存有该文件夹副本的计算机上，使用标准 restic：
+pca.kitdoc.folder	文件夹
 pca.group_delete	删除备份组
 pca.group_delete_title	删除备份组「{group}」？
 pca.group_delete_text	将从 NAS 中删除此存储库及其中的所有版本。此操作无法撤销。
@@ -6632,6 +6685,7 @@ pca.f.scheduled	按计划
 pca.f.paused	已暂停
 pca.f.interval	运行间隔（小时）
 pca.f.interval_help	1–168.
+pca.f.interval_invalid	请输入 1 到 168 之间的小时数。
 pca.f.delay	开机后延迟（分钟）
 pca.f.delay_help	电脑开机后，已到期的备份会等待这段时间再运行。
 pca.f.delay_calendar_help	电脑开机后，已到期的备份会等待这段时间再运行。关机期间错过的计划会在延迟结束后补做一次。
@@ -6664,6 +6718,7 @@ pca.f.alert	备份逾期警告阈值（小时）
 pca.f.alert_help	到了计划备份时间，电脑处于开机状态但备份未运行，且距上次成功备份已超过设定时长，系统会发出警告。关机时错过的备份不计为逾期。填 0 可关闭通知。
 pca.f.critical	严重逾期阈值（小时）
 pca.f.critical_help	备份持续逾期且超过此时间未成功时，标为严重逾期。一直离线的电脑只显示未联系时长。
+pca.f.alert_invalid	提醒时间请输入 0 到 8760 之间的整数小时（0 表示关闭）。
 pca.download	下载
 pca.zip_folder	下载此文件夹（ZIP）
 pca.zip_selected	下载选中的 {n} 项（ZIP）
@@ -6712,6 +6767,7 @@ fmt.unit.tbps	Tbit/s
 fmt.unit.rpm	rpm
 fmt.rate	{size}/s
 fmt.rpm	{n} rpm
+fmt.celsius	{n} °C
 hour_cycle	时间格式
 hour_cycle.auto	自动
 hour_cycle.h23	24小时
@@ -6883,6 +6939,15 @@ apps.ph.allow	在设置允许的文件夹列表之前，图库的每个账户都
 apps.ph.key_hint	要为每个用户创建图库，请向 rynas 提供一个 Immich 管理员的 API 密钥（账户设置 › API 密钥），并授予 adminUser.read、library.read、library.create 和 library.update 权限。
 apps.ph.key_set	rynas 已有 API 密钥。输入新密钥即可替换。
 apps.ph.key_save	保存密钥
+apps.ph.api_error	应用未响应或拒绝了 API 密钥。
+apps.ph.problem	需要注意。
+apps.ph.pick_account	选择一个账户
+apps.ph.pick_for	{user} 在应用中的账户
+apps.ph.err.unreachable	应用不接受连接：它是否正在运行？
+apps.ph.err.timeout	应用未能及时响应。
+apps.ph.err.key_refused	应用拒绝了 API 密钥。
+apps.ph.err.forbidden	该 API 密钥不属于管理员，或缺少某项权限。
+apps.ph.err.unexpected	应用返回了 rynas 无法使用的响应。
 apps.ph.left_out	不在应用中
 apps.ph.include	在应用中显示
 apps.ph.leave_out	排除

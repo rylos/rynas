@@ -82,7 +82,28 @@ pub fn event_title(n: &Notification) -> String {
 /// Body of a server notification in the current language (tracked). Log bodies are command
 /// output: shown as sent.
 pub fn event_body(n: &Notification) -> String {
-    body_with(n, &i18n::try_t, &i18n::plural_category, comma())
+    match skipped_shutdown(n) {
+        Some(n) => body_with(&n, &i18n::try_t, &i18n::plural_category, comma()),
+        None => body_with(n, &i18n::try_t, &i18n::plural_category, comma()),
+    }
+}
+
+/// A skipped scheduled shutdown (`power.shutdown_skipped`) with `{reasons}` in the reader's
+/// language: the warnings the server also sends as `reasons_json`, each with the texts of a
+/// restart's warnings (`sysp.w.*`, the server's English for a code this build lacks), joined
+/// with "; ". `None` for any other event, or without them (the server's English `reasons`).
+fn skipped_shutdown(n: &Notification) -> Option<Notification> {
+    if n.code != "power.shutdown_skipped" {
+        return None;
+    }
+    let list = api::decode::<Vec<rynas_api_types::power::PowerWarning>>(n.fields.get("reasons_json")?).ok()?;
+    if list.is_empty() {
+        return None;
+    }
+    let reasons: Vec<String> = list.iter().map(|w| crate::power::warning_string(w).unwrap_or_else(|| w.text.clone())).collect();
+    let mut n = n.clone();
+    n.fields.insert("reasons".into(), reasons.join("; "));
+    Some(n)
 }
 
 /// Server notifications as the bell shows them.
@@ -392,7 +413,9 @@ pub fn Bell() -> impl IntoView {
                         }
                     >
                         <ul class="notif-list">
-                            <For each=move || server.list.get() key=|n| (n.id, n.last_ms, n.count, n.severity) let:n>
+                            // a resolve or an ack changes only those fields of the event: part of
+                            // the key, so that the row is drawn again with its "resolved" line
+                            <For each=move || server.list.get() key=|n| (n.id, n.last_ms, n.count, n.severity, n.resolved_ms, n.acked_ms) let:n>
                                 {server_item(n, server, open)}
                             </For>
                             <For each=move || list.get() key=|a| a.key.clone() let:a>
@@ -532,6 +555,27 @@ mod tests {
             body_format: format,
             ..Default::default()
         }
+    }
+
+    /// The reasons of a skipped scheduled shutdown come from its warnings with codes; without
+    /// them, or with a code this build cannot read, the server's English list stays.
+    #[test]
+    fn a_skipped_shutdown_says_its_reasons_from_their_codes() {
+        let warnings = r#"[{"code":"smb_open_files","n":3,"text":"3 files open over SMB"},{"code":"scheduler_task_running","subject":"rynas-task-x.service","text":"scheduler task rynas-task-x.service running"}]"#;
+        let n = note("power.shutdown_skipped", &[("rule", "r1"), ("reasons", "english"), ("reasons_json", warnings)], BodyFormat::Text);
+        let s = skipped_shutdown(&n).unwrap();
+        let expected = [
+            crate::i18n::try_t("sysp.w.smb_open_files").unwrap().replace("{n}", "3"),
+            crate::i18n::try_t("sysp.w.scheduler_task_running").unwrap().replace("{subject}", "rynas-task-x.service"),
+        ]
+        .join("; ");
+        assert_eq!(s.fields["reasons"], expected);
+        assert_eq!(s.fields["rule"], "r1");
+        let old = note("power.shutdown_skipped", &[("rule", "r1"), ("reasons", "english")], BodyFormat::Text);
+        assert!(skipped_shutdown(&old).is_none());
+        let newer = note("power.shutdown_skipped", &[("reasons", "english"), ("reasons_json", r#"[{"code":"from_the_future","text":"x"}]"#)], BodyFormat::Text);
+        assert!(skipped_shutdown(&newer).is_none());
+        assert!(skipped_shutdown(&note("power.shutdown", &[("reasons_json", warnings)], BodyFormat::Text)).is_none());
     }
 
     #[test]

@@ -34,6 +34,10 @@ pub struct State {
     pub prop_list: bool,
     /// has Android's editing extensions
     pub edits_ext: bool,
+    /// refuses GetObjectPropValue (a PTP-only device: a camera, an iPhone)
+    pub no_props: bool,
+    /// a drain finds nothing (what an earlier session left comes only after it)
+    pub no_drain: bool,
     pub friendly: String,
     /// every operation received, in order
     pub ops: Vec<u16>,
@@ -81,6 +85,12 @@ pub struct Fake {
 impl Fake {
     pub fn new(state: State) -> Self {
         Self { state: Arc::new(Mutex::new(state)), queue: Default::default(), pending: Default::default(), send_target: Default::default() }
+    }
+
+    /// A container the device still has to send from an earlier transaction (a broker that
+    /// ended in the middle of it).
+    pub fn leave(&self, c: Container) {
+        self.queue.lock().unwrap().push_back(c);
     }
 
     fn reply(&self, code: u16, tid: u32, data: Option<Vec<u8>>, rcode: u16, params: &[u32]) {
@@ -231,6 +241,7 @@ impl Fake {
                 Some(o) => ok(Some(Self::object_info(o)), &[]),
                 None => no(rc::INVALID_OBJECT_HANDLE),
             },
+            op::GET_OBJECT_PROP_VALUE if st.no_props => no(rc::OPERATION_NOT_SUPPORTED),
             op::GET_OBJECT_PROP_VALUE => match (st.objects.get(&arg(0)), arg(1) as u16) {
                 (Some(o), prop::OBJECT_SIZE) => ok(Some(State::size(o).to_le_bytes().to_vec()), &[]),
                 (Some(_), _) => no(rc::INVALID_OBJECT_PROP_CODE),
@@ -403,5 +414,11 @@ impl Transport for Fake {
 
     fn recv(&mut self) -> io::Result<Container> {
         self.queue.lock().unwrap().pop_front().ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "nothing to receive"))
+    }
+
+    fn drain(&mut self) {
+        if !self.state.lock().unwrap().no_drain {
+            self.queue.lock().unwrap().clear();
+        }
     }
 }

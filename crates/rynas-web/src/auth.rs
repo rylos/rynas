@@ -12,7 +12,6 @@
 //!   are checked but do not renew it; streams end when their session does.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Request, State};
@@ -27,7 +26,7 @@ use rynas_api_types::{
 use rynas_auth::backend::TotpError;
 use rynas_auth::service::TotpOpError;
 use rynas_auth::session::SessionData;
-use rynas_auth::{AuthService, LoginError};
+use rynas_auth::LoginError;
 
 use crate::api::Error;
 use crate::app::AppState;
@@ -560,17 +559,6 @@ pub async fn totp_disable(
     }
 }
 
-/// Periodically drop expired sessions (they are also dropped lazily on access).
-pub fn spawn_session_reaper(auth: Arc<AuthService>) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
-        loop {
-            tick.tick().await;
-            auth.sessions().purge();
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,6 +591,8 @@ mod tests {
                 last_seen_ms: 0,
                 auth_ms: 0,
                 device: None,
+                created_mono_ms: 0,
+                seen_mono_ms: 0,
             }));
         }
         app.oneshot(req).await.unwrap().status()

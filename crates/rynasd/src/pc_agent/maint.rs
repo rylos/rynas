@@ -960,23 +960,40 @@ impl Drop for Maintaining {
 
 /// Takes the group for a maintenance: no upload running or in the last [`QUIET`], no PC
 /// reporting progress.
-pub(super) fn take(svc: &Arc<PcAgent>, group: &str) -> Result<Maintaining, String> {
+pub(super) fn take(svc: &Arc<PcAgent>, group: &str) -> Result<Maintaining, PcMaintPostponed> {
     if svc.group_running(group) {
-        return Err("a PC of the group is backing up".into());
+        return Err(PcMaintPostponed::PcBusy);
     }
     let mut live = svc.live.lock().unwrap_or_else(|p| p.into_inner());
     let l: &mut Live = live.entry(group.to_string()).or_default();
     if l.maintaining {
-        return Err("a maintenance of the group is running".into());
+        return Err(PcMaintPostponed::MaintenanceRunning);
     }
     if l.writes > 0 || l.last_write.is_some_and(|t| t.elapsed() < QUIET) {
-        return Err("a PC of the group uploaded in the last ten minutes".into());
+        return Err(PcMaintPostponed::Uploading);
     }
     l.maintaining = true;
     Ok(Maintaining {
         svc: svc.clone(),
         group: group.to_string(),
     })
+}
+
+/// Why a maintenance did not run, in English (task logs, API errors, older clients).
+pub(super) fn postponed_text(c: &PcMaintPostponed) -> String {
+    match c {
+        PcMaintPostponed::OverBudget { need_bytes, budget_bytes } => format!(
+            "prune and check postponed: they need about {} MiB, over the budget of {} MiB",
+            need_bytes >> 20,
+            budget_bytes >> 20
+        ),
+        PcMaintPostponed::BudgetBusy => "prune and check postponed: downloads and browsing kept the memory budget busy for 30 minutes".into(),
+        PcMaintPostponed::PcBusy => "a PC of the group is backing up".into(),
+        PcMaintPostponed::MaintenanceRunning => "a maintenance of the group is running".into(),
+        PcMaintPostponed::Uploading => "a PC of the group uploaded in the last ten minutes".into(),
+        PcMaintPostponed::PcAboutToBackUp => "a PC of the group is about to back up (late maintenance gives way)".into(),
+        PcMaintPostponed::Other => "another reason".into(),
+    }
 }
 
 /// Waits (up to 30 minutes) until `need` bytes of the budget are free of reads; `None` when
@@ -1033,7 +1050,12 @@ pub fn sweep_temp(repo: &Path, age: Duration) -> usize {
 /// Starts the maintenance task of a group (`scheduled`: from the daily timer).
 pub fn start(svc: &Arc<PcAgent>, group: &str, who: &str, scheduled: bool) -> Res<String> {
     svc.group(group)?;
-    let guard = take(svc, group).map_err(|e| Error::new(StatusCode::CONFLICT, error_codes::BUSY, e))?;
+    let guard = take(svc, group).map_err(|e| Error::new(StatusCode::CONFLICT, error_codes::BUSY, postponed_text(&e)))?;
+    start_taken(svc, group, who, scheduled, guard)
+}
+
+/// [`start`] with the group already taken ([`take`]).
+fn start_taken(svc: &Arc<PcAgent>, group: &str, who: &str, scheduled: bool, guard: Maintaining) -> Res<String> {
     let (s2, g2) = (svc.clone(), group.to_string());
     let id = svc.ops.tasks.spawn("pcbackup.maintenance", who, move |ctx| async move {
         let _guard = guard;
@@ -1125,17 +1147,13 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
     let mut freed = 0;
     let room = if estimate > budget { None } else { wait_memory(svc, estimate, budget, ctx).await? };
     let postponed = if estimate > budget {
-        let why = format!(
-            "prune and check postponed: they need about {} MiB, over the budget of {} MiB",
-            estimate >> 20,
-            budget >> 20
-        );
-        ctx.log(&why);
-        Some(why)
+        let code = PcMaintPostponed::OverBudget { need_bytes: estimate, budget_bytes: budget };
+        ctx.log(&postponed_text(&code));
+        Some(code)
     } else if room.is_none() {
-        let why = "prune and check postponed: downloads and browsing kept the memory budget busy for 30 minutes".to_string();
-        ctx.log(&why);
-        Some(why)
+        let code = PcMaintPostponed::BudgetBusy;
+        ctx.log(&postponed_text(&code));
+        Some(code)
     } else {
         if let WorkerEvent::Pruned { removed_packs, freed_bytes } = op(svc, &g, group, WorkerOp::Prune, &launch, Some(ctx)).await? {
             ctx.log(&format!("prune: {removed_packs} packs marked or removed, {freed_bytes} bytes"));
@@ -1193,7 +1211,8 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
             x.maintenance.removed_versions = removed;
             x.maintenance.blobs = blobs_after;
             x.maintenance.estimate_bytes = prune_estimate(blobs_after);
-            x.maintenance.postponed = postponed.clone();
+            x.maintenance.postponed = postponed.as_ref().map(postponed_text);
+            x.maintenance.postponed_code = postponed.clone();
             if postponed.is_none() {
                 x.check_slice = x.check_slice.clamp(1, 12) % 12 + 1;
             }
@@ -1371,10 +1390,17 @@ fn maintain_due(svc: &Arc<PcAgent>, day: i64, late: bool) -> (Vec<(String, Strin
         }
         // a catch-up never takes the repository from a PC about to back up: tried again
         // in five minutes, until the catch-up window ends
+        // a refusal keeps its reason as a code for the page, the English for the rest
         let r = if late && backup_pending(&reg, n, now_ms(), svc.paused_all()) {
-            Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, "a PC of the group is about to back up (late maintenance gives way)".into()))
+            Err(PcMaintPostponed::PcAboutToBackUp)
         } else {
-            start(svc, n, "rynas", true)
+            match take(svc, n) {
+                Ok(guard) => start_taken(svc, n, "rynas", true, guard).map_err(|e| {
+                    tracing::warn!("PC backup group {n}: maintenance not started: {}", e.2);
+                    PcMaintPostponed::Other
+                }),
+                Err(code) => Err(code),
+            }
         };
         match r {
             Ok(id) => {
@@ -1386,12 +1412,13 @@ fn maintain_due(svc: &Arc<PcAgent>, day: i64, late: bool) -> (Vec<(String, Strin
                 });
                 started.push((n.clone(), id));
             }
-            Err(e) => {
+            Err(code) => {
                 waiting += 1;
-                let why = format!("maintenance postponed: {}", e.2);
+                let why = format!("maintenance postponed: {}", postponed_text(&code));
                 let _ = svc.edit(|r| {
                     if let Some(x) = r.groups.get_mut(n) {
                         x.maintenance.postponed = Some(why.clone());
+                        x.maintenance.postponed_code = Some(code.clone());
                     }
                     Ok(())
                 });
@@ -1669,6 +1696,19 @@ fn attachment(body: Body, name: &str, zip: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A postponed maintenance reaches the page as a code with its values; the English
+    /// stays for logs and older clients, and a code the page does not know reads as `other`.
+    #[test]
+    fn postponed_reasons_as_codes() {
+        let c = PcMaintPostponed::OverBudget { need_bytes: 900 << 20, budget_bytes: 512 << 20 };
+        assert_eq!(postponed_text(&c), "prune and check postponed: they need about 900 MiB, over the budget of 512 MiB");
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v, serde_json::json!({ "code": "over_budget", "need_bytes": 900u64 << 20, "budget_bytes": 512u64 << 20 }));
+        assert_eq!(serde_json::from_value::<PcMaintPostponed>(v).unwrap(), c);
+        assert_eq!(serde_json::to_value(PcMaintPostponed::PcAboutToBackUp).unwrap(), serde_json::json!({ "code": "pc_about_to_back_up" }));
+        assert_eq!(serde_json::from_value::<PcMaintPostponed>(serde_json::json!({ "code": "from_the_future" })).unwrap(), PcMaintPostponed::Other);
+    }
 
     #[test]
     fn budget_and_estimate() {

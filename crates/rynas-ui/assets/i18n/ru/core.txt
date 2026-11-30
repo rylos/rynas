@@ -79,6 +79,10 @@ nev.hw.thermal_ok.title	{label}: температура снизилась ({cel
 nev.storage.disk_warning.title	Диск {disk_label} требует внимания
 nev.storage.disk_failing.title	Диск {disk_label} неисправен
 nev.storage.disk_ok.title	Диск {disk_label} снова исправен
+nev.storage.disk_gone.title	Диск {disk_label} больше не обнаружен
+nev.storage.raid_gone.title	RAID {array} больше не обнаружен
+nev.storage.volume_gone.title	Том {volume} больше не обнаружен
+nev.storage.btrfs_device_gone.title	Том {volume}: устройство {devid} больше не обнаружено
 nev.storage.raid_degraded.title	RAID {array} деградирован
 nev.storage.raid_degraded.body.degraded.one	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
 nev.storage.raid_degraded.body.degraded.few	{array} ({level}) работает без избыточности: отсутствует участников — {degraded} из {raid_disks}, состояние «{state_codes}». Участники: {member_roles}.
@@ -770,6 +774,7 @@ d.read	Чтение
 d.write	Запись
 d.busy	загрузка
 v.free	свободно
+v.unresponsive	Не отвечает
 v.none	Нет томов
 v.none_text	Смонтированные файловые системы не найдены.
 v.network	Сетевых подключений: {n}
@@ -1742,6 +1747,7 @@ err.invalid_value	Недопустимое значение.
 err.nothing_pending	Нет ожидающих изменений.
 err.apply_group_split	Это изменение включает удаление (например, папки), которое применяется только вместе со всеми ожидающими изменениями: проверьте его и примените на панели ожидающих изменений.
 err.conflict	За это время что-то изменилось. Перезагрузите страницу и повторите попытку.
+err.self_lockout	Это изменение вашей учётной записи лишит вас доступа к rynas.
 err.busy	Выполняется другая операция. Повторите попытку чуть позже.
 err.task_finished	Задача уже завершена.
 err.already_exists	Уже существует.
@@ -1758,6 +1764,7 @@ err.outside_share	Эта ссылка ведёт за пределы общей 
 err.password_required	Для архива нужен пароль.
 err.tool_missing	Не установлена программа, необходимая для этой функции.
 err.remote_unreachable	Удалённый сервер недоступен.
+err.device_locked	Устройство не показывает файлы: разблокируйте его и выберите «Передача файлов».
 err.remote_auth_failed	Удалённый сервер отклонил вход.
 err.not_available	Недоступно в этой системе.
 err.docker_not_installed	Docker не установлен.
@@ -1838,6 +1845,7 @@ users.shell_sftp	Только SFTP
 users.shell_shell	Командная оболочка
 users.disabled	Отключить учётную запись
 users.disabled_help	Пользователь не сможет войти или открыть общие папки; ничего не удаляется.
+users.own_account_help	Недоступно для вашей учётной записи: вы потеряете доступ к rynas.
 users.expires	Действует до
 users.expires_help	В этот день учётная запись перестаёт работать. Пусто: бессрочно.
 users.set_password	Задать пароль
@@ -1898,7 +1906,7 @@ homes.batch_total	Домашних папок: {n}, всего {size}; своб�
 homes.batch_no_space	Домашних папок: {n}, всего {size}: вместе они не помещаются в свободные {free} в месте назначения. Перемещайте меньше за раз или освободите место.
 homes.batch_partial	Некоторые размеры измерены лишь частично: перед копированием каждая домашняя папка измеряется полностью, и перемещение останавливается, если они не помещаются.
 homes.finish	Подтвердить перемещение
-homes.finish_title	Подтвердить перемещение домашней папки пользователя {name}?
+homes.finish_title	Удалить старую домашнюю папку пользователя {name}?
 homes.finish_text	Старая папка {path} будет удалена безвозвратно.
 homes.finish_btn	Удалить старую папку
 homes.finished	Старая домашняя папка пользователя {name} удалена
@@ -1974,7 +1982,9 @@ ids.other_fs	Другие файловые системы пропущены:
 ids.walked	Проверенные папки:
 ids.retired	Идентификаторы, выведенные из использования прежними изменениями (новым учётным записям не выдаются):
 ids.retired_item	{id}: {name}, теперь {new}
+ids.retired_deleted	{id}: {name}, удалена
 ids.target_retired	Идентификатор {id} выведен из использования при смене идентификатора учётной записи {name}: файлы, которые всё ещё ему принадлежат (снимки, не включённые тогда папки), могут относиться к {name}.
+ids.target_deleted	Идентификатор {id} выведен из использования при удалении учётной записи {name}: файлы, которые всё ещё ему принадлежат (снимки, резервные копии, папки), принадлежали {name}.
 ids.resumes	Это завершает предыдущую смену идентификатора этой учётной записи: файлы идентификатора {from} передаются {to} с сохранением битов setuid и setgid.
 ids.complete_text	До прежнего изменения у этой учётной записи был идентификатор {id}: файлы, которые всё ещё ему принадлежат, можно перевести.
 ids.complete	Завершить: забрать файлы идентификатора {id}
@@ -2483,6 +2493,7 @@ wg.cell	{day} {from}–{to}: {level}
 wg.fill_day	{day}: все часы — {level}
 wg.fill_hour	{from}–{to} каждый день — {level}
 wg.all_week	Вся неделя: {level}
+wg.all_day	весь день
 wg.invalid	Не удалось прочитать сохранённое расписание: до сохранения показывается как {level}.
 wg.help	Выберите уровень, затем щёлкните по часам или проведите по ним; заголовок дня или часа заполняет свою строку или столбец. Касание: коснитесь часа, чтобы применить уровень, удерживайте мгновение и проведите, чтобы заполнить прямоугольник, смахните, чтобы прокрутить страницу. Клавиатура: стрелки перемещают, Space применяет уровень, Shift+Space заполняет день, Shift+Enter заполняет час во все дни, 1–{n} выбирают уровень, Esc отменяет перетаскивание.
 wgd.title	Сетка недельного расписания
@@ -2564,6 +2575,7 @@ nt.key_required	Введите ключ.
 nt.first	Впервые
 nt.last	Последний раз
 nt.fields	Поля
+nt.action_open	Открыть: {page}
 nt.silence_title	Заглушить эти уведомления?
 nt.silence_text	События с этим ключом по-прежнему регистрируются, но не отправляются, а напоминания прекращаются. Критические события тоже заглушаются.
 nt.silence_for	На срок
@@ -2732,6 +2744,9 @@ sch.live.following	В реальном времени
 sch.live.ended	Запуск завершён
 sch.live.idle	Ничего не выполняется
 sch.live.failed	Не удаётся прочитать вывод: {why}
+sch.live.failed.state_unreadable	Не удалось прочитать состояние задачи.
+sch.live.failed.journal_unavailable	Не удалось открыть системный журнал.
+sch.live.failed.journal_stopped	Системный журнал перестал передавать вывод.
 sch.live.waiting	Ожидание вывода…
 sch.live.cr_note	Строка, которая перезаписывает сама себя (rsync -P, curl), по завершении показывает последнее состояние.
 sch.live.dropped	Более ранние строки здесь не показываются: в истории сохраняется конец вывода.
@@ -3192,6 +3207,7 @@ sch.v.disk	Введите диск (sda, nvme0n1).
 sch.v.days	Количество дней должно быть числом.
 sch.v.delay	Задержка должна быть числом секунд.
 sch.v.calendar	Недопустимое расписание.
+sch.v.checking	Расписание ещё не проверено.
 snap.title	Снимки
 snap.subtitle	Копии общих папок на момент времени, восстановление файлов и откат
 snap.tab.snapshots	Снимки
@@ -3200,6 +3216,7 @@ snap.tab.system	Точки восстановления системы
 snap.create_job	Создать задание снимков
 snap.all_jobs	Все задания
 snap.refresh	Обновить
+snap.refresh_failed	Не удалось обновить список снимков: он может быть устаревшим.
 snap.none	Снимков нет
 snap.none_text	Снимки появятся здесь после выполнения задания. Задания применяются вместе с ожидающими изменениями.
 snap.col.snapshot	Снимок
@@ -3267,6 +3284,7 @@ snap.deleted	Снимок {id} удалён
 snap.del.latest	Самый новый снимок задания сохраняется: он служит основой следующего
 snap.del.writable	Не снимок только для чтения: не тронут
 snap.del.not_subvolume	Не подтом: не тронут
+snap.del.replica_base	Сохраняется для цели реплики: основа следующей передачи или ещё не отправлен ей
 snap.jobs_help	Каждое задание по своему расписанию создаёт снимки одной общей папки или подтома и хранит ежечасные, ежедневные, еженедельные, ежемесячные и ежегодные снимки. Общая папка с SMB также получает «Предыдущие версии» Windows.
 snap.no_jobs	Заданий снимков нет
 snap.no_jobs_text	Защитите общую папку от удаления файлов и программ-вымогателей ежечасными снимками.
@@ -3326,6 +3344,7 @@ task.replication.restore	Восстановление из реплики
 task.replication.promote	Превращение реплики в папку
 nev.replication.failed.title	Ошибка репликации {name}
 nev.replication.ok.title	Репликация {name} снова работает
+nev.replication.removed.title	Репликация {name} удалена
 repl.intro	Вторая копия снимков задания на другом томе btrfs или другом сервере, со своим сроком хранения. Снимки на тех же дисках не являются резервной копией.
 repl.add	Добавить цель реплики
 repl.none	Целей реплик нет
@@ -3747,6 +3766,10 @@ net.st_unknown	Неизвестно
 net.half_duplex	полудуплекс
 net.dynamic	динамический
 net.configured	настроенный
+net.scope.global	глобальный
+net.scope.site	локальный для сайта
+net.scope.link	локальный для канала
+net.scope.host	только этот хост
 net.no_address	Нет адреса
 net.read_only	Только чтение
 net.this_connection	Это подключение
@@ -3781,7 +3804,6 @@ net.mtu_help	Пусто: значение драйвера по умолчани
 net.mtu_help_max	Пусто: значение драйвера по умолчанию (обычно 1500). Этот порт допускает до {max}.
 net.mtu_default	по умолчанию
 net.max	макс.
-net.stage	Подготовить изменение
 net.staged	Изменение ожидает: примените его на странице «Сеть»
 net.revert	Отменить ожидающее изменение
 net.no_changes	Изменений нет.
@@ -4397,7 +4419,7 @@ dk.vol_free	Свободно: {free}
 place.system	Системный
 place.system_note	Системный том — это папка {path} на системном диске. Он использует место этого диска: если оно закончится, система может перестать работать, а при отказе диска эти данные будут потеряны вместе с ним.
 place.not_btrfs	Системный диск не на btrfs: будет создана обычная папка без подтома, снимков и NOCOW.
-place.unavailable	{name} сейчас нельзя использовать: {why}
+place.unavailable	{name} сейчас нельзя использовать.
 place.unavailable_short	недоступно
 place.low_space	Мало свободного места на {name}: осталось {free}.
 dk.col.name	Имя
@@ -4450,6 +4472,7 @@ dk.log.following	В реальном времени
 dk.log.ended	Контейнер прекратил вывод журнала
 dk.log.paused	Приостановлено
 dk.log.lost	Соединение потеряно
+dk.log.failed	Движку не удалось прочитать журнал
 dk.log.download	Скачать
 dk.upd.available	Доступно обновление
 dk.upd.never	Образы ни разу не проверялись
@@ -4457,6 +4480,7 @@ dk.upd.checked	Проверено {when}
 dk.upd.stack	Новые образы в реестре: {images}
 dk.upd.title	Обновление {name}
 dk.upd.ask	Обновить {name}?
+dk.upd.go	Обновить
 dk.upd.text	Загружает новые образы и пересоздаёт контейнеры. Если обновление не удастся, стек вернётся к снимку.
 dk.upd.snapshot	Сначала сделать снимок
 dk.upd.snapshot_help	Нужен для отката.
@@ -4476,7 +4500,7 @@ dk.au.p_minor	Минорные выпуски (1.4 → 1.5; 0.x: исправл�
 dk.au.p_calver	В пределах месяца (2026.11.0 → 2026.11.1)
 dk.au.p_notify	Никогда: только уведомлять
 dk.au.next	Следующее окно: {when}
-dk.au.pending	В настройках Docker есть ожидающее изменение тома движка: сначала примените или отмените его.
+dk.au.pending	В настройках Docker есть ожидающее изменение, которое перезапустит движок (его том или место записи журналов): сначала примените или отмените его.
 dk.au.v_hold	Обновление {what}: только уведомление ({why}).
 dk.au.v_off	Обновление {what}: автоматическое обновление этого стека выключено.
 dk.au.v_auto	Обновление {what}: будет установлено в следующем окне.
@@ -4510,6 +4534,7 @@ dk.s.search	Поиск стеков
 dk.s.create	Создать стек
 dk.s.none	Нет стеков
 dk.s.none_text	Создайте стек из файла compose или установите приложение.
+dk.s.no_match	Ни один стек не соответствует запросу.
 dk.s.unhealthy_n	Неисправных: {n}
 dk.s.title	Стек {name}
 dk.s.folder	Папка
@@ -4841,7 +4866,7 @@ apps.fe.unsafe_value	Содержит перевод строки, одинар�
 apps.fe.share_missing	Общая папка не существует
 apps.fe.bad_path	Это не папка на смонтированном томе
 apps.fe.bad_port	Этот порт нельзя использовать
-apps.fe.bad_stack	Недопустимое имя стека, или папка стека уже существует
+apps.fe.bad_stack	Недопустимое имя стека, или папка стека либо проект compose с таким именем уже существует
 apps.bind.lan	Локальная сеть
 apps.bind.proxy	Только веб-доступ
 apps.inst.none	Нет установленных приложений
@@ -4869,6 +4894,15 @@ apps.ph.allow	Каждая учётная запись галереи видит
 apps.ph.key_hint	Чтобы создать библиотеку каждого пользователя, дайте rynas ключ API администратора Immich (настройки учётной записи, ключи API) с правами adminUser.read, library.read, library.create и library.update.
 apps.ph.key_set	У rynas есть ключ API. Введите новый, чтобы заменить его.
 apps.ph.key_save	Сохранить ключ
+apps.ph.api_error	Приложение не ответило или отклонило ключ API.
+apps.ph.problem	Требует внимания.
+apps.ph.pick_account	Выберите учётную запись
+apps.ph.pick_for	Учётная запись в приложении для {user}
+apps.ph.err.unreachable	Приложение не принимает подключения: оно запущено?
+apps.ph.err.timeout	Приложение не ответило вовремя.
+apps.ph.err.key_refused	Приложение отклонило ключ API.
+apps.ph.err.forbidden	Ключ API принадлежит не администратору или у него нет нужного разрешения.
+apps.ph.err.unexpected	Приложение дало ответ, который rynas не может использовать.
 apps.ph.left_out	не в приложении
 apps.ph.include	Показать в приложении
 apps.ph.leave_out	Исключить
@@ -5881,6 +5915,12 @@ pca.maint.never	Обслуживание ещё не выполнялось
 pca.maint.ok	Обслужено {when}
 pca.maint.failed	Обслуживание не удалось {when}
 pca.maint.estimate	Требуется около {mem} памяти
+pca.maint.postponed.over_budget	Очистка и проверка отложены: им нужно около {need} памяти, больше лимита {budget}
+pca.maint.postponed.budget_busy	Очистка и проверка отложены: загрузки и просмотр занимали лимит памяти 30 минут
+pca.maint.postponed.pc_busy	Обслуживание отложено: ПК группы выполнял резервное копирование
+pca.maint.postponed.maintenance_running	Обслуживание отложено: уже шло обслуживание группы
+pca.maint.postponed.uploading	Обслуживание отложено: ПК группы передавал данные в последние десять минут
+pca.maint.postponed.pc_about_to_back_up	Обслуживание отложено: ПК группы собирался начать резервное копирование
 pca.maint.run	Обслужить сейчас
 pca.maint.done	Группа {group} обслужена
 pca.kit	Комплект восстановления
@@ -5889,6 +5929,9 @@ pca.kit_text	Новый комплект заменяет предыдущий: 
 pca.kit.repo	Репозиторий
 pca.kit.password	Пароль
 pca.kit.print	Печать
+pca.kitdoc.made	Создан
+pca.kitdoc.restic	Стандартным restic на любом компьютере, где есть копия папки:
+pca.kitdoc.folder	папка
 pca.group_delete	Удалить группу
 pca.group_delete_title	Удалить группу {group}?
 pca.group_delete_text	Репозиторий и все версии в нём будут удалены с NAS. Это действие нельзя отменить.
@@ -5934,7 +5977,7 @@ pca.ready.skipped	Смонтированная файловая система �
 pca.ready.loader	Загрузчик неизвестен
 pca.ready.no_table	Таблица разделов не прочитана
 pca.ready.no_kit	У группы нет комплекта восстановления
-pca.ready.manual	LVM или md: перед восстановлением воссоздаются вручную
+pca.ready.manual	md или LVM, кроме линейных томов: перед восстановлением воссоздаются вручную
 pca.ready.manual_these	Восстановление не создаёт их заново; сначала создайте их вручную:
 pca.col.on_pc	Размер на ПК
 pca.sizes_help	Размер на ПК: что содержит версия, как прочитано с ПК. Новые: данные, которых ещё не было на NAS, до сжатия. Отправлено: сколько ПК отправил всего, сжато и без дубликатов, до удаления старых версий.
@@ -5989,6 +6032,7 @@ pca.f.scheduled	По расписанию
 pca.f.paused	Приостановлено
 pca.f.interval	Каждые (ч)
 pca.f.interval_help	1–168.
+pca.f.interval_invalid	Укажите число часов от 1 до 168.
 pca.f.delay	После запуска (мин)
 pca.f.delay_help	Запланированное резервное копирование ждёт столько после запуска ПК.
 pca.f.delay_calendar_help	Резервное копирование, срок которого наступил, ждёт столько после запуска ПК. Время, пропущенное, пока ПК был выключен, наверстывается один раз, столько после запуска.
@@ -6021,6 +6065,7 @@ pca.f.alert	Оповещать после (ч)
 pca.f.alert_help	Только если копия должна была начаться, пока ПК был включён, и не началась, а последняя успешная версия старше этого срока. Выключенный ПК никогда не считается задерживающимся. 0 — без уведомлений.
 pca.f.critical	Сильная задержка после (ч)
 pca.f.critical_help	Задержка без успешной версии в течение этого срока — критично. ПК, выключенный так долго, показывается только как «Не на связи…».
+pca.f.alert_invalid	Для оповещений укажите целое число часов от 0 до 8760 (0 — выключить).
 pca.download	Скачать
 pca.zip_folder	Скачать эту папку (zip)
 pca.zip_selected	Скачать выбранные (zip): {n}
@@ -6081,6 +6126,7 @@ fmt.unit.tbps	Тбит/с
 fmt.unit.rpm	об/мин
 fmt.rate	{size}/с
 fmt.rpm	{n} об/мин
+fmt.celsius	{n} °C
 hour_cycle	Формат времени
 hour_cycle.auto	Автоматически
 hour_cycle.h23	24-часовой
@@ -6609,6 +6655,9 @@ stg.unreachable_text	Syncthing не отвечает: его папки и ус�
 stg.unreachable_why	Syncthing не отвечает ({error}): его папки и устройства показать нельзя.
 stg.unreachable_settings	Syncthing недоступен: в настройках приложения нет порта или ключа его интерфейса ({error}).
 stg.unreachable_not_yet	Syncthing ещё не ответил: его папки и устройства появятся, как только он ответит.
+stg.unreachable_refused	Syncthing не принимает подключения (остановлен или ещё запускается): его папки и устройства показать нельзя.
+stg.unreachable_timeout	Syncthing не ответил вовремя: его папки и устройства показать нельзя.
+stg.unreachable_key	Syncthing отклонил ключ API из настроек приложения: его папки и устройства показать нельзя.
 stg.this_device	Этот NAS как устройство
 stg.version	Версия Syncthing
 stg.stack	Стек
@@ -6903,8 +6952,25 @@ nev.files.job_failed.kind.delete	Не удалось удалить
 nev.files.job_failed.kind.compress	Не удалось сжать
 nev.files.job_failed.kind.extract	Не удалось распаковать
 nev.files.job_failed.kind.sync	Не удалось синхронизировать
-nev.files.job_failed.body	{error}
+nev.files.job_failed.body	{error_path} · {error_code}
+nev.files.job_failed.body_2	{error_code}
+nev.files.job_failed.body_3	{error}
+nev.files.job_failed.error_code.permission_denied	У вас нет прав на это действие
+nev.files.job_failed.error_code.not_found	Не найдено: возможно, объект был перемещён или удалён
+nev.files.job_failed.error_code.already_exists	Элемент с таким именем уже существует
+nev.files.job_failed.error_code.conflict	Файл тем временем изменился
+nev.files.job_failed.error_code.busy	Занято: повторите попытку чуть позже
+nev.files.job_failed.error_code.insufficient_storage	Том заполнен
+nev.files.job_failed.error_code.read_only	Только чтение
+nev.files.job_failed.error_code.outside_share	Ссылка ведёт за пределы общей папки: переход по ней не выполняется
+nev.files.job_failed.error_code.password_required	Для архива нужен пароль
+nev.files.job_failed.error_code.tool_missing	На NAS отсутствует нужная программа
+nev.files.job_failed.error_code.remote_unreachable	Удалённое подключение недоступно
+nev.files.job_failed.error_code.remote_auth_failed	Удалённый сервер отклонил вход
+nev.files.job_failed.error_code.host_key_changed	Ключ удалённого сервера изменился
+nev.files.job_failed.error_code.device_locked	Устройство не показывает файлы: разблокируйте его и выберите «Передача файлов»
 nt.kind.device	Мобильное устройство
+nt.kind.device_help	Создан приложением rynas на сопряжённом телефоне: события приходят на него push-уведомлениями. Удаляется вместе с телефоном в разделе Безопасность › Мобильные устройства.
 nt.device_summary	Push на сопряжённый телефон
 nev.device.password_kept.title	Пароль {user} изменён: сопряжённые устройства сохраняют доступ ({n})
 nev.device.password_kept.body	Устройства: {devices}. Отзовите незнакомые в разделе «Безопасность › Мобильные устройства».
@@ -6939,7 +7005,6 @@ sp.sort	Сортировать по
 sp.sort.size	Размеру
 sp.sort.growth	Росту
 sp.no_sources	На этих томах нет снимков.
-sp.kind.share_job	Задание снимков
 sp.kind.orphan_job	Задание больше не настроено
 sp.kind.app_stack	Приложение
 sp.kind.pc_backup	Резервная копия ПК
@@ -7003,7 +7068,7 @@ sp.act.docker_dangling_text	Образы без тегов, которые ни�
 sp.act.recycle_bins	Старые объекты в корзинах
 sp.act.recycle_bins_text	Объекты старше срока хранения каждой корзины, общие и домашние папки.
 sp.act.thumbnails	Миниатюры
-sp.act.thumbnails_text	Кэш миниатюр файлового менеджера (создаётся заново при необходимости).
+sp.act.thumbnails_text	Кэш миниатюр «Файлов» (создаётся заново при необходимости).
 sp.act.catalog_serials	Старые каталоги приложений
 sp.act.catalog_serials_text	Загруженные каталоги старше текущего и предыдущего.
 sp.act.identical_app_snapshots	Неизменённые снимки приложений

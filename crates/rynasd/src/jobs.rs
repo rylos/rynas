@@ -395,7 +395,7 @@ fn prune_except(
         .collect();
     let mut gone = Vec::new();
     for n in prune_candidates(&crate::snapshots::would_prune(state_dir, j)?, j, pinned, &latest) {
-        if rynas_btrfs::scan::delete(dir, &j.name, &n, &rynas_btrfs::scan::lock_path(&j.name)).is_ok() {
+        if rynas_btrfs::scan::delete(dir, &j.name, &n, &rynas_btrfs::scan::lock_path(&j.name), &latest).is_ok() {
             gone.push(n);
         }
     }

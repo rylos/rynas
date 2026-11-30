@@ -30,9 +30,19 @@ use base64::Engine;
 pub use backend::{AuthError, Authenticator, Identity, RolePolicy, TotpBackend, TotpStatus};
 pub use service::{AuthConfig, AuthService, Backend, LoginError};
 
-/// Source of wall-clock time in milliseconds since the Unix epoch (injectable for tests).
+/// Source of time in milliseconds (injectable for tests).
 pub trait Clock: Send + Sync + 'static {
+    /// Wall-clock time since the Unix epoch: timestamps that leave the process (API answers,
+    /// TOTP steps, signatures of the devices).
     fn now_ms(&self) -> u64;
+    /// A clock that never jumps, for timeouts and lockouts kept inside the process (session
+    /// expiry, the failed-login limiter): when the wall clock is stepped back (an RTC ahead
+    /// at boot, corrected by NTP), a lock taken meanwhile does not last hours longer, and a
+    /// step forward does not end every session. Its origin means nothing; only differences
+    /// count. Test clocks use their wall reading.
+    fn mono_ms(&self) -> u64 {
+        self.now_ms()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -44,6 +54,21 @@ impl Clock for SystemClock {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    /// `CLOCK_BOOTTIME`: monotonic, and it keeps counting while the machine is suspended, so
+    /// an idle timeout still ends a session left open across a suspend.
+    fn mono_ms(&self) -> u64 {
+        // SAFETY: an all-zero timespec is a valid value of this plain C struct (padding
+        // fields on some targets rule out a struct literal).
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid pointer to a timespec the call fills; no other precondition.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+            // never on Linux >= 2.6.39; the wall clock is still a consistent origin, as it
+            // would then fail on every call
+            return self.now_ms();
+        }
+        (ts.tv_sec as u64).saturating_mul(1000) + ts.tv_nsec as u64 / 1_000_000
     }
 }
 
@@ -154,6 +179,15 @@ mod tests {
         assert_eq!(log_safe("bob from 1.2.3.4\nx"), "bob_from_1.2.3.4_x");
         assert_eq!(log_safe(""), "-");
         assert_eq!(log_safe(&"x".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn the_system_monotonic_clock_moves_forward() {
+        let c = SystemClock;
+        let a = c.mono_ms();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let b = c.mono_ms();
+        assert!(b >= a + 15 && b < a + 5_000, "{a} {b}");
     }
 
     #[test]

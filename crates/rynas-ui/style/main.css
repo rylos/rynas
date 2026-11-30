@@ -555,7 +555,8 @@ kbd {
     width: var(--page-w); max-width: none; margin-left: var(--page-ml); margin-right: 0;
   }
 }
-@keyframes page-in { from { opacity: 0; transform: translateY(4px); } }
+/* from a visible opacity: a page drawn from cached data is readable from the first frame */
+@keyframes page-in { from { opacity: .6; transform: translateY(4px); } }
 .page-head { display: flex; align-items: center; gap: var(--s-3); margin-bottom: var(--s-2); }
 .page-head h1 { font-size: var(--fs-24); letter-spacing: -.015em; }
 .page-sub { color: var(--text-subtle); font-size: var(--fs-13); margin-top: var(--s-1); }
@@ -627,8 +628,11 @@ kbd {
 .widget {
   display: flex; flex-direction: column; gap: var(--s-3); min-width: 0;
   transition: box-shadow var(--t-med), border-color var(--t-med);
-  animation: rise var(--t-med) var(--ease) backwards; animation-delay: calc(var(--i, 0) * 30ms);
+  /* visible from the first frame and a short, capped stagger: the last widget is in place
+     within 200 ms (S2), also with reduced motion, which keeps the delays */
+  animation: widget-in var(--t-med) var(--ease) backwards; animation-delay: calc(min(var(--i, 0), 4) * 5ms);
 }
+@keyframes widget-in { from { opacity: .6; transform: translateY(6px); } }
 .widget:hover { box-shadow: var(--shadow-2); border-color: var(--border-raised); }
 
 .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--gap); }

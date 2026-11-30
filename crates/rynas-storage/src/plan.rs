@@ -1348,6 +1348,19 @@ pub fn plan_replace(inv: &Inventory, req: &ReplacePlanRequest) -> StoragePlan {
     {
         warn_on(&mut p, PlanWarningCode::SpareMember, &m.device);
     }
+    // md fills an empty slot before it replaces a member: with another slot missing or
+    // failed, the new disk would take that slot, and failing a working member first would
+    // leave the array with less redundancy, or fail it (the same rule as the flexible plan)
+    if let Some(m) = member
+        && m.role == MemberRole::Active
+        && a.degraded > 0
+    {
+        let msg = format!(
+            "{} misses another disk: the new disk would take that disk's place, not {}'s; replace the missing or failed member first",
+            a.name, m.device
+        );
+        fail(&mut p, PlanIssueCode::ArrayNotHealthy, "old", Some(&a.name), msg);
+    }
     let replaced = member.map(|m| m.device.as_str());
     // the healthy members left to rebuild from
     let healthy: Vec<&rynas_api_types::storage::MdMember> = a
@@ -1580,9 +1593,13 @@ pub fn plan_replace(inv: &Inventory, req: &ReplacePlanRequest) -> StoragePlan {
             d(PlanStepKind::AddForRebuild),
             &["mdadm", &md, "--add", &new_part],
         ));
+        // the new disk fills one empty slot: others that stay empty (a RAID6 or a 3-way
+        // RAID1 that lost two disks) are not a disk failing during the rebuild
+        let left = a.degraded.saturating_sub(1);
+        let idle = format!("/sys/block/{}/md/sync_action == idle", a.name);
         steps.push(wait(
             d(PlanStepKind::WaitRebuild),
-            &format!("/sys/block/{}/md/sync_action == idle", a.name),
+            &if left > 0 { format!("{idle}, degraded <= {left}") } else { idle },
         ));
     }
     p.summary = vec![
@@ -2236,6 +2253,7 @@ mod tests {
         let arr = inv.arrays.iter_mut().find(|a| a.name == "md2").unwrap();
         arr.sync = None;
         arr.health = ArrayHealth::Healthy;
+        arr.degraded = 0;
         for m in &mut arr.members {
             m.role = MemberRole::Active;
         }
@@ -2307,6 +2325,51 @@ mod tests {
         assert!(a.contains(&"mdadm /dev/md2 --add /dev/sdf1".to_string()), "{a:?}");
         assert!(!a.iter().any(|l| l.contains("--fail") || l.contains("--remove")), "{a:?}");
         assert!(p.summary.iter().any(|(k, v)| k == "old" && v == "missing"), "{:?}", p.summary);
+    }
+
+    /// A degraded classic array: a working member is never failed (md would put the new disk
+    /// in the empty slot, and failing the member can fail the array); the missing slot of an
+    /// array short of two disks rebuilds, and its wait accepts the other slot still empty.
+    #[test]
+    fn classic_replace_on_a_degraded_array() {
+        let mut inv = nas_inventory();
+        let mut new = inv.disks.iter().find(|d| d.name == "sda").unwrap().clone();
+        new.name = "sdf".into();
+        inv.disks.push(new);
+        let wait_of = |p: &StoragePlan| {
+            p.steps
+                .iter()
+                .find_map(|s| match (&s.kind, &s.action) {
+                    (Some(PlanStepKind::WaitRebuild), PlanAction::Wait { condition, .. }) => Some(condition.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // md2 recovers onto sdc1: sdb1 still works and stays
+        let p = replace_md2(&inv, "sdb1");
+        assert!(!p.valid);
+        assert!(p.issues.iter().any(|i| i.code == PlanIssueCode::ArrayNotHealthy), "{:?}", p.issues);
+        assert!(p.steps.is_empty());
+        // the member being rebuilt can still be replaced, and nothing else stays missing
+        let p = replace_md2(&inv, "sdc1");
+        assert!(p.valid, "{:?}", p.errors);
+        assert_eq!(wait_of(&p), "/sys/block/md2/md/sync_action == idle");
+        // a RAID6 that lost two disks: one is replaced, the other slot stays empty
+        let arr = inv.arrays.iter_mut().find(|a| a.name == "md2").unwrap();
+        arr.sync = None;
+        arr.level = "raid6".into();
+        arr.raid_disks = 4;
+        arr.members.retain(|m| m.device != "sdc1");
+        for m in &mut arr.members {
+            m.role = MemberRole::Active;
+        }
+        arr.degraded = 2;
+        arr.health = ArrayHealth::Degraded;
+        let p = replace_md2(&inv, "missing");
+        assert!(p.valid, "{:?}", p.errors);
+        assert_codes_match(&p);
+        assert_eq!(wait_of(&p), "/sys/block/md2/md/sync_action == idle, degraded <= 1");
+        assert!(!replace_md2(&inv, "sda1").valid);
     }
 
     const TB: u64 = 1_000_000_000_000;

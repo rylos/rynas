@@ -23,18 +23,47 @@ const PCS: &str = "/api/v1/pcbackup/devices";
 /// The pending requests (`only`: just that one, as in its notification); nothing when none.
 pub fn restore_requests(only: Option<String>, class: &'static str) -> AnyView {
     let list = Remote::<Vec<RestoreRequestView>>::new(LIST);
-    let pcs = Remote::<Vec<RestorablePc>>::new(PCS);
+    // the PCs a request may read: asked only while a request waits (the list is almost always
+    // empty, and the page has its own requests to make)
+    let pcs = Remote::<Vec<RestorablePc>>::idle(PCS);
+    let waiting = Memo::new(move |_| list.data.with(|l| l.as_ref().is_some_and(|l| !l.is_empty())));
+    Effect::new(move |_| {
+        if waiting.get() {
+            pcs.reload();
+        }
+    });
     let live = crate::live::use_live();
     // pushed: a new request or one that ended
     Effect::new(move |prev: Option<u64>| {
         let g = live.pcbackup_gen.get();
         if prev.is_some_and(|p| p != g) {
             list.reload();
-            pcs.reload();
+            if waiting.get_untracked() {
+                pcs.reload();
+            }
         }
         g
     });
     let only = StoredValue::new(only);
+    // what the approver typed and chose on each card, by request: made under this view's owner,
+    // so a card built again (a new request, another one decided) keeps its code, PC and error
+    // (weak: the cards' closure lives under that owner itself)
+    let owner = Owner::current().map(|o| o.downgrade());
+    let states = StoredValue::new(std::collections::HashMap::<String, CardState>::new());
+    let state_of = move |r: &RestoreRequestView| -> CardState {
+        if let Some(s) = states.with_value(|m| m.get(&r.id).copied()) {
+            return s;
+        }
+        let make = || CardState { busy: RwSignal::new(false), error: RwSignal::new(None), chosen: RwSignal::new(r.device.clone().unwrap_or_default()), typed: RwSignal::new(String::new()) };
+        let s = match owner.as_ref().and_then(|w| w.upgrade()) {
+            Some(o) => o.with(make),
+            None => make(),
+        };
+        states.update_value(|m| {
+            m.insert(r.id.clone(), s);
+        });
+        s
+    };
     let cards = move || {
         let items: Vec<RestoreRequestView> = list
             .data
@@ -43,9 +72,28 @@ pub fn restore_requests(only: Option<String>, class: &'static str) -> AnyView {
             .into_iter()
             .filter(|r| only.with_value(|o| o.as_ref().is_none_or(|id| *id == r.id)))
             .collect();
-        items.into_iter().map(|r| card(r, pcs, list, class)).collect_view()
+        // requests that ended take their state with them
+        states.update_value(|m| m.retain(|id, _| items.iter().any(|r| r.id == *id)));
+        items
+            .into_iter()
+            .map(|r| {
+                let state = state_of(&r);
+                card(r, state, pcs, list, class)
+            })
+            .collect_view()
     };
     view! { {cards} }.into_any()
+}
+
+/// The approver's input on one card ([`restore_requests`] keeps it per request).
+#[derive(Clone, Copy)]
+struct CardState {
+    busy: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    /// The PC whose backups the restore may read.
+    chosen: RwSignal<String>,
+    /// The six digits the PC's screen shows: the NAS never tells the code.
+    typed: RwSignal<String>,
 }
 
 /// What a card's button does.
@@ -56,13 +104,9 @@ enum Decision {
     DenyAndBlock,
 }
 
-fn card(r: RestoreRequestView, pcs: Remote<Vec<RestorablePc>>, list: Remote<Vec<RestoreRequestView>>, class: &'static str) -> AnyView {
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
+fn card(r: RestoreRequestView, state: CardState, pcs: Remote<Vec<RestorablePc>>, list: Remote<Vec<RestoreRequestView>>, class: &'static str) -> AnyView {
+    let CardState { busy, error, chosen, typed } = state;
     let suggested = r.device.clone();
-    let chosen = RwSignal::new(suggested.clone().unwrap_or_default());
-    // the approver types what the PC's screen shows: the NAS never tells the code
-    let typed = RwSignal::new(String::new());
     let id = StoredValue::new(r.id.clone());
     let decide = move |d: Decision| {
         // only a PC the select lists (and so shows): one gone from the list meanwhile is none

@@ -684,6 +684,29 @@ async fn reminders_while_firing_until_acked() {
     assert_eq!(e.engine.reminders(T0 + 200 * MIN).unwrap(), 0);
 }
 
+/// The delivery loop has no clock of its own: the pass of reminders says when the next one
+/// is due, and nothing at all when none can be (a NAS at rest does nothing).
+#[tokio::test]
+async fn the_next_reminder_is_known_and_none_at_rest() {
+    let e = env();
+    assert_eq!(e.engine.tick().await, None, "no rule");
+    let http = fake_http().await;
+    let t = e.engine.create_target(&webhook("hook", &http.url)).unwrap();
+    let mut r = rule(vec![t.id]);
+    r.repeat_interval_s = 3600;
+    e.engine.create_rule(&r).unwrap();
+    assert_eq!(e.engine.tick().await, None, "nothing firing");
+    let n = e.engine.ingest(disk_failing(NotifySeverity::Error), false).unwrap().unwrap();
+    assert_eq!(e.engine.tick().await, Some(T0 + 60 * MIN));
+    e.advance(60 * MIN);
+    assert_eq!(e.engine.tick().await, Some(T0 + 120 * MIN), "sent now, the next an interval later");
+    // a silence for a while: looked at again when it ends
+    e.engine.silence(&SilenceRequest { key: "storage:disk:S1:health".into(), duration_s: Some(600) }, "alice").unwrap();
+    assert_eq!(e.engine.tick().await, Some(T0 + 70 * MIN));
+    e.engine.ack(n.id, "alice").unwrap();
+    assert_eq!(e.engine.tick().await, None, "acknowledged");
+}
+
 /// A quiet event (a restore request its sender pushes itself) goes to no target by the
 /// rules: neither when stored, nor as a reminder, nor when it escalates quietly; a oneshot
 /// one neither.
@@ -945,6 +968,55 @@ async fn emit_and_run_loop() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(titles(&http.taken()), ["[nas] Disk sda failing"]);
+}
+
+/// A resolution is never lost, neither to the cap per source nor to a full queue: its
+/// watcher never sends it again, the condition would stay open (with reminders) for good.
+#[tokio::test]
+async fn resolutions_pass_the_source_cap_and_a_full_queue() {
+    use rynas_notify::Notifier;
+    let e = env_with(|o| o.queue = 1);
+    let res = || event::resolved(NotifyCategory::Storage, "storage", "storage:disk:S1:health", "Disk sda healthy again");
+    e.engine.ingest(disk_failing(NotifySeverity::Critical), false).unwrap().unwrap();
+    // a first pass after a reboot of a NAS full of disks: more than the cap of the source
+    for i in 0..130 {
+        let key = format!("storage:disk:X{i}:health");
+        e.engine.ingest(event::firing(NotifyCategory::Storage, NotifySeverity::Warning, "storage", &key, "Disk failing"), false).unwrap();
+    }
+    assert!(e.engine.ingest(res(), false).unwrap().is_some(), "past the cap of its source");
+    assert!(e.engine.firing_with_prefix("storage:disk:S1:").unwrap().is_empty());
+    // a full queue: the resolution waits for room instead of being dropped
+    e.advance(MIN);
+    e.engine.ingest(disk_failing(NotifySeverity::Critical), false).unwrap().unwrap();
+    e.engine.emit(event::firing(NotifyCategory::Storage, NotifySeverity::Warning, "storage", "storage:disk:Y:health", "Disk failing"));
+    e.engine.emit(res());
+    tokio::spawn(e.engine.clone().run());
+    for _ in 0..100 {
+        if e.engine.firing_with_prefix("storage:disk:S1:").unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(e.engine.firing_with_prefix("storage:disk:S1:").unwrap().is_empty());
+}
+
+/// A target whose secrets do not open (a restore with another key) keeps its messages: they
+/// are retried like a failed delivery and the error shows on the target.
+#[tokio::test]
+async fn an_unreadable_target_keeps_its_messages() {
+    let e = env();
+    let http = fake_http().await;
+    let t = e.engine.create_target(&webhook("hook", &http.url)).unwrap();
+    e.engine.create_rule(&rule(vec![t.id])).unwrap();
+    std::fs::remove_file(e.dir.path().join("notify").join("secret.key")).unwrap();
+    let e = e.reopen();
+    e.engine.ingest(disk_failing(NotifySeverity::Critical), false).unwrap().unwrap();
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 0);
+    assert!(http.taken().is_empty());
+    let v = e.engine.target(t.id).unwrap();
+    assert_eq!(v.status.queued, 1, "kept for a retry");
+    assert!(v.status.last_error.is_some() && v.status.last_error_ms.is_some());
+    assert!(e.engine.next_due().unwrap().is_some_and(|n| n > T0));
 }
 
 #[tokio::test]

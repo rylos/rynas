@@ -2,8 +2,9 @@
 //!
 //! - `/sys/block/*`: disks, partitions, sizes, the removable flag, holders (LUKS), I/O;
 //! - `/run/udev/data/b<major>:<minor>`: bus, vendor and model, filesystem type, label, UUID;
-//! - `/proc/self/mountinfo`: what is mounted where, matched by device number, so encrypted
-//!   volumes are followed to their cleartext device;
+//! - `/proc/self/mountinfo`: what is mounted where, matched by device number (btrfs, which
+//!   shows an anonymous one, by device path), so encrypted volumes are followed to their
+//!   cleartext device;
 //! - `/proc/swaps`: swap partitions, never offered for removal;
 //! - the USB device in sysfs (found by walking up from the disk): link speed and version.
 //!
@@ -34,6 +35,8 @@ pub struct MountEntry {
     pub majmin: String,
     pub path: String,
     pub fs_type: String,
+    /// The mounted device as the mount table names it (`/dev/sdc1`, `/dev/mapper/luks-…`).
+    pub source: String,
     pub read_only: bool,
 }
 
@@ -147,7 +150,9 @@ pub fn udev_props(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
-/// `major:minor` → its mounts, in mount table order.
+/// `major:minor` → its mounts, in mount table order. A mount on an anonymous device number
+/// (`0:N`, which btrfs reports instead of the block device's) is also found under its
+/// `/dev/…` source; only those, so a stale source string of another mount never matches.
 pub fn parse_mounts(text: &str) -> HashMap<String, Vec<MountEntry>> {
     let mut out: HashMap<String, Vec<MountEntry>> = HashMap::new();
     for line in text.lines() {
@@ -163,8 +168,12 @@ pub fn parse_mounts(text: &str) -> HashMap<String, Vec<MountEntry>> {
             majmin: l[2].to_string(),
             path: decode_mount(l[4]),
             fs_type: r[0].to_string(),
+            source: r.get(1).map(|s| decode_mount(s)).unwrap_or_default(),
             read_only: l[5].split(',').any(|o| o == "ro"),
         };
+        if e.majmin.starts_with("0:") && e.source.starts_with("/dev/") {
+            out.entry(e.source.clone()).or_default().push(e.clone());
+        }
         out.entry(e.majmin.clone()).or_default().push(e);
     }
     out
@@ -534,12 +543,46 @@ impl Scanner {
                 .iter()
                 .filter_map(|n| self.scan_drive(n, &mounts, &swaps, &fstab))
                 .collect();
+            self.keep_shared_usb_powered();
             let present: HashSet<&str> = self.drives.iter().map(|d| d.name.as_str()).collect();
             self.last_written
                 .retain(|n, _| present.contains(n.as_str()));
         }
         self.refresh_live();
         self.drives.clone()
+    }
+
+    /// A USB device that also carries a disk this scan does not list (a RAID or LVM member,
+    /// a filesystem of `/etc/fstab`, a boot flash in the same dock) is never powered off:
+    /// that would cut the hidden disk too. Its listed drives are released and stopped
+    /// one by one instead ([`RemoveMethod::Release`]).
+    fn keep_shared_usb_powered(&mut self) {
+        if !self
+            .drives
+            .iter()
+            .any(|d| d.remove_method == RemoveMethod::PowerOff)
+        {
+            return;
+        }
+        let listed: HashSet<&str> = self.drives.iter().map(|d| d.name.as_str()).collect();
+        // every block device, not only the candidates: whatever hangs off the USB device
+        let hidden: Vec<PathBuf> = self
+            .tree
+            .list("/sys/block")
+            .into_iter()
+            .filter(|n| !listed.contains(n.as_str()))
+            .filter_map(|n| usb_device_dir(&self.tree, &n))
+            .collect();
+        if hidden.is_empty() {
+            return;
+        }
+        for d in &mut self.drives {
+            if d.remove_method == RemoveMethod::PowerOff
+                && usb_device_dir(&self.tree, &d.name).is_some_and(|u| hidden.contains(&u))
+            {
+                d.remove_method = RemoveMethod::Release;
+            }
+        }
     }
 
     /// The drives of the last scan (live values of the last tick).
@@ -762,7 +805,16 @@ impl Scanner {
             luks,
             ..Default::default()
         };
-        let mut mounted = mounts.get(&majmin).cloned().unwrap_or_default();
+        // btrfs shows an anonymous device number in the mount table, not the block
+        // device's: its mounts are found by the device path instead
+        let mounts_of = |mm: &str, paths: &[String]| -> Vec<MountEntry> {
+            mounts
+                .get(mm)
+                .or_else(|| paths.iter().find_map(|p| mounts.get(p)))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut mounted = mounts_of(&majmin, &[format!("/dev/{name}")]);
         if luks {
             // an unlocked container has the dm device mapping it as a holder
             if let Some(holder) = t
@@ -782,7 +834,11 @@ impl Scanner {
                     label: label_of(&cprops),
                     fs_type: cfs,
                 });
-                mounted = mounts.get(&cmm).cloned().unwrap_or_default();
+                let mut paths = vec![format!("/dev/{holder}")];
+                if let Some(n) = t.read(&format!("{csys}/dm/name")) {
+                    paths.push(format!("/dev/mapper/{n}"));
+                }
+                mounted = mounts_of(&cmm, &paths);
             }
         }
         if let Some(m) = mounted.first() {
@@ -880,6 +936,16 @@ mod tests {
         assert_eq!(m["8:33"][0].path, "/media/My Stick");
         assert!(!m["8:33"][0].read_only);
         assert!(m["254:3"][0].read_only);
+        // btrfs: an anonymous device number, found by its source too
+        let m = parse_mounts(
+            "22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/md0 rw\n\
+             38 1 0:52 / /media/Bk rw,relatime shared:2 - btrfs /dev/sdc1 rw,space_cache=v2\n\
+             39 1 8:49 / /media/Old rw,relatime shared:3 - vfat /dev/sdb1 rw\n",
+        );
+        assert_eq!(m["/dev/sdc1"][0].path, "/media/Bk");
+        assert_eq!(m["0:52"][0].source, "/dev/sdc1");
+        // a real device number is only found by it, never by its source string
+        assert!(!m.contains_key("/dev/sdb1"));
         let s = parse_swaps(
             "Filename Type Size Used Priority\n/dev/sdb2 partition 1 0 -2\n/dev/zram0 partition 1 0 100\n",
         );

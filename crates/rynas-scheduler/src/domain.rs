@@ -487,6 +487,42 @@ pub fn root_only(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// [`root_only`] for the program a root task runs: the path as written (the folders that hold
+/// its links) and its real path (every folder above the file it resolves to: a link from a
+/// root folder into a share is not root's). A program that does not exist yet, or a link to
+/// one, must be in a folder only root can write: whoever can write there creates it, and it
+/// runs as root at the next start.
+pub fn root_only_program(path: &Path) -> Result<(), String> {
+    program_root_only(path, 0)
+}
+
+fn program_root_only(path: &Path, depth: u32) -> Result<(), String> {
+    // a loop of links never exists: bounded like the kernel's own walk
+    if depth > 40 {
+        return Err(format!("{}: too many levels of symbolic links", path.display()));
+    }
+    if path.exists() {
+        root_only(path)?;
+        let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return if real == path { Ok(()) } else { root_only(&real) };
+    }
+    // not there yet: the deepest folder above it that exists is where it would be created
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        if d.exists() {
+            program_root_only(d, depth + 1)?;
+            break;
+        }
+        dir = d.parent();
+    }
+    // a link to a file that does not exist yet: the same for its target (a relative target
+    // is below the link's folder; an absolute one replaces it in the join)
+    if let Ok(target) = std::fs::read_link(path) {
+        program_root_only(&path.parent().unwrap_or(Path::new("/")).join(target), depth + 1)?;
+    }
+    Ok(())
+}
+
 /// The program a command line starts, when it is an absolute path.
 fn command_program(cmd: &str) -> Option<&str> {
     cmd.split_whitespace().next().filter(|w| w.starts_with('/'))
@@ -687,10 +723,8 @@ impl SchedulerDomain {
                 TaskAction::Script { script, .. } => interpreter(script).ok().map(|(p, _)| p),
                 _ => None,
             };
-            if let Some(p) = program
-                && Path::new(&p).exists()
-            {
-                root_only(Path::new(&p)).map_err(|e| format!("task {}: {e}", t.id))?;
+            if let Some(p) = program {
+                root_only_program(Path::new(&p)).map_err(|e| format!("task {}: {e}", t.id))?;
             }
         }
         Ok(())

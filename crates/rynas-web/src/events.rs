@@ -16,14 +16,16 @@
 //!   connect), `docker.changed` (data `DockerChanged`: containers, stacks or images changed),
 //!   `storage.changed` (data `{}`: disks, partitions, arrays or block-device mounts changed,
 //!   from rynasd's system watcher; re-read `/storage`), `files.devices` (data `{}`: a phone
-//!   on USB was plugged in, became ready or went away; the file manager reads its
-//!   connections again; with the removable drives), `pcbackup.restore_request` (data
+//!   on USB was plugged in, became ready or went away, or rynasd's stream was lost and
+//!   connected again; the file manager reads its connections again; with the removable
+//!   drives), `pcbackup.restore_request` (data
 //!   `RestoreRequestView`: a restore TUI asks for an approval) and `pcbackup.restore_resolved`
 //!   (data `RestoreRequestResolved`), and
 //!   `resync` with data `{"stream":"metrics"|"tasks"|"config"|"notifications"|"hardware"|"ups"|"removable"|"docker"|"storage"|"pcbackup"}` when the
 //!   client missed events and must re-read that collection. The task and notification halves follow rynasd's streams
 //!   (`/v1/tasks/stream`, `/v1/notifications/stream`) and reconnect every [`TASKS_RETRY`]
-//!   while rynasd is away; the metrics half never stops.
+//!   while rynasd is away; the connection that works after a lost one or a failed attempt
+//!   (the first one too) starts with the resyncs of its half. The metrics half never stops.
 //!
 //! Every stream ends with its session and does not renew the idle timeout; samples are
 //! serialized once by the collector, task events once by rynasd. Keep-alive every 15 s.
@@ -46,6 +48,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::app::AppState;
 use crate::auth::CurrentSession;
+use crate::conn::Client;
 
 /// Keep-alive comment interval of every stream.
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -130,9 +133,16 @@ fn with_session(st: &AppState, id: rynas_auth::session::SessionId, events: Event
 }
 
 /// `events` as the SSE answer, counted against the stream caps of [`crate::streams`]:
-/// the session's oldest stream closes over its cap, 429 over the global one.
-fn respond(st: &AppState, id: rynas_auth::session::SessionId, events: Events) -> Response {
-    match st.streams.limit(id, with_session(st, id, events)) {
+/// the session's oldest stream closes over its cap (a larger one for a request through the
+/// reverse proxy, `client`), 429 over the global one.
+fn respond(
+    st: &AppState,
+    id: rynas_auth::session::SessionId,
+    client: Option<Extension<Client>>,
+    events: Events,
+) -> Response {
+    let proxied = client.is_some_and(|Extension(c)| c.proxied);
+    match st.streams.limit(id, proxied, with_session(st, id, events)) {
         Ok(limited) => Sse::new(limited)
             .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
             .into_response(),
@@ -142,13 +152,15 @@ fn respond(st: &AppState, id: rynas_auth::session::SessionId, events: Events) ->
 
 pub async fn metrics_stream(
     State(st): State<AppState>,
+    client: Option<Extension<Client>>,
     Extension(CurrentSession(session)): Extension<CurrentSession>,
 ) -> Response {
-    respond(&st, session.id, metrics(&st, "sample", false))
+    respond(&st, session.id, client, metrics(&st, "sample", false))
 }
 
 pub async fn events(
     State(st): State<AppState>,
+    client: Option<Extension<Client>>,
     Extension(CurrentSession(session)): Extension<CurrentSession>,
 ) -> Response {
     let user = session.user.username.clone();
@@ -173,7 +185,7 @@ pub async fn events(
             ),
         ),
     ));
-    respond(&st, session.id, merged)
+    respond(&st, session.id, client, merged)
 }
 
 /// One SSE frame of rynasd: its `event:` and `data:` fields.
@@ -215,8 +227,9 @@ pub fn take_frames(buf: &mut Vec<u8>) -> Vec<Frame> {
 }
 
 /// rynasd's task events, renamed `task.<kind>`, and its `config_pending` events as
-/// `config.pending`; a `resync` from rynasd or after a reconnect is a resync of both the
-/// tasks and the pending changes.
+/// `config.pending`; a `resync` from rynasd or after a reconnect is a resync of the tasks,
+/// the pending changes and everything else riding on that stream, the phones on USB
+/// included (`files.devices`: rynasd sends no state of them on connect, only changes).
 fn task_event(f: Frame, out: &mut VecDeque<Event>) {
     match f.event.as_str() {
         "resync" => {
@@ -226,6 +239,9 @@ fn task_event(f: Frame, out: &mut VecDeque<Event>) {
             out.push_back(resync("docker"));
             out.push_back(resync("storage"));
             out.push_back(resync("pcbackup"));
+            // a phone plugged in or out while the stream was lost: the file manager reads
+            // its connections again
+            out.push_back(Event::default().event("files.devices").data("{}"));
         }
         "storage_changed" => out.push_back(Event::default().event("storage.changed").data("{}")),
         "config_pending" => out.push_back(Event::default().event("config.pending").data(f.data)),
@@ -258,7 +274,8 @@ fn notification_event(f: Frame, out: &mut VecDeque<Event>) {
 type MapFrame = fn(Frame, &mut VecDeque<Event>);
 
 enum Upstream {
-    /// Not connected; `true` once a connection was lost (the next one starts with resync).
+    /// Not connected; `true` once a connection was lost or an attempt failed (the next one
+    /// starts with resync: the page's own reads may have failed meanwhile).
     Down(bool),
     Up(Incoming, Vec<u8>),
 }
@@ -296,9 +313,12 @@ fn follow(st: AppState, user: String, path: &'static str, map: MapFrame) -> Even
                                     }
                                     Upstream::Up(r.into_body(), Vec::new())
                                 }
+                                // rynasd away or not answering yet (an upgrade): the page's
+                                // REST reads fail meanwhile, so the connection that finally
+                                // works starts with a resync, even the first one
                                 _ => {
                                     tokio::time::sleep(TASKS_RETRY).await;
-                                    Upstream::Down(lost)
+                                    Upstream::Down(true)
                                 }
                             }
                         }
@@ -347,12 +367,14 @@ mod tests {
         task_event(f("removable"), &mut q);
         task_event(f("removable_resync"), &mut q);
         task_event(f("resync"), &mut q);
-        // six resyncs after rynasd's own: tasks, config, removable, docker, storage, pcbackup
-        assert_eq!(q.len(), 8);
-        task_event(f("storage_changed"), &mut q);
+        // six resyncs after rynasd's own: tasks, config, removable, docker, storage, pcbackup;
+        // and the phones on USB read again (rynasd sends only their changes)
         assert_eq!(q.len(), 9);
-        task_event(f("mtp_devices"), &mut q);
+        assert!(format!("{:?}", q.back().unwrap()).contains("files.devices"), "devices after a resync");
+        task_event(f("storage_changed"), &mut q);
         assert_eq!(q.len(), 10);
+        task_event(f("mtp_devices"), &mut q);
+        assert_eq!(q.len(), 11);
         assert!(format!("{:?}", q.back().unwrap()).contains("files.devices"), "not renamed as a task event");
     }
 

@@ -128,10 +128,14 @@ async fn blocking<T: Send + 'static>(
     f: impl FnOnce(&Network) -> Result<T, NetError> + Send + 'static,
 ) -> Res<T> {
     let n2 = n.clone();
-    let r = tokio::task::spawn_blocking(move || f(&n2))
-        .await
-        .map_err(Error::internal)?;
-    n.flush_events();
+    // the events go out from the blocking thread too: the async worker does no file I/O
+    let r = tokio::task::spawn_blocking(move || {
+        let r = f(&n2);
+        n2.flush_events();
+        r
+    })
+    .await
+    .map_err(Error::internal)?;
     r.map_err(Error::from)
 }
 
@@ -250,14 +254,15 @@ async fn start_trial(n: Arc<Network>, plan: Plan, owner: String) -> Res<Response
                 "skipped".into()
             }
         ));
-        let (e, c, tid) = (n.engine.clone(), ctx.clone(), ctx.id().to_string());
+        let (n2, c, tid) = (n.clone(), ctx.clone(), ctx.id().to_string());
         let (p, t) = (plan.clone(), token.clone());
         let begun = tokio::task::spawn_blocking(move || {
-            e.begin(&p, t.as_deref(), Some(&tid), &|l| c.log(l))
+            let r = n2.engine.begin(&p, t.as_deref(), Some(&tid), &|l| c.log(l));
+            n2.flush_events();
+            r
         })
         .await
         .map_err(|e| e.to_string())?;
-        n.flush_events();
         let begun = begun.map_err(|e| e.to_string())?;
         if token.is_none() {
             return Ok(());
@@ -267,17 +272,23 @@ async fn start_trial(n: Arc<Network>, plan: Plan, owner: String) -> Res<Response
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let e = n.engine.clone();
-            let marker = tokio::task::spawn_blocking(move || e.trial())
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+            // the deadline on the clock of the boot the trial began in, never the wall clock
+            // (an NTP step would move it)
+            let (marker, late) = tokio::task::spawn_blocking(move || {
+                e.trial().map(|marker| {
+                    let late = marker.as_ref().is_some_and(|m| e.trial_expired(m, grace));
+                    (marker, late)
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
             let still = marker
                 .as_ref()
                 .is_some_and(|m| m.revision == begun.revision);
             if !still {
                 break;
             }
-            let late = rynas_tasks::now_ms() > begun.deadline_ms + grace.as_millis() as u64;
             if late || ctx.is_cancelled() {
                 let reason = if late {
                     rynas_net::reason::TIMEOUT
@@ -287,10 +298,13 @@ async fn start_trial(n: Arc<Network>, plan: Plan, owner: String) -> Res<Response
                 if late && !n.dry {
                     ctx.log("the rollback timer did not fire: rolling back from rynasd");
                 }
-                let (e, c) = (n.engine.clone(), ctx.clone());
-                let _ =
-                    tokio::task::spawn_blocking(move || e.rollback(reason, &|l| c.log(l))).await;
-                n.flush_events();
+                let (n2, c) = (n.clone(), ctx.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let r = n2.engine.rollback(reason, &|l| c.log(l));
+                    n2.flush_events();
+                    r
+                })
+                .await;
                 break;
             }
         }
@@ -384,13 +398,14 @@ async fn rollback(State(st): State<NetState>, h: HeaderMap) -> Res<Response> {
         .ops
         .tasks
         .spawn("network.rollback", &owner, move |ctx| async move {
-            let (e, c) = (job_n.engine.clone(), ctx.clone());
+            let (n2, c) = (job_n.clone(), ctx.clone());
             let r = tokio::task::spawn_blocking(move || {
-                e.rollback(rynas_net::reason::MANUAL, &|l| c.log(l))
+                let r = n2.engine.rollback(rynas_net::reason::MANUAL, &|l| c.log(l));
+                n2.flush_events();
+                r
             })
             .await
             .map_err(|e| e.to_string())?;
-            job_n.flush_events();
             match r.map_err(|e| e.to_string())? {
                 Some(rep) if !rep.verified => Err(format!(
                     "revision {} restored but not verified: {}",

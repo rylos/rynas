@@ -139,7 +139,9 @@ pub(super) fn adopt_dialog(name: String, close: Callback<()>) -> AnyView {
         }
         .into_any()
     };
-    let ready = move || preview.with(|p| p.as_ref().is_some_and(|p| !p.warnings.contains(&AdoptWarning::MissingFile) || !dir.with(String::is_empty)));
+    // missing files: the folder (pre-filled with the labelled one) must point elsewhere, as an
+    // unchanged one is not sent and the server would refuse the same files again
+    let ready = move || preview.with(|p| p.as_ref().is_some_and(|p| !p.warnings.contains(&AdoptWarning::MissingFile) || dir.with(|d| !d.trim().is_empty() && d.trim() != p.dir)));
     let foot = view! {
         {form_error(error)}
         <button type="button" class="btn ghost" data-autofocus="" disabled=move || busy.get() on:click=move |_| close.run(())>{tr("cancel")}</button>

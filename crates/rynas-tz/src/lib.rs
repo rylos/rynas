@@ -5,7 +5,9 @@
 //! hand would reach snapshot names, quiet hours and the power schedule only later. Here the
 //! zone is read again as soon as the file changes: [`system_tz`] keeps the parsed zone with the
 //! file's identity (device, inode, size, modification time, and the target of the link) and
-//! looks at it again at most once a second.
+//! looks at it again at most once a second. A copy of a zone file with no name anywhere
+//! (no link, no `/etc/timezone`) is left to jiff, so for five minutes after it changes it is
+//! read again at every look (jiff's own reading may still be the old one until then).
 //!
 //! With `TZ` set the process follows it (jiff's own reading), as glibc would.
 
@@ -44,10 +46,17 @@ impl Key {
     }
 }
 
+/// How long jiff keeps its own reading of the system zone (its cache's TTL, plus a margin).
+const JIFF_TTL: Duration = Duration::from_secs(5 * 60 + 1);
+
 struct Cached {
     key: Option<Key>,
     tz: TimeZone,
     checked: Instant,
+    /// The zone is jiff's own reading (a copy without a name), which may be from before the
+    /// file changed until this moment: until then it is read again at every recheck, or a
+    /// stale zone would stay cached with the new file's key for good.
+    unsettled: Option<Instant>,
 }
 
 /// A zone file kept parsed until it changes.
@@ -75,28 +84,41 @@ impl ZoneCache {
             let key = Key::of(&self.path);
             c.checked = Instant::now();
             if key == c.key {
-                return c.tz.clone();
+                let Some(until) = c.unsettled else {
+                    return c.tz.clone();
+                };
+                let (tz, by_jiff) = self.load(key.as_ref());
+                c.tz = tz.clone();
+                // read at or after `until`: jiff's answer is from after the change
+                if !by_jiff || Instant::now() >= until {
+                    c.unsettled = None;
+                }
+                return tz;
             }
         }
         let key = Key::of(&self.path);
-        let tz = self.load(key.as_ref());
-        *st = Some(Cached { key, tz: tz.clone(), checked: Instant::now() });
+        let (tz, by_jiff) = self.load(key.as_ref());
+        let now = Instant::now();
+        *st = Some(Cached { key, tz: tz.clone(), checked: now, unsettled: by_jiff.then(|| now + JIFF_TTL) });
         tz
     }
 
-    fn load(&self, key: Option<&Key>) -> TimeZone {
+    /// The zone of the file with key `key`; `true` when it is jiff's own reading of the system
+    /// zone (a copy without a name), which jiff caches for minutes whatever the file.
+    fn load(&self, key: Option<&Key>) -> (TimeZone, bool) {
         // no zone file: UTC, like glibc
-        let Some(key) = key else { return TimeZone::UTC };
+        let Some(key) = key else { return (TimeZone::UTC, false) };
         let name = key.target.as_deref().and_then(zone_name).or_else(|| {
             let n = std::fs::read_to_string(&self.names).ok()?;
             let n = n.trim();
             (!n.is_empty() && !n.contains("..")).then(|| n.to_string())
         });
         match (name, std::fs::read(&self.path)) {
-            (Some(name), Ok(data)) => TimeZone::tzif(&name, &data).unwrap_or(TimeZone::UTC),
-            // a copy without a name: jiff reads it on its own
-            (None, Ok(_)) => TimeZone::system(),
-            (_, Err(_)) => TimeZone::UTC,
+            (Some(name), Ok(data)) => (TimeZone::tzif(&name, &data).unwrap_or(TimeZone::UTC), false),
+            // a copy without a name: jiff reads it on its own (it keeps an unnamed zone, which
+            // no public call builds from the bytes)
+            (None, Ok(_)) => (TimeZone::system(), true),
+            (_, Err(_)) => (TimeZone::UTC, false),
         }
     }
 }
@@ -223,6 +245,31 @@ mod tests {
         assert_eq!(offset(&c.get()), 3600);
         std::fs::write(&lt, tzif(2)).unwrap();
         assert_eq!(offset(&c.get()), 3600, "cached within the interval");
+    }
+
+    /// A copy without a name is jiff's reading, cached by jiff for minutes: it is not kept
+    /// with the file's key until jiff's reading is surely from after the change.
+    #[test]
+    fn a_copy_without_a_name_settles_only_after_jiffs_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let lt = d.path().join("localtime");
+        std::fs::write(&lt, tzif(1)).unwrap();
+        let c = ZoneCache::new(&lt, d.path().join("timezone"), Duration::ZERO);
+        let unsettled = |c: &ZoneCache| c.state.lock().unwrap().as_ref().unwrap().unsettled;
+        c.get();
+        assert!(unsettled(&c).is_some());
+        c.get();
+        assert!(unsettled(&c).is_some(), "still within jiff's cache time");
+        // once the moment has passed, the next look settles it
+        c.state.lock().unwrap().as_mut().unwrap().unsettled = Some(Instant::now());
+        c.get();
+        assert!(unsettled(&c).is_none());
+        // with its name it is read from the bytes: settled at once
+        std::fs::write(d.path().join("timezone"), "Test/West\n").unwrap();
+        // another size: the file's key changes even within one tick of the clock
+        std::fs::write(&lt, tzif(-2)).unwrap();
+        assert_eq!(offset(&c.get()), -7200);
+        assert!(unsettled(&c).is_none());
     }
 
     #[test]

@@ -31,7 +31,7 @@ files.common.save	Salva
 files.sidebar.smb_sftp_servers_server_in	Server SMB o SFTP: \\server nel percorso, o il +
 files.pane.remote_connections_folder_filter_only	Sulle connessioni remote c'è solo il filtro della cartella
 files.conns.user	Utente
-files.conns.forget_changed	dimentica (è cambiata)
+files.conns.forget_changed	Registra di nuovo la chiave del server (solo dopo aver verificato che è cambiata)
 files.conns.e_g_nas_nas_folder	es. nas, \\nas\cartella o sftp://utente@server
 files.conns.optional_e_g_company	facoltativo, es. AZIENDA
 files.conns.saved_leave_empty_keep	salvata: lasciala vuota per tenerla
@@ -316,7 +316,7 @@ files.transfers.writing_disks	Scrittura sui dischi
 files.transfers.in_d	in {d}
 files.transfers.average_s	media {s}
 files.transfers.n_skipped	{n} saltati
-files.transfers.pause	Pausa
+files.transfers.pause	Metti in pausa
 files.transfers.resume	Riprendi
 files.common.item_name_already_exists	Esiste già un elemento con questo nome
 files.transfers.newer	più recente
@@ -617,6 +617,7 @@ files.editor.go_line_prompt	Vai alla riga:
 files.editor.word_wrap	A capo automatico
 files.editor.find	Cerca
 files.editor.copy_line	Copia la riga
+files.editor.undo	Annulla
 files.editor.redo	Ripeti
 files.editor.previous_match	Risultato precedente
 files.editor.next_match	Risultato successivo
@@ -697,6 +698,7 @@ files.common.backups	Backup dei PC
 files.backups.root	@ (radice)
 files.sidebar.overlaps_backup_folder_pc_pc	Si sovrappone alla cartella dei backup del PC {pc}: in sola lettura finché i backup non hanno una cartella propria
 files.backups.backups_read_only_change_file	I backup sono in sola lettura: per cambiare un file, copialo in una cartella condivisa
+files.backups.folder_read_only	Questa cartella è in sola lettura
 files.appdata.s_may_need_restart_see	L'app {s} potrebbe dover ripartire per vedere la modifica
 files.appdata.restart	Riavvia
 files.appdata.restarting_s	Riavvio di {s} avviato
@@ -764,7 +766,7 @@ files.rename.step	passo
 files.rename.digits	cifre
 files.rename.before	Prima
 files.rename.after	Dopo
-files.rename.reset	Ripristina
+files.rename.reset	Reimposta
 files.rename.invalid_name	Nome non valido
 files.rename.too_long	Nome troppo lungo
 files.rename.duplicate	Nome doppio
@@ -848,7 +850,7 @@ files.sync.sync_ask	Sincronizzare le cartelle?
 files.undo.not_recorded	Quello che il trasferimento ha creato non è stato registrato: non si annulla
 files.transfers.destination_gone	La destinazione non è più disponibile: disco scollegato o rete assente?
 files.transfers.source_gone	L'origine non è più disponibile: disco scollegato o rete assente?
-files.transfers.stopped_unexpectedly	Il processo di copia si è fermato inaspettatamente
+files.transfers.stopped_unexpectedly	Il processo dell'attività si è fermato inaspettatamente
 files.transfers.cleaning_up	rimozione dei file temporanei…
 files.actions.count.go_recycle.one	{n} elemento finirà nel cestino della cartella condivisa, da dove si può recuperare.
 files.actions.count.go_recycle.other	{n} elementi finiranno nel cestino della cartella condivisa, da dove si possono recuperare.
@@ -871,7 +873,7 @@ files.sync.same_folder	I due pannelli mostrano la stessa cartella
 files.sync.nested	Una cartella è dentro l'altra: scegline due separate
 files.dupes.nas_folder_only	I duplicati si cercano in una cartella del NAS: non in cima, negli archivi, sui server remoti o nel backup intero di un PC
 files.select.open_dual_pane	Apri il doppio pannello (F3) per confrontare le due cartelle
-files.actions.two_items_named_n	Due elementi si chiamano «{n}»: nella stessa cartella uno prenderebbe il posto dell'altro
+files.actions.two_items_named_n	Operazione annullata. Due elementi selezionati si chiamano «{n}». Gestiscili separatamente o rinominane prima uno.
 files.settings.expand_folders	Cartelle espandibili
 files.settings.expand_folders_hint	Nella vista elenco una freccia apre la cartella sul posto (→ apre, ← chiude)
 files.pane.expand_folder	Espandi
@@ -879,4 +881,4 @@ files.pane.collapse_folder	Comprimi
 files.sidebar.devices	Dispositivi
 files.sidebar.disconnect_device	Scollega
 files.sidebar.d_disconnected_can_unplugged	«{d}» scollegato: si può staccare
-files.err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli Trasferimento file
+files.err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli «Trasferimento file»

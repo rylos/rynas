@@ -33,7 +33,9 @@ pub fn panel(_active: Signal<bool>) -> AnyView {
             </section>
             <section class="card widget w-6">
                 <WidgetHead icon=icons::SETTINGS title="rm.settings" />
-                {settings.view(6, move || settings.data.get().map(|s| form(settings, &s)).unwrap_or_else(|| ().into_any()))}
+                // built once when the settings come: a later answer (another admin's apply)
+                // reaches the form through its draft, which keeps edits and says it changed
+                {settings.view(6, move || settings.data.get_untracked().map(|s| form(settings, &s)).unwrap_or_else(|| ().into_any()))}
             </section>
         </div>
     }

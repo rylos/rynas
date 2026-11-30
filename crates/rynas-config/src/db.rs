@@ -71,10 +71,13 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
-    // WAL: readers never block the writer; NORMAL: no fsync per commit (WAL keeps the
-    // database consistent, at worst the last commits are lost on power failure)
+    // WAL: readers never block the writer; FULL: every commit is on disk before it returns.
+    // An apply fsyncs the system files it replaces, so its commit (values, managed files,
+    // revision) must be as durable: with NORMAL a power cut right after it would bring back
+    // the old values over the new files and reuse the revision number. Commits are rare
+    // (staging and applies), the cost is nothing
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(())
 }
@@ -116,6 +119,9 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+        // FULL (2): an apply's commit is as durable as the files it wrote
+        let sync: i64 = c.pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
+        assert_eq!(sync, 2);
         drop(c);
         let c = open(&p).unwrap();
         c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)

@@ -6,7 +6,7 @@
 //!   `/etc/localtime` and `/etc/adjtime` itself: rynasd's sandbox (ProtectClock) needs no change;
 //!   they are read back from those files, not from timedated: asking it starts it through D-Bus
 //!   each time (a process start and journal lines from PID 1 and the bus), which the
-//!   five-minute watch must not do on a NAS whose disks should sleep;
+//!   watch ([`spawn_watch`]) must not do on a NAS whose disks should sleep;
 //! - the time daemon is detected: chrony when installed, else another `ntpd` (ntpsec, OpenNTPD:
 //!   shown read-only, managed outside rynas), else `systemd-timesyncd`; with none, turning sync
 //!   on installs `systemd-timesyncd` (never over another daemon, and apt may remove nothing);
@@ -450,6 +450,8 @@ pub struct Clock {
     pub busy: AtomicBool,
     /// The offered zones, parsed, until the zone database changes.
     zones: Mutex<Option<Zones>>,
+    /// An eventfd that wakes the watch ([`Clock::poke`]).
+    poke: Option<std::os::fd::OwnedFd>,
 }
 
 /// What identifies one version of the zone database: `tzdata.zi` and the zoneinfo folder.
@@ -473,7 +475,28 @@ fn q(program: &str, args: &[&str]) -> Cmd {
 
 impl Clock {
     pub fn new(root: PathBuf, dry: bool) -> Self {
-        Clock { root, probe: Arc::new(HostProbe), dry, busy: AtomicBool::new(false), zones: Mutex::new(None) }
+        use std::os::fd::FromRawFd;
+        // SAFETY: eventfd(2); the descriptor is owned right after
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        let poke = (efd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(efd) });
+        Clock { root, probe: Arc::new(HostProbe), dry, busy: AtomicBool::new(false), zones: Mutex::new(None), poke }
+    }
+
+    /// rynas changed the settings: the watch looks now (sync turned off closes its alarms
+    /// quietly, turned on starts counting) instead of at its next deadline.
+    pub fn poke(&self) {
+        use std::os::fd::AsRawFd;
+        if let Some(fd) = &self.poke {
+            let one = 1u64.to_ne_bytes();
+            // SAFETY: write(2) of the 8 bytes an eventfd takes
+            unsafe { libc::write(fd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        }
+    }
+
+    /// When timesyncd last accepted an answer (its file's time), ms since the epoch.
+    fn synced_at_ms(&self) -> Option<u64> {
+        let at = std::fs::metadata(under(&self.root, TIMESYNCD_SYNCED)).and_then(|m| m.modified()).ok()?;
+        at.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
     }
 
     fn read(&self, path: &str) -> Option<String> {
@@ -509,16 +532,15 @@ impl Clock {
     }
 
     /// timedated's answer, asked only for another daemon: the kernel's sync flag has no other
-    /// reader rynasd's sandbox allows. Asking starts timedated through D-Bus each time.
-    fn timedate(&self) -> Timedate {
+    /// reader rynasd's sandbox allows. Asking starts timedated through D-Bus each time. A
+    /// question that failed (timedated started on demand on a slow machine times out) is an
+    /// error, never "UTC, sync off".
+    fn timedate(&self) -> Result<Timedate, String> {
         if self.dry {
             let d = self.dry_state();
-            return Timedate { timezone: d.timezone, local_rtc: d.local_rtc, ntp: d.sync_enabled, synchronized: d.sync_enabled };
+            return Ok(Timedate { timezone: d.timezone, local_rtc: d.local_rtc, ntp: d.sync_enabled, synchronized: d.sync_enabled });
         }
-        self.probe.query(&q("timedatectl", &["show"])).map(|t| parse_show(&t)).unwrap_or_else(|e| {
-            tracing::warn!("timedatectl show: {e}");
-            parse_show("")
-        })
+        self.probe.query(&q("timedatectl", &["show"])).map(|t| parse_show(&t)).map_err(|e| format!("timedatectl show: {e}"))
     }
 
     /// The zone and whether the hardware clock keeps local time, from the files timedated
@@ -545,11 +567,14 @@ impl Clock {
         self.probe.query(&q("systemctl", &["is-active", unit])).is_ok_and(|t| t.trim() == "active")
     }
 
-    /// timedated's `NTP` for a unit: neither inactive nor failed (starting counts).
-    fn running(&self, unit: &str) -> bool {
+    /// timedated's `NTP` for a unit: neither inactive nor failed (starting counts). `systemctl
+    /// show` answers an unknown unit too: an error is a question that failed (a timeout on a
+    /// busy machine), not a stopped unit.
+    fn running(&self, unit: &str) -> Result<bool, String> {
         self.probe
             .query(&q("systemctl", &["show", "--property=ActiveState", "--value", unit]))
-            .is_ok_and(|t| !matches!(t.trim(), "" | "inactive" | "failed"))
+            .map(|t| !matches!(t.trim(), "" | "inactive" | "failed"))
+            .map_err(|e| format!("systemctl show {unit}: {e}"))
     }
 
     fn enabled(&self, unit: &str) -> bool {
@@ -641,9 +666,29 @@ impl Clock {
         files.iter().flat_map(|p| chrony_sources(&std::fs::read_to_string(p).unwrap_or_default())).collect()
     }
 
-    /// The state, without waking timedated (or a stopped timesyncd) up: the page and the
-    /// five-minute watch read it.
+    /// The state, without waking timedated (or a stopped timesyncd) up. A question that failed
+    /// reads as its default (sync off, not synchronized): for callers that only need a hint.
     pub fn state(&self) -> ClockState {
+        let (s, failed) = self.read_state();
+        if let Some(e) = failed {
+            tracing::warn!("date and time: {e}");
+        }
+        s
+    }
+
+    /// [`Clock::state`], or the question that failed: the page and the watch never take a
+    /// timed-out `systemctl` or `timedatectl` for "sync off" (the watch would close its alarms
+    /// as turned off by the administrator, the page would show sync off).
+    pub fn try_state(&self) -> Result<ClockState, String> {
+        match self.read_state() {
+            (s, None) => Ok(s),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// The state, with defaults where a question failed, and the first failure.
+    fn read_state(&self) -> (ClockState, Option<String>) {
+        let mut failed: Option<String> = None;
         let (timezone, local_rtc) = self.zone_and_rtc();
         let daemon = self.daemon();
         let mut s = ClockState {
@@ -662,7 +707,11 @@ impl Clock {
                     let d = self.dry_state();
                     (d.sync_enabled, d.sync_enabled)
                 } else {
-                    (self.running(TIMESYNCD_UNIT), self.timesyncd_synced())
+                    let running = self.running(TIMESYNCD_UNIT).unwrap_or_else(|e| {
+                        failed.get_or_insert(e);
+                        false
+                    });
+                    (running, self.timesyncd_synced())
                 };
                 s.servers = timesyncd_list(&self.read(TIMESYNCD_DROPIN).unwrap_or_default(), "NTP");
                 s.default_servers = timesyncd_list(&self.read(TIMESYNCD_CONF).unwrap_or_default(), "FallbackNTP");
@@ -717,13 +766,16 @@ impl Clock {
             TimeDaemon::Other => {
                 // read-only: whatever runs it, the kernel's flag says whether it keeps time,
                 // and only timedated can read that flag here
-                let td = self.timedate();
+                let td = self.timedate().unwrap_or_else(|e| {
+                    failed.get_or_insert(e);
+                    Timedate::default()
+                });
                 s.synchronized = td.synchronized;
                 s.sync_enabled = td.ntp || NTPD_UNITS.iter().any(|u| self.active(u));
             }
             TimeDaemon::None => {}
         }
-        s
+        (s, failed)
     }
 
     fn write_file(&self, path: &str, text: &str) -> Result<(), String> {
@@ -935,19 +987,143 @@ impl Watch {
     }
 }
 
-/// Every five minutes: the sync state turned into events.
+/// The watch's look while an alarm is open, or where no change can be heard (chrony, the dry
+/// system, timesyncd's folder missing): as before.
+pub const LOOK_EVERY: Duration = Duration::from_secs(300);
+/// Another `ntpd`: only timedated can tell whether it keeps time, and each question starts it
+/// through D-Bus (a process, journal lines from PID 1 and the bus): rarer looks.
+pub const LOOK_OTHER: Duration = Duration::from_secs(1800);
+/// Never two looks closer than this (a burst of events, a descriptor that keeps waking).
+const LOOK_GAP: Duration = Duration::from_secs(2);
+/// The folder of [`TIMESYNCD_SYNCED`]: watched for timesyncd's answers.
+const TIMESYNCD_RUN: &str = "/run/systemd/timesync";
+
+impl Watch {
+    /// How long the watch may sleep after a look at `s` (`None`: until something is heard).
+    /// `heard`: timesyncd's answers wake it (its folder is watched); `synced_at_ms`: its last
+    /// accepted answer. At rest (synchronized, no alarm) the next look is when timesyncd
+    /// answers, or when the kernel would stop calling the clock synchronized without one.
+    pub fn next_look(&self, s: &ClockState, heard: bool, synced_at_ms: Option<u64>) -> Option<Duration> {
+        if s.daemon == TimeDaemon::Other {
+            return Some(LOOK_OTHER);
+        }
+        // an open alarm waits for the way back, which may come without an answer (sync
+        // turned off outside rynas)
+        if !heard || self.unsynced_open || self.drift_open {
+            return Some(LOOK_EVERY);
+        }
+        if !s.sync_enabled {
+            // turned on again by rynas: [`Clock::poke`], then timesyncd's answers; turned on
+            // outside rynas with no server answering (no file event ever): seen within this
+            return Some(LOOK_OTHER);
+        }
+        let due_ms = if s.synchronized {
+            synced_at_ms.map(|t| t.saturating_add(KERNEL_SYNC_S * 1000))
+        } else {
+            // when the alarm is due
+            self.unsynced_since.map(|t| t.saturating_add(UNSYNCED_AFTER_MS))
+        };
+        // a second past the moment: the next look is on the other side of it
+        Some(due_ms.map_or(LOOK_EVERY, |d| Duration::from_millis(d.saturating_sub(s.now_ms).saturating_add(1000))))
+    }
+}
+
+/// What wakes the watch before its deadline: inotify on timesyncd's folder in `/run` (each
+/// accepted answer touches its file) and the eventfd of [`Clock::poke`].
+struct Ears {
+    ino: Option<std::os::fd::OwnedFd>,
+    watching: bool,
+}
+
+impl Ears {
+    fn new() -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: inotify_init1(2); the descriptor is owned right after
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        Ears { ino: (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }), watching: false }
+    }
+
+    /// Watches `dir` (again: the same path only updates its watch); whether it is watched.
+    /// The folder appears when timesyncd first runs: until then, looks as before.
+    fn listen(&mut self, dir: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let Some(fd) = &self.ino else { return false };
+        let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return false };
+        let mask = libc::IN_ATTRIB | libc::IN_CREATE | libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_ONLYDIR;
+        // SAFETY: inotify_add_watch(2) on a NUL-terminated path
+        self.watching = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), mask) } >= 0;
+        self.watching
+    }
+
+    /// Sleeps until `wait` has passed (`None`: until woken), the watched folder changes or
+    /// `poke` is written; what woke it is read and dropped.
+    fn sleep(&mut self, wait: Option<Duration>, poke: Option<&std::os::fd::OwnedFd>) {
+        use std::os::fd::AsRawFd;
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2);
+        if let Some(fd) = self.ino.as_ref().filter(|_| self.watching) {
+            fds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+        if let Some(fd) = poke {
+            fds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        }
+        if fds.is_empty() && wait.is_none() {
+            // nothing could wake it: never asleep for good
+            std::thread::sleep(LOOK_EVERY);
+            return;
+        }
+        let ms = wait.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i32);
+        // SAFETY: poll(2) on our own descriptors (an empty list just sleeps)
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } <= 0 {
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        for p in fds.iter().filter(|p| p.revents & libc::POLLIN != 0) {
+            // SAFETY: read(2) into a buffer of its length, non-blocking descriptors (the
+            // inotify events, the eventfd's counter)
+            while unsafe { libc::read(p.fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        }
+        // an error on a descriptor: the folder is watched again after the next look (a folder
+        // that went wakes it too, with IN_IGNORED, and the look finds it missing)
+        if fds.iter().any(|p| p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
+            self.watching = false;
+        }
+    }
+}
+
+/// The sync state turned into events. A look starts `systemctl` and `busctl` (timedated for
+/// another daemon), so the watch looks when something can have changed: timesyncd accepted an
+/// answer (its file in `/run` is watched), rynas changed the settings ([`Clock::poke`]), or a
+/// deadline of [`Watch::next_look`] is due; every five minutes only while an alarm is open or
+/// where nothing can be heard (chrony). A look whose question failed is skipped: the alarms
+/// and their counters stay as they are.
 pub fn spawn_watch(clock: Arc<Clock>, notifier: Arc<dyn Notifier>) {
-    tokio::spawn(async move {
+    let r = std::thread::Builder::new().name("clock-watch".into()).spawn(move || {
         let mut w = Watch::default();
+        let mut ears = Ears::new();
+        // the first look as before: five minutes after the start
+        let mut wait = Some(LOOK_EVERY);
         loop {
-            tokio::time::sleep(Duration::from_secs(300)).await;
-            let c = clock.clone();
-            let Ok(s) = tokio::task::spawn_blocking(move || c.state()).await else { continue };
-            for ev in w.step(&s) {
-                notifier.emit(ev);
+            ears.sleep(wait, clock.poke.as_ref());
+            let looked = std::time::Instant::now();
+            match clock.try_state() {
+                Ok(s) => {
+                    for ev in w.step(&s) {
+                        notifier.emit(ev);
+                    }
+                    let heard = s.daemon == TimeDaemon::Timesyncd && !clock.dry && ears.listen(&under(&clock.root, TIMESYNCD_RUN));
+                    wait = w.next_look(&s, heard, clock.synced_at_ms());
+                }
+                Err(e) => {
+                    tracing::info!("date and time: look skipped, a question failed: {e}");
+                    wait = Some(LOOK_EVERY);
+                }
             }
+            std::thread::sleep(LOOK_GAP.saturating_sub(looked.elapsed()));
         }
     });
+    if let Err(e) = r {
+        tracing::warn!("date and time: no watch: {e}");
+    }
 }
 
 // ------------------------------------------------------------------ API
@@ -983,9 +1159,14 @@ pub fn router(st: ClockHandle) -> Router {
         ))
 }
 
+/// The state for the page and the actions: a question that failed (a timeout on a slow or busy
+/// machine) is an error, never "sync off" shown or planned against.
 async fn current(c: &Arc<Clock>) -> Res<ClockState> {
     let c = c.clone();
-    tokio::task::spawn_blocking(move || c.state()).await.map_err(Error::internal)
+    tokio::task::spawn_blocking(move || c.try_state()).await.map_err(Error::internal)?.map_err(|e| {
+        tracing::warn!("date and time: {e}");
+        Error::new(StatusCode::GATEWAY_TIMEOUT, error_codes::TIMEOUT, e)
+    })
 }
 
 async fn state_get(State(st): State<ClockHandle>) -> Res<Json<ClockState>> {
@@ -1034,7 +1215,10 @@ async fn apply_post(
     tracing::info!(target: "rynas::audit", "time apply zone={} sync={} servers={} by {who}", req.timezone, req.sync_enabled, req.servers.join(","));
     let id = a.ops.tasks.spawn("time.apply", &who, move |ctx| async move {
         let _guard = guard;
-        c.apply(&ctx, &req, &now).await
+        let r = c.apply(&ctx, &req, &now).await;
+        // the watch hears no unit start or stop: it looks now
+        c.poke();
+        r
     })?;
     Ok(started(id))
 }
@@ -1384,6 +1568,49 @@ mod tests {
         assert_eq!(fake.asked.lock().unwrap().len(), 1, "a stopped timesyncd is never woken");
         std::fs::remove_file(under(d.path(), TIMESYNCD_BIN)).unwrap();
         assert_eq!(c.state().daemon, TimeDaemon::None);
+    }
+
+    #[test]
+    fn a_failed_question_is_no_state() {
+        let d = tempfile::tempdir().unwrap();
+        // timesyncd installed, `systemctl show` failing (no canned answer: the fake fails, as
+        // a timeout on a busy machine)
+        let (c, _) = machine(d.path(), &[], &[(TIMESYNCD_BIN, ""), (TIMESYNCD_SYNCED, "")]);
+        let e = c.try_state().unwrap_err();
+        assert!(e.contains("systemctl show"), "{e}");
+        assert!(!c.state().sync_enabled, "state() stays a hint with the defaults");
+        // another daemon: timedated slow to start on demand
+        let d = tempfile::tempdir().unwrap();
+        let (c, _) = machine(d.path(), &[("systemctl is-active ntpsec.service", "active\n")], &[(NTPD_BIN, "")]);
+        assert!(c.try_state().unwrap_err().contains("timedatectl show"));
+        let (c, _) = machine(d.path(), &[("timedatectl show", "NTP=yes\nNTPSynchronized=yes\n")], &[]);
+        let s = c.try_state().unwrap();
+        assert!(s.sync_enabled && s.synchronized);
+    }
+
+    #[test]
+    fn looks_only_when_something_can_change() {
+        let m = 60_000u64;
+        let ts = |sync: bool, synced: bool, at: u64| ClockState { daemon: TimeDaemon::Timesyncd, ..st(sync, synced, at, None) };
+        let w = Watch::default();
+        // synchronized and timesyncd heard: its next answer, or when the kernel would stop
+        // calling the clock synchronized without one
+        let due = 5 * m + KERNEL_SYNC_S * 1000 - 10 * m + 1000;
+        assert_eq!(w.next_look(&ts(true, true, 10 * m), true, Some(5 * m)), Some(Duration::from_millis(due)));
+        // nothing can be heard (no folder, chrony): as before; another daemon: rarer
+        assert_eq!(w.next_look(&ts(true, true, 10 * m), false, Some(5 * m)), Some(LOOK_EVERY));
+        assert_eq!(w.next_look(&ClockState { daemon: TimeDaemon::Chrony, ..st(true, true, 0, None) }, false, None), Some(LOOK_EVERY));
+        assert_eq!(w.next_look(&ClockState { daemon: TimeDaemon::Other, ..st(true, true, 0, None) }, false, None), Some(LOOK_OTHER));
+        // sync off: an apply (poke) or an answer wakes it, else a rare look
+        assert_eq!(w.next_look(&ts(false, false, 0), true, None), Some(LOOK_OTHER));
+        // not synchronized: when the alarm is due, then every five minutes while it is open
+        let mut w = Watch::default();
+        let s = ts(true, false, 0);
+        assert!(w.step(&s).is_empty());
+        assert_eq!(w.next_look(&s, true, None), Some(Duration::from_millis(UNSYNCED_AFTER_MS + 1000)));
+        let s = ts(true, false, UNSYNCED_AFTER_MS + 1000);
+        assert_eq!(w.step(&s).len(), 1);
+        assert_eq!(w.next_look(&s, true, None), Some(LOOK_EVERY));
     }
 
     #[test]

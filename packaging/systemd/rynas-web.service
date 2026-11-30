@@ -24,11 +24,12 @@ UMask=0077
 
 # Memory and tasks (docs/quality/guidelines.md §4.1, M5, M7): idle < 12 MB, busy < 20 MB.
 # The metrics ring is bounded (~1.5 MB after an hour). TasksMax: the event loop, 4 blocking
-# threads, the metrics collector and at most 8 filesystem probes stuck on a hung network mount.
+# threads, the metrics collector, at most 8 filesystem probes stuck on a hung network mount and
+# one short probe per mounted filesystem while the storage overview is read (all at once).
 Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=262144:glibc.malloc.trim_threshold=1048576:glibc.malloc.arena_max=2
 MemoryHigh=48M
 MemoryMax=96M
-TasksMax=32
+TasksMax=64
 
 NoNewPrivileges=yes
 ProtectSystem=strict

@@ -41,6 +41,13 @@ fn default_window() -> String {
     (0..168).map(|i| if (1..6).contains(&(i % 24)) { '1' } else { '0' }).collect()
 }
 
+/// The overview of the seven days from `from` (today's local midnight) to the last moment
+/// before the eighth day.
+fn overview_url(from: u64) -> String {
+    let to = midnight(7) - 1;
+    format!("/api/v1/scheduler/overview?from={from}&to={to}")
+}
+
 /// Local midnight of the day `days` after today (the browser's time).
 fn midnight(days: i32) -> u64 {
     let d = js_sys::Date::new_0();
@@ -165,13 +172,21 @@ impl Filters {
 #[component]
 pub fn Schedule() -> impl IntoView {
     let tab = crate::ui::tab_signal(3, 0);
-    let from = midnight(0);
-    let to = midnight(7) - 1;
-    let ov = Remote::<SchedulerOverview>::new(format!("/api/v1/scheduler/overview?from={from}&to={to}"));
+    // the week from today's midnight: the address moves with the day (the rows of the week
+    // start today on every render)
+    let from = StoredValue::new(midnight(0));
+    let ov = Remote::<SchedulerOverview>::new(overview_url(from.get_value()));
     let tasks = Remote::<Vec<TaskView>>::with_config("/api/v1/scheduler/tasks");
     let pause = Remote::<SchedulerPause>::new("/api/v1/scheduler/pause");
     crate::live::poll(Duration::from_secs(60), move || {
-        ov.reload();
+        // past midnight the week starts a day later: its new range, not the old one again
+        let today = midnight(0);
+        if from.try_get_value().is_some_and(|f| f != today) {
+            from.set_value(today);
+            ov.load(overview_url(today));
+        } else {
+            ov.reload();
+        }
         pause.reload();
     });
     let pausing = RwSignal::new(false);
@@ -684,9 +699,13 @@ fn history_panel(tasks: Remote<Vec<TaskView>>, show: Callback<String>) -> AnyVie
             url.push_str(&format!("&before={b}"));
         }
         // a first page starts a new list: answers still on their way for the one before (a
-        // filter changed twice in a row, its next page) are dropped when they come
+        // filter changed twice in a row, its next page) are dropped when they come, and the
+        // rows of the previous filter go (a skeleton, or the error, never them under the new
+        // filter)
         if before.is_none() {
             seq.update_value(|s| *s += 1);
+            let _ = page.try_set(None);
+            let _ = err.try_set(None);
         }
         let mine = seq.get_value();
         spawn_local(async move {
@@ -804,11 +823,15 @@ fn history_panel(tasks: Remote<Vec<TaskView>>, show: Callback<String>) -> AnyVie
         let last = p.runs.last().map(|r| r.id);
         view! {
             {ui::table("", &["sch.col.started", "sch.col.task", "#sch.col.duration", "sch.col.result", ""], rows)}
-            {more.then(|| view! {
-                <div class="load-more">
-                    <button class="btn ghost sm" on:click=move |_| load(last)>{tr("nt.load_more")}</button>
-                </div>
-            })}
+            // the next page failed: said here, with Retry instead of Load more
+            {move || match err.get() {
+                Some(code) => Some(view! { <crate::ui::ErrorBox code=code on_retry=Callback::new(move |_| load(last)) /> }.into_any()),
+                None => more.then(|| view! {
+                    <div class="load-more">
+                        <button class="btn ghost sm" on:click=move |_| load(last)>{tr("nt.load_more")}</button>
+                    </div>
+                }.into_any()),
+            }}
         }
         .into_any()
     };

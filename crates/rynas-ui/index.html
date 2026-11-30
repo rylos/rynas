@@ -35,7 +35,8 @@
       // The user's sidebar layout (src/sidebar.rs) is asked only once the session's answer is
       // in and valid: a sixth request in the first wave would take the last of the browser's six
       // HTTP/1.1 connections (plain-HTTP LAN) from the stylesheet and the wasm, and with an
-      // expired session it would only be a 401.
+      // expired session it would only be a 401. The texts of a language above are already one
+      // request of that wave: the hardware status then waits for the session's answer too.
       var s = null;
       try { s = localStorage.getItem("rynas.sess"); } catch (e) {}
       if (s && window.AbortSignal && AbortSignal.timeout) {
@@ -53,13 +54,28 @@
             })
             .catch(function () { return null; });
         };
-        ["/api/v1/auth/session", "/api/v1/system", "/api/v1/metrics/history?minutes=10", "/api/v1/storage", "/api/v1/hardware"].forEach(function (u) {
+        var first = ["/api/v1/auth/session", "/api/v1/system", "/api/v1/metrics/history?minutes=10", "/api/v1/storage", "/api/v1/hardware"];
+        var after = ["/api/v1/prefs/sidebar"];
+        if (window.__rynasTexts) after.push(first.pop());
+        first.forEach(function (u) {
           early[u] = ask(u);
         });
-        var prefs = "/api/v1/prefs/sidebar";
-        early[prefs] = early["/api/v1/auth/session"].then(function (r) {
-          return r && r.ok ? ask(prefs) : null;
+        after.forEach(function (u) {
+          early[u] = early["/api/v1/auth/session"].then(function (r) {
+            return r && r.ok ? ask(u) : null;
+          });
         });
+        // Opening the file manager (a reload, a bookmark, its own window): its module starts
+        // now, beside the wasm, instead of once the Files page mounts (pages/files.rs adds its
+        // own script then, and the browser reuses this one's modules). The address comes from
+        // the meta that hash-files-app.sh puts before this script.
+        var fm = document.querySelector("meta[name=rynas-files-app]");
+        if (fm && /^\/files(\/|$)/.test(location.pathname)) {
+          var sc = document.createElement("script");
+          sc.type = "module";
+          sc.src = fm.getAttribute("content");
+          document.head.appendChild(sc);
+        }
       }
     })();
   </script>
@@ -71,7 +87,9 @@
   <link data-trunk rel="copy-file" href="assets/favicon.svg">
   <!-- the file manager (Web Component), loaded only by the Files page: pages/files.rs -->
   <link data-trunk rel="copy-dir" href="files-app">
-  <link data-trunk rel="rust" data-bin="rynas-ui" data-wasm-opt="2" data-wasm-opt-params="--low-memory-unused" data-weak-refs data-cargo-profile-release="wasm-release">
+  <!-- data-integrity none: the glue fetches the wasm without integrity metadata, and a preload
+       with it is never reused (the wasm came twice); the files are same-origin and content-hashed -->
+  <link data-trunk rel="rust" data-bin="rynas-ui" data-integrity="none" data-wasm-opt="2" data-wasm-opt-params="--low-memory-unused" data-weak-refs data-cargo-profile-release="wasm-release">
   <style>
     #boot { position: fixed; inset: 0; display: grid; place-items: center; }
     #boot i { width: 40px; height: 40px; border-radius: 12px; background: linear-gradient(135deg, #7aa2f7, #bb9af7); animation: boot 1s ease-in-out infinite alternate; }

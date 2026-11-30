@@ -75,6 +75,19 @@ pub fn Updates() -> impl IntoView {
     let starting = RwSignal::new(false);
     let start_err = RwSignal::new(None::<(Tone, String)>);
     let busy = Signal::derive(move || starting.get() || st.data.with(|s| s.as_ref().is_some_and(|s| s.running_task.is_some())));
+    // the task the list names ended while this page did not follow it (its dialog closed,
+    // or another administrator started it): the page reads everything again, once per task
+    // (the server keeps no background refresh going during an updates task)
+    let handled = StoredValue::new(None::<String>);
+    Effect::new(move |_| {
+        let Some(id) = st.data.with(|s| s.as_ref().and_then(|s| s.running_task.clone())) else { return };
+        let followed = run.with(|r| r.as_ref().is_some_and(|(_, rid)| *rid == id));
+        let ended = crate::tasks::tasks().list.with(|l| l.iter().any(|t| t.id == id && t.status.is_finished()));
+        if ended && !followed && handled.with_value(|h| h.as_deref() != Some(id.as_str())) {
+            handled.set_value(Some(id));
+            done.run(());
+        }
+    });
 
     let start = move |url: String, body: Option<String>, title: String| {
         starting.set(true);
@@ -767,8 +780,11 @@ fn kernel_channel_card(channel: Remote<KernelChannelState>, policy: Remote<Kerne
         let s = policy.data.get_untracked().unwrap_or_default();
         kernel_policy_form(s, policy, channel)
     };
+    // the card exists while the channel is supported: a new read of the channel (Refresh,
+    // the reload after a task) only rebuilds `body`, never the policy form with its draft
+    let supported = Memo::new(move |_| channel.data.with(|s| s.as_ref().is_none_or(|s| s.supported)));
     view! {
-        {move || channel.data.with(|s| s.as_ref().is_none_or(|s| s.supported)).then(|| view! {
+        {move || supported.get().then(|| view! {
             <section class="card widget w-12">
                 <WidgetHead icon=icons::CPU title="kch.title">
                     <button class="icon-btn sm" aria-label=tr("kch.refresh") title=tr("kch.refresh") disabled=move || refreshing.get() on:click=refresh>

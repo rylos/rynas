@@ -168,6 +168,7 @@ impl Auth {
             // whatever the answer, the session is over for this tab
             let _ = api::post_empty::<()>("/api/v1/auth/logout", None).await;
             storage_set("rynas.sess", "");
+            crate::sidebar::forget_local();
             self.session.set(None);
             self.reason.set(Reason::SignedOut);
             self.phase.set(Phase::Locked);
@@ -565,10 +566,13 @@ pub fn BootScreen() -> impl IntoView {
 #[component]
 pub fn SessionNotice() -> impl IntoView {
     let a = auth();
-    let dismissed = RwSignal::new(false);
+    // the expiry of the session whose notice was closed: the notice stays mounted for the
+    // life of the page, and the next session gets its own
+    let dismissed = RwSignal::new(None::<u64>);
+    let expires = move || a.session.with(|s| s.as_ref().map(|s| s.expires_ms));
     let minutes = move || a.remaining_ms().map(|ms| (ms / 60_000.0).round().max(1.0) as u32);
     let show = move || {
-        a.phase.get() == Phase::Ready && !dismissed.get() && a.remaining_ms().is_some_and(|ms| ms > 0.0 && ms <= 10.0 * 60_000.0)
+        a.phase.get() == Phase::Ready && dismissed.get() != expires() && a.remaining_ms().is_some_and(|ms| ms > 0.0 && ms <= 10.0 * 60_000.0)
     };
     view! {
         <Show when=show>
@@ -579,7 +583,7 @@ pub fn SessionNotice() -> impl IntoView {
                     if n == 1 { t("session.expires_1").to_string() } else { tf("session.expires", &[("n", &n.to_string())]) }
                 }}</span>
                 <button class="btn primary sm" on:click=move |_| a.renew()>{tr("session.renew")}</button>
-                <button class="icon-btn sm" aria-label=tr("close") on:click=move |_| dismissed.set(true)>
+                <button class="icon-btn sm" aria-label=tr("close") on:click=move |_| dismissed.set(a.session.with_untracked(|s| s.as_ref().map(|s| s.expires_ms)))>
                     <Icon icon=icons::X size=14 />
                 </button>
             </div>

@@ -17,7 +17,18 @@ pub trait Transport: Send {
     fn send(&mut self, container: &[u8]) -> io::Result<()>;
     /// Receives the next container, whole.
     fn recv(&mut self) -> io::Result<Container>;
+    /// Reads and drops whatever the device still sends (the rest of a transaction that a
+    /// timeout, or a broker that ended, cut short) until it has been quiet for a moment, so
+    /// the next container read answers the next command.
+    fn drain(&mut self) {}
 }
+
+/// How long the device must send nothing for a drain to end.
+const DRAIN_QUIET: Duration = Duration::from_millis(300);
+
+/// The most a drain reads: a device that never stops sending is left to fail the
+/// transactions after it.
+const DRAIN_MAX: usize = 64 << 20;
 
 /// How long one transfer may take before the device is taken for stuck: long enough for a
 /// phone that writes a big piece to slow flash, or that waits for its owner to allow access.
@@ -138,5 +149,18 @@ impl Transport for Usb {
             payload.truncate(want);
         }
         Ok(Container { kind, code, transaction, payload })
+    }
+
+    fn drain(&mut self) {
+        let size = IN_CHUNK - IN_CHUNK % self.inp.max_packet_size().max(1);
+        let mut dropped = 0;
+        while dropped < DRAIN_MAX {
+            let c = self.inp.transfer_blocking(Buffer::new(size), DRAIN_QUIET);
+            // quiet (the timeout cancelled the transfer), or gone: what follows is fresh
+            if c.status.is_err() {
+                break;
+            }
+            dropped += c.actual_len.max(1);
+        }
     }
 }

@@ -504,6 +504,7 @@ struct MemState {
     nocow: Vec<String>,
     /// How long each short engine command takes (`-R`, the report).
     exec_delay: Duration,
+    looked_at: Vec<String>,
 }
 
 /// Scripted runs and a made-up machine: places `(label, folder, fs type)`, every path below
@@ -566,6 +567,20 @@ impl MemoryDedup {
         self.state.lock().unwrap().removed.clone()
     }
 
+    /// The paths looked at on the filesystems (`fs_of`, `nocow`, `is_dir`: on a real machine
+    /// each can read the disk), in order; [`MemoryDedup::clear_looked_at`] starts again.
+    pub fn looked_at(&self) -> Vec<String> {
+        self.state.lock().unwrap().looked_at.clone()
+    }
+
+    pub fn clear_looked_at(&self) {
+        self.state.lock().unwrap().looked_at.clear();
+    }
+
+    fn looked(&self, path: &str) {
+        self.state.lock().unwrap().looked_at.push(path.into());
+    }
+
     fn place_of(&self, path: &str) -> Option<&(String, String, String)> {
         self.places
             .iter()
@@ -584,6 +599,7 @@ impl DedupHost for MemoryDedup {
     }
 
     fn fs_of(&self, path: &str) -> Option<FsFacts> {
+        self.looked(path);
         let (label, dir, t) = self.place_of(path)?;
         let n = self.places.iter().position(|p| &p.0 == label).unwrap_or(0);
         Some(FsFacts {
@@ -596,10 +612,12 @@ impl DedupHost for MemoryDedup {
     }
 
     fn nocow(&self, path: &str) -> bool {
+        self.looked(path);
         self.state.lock().unwrap().nocow.iter().any(|p| p == path)
     }
 
     fn is_dir(&self, path: &str) -> bool {
+        self.looked(path);
         self.place_of(path).is_some()
     }
 

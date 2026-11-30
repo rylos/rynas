@@ -5,7 +5,7 @@ import { api } from "./api.js";
 import { prefs, save } from "./prefs.js";
 import { t, count, LOCALE, errText, keyText } from "./i18n.js";
 import { esc, size, sizeParts, ezaDate, relative, dateTime, duration, modeString, collator, joinPath, parentOf, baseName, int, isDirLike } from "./format.js";
-import { svg, iconHTML, glyph, colorClass, kindLabel, previewKind, shareGlyph, isProtectedFolder } from "./icons.js";
+import { svg, iconHTML, glyph, colorClass, kindLabel, previewKind, shareGlyph, isProtectedFolder, connGlyph } from "./icons.js";
 import { pickIcon } from "./iconpick.js";
 import { h, $, errorToast, toast, copyText, dialog } from "./ui.js";
 import { fuzzy, highlight } from "./fuzzy.js";
@@ -352,11 +352,7 @@ export class Pane {
         this.entries = shares.map((s) => ({
           name: s.name, kind: "d", size: 0, mtime: 0, mode: 0o755, path: "/" + s.name, share: s,
         }));
-        this.writable = false;
-        this.readOnly = false;
-        this.space = null;
-        this.archive = null;
-        this.remote = null;
+        this.forgetPlace();
       } else {
         const data = await api.list(this.path);
         if (stale()) return;
@@ -383,6 +379,8 @@ export class Pane {
     } catch (e) {
       if (stale()) return;
       this.entries = [];
+      // nothing of the folder before stays: no writing offered, no free space, no "Archive"
+      this.forgetPlace();
       this.error = e.message;
     } finally {
       if (!stale()) {
@@ -391,6 +389,16 @@ export class Pane {
         this.render();
       }
     }
+  }
+
+  /** What a listing tells about the folder (writable, read-only, space, bin, archive, server), back to nothing. */
+  forgetPlace() {
+    this.writable = false;
+    this.readOnly = false;
+    this.space = null;
+    this.recycle = false;
+    this.archive = null;
+    this.remote = null;
   }
 
   // ---------- sorting, filtering ----------
@@ -945,7 +953,7 @@ export class Pane {
     if (isRemote(this.path)) {
       // a connection starts its own trail, under its name
       acc = "/" + parts.shift();
-      html = `<button class="crumb" data-path="${esc(acc)}"><i class="gi keep">${svg("server")}</i>${esc(this.app.connName(acc))}</button>`;
+      html = `<button class="crumb" data-path="${esc(acc)}"><i class="gi keep">${connGlyph(this.app.connOf(acc))}</i>${esc(this.app.connName(acc))}</button>`;
     }
     for (const p of parts) {
       acc += "/" + p;
@@ -1293,7 +1301,10 @@ export class Pane {
     this.paintList = list;
     const cut = this.app.cutPaths();
     const slow = isRemote(this.path) || !!this.app.removableShare(this.path);
-    const imageMax = slow ? GRID_IMAGE_MAX_SLOW : GRID_IMAGE_MAX;
+    // a phone on USB answers one request at a time and has no thumbnails: each picture would
+    // be read in full, every other request of the page waiting behind them; icons only there
+    const device = this.remote?.kind === "mtp";
+    const imageMax = device ? 0 : slow ? GRID_IMAGE_MAX_SLOW : GRID_IMAGE_MAX;
     let html = "";
     for (let r = firstRow; r < lastRow; r++) {
       for (let c = 0; c < this.perRow; c++) {

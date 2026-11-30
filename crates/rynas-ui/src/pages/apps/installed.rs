@@ -4,7 +4,7 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use rynas_api_types::apps::{AppRollbackRequest, AppUninstallRequest, AppUpdateManyRequest, AppUpdatePlan, AppUpdateRequest, ImageChangeKind, InstalledApp, InstalledAppDetail, PhotosKeyRequest, PhotosLibrary, PhotosState, PhotosUserRequest};
+use rynas_api_types::apps::{AppRollbackRequest, AppUninstallRequest, AppUpdateManyRequest, AppUpdatePlan, AppUpdateRequest, ImageChangeKind, InstalledApp, InstalledAppDetail, PhotosAccount, PhotosApiError, PhotosKeyRequest, PhotosLibrary, PhotosState, PhotosUserRequest};
 use rynas_api_types::docker::{DockerSettingsState, StackSnapshot};
 
 use super::{AppDetail, app_icon, apps, open_href};
@@ -407,20 +407,6 @@ pub fn drawer(stack: String) -> AnyView {
         let x = det.app.clone();
         let lan = x.bind.as_deref() != Some("127.0.0.1");
         let can_proxy = a.proxy.get() && lan && x.web_port.is_some();
-        let snaps = det
-            .snapshots
-            .iter()
-            .map(|sn| {
-                let s = sn.clone();
-                let imgs = sn.images.iter().map(|i| format!("{}: {}", i.service, i.image)).collect::<Vec<_>>();
-                ui::row(vec![
-                    ui::cell("dk.col.created", "", view! { <div class="cell-main"><span>{i18n::datetime(sn.created_s.max(0) as u64 * 1000)}</span><span class="cell-sub">{t(reason_key(&sn.reason))}</span></div> }.into_any()),
-                    ui::cell("dk.col.images", "wrap", view! { <div class="cell-main">{imgs.into_iter().map(|i| view! { <span class="mono small">{i}</span> }).collect_view()}</div> }.into_any()),
-                    ui::actions(view! { <button class="btn ghost sm" on:click=move |_| ask.set(Some(Ask::Rollback(s.clone())))><Icon icon=icons::ROTATE_CCW size=14 />{tr("snap.rollback")}</button> }.into_any()),
-                ])
-            })
-            .collect::<Vec<_>>();
-        let has_snaps = !snaps.is_empty();
         let docker_href = format!("/docker?stack={}", api::encode(&x.stack));
         view! {
             <div class="app-row-name">
@@ -448,11 +434,32 @@ pub fn drawer(stack: String) -> AnyView {
                 <a class="btn ghost sm" href=docker_href><Icon icon=icons::CONTAINER size=14 />{tr("apps.in_docker")}</a>
                 <button class="btn ghost sm" on:click=move |_| ask.set(Some(Ask::Convert))><Icon icon=icons::LAYERS size=14 />{tr("apps.convert")}</button>
             </div>
-            {x.user_photos.then(|| photos_section(x.stack.clone()))}
+        }
+        .into_any()
+    };
+    // built once per drawer, apart from `content` (drawn again on every `docker.changed`, and
+    // a sync recreates the container): the key being typed, an inline error and the read of
+    // `/photos` stay
+    let photos = Memo::new(move |_| d.data.with(|det| det.as_ref().is_some_and(|det| det.app.user_photos)));
+    let snaps_part = move || {
+        let Some((on, list)) = d.data.with(|det| det.as_ref().map(|det| (det.app.snapshots, det.snapshots.clone()))) else { return ().into_any() };
+        let snaps = list
+            .iter()
+            .map(|sn| {
+                let s = sn.clone();
+                let imgs = sn.images.iter().map(|i| format!("{}: {}", i.service, i.image)).collect::<Vec<_>>();
+                ui::row(vec![
+                    ui::cell("dk.col.created", "", view! { <div class="cell-main"><span>{i18n::datetime(sn.created_s.max(0) as u64 * 1000)}</span><span class="cell-sub">{t(reason_key(&sn.reason))}</span></div> }.into_any()),
+                    ui::cell("dk.col.images", "wrap", view! { <div class="cell-main">{imgs.into_iter().map(|i| view! { <span class="mono small">{i}</span> }).collect_view()}</div> }.into_any()),
+                    ui::actions(view! { <button class="btn ghost sm" on:click=move |_| ask.set(Some(Ask::Rollback(s.clone())))><Icon icon=icons::ROTATE_CCW size=14 />{tr("snap.rollback")}</button> }.into_any()),
+                ])
+            })
+            .collect::<Vec<_>>();
+        view! {
             <div class="mini-title">{tr("dk.snap.title")}</div>
-            {if !x.snapshots {
+            {if !on {
                 ui::note(Tone::Info, icons::INFO, ui::text(t("dk.snap.not_subvolume").to_string()))
-            } else if has_snaps {
+            } else if !snaps.is_empty() {
                 ui::table("", &["dk.col.created", "dk.col.images", ""], snaps)
             } else {
                 ui::empty_line("apps.inst.no_snaps")
@@ -461,7 +468,13 @@ pub fn drawer(stack: String) -> AnyView {
         .into_any()
     };
     let dialogs = move || ask.get().map(|q| ask_dialog(q, n.get_value(), ask, close, d));
-    let body = view! { {move || d.view(8, content)} {dialogs} }.into_any();
+    let body = view! {
+        {move || d.view(8, content)}
+        {move || photos.get().then(|| photos_section(n.get_value()))}
+        {snaps_part}
+        {dialogs}
+    }
+    .into_any();
     let uninstall = ui::Danger {
         disabled: Signal::derive(move || !d.ready()),
         ..ui::Danger::new("apps.uninstall", Callback::new(move |_| ask.set(Some(Ask::Uninstall))))
@@ -507,6 +520,7 @@ fn photos_section(stack: String) -> AnyView {
     let content = move || {
         let Some(st) = p.data.get() else { return ().into_any() };
         let api_app = st.api.is_some();
+        let accounts = st.api.as_ref().map(|a| a.accounts.clone()).unwrap_or_default();
         let wired = st.users.iter().filter(|u| u.mounted).count();
         let rows = st
             .users
@@ -521,20 +535,45 @@ fn photos_section(stack: String) -> AnyView {
                     (true, true, Some(PhotosLibrary::NoAccount)) => "apps.ph.lib.no-account",
                     (true, true, _) => "apps.ph.mounted",
                 };
-                let who = u.account.as_ref().or(u.proposed.as_ref()).map(|a| if a.email.is_empty() { a.name.clone() } else { a.email.clone() });
+                let who = u.account.as_ref().or(u.proposed.as_ref()).map(account_label);
                 let (user, prop) = (u.user.clone(), u.proposed.as_ref().map(|a| a.id.clone()));
-                let action = match (u.included, api_app, prop) {
+                // with the app's accounts at hand a user is confirmed through the picker below
+                let pick_from_list = !u.included && api_app && !accounts.is_empty();
+                let action = match (u.included, api_app, prop.clone()) {
                     (true, _, _) => Some(("apps.ph.leave_out", false, None)),
                     (false, false, _) => Some(("apps.ph.include", true, None)),
+                    (false, true, Some(_)) if pick_from_list => None,
                     (false, true, Some(id)) => Some(("apps.ph.confirm", true, Some(id))),
                     (false, true, None) => None,
                 };
+                // the account to confirm: the proposal by default, or another of the app's
+                let picker = pick_from_list.then(|| {
+                    let pick = RwSignal::new(prop.clone().unwrap_or_default());
+                    let opts = accounts
+                        .iter()
+                        .map(|a| {
+                            let selected = prop.as_deref() == Some(a.id.as_str());
+                            view! { <option value=a.id.clone() selected=selected>{account_label(a)}</option> }
+                        })
+                        .collect_view();
+                    let (name, label) = (u.user.clone(), tf("apps.ph.pick_for", &[("user", &u.user)]));
+                    view! {
+                        <div class="sec-actions">
+                            <select class="input" aria-label=label on:change=move |ev| pick.set(event_target_value(&ev))>
+                                {prop.is_none().then(|| view! { <option value="" selected=true>{tr("apps.ph.pick_account")}</option> })}
+                                {opts}
+                            </select>
+                            <button class="btn ghost sm" disabled=move || busy.get() || pick.with(String::is_empty) on:click=move |_| choose(name.clone(), true, Some(pick.get_untracked()))>{tr("apps.ph.confirm")}</button>
+                        </div>
+                    }
+                });
                 view! {
                     <li>
                         <strong>{u.user.clone()}</strong>" · "{tr(state)}{who.map(|w| format!(" · {w}"))}
-                        {u.problem.clone().map(|e| view! { <br /><span class="muted">{e}</span> })}
+                        {u.problem.clone().map(|e| view! { <br /><span class="muted">{tr("apps.ph.problem")}</span>{ui::tech_detail(e)} })}
                         <br /><span class="mono muted">{u.folder.clone()}</span>
                         {action.map(|(k, inc, acc)| view! { " " <button class="btn ghost sm" disabled=move || busy.get() on:click=move |_| choose(user.clone(), inc, acc.clone())>{tr(k)}</button> })}
+                        {picker}
                     </li>
                 }
             })
@@ -547,7 +586,7 @@ fn photos_section(stack: String) -> AnyView {
                 ui::note(Tone::Info, icons::INFO, ui::text(tf("apps.ph.allow", &[("value", &v)])))
             })}
             {st.api.map(|a| view! {
-                {a.error.map(|e| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(e)))}
+                {a.error.map(|e| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {tr(api_error_key(a.error_code))}{ui::tech_detail(e)} }.into_any()))}
                 <p class="small muted">{tr(if a.key { "apps.ph.key_set" } else { "apps.ph.key_hint" })}</p>
                 <div class="sec-actions">
                     <input class="input" type="password" autocomplete="off" placeholder=t("dns.f.api_key") prop:value=move || key.get() on:input=move |ev| key.set(event_target_value(&ev)) />
@@ -561,12 +600,29 @@ fn photos_section(stack: String) -> AnyView {
         <div class="mini-title">{tr("apps.ph.title")}</div>
         <p class="small muted">{tr("apps.ph.text")}</p>
         {move || p.view(3, content)}
-        {move || error.get().map(|e| ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::text(e)))}
+        {move || error.get().map(|e| ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::err_view(e)))}
         <div class="sec-actions">
             <button class="btn ghost sm" disabled=move || busy.get() on:click=sync><Icon icon=icons::ROTATE_CCW size=14 />{tr("apps.ph.sync")}</button>
         </div>
     }
     .into_any()
+}
+
+/// How a photo app's account is named on the page: its email, else its name.
+fn account_label(a: &PhotosAccount) -> String {
+    if a.email.is_empty() { a.name.clone() } else { a.email.clone() }
+}
+
+/// The text of what went wrong with a photo app's API (the server's English stays the detail).
+fn api_error_key(code: Option<PhotosApiError>) -> &'static str {
+    match code {
+        Some(PhotosApiError::Unreachable) => "apps.ph.err.unreachable",
+        Some(PhotosApiError::Timeout) => "apps.ph.err.timeout",
+        Some(PhotosApiError::KeyRefused) => "apps.ph.err.key_refused",
+        Some(PhotosApiError::Forbidden) => "apps.ph.err.forbidden",
+        Some(PhotosApiError::Unexpected) => "apps.ph.err.unexpected",
+        Some(PhotosApiError::Unknown) | None => "apps.ph.api_error",
+    }
 }
 
 fn ask_dialog(q: Ask, stack: String, ask: RwSignal<Option<Ask>>, close_drawer: Callback<()>, d: Remote<InstalledAppDetail>) -> AnyView {

@@ -272,8 +272,9 @@ fn main() -> std::io::Result<()> {
         let hw = rynas_web::hardware::detect(&args.hw_root);
         Collector::new(store.clone(), hw.clone()).spawn()?;
         let rynasd = Arc::new(RynasdClient::new(&args.rynasd_socket));
+        // no reaper: expired sessions are dropped when used and on every new session (the
+        // store is capped), so an idle NAS is not woken to purge them
         let auth = auth_service(&args, rynasd.clone())?;
-        rynas_web::auth::spawn_session_reaper(auth.clone());
         let tls = args.tls_listen.0.map(|_| {
             let r = rynas_web::tls::CertReloader::new(args.tls_cert.clone(), args.tls_key.clone());
             if let Err(e) = r.reload() {

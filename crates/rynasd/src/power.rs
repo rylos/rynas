@@ -22,7 +22,7 @@ use axum::{Json, Router};
 use rynas_api_types::notify::{NotifyCategory, NotifySeverity};
 use rynas_api_types::power::{
     PowerAction, PowerNext, PowerRule, PowerRuleStatus, PowerSchedule, PowerScheduleState,
-    ShutdownPolicy,
+    PowerWarning, PowerWarningCode, ShutdownPolicy,
 };
 use rynas_api_types::scheduler::{
     NotifyPolicy, ScheduledTask, SchedulerConfig, TaskAction, TaskTrigger,
@@ -230,7 +230,9 @@ async fn next_get(State(st): State<HwState>) -> Res<Json<PowerNext>> {
 
 const SMBSTATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn busy_reasons(h: &Arc<Hardware>, p: &ShutdownPolicy, me: &str, unit: &str) -> Vec<String> {
+/// What keeps the scheduled shutdown waiting, each with a code and its values for the
+/// interface and its English `text` (the log, e-mails, older interfaces).
+async fn busy_reasons(h: &Arc<Hardware>, p: &ShutdownPolicy, me: &str, unit: &str) -> Vec<PowerWarning> {
     // the storage and task checks are questions to the scheduler's lock table (S4): md
     // operations, scrubs, rynas tasks and running task units (deduplication left out: it
     // stops and saves its work, D-DEDUP)
@@ -255,7 +257,14 @@ async fn busy_reasons(h: &Arc<Hardware>, p: &ShutdownPolicy, me: &str, unit: &st
         match cmd.run(None, None).await {
             Ok(o) if o.success() => match smb_open_files(&o.stdout) {
                 Ok(0) => {}
-                Ok(n) => busy.push(format!("{n} files open over SMB")),
+                Ok(n) => busy.push(PowerWarning {
+                    code: PowerWarningCode::SmbOpenFiles,
+                    subject: None,
+                    op: None,
+                    pct: None,
+                    n: Some(n as u64),
+                    text: format!("{n} files open over SMB"),
+                }),
                 Err(e) => tracing::warn!("scheduled shutdown: {e}"),
             },
             Ok(o) => tracing::warn!(
@@ -304,10 +313,11 @@ async fn scheduled_shutdown(
             let mut waited = 0u64;
             loop {
                 let busy = busy_reasons(&h, &p, ctx.id(), &unit).await;
-                for b in &busy {
+                let texts: Vec<String> = busy.iter().map(|w| w.text.clone()).collect();
+                for b in &texts {
                     ctx.log(&format!("busy: {b}"));
                 }
-                match decide(&p, &busy, waited) {
+                match decide(&p, &texts, waited) {
                     Decision::PowerOff => {
                         if !busy.is_empty() {
                             ctx.log("policy force: shutting down anyway");
@@ -335,8 +345,12 @@ async fn scheduled_shutdown(
                             format!("power:shutdown:{}:skipped", r.id),
                             format!("Scheduled shutdown {} skipped", r.id),
                         );
-                        let reasons = busy.join("; ");
+                        // `reasons`: the English list (e-mails, older interfaces);
+                        // `reasons_json`: the same warnings with codes, which the interface
+                        // says in its language
+                        let reasons = texts.join("; ");
                         let ev = field(code(ev, "power.shutdown_skipped"), "rule", &r.id);
+                        let ev = field(ev, "reasons_json", serde_json::to_string(&busy).unwrap_or_default());
                         let mut ev = field(ev, "reasons", &reasons);
                         ev.body = format!("The NAS stayed on: {reasons}.");
                         h.notifier.emit(ev);

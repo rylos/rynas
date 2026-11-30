@@ -27,6 +27,11 @@ use crate::system::System;
 /// `meta` key of the rynas version that last compared the rendered files.
 const RENDERED_BY: &str = "rendered_by";
 
+/// File backups of [`Config::drift_overwrite`] (`backup/overwrite-<time>/`) kept, the newest
+/// ones within the revisions' age limit: the files an overwrite replaced stay at hand for a
+/// while without piling up at every update.
+pub(crate) const KEEP_OVERWRITES: usize = 10;
+
 /// What [`Config::refresh_rendered`] did, key by key.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Refreshed {
@@ -1341,6 +1346,7 @@ impl Config {
             let _ =
                 std::fs::remove_dir_all(self.opts.state_dir.join("backup").join(id.to_string()));
         }
+        self.prune_overwrites();
         Ok(())
     }
 
@@ -1524,9 +1530,14 @@ impl Config {
     }
 
     /// Resolves drift by writing the applied configuration of `key` again (no new revision;
-    /// the replaced files are kept under `backup/overwrite-<time>/`).
+    /// the replaced files are kept under `backup/overwrite-<time>/`, the newest ten of them).
     pub fn drift_overwrite(&self, key: &str, log: &dyn Fn(&str)) -> Result<()> {
         let _apply = self.apply_lock.lock().unwrap();
+        self.drift_overwrite_locked(key, log)
+    }
+
+    /// [`Config::drift_overwrite`] with `apply_lock` already held by the caller.
+    fn drift_overwrite_locked(&self, key: &str, log: &dyn Fn(&str)) -> Result<()> {
         let applier = self.applier(key)?.clone();
         let value = self
             .applied(key)?
@@ -1567,8 +1578,33 @@ impl Config {
             )?;
         }
         tx.commit()?;
+        drop(db);
         log(&format!("{key}: {} files written", paths.len()));
+        self.prune_overwrites();
         Ok(())
+    }
+
+    /// Drops the oldest file backups of [`Config::drift_overwrite`]: [`Config::prune`] only
+    /// knows revision folders, and every update that changes a template leaves another set.
+    fn prune_overwrites(&self) {
+        let cutoff = now_ms().saturating_sub(self.opts.keep_age.as_millis() as u64);
+        let Ok(rd) = std::fs::read_dir(self.opts.state_dir.join("backup")) else {
+            return;
+        };
+        let mut found: Vec<(u64, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let ms = e.file_name().to_str()?.strip_prefix("overwrite-")?.parse::<u64>().ok()?;
+                Some((ms, e.path()))
+            })
+            .collect();
+        found.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (i, (ms, path)) in found.into_iter().enumerate() {
+            // the newest one always stays, as the latest revision does
+            if i > 0 && (i >= KEEP_OVERWRITES || ms <= cutoff) {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
     }
 
     /// After rynas itself was updated: writes again the applied configuration of each key
@@ -1578,8 +1614,11 @@ impl Config {
     /// none recorded counts as an update). A key one of whose files was changed or removed
     /// by hand is left alone: the drift report shows it and the user decides. Each rewrite is
     /// [`Config::drift_overwrite`] (checks, reload, health, rollback on failure, no new
-    /// revision). `None` when this version already checked.
+    /// revision). `None` when this version already checked. Holds the apply lock throughout:
+    /// a render stores state some domains' checks read (the scheduler's tasks), and the files
+    /// it compares must not be halfway through an apply.
     pub fn refresh_rendered(&self, version: &str, log: &dyn Fn(&str)) -> Result<Option<Refreshed>> {
+        let _apply = self.apply_lock.lock().unwrap();
         let stored: Option<String> = self
             .db()
             .query_row("SELECT v FROM meta WHERE k = ?1", [RENDERED_BY], |r| r.get(0))
@@ -1602,7 +1641,7 @@ impl Config {
                     log(&format!("{key}: render: {e}"));
                     out.failed.push((key.clone(), e));
                 }
-                Rendered::Changed => match self.drift_overwrite(key, log) {
+                Rendered::Changed => match self.drift_overwrite_locked(key, log) {
                     Ok(()) => out.written.push(key.clone()),
                     Err(e) => out.failed.push((key.clone(), e.to_string())),
                 },

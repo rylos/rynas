@@ -54,8 +54,8 @@ fn sample(ts_ms: u64) -> MetricsSample {
             swap_used: 12 << 20,
         },
         net: vec![
-            NetRate { name: "eth0".into(), rx_bps: rx, tx_bps: tx, up: true, speed_mbps: Some(1000) },
-            NetRate { name: "eth1".into(), rx_bps: 0, tx_bps: 0, up: false, speed_mbps: None },
+            NetRate { name: "eth0".into(), rx_bps: rx, tx_bps: tx, up: true, speed_mbps: Some(1000), physical: true },
+            NetRate { name: "eth1".into(), rx_bps: 0, tx_bps: 0, up: false, speed_mbps: None, physical: true },
         ],
         disks: vec![
             DiskRate { name: "md2".into(), read_bps: rd, write_bps: wr, busy_pct: (rd as f32 / 1.2e6).min(100.0) },
@@ -153,6 +153,7 @@ fn storage() -> StorageOverview {
                 used: 38 * GIB,
                 avail: 399 * GIB,
                 removable: false,
+                unresponsive: false,
             },
             Filesystem {
                 mountpoint: "/srv/data".into(),
@@ -162,6 +163,7 @@ fn storage() -> StorageOverview {
                 used: 7_420 * GIB,
                 avail: 3_480 * GIB,
                 removable: false,
+                unresponsive: false,
             },
             Filesystem {
                 mountpoint: "/srv/backup".into(),
@@ -171,6 +173,7 @@ fn storage() -> StorageOverview {
                 used: 6_980 * GIB,
                 avail: 470 * GIB,
                 removable: false,
+                unresponsive: false,
             },
         ],
     }

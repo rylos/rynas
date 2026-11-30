@@ -2,7 +2,8 @@
 //!
 //! The cookie carries a 256-bit random token; the store keeps only its SHA-256, so a memory
 //! dump or a timing side channel on the map lookup does not reveal usable tokens. Each session
-//! has its own CSRF token, an idle timeout (renewed by activity) and an absolute lifetime.
+//! has its own CSRF token, an idle timeout (renewed by activity) and an absolute lifetime,
+//! both measured on [`Clock::mono_ms`] (a step of the wall clock changes neither).
 //! Sessions do not survive a restart of `rynas-web`: users log in again.
 
 use std::collections::HashMap;
@@ -66,6 +67,11 @@ pub struct SessionData {
     pub auth_ms: u64,
     /// `Some` for a device session (bearer access token), never reachable with the cookie.
     pub device: Option<DeviceRef>,
+    /// [`Clock::mono_ms`] at creation and at the last activity: the timeouts run on them, so
+    /// a wall clock stepped back neither stretches a session nor a step forward ends it
+    /// (`created_ms` and `last_seen_ms` stay for the API's times).
+    pub created_mono_ms: u64,
+    pub seen_mono_ms: u64,
 }
 
 impl SessionData {
@@ -94,12 +100,13 @@ impl SessionStore {
         &self.cfg
     }
 
-    fn expired(&self, s: &SessionData, now: u64) -> bool {
+    /// `mono`: [`Clock::mono_ms`] now.
+    fn expired(&self, s: &SessionData, mono: u64) -> bool {
         if s.device.is_some() {
-            return now >= s.created_ms + self.cfg.device_access_timeout.as_millis() as u64;
+            return mono >= s.created_mono_ms + self.cfg.device_access_timeout.as_millis() as u64;
         }
-        now >= s.created_ms + self.cfg.absolute_timeout.as_millis() as u64
-            || now >= s.last_seen_ms + self.cfg.idle_timeout.as_millis() as u64
+        mono >= s.created_mono_ms + self.cfg.absolute_timeout.as_millis() as u64
+            || mono >= s.seen_mono_ms + self.cfg.idle_timeout.as_millis() as u64
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SessionData>> {
@@ -109,7 +116,7 @@ impl SessionStore {
 
     /// Create a session; returns the cookie token (never stored) and the session.
     pub fn create(&self, user: UserInfo, totp_enabled: bool) -> (String, SessionData) {
-        let now = self.clock.now_ms();
+        let (now, mono) = (self.clock.now_ms(), self.clock.mono_ms());
         let token = random_token();
         let data = SessionData {
             id: session_id(&token),
@@ -120,21 +127,23 @@ impl SessionStore {
             last_seen_ms: now,
             auth_ms: now,
             device: None,
+            created_mono_ms: mono,
+            seen_mono_ms: mono,
         };
         let mut map = self.lock();
-        map.retain(|_, s| !self.expired(s, now));
+        map.retain(|_, s| !self.expired(s, mono));
         // device sessions are bounded per device (create_device), not by these caps
         let mine: Vec<(SessionId, u64)> = map
             .values()
             .filter(|s| s.device.is_none())
             .filter(|s| s.user.username == data.user.username && s.user.realm == data.user.realm)
-            .map(|s| (s.id, s.last_seen_ms))
+            .map(|s| (s.id, s.seen_mono_ms))
             .collect();
         evict_oldest(&mut map, mine, self.cfg.max_per_user.saturating_sub(1));
         let all: Vec<(SessionId, u64)> = map
             .values()
             .filter(|s| s.device.is_none())
-            .map(|s| (s.id, s.last_seen_ms))
+            .map(|s| (s.id, s.seen_mono_ms))
             .collect();
         evict_oldest(&mut map, all, self.cfg.max_total.saturating_sub(1));
         map.insert(data.id, data.clone());
@@ -145,7 +154,7 @@ impl SessionStore {
     /// stored). At most two live per device: the previous one stays valid for the requests
     /// already on their way, older ones end.
     pub fn create_device(&self, user: UserInfo, device: DeviceRef) -> (String, SessionData) {
-        let now = self.clock.now_ms();
+        let (now, mono) = (self.clock.now_ms(), self.clock.mono_ms());
         let token = random_token();
         let data = SessionData {
             id: session_id(&token),
@@ -156,14 +165,16 @@ impl SessionStore {
             last_seen_ms: now,
             auth_ms: now,
             device: Some(device),
+            created_mono_ms: mono,
+            seen_mono_ms: mono,
         };
         let mut map = self.lock();
-        map.retain(|_, s| !self.expired(s, now));
+        map.retain(|_, s| !self.expired(s, mono));
         let id = data.device.as_ref().map(|d| d.id.clone());
         let same: Vec<(SessionId, u64)> = map
             .values()
             .filter(|s| s.device.as_ref().map(|d| d.id.clone()) == id)
-            .map(|s| (s.id, s.created_ms))
+            .map(|s| (s.id, s.created_mono_ms))
             .collect();
         evict_oldest(&mut map, same, 1);
         map.insert(data.id, data.clone());
@@ -207,11 +218,11 @@ impl SessionStore {
 
     /// The devices with a live session.
     pub fn device_ids(&self) -> Vec<String> {
-        let now = self.clock.now_ms();
+        let mono = self.clock.mono_ms();
         let mut v: Vec<String> = self
             .lock()
             .values()
-            .filter(|s| !self.expired(s, now))
+            .filter(|s| !self.expired(s, mono))
             .filter_map(|s| s.device.as_ref().map(|d| d.id.clone()))
             .collect();
         v.sort();
@@ -243,15 +254,16 @@ impl SessionStore {
     }
 
     pub fn get_by_id(&self, id: &SessionId, touch: bool) -> Option<SessionData> {
-        let now = self.clock.now_ms();
+        let (now, mono) = (self.clock.now_ms(), self.clock.mono_ms());
         let mut map = self.lock();
         let s = map.get_mut(id)?;
-        if self.expired(s, now) {
+        if self.expired(s, mono) {
             map.remove(id);
             return None;
         }
         if touch {
             s.last_seen_ms = now;
+            s.seen_mono_ms = mono;
         }
         Some(s.clone())
     }
@@ -285,8 +297,8 @@ impl SessionStore {
 
     /// Remove expired sessions (also done on every `create`).
     pub fn purge(&self) {
-        let now = self.clock.now_ms();
-        self.lock().retain(|_, s| !self.expired(s, now));
+        let mono = self.clock.mono_ms();
+        self.lock().retain(|_, s| !self.expired(s, mono));
     }
 
     pub fn len(&self) -> usize {
@@ -437,6 +449,48 @@ mod tests {
         clock.advance_ms(1); // 300 s after creation
         assert!(st.get(&token, true).is_none(), "absolute timeout");
         assert!(st.is_empty());
+    }
+
+    /// A wall clock that can be stepped apart from the monotonic one.
+    struct Stepped {
+        wall: std::sync::atomic::AtomicU64,
+        mono: std::sync::atomic::AtomicU64,
+    }
+
+    impl Clock for Stepped {
+        fn now_ms(&self) -> u64 {
+            self.wall.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn mono_ms(&self) -> u64 {
+            self.mono.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn timeouts_ignore_steps_of_the_wall_clock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let clock = Arc::new(Stepped {
+            wall: AtomicU64::new(10_000_000),
+            mono: AtomicU64::new(40_000),
+        });
+        let st = SessionStore::new(
+            SessionConfig {
+                idle_timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+            clock.clone(),
+        );
+        let (idle, _) = st.create(user("a"), false);
+        let (busy, _) = st.create(user("b"), false);
+        // NTP steps the wall clock two hours back: the idle timeout still ends at 60 s
+        clock.wall.fetch_sub(7_200_000, Ordering::SeqCst);
+        clock.mono.fetch_add(30_000, Ordering::SeqCst);
+        assert!(st.get(&busy, true).is_some());
+        clock.mono.fetch_add(31_000, Ordering::SeqCst);
+        assert!(st.get(&idle, false).is_none(), "idle for 61 s");
+        // a step forward of a day does not end a session in use
+        clock.wall.fetch_add(86_400_000, Ordering::SeqCst);
+        assert!(st.get(&busy, true).is_some(), "used 31 s ago");
     }
 
     #[test]

@@ -32,7 +32,12 @@ export class Tab {
 }
 
 export const tabMethods = {
-  restoreTabs() {
+  /**
+   * The tabs of last time (or the start folder), the current one shown; `show` false: a
+   * folder the shell asked for opens next (main.js), so the current tab is only marked, its
+   * folder read when it is shown (no listing, no disk woken, no server reached for nothing).
+   */
+  restoreTabs(show = true) {
     const saved = prefs.tabs;
     let list = saved?.list?.length ? saved.list : [{ panes: [{ path: "/" }] }];
     if (prefs.startIn === "shares") list = [{ panes: [{ path: "/" }] }];
@@ -40,7 +45,8 @@ export const tabMethods = {
     for (const s of list) this.tabs.push(new Tab(this, s));
     const cur = this.tabs[prefs.startIn === "last" ? Math.min(saved?.current || 0, this.tabs.length - 1) : 0];
     // the other tabs load their folders when first shown
-    this.switchTab(cur);
+    if (show) this.switchTab(cur);
+    else this.current = cur;
     // ?space=/path opens its analysis; a folder asked by the shell (/files/<path>)
     // comes through openFromShell once the tabs exist (main.js)
     const space = new URLSearchParams(location.search).get("space");

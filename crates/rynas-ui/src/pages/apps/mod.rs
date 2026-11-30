@@ -113,6 +113,16 @@ pub(super) struct Apps {
     /// Stack of the open installed-app drawer.
     pub manage: RwSignal<Option<String>>,
     pub tab: RwSignal<usize>,
+    /// Docker is missing: its install card is at the top of the page, and stays there while
+    /// the install it started runs ([`no_docker`]).
+    pub no_docker: Memo<bool>,
+}
+
+/// [`Apps::no_docker`] from the engine's status and its value before (`was`): missing, or
+/// its install still running after the card was shown (the engine counts as installed before
+/// the task's last steps; a migration of an installed engine does not bring the card back).
+fn no_docker(s: Option<&rynas_api_types::docker::DockerStatus>, was: bool) -> bool {
+    s.is_some_and(|s| !s.installed || (s.task_id.is_some() && was))
 }
 
 impl Apps {
@@ -160,6 +170,7 @@ pub fn AppsPage() -> impl IntoView {
         wizard: RwSignal::new(None),
         manage: RwSignal::new(None),
         tab: RwSignal::new(if plugins_route { 2 } else { 0 }),
+        no_docker: Memo::new(move |was: Option<&bool>| d.status.with(|s| no_docker(s.as_ref(), was.copied().unwrap_or(false)))),
     };
     provide_context(a);
     // links from other pages: `?app=<entry>` opens the entry's detail, `?stack=<stack>` the
@@ -175,7 +186,8 @@ pub fn AppsPage() -> impl IntoView {
     });
     // web access state only decides defaults and "Move behind the proxy": rynasd without web
     // access answers 503 (inactive); any other failure is shown
-    let proxy_err = RwSignal::new(None::<String>);
+    // the translated reason (it goes into a sentence) and the server's English detail apart
+    let proxy_err = RwSignal::new(None::<(String, String)>);
     leptos::task::spawn_local(async move {
         let r = crate::api::get::<WebAccess>("/api/v1/web-access").await;
         match r {
@@ -189,12 +201,12 @@ pub fn AppsPage() -> impl IntoView {
             }
             Err(e) if e.status() == 401 => {}
             Err(e) => {
-                let _ = proxy_err.try_set(Some(e.text()));
+                let _ = proxy_err.try_set(Some((i18n::err_text(e.code()).to_string(), e.message().to_string())));
             }
         }
         let _ = a.proxy_known.try_set(true);
     });
-    let no_docker = Memo::new(move |_| d.status.with(|s| s.as_ref().is_some_and(|s| !s.installed && s.task_id.is_none())));
+    let no_docker = a.no_docker;
     let tab = a.tab;
     let seen = RwSignal::new([!plugins_route, false, plugins_route, false, false]);
     Effect::new(move || {
@@ -214,7 +226,10 @@ pub fn AppsPage() -> impl IntoView {
     view! {
         <div class="page">
             <PageHeader icon=icons::PUZZLE title="nav.apps" subtitle="apps.subtitle" />
-            {move || proxy_err.get().map(|e| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(tf("apps.proxy_err", &[("err", &e)]))))}
+            {move || proxy_err.get().map(|(e, detail)| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+                {tf("apps.proxy_err", &[("err", &e)])}
+                {(!detail.is_empty()).then(|| ui::tech_detail(detail))}
+            }.into_any()))}
             <Show when=move || no_docker.get()>
                 {ui::note_class(Tone::Info, icons::INFO, "apps-first-note", ui::text(t("apps.docker_first").to_string()))}
                 <div class="grid apps-first">
@@ -246,8 +261,10 @@ fn updates_tab() -> AnyView {
 /// Plugins: the Docker module (install, then its page) and the system plugins to come.
 fn plugins() -> AnyView {
     let d = docker();
-    // None: unknown yet; Some(false): missing (its card is at the top of the page)
-    let present = Memo::new(move |_| d.status.with(|s| s.as_ref().map(|s| s.installed || s.task_id.is_some())));
+    let a = apps();
+    // None: unknown yet; Some(false): missing or being installed (its card, with the
+    // install's progress, is at the top of the page: never two of them)
+    let present = Memo::new(move |_| d.status.with(|s| s.as_ref().map(|s| (s.installed || s.task_id.is_some()) && !a.no_docker.get())));
     view! {
         <div class="grid">
             {move || match present.get() {
@@ -404,5 +421,24 @@ pub(crate) fn open_href(a: &InstalledApp) -> Option<String> {
         (_, Some(p)) if lan => Some(host_url(a.web_https, p, a.web_path.as_deref().unwrap_or("/"))),
         (Some(u), _) => Some(u.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rynas_api_types::docker::DockerStatus;
+
+    #[test]
+    fn docker_card_stays_while_its_install_runs() {
+        let st = |installed: bool, task: bool| DockerStatus { installed, task_id: task.then(|| "t1".to_string()), ..Default::default() };
+        assert!(!no_docker(None, false), "status unknown: no card yet");
+        assert!(no_docker(Some(&st(false, false)), false));
+        // the install started from the card; the engine counts as installed before its end
+        assert!(no_docker(Some(&st(false, true)), true));
+        assert!(no_docker(Some(&st(true, true)), true));
+        assert!(!no_docker(Some(&st(true, false)), true), "installed: the card goes");
+        // a migration of an installed engine does not bring it back
+        assert!(!no_docker(Some(&st(true, true)), false));
     }
 }

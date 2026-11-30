@@ -36,7 +36,7 @@ use super::legacy::{self, Legacy};
 use super::paths::{in_pool, safe_rel, under};
 use super::source::{Fill, PoolTarget, Progress, RestoreSource, Version};
 use crate::btrfs;
-use crate::http::Client;
+use crate::http::{Client, query_value};
 use crate::send_stream::{Expect, Guard};
 
 /// Where the streams land in the pool before they are checked: a plain folder at the top
@@ -486,7 +486,7 @@ impl BtrfsSource {
     /// Receives one snapshot into `dir` (an empty folder of the pool) and checks it: the
     /// received subvolume and the bytes of the stream.
     fn receive(&self, c: &Choice, dir: &Path, base: u64, total: u64, p: Progress) -> Result<(PathBuf, u64), String> {
-        let path = format!("{RESTORE_BTRFS}/{}/send?snapshot={}", self.dev.device, c.snapshot);
+        let path = format!("{RESTORE_BTRFS}/{}/send?snapshot={}", self.dev.device, query_value(&c.snapshot));
         let body = match self.client.get_stream(&path, &[("Accept", "application/zstd")], std::time::Duration::from_secs(600)) {
             Ok(Ok(b)) => b,
             Ok(Err(r)) => return Err(format!("{}: {}", c.snapshot, r.error_text())),
@@ -591,7 +591,7 @@ impl RestoreSource for BtrfsSource {
         for n in &names {
             let r = self
                 .client
-                .request("GET", &format!("{RESTORE_BTRFS}/{}/manifest?snapshot={n}", self.dev.device), &[("Accept", "application/json")], &[])
+                .request("GET", &format!("{RESTORE_BTRFS}/{}/manifest?snapshot={}", self.dev.device, query_value(n)), &[("Accept", "application/json")], &[])
                 .map_err(|e| format!("{}: {e}", self.client.ep().url()))?;
             if r.status == 404 {
                 continue;
@@ -610,7 +610,7 @@ impl RestoreSource for BtrfsSource {
         // an older snapshot without manifest: what its own files say
         let groups = self.groups();
         for n in &names {
-            let l: RestoreLegacy = self.client.get_json(&format!("{RESTORE_BTRFS}/{}/legacy?snapshot={n}", self.dev.device))?;
+            let l: RestoreLegacy = self.client.get_json(&format!("{RESTORE_BTRFS}/{}/legacy?snapshot={}", self.dev.device, query_value(n)))?;
             if l.fstab.is_none() {
                 continue;
             }

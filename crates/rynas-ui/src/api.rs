@@ -344,9 +344,12 @@ pub struct LogChunk {
     pub complete: bool,
 }
 
-/// Read a task log from byte `offset` (at most 64 KiB per call).
+/// Bytes of task log asked for per call of [`task_log`].
+pub const TASK_LOG_CHUNK: u64 = 65536;
+
+/// Read a task log from byte `offset` (at most [`TASK_LOG_CHUNK`] bytes per call).
 pub async fn task_log(id: &str, offset: u64) -> Result<LogChunk, ApiErr> {
-    let url = format!("/api/v1/tasks/{}/log?offset={offset}&limit=65536", encode(id));
+    let url = format!("/api/v1/tasks/{}/log?offset={offset}&limit={TASK_LOG_CHUNK}", encode(id));
     let resp = send("GET", &url, None).await?;
     let h = resp.headers();
     let next = h.get(rynas_api_types::TASK_LOG_NEXT_OFFSET).ok().flatten().and_then(|v| v.parse().ok());
@@ -379,9 +382,12 @@ pub async fn delete_empty(url: &str) -> Result<(), ApiErr> {
     send("DELETE", url, None).await.map(|_| ())
 }
 
-/// GET a binary answer and hand it to the browser as a download named `file`.
+/// GET a binary answer and hand it to the browser as a download named `file`. The answer is
+/// held in memory before it is saved, so that a failure keeps its error code: only for
+/// bounded files (a LUKS header, a file out of a backup, which the server caps at 64 MiB);
+/// larger ones go through a plain link instead.
 pub async fn download(url: &str, file: &str) -> Result<(), ApiErr> {
-    // a file of any size (one out of a backup): only the start of the answer is timed
+    // a slow file out of a backup: only the start of the answer is timed
     let resp = send_within("GET", url, None, false).await?;
     let blob: web_sys::Blob =
         JsFuture::from(resp.blob().map_err(|_| ApiErr::Decode)?).await.map_err(|_| ApiErr::Decode)?.unchecked_into();

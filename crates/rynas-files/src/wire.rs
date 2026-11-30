@@ -233,10 +233,13 @@ impl From<io::Error> for ApiError {
         let code = crate::fsops::io_code(&e);
         let status = match code {
             error_codes::NOT_FOUND => 404,
-            error_codes::PERMISSION_DENIED | error_codes::OUTSIDE_SHARE => 403,
+            // a locked phone is a refusal the user fixes on the device, never a fault worth retrying
+            error_codes::PERMISSION_DENIED | error_codes::OUTSIDE_SHARE | error_codes::DEVICE_LOCKED => 403,
             error_codes::INVALID_VALUE | error_codes::REMOTE_AUTH_FAILED => 400,
             error_codes::ALREADY_EXISTS | error_codes::READ_ONLY | error_codes::CONFLICT | error_codes::HOST_KEY_CHANGED | error_codes::BUSY => 409,
             error_codes::TOOL_MISSING => 503,
+            // a file a phone cannot take or give whole (past 4 GiB): retrying will not help
+            error_codes::PAYLOAD_TOO_LARGE => 413,
             // a full volume or quota: retrying will not help
             error_codes::INSUFFICIENT_STORAGE => 507,
             error_codes::TIMEOUT => 504,
@@ -342,6 +345,8 @@ mod tests {
         assert_eq!((e(libc::EACCES).status, e(libc::EACCES).code), (403, error_codes::PERMISSION_DENIED));
         assert_eq!((e(libc::EEXIST).status, e(libc::EEXIST).code), (409, error_codes::ALREADY_EXISTS));
         assert_eq!(e(libc::EROFS).code, error_codes::READ_ONLY);
+        let locked = ApiError::from(crate::fsops::coded(io::ErrorKind::PermissionDenied, error_codes::DEVICE_LOCKED, "locked".into()));
+        assert_eq!((locked.status, locked.code), (403, error_codes::DEVICE_LOCKED));
     }
 
     #[test]

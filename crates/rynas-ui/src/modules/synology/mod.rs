@@ -24,24 +24,37 @@ pub const TAB: &str = "syn.tab";
 
 /// The module is present: the live provider is synohwd's, or (synohwd stopped, no status yet)
 /// the module's settings answer. Probed once per visit, only when the provider does not
-/// already tell. A memo: the hardware status changes with every reading, and a derived signal
-/// would build the whole tab again each time.
-pub fn present() -> Memo<bool> {
-    let hw = use_live().hardware;
-    let probed = RwSignal::new(false);
+/// already tell (another provider, or the hardware read failed). `None` while it is not known
+/// yet (no hardware status, probe in flight), so a deep link to the tab is not sent to the
+/// overview before the answer. A memo: the hardware status changes with every reading, and a
+/// derived signal would build the whole tab again each time.
+pub fn present() -> Memo<Option<bool>> {
+    let live = use_live();
+    let hw = live.hardware;
+    let hw_err = live.hardware_err;
+    let probed = RwSignal::new(None::<bool>);
     let asked = StoredValue::new(false);
     Effect::new(move || {
-        let Some(provider) = hw.with(|h| h.as_ref().map(|h| h.provider.clone())) else { return };
-        if provider.as_deref() == Some("synology") || asked.get_value() {
+        let provider = hw.with(|h| h.as_ref().map(|h| h.provider.clone()));
+        let ask = match provider {
+            Some(p) => p.as_deref() != Some("synology"),
+            None => hw_err.with(Option::is_some),
+        };
+        if !ask || asked.get_value() {
             return;
         }
         asked.set_value(true);
         spawn_local(async move {
             let ok = crate::api::get_text("/api/v1/modules/synology/settings").await.is_ok();
-            probed.set(ok);
+            let _ = probed.try_set(Some(ok));
         });
     });
-    Memo::new(move |_| probed.get() || hw.with(|h| h.as_ref().is_some_and(|h| h.provider.as_deref() == Some("synology"))))
+    Memo::new(move |_| {
+        if hw.with(|h| h.as_ref().is_some_and(|h| h.provider.as_deref() == Some("synology"))) {
+            return Some(true);
+        }
+        probed.get()
+    })
 }
 
 /// synodeb's UPS layer: Safe Mode instead of a shutdown, synodeb applies the driver choice.

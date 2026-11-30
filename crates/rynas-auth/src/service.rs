@@ -333,8 +333,11 @@ impl AuthService {
         code: &str,
     ) -> Result<Vec<String>, TotpOpError> {
         let user = &s.user.username;
-        self.limiter
-            .check(ip, user)
+        // counted in until the backend answers, as in `verify`: codes sent at the same time
+        // cannot all pass the check before the first of them has failed
+        let _attempt = self
+            .limiter
+            .begin(ip, user)
             .map_err(TotpOpError::RateLimited)?;
         match self.totp_backend(s)?.confirm(user, code).await {
             Ok(codes) => {
@@ -359,8 +362,11 @@ impl AuthService {
         code: &str,
     ) -> Result<(), TotpOpError> {
         let user = &s.user.username;
-        self.limiter
-            .check(ip, user)
+        // one guess per attempt slot: a stolen session cannot brute-force the second factor
+        // off with many codes at once
+        let _attempt = self
+            .limiter
+            .begin(ip, user)
             .map_err(TotpOpError::RateLimited)?;
         match self.totp_backend(s)?.disable(user, code).await {
             Ok(()) => {
@@ -374,5 +380,117 @@ impl AuthService {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ManualClock;
+    use crate::backend::{BoxFuture, Identity, TotpStatus};
+    use rynas_api_types::Role;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NoPasswords;
+
+    impl Authenticator for NoPasswords {
+        fn realm(&self) -> &str {
+            "pam"
+        }
+        fn authenticate<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Identity, AuthError>> {
+            Box::pin(async { Err(AuthError::InvalidCredentials) })
+        }
+    }
+
+    /// Every code is wrong and answered after a moment, so attempts overlap; counts the codes
+    /// that reached it.
+    #[derive(Default)]
+    struct SlowWrongCodes(AtomicUsize);
+
+    impl SlowWrongCodes {
+        fn wrong<T: Send + 'static>(&self) -> BoxFuture<'_, Result<T, TotpError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(TotpError::InvalidCode)
+            })
+        }
+    }
+
+    impl TotpBackend for SlowWrongCodes {
+        fn status<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<TotpStatus, TotpError>> {
+            Box::pin(async {
+                Ok(TotpStatus {
+                    enabled: true,
+                    pending: false,
+                })
+            })
+        }
+        fn enroll<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<TotpEnrollment, TotpError>> {
+            Box::pin(async { Err(TotpError::AlreadyEnabled) })
+        }
+        fn confirm<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, TotpError>> {
+            self.wrong()
+        }
+        fn disable<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), TotpError>> {
+            self.wrong()
+        }
+        fn verify<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), TotpError>> {
+            self.wrong()
+        }
+    }
+
+    #[tokio::test]
+    async fn totp_codes_sent_at_once_cannot_pass_the_limiter() {
+        let backend = Arc::new(SlowWrongCodes::default());
+        let svc = Arc::new(AuthService::with_clock(
+            vec![Backend {
+                authenticator: Arc::new(NoPasswords),
+                totp: backend.clone(),
+            }],
+            AuthConfig {
+                rate: RateLimitConfig {
+                    log_failures: false,
+                    ..Default::default()
+                },
+                failure_floor: Duration::ZERO,
+                ..Default::default()
+            },
+            Arc::new(ManualClock::new(1_000_000)),
+        ));
+        let (_, s) = svc.sessions().create(
+            UserInfo {
+                username: "bob".into(),
+                realm: "pam".into(),
+                role: Role::Admin,
+            },
+            true,
+        );
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        // a stolen cookie sends many codes at once, to disable and to confirm
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..40 {
+            let (svc, s) = (svc.clone(), s.clone());
+            set.spawn(async move {
+                let code = format!("{i:06}");
+                if i % 2 == 0 {
+                    svc.totp_disable(ip, &s, &code).await
+                } else {
+                    svc.totp_confirm(ip, &s, &code).await.map(|_| ())
+                }
+            });
+        }
+        let mut limited = 0;
+        while let Some(r) = set.join_next().await {
+            match r.unwrap() {
+                Err(TotpOpError::RateLimited(_)) => limited += 1,
+                Err(TotpOpError::Totp(TotpError::InvalidCode)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        // only as many as could fail one after the other before the lock (5 free + 1)
+        let checked = backend.0.load(Ordering::SeqCst);
+        assert!(checked <= 6, "{checked} codes reached the backend");
+        assert_eq!(limited, 40 - checked);
     }
 }

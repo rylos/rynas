@@ -138,15 +138,17 @@ pub fn csp_for(html: &str) -> String {
 
 /// Whether a file name carries a content hash (trunk: `rynas-ui-0123456789abcdef_bg.wasm`), or
 /// it sits in a folder named after its contents (`/files-app-0123456789abcdef/js/main.js`).
+/// Trunk prints its 64-bit hash without leading zeros: one build in 16 has 15 digits, one in
+/// 256 has 14, so 12 or more hex digits count (shorter only once in 65536 builds).
 pub fn is_hashed(path: &str) -> bool {
-    let hex16 = |p: &str| p.len() >= 16 && p.bytes().all(|b| b.is_ascii_hexdigit());
+    let hex = |p: &str| p.len() >= 12 && p.bytes().all(|b| b.is_ascii_hexdigit());
     let file = path.rsplit('/').next().unwrap_or(path);
     let stem = file.split('.').next().unwrap_or(file);
-    stem.split(['-', '_']).any(hex16)
+    stem.split(['-', '_']).any(hex)
         || path
             .split('/')
             .filter_map(|p| p.strip_prefix("files-app-"))
-            .any(hex16)
+            .any(hex)
 }
 
 /// The UI directory and the last `index.html` read from it.
@@ -283,6 +285,11 @@ mod tests {
     fn hashed_names() {
         assert!(is_hashed("/rynas-ui-6f1e2d3c4b5a6978_bg.wasm"));
         assert!(is_hashed("/rynas-ui-6f1e2d3c4b5a6978.js"));
+        // a hash with a leading zero, printed without it (15 digits)
+        assert!(is_hashed("/rynas-ui-baf7921abd37b9e.js"));
+        assert!(is_hashed("/rynas-ui-baf7921abd37b9e_bg.wasm"));
+        assert!(!is_hashed("/fonts/inter-latin.woff2"));
+        assert!(!is_hashed("/assets/i18n/it/core.txt"));
         assert!(is_hashed("/assets/style-0123456789abcdef.css"));
         assert!(!is_hashed("/favicon.svg"));
         assert!(!is_hashed("/index.html"));

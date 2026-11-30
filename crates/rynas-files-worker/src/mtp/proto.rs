@@ -41,6 +41,8 @@ pub enum Req {
     Rename { from: Vec<String>, to: Vec<String> },
     Remove { path: Vec<String>, dir: bool },
     Space { path: Vec<String> },
+    /// whether the device and the storage `path` is on can be written to
+    Writable { path: Vec<String> },
 }
 
 /// An answer: `ok` with the value, or the error number and a message.
@@ -59,8 +61,11 @@ impl Resp {
         Self { ok: Some(serde_json::to_value(v).unwrap_or_default()), ..Default::default() }
     }
 
+    /// The error number of `e`: its own, or the one of the device's refusal it carries (a
+    /// full phone, a file gone, access denied), so the worker can word it; else EIO.
     pub fn err(e: &io::Error) -> Self {
-        Self { ok: None, errno: Some(e.raw_os_error().unwrap_or(libc::EIO)), msg: e.to_string() }
+        let errno = e.raw_os_error().or_else(|| super::ptp::refused(e).map(|r| r.errno())).unwrap_or(libc::EIO);
+        Self { ok: None, errno: Some(errno), msg: e.to_string() }
     }
 
     /// The value, or the error the broker sent as an `io::Error` of the same number.
@@ -146,5 +151,17 @@ mod tests {
         // a length that lies is refused before anything is allocated
         let mut bad: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF];
         assert!(read_frame::<Req>(&mut bad).is_err());
+    }
+
+    #[test]
+    fn device_refusals_cross_with_their_error_numbers() {
+        use super::super::ptp::{Refused, op, rc};
+        let refusal = |code| Resp::err(&Refused { op: op::SEND_PARTIAL_OBJECT, code }.into_io()).errno;
+        assert_eq!(refusal(rc::STORE_FULL), Some(libc::ENOSPC));
+        assert_eq!(refusal(rc::INVALID_OBJECT_HANDLE), Some(libc::ENOENT));
+        assert_eq!(refusal(rc::ACCESS_DENIED), Some(libc::EACCES));
+        // a memory card taken out is not the device unplugged (which ends the broker)
+        assert_eq!(refusal(rc::STORE_NOT_AVAILABLE), Some(libc::ENOENT));
+        assert_eq!(Resp::err(&io::Error::other("odd")).errno, Some(libc::EIO));
     }
 }

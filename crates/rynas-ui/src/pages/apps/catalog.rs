@@ -1,6 +1,8 @@
 //! Featured and Apps: the catalogue cards (search, category filter, badges) and the detail
 //! drawer of one entry (description, screenshots, ports, folders, shares, web, resources).
 
+use std::collections::HashSet;
+
 use leptos::prelude::*;
 use rynas_api_types::TaskStatus;
 use rynas_api_types::apps::{AppCard, AppCatalog, CatalogIssueKind, CatalogSourceState, FolderIntent, FolderSsd, GpuNeed, NoteLevel, RamGate, ShareAccess, WebAuth, WebPublic};
@@ -23,7 +25,18 @@ fn recommended(c: &AppCatalog) -> Vec<AppCard> {
 }
 
 fn grid(cards: Vec<AppCard>) -> AnyView {
-    view! { <div class="app-grid">{cards.into_iter().map(card).collect_view()}</div> }.into_any()
+    view! { <div class="app-grid">{cards.into_iter().map(|c| card(c, Signal::stored(false))).collect_view()}</div> }.into_any()
+}
+
+/// The entry matches the search `q` (trimmed, lower case) and the category key `cat` (empty:
+/// any).
+fn matches(x: &AppCard, q: &str, cat: &str) -> bool {
+    let text = q.is_empty()
+        || x.name.to_lowercase().contains(q)
+        || x.summary.to_lowercase().contains(q)
+        || x.texts.as_ref().and_then(|t| t.summary.as_ref()).is_some_and(|s| s.to_lowercase().contains(q))
+        || x.id.contains(q);
+    text && (cat.is_empty() || x.categories.iter().any(|k| category_key(*k) == cat))
 }
 
 /// Featured: updates waiting, apps that fit this NAS, the Docker managers.
@@ -107,34 +120,32 @@ pub fn browse() -> AnyView {
     let a = apps();
     let q = RwSignal::new(String::new());
     let cat = RwSignal::new(String::new());
+    // the entries the search and the category show: the cards are built once per catalogue
+    // and hidden while typing, not built again on every key
+    let shown = Memo::new(move |_| {
+        let qv = q.with(|q| q.trim().to_lowercase());
+        cat.with(|cv| a.cat.data.with(|c| c.as_ref().map(|c| c.apps.iter().filter(|x| matches(x, &qv, cv)).map(|x| x.id.clone()).collect::<HashSet<_>>()).unwrap_or_default()))
+    });
+    let count = Memo::new(move |_| shown.with(HashSet::len));
     let content = move || {
         let Some(c) = a.cat.data.get() else { return ().into_any() };
         if c.apps.is_empty() {
             return empty_catalog(&c);
         }
-        let qv = q.get().trim().to_lowercase();
-        let cv = cat.get();
-        let shown: Vec<AppCard> = c
+        let cards = c
             .apps
             .iter()
-            .filter(|x| {
-                qv.is_empty()
-                    || x.name.to_lowercase().contains(&qv)
-                    || x.summary.to_lowercase().contains(&qv)
-                    || x.texts.as_ref().and_then(|t| t.summary.as_ref()).is_some_and(|s| s.to_lowercase().contains(&qv))
-                    || x.id.contains(&qv)
+            .map(|x| {
+                let id = x.id.clone();
+                card(x.clone(), Signal::derive(move || !shown.with(|s| s.contains(&id))))
             })
-            .filter(|x| cv.is_empty() || x.categories.iter().any(|k| category_key(*k) == cv))
-            .cloned()
-            .collect();
-        let n = shown.len();
+            .collect_view();
         view! {
-            <p class="small muted" aria-live="polite">{tf("apps.count", &[("n", &n.to_string())])}</p>
-            {if n == 0 {
-                view! { <EmptyState icon=icons::SEARCH title=Signal::derive(|| t("apps.no_match").to_string()) text=Signal::derive(|| t("apps.no_match_text").to_string()) /> }.into_any()
-            } else {
-                grid(shown)
-            }}
+            <p class="small muted" aria-live="polite">{move || tf("apps.count", &[("n", &count.get().to_string())])}</p>
+            <div hidden=move || count.get() != 0>
+                <EmptyState icon=icons::SEARCH title=Signal::derive(|| t("apps.no_match").to_string()) text=Signal::derive(|| t("apps.no_match_text").to_string()) />
+            </div>
+            <div class="app-grid" hidden=move || count.get() == 0>{cards}</div>
             {issues(&c)}
         }
         .into_any()
@@ -159,8 +170,8 @@ pub fn browse() -> AnyView {
     .into_any()
 }
 
-/// One catalogue card.
-fn card(c: AppCard) -> AnyView {
+/// One catalogue card, hidden while `hidden` (a filter of Apps: cards are kept, not rebuilt).
+fn card(c: AppCard, hidden: Signal<bool>) -> AnyView {
     let texts = CatalogText::new(c.texts.clone());
     let a = apps();
     let (id, id2) = (c.id.clone(), c.id.clone());
@@ -180,7 +191,7 @@ fn card(c: AppCard) -> AnyView {
         .into_any(),
     };
     view! {
-        <article class="card app-card">
+        <article class="card app-card" hidden=move || hidden.get()>
             <header class="app-card-head">
                 {app_icon(c.icon.clone(), 40)}
                 <div class="app-card-title">
@@ -559,4 +570,29 @@ pub fn source_panel() -> AnyView {
         </section>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rynas_api_types::apps::{AppCategory, AppTexts};
+
+    #[test]
+    fn search_and_category_filter() {
+        let x = AppCard {
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            summary: "Media server".into(),
+            categories: vec![AppCategory::Media],
+            texts: Some(AppTexts { summary: Some("Server multimediale".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(matches(&x, "", ""));
+        assert!(matches(&x, "jelly", ""));
+        // the summary in the UI language counts too
+        assert!(matches(&x, "multimed", ""));
+        assert!(matches(&x, "media", "apps.cat.media"));
+        assert!(!matches(&x, "", "apps.cat.photos"));
+        assert!(!matches(&x, "nextcloud", ""));
+    }
 }

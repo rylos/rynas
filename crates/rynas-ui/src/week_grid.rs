@@ -19,7 +19,7 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::i18n::{t, tf, tr};
+use crate::i18n::{self, t, tf, tr};
 use crate::pages::scheduler::DAY_KEYS;
 
 /// Hours in a week, the length of a value.
@@ -70,11 +70,19 @@ pub const HOLD_MS: u64 = 350;
 /// How far (px) a held finger may move before the hold counts as a scroll.
 const SLOP_PX: i32 = 8;
 
-/// "00:00" … "24:00", the hour bounds of the cell labels.
-const HOUR_TEXT: [&str; 25] = [
-    "00:00", "01:00", "02:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00",
-    "16:00", "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00", "24:00",
-];
+/// The hour bound `h` (0–24) of a cell as the interface writes times, following the time format
+/// preference ("17:00" / "5:00 PM"); the end of the day reads "24:00" where midnight reads
+/// "00:00", else as midnight ("12:00 AM").
+fn hour_text(h: usize) -> String {
+    let text = i18n::hm((h % 24) as u32, 0);
+    if h == 24 && text == "00:00" { "24:00".to_string() } else { text }
+}
+
+/// [`hour_text`] of every bound 0–24, made once per grid (and again when the language or the
+/// time format changes) instead of once per cell label.
+fn hour_texts() -> Memo<Vec<String>> {
+    Memo::new(move |_| (0..=24).map(hour_text).collect())
+}
 
 /// A rectangle being painted: the pointer that paints, the anchor and last display cells, the
 /// value before the drag (restored by Esc or a cancelled pointer).
@@ -238,7 +246,8 @@ fn tone_of(levels: &[GridLevel], code: Option<u8>) -> &'static str {
     found.unwrap_or(&levels[0]).tone.class()
 }
 
-/// "Mon–Fri 08–17 Normal, 17–24 Reduced; Sat–Sun 00–24 Off", in the current language.
+/// "Mon–Fri 08:00–17:00 Normal, 17:00–24:00 Reduced; Sat–Sun all day Off", in the current
+/// language and time format.
 pub fn summary_text(value: &str, levels: &[GridLevel]) -> String {
     let base = levels[0].code;
     let v = normalize(value, &codes_of(levels), base);
@@ -260,7 +269,10 @@ pub fn summary_text(value: &str, levels: &[GridLevel]) -> String {
             };
             // with only two levels every run is the other one: its name adds nothing
             let label = |c| if levels.len() == 2 { String::new() } else { format!(" {}", level_label(levels, c)) };
-            let runs = g.runs.iter().map(|&(a, b, c)| format!("{a:02}–{b:02}{}", label(c))).collect::<Vec<_>>().join(", ");
+            // times as the interface writes them; a whole day says so ("00:00–24:00" would read
+            // "12:00 AM–12:00 AM" in a 12-hour format)
+            let span = |a: usize, b: usize| if (a, b) == (0, 24) { t("wg.all_day").to_string() } else { format!("{}–{}", hour_text(a), hour_text(b)) };
+            let runs = g.runs.iter().map(|&(a, b, c)| format!("{}{}", span(a, b), label(c))).collect::<Vec<_>>().join(", ");
             format!("{days} {runs}")
         })
         .collect::<Vec<_>>()
@@ -564,19 +576,22 @@ pub fn week_grid(levels: &'static [GridLevel], value: RwSignal<String>, label_ke
         }
     };
 
+    // the hour bounds of the labels, in the time format the interface uses
+    let hours = hour_texts();
     let header = view! {
         <div role="row">
             <div class="wg-corner" role="columnheader"><span class="sr-only">{tr("wg.hours")}</span></div>
             {(0..24)
                 .map(|h| {
-                    let label = move || tf("wg.fill_hour", &[("from", HOUR_TEXT[h]), ("to", HOUR_TEXT[h + 1]), ("level", level_name())]);
+                    let label = move || hours.with(|x| tf("wg.fill_hour", &[("from", &x[h]), ("to", &x[h + 1]), ("level", level_name())]));
                     let fill = move |_| {
                         paint(&current(), h, 6 * 24 + h);
                         commit();
                     };
+                    // the column heads stay compact: the hour's two digits
                     view! {
                         <div class="wg-hour" role="columnheader" style=format!("--h:{h}")>
-                            <button type="button" tabindex="-1" aria-label=label title=label on:click=fill>{&HOUR_TEXT[h][..2]}</button>
+                            <button type="button" tabindex="-1" aria-label=label title=label on:click=fill>{format!("{h:02}")}</button>
                         </div>
                     }
                 })
@@ -608,7 +623,7 @@ pub fn week_grid(levels: &'static [GridLevel], value: RwSignal<String>, label_ke
                             });
                             let label = move || {
                                 let l = &levels[li.get() as usize];
-                                tf("wg.cell", &[("day", t(DAY_LONG[r])), ("from", HOUR_TEXT[h]), ("to", HOUR_TEXT[h + 1]), ("level", t(l.label_key))])
+                                hours.with(|x| tf("wg.cell", &[("day", t(DAY_LONG[r])), ("from", &x[h]), ("to", &x[h + 1]), ("level", t(l.label_key))]))
                             };
                             view! {
                                 <div
@@ -829,9 +844,12 @@ mod tests {
     fn summary_text_reads_well() {
         let v = set_rect(&filled('0'), 17, 4 * 24 + 23, '1');
         let v = set_rect(&v, 5 * 24, 6 * 24 + 23, '2');
-        assert_eq!(summary_text(&v, LEVELS), "Mon–Fri 17–24 Reduced; Sat–Sun 00–24 Off");
+        // times through `i18n::hm` (off the browser its stored form), a whole day in words
+        assert_eq!(summary_text(&v, LEVELS), "Mon–Fri 17:00–24:00 Reduced; Sat–Sun all day Off");
         assert_eq!(summary_text(&filled('0'), LEVELS), "All week: Normal");
-        assert_eq!(summary_text(&set_rect(&filled('0'), 0, 6 * 24 + 6, '2'), LEVELS), "Every day 00–07 Off");
+        assert_eq!(summary_text(&set_rect(&filled('0'), 0, 6 * 24 + 6, '2'), LEVELS), "Every day 00:00–07:00 Off");
+        assert_eq!(hour_text(0), "00:00");
+        assert_eq!(hour_text(24), "24:00");
         // an unreadable value reads as the default level
         assert_eq!(summary_text("bad", LEVELS), "All week: Normal");
     }

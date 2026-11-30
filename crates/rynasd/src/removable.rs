@@ -845,7 +845,9 @@ async fn unmount(
     check_name(&name)?;
     let drives = fresh(&s).await?;
     let mp = s.svc.check_unmount(&drives, &name)?;
-    let h = s.holders(&mp);
+    // a walk of every process's descriptors and maps: off the async threads
+    let (s2, m) = (s.clone(), mp.clone());
+    let h = tokio::task::spawn_blocking(move || s2.holders(&m)).await.map_err(Error::internal)?;
     if !h.is_empty() {
         return Err(RemovableError::Busy(format!("{name} ({mp})"), h).into());
     }
@@ -933,7 +935,9 @@ async fn lock(State(st): State<RmState>, hd: HeaderMap, Path(name): Path<String>
     if let Some((_, v)) = find_volume(&drives, &name)
         && let Some(mp) = &v.mount_point
     {
-        let h = s.holders(mp);
+        // a walk of every process's descriptors and maps: off the async threads
+        let (s2, m) = (s.clone(), mp.clone());
+        let h = tokio::task::spawn_blocking(move || s2.holders(&m)).await.map_err(Error::internal)?;
         if !h.is_empty() {
             return Err(RemovableError::Busy(format!("{name} ({mp})"), h).into());
         }

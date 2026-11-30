@@ -1,11 +1,16 @@
 // The page and the server: banners (session, files service), the "own
 // window" button, the strings of the chrome. Methods of App (main.js).
 
-import { t } from "./i18n.js";
+import { t, errText } from "./i18n.js";
 import { esc } from "./format.js";
 import { svg } from "./icons.js";
 import { $, h, toast } from "./ui.js";
 import { host } from "./host.js";
+import { api } from "./api.js";
+import { prefsUser, holdPushes, dropPushes } from "./prefs.js";
+
+// how long the check of a new session's user waits before asking once more, when the NAS did not answer
+const USER_RETRY_MS = 1500;
 
 export const healthMethods = {
   /**
@@ -42,7 +47,8 @@ export const healthMethods = {
 
   /** The files API does not answer (not installed yet, or down): a banner instead of empty panes. */
   unavailable(e) {
-    const why = e?.status === 404 ? t("files.health.file_service_not_installed_on") : e?.message || "";
+    // the code in the language now: the first request may have failed before the texts were in (main.js)
+    const why = e?.status === 404 ? t("files.health.file_service_not_installed_on") : errText(e?.code) || e?.message || "";
     this.banner("unavailable", `<span>${esc(t("files.health.files_cannot_reach_nas"))} ${esc(why)}</span> <button class="btn small retry">${esc(t("files.common.retry"))}</button>`, true);
     const retry = $('#banners [data-key="unavailable"] .retry');
     if (retry) retry.onclick = () => this.boot();
@@ -59,12 +65,49 @@ export const healthMethods = {
     for (const d of host.root?.querySelectorAll("dialog[open]") || []) d.close();
   },
 
-  /** The session came back (signed in again): everything is read again. */
-  sessionBack() {
+  /** The session came back (signed in again): the same user's page is read again (another user's is made anew: sameUser). */
+  async sessionBack() {
     this.clearBanner("login");
+    if (!(await this.sameUser())) return;
     if (!this.started) return void this.boot();
     this.loadShares?.();
+    // a phone plugged in while the session was gone is there now
+    this.loadConns?.();
     for (const p of this.allPanes?.() || []) if (this.current?.panes.includes(p)) p.reload();
+  },
+
+  /**
+   * Whether the session is the one of the user this page was built for (its preferences'
+   * user). A new sign-in may be someone else's on the same tab: the shell neither reloads
+   * the page nor empties it when signing out. Then the page loads again, so that none of the
+   * previous user's tabs, listings, favourites, connections, clipboard or Ctrl+Z steps show,
+   * nor are saved as the new user's (the preferences are held meanwhile, then dropped);
+   * resolves false. One check at a time: the token and the first request that works again
+   * both ask.
+   */
+  sameUser() {
+    this.userCheck ??= this.checkUser().finally(() => (this.userCheck = null));
+    return this.userCheck;
+  },
+
+  async checkUser() {
+    if (this.leaving) return false;
+    holdPushes(true);
+    const ask = () => api.whoami().then((me) => me?.user || "", () => "");
+    let user = await ask();
+    if (!user) user = await new Promise((r) => setTimeout(r, USER_RETRY_MS)).then(ask);
+    const owner = prefsUser();
+    if (user && owner && user !== owner) {
+      this.leaving = true;
+      dropPushes();
+      location.reload();
+      return false;
+    }
+    if (user) holdPushes(false);
+    // still not known (the NAS does not answer): the preferences stay held until a check tells,
+    // the next sign-in or the next time the window is back in use, whichever comes first
+    else addEventListener("focus", () => this.sameUser(), { once: true });
+    return true;
   },
 
   /** A message over the panes, one for each `key`: shown again, it replaces the one there. */
@@ -94,6 +137,7 @@ export const healthMethods = {
       el.title = text;
       el.setAttribute("aria-label", text);
     };
+    set("#side-btn", (el) => label(el, `${t("files.common.sidebar")} (Ctrl+B)`));
     set("#tab-new", (el) => label(el, `${t("files.common.new_tab")} (Ctrl+T)`));
     set("#open-settings", (el) => label(el, `${t("files.common.settings")} (Ctrl+,)`));
     set("#pop-out", (el) => label(el, t("files.health.open_in_separate_window")));

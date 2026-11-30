@@ -1,7 +1,9 @@
 //! LEDs, buttons and the alarm. Everything here works on a [`Confirmed`] machine: the only way
 //! to build one is [`confirm`], which needs the model table's signature and the chip named by
-//! its own driver. The worker polls the buttons (8 Hz: gpio-f7188x has no interrupts) and
-//! software-blinks the LEDs. A line is only touched if it is in the direction the model says
+//! its own driver. The worker polls the buttons (gpio-f7188x has no interrupts: 4 Hz at rest,
+//! 8 Hz while a button moves) and software-blinks the LEDs; with no button worth reading,
+//! nothing blinking, no retry and no alarm due it sleeps until something changes
+//! ([`Controller::tick`]). A line is only touched if it is in the direction the model says
 //! (output for an LED, input for a button), and rynas never changes a direction.
 //!
 //! LED writes need `led_control` **and**, on a model not verified on hardware, the user's own
@@ -10,7 +12,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rynas_api_types::storage::HealthVerdict;
@@ -34,8 +36,10 @@ const IDLE_POLL: Duration = Duration::from_millis(250);
 const CONFIRM: Duration = Duration::from_millis(30);
 /// Ticks per slow toggle (the vendor's alternate green/red: every 500 ms).
 const SLOW_TICKS: u64 = 4;
-/// Ticks between attempts at writes that failed.
-const RETRY_TICKS: u64 = 8;
+/// The first attempt again at writes that failed; each attempt that fails again doubles the
+/// wait up to [`RETRY_MAX`], so that a line that always fails does not keep the worker awake.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
 /// Button polls a level must hold to count (debounce).
 const STABLE: u8 = 2;
 /// A sounding alarm repeats after this long.
@@ -47,7 +51,8 @@ const MAX_EVENTS: usize = 20;
 const CHIP_PREFIX: &str = "gpio-f7188x-";
 /// Below rynasd's state directory: the model the user confirmed the mapping of.
 const CONFIRM_FILE: &str = "qnap-mapping-confirmed";
-/// Below rynasd's state directory: the disks whose alarm was muted (`bay:device` per line).
+/// Below rynasd's state directory: the disks whose alarm was muted ([`mute_key`] per line;
+/// older versions wrote `bay:device`, taken over by [`Controller::set_bays`]).
 const MUTE_FILE: &str = "qnap-alarm-muted";
 
 fn chip_label(l: Line) -> String {
@@ -153,6 +158,11 @@ pub struct Outputs {
     pub brightness: [bool; 4],
     /// The word for the status document.
     pub status_word: &'static str,
+    /// Which LEDs blink, whether the case has them or not: the controller counts only the
+    /// lines it drives ([`Controller::tick`]'s pace).
+    pub status_blinks: bool,
+    pub bay_blinks: Vec<bool>,
+    pub usb_blinks: bool,
     pub any_blink: bool,
 }
 
@@ -193,24 +203,34 @@ pub fn outputs(s: &QnapSettings, bays: &[BayState], fast: bool, slow: bool) -> O
         StatusLed::Alternate => (slow, !slow, "alternate", true),
         StatusLed::Off => (false, false, "off", false),
     };
-    let mut any_blink = status_blinks;
+    let mut bay_blinks = Vec::with_capacity(bays.len());
     let disks = bays
         .iter()
         .map(|b| {
             let (on, blinks) = if s.disk_leds { bay_led(b) } else { (false, false) };
-            any_blink |= on && blinks;
+            bay_blinks.push(on && blinks);
             on && (!blinks || slow)
         })
         .collect();
+    let usb_blinks = s.usb_led == UsbLed::Blink;
     let usb = match s.usb_led {
         UsbLed::Off => false,
         UsbLed::On => true,
-        UsbLed::Blink => {
-            any_blink = true;
-            fast
-        }
+        UsbLed::Blink => fast,
     };
-    Outputs { status_green, status_red, bays: disks, usb, brightness: brightness_levels(s.led_brightness), status_word, any_blink }
+    let any_blink = status_blinks || usb_blinks || bay_blinks.iter().any(|b| *b);
+    Outputs {
+        status_green,
+        status_red,
+        bays: disks,
+        usb,
+        brightness: brightness_levels(s.led_brightness),
+        status_word,
+        status_blinks,
+        bay_blinks,
+        usb_blinks,
+        any_blink,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -299,6 +319,11 @@ struct Inner {
     /// tried again).
     written: HashMap<Line, bool>,
     write_failed: bool,
+    /// When failed writes are tried again, and the wait that led there (doubled at each
+    /// attempt that fails again).
+    retry_at: Option<Instant>,
+    retry_wait: Duration,
+    /// An LED rynas drives is blinking.
     any_blink: bool,
     led_lines: Vec<Line>,
     reset: Button,
@@ -306,7 +331,7 @@ struct Inner {
     events: VecDeque<ButtonEvent>,
     alarm: bool,
     alarm_at: Option<Instant>,
-    /// `bay:device` of the failures the user muted; survives a restart.
+    /// [`mute_key`] of the failures the user muted; survives a restart.
     muted: HashSet<String>,
     wrong_direction: Vec<Line>,
 }
@@ -317,8 +342,23 @@ impl Inner {
     }
 }
 
+/// `bay:serial` of a disk: the serial stays with the drive, while kernel names follow the probe
+/// order and a reboot can swap them between the bays. `bay:device` while the storage check has
+/// not named the disk (or the drive reports no serial).
 fn mute_key(b: &BayState) -> String {
-    format!("{}:{}", b.bay, b.device)
+    format!("{}:{}", b.bay, if b.serial.is_empty() { &b.device } else { &b.serial })
+}
+
+/// Whether the failure of the disk in `b` was muted. Until the storage check names the disk
+/// (its first run comes a minute after rynasd starts, while md's failed members are known at
+/// once) a mute of its bay holds: silence for that minute, never a muted disk sounding again.
+fn is_muted(muted: &HashSet<String>, b: &BayState) -> bool {
+    if b.serial.is_empty() {
+        let bay = format!("{}:", b.bay);
+        muted.iter().any(|k| k.starts_with(&bay))
+    } else {
+        muted.contains(&mute_key(b))
+    }
 }
 
 /// One hardware controller per confirmed machine.
@@ -333,6 +373,11 @@ pub struct Controller {
     tick_no: AtomicU64,
     beeping: Arc<AtomicBool>,
     beep_stop: Arc<AtomicBool>,
+    /// rynasd is stopping ([`Controller::shutdown`]): no tone starts any more.
+    stopped: AtomicBool,
+    /// Set by [`Controller::kick`]: the worker's wait ends early.
+    wake: Mutex<bool>,
+    wake_cv: Condvar,
     /// A Super I/O worker is running: no GPIO access at all.
     paused: AtomicBool,
     /// One worker at a time.
@@ -433,6 +478,8 @@ impl Controller {
                 slow: false,
                 written: HashMap::new(),
                 write_failed: false,
+                retry_at: None,
+                retry_wait: Duration::ZERO,
                 any_blink: false,
                 led_lines,
                 reset: Button::default(),
@@ -446,6 +493,9 @@ impl Controller {
             tick_no: AtomicU64::new(0),
             beeping: Arc::new(AtomicBool::new(false)),
             beep_stop: Arc::new(AtomicBool::new(false)),
+            stopped: AtomicBool::new(false),
+            wake: Mutex::new(false),
+            wake_cv: Condvar::new(),
             paused: AtomicBool::new(false),
             worker_gate: Mutex::new(()),
             lock_path,
@@ -479,7 +529,9 @@ impl Controller {
         }
         self.paused.store(false, Ordering::Release);
         let mut g = self.inner.lock().unwrap();
-        self.write_outputs(&mut g);
+        self.write_outputs(&mut g, Instant::now());
+        drop(g);
+        self.kick();
         r
     }
 
@@ -495,7 +547,9 @@ impl Controller {
         }
         let mut g = self.inner.lock().unwrap();
         g.mapping_ok = true;
-        self.write_outputs(&mut g);
+        self.write_outputs(&mut g, Instant::now());
+        drop(g);
+        self.kick();
         Ok(())
     }
 
@@ -511,6 +565,8 @@ impl Controller {
         let mut g = self.inner.lock().unwrap();
         g.mapping_ok = self.model().verified;
         self.release_if_stopped(&mut g);
+        drop(g);
+        self.kick();
         Ok(())
     }
 
@@ -524,54 +580,78 @@ impl Controller {
         g.settings = settings;
         self.update_alarm(&mut g);
         self.release_if_stopped(&mut g);
-        self.write_outputs(&mut g);
+        self.write_outputs(&mut g, Instant::now());
+        drop(g);
+        // a button given an action, a blink, an alarm: a sleeping worker has work again
+        self.kick();
     }
 
     /// Control went off: the lines go back (their level stays, nothing is written).
     fn release_if_stopped(&self, g: &mut Inner) {
-        if g.driving(self.confirmed.gpio_loaded()) || g.written.is_empty() {
+        if g.driving(self.confirmed.gpio_loaded()) {
+            return;
+        }
+        // nothing blinks and nothing is tried again while nothing is driven, also when every
+        // write had failed: either would keep the worker awake for nothing
+        g.any_blink = false;
+        g.write_failed = false;
+        g.retry_at = None;
+        g.retry_wait = Duration::ZERO;
+        if g.written.is_empty() {
             return;
         }
         g.written.clear();
-        g.any_blink = false;
-        g.write_failed = false;
         for l in g.led_lines.clone() {
             g.gpio.release(&chip_label(l), l.offset);
         }
     }
 
     /// New disk state from the storage service. A disk with no verdict keeps its last one (a
-    /// disk that fell asleep has not recovered).
+    /// disk that fell asleep has not recovered), and its serial when this check has none.
     pub fn set_bays(&self, mut bays: Vec<BayState>) {
         let mut g = self.inner.lock().unwrap();
         for b in &mut bays {
-            if b.health == HealthVerdict::Unknown
-                && let Some(o) = g.bays.iter().find(|o| o.bay == b.bay && o.device == b.device)
-            {
-                b.health = o.health;
+            if let Some(o) = g.bays.iter().find(|o| o.bay == b.bay && o.device == b.device) {
+                if b.health == HealthVerdict::Unknown {
+                    b.health = o.health;
+                }
+                if b.serial.is_empty() {
+                    b.serial = o.serial.clone();
+                }
             }
         }
         g.bays = bays;
-        let before = g.muted.len();
-        // a mute goes only on a verdict: the disk recovered or another one is in the bay. No
-        // verdict yet (the first check after a restart) says nothing.
+        let before = g.muted.clone();
         let bays = g.bays.clone();
+        // a mute of an older version names the disk by its kernel name: taken over while the
+        // name still matches the disk in that bay
+        for b in bays.iter().filter(|b| !b.serial.is_empty() && !b.device.is_empty()) {
+            if g.muted.remove(&format!("{}:{}", b.bay, b.device)) {
+                g.muted.insert(mute_key(b));
+            }
+        }
+        // a mute goes only on a verdict: the disk recovered or another one is in the bay. No
+        // verdict yet (the first check after a restart) says nothing, and neither does a disk
+        // the check has not named.
         g.muted.retain(|k| {
             bays.iter().find(|b| k.starts_with(&format!("{}:", b.bay))).is_none_or(|b| {
-                *k == mute_key(b) && matches!(b.health, HealthVerdict::Failing | HealthVerdict::Unknown)
+                let same_disk = *k == mute_key(b) || (b.serial.is_empty() && !b.device.is_empty());
+                same_disk && matches!(b.health, HealthVerdict::Failing | HealthVerdict::Unknown)
             })
         });
-        if g.muted.len() != before {
+        if g.muted != before {
             self.persist_muted(&g);
         }
         self.update_alarm(&mut g);
-        self.write_outputs(&mut g);
+        self.write_outputs(&mut g, Instant::now());
+        drop(g);
+        self.kick();
     }
 
     /// The alarm sounds for a failed disk nobody muted, while the setting is on.
     fn update_alarm(&self, g: &mut Inner) {
         let wanted = g.settings.beep_on_disk_failure
-            && g.bays.iter().any(|b| b.health == HealthVerdict::Failing && !g.muted.contains(&mute_key(b)));
+            && g.bays.iter().any(|b| b.health == HealthVerdict::Failing && !is_muted(&g.muted, b));
         if wanted && !g.alarm {
             g.alarm_at = None;
         }
@@ -590,7 +670,9 @@ impl Controller {
         }
     }
 
-    fn write_outputs(&self, g: &mut Inner) {
+    /// Writes the lines whose level must change; `now` schedules the next attempt when a
+    /// write fails.
+    fn write_outputs(&self, g: &mut Inner, now: Instant) {
         if !g.driving(self.confirmed.gpio_loaded()) || self.paused.load(Ordering::Acquire) {
             return;
         }
@@ -608,7 +690,13 @@ impl Controller {
             let on = want.bays.get(i).copied().unwrap_or(false);
             lines.push((b.err_led, level(b.err_led, on)));
         }
-        g.any_blink = want.any_blink;
+        // only the LEDs this case has and rynas drives: a missing LED's blink (a warning disk
+        // on a case without bay LEDs) must not keep the worker at the fast pace
+        let drives = |l: Line| g.led_lines.contains(&l);
+        let any_blink = (want.status_blinks && (drives(m.status_green) || drives(m.status_red)))
+            || (want.usb_blinks && drives(m.usb_led))
+            || m.bays.iter().zip(&want.bay_blinks).any(|(b, &blinks)| blinks && drives(b.err_led));
+        g.any_blink = any_blink;
         let mut failed = false;
         for (l, high) in lines {
             if !g.led_lines.contains(&l) || g.written.get(&l) == Some(&high) {
@@ -627,17 +715,29 @@ impl Controller {
                 }
             }
         }
+        if !failed {
+            g.retry_at = None;
+            g.retry_wait = Duration::ZERO;
+        } else if g.retry_at.is_none_or(|t| now >= t) {
+            // the first failure, or the attempt again failed too: the next one waits longer
+            g.retry_wait = if g.retry_wait.is_zero() { RETRY_FIRST } else { (g.retry_wait * 2).min(RETRY_MAX) };
+            g.retry_at = Some(now + g.retry_wait);
+        }
         g.write_failed = failed;
     }
 
-    /// One poll: buttons, blink, retries, the alarm's repeat. The worker calls it every [`POLL`].
-    /// One step of the worker; returns how long to wait before the next one: [`POLL`] while
-    /// an LED blinks, a write must be retried or a button is moving (pressed, or a level
-    /// not yet stable), [`IDLE_POLL`] otherwise (fewer wake-ups on a quiet box).
-    pub fn tick(&self, now: Instant) -> Duration {
+    /// One step of the worker: buttons, blink, retries, the alarm's repeat. Returns how long to
+    /// wait before the next one: [`POLL`] while an LED blinks or a button is moving (pressed,
+    /// or a level not yet stable), [`IDLE_POLL`] while a usable button has an action (fewer
+    /// wake-ups on a quiet box), else until a failed write is tried again or the alarm
+    /// repeats. `None` when nothing is due at all (no GPIO driver, every button ignored or
+    /// unusable, nothing blinking, no retry, no alarm): the worker then sleeps until
+    /// [`Controller::kick`].
+    pub fn tick(&self, now: Instant) -> Option<Duration> {
         let n = self.tick_no.fetch_add(1, Ordering::Relaxed);
         let m = self.confirmed.model();
         let polling = || self.confirmed.gpio_loaded() && !self.paused.load(Ordering::Acquire);
+        let stopped = self.stopped.load(Ordering::SeqCst);
         let mut buttons = vec![(m.reset_button, true, "reset")];
         if m.usb_copy_button_fitted {
             buttons.push((m.usb_copy_button, false, "usb_copy"));
@@ -675,16 +775,42 @@ impl Controller {
             if n.is_multiple_of(SLOW_TICKS) {
                 g.slow = !g.slow;
             }
-            if g.any_blink || (g.write_failed && n.is_multiple_of(RETRY_TICKS)) {
-                self.write_outputs(&mut g);
+            if g.any_blink || (g.write_failed && g.retry_at.is_none_or(|t| now >= t)) {
+                self.write_outputs(&mut g, now);
             }
         }
-        if g.alarm && g.alarm_at.is_none_or(|t| now.duration_since(t) >= ALARM_REPEAT) {
+        // rynasd is stopping: the worker still ticks until the process ends, silently
+        if g.alarm && !stopped && g.alarm_at.is_none_or(|t| now.duration_since(t) >= ALARM_REPEAT) {
             g.alarm_at = Some(now);
             sound = true;
         }
-        let busy = polling()
-            && (g.any_blink || g.write_failed || button_moving(&g.reset) || (m.usb_copy_button_fitted && button_moving(&g.usb_copy)));
+        let mut next = None;
+        if polling() {
+            let moving = buttons.iter().any(|&(_, reset, _)| button_moving(if reset { &g.reset } else { &g.usb_copy }));
+            // a button worth reading: in its direction, and its press does something
+            let wanted = buttons.iter().any(|&(line, reset, _)| {
+                let action = if reset { g.settings.reset_button } else { g.settings.usb_copy_button };
+                !g.wrong_direction.contains(&line) && action != ButtonAction::Ignore
+            });
+            if g.any_blink || moving {
+                next = sooner(next, POLL);
+            } else if wanted {
+                next = sooner(next, IDLE_POLL);
+            }
+            if g.write_failed
+                && g.driving(self.confirmed.gpio_loaded())
+                && let Some(t) = g.retry_at
+            {
+                // never less than a poll: a retry that could not run must not spin the worker
+                next = sooner(next, t.saturating_duration_since(now).max(POLL));
+            }
+        }
+        if g.alarm
+            && !stopped
+            && let Some(t) = g.alarm_at
+        {
+            next = sooner(next, (t + ALARM_REPEAT).saturating_duration_since(now).max(POLL));
+        }
         drop(g);
         if sound {
             // the vendor's broken-drive alert (mode 0xE); disk failure itself has no pattern in
@@ -694,7 +820,25 @@ impl Controller {
         for e in events {
             (self.notify)(&e);
         }
-        if busy { POLL } else { IDLE_POLL }
+        next
+    }
+
+    /// Something changed that may give the worker work (settings, disks, the mapping, the end
+    /// of a Super I/O worker): its wait ends now, also an open-ended one.
+    fn kick(&self) {
+        *self.wake.lock().unwrap() = true;
+        self.wake_cv.notify_one();
+    }
+
+    /// The worker's wait after a [`Controller::tick`]: `next`, cut short by a kick; with `None`
+    /// until a kick. A kick that came while the worker was busy ends the wait at once.
+    fn wait_for_work(&self, next: Option<Duration>) {
+        let kicked = self.wake.lock().unwrap();
+        let mut kicked = match next {
+            Some(d) => self.wake_cv.wait_timeout_while(kicked, d, |k| !*k).unwrap().0,
+            None => self.wake_cv.wait_while(kicked, |k| !*k).unwrap(),
+        };
+        *kicked = false;
     }
 
     /// A button's first read of a tick: a press released, a level that changed and wants its
@@ -737,15 +881,21 @@ impl Controller {
 
     /// One pattern, in the background; a second one while it plays is dropped.
     pub fn beep_async(&self, kind: BeepKind) {
-        if !self.speaker.available() || self.beeping.swap(true, Ordering::AcqRel) {
+        if !self.speaker.available() || self.beeping.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.beep_stop.store(false, Ordering::Release);
+        self.beep_stop.store(false, Ordering::SeqCst);
+        // rynasd is stopping: read after clearing the stop flag, so that a shutdown at the same
+        // moment is either seen here or stops the pattern itself (and waits for it to end)
+        if self.stopped.load(Ordering::SeqCst) {
+            self.beeping.store(false, Ordering::SeqCst);
+            return;
+        }
         let (speaker, hz, busy, stop) =
             (self.speaker.clone(), self.model().beep_hz, self.beeping.clone(), self.beep_stop.clone());
         let spawned = std::thread::Builder::new().name("qnap-beep".into()).stack_size(64 << 10).spawn(move || {
             play(speaker.as_ref(), kind, hz, &stop);
-            busy.store(false, Ordering::Release);
+            busy.store(false, Ordering::SeqCst);
         });
         if let Err(e) = spawned {
             tracing::warn!("qnap: beep thread: {e}");
@@ -765,9 +915,16 @@ impl Controller {
         std::mem::take(&mut g.alarm)
     }
 
-    /// rynasd is stopping: no tone may outlive it.
+    /// rynasd is stopping: no tone may outlive it. `pcspkr` has no timeout, and the worker keeps
+    /// ticking until the process ends: no pattern starts from here on, the one under way is
+    /// stopped and waited for (it ends within one wait step), then the speaker is silenced.
     pub fn shutdown(&self) {
-        self.beep_stop.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::SeqCst);
+        self.beep_stop.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_millis(200);
+        while self.beeping.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.speaker.stop();
     }
 
@@ -866,6 +1023,11 @@ fn usb_word(u: UsbLed) -> &'static str {
     }
 }
 
+/// The earlier of a wait already chosen and `d`.
+fn sooner(next: Option<Duration>, d: Duration) -> Option<Duration> {
+    Some(next.map_or(d, |n| n.min(d)))
+}
+
 fn feature(id: &str, reason: &str) -> Feature {
     Feature { id: id.into(), available: reason.is_empty(), reason: reason.into() }
 }
@@ -887,6 +1049,10 @@ fn wait(ms: u32, stop: &AtomicBool) -> bool {
 
 fn play(speaker: &dyn Speaker, kind: BeepKind, hz: u32, stop: &AtomicBool) {
     for (on, off) in beep::pattern(kind) {
+        // muted or stopping between two tones (wait() saw it already) or before the first
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(e) = speaker.start(hz) {
             tracing::warn!("qnap: beep: {e}");
             return;
@@ -899,12 +1065,13 @@ fn play(speaker: &dyn Speaker, kind: BeepKind, hz: u32, stop: &AtomicBool) {
     }
 }
 
-/// The worker: polls until the process ends.
+/// The worker: polls while there is something to poll, sleeps until kicked otherwise, until
+/// the process ends.
 pub fn spawn(ctl: Arc<Controller>) {
     let run = move || {
         loop {
-            let wait = ctl.tick(Instant::now());
-            std::thread::sleep(wait);
+            let next = ctl.tick(Instant::now());
+            ctl.wait_for_work(next);
         }
     };
     if let Err(e) = std::thread::Builder::new().name("qnap-hw".into()).stack_size(128 << 10).spawn(run) {
@@ -995,7 +1162,7 @@ pub mod tests {
     }
 
     fn bay(n: u32, health: HealthVerdict) -> BayState {
-        BayState { bay: n, device: format!("sd{n}"), health }
+        BayState { bay: n, device: format!("sd{n}"), serial: format!("SN{n}"), health }
     }
 
     fn wait_idle(c: &Controller) {
@@ -1202,11 +1369,33 @@ pub mod tests {
         assert!(!c.status().bays[0].driven);
         gpio.set_fail_write(false);
         let t = Instant::now();
-        for i in 0..RETRY_TICKS + 1 {
-            c.tick(t + Duration::from_millis(125 * i));
-        }
+        c.tick(t + RETRY_FIRST);
         assert_eq!(gpio.level("gpio-f7188x-6", 2), Some(false));
         assert!(c.status().features.iter().any(|f| f.id == "status_led" && f.available));
+    }
+
+    /// A line that always fails: tried less and less often, so that it does not keep the
+    /// worker awake; once it works, nothing is due any more.
+    #[test]
+    fn a_write_that_keeps_failing_is_tried_less_and_less_often() {
+        let gpio = fake_gpio();
+        gpio.set_fail_write(true);
+        let quiet = QnapSettings { reset_button: ButtonAction::Ignore, usb_copy_button: ButtonAction::Ignore, ..Default::default() };
+        let (c, ..) = driving(&gpio, quiet);
+        let t = Instant::now();
+        let first = c.tick(t).unwrap();
+        assert!(first <= RETRY_FIRST, "{first:?}");
+        let mut at = t + RETRY_FIRST;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let w = c.tick(at).unwrap();
+            waits.push(w.as_secs());
+            at += w;
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+        gpio.set_fail_write(false);
+        assert_eq!(c.tick(at), None);
+        assert_eq!(gpio.level("gpio-f7188x-6", 2), Some(false));
     }
 
     #[test]
@@ -1260,21 +1449,66 @@ pub mod tests {
         let t = Instant::now();
         // released (active low: high) and stable: the idle pace, unless an LED blinks
         gpio.set_level(&label, m.reset_button.offset, true);
-        let mut wait = POLL;
+        let mut wait = Some(POLL);
         for i in 0..4 {
             wait = c.tick(t + Duration::from_millis(250 * i));
         }
         let blinking = c.inner.lock().unwrap().any_blink;
-        assert_eq!(wait, if blinking { POLL } else { IDLE_POLL });
+        assert_eq!(wait, Some(if blinking { POLL } else { IDLE_POLL }));
         // pressed: fast until released and stable again
         gpio.set_level(&label, m.reset_button.offset, false);
-        assert_eq!(c.tick(t + Duration::from_millis(1000)), POLL);
-        assert_eq!(c.tick(t + Duration::from_millis(1125)), POLL);
+        assert_eq!(c.tick(t + Duration::from_millis(1000)), Some(POLL));
+        assert_eq!(c.tick(t + Duration::from_millis(1125)), Some(POLL));
         assert!(!button_moving(&Button { pressed: Some(false), seen: Some(false), ..Default::default() }));
         assert!(button_moving(&Button { pressed: Some(false), seen: Some(true), ..Default::default() }));
         assert!(button_moving(&Button { pressed: Some(true), seen: Some(true), ..Default::default() }));
         // a line that cannot be read never keeps the worker fast
         assert!(!button_moving(&Button::default()));
+    }
+
+    /// No button worth reading, nothing blinking, no retry: the worker sleeps until something
+    /// changes; an alarm wakes it for its next repeat only.
+    #[test]
+    fn the_worker_sleeps_when_nothing_is_due() {
+        let gpio = fake_gpio();
+        let (c, ..) = ctl(&gpio);
+        let quiet = QnapSettings { reset_button: ButtonAction::Ignore, usb_copy_button: ButtonAction::Ignore, ..Default::default() };
+        c.apply(quiet.clone());
+        let t = Instant::now();
+        assert_eq!(c.tick(t), None);
+        assert_eq!(c.tick(t + IDLE_POLL), None);
+        // a button given an action again: the apply wakes a sleeping worker, and it polls
+        c.wait_for_work(Some(Duration::ZERO));
+        c.apply(QnapSettings::default());
+        let start = Instant::now();
+        c.wait_for_work(Some(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1), "the apply did not wake the worker");
+        assert_eq!(c.tick(t + IDLE_POLL * 2), Some(IDLE_POLL));
+        // only an alarm: woken when it repeats
+        c.apply(quiet);
+        c.set_bays(vec![bay(1, HealthVerdict::Failing)]);
+        assert_eq!(c.tick(t + IDLE_POLL * 3), Some(ALARM_REPEAT));
+        assert!(c.mute());
+        assert_eq!(c.tick(t + IDLE_POLL * 4), None);
+    }
+
+    /// A warning disk or a blinking USB LED on a case without those LEDs: nothing blinks, so
+    /// the worker keeps the quiet pace.
+    #[test]
+    fn a_missing_led_never_counts_as_blinking() {
+        let gpio = fake_gpio();
+        let (c, ..) = ctl_for(&MODELS[0], &gpio, None);
+        c.confirm_mapping("HS-251").unwrap();
+        c.apply(QnapSettings { led_control: true, status_led: StatusLed::Green, usb_led: UsbLed::Blink, ..Default::default() });
+        c.set_bays(vec![bay(1, HealthVerdict::Warning), bay(2, HealthVerdict::Healthy)]);
+        assert!(!c.inner.lock().unwrap().any_blink);
+        assert_eq!(c.tick(Instant::now()), Some(IDLE_POLL));
+        // the same on a case that has them: the fast pace
+        let gpio = fake_gpio();
+        let (c, ..) = driving(&gpio, QnapSettings { status_led: StatusLed::Green, ..Default::default() });
+        c.set_bays(vec![bay(1, HealthVerdict::Warning), bay(2, HealthVerdict::Healthy)]);
+        assert!(c.inner.lock().unwrap().any_blink);
+        assert_eq!(c.tick(Instant::now()), Some(POLL));
     }
 
     #[test]
@@ -1453,8 +1687,41 @@ pub mod tests {
         c.set_bays(vec![bay(1, HealthVerdict::Failing)]);
         assert!(!c.status().alarm, "the verdict came later: still muted");
         // another disk in the bay is a new story
-        c.set_bays(vec![BayState { bay: 1, device: "sdz".into(), health: HealthVerdict::Failing }]);
+        c.set_bays(vec![BayState { bay: 1, device: "sdz".into(), serial: "SNZ".into(), health: HealthVerdict::Failing }]);
         assert!(c.status().alarm);
+    }
+
+    /// Kernel names follow the probe order: after a reboot the muted disk can come up under
+    /// the other bay's name. The mute follows the drive's serial.
+    #[test]
+    fn a_mute_follows_the_disk_not_its_kernel_name() {
+        let st = tempfile::tempdir().unwrap();
+        let gpio = fake_gpio();
+        let disk = |bay: u32, device: &str, serial: &str, health| BayState { bay, device: device.into(), serial: serial.into(), health };
+        let (c, ..) = ctl_in(&gpio, Some(st.path().into()));
+        c.apply(QnapSettings::default());
+        c.set_bays(vec![disk(1, "sda", "WD-1", HealthVerdict::Failing), disk(2, "sdb", "WD-2", HealthVerdict::Healthy)]);
+        assert!(c.mute());
+        // reboot: the failing disk came up late, as sdb
+        let (c, ..) = ctl_in(&gpio, Some(st.path().into()));
+        c.apply(QnapSettings::default());
+        c.set_bays(vec![disk(1, "sdb", "WD-1", HealthVerdict::Failing), disk(2, "sda", "WD-2", HealthVerdict::Healthy)]);
+        assert!(!c.status().alarm, "the same drive: still muted");
+        assert_eq!(std::fs::read_to_string(st.path().join(MUTE_FILE)).unwrap(), "1:WD-1");
+        // before the storage check names the disks, a mute of the bay holds (md's failed
+        // members are known at once)
+        let (c, ..) = ctl_in(&gpio, Some(st.path().into()));
+        c.apply(QnapSettings::default());
+        c.set_bays(vec![disk(1, "sda", "", HealthVerdict::Failing)]);
+        assert!(!c.status().alarm);
+        assert_eq!(std::fs::read_to_string(st.path().join(MUTE_FILE)).unwrap(), "1:WD-1", "nothing said about the disk");
+        // the mute file of an older version: taken over while the name still matches
+        std::fs::write(st.path().join(MUTE_FILE), "1:sdb").unwrap();
+        let (c, ..) = ctl_in(&gpio, Some(st.path().into()));
+        c.apply(QnapSettings::default());
+        c.set_bays(vec![disk(1, "sdb", "WD-1", HealthVerdict::Failing)]);
+        assert!(!c.status().alarm);
+        assert_eq!(std::fs::read_to_string(st.path().join(MUTE_FILE)).unwrap(), "1:WD-1");
     }
 
     #[test]
@@ -1524,6 +1791,33 @@ pub mod tests {
         assert_eq!(*rec.0.lock().unwrap(), vec![0, 0]);
     }
 
+    /// The worker keeps ticking while rynasd finishes stopping: an alarm due then stays
+    /// silent, and a pattern under way ends before the speaker is silenced.
+    #[test]
+    fn no_tone_after_shutdown() {
+        let gpio = fake_gpio();
+        let (c, rec, _) = ctl(&gpio);
+        c.beep_async(BeepKind::ThreeLong);
+        for _ in 0..200 {
+            if rec.0.lock().unwrap().contains(&800) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.shutdown();
+        assert!(!c.beeping.load(Ordering::SeqCst), "the pattern ended first");
+        assert_eq!(rec.0.lock().unwrap().last(), Some(&0));
+        c.apply(QnapSettings::default());
+        c.set_bays(vec![bay(1, HealthVerdict::Failing)]);
+        assert!(c.status().alarm);
+        rec.0.lock().unwrap().clear();
+        c.tick(Instant::now());
+        c.beep_async(BeepKind::Short);
+        std::thread::sleep(Duration::from_millis(50));
+        let sounds = rec.0.lock().unwrap().clone();
+        assert!(sounds.is_empty(), "{sounds:?}");
+    }
+
     #[test]
     fn honest_status_without_the_gpio_driver() {
         let d = tempfile::tempdir().unwrap();
@@ -1534,7 +1828,7 @@ pub mod tests {
         let ctl = Controller::new(c, d.path(), Box::new(empty.clone()), Arc::new(Rec::default()), Box::new(|_| {}), None, None);
         ctl.confirm_mapping("HS-251").unwrap();
         ctl.apply(QnapSettings { led_control: true, ..Default::default() });
-        ctl.tick(Instant::now());
+        assert_eq!(ctl.tick(Instant::now()), None, "no driver: nothing to poll, the worker sleeps");
         assert!(empty.writes().is_empty());
         let s = ctl.status();
         assert!(s.features.iter().any(|f| f.id == "status_led" && f.reason == "driver_missing"));

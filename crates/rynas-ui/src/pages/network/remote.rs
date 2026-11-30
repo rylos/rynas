@@ -36,6 +36,10 @@ struct Ts {
     confirm_after: RwSignal<bool>,
     /// The login form with an auth key, although tailscaled already gave a login address.
     use_key: RwSignal<bool>,
+    /// The browser login is being stopped for the key form, and why that failed: page-level,
+    /// since switching to the key form builds the login card again.
+    cancelling: RwSignal<bool>,
+    cancel_err: RwSignal<Option<String>>,
 }
 
 /// This page is open over the tailnet: rynasd saw a tailnet local address, or the browser
@@ -65,7 +69,14 @@ fn mono(s: String) -> AnyView {
 
 #[component]
 pub fn RemoteAccess() -> impl IntoView {
-    let ts = Ts { st: Remote::new(URL), task: RwSignal::new(None), confirm_after: RwSignal::new(false), use_key: RwSignal::new(false) };
+    let ts = Ts {
+        st: Remote::new(URL),
+        task: RwSignal::new(None),
+        confirm_after: RwSignal::new(false),
+        use_key: RwSignal::new(false),
+        cancelling: RwSignal::new(false),
+        cancel_err: RwSignal::new(None),
+    };
     // read again every 5 s while a login waits for its address or approval (no event
     // source for tailscaled's state), never in a hidden tab
     let poll = set_interval_with_handle(
@@ -216,12 +227,16 @@ fn login_card(ts: Ts, s: &TailscaleStatus) -> AnyView {
     let has_url = s.auth_url.is_some();
     let waiting = s.task_id.is_some() && url.is_none() && !ts.use_key.get();
     let running = s.task_id.clone();
-    let cancelling = RwSignal::new(false);
-    // the browser login holds the task slot: it stops before a key can be used
+    // a task the server still reports (another tab's browser login) holds the slot until it
+    // ends: the key login would only be refused. One already known as finished does not
+    let slot_held = running.as_ref().is_some_and(|id| !crate::tasks::tasks().find(id).is_some_and(|t| t.status.is_finished()));
+    let cancelling = ts.cancelling;
+    // the browser login holds the task slot: it stops before a key can be used. The flag
+    // set first rebuilds this card, so the cancel reports to the page's signals
     let use_key = move |_| {
         ts.use_key.set(true);
         if let Some(id) = ts.task.get_untracked().or_else(|| running.clone()) {
-            crate::tasks::cancel_task(id, cancelling, error);
+            crate::tasks::cancel_task(id, ts.cancelling, ts.cancel_err);
         }
     };
     view! {
@@ -257,9 +272,10 @@ fn login_card(ts: Ts, s: &TailscaleStatus) -> AnyView {
                         {text_field("ts.login_server", server.into(), Callback::new(move |v| server.set(v)), err_of("login_server"),
                             form::In { help: Some("ts.login_server_help"), placeholder: "https://", mono: true, ..Default::default() })}
                     </div>
+                    {form_error(ts.cancel_err)}
                     {form_error(error)}
                     <div class="sec-actions">
-                        <button class="btn primary" disabled=move || busy.get() || cancelling.get() || ts.task.with(Option::is_some) on:click=login>
+                        <button class="btn primary" disabled=move || busy.get() || cancelling.get() || slot_held || ts.task.with(Option::is_some) on:click=login>
                             {spinner(busy)}<Icon icon=icons::KEY size=16 />{tr("ts.login")}
                         </button>
                     </div>
@@ -537,10 +553,15 @@ fn actions(ts: Ts, s: &TailscaleStatus, part: Part) -> AnyView {
     .into_any()
 }
 
+/// The Tailscale status, read once (the web access overview's note).
+pub fn status() -> Remote<TailscaleStatus> {
+    Remote::new(URL)
+}
+
 /// The line about Tailscale on the web access overview: whether "This network and VPN"
-/// admits tailnet devices right now, and the way to the page above.
-pub fn web_access_note() -> AnyView {
-    let st = Remote::<TailscaleStatus>::new(URL);
+/// admits tailnet devices right now, and the way to the page above. `st` comes from
+/// [`status`], made once by the caller: this line is built again with the card around it.
+pub fn web_access_note(st: Remote<TailscaleStatus>) -> AnyView {
     view! {
         {move || st.data.get().map(|s| {
             let on = s.state == TailscaleState::Running;

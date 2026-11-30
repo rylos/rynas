@@ -577,9 +577,12 @@ impl Renderer for Caddy {
                 "config": {"persist": false}
             },
             "storage": {"module": "file_system", "root": p.storage},
+            // rynasd's own admin requests (the hourly read of the running configuration) are
+            // not logged: a journal line each, on a NAS whose journal may share the data disks
             "logging": {"logs": {"default": {
                 "writer": {"output": "stderr"},
-                "encoder": {"format": "json"}
+                "encoder": {"format": "json"},
+                "exclude": ["admin.api"]
             }}},
             "apps": apps
         })

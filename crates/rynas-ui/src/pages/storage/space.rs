@@ -49,7 +49,7 @@ fn category_class(c: SpaceCategory) -> &'static str {
 
 fn kind_key(k: SourceKind) -> &'static str {
     match k {
-        SourceKind::ShareJob => "sp.kind.share_job",
+        SourceKind::ShareJob => "sch.act.snapshot",
         SourceKind::OrphanJob => "sp.kind.orphan_job",
         SourceKind::AppStack => "sp.kind.app_stack",
         SourceKind::SystemPoints => "snap.tab.system",
@@ -120,7 +120,7 @@ fn growth_text(g: Option<i64>) -> String {
 }
 
 /// The bar of a volume: the categories, then the free space.
-fn volume_card(v: VolumeSpace) -> AnyView {
+fn volume_card(v: &VolumeSpace) -> AnyView {
     let total = v.total_bytes.max(1) as f64;
     let share = move |b: u64| format!("{:.4}", b as f64 * 100.0 / total);
     let segs = v
@@ -204,6 +204,29 @@ pub fn SpacePage() -> impl IntoView {
     let review_ask = RwSignal::new(false);
     let action_ask = RwSignal::new(None::<SafeAction>);
     let budget = RwSignal::new(None::<SnapshotSource>);
+    // a reload drops from the selections what it no longer offers (removed meanwhile, now in
+    // use, now protected): what the page does not show is neither counted nor sent
+    Effect::new(move |_| {
+        let (rev, snaps) = ov.data.with(|o| {
+            let Some(o) = o else { return (None, None) };
+            let rev = review_sel.with_untracked(|s| still_offered(s, |id| o.review.iter().any(|r| r.id == id)));
+            let snaps = selected.with_untracked(|s| {
+                if s.is_empty() {
+                    return None;
+                }
+                let free: std::collections::HashSet<&str> =
+                    o.volumes.iter().flat_map(|v| &v.sources).flat_map(|x| &x.snapshots).filter(|x| x.protected.is_none()).map(|x| x.path.as_str()).collect();
+                still_offered(s, |p| free.contains(p))
+            });
+            (rev, snaps)
+        });
+        if let Some(k) = rev {
+            review_sel.set(k);
+        }
+        if let Some(k) = snaps {
+            selected.set(k);
+        }
+    });
 
     let start_scan = Callback::new(move |_: ()| {
         scan_ask.set(None);
@@ -262,9 +285,11 @@ pub fn SpacePage() -> impl IntoView {
         });
     };
 
+    // each view reads the overview in place and copies only its own part
     let sources_view = move || {
-        let Some(o) = ov.data.get() else { return ().into_any() };
-        let mut sources: Vec<SnapshotSource> = o.volumes.iter().flat_map(|v| v.sources.clone()).filter(|s| s.count > 0).collect();
+        let Some(mut sources) = ov.data.with(|o| o.as_ref().map(|o| o.volumes.iter().flat_map(|v| &v.sources).filter(|s| s.count > 0).cloned().collect::<Vec<SnapshotSource>>())) else {
+            return ().into_any();
+        };
         if sort.get() == "growth" {
             sources.sort_by_key(|s| std::cmp::Reverse(s.growth_7d_bytes.unwrap_or(i64::MIN)));
         } else {
@@ -277,8 +302,8 @@ pub fn SpacePage() -> impl IntoView {
     };
 
     let actions_view = move || {
-        let Some(o) = ov.data.get() else { return ().into_any() };
-        o.safe_actions
+        let Some(safe_actions) = ov.data.with(|o| o.as_ref().map(|o| o.safe_actions.clone())) else { return ().into_any() };
+        safe_actions
             .into_iter()
             .map(|a| {
                 let (title, text, _) = action_key(a.kind);
@@ -306,11 +331,11 @@ pub fn SpacePage() -> impl IntoView {
     };
 
     let review_view = move || {
-        let Some(o) = ov.data.get() else { return ().into_any() };
-        if o.review.is_empty() {
+        let Some(review) = ov.data.with(|o| o.as_ref().map(|o| o.review.clone())) else { return ().into_any() };
+        if review.is_empty() {
             return ui::empty_line("sp.review_empty");
         }
-        let rows = o.review.into_iter().map(|r| review_row(r, review_sel)).collect_view();
+        let rows = review.into_iter().map(|r| review_row(r, review_sel)).collect_view();
         view! {
             <ul class="space-review">{rows}</ul>
             <div class="row-end space-review-foot">
@@ -328,7 +353,7 @@ pub fn SpacePage() -> impl IntoView {
             o.as_ref().map(|o| {
                 let when = o.scanned_at_ms.map(|ms| tf("sp.scanned", &[("when", &i18n::datetime(ms))])).unwrap_or_else(|| t("sp.never_scanned").to_string());
                 let running = o.scanning.then(|| match scan_pct() {
-                    Some(p) => format!("{} · {p} %", t("sp.scanning")),
+                    Some(p) => format!("{} · {}", t("sp.scanning"), i18n::pct(p as f64)),
                     None => t("sp.scanning").to_string(),
                 });
                 let pending = (!o.pending.is_empty()).then(|| tf("sp.pending", &[("volumes", &o.pending.join(", "))]));
@@ -355,7 +380,7 @@ pub fn SpacePage() -> impl IntoView {
                 {header_line}
                 <section class="card widget w-12" style="--i:0">
                     <h2 class="section-title"><Icon icon=icons::DATABASE size=16 />{tr("sp.volumes")}</h2>
-                    <div class="space-vols">{move || ov.data.get().map(|o| o.volumes.into_iter().map(volume_card).collect_view())}</div>
+                    <div class="space-vols">{move || ov.data.with(|o| o.as_ref().map(|o| o.volumes.iter().map(volume_card).collect_view()))}</div>
                 </section>
                 <section class="card widget w-12" style="--i:1">
                     <div class="space-head">
@@ -382,6 +407,7 @@ pub fn SpacePage() -> impl IntoView {
                 <Guardrails
                     volumes=Signal::derive(move || ov.data.with(|o| o.as_ref().map(|o| o.volumes.iter().map(|v| v.volume.clone()).collect::<Vec<_>>()).unwrap_or_default()))
                     journal=Signal::derive(move || ov.data.with(|o| o.as_ref().map(|o| (o.journal_cap_bytes, o.journal_cap_by_admin)).unwrap_or_default()))
+                    on_saved=Callback::new(move |_| ov.reload())
                 />
             }.into_any())}
             {move || preview.get().map(|p| preview_dialog(p, selected, preview, delete_busy, delete_err, ov))}
@@ -433,7 +459,15 @@ pub fn SpacePage() -> impl IntoView {
     }
 }
 
-/// One source: its summary (always visible) and, opened, its snapshots.
+/// The selection without what is no longer offered; `None` when nothing went (no new set,
+/// nothing built again).
+fn still_offered(sel: &BTreeSet<String>, offered: impl Fn(&str) -> bool) -> Option<BTreeSet<String>> {
+    let kept: BTreeSet<String> = sel.iter().filter(|x| offered(x.as_str())).cloned().collect();
+    (kept.len() != sel.len()).then_some(kept)
+}
+
+/// One source: its summary (always visible) and, opened, its snapshots (built only while it
+/// is open: a page of many sources would otherwise build thousands of hidden rows).
 fn source_row(
     s: SnapshotSource,
     open: RwSignal<BTreeSet<String>>,
@@ -443,6 +477,7 @@ fn source_row(
 ) -> AnyView {
     let id = s.id.clone();
     let id2 = id.clone();
+    let id3 = id.clone();
     let is_open = move || open.with(|o| o.contains(&id));
     let freed = freed_text(s.freed_bytes, s.freed_at_least_bytes, s.method);
     let oldest = s.oldest_ms.map(i18n::date).unwrap_or_else(|| ui::DASH.to_string());
@@ -463,10 +498,12 @@ fn source_row(
         v.join(" · ")
     };
     let s2 = s.clone();
-    let snaps = s
-        .snapshots
-        .iter()
-        .map(|x| {
+    let all: Vec<String> = s.snapshots.iter().filter(|x| x.protected.is_none()).map(|x| x.path.clone()).collect();
+    let list = s.snapshots;
+    // this source's own state: opening another one builds nothing here
+    let shown = Memo::new(move |_| open.with(|o| o.contains(&id3)));
+    let snaps = move || {
+        shown.get().then(|| list.iter().map(|x| {
             let path = x.path.clone();
             let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
             let protected = x.protected;
@@ -492,9 +529,8 @@ fn source_row(
                     </button>
                 </li>
             }
-        })
-        .collect_view();
-    let all: Vec<String> = s.snapshots.iter().filter(|x| x.protected.is_none()).map(|x| x.path.clone()).collect();
+        }).collect_view())
+    };
     let all2 = all.clone();
     view! {
         <details class="fold space-source" open=is_open on:toggle=move |ev| {
@@ -730,9 +766,10 @@ fn without_budgets(s: SpaceSettings) -> SpaceSettings {
 }
 
 /// The guardrails (key `space`): notifications, automatic cleanup per volume, journal cap,
-/// recycle bins and thumbnails. Save stages and applies the key.
+/// recycle bins and thumbnails. Save stages and applies the key; `on_saved` then reads the
+/// overview again (its volumes' automatic cleanup and the journal cap in force come from it).
 #[component]
-fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>) -> impl IntoView {
+fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>, on_saved: Callback<()>) -> impl IntoView {
     // read again after every configuration change (another tab or administrator): a clean
     // draft follows, an edited one says it is stale. The budgets are not this form's (the
     // sources' dialogs save them, and Save takes the server's current ones): they stay out
@@ -770,6 +807,7 @@ fn Guardrails(volumes: Signal<Vec<String>>, journal: Signal<(Option<u64>, bool)>
                 Ok(_) => {
                     if crate::config::apply_now(&["space"], error).await {
                         server.reload();
+                        on_saved.try_run(());
                         toast(Tone::Ok, t("sp.saved").to_string());
                     }
                 }
@@ -951,5 +989,16 @@ mod tests {
         assert!(growth_text(Some(2048)).starts_with('+'));
         assert!(growth_text(Some(-2048)).starts_with('−'));
         assert_eq!(freed_text(None, None, MeasureMethod::None), t("sp.not_measured"));
+    }
+
+    #[test]
+    fn a_reload_drops_what_it_no_longer_offers() {
+        let sel: BTreeSet<String> = ["volume:a", "volume:b"].into_iter().map(String::from).collect();
+        // everything still offered: nothing to set
+        assert_eq!(still_offered(&sel, |_| true), None);
+        // one gone (now in use): only the other stays selected
+        let kept = still_offered(&sel, |id| id == "volume:a").unwrap();
+        assert_eq!(kept.into_iter().collect::<Vec<_>>(), vec!["volume:a".to_string()]);
+        assert_eq!(still_offered(&BTreeSet::new(), |_| false), None);
     }
 }

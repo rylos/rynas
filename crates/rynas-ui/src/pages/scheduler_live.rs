@@ -127,11 +127,25 @@ enum State {
     Failed,
 }
 
-/// Data of a `failed` event.
-#[derive(serde::Deserialize)]
+/// Data of a `failed` event: `code` (`live_event::FAILED_*`) says why in the interface's
+/// language; `message` is the server's technical detail (the only text older servers send).
+#[derive(serde::Deserialize, Clone, Default, PartialEq)]
 struct Failed {
     #[serde(default)]
+    code: String,
+    #[serde(default)]
     message: String,
+}
+
+/// The text of the error box for a `failed` event: the translated reason of its code with the
+/// server's message as the detail, or the message alone (unknown code, older server).
+fn failed_text(f: &Failed) -> String {
+    let reason = (!f.code.is_empty()).then(|| crate::i18n::try_t(&format!("sch.live.failed.{}", f.code))).flatten();
+    match reason {
+        Some(text) if f.message.is_empty() => text.to_string(),
+        Some(text) => format!("{text}{}{}", crate::api::DETAIL_SEP, f.message),
+        None => tf("sch.live.failed", &[("why", &f.message)]),
+    }
 }
 
 /// The open stream and its callbacks, dropped together (closing the stream).
@@ -155,7 +169,7 @@ pub fn live_view(id: &str, on_run: Callback<LiveRun>, on_end: Callback<bool>) ->
     let url = format!("/api/v1/scheduler/tasks/{}/live", crate::api::encode(id));
     let follow = RwSignal::new(true);
     let state = RwSignal::new(State::Connecting);
-    let failure = RwSignal::new(String::new());
+    let failure = RwSignal::new(Failed::default());
     let dropped = RwSignal::new(false);
     let pre = NodeRef::<leptos::html::Pre>::new();
     let kept = StoredValue::new_local(Kept::default());
@@ -226,7 +240,7 @@ pub fn live_view(id: &str, on_run: Callback<LiveRun>, on_end: Callback<bool>) ->
         let on_end = Closure::<dyn Fn(MessageEvent)>::new(move |ev: MessageEvent| {
             let data = ev.data().as_string().unwrap_or_default();
             if ev.type_() == live_event::FAILED {
-                let why = crate::api::decode::<Failed>(&data).map(|f| f.message).unwrap_or_default();
+                let why = crate::api::decode::<Failed>(&data).unwrap_or_default();
                 let _ = failure.try_set(why);
                 let _ = state.try_set(State::Failed);
             } else {
@@ -293,7 +307,7 @@ pub fn live_view(id: &str, on_run: Callback<LiveRun>, on_end: Callback<bool>) ->
     };
     let failed_box = move || {
         (state.get() == State::Failed).then(|| {
-            ui::error_box_text(tf("sch.live.failed", &[("why", &failure.get())]), Callback::new(move |_| state.set(State::Connecting)))
+            ui::error_box_text(failure.with(failed_text), Callback::new(move |_| state.set(State::Connecting)))
         })
     };
     view! {
@@ -331,6 +345,22 @@ mod tests {
         assert_eq!(shown_line("  10  1.2M\r 100  12M\r"), " 100  12M");
         assert_eq!(shown_line("\r\r"), "");
         assert_eq!(shown_line(""), "");
+    }
+
+    #[test]
+    fn failed_codes_are_translated_with_the_message_as_detail() {
+        for code in [live_event::FAILED_STATE_UNREADABLE, live_event::FAILED_JOURNAL_UNAVAILABLE, live_event::FAILED_JOURNAL_STOPPED] {
+            let key = format!("sch.live.failed.{code}");
+            assert!(crate::i18n::try_t(&key).is_some(), "{key}");
+            let text = failed_text(&Failed { code: code.into(), message: "journalctl: exit 1".into() });
+            let (main, detail) = crate::api::split_detail(&text);
+            assert_eq!(main, crate::i18n::try_t(&key).unwrap());
+            assert_eq!(detail, Some("journalctl: exit 1"));
+        }
+        // an older server (no code) or an unknown code: the message, inside the general text
+        let text = failed_text(&Failed { code: String::new(), message: "boom".into() });
+        assert!(text.contains("boom") && crate::api::split_detail(&text).1.is_none());
+        assert!(failed_text(&Failed { code: "new_code".into(), message: "boom".into() }).contains("boom"));
     }
 
     #[test]

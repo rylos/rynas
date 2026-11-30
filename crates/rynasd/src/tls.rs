@@ -605,6 +605,19 @@ impl TlsSvc {
         })
     }
 
+    /// The leaf of the active certificate (local or imported), read from its file alone:
+    /// unlike [`TlsSvc::status`] it asks the host for no names (no `ip` run) and makes no
+    /// warnings. What the PC agents pin and the served certificates list.
+    pub fn active_certificate(&self) -> Option<rynas_api_types::tls::TlsCertificate> {
+        let stem = match self.active() {
+            Active::Local => "local",
+            Active::Imported => "imported",
+        };
+        // the chain only: the private key is not read for this
+        let chain = std::fs::read_to_string(self.path(&format!("{stem}.crt"))).ok()?;
+        rynas_tls::inspect(&chain).ok()?.into_iter().next()
+    }
+
     /// Checks and activates an administrator's certificate.
     pub fn import(&self, req: &TlsImportRequest) -> Res<TlsStatus> {
         let imp = rynas_tls::validate_import(&req.certificate, &req.private_key, rynas_tls::now())
@@ -982,8 +995,12 @@ mod tests {
             certificate: leaf.chain.clone(),
             private_key: leaf.key.clone(),
         };
+        let local_fp = s.active_certificate().unwrap().fingerprint_sha256;
         let st = s.import(&req).unwrap();
         assert_eq!(st.source, TlsSource::Imported);
+        // the active leaf without the status (no names of the host asked): the imported one
+        assert_eq!(s.active_certificate().map(|c| c.fingerprint_sha256), Some(st.certificate.fingerprint_sha256.clone()));
+        assert_ne!(st.certificate.fingerprint_sha256, local_fp);
         let served = std::fs::read_to_string(d.path().join("etc/rynas/tls/ui.crt")).unwrap();
         assert_eq!(served, leaf.chain);
         // the background check keeps it

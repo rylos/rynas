@@ -311,7 +311,7 @@ impl SharesDomain {
         self.host.set_acl(&s.path, &plan)
     }
 
-    /// Sizes of the folders without a share ([`crate::folders::unshared`]).
+    /// Sizes of the folders without a share ([`crate::folders::unshared_folders`]).
     pub fn sizes(&self) -> &Arc<crate::folders::SizeCache> {
         &self.sizes
     }
@@ -789,12 +789,13 @@ impl SharesDomain {
 
     /// Remarks about a share that do not block it, with codes.
     pub fn warning_items(&self, c: &SharesConfig, s: &Share) -> Vec<ShareWarning> {
-        self.warning_items_with(c, s, &self.host.probe(&s.path))
+        self.warning_items_with(c, s, &self.host.probe(&s.path), None)
     }
 
     /// [`SharesDomain::warning_items`] with the facts of the share's folder the caller has
-    /// already probed (the shares list probes each folder once).
-    pub fn warning_items_with(&self, c: &SharesConfig, s: &Share, info: &PathInfo) -> Vec<ShareWarning> {
+    /// already probed (the shares list probes each folder once) and, for an encrypted share,
+    /// the state of its folder when already read (`None`: read here, only when encrypted).
+    pub fn warning_items_with(&self, c: &SharesConfig, s: &Share, info: &PathInfo, crypt: Option<CryptState>) -> Vec<ShareWarning> {
         let mut w = Vec::new();
         let at_path = |code| ShareWarning {
             code,
@@ -821,7 +822,7 @@ impl SharesDomain {
         }
         // an encrypted folder is a mount point; its ciphertext is the subvolume
         if s.encrypted {
-            if matches!(self.crypt.state(&s.path), CryptState::Locked | CryptState::InUse) {
+            if matches!(crypt.unwrap_or_else(|| self.crypt.state(&s.path)), CryptState::Locked | CryptState::InUse) {
                 w.push(at_path(ShareWarningCode::CryptLocked));
             }
         } else if info.exists && !info.subvolume {

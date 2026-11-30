@@ -202,9 +202,19 @@ fn recycle_cleanup(shares: Remote<Vec<ShareView>>) -> AnyView {
             }
         });
     };
-    let names = move || {
-        shares.data.with(|d| d.iter().flatten().filter(|s| s.share.smb.enabled && s.share.smb.recycle.enabled).map(|s| s.share.name.clone()).collect::<Vec<_>>())
-    };
+    // a memo: a reload of the shares rebuilds the options only when the names change
+    let names = Memo::new(move |_| {
+        shares.data.with(|d| d.as_ref().map(|d| d.iter().filter(|s| s.share.smb.enabled && s.share.smb.recycle.enabled).map(|s| s.share.name.clone()).collect::<Vec<_>>()))
+    });
+    // the chosen share is gone (removed, its bin turned off): back to every share, as the
+    // select then shows, so "Empty now" never cleans what is not on screen
+    Effect::new(move || {
+        if let Some(list) = names.get()
+            && share.with_untracked(|s| !s.is_empty() && !list.contains(s))
+        {
+            share.set(String::new());
+        }
+    });
     view! {
         <div class="subsection">
             <h3 class="form-section"><Icon icon=icons::TRASH_2 size=16 />{tr("recycle.title")}</h3>
@@ -212,9 +222,12 @@ fn recycle_cleanup(shares: Remote<Vec<ShareView>>) -> AnyView {
             <div class="form-row">
                 <div class="field">
                     <label class="field-label" for=sid.clone()>{tr("shares.folder")}</label>
-                    <select id=sid class="input" on:change=move |ev| share.set(event_target_value(&ev))>
-                        <option value="">{tr("recycle.all")}</option>
-                        {move || names().into_iter().map(|n| view! { <option value=n.clone()>{n.clone()}</option> }).collect_view()}
+                    <select id=sid class="input" prop:value=move || share.get() on:change=move |ev| share.set(event_target_value(&ev))>
+                        <option value="" selected=move || share.with(String::is_empty)>{tr("recycle.all")}</option>
+                        {move || names.get().unwrap_or_default().into_iter().map(|n| {
+                            let (v, shown) = (n.clone(), n.clone());
+                            view! { <option value=v selected=move || share.with(|s| *s == n)>{shown}</option> }
+                        }).collect_view()}
                     </select>
                 </div>
                 {text_field("recycle.days", Signal::derive(move || days.get()), Callback::new(move |v| days.set(v)), Signal::derive(|| None), In { kind: "number", help: Some("recycle.days_help"), maxlength: 5, ..In::default() })}

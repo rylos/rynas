@@ -31,9 +31,19 @@ fn mono(s: &str) -> AnyView {
     ui::breakable(s, "mono")
 }
 
+/// Whole days left until `not_after_ms`, rounded down: negative as soon as the expiry has
+/// passed (a truncating division turned "expired 3 hours ago" into 0 days left).
+fn days_left(not_after_ms: i64, now_ms: i64) -> i64 {
+    (not_after_ms - now_ms).div_euclid(DAY_MS)
+}
+
 pub(super) fn cert_list(c: &TlsCertificate) -> AnyView {
-    let days = (c.not_after_ms - js_sys::Date::now() as i64) / DAY_MS;
-    let tone = if days < 0 { Tone::Err } else if days < 30 { Tone::Warn } else { Tone::Ok };
+    let days = days_left(c.not_after_ms, js_sys::Date::now() as i64);
+    let (tone, left) = if days < 0 {
+        (Tone::Err, t("cert.st.expired").to_string())
+    } else {
+        (if days < 30 { Tone::Warn } else { Tone::Ok }, tf("tls.days_left", &[("n", &days.to_string())]))
+    };
     view! {
         <dl class="kvs">
             {ui::kv("tls.subject", mono(&c.subject))}
@@ -43,7 +53,7 @@ pub(super) fn cert_list(c: &TlsCertificate) -> AnyView {
             {ui::kv("tls.valid_from", ui::text(i18n::datetime(c.not_before_ms.max(0) as u64)))}
             {ui::kv("tls.valid_until", view! {
                 <span>{i18n::datetime(c.not_after_ms.max(0) as u64)}" "</span>
-                {ui::status(tone, tf("tls.days_left", &[("n", &days.max(0).to_string())]))}
+                {ui::status(tone, left)}
             }.into_any())}
             {ui::kv("tls.key_type", ui::text(c.key_type.clone()))}
             {ui::kv("tls.fingerprint", mono(&c.fingerprint_sha256))}
@@ -226,4 +236,19 @@ fn import_dialog(st: Remote<TlsStatus>, close: Callback<()>) -> AnyView {
         ..SaveBar::new(busy, "tls.import", close, Callback::new(go))
     });
     ui::dialog(DlgKind::Normal, Signal::derive(|| t("tls.import").to_string()), close, body, Some(foot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_left_round_down() {
+        let now = 1_800_000_000_000;
+        assert_eq!(days_left(now + 3 * DAY_MS + 1, now), 3);
+        assert_eq!(days_left(now + 3 * 3_600_000, now), 0);
+        // expired a few hours ago: already an expired certificate, not "0 days left"
+        assert_eq!(days_left(now - 3 * 3_600_000, now), -1);
+        assert_eq!(days_left(now - DAY_MS - 1, now), -2);
+    }
 }

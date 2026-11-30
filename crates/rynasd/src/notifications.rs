@@ -336,20 +336,34 @@ async fn forward(State((e, f)): State<ForwardState>, h: HeaderMap, body: Bytes) 
 
 // ------------------------------------------------------------------- background sources
 
+/// Task types that notify each of their runs themselves, per subject: the automatic update of
+/// one stack tells `docker.auto_*` for that stack (`docker_auto::auto_event`). A `task:<type>`
+/// condition shared by every stack would repeat its failure without the stack's name, and the
+/// next stack's success would resolve another stack's failure.
+const NOTIFIED_PER_SUBJECT: &[&str] = &["docker.auto-update", "apps.auto-update"];
+
+/// Whether a finished task gets the generic `task:<type>` notification ([`task_event`]).
+fn generic_task_notice(t: &rynas_api_types::TaskInfo) -> bool {
+    // tasks started by scheduler units are notified by their run, with the task's own
+    // policy (crate::scheduler::run_event)
+    t.user != crate::scheduler::SCHEDULER_USER && !NOTIFIED_PER_SUBJECT.contains(&t.kind.as_str())
+}
+
 /// Finished tasks: a failure opens `task:<type>` (`config:apply` for configuration
 /// applies), the next success of the same type resolves it. Tasks of user
-/// [`crate::scheduler::SCHEDULER_USER`] are left to the scheduler's run notification.
+/// [`crate::scheduler::SCHEDULER_USER`] are left to the scheduler's run notification, the
+/// types of [`NOTIFIED_PER_SUBJECT`] to their own; a `task:<type>` of those that an older
+/// rynas left firing is resolved at start, quietly.
 pub fn spawn_task_watch(tasks: &rynas_tasks::TaskManager, notifier: Arc<dyn Notifier>) {
+    for kind in NOTIFIED_PER_SUBJECT {
+        let ev = rynas_notify::event::resolved(rynas_api_types::notify::NotifyCategory::Task, "task", format!("task:{kind}"), format!("Task {kind} is notified per stack"));
+        notifier.emit(rynas_notify::event::quietly(ev));
+    }
     let mut rx = tasks.subscribe();
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
-                // tasks started by scheduler units are notified by their run, with the
-                // task's own policy (crate::scheduler::run_event)
-                Ok(ev)
-                    if ev.kind == rynas_api_types::TaskEventKind::Finished
-                        && ev.task.user != crate::scheduler::SCHEDULER_USER =>
-                {
+                Ok(ev) if ev.kind == rynas_api_types::TaskEventKind::Finished && generic_task_notice(&ev.task) => {
                     if let Some(n) = task_event(&ev.task) {
                         notifier.emit(n);
                     }
@@ -392,7 +406,11 @@ pub fn spawn_storage_watch(
             }
             match crate::server::inventory(&st).await {
                 Ok(inv) => {
-                    let health: Vec<_> = inv.disks.iter().map(|d| (d.name.clone(), d.health)).collect();
+                    let health: Vec<_> = inv
+                        .disks
+                        .iter()
+                        .map(|d| rynas_module::DiskHealth { name: d.name.clone(), serial: d.serial.clone(), verdict: d.health })
+                        .collect();
                     modules.storage_update(&health);
                     // degraded btrfs mounts: a filesystem whole again keeps its record until a
                     // clean scrub, and says so (scrub needed) meanwhile
@@ -730,24 +748,32 @@ fn btrfs_guard_event(error: &str) -> NewEvent {
     field(code(ev, "storage.btrfs_guard_unreadable"), "error", error)
 }
 
-/// How often rynasd looks for the alert a storage change leaves when the initramfs refresh
-/// went wrong ([`rynas_storage::domain::INITRAMFS_ALERT`], a missing file).
-const INITRAMFS_ALERT_INTERVAL: Duration = Duration::from_secs(20);
-
 /// Tells the administrators when regenerating the initramfs after a change of the arrays
-/// failed or was rejected: the change itself is kept (never under `--dry-system`).
-pub fn spawn_initramfs_alerts(notifier: Arc<dyn Notifier>) {
+/// failed or was rejected: the change itself is kept (never under `--dry-system`). The alert
+/// ([`rynas_storage::domain::INITRAMFS_ALERT`]) is left by the storage domain's apply, which
+/// runs only inside rynasd's own tasks (a configuration apply, a storage operation): it is
+/// looked for once at start (one left before a restart) and after every task that ends,
+/// never on a timer.
+pub fn spawn_initramfs_alerts(notifier: Arc<dyn Notifier>, tasks: &rynas_tasks::TaskManager) {
+    let mut rx = tasks.subscribe();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(INITRAMFS_ALERT_INTERVAL);
+        let mut look = true;
         loop {
-            tick.tick().await;
-            let found = tokio::task::spawn_blocking(|| rynas_storage::domain::take_initramfs_alert(std::path::Path::new("/")))
-                .await
-                .ok()
-                .flatten();
-            if let Some(a) = found {
-                notifier.emit(initramfs_event(&a));
+            if look {
+                let found = tokio::task::spawn_blocking(|| rynas_storage::domain::take_initramfs_alert(std::path::Path::new("/")))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(a) = found {
+                    notifier.emit(initramfs_event(&a));
+                }
             }
+            look = match rx.recv().await {
+                Ok(ev) => ev.kind == rynas_api_types::TaskEventKind::Finished,
+                // a missed end may be the one
+                Err(RecvError::Lagged(_)) => true,
+                Err(RecvError::Closed) => return,
+            };
         }
     });
 }
@@ -858,6 +884,18 @@ mod tests {
         assert!(ev.body.contains("wrong fs type"));
         let ev = btrfs_split_brain_event("photos");
         assert!(fields(&ev).contains("storage.btrfs_split_brain"));
+    }
+
+    /// An automatic update of a stack is notified for that stack alone, never also as a
+    /// `task:<type>` failure shared by every stack.
+    #[test]
+    fn per_stack_tasks_get_no_generic_notice() {
+        let task = |kind: &str, user: &str| rynas_api_types::TaskInfo { kind: kind.into(), user: user.into(), ..Default::default() };
+        assert!(!generic_task_notice(&task("apps.auto-update", "rynas")));
+        assert!(!generic_task_notice(&task("docker.auto-update", "rynas")));
+        assert!(!generic_task_notice(&task("config.apply", crate::scheduler::SCHEDULER_USER)));
+        assert!(generic_task_notice(&task("config.apply", "admin")));
+        assert!(generic_task_notice(&task("apps.update", "admin")));
     }
 
     /// Each outcome of an initramfs refresh has its code; only an initramfs left unusable

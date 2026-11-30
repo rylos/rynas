@@ -51,7 +51,13 @@ pub fn parse_list(s: &str) -> Vec<String> {
 /// are not repeated; the text stays as typed when nothing is missing).
 pub fn add_hosts(allow: &str, nets: &[String]) -> String {
     let have = parse_list(allow);
-    let missing: Vec<&String> = nets.iter().filter(|n| !have.contains(n)).collect();
+    let mut missing: Vec<&String> = Vec::new();
+    for n in nets {
+        // `nets` may name a subnet twice (two addresses on it)
+        if !have.contains(n) && !missing.contains(&n) {
+            missing.push(n);
+        }
+    }
     if missing.is_empty() {
         return allow.to_string();
     }
@@ -63,6 +69,18 @@ pub fn add_hosts(allow: &str, nets: &[String]) -> String {
         out.push_str(n);
     }
     out
+}
+
+/// The subnets of the NAS's addresses, each once in the order first seen: the addresses are
+/// sorted IPv4 first, not by subnet, so two on one subnet need not be next to each other.
+pub fn subnets_of<'a>(subnets: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for s in subnets {
+        if !s.is_empty() && !v.iter().any(|x| x == s) {
+            v.push(s.to_string());
+        }
+    }
+    v
 }
 
 /// A password upsd accepts (rynasd checks the same): 12 to 64 characters from
@@ -333,11 +351,7 @@ fn settings_dialog(state: Remote<UpsNetServerState>, on_close: Callback<bool>) -
     // the NAS's addresses, plus a chosen one it no longer has (shown so it can be unticked)
     let mut addresses: Vec<String> = st.addresses.iter().map(|a| a.address.clone()).collect();
     addresses.extend(base.listen.iter().filter(|a| !addresses.contains(a)).cloned().collect::<Vec<_>>());
-    let subnets: Vec<String> = {
-        let mut v: Vec<String> = st.addresses.iter().map(|a| a.subnet.clone()).filter(|s| !s.is_empty()).collect();
-        v.dedup();
-        v
-    };
+    let subnets = subnets_of(st.addresses.iter().map(|a| a.subnet.as_str()));
     let value = move || {
         let s = f.get_untracked();
         UpsNetServerConfig { enabled: s.enabled, listen: if s.all { Vec::new() } else { s.listen }, allow: parse_list(&s.allow), clients: base.clients.clone() }
@@ -613,6 +627,17 @@ mod tests {
         assert_eq!(monitor_line("ups", "fd00::1", "pc", Some("pw")), "MONITOR ups@[fd00::1] 1 pc pw secondary");
         assert_eq!(parse_list("192.168.1.0/24\n 10.0.0.5, fd00::/64 "), ["192.168.1.0/24", "10.0.0.5", "fd00::/64"]);
         assert_eq!(role_key(UpsClientRole::Monitor), "upsn.role_monitor");
+    }
+
+    #[test]
+    fn lan_subnets_once() {
+        // eth0 and eth2 on one subnet, eth1 between them
+        let nets = subnets_of(["192.168.1.0/24", "10.0.0.0/8", "192.168.1.0/24", ""].into_iter());
+        assert_eq!(nets, ["192.168.1.0/24", "10.0.0.0/8"]);
+        assert_eq!(add_hosts("", &nets), "192.168.1.0/24\n10.0.0.0/8");
+        let twice = vec!["10.0.0.0/8".to_string(), "10.0.0.0/8".to_string()];
+        assert_eq!(add_hosts("192.168.1.0/24", &twice), "192.168.1.0/24\n10.0.0.0/8");
+        assert_eq!(add_hosts("10.0.0.0/8\n", &twice), "10.0.0.0/8\n");
     }
 
     #[test]

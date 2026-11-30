@@ -78,10 +78,17 @@ fn refresh_pending() {
 
 /// A warning in the current language; the server's English text for a code this build lacks.
 fn warning_text(w: &PowerWarning) -> AnyView {
+    match warning_string(w) {
+        Some(s) => view! { <span>{s}</span> }.into_any(),
+        None => view! { <span lang="en">{w.text.clone()}</span> }.into_any(),
+    }
+}
+
+/// [`warning_text`] as plain text (the reasons of a skipped scheduled shutdown in its
+/// notification); `None` for a code this build has no text for.
+pub fn warning_string(w: &PowerWarning) -> Option<String> {
     let code = serde_json::to_value(w.code).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let Some(tpl) = try_t(&format!("sysp.w.{code}")) else {
-        return view! { <span lang="en">{w.text.clone()}</span> }.into_any();
-    };
+    let tpl = try_t(&format!("sysp.w.{code}"))?;
     let subject = match w.code {
         rynas_api_types::power::PowerWarningCode::TaskRunning | rynas_api_types::power::PowerWarningCode::ScrubRunning => {
             w.subject.as_deref().map(crate::tasks::task_label).unwrap_or_default()
@@ -91,8 +98,7 @@ fn warning_text(w: &PowerWarning) -> AnyView {
     let op = w.op.as_deref().and_then(|o| try_t(&format!("sysp.op.{o}"))).unwrap_or_default();
     let pct = w.pct.map(|p| format!(" {}", i18n::pct(p as f64))).unwrap_or_default();
     let n = w.n.map(|n| n.to_string()).unwrap_or_default();
-    let s = tpl.replace("{subject}", &subject).replace("{op}", op).replace("{pct}", &pct).replace("{n}", &n);
-    view! { <span>{s}</span> }.into_any()
+    Some(tpl.replace("{subject}", &subject).replace("{op}", op).replace("{pct}", &pct).replace("{n}", &n))
 }
 
 /// `fetch` of the session endpoint: any HTTP answer means the server is up.
@@ -117,8 +123,7 @@ fn watch(action: SystemPowerAction, task: String) {
             match api::get::<TaskInfo>(&url).await {
                 Ok(t) if matches!(t.status, TaskStatus::Error | TaskStatus::Cancelled) => {
                     p.overlay.set(None);
-                    let why = t.error.unwrap_or_default();
-                    crate::toast::toast(Tone::Err, format!("{} {why}", t_failed(action)).trim_end().to_string());
+                    crate::toast::toast(Tone::Err, failed_text(action, &t));
                     return;
                 }
                 Ok(_) => misses = 0,
@@ -166,6 +171,18 @@ fn t_failed(a: SystemPowerAction) -> &'static str {
     }
 }
 
+/// A refused or failed action, for [`ui::err_view`] (dialog errors and toasts): the translated
+/// failure, then the task's own message (system output, English) as its technical detail.
+fn failed_text(a: SystemPowerAction, task: &TaskInfo) -> String {
+    if task.status == TaskStatus::Cancelled {
+        return crate::tasks::task_error(task);
+    }
+    match task.error.as_deref() {
+        Some(e) if !e.is_empty() => format!("{}{}{e}", t_failed(a), crate::api::DETAIL_SEP),
+        _ => t_failed(a).to_string(),
+    }
+}
+
 /// The confirmation dialog and the overlay; mounted once by the shell.
 #[component]
 pub fn PowerHost() -> impl IntoView {
@@ -194,7 +211,8 @@ fn dialog(action: SystemPowerAction) -> AnyView {
     let error = RwSignal::new(None::<String>);
     let warnings = move || match state.get() {
         None => view! { <p class="muted small">{tr("sysp.checking")}</p> }.into_any(),
-        Some(Err(e)) => ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {t("sysp.check_failed")}" "<span class="muted small" lang="en">{e}</span> }.into_any()),
+        // the error's own text is translated; only its technical detail stays as sent
+        Some(Err(e)) => ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {t("sysp.check_failed")}" "{ui::err_view(e)} }.into_any()),
         Some(Ok(s)) if s.warnings.is_empty() => ui::note(Tone::Ok, icons::CIRCLE_CHECK, view! { {tr("sysp.no_warnings")} }.into_any()),
         Some(Ok(s)) => view! {
             <div class="sysp-warnings" role="group" aria-label=tr("sysp.warnings")>
@@ -244,7 +262,7 @@ fn dialog(action: SystemPowerAction) -> AnyView {
                         SystemPowerAction::Shutdown => "sysp.shutdown_scheduled",
                     }).to_string());
                 }
-                Ok(task) => error.set(Some(task.error.unwrap_or_else(|| t_failed(action).to_string()))),
+                Ok(task) => error.set(Some(failed_text(action, &task))),
                 Err(e) => error.set(Some(e.text())),
             }
             busy.set(false);

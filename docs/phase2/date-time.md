@@ -100,7 +100,7 @@ and the hardware-clock warning.
   DHCP's servers apply. With chrony the sources of `chrony.conf` stay in use besides rynas's
   (rynas never edits a conffile; the page says so). The page lists the default and DHCP
   servers it can read (networkd's, dhclient's runtime drop-ins, `/run/chrony-dhcp`).
-- **State** (`GET /system/time`, and the five-minute watch): never from timedated, which D-Bus
+- **State** (`GET /system/time`, and the watch of §4): never from timedated, which D-Bus
   starts on every question (a process start and journal lines from PID 1 and the bus each
   time, so a system disk that never sleeps). The zone is the `/etc/localtime` link (below
   `/usr/share/zoneinfo/`, else UTC) and the hardware clock the third line of `/etc/adjtime`,
@@ -156,7 +156,17 @@ Types in `rynas_api_types::clock`; backend `crates/rynasd/src/clock.rs`; page
 
 ## 4. Notifications
 
-Looked at every five minutes by rynasd (`clock::spawn_watch`):
+Looked at by rynasd (`clock::spawn_watch`, a thread asleep in `poll(2)`) only when something can
+have changed, since each look starts `systemctl` and `busctl`: timesyncd accepted an answer
+(inotify on `/run/systemd/timesync`, whose file it touches), an apply changed the settings
+(`Clock::poke`), or a deadline is due (the kernel stops counting the clock as synchronized 32000 s
+after the last answer; an unsynchronized clock reaches its hour). Every five minutes only while
+an alarm is open (the way back may come without an answer) or where nothing can be heard
+(chrony, timesyncd's folder missing); every 30 minutes while sync is off (turned on outside rynas
+with no server answering gives no file event) and with another daemon, whose state only
+timedated can give (started through D-Bus each time). A look whose question failed (a
+`systemctl` or `timedatectl` timing out on a slow or busy machine) is skipped, alarms and
+counters untouched, and `GET /system/time` answers `timeout` (504) instead of "sync off":
 
 | Code | Fields | When |
 |---|---|---|

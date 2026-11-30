@@ -28,7 +28,7 @@ use rynas_api_types::pcbackup::{is_long_snapshot, long_timestamp, split_long_sna
 
 use crate::backup::{Counters, Failure, say};
 use crate::btrbk::{self, ConfSubvolume, Layout};
-use crate::http::Client;
+use crate::http::{Client, query_value};
 use crate::mounts::{self, Mount};
 use crate::state::now_ms;
 use crate::{btrfs, manifest};
@@ -643,7 +643,9 @@ pub fn send_one(client: &Client, sub: &Sub, root: &Path, ts: &str, nas: &AgentBt
                 *s = Some(BtrfsStep { subvolume: sub.name.clone(), snapshot: name.clone(), parent: parent.map(|p| p.0.clone()), ..Default::default() });
             }
         }
-        let query = format!("{AGENT_BTRFS_RECEIVE}?snapshot={name}&parent={}", parent.map(|p| p.1.as_str()).unwrap_or("none"));
+        // encoded: a btrbk `long-iso` parent carries a `+hhmm` offset, which a bare query
+        // would turn into a space (the NAS would answer parent_missing and get a full send)
+        let query = format!("{AGENT_BTRFS_RECEIVE}?snapshot={}&parent={}", query_value(&name), parent.map(|p| query_value(&p.1)).unwrap_or_else(|| "none".into()));
         let parent_path = parent.map(|p| dir.join(&p.0));
         stream_to_nas(client, &snap, parent_path.as_deref(), &query, progress)
     };

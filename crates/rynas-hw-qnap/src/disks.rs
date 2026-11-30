@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use rynas_api_types::storage::HealthVerdict;
+use rynas_module::DiskHealth;
 
 use crate::model::Model;
 use crate::provider;
@@ -15,6 +16,9 @@ pub struct BayState {
     pub bay: u32,
     /// Kernel name of the disk; empty for an empty bay.
     pub device: String,
+    /// The disk's serial number from the storage check; empty until the check names the disk
+    /// (or when the drive reports none).
+    pub serial: String,
     pub health: HealthVerdict,
 }
 
@@ -28,21 +32,19 @@ pub fn failed_members(mdstat: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every bay of the model and the state of the disk in it, from `(kernel name, verdict)`.
-pub fn bay_states(root: &Path, m: &Model, health: &[(String, HealthVerdict)]) -> Vec<BayState> {
+/// Every bay of the model and the state of the disk in it, from the storage check's disks.
+pub fn bay_states(root: &Path, m: &Model, health: &[DiskHealth]) -> Vec<BayState> {
     let found = provider::disks_in_bays(root, m);
     let failed = failed_members(&crate::model::read(root, "/proc/mdstat"));
     m.bays
         .iter()
         .map(|b| {
             let device = found.iter().find(|(n, _)| *n == b.bay).map(|(_, d)| d.clone()).unwrap_or_default();
-            let verdict = health
-                .iter()
-                .find(|(n, _)| *n == device)
-                .map(|(_, h)| *h)
-                .unwrap_or(HealthVerdict::Unknown);
+            let checked = health.iter().find(|d| !device.is_empty() && d.name == device);
+            let verdict = checked.map_or(HealthVerdict::Unknown, |d| d.verdict);
+            let serial = checked.map(|d| d.serial.clone()).unwrap_or_default();
             let health = if !device.is_empty() && failed.contains(&device) { HealthVerdict::Failing } else { verdict };
-            BayState { bay: b.bay, device, health }
+            BayState { bay: b.bay, device, serial, health }
         })
         .collect()
 }

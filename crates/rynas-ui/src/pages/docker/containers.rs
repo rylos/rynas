@@ -165,7 +165,7 @@ struct LogStream {
     es: EventSource,
     _on_log: Closure<dyn Fn(MessageEvent)>,
     _on_end: Closure<dyn Fn(MessageEvent)>,
-    _on_err: Closure<dyn Fn()>,
+    _on_err: Closure<dyn Fn(web_sys::Event)>,
 }
 
 impl Drop for LogStream {
@@ -180,6 +180,23 @@ enum LogState {
     Ended,
     Paused,
     Lost,
+    /// The engine could not give the logs (the stream's `error` event, e.g. a log driver
+    /// that cannot be read): not retried on its own.
+    Failed,
+}
+
+/// Data of the stream's `error` event.
+#[derive(serde::Deserialize)]
+struct StreamError {
+    #[serde(default)]
+    message: String,
+}
+
+/// The message of an `error` event the server sent (a `MessageEvent` with data), `None` for
+/// the browser's own `error` of a dropped connection (both reach `onerror`).
+fn server_error(ev: &web_sys::Event) -> Option<String> {
+    let txt = ev.dyn_ref::<MessageEvent>()?.data().as_string()?;
+    Some(crate::api::decode::<StreamError>(&txt).map(|e| e.message).unwrap_or_default())
 }
 
 /// The lines shown: what arrived since the last frame, and (bytes, lines) of every text node
@@ -242,6 +259,8 @@ fn logs_drawer(c: ContainerSummary, close: Callback<()>) -> AnyView {
     let follow = RwSignal::new(true);
     let stamps = RwSignal::new(false);
     let state = RwSignal::new(LogState::Following);
+    // the engine's English message of [`LogState::Failed`]
+    let fail = RwSignal::new(None::<String>);
     let pre = NodeRef::<leptos::html::Pre>::new();
     let buf = StoredValue::new_local(LogBuf::default());
     let stream = StoredValue::new_local(None::<LogStream>);
@@ -270,6 +289,7 @@ fn logs_drawer(c: ContainerSummary, close: Callback<()>) -> AnyView {
     let open = move |url: String| {
         stream.set_value(None);
         clear();
+        fail.set(None);
         let Ok(es) = EventSource::new(&url) else {
             state.set(LogState::Lost);
             return;
@@ -283,14 +303,22 @@ fn logs_drawer(c: ContainerSummary, close: Callback<()>) -> AnyView {
             }
         });
         let _ = es.add_event_listener_with_callback("log", on_log.as_ref().unchecked_ref());
-        // the container stopped logging (or the server reported an error): no reconnect
-        let on_end = Closure::<dyn Fn(MessageEvent)>::new(move |ev: MessageEvent| {
-            let lost = ev.type_() == "error";
-            let _ = state.try_set(if lost { LogState::Lost } else { LogState::Ended });
+        // the container stopped logging: no reconnect (after a server error, that stays shown)
+        let on_end = Closure::<dyn Fn(MessageEvent)>::new(move |_: MessageEvent| {
+            if state.try_get_untracked() != Some(LogState::Failed) {
+                let _ = state.try_set(LogState::Ended);
+            }
             set_timeout(move || { let _ = stream.try_update_value(|s| *s = None); }, std::time::Duration::ZERO);
         });
         let _ = es.add_event_listener_with_callback("end", on_end.as_ref().unchecked_ref());
-        let on_err = Closure::<dyn Fn()>::new(move || {
+        let on_err = Closure::<dyn Fn(web_sys::Event)>::new(move |ev: web_sys::Event| {
+            // the server's `error` event (it reaches `onerror` too): its message, no reconnect
+            if let Some(msg) = server_error(&ev) {
+                let _ = fail.try_set((!msg.is_empty()).then_some(msg));
+                let _ = state.try_set(LogState::Failed);
+                set_timeout(move || { let _ = stream.try_update_value(|s| *s = None); }, std::time::Duration::ZERO);
+                return;
+            }
             // a dropped connection would be retried by the browser and repeat the tail: closed
             // here, then opened again by us after a pause that grows (2, 4, 8 … 30 s); the new
             // stream starts from a fresh tail
@@ -331,23 +359,26 @@ fn logs_drawer(c: ContainerSummary, close: Callback<()>) -> AnyView {
             LogState::Ended => (ui::Tone::Unknown, "dk.log.ended"),
             LogState::Paused => (ui::Tone::Unknown, "dk.log.paused"),
             LogState::Lost => (ui::Tone::Warn, "dk.log.lost"),
+            LogState::Failed => (ui::Tone::Err, "dk.log.failed"),
         };
         ui::status(tone, t(key).to_string())
     };
+    let retryable = move || matches!(state.get(), LogState::Lost | LogState::Failed);
     let body = view! {
         <div class="dk-log-tools">
             {switch("dk.log.follow", None, follow.into(), Callback::new(move |v| follow.set(v)))}
             {switch("dk.log.stamps", None, stamps.into(), Callback::new(move |v| stamps.set(v)))}
             {status}
             <button type="button" class="btn ghost sm" on:click=move |_| {
-                if state.get_untracked() == LogState::Lost {
+                if matches!(state.get_untracked(), LogState::Lost | LogState::Failed) {
                     follow.set(false);
                     follow.set(true);
                 }
-            } hidden=move || state.get() != LogState::Lost>
+            } hidden=move || !retryable()>
                 <Icon icon=icons::REFRESH_CW size=14 />{tr("err.retry")}
             </button>
         </div>
+        {move || fail.get().filter(|_| state.get() == LogState::Failed).map(ui::tech_detail)}
         {(!c.status.is_empty()).then(|| ui::fold(None, "tech_details", false, None, view! { <span lang="en">{c.status.clone()}</span> }.into_any()))}
         <pre class="log dk-log" node_ref=pre tabindex="0" aria-label=tr("dk.log.title") aria-live="off"></pre>
     }

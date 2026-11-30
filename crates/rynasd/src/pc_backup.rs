@@ -71,6 +71,46 @@ const MEASURE_USER: &str = "rynas";
 /// walk, about 64 in the candidate map): past it the measure says so instead of guessing.
 const SPACE_MAX_EXTENTS: usize = 1 << 23;
 
+/// One volume-wide extent measure at a time in rynasd: a PC's space measure and a Space scan
+/// each hold extent sets and candidate lists (hundreds of MB on a big PC) in the daemon's own
+/// memory budget, and both start right after a nightly backup; side by side they pushed
+/// rynasd into GBs of swap for up to an hour, with every thread throttled (the UI's too).
+static MEASURE_TURN: Mutex<()> = Mutex::new(());
+
+/// A turn of [`MEASURE_TURN`], held until dropped; [`MeasureTurn::free`] holds none (hosts
+/// without the real disks, in tests).
+pub struct MeasureTurn {
+    _held: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl MeasureTurn {
+    pub fn free() -> Self {
+        MeasureTurn { _held: None }
+    }
+
+    /// Waits for the turn (blocking: a look every second while another measure runs, one
+    /// line in `log` the first time); `None` when `cancelled` says so meanwhile.
+    pub fn wait(cancelled: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> Option<Self> {
+        let mut said = false;
+        loop {
+            match MEASURE_TURN.try_lock() {
+                Ok(g) => return Some(MeasureTurn { _held: Some(g) }),
+                // the lock guards no data, only the order: a measure that panicked leaves nothing broken
+                Err(std::sync::TryLockError::Poisoned(p)) => return Some(MeasureTurn { _held: Some(p.into_inner()) }),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if cancelled() {
+                return None;
+            }
+            if !said {
+                log("another space measure is running (Space or a PC's): this one starts when it ends");
+                said = true;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
 /// The calling thread reads the disk only when nobody else does (I/O class idle) and gets
 /// the CPU last (nice 19): measuring a PC's space never slows the shares down.
 fn background_priority() {
@@ -176,6 +216,11 @@ pub trait ReceiveHost: Send + Sync {
         cp: &mut rynas_btrfs::pcspace::Checkpoint,
         hooks: &mut (dyn rynas_btrfs::pcspace::Hooks + Send),
     ) -> Result<rynas_btrfs::pcspace::LineSpace, rynas_btrfs::extents::WalkError>;
+    /// Waits for the turn of the volume-wide extent measures ([`MeasureTurn::wait`]); `None`
+    /// when `cancelled` says so meanwhile. Never waits by default.
+    fn measure_turn(&self, _cancelled: &dyn Fn() -> bool, _log: &dyn Fn(&str)) -> Option<MeasureTurn> {
+        Some(MeasureTurn::free())
+    }
     /// `/.rynas/manifest.json` inside snapshot `name` of `root`: `Ok(None)` when it is not
     /// there; refused when bigger than [`MANIFEST_MAX`] or not a regular file.
     fn read_manifest(&self, root: &Path, name: &str) -> Result<Option<Vec<u8>>, String>;
@@ -903,6 +948,10 @@ impl ReceiveHost for HostReceive {
             .join()
             .map_err(|_| rynas_btrfs::extents::WalkError::Io("the measure stopped unexpectedly".into()))?
         })
+    }
+
+    fn measure_turn(&self, cancelled: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> Option<MeasureTurn> {
+        MeasureTurn::wait(cancelled, log)
     }
 
     fn read_manifest(&self, root: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -3159,6 +3208,11 @@ impl PcBackup {
     /// done ([`Self::measure_lines`]); the figures people see only from a measure of every
     /// line of one listing.
     fn measure(&self, device: &str, auto: bool, ctx: &rynas_tasks::TaskCtx) -> Result<(), String> {
+        // never side by side with a Space scan's extent measure ([`MEASURE_TURN`]); the record
+        // is read after the wait
+        let Some(_turn) = self.host.measure_turn(&|| ctx.is_cancelled(), &|l| ctx.log(l)) else {
+            return Err("cancelled".into());
+        };
         let rates = self.reg.lock().unwrap().measure_rates;
         // progress by the expected time of each part (a full search can take most of it):
         // the part running counts as it goes, up to 95 % of what it should take
@@ -3921,7 +3975,9 @@ impl PcBackup {
                 if r.deleted > 0 {
                     crate::space::snapshots_changed(Some(Path::new(path)));
                 }
-                tracing::info!("pc backup {d}: retention deleted {} ({})", r.deleted, r.error.unwrap_or_default())
+                // The reason only when there is one: an empty "()" reads like an error left out.
+                let why = r.error.map(|e| format!(" ({e})")).unwrap_or_default();
+                tracing::info!("pc backup {d}: retention deleted {}{why}", r.deleted)
             }
             Ok(_) => {}
             Err(e) => tracing::warn!("pc backup {d}: retention: {e}"),

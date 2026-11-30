@@ -366,6 +366,20 @@ pub fn tolerance(level: &str, raid_disks: u32) -> u32 {
     }
 }
 
+/// A RAID10 short of more members than the worst case ([`tolerance`]) still runs while every
+/// mirror set keeps a copy (one disk of each pair gone): failed only when md says so
+/// (`array_state` broken or inactive) or mdadm, which checks the layout, says FAILED; the
+/// worst case when neither is known.
+fn raid10_failed(sys: &SysMd, detail: Option<&Detail>) -> bool {
+    let md = sys.array_state.as_deref();
+    let mdadm = detail.and_then(|d| d.state.as_deref());
+    if md.is_none() && mdadm.is_none() {
+        return true;
+    }
+    md.is_some_and(|s| matches!(s, "broken" | "inactive"))
+        || mdadm.is_some_and(|s| s.split(',').any(|w| matches!(w.trim(), "FAILED" | "broken")))
+}
+
 /// Combine everything known about one array. `detail` and `export` are the last answers of
 /// mdadm (possibly old: then `stale`).
 pub fn build(
@@ -449,7 +463,9 @@ pub fn build(
         ArrayHealth::Inactive
     } else if degraded == 0 {
         ArrayHealth::Healthy
-    } else if degraded > tolerance(&level, raid_disks) {
+    } else if degraded > tolerance(&level, raid_disks)
+        && (level != "raid10" || raid10_failed(sys, detail.filter(|_| !stale)))
+    {
         ArrayHealth::Failed
     } else {
         ArrayHealth::Degraded
@@ -751,5 +767,41 @@ mod tests {
         );
         let a = build(&raid0[0], &SysMd::default(), None, None, false, &none);
         assert_eq!(a.health, ArrayHealth::Failed);
+
+        // RAID10 on 4 disks, one disk of each mirror pair gone: md runs on, degraded
+        let r10 = parse_mdstat(
+            "md7 : active raid10 sda1[0] sdc1[2]\n      200 blocks super 1.2 512K chunks 2 near-copies [4/2] [U_U_]\n",
+        );
+        let sys = SysMd {
+            array_state: Some("clean".into()),
+            degraded: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(build(&r10[0], &sys, None, None, false, &none).health, ArrayHealth::Degraded);
+        let fine = Detail {
+            state: Some("clean, degraded".into()),
+            ..Default::default()
+        };
+        assert_eq!(build(&r10[0], &sys, None, Some(&fine), false, &none).health, ArrayHealth::Degraded);
+        // md or mdadm (which knows the layout) says it failed
+        let broken = SysMd {
+            array_state: Some("broken".into()),
+            ..sys.clone()
+        };
+        assert_eq!(build(&r10[0], &broken, None, None, false, &none).health, ArrayHealth::Failed);
+        let quiet = SysMd {
+            degraded: Some(2),
+            ..Default::default()
+        };
+        let failed = Detail {
+            state: Some("clean, FAILED".into()),
+            ..Default::default()
+        };
+        assert_eq!(build(&r10[0], &quiet, None, Some(&failed), false, &none).health, ArrayHealth::Failed);
+        // only the count known: the worst case
+        assert_eq!(build(&r10[0], &quiet, None, None, false, &none).health, ArrayHealth::Failed);
+        // a RAID5 short of two is failed whatever the state says
+        let r5 = parse_mdstat("md8 : active raid5 sda1[0]\n      200 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/1] [U__]\n");
+        assert_eq!(build(&r5[0], &sys, None, None, false, &none).health, ArrayHealth::Failed);
     }
 }

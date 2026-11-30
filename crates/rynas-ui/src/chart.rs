@@ -155,6 +155,17 @@ impl Snap {
     }
 }
 
+/// What a frame would otherwise build again 30 to 60 times a second for values that stay the
+/// same for minutes: the scale labels with the room they take (formatted and measured once per
+/// scale top; the live chart clears them with each new sample, so a language or theme change
+/// shows within a second) and the fill gradients (per colour and plot height).
+#[derive(Default)]
+struct Marks {
+    /// (scale top, the two labels, room right of the plot)
+    labels: Option<(f32, [String; 2], f64)>,
+    grads: Vec<(String, f64, web_sys::CanvasGradient)>,
+}
+
 /// Tangents of the monotone cubic through `pts` (x increasing), Fritsch–Carlson: zero at local
 /// extremes, a weighted harmonic mean of the neighbouring slopes elsewhere, the one-sided slope
 /// at both ends. Each piece then stays between its two points: the curve passes through every
@@ -280,7 +291,8 @@ const HALO: f64 = 7.0;
 /// Draw the snapshot with the head of the curve at server time `t` (ms) and the scale top at
 /// `top` (eased). The mini scale on the right shows the values of the top and half lines for
 /// `label_top`, where the scale is going: a round value.
-fn draw(canvas: &HtmlCanvasElement, series: &[Series], snap: &Snap, o: Opts, t: f64, top: f32, label_top: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw(canvas: &HtmlCanvasElement, series: &[Series], snap: &Snap, o: Opts, t: f64, top: f32, label_top: f32, marks: &mut Marks) {
     let (cw, ch, dpr) = (snap.w, snap.h, snap.dpr);
     if cw <= 0.0 || ch <= 0.0 {
         return;
@@ -302,16 +314,19 @@ fn draw(canvas: &HtmlCanvasElement, series: &[Series], snap: &Snap, o: Opts, t: 
     ctx.clear_rect(0.0, 0.0, cw, ch);
 
     let top = top.max(f32::MIN_POSITIVE);
-    let labels = o.label.map(|f| [f(label_top), f(label_top * 0.5)]);
     ctx.set_font("500 10.5px Inter, system-ui, sans-serif");
     // the plot ends where the head is; the labels sit right of it, in 8 px steps so the plot
     // does not change width with every new label
-    let right = match &labels {
-        Some(l) => {
-            let w = l.iter().filter_map(|s| ctx.measure_text(s).ok()).fold(0.0, |a: f64, m| a.max(m.width()));
-            ((w + 10.0) / 8.0).ceil() * 8.0
-        }
-        None => HALO,
+    if let Some(f) = o.label
+        && marks.labels.as_ref().is_none_or(|(at, _, _)| *at != label_top)
+    {
+        let l = [f(label_top), f(label_top * 0.5)];
+        let w = l.iter().filter_map(|s| ctx.measure_text(s).ok()).fold(0.0, |a: f64, m| a.max(m.width()));
+        marks.labels = Some((label_top, l, ((w + 10.0) / 8.0).ceil() * 8.0));
+    }
+    let right = match (o.label, &marks.labels) {
+        (Some(_), Some((_, _, r))) => *r,
+        _ => HALO,
     };
     let pw = (cw - right).max(1.0);
     let base = ch - 2.0;
@@ -358,9 +373,18 @@ fn draw(canvas: &HtmlCanvasElement, series: &[Series], snap: &Snap, o: Opts, t: 
         let (x0, y0) = pts[0];
         let xn = pts[n - 1].0;
         if s.fill {
-            let grad = ctx.create_linear_gradient(0.0, HALO, 0.0, base);
-            let _ = grad.add_color_stop(0.0, &hex_rgba(color, 0.38));
-            let _ = grad.add_color_stop(1.0, &hex_rgba(color, 0.03));
+            let grad = match marks.grads.iter().find(|(c, b, _)| c == color && *b == base) {
+                Some((_, _, g)) => g.clone(),
+                None => {
+                    let g = ctx.create_linear_gradient(0.0, HALO, 0.0, base);
+                    let _ = g.add_color_stop(0.0, &hex_rgba(color, 0.38));
+                    let _ = g.add_color_stop(1.0, &hex_rgba(color, 0.03));
+                    // another height (a resize) leaves the old ones unused
+                    marks.grads.retain(|(_, b, _)| *b == base);
+                    marks.grads.push((color.clone(), base, g.clone()));
+                    g
+                }
+            };
             ctx.begin_path();
             trace(&ctx, &pts, &m);
             ctx.line_to(xn, base);
@@ -399,7 +423,7 @@ fn draw(canvas: &HtmlCanvasElement, series: &[Series], snap: &Snap, o: Opts, t: 
         ctx.stroke();
     }
 
-    if let Some(l) = labels {
+    if let (Some(_), Some((_, l, _))) = (o.label, &marks.labels) {
         ctx.set_fill_style_str(&snap.label);
         ctx.set_text_baseline("middle");
         for (s, f) in l.iter().zip([1.0, 0.5]) {
@@ -443,6 +467,8 @@ struct Loop {
     visible: StoredValue<bool>,
     /// The loop ran before: a restart (back in view, tab shown again) begins at once.
     started: StoredValue<bool>,
+    /// Labels and gradients kept between frames (JS objects: local).
+    marks: StoredValue<Marks, LocalStorage>,
     opts: Opts,
 }
 
@@ -451,7 +477,9 @@ impl Loop {
     fn draw_now(self, canvas: &HtmlCanvasElement) {
         let Some(sc) = self.scale.try_get_value() else { return };
         let now = js_sys::Date::now();
-        self.series.with_value(|ss| self.snap.with_value(|sn| draw(canvas, ss, sn, self.opts, edge_time(sn), sc.at(now), sc.to)));
+        self.marks.try_update_value(|mk| {
+            self.series.with_value(|ss| self.snap.with_value(|sn| draw(canvas, ss, sn, self.opts, edge_time(sn), sc.at(now), sc.to, mk)));
+        });
     }
 
     /// Start the animation loop unless it runs already, the chart is out of view, the tab is
@@ -540,6 +568,7 @@ pub fn LiveChart(
         running: StoredValue::new(false),
         visible: StoredValue::new(true),
         started: StoredValue::new(false),
+        marks: StoredValue::new_local(Marks::default()),
         opts: Opts { max, points, grid, label, binary },
     };
     let (series, snap, scale, opts) = (l.series, l.snap, l.scale, l.opts);
@@ -611,6 +640,9 @@ pub fn LiveChart(
         let (top, still) = (next_top(peak(&next), scale.get_value().to, opts.max, opts.binary), next.still);
         scale.update_value(|s| s.retarget(top, now, !still));
         snap.set_value(next);
+        // the labels again, once per sample and not per frame: the language or the number
+        // format may have changed
+        l.marks.update_value(|m| m.labels = None);
         // out of view: drawn when it comes back
         if l.visible.get_value() {
             l.draw_now(&canvas);
@@ -659,7 +691,8 @@ pub fn StillChart(
         let t = next_top(peak(&snap), top.get_value(), opts.max, opts.binary);
         top.set_value(t);
         let edge = snap.ts.last().copied().unwrap_or(0.0);
-        series.with_value(|ss| draw(&canvas, ss, &snap, opts, edge, t, t));
+        // drawn once per change: nothing to keep between draws
+        series.with_value(|ss| draw(&canvas, ss, &snap, opts, edge, t, t, &mut Marks::default()));
     });
     view! { <canvas node_ref=node class="chart" role="img" aria-label=aria></canvas> }
 }

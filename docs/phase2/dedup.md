@@ -177,6 +177,9 @@ work. Enabling a share without an estimate is allowed; the UI recommends it.
   with the volume's dedup settings (like `Backup { job }`); shown in Scheduler as managed by
   Storage. Its timer fires at the start of each contiguous block of the window; the run's
   deadline is the end of that block.
+- A scheduled run with the awake option looks at the disks' power state first (mount table and
+  power probe only) and records a skip without planning: planning opens every share's folder.
+  Planning a volume's job looks only at the shares in its folder.
 - Each run: check engine version → take the filesystem lock (§3.7) → optional awake check →
   `-R` for removed roots → `oans -d -r …` until done or deadline → `--json` → record →
   notify → schedule the compsize report (§3.9).

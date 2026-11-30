@@ -28,7 +28,7 @@ pub fn AboutDialog(on_close: Callback<()>) -> impl IntoView {
         <Modal
             title=title
             on_close=on_close
-            foot=move || view! { <button type="button" class="btn" on:click=move |_| on_close.run(())>{tr("close")}</button> }
+            foot=move || crate::ui::close_foot(on_close)
         >
             <div class="about">
                 <div class="about-head">

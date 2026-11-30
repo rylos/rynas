@@ -128,6 +128,60 @@ pub fn tool_missing(program: &str) -> ApiError {
     ApiError::new(503, t!("{} is not installed", program)).code(rynas_api_types::error_codes::TOOL_MISSING)
 }
 
+/// Whether `archive` is one volume of an archive split over several files (`x.7z.001`,
+/// `x.part2.rar`, `x.r00`, `x.z01`, or `x.rar` / `x.zip` with `x.r00` / `x.z01` beside it):
+/// the tools open the other volumes by their names beside it.
+pub fn split_volume(archive: &Path) -> bool {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if ext.len() >= 3 && digits(ext) {
+        return true;
+    }
+    if ext.len() == 3 && (ext.starts_with('r') || ext.starts_with('z')) && digits(&ext[1..]) {
+        return true;
+    }
+    if ext == "rar" && stem.rsplit_once('.').is_some_and(|(_, part)| part.strip_prefix("part").is_some_and(digits)) {
+        return true;
+    }
+    let beside = |e: &str| [e.to_string(), e.to_ascii_uppercase()].iter().any(|e| fs::symlink_metadata(archive.with_extension(e)).is_ok());
+    (ext == "rar" && beside("r00")) || (ext == "zip" && beside("z01"))
+}
+
+/// How a tool gets the archive it reads: the descriptor opened here and checked to lie in
+/// the jail ([`crate::confine::give_input`]), so a link swapped in after the checks is never
+/// followed with an administrator's reading power. Two kinds keep their path: a volume of a
+/// split archive ([`split_volume`]), whose other volumes the tool finds beside it, and a file
+/// of no archive format (`x.txt.xz`, extracted with 7z), whose content 7z names after the
+/// file (as `/proc/self/fd/3` it would be "3~").
+pub struct Input {
+    name: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl Input {
+    pub fn open(archive: &Path) -> std::io::Result<Input> {
+        let name = archive.file_name().unwrap_or_default().to_string_lossy();
+        if split_volume(archive) || format(&name).is_none() {
+            return Ok(Input { name: archive.to_path_buf(), file: None });
+        }
+        let file = crate::confine::open(archive)?;
+        Ok(Input { name: PathBuf::from("/proc/self/fd/3"), file: Some(file) })
+    }
+
+    /// The name to give the tool on its command line.
+    pub fn name(&self) -> &Path {
+        &self.name
+    }
+
+    /// Hands the descriptor to the program `cmd` starts.
+    pub fn give(self, cmd: &mut Command) {
+        if let Some(file) = self.file {
+            crate::confine::give_input(cmd, file);
+        }
+    }
+}
+
 fn tool(program: &str) -> Command {
     let mut c = Command::new(program);
     // p7zip reads UTF-8 names right only in a UTF-8 locale
@@ -202,15 +256,16 @@ fn read_members(archive: &Path, fmt: Format) -> Result<Vec<Member>, ApiError> {
     if let Some(program) = missing(fmt) {
         return Err(tool_missing(program));
     }
+    let input = Input::open(archive)?;
     let mut cmd = match fmt {
         Format::SevenZip => {
             let mut c = tool("7z");
-            c.args(["l", "-slt", "-ba", "-p", "-sccUTF-8", "--"]).arg(archive);
+            c.args(["l", "-slt", "-ba", "-p", "-sccUTF-8", "--"]).arg(input.name());
             c
         }
         Format::Rar => {
             let mut c = tool("unrar");
-            c.args(["lt", "-p-", "--"]).arg(archive);
+            c.args(["lt", "-p-", "--"]).arg(input.name());
             c
         }
         Format::Tar(flag) => {
@@ -219,10 +274,11 @@ fn read_members(archive: &Path, fmt: Format) -> Result<Vec<Member>, ApiError> {
             if let Some(f) = flag {
                 c.arg(f);
             }
-            c.arg("-f").arg(archive);
+            c.arg("-f").arg(input.name());
             c
         }
     };
+    input.give(&mut cmd);
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| ApiError::new(503, t!("{} is not installed: {}", cmd.get_program().to_string_lossy(), e)).code(rynas_api_types::error_codes::TOOL_MISSING))?;
     let stdout = BufReader::new(child.stdout.take().unwrap());
     let stderr = child.stderr.take().unwrap();
@@ -473,12 +529,13 @@ pub fn usage(members: &[Member], path: &str) -> (u64, u64, u64) {
 }
 
 /// A command that writes one member to its standard output.
-pub fn cat(archive: &Path, member: &Member) -> Command {
+pub fn cat(archive: &Path, member: &Member) -> std::io::Result<Command> {
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    match format(&name) {
+    let input = Input::open(archive)?;
+    let mut cmd = match format(&name) {
         Some(Format::Rar) => {
             let mut c = tool("unrar");
-            c.args(["p", "-inul", "-p-", "--"]).arg(archive).arg(&member.raw);
+            c.args(["p", "-inul", "-p-", "--"]).arg(input.name()).arg(&member.raw);
             c
         }
         Some(Format::Tar(flag)) => {
@@ -487,15 +544,17 @@ pub fn cat(archive: &Path, member: &Member) -> Command {
             if let Some(f) = flag {
                 c.arg(f);
             }
-            c.arg("-f").arg(archive).arg("--").arg(&member.raw);
+            c.arg("-f").arg(input.name()).arg("--").arg(&member.raw);
             c
         }
         _ => {
             let mut c = tool("7z");
-            c.args(["x", "-so", "-p", "-spd", "-sccUTF-8", "--"]).arg(archive).arg(&member.raw);
+            c.args(["x", "-so", "-p", "-spd", "-sccUTF-8", "--"]).arg(input.name()).arg(&member.raw);
             c
         }
-    }
+    };
+    input.give(&mut cmd);
+    Ok(cmd)
 }
 
 #[cfg(test)]
@@ -516,6 +575,30 @@ mod tests {
         assert_eq!(format("a.zst"), None);
         assert_eq!(format("a.gz"), None);
         assert_eq!(format("a.txt"), None);
+    }
+
+    #[test]
+    fn split_volumes_keep_their_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |n: &str| t.path().join(n);
+        for name in ["a.7z.001", "a.zip.002", "a.part1.rar", "a.PART12.RAR", "a.r00", "a.z01", "a.001"] {
+            assert!(split_volume(&p(name)), "{name}");
+        }
+        for name in ["a.zip", "a.rar", "a.7z", "a.tar.gz", "a.part.rar", "a.departure.rar", "a"] {
+            assert!(!split_volume(&p(name)), "{name}");
+        }
+        // the first volume of the old naming, and a split zip's last part
+        std::fs::write(p("old.r00"), "").unwrap();
+        std::fs::write(p("split.z01"), "").unwrap();
+        assert!(split_volume(&p("old.rar")));
+        assert!(split_volume(&p("split.zip")));
+        // a whole archive goes to the tools as the descriptor opened here
+        std::fs::write(p("one.zip"), "PK").unwrap();
+        let input = Input::open(&p("one.zip")).unwrap();
+        assert_eq!(input.name(), Path::new("/proc/self/fd/3"));
+        assert_eq!(Input::open(&p("old.rar")).unwrap().name(), p("old.rar"));
+        // a compressed file 7z extracts under its own name minus the extension
+        assert_eq!(Input::open(&p("note.txt.xz")).unwrap().name(), p("note.txt.xz"));
     }
 
     #[test]

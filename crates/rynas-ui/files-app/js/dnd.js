@@ -103,7 +103,8 @@ export const dndMethods = {
       if (!connected() || !e.dataTransfer.types.includes("Files")) return;
       depth++;
       if (this.pane.path !== "/") {
-        $("#drop-target").textContent = this.pane.path;
+        // as people read it: a phone or a server by its name, never "/:<id>"
+        $("#drop-target").textContent = this.displayPath(this.pane.path);
         overlay.hidden = false;
       }
     });

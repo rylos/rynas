@@ -23,6 +23,10 @@ pub const FRESH: Duration = Duration::from_secs(2);
 /// No storage to show: the phone is locked, or not set to transfer files.
 pub const NO_STORAGE: i32 = libc::ENOMEDIUM;
 
+/// The size of a file the device says only is 4 GiB or more ([`Session::object_size`]):
+/// listed as 4 GiB, never read (it would be cut short there).
+const SIZE_UNKNOWN: u64 = u64::MAX;
+
 #[derive(Debug, Clone)]
 struct Storage {
     id: u32,
@@ -160,12 +164,23 @@ impl<T: Transport> Device<T> {
         self.storages.iter().find(|s| s.id == id).is_none_or(|s| s.writable)
     }
 
+    /// Whether something can be written at `path`: the device edits in place and its storage
+    /// is not read-only (never the list of storages itself).
+    pub fn writable_at(&mut self, path: &[String]) -> io::Result<bool> {
+        let Some(first) = path.first() else { return Ok(false) };
+        if !self.writable() {
+            return Ok(false);
+        }
+        let id = self.storage_by_name(first)?;
+        Ok(self.storage_writable(id))
+    }
+
     fn date(&self, s: &str) -> i64 {
         ptp::parse_date(s, self.local).unwrap_or(0)
     }
 
     fn remember(&mut self, handle: u32, info: &ObjectInfo) -> Obj {
-        let size = if info.is_folder() { 0 } else { self.s.object_size(handle, info) };
+        let size = if info.is_folder() { 0 } else { self.s.object_size(handle, info).unwrap_or(SIZE_UNKNOWN) };
         let o = Obj { storage: info.storage, parent: info.parent, name: info.name.clone(), folder: info.is_folder(), size, mtime: self.date(&info.modified) };
         self.objects.insert(handle, o.clone());
         o
@@ -310,7 +325,8 @@ impl<T: Transport> Device<T> {
     }
 
     fn entry(o: &Obj) -> Entry {
-        Entry { name: o.name.clone(), dir: o.folder, size: o.size, mtime: o.mtime }
+        let size = if o.size == SIZE_UNKNOWN { u64::from(u32::MAX) } else { o.size };
+        Entry { name: o.name.clone(), dir: o.folder, size, mtime: o.mtime }
     }
 
     pub fn list(&mut self, path: &[String]) -> io::Result<Vec<Entry>> {
@@ -341,6 +357,10 @@ impl<T: Transport> Device<T> {
         if o.folder {
             return Err(errno(libc::EISDIR));
         }
+        // past 4 GiB with no size known: a copy would end at 4 GiB and look complete
+        if o.size == SIZE_UNKNOWN {
+            return Err(errno(libc::EFBIG));
+        }
         Ok((h, Self::entry(&o)))
     }
 
@@ -359,6 +379,10 @@ impl<T: Transport> Device<T> {
         let (name, dir) = path.split_last().ok_or_else(|| errno(libc::EPERM))?;
         if dir.is_empty() || !super::plain_name(name) {
             return Err(errno(libc::EPERM));
+        }
+        // a longer name would be cut on the way, and the object found under another one
+        if name.encode_utf16().count() > ptp::MAX_STRING {
+            return Err(errno(libc::ENAMETOOLONG));
         }
         Ok((dir, name))
     }

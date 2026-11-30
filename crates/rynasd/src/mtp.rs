@@ -13,18 +13,22 @@
 //!
 //! Nothing runs while nothing is plugged in or out: the devices are looked at again on the
 //! USB events of the system watcher ([`crate::sysevents::SysEvent::Usb`]) and when a broker
-//! ends. Unplugging (or Disconnect) closes the control socket; the broker ends.
+//! ends. Unplugging (or Disconnect) closes the control socket; the broker ends. A broker that
+//! could not open its device, or that ended by itself while the device stays plugged in (a
+//! phone that resets its USB function), is started again after [`RESTART_PAUSE`], at most
+//! [`MAX_RESTARTS`] times per plug; Connect again (`mtp/connect`) gives it new tries.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use rynas_api_types::error_codes;
 use rynas_files::conns::{Conn, Kind};
-use rynas_files::identity::User;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -33,6 +37,15 @@ use tokio::sync::broadcast;
 const SETTLE: Duration = Duration::from_millis(800);
 /// How long a broker may take to open the session before its device counts as failed.
 const READY_WAIT: Duration = Duration::from_secs(30);
+/// How many times a device whose broker failed or ended by itself is started again while it
+/// stays plugged in; then it waits for a new plug or Connect again.
+const MAX_RESTARTS: u8 = 2;
+/// The pause before such a start: a phone that resets its USB function is back within it (one
+/// that re-enumerates comes back as a new plug anyway).
+const RESTART_PAUSE: Duration = Duration::from_secs(3);
+/// How long a job's worker waits, at rynasd's start, for the devices found then to open
+/// ([`MtpSvc::link_job`]): the clean-up of a job a restart cut short on a phone needs it.
+const SETTLE_WAIT: Duration = Duration::from_secs(40);
 /// First descriptor of the brokers' sockets in a worker.
 const WORKER_FD: RawFd = 10;
 
@@ -41,6 +54,9 @@ const WORKER_FD: RawFd = 10;
 pub struct Found {
     /// connection id, from vendor, product and serial
     pub id: String,
+    /// the id when another device plugged in tells the same vendor, product and serial (a
+    /// placeholder serial many low-cost devices share): from them and the place it is in
+    pub alt: String,
     /// sysfs name (`1-9`): the place it is plugged in
     pub sysname: String,
     pub busnum: u32,
@@ -54,9 +70,13 @@ pub struct Found {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DevState {
+    /// its broker is opening the session
     Starting,
     Ready,
+    /// its broker could not open it, or ended by itself (`error` says why)
     Failed,
+    /// let go by a user (Disconnect): back when plugged in again, or with Connect again
+    Disconnected,
 }
 
 struct Dev {
@@ -68,6 +88,12 @@ struct Dev {
     control: Option<Arc<OwnedFd>>,
     /// tells this start apart from a later one of the same device
     generation: u64,
+    /// why it failed, an error code (`timeout`: no answer in [`READY_WAIT`];
+    /// `permission_denied`: its node could not be opened; `remote_unreachable`: the broker
+    /// could not open the session, or the session ended)
+    error: Option<&'static str>,
+    /// starts after a failure since it was plugged in ([`MAX_RESTARTS`])
+    restarts: u8,
 }
 
 /// What the interface shows of a device.
@@ -77,6 +103,10 @@ pub struct DeviceView {
     pub name: String,
     pub writable: bool,
     pub state: DevState,
+    /// while `failed`: why, an error code (`timeout`, `permission_denied`,
+    /// `remote_unreachable`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
 }
 
 pub struct MtpSvc {
@@ -85,6 +115,12 @@ pub struct MtpSvc {
     root: PathBuf,
     devices: Mutex<HashMap<String, Dev>>,
     generation: std::sync::atomic::AtomicU64,
+    /// the first reading of the devices is done
+    scanned: AtomicBool,
+    /// …and none of the devices found then is still starting: the jobs' workers stop waiting
+    /// for them ([`MtpSvc::link_job`]); never set back
+    settled: Mutex<bool>,
+    settle: Condvar,
 }
 
 static CHANGES: OnceLock<broadcast::Sender<()>> = OnceLock::new();
@@ -140,9 +176,25 @@ pub fn scan(root: &Path) -> Vec<Found> {
         } else {
             format!("{maker} {model}")
         };
-        out.push(Found { id: format!("mtp-{:012x}", fnv(&key) & 0xFFFF_FFFF_FFFF), sysname: name.clone(), busnum, devnum, interface, label: label.replace('_', " ") });
+        let id = |key: &str| format!("mtp-{:012x}", fnv(key) & 0xFFFF_FFFF_FFFF);
+        out.push(Found { id: id(&key), alt: id(&format!("{key}:{name}")), sysname: name.clone(), busnum, devnum, interface, label: label.replace('_', " ") });
     }
     out
+}
+
+/// The id each device of `found` takes ([`MtpSvc::sync`]): the one `known` already gives it
+/// (an entry of the same id on the same bus and device number), else its own when no other
+/// device plugged in holds it, else [`Found::alt`]. So a device keeps its id while it stays
+/// plugged in, and two that tell the same serial both show.
+fn assign_ids(found: &[Found], known: impl Fn(&str, &Found) -> bool) -> Vec<String> {
+    let mut ids: Vec<Option<String>> = found.iter().map(|f| [&f.id, &f.alt].into_iter().find(|id| known(id, f)).cloned()).collect();
+    for (i, f) in found.iter().enumerate() {
+        if ids[i].is_none() {
+            let taken = ids.iter().flatten().any(|x| *x == f.id);
+            ids[i] = Some(if taken { f.alt.clone() } else { f.id.clone() });
+        }
+    }
+    ids.into_iter().flatten().collect()
 }
 
 /// Puts `fds` at descriptors `first`, `first + 1`… of the program `cmd` starts (between fork
@@ -211,7 +263,7 @@ fn send_fd(sock: &OwnedFd, fd: &OwnedFd) -> io::Result<()> {
 
 impl MtpSvc {
     pub fn new(worker: PathBuf, root: PathBuf) -> Arc<Self> {
-        Arc::new(Self { worker, root, devices: Mutex::new(HashMap::new()), generation: Default::default() })
+        Arc::new(Self { worker, root, devices: Mutex::new(HashMap::new()), generation: Default::default(), scanned: AtomicBool::new(false), settled: Mutex::new(false), settle: Condvar::new() })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Dev>> {
@@ -220,7 +272,7 @@ impl MtpSvc {
 
     /// The devices, ready or not.
     pub fn list(&self) -> Vec<DeviceView> {
-        let mut v: Vec<DeviceView> = self.lock().values().map(|d| DeviceView { id: d.found.id.clone(), name: d.name.clone(), writable: d.writable, state: d.state.clone() }).collect();
+        let mut v: Vec<DeviceView> = self.lock().values().map(|d| DeviceView { id: d.found.id.clone(), name: d.name.clone(), writable: d.writable, state: d.state.clone(), error: d.error }).collect();
         v.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         v
     }
@@ -234,7 +286,12 @@ impl MtpSvc {
             .collect()
     }
 
-    /// Reads the devices again: brokers for the new ones, the gone ones let go.
+    fn is_ready(&self, id: &str) -> bool {
+        self.lock().get(id).is_some_and(|d| d.state == DevState::Ready)
+    }
+
+    /// Reads the devices again: brokers for the new ones (and for the failed ones still
+    /// plugged in, [`MAX_RESTARTS`] times), the gone ones let go.
     pub fn sync(self: &Arc<Self>) {
         let found = scan(&self.root);
         let mut start = Vec::new();
@@ -242,34 +299,70 @@ impl MtpSvc {
         {
             let mut map = self.lock();
             let before = map.len();
+            let same = |d: &Dev, f: &Found| d.found.busnum == f.busnum && d.found.devnum == f.devnum;
+            let ids = assign_ids(&found, |id, f| map.get(id).is_some_and(|d| same(d, f)));
             // gone, or plugged in again elsewhere (another bus or device number)
             map.retain(|id, d| {
-                let keep = found.iter().any(|f| f.id == *id && f.busnum == d.found.busnum && f.devnum == d.found.devnum);
+                let keep = found.iter().zip(&ids).any(|(f, fid)| fid == id && same(d, f));
                 if !keep {
                     tracing::info!("USB device {} ({}) disconnected", d.name, d.found.sysname);
                 }
                 keep
             });
             any |= map.len() != before;
-            for f in found {
-                if map.contains_key(&f.id) {
-                    continue;
+            for (f, id) in found.into_iter().zip(ids) {
+                let f = Found { id, ..f };
+                match map.get_mut(&f.id) {
+                    // its broker failed or ended by itself: once more, while tries are left
+                    Some(d) if d.state == DevState::Failed && d.restarts < MAX_RESTARTS => {
+                        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+                        d.restarts += 1;
+                        d.generation = generation;
+                        d.state = DevState::Starting;
+                        d.error = None;
+                        d.control = None;
+                        tracing::info!("USB device {} ({}): starting it again", d.name, f.sysname);
+                        start.push((d.found.clone(), generation));
+                        any = true;
+                    }
+                    Some(_) => {}
+                    None => {
+                        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+                        map.insert(f.id.clone(), Dev { found: f.clone(), name: f.label.clone(), writable: false, state: DevState::Starting, control: None, generation, error: None, restarts: 0 });
+                        start.push((f, generation));
+                        any = true;
+                    }
                 }
-                let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                map.insert(f.id.clone(), Dev { found: f.clone(), name: f.label.clone(), writable: false, state: DevState::Starting, control: None, generation });
-                start.push((f, generation));
-                any = true;
             }
         }
         for (f, generation) in start {
             let me = self.clone();
             if let Err(e) = self.start(&f, generation) {
                 tracing::warn!("USB device {} ({}): no access to it: {e}", f.label, f.sysname);
-                me.set_state(&f.id, generation, |d| d.state = DevState::Failed);
+                let code = if e.kind() == io::ErrorKind::PermissionDenied { error_codes::PERMISSION_DENIED } else { error_codes::REMOTE_UNREACHABLE };
+                me.set_state(&f.id, generation, |d| {
+                    d.state = DevState::Failed;
+                    d.error = Some(code);
+                    d.control = None;
+                });
             }
         }
+        self.scanned.store(true, Ordering::Release);
+        self.check_settled();
         if any {
             changed();
+        }
+    }
+
+    /// Notes when the devices found at start have all opened or failed ([`MtpSvc::settled`]).
+    fn check_settled(&self) {
+        if !self.scanned.load(Ordering::Acquire) || self.lock().values().any(|d| d.state == DevState::Starting) {
+            return;
+        }
+        let mut s = self.settled.lock().unwrap_or_else(|p| p.into_inner());
+        if !*s {
+            *s = true;
+            self.settle.notify_all();
         }
     }
 
@@ -305,7 +398,11 @@ impl MtpSvc {
                 let _ = io::BufReader::new(stdout).read_line(&mut line);
                 let _ = tx.send(line);
             });
-            let line = rx.recv_timeout(READY_WAIT).unwrap_or_default();
+            let (line, timed_out) = match rx.recv_timeout(READY_WAIT) {
+                Ok(line) => (line, false),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (String::new(), true),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (String::new(), false),
+            };
             let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
             if let Some(r) = v.get("ready") {
                 let name = r["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(&label).to_string();
@@ -315,42 +412,86 @@ impl MtpSvc {
                     d.name = name;
                     d.writable = writable;
                     d.state = DevState::Ready;
+                    d.error = None;
                 });
             } else {
-                let why = v["error"].as_str().map(String::from).unwrap_or_else(|| "it did not answer".into());
+                let why = v["error"].as_str().map(String::from).unwrap_or_else(|| if timed_out { "it did not answer".into() } else { "it ended without an answer".into() });
                 tracing::warn!("USB device {label}: the file manager cannot open it: {why}");
-                me.set_state(&id, generation, |d| d.state = DevState::Failed);
+                me.set_state(&id, generation, |d| {
+                    d.state = DevState::Failed;
+                    d.error = Some(if timed_out { error_codes::TIMEOUT } else { error_codes::REMOTE_UNREACHABLE });
+                    d.control = None;
+                });
                 let _ = child.kill();
             }
             changed();
+            me.check_settled();
             let _ = child.wait();
-            // ended by itself (the device stopped answering): gone until plugged in again
+            // ended by itself (the device stopped answering), or it never opened: started
+            // again after a pause while it stays plugged in and tries are left (never after
+            // a Disconnect, nor once a newer start or an unplug replaced this one)
             let mut ended = false;
+            let mut again = false;
             me.set_state(&id, generation, |d| {
                 if d.state == DevState::Ready {
                     d.state = DevState::Failed;
+                    d.error = Some(error_codes::REMOTE_UNREACHABLE);
                     d.control = None;
                     ended = true;
                 }
+                again = d.state == DevState::Failed && d.restarts < MAX_RESTARTS;
             });
             if ended {
                 tracing::info!("USB device {label}: its session ended");
                 changed();
+            }
+            if again {
+                std::thread::sleep(RESTART_PAUSE);
+                me.sync();
             }
         })?;
         Ok(())
     }
 
     /// Lets go of a device (Disconnect): its broker ends; it comes back when plugged in
-    /// again.
+    /// again, or with [`MtpSvc::connect`].
     pub fn disconnect(&self, id: &str) -> bool {
         let mut map = self.lock();
         let Some(d) = map.get_mut(id) else { return false };
         d.control = None;
-        d.state = DevState::Failed;
+        d.state = DevState::Disconnected;
+        d.error = None;
         drop(map);
         changed();
         true
+    }
+
+    /// Connect again: a device that failed or was let go, still plugged in, gets a new broker
+    /// (and its tries back). False when no such device is plugged in.
+    pub fn connect(self: &Arc<Self>, id: &str) -> bool {
+        {
+            let mut map = self.lock();
+            let Some(d) = map.get_mut(id) else { return false };
+            if !matches!(d.state, DevState::Failed | DevState::Disconnected) {
+                return true;
+            }
+            d.state = DevState::Failed;
+            d.restarts = 0;
+        }
+        self.sync();
+        true
+    }
+
+    /// [`MtpSvc::link`] for a job's worker: while the devices found at rynasd's start are
+    /// still opening, one the job names that is not ready yet is waited for ([`SETTLE_WAIT`]
+    /// at most), so that the clean-up of a job a restart cut short on a phone reaches it.
+    /// Once they have opened (or failed), it never waits.
+    pub fn link_job(&self, conns: &[Conn], may: bool, cmd: &mut std::process::Command) -> io::Result<()> {
+        if may && conns.iter().any(|c| c.kind == Kind::Mtp && !self.is_ready(&c.id)) {
+            let s = self.settled.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = self.settle.wait_timeout_while(s, SETTLE_WAIT, |settled| !*settled);
+        }
+        self.link(conns, may, cmd)
     }
 
     /// Sockets to the brokers of the devices among `conns`, for a worker of `user` (who must
@@ -381,11 +522,6 @@ impl MtpSvc {
         }
         Ok(())
     }
-}
-
-/// Whether `user` may use the devices: the rule of the removable drives.
-pub fn may_use(user: &User, admin: bool, access_gid: Option<u32>) -> bool {
-    admin || access_gid.is_some_and(|g| user.gid == g || user.groups.contains(&g))
 }
 
 /// Reads the devices at start and again after every settled burst of USB events.
@@ -469,8 +605,8 @@ mod tests {
     fn only_allowed_users_get_sockets() {
         let svc = MtpSvc::new(PathBuf::from("/nonexistent"), PathBuf::from("/nonexistent"));
         let (ours, _theirs) = socketpair(libc::SOCK_SEQPACKET).unwrap();
-        let found = Found { id: "mtp-1".into(), sysname: "1-1".into(), busnum: 1, devnum: 2, interface: 0, label: "Phone".into() };
-        svc.lock().insert("mtp-1".into(), Dev { found, name: "Phone".into(), writable: true, state: DevState::Ready, control: Some(Arc::new(ours)), generation: 0 });
+        let found = Found { id: "mtp-1".into(), alt: "mtp-2".into(), sysname: "1-1".into(), busnum: 1, devnum: 2, interface: 0, label: "Phone".into() };
+        svc.lock().insert("mtp-1".into(), Dev { found, name: "Phone".into(), writable: true, state: DevState::Ready, control: Some(Arc::new(ours)), generation: 0, error: None, restarts: 0 });
         let conn = svc.conns();
         assert_eq!(conn.len(), 1);
         assert_eq!(conn[0].kind, Kind::Mtp);
@@ -479,9 +615,55 @@ mod tests {
         assert!(cmd.get_envs().all(|(k, _)| k != "RYNAS_MTP"), "not allowed: nothing handed over");
         svc.link(&conn, true, &mut cmd).unwrap();
         assert!(cmd.get_envs().any(|(k, v)| k == "RYNAS_MTP" && v == Some(std::ffi::OsStr::new("mtp-1=10"))));
+        // a job's worker waits at start only for a device that is not ready yet
+        let begun = std::time::Instant::now();
+        let mut job = std::process::Command::new("true");
+        svc.link_job(&conn, true, &mut job).unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(5) && job.get_envs().any(|(k, _)| k == "RYNAS_MTP"));
         // a connection of the same id the user made up is no device of theirs to reach
         assert!(svc.disconnect("mtp-1"));
         assert!(svc.conns().is_empty());
         assert!(!svc.disconnect("mtp-2"));
+    }
+
+    #[test]
+    fn identical_devices_both_show_and_failed_ones_get_a_few_tries() {
+        let t = tempfile::tempdir().unwrap();
+        let mtp = ("06\n", "01\n", "01\n", "MTP\n");
+        // the placeholder serial of many low-cost devices
+        device(t.path(), "1-9", "0123456789ABCDEF\n", mtp);
+        device(t.path(), "1-10", "0123456789ABCDEF\n", mtp);
+        put(t.path(), "sys/bus/usb/devices/1-10/devnum", "13\n");
+        let found = scan(t.path());
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, found[1].id, "the same vendor, product and serial");
+        assert_ne!(found[0].alt, found[1].alt, "their places tell them apart");
+        // no /dev node below this root: every start fails
+        let svc = MtpSvc::new(PathBuf::from("/nonexistent"), t.path().to_path_buf());
+        svc.sync();
+        let list = svc.list();
+        assert_eq!(list.len(), 2, "both show: {list:?}");
+        assert_ne!(list[0].id, list[1].id);
+        assert!(list.iter().all(|d| d.state == DevState::Failed && d.error == Some(error_codes::REMOTE_UNREACHABLE)), "{list:?}");
+        assert!(*svc.settled.lock().unwrap(), "nothing is starting any more");
+        // started again on the next readings, a few times only
+        for _ in 0..5 {
+            svc.sync();
+        }
+        assert!(svc.lock().values().all(|d| d.restarts == MAX_RESTARTS));
+        // the one still plugged in keeps its id when the other goes
+        let kept = svc.lock().values().find(|d| d.found.sysname == "1-9").unwrap().found.id.clone();
+        for gone in ["1-10", "1-10:1.0"] {
+            std::fs::remove_dir_all(t.path().join("sys/bus/usb/devices").join(gone)).unwrap();
+        }
+        svc.sync();
+        assert_eq!(svc.list().into_iter().map(|d| d.id).collect::<Vec<_>>(), vec![kept.clone()]);
+        // a Disconnect stays until Connect again, which gives new tries
+        assert!(svc.disconnect(&kept));
+        svc.sync();
+        assert_eq!(svc.list()[0].state, DevState::Disconnected);
+        assert!(svc.connect(&kept));
+        assert_eq!(svc.lock()[&kept].restarts, 1);
+        assert!(!svc.connect("mtp-000000000000"));
     }
 }

@@ -255,7 +255,8 @@ pub fn apps_account_exists(root: &Path) -> bool {
 
 /// The files [`install_facts`] depends on that a stat sees change: the dpkg database (the
 /// packages, their versions and states: compose and buildx come with them), the engine
-/// binaries, Docker's apt source and rynas' pin, and the account files.
+/// binaries, the CLI plugin folders (a compose or buildx plugin copied in by hand changes its
+/// folder), Docker's apt source and rynas' pin, and the account files.
 const STAMPED: &[&str] = &[
     "/var/lib/dpkg/status",
     "/usr/bin/docker",
@@ -263,6 +264,10 @@ const STAMPED: &[&str] = &[
     "/usr/local/bin/docker",
     "/usr/local/bin/dockerd",
     "/snap/bin/docker",
+    "/usr/libexec/docker/cli-plugins",
+    "/usr/lib/docker/cli-plugins",
+    "/usr/local/libexec/docker/cli-plugins",
+    "/usr/local/lib/docker/cli-plugins",
     crate::install::SOURCES,
     crate::install::PREFERENCES,
     "/etc/passwd",
@@ -399,7 +404,14 @@ pub(crate) mod tests {
         let bin = under(r.path(), "/usr/bin/dockerd");
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
         std::fs::write(bin, "").unwrap();
-        assert_ne!(facts_stamp(r.path()), second, "a binary appeared");
+        let third = facts_stamp(r.path());
+        assert_ne!(third, second, "a binary appeared");
+        let plugins = under(r.path(), "/usr/local/lib/docker/cli-plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let fourth = facts_stamp(r.path());
+        assert_ne!(fourth, third, "a plugin folder appeared");
+        std::fs::write(plugins.join("docker-compose"), "").unwrap();
+        assert_ne!(facts_stamp(r.path()), fourth, "a plugin copied in by hand");
     }
 
     #[test]

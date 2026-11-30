@@ -694,7 +694,8 @@ async fn forward_with(
             .into_data_stream()
             .take_while(move |_| std::future::ready(auth.sessions().is_valid(&id)));
         // counted like /events (crate::streams); over the global cap the upstream is dropped
-        match st.streams.limit(id, data) {
+        let proxied = parts.extensions.get::<Client>().is_some_and(|c| c.proxied);
+        match st.streams.limit(id, proxied, data) {
             Ok(limited) => Body::from_stream(limited),
             Err(full) => return full.into_response(),
         }

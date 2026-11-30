@@ -10,8 +10,8 @@
 //!    read-only, and backed up as `/` in one snapshot tagged `rynas-pc` and `pc-<device>`.
 //! 4. Thaw, unmount, snapshots removed; the report goes to the NAS.
 //!
-//! Nothing is written to a frozen filesystem: no cache, no state, log lines kept in memory
-//! until the thaw.
+//! Nothing is written to a frozen filesystem: no repository cache when its filesystem is one
+//! of them, no state, log lines kept in memory until the thaw.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -53,6 +53,9 @@ pub const BUILTIN_EXCLUDES: &[&str] = &[
     "/root/.cache/*",
     ".rynas-snap",
 ];
+
+/// A folder holding one of these files is left out of the backup with all it holds.
+const EXCLUDE_IF_PRESENT: [&str; 2] = ["CACHEDIR.TAG", ".nobackup"];
 
 // ------------------------------------------------------------------ log kept while frozen
 
@@ -383,6 +386,13 @@ fn teardown(sources: &mut [Source]) {
 
 /// Globs for rustic: anchored ones moved below the stage.
 fn excludes(plan: &PcPlan) -> Vec<String> {
+    exclude_globs(plan, STAGE)
+}
+
+/// The agent's and the plan's excludes as rustic's globs (a leading `!` excludes), anchored
+/// ones below `root`: [`STAGE`] for the backup, `""` for the PC's own paths (what the backup
+/// skipped is not listed as changed while read).
+fn exclude_globs(plan: &PcPlan, root: &str) -> Vec<String> {
     let mut v: Vec<String> = BUILTIN_EXCLUDES.iter().map(|s| s.to_string()).collect();
     // swap files
     for l in std::fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1) {
@@ -396,7 +406,7 @@ fn excludes(plan: &PcPlan) -> Vec<String> {
         .map(|g| {
             let neg = g.starts_with('!');
             let body = g.trim_start_matches('!');
-            let anchored = if body.starts_with('/') { format!("{STAGE}{body}") } else { body.to_string() };
+            let anchored = if body.starts_with('/') { format!("{root}{body}") } else { body.to_string() };
             // rustic's globs exclude with a leading `!`
             if neg { anchored } else { format!("!{anchored}") }
         })
@@ -404,8 +414,10 @@ fn excludes(plan: &PcPlan) -> Vec<String> {
 }
 
 /// Files of hot-read filesystems changed since `since` (seconds), up to `max` names, at most
-/// `budget` of walking.
-fn changed_since(roots: &[String], skip: &[String], since: i64, max: usize, budget: Duration) -> (Vec<String>, u64) {
+/// `budget` of walking. Like the backup's own walk it neither lists nor enters what the backup
+/// skipped: the paths under `skip`, those `excluded` says (path, is a folder), and the folders
+/// holding one of [`EXCLUDE_IF_PRESENT`].
+fn changed_since(roots: &[String], skip: &[String], excluded: &dyn Fn(&Path, bool) -> bool, since: i64, max: usize, budget: Duration) -> (Vec<String>, u64) {
     use std::os::unix::fs::MetadataExt;
     let start = Instant::now();
     let mut names = Vec::new();
@@ -428,8 +440,13 @@ fn changed_since(roots: &[String], skip: &[String], since: i64, max: usize, budg
                 if skip.iter().any(|s| ps == s.as_str() || ps.starts_with(&format!("{s}/"))) {
                     continue;
                 }
+                if excluded(&p, m.is_dir()) {
+                    continue;
+                }
                 if m.is_dir() {
-                    stack.push(p);
+                    if !EXCLUDE_IF_PRESENT.iter().any(|f| p.join(f).exists()) {
+                        stack.push(p);
+                    }
                 } else if m.is_file() && m.ctime() >= since {
                     count += 1;
                     if names.len() < max {
@@ -531,12 +548,17 @@ fn send_report(client: &Client, run: PcRun, manifest: Option<Manifest>) {
         agent_version: env!("CARGO_PKG_VERSION").into(),
         root_btrfs: Some(crate::btrfs::root_is_btrfs()),
     };
-    for attempt in 0..5 {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 0..ATTEMPTS {
         match client.post_json::<_, serde_json::Value>("/api/v1/pcbackup/agent/report", &r) {
             Ok(_) => return,
             Err(e) => {
                 say(format!("report to the NAS: {e}"));
-                std::thread::sleep(Duration::from_secs(5 << attempt));
+                // a wait only before another attempt: after the last one the run ends at once
+                // (until it does the PC counts as busy, refuses Sleep and holds its inhibit lock)
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(Duration::from_secs(5 << attempt));
+                }
             }
         }
     }
@@ -613,6 +635,15 @@ fn run_inner(
             }
         }
     }
+    // the repository cache goes only when its own filesystem is frozen (a write there would
+    // wait for the thaw); with btrfs or LVM sources, refused freezes or the cache on another
+    // filesystem it stays, so the index and the parent's trees are not read from the NAS again
+    let no_cache = !frozen.is_empty() && {
+        use std::os::unix::fs::MetadataExt;
+        // the folder, or the nearest one above it when it is not there yet (stat writes nothing)
+        let cache_dev = Path::new(CACHE).ancestors().find_map(|p| std::fs::metadata(p).ok()).map(|m| m.dev());
+        cache_dev.is_none_or(|d| frozen.iter().any(|f| std::fs::metadata(&f.mount).map_or(true, |m| m.dev() == d)))
+    };
     let frozen = Arc::new(Mutex::new(frozen));
     let watchdog_done = Arc::new(AtomicBool::new(false));
     let watchdog = {
@@ -637,10 +668,9 @@ fn run_inner(
         })
     };
     set_phase(AgentPhase::Uploading);
-    let freeze_mode = plan.freeze == FreezeMode::Freeze;
     let backup = (|| -> Result<rustic_core::repofile::SnapshotFile, String> {
         let backends = crate::backend::NasBackend::new(client.clone(), &st.group).backends();
-        let opts = if freeze_mode {
+        let opts = if no_cache {
             RepositoryOptions::default().no_cache(true)
         } else {
             let _ = std::fs::create_dir_all(CACHE);
@@ -663,7 +693,7 @@ fn run_inner(
         let bopts = BackupOptions::default()
             .as_path(Some(PathBuf::from("/")))
             .excludes(Excludes::default().globs(excludes(plan)))
-            .ignore_filter_opts(LocalSourceFilterOptions::default().exclude_if_present(vec!["CACHEDIR.TAG".to_string(), ".nobackup".to_string()]));
+            .ignore_filter_opts(LocalSourceFilterOptions::default().exclude_if_present(EXCLUDE_IF_PRESENT.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
         repo.backup(&bopts, &source, snap).map_err(|e| e.to_string())
     })();
     watchdog_done.store(true, Ordering::SeqCst);
@@ -691,7 +721,11 @@ fn run_inner(
         .map(|s| s.mount.path.clone())
         .collect();
     let skip: Vec<String> = ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/cache", CACHE].iter().map(|s| s.to_string()).collect();
-    let (changed, changed_count) = changed_since(&hot, &skip, (started_ms / 1000) as i64, MAX_CHANGED, Duration::from_secs(300));
+    // the backup's own excludes on the live paths: caches, container storage and the plan's
+    // excludes were not read, so they are neither walked nor listed
+    let live = Excludes::default().globs(exclude_globs(plan, "")).as_override().ok();
+    let excluded = |p: &Path, is_dir: bool| live.as_ref().is_some_and(|o| o.matched(p, is_dir).is_ignore());
+    let (changed, changed_count) = changed_since(&hot, &skip, &excluded, (started_ms / 1000) as i64, MAX_CHANGED, Duration::from_secs(300));
     let summary = snap.summary.clone();
     Ok((
         PcRun {
@@ -721,7 +755,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exclude_globs() {
+    fn excludes_below_the_stage() {
         let p = PcPlan {
             excludes: vec!["/data/scratch".into(), "*.iso".into()],
             ..Default::default()
@@ -731,6 +765,35 @@ mod tests {
         assert!(g.contains(&format!("!{STAGE}/data/scratch")));
         assert!(g.contains(&"!*.iso".to_string()));
         assert!(g.contains(&"!.rynas-snap".to_string()));
+        // the same globs on the PC's own paths
+        let live = exclude_globs(&p, "");
+        assert!(live.contains(&"!/var/lib/docker/*".to_string()));
+        assert!(live.contains(&"!/data/scratch".to_string()));
+        assert!(live.contains(&"!*.iso".to_string()));
+    }
+
+    #[test]
+    fn changed_skips_what_the_backup_skipped() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().to_string_lossy().into_owned();
+        for f in ["keep/a.txt", "big.iso", "scratch/b.txt", "tagged/CACHEDIR.TAG", "tagged/c.txt", "deep/x/.nobackup", "deep/x/d.txt", "deep/e.txt"] {
+            let p = t.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        let plan = PcPlan {
+            excludes: vec![format!("{root}/scratch"), "*.iso".into()],
+            ..Default::default()
+        };
+        let live = Excludes::default().globs(exclude_globs(&plan, "")).as_override().unwrap();
+        let excluded = |p: &Path, is_dir: bool| live.matched(p, is_dir).is_ignore();
+        let (mut names, count) = changed_since(std::slice::from_ref(&root), &[], &excluded, 0, 100, Duration::from_secs(60));
+        names.sort();
+        assert_eq!(names, vec![format!("{root}/deep/e.txt"), format!("{root}/keep/a.txt")]);
+        assert_eq!(count, 2);
+        // without excludes every file counts but those under a marker
+        let (_, all) = changed_since(std::slice::from_ref(&root), &[], &|_: &Path, _: bool| false, 0, 100, Duration::from_secs(60));
+        assert_eq!(all, 4);
     }
 
     #[test]

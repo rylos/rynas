@@ -118,8 +118,13 @@ impl Ui {
                 ThemePref::Dark => true,
             };
             let _ = r.set_attribute("data-theme", if is_dark { "dark" } else { "light" });
-            // the inline boot style only covers the first paint
-            let _ = r.remove_attribute("style");
+            // the inline boot style only covers the first paint: drop just what index.html set,
+            // as the same attribute also holds the shell's `--dock-h`
+            if let Some(h) = r.dyn_ref::<web_sys::HtmlElement>() {
+                let st = h.style();
+                let _ = st.remove_property("background");
+                let _ = st.remove_property("color-scheme");
+            }
             storage_set("rynas.theme", if pref == ThemePref::Auto { "" } else { pref.code() });
             dark.set(is_dark);
         });

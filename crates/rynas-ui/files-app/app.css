@@ -134,6 +134,8 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .tab .tab-close svg { width: 12px; height: 12px; display: block; }
 .tab.drop { outline: 2px dashed var(--accent); outline-offset: -3px; }
 .tab-new { margin-bottom: 4px; }
+/* opens the sidebar laid over the panes: narrow widths only (the container query below) */
+.side-btn { display: none; margin-bottom: 4px; }
 .tabbar-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; height: 100%; }
 
 .xfer-btn {
@@ -822,7 +824,14 @@ dialog.xfer { max-width: min(96vw, 520px); }
 }
 
 @container sf (max-width: 760px) {
+  /* the panes take the whole width; the sidebar is laid over them from the tab bar's button
+     (sidebar.js sideOverlay): shared folders, phones on USB, connections, apps, backups */
   .sidebar { display: none; }
+  .side-btn { display: inline-grid; }
+  .app.side-open .sidebar {
+    display: block; position: absolute; z-index: 55; top: 0; bottom: 0; left: 0;
+    width: min(280px, calc(100% - 48px)); box-shadow: var(--shadow);
+  }
   .banners { left: 0; }
   .info { display: none; }
   /* the path on a line of its own, the tools below it: nothing cut off on a phone */

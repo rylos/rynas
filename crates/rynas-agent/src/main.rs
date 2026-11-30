@@ -399,11 +399,21 @@ fn set_server(args: &[String]) -> Result<(), String> {
     if !ep.tls && !flag(args, "--allow-http") {
         return Err("plain http sends the token unprotected: use https, or --allow-http on a trusted link".into());
     }
-    let mut st = State::load()?;
-    for note in trust::set_server(&mut st, &ep)? {
+    let mut checked = State::load()?;
+    for note in trust::set_server(&mut checked, &ep)? {
         eprintln!("{note}");
     }
-    st.save()?;
+    // only the address and the trust go onto the state as it is now: the checks above take
+    // seconds, while the service or its backup child may write a run's outcome, the plan or a
+    // handled command (the copy loaded before, saved whole, would undo them)
+    let st = State::update(|s| {
+        s.url = checked.url.clone();
+        s.cas = checked.cas.clone();
+        s.addresses = checked.addresses.clone();
+        s.nas_id = checked.nas_id.clone();
+        s.fingerprint = checked.fingerprint.clone();
+        s.trust_checked_ms = checked.trust_checked_ms;
+    })?;
     println!("NAS address: {}", st.url);
     // the service holds the old address in memory
     let restarted = ["/usr/bin/systemctl", "/bin/systemctl"]

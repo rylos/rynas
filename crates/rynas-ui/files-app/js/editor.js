@@ -218,7 +218,7 @@ class Editor {
     this.el = h(`<div class="editor" role="dialog" aria-label="${esc(this.name)}">
       <div class="ed-bar">
         <button type="button" class="ed-btn wide" data-act="save" title="${t("files.common.save")} (Ctrl+S)">${svg("save")}<span>${t("files.common.save")}</span></button>
-        ${sep}${btn("undo", "undo", t("files.common.cancel"), "Ctrl+Z")}${btn("redo", "redo", t("files.editor.redo"), "Ctrl+Y")}
+        ${sep}${btn("undo", "undo", t("files.editor.undo"), "Ctrl+Z")}${btn("redo", "redo", t("files.editor.redo"), "Ctrl+Y")}
         ${sep}${btn("cut", "cut", t("files.common.cut"), "Ctrl+X")}${btn("copy", "copy", t("files.common.copy"), "Ctrl+C")}
         ${sep}${btn("find", "search", t("files.editor.find"), "Ctrl+F")}${btn("prev", "up", t("files.editor.previous_match"), "Shift+F3")}${btn("next", "down", t("files.editor.next_match"), "F3")}${btn("line", "hash", t("files.editor.go_line"), "Ctrl+L")}
         ${sep}${btn("wrap", "wrap", t("files.editor.word_wrap"))}
@@ -496,7 +496,7 @@ class Editor {
     this.message("");
     const rows = [
       ["Ctrl+S", t("files.common.save")], ["Ctrl+Q, Esc", t("files.common.close")], ["Ctrl+F", t("files.editor.find")], ["F3, Shift+F3", t("files.editor.next_previous_match")],
-      ["Ctrl+L", t("files.editor.go_line")], ["Ctrl+Z", t("files.common.cancel")], ["Ctrl+Y", t("files.editor.redo")], ["Ctrl+C, Ctrl+X", t("files.editor.copy_cut_no_selection_line")],
+      ["Ctrl+L", t("files.editor.go_line")], ["Ctrl+Z", t("files.editor.undo")], ["Ctrl+Y", t("files.editor.redo")], ["Ctrl+C, Ctrl+X", t("files.editor.copy_cut_no_selection_line")],
       ["Ctrl+V", t("files.common.paste")], ["Ctrl+D", t("files.editor.duplicate_line")], ["Ctrl+K", t("files.editor.cut_line")], ["Alt+↑, Alt+↓", t("files.editor.move_line")],
       ["Tab, Shift+Tab", t("files.editor.indent_unindent")], ["Ctrl+A", t("files.common.select_all")],
     ];

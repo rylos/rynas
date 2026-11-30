@@ -46,25 +46,21 @@ fn disk_kind(d: &DiskSwap) -> &'static str {
     }
 }
 
-fn kv(label: &'static str, value: impl IntoView + 'static) -> AnyView {
-    view! { <div class="kv"><dt>{tr(label)}</dt><dd class="tnum">{value}</dd></div> }.into_any()
-}
-
 /// What runs now, and the swap on disk that comes after it.
 fn status_card(st: Remote<ZramState>) -> AnyView {
     let rows = move || {
         st.data.with(|s| {
             let s = s.as_ref()?;
             let state = view! {
-                {kv("mem.state", t(if s.running.is_some() { "mem.on" } else { "mem.off" }))}
+                {ui::kv_text("mem.state", t(if s.running.is_some() { "mem.on" } else { "mem.off" }).to_string(), "tnum")}
             }
             .into_any();
             let running = s.running.as_ref().map(|r| {
                 view! {
-                    {kv("mem.size", i18n::bytes(r.size))}
-                    {kv("mem.algorithm", r.algorithm.clone())}
-                    {kv("mem.data", i18n::bytes(r.data))}
-                    {kv("mem.ram_used", i18n::bytes(r.mem_used))}
+                    {ui::kv_text("mem.size", i18n::bytes(r.size), "tnum")}
+                    {ui::kv_text("mem.algorithm", r.algorithm.clone(), "tnum")}
+                    {ui::kv_text("mem.data", i18n::bytes(r.data), "tnum")}
+                    {ui::kv_text("mem.ram_used", i18n::bytes(r.mem_used), "tnum")}
                 }
             });
             Some(view! { {state}{running} })

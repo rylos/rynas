@@ -38,7 +38,9 @@ pub enum RemoveMethod {
     PowerOff,
     /// The medium is ejected (optical drives, other drives with removable media).
     Eject,
-    /// Nothing more: the card can be pulled (SD card in a built-in reader).
+    /// Nothing more: the card can be pulled (SD card in a built-in reader). Also a USB drive
+    /// whose USB device carries another disk that is not listed (a RAID member in the same
+    /// dock): only this disk is stopped, the port stays powered.
     #[default]
     Release,
 }

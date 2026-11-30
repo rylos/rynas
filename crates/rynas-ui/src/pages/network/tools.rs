@@ -134,20 +134,26 @@ fn restore_dialog(net: Net, r: NetRevision, close: Callback<()>) -> AnyView {
 
 pub fn rescue_panel(net: Net) -> AnyView {
     let busy = RwSignal::new(false);
-    let set_mdns = Callback::new(move |on: bool| {
+    // `shown` is the switch's own state: the checkbox flips on the click, and a refused save
+    // must put it back (the rescue data did not change, so nothing else rebuilds it)
+    let set_mdns = move |on: bool, shown: RwSignal<bool>| {
+        shown.set(on);
         busy.set(true);
         spawn_local(async move {
             let r = api::put::<_, rynas_api_types::network::RescueInfo>("/api/v1/network/rescue", &RescueSettings { mdns_service: on }).await;
-            busy.set(false);
+            let _ = busy.try_set(false);
             match r {
                 Ok(_) => {
                     saved_pending();
                     crate::config::changed();
                 }
-                Err(e) => crate::toast::toast(Tone::Err, e.text()),
+                Err(e) => {
+                    let _ = shown.try_set(!on);
+                    crate::toast::toast(Tone::Err, e.text());
+                }
             }
         });
-    });
+    };
     let body = move || {
         if let Some(v) = net.rescue.gate(6) {
             return v;
@@ -178,6 +184,7 @@ pub fn rescue_panel(net: Net) -> AnyView {
         // the reset button is a hardware module's feature: the section exists only where the
         // hardware has it
         let reset = r.reset_button.as_ref().and_then(crate::modules::reset_button);
+        let mdns = RwSignal::new(eff.mdns_service);
         view! {
             <div class="net-rescue">
                 <section class="net-rescue-sec">
@@ -189,7 +196,7 @@ pub fn rescue_panel(net: Net) -> AnyView {
                     </div>
                     <p class="muted small">{tr("net.mdns_text")}</p>
                     <fieldset class="fieldset" disabled=move || busy.get()>
-                        {switch("net.mdns_service", Some("net.mdns_service_help"), Signal::stored(eff.mdns_service), set_mdns)}
+                        {switch("net.mdns_service", Some("net.mdns_service_help"), mdns.into(), Callback::new(move |on| set_mdns(on, mdns)))}
                     </fieldset>
                 </section>
                 <section class="net-rescue-sec">

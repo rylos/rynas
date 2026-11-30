@@ -1403,6 +1403,7 @@ pub fn spawn_run(who: &str, job: &str) -> Res<String> {
             Ok(()) => {
                 cur.last_ok_ms = cur.last_end_ms;
                 cur.last_error = None;
+                cur.interrupted = false;
             }
             // a cancel is neither a success nor a failure (as for the task itself): the
             // last result stays as it was
@@ -1410,6 +1411,7 @@ pub fn spawn_run(who: &str, job: &str) -> Res<String> {
             Err(e) => {
                 let e = rynas_api_types::backup::redact_secrets(e, &sec.values());
                 cur.last_error = Some(e.chars().take(500).collect());
+                cur.interrupted = false;
             }
         }
         let _ = status::write(&s2.prot.state_dir, &j.name, &cur);
@@ -2856,6 +2858,7 @@ pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> Vec<String> {
         if st.last_end_ms.is_none_or(|t| t < run.started_ms) {
             st.last_end_ms = Some(rynas_tasks::now_ms());
             st.last_error = Some("interrupted: rynasd stopped during the run".into());
+            st.interrupted = true;
         }
         if let Err(e) = status::write(state_dir, job, &st) {
             log.push(format!("{job}: status not written: {e}"));
@@ -3077,6 +3080,7 @@ mod tests {
         assert!(after.run.is_none());
         assert_eq!(after.last_ok_ms, Some(1));
         assert!(after.last_error.unwrap().contains("interrupted"));
+        assert!(after.interrupted);
         // nothing left to do the second time
         let host = FakeHost { calls: Mutex::new(Vec::new()) };
         recover_with(&state, &host);

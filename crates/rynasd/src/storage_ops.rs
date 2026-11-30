@@ -1259,6 +1259,30 @@ async fn heavy_on(mnt: Option<&str>, what: &str) -> Option<crate::fslock::HeavyG
     }
 }
 
+/// The md arrays under a filesystem's devices (kernel names), walked down the block graph
+/// as `plan::plan_scrub` does when it starts their check: the array of a plain volume, every
+/// tier below the logical volume of a flexible RAID.
+fn arrays_under(inv: &Inventory, fs: &BtrfsFilesystem) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for dev in &fs.devices {
+        let Some(d) = inv.graph.find(&dev.path) else { continue };
+        let mut stack = vec![d.kname.clone()];
+        while let Some(k) = stack.pop() {
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            if inv.arrays.iter().any(|a| a.name == k) {
+                out.push(k.clone());
+            }
+            if let Some(x) = inv.graph.get(&k) {
+                stack.extend(x.parents.iter().cloned());
+            }
+        }
+    }
+    out
+}
+
 async fn volume_scrub(
     State(st): State<StoState>,
     h: HeaderMap,
@@ -1278,7 +1302,13 @@ async fn volume_scrub(
         if let Some(id) = &running {
             let _ = s.ops.tasks.cancel(id);
         }
-        let arrays: Vec<String> = v.md.iter().map(|a| a.name.clone()).collect();
+        // every array the scrub may have started a check on: the tiers of a flexible RAID too
+        let mut arrays = arrays_under(&inv, fs);
+        if let Some(a) = &v.md
+            && !arrays.contains(&a.name)
+        {
+            arrays.push(a.name.clone());
+        }
         let held = s.reserve(vec![format!("scrub-stop:{name}")])?;
         let id = spawn(&s, "storage.scrub-stop", &user, held, move |m| async move {
             let mut o = RunOpts::new(Duration::from_secs(60));
@@ -1524,15 +1554,40 @@ struct VolumeHdds {
     blockers: Option<StandbyBlockers>,
 }
 
-/// [`VolumeHdds`] of a mounted volume (blocking: lsblk, docker inspect, sysfs). Nothing when
-/// it is not mounted; no blockers in a dry run (they read the machine).
+/// The rotational disks under the filesystem mounted at `mountpoint`, kernel names: the walk
+/// of `Storage::mount_hdds` on the inventory's block graph and mount table, which were read
+/// together, instead of a new lsblk for every mount asked (a settings view asks several).
+fn mount_hdds_in(inv: &Inventory, mountpoint: &str) -> Vec<String> {
+    let Some(m) = inv.mounts.iter().rev().find(|m| m.mountpoint == mountpoint) else {
+        return Vec::new();
+    };
+    let g = &inv.graph;
+    let Some(src) = g.find(&m.source) else {
+        return Vec::new();
+    };
+    let mut devs = vec![src.kname.clone()];
+    if src.fstype.as_deref() == Some("btrfs")
+        && let Some(u) = &src.uuid
+    {
+        devs.extend(g.with_fs_uuid(u).into_iter().map(|d| d.kname.clone()));
+    }
+    let mut out: Vec<String> = devs
+        .iter()
+        .flat_map(|d| g.disks_under(d))
+        .filter(|k| g.get(k).is_some_and(|d| d.rotational))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// [`VolumeHdds`] of a mounted volume (blocking: docker inspect, sysfs). Nothing when it is
+/// not mounted; no blockers in a dry run (they read the machine).
 fn volume_hdds(s: &StorageOps, inv: &Inventory, v: &VolumeRef) -> VolumeHdds {
     let Some(mnt) = v.mounted().and_then(|f| f.mountpoint.clone()) else {
         return VolumeHdds { hdds: Vec::new(), blockers: None };
     };
-    let hdds: Vec<(String, String)> = s
-        .storage
-        .mount_hdds(&mnt)
+    let hdds: Vec<(String, String)> = mount_hdds_in(inv, &mnt)
         .into_iter()
         .map(|k| {
             let serial = inv.disks.iter().find(|d| d.name == k).map(|d| d.serial.clone()).unwrap_or_default();
@@ -1689,21 +1744,20 @@ fn set_standby<'a>(doc: &mut StorageTuning, serials: impl IntoIterator<Item = &'
 
 /// What keeps the volume holding the hard disk `d` awake (`None`: no hard disk of a mounted
 /// volume, or a dry run). Blocking.
-fn disk_blockers(s: &StorageOps, d: &DiskSummary) -> Option<StandbyBlockers> {
+fn disk_blockers(s: &StorageOps, inv: &Inventory, d: &DiskSummary) -> Option<StandbyBlockers> {
     if s.dry || d.kind != DiskKind::Hdd {
         return None;
     }
     crate::places::host_places()
         .into_iter()
         .map(|(label, path)| if label == rynas_api_types::storage::SYSTEM_VOLUME { "/".to_string() } else { path })
-        .find(|m| s.storage.mount_hdds(m).contains(&d.name))
+        .find(|m| mount_hdds_in(inv, m).contains(&d.name))
         .map(|m| crate::disk_standby::blockers(&s.ops, &m))
 }
 
 /// The hard disk `d` holds the running system (it is under the filesystem mounted at `/`).
-/// Blocking: lsblk and mountinfo.
-fn disk_on_system(s: &StorageOps, d: &DiskSummary) -> bool {
-    d.kind == DiskKind::Hdd && s.storage.mount_hdds("/").contains(&d.name)
+fn disk_on_system(inv: &Inventory, d: &DiskSummary) -> bool {
+    d.kind == DiskKind::Hdd && mount_hdds_in(inv, "/").contains(&d.name)
 }
 
 fn disk_settings_state(
@@ -1746,14 +1800,17 @@ fn disk_settings_state(
     })
 }
 
-async fn disk_of(s: &StorageOps, name: &str) -> Res<DiskSummary> {
+/// The disk `name` and the inventory it was found in.
+async fn disk_of(s: &StorageOps, name: &str) -> Res<(Arc<Inventory>, DiskSummary)> {
     check_disk_name(name)?;
     let inv = s.inventory(false).await?;
-    inv.disks
+    let d = inv
+        .disks
         .iter()
         .find(|d| d.name == name)
         .cloned()
-        .ok_or_else(|| Error::not_found(format!("disk {name}")))
+        .ok_or_else(|| Error::not_found(format!("disk {name}")))?;
+    Ok((inv, d))
 }
 
 async fn disk_settings_get(
@@ -1762,11 +1819,11 @@ async fn disk_settings_get(
     UrlPath(name): UrlPath<String>,
 ) -> Res<Json<DiskSettingsState>> {
     let (s, user) = (sto(&st)?, user(&h)?);
-    let d = disk_of(&s, &name).await?;
+    let (inv, d) = disk_of(&s, &name).await?;
     let c = s.config().clone();
     tokio::task::spawn_blocking(move || {
-        let b = disk_blockers(&s, &d);
-        disk_settings_state(&c, &user, &d, b, disk_on_system(&s, &d))
+        let b = disk_blockers(&s, &inv, &d);
+        disk_settings_state(&c, &user, &d, b, disk_on_system(&inv, &d))
     })
     .await
     .map_err(Error::internal)?
@@ -1782,7 +1839,7 @@ async fn disk_settings_put(
 ) -> Res<Json<DiskSettingsState>> {
     let (s, user) = (sto(&st)?, user(&h)?);
     let req = json_body(body)?;
-    let d = disk_of(&s, &name).await?;
+    let (inv, d) = disk_of(&s, &name).await?;
     if !valid_serial(&d.serial) {
         return Err(bad(
             error_codes::INVALID_VALUE,
@@ -1815,8 +1872,8 @@ async fn disk_settings_put(
         }
         let value = serde_json::to_value(doc).map_err(Error::internal)?;
         c.stage(&user, TUNING_KEY, Some(value))?;
-        let b = disk_blockers(&s, &d);
-        disk_settings_state(&c, &user, &d, b, disk_on_system(&s, &d)).map_err(Error::internal)
+        let b = disk_blockers(&s, &inv, &d);
+        disk_settings_state(&c, &user, &d, b, disk_on_system(&inv, &d)).map_err(Error::internal)
     })
     .await
     .map_err(Error::internal)?
@@ -2159,5 +2216,61 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(erased_disks(&i, &p), ["sda", "sdd"]);
+    }
+
+    /// A scrub's Stop finds the arrays the way the scrub's check found them: through the
+    /// block graph, so the tiers of a flexible RAID (named `<label>_t<n>`) are included.
+    #[test]
+    fn the_arrays_under_a_flexible_raid_volume() {
+        use rynas_api_types::storage::BtrfsDevice;
+        use rynas_storage::lsblk::BlockDev;
+        let mut i = Inventory::default();
+        let mut dev = |kname: &str, name: &str, kind: &str, parents: &[&str]| {
+            i.graph.devs.insert(
+                kname.to_string(),
+                BlockDev {
+                    kname: kname.into(),
+                    name: name.into(),
+                    path: format!("/dev/{}", if kind == "lvm" { format!("mapper/{name}") } else { kname.to_string() }),
+                    kind: kind.into(),
+                    parents: parents.iter().map(|p| p.to_string()).collect(),
+                    ..Default::default()
+                },
+            );
+        };
+        for d in ["sda", "sdb", "sdc"] {
+            dev(d, d, "disk", &[]);
+        }
+        dev("sda1", "sda1", "part", &["sda"]);
+        dev("sdb1", "sdb1", "part", &["sdb"]);
+        dev("sdb2", "sdb2", "part", &["sdb"]);
+        dev("sdc1", "sdc1", "part", &["sdc"]);
+        dev("md126", "md126", "raid1", &["sda1", "sdb1"]);
+        dev("md127", "md127", "raid1", &["sdb2", "sdc1"]);
+        dev("dm-0", "rynas_vol1-data", "lvm", &["md126", "md127"]);
+        for (n, t) in [("md126", "vol1_t0"), ("md127", "vol1_t1")] {
+            i.arrays.push(MdArray { name: n.into(), md_name: Some(format!("nas:{t}")), ..Default::default() });
+        }
+        // another volume's array is not under this filesystem
+        i.arrays.push(MdArray { name: "md2".into(), md_name: Some("nas:vol2".into()), ..Default::default() });
+        let fs = BtrfsFilesystem {
+            devices: vec![BtrfsDevice { path: "/dev/mapper/rynas_vol1-data".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut got = arrays_under(&i, &fs);
+        got.sort();
+        assert_eq!(got, ["md126", "md127"]);
+        // its hard disks, from the same graph (sdc is a solid-state disk)
+        for d in ["sda", "sdb"] {
+            i.graph.devs.get_mut(d).unwrap().rotational = true;
+        }
+        i.mounts.push(rynas_storage::mounts::Mount {
+            mountpoint: "/vol1".into(),
+            source: "/dev/mapper/rynas_vol1-data".into(),
+            fstype: "btrfs".into(),
+            ..Default::default()
+        });
+        assert_eq!(mount_hdds_in(&i, "/vol1"), ["sda", "sdb"]);
+        assert!(mount_hdds_in(&i, "/vol2").is_empty());
     }
 }

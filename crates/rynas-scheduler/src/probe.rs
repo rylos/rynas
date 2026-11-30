@@ -89,6 +89,23 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Limit of [`SystemdProbe::current_run`] on the host.
 const CURRENT_RUN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// When the timer `unit` last elapsed (its `LastTriggerUSec`, ms since the epoch), from
+/// `systemctl list-timers` (microseconds; `systemctl show --timestamp=unix` gives seconds);
+/// `None` when unknown (never elapsed, not loaded, systemd did not answer). The scheduling
+/// gate asks it before a timer's start, so it is short like [`SystemdProbe::current_run`].
+pub fn timer_last_trigger_ms(unit: &str) -> Option<u64> {
+    let o = Cmd::new("systemctl")
+        .args(["list-timers", "--all", "--output=json", "--no-pager", "--", unit])
+        .env_clear()
+        .timeout(CURRENT_RUN_TIMEOUT)
+        .output_blocking()
+        .ok()?;
+    if !o.success() {
+        return None;
+    }
+    parse_timers(&o.stdout).ok()?.into_iter().find(|t| t.unit == unit)?.last_ms
+}
+
 /// The real systemd.
 pub struct HostProbe;
 

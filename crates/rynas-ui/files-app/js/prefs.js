@@ -1,6 +1,8 @@
 // Preferences: kept on the NAS per user (so they follow from one computer
-// to another), with a local copy for a fast first paint. The theme is the
-// rynas shell's (light/dark from <html data-theme>), not a preference here.
+// to another), with a local copy for a fast first paint, one per user of
+// this browser (a shared computer: nobody starts with another's tabs and
+// favourites, nor saves them as their own). The theme is the rynas shell's
+// (light/dark from <html data-theme>), not a preference here.
 
 import { api } from "./api.js";
 import { host } from "./host.js";
@@ -50,9 +52,35 @@ export const DEFAULTS = {
   volumeOrder: [], // the sidebar's groups in the order chosen by dragging
 };
 
+// the local copy is `${LOCAL}:<user>`; the plain key is the copy of older versions, one for
+// everybody, whose owner is not known
 const LOCAL = "rynas.files.prefs";
 export const prefs = structuredClone(DEFAULTS);
 const listeners = new Set();
+// the user the preferences in memory belong to ("" while not known)
+let owner = "";
+
+/** The user the shell signed in last (`rynas.user`, written at each sign-in), or "". */
+export function shellUser() {
+  try {
+    return localStorage.getItem("rynas.user") || "";
+  } catch {
+    return "";
+  }
+}
+
+/** The user the preferences in memory (and the page built from them) belong to, or "". */
+export const prefsUser = () => owner;
+
+/** The browser storage key of `name` for the preferences' user, or null while none is known. */
+export const userKey = (name) => (owner ? `${name}:${owner}` : null);
+
+function keepLocal() {
+  const key = userKey(LOCAL);
+  try {
+    if (key) localStorage.setItem(key, JSON.stringify(prefs));
+  } catch {}
+}
 
 /** fn(keys): the keys that changed, or null when everything may have. */
 export function onChange(fn) {
@@ -65,29 +93,39 @@ function merge(saved) {
   }
 }
 
-export function loadLocal() {
+/** The local copy of `user` (the shell's last one by default): the first paint, before the NAS answers. */
+export function loadLocal(user = shellUser()) {
+  owner = user;
   try {
-    merge(JSON.parse(localStorage.getItem(LOCAL) || "{}"));
+    // the one copy for everybody of older versions: whose it is cannot be told
+    localStorage.removeItem(LOCAL);
+    const key = userKey(LOCAL);
+    if (key) merge(JSON.parse(localStorage.getItem(key) || "{}"));
   } catch {}
   apply();
 }
 
 /**
- * The preferences kept on the NAS: `remote` when they came already (the
- * init route), else asked for. Listeners hear about it when they differ
- * from the local copy the page started with.
+ * The preferences kept on the NAS for `user` (the session's, from the init
+ * route): `remote` when they came already, else asked for. A user other than
+ * the local copy's starts from the defaults (none of that copy is theirs,
+ * not even when the NAS has nothing for them yet). Listeners hear about it
+ * when they differ from what the page started with.
  */
-export async function loadRemote(remote) {
+export async function loadRemote(remote, user = "") {
   const before = JSON.stringify(prefs);
+  if (user && user !== owner) {
+    for (const k of Object.keys(prefs)) delete prefs[k];
+    Object.assign(prefs, structuredClone(DEFAULTS));
+    owner = user;
+  }
   try {
     if (remote === undefined) remote = await api.prefs();
     if (remote && Object.keys(remote).length) merge(remote);
   } catch {}
   apply();
   if (JSON.stringify(prefs) !== before) {
-    try {
-      localStorage.setItem(LOCAL, JSON.stringify(prefs));
-    } catch {}
+    keepLocal();
     listeners.forEach((fn) => fn(null));
   }
 }
@@ -95,8 +133,30 @@ export async function loadRemote(remote) {
 let timer = 0;
 // a change not sent to the NAS yet
 let pending = false;
+// pushes held while the page makes sure who signed in again (holdPushes): the preferences in
+// memory may be the previous user's, and must never reach the NAS under someone else's session
+let held = false;
+
+/** Holds the pushes to the NAS (`on`), or lets them go again, with what changed meanwhile. */
+export function holdPushes(on) {
+  held = on;
+  if (!on && pending) {
+    clearTimeout(timer);
+    timer = setTimeout(push, 700);
+  }
+}
+
+/** The page is going away for another user: what was not sent is dropped, and nothing more goes. */
+export function dropPushes() {
+  held = true;
+  pending = false;
+  clearTimeout(timer);
+}
+
 /** Sends the preferences now; `leaving`: the page is going away, the request must outlive it. */
 function push(leaving = false) {
+  // kept pending: sent when the hold ends (holdPushes)
+  if (held) return;
   clearTimeout(timer);
   pending = false;
   // a keepalive body over the browser's limit is refused: sent the usual way then
@@ -120,9 +180,7 @@ export function save(patch) {
     prefs[k] = v;
   }
   apply();
-  try {
-    localStorage.setItem(LOCAL, JSON.stringify(prefs));
-  } catch {}
+  keepLocal();
   clearTimeout(timer);
   pending = true;
   timer = setTimeout(push, 700);

@@ -47,8 +47,10 @@ Unraid and openmediavault have no weekly level grid (cron fields or start/stop t
   `index` if a locale needs Sunday). `index(row, hour)` maps a display cell to the stored one;
   `rotate_for_display` / `rotate_to_storage` convert whole strings.
 - The first level is the default: unreadable values show as that level (with a note) and it is
-  left out of the summary ("Mon–Fri 17–24 Reduced; Sat–Sun 00–24 Off", "All week: Normal").
-  Runs stop at midnight.
+  left out of the summary ("Mon–Fri 17:00–24:00 Reduced; Sat–Sun all day Off", "All week:
+  Normal"). Runs stop at midnight. The summary and the cell and heading labels write times in
+  the interface's time format (`i18n::hm`: "5:00 PM" with the 12-hour setting); the column
+  headings stay the compact two-digit hour.
 
 ## 3. API
 

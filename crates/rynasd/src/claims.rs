@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rynas_api_types::TaskStatus as UpidStatus;
+use rynas_api_types::power::{PowerWarning, PowerWarningCode};
 use rynas_api_types::scheduler::{Blocker, Resource, ScheduledTask, SmartTestKind, TaskAction};
 use rynas_scheduler::queue::{Claim, EVERY, Gives, Holder, priority};
 use rynas_storage::mounts::{Mount, parse_mountinfo};
@@ -338,8 +339,9 @@ pub enum Source {
     FsLock,
     /// A rynas task.
     Task { upid: String, running: bool, heavy: bool },
-    /// An md operation in `/proc/mdstat` (its text).
-    Raid { text: String },
+    /// An md operation in `/proc/mdstat`: its text, the array, the operation (`resync`,
+    /// `recovery`, `reshape`, `check`) and its progress as written (`3.0%`, empty when queued).
+    Raid { text: String, array: String, op: String, progress: String },
     /// A task unit running without a lease.
     Unit { unit: String },
     /// A SMART long test running in its drive after its unit ended.
@@ -514,7 +516,8 @@ pub(crate) fn table_in(
             priority: priority::DISK_TEST,
             gives: Gives::Throttles,
         });
-        sources.push(Source::Raid { text: format!("{}: RAID {op}", a.name) });
+        let (what, progress) = op.split_once(' ').unwrap_or((op.as_str(), ""));
+        sources.push(Source::Raid { text: format!("{}: RAID {op}", a.name), array: a.name.clone(), op: what.to_string(), progress: progress.to_string() });
     }
     // a start that waits in its gate (the queue, the maintenance window) runs nothing and
     // holds nothing: never "busy" (a scheduled shutdown does not wait for it)
@@ -565,7 +568,7 @@ pub fn busy_except(t: &Table, own_task: &str, own_kinds: &[&str]) -> Option<Stri
         }
         let claims = h.claims.iter().any(|c| !matches!(c, Claim::Busy));
         match s {
-            Source::Raid { text } => return Some(format!("RAID: {text}")),
+            Source::Raid { text, .. } => return Some(format!("RAID: {text}")),
             Source::Lease { .. } if claims => {
                 return Some(format!("scheduled task {} is running", h.task.as_deref().unwrap_or_default()));
             }
@@ -581,29 +584,42 @@ pub fn busy_except(t: &Table, own_task: &str, own_kinds: &[&str]) -> Option<Stri
 
 /// What keeps a scheduled shutdown waiting: `storage` (md operations, scrubs) and `tasks`
 /// (any other work of rynas and running task units, deduplication left out: it stops and
-/// saves its work). `me`: the shutdown's own rynas task, `unit`: its own unit.
-pub fn power_busy(t: &Table, storage: bool, tasks: bool, me: &str, unit: &str) -> Vec<String> {
+/// saves its work). `me`: the shutdown's own rynas task, `unit`: its own unit. Each with a
+/// code and its values for the interface (the warnings of a restart or shut down now), and
+/// its English `text`.
+pub fn power_busy(t: &Table, storage: bool, tasks: bool, me: &str, unit: &str) -> Vec<PowerWarning> {
     let mut busy = Vec::new();
     for (h, s) in t.holders.iter().zip(&t.sources) {
         match s {
-            Source::Raid { text } if storage => busy.push(text.clone()),
+            Source::Raid { text, array, op, progress } if storage => busy.push(PowerWarning {
+                code: PowerWarningCode::RaidBusy,
+                subject: Some(array.clone()),
+                op: Some(op.clone()),
+                pct: progress.strip_suffix('%').and_then(|p| p.parse().ok()),
+                n: None,
+                text: text.clone(),
+            }),
             Source::Task { upid, running: true, .. } => {
                 let kind = h.kind.as_deref().unwrap_or_default();
                 if storage && kind.contains("scrub") {
-                    busy.push(format!("{kind} running ({upid})"));
+                    busy.push(busy_warning(PowerWarningCode::ScrubRunning, kind, format!("{kind} running ({upid})")));
                 } else if tasks && upid != me && !kind.contains("scrub") {
-                    busy.push(format!("rynas task {kind} running"));
+                    busy.push(busy_warning(PowerWarningCode::TaskRunning, kind, format!("rynas task {kind} running")));
                 }
             }
             Source::Lease { unit: u } | Source::Unit { unit: u }
                 if tasks && u != unit && !crate::dedup::gives_way(u) && h.gives != Gives::Dedup =>
             {
-                busy.push(format!("scheduler task {u} running"));
+                busy.push(busy_warning(PowerWarningCode::SchedulerTaskRunning, u, format!("scheduler task {u} running")));
             }
             _ => {}
         }
     }
     busy
+}
+
+fn busy_warning(code: PowerWarningCode, subject: &str, text: String) -> PowerWarning {
+    PowerWarning { code, subject: Some(subject.to_string()), op: None, pct: None, n: None, text }
 }
 
 #[cfg(test)]
@@ -664,8 +680,12 @@ md127 : active raid5 nvme0n1p2[0] nvme1n1p2[1] sdc[2](F)\n      2000 blocks [3/2
         let mdstat = "md2 : active raid1 sdb3[1] sda3[0]\n      [==>..]  resync = 3.0% (1/8)\n";
         let t = table_in(None, &tasks, mdstat, &["rynas-task-x.service".into(), "rynas-task-dedup-vol1.service".into()], "", Path::new("/nonexistent"));
         assert_eq!(docker_busy(&t).as_deref(), Some("RAID: md2: RAID resync 3.0%"));
-        assert_eq!(power_busy(&t, true, false, "", ""), ["md2: RAID resync 3.0%"]);
-        assert_eq!(power_busy(&t, false, true, "", "rynas-task-p.service"), ["scheduler task rynas-task-x.service running"]);
+        let raid = power_busy(&t, true, false, "", "");
+        assert_eq!(raid.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["md2: RAID resync 3.0%"]);
+        assert_eq!((raid[0].code, raid[0].subject.as_deref(), raid[0].op.as_deref(), raid[0].pct), (PowerWarningCode::RaidBusy, Some("md2"), Some("resync"), Some(3.0)));
+        let units = power_busy(&t, false, true, "", "rynas-task-p.service");
+        assert_eq!(units.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["scheduler task rynas-task-x.service running"]);
+        assert_eq!((units[0].code, units[0].subject.as_deref()), (PowerWarningCode::SchedulerTaskRunning, Some("rynas-task-x.service")));
         let quiet = table_in(None, &tasks, "", &[], "", Path::new("/nonexistent"));
         assert_eq!(docker_busy(&quiet), None);
         assert!(power_busy(&quiet, true, true, "", "").is_empty());

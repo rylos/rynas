@@ -78,12 +78,16 @@ impl ReadBackend for NasBackend {
 
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         if tpe == FileType::Config {
-            // the config exists or not: a HEAD
-            let r = self
-                .client
-                .request("HEAD", &format!("{}/config", self.prefix), &[], &[])
-                .map_err(|e| err(e.to_string()))?;
-            return Ok(if r.ok() { vec![(Id::default(), 0)] } else { Vec::new() });
+            // the config exists or not: a HEAD. Only a 404 means "not there": a refused token
+            // (401/403) or a NAS that is restarting (502/503) is said as it is, not as a
+            // repository that was never initialized
+            let path = format!("{}/config", self.prefix);
+            let r = self.client.request("HEAD", &path, &[], &[]).map_err(|e| err(format!("{path}: {e}")))?;
+            return match r.status {
+                _ if r.ok() => Ok(vec![(Id::default(), 0)]),
+                404 => Ok(Vec::new()),
+                _ => Err(err(format!("{path}: {}", r.error_text()))),
+            };
         }
         let path = format!("{}/{}/", self.prefix, tpe.dirname());
         let r = self

@@ -20,10 +20,15 @@
 //!   descriptor really is (`/proc/self/fd`): a folder swapped for a link between the
 //!   resolution and the read (a race of the user's) is refused, not followed.
 //!
-//! What external programs open (ffmpeg, 7z, unrar, tar) they open themselves, without the
-//! administrator's capability (exec drops it): the worst a race gets them is what the user
-//! may read anyway. Extraction tools also run under Landlock where the kernel has it
-//! (`rynas-files-worker`), allowed to write below their own folder only.
+//! External programs (ffmpeg, 7z, unrar, tar) keep an administrator's reading power, which
+//! is ambient ([`crate::caps::keep`]): they get the file as a descriptor opened and checked
+//! here ([`child_input`], `/proc/self/fd/3`, or tar's stdin), never a path they would open
+//! after the checks, so a link swapped in meanwhile is never followed. Two kinds keep their
+//! path ([`crate::archive::Input`]): a volume of an archive split over several files (the tool
+//! finds the other volumes by name beside it) and a compressed file of no archive format
+//! (7z names what it unpacks after it). Extraction tools also
+//! run under Landlock where the kernel has it (`rynas-files-worker`), allowed to write below
+//! their own folder only.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -731,19 +736,36 @@ pub fn child_input(cmd: &mut std::process::Command, file: &File) -> PathBuf {
     let fd = file.as_raw_fd();
     // SAFETY: only system calls between fork and exec
     unsafe {
-        cmd.pre_exec(move || {
-            if fd == 3 {
-                // dup2 onto itself keeps close-on-exec: clear it
-                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            } else if libc::dup2(fd, 3) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        cmd.pre_exec(move || as_fd3(fd));
     }
     PathBuf::from("/proc/self/fd/3")
+}
+
+/// [`child_input`] for a command built in one place and started in another: the command
+/// keeps the file open until it is dropped.
+pub fn give_input(cmd: &mut std::process::Command, file: File) -> PathBuf {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only system calls between fork and exec
+    unsafe {
+        cmd.pre_exec(move || as_fd3(file.as_raw_fd()));
+    }
+    PathBuf::from("/proc/self/fd/3")
+}
+
+/// Between fork and exec: `fd` becomes descriptor 3, left open across exec.
+fn as_fd3(fd: RawFd) -> io::Result<()> {
+    // SAFETY: plain system calls on descriptors of this process
+    unsafe {
+        if fd == 3 {
+            // dup2 onto itself keeps close-on-exec: clear it
+            if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else if libc::dup2(fd, 3) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// A folder's entries: the folder opened with `O_NOFOLLOW` and checked, then read through

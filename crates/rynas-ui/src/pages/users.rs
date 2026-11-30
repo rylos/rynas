@@ -9,7 +9,7 @@ use wasm_bindgen::JsCast;
 use rynas_api_types::{AdoptRequest, GroupRequest, GroupView, HOME_SYSTEM, IdKind, StagedChanges, HomesState, LocalGroup, LocalUser, PasswordRequest, PendingOp, ShellAccess, UserBadge, UserStatus, UserView};
 
 use crate::api::{self, ApiErr};
-use crate::form::{self, In, lens, lens_bool, save_bar, search_box, select_field, switch, tabs, text_field};
+use crate::form::{self, In, lens, lens_bool, save_bar, search_box, select_field, switch, switch_lockable, tabs, text_field};
 use crate::i18n::{t, tf, tr};
 use crate::icons::{self, Icon};
 use crate::toast::{saved_applied, saved_pending, toast};
@@ -33,6 +33,35 @@ fn valid_email(e: &str) -> bool {
 fn valid_date(d: &str) -> bool {
     let b = d.as_bytes();
     d.is_empty() || (b.len() == 10 && b[4] == b'-' && b[7] == b'-' && d.chars().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()))
+}
+
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date, as the shadow file counts an expiry; None
+/// when it is not one.
+fn date_days(d: &str) -> Option<i64> {
+    if d.len() != 10 || !valid_date(d) {
+        return None;
+    }
+    let (y, m, day) = (d[0..4].parse::<i64>().ok()?, d[5..7].parse::<i64>().ok()?, d[8..10].parse::<i64>().ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // days from the civil date (proleptic Gregorian calendar)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
+}
+
+/// The expiry `d` would end your own account by now (`now_ms`): the account stops working on
+/// its expiry day, so the server refuses today or earlier (`self_lockout`, UTC days as it counts).
+fn expires_too_soon(d: &str, now_ms: f64) -> bool {
+    date_days(d).is_some_and(|x| x <= (now_ms / 86_400_000.0).floor() as i64)
+}
+
+/// `name` is the signed-in user.
+fn is_me(name: &str) -> bool {
+    crate::auth::auth().session.with_untracked(|s| s.as_ref().is_some_and(|s| s.user.username == name))
 }
 
 /// Error text of a field: the client rule when broken (after a save attempt or once the
@@ -211,6 +240,10 @@ fn user_row(v: UserView, edit: RwSignal<Option<UserEdit>>, del: RwSignal<Option<
     let (tone, key) = user_status(&v.status);
     let name = u.name.clone();
     let deleting = v.status.pending == Some(PendingOp::Delete);
+    // the server refuses deleting your own account
+    let own = is_me(&u.name);
+    let no_delete = deleting || own;
+    let del_title = if own { t("users.own_account_help") } else { t("delete") };
     let can_password = v.status.on_system && !deleting;
     let more = u.groups.len().saturating_sub(3);
     let groups: Vec<String> = u.groups.iter().take(3).cloned().collect();
@@ -255,7 +288,7 @@ fn user_row(v: UserView, edit: RwSignal<Option<UserEdit>>, del: RwSignal<Option<
             <button class="icon-btn sm" title=tr("users.set_password") aria-label=pw_label disabled=!can_password on:click=move |_| open3(true)>
                 <Icon icon=icons::KEY size=16 />
             </button>
-            <button class="icon-btn sm danger" title=tr("delete") aria-label=del_label disabled=deleting on:click=move |_| del.set(Some(name.clone()))>
+            <button class="icon-btn sm danger" title=del_title aria-label=del_label disabled=no_delete on:click=move |_| del.set(Some(name.clone()))>
                 <Icon icon=icons::TRASH_2 size=16 />
             </button>
         }
@@ -374,6 +407,15 @@ fn user_editor(e: UserEdit, all_groups: Vec<String>, homes: Option<HomesState>, 
     let full_err = field_err(show, server, "full_name", full, |s| !s.contains([':', ',']), "v.full_name");
     let email_err = field_err(show, server, "email", email, valid_email, "v.email");
     let exp_err = field_err(show, server, "expires", expires, valid_date, "v.date");
+    // your own account: nothing that would lock you out of rynas (the server refuses it with
+    // `self_lockout`): not disabled, no expiry today or earlier, admin not taken away here
+    let own = !is_new && is_me(&e.user.name);
+    let exp_err = if own {
+        Signal::derive(move || exp_err.get().or_else(|| expires.with(|d| expires_too_soon(d, js_sys::Date::now())).then(|| t("err.self_lockout").to_string())))
+    } else {
+        exp_err
+    };
+    let lock_admin = own && e.user.admin;
     let none = Signal::derive(|| None::<String>);
 
     // where the home is or goes: a volume or the system disk
@@ -541,10 +583,10 @@ fn user_editor(e: UserEdit, all_groups: Vec<String>, homes: Option<HomesState>, 
             })}
             {place_field}
             <h3 class="form-section">{tr("users.sec_access")}</h3>
-            {switch("users.admin", Some("users.admin_help"), admin, set_admin)}
+            {switch_lockable("users.admin", Some(if lock_admin { "users.own_account_help" } else { "users.admin_help" }), admin, set_admin, lock_admin)}
             {switch("users.smb", Some("users.smb_help"), smb, set_smb)}
             {select_field("users.shell", Some("users.shell_help"), SHELL_OPTS, shell, set_shell)}
-            {switch("users.disabled", Some("users.disabled_help"), disabled, set_disabled)}
+            {switch_lockable("users.disabled", Some(if own { "users.own_account_help" } else { "users.disabled_help" }), disabled, set_disabled, own)}
             {text_field("users.expires", expires, set_expires, exp_err, In { kind: "date", help: Some("users.expires_help"), ..In::default() })}
             <button type="submit" hidden=true></button>
         </form>
@@ -954,5 +996,20 @@ mod tests {
         assert!(!valid_email("a b@example.com"));
         assert!(valid_date("2027-01-31"));
         assert!(!valid_date("31/01/2027"));
+    }
+
+    #[test]
+    fn own_expiry_today_or_earlier_is_refused() {
+        assert_eq!(date_days("1970-01-01"), Some(0));
+        assert_eq!(date_days("2000-03-01"), Some(11_017));
+        assert_eq!(date_days("2026-11-30"), Some(20_787));
+        assert_eq!(date_days(""), None);
+        assert_eq!(date_days("2026-13-01"), None);
+        // 2026-11-30 at noon UTC
+        let now = 20_787.5 * 86_400_000.0;
+        assert!(expires_too_soon("2026-11-30", now));
+        assert!(expires_too_soon("2025-01-01", now));
+        assert!(!expires_too_soon("2026-12-01", now));
+        assert!(!expires_too_soon("", now), "no expiry");
     }
 }

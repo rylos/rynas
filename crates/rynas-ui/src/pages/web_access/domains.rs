@@ -45,6 +45,11 @@ struct Dom {
     open: RwSignal<Option<(String, bool)>>,
     /// Credential id of the open credential dialog (`""`: a new one).
     cred: RwSignal<Option<String>>,
+    /// Credential id whose removal is being confirmed, with the confirm's state: kept here,
+    /// not in the credential list, which a failed apply's reload builds again.
+    rm_cred: RwSignal<Option<String>>,
+    rm_busy: RwSignal<bool>,
+    rm_error: RwSignal<Option<String>>,
 }
 
 fn dom() -> Dom {
@@ -206,9 +211,31 @@ fn drop_key(v: &mut Value, key: &str) {
 // ------------------------------------------------------------------ the tab
 
 pub fn panel() -> AnyView {
-    let d = Dom { providers: Remote::new(PROVIDERS), certs: Remote::new(CERTS), open: RwSignal::new(None), cred: RwSignal::new(None) };
+    let d = Dom {
+        providers: Remote::new(PROVIDERS),
+        certs: Remote::new(CERTS),
+        open: RwSignal::new(None),
+        cred: RwSignal::new(None),
+        rm_cred: RwSignal::new(None),
+        rm_busy: RwSignal::new(false),
+        rm_error: RwSignal::new(None),
+    };
     provide_context(d);
     let w = wa();
+    let remove_cred = Callback::new(move |_| {
+        let Some(id) = d.rm_cred.get_untracked() else { return };
+        let Some(mut cfg) = current() else { return };
+        list_mut(&mut cfg, "credentials").retain(|c| c.get("id").and_then(Value::as_str) != Some(id.as_str()));
+        d.rm_busy.set(true);
+        d.rm_error.set(None);
+        spawn_local(async move {
+            if save_config(cfg, d.rm_error).await {
+                d.rm_cred.set(None);
+            }
+            d.rm_busy.set(false);
+            w.state.reload();
+        });
+    });
     // the certificates follow every apply (a new domain, a renewal)
     Effect::new(move |prev: Option<()>| {
         w.state.data.track();
@@ -238,6 +265,11 @@ pub fn panel() -> AnyView {
         </div>
         {move || d.open.get().map(|(id, run)| domain_drawer(id, run))}
         {move || d.cred.get().map(cred_dialog)}
+        {move || d.rm_cred.with(Option::is_some).then(|| ui::confirm(Confirm {
+            busy: d.rm_busy,
+            error: d.rm_error,
+            ..Confirm::new(t("dom.cred.remove").to_string(), t("dom.cred.remove_text").to_string(), "dom.remove_go", true, remove_cred, Callback::new(move |_| d.rm_cred.set(None)))
+        }))}
     }
     .into_any()
 }
@@ -251,7 +283,7 @@ fn records_summary(r: Option<&DnsSyncReport>, lan_record: bool) -> AnyView {
     let Some(r) = r else {
         return ui::status(Tone::Unknown, t(if lan_record { "dom.rec.not_yet" } else { "dom.rec.off" }).to_string());
     };
-    let failed = r.changes.iter().filter(|c| c.detail.starts_with("failed: ")).count();
+    let failed = r.changes.iter().filter(|c| c.failed).count();
     let conflicts = r.changes.iter().filter(|c| c.action == DnsAction::Conflict && !c.wanted.is_empty()).count();
     let manual = r.changes.iter().filter(|c| c.action == DnsAction::Manual).count();
     if failed > 0 {
@@ -339,14 +371,18 @@ fn domain_list() -> AnyView {
 fn acme_card() -> AnyView {
     let w = wa();
     let key = Memo::new(move |_| w.state.data.with(|s| s.as_ref().map(|s| s.current().get("acme").cloned().unwrap_or(Value::Null))));
+    // outside the rebuilt form: a save whose apply fails stages the change, the reload
+    // rebuilds the form with it, and the error saying it was not applied must stay
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
     (move || {
         key.track();
-        w.state.gate(4).unwrap_or_else(acme_form)
+        w.state.gate(4).unwrap_or_else(|| acme_form(busy, error))
     })
     .into_any()
 }
 
-fn acme_form() -> AnyView {
+fn acme_form(busy: RwSignal<bool>, error: RwSignal<Option<String>>) -> AnyView {
     let w = wa();
     let cfg = current().unwrap_or(Value::Null);
     let first = (s_at(&cfg, "/acme/email", ""), b_at(&cfg, "/acme/staging", false), s_at(&cfg, "/acme/profile", ""));
@@ -355,8 +391,6 @@ fn acme_form() -> AnyView {
     let profile = RwSignal::new(first.2.clone());
     let init = StoredValue::new(first);
     let dirty = Memo::new(move |_| init.get_value() != (email.get(), staging.get(), profile.get()));
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
     let email_err = RwSignal::new(None::<String>);
     let save = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -421,23 +455,6 @@ fn cred_list() -> AnyView {
     if creds.is_empty() {
         return ui::empty_line("dom.cred.empty");
     }
-    let ask = RwSignal::new(None::<String>);
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let remove = Callback::new(move |_| {
-        let Some(id) = ask.get_untracked() else { return };
-        let Some(mut cfg) = current() else { return };
-        list_mut(&mut cfg, "credentials").retain(|c| c.get("id").and_then(Value::as_str) != Some(id.as_str()));
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            if save_config(cfg, error).await {
-                ask.set(None);
-            }
-            busy.set(false);
-            w.state.reload();
-        });
-    });
     let items = creds
         .iter()
         .map(|c| {
@@ -456,18 +473,15 @@ fn cred_list() -> AnyView {
                         <span class="small muted">{tf("dom.cred.used", &[("n", &used.to_string())])}</span>
                         <div class="sec-actions">
                             <button class="btn ghost sm" on:click=move |_| d.cred.set(Some(id_e.clone()))><Icon icon=icons::PENCIL size=14 />{tr("edit")}</button>
-                            <button class="btn ghost sm" disabled={used > 0} title={(used > 0).then(|| t("dom.cred.in_use"))} on:click=move |_| { error.set(None); ask.set(Some(id_r.clone())); }><Icon icon=icons::TRASH_2 size=14 />{tr("dom.remove_go")}</button>
+                            <button class="btn ghost sm" disabled={used > 0} title={(used > 0).then(|| t("dom.cred.in_use"))} on:click=move |_| { d.rm_error.set(None); d.rm_cred.set(Some(id_r.clone())); }><Icon icon=icons::TRASH_2 size=14 />{tr("dom.remove_go")}</button>
                         </div>
                     </div>
                 </li>
             }
         })
         .collect_view();
-    view! {
-        <ul class="wa-checks">{items}</ul>
-        {move || ask.get().map(|_| ui::confirm(Confirm { busy, error, ..Confirm::new(t("dom.cred.remove").to_string(), t("dom.cred.remove_text").to_string(), "dom.remove_go", true, remove, Callback::new(move |_| ask.set(None))) }))}
-    }
-    .into_any()
+    // the removal's confirm is the tab's (`Dom::rm_cred`): it outlives this list's rebuilds
+    view! { <ul class="wa-checks">{items}</ul> }.into_any()
 }
 
 // ------------------------------------------------------------------ dynamic DNS names
@@ -483,6 +497,17 @@ fn ddns_state(s: DdnsState) -> (Tone, &'static str) {
         DdnsState::NoAddress => (Tone::Warn, "net.no_address"),
         DdnsState::Disabled => (Tone::Unknown, "ddns.st.disabled"),
         DdnsState::Pending => (Tone::Unknown, "ddns.st.pending"),
+    }
+}
+
+/// The translated sentence `key` with the server's English `detail` in place of `{error}`,
+/// marked `lang="en"` (it is never translated); a translation without the placeholder gets
+/// the detail at its end.
+fn with_detail(key: &'static str, detail: String) -> AnyView {
+    let text = t(key);
+    match text.split_once("{error}") {
+        Some((before, after)) => view! { {before}<span lang="en">{detail}</span>{after} }.into_any(),
+        None => view! { {text}" "<span lang="en">{detail}</span> }.into_any(),
     }
 }
 
@@ -504,10 +529,14 @@ fn ddns_card() -> AnyView {
     let addresses = move || {
         view.data.with(|v| {
             v.as_ref().map(|v| {
-                let v4 = v.public_ipv4.clone().map(|a| tf("ddns.public_v4", &[("ip", &a)])).or_else(|| v.public_ipv4_error.as_ref().map(|e| tf("ddns.public_v4_err", &[("error", e)])));
-                let v6 = v.ipv6.clone().map(|a| tf("ddns.public_v6", &[("ip", &a)]));
-                let line = [v4, v6].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                (!line.is_empty()).then(|| view! { <p class="small muted">{line}</p> })
+                let v4 = match (&v.public_ipv4, &v.public_ipv4_error) {
+                    (Some(a), _) => Some(tf("ddns.public_v4", &[("ip", a)]).into_any()),
+                    (None, Some(e)) => Some(with_detail("ddns.public_v4_err", e.clone())),
+                    (None, None) => None,
+                };
+                let v6 = v.ipv6.as_ref().map(|a| tf("ddns.public_v6", &[("ip", a)]).into_any());
+                let both = v4.is_some() && v6.is_some();
+                (v4.is_some() || v6.is_some()).then(|| view! { <p class="small muted">{v4}{both.then_some(" · ")}{v6}</p> })
             })
         })
     };
@@ -536,7 +565,7 @@ fn ddns_card() -> AnyView {
                 let err = n.error.clone();
                 ui::row(vec![
                     ui::cell("ddns.col.name", "wrap", view! { <div class="cell-main"><span class="mono">{n.name.clone()}</span>{mode}</div> }.into_any()),
-                    ui::cell("col.status", "", view! { <div class="cell-main">{ui::status(tone, t(key).to_string())}{err.map(|e| view! { <span class="cell-sub wrap">{e}</span> })}</div> }.into_any()),
+                    ui::cell("col.status", "", view! { <div class="cell-main">{ui::status(tone, t(key).to_string())}{err.map(|e| view! { <span class="cell-sub wrap">{ui::tech_detail(e)}</span> })}</div> }.into_any()),
                     ui::text_cell("ddns.col.address", "mono wrap", addrs),
                     ui::text_cell("hw.updated", "", when),
                     ui::cell("", "actions", view! { <button class="btn ghost sm" aria-label=label on:click=move |_| open.set(Some(id.clone()))><Icon icon=icons::PENCIL size=14 /></button> }.into_any()),
@@ -754,19 +783,21 @@ fn split_error(e: &api::ApiErr, secrets: RwSignal<Option<String>>, other: RwSign
     }
 }
 
-/// PUT the configuration then apply it, splitting a credential's field error from the rest.
-async fn save_split(cfg: Value, secrets: RwSignal<Option<String>>, error: RwSignal<Option<String>>) -> bool {
+/// PUT the configuration then apply it, splitting a credential's field error from the rest:
+/// `None` when the PUT was refused, else whether the apply went through (the change is
+/// staged either way).
+async fn save_split(cfg: Value, secrets: RwSignal<Option<String>>, error: RwSignal<Option<String>>) -> Option<bool> {
     match api::put::<_, Value>(super::URL, &cfg).await {
         Ok(_) => {
-            if crate::config::apply_now(&[crate::config::keys::WEB_ACCESS], error).await {
+            let applied = crate::config::apply_now(&[crate::config::keys::WEB_ACCESS], error).await;
+            if applied {
                 crate::toast::saved_applied();
-                return true;
             }
-            false
+            Some(applied)
         }
         Err(e) => {
             split_error(&e, secrets, error);
-            false
+            None
         }
     }
 }
@@ -775,7 +806,6 @@ fn cred_dialog(id: String) -> AnyView {
     let w = wa();
     let d = dom();
     let close = Callback::new(move |_| d.cred.set(None));
-    let is_new = id.is_empty();
     let start = current().and_then(|c| by_id(list(&c, "credentials"), &id).cloned()).unwrap_or(Value::Null);
     let provider = RwSignal::new(s_at(&start, "/provider", "cloudflare"));
     let label = RwSignal::new(s_at(&start, "/label", ""));
@@ -784,7 +814,9 @@ fn cred_dialog(id: String) -> AnyView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let sec_err = RwSignal::new(None::<String>);
-    let cid = StoredValue::new(id);
+    // the credential edited (`""`: a new one); once a save stages a new one this is its id,
+    // so Save after a failed apply edits it instead of adding a second with the same values
+    let cid = RwSignal::new(id);
     Effect::new(move |prev: Option<String>| {
         let p = provider.get();
         if prev.is_some_and(|x| x != p) {
@@ -796,10 +828,13 @@ fn cred_dialog(id: String) -> AnyView {
         let Some(mut cfg) = current() else { return };
         let secrets = filled(&values.get_untracked());
         let creds = list_mut(&mut cfg, "credentials");
-        if is_new {
+        let edited = cid.get_untracked();
+        let mut created = None;
+        if edited.is_empty() {
             let nid = free_id(&provider.get_untracked(), &ids(creds));
             creds.push(json!({"id": nid, "provider": provider.get_untracked(), "label": label.get_untracked().trim(), "secrets": secrets}));
-        } else if let Some(c) = creds.iter_mut().find(|c| c.get("id").and_then(Value::as_str) == Some(cid.get_value().as_str())) {
+            created = Some(nid);
+        } else if let Some(c) = creds.iter_mut().find(|c| c.get("id").and_then(Value::as_str) == Some(edited.as_str())) {
             put(c, "label", Value::String(label.get_untracked().trim().to_string()));
             if !secrets.is_empty() {
                 put(c, "secrets", Value::Object(secrets));
@@ -809,10 +844,15 @@ fn cred_dialog(id: String) -> AnyView {
         error.set(None);
         sec_err.set(None);
         spawn_local(async move {
-            let ok = save_split(cfg, sec_err, error).await;
-            busy.set(false);
+            let r = save_split(cfg, sec_err, error).await;
+            let _ = busy.try_set(false);
+            if r.is_some()
+                && let Some(nid) = created
+            {
+                let _ = cid.try_set(nid);
+            }
             w.state.reload();
-            if ok {
+            if r == Some(true) {
                 close.try_run(());
             }
         });
@@ -820,7 +860,7 @@ fn cred_dialog(id: String) -> AnyView {
     let body = move || {
         let Some(list) = d.providers.data.get() else { return d.providers.view(4, || ().into_any()) };
         view! {
-            {provider_select("dom.provider", list, provider, !is_new)}
+            {provider_select("dom.provider", list, provider, !cid.with(String::is_empty))}
             {text_field("dom.cred.label", label.into(), Callback::new(move |v| label.set(v)), Signal::stored(None), In { help: Some("dom.cred.label_help"), ..In::default() })}
             {(!stored.is_empty()).then(|| ui::note(Tone::Info, icons::LOCK, ui::text(t("dom.cred.keep").to_string())))}
             {move || provider_info(d, &provider.get()).map(|i| secret_inputs(i, values, sec_err))}
@@ -829,8 +869,8 @@ fn cred_dialog(id: String) -> AnyView {
         .into_any()
     };
     let foot = save_bar_with(SaveBar::new(busy, "save", close, Callback::new(go)));
-    let title = if is_new { "dom.cred.add" } else { "dom.cred.edit" };
-    ui::dialog(ui::DlgKind::Normal, Signal::derive(move || t(title).to_string()), close, view! { {body} }.into_any(), Some(foot))
+    let title = Signal::derive(move || t(if cid.with(String::is_empty) { "dom.cred.add" } else { "dom.cred.edit" }).to_string());
+    ui::dialog(ui::DlgKind::Normal, title, close, view! { {body} }.into_any(), Some(foot))
 }
 
 // ------------------------------------------------------------------ records
@@ -876,7 +916,7 @@ fn records_table(changes: Vec<DnsChange>, take: Take) -> AnyView {
     let rows = changes
         .iter()
         .map(|c| {
-            let failed = c.detail.starts_with("failed: ");
+            let failed = c.failed;
             let (tone, k) = if failed { (Tone::Err, "dns.act.failed") } else { action_of(c.action) };
             let value = if c.wanted.is_empty() { ui::DASH.to_string() } else { c.wanted.join(", ") };
             let now = (!c.current.is_empty() && c.current != c.wanted).then(|| c.current.join(", "));
@@ -887,7 +927,7 @@ fn records_table(changes: Vec<DnsChange>, take: Take) -> AnyView {
                 DnsAction::Unknown => Some("dns.why.unknown"),
                 _ => None,
             };
-            let detail = (c.action != DnsAction::Manual && !c.detail.is_empty()).then(|| view! { <span class="cell-sub small">{ui::tech_detail(c.detail.trim_start_matches("failed: ").to_string())}</span> });
+            let detail = (c.action != DnsAction::Manual && !c.detail.is_empty()).then(|| view! { <span class="cell-sub small">{ui::tech_detail(c.detail.clone())}</span> });
             let why = why.map(|k| view! { <span class="cell-sub small">{tr(k)}</span> });
             let action = match (c.action, take) {
                 (DnsAction::Manual, _) => copy_button("dns.copy", zone_lines(c)).into_any(),
@@ -1365,11 +1405,21 @@ fn domain_form(id: String, saved: Callback<String>) -> (AnyView, RwSignal<bool>,
             return;
         }
         let Some((cfg, nid)) = candidate() else { return };
+        // the credential this save creates, if it creates one
+        let new_cred = draft.with_untracked(|x| x.cred.is_empty()).then(|| by_id(list(&cfg, "domains"), &nid).map(|x| s_at(x, "/credential", ""))).flatten().filter(|c| !c.is_empty());
         busy.set(true);
         error.set(None);
         spawn_local(async move {
             let ok = match api::put::<_, Value>(super::URL, &cfg).await {
-                Ok(_) => crate::config::apply_now(&[crate::config::keys::WEB_ACCESS], error).await,
+                Ok(_) => {
+                    // staged from here on, even if the apply fails: Save again edits this
+                    // domain and its credential instead of adding a second of each
+                    let _ = did.try_set_value(nid.clone());
+                    if let Some(c) = new_cred {
+                        let _ = cred.try_set(c);
+                    }
+                    crate::config::apply_now(&[crate::config::keys::WEB_ACCESS], error).await
+                }
                 Err(e) => {
                     if let Some(m) = route_err(e) {
                         error.set(Some(m));
@@ -1414,7 +1464,11 @@ fn domain_form(id: String, saved: Callback<String>) -> (AnyView, RwSignal<bool>,
         }
         .into_any()
     };
+    // the credentials offered follow the configuration (one this form just staged appears
+    // as stored once the state is read again), not every other change of the state
+    let cred_ids = Memo::new(move |_| w.state.data.with(|s| s.as_ref().map(|s| ids(list(s.pending.as_ref().unwrap_or(&s.applied), "credentials")))));
     let cred_part = move || {
+        cred_ids.track();
         let p = provider.get();
         let Some(info) = provider_info(d, &p) else { return ().into_any() };
         let creds: Vec<(String, String, Vec<String>)> = current()

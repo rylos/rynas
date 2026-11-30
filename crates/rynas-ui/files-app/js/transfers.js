@@ -66,7 +66,10 @@ const PERM_HINT = "files.transfers.check_shared_folder_permissions";
 // itself): there the message says more than the code.
 const OWN_MSG = new Set(["", "internal", "invalid_value"]);
 function codeText(code, msg) {
-  // Older task records carry these specific reasons only in their message.
+  // The worker still gives these reasons only in its message, under a general code (a failed
+  // verification: `internal`; a folder into itself: `invalid_value`, the folder in the text):
+  // matched here until it sends codes of their own with the folder apart (then kept only for
+  // the records of older jobs).
   if (msg === "verification failed: the copy differs from the original") {
     return t("files.transfers.copy_verification_failed");
   }
@@ -94,6 +97,7 @@ function jobMsg(j) {
   if (j.state === "done" && !j.code) return "";
   if (JOB_CODES[j.code]) return JOB_CODES[j.code]();
   if (j.code === "permission_denied" && j.msg) {
+    // the folder only in the worker's English text, for now (codeText)
     const folder = j.msg.match(/^you are not allowed to write to the folder “(.+)”$/s);
     const reason = folder ? t("files.transfers.cannot_write_folder", { path: folder[1] }) : j.msg;
     return reason + " · " + t(PERM_HINT);

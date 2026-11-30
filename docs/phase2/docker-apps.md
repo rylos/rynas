@@ -1067,13 +1067,13 @@ No new error codes (`invalid_value`, `not_found`, `forbidden`, `backend_unavaila
 #### Shapes worth knowing
 
 - **`DnsChange`** {domain, name, rtype `A|AAAA|CNAME`, action, current [], wanted [], ttl,
-  detail}; `action` `keep` · `create` · `update` · `delete` · `manual` (the administrator adds
+  detail, failed}; `action` `keep` · `create` · `update` · `delete` · `manual` (the administrator adds
   it: delegation, a provider without a rynas client) · `unknown` (the provider could not be
   read; `detail` says why) · `conflict` (a set rynas did not write, or one changed since rynas
   wrote it, holds other values: nothing is written; with `wanted` it is written once its name
   is in `take_over`, without `wanted` it is a set rynas no longer wants, left in place and no
-  longer managed). After a write, a failed change keeps its action and `detail` starts with
-  `failed: `. TTL: 300 or the zone's minimum (deSEC 3600, Porkbun 600).
+  longer managed). After a write, a failed change keeps its action, has `failed: true` (what
+  the pages read) and `detail` starting with `failed: `. TTL: 300 or the zone's minimum (deSEC 3600, Porkbun 600).
 - **`DnsSyncReport`** {domain, changes, ok, at_ms}: the last sync per domain, in
   `DomainView.records`.
 - **`DomainView`** {id, name, enabled, certificate_names, ui_urls, records?, problems};
@@ -1148,10 +1148,14 @@ rynas-caddy 2.11.9 + 11 DNS modules (`build.sh --dns --validate`, 2026-11-07):
 
 #### Records
 
-- On every apply (after the engine), and when the host facts change (address, host name):
-  per domain, plan (read the provider) then write `create`/`update`/`delete`. Failures are
-  logged, reported in the domain view, never fail the apply, and are tried again after 10
-  minutes or on the next apply; "Write records" runs one domain now.
+- On an apply (after the engine) that changes what a domain's records depend on (its
+  settings, its credential, the routes' names it needs, the host's addresses) or that removes
+  a domain rynas wrote records for, and when the host facts change (address, host name): per
+  domain, plan (read the provider) then write `create`/`update`/`delete`. An apply that
+  changes none of these skips the provider, unless the domain's last sync failed more than 10
+  minutes ago. Failures are logged, reported in the domain view, never fail the apply, and
+  are tried again after 10 minutes (periodic sync), on the next apply once those 10 minutes
+  passed, or with "Write records", which runs one domain now.
 - rynasd remembers the record sets it wrote **with the values it wrote**
   (`<state>/web-access/dns-records.json`, 0600). A wanted set is created when missing, kept
   when it already holds the wanted values (not adopted: rynas does not own it), updated when

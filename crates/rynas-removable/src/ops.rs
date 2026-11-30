@@ -9,7 +9,10 @@
 //! 2. USB: the same for the other drives on the same USB device (the slots of a card
 //!    reader), then each is flushed (`fsync`, `BLKFLSBUF`), sent SYNCHRONIZE CACHE and
 //!    START STOP UNIT (failures only logged: many bridges do not implement them), and `1` is
-//!    written to the USB device's `remove` attribute: the port powers the drive off;
+//!    written to the USB device's `remove` attribute: the port powers the drive off. When the
+//!    USB device also carries a disk that is not listed (a RAID member or a disk of
+//!    `/etc/fstab` in the same dock), the scan gives the drive [`RemoveMethod::Release`]
+//!    instead: the port stays powered and only this disk is flushed and stopped;
 //! 3. optical drives: `CDROMEJECT`; other removable media: START STOP UNIT with eject;
 //! 4. SD cards in a built-in reader: nothing more, the card can be pulled.
 
@@ -18,7 +21,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rynas_api_types::removable::{RemovableDrive, RemovableVolume, RemoveMethod, VolumeHolder};
+use rynas_api_types::removable::{
+    DriveBus, RemovableDrive, RemovableVolume, RemoveMethod, VolumeHolder,
+};
 
 use crate::holders;
 use crate::host::Host;
@@ -86,6 +91,20 @@ pub struct Removable {
     names: Mutex<Names>,
     names_file: Option<PathBuf>,
     support: Mutex<FsSupport>,
+    /// Mount points chosen by mounts still running: not in any scan yet, still taken.
+    mounting: Mutex<HashSet<String>>,
+}
+
+/// A mount point held by a running mount; given back when the mount ends, however it ends.
+struct Claim<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    dir: String,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.dir);
+    }
 }
 
 pub fn find_volume<'a>(
@@ -129,6 +148,7 @@ impl Removable {
             names: Mutex::new(names),
             names_file,
             support: Mutex::new(support),
+            mounting: Mutex::new(HashSet::new()),
         }
     }
 
@@ -222,19 +242,33 @@ impl Removable {
         let driver = self.support.lock().unwrap().driver(&fs).ok_or_else(|| {
             RemovableError::Unsupported(format!("no driver for the {fs} filesystem of {volume}"))
         })?;
-        let taken: HashSet<String> = drives
+        let mut taken: HashSet<String> = drives
             .iter()
             .flat_map(|d| d.volumes.iter().filter_map(|v| v.mount_point.clone()))
             .collect();
         let root = self.tree.root().to_path_buf();
-        let dir = self.names.lock().unwrap().choose(
-            &label,
-            v.uuid.as_deref(),
-            &v.name,
-            &taken,
-            &|p| mount::non_empty_dir(&root, p),
-            now_ms(),
-        );
+        // auto-mount runs one task per volume: two volumes with the same label must not pick
+        // the same free path while the first mount is still running, so the path is claimed
+        // under the names lock and given back when this mount ends; a path mounted since the
+        // drives were read is not free either
+        let (dir, _claim) = {
+            let mut names = self.names.lock().unwrap();
+            taken.extend(self.mounting.lock().unwrap().iter().cloned());
+            let dir = names.choose(
+                &label,
+                v.uuid.as_deref(),
+                &v.name,
+                &taken,
+                &|p| mount::non_empty_dir(&root, p) || mount::is_mount_point(&root, p),
+                now_ms(),
+            );
+            self.mounting.lock().unwrap().insert(dir.clone());
+            let claim = Claim {
+                set: &self.mounting,
+                dir: dir.clone(),
+            };
+            (dir, claim)
+        };
         if let Some(f) = &self.names_file {
             let n = self.names.lock().unwrap().clone();
             if let Err(e) = n.save(f) {
@@ -569,6 +603,13 @@ impl Removable {
                 self.release(d, ctx)?;
                 if let Err(e) = self.host.flush_device(&d.dev_path) {
                     (ctx.log)(&e);
+                }
+                // a USB disk whose USB device also carries a disk that is not listed: the
+                // port stays powered, only this disk is stopped
+                if d.bus == DriveBus::Usb
+                    && let Err(e) = self.host.scsi_stop(&d.dev_path, false)
+                {
+                    (ctx.log)(&format!("{e} (ignored)"));
                 }
             }
         }

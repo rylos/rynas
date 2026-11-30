@@ -126,22 +126,25 @@ pub struct UsersConfig {
     /// `DELETE /api/v1/users/{name}?remove_home=true&confirm={name}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_homes: Vec<String>,
-    /// Ids accounts had before an id change (`POST /api/v1/ids/remap` with `new_id`). They
-    /// are never given to a new account: files the walk did not reach (snapshots, backups,
-    /// folders left out) still carry them. Kept by rynas; a document may drop entries.
+    /// Ids accounts had before an id change (`POST /api/v1/ids/remap` with `new_id`) and ids
+    /// of deleted accounts (`new_id` 0, added by `DELETE /api/v1/users/{name}` and
+    /// `DELETE /api/v1/groups/{name}`). They are never given to a new account: files the walk
+    /// did not reach (snapshots, backups, folders left out) or a deleted account's files still
+    /// carry them. Kept by rynas; a document may drop entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_ids: Vec<RetiredId>,
 }
 
-/// An id an account had before an id change.
+/// An id an account had before an id change, or the id of a deleted account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RetiredId {
     pub kind: IdKind,
     pub id: u32,
-    /// The account that had it (why it is retired: `name` moved to `new_id`).
+    /// The account that had it (why it is retired: `name` moved to `new_id`, or was deleted).
     pub name: String,
+    /// The account's id after the change; 0: the account was deleted.
     pub new_id: u32,
-    /// Day of the change, `YYYY-MM-DD`.
+    /// Day of the change (or of the deletion), `YYYY-MM-DD`.
     #[serde(default)]
     pub date: String,
 }

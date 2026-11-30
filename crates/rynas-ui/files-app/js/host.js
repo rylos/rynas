@@ -22,6 +22,8 @@ export const host = {
   el: null,
   /** The session's CSRF token, set by the shell (property `csrf` of <rynas-files>). */
   csrf: "",
+  /** The translation file asked for ahead with the modules (rynas-files.js): { lang, file } (a promise of its text, "" when missing), taken once by i18n.js. */
+  texts: null,
 };
 
 /** Appends an element to the app (dialogs, menus, overlays): inside the shadow root. */

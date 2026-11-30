@@ -17,7 +17,8 @@
 //!
 //! Caps (M1): 5000 events / 90 days (open conditions kept), 10 000 keys (closed ones evicted
 //! first, after 30 days), 2000 outbox rows, 500 silences, 100 targets, 200 rules, 120
-//! events per minute per source (the excess is dropped and logged).
+//! events per minute per source (the excess is dropped and logged; resolutions never are,
+//! nor dropped by a full queue: a lost one would leave its condition open for good).
 
 pub mod channels;
 mod db;
@@ -71,7 +72,8 @@ pub struct EngineOptions {
     pub max_attempts: u32,
     pub retry_base: Duration,
     pub retry_max: Duration,
-    /// How often reminders and housekeeping run.
+    /// Reminders and housekeeping run at most this often while the delivery loop is awake
+    /// (it has no clock: it sleeps until a row or a reminder is due, or a change wakes it).
     pub tick: Duration,
     /// Settings of other tools, each imported into targets and a rule the first time.
     pub imports: Vec<crate::ImportedSettings>,
@@ -186,15 +188,34 @@ struct Inner {
 
 impl Notifier for Engine {
     fn emit(&self, event: NewEvent) {
-        if let Err(e) = self.0.tx.try_send(event) {
-            let ev = match &e {
-                mpsc::error::TrySendError::Full(ev) | mpsc::error::TrySendError::Closed(ev) => ev,
-            };
-            tracing::warn!(
-                "notification queue full, dropped: {} ({})",
-                ev.title,
-                ev.source
-            );
+        match self.0.tx.try_send(event) {
+            Ok(()) => {}
+            // a resolution must arrive: its watcher never sends it again, so a dropped one
+            // leaves the condition firing (with its reminders) for good; it waits for room
+            Err(mpsc::error::TrySendError::Full(ev)) if ev.state == EventState::Resolved => {
+                let tx = self.0.tx.clone();
+                match tokio::runtime::Handle::try_current() {
+                    Ok(h) => {
+                        h.spawn(async move {
+                            let _ = tx.send(ev).await;
+                        });
+                    }
+                    // a thread outside the runtime may wait itself
+                    Err(_) => {
+                        let _ = tx.blocking_send(ev);
+                    }
+                }
+            }
+            Err(e) => {
+                let ev = match &e {
+                    mpsc::error::TrySendError::Full(ev) | mpsc::error::TrySendError::Closed(ev) => ev,
+                };
+                tracing::warn!(
+                    "notification queue full, dropped: {} ({})",
+                    ev.title,
+                    ev.source
+                );
+            }
         }
     }
 }
@@ -506,6 +527,8 @@ impl Engine {
             }
         }
         *self.0.rules.lock().unwrap() = Arc::new(out);
+        // a rule that repeats may bring reminders the sleeping delivery loop does not know of
+        self.0.wake.notify_one();
         Ok(())
     }
 
@@ -540,7 +563,9 @@ impl Engine {
     pub fn ingest(&self, ev: NewEvent, force: bool) -> Result<Option<Notification>> {
         let ev = sanitize(ev)?;
         let now = self.now();
-        if !self.allow_source(&ev.source, now) {
+        // a resolution is never dropped by the cap: it only closes a key that fires (as many
+        // as there are), and a lost one would leave the condition open for good
+        if ev.state != EventState::Resolved && !self.allow_source(&ev.source, now) {
             return Ok(None);
         }
         let key = ev.key.clone().unwrap_or_default();
@@ -698,7 +723,9 @@ impl Engine {
             self.publish(&c, kind, n);
         }
         drop(c);
-        if queued > 0 {
+        // also a change that sends nothing now: the delivery loop sleeps until the next due
+        // reminder, which a new open condition (one silenced for a while) may bring
+        if queued > 0 || stored.is_some() {
             self.0.wake.notify_one();
         }
         Ok(result)
@@ -813,15 +840,27 @@ impl Engine {
         let mut groups: Vec<Group> = Vec::new();
         let mut index: HashMap<(i64, String), usize> = HashMap::new();
         let mut gone: Vec<i64> = Vec::new();
-        let mut targets: HashMap<i64, Option<LoadedTarget>> = HashMap::new();
+        // rows of a target that exists but cannot be read (a sealed secret that does not
+        // open after a restore with another key, a config that does not parse): kept and
+        // retried like a failed delivery, the error shown on the target
+        let mut unreadable: Vec<(i64, i64, u32, String)> = Vec::new();
+        let mut targets: HashMap<i64, std::result::Result<Option<LoadedTarget>, String>> = HashMap::new();
         for (id, tid, eid, reminder, gk, attempts) in rows {
             let target = targets
                 .entry(tid)
-                .or_insert_with(|| self.load_target(&c, tid).ok().flatten())
+                .or_insert_with(|| self.load_target(&c, tid).map_err(|e| e.to_string()))
                 .clone();
-            let Some((language, config, secrets)) = target else {
-                gone.push(id);
-                continue;
+            let (language, config, secrets) = match target {
+                Ok(Some(t)) => t,
+                // disabled or deleted: its rows go
+                Ok(None) => {
+                    gone.push(id);
+                    continue;
+                }
+                Err(err) => {
+                    unreadable.push((id, tid, attempts, err));
+                    continue;
+                }
             };
             let Some(ev) = db::get_event(&c, eid as u64)? else {
                 gone.push(id);
@@ -848,6 +887,26 @@ impl Engine {
         }
         for id in gone {
             c.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+        }
+        let max = self.0.o.max_attempts;
+        let mut told: HashSet<i64> = HashSet::new();
+        for (id, tid, attempts, err) in unreadable {
+            let attempts = attempts + 1;
+            if attempts >= max {
+                tracing::error!("notification target {tid}: a message dropped after {attempts} attempts: {err}");
+                c.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+            } else {
+                c.execute(
+                    "UPDATE outbox SET attempts = ?2, next_ms = ?3, last_error = ?4 WHERE id = ?1",
+                    params![id, attempts, (now + self.backoff_ms(attempts)) as i64, err],
+                )?;
+            }
+            if told.insert(tid) {
+                c.execute(
+                    "UPDATE targets SET last_error_ms = ?2, last_error = ?3 WHERE id = ?1",
+                    params![tid, now as i64, err],
+                )?;
+            }
         }
         Ok(groups)
     }
@@ -993,13 +1052,22 @@ impl Engine {
     /// Queues reminders of open, unacknowledged, unsilenced conditions. Returns how many
     /// outbox rows were added.
     pub fn reminders(&self, now: u64) -> Result<usize> {
+        Ok(self.reminders_pass(now)?.0)
+    }
+
+    /// [`Engine::reminders`], and when the next one is due (`None`: none will be without a
+    /// change, such as no rule that repeats or nothing firing): what the delivery loop sleeps
+    /// until, so a NAS at rest does nothing.
+    fn reminders_pass(&self, now: u64) -> Result<(usize, Option<u64>)> {
         let rules = self.rules_snapshot();
         if !rules
             .iter()
             .any(|r| r.rule.enabled && r.rule.repeat_interval_s > 0)
         {
-            return Ok(0);
+            return Ok((0, None));
         }
+        let mut next: Option<u64> = None;
+        let sooner = |next: &mut Option<u64>, at: u64| *next = Some(next.map_or(at, |n| n.min(at)));
         let mut c = self.conn();
         let tx = c.transaction()?;
         let open: Vec<(String, i64, i64, String)> = {
@@ -1018,7 +1086,20 @@ impl Engine {
             let Some(n) = db::get_event(&tx, eid as u64)? else {
                 continue;
             };
-            if n.silenced || n.acked_ms.is_some() || is_silenced(&tx, &key, now)? {
+            if n.silenced || n.acked_ms.is_some() {
+                continue;
+            }
+            if is_silenced(&tx, &key, now)? {
+                // its reminders may be due when a silence ends (the first one to end: an
+                // early look costs one pass)
+                let end: Option<i64> = tx.query_row(
+                    "SELECT MIN(until_ms) FROM silences WHERE until_ms > ?1",
+                    [now as i64],
+                    |r| r.get(0),
+                )?;
+                if let Some(end) = end {
+                    sooner(&mut next, end as u64);
+                }
                 continue;
             }
             let mut rem: BTreeMap<String, u64> = serde_json::from_str(&rem).unwrap_or_default();
@@ -1028,11 +1109,15 @@ impl Engine {
                 .filter(|r| r.rule.enabled && r.rule.repeat_interval_s > 0 && r.matches(&n))
             {
                 let id = r.rule.id;
+                let every = r.rule.repeat_interval_s.saturating_mul(1000);
                 let last = rem.get(&id.to_string()).copied().unwrap_or(since as u64);
-                if now.saturating_sub(last) >= r.rule.repeat_interval_s * 1000 {
+                if now.saturating_sub(last) >= every {
                     queued += self.enqueue(&tx, &n, true, now, &|x| x.rule.id == id)?;
                     rem.insert(id.to_string(), now);
                     changed = true;
+                    sooner(&mut next, now.saturating_add(every));
+                } else {
+                    sooner(&mut next, last.saturating_add(every));
                 }
             }
             if changed {
@@ -1047,10 +1132,11 @@ impl Engine {
         if queued > 0 {
             self.0.wake.notify_one();
         }
-        Ok(queued)
+        Ok((queued, next))
     }
 
-    /// Retention of events, keys and silences (at most hourly).
+    /// Retention of events, keys and silences (at most hourly, when the delivery loop is
+    /// awake anyway: at rest nothing grows).
     pub fn purge(&self, now: u64) -> Result<()> {
         {
             let mut last = self.0.last_purge.lock().unwrap();
@@ -1082,17 +1168,23 @@ impl Engine {
         Ok(())
     }
 
-    /// Reminders and housekeeping.
-    pub async fn tick(&self) {
+    /// Reminders and housekeeping; when the next reminder is due (`None`: none until something
+    /// changes). After an error it looks again a [`EngineOptions::tick`] later.
+    pub async fn tick(&self) -> Option<u64> {
         let now = self.now();
-        if let Err(e) = self
+        match self
             .blocking(move |e| {
-                e.reminders(now)?;
-                e.purge(now)
+                let (_, next) = e.reminders_pass(now)?;
+                e.purge(now)?;
+                Ok(next)
             })
             .await
         {
-            tracing::error!("notifications: {e}");
+            Ok(next) => next,
+            Err(e) => {
+                tracing::error!("notifications: {e}");
+                Some(now.saturating_add(self.0.o.tick.as_millis() as u64))
+            }
         }
     }
 
@@ -1119,31 +1211,38 @@ impl Engine {
         let deliver = {
             let e = self.clone();
             async move {
+                // no clock of its own (a NAS at rest does nothing): it sleeps until the next
+                // outbox row or reminder is due, or until an event, a rule or a silence wakes
+                // it; reminders and housekeeping run at most once per `tick` while awake
                 let tick = e.0.o.tick.as_millis() as u64;
-                let mut last_tick = 0u64;
+                let mut last_pass: Option<u64> = None;
+                let mut next_reminder: Option<u64> = None;
                 loop {
                     let now = e.now();
-                    if now.saturating_sub(last_tick) >= tick {
-                        e.tick().await;
-                        last_tick = now;
+                    let pass_due = last_pass.is_none_or(|t| now.saturating_sub(t) >= tick)
+                        || next_reminder.is_some_and(|r| r <= now);
+                    if pass_due {
+                        next_reminder = e.tick().await;
+                        last_pass = Some(now);
                     }
                     if let Err(err) = e.deliver_due().await {
                         tracing::error!("notification delivery: {err}");
                     }
-                    let next = e
-                        .blocking(|e| e.next_due())
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or(u64::MAX);
+                    let next_row = e.blocking(|e| e.next_due()).await.ok().flatten();
+                    // a wake whose pass was put off (it came within `tick` of the last one):
+                    // the pass runs once that time is up, a change may have brought a reminder
+                    let put_off = (!pass_due).then(|| last_pass.map_or(now, |t| t + tick));
+                    let due = [next_row, next_reminder, put_off].into_iter().flatten().min();
                     let now = e.now();
-                    let wait = next
-                        .saturating_sub(now)
-                        .min((last_tick + tick).saturating_sub(now))
-                        .clamp(200, 60_000);
-                    tokio::select! {
-                        _ = e.0.wake.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                    match due {
+                        Some(at) => {
+                            let wait = at.saturating_sub(now).max(200);
+                            tokio::select! {
+                                _ = e.0.wake.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                            }
+                        }
+                        None => e.0.wake.notified().await,
                     }
                 }
             }
@@ -1308,6 +1407,8 @@ impl Engine {
         if n == 0 {
             return Err(NotifyError::NotFound(format!("silence {id}")));
         }
+        // reminders the silence held back may be due now
+        self.0.wake.notify_one();
         Ok(())
     }
 

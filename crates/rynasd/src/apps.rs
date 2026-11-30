@@ -1320,16 +1320,19 @@ impl AppsSvc {
         });
         let (disk, cs) = tokio::join!(disk, self.docker.containers());
         let (disk, cs) = (disk.unwrap_or_default(), cs.ok());
+        // the routes' URLs of every stack from one configuration read and one resolve
+        let urls = self.web.get().map(|w| w.stack_urls()).unwrap_or_default();
         let mut v: Vec<InstalledApp> = disk
             .iter()
-            .map(|(d, f)| self.installed_one(&cat, d, f, cs.as_deref(), l.as_ref()))
+            .map(|(d, f)| self.installed_one(&cat, d, f, cs.as_deref(), l.as_ref(), Some(&urls)))
             .collect();
         v.sort_by(|a, b| a.stack.cmp(&b.stack));
         v
     }
 
     /// The row of an installed app; `f`: what it reads from the disk ([`row_facts`], on the
-    /// blocking pool).
+    /// blocking pool); `urls`: the routes' URLs of every stack when the caller has them
+    /// (a list), else the stack's own is resolved.
     fn installed_one(
         &self,
         cat: &Catalog,
@@ -1337,6 +1340,7 @@ impl AppsSvc {
         f: &RowFacts,
         cs: Option<&[model::Seen]>,
         l: Option<&Layout>,
+        urls: Option<&BTreeMap<String, String>>,
     ) -> InstalledApp {
         let entry = cat.get(&d.meta.app);
         let env = rynas_apps::render::parse_env(&d.env);
@@ -1383,7 +1387,10 @@ impl AppsSvc {
             web_path: web.map(|w| w.1),
             web_https,
             bind: env.get("RYNAS_BIND").cloned(),
-            web_url: self.web.get().and_then(|w| w.stack_url(&d.stack)),
+            web_url: match urls {
+                Some(u) => u.get(&d.stack).cloned(),
+                None => self.web.get().and_then(|w| w.stack_url(&d.stack)),
+            },
             snapshots: f.snapshots,
             run_as: env.get(rynas_apps::manifest::RUN_AS_ENV).filter(|u| !u.is_empty()).cloned(),
             share_set: entry
@@ -2520,7 +2527,7 @@ async fn installed_one_get(
     .await
     .map_err(Error::internal)??;
     let cs = a.docker.containers().await.ok();
-    let app = a.installed_one(&cat, &d, &f, cs.as_deref(), Some(&l));
+    let app = a.installed_one(&cat, &d, &f, cs.as_deref(), Some(&l), None);
     Ok(Json(InstalledAppDetail {
         app,
         snapshots: snaps,

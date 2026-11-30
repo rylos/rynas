@@ -101,22 +101,45 @@ pub fn split(base: &Path, daemon: &Limits, workers: &Limits) -> io::Result<Owned
     // the workers read their memory limit to size what they keep unwritten (the daemon's umask
     // is 077 and they do not run as root)
     fs::set_permissions(&w, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    // a cgroup with controllers for its children holds no process itself
-    for pid in fs::read_to_string(base.join("cgroup.procs"))?.split_whitespace() {
-        match write(&d.join("cgroup.procs"), pid) {
-            // gone meanwhile
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-            other => other?,
-        }
-    }
     let enable: Vec<String> = ["memory", "pids"].iter().filter(|c| have.contains(c)).map(|c| format!("+{c}")).collect();
-    write(&base.join("cgroup.subtree_control"), &enable.join(" "))?;
+    move_and_enable(base, &d, &enable.join(" "), write)?;
     for (leaf, limits) in [(&d, daemon), (&w, workers)] {
         write(&leaf.join("memory.high"), &limits.high)?;
         write(&leaf.join("memory.max"), &limits.max)?;
     }
     let procs = fs::OpenOptions::new().write(true).custom_flags(libc::O_CLOEXEC).open(w.join("cgroup.procs"))?;
     Ok(OwnedFd::from(procs))
+}
+
+/// How many times [`move_and_enable`] moves the processes again after the kernel refused the
+/// controllers, and the pause before each time.
+const ENABLE_TRIES: u32 = 10;
+const ENABLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Moves every process of `base` into `daemon`, then enables the controllers `enable` for the
+/// children: a cgroup with controllers for its children holds no process itself, so a
+/// process born in `base` between the reading of `cgroup.procs` and the enabling (a child a
+/// thread of rynasd started meanwhile) makes the kernel refuse with EBUSY; the processes are
+/// then read and moved again, [`ENABLE_TRIES`] times at most. `write` is [`write`] (a seam
+/// for the tests: plain files never refuse).
+fn move_and_enable(base: &Path, daemon: &Path, enable: &str, mut write: impl FnMut(&Path, &str) -> io::Result<()>) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        for pid in fs::read_to_string(base.join("cgroup.procs"))?.split_whitespace() {
+            match write(&daemon.join("cgroup.procs"), pid) {
+                // gone meanwhile
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                other => other?,
+            }
+        }
+        match write(&base.join("cgroup.subtree_control"), enable) {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && tries < ENABLE_TRIES => {
+                tries += 1;
+                std::thread::sleep(ENABLE_PAUSE);
+            }
+            other => return other,
+        }
+    }
 }
 
 /// [`split`] of this process's own cgroup, with the limits of the environment; the workers'
@@ -174,6 +197,36 @@ mod tests {
         // not delegated: nothing done
         fs::write(base.join("cgroup.controllers"), "").unwrap();
         assert_eq!(split(&base, &daemon, &workers).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// A process born in the base cgroup while it is split makes the kernel refuse the
+    /// controllers (EBUSY): it is moved too, and the split goes on.
+    #[test]
+    fn processes_born_meanwhile_are_moved_again() {
+        let t = tempfile::tempdir().unwrap();
+        let (base, daemon) = (t.path().to_path_buf(), t.path().join(DAEMON));
+        fs::create_dir_all(&daemon).unwrap();
+        fs::write(base.join("cgroup.procs"), "4242\n").unwrap();
+        let mut moved = Vec::new();
+        let mut refusals = 2;
+        let r = move_and_enable(&base, &daemon, "+memory", |path, value| {
+            if path.ends_with("cgroup.subtree_control") {
+                if refusals > 0 {
+                    refusals -= 1;
+                    // a child started meanwhile
+                    fs::write(base.join("cgroup.procs"), "4242\n4343\n").unwrap();
+                    return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                return Ok(());
+            }
+            moved.push(value.to_string());
+            Ok(())
+        });
+        assert!(r.is_ok());
+        assert!(moved.contains(&"4343".to_string()), "{moved:?}");
+        // a refusal that does not end gives up, with the kernel's error
+        let e = move_and_enable(&base, &daemon, "+memory", |path, _| if path.ends_with("cgroup.subtree_control") { Err(io::Error::from_raw_os_error(libc::EBUSY)) } else { Ok(()) }).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EBUSY));
     }
 
     /// The cost of the move per worker, in a delegated cgroup:

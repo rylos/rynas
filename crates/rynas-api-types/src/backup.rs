@@ -322,6 +322,10 @@ pub struct BackupStatus {
     /// Warnings of the last run (nested subvolumes, an unpinned host key…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_warnings: Vec<String>,
+    /// The last run was cut short by a stop of rynasd, which put the system back at its next
+    /// start: `last_error` then says so in English, this flag says it to the interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     /// What a run in progress changed on the system, written before each change: what
     /// rynasd puts back at its next start when it stopped in the middle of a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]

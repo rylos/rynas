@@ -597,8 +597,11 @@ fn device_names(live: Live, of: fn(&MetricsSample) -> Vec<String>) -> Vec<String
     })
 }
 
+/// The traffic of the NAS, each byte once: the physical NICs only, since a bond, a bridge or a
+/// VLAN carries their bytes again. A server that does not mark physical NICs: every interface.
 fn net_total(m: &MetricsSample) -> (u64, u64) {
-    m.net.iter().filter(|n| n.up).fold((0, 0), |(r, w), n| (r + n.rx_bps, w + n.tx_bps))
+    let marked = m.net.iter().any(|n| n.physical);
+    m.net.iter().filter(|n| n.up && (n.physical || !marked)).fold((0, 0), |(r, w), n| (r + n.rx_bps, w + n.tx_bps))
 }
 
 #[component]
@@ -661,12 +664,57 @@ fn NetworkWidget() -> impl IntoView {
     }
 }
 
-/// Avoid double counting: when md arrays exist, their sdX members are left out of the total.
-fn disk_total(m: &MetricsSample) -> (u64, u64) {
-    let has_md = m.disks.iter().any(|d| d.name.starts_with("md"));
+/// An md array of the sample ("md2"), not a disk.
+fn is_md(name: &str) -> bool {
+    name.strip_prefix("md").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `dev` is the whole disk `disk` or one of its partitions (`sdb1` of `sdb`, `nvme0n1p2` of
+/// `nvme0n1`; the kernel puts a `p` before the number when the disk's name ends in a digit).
+fn on_disk(dev: &str, disk: &str) -> bool {
+    let Some(rest) = dev.strip_prefix(disk) else { return false };
+    if rest.is_empty() {
+        return true;
+    }
+    let n = if disk.ends_with(|c: char| c.is_ascii_digit()) {
+        match rest.strip_prefix('p') {
+            Some(n) => n,
+            None => return false,
+        }
+    } else {
+        rest
+    };
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The members of every md array of the storage overview (the tiers of a flexible RAID too):
+/// partitions or whole disks ("sda3", "nvme0n1p2").
+fn md_members(s: &rynas_api_types::StorageOverview) -> Vec<String> {
+    fn walk(arrays: &[rynas_api_types::RaidArray], out: &mut Vec<String>) {
+        for a in arrays {
+            if is_md(&a.name) {
+                out.extend(a.members.iter().cloned());
+            }
+            walk(&a.tiers, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&s.arrays, &mut out);
+    out
+}
+
+/// Read and write of all the disks, each byte once: an md array counts and the disks that hold
+/// its members do not (their I/O is the array's), every other disk counts as it is (a btrfs
+/// RAID, a single disk). Before the storage overview is known (`md_parts` None, else
+/// [`md_members`]) the md arrays are left out instead, so the disks alone still count each
+/// byte once.
+fn disk_total(m: &MetricsSample, md_parts: Option<&[String]>) -> (u64, u64) {
     m.disks
         .iter()
-        .filter(|d| !(has_md && d.name.starts_with("sd")))
+        .filter(|d| match md_parts {
+            Some(parts) => !parts.iter().any(|p| on_disk(p, &d.name)),
+            None => !is_md(&d.name),
+        })
         .fold((0, 0), |(r, w), d| (r + d.read_bps, w + d.write_bps))
 }
 
@@ -674,7 +722,13 @@ fn disk_total(m: &MetricsSample) -> (u64, u64) {
 fn DiskWidget() -> impl IntoView {
     let live = use_live();
     let s = live.sample;
-    let tot = move || s.with(|s| s.as_ref().map(disk_total).unwrap_or_default());
+    // the md members change only with the arrays: the chart reads them on every frame
+    let members = Memo::new(move |_| live.storage.with(|st| st.as_ref().map(md_members)));
+    let total = move |m: &MetricsSample| members.try_with_untracked(|p| disk_total(m, p.as_deref())).unwrap_or_default();
+    let tot = move || {
+        members.track();
+        s.with(|s| s.as_ref().map(total).unwrap_or_default())
+    };
     view! {
         <section class="card widget">
             <WidgetHead icon=icons::ACTIVITY title="w.disk_io" />
@@ -692,8 +746,8 @@ fn DiskWidget() -> impl IntoView {
                 <div class="chart-wrap">
                     <LiveChart
                         series=vec![
-                            Series::new("--c3", true, |m: &MetricsSample| disk_total(m).0 as f32),
-                            Series::new("--c4", false, |m: &MetricsSample| disk_total(m).1 as f32),
+                            Series::new("--c3", true, move |m: &MetricsSample| total(m).0 as f32),
+                            Series::new("--c4", false, move |m: &MetricsSample| total(m).1 as f32),
                         ]
                         label=|v| i18n::rate(v as u64)
                         binary=true
@@ -902,14 +956,16 @@ fn VolumesWidget() -> impl IntoView {
                         <ul class="volumes">
                             {local.into_iter().take(VOLUMES_SHOWN).map(|f| {
                                 let pct = fs_pct(f.used, f.size);
-                                let tone = usage_tone(pct);
+                                // its statvfs hangs: the numbers below are the last known ones
+                                let hung = f.unresponsive;
+                                let tone = if hung { Tone::Warn } else { usage_tone(pct) };
                                 view! {
                                     <li class="volume">
                                         <div class="vol-top">
                                             <span class="mono vol-mp">{f.mountpoint.clone()}</span>
                                             <span class="chip">{f.fstype.clone()}</span>
                                             <span class="muted small mono vol-src">{f.source.clone()}</span>
-                                            <span class=format!("row-end tnum vol-pct tone-text {}", tone.class())>{i18n::pct(pct)}</span>
+                                            <span class=format!("row-end tnum vol-pct tone-text {}", tone.class())>{if hung { t("v.unresponsive").to_string() } else { i18n::pct(pct) }}</span>
                                         </div>
                                         <Meter pct=pct tone=Signal::derive(move || tone) />
                                         <div class="vol-bottom small muted tnum">
@@ -987,15 +1043,16 @@ pub fn led_state(led: &str) -> (Tone, String, String) {
 fn HardwareWidget() -> impl IntoView {
     let live = use_live();
     let hw = live.hardware;
-    let h = move || hw.get().unwrap_or_default();
     // the status changes with every reading: the LED pill is built again only when it changes
     let led = Memo::new(move |_| hw.with(|h| h.as_ref().and_then(|h| h.status_led.clone())));
+    let events = Memo::new(move |_| hw.with(|h| h.as_ref().map(|h| h.events.clone()).unwrap_or_default()));
+    // the fans present, not their readings: a reading changes the numbers, not the rows
+    let fan_names = Memo::new(move |_| hw.with(|h| h.as_ref().map(|h| h.fans.iter().map(|f| f.label.clone()).enumerate().collect::<Vec<_>>()).unwrap_or_default()));
+    // every temperature once per sample, shared by the chips
+    let temps = Memo::new(move |_| hw.with(|h| live.sample.with(|s| alerts::all_temps(s.as_ref(), h.as_ref()))));
     // the sensors present, not their readings: the list of chips below is rebuilt only when
     // one appears or goes away
-    let temp_names = Memo::new(move |_| {
-        let h = hw.get();
-        live.sample.with(|s| alerts::all_temps(s.as_ref(), h.as_ref()).into_iter().map(|t| (t.0, t.1)).collect::<Vec<_>>())
-    });
+    let temp_names = Memo::new(move |_| temps.with(|v| v.iter().map(|t| (t.0.clone(), t.1.clone())).collect::<Vec<_>>()));
     view! {
         <section class="card widget">
             <WidgetHead icon=icons::FAN title="w.hardware">
@@ -1007,13 +1064,19 @@ fn HardwareWidget() -> impl IntoView {
             <div class="hw-mini">
                 <div class="hw-col">
                     <div class="mini-title">{tr("hw.fans")}</div>
-                    {move || h().fans.into_iter().map(|f| view! {
-                        <div class="fan-row">
-                            <span class=if f.alarm { "fan-icon alarm" } else { "fan-icon spin" }><Icon icon=icons::FAN size=16 /></span>
-                            <span>{fan_label(&f.label)}</span>
-                            <span class="row-end tnum">{f.rpm.map(|r| crate::i18n::tf("fmt.rpm", &[("n", &r.to_string())])).unwrap_or_else(|| crate::ui::DASH.into())}</span>
-                        </div>
-                    }).collect_view()}
+                    <For each=move || fan_names.get() key=|f| f.clone() let:fan>
+                        {
+                            let (i, label) = fan;
+                            let f = Memo::new(move |_| hw.with(|h| h.as_ref().and_then(|h| h.fans.get(i)).map(|f| (f.rpm, f.alarm))).unwrap_or_default());
+                            view! {
+                                <div class="fan-row">
+                                    <span class=move || if f.get().1 { "fan-icon alarm" } else { "fan-icon spin" }><Icon icon=icons::FAN size=16 /></span>
+                                    <span>{move || fan_label(&label)}</span>
+                                    <span class="row-end tnum">{move || f.get().0.map(|r| crate::i18n::tf("fmt.rpm", &[("n", &r.to_string())])).unwrap_or_else(|| crate::ui::DASH.into())}</span>
+                                </div>
+                            }
+                        }
+                    </For>
                 </div>
                 <div class="hw-col">
                     <div class="mini-title">{tr("hw.temps")}</div>
@@ -1024,10 +1087,7 @@ fn HardwareWidget() -> impl IntoView {
                             {
                                 let (id, label) = sensor;
                                 let (id2, id3) = (id.clone(), id.clone());
-                                let c = Memo::new(move |_| {
-                                    let h = hw.get();
-                                    live.sample.with(|s| alerts::all_temps(s.as_ref(), h.as_ref()).into_iter().find(|t| t.0 == id2).map(|t| t.2).unwrap_or(f32::NAN))
-                                });
+                                let c = Memo::new(move |_| temps.with(|v| v.iter().find(|t| t.0 == id2).map(|t| t.2).unwrap_or(f32::NAN)));
                                 view! {
                                     <span class=move || format!("temp-chip {}", temp_tone(&id3, c.get()).class())>
                                         <Icon icon=icons::THERMOMETER size=14 />{move || temp_label(&id, &label)}<strong class="tnum">{move || i18n::celsius(c.get())}</strong>
@@ -1041,7 +1101,7 @@ fn HardwareWidget() -> impl IntoView {
             <div class="mini-title">{tr("hw.events")}</div>
             <ul class="events compact">
                 {move || {
-                    let ev = h().events;
+                    let ev = events.get();
                     if ev.is_empty() {
                         return view! { <li class="muted small">{t("hw.no_events")}</li> }.into_any();
                     }
@@ -1074,5 +1134,47 @@ mod tests {
         // an empty device: no ratio
         let (main, _) = zram_text(&[dev("lz4", 0, 0)]).unwrap();
         assert_eq!(main, "0 B → 0 B (lz4)");
+    }
+
+    #[test]
+    fn net_total_counts_each_byte_once() {
+        let nic = |name: &str, rx: u64, physical: bool| rynas_api_types::NetRate { name: name.into(), rx_bps: rx, tx_bps: rx, up: true, speed_mbps: None, physical };
+        // bond0 over eth0 + eth1, a VLAN on eth0
+        let m = MetricsSample { net: vec![nic("bond0", 300, false), nic("eth0", 100, true), nic("eth0.10", 40, false), nic("eth1", 200, true)], ..MetricsSample::default() };
+        assert_eq!(net_total(&m), (300, 300));
+        // an older server marks none: every interface, as before
+        let m = MetricsSample { net: vec![nic("eth0", 100, false), nic("eth1", 200, false)], ..MetricsSample::default() };
+        assert_eq!(net_total(&m), (300, 300));
+    }
+
+    #[test]
+    fn disk_total_counts_each_byte_once() {
+        let rate = |name: &str, r: u64| rynas_api_types::DiskRate { name: name.into(), read_bps: r, write_bps: 0, busy_pct: 0.0 };
+        // md0 on sda1+sdb1, a btrfs RAID1 on sdc+sdd, md1 on two NVMe drives
+        let m = MetricsSample {
+            disks: vec![rate("md0", 1), rate("sda", 10), rate("sdb", 10), rate("sdc", 100), rate("sdd", 100), rate("md1", 1000), rate("nvme0n1", 5000), rate("nvme1n1", 5000)],
+            ..MetricsSample::default()
+        };
+        let parts: Vec<String> = ["sda1", "sdb1", "nvme0n1p2", "nvme1n1p2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(disk_total(&m, Some(&parts)).0, 1 + 100 + 100 + 1000);
+        // overview not known yet: the disks alone
+        assert_eq!(disk_total(&m, None).0, 10 + 10 + 100 + 100 + 5000 + 5000);
+        assert!(on_disk("nvme0n1p2", "nvme0n1") && on_disk("sdb", "sdb") && on_disk("sdb12", "sdb"));
+        assert!(!on_disk("nvme0n12", "nvme0n1") && !on_disk("sdab1", "sda") && !on_disk("sda", "sdab"));
+        let ov = rynas_api_types::StorageOverview {
+            arrays: vec![
+                rynas_api_types::RaidArray { name: "md0".into(), members: vec!["sda1".into()], ..Default::default() },
+                rynas_api_types::RaidArray { name: "data".into(), level: "btrfs raid1".into(), members: vec!["sdc".into()], ..Default::default() },
+                rynas_api_types::RaidArray {
+                    name: "vol".into(),
+                    level: "flex1".into(),
+                    members: vec!["sde".into()],
+                    tiers: vec![rynas_api_types::RaidArray { name: "md5".into(), members: vec!["sde1".into()], ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(md_members(&ov), ["sda1", "sde1"]);
     }
 }

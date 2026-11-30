@@ -230,10 +230,18 @@ oneshot event (source `files`, key `files:job:<id>`, category `files`):
   (`copy`, `move`, `delete`, `compress`, `extract`, `sync`), `op` (= `kind`: the joining word of
   the body, "→" or "from" for a deletion), `name` (one item) or `count` (several), `dest` (the
   destination; for a deletion the folder of the first item), `size` (`human_bytes`), `minutes`
-  (rounded up), `error` (failures: the first error, else the job's message).
+  (rounded up), `error` (failures: the first error, else the job's message, in English),
+  `error_code` (failures whose code the dictionaries word: `permission_denied`, `not_found`,
+  `already_exists`, `conflict`, `busy`, `insufficient_storage`, `read_only`, `outside_share`,
+  `password_required`, `tool_missing`, `remote_unreachable`, `remote_auth_failed`,
+  `host_key_changed`, `device_locked`) and `error_path` (the item of that first error, when it
+  has one).
 - English text: title "Copy finished" / "Copy failed" (per kind), body "Film.mkv → /Video ·
   45.8 GiB in 7 min" or "3 items → /Video · …", the error for failures. Each target renders
-  `nev.files.job_*.title`/`body` in its own language (`{kind}` and `{op}` read as closed sets).
+  `nev.files.job_*.title`/`body` in its own language (`{kind}`, `{op}` and `{error_code}` read
+  as closed sets): a failure's body is "`{error_path}` · `{error_code}`", or the code alone, and
+  the English `error` only for a code the dictionaries have no words for (`internal`: the tool's
+  own message).
 - Routing: category `files` is opt-in. A rule selects these events only when it names the
   category (catch-all and severity rules never do, whatever `invert` says), so email, Telegram,
   webhook, ntfy… targets get them only from a rule an administrator adds. A `device` target gets

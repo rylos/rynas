@@ -19,9 +19,9 @@ use crate::modules::{self, UpsSlot};
 use crate::form::{number_field, spinner, stale_notice, switch, Draft};
 use crate::i18n::{self, t, tr};
 use crate::icons::{self, Icon};
-use crate::live::use_live;
+use crate::live::{Live, use_live};
 use crate::toast::{saved_applied, toast};
-use crate::ui::{self, Confirm, EmptyState, Meter, Remote, Skeleton, Status, Tone, WidgetHead, confirm, status, text};
+use crate::ui::{self, Confirm, EmptyState, Meter, Remote, Status, Tone, WidgetHead, confirm, status, text};
 
 const SETTINGS: &str = "/api/v1/ups/settings";
 const EVENTS: &str = "/api/v1/notifications?category=ups&limit=10";
@@ -98,20 +98,44 @@ fn dash(v: Option<String>) -> String {
 
 // ------------------------------------------------------------------ panel
 
+/// Reads the UPS status now. A failure leaves its error code in `err`, cleared by the next
+/// answer: with no reading yet, the status card shows it with Retry instead of a skeleton that
+/// never ends (no `ups.status` event follows while no UPS is monitored).
+fn read_status(live: Live, err: RwSignal<Option<String>>) {
+    spawn_local(async move {
+        match api::get::<UpsStatus>("/api/v1/ups").await {
+            Ok(u) => {
+                live.ups.set(Some(u));
+                let _ = err.try_set(None);
+            }
+            Err(e) => {
+                let _ = err.try_set(Some(e.code().to_string()));
+            }
+        }
+    });
+}
+
 pub fn panel(_active: Signal<bool>) -> AnyView {
     let live = use_live();
+    let ups_err = RwSignal::new(None::<String>);
     if live.ups.with_untracked(Option::is_none) {
-        live.refresh_ups();
+        read_status(live, ups_err);
     }
     let settings = Remote::<UpsSettingsState>::with_config(SETTINGS);
     let events = Remote::<Vec<Notification>>::new(EVENTS);
-    // a new UPS notification: read the list again
-    Effect::new(move |prev: Option<u64>| {
-        let g = crate::notify::server().map_or(0, |n| n.generation.get());
-        if prev.is_some_and(|p| p != g) {
+    // a new or repeated UPS notification: read the list again. The bell's list holds the
+    // newest unacknowledged ones; only its UPS entries matter, not every change of another
+    // category or an acknowledgement elsewhere
+    let ups_seen = Memo::new(move |_| {
+        crate::notify::server().map(|s| {
+            s.list.with(|l| l.iter().filter(|n| n.category == rynas_api_types::notify::NotifyCategory::Ups).map(|n| (n.id, n.last_ms)).collect::<Vec<_>>())
+        })
+    });
+    Effect::new(move |prev: Option<()>| {
+        ups_seen.track();
+        if prev.is_some() {
             events.reload();
         }
-        g
     });
     #[cfg(feature = "demo")]
     if crate::auth::auth().phase.get_untracked() == crate::auth::Phase::Demo {
@@ -121,7 +145,7 @@ pub fn panel(_active: Signal<bool>) -> AnyView {
     // NUT installed from the status card: the other cards read their state again
     let installed = RwSignal::new(0u32);
     view! {
-        {status_card(settings, installed)}
+        {status_card(settings, installed, ups_err)}
         {super::ups_setup::card(installed.read_only())}
         {super::ups_net::card(installed.read_only())}
         <div class="grid">
@@ -164,7 +188,7 @@ pub(super) fn is_admin() -> bool {
     crate::auth::auth().session.with(|s| s.as_ref().is_some_and(|s| s.user.role == rynas_api_types::Role::Admin))
 }
 
-fn status_card(settings: Remote<UpsSettingsState>, installed: RwSignal<u32>) -> AnyView {
+fn status_card(settings: Remote<UpsSettingsState>, installed: RwSignal<u32>, ups_err: RwSignal<Option<String>>) -> AnyView {
     let live = use_live();
     let u = live.ups;
     let backend = backend_of(settings);
@@ -190,7 +214,7 @@ fn status_card(settings: Remote<UpsSettingsState>, installed: RwSignal<u32>) -> 
     // the card's frame changes only with the link; a new reading updates texts and bars
     let link = pick(u, |s| Some(s.link));
     let body = move || match link.get() {
-        None => view! { <Skeleton lines=4 /> }.into_any(),
+        None => ui::loading(ups_err.into(), Callback::new(move |_| read_status(live, ups_err)), 4),
         Some(link) if link != UpsLink::Connected => {
             let title = if link == UpsLink::NotConfigured { "ups.none_title" } else { "ups.down_title" };
             let body = move || if missing.get() { "ups.missing_text" } else { empty_text(link, backend.get()) };
@@ -344,10 +368,14 @@ impl Form {
 }
 
 fn safemode_card(settings: Remote<UpsSettingsState>) -> AnyView {
+    // the form is built again only when what decides it changes (NUT installed, another
+    // backend), not at every reload: the draft follows the values
+    let kind = Memo::new(move |_| settings.data.with(|s| s.as_ref().map(|s| (s.available, s.backend))));
     let body = move || {
         if let Some(v) = settings.gate(4) {
             return v;
         }
+        kind.track();
         let st = settings.data.get_untracked().unwrap_or_default();
         if !st.available {
             return view! { {ui::note(Tone::Info, icons::INFO, view! { {t("ups.need_nut")} }.into_any())} }.into_any();
@@ -559,11 +587,14 @@ fn events_card(events: Remote<Vec<Notification>>) -> AnyView {
                         rynas_api_types::notify::NotifySeverity::Warning => Tone::Warn,
                         _ => Tone::Info,
                     };
+                    // the title from the event's code, as the bell shows it (`title` is the
+                    // server's English fallback)
+                    let title = crate::notify::event_title(&n);
                     view! {
                         <li>
                             <span class="mono small muted">{i18n::short_when(n.last_ms)}</span>
                             <Status tone=tone text=t(crate::notify::severity_key(n.severity)).to_string() />
-                            <span>{n.title}</span>
+                            <span>{title}</span>
                         </li>
                     }
                 }).collect_view()}

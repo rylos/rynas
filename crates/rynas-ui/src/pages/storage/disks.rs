@@ -181,6 +181,17 @@ pub fn DiskDrawer(name: String, on_close: Callback<()>) -> impl IntoView {
     if summary.get_untracked().is_some_and(|d| !asleep(d.power_state)) {
         read();
     }
+    // a disk that wakes up while the drawer is open (or first shows up awake) is read then:
+    // the SMART tab and the partitions would otherwise wait for a read nothing starts
+    let awake = Memo::new(move |_| summary.with(|d| d.as_ref().is_some_and(|d| !asleep(d.power_state))));
+    Effect::new(move |_| {
+        if awake.get() && detail.with_untracked(Option::is_none) {
+            read();
+        }
+    });
+    // the Settings tab needs the disk's family only: a refresh of the summary (temperature,
+    // power state) must not build its form again and drop what the admin typed
+    let kind = Memo::new(move |_| summary.with(|d| d.as_ref().map(|d| d.kind)));
     // settings applied: rynasd has read APM and write cache again, show the new values
     // (same rule as on open: a sleeping disk keeps its last reading)
     let on_applied = Callback::new(move |_| {
@@ -200,12 +211,15 @@ pub fn DiskDrawer(name: String, on_close: Callback<()>) -> impl IntoView {
         <Modal title=title on_close=on_close drawer=true foot=move || ui::close_foot(on_close)>
             {crate::form::tabs("disk", TABS, sel, "sto.drive")}
             <div role="tabpanel" id=move || format!("disk-p{}", sel.get()) aria-labelledby=move || format!("disk-t{}", sel.get())>
-                {move || match summary.get() {
-                    None => ui::empty_line("err.not_found"),
-                    Some(d) => match tab.get() {
-                        Tab::Overview => overview_tab(d, detail, reading, read).into_any(),
-                        Tab::Smart => smart_tab(d, detail, reading, read).into_any(),
-                        Tab::Settings => view! { <SettingsTab name=n.get_value() kind=d.kind detail=detail on_applied=on_applied /> }.into_any(),
+                {move || match tab.get() {
+                    Tab::Settings => match kind.get() {
+                        None => ui::empty_line("err.not_found"),
+                        Some(k) => view! { <SettingsTab name=n.get_value() kind=k detail=detail on_applied=on_applied /> }.into_any(),
+                    },
+                    other => match summary.get() {
+                        None => ui::empty_line("err.not_found"),
+                        Some(d) if other == Tab::Overview => overview_tab(d, detail, reading, read).into_any(),
+                        Some(d) => smart_tab(d, detail, reading, read).into_any(),
                     },
                 }}
             </div>
@@ -416,7 +430,7 @@ fn overview_tab(
                 {kv_row("sto.rpm", opt(d.rotation_rpm.map(|r| crate::i18n::tf("fmt.rpm", &[("n", &r.to_string())]))), "tnum")}
                 {kv_row("sto.bay", opt(super::slot_text(&d)), "tnum")}
                 {kv_row("sto.poh", opt(d.power_on_hours.map(|h| i18n::duration(h * 3600))), "tnum")}
-                {kv_row("sto.smart_age", opt(d.smart_age_s.map(|a| tf("sto.ago", &[("t", &i18n::duration(a))]))), "")}
+                {kv_row("sto.smart_age", opt(super::smart_age(&d).map(|a| tf("sto.ago", &[("t", &i18n::duration(a))]))), "")}
                 {kv_row("sto.used_by", Signal::derive(move || used.clone()), "")}
                 {move || detail.get().and_then(Result::ok).and_then(|d| d.standby).map(standby_stats)}
             </dl>

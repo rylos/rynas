@@ -223,3 +223,12 @@ const P = {
 export function svg(name, cls = "i") {
   return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${P[name] || ""}</svg>`;
 }
+
+/**
+ * A connection's icon wherever it shows (sidebar, favourites, path, folder picker): a phone for
+ * a phone or another MTP device on USB (conns.js isDevice), a server for an SMB or SFTP server;
+ * a server too for one that is gone (null).
+ */
+export function connGlyph(conn) {
+  return svg(conn?.kind === "mtp" ? "phone" : "server");
+}

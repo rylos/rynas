@@ -150,7 +150,8 @@ pub fn derive(
             tone,
             title: if tone == Tone::Err { "notif.temp_crit" } else { "notif.temp_warn" },
             text: "notif.temp_text",
-            args: vec![("label", label), ("value", c_str(c)), ("limit", c_str(limit))],
+            // named like the dashboard names it (bays and the system sensor by the UI)
+            args: vec![("label", crate::pages::dashboard::temp_label(&id, &label)), ("value", c_str(c)), ("limit", c_str(limit))],
             route: hw_route,
         });
     }

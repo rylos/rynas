@@ -6,8 +6,8 @@ notify.reminder	Promemoria
 notify.test_title	Notifica di prova
 notify.test_body	Se leggi questo messaggio, il canale funziona.
 notify.severity.info	Info
-notify.severity.notice	Avviso
-notify.severity.warning	Attenzione
+notify.severity.notice	Informazione
+notify.severity.warning	Avviso
 notify.severity.error	Errore
 notify.severity.critical	Critico
 notify.category.storage	Archiviazione

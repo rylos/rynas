@@ -7,6 +7,7 @@
 // code, en.js and every translation in step.
 
 import EN from "./lang/en.js";
+import { host } from "./host.js";
 
 // One locale for the whole interface: the shell writes the language on
 // <html data-lang> (a code of its table), the locale on <html lang> ("en-GB",
@@ -22,10 +23,16 @@ const CODE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
 let table = [{ code: "en", locale: "en-US" }];
 const browserTags = () => [...(navigator.languages || []), navigator.language || ""].filter(Boolean);
 
+// A code that names its own region or script ("zh-CN") takes only a browser tag
+// that keeps them ("zh-Hans-CN"): "zh-TW" would give Simplified texts Traditional dates.
 function localeFor(lang) {
   const own = table.find((l) => l.code === lang);
-  const prefix = lang.split("-")[0].toLowerCase();
-  return browserTags().find((t) => TAG.test(t) && t.split("-")[0].toLowerCase() === prefix) || own?.locale || "en-US";
+  const [prefix, ...need] = lang.toLowerCase().split("-");
+  const fits = (t) => {
+    const [p, ...rest] = t.toLowerCase().split("-");
+    return p === prefix && need.every((n) => rest.includes(n));
+  };
+  return browserTags().find((t) => TAG.test(t) && fits(t)) || own?.locale || "en-US";
 }
 /** The language of a browser without the shell: a code of the table (exact, else the primary subtag), else English. */
 function browserLang() {
@@ -97,7 +104,10 @@ async function load(lang) {
     textsLang = "en";
     return true;
   }
-  const file = await fetchText(`/i18n/${encodeURIComponent(lang)}/files.txt`);
+  // asked for already with the modules (rynas-files.js preload): that answer, once
+  const early = host.texts?.lang === lang ? host.texts.file : null;
+  host.texts = null;
+  const file = await (early || fetchText(`/i18n/${encodeURIComponent(lang)}/files.txt`));
   if (seq !== loading || shellLang() !== lang || !file) return false;
   texts = parse(file);
   textsLang = lang;

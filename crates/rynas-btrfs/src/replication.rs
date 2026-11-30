@@ -476,6 +476,16 @@ pub fn read_status(state_dir: &Path, job: &str, id: &str) -> ReplicaStatus {
         .unwrap_or_default()
 }
 
+/// The newest replica each enabled target of `job` received (`None`: none yet, or its state
+/// file is missing or unreadable): what [`scan::replica_needed`] keeps.
+pub fn latest_replicas(state_dir: &Path, job: &SnapshotJob) -> Vec<Option<String>> {
+    job.replicas
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| read_status(state_dir, &job.name, &t.id).latest)
+        .collect()
+}
+
 /// Writes the status (temporary file then rename).
 pub fn write_status(state_dir: &Path, job: &str, id: &str, s: &ReplicaStatus) -> std::io::Result<()> {
     let p = status_path(state_dir, job, id);

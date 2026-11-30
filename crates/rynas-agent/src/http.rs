@@ -91,6 +91,22 @@ pub fn normalize_fp(s: &str) -> String {
         .join(":")
 }
 
+/// A value for a query string (`?snapshot={}`): everything but the unreserved characters
+/// (`A-Z a-z 0-9 - . _ ~`) as `%XX`. The NAS decodes queries as forms, where a bare `+` is a
+/// space: btrbk's `long-iso` names carry a `+hhmm` offset, and `&`, `#` or `%` in a name would
+/// cut or bend the query.
+pub fn query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -874,6 +890,36 @@ mod tests {
     fn fingerprints() {
         assert_eq!(normalize_fp("aa bb:cc"), "AA:BB:CC");
         assert_eq!(fingerprint(b"").len(), 95);
+    }
+
+    #[test]
+    fn query_values_survive_form_decoding() {
+        // how the NAS reads a query value (application/x-www-form-urlencoded): `+` is a
+        // space, `%XX` a byte
+        fn form_decode(s: &str) -> String {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                match b[i] {
+                    b'+' => out.push(b' '),
+                    b'%' if i + 2 < b.len() => {
+                        out.push(u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap(), 16).unwrap());
+                        i += 2;
+                    }
+                    c => out.push(c),
+                }
+                i += 1;
+            }
+            String::from_utf8(out).unwrap()
+        }
+        assert_eq!(query_value("@.20261112T030512+0100"), "%40.20261112T030512%2B0100");
+        assert_eq!(query_value("@home.20261112T0300_1"), "%40home.20261112T0300_1");
+        for name in ["@.20261112T030512+0100", "@home.20261112T030512-0500", "a b&c=d#e%f", "@root.20261111", "née"] {
+            let q = query_value(name);
+            assert!(q.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._~%".contains(&c)), "{q}");
+            assert_eq!(form_decode(&q), name);
+        }
     }
 
     #[test]

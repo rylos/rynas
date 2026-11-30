@@ -50,8 +50,13 @@ fn count(n: u64, partial: bool) -> String {
     if partial { tf("ids.at_least", &[("n", &s)]) } else { s }
 }
 
+/// One retired id: the account moved to `new_id`, or was deleted (`new_id` 0).
 fn retired_text(r: &RetiredId) -> String {
-    let mut s = tf("ids.retired_item", &[("id", &r.id.to_string()), ("name", &r.name), ("new", &r.new_id.to_string())]);
+    let mut s = if r.new_id == 0 {
+        tf("ids.retired_deleted", &[("id", &r.id.to_string()), ("name", &r.name)])
+    } else {
+        tf("ids.retired_item", &[("id", &r.id.to_string()), ("name", &r.name), ("new", &r.new_id.to_string())])
+    };
     if !r.date.is_empty() {
         s.push_str(&format!(" ({})", r.date));
     }
@@ -82,7 +87,10 @@ fn plan_view(p: &IdRemapPlan, ask: &IdAsk, reopen: Callback<IdAsk>, folders: Vec
         }
         .into_any())
     });
-    let target = p.target_retired.as_ref().map(|r| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(tf("ids.target_retired", &[("id", &r.id.to_string()), ("name", &r.name)]))));
+    let target = p.target_retired.as_ref().map(|r| {
+        let key = if r.new_id == 0 { "ids.target_deleted" } else { "ids.target_retired" };
+        ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(tf(key, &[("id", &r.id.to_string()), ("name", &r.name)])))
+    });
     let resumes = p.resumes.then(|| ui::note(Tone::Info, icons::INFO, ui::text(tf("ids.resumes", &[("from", &p.from.to_string()), ("to", &p.to.to_string())]))));
     if !p.allowed {
         let kind = p.kind;
@@ -172,6 +180,9 @@ pub fn id_dialog(ask: IdAsk, close: Callback<()>, done: Callback<()>, reopen: Ca
     // any change of the inputs makes the last check stale (not the folder list filled in by
     // the first check)
     let keep = StoredValue::new(false);
+    // bumped with every such change: a check's answer counts only for the inputs it was asked
+    // with (a dry-run walk can take seconds, and the id may be typed again meanwhile)
+    let inputs = StoredValue::new(0u64);
     Effect::new(move |_| {
         id.track();
         acls.track();
@@ -180,6 +191,7 @@ pub fn id_dialog(ask: IdAsk, close: Callback<()>, done: Callback<()>, reopen: Ca
             keep.set_value(false);
         } else {
             plan.set(None);
+            inputs.update_value(|n| *n += 1);
         }
     });
     let req2 = request.clone();
@@ -194,9 +206,15 @@ pub fn id_dialog(ask: IdAsk, close: Callback<()>, done: Callback<()>, reopen: Ca
         };
         error.set(None);
         checking.set(true);
+        let asked = inputs.get_value();
         spawn_local(async move {
             let res = api::post::<_, IdRemapPlan>("/api/v1/ids/plan", Some(&r)).await;
             let _ = checking.try_set(false);
+            if inputs.try_get_value() != Some(asked) {
+                // the inputs changed while it ran: not the plan of what the dialog shows now,
+                // and Start must not act on it
+                return;
+            }
             if let Ok(p) = &res
                 && folders.try_with_untracked(Vec::is_empty) == Some(true)
             {

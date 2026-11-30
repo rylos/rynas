@@ -13,6 +13,32 @@ pub const MAX_EVENTS: usize = 100;
 /// oldest line read, and the answer says so (`SshLogins::since_ms`).
 pub const MAX_LINES: usize = 20000;
 
+/// How long a summary is answered again while the journal has had no new entry: the day it
+/// covers slides on.
+pub const KEEP: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One journal file as [`journal_stamp`] sees it: inode, size, modification time (s, ns).
+pub type JournalFile = (u64, u64, i64, i64);
+
+/// What changes when journald writes an entry (the summary can only change then): the system
+/// journal it writes, persistent and volatile (journald touches it after each write, so that
+/// readers following it wake up; a rotation makes a new file). `None` when neither is there:
+/// nothing is kept, the journal is read each time.
+pub fn journal_stamp(root: &std::path::Path) -> Option<Vec<JournalFile>> {
+    use std::os::unix::fs::MetadataExt;
+    let id = std::fs::read_to_string(root.join("etc/machine-id")).ok()?;
+    let id = id.trim();
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let files: Vec<JournalFile> = ["var/log/journal", "run/log/journal"]
+        .iter()
+        .filter_map(|d| std::fs::metadata(root.join(d).join(id).join("system.journal")).ok())
+        .map(|m| (m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+        .collect();
+    (!files.is_empty()).then_some(files)
+}
+
 /// The command (argv).
 pub fn argv() -> Vec<&'static str> {
     vec![

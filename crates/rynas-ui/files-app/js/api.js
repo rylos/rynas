@@ -9,8 +9,9 @@ import { host, emit } from "./host.js";
 //
 // A 401 means the rynas session is over: the shell hears "rynas-files:unauth"
 // and shows its login screen; the page hears "rynas-files:auth-lost" once and
-// "rynas-files:auth" when a request works again (after the new login the
-// shell sets a new token, which counts as the session being back).
+// "rynas-files:auth" when a request works again. A new token from the shell
+// after the first one is a new session, maybe someone else's: the page hears
+// "rynas-files:session" and checks who signed in before anything else.
 
 const BASE = "/api/v1/files/";
 const CSRF_HEADER = "X-CSRF-Token";
@@ -22,8 +23,12 @@ function sessionBack() {
   dispatchEvent(new CustomEvent("rynas-files:auth"));
 }
 
-/** The shell set a new CSRF token: a new session (after signing in again). */
-export function tokenChanged() {
+/**
+ * The shell set a CSRF token; `renewed`: another one after the first, a new session (signed in
+ * again, maybe as another user), which the page checks (App.sameUser) before it reads again.
+ */
+export function tokenChanged(renewed = false) {
+  if (renewed) dispatchEvent(new CustomEvent("rynas-files:session"));
   sessionBack();
 }
 

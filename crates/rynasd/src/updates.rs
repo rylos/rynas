@@ -76,6 +76,27 @@ pub(crate) struct Stamp {
     generation: u64,
 }
 
+/// The last computed status, kept in the state directory for the next rynasd: rynasd starts
+/// again at every upgrade of rynas, and its first answer would otherwise wait for apt's
+/// simulations (seconds on a slow CPU).
+const STATUS_FILE: &str = "updates-status.json";
+
+/// [`STATUS_FILE`]: the status and the times of apt's and dpkg's files it was computed under.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedStatus {
+    /// [`Stamp::files`] as (seconds, nanoseconds) since the epoch.
+    files: Vec<Option<(u64, u32)>>,
+    status: UpdatesStatus,
+}
+
+/// [`Stamp::files`] as [`SavedStatus::files`] keeps them.
+fn file_times(files: &[Option<SystemTime>]) -> Vec<Option<(u64, u32)>> {
+    files
+        .iter()
+        .map(|t| t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| (d.as_secs(), d.subsec_nanos())))
+        .collect()
+}
+
 pub struct Updates {
     pub ops: Arc<Ops>,
     pub notifier: Arc<dyn Notifier>,
@@ -356,7 +377,8 @@ impl Updates {
                     (false, Some(v)) => v,
                     _ => {
                         let v = self.compute().await;
-                        *self.cache.lock().expect("cache lock") = Some((stamp, v.clone()));
+                        *self.cache.lock().expect("cache lock") = Some((stamp.clone(), v.clone()));
+                        self.save(&stamp, &v).await;
                         v
                     }
                 }
@@ -368,15 +390,19 @@ impl Updates {
 
     /// The answer of `GET /v1/updates`: the cached status when apt's state did not change;
     /// when it did, the last status marked `refreshing` while task `updates.status` computes
-    /// the new one (apt's simulations never run inside the request). Only the very first
-    /// answer after rynasd's start, before anything was computed, waits for the simulations.
+    /// the new one (apt's simulations never run inside the request). After a start of rynasd
+    /// the last status is the one an earlier rynasd saved ([`STATUS_FILE`]); only a first
+    /// answer with none (a new install) waits for the simulations.
     ///
     /// While an update task runs, the last status is answered as it is (with that task in
     /// `running_task`): dpkg changes the stamp at every package, and the task's end computes
     /// the status anyway once apt is done.
     pub async fn status_now(self: &Arc<Self>) -> UpdatesStatus {
         let stamp = self.stamp().await;
-        let last = self.cache.lock().expect("cache lock").clone();
+        let mut last = self.cache.lock().expect("cache lock").clone();
+        if last.is_none() {
+            last = self.load_saved(&stamp).await;
+        }
         match last {
             Some((st, mut v)) => {
                 if st != stamp && self.running_task().is_none() {
@@ -387,6 +413,40 @@ impl Updates {
                 v
             }
             None => self.status(false).await,
+        }
+    }
+
+    /// The status an earlier rynasd saved ([`STATUS_FILE`]), put in the cache: under `stamp`
+    /// when apt's and dpkg's files are those it was computed under and no update task ended
+    /// since this start, else under a stamp nothing matches (answered `refreshing` while it is
+    /// computed again). A status computed meanwhile wins. Never on a dry system.
+    async fn load_saved(&self, stamp: &Stamp) -> Option<(Stamp, UpdatesStatus)> {
+        if self.dry {
+            return None;
+        }
+        let bytes = tokio::fs::read(self.state_dir.join(STATUS_FILE)).await.ok()?;
+        let saved: SavedStatus = serde_json::from_slice(&bytes).ok()?;
+        let same = stamp.generation == 0 && saved.files == file_times(&stamp.files);
+        let under = if same { stamp.clone() } else { Stamp { files: Vec::new(), generation: u64::MAX } };
+        let mut cache = self.cache.lock().expect("cache lock");
+        Some(cache.get_or_insert((under, saved.status)).clone())
+    }
+
+    /// Keeps `s`, computed under `stamp`, for the next rynasd ([`STATUS_FILE`], written whole
+    /// then renamed); a failure only costs that rynasd's first answer its wait.
+    async fn save(&self, stamp: &Stamp, s: &UpdatesStatus) {
+        if self.dry {
+            return;
+        }
+        let Ok(j) = serde_json::to_vec(&SavedStatus { files: file_times(&stamp.files), status: s.clone() }) else { return };
+        let path = self.state_dir.join(STATUS_FILE);
+        let new = self.state_dir.join(format!("{STATUS_FILE}.new"));
+        let r = match tokio::fs::write(&new, &j).await {
+            Ok(()) => tokio::fs::rename(&new, &path).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
+            tracing::info!("updates: {}: {e}", path.display());
         }
     }
 
@@ -1048,6 +1108,53 @@ mod tests {
         let s = u.status_now().await;
         assert!(s.refreshing);
         assert_eq!(status_tasks(), 1);
+    }
+
+    /// The status one rynasd computed is the next one's first answer: as it is while apt's and
+    /// dpkg's files are those it was computed under, else under a stamp nothing matches (it is
+    /// answered `refreshing` and read again); a status computed meanwhile wins.
+    #[tokio::test]
+    async fn the_last_status_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = std::cell::Cell::new(0u32);
+        // each rynasd its own configuration and tasks, the state directory shared
+        let service = || {
+            n.set(n.get() + 1);
+            let own = dir.path().join(format!("rynasd{}", n.get()));
+            std::fs::create_dir_all(&own).unwrap();
+            let cfg = Arc::new(
+                rynas_config::Config::open(
+                    rynas_config::ConfigOptions::new(own.join("state"), &own),
+                    Arc::new(rynas_config::MemorySystem::new("nas")),
+                    vec![],
+                )
+                .unwrap(),
+            );
+            let tasks = rynas_tasks::TaskManager::new(own.join("tasks"), "nas", rynas_tasks::TaskConfig::default()).unwrap();
+            Updates::new(Arc::new(Ops::new(cfg, tasks)), Arc::new(rynas_notify::MemoryNotifier::default()), false, own.clone())
+                .with_state_dir(dir.path().to_path_buf())
+        };
+        let at = |s: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        let stamp = Stamp { files: vec![at(5), None, at(7)], generation: 0 };
+        let status = UpdatesStatus { apt: true, read_at_ms: 42, ..Default::default() };
+        let first = service();
+        assert!(first.load_saved(&stamp).await.is_none(), "nothing saved yet");
+        first.save(&stamp, &status).await;
+        // the next rynasd, apt's files unchanged
+        let next = service();
+        assert_eq!(next.load_saved(&stamp).await, Some((stamp.clone(), status.clone())));
+        // apt's files changed meanwhile, or an update task ended since this start
+        for other in [Stamp { files: vec![at(5), None, at(8)], generation: 0 }, Stamp { generation: 1, ..stamp.clone() }] {
+            let next = service();
+            let (under, s) = next.load_saved(&other).await.unwrap();
+            assert_ne!(under, other);
+            assert_eq!(s, status);
+        }
+        // computed meanwhile: kept
+        let next = service();
+        let newer = UpdatesStatus { read_at_ms: 99, ..status.clone() };
+        *next.cache.lock().unwrap() = Some((stamp.clone(), newer.clone()));
+        assert_eq!(next.load_saved(&stamp).await.unwrap().1, newer);
     }
 
     #[test]

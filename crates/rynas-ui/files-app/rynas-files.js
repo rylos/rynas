@@ -17,12 +17,14 @@ import { shellTheme } from "./js/prefs.js";
 
 const BASE = new URL(".", import.meta.url);
 
-// what main.js imports at start, asked for at once instead of one level after another
-const PRELOAD = ["api", "prefs", "i18n", "format", "icons", "ui", "transfers", "settings", "iconpick", "tabs", "sidebar", "appdata", "backups", "actions", "dnd", "menus", "keys", "select", "undo", "rename", "dupes", "sync", "health", "eza", "pane", "perms", "conns", "archive", "uploads", "preview", "space", "fuzzy", "heic", "zoom", "lang/en"];
+// what main.js imports at start, asked for at once instead of one level after another: every
+// module of its static import graph (host.js comes with this module)
+const PRELOAD = ["api", "prefs", "i18n", "format", "icons", "ui", "transfers", "settings", "iconpick", "icon-labels", "tabs", "sidebar", "appdata", "backups", "actions", "dnd", "menus", "keys", "select", "undo", "rename", "dupes", "sync", "health", "eza", "pane", "perms", "conns", "archive", "uploads", "preview", "space", "fuzzy", "heic", "zoom", "lang/en"];
 
 const CHROME = `
 <div class="app" id="app">
   <header class="tabbar" id="tabbar">
+    <button class="side-btn icon-btn" id="side-btn" aria-expanded="false"></button>
     <div class="tabs" id="tabs" role="tablist"></div>
     <button class="tab-new icon-btn" id="tab-new"></button>
     <div class="tabbar-actions">
@@ -74,6 +76,16 @@ function preload() {
   }
   // immutable: the browser keeps it for start()
   fetch(new URL("app.css", BASE).href).catch(() => {});
+  // the texts of the shell's language, asked for with the modules: i18n.js takes this answer
+  // (host.texts) instead of asking once main.js runs; a translation file is revalidated, so the
+  // browser's cache alone would still cost a round trip before the first request to the NAS
+  const lang = document.documentElement.dataset.lang || "";
+  if (lang !== "en" && /^[A-Za-z0-9-]{1,12}$/.test(lang)) {
+    const file = fetch(`/i18n/${encodeURIComponent(lang)}/files.txt`, { credentials: "same-origin" })
+      .then((r) => (r.ok && (r.headers.get("content-type") || "").startsWith("text/plain") ? r.text() : ""))
+      .catch(() => "");
+    host.texts = { lang, file };
+  }
 }
 
 /** The shadow root and the chrome, made once. */
@@ -170,11 +182,16 @@ class RynasFiles extends HTMLElement {
     if (this.isConnected && started) started.then(() => this.open(), () => {});
   }
 
-  /** The session's CSRF token (the shell's `prop:csrf`). */
+  /**
+   * The session's CSRF token (the shell's `prop:csrf`). Another one after the first is a new
+   * session: a sign-in again, maybe by someone else (the shell neither reloads the page nor
+   * empties the app when it signs out), which the app checks (App.sameUser).
+   */
   set csrf(v) {
     if (!v || v === host.csrf) return;
+    const renewed = !!host.csrf;
     host.csrf = String(v);
-    tokenChanged();
+    tokenChanged(renewed);
   }
 
   get csrf() {

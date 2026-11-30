@@ -733,14 +733,18 @@ fn removable_events(ops: &Ops) -> Option<impl Stream<Item = Result<Event, Infall
 }
 
 /// The MTP devices half of the task stream (with `?removable=1`): `mtp_devices` (data `{}`)
-/// whenever a phone is plugged in, ready or gone ([`crate::mtp`]); a lag is one more.
+/// at once, then whenever a phone is plugged in, ready or gone ([`crate::mtp`]); a lag is one
+/// more. The first one makes a subscriber that reconnects (after a restart of rynasd) read
+/// the devices again, as the other halves start with their latest state.
 fn device_events() -> impl Stream<Item = Result<Event, Infallible>> {
-    stream::unfold(crate::mtp::changes(), |mut rx| async move {
+    let head = stream::iter([Ok(Event::default().event(crate::mtp::EV_DEVICES).data("{}"))]);
+    let tail = stream::unfold(crate::mtp::changes(), |mut rx| async move {
         match rx.recv().await {
             Ok(()) | Err(RecvError::Lagged(_)) => Some((Ok(Event::default().event(crate::mtp::EV_DEVICES).data("{}")), rx)),
             Err(RecvError::Closed) => None,
         }
-    })
+    });
+    head.chain(tail)
 }
 
 /// Event of the task stream (with `?removable=1`): the removable drives changed.

@@ -2575,10 +2575,9 @@ impl WebAccessSvc {
             }
         }
         let mut out: Vec<ServedCertificate> = Vec::new();
-        if let Some(tls) = self.tls.get()
-            && let Ok(st) = tls.status()
-        {
-            add(&mut out, st.certificate);
+        // the interface's own leaf from its file alone (no names asked of the host)
+        if let Some(c) = self.tls.get().and_then(|tls| tls.active_certificate()) {
+            add(&mut out, c);
         }
         let cfg = self.applied();
         if cfg.settings.mode != ProxyMode::Builtin {

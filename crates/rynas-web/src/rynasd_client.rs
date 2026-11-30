@@ -275,8 +275,12 @@ impl RynasdClient {
         body: Bytes,
         extra: &[(&'static str, String)],
     ) -> Result<hyper::Response<Incoming>, UpstreamError> {
+        let what = call_name(&method, path_and_query);
         let fut = async {
-            let mut sender = self.connect().await.map_err(UpstreamError::Unavailable)?;
+            let mut sender = self
+                .connect()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))?;
             let mut req = Request::builder()
                 .method(method)
                 .uri(path_and_query)
@@ -296,7 +300,7 @@ impl RynasdClient {
             sender
                 .send_request(req)
                 .await
-                .map_err(|e| UpstreamError::Unavailable(e.to_string()))
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))
         };
         tokio::time::timeout(limit, fut)
             .await
@@ -315,8 +319,12 @@ impl RynasdClient {
         body: axum::body::Body,
     ) -> Result<hyper::Response<Incoming>, UpstreamError> {
         let limit = self.deadline(path_and_query);
+        let what = call_name(&method, path_and_query);
         let fut = async {
-            let mut sender = self.connect::<axum::body::Body>().await.map_err(UpstreamError::Unavailable)?;
+            let mut sender = self
+                .connect::<axum::body::Body>()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))?;
             let mut req = Request::builder()
                 .method(method)
                 .uri(path_and_query)
@@ -329,7 +337,7 @@ impl RynasdClient {
             sender
                 .send_request(req)
                 .await
-                .map_err(|e| UpstreamError::Unavailable(e.to_string()))
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))
         };
         tokio::time::timeout(limit, fut)
             .await
@@ -346,8 +354,12 @@ impl RynasdClient {
         body: axum::body::Body,
     ) -> Result<hyper::Response<Incoming>, UpstreamError> {
         let limit = self.deadline(path_and_query);
+        let what = call_name(&method, path_and_query);
         let fut = async {
-            let mut sender = self.connect::<axum::body::Body>().await.map_err(UpstreamError::Unavailable)?;
+            let mut sender = self
+                .connect::<axum::body::Body>()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))?;
             let mut req = Request::builder()
                 .method(method)
                 .uri(path_and_query)
@@ -359,7 +371,7 @@ impl RynasdClient {
             sender
                 .send_request(req)
                 .await
-                .map_err(|e| UpstreamError::Unavailable(e.to_string()))
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))
         };
         tokio::time::timeout(limit, fut)
             .await
@@ -423,6 +435,13 @@ impl RynasdClient {
 fn current_uid() -> u32 {
     // SAFETY: getuid cannot fail and has no preconditions.
     unsafe { libc::getuid() }
+}
+
+/// A call as the log names it when rynasd cannot be reached: method and path, never the
+/// query (file names, filters), so a reader knows what failed ("GET /v1/tasks/stream").
+fn call_name(method: &Method, path_and_query: &str) -> String {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    format!("{method} {path}")
 }
 
 fn totp_err(e: UpstreamError) -> TotpError {
@@ -585,13 +604,21 @@ mod tests {
         assert_eq!(deadline("/v1/tasks?limit=5"), DEFAULT_DEADLINE);
     }
 
+    #[test]
+    fn failed_calls_are_named_without_their_query() {
+        assert_eq!(call_name(&Method::GET, "/v1/tasks/stream?config=1"), "GET /v1/tasks/stream");
+        assert_eq!(call_name(&Method::POST, "/v1/config/apply"), "POST /v1/config/apply");
+    }
+
     #[tokio::test]
     async fn unreachable_is_backend_unavailable() {
         let c = RynasdClient::new("/nonexistent/rynasd.sock");
         let e = c
-            .call::<()>(Method::GET, "/v1/health", None, NONE)
+            .call::<()>(Method::GET, "/v1/health?x=1", None, NONE)
             .await
             .unwrap_err();
+        // the log line names the call
+        assert!(matches!(&e, UpstreamError::Unavailable(m) if m.starts_with("GET /v1/health: ")), "{e:?}");
         let Error(status, api) = Error::from(e);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(api.code, error_codes::BACKEND_UNAVAILABLE);

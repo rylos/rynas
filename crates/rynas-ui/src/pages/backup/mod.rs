@@ -2,6 +2,10 @@
 //! a disk or the cloud (D-BACKUP); PCs have two methods, equal choices (D-PCBACKUP): [`pcs`]
 //! receives the btrfs snapshots PCs push here, [`agent`] holds the file backups that
 //! `rynas-agent` sends (restic repositories per backup group, bare-metal restore).
+//!
+//! A tab is built the first time it is shown and then kept (its drafts and folds stay): the
+//! page opens with only the requests of the tab in view (the PCs tab reads every PC folder on
+//! the volumes, which may wake sleeping disks), and a hidden tab does not poll.
 
 mod agent;
 pub mod pcs;
@@ -13,7 +17,7 @@ use leptos::prelude::*;
 use crate::form::tabs;
 use crate::i18n::tr;
 use crate::icons::{self, Icon};
-use crate::ui::PageHeader;
+use crate::ui::{PageHeader, Remote};
 
 const TABS: &[&str] = &["bk.tab.restic", "bk.tab.pcs", "bk.tab.agent"];
 
@@ -23,6 +27,15 @@ pub fn BackupPage() -> impl IntoView {
     let edit = RwSignal::new(None::<Option<rynas_api_types::backup::BackupJobView>>);
     let add_pc = RwSignal::new(None::<bool>);
     let agent_header = RwSignal::new(None::<bool>);
+    // `GET /pcbackup`: both PC tabs show the agents, one value for the two (each reads it again
+    // when it is built)
+    let overview = Remote::<rynas_api_types::pcagent::PcBackupOverview>::idle("/api/v1/pcbackup");
+    // shown now, and shown once (stays true): memos, so the first visit of one tab does not
+    // build another one again
+    let active = move |i: usize| -> Signal<bool> { Memo::new(move |_| tab.get() == i).into() };
+    let seen = move |i: usize| Memo::new(move |was: Option<&bool>| was.copied().unwrap_or(false) || tab.get() == i);
+    let (active0, active1, active2) = (active(0), active(1), active(2));
+    let (seen0, seen1, seen2) = (seen(0), seen(1), seen(2));
     view! {
         <div class="page">
             // each tab's actions live in the page header (one pattern for every tab)
@@ -38,9 +51,9 @@ pub fn BackupPage() -> impl IntoView {
             {crate::shell::is_admin().then(|| restore_requests::restore_requests(None, "card widget w-12"))}
             <section class="card widget w-12">
                 {tabs("bkp", TABS, tab, "bk.title")}
-                <div role="tabpanel" id="bkp-p0" aria-labelledby="bkp-t0" hidden=move || tab.get() != 0>{restic::panel(edit)}</div>
-                <div role="tabpanel" id="bkp-p1" aria-labelledby="bkp-t1" hidden=move || tab.get() != 1>{pcs::panel(add_pc)}</div>
-                <div role="tabpanel" id="bkp-p2" aria-labelledby="bkp-t2" hidden=move || tab.get() != 2>{agent::panel(agent_header, Callback::new(move |_| tab.set(1)))}</div>
+                <div role="tabpanel" id="bkp-p0" aria-labelledby="bkp-t0" hidden=move || !active0.get()>{move || seen0.get().then(|| restic::panel(edit))}</div>
+                <div role="tabpanel" id="bkp-p1" aria-labelledby="bkp-t1" hidden=move || !active1.get()>{move || seen1.get().then(|| pcs::panel(add_pc, overview, active1))}</div>
+                <div role="tabpanel" id="bkp-p2" aria-labelledby="bkp-t2" hidden=move || !active2.get()>{move || seen2.get().then(|| agent::panel(agent_header, Callback::new(move |_| tab.set(1)), overview, active2))}</div>
             </section>
         </div>
     }

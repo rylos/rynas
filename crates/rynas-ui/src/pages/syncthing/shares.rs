@@ -128,10 +128,16 @@ fn confirm_change(stack: String, c: Change, ask: RwSignal<Option<Change>>, pick:
     let plan = RwSignal::new(None::<Result<ShareSetPlan, String>>);
     let req = ShareSetRequest { items: c.items.clone() };
     let (url, r2) = (set_url(&stack, true), req.clone());
-    spawn_local(async move {
-        let r = api::post::<_, ShareSetPlan>(&url, Some(&r2)).await.map_err(|e| e.text());
-        let _ = plan.try_set(Some(r));
+    // the plan, again from the error's Retry
+    let ask_plan = Callback::new(move |_| {
+        plan.set(None);
+        let (url, r2) = (url.clone(), r2.clone());
+        spawn_local(async move {
+            let r = api::post::<_, ShareSetPlan>(&url, Some(&r2)).await.map_err(|e| e.text());
+            let _ = plan.try_set(Some(r));
+        });
     });
+    ask_plan.run(());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let cancel = Callback::new(move |_| ask.set(None));
@@ -167,7 +173,7 @@ fn confirm_change(stack: String, c: Change, ask: RwSignal<Option<Change>>, pick:
     });
     let extra = move || match plan.get() {
         None => ui::loading(Signal::stored(None), Callback::new(|_| {}), 2),
-        Some(Err(e)) => ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::text(e)),
+        Some(Err(e)) => ui::error_box_text(e, ask_plan),
         Some(Ok(p)) => view! {
             {(!p.removed.is_empty()).then(|| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(tf("stg.ss.removed", &[("list", &p.removed.join(", "))]))))}
             {super::grants_view(&p.grants)}

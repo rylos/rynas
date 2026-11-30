@@ -79,6 +79,10 @@ nev.hw.thermal_ok.title	{label} si è raffreddato ({celsius} °C)
 nev.storage.disk_warning.title	Il disco {disk_label} richiede attenzione
 nev.storage.disk_failing.title	Disco {disk_label} in avaria
 nev.storage.disk_ok.title	Disco {disk_label} di nuovo integro
+nev.storage.disk_gone.title	Disco {disk_label} non più presente
+nev.storage.raid_gone.title	RAID {array} non più presente
+nev.storage.volume_gone.title	Volume {volume} non più presente
+nev.storage.btrfs_device_gone.title	Volume {volume}: dispositivo {devid} non più presente
 nev.storage.raid_degraded.title	RAID {array} degradato
 nev.storage.raid_degraded.body.degraded.one	{array} ({level}) è senza ridondanza: manca {degraded} membro su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
 nev.storage.raid_degraded.body.degraded.other	{array} ({level}) è senza ridondanza: mancano {degraded} membri su {raid_disks}, stato «{state_codes}». Membri: {member_roles}.
@@ -172,12 +176,12 @@ nev.task.succeeded.title	Attività riuscita: {type}
 nev.task.partial.title	Attività completata solo in parte: {type}
 nev.config.apply_failed.title	Applicazione della configurazione non riuscita
 nev.config.apply_ok.title	Applicazione della configurazione riuscita
-nev.backup.job_failed.title	Processo di backup «{name}» non riuscito
-nev.backup.job_failed.body	Risultato: {result}. Consulta la cronologia delle attività per l’output.
-nev.backup.job_ok.title	Processo di backup «{name}» riuscito
-nev.backup.job_ok.body	Risultato: {result}. Consulta la cronologia delle attività per l’output.
-nev.backup.job_finished.title	Processo di backup «{name}» terminato
-nev.backup.job_finished.body	Risultato: {result}. Consulta la cronologia delle attività per l’output.
+nev.backup.job_failed.title	Job di backup {name} non riuscito
+nev.backup.job_failed.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
+nev.backup.job_ok.title	Job di backup {name} riuscito
+nev.backup.job_ok.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
+nev.backup.job_finished.title	Job di backup {name} completato
+nev.backup.job_finished.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
 nev.sched.task_failed.title	Attività {name} non riuscita
 nev.sched.task_failed.body	Esito: {result}. L'output è nella cronologia dell'attività.
 nev.sched.task_ok.title	Attività {name} riuscita
@@ -202,9 +206,9 @@ nev.power.shutdown.title	Spegnimento pianificato {rule}
 nev.power.shutdown.body	Il NAS si sta spegnendo come pianificato.
 nev.net.confirmed.title	Modifica di rete confermata (revisione {revision})
 nev.net.confirmed.body	Interfacce: {interfaces}
-nev.net.rolled_back.title	Modifica di rete annullata ({reason}): ripristinata la revisione {revision}
+nev.net.rolled_back.title	Rete tornata alla versione precedente ({reason}): di nuovo attiva la revisione {revision}
 nev.net.rolled_back.body	Le impostazioni di rete precedenti sono di nuovo attive e verificate (revisione {revision}).
-nev.net.rollback_unverified.title	Annullamento della modifica di rete ({reason}) non verificato
+nev.net.rollback_unverified.title	Ritorno alla versione precedente della rete ({reason}) non verificato
 nev.net.rollback_unverified.body	Ancora non funziona: {problems}. Soccorso: l'indirizzo link-local della porta o il pulsante di reset.
 nev.net.adopted.title	Rete migrata a rynas (systemd-networkd)
 nev.net.adopted.body	La migrazione eseguita all'avvio ha ottenuto un indirizzo instradabile e una risoluzione dei nomi funzionante, e viene mantenuta.
@@ -360,7 +364,7 @@ nev.ups.shutdown.reason.shutdowncmd	comando di spegnimento
 nev.ups.shutdown.body	Il sistema si spegne con l'UPS: prima rynas ferma le attività in corso e quelle pianificate.
 nev.crypt.auto_unlock_failed.title	La cartella cifrata {share} non è stata sbloccata automaticamente
 nev.crypt.recovery_revealed.title	Chiave di ripristino di {path} mostrata a {user}
-nev.crypt.recovery_revealed.body	La chiave di ripristino della nuova cartella crittografata {path} è stata mostrata a {user}.
+nev.crypt.recovery_revealed.body	La chiave di ripristino della nuova cartella cifrata {path} è stata mostrata a {user}.
 nev.crypt.auto_unlock_failed.body	{path} resta bloccata: {error}. Sbloccala con la sua password in Cartelle condivise, poi riavvia le app e i container che la usano.
 nev.system.config_refresh_failed.title	Impostazioni non aggiornate dopo l'aggiornamento
 nev.system.config_refresh_failed.body	rynas {version} scrive i file di {keys} in modo diverso, ma la scrittura non è riuscita e restano i file di prima. Apri l'impostazione e salvala di nuovo per vedere l'errore.
@@ -746,6 +750,7 @@ d.read	Lettura
 d.write	Scrittura
 d.busy	utilizzo
 v.free	liberi
+v.unresponsive	Non risponde
 v.none	Nessun volume
 v.none_text	Non è stato trovato alcun file system montato.
 v.network	{n} mount di rete
@@ -1518,7 +1523,7 @@ sto.bt.remove_title	Rimuovere il dispositivo mancante di {name}?
 sto.bt.convert_title	Ripristina la ridondanza di {name}
 sto.bt.mount_text	Il volume viene montato sui dischi presenti. I dati scritti mentre è degradato possono avere meno ridondanza finché il dispositivo mancante non viene sostituito o rimosso.
 sto.bt.replace_text	Il dispositivo mancante viene ricostruito sul nuovo disco dalle copie sugli altri: viene usato l'intero disco, che viene cancellato. Dopo, i chunk scritti con meno ridondanza vengono riconvertiti.
-sto.bt.remove_text	Il dispositivo mancante lascia il volume per sempre: i suoi dati vengono copiati dalle copie rimaste sugli altri dischi. Richiede ore e spazio libero su di essi.
+sto.bt.remove_text	Il dispositivo mancante lascia definitivamente il volume: i suoi dati vengono copiati dalle copie rimaste sugli altri dischi. Richiede ore e spazio libero su di essi.
 sto.bt.convert_text	Un bilanciamento riscrive con il profilo del volume i chunk scritti con un profilo più debole; il resto non viene toccato.
 sto.bt.missing_device	Dispositivo mancante
 sto.bt.choose_disk	Scegli un disco
@@ -1554,8 +1559,8 @@ sto.stlog.long_offline	Autotest esteso offline
 sto.stlog.conveyance	Autotest di trasporto offline
 sto.stlog.selective	Autotest selettivo offline
 sto.stlog.passed	Completato senza errori
-sto.stlog.aborted	Interrotto dall’host
-sto.stlog.interrupted	Interrotto da un ripristino dell’host
+sto.stlog.aborted	Interrotto dall'host
+sto.stlog.interrupted	Interrotto da un reset dell'host
 sto.stlog.read_failure	Completato con errore di lettura
 sto.stlog.unknown_failure	Completato con un errore sconosciuto
 sto.stlog.electrical_failure	Completato con un guasto elettrico
@@ -1569,7 +1574,7 @@ sto.stlog.selective_captive	Autotest selettivo in modalità esclusiva
 sto.stlog.segment_failed	Completato con un segmento non superato
 sto.stlog.aborted_namespace	Interrotto: il namespace è stato rimosso
 sto.stlog.aborted_format	Interrotto da un comando di formattazione
-sto.stlog.aborted_sanitize	Interrotto da un’operazione di sanitize
+sto.stlog.aborted_sanitize	Interrotto da un'operazione di sanitize
 sto.stlog.aborted_unknown	Interrotto per un motivo sconosciuto
 wol.progress.starting	Riattivazione di {name} ({macs})
 wol.progress.sent	Pacchetti di riattivazione inviati su {ifaces} (3×)
@@ -1690,6 +1695,7 @@ err.invalid_value	Un valore non è valido.
 err.nothing_pending	Non ci sono modifiche in sospeso.
 err.apply_group_split	Questa modifica comprende un'eliminazione (per esempio di una cartella), che si applica solo insieme a tutte le modifiche in sospeso: controllala e applicala dalla barra delle modifiche in sospeso.
 err.conflict	Nel frattempo qualcosa è cambiato. Ricarica e riprova.
+err.self_lockout	Questa modifica al tuo account ti impedirebbe di accedere a rynas.
 err.busy	È in corso un'altra operazione. Riprova tra poco.
 err.task_finished	L'attività è già terminata.
 err.already_exists	Esiste già.
@@ -1706,6 +1712,7 @@ err.outside_share	Questo collegamento porta fuori dalla cartella condivisa: non 
 err.password_required	L'archivio richiede la sua password.
 err.tool_missing	Un programma necessario a questa funzione non è installato.
 err.remote_unreachable	Il server remoto non è raggiungibile.
+err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli Trasferimento file.
 err.remote_auth_failed	Il server remoto ha rifiutato l'accesso.
 err.not_available	Non è disponibile su questo sistema.
 err.docker_not_installed	Docker non è installato.
@@ -1718,11 +1725,11 @@ err.missing_field	Compila il campo obbligatorio.
 err.unknown_field	La richiesta contiene un campo sconosciuto.
 err.invalid_type	Un campo contiene un tipo di dati errato.
 err.decode	Impossibile leggere la risposta del NAS.
-err.snapshot_share_missing	Cartella condivisa non trovata. Scegli un’altra cartella per questa attività di snapshot.
+err.snapshot_share_missing	Cartella condivisa non trovata. Scegli un'altra cartella per questo job di snapshot.
 err.snapshot_directory_invalid	Inserisci un percorso assoluto valido per la cartella degli snapshot.
 err.snapshot_source_invalid	Inserisci un percorso assoluto valido per il sottovolume di origine.
 err.photos_choices_damaged	Il file con gli utenti scelti per le foto di questa app è danneggiato. Le loro cartelle restano montate come sono. Rimuovi il file sul NAS (indicato sotto), poi scegli di nuovo gli utenti.
-pca.description_example	Portatile dell’ufficio
+pca.description_example	Portatile dell'ufficio
 err.generic	Qualcosa è andato storto. Riprova.
 session.expires	La sessione scade tra {n} min
 session.expires_1	La sessione scade tra 1 min
@@ -1786,6 +1793,7 @@ users.shell_sftp	Solo SFTP
 users.shell_shell	Shell
 users.disabled	Disattiva account
 users.disabled_help	L'utente non può accedere né aprire le cartelle condivise; non viene eliminato nulla.
+users.own_account_help	Non sul tuo account: ti impedirebbe di accedere a rynas.
 users.expires	Scade il
 users.expires_help	L'account smette di funzionare da questo giorno. Vuoto: mai.
 users.set_password	Imposta password
@@ -1846,7 +1854,7 @@ homes.batch_total	{n} home, {size} in tutto; {free} liberi nella destinazione.
 homes.batch_no_space	{n} home, {size} in tutto: insieme non entrano nei {free} liberi della destinazione. Spostane meno alla volta o libera spazio.
 homes.batch_partial	Alcune dimensioni sono misurate solo in parte: prima di copiare, lo spostamento misura per intero ogni home e si ferma se non entrano.
 homes.finish	Conferma spostamento
-homes.finish_title	Confermare lo spostamento di {name}?
+homes.finish_title	Eliminare la vecchia cartella home di {name}?
 homes.finish_text	La vecchia cartella {path} viene eliminata definitivamente.
 homes.finish_btn	Elimina vecchia cartella
 homes.finished	Vecchia cartella home di {name} eliminata
@@ -1920,7 +1928,9 @@ ids.other_fs	Altri file system, saltati:
 ids.walked	Cartelle controllate:
 ids.retired	ID ritirati da modifiche precedenti (mai dati a nuovi account):
 ids.retired_item	{id}: {name}, ora {new}
+ids.retired_deleted	{id}: {name}, eliminato
 ids.target_retired	L'ID {id} è stato ritirato quando {name} ha cambiato ID: i file che lo hanno ancora (snapshot, cartelle escluse allora) potrebbero essere di {name}.
+ids.target_deleted	L'ID {id} è stato ritirato quando {name} è stato eliminato: i file che lo hanno ancora (snapshot, backup, cartelle) erano di {name}.
 ids.resumes	Questo completa la modifica di ID precedente di questo account: i file dell'ID {from} passano a {to}, mantenendo i bit setuid e setgid.
 ids.complete_text	Questo account aveva l'ID {id} prima di una modifica precedente: i file che lo hanno ancora possono seguirlo.
 ids.complete	Completa: prendi i file dall'ID {id}
@@ -2008,7 +2018,7 @@ shares.tab_smb	SMB
 shares.tab_nfs	NFS
 shares.loc_subvolume	Nuovo sottovolume
 shares.loc_folder	Cartella esistente
-shares.no_volumes	Nessun volume trovato. Creane uno in Storage, oppure condividi una cartella esistente.
+shares.no_volumes	Nessun volume trovato. Creane uno in Archiviazione, oppure condividi una cartella esistente.
 shares.subvolume_help	Creato come {path} quando applichi le modifiche (snapshot e statistiche propri).
 shares.compression	Compressione
 shares.compression_help	Disattivala per video, foto e backup già compressi.
@@ -2218,7 +2228,7 @@ crypt.restarted	Container riavviati
 crypt.auto_off	Sblocco automatico disattivato: non è stato possibile sigillare la nuova password
 crypt.reveal_text	La chiave di ripristino viene letta dalla cartella con la sua password. Conservala fuori dal NAS.
 crypt.rk_keep	Conservala in un posto sicuro fuori dal NAS: con essa chiunque può impostare una nuova password per questa cartella.
-crypt.rk_pending	La chiave di ripristino della cartella crittografata {name} non è ancora stata conservata. Il NAS la tiene in memoria finché non confermi, al massimo 7 giorni e mai oltre un riavvio del NAS; dopo, mostrala di nuovo con la password della cartella nelle sue impostazioni.
+crypt.rk_pending	La chiave di ripristino della cartella cifrata {name} non è ancora stata conservata. Il NAS la tiene in memoria finché non confermi, al massimo 7 giorni e mai oltre un riavvio del NAS; dopo, mostrala di nuovo con la password della cartella nelle sue impostazioni.
 crypt.rk_reauth	La chiave di ripristino è già stata mostrata una volta: inserisci di nuovo la tua password per vederla.
 shares.w.pc_backup_folder	{path} contiene, è o sta dentro la cartella di backup del PC {key}: resta in sola lettura in File finché i backup del PC non passano a una cartella tutta loro.
 shares.w.crypt_locked	{path} è cifrata e bloccata: i client SMB e NFS non possono connettersi; app e container avviati mentre è bloccata vedono una cartella vuota e vanno riavviati dopo lo sblocco.
@@ -2427,6 +2437,7 @@ wg.cell	{day} {from}–{to}: {level}
 wg.fill_day	{day}: tutte le ore a {level}
 wg.fill_hour	{from}–{to} di ogni giorno a {level}
 wg.all_week	Tutta la settimana: {level}
+wg.all_day	tutto il giorno
 wg.invalid	La pianificazione salvata non era leggibile: appare come {level} finché non la salvi.
 wg.help	Scegli un livello, poi fai clic o trascina sulle ore; l'intestazione di un giorno o di un'ora riempie la sua riga o colonna. Al tocco: tocca un'ora per applicare il livello, tienila premuta un attimo e poi trascina per riempire un rettangolo, scorri per spostare la pagina. Da tastiera: le frecce spostano, Spazio applica il livello, Maiusc+Spazio riempie il giorno, Maiusc+Invio riempie l'ora in tutti i giorni, 1–{n} scelgono il livello, Esc annulla un trascinamento.
 wgd.title	Griglia settimanale
@@ -2508,6 +2519,7 @@ nt.key_required	Inserisci una chiave.
 nt.first	Prima volta
 nt.last	Ultima volta
 nt.fields	Campi
+nt.action_open	Apri {page}
 nt.silence_title	Silenziare queste notifiche?
 nt.silence_text	Gli eventi con questa chiave restano registrati ma non vengono inviati, e i promemoria si fermano. Vengono silenziati anche gli eventi critici.
 nt.silence_for	Per
@@ -2676,6 +2688,9 @@ sch.live.following	In diretta
 sch.live.ended	L'esecuzione è terminata
 sch.live.idle	Nessuna esecuzione in corso
 sch.live.failed	Impossibile leggere l'output: {why}
+sch.live.failed.state_unreadable	Impossibile leggere lo stato dell'attività.
+sch.live.failed.journal_unavailable	Impossibile aprire il registro di sistema.
+sch.live.failed.journal_stopped	Il registro di sistema ha smesso di inviare l'output.
 sch.live.waiting	In attesa dell'output…
 sch.live.cr_note	Una riga che si riscrive (rsync -P, curl) mostra il suo ultimo stato quando finisce.
 sch.live.dropped	Le righe precedenti non sono mostrate qui: la cronologia conserva la parte finale dell'output.
@@ -2759,7 +2774,7 @@ sv.conflicts.one	{n} conflitto
 sv.conflicts.other	{n} conflitti
 sv.mw.title	Finestra di manutenzione
 sv.mw.off	Spenta: il lavoro pesante parte ai suoi orari.
-sv.mw.help	Il lavoro di manutenzione (scrub, test SMART lunghi, controllo RAID, aggiornamenti di sistema e di Docker, manutenzione dei backup dei PC) parte solo dentro questa finestra. Un avvio fuori dalla finestra attende che si apra, oppure viene saltato se la finestra si apre dopo la scadenza dell'avvio. Backup, repliche e snapshot mantengono i propri orari, a meno che in Attività pianificate non siano impostati per seguire questa finestra.
+sv.mw.help	Il lavoro di manutenzione (pulizie dati, test SMART lunghi, controllo RAID, aggiornamenti di sistema e di Docker, manutenzione dei backup dei PC) parte solo dentro questa finestra. Un avvio fuori dalla finestra attende che si apra, oppure viene saltato se la finestra si apre dopo la scadenza dell'avvio. Backup, repliche e snapshot mantengono i propri orari, a meno che in Attività pianificate non siano impostati per seguire questa finestra.
 sv.mw.follow	Attende la finestra
 sv.mw.own_time	Parte al suo orario
 sv.mw.own_time_help	Per far attendere la finestra a uno di questi, modificalo in Attività pianificate e attiva Segui la finestra di manutenzione.
@@ -2777,7 +2792,7 @@ sv.f.all_volumes	Tutti i volumi
 sv.f.owner	Proprietario
 sv.f.all_owners	Tutti i proprietari
 sv.empty	Niente di pianificato
-sv.empty_text	Qui compaiono le attività pianificate, i lavori di snapshot e di backup, gli aggiornamenti e i controlli.
+sv.empty_text	Qui compaiono le attività pianificate, i job di snapshot e di backup, gli aggiornamenti e i controlli.
 sv.nothing	Niente di pianificato
 sv.nothing_24h	Niente di pianificato nelle prossime 24 ore.
 sv.usual	di solito dura {d}
@@ -3130,6 +3145,7 @@ sch.v.disk	Inserisci il disco (sda, nvme0n1).
 sch.v.days	I giorni devono essere un numero.
 sch.v.delay	Il ritardo deve essere un numero di secondi.
 sch.v.calendar	La pianificazione non è valida.
+sch.v.checking	La pianificazione non è ancora stata verificata.
 snap.title	Snapshot
 snap.subtitle	Copie puntuali delle cartelle condivise, ripristino di file e ritorno alla versione precedente
 snap.tab.snapshots	Snapshot
@@ -3138,6 +3154,7 @@ snap.tab.system	Punti di ripristino del sistema
 snap.create_job	Crea job di snapshot
 snap.all_jobs	Tutti i job
 snap.refresh	Aggiorna
+snap.refresh_failed	Impossibile aggiornare l'elenco degli snapshot: potrebbe non essere attuale.
 snap.none	Nessuno snapshot
 snap.none_text	Gli snapshot compaiono qui dopo la prima esecuzione di un job. I job vengono applicati con le modifiche in sospeso.
 snap.col.snapshot	Snapshot
@@ -3205,6 +3222,7 @@ snap.deleted	Snapshot {id} eliminato
 snap.del.latest	Lo snapshot più recente di un job viene conservato: è la base del successivo
 snap.del.writable	Non è uno snapshot in sola lettura: non viene toccato
 snap.del.not_subvolume	Non è un sottovolume: non viene toccato
+snap.del.replica_base	Conservato per una destinazione di replica: è la base del prossimo trasferimento, o non le è ancora stato inviato
 snap.jobs_help	Ogni job crea snapshot di una cartella condivisa o di un sottovolume secondo la sua pianificazione e conserva snapshot orari, giornalieri, settimanali, mensili e annuali. Una cartella condivisa con SMB ottiene anche le «Versioni precedenti» di Windows.
 snap.no_jobs	Nessun job di snapshot
 snap.no_jobs_text	Proteggi una cartella condivisa da file eliminati e ransomware con snapshot orari.
@@ -3264,6 +3282,7 @@ task.replication.restore	Ripristino da una replica
 task.replication.promote	Promozione di una replica
 nev.replication.failed.title	Replica {name} non riuscita
 nev.replication.ok.title	La replica {name} funziona di nuovo
+nev.replication.removed.title	Replica {name} rimossa
 repl.intro	Una seconda copia degli snapshot di un job su un altro volume btrfs o su un altro server, con una conservazione propria. Gli snapshot sugli stessi dischi non sono un backup.
 repl.add	Aggiungi destinazione di replica
 repl.none	Nessuna destinazione di replica
@@ -3458,8 +3477,8 @@ bk.test.empty	Raggiungibile: il repository verrà creato alla prima esecuzione.
 bk.test.opens	Raggiungibile: un repository esistente si apre con questa password ({n} versioni).
 bk.test.locked	C'è già un repository: indica la sua password per usarlo.
 bk.test.failed	Non raggiungibile
-bk.test.host_key	Impronte digitali delle chiavi host SSH del server: {fingerprints}. Confrontale con quelle mostrate sul server. Salvando il lavoro, queste chiavi verranno registrate.
-bk.test.host_key_missing	Impossibile leggere le impronte digitali delle chiavi host SSH. Verifica le chiavi host del server prima di salvare il lavoro.
+bk.test.host_key	Impronte digitali delle chiavi host SSH del server: {fingerprints}. Confrontale con quelle mostrate sul server. Salvando il job, queste chiavi verranno registrate.
+bk.test.host_key_missing	Impossibile leggere le impronte digitali delle chiavi host SSH. Verifica le chiavi host del server prima di salvare il job.
 bk.f.pw_mode	Password del repository
 bk.pw.generate	Generane una robusta
 bk.pw.own	Usa la mia
@@ -3537,7 +3556,7 @@ task.backup.check	Verifica integrità del backup
 task.backup.restore	Ripristino da backup
 nav.network	Rete
 net.title	Rete
-net.subtitle	Interfacce, indirizzi e accessi di emergenza. Ogni modifica viene provata e annullata se non la confermi.
+net.subtitle	Interfacce, indirizzi e accessi di emergenza. Ogni modifica viene provata e, se non la confermi, si torna alla versione precedente.
 net.tab_ifaces	Interfacce
 net.tab_revisions	Revisioni
 net.tab_rescue	Accesso di emergenza
@@ -3576,13 +3595,13 @@ net.svc_avahi	Avahi (mDNS)
 net.running	In esecuzione
 net.not_running	Non attivo
 net.reason.timeout	non confermata in tempo
-net.reason.manual	annullata a mano
+net.reason.manual	su richiesta manuale
 net.reason.verify_failed	le nuove impostazioni non si sono attivate
 net.reason.boot_guard	una prova è stata interrotta da un riavvio
 net.reason.boot_check	nessun indirizzo instradabile dopo l'avvio
 net.reason.watchdog	la rete non era raggiungibile dopo l'avvio
 net.reason.other	automatico
-net.rolled_back_at	Impostazioni di rete annullate il {date} ({reason}): è di nuovo attiva la revisione #{rev}.
+net.rolled_back_at	Impostazioni di rete tornate alla versione precedente il {date} ({reason}): è di nuovo attiva la revisione #{rev}.
 net.rollback_unverified	Non è stato possibile verificare lo stato ripristinato: controlla le interfacce.
 net.adopt_title	Rete configurata da ifupdown
 net.adopt_ask	Affidare la rete a rynas?
@@ -3610,7 +3629,7 @@ net.mgmt_touched	Sei collegato tramite {iface}. Dopo Applica questa pagina potre
 net.mgmt_touched_dhcp	Sei collegato tramite {iface}. Dopo Applica l'indirizzo potrebbe cambiare (DHCP): ricollegati con il nome host, l'indirizzo link-local o l'indirizzo assegnato dal router e conferma da lì.
 net.mgmt_unknown_apply	rynas non sa quale interfaccia usa questa sessione (connessione locale o tramite proxy), quindi la prova a tempo è obbligatoria.
 net.skip_test	Applica senza prova a tempo
-net.skip_test_help	Solo per interfacce che questa sessione non usa. Non c'è annullamento automatico.
+net.skip_test_help	Solo per interfacce che questa sessione non usa. Non c'è ritorno automatico alla versione precedente.
 net.test_mandatory	La prova a tempo non si può saltare: la modifica tocca la connessione che stai usando.
 net.apply_now	Applica ora
 net.apply_test	Applica con prova di {n} s
@@ -3626,7 +3645,7 @@ net.previous	le impostazioni precedenti
 net.left_sr	Circa {n} secondi per confermare.
 net.confirm	Mantieni queste impostazioni
 rollback_now	Torna alla versione precedente
-net.no_token	Conferma dal browser in cui è stata applicata la modifica, oppure annullala da qui.
+net.no_token	Conferma dal browser in cui è stata applicata la modifica, oppure torna alla versione precedente da qui.
 net.confirmed	Impostazioni di rete mantenute: la revisione #{rev} è l'ultima funzionante
 net.confirm_conflict	La conferma deve arrivare dalla nuova rete: apri il NAS su uno dei nuovi indirizzi qui sotto e conferma da lì.
 net.confirm_late	Il tempo per confermare è scaduto: le impostazioni precedenti vengono ripristinate.
@@ -3681,6 +3700,10 @@ net.st_unknown	Sconosciuto
 net.half_duplex	half duplex
 net.dynamic	dinamico
 net.configured	configurato
+net.scope.global	globale
+net.scope.site	locale al sito
+net.scope.link	link-local
+net.scope.host	solo questo host
 net.no_address	Nessun indirizzo
 net.read_only	Sola lettura
 net.this_connection	Questa connessione
@@ -3715,7 +3738,6 @@ net.mtu_help	Vuoto: il valore predefinito del driver (di solito 1500).
 net.mtu_help_max	Vuoto: il valore predefinito del driver (di solito 1500). Questa porta accetta fino a {max}.
 net.mtu_default	predefinito
 net.max	max
-net.stage	Prepara modifica
 net.staged	Modifica in sospeso: applicala dalla pagina Rete
 net.revert	Scarta la modifica in sospeso
 net.no_changes	Nessuna modifica.
@@ -3749,7 +3771,7 @@ net.bq.lacp	Richiede uno switch gestito con un gruppo LACP sulle stesse porte. P
 net.bq.xor	Richiede uno switch con un gruppo di aggregazione statico sulle stesse porte.
 net.bq.tlb	Funziona con qualsiasi switch. Bilancia solo il traffico in uscita.
 net.bq.legacy	Mantenuta come era configurata; non proposta per i nuovi bond.
-net.lacp_warn	Configura prima il gruppo LACP sullo switch. Senza, nessun partner risponde entro circa 35 secondi e la modifica viene annullata.
+net.lacp_warn	Configura prima il gruppo LACP sullo switch. Senza, nessun partner risponde entro circa 35 secondi e si torna alla versione precedente.
 net.f_primary	Porta preferita
 net.primary_none	Nessuna (la prima che funziona)
 net.primary_help	Porta il traffico ogni volta che ha il link; scegli la porta più veloce.
@@ -3798,7 +3820,7 @@ net.rev_good	Funzionante
 net.rev_unconfirmed	Non confermata
 net.restore_rev	Ripristina la revisione #{rev}
 net.restore_rev_title	Ripristinare la revisione #{rev}?
-net.restore_text	Torna la rete del {date} con una prova a tempo: confermala dalla rete ripristinata o viene annullata.
+net.restore_text	La rete del {date} viene riattivata con una prova a tempo: confermala dalla rete ripristinata, altrimenti si torna alla versione precedente.
 net.rescue_intro	Vie d'accesso quando l'indirizzo normale non funziona. Restano attive qualunque siano le impostazioni delle interfacce.
 net.mdns	Nome locale (mDNS)
 net.mdns_text	I computer della stessa rete trovano il NAS con questo nome, anche se cambia indirizzo.
@@ -3862,7 +3884,7 @@ ts.use_key	Usa invece una chiave di autenticazione
 ts.use_url	Torna all'indirizzo di accesso
 ts.open_login	Apri la pagina di accesso
 ts.login_wait	In attesa dell'indirizzo di accesso…
-ts.machine_auth	Accesso fatto: un amministratore della tailnet deve approvare questo dispositivo nella console di amministrazione.
+ts.machine_auth	Accesso effettuato: un amministratore della tailnet deve approvare questo dispositivo nella console di amministrazione.
 ts.status_title	Stato
 ts.state	Stato del collegamento
 ts.st.running	Connesso
@@ -3908,7 +3930,7 @@ ts.ch.routes_added	Condividi: {routes}
 ts.ch.routes_removed	Smetti di condividere: {routes}
 ts.keep	Tieni le nuove impostazioni
 ts.logout	Esci dalla tailnet
-ts.logout_title	Scollegare questo NAS dalla tailnet?
+ts.logout_title	Far uscire questo NAS dalla tailnet?
 ts.logout_text	Il NAS esce dalla tailnet e la sua chiave scade. Per rientrare servono il browser o una nuova chiave di autenticazione.
 ts.uninstall	Disinstalla
 ts.uninstall_title	Disinstallare Tailscale?
@@ -4197,7 +4219,7 @@ nev.docker.update_done.title	L'immagine {image} è aggiornata
 nev.docker.auto_updated.title	Stack {stack} aggiornato automaticamente
 nev.docker.auto_updated.body	Nuova versione: {change}.
 nev.docker.auto_updated.body_2	Le nuove immagini sono in esecuzione e lo stack è in salute.
-nev.docker.auto_rolled_back.title	Aggiornamento automatico di {stack} annullato
+nev.docker.auto_rolled_back.title	Aggiornamento automatico di {stack} non riuscito: tornato alla versione precedente
 nev.docker.auto_rolled_back.body	La nuova versione non ha funzionato: {reason}. Lo stack è tornato alla versione precedente.
 nev.docker.auto_held.title	L'aggiornamento di {stack} richiede il tuo intervento
 nev.docker.auto_held.body	{reason}. Aggiornalo a mano dalla pagina Docker.
@@ -4327,7 +4349,7 @@ dk.vol_free	{free} liberi
 place.system	Sistema
 place.system_note	Il volume di sistema è la cartella {path} sul disco di sistema. Ne condivide lo spazio: se si riempie, il sistema può smettere di funzionare, e un guasto di quel disco si porta via anche questi dati.
 place.not_btrfs	Il disco di sistema non è btrfs: viene creata una cartella normale, senza sottovolume, snapshot o NOCOW.
-place.unavailable	{name} non si può usare ora: {why}
+place.unavailable	{name} non si può usare ora.
 place.unavailable_short	non disponibile
 place.low_space	Poco spazio libero su {name}: restano {free}.
 dk.col.name	Nome
@@ -4380,6 +4402,7 @@ dk.log.following	In diretta
 dk.log.ended	Il container ha smesso di scrivere log
 dk.log.paused	In pausa
 dk.log.lost	Connessione persa
+dk.log.failed	Il motore non è riuscito a leggere i log
 dk.log.download	Scarica
 dk.upd.available	Aggiornamento disponibile
 dk.upd.never	Immagini mai controllate
@@ -4387,6 +4410,7 @@ dk.upd.checked	Controllate {when}
 dk.upd.stack	Immagini più recenti nel registro: {images}
 dk.upd.title	Aggiorna {name}
 dk.upd.ask	Aggiornare {name}?
+dk.upd.go	Aggiorna
 dk.upd.text	Scarica le immagini più recenti e ricrea i container. Se l'aggiornamento fallisce, lo stack torna allo snapshot.
 dk.upd.snapshot	Fai prima uno snapshot
 dk.upd.snapshot_help	Serve per tornare alla versione precedente.
@@ -4406,7 +4430,7 @@ dk.au.p_minor	Versioni minori (1.4 → 1.5; 0.x: correzioni)
 dk.au.p_calver	Stesso mese (2026.11.0 → 2026.11.1)
 dk.au.p_notify	Mai: solo notifica
 dk.au.next	Prossima finestra: {when}
-dk.au.pending	Le impostazioni di Docker hanno in sospeso un cambio del volume del motore: applicalo o scartalo prima.
+dk.au.pending	Le impostazioni di Docker hanno in sospeso una modifica che riavvia il motore (il suo volume o dove vanno i log): applicala o scartala prima.
 dk.au.v_hold	Aggiornamento {what}: solo notifica ({why}).
 dk.au.v_off	Aggiornamento {what}: gli aggiornamenti automatici sono spenti per questo stack.
 dk.au.v_auto	Aggiornamento {what}: verrà installato nella prossima finestra.
@@ -4423,7 +4447,7 @@ dk.au.r_review	la nuova voce chiede risposte o è un cambio importante
 dk.au.r_managed	rynas non gestisce i file di questo stack
 dk.au.r_failed	questa versione è fallita all'ultimo aggiornamento: si attende una più recente
 dk.au.o_updated	Aggiornato automaticamente {when}.
-dk.au.o_rolled_back	Aggiornamento automatico di {when} annullato:
+dk.au.o_rolled_back	Aggiornamento automatico di {when} non riuscito, stack tornato alla versione precedente:
 dk.au.o_held	Aggiornamento automatico di {when} non installato:
 dk.au.o_failed	Aggiornamento automatico di {when} fallito:
 dk.g.rynas	Gestiti da rynas
@@ -4440,6 +4464,7 @@ dk.s.search	Cerca stack
 dk.s.create	Crea stack
 dk.s.none	Nessuno stack
 dk.s.none_text	Crea uno stack da un file compose o installa un'app.
+dk.s.no_match	Nessuno stack corrisponde alla ricerca.
 dk.s.unhealthy_n	{n} non in salute
 dk.s.title	Stack {name}
 dk.s.folder	Cartella
@@ -4586,7 +4611,7 @@ apps.empty	Il catalogo è vuoto
 apps.empty_text	Nessuna app è stata caricata. Reinstalla rynas o controlla le voci elencate sotto.
 apps.issues	Voci non caricate: {n}
 apps.issues.directory_read	Impossibile leggere il catalogo delle app
-apps.issues.entry_load	Impossibile caricare la voce dell’app
+apps.issues.entry_load	Impossibile caricare la voce dell'app
 apps.count	Mostrate: {n}
 apps.no_match	Nessuna app corrisponde
 apps.no_match_text	Prova un'altra parola o categoria.
@@ -4771,7 +4796,7 @@ apps.fe.unsafe_value	Contiene un a capo, un apice singolo o un carattere NUL, op
 apps.fe.share_missing	La cartella condivisa non esiste
 apps.fe.bad_path	Non è una cartella su un volume montato
 apps.fe.bad_port	Questa porta non si può usare
-apps.fe.bad_stack	Nome dello stack non valido, oppure la cartella dello stack esiste
+apps.fe.bad_stack	Nome dello stack non valido, oppure esiste già una cartella dello stack o un progetto compose con questo nome
 apps.bind.lan	LAN
 apps.bind.proxy	Solo accesso web
 apps.inst.none	Nessuna app installata
@@ -4799,6 +4824,15 @@ apps.ph.allow	Ogni account della galleria vede tutte le cartelle finché non ha 
 apps.ph.key_hint	Per creare la libreria di ogni utente, dai a rynas una chiave API di un amministratore di Immich (Impostazioni account, Chiavi API) con i permessi adminUser.read, library.read, library.create e library.update.
 apps.ph.key_set	rynas ha una chiave API. Inseriscine una nuova per sostituirla.
 apps.ph.key_save	Salva chiave
+apps.ph.api_error	L'app non ha risposto o ha rifiutato la chiave API.
+apps.ph.problem	Da controllare.
+apps.ph.pick_account	Scegli un account
+apps.ph.pick_for	Account nell'app per {user}
+apps.ph.err.unreachable	L'app non accetta connessioni: è in esecuzione?
+apps.ph.err.timeout	L'app non ha risposto in tempo.
+apps.ph.err.key_refused	L'app ha rifiutato la chiave API.
+apps.ph.err.forbidden	La chiave API non è di un amministratore o le manca un permesso.
+apps.ph.err.unexpected	L'app ha dato una risposta che rynas non può usare.
 apps.ph.left_out	non nell'app
 apps.ph.include	Mostra nell'app
 apps.ph.leave_out	Escludi
@@ -5368,7 +5402,7 @@ apps.src.never	Mai
 apps.src.no_key	Gli aggiornamenti online del catalogo non sono ancora disponibili in questa versione: il catalogo arriva con gli aggiornamenti di rynas.
 apps.src.off	Gli aggiornamenti online del catalogo sono disattivati nelle impostazioni di Docker.
 apps.src.expired	Il catalogo online non è stato rinnovato in tempo: rynas continua a usarlo, ma non è arrivato un catalogo più recente.
-apps.src.error	L’ultimo controllo non è riuscito. Il catalogo attuale resta in uso.
+apps.src.error	L'ultimo controllo non è riuscito. Il catalogo attuale resta in uso.
 apps.upd.pick	Seleziona
 apps.upd.selected	Aggiorna le selezionate
 apps.upd.selected_title	Aggiornare le app selezionate?
@@ -5831,6 +5865,12 @@ pca.maint.never	Non ancora mantenuto
 pca.maint.ok	Mantenuto il {when}
 pca.maint.failed	Manutenzione non riuscita il {when}
 pca.maint.estimate	Richiede circa {mem} di memoria
+pca.maint.postponed.over_budget	Pulizia e verifica rimandate: richiedono circa {need} di memoria, oltre il limite di {budget}
+pca.maint.postponed.budget_busy	Pulizia e verifica rimandate: download e navigazione hanno occupato il limite di memoria per 30 minuti
+pca.maint.postponed.pc_busy	Manutenzione rimandata: un PC del gruppo stava facendo il backup
+pca.maint.postponed.maintenance_running	Manutenzione rimandata: era in corso una manutenzione del gruppo
+pca.maint.postponed.uploading	Manutenzione rimandata: un PC del gruppo aveva caricato dati negli ultimi dieci minuti
+pca.maint.postponed.pc_about_to_back_up	Manutenzione rimandata: un PC del gruppo stava per iniziare il backup
 pca.maint.run	Mantieni ora
 pca.maint.done	Gruppo {group} mantenuto
 pca.kit	Kit di ripristino
@@ -5839,6 +5879,9 @@ pca.kit_text	Un nuovo kit sostituisce il precedente: la vecchia password non fun
 pca.kit.repo	Archivio
 pca.kit.password	Password
 pca.kit.print	Stampa
+pca.kitdoc.made	Creato
+pca.kitdoc.restic	Con restic standard, su qualsiasi computer che abbia una copia della cartella:
+pca.kitdoc.folder	cartella
 pca.group_delete	Elimina il gruppo
 pca.group_delete_title	Eliminare il gruppo {group}?
 pca.group_delete_text	L'archivio e tutte le sue versioni vengono eliminati dal NAS. Non si può annullare.
@@ -5939,6 +5982,7 @@ pca.f.scheduled	Pianificati
 pca.f.paused	In pausa
 pca.f.interval	Ogni (ore)
 pca.f.interval_help	1–168.
+pca.f.interval_invalid	Inserisci un numero di ore da 1 a 168.
 pca.f.delay	Dopo l'avvio (minuti)
 pca.f.delay_help	Un backup in scadenza aspetta tanto dopo l'avvio del PC.
 pca.f.delay_calendar_help	Un backup in scadenza aspetta tanto dopo l'avvio del PC. Un orario perso mentre il PC era spento viene recuperato una volta, tanto dopo l'avvio.
@@ -5971,6 +6015,7 @@ pca.f.alert	Avvisa dopo (ore)
 pca.f.alert_help	Solo se un backup era dovuto mentre il PC era acceso e non è partito, quando l'ultima versione riuscita è più vecchia di così. Un PC spento non è mai in ritardo. 0: nessuna notifica.
 pca.f.critical	Molto in ritardo dopo (ore)
 pca.f.critical_help	In ritardo e senza versioni riuscite da così tanto: critico. Un PC che resta spento così a lungo mostra solo «Non visto da…».
+pca.f.alert_invalid	Per gli avvisi inserisci ore intere da 0 a 8760 (0 li disattiva).
 pca.download	Scarica
 pca.zip_folder	Scarica questa cartella (zip)
 pca.zip_selected	Scarica i {n} selezionati (zip)
@@ -6023,6 +6068,7 @@ fmt.unit.tbps	Tbit/s
 fmt.unit.rpm	giri/min
 fmt.rate	{size}/s
 fmt.rpm	{n} giri/min
+fmt.celsius	{n} °C
 hour_cycle	Formato dell'ora
 hour_cycle.auto	Automatico
 hour_cycle.h23	24 ore
@@ -6507,6 +6553,9 @@ stg.unreachable_text	Syncthing non risponde: le sue cartelle e i suoi dispositiv
 stg.unreachable_why	Syncthing non risponde ({error}): le sue cartelle e i suoi dispositivi non si possono mostrare.
 stg.unreachable_settings	Syncthing non è raggiungibile: alle impostazioni dell'app mancano la porta o la chiave della sua interfaccia ({error}).
 stg.unreachable_not_yet	Syncthing non ha ancora risposto: le sue cartelle e i suoi dispositivi compaiono appena lo fa.
+stg.unreachable_refused	Syncthing non accetta connessioni (fermo o ancora in avvio): le sue cartelle e i suoi dispositivi non si possono mostrare.
+stg.unreachable_timeout	Syncthing non ha risposto in tempo: le sue cartelle e i suoi dispositivi non si possono mostrare.
+stg.unreachable_key	Syncthing ha rifiutato la chiave API delle impostazioni dell'app: le sue cartelle e i suoi dispositivi non si possono mostrare.
 stg.this_device	Questo NAS come dispositivo
 stg.version	Versione di Syncthing
 stg.stack	Stack
@@ -6545,7 +6594,7 @@ stg.dev_in_sync	Sincronizzato
 stg.dev_pct	{pct}, mancano {size}
 stg.paused_by_rynas	rynas ha messo in pausa questa cartella finché la sua cartella condivisa cifrata è bloccata; la riprende dopo lo sblocco.
 stg.locked_help	Prima sblocca la cartella condivisa
-stg.pause	Pausa
+stg.pause	Metti in pausa
 stg.resume	Riprendi
 stg.rescan	Riesamina
 stg.rescan_asked	Nuova scansione richiesta
@@ -6787,8 +6836,25 @@ nev.files.job_failed.kind.delete	Eliminazione non riuscita
 nev.files.job_failed.kind.compress	Compressione non riuscita
 nev.files.job_failed.kind.extract	Estrazione non riuscita
 nev.files.job_failed.kind.sync	Sincronizzazione non riuscita
-nev.files.job_failed.body	{error}
+nev.files.job_failed.body	{error_path} · {error_code}
+nev.files.job_failed.body_2	{error_code}
+nev.files.job_failed.body_3	{error}
+nev.files.job_failed.error_code.permission_denied	Non hai il permesso per questa operazione
+nev.files.job_failed.error_code.not_found	Non trovato: forse è stato spostato o eliminato
+nev.files.job_failed.error_code.already_exists	Esiste già un elemento con questo nome
+nev.files.job_failed.error_code.conflict	Il file è cambiato nel frattempo
+nev.files.job_failed.error_code.busy	Occupato: riprova tra poco
+nev.files.job_failed.error_code.insufficient_storage	Spazio esaurito sul volume
+nev.files.job_failed.error_code.read_only	Sola lettura
+nev.files.job_failed.error_code.outside_share	Questo collegamento porta fuori dalla cartella condivisa: non viene seguito
+nev.files.job_failed.error_code.password_required	Serve la password dell'archivio
+nev.files.job_failed.error_code.tool_missing	Manca il programma necessario sul NAS
+nev.files.job_failed.error_code.remote_unreachable	Connessione remota non raggiungibile
+nev.files.job_failed.error_code.remote_auth_failed	Accesso al server remoto rifiutato
+nev.files.job_failed.error_code.host_key_changed	La chiave del server remoto è cambiata
+nev.files.job_failed.error_code.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli Trasferimento file
 nt.kind.device	Dispositivo mobile
+nt.kind.device_help	Creata dall'app rynas su un telefono abbinato: gli eventi gli arrivano come notifiche push. Si rimuove insieme al telefono in Sicurezza › Dispositivi mobili.
 nt.device_summary	Push al telefono abbinato
 nev.device.password_kept.title	Password di {user} cambiata: i dispositivi abbinati mantengono l'accesso ({n})
 nev.device.password_kept.body	Dispositivi: {devices}. Revoca quelli che non riconosci in Sicurezza › Dispositivi mobili.
@@ -6823,8 +6889,7 @@ sp.sort	Ordina per
 sp.sort.size	Dimensione
 sp.sort.growth	Crescita
 sp.no_sources	Nessuno snapshot su questi volumi.
-sp.kind.share_job	Attività di snapshot
-sp.kind.orphan_job	Attività non più configurata
+sp.kind.orphan_job	Job non più configurato
 sp.kind.app_stack	App
 sp.kind.pc_backup	Backup del PC
 sp.approx	≈ {size}
@@ -6879,7 +6944,7 @@ sp.act.docker_dangling_text	Immagini senza tag che nulla usa (i punti di riprist
 sp.act.recycle_bins	Elementi vecchi nei cestini
 sp.act.recycle_bins_text	Elementi più vecchi della conservazione di ogni cestino, condivisioni e home.
 sp.act.thumbnails	Miniature
-sp.act.thumbnails_text	La cache delle miniature del file manager (rifatta quando serve).
+sp.act.thumbnails_text	La cache delle miniature di File (rifatta quando serve).
 sp.act.catalog_serials	Cataloghi app vecchi
 sp.act.catalog_serials_text	Cataloghi scaricati più vecchi dell'attuale e del precedente.
 sp.act.identical_app_snapshots	Snapshot app invariati
@@ -6904,7 +6969,7 @@ sp.rev.removed_pc_folder	Backup di un PC rimosso
 sp.rev.old_kernel	Kernel vecchio
 sp.rev.unused_image	Immagine Docker inutilizzata
 sp.rev.unused_volume	Volume Docker inutilizzato
-sp.volume_data_note	Eliminare un volume Docker cancella per sempre i dati che un'app vi teneva.
+sp.volume_data_note	Eliminare un volume Docker elimina definitivamente i dati che un'app vi teneva.
 sp.guardrails	Protezioni
 sp.notify_low_free	Avvisa quando lo spazio libero è poco
 sp.notify_low_free_help	Sotto il limite basso, finché lo spazio libero non torna sopra il limite di recupero.

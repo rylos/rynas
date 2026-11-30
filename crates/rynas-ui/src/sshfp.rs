@@ -89,14 +89,19 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Key type and `SHA256:…` fingerprint of a `known_hosts` line (`[host] type base64 …`);
 /// `None` when the line holds no readable key.
+///
+/// The key type is the first word that looks like one *and* is followed by a base64 blob: a
+/// host named `ssh-backup` looks like a type too, but the word after it (the real type, with
+/// its `-`) is not base64, so the search goes on.
 pub fn of_line(line: &str) -> Option<(String, String)> {
     let words: Vec<&str> = line.split_whitespace().collect();
-    let i = words.iter().position(|w| w.starts_with("ssh-") || w.starts_with("ecdsa-") || w.starts_with("sk-"))?;
-    let blob = b64_decode(words.get(i + 1)?)?;
-    if blob.is_empty() {
-        return None;
-    }
-    Some((words[i].to_string(), format!("SHA256:{}", b64_encode_nopad(&sha256(&blob)))))
+    words.windows(2).find_map(|w| {
+        if !(w[0].starts_with("ssh-") || w[0].starts_with("ecdsa-") || w[0].starts_with("sk-")) {
+            return None;
+        }
+        let blob = b64_decode(w[1])?;
+        (!blob.is_empty()).then(|| (w[0].to_string(), format!("SHA256:{}", b64_encode_nopad(&sha256(&blob)))))
+    })
 }
 
 #[cfg(test)]
@@ -118,6 +123,11 @@ mod tests {
         let (kind, fp) = of_line("nas2.example.lan ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICqfkRRvTxTaXrS5r1iAceZ/JZlbIfF/uX70TgYNhG4U").unwrap();
         assert_eq!(kind, "ssh-ed25519");
         assert_eq!(fp, "SHA256:WxplmhaiNVphHChN+O6tWxdsMMDw0DDKlTFU8oLiQaI");
+        // a host whose name looks like a key type, and a line without a host
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICqfkRRvTxTaXrS5r1iAceZ/JZlbIfF/uX70TgYNhG4U";
+        for line in [format!("ssh-backup.lan {key}"), format!("sk-nas,ecdsa-box {key}"), key.to_string()] {
+            assert_eq!(of_line(&line), Some((String::from("ssh-ed25519"), fp.clone())), "{line}");
+        }
         assert!(of_line("garbage").is_none());
         assert!(of_line("host ssh-ed25519 !!!").is_none());
         assert_eq!(b64_decode("YWJj").unwrap(), b"abc");

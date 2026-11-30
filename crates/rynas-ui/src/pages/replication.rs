@@ -528,17 +528,30 @@ fn editor(init: Option<ReplicaView>, jobs: Remote<Vec<SnapshotJobView>>, close: 
             </div>
         }
     };
+    // a scan is for the host and port it was made with: another host or port drops it, so
+    // Trust never copies one host's keys into a target for another
+    let dest = Memo::new(move |_| d.with(|f| (f.host.clone(), f.port.clone())));
+    Effect::new(move |prev: Option<()>| {
+        dest.track();
+        if prev.is_some() {
+            scanned.set(None);
+        }
+    });
     let scan = move |_| {
         let (host, port) = d.with_untracked(|f| (f.host.clone(), f.port.trim().parse::<u16>().unwrap_or(22)));
         if host.is_empty() {
             scanned.set(Some(Err(t("repl.v.host").to_string())));
             return;
         }
+        let asked = dest.get_untracked();
         scanning.set(true);
         spawn_local(async move {
             let r = api::post::<_, Vec<HostKey>>("/api/v1/snapshots/replication/host-keys", Some(&HostKeyRequest { host, port })).await;
             let _ = scanning.try_set(false);
-            let _ = scanned.try_set(Some(r.map_err(|e| e.text())));
+            // the host or port changed while the scan ran: its keys are not for this target
+            if dest.try_get_untracked().is_some_and(|now| now == asked) {
+                let _ = scanned.try_set(Some(r.map_err(|e| e.text())));
+            }
         });
     };
     let host_key_view = move || {

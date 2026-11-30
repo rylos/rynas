@@ -42,7 +42,8 @@ class App {
     this.hostname = "";
   }
 
-  async start() {
+  /** `early`: the init request main.js sent while the texts loaded. */
+  async start(early) {
     loadLocal();
     this.translateChrome();
     this.popOutButton();
@@ -50,26 +51,34 @@ class App {
     $("#tab-new").onclick = () => this.newTab(this.newTabPath());
     $("#open-settings").innerHTML = svg("settings");
     $("#open-settings").onclick = () => openSettings();
+    this.bindSidebarButton();
     addEventListener("rynas-files:auth-lost", () => this.needLogin());
     addEventListener("rynas-files:auth", () => this.sessionBack());
+    // a new token from the shell: signed in again, maybe as someone else
+    addEventListener("rynas-files:session", () => this.sameUser());
     // a phone on USB came or went (the shell passes on the server's event)
     addEventListener("rynas-files:devices", () => this.started && this.loadConns());
     onLangChange(() => this.languageChanged());
-    await this.boot();
+    await this.boot(early);
   }
 
   /** What needs the server; run again by "Retry" when the files API did not answer. */
-  async boot() {
+  async boot(early) {
     if (this.started || this.booting) return;
     this.booting = true;
-    const init = await this.loadInit().finally(() => (this.booting = false));
+    const init = await this.loadInit(early).finally(() => (this.booting = false));
     if (!init) return;
     this.clearBanner("unavailable");
-    await loadRemote(init.prefs);
+    // the session's user: the preferences of another one (the local copy) are not theirs
+    await loadRemote(init.prefs, init.whoami?.user);
     onChange((keys) => this.prefsChanged(keys));
     if (init.shares) this.applyShares(init.shares);
     if (init.conns) this.applyConns(init.conns);
-    this.restoreTabs();
+    // a folder the shell asks for (/files/<path>, "Open in File") is the only one listed: the
+    // tab that was current comes back without reading its folder until it is shown
+    const asked = this.pendingOpen || [];
+    this.pendingOpen = null;
+    this.restoreTabs(!asked.length);
     this.bindKeys();
     this.bindGlobalDrop();
     this.bindUploadInputs();
@@ -79,8 +88,13 @@ class App {
     if (!init.conns) this.loadConns();
     if (init.whoami) this.checkHealth(init.whoami);
     this.started = true;
-    for (const m of this.pendingOpen || []) this.openFromShell(m.path, m.select);
-    this.pendingOpen = null;
+    for (const m of asked) this.openFromShell(m.path, m.select);
+    // the sidebar's open trees are read once the folder shown is: never ahead of it
+    const trees = () => {
+      this.treesReady = true;
+      this.renderSidebar();
+    };
+    Promise.resolve(this.current?.ready).then(trees, trees);
   }
 
   /**
@@ -109,13 +123,14 @@ class App {
   }
 
   /**
-   * What the page needs to start, in one request: who is there,
-   * preferences, shared folders and connections. A part missing is
-   * undefined, and asked for later on its own; null: nothing to start.
+   * What the page needs to start, in one request (`early` when it was sent
+   * already): who is there, preferences, shared folders and connections. A
+   * part missing is undefined, and asked for later on its own; null: nothing
+   * to start.
    */
-  async loadInit() {
+  async loadInit(early) {
     try {
-      return await api.init();
+      return await (early || api.init());
     } catch (e) {
       if (e.status === 401) return null; // the shell's login screen is up already
       if (e.status === 403) {
@@ -239,6 +254,12 @@ class App {
 // the rest of App's methods, by subject
 Object.assign(App.prototype, tabMethods, sidebarMethods, actionMethods, dndMethods, menuMethods, keyMethods, healthMethods);
 
+// The first request goes out with the translation file, not after it: the answer needs no text
+// (an error is put into words once the texts are in: loadInit, unavailable). The chain to the
+// first folder is then one round trip shorter: texts and init together, then the listing.
+const early = api.init();
+// handled by loadInit: not an unhandled rejection meanwhile
+early.catch(() => {});
 await loadTable();
 export const app = new App();
-app.start();
+app.start(early);

@@ -3,11 +3,12 @@
 
 import { api } from "./api.js";
 import { sharePermissions, shareDescription } from "./perms.js";
-import { prefs, save } from "./prefs.js";
+import { prefs, save, userKey } from "./prefs.js";
 import { t } from "./i18n.js";
 import { esc, size, baseName, isDirLike, collator } from "./format.js";
-import { svg, glyph, shareGlyph, folderGlyphHTML, isProtectedFolder, isSystemFolder } from "./icons.js";
+import { svg, glyph, shareGlyph, folderGlyphHTML, isProtectedFolder, isSystemFolder, connGlyph } from "./icons.js";
 import { $, toast, errorToast, openMenu, confirmBox, promptBox, copyText } from "./ui.js";
+import { host } from "./host.js";
 import * as transfers from "./transfers.js";
 import { pickIcon } from "./iconpick.js";
 import { isRemote, connId, isDevice, editConnection, renameConnection, parseAddress, serverAddress, startPath } from "./conns.js";
@@ -18,10 +19,16 @@ import { BACKUPS, BACKUPS_PATH, setBackupFolders, backupFolders, isBackupTop, pa
 // volume names of USB and eSATA drives on volumes migrated as they are
 // (volumeUSB1, volumeSATA1…)
 const REMOVABLE = /^volume(USB|SATA)\d/i;
-// the shared folders and subfolders whose tree is open (this browser only)
+// the shared folders and subfolders whose tree is open (this browser only, for each user:
+// `${TREE_KEY}:<user>`; the plain key is the one list for everybody of older versions)
 const TREE_KEY = "rynas.files.tree";
 // subfolders listed per folder at most
 const TREE_MAX = 400;
+// a folder whose subfolders could not be read (a busy NAS, a network blip) is asked again at a
+// drawing of the sidebar after this long, or when its arrow is used; never in a loop
+const TREE_RETRY_MS = 10_000;
+// the File app's width at and below which the sidebar is an overlay (app.css, @container sf)
+const NARROW_PX = 760;
 const isRemovable = (s) => s.removable === true || REMOVABLE.test(s.volume || "");
 
 // a moment within which the shared folders just read are not read again
@@ -113,16 +120,20 @@ export const sidebarMethods = {
     ]);
   },
 
-  /** Closes a phone's session (route `mtp/disconnect`): it can be unplugged, and comes back when plugged in again. */
+  /**
+   * Closes a phone's session (route `mtp/disconnect`): it can be unplugged, and comes back when
+   * plugged in again. The NAS refuses (`busy`) while a job goes through the device, whoever's:
+   * this user's are told here before asking (an upload from this computer into it included,
+   * which is no job of the NAS), another user's by that answer, in the same words.
+   */
   async disconnectDevice(conn) {
     const inUse = (p) => connId(p) === conn.id;
-    if (transfers.all().some((j) => !transfers.finished(j) && [...(j.info.sources || []), j.info.dest].some(inUse))) {
-      return toast(t("files.sidebar.transfers_running_on_s_wait", { s: conn.name }), { kind: "error" });
-    }
+    const busy = () => toast(t("files.sidebar.transfers_running_on_s_wait", { s: conn.name }), { kind: "error" });
+    if (transfers.all().some((j) => !transfers.finished(j) && [...(j.info.sources || []), j.info.dest].some(inUse))) return busy();
     try {
       await api.disconnectDevice(conn.id);
     } catch (e) {
-      return errorToast(e);
+      return e.code === "busy" ? busy() : errorToast(e);
     }
     toast(t("files.sidebar.d_disconnected_can_unplugged", { d: conn.name }), { kind: "ok" });
     for (const p of this.allPanes()) if (inUse(p.path)) p.go("/");
@@ -130,8 +141,12 @@ export const sidebarMethods = {
   },
 
   async loadConns() {
+    // the devices' events come in bursts (gone, plugged): only the latest answer is applied, an
+    // older one landing last would show a list that is no longer true
+    const seq = (this.connsSeq = (this.connsSeq || 0) + 1);
     try {
-      this.applyConns(await api.conns());
+      const data = await api.conns();
+      if (seq === this.connsSeq) this.applyConns(data);
     } catch {}
   },
 
@@ -272,11 +287,15 @@ export const sidebarMethods = {
     if (!this.tree) {
       let open = [];
       try {
-        open = JSON.parse(localStorage.getItem(TREE_KEY) || "[]");
+        // the one list for everybody of older versions: whose it is cannot be told
+        localStorage.removeItem(TREE_KEY);
+        const key = userKey(TREE_KEY);
+        open = key ? JSON.parse(localStorage.getItem(key) || "[]") : [];
       } catch {
         open = [];
       }
-      this.tree = { open: new Set(Array.isArray(open) ? open.filter((p) => typeof p === "string") : []), closed: new Set(), kids: new Map(), loading: new Set() };
+      // failed: path → when its subfolders could not be read (TREE_RETRY_MS)
+      this.tree = { open: new Set(Array.isArray(open) ? open.filter((p) => typeof p === "string") : []), closed: new Set(), kids: new Map(), loading: new Set(), failed: new Map() };
     }
     return this.tree;
   },
@@ -298,9 +317,12 @@ export const sidebarMethods = {
     } else {
       tr.open.add(path);
       tr.closed.delete(path);
+      // opened by hand: a read that failed is tried again now
+      tr.failed.delete(path);
     }
     try {
-      localStorage.setItem(TREE_KEY, JSON.stringify([...tr.open].slice(-200)));
+      const key = userKey(TREE_KEY);
+      if (key) localStorage.setItem(key, JSON.stringify([...tr.open].slice(-200)));
     } catch {
       // not kept: the tree opens as before next time
     }
@@ -311,17 +333,28 @@ export const sidebarMethods = {
   treeKids(path) {
     const tr = this.treeState();
     if (tr.kids.has(path)) return tr.kids.get(path);
+    // at start the folder shown is read first (boot): the trees wait for it, drawn as "…"
+    if (!this.treesReady) return undefined;
+    // read a moment ago and failed: nothing below for now, asked again at a later drawing
+    if (tr.failed.has(path) && Date.now() - tr.failed.get(path) < TREE_RETRY_MS) return [];
     if (!tr.loading.has(path)) {
       tr.loading.add(path);
       api
         .list(path)
         .then(
           (data) => {
+            tr.failed.delete(path);
             // the NAS's own folders (#recycle, #snapshot, @eaDir…) and other systems' never show
             const dirs = data.entries.filter((e) => isDirLike(e) && !isProtectedFolder(e) && !isSystemFolder(e.name));
             tr.kids.set(path, dirs.map((e) => e.name).sort(collator.compare));
           },
-          () => tr.kids.set(path, []),
+          (e) => {
+            // a refusal (no permission, gone) stays one: nothing below; a busy NAS or a network
+            // blip is not kept as "no subfolders", a later drawing asks again
+            const refused = e?.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429 && e.code !== "busy";
+            if (refused) tr.kids.set(path, []);
+            else tr.failed.set(path, Date.now());
+          },
         )
         .finally(() => {
           tr.loading.delete(path);
@@ -336,7 +369,11 @@ export const sidebarMethods = {
     const tr = this.tree;
     if (!tr) return;
     let hit = false;
-    for (const p of paths) hit = tr.kids.delete(p) || hit;
+    for (const p of paths) {
+      const known = tr.kids.delete(p);
+      const failed = tr.failed.delete(p);
+      hit = known || failed || hit;
+    }
     if (hit) this.renderSidebar();
   },
 
@@ -380,7 +417,7 @@ export const sidebarMethods = {
       const backupGone = (p) => !backupFolders().length || (p !== BACKUPS_PATH && !backupFolders().some((b) => b.name === p.split("/")[2]));
       const top = (f) => f.path.split("/")[1];
       const gone = (f) => (isRemote(f.path) ? !this.connOf(f.path) : top(f) === APPS ? appGone(f.path) : top(f) === BACKUPS ? backupGone(f.path) : this.shares.length && !there.has(top(f)));
-      if (favs.length) html += favs.map((f, i) => item(f.path, f.name || baseName(f.path), f.path.split("/").length === 2 && isRemote(f.path) ? svg("server") : folderGlyphHTML(f.path, baseName(f.path), glyph({ kind: "d", name: baseName(f.path) })), gone(f) ? `<span class="si-sub">${t("files.sidebar.not_available")}</span>` : "", "nested" + (gone(f) ? "" : this.ejectButton(f.path)), i, gone(f))).join("");
+      if (favs.length) html += favs.map((f, i) => item(f.path, f.name || baseName(f.path), f.path.split("/").length === 2 && isRemote(f.path) ? connGlyph(this.connOf(f.path)) : folderGlyphHTML(f.path, baseName(f.path), glyph({ kind: "d", name: baseName(f.path) })), gone(f) ? `<span class="si-sub">${t("files.sidebar.not_available")}</span>` : "", "nested" + (gone(f) ? "" : this.ejectButton(f.path)), i, gone(f))).join("");
       else html += `<div class="hint" style="padding:2px 10px 6px">${t("files.sidebar.ctrl_d_adds_open_folder")}</div>`;
     }
     const volumes = new Map();
@@ -426,7 +463,7 @@ export const sidebarMethods = {
           const path = startPath(c);
           const active = connId(cur) === c.id;
           const sub = c.auth === "read-only" ? `USB · ${t("files.common.read_only")}` : "USB";
-          return `<button class="side-item ${active ? "active" : ""}" data-path="${esc(path)}" data-device="${esc(c.id)}"><i class="gi">${svg("phone")}</i><span class="si-text"><span class="si-name">${esc(c.name)}</span><span class="si-sub">${esc(sub)}</span></span><span class="si-eject si-disconnect" role="button" data-device="${esc(c.id)}" title="${t("files.sidebar.disconnect_device")}">${svg("eject")}</span></button>`;
+          return `<button class="side-item ${active ? "active" : ""}" data-path="${esc(path)}" data-device="${esc(c.id)}"><i class="gi">${connGlyph(c)}</i><span class="si-text"><span class="si-name">${esc(c.name)}</span><span class="si-sub">${esc(sub)}</span></span><span class="si-eject si-disconnect" role="button" data-device="${esc(c.id)}" title="${t("files.sidebar.disconnect_device")}">${svg("eject")}</span></button>`;
         })
         .join("");
     }
@@ -437,7 +474,7 @@ export const sidebarMethods = {
         .map((c, i) => {
           const path = startPath(c);
           const active = connId(cur) === c.id;
-          return `<button class="side-item ${active ? "active" : ""}" data-path="${esc(path)}" data-conn="${i}" draggable="true"><i class="gi">${svg("server")}</i><span class="si-text"><span class="si-name">${esc(c.name)}</span><span class="si-sub">${esc((c.kind === "sftp" ? "SFTP · " : "") + c.host)}</span></span></button>`;
+          return `<button class="side-item ${active ? "active" : ""}" data-path="${esc(path)}" data-conn="${i}" draggable="true"><i class="gi">${connGlyph(c)}</i><span class="si-text"><span class="si-name">${esc(c.name)}</span><span class="si-sub">${esc((c.kind === "sftp" ? "SFTP · " : "") + c.host)}</span></span></button>`;
         })
         .join("");
     } else html += `<div class="hint" style="padding:2px 10px 6px">${t("files.sidebar.smb_sftp_servers_server_in")}</div>`;
@@ -463,6 +500,8 @@ export const sidebarMethods = {
     });
     el.querySelectorAll(".side-item").forEach((b) => {
       b.onclick = () => {
+        // laid over the panes (narrow widths): out of the way of the folder opened
+        this.sideOverlay(false);
         this.pane.go(b.dataset.path);
         // the sidebar is drawn again and the button clicked goes with it: the keys go to the list
         this.pane.focus();
@@ -478,6 +517,40 @@ export const sidebarMethods = {
     });
     this.bindFavoriteDrag(el);
     this.bindVolumeDrag(el);
+  },
+
+  // ---- narrow widths ----
+  // At NARROW_PX and below (a phone) the panes take the whole width and the sidebar is laid
+  // over them, opened from the button at the start of the tab bar (or Ctrl+B): shared folders
+  // stay one tap away, and so do what only the sidebar lists (phones on USB, connections, the
+  // apps' data, the PCs' backups). Wider, it is beside the panes, shown or hidden by Ctrl+B.
+
+  narrow() {
+    return (host.box?.clientWidth || Infinity) <= NARROW_PX;
+  },
+
+  /** Lays the sidebar over the panes, or takes it away (only drawn so at narrow widths: app.css). */
+  sideOverlay(open) {
+    const app = $("#app");
+    if (!app || app.classList.contains("side-open") === !!open) return;
+    app.classList.toggle("side-open", !!open);
+    $("#side-btn")?.setAttribute("aria-expanded", String(!!open));
+  },
+
+  /** Ctrl+B: the sidebar shown or hidden for good, or at narrow widths laid over the panes or taken away. */
+  toggleSidebar() {
+    if (this.narrow()) return this.sideOverlay(!$("#app").classList.contains("side-open"));
+    save({ sidebar: !prefs.sidebar });
+  },
+
+  /** The tab bar's button of narrow widths, and what takes the overlay away. */
+  bindSidebarButton() {
+    const b = $("#side-btn");
+    if (!b) return;
+    b.innerHTML = svg("sidebar");
+    b.onclick = () => this.sideOverlay(!$("#app").classList.contains("side-open"));
+    // a tap on the panes or the tab bar (the button aside) closes it, as a menu
+    for (const sel of ["#workspace", "#tabs"]) $(sel).addEventListener("pointerdown", () => this.sideOverlay(false));
   },
 
   /**

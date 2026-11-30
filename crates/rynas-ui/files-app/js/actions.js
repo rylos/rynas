@@ -172,7 +172,7 @@ export const actionMethods = {
   async extract(pane, entry, mode) {
     let dest = parentOf(entry.path);
     if (mode === "pick") {
-      dest = await pickFolder({ title: t("files.actions.extract_x", { x: entry.name }), start: this.other()?.path || dest, ok: t("files.common.extract_here") });
+      dest = await pickFolder({ title: t("files.actions.extract_x", { x: entry.name }), start: this.other()?.path || dest, ok: t("files.common.extract_here"), label: (p) => this.displayPath(p) });
       if (!dest) return;
     }
     transfers.start({ op: "extract", sources: [entry.path], dest, into_folder: mode !== "here", conflict: mode === "here" ? (prefs.conflict === "ask" ? "rename" : prefs.conflict) : "rename" });
@@ -207,30 +207,47 @@ export const actionMethods = {
     pane.renderStatus();
   },
 
-  paste(pane = this.pane, dest = pane.path, verify = false) {
+  async paste(pane = this.pane, dest = pane.path, verify = false) {
     const cb = this.clipboard;
-    if (!cb || dest === "/") return;
+    if (!cb || dest === "/" || cb.pasting) return;
     if (cb.op === "cut" && cb.paths.every((p) => parentOf(p) === dest)) return toast(t("files.actions.items_already_in_folder"));
-    this.transfer(cb.op === "cut" ? "move" : "copy", cb.paths, dest, verify);
-    if (cb.op === "cut") this.clipboard = null;
+    if (cb.op !== "cut") {
+      this.transfer("copy", cb.paths, dest, verify);
+      return;
+    }
+    // a second Ctrl+V while this one starts would move the same items again
+    cb.pasting = true;
+    let started = false;
+    try {
+      started = await this.transfer("move", cb.paths, dest, verify);
+    } finally {
+      cb.pasting = false;
+    }
+    // a paste refused (into itself, a read-only destination) or that did not start keeps the
+    // cut, for another try elsewhere
+    if (!started || this.clipboard !== cb) return;
+    this.clipboard = null;
     this.allPanes().forEach((p) => p.paint());
   },
 
-  /** `verify`: each file is read back and compared (xxHash3); a move deletes the originals only after that. */
+  /**
+   * `verify`: each file is read back and compared (xxHash3); a move deletes the originals only
+   * after that. True when the job started; a refusal says why (a toast) and is false.
+   */
   async transfer(op, paths, dest, verify = false) {
-    if (!paths.length || !dest || dest === "/") return;
-    if (archiveOf(dest)) return readOnlyToast();
+    if (!paths.length || !dest || dest === "/") return false;
+    if (archiveOf(dest)) return void readOnlyToast();
     // a backup takes nothing in and gives nothing away: its files are copied out
-    if (atBackups(dest) || (op === "move" && paths.some(atBackups))) return backupsToast();
+    if (atBackups(dest) || (op === "move" && paths.some(atBackups))) return void backupsToast();
     const from = insideArchive(paths[0]);
     if (from) {
       // out of an archive: those items are extracted, never moved
-      if (paths.some((p) => insideArchive(p)?.root !== from.root)) return;
-      return transfers.start({ op: "extract", sources: [from.root], members: paths.map((p) => insideArchive(p).inner), dest, conflict: prefs.conflict === "ask" ? "rename" : prefs.conflict });
+      if (paths.some((p) => insideArchive(p)?.root !== from.root)) return false;
+      return !!(await transfers.start({ op: "extract", sources: [from.root], members: paths.map((p) => insideArchive(p).inner), dest, conflict: prefs.conflict === "ask" ? "rename" : prefs.conflict }));
     }
-    if (paths.some((p) => dest === p || dest.startsWith(p + "/"))) return toast(t("files.actions.folder_cannot_go_inside_itself"), { kind: "error" });
-    if (op === "move" && paths.every((p) => parentOf(p) === dest)) return;
-    if (sameNames(paths)) return;
+    if (paths.some((p) => dest === p || dest.startsWith(p + "/"))) return void toast(t("files.actions.folder_cannot_go_inside_itself"), { kind: "error" });
+    if (op === "move" && paths.every((p) => parentOf(p) === dest)) return false;
+    if (sameNames(paths)) return false;
     // for Ctrl+Z: only the names the destination did not hold yet are undone
     let fresh = null;
     try {
@@ -241,6 +258,7 @@ export const actionMethods = {
     }
     const id = await transfers.start({ op, sources: paths, dest, verify });
     recordTransfer(id, op, paths, dest, fresh);
+    return id != null;
   },
 
   async copyTo(pane, op, verify = false) {
@@ -253,6 +271,7 @@ export const actionMethods = {
       title: t(op === "move" ? (verify ? "files.actions.move_n_verification" : "files.actions.move_n") : verify ? "files.actions.copy_n_verification" : "files.actions.copy_n", { n: count(list.length, "files.common.count.items", int) }),
       start: other ? other.path : pane.path,
       ok: t(op === "move" ? "files.common.move_here" : "files.common.copy_here"),
+      label: (p) => this.displayPath(p),
     });
     if (dest) this.transfer(op, list.map((e) => e.path), dest, verify);
   },

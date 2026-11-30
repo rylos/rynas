@@ -1,6 +1,6 @@
 // The keyboard: tabs, panes, selection and actions. Methods of App (main.js).
 
-import { prefs, save } from "./prefs.js";
+import { prefs } from "./prefs.js";
 import { isDirLike } from "./format.js";
 import * as transfers from "./transfers.js";
 import { openSettings } from "./settings.js";
@@ -41,7 +41,7 @@ export const keyMethods = {
       });
       if (ctrl && k.toLowerCase() === "l") return run(() => pane.editPath());
       if (ctrl && k.toLowerCase() === "h") return run(() => this.toggleHidden());
-      if (ctrl && k.toLowerCase() === "b") return run(() => save({ sidebar: !prefs.sidebar }));
+      if (ctrl && k.toLowerCase() === "b") return run(() => this.toggleSidebar());
       if (k === "F3") return run(() => this.toggleSplit());
       if (typing) return;
 
@@ -95,7 +95,9 @@ export const keyMethods = {
         pane.moveCursor(pane.cursor + 1, { toggle: true });
       });
       if (k === "Escape") return run(() => {
-        if (pane.filter || pane.search) pane.clearFilter();
+        // the sidebar laid over the panes (narrow widths) goes first
+        if (host.box.querySelector("#app.side-open")) this.sideOverlay(false);
+        else if (pane.filter || pane.search) pane.clearFilter();
         else {
           pane.sel.clear();
           if (this.clipboard) {

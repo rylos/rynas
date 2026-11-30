@@ -80,6 +80,10 @@ struct TestEnv {
     /// Run once at the next read of the free space (a scan reads it as it starts a volume):
     /// what other work does while the scan runs.
     on_space: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The volume's disks are in standby.
+    asleep: AtomicBool,
+    /// Times the folders were asked to be probed (each probe reads the volume).
+    probes: AtomicUsize,
 }
 
 /// A line of [`TestEnv::line_sets`] as a source of numbers: subvolume of snapshot `i` is
@@ -128,7 +132,11 @@ impl Env for TestEnv {
         Some(*self.space.lock().unwrap())
     }
     fn probe(&self) -> &dyn Probe {
+        self.probes.fetch_add(1, Ordering::SeqCst);
         &TreeProbe
+    }
+    fn asleep(&self, _: &Path) -> bool {
+        self.asleep.load(Ordering::SeqCst)
     }
     fn measure(&self, _: &Path, set: &[PathBuf], keep: &[PathBuf], stop: &dyn Fn() -> bool, progress: &dyn Fn(&str)) -> Measured {
         self.kept.lock().unwrap().push(keep.to_vec());
@@ -235,6 +243,8 @@ fn world() -> World {
         line_delays: Mutex::new((Duration::ZERO, Duration::ZERO)),
         line_gone: AtomicBool::new(false),
         on_space: Mutex::new(None),
+        asleep: AtomicBool::new(false),
+        probes: AtomicUsize::new(0),
     });
     let thumbs = dir.path().join("thumbs");
     std::fs::create_dir_all(thumbs.join("1000")).unwrap();
@@ -819,4 +829,58 @@ async fn the_history_file_is_whole_with_writers_at_once_and_a_damaged_one_is_kep
     assert!(!dir.join("history.json").exists());
     // no file: an empty history, nothing said
     assert_eq!(super::load_history(&dir), super::model::History::default());
+}
+
+#[tokio::test]
+async fn a_scan_cancelled_while_queued_does_not_stay_running() {
+    let w = world();
+    // other work holds every task slot: the scan waits in the queue
+    let gate = rynas_tasks::CancellationToken::new();
+    let mut blockers = Vec::new();
+    for _ in 0..TaskConfig::default().max_concurrent {
+        let g = gate.clone();
+        blockers.push(w.ops.tasks.spawn("block", "admin", move |_| async move {
+            g.cancelled().await;
+            Ok(())
+        }).unwrap());
+    }
+    for _ in 0..50 {
+        if blockers.iter().all(|b| w.ops.tasks.get(b).is_some_and(|i| i.status == TaskStatus::Running)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let id = w.space.spawn_scan("admin", None, ScanMode::Full).unwrap();
+    assert_eq!(w.ops.tasks.get(&id).unwrap().status, TaskStatus::Queued);
+    assert!(overview(&w).await.scanning);
+    // cancelled from the task list: its job never runs, yet the scan is over
+    w.ops.tasks.cancel(&id).unwrap();
+    assert_eq!(w.ops.tasks.wait(&id).await.unwrap().status, TaskStatus::Cancelled);
+    assert!(!overview(&w).await.scanning);
+    gate.cancel();
+    for b in blockers {
+        w.ops.tasks.wait(&b).await.unwrap();
+    }
+    // and the next one starts
+    let (s, b) = call(&w, "admin", "POST", "/v1/space/scan", None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(task(&w, &b).await.status, TaskStatus::Ok);
+}
+
+#[tokio::test]
+async fn an_automatic_update_reads_nothing_on_a_volume_whose_disks_sleep() {
+    let w = world();
+    w.space.pending.lock().unwrap().insert("vol1".into());
+    w.env.asleep.store(true, Ordering::SeqCst);
+    let probes = w.env.probes.load(Ordering::SeqCst);
+    let scan = |mode| w.space.scan(Some("vol1"), mode, &DockerFacts::default(), &|_| {}, &|_| {}, &|| false).unwrap();
+    assert_eq!(scan(ScanMode::Changes), super::ScanEnd::default());
+    // no folder of it was looked at, and it stays pending for when its disks are awake
+    assert_eq!(w.env.probes.load(Ordering::SeqCst), probes);
+    assert!(w.space.pending.lock().unwrap().contains("vol1"));
+    // awake: it is brought up to date
+    w.env.asleep.store(false, Ordering::SeqCst);
+    scan(ScanMode::Changes);
+    assert!(w.env.probes.load(Ordering::SeqCst) > probes);
+    assert!(!w.space.pending.lock().unwrap().contains("vol1"));
 }

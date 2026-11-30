@@ -6,7 +6,7 @@ notify.reminder	提醒
 notify.test_title	测试通知
 notify.test_body	收到这条消息表示通知渠道可以正常使用。
 notify.severity.info	信息
-notify.severity.notice	提示
+notify.severity.notice	通知
 notify.severity.warning	警告
 notify.severity.error	错误
 notify.severity.critical	严重

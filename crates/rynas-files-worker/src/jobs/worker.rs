@@ -263,8 +263,11 @@ struct Engine {
     last_emit: Instant,
     apply_all: Option<Policy>,
     conflicts: u64,
-    /// folder the sources live in: progress names are relative to it
+    /// folder the first source lives in: names of paths under no source are relative to it
     base: PathBuf,
+    /// index of the source the last named path was under: jobs walk the sources in order,
+    /// so the next path is almost always under it or the one after
+    top: std::cell::Cell<usize>,
     window: (Instant, u64),
     buf: Vec<u8>,
     clone_works: Option<bool>,
@@ -285,6 +288,7 @@ impl Engine {
             apply_all: None,
             conflicts: 0,
             base,
+            top: std::cell::Cell::new(0),
             window: (Instant::now(), 0),
             buf: Vec::new(),
             clone_works: None,
@@ -293,8 +297,23 @@ impl Engine {
         }
     }
 
+    /// `path` as progress and errors name it: relative to the folder of the source it is
+    /// under, so a job over items of several folders (flat view, search hits) never shows a
+    /// real path of the NAS.
     fn display(&self, path: &Path) -> String {
-        path.strip_prefix(&self.base).unwrap_or(path).to_string_lossy().into_owned()
+        let sources = &self.spec.sources;
+        let n = sources.len();
+        let hint = self.top.get();
+        // from the last source onwards: one or two comparisons per path, not one per source
+        let found = (0..n).map(|k| (hint + k) % n).find(|&i| path.starts_with(&sources[i]));
+        let rel = match found {
+            Some(i) => {
+                self.top.set(i);
+                under_top(&sources[i], path)
+            }
+            None => path.strip_prefix(&self.base).unwrap_or(path),
+        };
+        rel.to_string_lossy().into_owned()
     }
 
     fn emit_progress(&mut self, force: bool) {
@@ -1188,19 +1207,34 @@ impl Engine {
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
             }
         }
+        if left > 0 {
+            return Err(remote_jobs::size_changed(size - left, size));
+        }
+        // sendfile stops at the size seen at the start: a file that grew meanwhile is cut
+        let now = input.metadata()?.len();
+        if now != size {
+            return Err(remote_jobs::size_changed(now, size));
+        }
         behind.finish(output)
     }
 
-    fn fill_plain(&mut self, mut input: &File, mut output: &File, _size: u64) -> io::Result<()> {
+    /// Like the stream of [`Engine::fill`], with read and write: copied until the end of
+    /// the file, which must be where it was when the copy started.
+    fn fill_plain(&mut self, mut input: &File, mut output: &File, size: u64) -> io::Result<()> {
         if self.buf.len() != CHUNK {
             self.buf = vec![0; CHUNK];
         }
         let mut behind = WriteBehind::new();
+        let mut copied = 0u64;
         loop {
             let n = input.read(&mut self.buf)?;
             if n == 0 {
+                if copied != size {
+                    return Err(remote_jobs::size_changed(copied, size));
+                }
                 return behind.finish(output);
             }
+            copied += n as u64;
             output.write_all(&self.buf[..n])?;
             behind.wrote(output, n)?;
             self.advance(n as u64);
@@ -1217,11 +1251,13 @@ impl Engine {
         }
         let mut hash = xxhash_rust::xxh3::Xxh3::new();
         let mut behind = WriteBehind::new();
+        let mut copied = 0u64;
         loop {
             let n = input.read(&mut self.buf)?;
             if n == 0 {
                 break;
             }
+            copied += n as u64;
             hash.update(&self.buf[..n]);
             output.write_all(&self.buf[..n])?;
             behind.wrote(output, n)?;
@@ -1229,6 +1265,10 @@ impl Engine {
             if self.checkpoint().is_err() {
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
             }
+        }
+        // the hash of a file that shrank or grew meanwhile matches the short read: never a copy of it
+        if copied != size {
+            return Err(remote_jobs::size_changed(copied, size));
         }
         output.sync_data()?;
         // SAFETY: drop the copy from the page cache, so the check reads the disk
@@ -1357,14 +1397,15 @@ impl Engine {
     /// the share or anywhere else), long names go as GNU long-name entries, every entry
     /// keeps its permissions, owner ids and modification time.
     fn tar_sources<W: Write>(&mut self, tar: &mut tar::Builder<W>, sources: &[PathBuf], target: &Path) -> io::Result<()> {
-        let mut stack: Vec<PathBuf> = sources.iter().rev().cloned().collect();
-        while let Some(path) = stack.pop() {
+        // every path with the index of the source it is under, which names it (`under_top`)
+        let mut stack: Vec<(PathBuf, usize)> = sources.iter().cloned().enumerate().map(|(i, p)| (p, i)).rev().collect();
+        while let Some((path, top)) = stack.pop() {
             if path == target {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-            let rel = path.strip_prefix(&self.base).unwrap_or(&path).to_path_buf();
-            self.p.current = self.display(&path);
+            let rel = under_top(&sources[top], &path).to_path_buf();
+            self.p.current = rel.to_string_lossy().into_owned();
             self.p.current_size = if meta.is_file() { meta.len() } else { 0 };
             self.p.current_done = 0;
             let mut header = tar::Header::new_gnu();
@@ -1388,7 +1429,7 @@ impl Engine {
                     }
                 };
                 children.sort();
-                stack.extend(children.into_iter().rev());
+                stack.extend(children.into_iter().rev().map(|c| (c, top)));
             } else if meta.is_file() {
                 let mut file = match confine::open(&path) {
                     Ok(f) => f,
@@ -1436,13 +1477,14 @@ impl Engine {
     }
 
     fn zip_sources<W: Write>(&mut self, zip: &mut crate::zip::ZipWriter<W>, sources: &[PathBuf], level: crate::zip::Level, target: &Path) -> io::Result<()> {
-        let mut stack: Vec<PathBuf> = sources.iter().rev().cloned().collect();
-        while let Some(path) = stack.pop() {
+        // every path with the index of the source it is under, which names it (`under_top`)
+        let mut stack: Vec<(PathBuf, usize)> = sources.iter().cloned().enumerate().map(|(i, p)| (p, i)).rev().collect();
+        while let Some((path, top)) = stack.pop() {
             if path == target {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-            let name = self.display(&path);
+            let name = under_top(&sources[top], &path).to_string_lossy().into_owned();
             self.p.current = name.clone();
             self.p.current_size = if meta.is_file() { meta.len() } else { 0 };
             self.p.current_done = 0;
@@ -1461,7 +1503,7 @@ impl Engine {
                     }
                 };
                 children.sort();
-                stack.extend(children.into_iter().rev());
+                stack.extend(children.into_iter().rev().map(|c| (c, top)));
             } else if meta.is_file() {
                 let mut file = match confine::open(&path) {
                     Ok(f) => f,
@@ -1532,7 +1574,22 @@ impl Engine {
             }
         };
         let password = self.spec.password.clone().unwrap_or_default();
-        let mut cmd = tool_command(tool, &archive, &work.tmp, list.as_deref(), password.is_empty());
+        // 7z and unrar read the descriptor checked here (tar its stdin, fed by `run_tool`)
+        let input = match tool {
+            Tool::Tar(_) => None,
+            _ => match crate::archive::Input::open(&archive) {
+                Ok(input) => Some(input),
+                Err(e) => {
+                    work.discard();
+                    self.fail(crate::fsops::io_code(&e), describe(&e));
+                    return Ok(());
+                }
+            },
+        };
+        let mut cmd = tool_command(tool, input.as_ref().map_or(archive.as_path(), |i| i.name()), &work.tmp, list.as_deref(), password.is_empty());
+        if let Some(input) = input {
+            input.give(&mut cmd);
+        }
         // the tool writes below its folder only, whatever links the archive holds
         let rules = super::landlock::writes_below(&work.tmp);
         if let Some(rules) = &rules {
@@ -1907,7 +1964,8 @@ impl Tool {
     }
 }
 
-/// The command that unpacks `archive` into the folder `into`. A password
+/// The command that unpacks `archive` (the name the tool opens it by: `archive::Input`,
+/// unused by tar, which reads stdin) into the folder `into`. A password
 /// never goes on the command line, where `ps` shows it to everybody: 7z
 /// and unrar read it from stdin (`run_tool` writes it there).
 fn tool_command(tool: Tool, archive: &Path, into: &Path, list: Option<&Path>, no_password: bool) -> std::process::Command {
@@ -2372,6 +2430,13 @@ fn sync_dir(dest: &Path, parent: &Path) -> io::Result<PathBuf> {
         }
     }
     Ok(at)
+}
+
+/// `path`, found under the selected item `top`, relative to the folder `top` is in: the
+/// name of an archive member and of a progress line. Items picked in several folders (flat
+/// view, search hits) sit side by side by their own names and never carry a real path.
+fn under_top<'a>(top: &Path, path: &'a Path) -> &'a Path {
+    top.parent().and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path)
 }
 
 fn part_name(name: &OsStr) -> OsString {
@@ -3148,6 +3213,71 @@ mod tests {
         assert!(e.p.bytes_done > 0 && e.p.bytes_done < 4 << 20, "cancelled mid-file: {}", e.p.bytes_done);
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
         assert!(!dir.join("dati.tar.zst").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_changes_size_during_the_copy_is_not_copied() {
+        let dir = scratch("resized");
+        let src = dir.join("log.txt");
+        fs::write(&src, vec![b'x'; 100]).unwrap();
+        let part = dir.join(".log.txt.rynas-part");
+        for verify in [false, true] {
+            // the size seen when the copy started: 200 (it shrank since), 50 (it grew since), 100 (as it is)
+            for size in [200u64, 50, 100] {
+                let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "copy", "sources": [src], "dest": dir, "verify": verify })).unwrap();
+                let mut e = engine(spec);
+                // stream the bytes even where the test folder can clone them
+                e.clone_works = Some(false);
+                let input = File::open(&src).unwrap();
+                let output = File::create(&part).unwrap();
+                let result = e.fill(&input, &output, size, &part);
+                if size == 100 {
+                    assert!(result.is_ok(), "verify {verify}: {result:?}");
+                    assert_eq!(fs::read(&part).unwrap().len(), 100);
+                } else {
+                    let err = result.unwrap_err();
+                    assert_eq!(crate::fsops::io_code(&err), c::CONFLICT, "verify {verify}, size {size}: {err}");
+                }
+                fs::remove_file(&part).unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn items_of_several_folders_are_archived_and_named_by_their_own_names() {
+        let dir = scratch("flat");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b/c")).unwrap();
+        fs::write(dir.join("a/x.txt"), "x").unwrap();
+        fs::write(dir.join("b/c/y.txt"), "y").unwrap();
+        // a flat view or search selection: items of two folders
+        let sources = vec![dir.join("a/x.txt"), dir.join("b/c")];
+        let real = dir.to_string_lossy().into_owned();
+
+        let e = engine(compress_spec(sources.clone(), &dir, "flat"));
+        assert_eq!(e.display(&dir.join("b/c/y.txt")), "c/y.txt");
+        assert_eq!(e.display(&dir.join("a/x.txt")), "x.txt");
+
+        let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "compress", "sources": sources, "dest": dir, "name": "flat", "format": "zip", "level": "store" })).unwrap();
+        let mut e = engine(spec);
+        assert!(e.compress().is_ok());
+        assert!(e.fatal.is_none(), "{:?}", e.fatal);
+        let zip = fs::read(dir.join("flat.zip")).unwrap();
+        let has = |name: &str| zip.windows(name.len()).any(|w| w == name.as_bytes());
+        assert!(has("x.txt") && has("c/y.txt"));
+        assert!(!has(&real), "a real path in the zip");
+        assert!(!has("a/x.txt"));
+
+        if crate::archive::missing(crate::archive::Format::Tar(Some("--zstd"))).is_none() {
+            let mut e = engine(compress_spec(vec![dir.join("a/x.txt"), dir.join("b/c")], &dir, "flat"));
+            assert!(e.compress().is_ok());
+            assert!(e.fatal.is_none(), "{:?}", e.fatal);
+            let mut names: Vec<String> = crate::archive::members(&dir.join("flat.tar.zst")).unwrap().into_iter().map(|m| m.path).collect();
+            names.sort();
+            assert_eq!(names, ["c", "c/y.txt", "x.txt"]);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

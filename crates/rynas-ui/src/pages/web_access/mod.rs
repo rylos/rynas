@@ -463,6 +463,9 @@ fn overview() -> AnyView {
             .into_any()
         })
     };
+    // read once with the overview: the card below is built again on every state change and
+    // must not ask tailscaled each time (nor lose the note until the answer)
+    let ts = crate::pages::network::remote::status();
     let ui_card = move || {
         w.state.view(5, move || {
             let Some(s) = w.state.data.get() else { return ().into_any() };
@@ -478,7 +481,7 @@ fn overview() -> AnyView {
                     {ui::kv("wa.ui.lan", ranges(&s.lan))}
                     {(!s.vpn.is_empty()).then(|| ui::kv("wa.ui.vpn", ranges(&s.vpn)))}
                 </dl>
-                {crate::pages::network::remote::web_access_note()}
+                {crate::pages::network::remote::web_access_note(ts)}
                 {ui::note(Tone::Info, icons::LIFE_BUOY, view! {
                     <span>{tr("wa.ui.emergency")}" "<a class="mono" href=emergency_url(s.emergency_port) target="_blank" rel="noopener">{emergency_url(s.emergency_port)}</a></span>
                 }.into_any())}
@@ -487,6 +490,10 @@ fn overview() -> AnyView {
         })
     };
     let settings_key = Memo::new(move |_| w.state.data.with(|s| s.as_ref().map(|s| settings_of(&s.current()))));
+    // the save state of the settings form lives outside it: a save whose apply fails stages
+    // the change, and the reload that follows builds the form again with the staged values;
+    // the error saying the change was not applied (and its confirm) must survive that
+    let form_state = SettingsSave { busy: RwSignal::new(false), error: RwSignal::new(None), ask: RwSignal::new(false) };
     view! {
         <div class="grid">
             <section class="card widget w-6">
@@ -503,7 +510,7 @@ fn overview() -> AnyView {
                     // built again when the settings change on the server (a save, a timed
                     // rollback, another administrator), never while only other fields do
                     settings_key.track();
-                    w.state.gate(6).unwrap_or_else(settings_form)
+                    w.state.gate(6).unwrap_or_else(|| settings_form(form_state))
                 }}
             </section>
         </div>
@@ -549,22 +556,37 @@ fn access_radios(name: &'static str, value: RwSignal<String>, lan_only: bool) ->
 
 /// PUT the configuration, then apply `web_access` only (A19b).
 async fn save_config(cfg: Value, error: RwSignal<Option<String>>) -> bool {
+    save_staged(cfg, error).await == Some(true)
+}
+
+/// [`save_config`] that also tells a refused PUT (`None`) from a staged change whose apply
+/// failed (`Some(false)`): a form that adds an item must edit that staged item on a retry.
+async fn save_staged(cfg: Value, error: RwSignal<Option<String>>) -> Option<bool> {
     match api::put::<_, Value>(URL, &cfg).await {
         Ok(_) => {
-            if apply_now(&[keys::WEB_ACCESS], error).await {
+            let applied = apply_now(&[keys::WEB_ACCESS], error).await;
+            if applied {
                 saved_applied();
-                return true;
             }
-            false
+            Some(applied)
         }
         Err(e) => {
-            error.set(Some(e.text()));
-            false
+            let _ = error.try_set(Some(e.text()));
+            None
         }
     }
 }
 
-fn settings_form() -> AnyView {
+/// The save state of [`settings_form`], kept by the overview across the form's rebuilds.
+#[derive(Clone, Copy)]
+struct SettingsSave {
+    busy: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    /// The confirm of a change of how the interface itself is reached is open.
+    ask: RwSignal<bool>,
+}
+
+fn settings_form(st: SettingsSave) -> AnyView {
     let w = wa();
     let Some(s) = w.state.data.get_untracked() else { return ().into_any() };
     let first = settings_of(&s.current());
@@ -574,9 +596,13 @@ fn settings_form() -> AnyView {
     let h3 = RwSignal::new(first.3);
     let init = StoredValue::new(first);
     let dirty = Memo::new(move |_| init.get_value() != (mode.get(), local.get(), access.get(), h3.get()));
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let ask = RwSignal::new(false);
+    let SettingsSave { busy, error, ask } = st;
+    // built again by a change made elsewhere (another administrator, a timed rollback) while
+    // the confirm was open: the edits it asked about are gone, so is the question. One that
+    // holds this form's failed apply stays, with its error
+    if ask.get_untracked() && !busy.get_untracked() && error.with_untracked(Option::is_none) {
+        ask.set(false);
+    }
     let reset = move || {
         let (m, l, a, h) = init.get_value();
         mode.set(m);
@@ -605,7 +631,8 @@ fn settings_form() -> AnyView {
         let next = (mode.get_untracked(), local.get_untracked(), access.get_untracked(), h3.get_untracked());
         spawn_local(async move {
             if save_config(cfg, error).await {
-                init.set_value(next);
+                // this form may have been built again meanwhile (its signals are gone)
+                let _ = init.try_set_value(next);
                 ask.set(false);
             }
             busy.set(false);

@@ -153,8 +153,12 @@ pub fn panel(active: Signal<bool>) -> AnyView {
             st.reload();
         }
     });
+    // only "the module is gone" decides what the tab shows: a reload that fails for another
+    // reason (and the next one that works) must not build the tab again, which would drop the
+    // unsaved edits and the power-recovery choice
+    let gone = Memo::new(move |_| settings.err.with(|e| e.as_deref() == Some("not_found")));
     (move || {
-        if settings.err.with(|e| e.as_deref() == Some("not_found")) {
+        if gone.get() {
             return view! {
                 <div class="card soon">
                     <EmptyState icon=icons::CPU title=Signal::derive(|| t("hw.none_title").to_string()) text=Signal::derive(|| t("hw.none_text").to_string()) />
@@ -409,7 +413,8 @@ fn leds_card(d: RwSignal<QnapSettings>, st: Remote<QnapStatus>) -> AnyView {
                 {select_field("qnap.brightness", None, BRIGHTNESS, bright, set_bright)}
                 <Show when=move || fitted("disk_leds")>{switch("qnap.disk_leds", None, disk, set_disk)}</Show>
                 <Show when=move || fitted("usb_led")>{select_field("qnap.usb_led", None, USB_LEDS, usb, set_usb)}</Show>
-                <p class="muted small">{tr("qnap.shown")}": "{shown}</p>
+                // what the status says: nothing to say before it came
+                {move || st.ready().then(|| view! { <p class="muted small">{tr("qnap.shown")}": "{shown}</p> })}
             </div>
         </section>
     }
@@ -441,7 +446,9 @@ fn bays_card(st: Remote<QnapStatus>) -> AnyView {
     view! {
         <section class="card widget w-6">
             <WidgetHead icon=icons::BOX title="qnap.bays" />
-            <ul class="plain-list">{rows}</ul>
+            // skeleton, then the error with Retry or the list: never an empty list that only
+            // means the status did not come
+            {st.view(4, move || view! { <ul class="plain-list">{rows}</ul> }.into_any())}
         </section>
     }
     .into_any()
@@ -531,7 +538,7 @@ fn events_card(st: Remote<QnapStatus>) -> AnyView {
     view! {
         <section class="card widget w-6">
             <WidgetHead icon=icons::INFO title="qnap.events" />
-            {rows}
+            {st.view(3, move || rows.into_any())}
         </section>
     }
     .into_any()
@@ -553,7 +560,7 @@ fn features_card(st: Remote<QnapStatus>) -> AnyView {
     view! {
         <section class="card widget w-12">
             <WidgetHead icon=icons::CPU title="qnap.features" />
-            <ul class="plain-list">{rows}</ul>
+            {st.view(4, move || view! { <ul class="plain-list">{rows}</ul> }.into_any())}
         </section>
     }
     .into_any()

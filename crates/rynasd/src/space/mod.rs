@@ -188,6 +188,11 @@ pub trait Env: Send + Sync {
     fn subvolume_tree_bytes(&self, _path: &Path) -> Option<u64> {
         None
     }
+    /// Waits for the turn of the volume-wide extent measures, shared with the PC backups'
+    /// ([`crate::pc_backup::MeasureTurn::wait`]); `None`: cancelled meanwhile. Never waits by default.
+    fn measure_turn(&self, _cancelled: &dyn Fn() -> bool, _log: &dyn Fn(&str)) -> Option<crate::pc_backup::MeasureTurn> {
+        Some(crate::pc_backup::MeasureTurn::free())
+    }
 }
 
 /// The machine. `dry`: nothing is deleted or run (logged instead).
@@ -352,6 +357,10 @@ impl Env for HostEnv {
     fn measure_line(&self, line: &[PcSnap], anchor: bool, stop: &dyn Fn() -> bool, progress: &dyn Fn(&str), cp: &mut Checkpoint, hooks: &mut dyn Hooks) -> Result<LineSpace, WalkError> {
         let lim = rynas_btrfs::extents::Limits { max_ranges: MAX_RANGES, max_extents: MAX_EXTENTS, stop, progress };
         rynas_btrfs::pcspace::measure_line_resumable(line, &lim, false, anchor, cp, hooks)
+    }
+
+    fn measure_turn(&self, cancelled: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> Option<crate::pc_backup::MeasureTurn> {
+        crate::pc_backup::MeasureTurn::wait(cancelled, log)
     }
 
     fn subvolume_tree_bytes(&self, path: &Path) -> Option<u64> {
@@ -1244,6 +1253,23 @@ impl Space {
     #[allow(clippy::too_many_arguments)]
     pub fn scan(&self, only: Option<&str>, mode: ScanMode, docker: &DockerFacts, log: &dyn Fn(&str), pct: &dyn Fn(u8), cancelled: &dyn Fn() -> bool) -> Result<ScanEnd, String> {
         let full = mode == ScanMode::Full;
+        // never side by side with a PC's space measure (both hold big extent sets in rynasd's
+        // memory); what follows (the disks, the PC numbers, the plan) is read after the wait.
+        // Cancelled while waiting: nothing was read, a pending volume stays pending
+        let Some(_turn) = self.env.measure_turn(cancelled, log) else {
+            return Ok(ScanEnd::default());
+        };
+        // an automatic update whose volume went to sleep while it waited for a task slot:
+        // nothing is read on it, not even the discovery's walk (it stays pending, and the end
+        // of the scan task waits for its disks again)
+        if !full
+            && let Some(o) = only
+            && let Some((_, mount, _)) = self.env.volumes().into_iter().find(|v| v.0 == o)
+            && self.env.asleep(&mount)
+        {
+            log(&format!("{o}: its disks sleep, left for when they are awake"));
+            return Ok(ScanEnd::default());
+        }
         // after a change only that volume is read (the others may sleep)
         let d = if full { self.discover()? } else { self.discover_in(only)? };
         let settings = self.settings();
@@ -2655,6 +2681,17 @@ fn load_history(dir: &Path) -> History {
     }
 }
 
+/// Held by a scan's job: dropping it (the scan ended, panicked, or its task was cancelled
+/// while queued and the job dropped without running) clears [`Space::scanning`], so no
+/// scan stays "running" until rynasd restarts.
+struct ScanFlag(Arc<Space>);
+
+impl Drop for ScanFlag {
+    fn drop(&mut self) {
+        self.0.scanning.store(false, Ordering::Release);
+    }
+}
+
 /// Runs `f` in a thread of its own (the scan lowers its priority; the pool's threads must
 /// not keep that).
 async fn in_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -2686,9 +2723,13 @@ impl Space {
         if self.scanning.swap(true, Ordering::AcqRel) {
             return Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, "a scan is running".into()));
         }
-        let s = self.clone();
+        // the flag goes down with the job however its task ends: also when it is cancelled
+        // while queued (its job is dropped unrun), after a panic, or when it never started
+        let flag = ScanFlag(self.clone());
         let subject = only.clone();
         let r = self.ops.tasks.spawn_on("space.scan", subject.as_deref(), who, move |ctx| async move {
+            let flag = flag;
+            let s = flag.0.clone();
             let s2 = s.clone();
             // `docker system df` sizes every Docker volume: only when a person asked
             let docker = if mode == ScanMode::Full { docker_facts(&s.docker).await } else { DockerFacts::default() };
@@ -2699,7 +2740,7 @@ impl Space {
                 s2.scan(only.as_deref(), mode, &docker, &|m| c.log(m), &|p| c.progress(p), &|| c.is_cancelled())
             })
             .await;
-            s.scanning.store(false, Ordering::Release);
+            drop(flag);
             // (it reads the overview and may save the history: off the runtime thread)
             let s2 = s.clone();
             let _ = in_thread(move || s2.growth_check()).await;
@@ -2715,13 +2756,8 @@ impl Space {
             }
             Ok(())
         });
-        match r {
-            Ok(id) => Ok(id),
-            Err(e) => {
-                self.scanning.store(false, Ordering::Release);
-                Err(Error::internal(e))
-            }
-        }
+        // not started: the flag went down with the job the task manager dropped
+        r.map_err(Error::internal)
     }
 
     /// The volume labels holding `paths` (`None`: every volume).

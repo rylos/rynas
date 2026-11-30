@@ -103,6 +103,8 @@ impl Protection {
         notifier: Arc<dyn Notifier>,
         state_dir: PathBuf,
     ) -> Self {
+        // replication targets an apply removes take their status and open problem along
+        crate::replication::spawn_removed_watch(&ops, notifier.clone(), state_dir.clone());
         Self {
             gate: Arc::new(crate::gate::Gate::new(state_dir.clone())),
             ops,

@@ -451,11 +451,19 @@ fn wait_poll() -> bool {
 /// the work it waits for, nor outside the window.
 fn gate(socket: &PathBuf, state: &std::path::Path, id: &str) -> ExitCode {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let trigger_unit = env("TRIGGER_UNIT");
+    // systemd keeps a unit's first activation details until the next reload, so the elapse
+    // time in the environment can be hours old on a timer's start: the timer's own last
+    // elapse tells when it really elapsed
+    let last_trigger = (trigger_unit == rynas_scheduler::units::timer_of(id))
+        .then(|| rynas_scheduler::probe::timer_last_trigger_ms(&trigger_unit))
+        .flatten();
+    let env_elapse = env("TRIGGER_TIMER_REALTIME_USEC").parse::<u64>().map_or(0, |us| us / 1000);
     let mut req = GateRequest {
         invocation_id: env("INVOCATION_ID"),
-        trigger_unit: env("TRIGGER_UNIT"),
+        trigger_unit,
         answer_by_ms: 0,
-        trigger_timer_ms: env("TRIGGER_TIMER_REALTIME_USEC").parse::<u64>().map_or(0, |us| us / 1000),
+        trigger_timer_ms: rynas_scheduler::gate::timer_elapse_ms(env_elapse, last_trigger),
         // this rynasctl asks again while its start waits in the queue (S4)
         can_wait: true,
         queued_since_ms: 0,

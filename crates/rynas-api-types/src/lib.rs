@@ -119,6 +119,11 @@ pub struct NetRate {
     pub up: bool,
     /// Link speed in Mbit/s when known.
     pub speed_mbps: Option<u32>,
+    /// A NIC of its own (hardware or paravirtual), not a bond, bridge or VLAN: a total of the
+    /// traffic sums these only, since the others carry the same bytes again. False from a
+    /// server that does not say.
+    #[serde(default)]
+    pub physical: bool,
 }
 
 /// I/O of a whole block device (sdX, nvmeXnY, mdX), not partitions.
@@ -207,6 +212,10 @@ pub struct Filesystem {
     /// (not in the storage health, the fullest volume or the volume count).
     #[serde(default)]
     pub removable: bool,
+    /// Its `statvfs` did not answer in time (a dead network server, a hung disk): the sizes
+    /// are the last known ones (zero if none), not current.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresponsive: bool,
 }
 
 /// The health of an array in the storage overview ([`RaidArray::status`]).
@@ -381,6 +390,9 @@ pub mod error_codes {
     /// A staged value was based on a configuration that changed since: discard and stage
     /// again (409).
     pub const CONFLICT: &str = "conflict";
+    /// The change to your own account would lock you out of rynas: disabled, expired, no
+    /// longer an administrator (409); `field` names it.
+    pub const SELF_LOCKOUT: &str = "self_lockout";
     /// Another apply is running, or too many tasks are queued (409).
     pub const BUSY: &str = "busy";
     /// Cancel of a task that has already ended (409).
@@ -586,6 +598,7 @@ pub mod error_codes {
         PASSWORD_REQUIRED,
         TOOL_MISSING,
         REMOTE_UNREACHABLE,
+        DEVICE_LOCKED,
         REMOTE_AUTH_FAILED,
         HOST_KEY_CHANGED,
         NOT_AVAILABLE,

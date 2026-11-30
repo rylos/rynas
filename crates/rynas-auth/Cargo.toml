@@ -20,6 +20,8 @@ getrandom.workspace = true
 subtle.workspace = true
 ring.workspace = true
 toml.workspace = true
+# clock_gettime(CLOCK_BOOTTIME): the clock of session timeouts and login lockouts
+libc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "time"] }

@@ -66,6 +66,15 @@ mod deep_tests {
         }
         assert_eq!(trail_text(&["nav.storage", "sp.tab"]), "Storage › Space");
     }
+
+    #[test]
+    fn hits_keep_pages_before_actions() {
+        // (page, score, index): mixed scores never interleave the two groups
+        let r = vec![(true, 20, 0), (false, 18, 1), (true, 15, 2), (false, 30, 3), (true, 2, 4)];
+        // the scattered hit (2 < 30 / 2) goes, pages first, best first in each group
+        assert_eq!(rank(r), vec![0, 2, 3, 1]);
+        assert!(rank(Vec::new()).is_empty());
+    }
 }
 
 /// Scrolls the element `id` into view once the page has drawn it (a few tries).
@@ -81,7 +90,7 @@ fn scroll_to(id: String) {
     });
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Action {
     Go(&'static str),
     /// An entry of [`DEEP`] (its index).
@@ -100,7 +109,7 @@ enum Action {
     SignOut,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Entry {
     key: &'static str,
     /// The text instead of `key` (a pinned page's name).
@@ -118,6 +127,22 @@ impl Entry {
         }
         self.text.clone().unwrap_or_else(|| t(self.key).to_string())
     }
+
+    /// A page to open (the "Pages" group) rather than an action.
+    fn is_page(&self) -> bool {
+        matches!(self.action, Action::Go(_) | Action::Open(_) | Action::Deep(_))
+    }
+}
+
+/// The order of the hits of a query, as (is a page, score, index): scattered subsequence
+/// hits dropped when there are good matches, then the pages before the actions as with no
+/// query (so that each group header shows once), the best first within each.
+fn rank(mut r: Vec<(bool, i32, usize)>) -> Vec<usize> {
+    if let Some(best) = r.iter().map(|e| e.1).max() {
+        r.retain(|e| e.1 * 2 >= best);
+    }
+    r.sort_by_key(|e| (std::cmp::Reverse(e.0), std::cmp::Reverse(e.1)));
+    r.into_iter().map(|e| e.2).collect()
 }
 
 /// The icon of the page at `route` in the palette, if it lists it.
@@ -202,8 +227,9 @@ pub fn Palette() -> impl IntoView {
     let input = NodeRef::<Input>::new();
     let nav = crate::sidebar::nav_layout();
     // the pages and actions, with the pinned pages of the sidebar after the sidebar's pages
-    // (hidden entries stay here: the palette always reaches every page)
-    let all = Signal::derive(move || {
+    // (hidden entries stay here: the palette always reaches every page); a memo, built again
+    // only when the language, the role or the pins change, not for every row drawn
+    let all = Memo::new(move |_| {
         let mut v = entries();
         // pages only administrators may open (their API answers 403 to the others)
         let admin = crate::shell::is_admin();
@@ -223,7 +249,7 @@ pub fn Palette() -> impl IntoView {
     let results = Memo::new(move |_| {
         i18n::lang();
         let q = query.get();
-        let mut r: Vec<(i32, usize)> = all.with(|es| {
+        let r: Vec<(bool, i32, usize)> = all.with(|es| {
             es.iter()
                 .enumerate()
                 .filter(|(_, e)| match e.action {
@@ -240,18 +266,15 @@ pub fn Palette() -> impl IntoView {
                         Action::Lang(l) => format!("language {} {}", l.english(), l.code()),
                         _ => String::new(),
                     };
-                    fuzzy(&q, &label).or_else(|| fuzzy(&q, &format!("{extra} {label}"))).map(|s| (s, i))
+                    fuzzy(&q, &label).or_else(|| fuzzy(&q, &format!("{extra} {label}"))).map(|s| (e.is_page(), s, i))
                 })
                 .collect()
         });
-        if !q.is_empty() {
-            r.sort_by_key(|e| std::cmp::Reverse(e.0));
-            // drop scattered subsequence hits when there are good matches
-            if let Some(&(best, _)) = r.first() {
-                r.retain(|e| e.0 * 2 >= best);
-            }
+        if q.is_empty() {
+            // the list's own order: the pages, then the actions
+            return r.into_iter().map(|e| e.2).collect::<Vec<_>>();
         }
-        r.into_iter().map(|(_, i)| i).collect::<Vec<_>>()
+        rank(r)
     });
 
     // reset and focus on open
@@ -411,11 +434,12 @@ pub fn Palette() -> impl IntoView {
                             return view! { <li class="pal-empty">{t("pal.empty")}</li> }.into_any();
                         }
                         let mut last_group = None;
+                        let es = all.get_untracked();
                         rs.into_iter()
                             .enumerate()
                             .map(|(pos, idx)| {
-                                let e = all.with_untracked(|es| es[idx].clone());
-                                let is_page = matches!(e.action, Action::Go(_) | Action::Open(_) | Action::Deep(_));
+                                let e = es[idx].clone();
+                                let is_page = e.is_page();
                                 let header = (last_group != Some(is_page)).then(|| {
                                     last_group = Some(is_page);
                                     view! { <li class="pal-group" role="presentation">{t(if is_page { "pal.pages" } else { "col.actions" })}</li> }

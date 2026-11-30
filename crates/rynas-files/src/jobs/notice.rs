@@ -5,9 +5,13 @@
 //!
 //! `title`/`body` are the English text; the fields rebuild them in every language
 //! (`nev.files.job_*` in the interface's dictionary, `{kind}` and `{op}` read as closed sets).
+//! A failure's body comes from the error code (`error_code`, a closed set of
+//! [`WORDED_CODES`]) and the item it happened to (`error_path`); the English message
+//! (`error`) is the body only for the codes the dictionary has no words for.
 
 use std::time::Duration;
 
+use rynas_api_types::error_codes;
 use rynas_api_types::notify::{EventState, NewEvent, NotifyCategory, NotifySeverity};
 use rynas_api_types::units::human_bytes;
 
@@ -16,6 +20,27 @@ use super::protocol::Op;
 
 /// A job that ended sooner is not worth a message: its dialog showed the end.
 pub const NOTIFY_AFTER: Duration = Duration::from_secs(30);
+
+/// The error codes the dictionaries word (`nev.files.job_failed.error_code.<code>`): a
+/// failure with one of them gets the field `error_code`, which the interface and the channels
+/// show in the reader's language. Any other code (`internal`: the tool's own words) keeps the
+/// English message.
+const WORDED_CODES: [&str; 14] = [
+    error_codes::PERMISSION_DENIED,
+    error_codes::NOT_FOUND,
+    error_codes::ALREADY_EXISTS,
+    error_codes::CONFLICT,
+    error_codes::BUSY,
+    error_codes::INSUFFICIENT_STORAGE,
+    error_codes::READ_ONLY,
+    error_codes::OUTSIDE_SHARE,
+    error_codes::PASSWORD_REQUIRED,
+    error_codes::TOOL_MISSING,
+    error_codes::REMOTE_UNREACHABLE,
+    error_codes::REMOTE_AUTH_FAILED,
+    error_codes::HOST_KEY_CHANGED,
+    error_codes::DEVICE_LOCKED,
+];
 
 /// The job kind in the event (`kind`, and the closed-set keys `nev.files.job_*.kind.<kind>`);
 /// `None` for the clean-up after an interrupted job, which nobody asked for.
@@ -109,6 +134,17 @@ pub fn finished_event(v: &JobView, owner: &str, ran: Duration) -> Option<NewEven
             .or_else(|| Some(v.msg.clone()).filter(|m| !m.trim().is_empty()))
             .unwrap_or_else(|| "the job failed".into());
         fields.push(("error", error.clone()));
+        // the first error's code and item, else the job's own: the body in every language
+        let (code, path) = match v.errors.first() {
+            Some(e) => (e.code.as_str(), e.path.as_str()),
+            None => (v.code.as_str(), ""),
+        };
+        if WORDED_CODES.contains(&code) {
+            fields.push(("error_code", code.to_string()));
+            if !path.trim().is_empty() {
+                fields.push(("error_path", path.to_string()));
+            }
+        }
         ("files.job_failed", NotifySeverity::Error, format!("{} failed", noun(kind)), error)
     } else {
         let body = format!("{what} {op} {dest} · {size} in {minutes} min");
@@ -222,6 +258,29 @@ mod tests {
         assert_eq!(ev.fields["state"], "canceled");
         assert_eq!(ev.body, "/a/x/1.jpg: permission denied");
         assert_eq!(ev.fields["error"], ev.body);
+        // a code without words in the dictionaries: the English message only
+        assert!(!ev.fields.contains_key("error_code"), "{:?}", ev.fields);
+    }
+
+    #[test]
+    fn failures_carry_their_code_for_every_language() {
+        let mut v = view(Op::Copy, State::Failed, &["/a/x"], Some("/b"));
+        v.errors.push(ErrorItem { path: "x/1.jpg".into(), msg: "permission denied".into(), code: error_codes::PERMISSION_DENIED.into() });
+        let ev = finished_event(&v, "alice", LONG).unwrap();
+        assert_eq!((ev.fields["error_code"].as_str(), ev.fields["error_path"].as_str()), (error_codes::PERMISSION_DENIED, "x/1.jpg"));
+        // the job's own failure: its code, no item
+        let mut v = view(Op::Copy, State::Failed, &["/a/x"], Some("/b"));
+        v.msg = "not enough space: 3.00 GiB needed, 1.20 GiB free".into();
+        v.code = error_codes::INSUFFICIENT_STORAGE.into();
+        let ev = finished_event(&v, "alice", LONG).unwrap();
+        assert_eq!(ev.fields["error_code"], error_codes::INSUFFICIENT_STORAGE);
+        assert!(!ev.fields.contains_key("error_path"));
+        assert_eq!(ev.body, v.msg);
+        // the tool's own words keep the English message
+        v.code = error_codes::INTERNAL.into();
+        v.msg = "extraction failed: CRC error".into();
+        let ev = finished_event(&v, "alice", LONG).unwrap();
+        assert!(!ev.fields.contains_key("error_code"));
     }
 
     #[test]

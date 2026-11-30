@@ -40,6 +40,8 @@ fn device_error(e: io::Error) -> io::Error {
     match proto::errno_of(&e) {
         Some(libc::ENOMEDIUM) => rynas_files::fsops::coded(io::ErrorKind::PermissionDenied, rynas_api_types::error_codes::DEVICE_LOCKED, t!("the device shows no storage: unlock it and allow file transfer")),
         Some(libc::ENODEV) => broken(t!("the device was disconnected")),
+        // a file past 4 GiB whose size the device cannot tell, or one its storage refuses
+        Some(libc::EFBIG) => rynas_files::fsops::coded(io::ErrorKind::Other, rynas_api_types::error_codes::PAYLOAD_TOO_LARGE, t!("the file is too large for the device")),
         Some(n) => io::Error::from_raw_os_error(n),
         None => e,
     }
@@ -135,7 +137,7 @@ impl Fs for Mtp {
             entry: proto::Entry,
         }
         let o: Opened = self.c.value(&Req::Open { path: path.to_vec() })?;
-        Ok(Box::new(MtpReader { c: self.c.clone(), handle: o.handle, size: o.entry.size, mtime: o.entry.mtime, pos: 0 }))
+        Ok(Box::new(MtpReader { c: self.c.clone(), handle: o.handle, size: o.entry.size, mtime: o.entry.mtime, pos: 0, ahead: Vec::new(), ahead_at: 0 }))
     }
 
     fn writer(&self, path: &[String], at: Option<u64>) -> io::Result<Box<dyn super::Writer>> {
@@ -175,6 +177,12 @@ impl Fs for Mtp {
     fn is_top(&self, path: &[String]) -> bool {
         path.is_empty()
     }
+
+    /// A device without Android's editing operations (a camera, an iPhone), or a read-only
+    /// storage, gets no write actions; when the broker cannot say, writes answer for themselves.
+    fn writable(&self, path: &[String]) -> bool {
+        self.c.value::<bool>(&Req::Writable { path: path.to_vec() }).unwrap_or(true)
+    }
 }
 
 struct MtpReader {
@@ -183,6 +191,32 @@ struct MtpReader {
     size: u64,
     mtime: i64,
     pos: u64,
+    /// one piece read ahead, from `ahead_at`: reads smaller than a piece (a zip's 256 KiB,
+    /// `read_to_end` growing from a few bytes) are served from it, so each round trip to the
+    /// broker and the device moves a whole piece
+    ahead: Vec<u8>,
+    ahead_at: u64,
+}
+
+impl MtpReader {
+    /// What [`Self::ahead`] holds from `pos` on (nothing when `pos` is outside it).
+    fn buffered(&self) -> &[u8] {
+        match self.pos.checked_sub(self.ahead_at) {
+            Some(skip) if skip < self.ahead.len() as u64 => &self.ahead[skip as usize..],
+            _ => &[],
+        }
+    }
+
+    /// The next piece from `pos`, at most [`PIECE`] bytes.
+    fn piece(&self) -> io::Result<Vec<u8>> {
+        let want = (PIECE as u64).min(self.size - self.pos) as u32;
+        let (_, bytes) = self.c.call(&Req::Read { handle: self.handle, offset: self.pos, len: want }, &[])?;
+        if bytes.is_empty() {
+            // the file got shorter on the phone meanwhile
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, t!("the file changed on the device during the copy")));
+        }
+        Ok(bytes)
+    }
 }
 
 impl Read for MtpReader {
@@ -190,14 +224,13 @@ impl Read for MtpReader {
         if self.pos >= self.size || buf.is_empty() {
             return Ok(0);
         }
-        let want = (buf.len().min(PIECE) as u64).min(self.size - self.pos) as u32;
-        let (_, bytes) = self.c.call(&Req::Read { handle: self.handle, offset: self.pos, len: want }, &[])?;
-        if bytes.is_empty() {
-            // the file got shorter on the phone meanwhile
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, t!("the file changed on the device during the copy")));
+        if self.buffered().is_empty() {
+            self.ahead = self.piece()?;
+            self.ahead_at = self.pos;
         }
-        let n = bytes.len().min(buf.len());
-        buf[..n].copy_from_slice(&bytes[..n]);
+        let have = self.buffered();
+        let n = have.len().min(buf.len());
+        buf[..n].copy_from_slice(&have[..n]);
         self.pos += n as u64;
         Ok(n)
     }
@@ -227,11 +260,16 @@ impl super::Reader for MtpReader {
             buf.clear();
             return Ok(0);
         }
-        let want = (PIECE as u64).min(self.size - self.pos) as u32;
-        let (_, bytes) = self.c.call(&Req::Read { handle: self.handle, offset: self.pos, len: want }, &[])?;
-        if bytes.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, t!("the file changed on the device during the copy")));
-        }
+        // what a read left ahead goes first, without another round trip
+        let skip = self.pos.checked_sub(self.ahead_at).filter(|s| *s < self.ahead.len() as u64);
+        let bytes = match skip {
+            Some(skip) => {
+                let mut rest = std::mem::take(&mut self.ahead);
+                rest.drain(..skip as usize);
+                rest
+            }
+            None => self.piece()?,
+        };
         self.pos += bytes.len() as u64;
         *buf = bytes;
         Ok(buf.len())

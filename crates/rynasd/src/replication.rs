@@ -6,9 +6,11 @@
 //! `replica-<job>-<id>` together. A transfer (`replication.run`) runs `btrbk clean` then
 //! `btrbk resume --preserve-snapshots` for the target's group, records the outcome in
 //! `<state>/replication/<job>/<id>.json` and notifies on state changes
-//! (`replication.failed` / `replication.ok`, key `replication:<job>:<id>`). Browse, restore
-//! and promote read local targets only.
+//! (`replication.failed` / `replication.ok`, key `replication:<job>:<id>`); a target an apply
+//! removes takes its status file and open problem along ([`forget_removed`]). Browse,
+//! restore and promote read local targets only.
 
+use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +28,7 @@ use rynas_api_types::replication::{
     ReplicaWarning, ReplicationKey,
 };
 use rynas_api_types::scheduler::{
-    NotifyPolicy, ScheduledTask, SchedulerConfig, TaskAction, TaskTrigger,
+    NotifyPolicy, ScheduledTask, SchedulerConfig, TaskAction, TaskRun, TaskTrigger,
 };
 use rynas_api_types::snapshots::{RestoreMode, SnapshotJob, SnapshotsConfig};
 use rynas_api_types::{StagedChanges, TaskStarted, error_codes};
@@ -35,14 +37,14 @@ use rynas_btrfs::replication::{
     write_status,
 };
 use rynas_btrfs::{SNAPSHOTS_KEY, browse, restore};
-use rynas_notify::event;
+use rynas_notify::{Notifier, event};
 use rynas_scheduler::SCHEDULER_KEY;
 use rynas_scheduler::units::timer_name;
 use rynas_tasks::TaskCtx;
 use serde::Deserialize;
 
 use crate::error::created;
-use crate::ops::{Error, Res, user};
+use crate::ops::{Error, Ops, Res, user};
 use crate::protection::{ProtState, Protection, blocking, conflict, invalid, not_found, prot};
 use crate::scheduler::check_task;
 use crate::services::{docs, from_value, pending_op};
@@ -101,6 +103,26 @@ fn default_schedule() -> TaskTrigger {
 // listing
 // ---------------------------------------------------------------------------------------------
 
+/// What the views of one listing share, read once for all of its targets: the last run of
+/// every scheduler task (one query over the whole history) and the entries of each job's
+/// snapshot folder (by folder).
+struct Shared {
+    last_runs: HashMap<String, TaskRun>,
+    names: HashMap<String, Vec<String>>,
+}
+
+impl Shared {
+    fn read<'a>(p: &Protection, jobs: impl IntoIterator<Item = &'a SnapshotJob>) -> Self {
+        let mut names: HashMap<String, Vec<String>> = HashMap::new();
+        for j in jobs.into_iter().filter(|j| !j.replicas.is_empty()) {
+            if !names.contains_key(&j.snapshot_dir) {
+                names.insert(j.snapshot_dir.clone(), p.replicas.snapshot_names(&j.snapshot_dir));
+            }
+        }
+        Shared { last_runs: p.history.latest().unwrap_or_default(), names }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn view_of(
     p: &Protection,
@@ -111,6 +133,7 @@ fn view_of(
     applied_sched: Option<&SchedulerConfig>,
     rt: &crate::protection::Runtime,
     key: &str,
+    shared: &Shared,
 ) -> ReplicaView {
     let tid = task_id(&job.name, &t.id);
     let task = sched.tasks.iter().find(|x| x.id == tid);
@@ -132,12 +155,12 @@ fn view_of(
         .flatten();
     let mut status = read_status(&p.state_dir, &job.name, &t.id);
     status.held_snapshots = rep::held_snapshots(
-        &p.replicas.snapshot_names(&job.snapshot_dir),
+        shared.names.get(&job.snapshot_dir).map(Vec::as_slice).unwrap_or_default(),
         &job.name,
         status.latest.as_deref(),
     );
     if let Some(task) = task {
-        status.last_run = p.history.latest().ok().and_then(|l| l.get(&task.id).cloned());
+        status.last_run = shared.last_runs.get(&task.id).cloned();
     }
     ReplicaView {
         job: job.name.clone(),
@@ -167,6 +190,7 @@ fn views(p: &Protection, owner: &str, rt: &crate::protection::Runtime) -> Res<Ve
             .find(|x| x.name == j)
             .and_then(|x| x.replicas.iter().find(|t| t.id == id).cloned())
     };
+    let shared = Shared::read(p, eff.jobs.iter().chain(cur.jobs.iter()));
     let mut out = Vec::new();
     for j in &eff.jobs {
         for t in &j.replicas {
@@ -180,6 +204,7 @@ fn views(p: &Protection, owner: &str, rt: &crate::protection::Runtime) -> Res<Ve
                 applied_sched.as_ref(),
                 rt,
                 &key,
+                &shared,
             ));
         }
     }
@@ -196,6 +221,7 @@ fn views(p: &Protection, owner: &str, rt: &crate::protection::Runtime) -> Res<Ve
                     applied_sched.as_ref(),
                     rt,
                     &key,
+                    &shared,
                 ));
             }
         }
@@ -396,6 +422,87 @@ async fn update(
     let o = owner.clone();
     blocking(&p, move |p| stage_target(p, &o, req, false)).await?;
     Ok(Json(view(&p, owner, job, id).await?))
+}
+
+/// Targets an apply removed, alone or with their job: their open failure is resolved and
+/// their status file goes, so no reminder keeps coming for a target that is gone and a
+/// target added later with the same id starts without the old one's history. Compares the
+/// status files under `<state>/replication` with the applied targets (`applied`), so it is
+/// idempotent; returns the `(job, target)` pairs forgotten.
+pub fn forget_removed(state_dir: &FsPath, applied: &SnapshotsConfig, notifier: &dyn Notifier) -> Vec<(String, String)> {
+    let Ok(dirs) = std::fs::read_dir(state_dir.join("replication")) else {
+        return Vec::new();
+    };
+    let mut gone = Vec::new();
+    for d in dirs.flatten() {
+        let Ok(job) = d.file_name().into_string() else { continue };
+        if !d.file_type().is_ok_and(|t| t.is_dir()) || !rynas_btrfs::domain::valid_job_name(&job) {
+            continue;
+        }
+        let kept: Vec<&str> = applied
+            .jobs
+            .iter()
+            .find(|j| j.name == job)
+            .map(|j| j.replicas.iter().map(|t| t.id.as_str()).collect())
+            .unwrap_or_default();
+        let Ok(files) = std::fs::read_dir(d.path()) else { continue };
+        for f in files.flatten() {
+            let name = f.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
+            if !rep::valid_target_id(id) || kept.contains(&id) {
+                continue;
+            }
+            let label = format!("{job} → {id}");
+            let ev = event::resolved(NotifyCategory::Backup, "replication", format!("replication:{job}:{id}"), format!("Replication {label} removed"));
+            let ev = event::field(event::field(event::field(ev, "job", &job), "target", id), "name", &label);
+            notifier.emit(event::code(ev, "replication.removed"));
+            if let Err(e) = std::fs::remove_file(f.path()) {
+                tracing::warn!("replication status {job}/{id}: {e}");
+            }
+            gone.push((job.clone(), id.to_string()));
+        }
+        // a removed job's folder once it is empty (another job's keeps its files)
+        if !applied.jobs.iter().any(|j| j.name == job) {
+            let _ = std::fs::remove_dir(d.path());
+        }
+    }
+    gone
+}
+
+/// Runs [`forget_removed`] after every successful configuration apply (`config.*` tasks),
+/// and once now for what an earlier rynasd left. It waits on the task stream: nothing runs
+/// while nothing is applied. Nothing outside a runtime. The applied snapshots configuration
+/// must be readable and set, else nothing is removed.
+pub fn spawn_removed_watch(ops: &Arc<Ops>, notifier: Arc<dyn Notifier>, state_dir: PathBuf) {
+    let Ok(h) = tokio::runtime::Handle::try_current() else { return };
+    let mut rx = ops.tasks.subscribe();
+    let ops = ops.clone();
+    h.spawn(async move {
+        let sweep = || {
+            let (ops, notifier, dir) = (ops.clone(), notifier.clone(), state_dir.clone());
+            tokio::task::spawn_blocking(move || {
+                let Ok(Some(v)) = ops.config.applied(SNAPSHOTS_KEY) else { return };
+                let Ok(cfg) = serde_json::from_value::<SnapshotsConfig>(v) else { return };
+                for (job, id) in forget_removed(&dir, &cfg, notifier.as_ref()) {
+                    tracing::info!("replication: target {job}/{id} was removed: its status and open problem went with it");
+                }
+            })
+        };
+        let _ = sweep().await;
+        loop {
+            match rx.recv().await {
+                Ok(ev)
+                    if ev.kind == rynas_api_types::TaskEventKind::Finished
+                        && ev.task.kind.starts_with("config.")
+                        && ev.task.status == rynas_api_types::TaskStatus::Ok =>
+                {
+                    let _ = sweep().await;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
 }
 
 /// Removes a target from its job (and its task). The replicas on the target stay.
@@ -658,6 +765,13 @@ pub async fn transfer(
             );
             let ev = event::field(event::field(event::field(ev, "job", &job.name), "target", &t.id), "name", &label);
             p.notifier.emit(event::code(ev, "replication.ok"));
+            // a local target got new replicas and lost old ones (its retention): Space
+            // brings that volume's numbers up to date
+            if let ReplicaDestination::Local { path } = &t.destination
+                && (!rep_.sent.is_empty() || !rep_.pruned.is_empty())
+            {
+                crate::space::snapshots_changed(Some(FsPath::new(path)));
+            }
         }
         Err(e) => {
             let hint = next.hint.map(|h| format!("{h:?}").to_ascii_lowercase()).unwrap_or_default();
@@ -934,4 +1048,48 @@ async fn promote_replica(
             .map_err(|e| e.to_string())?
         })?;
     Ok(started(task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rynas_api_types::notify::EventState;
+
+    fn job(name: &str, targets: &[&str]) -> SnapshotJob {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "subvolume": format!("/vol1/{name}"),
+            "replicas": targets
+                .iter()
+                .map(|t| serde_json::json!({"id": t, "destination": {"kind": "local", "path": format!("/vol2/{t}")}}))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    /// A target an apply removed, alone or with its job: its failure is resolved once and its
+    /// status goes; the targets still configured keep theirs.
+    #[test]
+    fn removed_targets_lose_their_status_and_open_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = rynas_api_types::replication::ReplicaStatus::default();
+        for (j, t) in [("docs", "usb"), ("docs", "offsite"), ("old", "usb")] {
+            write_status(dir.path(), j, t, &st).unwrap();
+        }
+        let applied = SnapshotsConfig { jobs: vec![job("docs", &["usb"])], ..Default::default() };
+        let n = rynas_notify::MemoryNotifier::default();
+        let mut gone = forget_removed(dir.path(), &applied, &n);
+        gone.sort();
+        assert_eq!(gone, [("docs".to_string(), "offsite".to_string()), ("old".into(), "usb".into())]);
+        let evs = n.take();
+        assert_eq!(evs.len(), 2);
+        assert!(evs.iter().all(|e| e.state == EventState::Resolved && e.code == "replication.removed"), "{evs:?}");
+        assert!(evs.iter().any(|e| e.key.as_deref() == Some("replication:docs:offsite")));
+        assert!(rep::status_path(dir.path(), "docs", "usb").exists());
+        assert!(!rep::status_path(dir.path(), "docs", "offsite").exists());
+        assert!(!dir.path().join("replication/old").exists());
+        // nothing left to do the next time
+        assert!(forget_removed(dir.path(), &applied, &n).is_empty());
+        assert!(n.take().is_empty());
+    }
 }

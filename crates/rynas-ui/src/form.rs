@@ -97,12 +97,19 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
         Effect::new(move |_| {
             let Some(v) = server() else { return };
             if dr.base.with_untracked(|b| *b == v) {
+                // back to the value the edits started from (changed and changed back): the
+                // edits are current again, and Reload must not bring the intermediate value
+                dr.newer.set_value(None);
+                if dr.stale.get_untracked() {
+                    dr.stale.set(false);
+                }
                 return;
             }
             if dr.dirty_untracked() && dr.d.with_untracked(|d| *d != v) {
                 dr.newer.set_value(Some(v));
                 dr.stale.set(true);
             } else {
+                dr.newer.set_value(None);
                 dr.base.set(v.clone());
                 dr.d.set(v);
                 dr.stale.set(false);
@@ -346,9 +353,15 @@ pub fn code_field(label: &'static str, value: Signal<String>, set: Callback<Stri
 
 /// Switch with a label and an optional help line.
 pub fn switch(label: &'static str, help: Option<&'static str>, value: Signal<bool>, set: Callback<bool>) -> AnyView {
+    switch_lockable(label, help, value, set, false)
+}
+
+/// [`switch`] that can be shown `locked`: its value stays visible but cannot change (the help
+/// line says why).
+pub fn switch_lockable(label: &'static str, help: Option<&'static str>, value: Signal<bool>, set: Callback<bool>, locked: bool) -> AnyView {
     view! {
         <label class="switch-row">
-            <input type="checkbox" role="switch" class="switch" prop:checked=move || value.get() on:change=move |ev| set.run(event_target_checked(&ev)) />
+            <input type="checkbox" role="switch" class="switch" disabled=locked prop:checked=move || value.get() on:change=move |ev| set.run(event_target_checked(&ev)) />
             <span class="switch-text">
                 <span class="switch-label">{tr(label)}</span>
                 {help.map(|h| view! { <span class="field-help">{tr(h)}</span> })}

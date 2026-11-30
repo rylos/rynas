@@ -412,8 +412,10 @@ pub fn Processes() -> impl IntoView {
         })
     };
 
+    // untracked: the closure that calls this follows `first` only, so a poll updates the
+    // summary and the keyed rows in place instead of rebuilding the table
     let body = move || {
-        if data.with(Option::is_none) {
+        if data.with_untracked(Option::is_none) {
             return ui::loading(
                 err.into(),
                 Callback::new(move |_| {
@@ -694,7 +696,8 @@ fn bytes_label(v: f32) -> String {
 /// Named nice level and I/O class, applied together.
 fn priority_form(d: &ProcessDetail, pid: u32, start_ms: u64, reload: impl Fn() + Copy + Send + Sync + 'static) -> AnyView {
     let nice0 = d.info.nice.to_string();
-    let level = RwSignal::new(if LEVELS.iter().any(|(v, _)| *v == nice0) { nice0.clone() } else { "0".to_string() });
+    let level0 = if LEVELS.iter().any(|(v, _)| *v == nice0) { nice0.clone() } else { "0".to_string() };
+    let level = RwSignal::new(level0.clone());
     let io0 = if d.io_class == IoClass::Idle { "idle" } else { "best_effort" };
     let io = RwSignal::new(io0.to_string());
     let busy = RwSignal::new(false);
@@ -703,8 +706,7 @@ fn priority_form(d: &ProcessDetail, pid: u32, start_ms: u64, reload: impl Fn() +
     let apply = move |_| {
         busy.set(true);
         error.set(None);
-        let nice = level.get_untracked().parse::<i32>().ok();
-        let io_class = Some(if io.get_untracked() == "idle" { IoClass::Idle } else { IoClass::BestEffort });
+        let (nice, io_class) = priority_change(&level0, &level.get_untracked(), io0, &io.get_untracked());
         spawn_local(async move {
             let body = PriorityRequest { start_ms, nice, io_class, io_level: 4 };
             match api::post_empty(&format!("{URL}/{pid}/priority"), Some(&body)).await {
@@ -734,9 +736,25 @@ fn priority_form(d: &ProcessDetail, pid: u32, start_ms: u64, reload: impl Fn() +
     .into_any()
 }
 
+/// What Apply sends: only the selects the admin changed, `None` for the rest, so a custom
+/// nice (shown as Normal) or a best-effort level other than 4 (shown as normal) is left as it is.
+fn priority_change(level0: &str, level: &str, io0: &str, io: &str) -> (Option<i32>, Option<IoClass>) {
+    let nice = (level != level0).then(|| level.parse::<i32>().ok()).flatten();
+    let io_class = (io != io0).then(|| if io == "idle" { IoClass::Idle } else { IoClass::BestEffort });
+    (nice, io_class)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_sends_only_changes() {
+        assert_eq!(priority_change("0", "0", "best_effort", "idle"), (None, Some(IoClass::Idle)), "a custom nice shown as Normal stays");
+        assert_eq!(priority_change("0", "10", "best_effort", "best_effort"), (Some(10), None), "the I/O class and level stay");
+        assert_eq!(priority_change("10", "10", "idle", "best_effort"), (None, Some(IoClass::BestEffort)));
+        assert_eq!(priority_change("-5", "-5", "idle", "idle"), (None, None));
+    }
 
     fn p(pid: u32, ppid: u32, group: u32, cpu: f32, mem: u64, name: &str) -> ProcessInfo {
         ProcessInfo { pid, ppid, group, cpu_pct: Some(cpu), rss_bytes: mem, name: name.into(), start_ms: 1000 + pid as u64, ..ProcessInfo::default() }

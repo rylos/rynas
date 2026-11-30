@@ -16,23 +16,36 @@ pub use page::panel;
 pub const TAB: &str = "qnap.tab";
 
 /// The module is present: the live provider is the module's, or its status answers. Probed once
-/// per visit, only when the provider does not already tell.
-pub fn present() -> Memo<bool> {
-    let hw = use_live().hardware;
-    let probed = RwSignal::new(false);
+/// per visit, only when the provider does not already tell (another provider, or the hardware
+/// read failed). `None` while it is not known yet, so a deep link to the tab waits for the
+/// answer instead of falling back to the overview.
+pub fn present() -> Memo<Option<bool>> {
+    let live = use_live();
+    let hw = live.hardware;
+    let hw_err = live.hardware_err;
+    let probed = RwSignal::new(None::<bool>);
     let asked = StoredValue::new(false);
     Effect::new(move || {
-        let Some(provider) = hw.with(|h| h.as_ref().map(|h| h.provider.clone())) else { return };
-        if provider.as_deref() == Some("qnap") || asked.get_value() {
+        let provider = hw.with(|h| h.as_ref().map(|h| h.provider.clone()));
+        let ask = match provider {
+            Some(p) => p.as_deref() != Some("qnap"),
+            None => hw_err.with(Option::is_some),
+        };
+        if !ask || asked.get_value() {
             return;
         }
         asked.set_value(true);
         spawn_local(async move {
             let ok = crate::api::get_text("/api/v1/modules/qnap/status").await.is_ok();
-            probed.set(ok);
+            let _ = probed.try_set(Some(ok));
         });
     });
-    Memo::new(move |_| probed.get() || hw.with(|h| h.as_ref().is_some_and(|h| h.provider.as_deref() == Some("qnap"))))
+    Memo::new(move |_| {
+        if hw.with(|h| h.as_ref().is_some_and(|h| h.provider.as_deref() == Some("qnap"))) {
+            return Some(true);
+        }
+        probed.get()
+    })
 }
 
 /// The module's notification sources.

@@ -1,6 +1,6 @@
 //! Syncthing (`docs/phase2/syncthing.md` §4): the catalogue app's folders and devices next to
 //! the shares, read from rynasd's event-fed state (`GET /api/v1/syncthing`, polled every 5 s
-//! while the page is visible).
+//! while the page is visible and the app runs, read again on `docker.changed`).
 //!
 //! - Not installed: a link to the app in the catalogue and "Adopt an existing Syncthing"
 //!   (the adoption dialog, [`adopt`]).
@@ -17,7 +17,7 @@ mod shares;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::apps::{InstalledApp, InstalledAppDetail, PlannedShareGrant, ShareGrantAction};
-use rynas_api_types::syncthing::{MAX_UNSEEN_DAYS, SyncthingDevice, SyncthingFolder, SyncthingSettings, SyncthingState, SyncthingUnreachable};
+use rynas_api_types::syncthing::{MAX_UNSEEN_DAYS, SyncthingDevice, SyncthingFolder, SyncthingSettings, SyncthingShareNote, SyncthingState, SyncthingUnreachable};
 
 use crate::api;
 use crate::form::{SaveBar, form_error, number_field, save_bar_with, switch};
@@ -26,8 +26,8 @@ use crate::icons::{self, Icon};
 use crate::toast::toast;
 use crate::ui::{self, DlgKind, EmptyState, Folds, PageHeader, Remote, Tone, WidgetHead};
 
-/// How often the page reads the state again while visible.
-const POLL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often the page reads the state again while visible and the app runs (ms).
+const POLL_MS: u32 = 5000;
 /// Item errors shown per folder (the server keeps the first 20).
 const SHOWN_ERRORS: usize = 20;
 
@@ -93,7 +93,11 @@ impl Page {
 #[component]
 pub fn SyncthingPage() -> impl IntoView {
     let st = Remote::<SyncthingState>::new(state_url(None));
-    crate::live::poll(POLL, move || st.reload());
+    // read again only while the app runs (its folders and devices move on their own); not
+    // installed or stopped, nothing changes but through an action (which reads again) or a
+    // stack starting, stopping or being installed (`docker.changed`)
+    crate::live::poll_while(POLL_MS, move || st.data.with(|s| s.as_ref().is_some_and(|s| s.installed.as_ref().is_some_and(|i| i.running))), move || st.reload());
+    crate::docker::follow(crate::docker::docker().generation, Signal::stored(true), Callback::new(move |_| st.reload()));
     let pg = Page {
         st,
         busy: RwSignal::new(None),
@@ -140,34 +144,51 @@ pub fn SyncthingPage() -> impl IntoView {
     }
 }
 
-/// The page once the state is known.
+/// The page once the state is known. Each part follows only its own slice of the state: a
+/// poll that moves a folder draws the folder card again, not the share set card (its pick,
+/// its open confirmation) nor the buttons of the other cards, which keep their focus.
 fn content(pg: Page) -> AnyView {
-    (move || {
-        let Some(s) = pg.st.data.get() else { return ().into_any() };
-        let Some(inst) = s.installed.clone() else { return not_installed(pg) };
-        let up = inst.running && s.reachable;
-        let (pill, picker, card) = (app_pill(&s), stack_picker(pg, &s), app_card(&s));
-        let notes = if up { share_notes(&s) } else { None };
-        let folders = up.then(|| folders_card(pg, &s));
-        let devices = up.then(|| devices_card(&s));
-        let set_card = move || {
-            pg.app.get().filter(|a| a.stack == inst.stack).map(|a| {
-                shares::card(
-                    a.stack.clone(),
-                    a.share_set.clone(),
-                    Callback::new(move |_| {
-                        pg.app_gen.update(|g| *g += 1);
-                        pg.st.reload();
-                    }),
-                )
+    let data = pg.st.data;
+    // what decides the cards shown: the installed stack and whether it answers
+    let frame = Memo::new(move |_| data.with(|s| s.as_ref().map(|s| s.installed.as_ref().map(|i| (i.stack.clone(), i.running && s.reachable)))));
+    // the app card without the read time, which changes with every full read
+    let head_m = Memo::new(move |_| {
+        data.with(|s| {
+            s.as_ref().map(|s| SyncthingState {
+                installed: s.installed.clone(),
+                other_stacks: s.other_stacks.clone(),
+                reachable: s.reachable,
+                unreachable: s.unreachable,
+                error: s.error.clone(),
+                device: s.device.clone(),
+                ..Default::default()
             })
-        };
-        let settings = settings_card(pg, &s.settings);
+        })
+    });
+    let read_m = Memo::new(move |_| data.with(|s| s.as_ref().and_then(|s| s.read_ms)));
+    let notes_m = Memo::new(move |_| data.with(|s| s.as_ref().map(|s| s.shares.clone()).unwrap_or_default()));
+    let folders_m = Memo::new(move |_| data.with(|s| s.as_ref().map(|s| s.folders.clone()).unwrap_or_default()));
+    let devices_m = Memo::new(move |_| data.with(|s| s.as_ref().map(|s| s.devices.clone()).unwrap_or_default()));
+    let settings_m = Memo::new(move |_| data.with(|s| s.as_ref().map(|s| s.settings.clone()).unwrap_or_default()));
+    let set_m = Memo::new(move |_| pg.app.with(|a| a.as_ref().map(|a| (a.stack.clone(), a.share_set.clone()))));
+    let set_changed = Callback::new(move |_| {
+        pg.app_gen.update(|g| *g += 1);
+        pg.st.reload();
+    });
+    (move || {
+        let Some(f) = frame.get() else { return ().into_any() };
+        let Some((stack, up)) = f else { return not_installed(pg) };
+        let pill = move || head_m.with(|s| s.as_ref().map(app_pill));
+        let card = move || head_m.with(|s| s.as_ref().map(|s| view! { {stack_picker(pg, s)}{app_card(s, read_m)} }.into_any()));
+        let notes = up.then(|| (move || notes_m.with(|n| share_notes(n))).into_any());
+        let folders = up.then(|| (move || folders_m.with(|f| folders_card(pg, f))).into_any());
+        let devices = up.then(|| (move || devices_m.with(|d| devices_card(d))).into_any());
+        let set_card = move || set_m.with(|a| a.as_ref().filter(|(s, _)| *s == stack).map(|(s, items)| shares::card(s.clone(), items.clone(), set_changed)));
+        let settings = move || settings_m.with(|set| settings_card(pg, set));
         view! {
             <div class="grid">
                 <section class="card widget w-12">
                     <WidgetHead icon=icons::FOLDER_SYNC title="stg.app">{pill}</WidgetHead>
-                    {picker}
                     {card}
                 </section>
                 {notes}
@@ -233,7 +254,8 @@ fn stack_picker(pg: Page, s: &SyncthingState) -> Option<AnyView> {
     )
 }
 
-fn app_card(s: &SyncthingState) -> AnyView {
+/// `read`: when the state was last read in full (apart: it changes with every full read).
+fn app_card(s: &SyncthingState, read: Memo<Option<u64>>) -> AnyView {
     let inst = s.installed.clone().unwrap_or_default();
     let apps_href = format!("/apps?stack={}", api::encode(&inst.stack));
     let problem = match (inst.running, s.reachable) {
@@ -244,6 +266,10 @@ fn app_card(s: &SyncthingState) -> AnyView {
             ui::text(match (s.unreachable, &s.error) {
                 (Some(SyncthingUnreachable::Settings), Some(e)) => tf("stg.unreachable_settings", &[("error", e)]),
                 (Some(SyncthingUnreachable::NotAnswered), _) => t("stg.unreachable_not_yet").to_string(),
+                // a known reason in the page's language (the server's English is not shown)
+                (Some(SyncthingUnreachable::Refused), _) => t("stg.unreachable_refused").to_string(),
+                (Some(SyncthingUnreachable::Timeout), _) => t("stg.unreachable_timeout").to_string(),
+                (Some(SyncthingUnreachable::KeyRefused), _) => t("stg.unreachable_key").to_string(),
                 (_, Some(e)) => tf("stg.unreachable_why", &[("error", e)]),
                 (_, None) => t("stg.unreachable_text").to_string(),
             }),
@@ -257,7 +283,7 @@ fn app_card(s: &SyncthingState) -> AnyView {
             {device.as_ref().map(|d| ui::kv_text("stg.this_device", format!("{} ({})", d.name, d.id_short), ""))}
             {device.as_ref().filter(|d| !d.version.is_empty()).map(|d| ui::kv_text("stg.version", d.version.clone(), "mono"))}
             {ui::kv_text("stg.stack", inst.stack.clone(), "mono")}
-            {s.read_ms.map(|ms| ui::kv_text("stg.read", i18n::datetime(ms), ""))}
+            {move || read.get().map(|ms| ui::kv_text("stg.read", i18n::datetime(ms), ""))}
         </dl>
         <div class="sec-actions">
             <a class="btn ghost sm" href=apps_href><Icon icon=icons::PUZZLE size=14 />{tr("stg.in_apps")}</a>
@@ -267,8 +293,8 @@ fn app_card(s: &SyncthingState) -> AnyView {
 }
 
 /// A note per synchronized share without scheduled snapshots: versions come from them.
-fn share_notes(s: &SyncthingState) -> Option<AnyView> {
-    let missing: Vec<String> = s.shares.iter().filter(|n| !n.snapshots_scheduled).map(|n| n.share.clone()).collect();
+fn share_notes(shares: &[SyncthingShareNote]) -> Option<AnyView> {
+    let missing: Vec<String> = shares.iter().filter(|n| !n.snapshots_scheduled).map(|n| n.share.clone()).collect();
     if missing.is_empty() {
         return None;
     }
@@ -384,11 +410,11 @@ fn sub_fold(folds: Folds, key: String, title: String, open: bool, body: AnyView)
     .into_any()
 }
 
-fn folders_card(pg: Page, s: &SyncthingState) -> AnyView {
-    let list = if s.folders.is_empty() {
+fn folders_card(pg: Page, folders: &[SyncthingFolder]) -> AnyView {
+    let list = if folders.is_empty() {
         ui::empty_line("stg.no_folders")
     } else {
-        s.folders.iter().map(|f| folder_view(pg, f.clone())).collect_view().into_any()
+        folders.iter().map(|f| folder_view(pg, f.clone())).collect_view().into_any()
     };
     view! {
         <section class="card widget w-12">
@@ -515,12 +541,11 @@ fn device_connection(d: &SyncthingDevice) -> AnyView {
     .into_any()
 }
 
-fn devices_card(s: &SyncthingState) -> AnyView {
-    let body = if s.devices.is_empty() {
+fn devices_card(devices: &[SyncthingDevice]) -> AnyView {
+    let body = if devices.is_empty() {
         ui::empty_line("stg.no_devices")
     } else {
-        let rows = s
-            .devices
+        let rows = devices
             .iter()
             .map(|d| {
                 ui::row(vec![

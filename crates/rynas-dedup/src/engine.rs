@@ -284,12 +284,10 @@ pub fn unit_properties(settings: &VolumeDedup, writable: &[String]) -> Vec<Strin
     p.push(format!("MemoryHigh={}M", max * 3 / 4));
     p.push(format!("MemoryMax={max}M"));
     for w in writable {
-        // `-`: a missing folder does not stop the unit (oans then reports exit 2)
-        if w.chars().any(char::is_whitespace) || w.contains('"') {
-            p.push(format!("ReadWritePaths=\"-{}\"", w.replace('\\', "\\\\").replace('"', "\\\"")));
-        } else {
-            p.push(format!("ReadWritePaths=-{w}"));
-        }
+        // `-`: a missing folder does not stop the unit (oans then reports exit 2). Always one
+        // double-quoted word: systemd unquotes the list, so a bare `'` would open a quote
+        // and a bare `\` would vanish; inside double quotes only `\` and `"` need escaping
+        p.push(format!("ReadWritePaths=\"-{}\"", w.replace('\\', "\\\\").replace('"', "\\\"")));
     }
     p
 }
@@ -411,11 +409,17 @@ mod tests {
 
     #[test]
     fn unit() {
-        let p = unit_properties(&VolumeDedup::default(), &["/vol1/docs".into(), "/srv/my data".into()]);
+        let p = unit_properties(
+            &VolumeDedup::default(),
+            &["/vol1/docs".into(), "/srv/my data".into(), "/vol1/L'archivio".into(), r#"/vol1/a\b"c"#.into()],
+        );
         assert!(p.contains(&"KillSignal=SIGINT".to_string()));
         assert!(p.contains(&"TimeoutStopSec=5min".to_string()));
         assert!(p.contains(&"MemoryMax=1024M".to_string()) && p.contains(&"MemoryHigh=768M".to_string()));
-        assert!(p.contains(&"ReadWritePaths=-/vol1/docs".to_string()));
+        assert!(p.contains(&"ReadWritePaths=\"-/vol1/docs\"".to_string()));
         assert!(p.contains(&"ReadWritePaths=\"-/srv/my data\"".to_string()));
+        // a quote of the other kind is literal inside double quotes; `\` and `"` are escaped
+        assert!(p.contains(&"ReadWritePaths=\"-/vol1/L'archivio\"".to_string()));
+        assert!(p.contains(&r#"ReadWritePaths="-/vol1/a\\b\"c""#.to_string()));
     }
 }

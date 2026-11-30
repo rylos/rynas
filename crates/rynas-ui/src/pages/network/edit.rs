@@ -285,10 +285,22 @@ fn editor_with(net: Net, i: NetInterface, seed: Option<InterfaceConfig>, close: 
                 <Icon icon=icons::ROTATE_CCW size=16 />{tr("net.revert")}
             </button>
         })}
-        {save_bar(busy, changed, "net.stage", close, save, error)}
+        {save_bar(busy, changed, if creating { "create" } else { "save" }, close, save, error)}
     }
     .into_any();
     drawer(Signal::stored(title), close, body, foot)
+}
+
+/// The kernel's scope of an address (`ip addr`) in words; a scope the page does not know
+/// stays as the kernel names it.
+fn scope_text(scope: &str) -> String {
+    match scope {
+        "global" => t("net.scope.global").to_string(),
+        "site" => t("net.scope.site").to_string(),
+        "link" => t("net.scope.link").to_string(),
+        "host" => t("net.scope.host").to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Live state, addresses, ifupdown stanzas.
@@ -307,7 +319,7 @@ fn details(i: &NetInterface) -> AnyView {
             view! {
                 <li class="net-addr">
                     <span class="mono">{format!("{}/{}", a.address, a.prefix_len)}</span>
-                    <span class="muted small">{format!("{fam} · {} · {how}", a.scope)}</span>
+                    <span class="muted small">{format!("{fam} · {} · {how}", scope_text(&a.scope))}</span>
                 </li>
             }
         })

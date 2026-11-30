@@ -37,6 +37,12 @@ pub fn default_window() -> String {
     (0..168).map(|c| if !(6..22).contains(&(c % 24)) { '1' } else { '0' }).collect()
 }
 
+/// The hours between backups as typed: 1 to 168 (a week), `None` for anything else, an empty
+/// field included.
+pub fn interval_hours(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|h| (1..=168).contains(h))
+}
+
 /// The agent is known and older than the first one that follows a window.
 pub fn ignores_window(agent_version: &str) -> bool {
     !rynas_api_types::pcagent::agent_follows_window(agent_version)
@@ -56,6 +62,8 @@ pub struct IntervalEditor {
     /// Also at every start of the PC.
     at_boot: RwSignal<bool>,
     every: RwSignal<String>,
+    /// The saved interval: kept with set times when the field holds no valid interval.
+    saved_every: u32,
     /// The set times: the calendar editor every other schedule uses.
     cal: ScheduleEditor,
     delay: RwSignal<String>,
@@ -99,32 +107,35 @@ impl IntervalEditor {
                 "calendar" if window.is_some() => {
                     TaskTrigger::Calendar { on_calendar: cal.expression_now()?, cron: None, persistent: true, randomized_delay_s: 0 }
                 }
-                "every" => TaskTrigger::Interval { hours: every.with(|e| e.trim().parse().ok()).filter(|h| (1..=168).contains(h))?, after_boot_min: 0 },
+                "every" => TaskTrigger::Interval { hours: every.with(|e| interval_hours(e))?, after_boot_min: 0 },
                 _ => return None,
             };
             Some(SchedulePreviewRequest { trigger: Some(trigger), window, last_ms: last_ok_ms, interval_from_ms, ..Default::default() })
         });
-        IntervalEditor { paused, mode, at_boot, every, cal, delay, limit, grid, next, agent: StoredValue::new(agent_version.to_string()) }
+        IntervalEditor { paused, mode, at_boot, every, saved_every: plan.interval_hours.clamp(1, 168), cal, delay, limit, grid, next, agent: StoredValue::new(agent_version.to_string()) }
     }
 
     /// The i18n key of what is wrong (a window without any open hour, set times that do not
-    /// make a schedule), if anything.
+    /// make a schedule, an interval that is not 1 to 168 hours: a cleared field is not saved
+    /// as one of the bounds), if anything.
     pub fn problem(self) -> Option<&'static str> {
         if self.limit.get_untracked() && !self.grid.with_untracked(|g| week_window_valid(g)) {
             return Some("sch.allowed.empty");
         }
-        if self.mode.get_untracked() == "calendar" {
-            return self.cal.on_calendar().err();
+        match self.mode.get_untracked().as_str() {
+            "calendar" => self.cal.on_calendar().err(),
+            _ if self.every.with_untracked(|e| interval_hours(e)).is_none() => Some("pca.f.interval_invalid"),
+            _ => None,
         }
-        None
     }
 
     /// Writes the editor's values into `plan` (the interval is kept with set times too:
-    /// switching back finds it).
+    /// switching back finds it). Every N hours needs [`IntervalEditor::problem`] first: an
+    /// interval that is not valid is never saved, the saved one stays.
     pub fn apply(self, plan: &mut PcPlan) {
         let n = |s: RwSignal<String>| s.get_untracked().trim().parse::<u32>().unwrap_or(0);
         let mode = self.mode.get_untracked();
-        plan.interval_hours = n(self.every).clamp(1, 168);
+        plan.interval_hours = self.every.with_untracked(|e| interval_hours(e)).unwrap_or(self.saved_every);
         plan.start_delay_min = n(self.delay);
         plan.paused = self.paused.get_untracked() == "paused";
         plan.window = self.limit.get_untracked().then(|| self.grid.get_untracked());
@@ -191,5 +202,16 @@ mod tests {
         let w = default_window();
         assert!(week_window_valid(&w));
         assert_eq!(&w[..24], "111111000000000000000011");
+    }
+
+    #[test]
+    fn intervals_are_one_hour_to_a_week() {
+        assert_eq!(interval_hours(" 24 "), Some(24));
+        assert_eq!(interval_hours("1"), Some(1));
+        assert_eq!(interval_hours("168"), Some(168));
+        assert_eq!(interval_hours(""), None);
+        assert_eq!(interval_hours("0"), None);
+        assert_eq!(interval_hours("500"), None);
+        assert_eq!(interval_hours("6h"), None);
     }
 }

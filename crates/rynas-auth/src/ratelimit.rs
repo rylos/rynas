@@ -4,7 +4,8 @@
 //! and per user name. After a number of free attempts each further failure locks that key for
 //! an exponentially growing delay (`base * 2^n`, capped). A success resets the user counter;
 //! the IP counter only decays, so one valid account cannot be used to reset it. Counters are
-//! forgotten some time after the last failure.
+//! forgotten some time after the last failure. Times are on [`Clock::mono_ms`]: a wall clock
+//! stepped back does not stretch a lock.
 //!
 //! Every failure is logged as `authentication failure for USER from IP` (target `rynas_auth`),
 //! the shape fail2ban filters expect (see `packaging/fail2ban/`). The mobile devices' public
@@ -244,7 +245,7 @@ impl LoginLimiter {
 
     /// `Err(retry_after)` when the IP or the user is locked.
     pub fn check(&self, ip: IpAddr, user: &str) -> Result<(), Duration> {
-        let now = self.clock.now_ms();
+        let now = self.clock.mono_ms();
         let a = self.ips.retry_after(&ip_key(ip), now, &self.cfg);
         let b = self.users.retry_after(&user_key(user), now, &self.cfg);
         match a.max(b) {
@@ -259,7 +260,7 @@ impl LoginLimiter {
     /// attempts being checked as it could still fail before locking ([`BUSY_RETRY`]).
     pub fn begin(&self, ip: IpAddr, user: &str) -> Result<Attempt<'_>, Duration> {
         self.check(ip, user)?;
-        let now = self.clock.now_ms();
+        let now = self.clock.mono_ms();
         let (ip, user) = (ip_key(ip), user_key(user));
         if !self.ips.enter(&ip, now, &self.cfg) {
             return Err(BUSY_RETRY);
@@ -278,7 +279,7 @@ impl LoginLimiter {
     /// Whether the user name itself is locked now (a refused attempt may also come from a
     /// locked client address alone).
     pub fn user_locked(&self, user: &str) -> bool {
-        let now = self.clock.now_ms();
+        let now = self.clock.mono_ms();
         self.users
             .retry_after(&user_key(user), now, &self.cfg)
             .is_some()
@@ -286,12 +287,12 @@ impl LoginLimiter {
 
     /// Whether the client's address (its /64 for IPv6) is locked now.
     pub fn ip_locked(&self, ip: IpAddr) -> bool {
-        let now = self.clock.now_ms();
+        let now = self.clock.mono_ms();
         self.ips.retry_after(&ip_key(ip), now, &self.cfg).is_some()
     }
 
     pub fn record_failure(&self, ip: IpAddr, user: &str) {
-        let now = self.clock.now_ms();
+        let now = self.clock.mono_ms();
         if self.cfg.log_failures {
             match self.log {
                 FailureLog::Login => tracing::warn!(
@@ -454,6 +455,50 @@ mod tests {
         // a valid name is its own key
         assert_eq!(user_key("Bob"), "bob");
         assert_eq!(user_key(&"a".repeat(64)), "a".repeat(64));
+    }
+
+    /// A wall clock that can be stepped apart from the monotonic one.
+    struct Stepped {
+        wall: std::sync::atomic::AtomicU64,
+        mono: std::sync::atomic::AtomicU64,
+    }
+
+    impl Clock for Stepped {
+        fn now_ms(&self) -> u64 {
+            self.wall.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn mono_ms(&self) -> u64 {
+            self.mono.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn a_wall_clock_stepped_back_does_not_stretch_a_lock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let clock = Arc::new(Stepped {
+            wall: AtomicU64::new(10_000_000),
+            mono: AtomicU64::new(50_000),
+        });
+        let l = LoginLimiter::new(
+            RateLimitConfig {
+                free_per_user: 3,
+                free_per_ip: 5,
+                base_delay: Duration::from_secs(1),
+                max_delay: Duration::from_secs(8),
+                forget_after: Duration::from_secs(60),
+                max_entries: 4,
+                log_failures: false,
+            },
+            clock.clone(),
+        );
+        for _ in 0..4 {
+            l.record_failure(IP, "bob");
+        }
+        assert_eq!(l.check(IP, "bob"), Err(Duration::from_secs(1)));
+        // NTP steps the wall clock two hours back, and one second passes
+        clock.wall.fetch_sub(7_200_000, Ordering::SeqCst);
+        clock.mono.fetch_add(1_000, Ordering::SeqCst);
+        assert!(l.check(IP, "bob").is_ok(), "the lock lasted its second, not two hours");
     }
 
     #[test]

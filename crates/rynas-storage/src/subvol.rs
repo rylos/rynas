@@ -75,7 +75,9 @@ pub fn parse_compression(out: &str) -> Option<String> {
 }
 
 /// The subvolumes directly below the top level of a mounted volume, with their compression
-/// property (one quick `btrfs property get` each).
+/// property: read as an extended attribute ([`Host::btrfs_compression`]), so a volume with
+/// many shares does not start one `btrfs property get` after the other; the command only
+/// when the attribute cannot be read.
 pub fn list(host: &dyn Host, fs: &BtrfsFilesystem) -> Vec<SubvolumeInfo> {
     let Some(mnt) = fs.mountpoint.as_deref() else {
         return Vec::new();
@@ -86,15 +88,16 @@ pub fn list(host: &dyn Host, fs: &BtrfsFilesystem) -> Vec<SubvolumeInfo> {
         .filter(|s| s.parent_id == 5 && !s.path.contains('/'))
         .map(|s| {
             let path = format!("{}/{}", mnt.trim_end_matches('/'), s.path);
-            let compression = host
-                .run(
+            let compression = host.btrfs_compression(&path).unwrap_or_else(|| {
+                host.run(
                     "btrfs",
                     &["property", "get", &path, "compression"],
                     Duration::from_secs(10),
                 )
                 .ok()
                 .filter(|o| o.success())
-                .and_then(|o| parse_compression(&o.stdout));
+                .and_then(|o| parse_compression(&o.stdout))
+            });
             SubvolumeInfo {
                 name: s.path.clone(),
                 path,
@@ -176,5 +179,63 @@ mod tests {
             Some("none")
         );
         assert_eq!(parse_compression(""), None);
+    }
+
+    /// A host that reads the compression attribute of two subvolumes, not of the third.
+    struct Attr(crate::host::FakeHost);
+
+    impl Host for Attr {
+        fn run(&self, p: &str, a: &[&str], t: Duration) -> Result<crate::host::CmdOutput, crate::host::CmdError> {
+            self.0.run(p, a, t)
+        }
+        fn read(&self, p: &str) -> Option<String> {
+            self.0.read(p)
+        }
+        fn list(&self, p: &str) -> Vec<String> {
+            self.0.list(p)
+        }
+        fn canonical(&self, p: &str) -> Option<String> {
+            self.0.canonical(p)
+        }
+        fn ata_power(&self, d: &str) -> Option<rynas_api_types::storage::PowerState> {
+            self.0.ata_power(d)
+        }
+        fn now_ms(&self) -> u64 {
+            self.0.now_ms()
+        }
+        fn btrfs_compression(&self, path: &str) -> Option<Option<String>> {
+            match path {
+                "/vol1/docs" => Some(Some("zstd".into())),
+                "/vol1/media" => Some(None),
+                _ => None,
+            }
+        }
+    }
+
+    /// The compression comes from the attribute; the command only where it cannot be read.
+    #[test]
+    fn list_reads_the_compression_attribute() {
+        let mut h = crate::host::FakeHost::default();
+        h.cmd("btrfs property get /vol1/old compression", 0, "compression=none\n");
+        let h = Attr(h);
+        let sub = |id: u64, path: &str| rynas_api_types::storage::Subvolume {
+            id,
+            path: path.into(),
+            parent_id: 5,
+            ..Default::default()
+        };
+        let fs = BtrfsFilesystem {
+            mountpoint: Some("/vol1".into()),
+            subvolumes: vec![sub(256, "media"), sub(257, "docs"), sub(258, "old"), sub(259, ".snapshots")],
+            ..Default::default()
+        };
+        let v = list(&h, &fs);
+        let got: Vec<(&str, Option<&str>)> = v.iter().map(|s| (s.name.as_str(), s.compression.as_deref())).collect();
+        assert_eq!(
+            got,
+            [(".snapshots", None), ("docs", Some("zstd")), ("media", None), ("old", Some("none"))]
+        );
+        assert_eq!(h.0.ran(), ["btrfs property get /vol1/old compression", "btrfs property get /vol1/.snapshots compression"]);
+        assert!(v[0].system);
     }
 }

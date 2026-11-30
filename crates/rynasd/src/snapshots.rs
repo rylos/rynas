@@ -486,7 +486,8 @@ async fn system_put(
     ))
 }
 
-/// What `btrbk prune -n` would delete now with the retention of `job` (saved or not).
+/// What the retention of `job` (saved or not) would delete now from its snapshot folder:
+/// [`would_prune`]'s dry run, less what a replica target still needs and what is pinned.
 async fn preview_retention(
     State(st): State<ProtState>,
     h: HeaderMap,
@@ -502,50 +503,23 @@ async fn preview_retention(
             if names.is_empty() {
                 return Ok(RetentionPreview::default());
             }
-            // the job's configuration without its lock: a preview never waits for a run
-            let conf: String = render_conf(&job)
-                .map_err(invalid)?
-                .lines()
-                .filter(|l| !l.starts_with("lockfile"))
-                .map(|l| format!("{l}\n"))
-                .collect();
-            let dir = p.state_dir.join("tmp");
-            std::fs::create_dir_all(&dir).map_err(Error::internal)?;
-            let file = tempfile_in(&dir, &conf).map_err(Error::internal)?;
-            let out = Cmd::new("btrbk")
-                .arg("-c")
-                .arg(&file)
-                .args(["prune", "-n", "--format=raw"])
-                .env_clear()
-                .timeout(std::time::Duration::from_secs(60))
-                .output_blocking();
-            let _ = std::fs::remove_file(&file);
-            let out = out.map_err(|e| {
-                Error::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    error_codes::BACKEND_UNAVAILABLE,
-                    format!("btrbk: {e}"),
-                )
+            // the same dry run as the pruning after a run: this folder's snapshots only (a
+            // target's own retention deletes replicas of the same names, and a remote target
+            // is never contacted for a preview)
+            let deleted = prune_dry_run(&p.state_dir, &job).map_err(|e| match e {
+                DryRun::Conf(m) => invalid(m),
+                DryRun::Unavailable(m) => Error::new(StatusCode::SERVICE_UNAVAILABLE, error_codes::BACKEND_UNAVAILABLE, m),
+                DryRun::Failed(m) => Error::internal(m),
             })?;
-            let r = parse_report(&out.stdout);
-            if !out.success() || !r.errors.is_empty() {
-                return Err(Error::internal(format!(
-                    "btrbk prune: {} {}",
-                    r.errors.join("; "),
-                    out.stderr.trim()
-                )));
-            }
-            Ok(RetentionPreview {
-                keep: names
-                    .iter()
-                    .filter(|n| !r.deleted.contains(n))
-                    .cloned()
-                    .collect(),
-                delete: names
-                    .into_iter()
-                    .filter(|n| r.deleted.contains(n))
-                    .collect(),
-            })
+            // kept anyway, as the pruning keeps them: what a target still needs (its latest
+            // replica and newer, btrbk's own rule for a job with targets) and pinned ones
+            let latest = rynas_btrfs::replication::latest_replicas(&p.state_dir, &job);
+            let dir = FsPath::new(&job.snapshot_dir);
+            let goes = |n: &String| {
+                deleted.contains(n) && !crate::space::discover::replica_needed(n, &latest) && !crate::space::pins::is_pinned(&dir.join(n))
+            };
+            let (delete, keep): (Vec<String>, Vec<String>) = names.into_iter().partition(goes);
+            Ok(RetentionPreview { keep, delete })
         })
         .await?,
     ))
@@ -560,17 +534,34 @@ async fn preview_retention(
 /// transactions in exactly this job's snapshot folder are kept
 /// ([`rynas_btrfs::btrbk::snapshot_deletions`]).
 pub(crate) fn would_prune(state_dir: &FsPath, job: &SnapshotJob) -> Result<Vec<String>, String> {
+    prune_dry_run(state_dir, job).map_err(|e| match e {
+        DryRun::Conf(m) | DryRun::Unavailable(m) | DryRun::Failed(m) => m,
+    })
+}
+
+/// Why [`prune_dry_run`] has no answer.
+enum DryRun {
+    /// The job's configuration cannot be written.
+    Conf(String),
+    /// btrbk could not be run.
+    Unavailable(String),
+    /// btrbk ran and failed.
+    Failed(String),
+}
+
+/// [`would_prune`] with the kind of failure (the retention preview answers each its way).
+fn prune_dry_run(state_dir: &FsPath, job: &SnapshotJob) -> Result<Vec<String>, DryRun> {
     let mut own = job.clone();
     own.replicas.clear();
     let conf: String = render_conf(&own)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| DryRun::Conf(e.to_string()))?
         .lines()
         .filter(|l| !l.starts_with("lockfile"))
         .map(|l| format!("{l}\n"))
         .collect();
     let dir = state_dir.join("tmp");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = tempfile_in(&dir, &conf).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| DryRun::Failed(e.to_string()))?;
+    let file = tempfile_in(&dir, &conf).map_err(|e| DryRun::Failed(e.to_string()))?;
     let out = Cmd::new("btrbk")
         .arg("-c")
         .arg(&file)
@@ -579,10 +570,10 @@ pub(crate) fn would_prune(state_dir: &FsPath, job: &SnapshotJob) -> Result<Vec<S
         .timeout(std::time::Duration::from_secs(60))
         .output_blocking();
     let _ = std::fs::remove_file(&file);
-    let out = out.map_err(|e| format!("btrbk: {e}"))?;
+    let out = out.map_err(|e| DryRun::Unavailable(format!("btrbk: {e}")))?;
     let r = parse_report(&out.stdout);
     if !out.success() || !r.errors.is_empty() {
-        return Err(format!("btrbk prune: {} {}", r.errors.join("; "), out.stderr.trim()));
+        return Err(DryRun::Failed(format!("btrbk prune: {} {}", r.errors.join("; "), out.stderr.trim())));
     }
     Ok(rynas_btrfs::btrbk::snapshot_deletions(&out.stdout, FsPath::new(&job.snapshot_dir)))
 }
@@ -626,6 +617,18 @@ struct Located {
     /// The live subvolume (restore target).
     subvolume: PathBuf,
     system: bool,
+    /// Ids of the job's enabled replica targets: what they still need is never deleted.
+    replicas: Vec<String>,
+}
+
+impl Located {
+    /// The newest replica each enabled target received ([`scan::replica_needed`]).
+    fn replica_latest(&self, state_dir: &std::path::Path) -> Vec<Option<String>> {
+        self.replicas
+            .iter()
+            .map(|id| rynas_btrfs::replication::read_status(state_dir, &self.job, id).latest)
+            .collect()
+    }
 }
 
 fn applied_snapshots(p: &Protection) -> Res<SnapshotsConfig> {
@@ -642,6 +645,7 @@ fn sources(c: &SnapshotsConfig) -> Vec<Located> {
             dir: PathBuf::from(&j.snapshot_dir),
             subvolume: PathBuf::from(&j.subvolume),
             system: false,
+            replicas: j.replicas.iter().filter(|t| t.enabled).map(|t| t.id.clone()).collect(),
         })
         .collect();
     // restore points stay listed (and deletable) while new ones are off: turning them off
@@ -653,6 +657,7 @@ fn sources(c: &SnapshotsConfig) -> Vec<Located> {
             dir: PathBuf::from(&c.system.snapshot_dir),
             subvolume: PathBuf::from(&c.system.subvolume),
             system: true,
+            replicas: Vec::new(),
         });
     }
     v
@@ -695,7 +700,8 @@ async fn list(
                 if q.job.as_ref().is_some_and(|j| *j != l.job) {
                     continue;
                 }
-                let snaps = scan::scan(&l.dir, &l.job).map_err(Error::internal)?;
+                let mut snaps = scan::scan(&l.dir, &l.job).map_err(Error::internal)?;
+                scan::mark_replicas(&mut snaps, &l.replica_latest(&p.state_dir));
                 out.extend(snaps.into_iter().map(|s| {
                     let reason = l.system.then(|| reasons.get(&s.name).cloned()).flatten();
                     SnapshotInfo {
@@ -911,6 +917,8 @@ async fn rollback(
                 r
             };
             let r = around_swap(&pause, &resume, &users, &DockerAround, &|m| c.log(m), swap)?;
+            // the previous content kept next to the share is a leftover Space lists
+            crate::space::snapshots_changed(Some(l.subvolume.as_path()));
 
             c.log(&format!(
                 "done; the previous content is kept as {} next to it (delete it when no longer needed). NFS clients must mount the share again.",
@@ -1153,10 +1161,12 @@ async fn snapshot_delete(
         ));
     }
     let i = id.clone();
-    let l = blocking(&p, move |p| {
+    let (l, latest) = blocking(&p, move |p| {
         let l = locate(p, &i)?;
+        let latest = l.replica_latest(&p.state_dir);
         // refuse at once what the task would refuse
-        let snaps = scan::scan(&l.dir, &l.job).map_err(Error::internal)?;
+        let mut snaps = scan::scan(&l.dir, &l.job).map_err(Error::internal)?;
+        scan::mark_replicas(&mut snaps, &latest);
         let s = snaps
             .iter()
             .find(|s| s.name == i)
@@ -1170,7 +1180,7 @@ async fn snapshot_delete(
         if crate::space::pins::is_pinned(&s.path) {
             return Err(conflict(error_codes::CONFLICT, format!("{i} is pinned: unpin it first")));
         }
-        Ok(l)
+        Ok((l, latest))
     })
     .await?;
     let task = p
@@ -1179,8 +1189,10 @@ async fn snapshot_delete(
         .spawn("snapshot.delete", &who, move |ctx| async move {
             let c = ctx.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
-                scan::delete(&l.dir, &l.job, &id, &lock_path(&l.job)).map_err(|e| e.to_string())?;
+                scan::delete(&l.dir, &l.job, &id, &lock_path(&l.job), &latest).map_err(|e| e.to_string())?;
                 c.log(&format!("deleted {id}"));
+                // Space brings that volume's numbers up to date (the snapshot is gone)
+                crate::space::snapshots_changed(Some(l.dir.as_path()));
                 Ok(())
             })
             .await

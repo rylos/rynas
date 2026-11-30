@@ -1291,6 +1291,8 @@ fn migration_at_boot_writes_resolv_conf_and_is_kept() {
     let codes = event_codes(&t.e);
     assert!(codes.contains(&"net.dns_repaired".to_string()), "{codes:?}");
     assert!(codes.contains(&"net.adopted".to_string()), "{codes:?}");
+    // the alarm of an earlier "migrate now" that failed is resolved by this success
+    assert!(codes.contains(&"task.succeeded".to_string()), "{codes:?}");
     // in step afterwards: nothing to write, no new event
     assert!(t.e.sync_resolv(&log).is_none());
     assert!(event_codes(&t.e).is_empty());

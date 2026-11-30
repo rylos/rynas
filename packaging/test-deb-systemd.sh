@@ -323,7 +323,7 @@ printf '{"mscrub":{"invocation_id":"0123456789abcdef0123456789abcdef","since_ms"
 chmod 600 /var/lib/rynas/scheduler/waiting.json
 T=$(date +%s)
 systemctl restart rynasd.service; sleep 2; relogin
-wait_rows mscrub '.skipped == "interrupted" and (.detail | test(": started again$"))' 1
+wait_rows mscrub '.skipped == "interrupted" and .detail == "started_again"' 1
 wait_journal mscrub "$T" 'deferred: outside the maintenance window' 120
 systemctl stop rynas-task-mscrub.service
 ! systemctl is-failed -q rynas-task-mscrub.service || fail "mscrub: failed after the second stop"

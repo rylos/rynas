@@ -57,10 +57,15 @@ fn prune_dialog(images: Remote<Vec<ImageSummary>>, close: Callback<()>) -> AnyVi
     let plan = RwSignal::new(None::<Result<ImagePrunePlan, String>>);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    spawn_local(async move {
-        let r = api::post::<_, ImagePrunePlan>(URL, Some(&ImagePruneRequest { dry_run: true })).await;
-        let _ = plan.try_set(Some(r.map_err(|e| e.text())));
+    // the daemon's preview, again from the error's Retry
+    let ask_plan = Callback::new(move |_| {
+        plan.set(None);
+        spawn_local(async move {
+            let r = api::post::<_, ImagePrunePlan>(URL, Some(&ImagePruneRequest { dry_run: true })).await;
+            let _ = plan.try_set(Some(r.map_err(|e| e.text())));
+        });
     });
+    ask_plan.run(());
     let count = move || plan.with(|p| p.as_ref().and_then(|p| p.as_ref().ok()).map_or(0, |p| p.images.len()));
     let go = move |_| {
         busy.set(true);
@@ -76,7 +81,7 @@ fn prune_dialog(images: Remote<Vec<ImageSummary>>, close: Callback<()>) -> AnyVi
     };
     let body = move || match plan.get() {
         None => ui::loading(Signal::stored(None), Callback::new(|_| ()), 3),
-        Some(Err(e)) => ui::note(ui::Tone::Err, icons::CIRCLE_X, ui::text(e)),
+        Some(Err(e)) => ui::error_box_text(e, ask_plan),
         Some(Ok(p)) if p.images.is_empty() => ui::empty_line("dk.i.prune_none"),
         Some(Ok(p)) => {
             let rows = p
