@@ -1,8 +1,8 @@
 schema = 1
 id = "navidrome"
 name = "Navidrome"
-version = "1.0.1"
-app_version = "0.64.2"
+version = "1.0.2"
+app_version = "0.65.0"
 update_policy = "patch"
 description = "Music server and streamer for your own collection, compatible with Subsonic apps."
 homepage = "https://www.navidrome.org"
