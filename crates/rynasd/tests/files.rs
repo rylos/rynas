@@ -490,13 +490,20 @@ async fn app_data_for_administrators_when_the_setting_is_on() {
     assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some(error_codes::READ_ONLY)), "{v}");
     let (s, _) = get(&app, "/v1/files/list?path=/@apps/immich/../custom").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    // an app's folder is like a shared folder: not renamed, moved or deleted
-    let (s, v) = json_call(&app, "POST", "/v1/files/rename?path=/@apps/immich&name=x", json!({})).await;
-    assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some(error_codes::SHARE_ROOT)), "{v}");
-    // inside: an ordinary folder (the worker here is the test user, who owns the files)
-    let (s, v) = json_call(&app, "POST", "/v1/files/mkdir?path=/@apps/immich/library&name=new", json!({})).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert!(stacks.join("immich/library/new").is_dir());
+    if rynas_files::landlock::app_powers_ready().is_ok() {
+        // an app's folder is like a shared folder: not renamed, moved or deleted
+        let (s, v) = json_call(&app, "POST", "/v1/files/rename?path=/@apps/immich&name=x", json!({})).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some(error_codes::SHARE_ROOT)), "{v}");
+        // inside: an ordinary folder (the worker here is the test user, who owns the files)
+        let (s, v) = json_call(&app, "POST", "/v1/files/mkdir?path=/@apps/immich/library&name=new", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(stacks.join("immich/library/new").is_dir());
+    } else {
+        // a kernel without Landlock ABI 3 (a container, an old kernel): read-only, said so
+        let (s, v) = json_call(&app, "POST", "/v1/files/mkdir?path=/@apps/immich/library&name=new", json!({})).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some(error_codes::READ_ONLY)), "{v}");
+        assert!(!stacks.join("immich/library/new").exists());
+    }
     let (s, v) = get(&app, "/v1/files/edit?path=/@apps/immich/library/config.yml").await;
     assert_eq!((s, v["text"].as_str()), (StatusCode::OK, Some("a: 1\n")), "{v}");
 
