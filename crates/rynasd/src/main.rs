@@ -771,8 +771,9 @@ impl SdNotify {
     }
 
     /// READY=1 now; then, with a watchdog, WATCHDOG=1 at half its period from a task on the
-    /// event loop: a runtime thread blocked by a bug (a deadlock, a blocking call) stops the
-    /// pings and systemd restarts the daemon instead of leaving the NAS without it. One
+    /// event loop: an event loop blocked by a bug (a deadlock, both worker threads stuck)
+    /// stops the pings and systemd restarts the daemon instead of leaving the NAS without it.
+    /// One stuck worker thread alone is not seen here: the other keeps serving (and pinging). One
     /// wake-up a minute with `WatchdogSec=120s`, CPU only, no disk.
     fn ready(self) {
         self.send("READY=1");
@@ -931,18 +932,21 @@ fn main() -> std::io::Result<()> {
         tracing::warn!("not running as root: PAM can only verify the password of the current user");
     }
 
-    // One event-loop thread (handlers only dispatch); the blocking pool runs PAM, SQLite,
-    // files, D-Bus and storage tools. Blocking threads get 1 MiB of stack, not tokio's 2 MiB:
-    // PAM/NSS modules and libsqlite3 are third-party C code, so not the 512 KiB of rynas-web.
-    // Storage calls also start their own short-lived threads (one per disk for SMART).
-    let rt = tokio::runtime::Builder::new_current_thread()
+    // Two event-loop threads (handlers only dispatch): a call that blocks one by mistake no
+    // longer stops every other request; the blocking pool runs PAM, SQLite, files, D-Bus and
+    // storage tools. Every thread gets 4 MiB of stack (address space only: memory is used as
+    // touched): the async tasks ran on the 8 MiB main thread before, and PAM/NSS modules and
+    // libsqlite3 are third-party C code. Storage calls also start their own short-lived
+    // threads (one per disk for SMART).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         // every running task may hold one for its whole run (an apply, a folder deletion, a
         // home move): the reserve keeps logins, the gate's answers and the handlers going.
         // Threads start on demand and idle ones exit after 10 s
         .max_blocking_threads(args.max_tasks.max(1) + BLOCKING_RESERVE)
         .thread_keep_alive(std::time::Duration::from_secs(10))
-        .thread_stack_size(1 << 20)
+        .thread_stack_size(4 << 20)
         .build()?;
     rt.block_on(async move {
         let own_socket = activated.is_none();

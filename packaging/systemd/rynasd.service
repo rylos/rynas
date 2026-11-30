@@ -26,8 +26,8 @@ After=avahi-daemon.service dbus.service
 
 [Service]
 # rynasd says READY=1 once its socket is served, then pings the watchdog every 60 s from its
-# event loop (crates/rynasd/src/main.rs SdNotify): one runtime thread serves everything, so a
-# bug that blocks it (a deadlock) would leave the NAS without its daemon until someone
+# event loop (crates/rynasd/src/main.rs SdNotify): a bug that blocks the whole event loop (a
+# deadlock, both worker threads stuck) would leave the NAS without its daemon until someone
 # restarted it. Without pings for 120 s systemd aborts it (SIGABRT, a core dump) and
 # Restart=on-failure starts it again. The start may take a while on a slow NAS (configuration,
 # notification and scheduler databases): more room than the default 90 s.

@@ -1351,6 +1351,9 @@ async fn volume_scrub(
     let ops = s.clone();
     let label = name.clone();
     let mnt = fs.mountpoint.clone();
+    // held while the task is spawned: on another worker thread it could end and remove its
+    // entry before it is inserted, leaving a finished task behind as the running scrub
+    let mut scrubs = s.scrubs.lock().unwrap();
     let id = spawn(&s, "storage.scrub", &user, held, move |m| async move {
         // deduplication of the volume gives way (D-DEDUP)
         let _fs = heavy_on(mnt.as_deref(), "storage.scrub").await;
@@ -1359,7 +1362,8 @@ async fn volume_scrub(
         ops.scrubs.lock().unwrap().remove(&label);
         r
     })?;
-    s.scrubs.lock().unwrap().insert(name, id.clone());
+    scrubs.insert(name, id.clone());
+    drop(scrubs);
     Ok(started(id))
 }
 
