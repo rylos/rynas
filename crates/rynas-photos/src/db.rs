@@ -114,6 +114,19 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO job (kind, asset_id)
         SELECT 'thumb', id FROM asset WHERE hash_b3 IS NOT NULL
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 5: folders to walk again (M1c, crate::dirty): what rynasd reports changed, kept across
+    // idle exits; `seq` tells a request that came during the walk from the one walked. A
+    // library was walked only once before, so every library walked is walked again once.
+    "CREATE TABLE dirty (
+        library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+        -- relative folder, '' for the whole library
+        rel_dir TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        not_before INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (library_id, rel_dir)
+    ) WITHOUT ROWID;
+    CREATE INDEX asset_inode ON asset (library_id, dev, ino);
+    INSERT INTO dirty (library_id, rel_dir, seq) SELECT id, '', 1 FROM library WHERE scanned_root IS NOT NULL;",
 ];
 
 /// The schema version this build writes.
@@ -354,5 +367,35 @@ mod tests {
         assert_eq!(queued, [1, 3]);
         let (rev, err): (Option<i64>, Option<String>) = c.query_row("SELECT thumb_rev, thumb_error FROM asset WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((rev, err), (None, None));
+    }
+
+    #[test]
+    fn migration_5_walks_again_the_libraries_walked() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            for (i, step) in MIGRATIONS[..4].iter().enumerate() {
+                c.execute_batch(&format!("BEGIN; {}; PRAGMA user_version = {}; COMMIT;", step.trim_end().trim_end_matches(';'), i + 1)).unwrap();
+            }
+            add_personal(&c, "alice", "/a").unwrap();
+            add_personal(&c, "bob", "/b").unwrap();
+            c.execute("UPDATE library SET scanned_root = root WHERE name = 'alice'", []).unwrap();
+        }
+        let c = open(&p).unwrap();
+        assert_eq!(schema(&c).unwrap(), SCHEMA);
+        let rows: Vec<(String, String)> = c
+            .prepare("SELECT l.name, d.rel_dir FROM dirty d JOIN library l ON l.id = d.library_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [("alice".to_string(), String::new())]);
+        // the rows go with their library
+        c.execute("DELETE FROM library WHERE name = 'alice'", []).unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM dirty", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
     }
 }

@@ -280,6 +280,30 @@ looking at):
   on a matching `If-None-Match`.
 - Schema 4: `asset.thumbhash/thumb_w/thumb_h/preview_w/preview_h/thumb_rev/thumb_error`.
 
+**Built in M1c, the plugin's side (`dirty.rs`, `scan.rs`, `work.rs`)**:
+
+- **Route** `POST internal/changed` (root only, like `internal/sync`), body `Changed`: per
+  library key the folders that changed, relative to the root (`""` or none = the whole
+  library). Unknown keys and folders with `..` are ignored; the answer is 202 at once.
+- **Dirty folders** (`dirty` table, schema 5): each request is recorded before any walk, so an
+  idle exit or a crash loses nothing. Recording a folder drops the rows below it; a batch
+  walks only the due folders no other due folder covers, one batch per library at a time.
+  Every recording takes a new `seq`, and a row is cleared after its walk only when its `seq`
+  is unchanged: a change reported during the walk gets a walk of its own. A library never
+  walked completely under its root (new, moved, or a walk that hit unreadable folders) is
+  recorded as `""` at each sync. Migration 5 records `""` once for every library already
+  walked (before it a library was walked only once, so later files were never seen).
+- **Folder walks**: the folder is reached from the root's descriptor one name at a time
+  (`O_NOFOLLOW`, same device, skipped names refused); a folder that is gone, a link, a
+  skipped name or another filesystem is an empty complete walk, so what the index holds below
+  it is removed. The difference is applied only below the folder (range on `rel_path`, no
+  `LIKE`); a new file whose inode, size and time match a row outside the folder whose path no
+  longer opens beneath the root moved in and keeps its id (a hard link stays a new asset).
+  Only a walk of the whole library sets `scanned_root`.
+- **Files still being written**: a media file modified less than 2 s before the walk is
+  neither added nor removed; its folder is recorded again with `not_before` 3 s later, and the
+  coordinator's timer covers it like a job retry.
+
 Target throughput to verify in M1 on the DS920+ (estimate, not measured): JPEG 12 MP with
 DCT-scaled decode ~25–40 photos/s over 4 cores; HEIC via ffmpeg ~5–10/s; first pass of 53k
 photos well under an hour without faces when `@eaDir` thumbnails exist.

@@ -1,6 +1,8 @@
 //! The indexing engine: one coordinator thread owns the writing connection to the index;
-//! a pool of low-priority worker threads (half the cores, at least one) walks libraries and
-//! runs the jobs (`meta`, `hash`, `thumb`) on files opened beneath their library's root.
+//! a pool of low-priority worker threads (half the cores, at least one) walks the folders
+//! recorded as changed ([`crate::dirty`]: what rynasd reports, a library never walked
+//! completely) and runs the jobs (`meta`, `hash`, `thumb`) on files opened beneath their
+//! library's root.
 //! Nothing runs on the async runtime and nothing polls: the coordinator sleeps on its
 //! channel, with a timer only while a failed job waits for its retry.
 //!
@@ -19,10 +21,12 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use rynas_api_types::photos::internal::Changed;
+
 use crate::meta::Meta;
 use crate::scan::{self, Walk};
 use crate::server::Activity;
-use crate::{child, fsafe, stacks, sync, thumb};
+use crate::{child, dirty, fsafe, stacks, sync, thumb};
 
 /// Attempts before a job is left failed.
 const MAX_ATTEMPTS: i64 = 3;
@@ -42,11 +46,20 @@ impl Handle {
     pub fn sync(&self) {
         let _ = self.tx.send(Msg::Sync);
     }
+
+    /// Records the changed folders rynasd reports and walks them (in the background).
+    pub fn changed(&self, changes: Changed) {
+        let _ = self.tx.send(Msg::Changed(changes));
+    }
 }
+
+/// The walks of one batch of folders of a library: each folder with its walk.
+type Walks = Vec<(String, std::io::Result<Result<Walk, scan::Stopped>>)>;
 
 enum Msg {
     Sync,
-    Scanned { library: i64, root: String, walk: std::io::Result<Result<Walk, scan::Stopped>> },
+    Changed(Changed),
+    Scanned { library: i64, root: String, picked: Vec<(String, i64)>, walks: Walks },
     Done { job: i64, asset: i64, kind: Kind, size: i64, mtime: i64, out: Result<Out, String> },
     Swept { removed: usize },
 }
@@ -184,7 +197,6 @@ pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, acti
         activity,
         busy: false,
         scanning: HashMap::new(),
-        rescan: HashSet::new(),
         in_flight: 0,
         meta_in_flight: 0,
         thumb_in_flight: 0,
@@ -215,10 +227,8 @@ struct Coordinator {
     tx: Sender<Msg>,
     activity: Arc<Activity>,
     busy: bool,
-    /// Libraries being walked (with the root walked), and those to walk again when that ends
-    /// because their root changed meanwhile.
+    /// Libraries being walked (one batch of folders at a time), with the root walked.
     scanning: HashMap<i64, String>,
-    rescan: HashSet<i64>,
     in_flight: usize,
     meta_in_flight: usize,
     /// Thumb jobs running, at most `thumb_slots` (big images allocate a lot).
@@ -274,7 +284,8 @@ impl Coordinator {
                     self.sync()
                 }
                 Msg::Sync => Ok(()),
-                Msg::Scanned { library, root, walk } => self.scanned(library, &root, walk),
+                Msg::Changed(ch) => self.changed(ch),
+                Msg::Scanned { library, root, picked, walks } => self.scanned(library, &root, &picked, walks),
                 Msg::Done { job, asset, kind, size, mtime, out } => {
                     self.in_flight -= 1;
                     match kind {
@@ -318,69 +329,116 @@ impl Coordinator {
             Ok(None) => tracing::info!("no libraries file: the libraries stay as they are"),
             Err(e) => tracing::warn!("libraries: {e}"),
         }
-        for (id, root) in sync::to_scan(&self.c)? {
-            self.scan(id, root);
+        // never walked completely under its current root: the whole library
+        for (id, _) in sync::to_scan(&self.c)? {
+            dirty::add(&self.c, id, "", 0).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
-    fn scan(&mut self, library: i64, root: String) {
-        if let Some(walking) = self.scanning.get(&library) {
-            if *walking != root {
-                self.rescan.insert(library);
+    /// Records the folders rynasd reports changed; [`Coordinator::fill`] walks them.
+    fn changed(&mut self, ch: Changed) -> Result<(), String> {
+        for lc in ch.changes {
+            let id: Option<i64> =
+                self.c.query_row("SELECT id FROM library WHERE key = ?1", params![lc.library], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+            let Some(id) = id else {
+                tracing::debug!("changes of an unknown library {}: ignored", lc.library);
+                continue;
+            };
+            let dirs = if lc.dirs.is_empty() { vec![String::new()] } else { lc.dirs };
+            for d in dirs {
+                match scan::normalize(&d) {
+                    Some(n) => dirty::add(&self.c, id, &n, 0).map_err(|e| e.to_string())?,
+                    None => tracing::debug!("library {}: folder {d:?} ignored", lc.library),
+                }
             }
-            return;
         }
-        if let Err(e) = self.c.execute("UPDATE library SET state = 'indexing' WHERE id = ?1", params![library]) {
-            tracing::warn!("library {library}: {e}");
-        }
-        self.scanning.insert(library, root.clone());
-        let tx = self.tx.clone();
-        let stop = self.stop.clone();
-        self.pool.run(move || {
-            let walk = scan::walk_root(&root, &stop);
-            let _ = tx.send(Msg::Scanned { library, root, walk });
-        });
+        Ok(())
     }
 
-    fn scanned(&mut self, library: i64, root: &str, walk: std::io::Result<Result<Walk, scan::Stopped>>) -> Result<(), String> {
-        self.scanning.remove(&library);
-        match walk {
-            Ok(Ok(w)) => match scan::apply(&mut self.c, library, root, &w)? {
-                Some(a) => {
-                    if a.changed > 0 || a.removed > 0 {
-                        self.sweep_due = true;
+    /// Starts a walk of the due folders of every library not being walked.
+    fn walk_dirty(&mut self) -> Result<(), String> {
+        let scanning = &self.scanning;
+        let batches = dirty::due(&self.c, now(), &|id| scanning.contains_key(&id)).map_err(|e| e.to_string())?;
+        for b in batches {
+            if let Err(e) = self.c.execute("UPDATE library SET state = 'indexing' WHERE id = ?1", params![b.library]) {
+                tracing::warn!("library {}: {e}", b.library);
+            }
+            self.scanning.insert(b.library, b.root.clone());
+            let tx = self.tx.clone();
+            let stop = self.stop.clone();
+            let dirty::Batch { library, root, picked, walk } = b;
+            self.pool.run(move || {
+                let mut walks: Walks = Vec::new();
+                for prefix in walk {
+                    let w = scan::walk_root(&root, &prefix, now() - scan::YOUNG_S + 1, &stop);
+                    let end = !matches!(w, Ok(Ok(_)));
+                    walks.push((prefix, w));
+                    if end {
+                        break;
                     }
-                    tracing::info!(
-                        "library {library}: {} files, {} new, {} changed, {} renamed, {} removed{}",
-                        w.files.len(),
-                        a.added,
-                        a.changed,
-                        a.renamed,
-                        a.removed,
-                        if w.failed.is_empty() { String::new() } else { format!(", {} folders not readable", w.failed.len()) }
-                    );
                 }
-                None => tracing::info!("library {library}: changed during the walk, walked again"),
-            },
-            Ok(Err(scan::Stopped)) => {}
-            Err(e) => {
-                tracing::warn!("library {library}: {root}: {e}");
-                self.c
-                    .execute("UPDATE library SET state = 'missing' WHERE id = ?1 AND root = ?2", params![library, root])
-                    .map_err(|e| e.to_string())?;
+                let _ = tx.send(Msg::Scanned { library, root, picked, walks });
+            });
+        }
+        Ok(())
+    }
+
+    fn scanned(&mut self, library: i64, root: &str, picked: &[(String, i64)], walks: Walks) -> Result<(), String> {
+        self.scanning.remove(&library);
+        let root_fd = fsafe::open_root(Path::new(root)).ok();
+        let gone = |rel: &str| root_fd.as_ref().is_some_and(|fd| scan::gone(fd.as_fd(), rel));
+        // everything walked and applied: the rows can go
+        let mut complete = true;
+        let mut young = Vec::new();
+        for (prefix, walk) in walks {
+            let shown = if prefix.is_empty() { String::new() } else { format!(" {prefix}:") };
+            match walk {
+                Ok(Ok(w)) => match scan::apply(&mut self.c, library, root, &prefix, &w, &gone)? {
+                    Some(a) => {
+                        if a.changed > 0 || a.removed > 0 {
+                            self.sweep_due = true;
+                        }
+                        let what = format!(
+                            "library {library}:{shown} {} files, {} new, {} changed, {} renamed, {} removed{}",
+                            w.files.len(),
+                            a.added,
+                            a.changed,
+                            a.renamed,
+                            a.removed,
+                            if w.failed.is_empty() { String::new() } else { format!(", {} folders not readable", w.failed.len()) }
+                        );
+                        if prefix.is_empty() || a != scan::Applied::default() || !w.failed.is_empty() {
+                            tracing::info!("{what}");
+                        } else {
+                            tracing::debug!("{what}");
+                        }
+                        young.extend(w.young.iter().map(|r| scan::parent(r).to_string()));
+                    }
+                    None => {
+                        tracing::info!("library {library}: changed during the walk, walked again");
+                        complete = false;
+                    }
+                },
+                Ok(Err(scan::Stopped)) => complete = false,
+                Err(e) => {
+                    tracing::warn!("library {library}: {root}: {e}");
+                    self.c
+                        .execute("UPDATE library SET state = 'missing' WHERE id = ?1 AND root = ?2", params![library, root])
+                        .map_err(|e| e.to_string())?;
+                    complete = false;
+                }
             }
         }
-        // its root changed during the walk: walk the new one
-        if self.rescan.remove(&library) {
-            let now: Option<Option<String>> = self
-                .c
-                .query_row("SELECT root FROM library WHERE id = ?1", params![library], |r| r.get(0))
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(r) = now.flatten() {
-                self.scan(library, r);
-            }
+        // a walk that did not reach every folder (a stop, an unreadable root) left rows for later
+        if complete {
+            dirty::done(&self.c, library, picked).map_err(|e| e.to_string())?;
+        }
+        // files still being written: their folders again a little later
+        young.sort();
+        young.dedup();
+        for dir in young {
+            dirty::add(&self.c, library, &dir, now() + scan::YOUNG_S + 1).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -388,6 +446,7 @@ impl Coordinator {
     /// Hands due jobs to the pool, the metadata first, up to twice the pool size in flight;
     /// thumbnails at most `thumb_slots` at once.
     fn fill(&mut self) -> Result<(), String> {
+        self.walk_dirty()?;
         let cap = self.pool.size * 2;
         for kind in [Kind::Meta, Kind::Hash, Kind::Thumb] {
             if self.in_flight >= cap {
@@ -670,6 +729,11 @@ impl Coordinator {
                     |r| r.get(0),
                 )
                 .unwrap_or(None);
+            // folders waiting for files still being written
+            let next = match (next, dirty::next_due(&self.c).unwrap_or(None)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             match next {
                 Some(t) => {
                     retry = Some(Duration::from_secs((t - now()).clamp(1, 3600) as u64));
@@ -746,7 +810,7 @@ pub fn hash(mut f: std::fs::File) -> std::io::Result<[u8; 32]> {
 mod tests {
     use super::*;
     use rynas_api_types::photos::LibraryKind;
-    use rynas_api_types::photos::internal::{LibrariesFile, LibrarySpec};
+    use rynas_api_types::photos::internal::{LibrariesFile, LibraryChanges, LibrarySpec};
 
     #[test]
     fn hashes_like_blake3() {
@@ -827,6 +891,33 @@ mod tests {
         wait_for(&c, "SELECT COUNT(*) FROM asset WHERE rel_path = 'new.png' AND hash_b3 IS NOT NULL", 1);
         wait_for(&c, "SELECT COUNT(*) FROM asset", 3);
         wait_for(&c, "SELECT COUNT(*) FROM asset WHERE rel_path LIKE '%.HEIC' AND kind = 'photo' AND stack_id IS NULL", 1);
+
+        // changes rynasd reports: only the folders named are walked
+        wait_for(&c, "SELECT COUNT(*) FROM dirty", 0);
+        std::fs::create_dir_all(lib2.join("trip")).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        for n in ["trip/a.jpg", "trip/b.jpg"] {
+            let p = lib2.join(n);
+            std::fs::write(&p, b"jpg").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        }
+        // at the root, which is not walked: stays in the index
+        std::fs::remove_file(lib2.join("new.png")).unwrap();
+        let trip = || Changed {
+            changes: vec![
+                LibraryChanges { library: "personal:alice".into(), dirs: vec!["/trip/".into()] },
+                LibraryChanges { library: "personal:nobody".into(), dirs: vec![] },
+            ],
+        };
+        h.changed(trip());
+        wait_for(&c, "SELECT COUNT(*) FROM asset WHERE rel_path LIKE 'trip/%'", 2);
+        wait_for(&c, "SELECT COUNT(*) FROM dirty", 0);
+        wait_for(&c, "SELECT COUNT(*) FROM asset WHERE rel_path = 'new.png'", 1);
+        // a file still being written is indexed by a later walk of its folder
+        std::fs::write(lib2.join("trip/c.jpg"), b"jpg").unwrap();
+        h.changed(trip());
+        wait_for(&c, "SELECT COUNT(*) FROM asset WHERE rel_path = 'trip/c.jpg'", 1);
+        wait_for(&c, "SELECT COUNT(*) FROM dirty", 0);
     }
 
     #[test]
