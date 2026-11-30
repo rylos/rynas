@@ -18,6 +18,15 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
 | M8 | Migration from the previous NAS photo app (albums, people names, favorites), similar duplicates, memories ("on this day"), locked folder | home library moved with its albums and names |
 | M9 | Optional heavy features: desktop helper (`ort` + CUDA), OCR, multilingual semantic search, partner sharing filtered by person/date | helper indexes 53 k in < 1 h; search "beach at sunset" in Italian works |
 
+## Status
+
+- **M0 done** 2026-11-30 (0.9.28, tried on the DS920+): package 494 KB, `apt install` creates
+  the user and starts only the socket (service inactive); first request through socket
+  activation 130 ms, then 31 ms; RSS 5.2 MB (PSS 2.4 MB, anonymous 0.6 MB); leaves after
+  120 s idle and starts again on the next request; `systemd-analyze security` 0.7 SAFE;
+  only root and rynas-web reach the socket; `apt remove` leaves rynasd and rynas-web running
+  without a restart, the index stays until purge.
+
 ## Benchmarks to run before committing to a model (start of M5)
 
 1. Load YOLOv5n-face, YOLOv5s-face, EdgeFace-S, AdaFace R18 in tract 0.23 (`tract … dump`).
