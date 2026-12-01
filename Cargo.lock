@@ -4119,6 +4119,7 @@ dependencies = [
  "rynas-api-types",
  "serde",
  "serde_json",
+ "thumbhash",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

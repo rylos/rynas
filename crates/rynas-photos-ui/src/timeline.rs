@@ -395,9 +395,12 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>)
             let src = (!mo.tv[idx].is_empty()).then(|| api::thumb(id, &mo.tv[idx]));
             let video = mo.f[idx] & flag::VIDEO != 0;
             let (dur, stack) = (mo.dur[idx], mo.sk[idx]);
+            // the blurred colours at once, the thumbnail over them when it comes
+            let blur = crate::placeholder::url(id, &mo.th[idx]).map(|u| format!("url({u})"));
             view! {
                 <a
                     class="ph-tile"
+                    style:background-image=blur
                     href=format!("/photos/asset/{id}")
                     on:click=move |ev: leptos::ev::MouseEvent| {
                         if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {

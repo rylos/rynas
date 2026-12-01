@@ -6,6 +6,7 @@
 pub mod api;
 pub mod i18n;
 pub mod layout;
+pub mod placeholder;
 mod timeline;
 pub mod viewer;
 
