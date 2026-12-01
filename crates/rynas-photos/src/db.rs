@@ -127,6 +127,11 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX asset_inode ON asset (library_id, dev, ino);
     INSERT INTO dirty (library_id, rel_dir, seq) SELECT id, '', 1 FROM library WHERE scanned_root IS NOT NULL;",
+    // 6: MP4 / QuickTime boxes read by hand when the metadata library refuses a brand
+    // (crate::mp4): read again the videos that got no duration or size
+    "INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset WHERE kind = 'video' AND (duration_ms IS NULL OR width IS NULL)
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.

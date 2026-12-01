@@ -1,7 +1,19 @@
-//! The timeline: every month laid out from the start with its estimated height (days' counts
-//! and aspect ratio sums from `GET timeline`), a month's photos fetched and drawn only while it
-//! is near the screen (2 screens around), so the page holds a few hundred images at most
-//! whatever the library's size. Each day is a justified grid ([`crate::layout`]).
+//! The timeline (`docs/research/photos-timeline.md`):
+//!
+//! - every month has a height from the start (its days' counts and aspect ratio sums, then its
+//!   real layout once loaded), so the whole library has its length at once and the scrollbar
+//!   means time;
+//! - only what is near the screen exists: months are fetched within 2 screens of it and only
+//!   the rows within a screen of it are in the page (absolutely placed), whatever the
+//!   library's or a day's size;
+//! - a month above the screen that changes height (estimate → real layout) moves the scroll
+//!   position by the same amount: what is on screen does not jump;
+//! - the scrubber on the right: years and months placed by their position, drag or click to
+//!   go there, and while scrolling a label with the date on screen, in real time.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use leptos::prelude::*;
 use rynas_api_types::photos::{Bucket, Month, Space, Timeline as TimelineData, flag};
@@ -9,55 +21,76 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::api::{self, Fail};
-use crate::i18n::{month_label, t};
-use crate::layout::{Geometry, estimate_day, justify, rows_height};
+use crate::i18n::{lang, month_label, t};
+use crate::layout::{Geometry, estimate_day, justify};
 
 /// Height of a month's title line.
-const MONTH_HEADER: f64 = 56.0;
+pub const MONTH_HEADER: f64 = 56.0;
+/// Width kept free on the right for the scrubber.
+const SCRUBBER: f64 = 56.0;
 
-#[component]
-pub fn Timeline(space: RwSignal<Space>) -> impl IntoView {
-    let data = LocalResource::new(move || {
-        let s = space.get();
-        async move { api::get::<TimelineData>(&format!("/timeline?space={}", space_param(s))).await }
-    });
-    let width = RwSignal::new(0.0f64);
-    let host = NodeRef::<leptos::html::Div>::new();
-    // the grid's width: measured now and on every resize
-    Effect::new(move || {
-        let Some(el) = host.get() else { return };
-        width.set(f64::from(el.client_width()));
-        let cb = Closure::<dyn Fn(js_sys::Array)>::new(move |entries: js_sys::Array| {
-            if let Some(e) = entries.get(0).dyn_ref::<web_sys::ResizeObserverEntry>() {
-                width.set(e.content_rect().width());
-            }
-        });
-        if let Ok(ro) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
-            ro.observe(&el);
-            on_cleanup(move || ro.disconnect());
+/// One thing placed in a month: a day's title or a photo.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Day { y: f64, t: i64 },
+    Tile { idx: usize, x: f64, y: f64, w: f64, h: f64 },
+}
+
+impl Item {
+    fn top(&self) -> f64 {
+        match self {
+            Item::Day { y, .. } | Item::Tile { y, .. } => *y,
         }
-        cb.forget();
-    });
-    view! {
-        <div class="ph-timeline" node_ref=host>
-            {move || match data.get() {
-                None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
-                Some(Err(Fail::Missing)) => view! { <p class="ph-note">{t("missing")}</p> }.into_any(),
-                Some(Err(_)) => view! {
-                    <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
-                }.into_any(),
-                Some(Ok(tl)) if tl.buckets.is_empty() => view! { <p class="ph-note">{t("empty")}</p> }.into_any(),
-                Some(Ok(tl)) => {
-                    let s = space.get_untracked();
-                    tl.buckets
-                        .into_iter()
-                        .map(|b| view! { <MonthSection bucket=b space=s width=width /> })
-                        .collect_view()
-                        .into_any()
-                }
-            }}
-        </div>
     }
+}
+
+/// A loaded month laid out: its height and its items, top to bottom.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonthLayout {
+    pub height: f64,
+    pub items: Vec<Item>,
+}
+
+/// Lays out a loaded month: the title, then for each day its title and its justified rows.
+pub fn layout_month(mo: &Month, g: &Geometry) -> MonthLayout {
+    let mut items = Vec::with_capacity(mo.id.len() + 32);
+    let mut y = MONTH_HEADER;
+    let mut i = 0;
+    while i < mo.id.len() {
+        let day = mo.t[i].div_euclid(86_400);
+        let mut j = i;
+        while j < mo.id.len() && mo.t[j].div_euclid(86_400) == day {
+            j += 1;
+        }
+        items.push(Item::Day { y, t: mo.t[i] });
+        y += g.day_header;
+        let ratios: Vec<f64> = mo.r[i..j].iter().map(|r| f64::from(*r) / 1000.0).collect();
+        let rows = justify(&ratios, g);
+        for (n, row) in rows.iter().enumerate() {
+            let mut x = 0.0f64;
+            for (k, r) in ratios.iter().enumerate().take(row.end).skip(row.start) {
+                let (left, right) = (x.round(), (x + r * row.height).round());
+                items.push(Item::Tile { idx: i + k, x: left, y, w: (right - left).max(1.0), h: row.height.round() });
+                x += r * row.height + g.gap;
+            }
+            y += row.height;
+            if n + 1 < rows.len() {
+                y += g.gap;
+            }
+        }
+        i = j;
+    }
+    MonthLayout { height: y, items }
+}
+
+/// Estimated height of a month at the grid's measures.
+pub fn estimate_month(b: &Bucket, g: &Geometry) -> f64 {
+    MONTH_HEADER + b.days.iter().map(|d| estimate_day(d[1], d[2], g)).sum::<f64>()
+}
+
+/// Index of the entry of `offsets` (ascending starts) that contains `y`.
+pub fn find(offsets: &[f64], y: f64) -> usize {
+    offsets.partition_point(|o| *o <= y).saturating_sub(1)
 }
 
 fn space_param(s: Space) -> &'static str {
@@ -68,115 +101,367 @@ fn space_param(s: Space) -> &'static str {
     }
 }
 
-/// Estimated height of a month at `width`.
-fn estimate_month(b: &Bucket, g: &Geometry) -> f64 {
-    MONTH_HEADER + b.days.iter().map(|d| estimate_day(d[1], d[2], g)).sum::<f64>()
+#[component]
+pub fn Timeline(space: RwSignal<Space>) -> impl IntoView {
+    let data = LocalResource::new(move || {
+        let s = space.get();
+        async move { api::get::<TimelineData>(&format!("/timeline?space={}", space_param(s))).await }
+    });
+    view! {
+        {move || match data.get() {
+            None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
+            Some(Err(Fail::Missing)) => view! { <p class="ph-note">{t("missing")}</p> }.into_any(),
+            Some(Err(_)) => view! {
+                <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
+            }.into_any(),
+            Some(Ok(tl)) if tl.buckets.is_empty() => view! { <p class="ph-note">{t("empty")}</p> }.into_any(),
+            Some(Ok(tl)) => view! { <Grid buckets=tl.buckets space=space.get_untracked() /> }.into_any(),
+        }}
+    }
+}
+
+/// Runs `f` on the next frame, once however often it is asked before then.
+fn throttled(pending: Rc<Cell<bool>>, f: impl FnOnce() + 'static) {
+    if pending.replace(true) {
+        return;
+    }
+    request_animation_frame(move || {
+        pending.set(false);
+        f();
+    });
 }
 
 #[component]
-fn MonthSection(bucket: Bucket, space: Space, width: RwSignal<f64>) -> impl IntoView {
-    let el = NodeRef::<leptos::html::Section>::new();
-    let near = RwSignal::new(false);
-    let month: RwSignal<Option<Month>> = RwSignal::new(None);
-    let (m, v) = (bucket.m.clone(), bucket.v.clone());
-    // near the screen (two screens around it): fetch once, draw; far: only its height
+fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
+    let buckets = Arc::new(buckets);
+    let n = buckets.len();
+    let scroller = NodeRef::<leptos::html::Div>::new();
+    let width = RwSignal::new(0.0f64);
+    let vh = RwSignal::new(800.0f64);
+    let top = RwSignal::new(0.0f64);
+    // the last scroll: the date label shows while it is recent
+    let scrolling = RwSignal::new(false);
+    let generation = StoredValue::new(0u32);
+    let months: Vec<RwSignal<Option<Arc<Month>>>> = (0..n).map(|_| RwSignal::new(None)).collect();
+    let requested: Rc<Vec<Cell<bool>>> = Rc::new((0..n).map(|_| Cell::new(false)).collect());
+    let geometry = Memo::new(move |_| Geometry::for_width((width.get() - SCRUBBER).max(100.0)));
+    let layouts: Vec<Memo<Option<Arc<MonthLayout>>>> = months
+        .iter()
+        .map(|m| {
+            let m = *m;
+            Memo::new(move |_| m.with(|mo| mo.as_ref().map(|mo| Arc::new(layout_month(mo, &geometry.get())))))
+        })
+        .collect();
+    let layouts = Arc::new(layouts);
+    let (b2, l2) = (buckets.clone(), layouts.clone());
+    let heights = Memo::new(move |_| {
+        let g = geometry.get();
+        (0..n).map(|i| l2[i].get().map(|l| l.height).unwrap_or_else(|| estimate_month(&b2[i], &g)).round()).collect::<Vec<f64>>()
+    });
+    let offsets = Memo::new(move |_| {
+        let mut acc = 0.0;
+        heights.with(|h| {
+            h.iter()
+                .map(|x| {
+                    let o = acc;
+                    acc += x;
+                    o
+                })
+                .collect::<Vec<f64>>()
+        })
+    });
+    let total = Memo::new(move |_| heights.with(|h| h.iter().sum::<f64>()));
+
+    // size of the scrolling area, now and on every resize
     Effect::new(move || {
-        let Some(node) = el.get() else { return };
+        let Some(el) = scroller.get() else { return };
+        width.set(f64::from(el.client_width()));
+        vh.set(f64::from(el.client_height()));
         let cb = Closure::<dyn Fn(js_sys::Array)>::new(move |entries: js_sys::Array| {
-            if let Some(e) = entries.get(0).dyn_ref::<web_sys::IntersectionObserverEntry>() {
-                near.set(e.is_intersecting());
+            if let Some(e) = entries.get(0).dyn_ref::<web_sys::ResizeObserverEntry>() {
+                let r = e.content_rect();
+                width.set(r.width());
+                vh.set(r.height());
             }
         });
-        let opts = web_sys::IntersectionObserverInit::new();
-        opts.set_root_margin("200% 0px");
-        if let Ok(io) = web_sys::IntersectionObserver::new_with_options(cb.as_ref().unchecked_ref(), &opts) {
-            io.observe(&node);
-            on_cleanup(move || io.disconnect());
+        if let Ok(ro) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
+            ro.observe(&el);
+            on_cleanup(move || ro.disconnect());
         }
         cb.forget();
     });
-    let (m2, v2) = (m.clone(), v.clone());
+
+    // a month above the screen changed height: the scroll position follows it
+    let previous: StoredValue<Vec<f64>> = StoredValue::new(Vec::new());
     Effect::new(move || {
-        if near.get() && month.with_untracked(Option::is_none) {
-            let path = format!("/timeline/{m2}?space={}&v={v2}", space_param(space));
-            leptos::task::spawn_local(async move {
-                if let Ok(mo) = api::get::<Month>(&path).await {
-                    month.set(Some(mo));
-                }
-            });
+        let now = offsets.get();
+        let hs = heights.get_untracked();
+        let before = previous.get_value();
+        previous.set_value(now.clone());
+        let Some(el) = scroller.get_untracked() else { return };
+        if before.len() != now.len() || before == now {
+            return;
+        }
+        let st = f64::from(el.scroll_top());
+        let a = find(&before, st);
+        let target = now[a] + (st - before[a]).min(hs[a]);
+        if (target - st).abs() > 0.5 {
+            el.set_scroll_top(target.round() as i32);
+            top.set(target);
         }
     });
-    let b2 = bucket.clone();
-    let estimate = move || estimate_month(&b2, &Geometry::for_width(width.get()));
-    let label = month_label(&m);
-    let count = bucket.n;
-    view! {
-        <section class="ph-month" node_ref=el style:min-height=move || if near.get() && month.with(Option::is_some) { String::new() } else { format!("{}px", estimate().round()) }>
-            <h2 class="ph-month-title">{label}<span class="ph-count">{count}" "{t("items")}</span></h2>
-            {move || {
-                if !near.get() {
-                    return ().into_any();
+
+    // months within two screens are fetched (once)
+    let (b3, req) = (buckets.clone(), requested.clone());
+    let months2 = months.clone();
+    Effect::new(move || {
+        let (st, h) = (top.get(), vh.get());
+        offsets.with(|offs| {
+            heights.with(|hs| {
+                for i in 0..n {
+                    let (o, mh) = (offs[i], hs[i]);
+                    if o + mh < st - 2.0 * h || o > st + 3.0 * h || req[i].replace(true) {
+                        continue;
+                    }
+                    let path = format!("/timeline/{}?space={}&v={}", b3[i].m, space_param(space), b3[i].v);
+                    let (slot, req) = (months2[i], req.clone());
+                    leptos::task::spawn_local(async move {
+                        match api::get::<Month>(&path).await {
+                            Ok(mo) => slot.set(Some(Arc::new(mo))),
+                            // asked again when it comes near once more
+                            Err(_) => req[i].set(false),
+                        }
+                    });
                 }
-                month.with(|mo| match mo {
-                    None => ().into_any(),
-                    Some(mo) => days_view(mo, &Geometry::for_width(width.get())).into_any(),
-                })
-            }}
-        </section>
-    }
-}
-
-/// The days of a loaded month, each a justified grid.
-fn days_view(mo: &Month, g: &Geometry) -> impl IntoView + use<> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < mo.id.len() {
-        let day = mo.t[i].div_euclid(86_400);
-        let mut j = i;
-        while j < mo.id.len() && mo.t[j].div_euclid(86_400) == day {
-            j += 1;
-        }
-        let ratios: Vec<f64> = mo.r[i..j].iter().map(|r| f64::from(*r) / 1000.0).collect();
-        let rows = justify(&ratios, g);
-        let height = rows_height(&rows, g);
-        let label = day_label(mo.t[i]);
-        let tiles = rows
-            .into_iter()
-            .map(|row| {
-                let cells = (row.start..row.end)
-                    .map(|k| {
-                        let idx = i + k;
-                        let w = (ratios[k] * row.height).floor();
-                        tile(mo, idx, w, row.height)
-                    })
-                    .collect_view();
-                view! { <div class="ph-row" style:height=format!("{}px", row.height.round())>{cells}</div> }
             })
-            .collect_view();
-        out.push(view! {
-            <div class="ph-day">
-                <h3 class="ph-day-title">{label}</h3>
-                <div class="ph-grid" style:height=format!("{}px", height.round())>{tiles}</div>
-            </div>
         });
-        i = j;
+    });
+
+    // the months near the screen
+    let visible = Memo::new(move |_| {
+        let (st, h) = (top.get(), vh.get());
+        offsets.with(|offs| heights.with(|hs| (0..n).filter(|&i| offs[i] + hs[i] >= st - h && offs[i] <= st + 2.0 * h).collect::<Vec<usize>>()))
+    });
+
+    let pending = Rc::new(Cell::new(false));
+    let on_scroll = move |_| {
+        let pending = pending.clone();
+        throttled(pending, move || {
+            if let Some(el) = scroller.get_untracked() {
+                top.set(f64::from(el.scroll_top()));
+            }
+        });
+        scrolling.set(true);
+        generation.update_value(|g| *g = g.wrapping_add(1));
+        let mine = generation.get_value();
+        set_timeout(
+            move || {
+                if generation.get_value() == mine {
+                    scrolling.set(false)
+                }
+            },
+            std::time::Duration::from_millis(1200),
+        );
+    };
+
+    // the date at the top of the screen, for the scrubber's label
+    let (b4, l4) = (buckets.clone(), layouts.clone());
+    let current = Memo::new(move |_| {
+        let st = top.get() + 8.0;
+        let i = offsets.with(|o| find(o, st));
+        let off = offsets.with(|o| o[i]);
+        match l4[i].get() {
+            Some(l) => {
+                let y = (st - off).max(MONTH_HEADER);
+                let day = l.items.iter().take_while(|it| it.top() <= y).filter_map(|it| if let Item::Day { t, .. } = it { Some(*t) } else { None }).last();
+                day.map(|t| date_label(t, false)).unwrap_or_else(|| month_label(&b4[i].m))
+            }
+            None => month_label(&b4[i].m),
+        }
+    });
+
+    let (b5, l5, m5) = (buckets.clone(), layouts.clone(), months.clone());
+    view! {
+        <div class="ph-tl">
+        <div class="ph-scroll" node_ref=scroller on:scroll=on_scroll>
+            <div class="ph-canvas" style:height=move || format!("{}px", total.get())>
+                <For
+                    each=move || visible.get()
+                    key=|i| *i
+                    children=move |i| {
+                        let (b, layout, month) = (b5[i].clone(), l5[i], m5[i]);
+                        let label = month_label(&b.m);
+                        let count = b.n;
+                        // the items within a screen of the screen
+                        let items = Memo::new(move |_| {
+                            let (st, h) = (top.get(), vh.get());
+                            let off = offsets.with(|o| o[i]);
+                            let (lo, hi) = (st - off - h, st - off + 2.0 * h);
+                            layout
+                                .get()
+                                .map(|l| {
+                                    let start = l.items.partition_point(|it| it.top() < lo - 400.0);
+                                    l.items[start..].iter().take_while(|it| it.top() <= hi).cloned().collect::<Vec<Item>>()
+                                })
+                                .unwrap_or_default()
+                        });
+                        view! {
+                            <section
+                                class="ph-month"
+                                style:top=move || format!("{}px", offsets.with(|o| o[i]))
+                                style:height=move || format!("{}px", heights.with(|h| h[i]))
+                            >
+                                <h2 class="ph-month-title">{label}<span class="ph-count">{count}" "{t("items")}</span></h2>
+                                <For each=move || items.get() key=item_key children=move |it| item_view(it, month) />
+                            </section>
+                        }
+                    }
+                />
+            </div>
+        </div>
+        // outside the scrolling area: it stays put while the photos move
+        <Scrubber buckets=buckets offsets=offsets total=total top=top vh=vh scroller=scroller scrolling=scrolling current=current />
+        </div>
     }
-    out.collect_view()
 }
 
-fn tile(mo: &Month, i: usize, w: f64, h: f64) -> impl IntoView + use<> {
-    let id = mo.id[i];
-    let f = mo.f[i];
-    let src = (!mo.tv[i].is_empty()).then(|| api::thumb(id, &mo.tv[i]));
-    let video = f & flag::VIDEO != 0;
-    let dur = mo.dur[i];
-    let stack = mo.sk[i];
+/// A key that changes when an item moves (the grid's width changed).
+fn item_key(it: &Item) -> (i64, i64, i64) {
+    match it {
+        Item::Day { y, t } => (-1, *t, *y as i64),
+        Item::Tile { idx, x, y, w, .. } => (*idx as i64, ((*x as i64) << 20) | *w as i64, *y as i64),
+    }
+}
+
+fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>) -> AnyView {
+    match it {
+        Item::Day { y, t } => view! { <h3 class="ph-day-title" style:top=format!("{y}px")>{date_label(t, true)}</h3> }.into_any(),
+        Item::Tile { idx, x, y, w, h } => {
+            let Some(mo) = month.get_untracked() else { return ().into_any() };
+            let id = mo.id[idx];
+            let src = (!mo.tv[idx].is_empty()).then(|| api::thumb(id, &mo.tv[idx]));
+            let video = mo.f[idx] & flag::VIDEO != 0;
+            let (dur, stack) = (mo.dur[idx], mo.sk[idx]);
+            view! {
+                <a class="ph-tile" href=format!("/photos/asset/{id}") style:transform=format!("translate({x}px,{y}px)") style:width=format!("{w}px") style:height=format!("{h}px")>
+                    {src.map(|s| view! { <img src=s alt="" decoding="async" draggable="false" /> })}
+                    // the duration once known, a play mark until then
+                    {video.then(|| view! { <span class="ph-badge">{if dur > 0 { duration(dur) } else { "▶".to_string() }}</span> })}
+                    {(stack > 1).then(|| view! { <span class="ph-badge ph-stack">{stack}</span> })}
+                </a>
+            }
+            .into_any()
+        }
+    }
+}
+
+#[component]
+fn Scrubber(
+    buckets: Arc<Vec<Bucket>>,
+    offsets: Memo<Vec<f64>>,
+    total: Memo<f64>,
+    top: RwSignal<f64>,
+    vh: RwSignal<f64>,
+    scroller: NodeRef<leptos::html::Div>,
+    scrolling: RwSignal<bool>,
+    current: Memo<String>,
+) -> impl IntoView {
+    let dragging = RwSignal::new(false);
+    let hover: RwSignal<Option<f64>> = RwSignal::new(None);
+    let rail = NodeRef::<leptos::html::Div>::new();
+    // the rail spans the visible height; a position on it is a position in the library
+    let to_scroll = move |y: f64| {
+        let (h, tot) = (vh.get_untracked().max(1.0), total.get_untracked());
+        ((y / h).clamp(0.0, 1.0) * (tot - h).max(0.0)).round()
+    };
+    let go = move |client_y: i32| {
+        let (Some(r), Some(el)) = (rail.get_untracked(), scroller.get_untracked()) else { return };
+        let y = f64::from(client_y) - r.get_bounding_client_rect().top();
+        el.set_scroll_top(to_scroll(y) as i32);
+    };
+    let b2 = buckets.clone();
+    // years (at least 16 px apart) and month dots (8 px), placed by where the months start
+    let marks = Memo::new(move |_| {
+        let (h, tot) = (vh.get(), total.get().max(1.0));
+        let mut out: Vec<(f64, Option<String>)> = Vec::new();
+        let (mut last_year, mut last_label, mut last_dot) = (String::new(), f64::NEG_INFINITY, f64::NEG_INFINITY);
+        offsets.with(|o| {
+            for (i, b) in b2.iter().enumerate() {
+                let y = o[i] / tot * h;
+                let year = b.m.get(..4).unwrap_or("").to_string();
+                if year != last_year && y - last_label >= 16.0 {
+                    out.push((y, Some(year.clone())));
+                    last_label = y;
+                    last_dot = y;
+                } else if y - last_dot >= 8.0 {
+                    out.push((y, None));
+                    last_dot = y;
+                }
+                last_year = year;
+            }
+        });
+        out
+    });
+    let b3 = buckets.clone();
+    let hover_label = move || {
+        hover.get().map(|y| {
+            let pos = to_scroll(y) + 8.0;
+            let i = offsets.with(|o| find(o, pos));
+            month_label(&b3[i].m)
+        })
+    };
+    let thumb_y = move || {
+        let (h, tot) = (vh.get(), total.get());
+        (top.get() / (tot - h).max(1.0)).clamp(0.0, 1.0) * (h - 4.0)
+    };
     view! {
-        <a class="ph-tile" href=format!("/photos/asset/{id}") style:width=format!("{w}px") style:height=format!("{}px", h.round())>
-            {src.map(|s| view! { <img src=s alt="" loading="lazy" decoding="async" draggable="false" /> })}
-            {video.then(|| view! { <span class="ph-badge">{duration(dur)}</span> })}
-            {(stack > 1).then(|| view! { <span class="ph-badge ph-stack">{stack}</span> })}
-        </a>
+        <div
+            class="ph-scrub"
+            class:active=move || scrolling.get() || dragging.get() || hover.get().is_some()
+            node_ref=rail
+            on:pointerdown=move |ev: leptos::ev::PointerEvent| {
+                dragging.set(true);
+                if let Some(r) = rail.get_untracked() {
+                    let _ = r.set_pointer_capture(ev.pointer_id());
+                }
+                go(ev.client_y());
+            }
+            on:pointermove=move |ev: leptos::ev::PointerEvent| {
+                if let Some(r) = rail.get_untracked() {
+                    hover.set(Some(f64::from(ev.client_y()) - r.get_bounding_client_rect().top()));
+                }
+                if dragging.get_untracked() {
+                    go(ev.client_y());
+                }
+            }
+            on:pointerup=move |_| dragging.set(false)
+            on:pointercancel=move |_| dragging.set(false)
+            on:pointerleave=move |_| {
+                if !dragging.get_untracked() {
+                    hover.set(None)
+                }
+            }
+        >
+            {move || {
+                marks
+                    .get()
+                    .into_iter()
+                    .map(|(y, label)| match label {
+                        Some(year) => view! { <span class="ph-scrub-year" style:top=format!("{y}px")>{year}</span> }.into_any(),
+                        None => view! { <span class="ph-scrub-dot" style:top=format!("{y}px")></span> }.into_any(),
+                    })
+                    .collect_view()
+            }}
+            <span class="ph-scrub-thumb" style:top=move || format!("{}px", thumb_y())></span>
+            // while scrolling or dragging: the date on screen, next to the thumb, in real time
+            <span class="ph-scrub-label" class:shown=move || dragging.get() || (scrolling.get() && hover.get().is_none()) style:top=move || format!("{}px", thumb_y())>
+                {move || current.get()}
+            </span>
+            // hovering: the month under the pointer
+            <span class="ph-scrub-label ph-scrub-hover" class:shown=move || hover.get().is_some() && !dragging.get() style:top=move || format!("{}px", hover.get().unwrap_or(0.0))>
+                {hover_label}
+            </span>
+        </div>
     }
 }
 
@@ -186,14 +471,23 @@ pub fn duration(ms: u32) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
-/// "Sunday, July 7" in the page's language (`t`: local seconds read as UTC).
-fn day_label(t: i64) -> String {
+/// A day in the page's language: "Sunday, July 7" (`weekday`) or "July 7, 2024" (`t`: local
+/// seconds read as UTC).
+fn date_label(t: i64, weekday: bool) -> String {
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64((t * 1000) as f64));
     let opts = js_sys::Object::new();
-    for (k, v) in [("weekday", "long"), ("day", "numeric"), ("month", "long"), ("timeZone", "UTC")] {
+    let set = |k: &str, v: &str| {
         let _ = js_sys::Reflect::set(&opts, &k.into(), &v.into());
+    };
+    set("day", "numeric");
+    set("month", "long");
+    set("timeZone", "UTC");
+    if weekday {
+        set("weekday", "long")
+    } else {
+        set("year", "numeric")
     }
-    d.to_locale_date_string(&crate::i18n::lang(), &opts).as_string().unwrap_or_default()
+    d.to_locale_date_string(&lang(), &opts).as_string().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -212,5 +506,42 @@ mod tests {
         let g = Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0 };
         let b = Bucket { m: "2024-07".into(), n: 3, v: String::new(), days: vec![[7, 2, 3000], [1, 1, 1500]] };
         assert_eq!(estimate_month(&b, &g), MONTH_HEADER + 240.0 + 240.0);
+    }
+
+    #[test]
+    fn months_lay_out_days_and_rows() {
+        let g = Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0 };
+        // two days: four 3:2 photos (one full row of 4) and one
+        let d = |day: i64| day * 86_400 + 3600;
+        let mo = Month {
+            id: vec![1, 2, 3, 4, 5],
+            t: vec![d(10), d(10), d(10), d(10), d(9)],
+            r: vec![1500; 5],
+            f: vec![0; 5],
+            dur: vec![0; 5],
+            th: vec![String::new(); 5],
+            sk: vec![1; 5],
+            tv: vec![String::new(); 5],
+        };
+        let l = layout_month(&mo, &g);
+        let rh = (1000.0f64 / 6.0).round();
+        assert_eq!(l.items[0], Item::Day { y: MONTH_HEADER, t: d(10) });
+        assert_eq!(l.items[1], Item::Tile { idx: 0, x: 0.0, y: MONTH_HEADER + 40.0, w: 250.0, h: rh });
+        // the last tile of the full row ends at the width
+        if let Item::Tile { x, w, .. } = l.items[4] {
+            assert_eq!(x + w, 1000.0);
+        }
+        assert_eq!(l.items[5], Item::Day { y: MONTH_HEADER + 40.0 + 1000.0 / 6.0, t: d(9) });
+        assert!((l.height - (MONTH_HEADER + 40.0 + 1000.0 / 6.0 + 40.0 + 200.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn finding_offsets() {
+        let o = [0.0, 100.0, 250.0];
+        assert_eq!(find(&o, 0.0), 0);
+        assert_eq!(find(&o, 99.0), 0);
+        assert_eq!(find(&o, 100.0), 1);
+        assert_eq!(find(&o, 1e9), 2);
+        assert_eq!(find(&o, -5.0), 0);
     }
 }

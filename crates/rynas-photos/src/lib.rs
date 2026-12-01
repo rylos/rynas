@@ -12,6 +12,7 @@ pub mod dirty;
 pub mod fsafe;
 pub mod heif;
 pub mod meta;
+pub mod mp4;
 pub mod raw;
 pub mod scan;
 pub mod server;

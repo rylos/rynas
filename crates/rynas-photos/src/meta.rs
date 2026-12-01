@@ -205,7 +205,11 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
     // a HEIF whose metadata the library cannot reach (written after the image data) is read
     // again through its `meta` box (crate::heif)
     let heif = matches!(ext.as_str(), "heic" | "heif" | "hif" | "avif");
+    // an MP4 / QuickTime video: its boxes are read by hand when the library gives no
+    // duration or size (crate::mp4)
+    let iso = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "3gp" | "3g2");
     let spare = if heif { file.try_clone().ok() } else { None };
+    let spare_video = if iso { file.try_clone().ok() } else { None };
     let mut found = false;
     if let Ok(ms) = MediaSource::seekable(file) {
         let mut parser = MediaParser::new();
@@ -231,6 +235,18 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
         && let Ok(iter) = MediaParser::new().parse_exif(ms)
     {
         taken = exif(&nom_exif::Exif::from(iter), &mut m);
+    }
+    if (m.duration_ms.is_none() || m.width.is_none())
+        && let Some(mut f) = spare_video
+        && let Some(i) = crate::mp4::probe(&mut f)
+    {
+        m.duration_ms = m.duration_ms.or(i.duration_ms);
+        if m.width.is_none() || m.height.is_none() {
+            (m.width, m.height) = (i.width, i.height);
+        }
+        if taken.is_none() {
+            taken = i.created.map(|c| (c, None, "track"));
+        }
     }
     let taken = taken
         .or_else(|| name_date(name, mtime, now_s()))
