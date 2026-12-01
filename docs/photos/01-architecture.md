@@ -394,6 +394,8 @@ later search embeddings). Optional, off by default; the NAS always works alone.
 | `GET timeline?space=all\|mine\|shared` | months newest first, each with its version and its days `[day, items, sum of aspect ratios × 1000]` (layout of the whole library before any month loads); ETag, 304 while unchanged |
 | `GET timeline/{YYYY-MM}?space&v` | one month column by column (`id`, `t` local time, `r` ratio, `f` flags, `dur`, `th` thumbhash, `sk` stack size, `tv` rendition version); immutable with `v` |
 | `GET asset/{id}` · `GET asset/{id}/thumb\|preview\|original` | info panel; renditions (`?v=` from the month, immutable); the original beneath the library root with byte ranges, `?download=1` as an attachment, sandboxed |
+| `GET libraries` (M2) | each library the user reads with the share and path as the user sees them (or `~/Photos`), so a client knows which space an upload folder belongs to |
+| motion photos (M2) | embedded videos (MotionPhoto / MicroVideo XMP, offset and length) flagged `LIVE` and given in `asset/{id}` as `motion {offset, length, mime}`, played with a byte range of `original` |
 | `PATCH asset/{id}` | favorite, archive, hide, date/place/description fix |
 | `POST assets/delete` · `POST assets/move` | through rynasd + files worker as the user |
 | `albums*`, `links*` | albums, members, shared links |
