@@ -395,7 +395,8 @@ later search embeddings). Optional, off by default; the NAS always works alone.
 | `GET timeline/{YYYY-MM}?space&v` | one month column by column (`id`, `t` local time, `r` ratio, `f` flags, `dur`, `th` thumbhash, `sk` stack size, `tv` rendition version); immutable with `v` |
 | `GET asset/{id}` · `GET asset/{id}/thumb\|preview\|original` | info panel; renditions (`?v=` from the month, immutable); the original beneath the library root with byte ranges, `?download=1` as an attachment, sandboxed |
 | `GET libraries` (M2) | each library the user reads with the share and path as the user sees them (or `~/Photos`), so a client knows which space an upload folder belongs to |
-| motion photos (M2) | embedded videos (MotionPhoto / MicroVideo XMP, offset and length) flagged `LIVE` and given in `asset/{id}` as `motion {offset, length, mime}`, played with a byte range of `original` |
+| motion photos (M2) | embedded videos (MotionPhoto / MicroVideo XMP, offset and length; files converted by a phone-migration tool carry only a marker inside the file, found by scanning for it) flagged `LIVE`; the offset and length also in the month's columns, so a viewer starts the clip with one byte range of `original`; full details in `asset/{id}` as `motion {offset, length, mime}` |
+| Ultra HDR | previews keep the gain map of an Ultra HDR JPEG (otherwise HDR shows only on the original) |
 | `PATCH asset/{id}` | favorite, archive, hide, date/place/description fix |
 | `POST assets/delete` · `POST assets/move` | through rynasd + files worker as the user |
 | `albums*`, `links*` | albums, members, shared links |
