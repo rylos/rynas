@@ -137,6 +137,11 @@ const MIGRATIONS: &[&str] = &[
     "INSERT INTO job (kind, asset_id)
         SELECT 'meta', id FROM asset WHERE kind = 'video' AND duration_ms IS NULL
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 8: a picture without a size in its metadata takes the one of its header
+    // (crate::meta::read): read again the pictures without one
+    "INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset WHERE kind <> 'video' AND (width IS NULL OR height IS NULL)
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.

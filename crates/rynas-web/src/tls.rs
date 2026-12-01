@@ -11,7 +11,7 @@
 //! - Until a pair is loaded the port is open but handshakes fail, and plain HTTP is not
 //!   redirected.
 //! - [`serve`]: one task per connection, TLS handshake bounded by [`HANDSHAKE_TIMEOUT`], then
-//!   HTTP/1.1 (ALPN `http/1.1`) on the same router as the plain listener, with the peer and
+//!   HTTP/2 or HTTP/1.1 (ALPN `h2`, `http/1.1`; WebSocket clients ask for the latter) on the same router as the plain listener, with the peer and
 //!   local address ([`ConnAddrs`], IPv4-mapped addresses as IPv4) and the [`Https`] marker that
 //!   makes the session cookie `Secure`.
 //! - [`redirect`]: on the plain listener, `307` to `https://<same host>:<port>` once a
@@ -266,14 +266,14 @@ impl CertReloader {
         Ok(Arc::new(ck))
     }
 
-    /// The rustls configuration of the HTTPS listener (TLS 1.2 and 1.3, HTTP/1.1).
+    /// The rustls configuration of the HTTPS listener (TLS 1.2 and 1.3, HTTP/2 and HTTP/1.1).
     pub fn server_config(&self) -> Arc<ServerConfig> {
         let mut c = ServerConfig::builder_with_provider(self.provider.clone())
             .with_safe_default_protocol_versions()
             .expect("the ring provider supports the default versions")
             .with_no_client_auth()
             .with_cert_resolver(self.resolver.clone());
-        c.alpn_protocols = vec![b"http/1.1".to_vec()];
+        c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         // without AES hardware our order (ChaCha20 first) wins over the client's, which
         // prefers AES when it has the hardware itself
         c.ignore_client_order = !aes_in_hardware();
@@ -448,12 +448,27 @@ pub async fn serve(listener: TcpListener, app: Router, config: Arc<ServerConfig>
             let svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
                 req.extensions_mut().insert(ConnectInfo(addrs));
                 req.extensions_mut().insert(Https);
+                // HTTP/2 names the host in `:authority`; the handlers read `Host`
+                if !req.headers().contains_key(header::HOST)
+                    && let Some(v) = req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+                {
+                    req.headers_mut().insert(header::HOST, v);
+                }
                 app.clone().oneshot(req)
             });
-            let conn = hyper::server::conn::http1::Builder::new()
+            let mut builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            builder.http1().timer(TokioTimer::new());
+            // HTTP/2: a page of thumbnails asks for hundreds of small files at once, all on one
+            // connection (HTTP/1.1 gives six at a time); the window grows with the link, so
+            // large uploads and downloads are not held back by the 64 KiB default
+            builder
+                .http2()
                 .timer(TokioTimer::new())
-                .serve_connection(TokioIo::new(stream), svc)
-                .with_upgrades();
+                .adaptive_window(true)
+                .max_concurrent_streams(256)
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(20));
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
             if let Err(e) = conn.await {
                 tracing::debug!("https: connection with {}: {e}", addrs.remote);
             }

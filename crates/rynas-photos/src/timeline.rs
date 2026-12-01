@@ -65,6 +65,13 @@ pub fn month_range(m: &str) -> Option<(i64, i64)> {
 }
 
 /// Width / height × 1000, upright; 1000 when the size is unknown.
+/// Width, height and orientation of a row: the file's own, or else those of its thumbnail
+/// (made upright, so orientation 1); a file whose metadata has no size (most pictures saved
+/// by messaging apps) is not shown as a square.
+const SHAPE: &str = "CASE WHEN a.width > 0 AND a.height > 0 THEN a.width ELSE a.thumb_w END,
+                CASE WHEN a.width > 0 AND a.height > 0 THEN a.height ELSE a.thumb_h END,
+                CASE WHEN a.width > 0 AND a.height > 0 THEN a.orientation ELSE 1 END";
+
 fn ratio(w: Option<i64>, h: Option<i64>, o: Option<i64>) -> u32 {
     match (w, h) {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
@@ -121,7 +128,7 @@ pub fn timeline(c: &Connection, user: &str, space: Space) -> Result<Timeline, St
     }
     let mut months: BTreeMap<(i32, u32), Acc> = BTreeMap::new();
     let sql = format!(
-        "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, a.width, a.height, a.orientation,
+        "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, {SHAPE},
                 a.stack_id, a.kind, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime
          {ROWS} WHERE a.taken_at_utc IS NOT NULL"
     );
@@ -173,7 +180,7 @@ pub fn timeline(c: &Connection, user: &str, space: Space) -> Result<Timeline, St
 pub fn month(c: &Connection, user: &str, space: Space, m: &str) -> Result<Option<Month>, String> {
     let Some((start, end)) = month_range(m) else { return Ok(None) };
     let sql = format!(
-        "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60 AS lt, a.width, a.height, a.orientation,
+        "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60 AS lt, {SHAPE},
                 a.kind, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id
          {ROWS}
          WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4"

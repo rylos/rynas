@@ -210,6 +210,9 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
     let iso = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "3gp" | "3g2");
     let spare = if heif { file.try_clone().ok() } else { None };
     let spare_video = if iso { file.try_clone().ok() } else { None };
+    // a picture whose metadata gives no size (no EXIF: messaging apps, screenshots): its
+    // header has it
+    let spare_image = if !heif && !iso { file.try_clone().ok() } else { None };
     let mut found = false;
     if let Ok(ms) = MediaSource::seekable(file) {
         let mut parser = MediaParser::new();
@@ -248,12 +251,40 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
             taken = i.created.map(|c| (c, None, "track"));
         }
     }
+    if (m.width.is_none() || m.height.is_none())
+        && let Some(f) = spare_image
+        && let Some((w, h)) = header_size(f)
+    {
+        (m.width, m.height) = (Some(w), Some(h));
+    }
     let taken = taken
         .or_else(|| name_date(name, mtime, now_s()))
         .or_else(|| m.modified.take().map(|(t, tz)| (t, tz, "modified")))
         .unwrap_or((mtime, None, "mtime"));
     (m.taken_at_utc, m.taken_tz, m.taken_src) = taken;
     m
+}
+
+/// Width and height from an image file's header (as stored: the orientation is applied
+/// later, as for the EXIF size); `None` for what the image library does not know.
+fn header_size(mut f: File) -> Option<(u32, u32)> {
+    use std::io::{Seek, SeekFrom};
+    // the clone shares the position the metadata reader left
+    use std::io::Read;
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).ok()?;
+    f.seek(SeekFrom::Start(0)).ok()?;
+    if magic == [0xff, 0xd8] {
+        // JPEG (the image library is built without it: the thumbnailer's decoder reads it)
+        let mut d = jpeg_decoder::Decoder::new(std::io::BufReader::new(f));
+        d.read_info().ok()?;
+        let i = d.info()?;
+        return (i.width > 0 && i.height > 0).then(|| (u32::from(i.width), u32::from(i.height)));
+    }
+    let r = image::ImageReader::new(std::io::BufReader::new(f)).with_guessed_format().ok()?;
+    r.format()?;
+    r.into_dimensions().ok().filter(|&(w, h)| w > 0 && h > 0)
 }
 
 fn now_s() -> i64 {
@@ -432,6 +463,21 @@ pub(crate) mod tests {
         j.extend_from_slice(&pad);
         j.extend_from_slice(&[0xff, 0xd9]);
         j
+    }
+
+    #[test]
+    fn a_picture_without_metadata_takes_the_size_of_its_header() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("photo_2024-01-02.jpg");
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 80).encode(&vec![0u8; 64 * 36 * 3], 64, 36, jpeg_encoder::ColorType::Rgb).unwrap();
+        std::fs::write(&p, jpg).unwrap();
+        let m = read(File::open(&p).unwrap(), "photo_2024-01-02.jpg", 5);
+        assert_eq!((m.width, m.height), (Some(64), Some(36)));
+        let p = d.path().join("Screenshot.png");
+        image::RgbImage::new(30, 50).save_with_format(&p, image::ImageFormat::Png).unwrap();
+        let m = read(File::open(&p).unwrap(), "Screenshot.png", 5);
+        assert_eq!((m.width, m.height), (Some(30), Some(50)));
     }
 
     #[test]

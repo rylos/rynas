@@ -32,8 +32,8 @@ tracing-subscriber.workspace = true
 libc.workspace = true
 sha2.workspace = true
 base64.workspace = true
-hyper = { workspace = true, features = ["server"] }
-hyper-util = { workspace = true, features = ["server", "service"] }
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true, features = ["server", "server-auto", "http2", "service"] }
 http-body-util.workspace = true
 # HTTPS on its own port (the emergency door, D-PROXY): ring provider, PEM files from rynasd
 rustls.workspace = true

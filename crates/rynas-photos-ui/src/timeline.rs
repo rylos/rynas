@@ -473,7 +473,8 @@ fn Scrubber(
     };
     let thumb_y = move || {
         let (h, tot) = (vh.get(), total.get());
-        (top.get() / (tot - h).max(1.0)).clamp(0.0, 1.0) * (h - 4.0)
+        // the thumb is 22 px tall, centered on this point: it stays whole at both ends
+        11.0 + (top.get() / (tot - h).max(1.0)).clamp(0.0, 1.0) * (h - 22.0).max(0.0)
     };
     view! {
         <div

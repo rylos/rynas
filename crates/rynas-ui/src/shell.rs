@@ -283,7 +283,8 @@ fn Shell() -> impl IntoView {
                     <Route path=path!("/security/devices") view=pages::devices::Devices />
                     <Route path=path!("/files") view=pages::files::Files />
                     <Route path=path!("/files/*path") view=pages::files::Files />
-                    <Route path=path!("/photos") view=pages::photos::Photos />
+                    // one route for /photos and /photos/asset/<id>: opening or closing a photo
+                    // must not rebuild the page (the grid would lose its place)
                     <Route path=path!("/photos/*path") view=pages::photos::Photos />
                     <Route path=path!("/shares") view=pages::shares::Shares />
                     <Route path=path!("/users") view=pages::users::Users />
