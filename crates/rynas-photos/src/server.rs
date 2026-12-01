@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -208,6 +208,134 @@ async fn preview(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::htt
     rendition(ctx, headers, id, crate::thumb::Which::Preview).await
 }
 
+/// The `space` (and the month's `v`, ignored: it only makes the URL change with the contents)
+/// of the timeline routes.
+#[derive(Debug, Default, serde::Deserialize)]
+struct TimelineQuery {
+    #[serde(default)]
+    space: rynas_api_types::photos::Space,
+    #[serde(default)]
+    v: Option<String>,
+}
+
+/// A JSON answer with its cache policy; `etag` answers 304 to a matching `If-None-Match`.
+fn json_answer(headers: &axum::http::HeaderMap, body: Vec<u8>, cache_control: &'static str, etag: Option<String>) -> Response {
+    use axum::http::header;
+    if let Some(e) = &etag
+        && etag_matches(headers.get(header::IF_NONE_MATCH), e)
+    {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, e.clone()), (header::CACHE_CONTROL, cache_control.to_string())]).into_response();
+    }
+    let mut r = (StatusCode::OK, [(header::CONTENT_TYPE, "application/json".to_string()), (header::CACHE_CONTROL, cache_control.to_string())], body).into_response();
+    if let Some(e) = etag
+        && let Ok(v) = axum::http::HeaderValue::from_str(&e)
+    {
+        r.headers_mut().insert(header::ETAG, v);
+    }
+    r
+}
+
+/// `GET timeline?space=`: the months; revalidated each time, 304 while nothing changed.
+async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let user = user_of(&headers)?;
+    let t = with_db(&ctx, move |c| crate::timeline::timeline(c, &user, q.space)).await?;
+    let body = serde_json::to_vec(&t).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
+    let etag = format!("\"{}\"", crate::thumb::hex(&blake3::hash(&body).as_bytes()[..12]));
+    Ok(json_answer(&headers, body, "private, no-cache", Some(etag)))
+}
+
+/// `GET timeline/{YYYY-MM}?space=&v=`: one month; with `v` (the month's version from
+/// [`timeline`]) the URL changes with the contents, so the answer is immutable.
+async fn timeline_month(State(ctx): State<Ctx>, Path(m): Path<String>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let user = user_of(&headers)?;
+    let space = q.space;
+    let mo = with_db(&ctx, move |c| crate::timeline::month(c, &user, space, &m)).await?;
+    let Some(mo) = mo else {
+        return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "the month is YYYY-MM".into()));
+    };
+    let body = serde_json::to_vec(&mo).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
+    let cache = if q.v.is_some() { "private, max-age=31536000, immutable" } else { "private, no-cache" };
+    Ok(json_answer(&headers, body, cache, None))
+}
+
+/// `GET asset/{id}`: the info panel.
+async fn asset_info(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let user = user_of(&headers)?;
+    let a = with_db(&ctx, move |c| crate::timeline::asset(c, &user, id)).await?;
+    let Some(a) = a else {
+        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()));
+    };
+    let body = serde_json::to_vec(&a).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
+    Ok(json_answer(&headers, body, "private, no-cache", None))
+}
+
+/// `?download=1` of an original: as an attachment with its name.
+#[derive(Debug, Default, serde::Deserialize)]
+struct OriginalQuery {
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// `GET asset/{id}/original`: the file itself, read beneath its library's root (never through
+/// a link), with single byte ranges for video players; sandboxed so that a file is never run
+/// as a page of the NAS.
+async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<OriginalQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    use axum::http::header;
+    use std::io::{Seek, SeekFrom};
+    let user = user_of(&headers)?;
+    let found = with_db(&ctx, move |c| crate::timeline::original(c, &user, id)).await?;
+    let gone = || Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into());
+    let Some((root, rel, mime)) = found else { return Err(gone()) };
+    let rel2 = rel.clone();
+    let (mut file, size) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
+        use std::os::fd::AsFd;
+        let r = crate::fsafe::open_root(std::path::Path::new(&root))?;
+        let f = crate::fsafe::open_beneath(r.as_fd(), &rel2)?;
+        let len = f.metadata()?.len();
+        Ok((f, len))
+    })
+    .await
+    .map_err(|_| gone())?
+    .map_err(|_| gone())?;
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(|v| crate::timeline::parse_range(v, size));
+    let (status, start, end) = match range {
+        None => (StatusCode::OK, 0, size.saturating_sub(1)),
+        Some(Some((s, e))) => (StatusCode::PARTIAL_CONTENT, s, e),
+        Some(None) => {
+            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{size}"))]).into_response());
+        }
+    };
+    let len = if size == 0 { 0 } else { end - start + 1 };
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).map_err(|_| gone())?;
+    }
+    let reader = tokio::io::AsyncReadExt::take(tokio::fs::File::from_std(file), len);
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(reader));
+    let name = rel.rsplit('/').next().unwrap_or("photo").to_string();
+    let disposition = if q.download.is_some() { "attachment" } else { "inline" };
+    let ascii: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' }).collect();
+    let encoded: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let mut r = (
+        status,
+        [
+            (header::CONTENT_TYPE, mime.unwrap_or_else(|| "application/octet-stream".into())),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
+            (header::CONTENT_DISPOSITION, format!("{disposition}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")),
+        ],
+        body,
+    )
+        .into_response();
+    if status == StatusCode::PARTIAL_CONTENT
+        && let Ok(v) = axum::http::HeaderValue::from_str(&format!("bytes {start}-{end}/{size}"))
+    {
+        r.headers_mut().insert(header::CONTENT_RANGE, v);
+    }
+    Ok(r)
+}
+
 async fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such route")
 }
@@ -250,6 +378,10 @@ pub fn router(ctx: Ctx) -> Router {
     Router::new()
         .route(&format!("{base}/status"), get(status))
         .route(&format!("{base}/libraries"), get(libraries))
+        .route(&format!("{base}/timeline"), get(timeline))
+        .route(&format!("{base}/timeline/{{month}}"), get(timeline_month))
+        .route(&format!("{base}/asset/{{id}}"), get(asset_info))
+        .route(&format!("{base}/asset/{{id}}/original"), get(original))
         .route(&format!("{base}/asset/{{id}}/thumb"), get(thumb))
         .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
         .merge(internal)

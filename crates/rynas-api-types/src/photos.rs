@@ -64,6 +64,123 @@ pub struct LibraryList {
     pub libraries: Vec<Library>,
 }
 
+/// Which libraries a timeline shows (D-PH-TIMELINE): the user's own `~/Photos`, the shared
+/// libraries they read, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Space {
+    #[default]
+    All,
+    Mine,
+    Shared,
+}
+
+/// `GET timeline?space=`: the months that have photos, newest first. Small (a few hundred
+/// bytes per year), so the client lays out the whole library at once: each day's count and
+/// sum of aspect ratios give its height before its contents arrive.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Timeline {
+    pub buckets: Vec<Bucket>,
+}
+
+/// One month of a [`Timeline`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Bucket {
+    /// `YYYY-MM`, in the photos' own local time.
+    pub m: String,
+    /// Items shown (a stack counts once).
+    pub n: u32,
+    /// Version of the month's contents: goes into the month's URL, which is then immutable.
+    pub v: String,
+    /// Days with photos, newest first: `[day, items, sum of aspect ratios × 1000]`.
+    pub days: Vec<[u32; 3]>,
+}
+
+/// Bits of [`Month::f`].
+pub mod flag {
+    /// A video (the thumbnail is its poster).
+    pub const VIDEO: u8 = 1;
+    /// A photo with a motion part (live / motion photo).
+    pub const LIVE: u8 = 2;
+    /// Stacked with its RAW.
+    pub const RAW: u8 = 4;
+    /// The cover of a burst.
+    pub const BURST: u8 = 8;
+    /// An edit stacked with its original.
+    pub const EDIT: u8 = 16;
+}
+
+/// `GET timeline/{YYYY-MM}?space=&v=`: one month, newest first, column by column (one array
+/// per field, the same index across them: a few dozen bytes per item, no per-item objects).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Month {
+    pub id: Vec<i64>,
+    /// When it was taken, in its own local time (seconds since 1970 read as UTC).
+    pub t: Vec<i64>,
+    /// Width / height × 1000, upright (1000 when the size is not known yet).
+    pub r: Vec<u32>,
+    /// [`flag`] bits.
+    pub f: Vec<u8>,
+    /// Duration of a video in milliseconds (0 for photos).
+    pub dur: Vec<u32>,
+    /// Thumbhash (base64), "" until the thumbnail is made.
+    pub th: Vec<String>,
+    /// Items in its stack (1 when alone).
+    pub sk: Vec<u32>,
+    /// Version of the thumbnail and preview, for their URLs (`?v=`); "" until they are made.
+    pub tv: Vec<String>,
+}
+
+/// `GET asset/{id}`: what the viewer's info panel shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AssetInfo {
+    pub id: i64,
+    /// The library's name (the owner for a personal one, the share for a shared one).
+    pub library: String,
+    pub library_kind: LibraryKind,
+    /// Path inside the library.
+    pub path: String,
+    pub size: u64,
+    pub mime: Option<String>,
+    pub video: bool,
+    /// Upright size of the original.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Local time it was taken (seconds since 1970 read as UTC) and its offset in minutes
+    /// east of UTC when known.
+    pub taken: Option<i64>,
+    pub tz: Option<i32>,
+    /// Where the date comes from: `exif`, `gps`, `name`, `track`, `mtime`.
+    pub taken_src: Option<String>,
+    pub duration_ms: Option<u32>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens: Option<String>,
+    pub iso: Option<u32>,
+    pub fnum: Option<f64>,
+    /// Exposure time in seconds.
+    pub exposure: Option<f64>,
+    /// Focal length in millimetres.
+    pub focal: Option<f64>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    /// The other members of its stack, in order (RAW, motion part, burst photos, original).
+    pub stack: Vec<StackMember>,
+    /// Size of the preview, "" version until it is made.
+    pub preview_w: Option<u32>,
+    pub preview_h: Option<u32>,
+    pub v: String,
+}
+
+/// A member of a stack in [`AssetInfo::stack`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StackMember {
+    pub id: i64,
+    pub path: String,
+    pub video: bool,
+    pub mime: Option<String>,
+}
+
 /// What rynasd tells the plugin, and the administrators' routes of rynasd about it
 /// (`docs/photos/01-architecture.md` §2, M1).
 ///

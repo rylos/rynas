@@ -4057,6 +4057,7 @@ name = "rynas-photos"
 version = "0.9.35"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "blake3",
  "clap",
  "fast_image_resize",

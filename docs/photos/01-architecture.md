@@ -391,9 +391,9 @@ later search embeddings). Optional, off by default; the NAS always works alone.
 
 | Route | Use |
 |---|---|
-| `GET timeline?space&cursor&limit&filter` | cursor-paged items `{id, taken_at, w, h, kind, duration, flags}` |
-| `GET buckets?space&filter` | months with counts for the scrubber |
-| `GET asset/{id}` · `GET asset/{id}/thumb|preview|original|video` | metadata and bytes (ETag, immutable cache headers on hash-addressed thumbs) |
+| `GET timeline?space=all\|mine\|shared` | months newest first, each with its version and its days `[day, items, sum of aspect ratios × 1000]` (layout of the whole library before any month loads); ETag, 304 while unchanged |
+| `GET timeline/{YYYY-MM}?space&v` | one month column by column (`id`, `t` local time, `r` ratio, `f` flags, `dur`, `th` thumbhash, `sk` stack size, `tv` rendition version); immutable with `v` |
+| `GET asset/{id}` · `GET asset/{id}/thumb\|preview\|original` | info panel; renditions (`?v=` from the month, immutable); the original beneath the library root with byte ranges, `?download=1` as an attachment, sandboxed |
 | `PATCH asset/{id}` | favorite, archive, hide, date/place/description fix |
 | `POST assets/delete` · `POST assets/move` | through rynasd + files worker as the user |
 | `albums*`, `links*` | albums, members, shared links |

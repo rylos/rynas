@@ -14,8 +14,8 @@ path = "src/main.rs"
 rynas-api-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-axum.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "sync", "signal", "macros", "fs"] }
+axum = { workspace = true, features = ["query"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "signal", "macros", "fs", "io-util"] }
 tokio-util = { workspace = true, features = ["io"] }
 clap.workspace = true
 tracing.workspace = true
@@ -30,6 +30,7 @@ jpeg-encoder.workspace = true
 fast_image_resize.workspace = true
 image.workspace = true
 thumbhash.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

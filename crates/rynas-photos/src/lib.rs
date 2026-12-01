@@ -18,4 +18,5 @@ pub mod server;
 pub mod stacks;
 pub mod sync;
 pub mod thumb;
+pub mod timeline;
 pub mod work;
