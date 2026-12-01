@@ -84,6 +84,14 @@ fn be64(b: &[u8], i: usize) -> Option<u64> {
     Some(u64::from_be_bytes(b.get(i..i + 8)?.try_into().ok()?))
 }
 
+/// `moov/mvex/mehd`: the whole length of a fragmented file, in the movie's time scale.
+fn fragment_duration<R: Read + Seek>(r: &mut R, mstart: u64, mend: u64, count: &mut usize) -> Option<u64> {
+    let &(s, e) = children(r, mstart, mend, b"mvex", count).first()?;
+    let &(hs, he) = children(r, s, e, b"mehd", count).first()?;
+    let b = bytes(r, hs, (he - hs).min(12) as usize)?;
+    if b.first() == Some(&1) { be64(&b, 4) } else { be32(&b, 4).map(u64::from) }
+}
+
 /// Reads [`Info`] from an MP4 / QuickTime file; `None` when it has no `moov` box.
 pub fn probe<R: Read + Seek>(r: &mut R) -> Option<Info> {
     let len = r.seek(SeekFrom::End(0)).ok()?;
@@ -97,6 +105,9 @@ pub fn probe<R: Read + Seek>(r: &mut R) -> Option<Info> {
         } else {
             (i64::from(be32(&b, 4)?), be32(&b, 12)?, u64::from(be32(&b, 16)?))
         };
+        // a fragmented file (streamed recordings, messaging apps) says 0 here and gives its
+        // length in `mvex/mehd`, in the same time scale
+        let duration = if duration == 0 { fragment_duration(r, mstart, mend, &mut count).unwrap_or(0) } else { duration };
         if scale > 0 && duration > 0 && duration != u64::from(u32::MAX) && duration != u64::MAX {
             info.duration_ms = Some(duration.saturating_mul(1000) / u64::from(scale));
         }
@@ -180,6 +191,17 @@ mod tests {
         assert_eq!(i, Info { duration_ms: Some(51_000), width: Some(1920), height: Some(1080), created: Some(1_700_000_000) });
         let r = probe(&mut std::io::Cursor::new(file(true))).unwrap();
         assert_eq!((r.width, r.height), (Some(1080), Some(1920)));
+    }
+
+    #[test]
+    fn fragmented_files_give_their_length_in_mehd() {
+        // mvhd says 0 at 480000 per second; mehd says 64_491_520 (134.36 s)
+        let mut mehd = vec![0u8; 4];
+        mehd.extend_from_slice(&64_491_520u32.to_be_bytes());
+        let mut moov = mvhd(0, 480_000, 0);
+        moov.extend(bx(b"mvex", &bx(b"mehd", &mehd)));
+        let f = bx(b"moov", &moov);
+        assert_eq!(probe(&mut std::io::Cursor::new(f)).unwrap().duration_ms, Some(134_357));
     }
 
     #[test]

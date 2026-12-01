@@ -132,6 +132,11 @@ const MIGRATIONS: &[&str] = &[
     "INSERT INTO job (kind, asset_id)
         SELECT 'meta', id FROM asset WHERE kind = 'video' AND (duration_ms IS NULL OR width IS NULL)
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 7: fragmented MP4 files give their length in `mvex/mehd` (crate::mp4): read again the
+    // videos still without a duration
+    "INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset WHERE kind = 'video' AND duration_ms IS NULL
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.
