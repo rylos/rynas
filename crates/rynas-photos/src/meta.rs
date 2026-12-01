@@ -36,6 +36,8 @@ pub struct Meta {
     pub focal: Option<f64>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    /// The clip of a motion photo inside the file (crate::motion).
+    pub motion: Option<crate::motion::Clip>,
 }
 
 /// The MIME type of a media extension (lower case).
@@ -213,6 +215,8 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
     // a picture whose metadata gives no size (no EXIF: messaging apps, screenshots): its
     // header has it
     let spare_image = if !heif && !iso { file.try_clone().ok() } else { None };
+    // a motion photo's clip inside the picture (crate::motion)
+    let spare_motion = if heif || matches!(ext.as_str(), "jpg" | "jpeg") { file.try_clone().ok() } else { None };
     let mut found = false;
     if let Ok(ms) = MediaSource::seekable(file) {
         let mut parser = MediaParser::new();
@@ -262,6 +266,7 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
         .or_else(|| m.modified.take().map(|(t, tz)| (t, tz, "modified")))
         .unwrap_or((mtime, None, "mtime"));
     (m.taken_at_utc, m.taken_tz, m.taken_src) = taken;
+    m.motion = spare_motion.and_then(crate::motion::find);
     m
 }
 

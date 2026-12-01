@@ -152,6 +152,15 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (user, asset_id)
     ) WITHOUT ROWID;
     CREATE INDEX mark_asset ON mark (asset_id);",
+    // 10: motion photos with their clip inside the picture (crate::motion): where it is; the
+    // pictures that may hold one are read again (their first 256 KiB and their trailer); stack
+    // members found by their stack (marks, downloads, deletions, the info panel)
+    "CREATE INDEX asset_stack ON asset (stack_id) WHERE stack_id IS NOT NULL;
+    ALTER TABLE asset ADD COLUMN motion_offset INTEGER;
+    ALTER TABLE asset ADD COLUMN motion_length INTEGER;
+    INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset WHERE mime IN ('image/jpeg', 'image/heic', 'image/heif')
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.
@@ -215,19 +224,23 @@ pub fn schema(c: &Connection) -> Result<u32, String> {
 pub fn libraries(c: &Connection, user: &str) -> Result<Vec<Library>, String> {
     let mut st = c
         .prepare_cached(
-            "SELECT l.id, l.kind, l.name, l.state, (SELECT COUNT(*) FROM asset a WHERE a.library_id = l.id)
+            "SELECT l.id, l.kind, l.name, l.state, (SELECT COUNT(*) FROM asset a WHERE a.library_id = l.id), r.write
              FROM library_reader r JOIN library l ON l.id = r.library_id WHERE r.user = ?1 ORDER BY l.id",
         )
         .map_err(|e| e.to_string())?;
     let rows = st
         .query_map(params![user], |r| {
+            let kind = match r.get::<_, String>(1)?.as_str() {
+                "shared" => LibraryKind::Shared,
+                _ => LibraryKind::Personal,
+            };
+            let name: String = r.get(2)?;
             Ok(Library {
                 id: r.get::<_, i64>(0)? as u64,
-                kind: match r.get::<_, String>(1)?.as_str() {
-                    "shared" => LibraryKind::Shared,
-                    _ => LibraryKind::Personal,
-                },
-                name: r.get(2)?,
+                path: if kind == LibraryKind::Personal { "/home/Photos".into() } else { format!("/{name}") },
+                writable: r.get::<_, i64>(5)? != 0,
+                kind,
+                name,
                 state: match r.get::<_, String>(3)?.as_str() {
                     "indexing" => LibraryState::Indexing,
                     "missing" => LibraryState::Missing,

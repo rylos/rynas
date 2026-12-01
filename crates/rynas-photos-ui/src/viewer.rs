@@ -113,8 +113,24 @@ pub fn Viewer(
             }
         }
     };
+    let video = move || entry.get().is_some_and(|e| e.video) || details.get().is_some_and(|d| d.video);
+    // a live or motion photo: its clip plays once over the picture when it opens, again with
+    // the LIVE button or `L`
+    // keyed on the photo and its details only: a favorite toggled (which changes the
+    // timeline's entry) must not start the clip again
+    let clip = Memo::new(move |_| details.get().map(|d| (d.id, d.motion && !d.video)));
+    let motion = move || clip.get().is_some_and(|c| c.1);
+    let playing = RwSignal::new(false);
+    Effect::new(move || {
+        playing.set(motion());
+    });
     // the mark: what was set here, else the grid's, else the details'
     let fav_set: RwSignal<Option<(i64, bool)>> = RwSignal::new(None);
+    // another photo: the details (fetched again) say its mark
+    Effect::new(move || {
+        current.track();
+        fav_set.set(None);
+    });
     let favorite = move || {
         let id = current.get()?;
         if let Some((i, f)) = fav_set.get()
@@ -137,7 +153,7 @@ pub fn Viewer(
             }
         });
     };
-    let _keys = window_event_listener(leptos::ev::keydown, move |ev| {
+    let listener = window_event_listener(leptos::ev::keydown, move |ev| {
         if current.get_untracked().is_none() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
         }
@@ -149,10 +165,17 @@ pub fn Viewer(
             "z" => zoom.update(|z| *z = !*z),
             "d" => download(),
             "f" => toggle_favorite(),
+            "l" => {
+                if motion() {
+                    playing.update(|p| *p = !*p);
+                }
+            }
             _ => return,
         }
         ev.prevent_default();
     });
+    // a window listener stays after its view unless removed
+    on_cleanup(move || listener.remove());
 
     let src = move || {
         let e = entry.get()?;
@@ -167,7 +190,6 @@ pub fn Viewer(
         let e = entry.get()?;
         (!e.v.is_empty()).then(|| format!("url(\"{}\")", api::thumb(e.id, &e.v)))
     };
-    let video = move || entry.get().is_some_and(|e| e.video) || details.get().is_some_and(|d| d.video);
 
     view! {
         <Show when=move || current.get().is_some()>
@@ -216,6 +238,17 @@ pub fn Viewer(
                                 draggable="false"
                                 on:load=move |_| preview_ready.set(true)
                             />
+                            <Show when=move || playing.get() && !zoom.get()>
+                                <video
+                                    class="ph-motion"
+                                    src=move || current.get().map(api::motion).unwrap_or_default()
+                                    autoplay
+                                    muted
+                                    playsinline
+                                    on:ended=move |_| playing.set(false)
+                                    on:error=move |_| playing.set(false)
+                                ></video>
+                            </Show>
                         }.into_any()
                     }}
                 </div>
@@ -233,6 +266,17 @@ pub fn Viewer(
                     >
                         {move || if favorite() == Some(true) { "★" } else { "☆" }}
                     </button>
+                    <Show when=motion>
+                        <button
+                            type="button"
+                            class="ph-icon-btn ph-live-btn"
+                            class:active=move || playing.get()
+                            aria-pressed=move || playing.get().to_string()
+                            on:click=move |_| playing.update(|p| *p = !*p)
+                            title=move || format!("{} (L)", t("live"))
+                            aria-label=move || t("live")
+                        >"LIVE"</button>
+                    </Show>
                     <button type="button" class="ph-icon-btn" on:click=move |_| download() title=move || t("download") aria-label=move || t("download")>"⤓"</button>
                     <button type="button" class="ph-icon-btn" class:active=move || info_open.get() on:click=move |_| info_open.update(|o| *o = !*o) title=move || t("info") aria-label=move || t("info")>"ⓘ"</button>
                 </div>

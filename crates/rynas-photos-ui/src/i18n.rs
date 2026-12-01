@@ -88,6 +88,13 @@ fn en(key: &str) -> Option<&'static str> {
         "act.deleted" => "Deleting: they leave the library in a moment.",
         "empty.favorites" => "No favorites yet. Select photos and choose Favorite, or press F on an open photo.",
         "empty.archive" => "The archive is empty. Archived photos leave the timeline and stay in their folders.",
+        "folders.mine" => "My photos",
+        "folders.empty" => "No photos in this folder yet.",
+        "folders.gone" => "This folder is not there any more, or you cannot see it.",
+        "live" => "Play the motion",
+        "act.too_many" => "Too many photos at once: select at most 10,000.",
+        "act.too_many_download" => "Download at most 1,000 photos at a time.",
+        "act.delete_file" => "Delete this file?",
         _ => return None,
     })
 }
@@ -151,6 +158,13 @@ fn it(key: &str) -> Option<&'static str> {
         "act.deleted" => "Eliminazione in corso: spariscono dalla libreria fra poco.",
         "empty.favorites" => "Ancora nessun preferito. Seleziona delle foto e scegli Preferito, oppure premi F su una foto aperta.",
         "empty.archive" => "L'archivio è vuoto. Le foto archiviate escono dalla timeline e restano nelle loro cartelle.",
+        "folders.mine" => "Le mie foto",
+        "folders.empty" => "In questa cartella non ci sono ancora foto.",
+        "folders.gone" => "Questa cartella non c'è più, oppure non puoi vederla.",
+        "live" => "Riproduci il movimento",
+        "act.too_many" => "Troppe foto insieme: selezionane al massimo 10.000.",
+        "act.too_many_download" => "Scarica al massimo 1.000 foto alla volta.",
+        "act.delete_file" => "Eliminare questo file?",
         _ => return None,
     })
 }
@@ -214,6 +228,13 @@ fn ru(key: &str) -> Option<&'static str> {
         "act.deleted" => "Удаление: скоро они исчезнут из библиотеки.",
         "empty.favorites" => "Пока нет избранного. Выберите фото и нажмите «В избранное» или клавишу F на открытом фото.",
         "empty.archive" => "Архив пуст. Фото в архиве не показываются в ленте и остаются в своих папках.",
+        "folders.mine" => "Мои фото",
+        "folders.empty" => "В этой папке пока нет фото.",
+        "folders.gone" => "Этой папки больше нет, или у вас нет к ней доступа.",
+        "live" => "Воспроизвести движение",
+        "act.too_many" => "Слишком много фото сразу: выберите не более 10 000.",
+        "act.too_many_download" => "Скачивайте не более 1 000 фото за раз.",
+        "act.delete_file" => "Удалить этот файл?",
         _ => return None,
     })
 }
@@ -277,6 +298,13 @@ fn zh(key: &str) -> Option<&'static str> {
         "act.deleted" => "正在删除，稍后会从图库中移除。",
         "empty.favorites" => "还没有收藏。选择照片后点“收藏”，或在打开的照片上按 F。",
         "empty.archive" => "归档为空。归档的照片不再显示在时间线中，并保留在原文件夹里。",
+        "folders.mine" => "我的照片",
+        "folders.empty" => "此文件夹中还没有照片。",
+        "folders.gone" => "此文件夹已不存在，或你无权查看。",
+        "live" => "播放动态",
+        "act.too_many" => "一次选择的照片太多：最多选择 10,000 张。",
+        "act.too_many_download" => "每次最多下载 1,000 张照片。",
+        "act.delete_file" => "删除此文件？",
         _ => return None,
     })
 }
@@ -308,7 +336,7 @@ mod tests {
             "space.all", "space.mine", "space.shared", "layout.square", "layout.shape", "soon", "empty", "missing", "error", "retry", "items", "back",
             "close", "download", "info", "prev", "next", "info.date", "info.file", "info.size", "info.dimensions", "info.camera",
             "info.lens", "info.exposure", "info.place", "info.stack",
-            "act.selection", "act.clear", "act.selected", "act.select", "act.select_day", "act.favorite", "act.unfavorite", "act.download", "act.archive", "act.unarchive", "act.delete", "act.delete_forever", "act.cancel", "act.delete_files", "act.to_recycle", "act.no_recycle", "act.read_only", "act.failed", "act.archived", "act.unarchived", "act.deleted", "empty.favorites", "empty.archive",
+            "act.selection", "act.clear", "act.selected", "act.select", "act.select_day", "act.favorite", "act.unfavorite", "act.download", "act.archive", "act.unarchive", "act.delete", "act.delete_forever", "act.cancel", "act.delete_files", "act.to_recycle", "act.no_recycle", "act.read_only", "act.failed", "act.archived", "act.unarchived", "act.deleted", "empty.favorites", "empty.archive", "folders.mine", "folders.empty", "folders.gone", "live", "act.too_many", "act.too_many_download", "act.delete_file",
         ];
         for k in keys {
             assert!(en(k).is_some(), "en {k}");

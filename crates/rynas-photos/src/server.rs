@@ -208,8 +208,8 @@ async fn preview(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::htt
     rendition(ctx, headers, id, crate::thumb::Which::Preview).await
 }
 
-/// The `space` (and the month's `v`, ignored: it only makes the URL change with the contents)
-/// of the timeline routes.
+/// The `space` and `view` (and the month's `v`, ignored: it only makes the URL change with the
+/// contents) of the timeline routes.
 #[derive(Debug, Default, serde::Deserialize)]
 struct TimelineQuery {
     #[serde(default)]
@@ -237,7 +237,7 @@ fn json_answer(headers: &axum::http::HeaderMap, body: Vec<u8>, cache_control: &'
     r
 }
 
-/// `GET timeline?space=`: the months; revalidated each time, 304 while nothing changed.
+/// `GET timeline?space=&view=`: the months; revalidated each time, 304 while nothing changed.
 async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
     let t = with_db(&ctx, move |c| crate::timeline::timeline(c, &user, q.space, q.view)).await?;
@@ -246,7 +246,7 @@ async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, header
     Ok(json_answer(&headers, body, "private, no-cache", Some(etag)))
 }
 
-/// `GET timeline/{YYYY-MM}?space=&v=`: one month; with `v` (the month's version from
+/// `GET timeline/{YYYY-MM}?space=&view=&v=`: one month; with `v` (the month's version from
 /// [`timeline`]) the URL changes with the contents, so the answer is immutable.
 async fn timeline_month(State(ctx): State<Ctx>, Path(m): Path<String>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
@@ -282,14 +282,41 @@ struct OriginalQuery {
 /// a link), with single byte ranges for video players; sandboxed so that a file is never run
 /// as a page of the NAS.
 async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<OriginalQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
-    use axum::http::header;
-    use std::io::{Seek, SeekFrom};
     let user = user_of(&headers)?;
     let found = with_db(&ctx, move |c| crate::timeline::original(c, &user, id)).await?;
+    let Some((root, rel, mime)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into())) };
+    let name = rel.rsplit('/').next().unwrap_or("photo").to_string();
+    send_file(&headers, root, rel, mime, None, name, q.download.is_some()).await
+}
+
+/// `GET asset/{id}/motion`: the clip of a live or motion photo (a byte range of the picture
+/// file, or the video of its stack), with byte ranges like an original.
+async fn motion(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let user = user_of(&headers)?;
+    let found = with_db(&ctx, move |c| crate::timeline::motion(c, &user, id)).await?;
+    let Some((root, rel, mime, window)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no clip".into())) };
+    // a clip inside a picture is named as a video of its own (`IMG_1.mp4`)
+    let file = rel.rsplit('/').next().unwrap_or("clip");
+    let name = if window.is_some() { format!("{}.mp4", file.rsplit_once('.').map_or(file, |(s, _)| s)) } else { file.to_string() };
+    send_file(&headers, root, rel, mime, window, name, false).await
+}
+
+/// Sends `rel` beneath `root` (or the `window` (offset, length) of it) with single byte
+/// ranges, sandboxed, under the file name `name`; `download` as an attachment.
+async fn send_file(
+    headers: &axum::http::HeaderMap,
+    root: String,
+    rel: String,
+    mime: Option<String>,
+    window: Option<(u64, u64)>,
+    name: String,
+    download: bool,
+) -> Result<Response, Fail> {
+    use axum::http::header;
+    use std::io::{Seek, SeekFrom};
     let gone = || Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into());
-    let Some((root, rel, mime)) = found else { return Err(gone()) };
     let rel2 = rel.clone();
-    let (mut file, size) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
+    let (mut file, len_on_disk) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
         use std::os::fd::AsFd;
         let r = crate::fsafe::open_root(std::path::Path::new(&root))?;
         let f = crate::fsafe::open_beneath(r.as_fd(), &rel2)?;
@@ -299,6 +326,12 @@ async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<O
     .await
     .map_err(|_| gone())?
     .map_err(|_| gone())?;
+    // the part sent: the whole file, or a window that must lie inside it
+    let (base, size) = match window {
+        None => (0, len_on_disk),
+        Some((o, l)) if o.checked_add(l).is_some_and(|e| e <= len_on_disk) => (o, l),
+        Some(_) => return Err(gone()),
+    };
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(|v| crate::timeline::parse_range(v, size));
     let (status, start, end) = match range {
         None => (StatusCode::OK, 0, size.saturating_sub(1)),
@@ -308,13 +341,12 @@ async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<O
         }
     };
     let len = if size == 0 { 0 } else { end - start + 1 };
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).map_err(|_| gone())?;
+    if base + start > 0 {
+        file.seek(SeekFrom::Start(base + start)).map_err(|_| gone())?;
     }
     let reader = tokio::io::AsyncReadExt::take(tokio::fs::File::from_std(file), len);
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(reader));
-    let name = rel.rsplit('/').next().unwrap_or("photo").to_string();
-    let disposition = if q.download.is_some() { "attachment" } else { "inline" };
+    let disposition = if download { "attachment" } else { "inline" };
     let ascii: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' }).collect();
     let encoded: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     let mut r = (
@@ -336,6 +368,28 @@ async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<O
         r.headers_mut().insert(header::CONTENT_RANGE, v);
     }
     Ok(r)
+}
+
+/// The `library` and `path` of `GET folders`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct FolderQuery {
+    #[serde(default)]
+    library: Option<u64>,
+    #[serde(default)]
+    path: String,
+}
+
+/// `GET folders?library=&path=`: one folder of a library, or the libraries at the top;
+/// revalidated each time, 304 while nothing changed.
+async fn folders(State(ctx): State<Ctx>, Query(q): Query<FolderQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let user = user_of(&headers)?;
+    let found = with_db(&ctx, move |c| crate::folders::folder(c, &user, q.library, &q.path)).await?;
+    let Some(list) = found else {
+        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such folder".into()));
+    };
+    let body = serde_json::to_vec(&list).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
+    let etag = format!("\"{}\"", crate::thumb::hex(&blake3::hash(&body).as_bytes()[..12]));
+    Ok(json_answer(&headers, body, "private, no-cache", Some(etag)))
 }
 
 fn too_many(ids: &[i64]) -> Result<(), Fail> {
@@ -375,6 +429,36 @@ struct DownloadQuery {
     ids: String,
 }
 
+/// An archive's stream: when its writer failed, it ends with an error instead of a clean
+/// end, so the connection is cut and the browser shows a failed download.
+struct Checked {
+    inner: tokio_util::io::ReaderStream<tokio::io::DuplexStream>,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+    done: bool,
+}
+
+impl futures_core::Stream for Checked {
+    type Item = std::io::Result<axum::body::Bytes>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(None) => {
+                self.done = true;
+                if self.failed.load(Ordering::SeqCst) {
+                    Poll::Ready(Some(Err(std::io::Error::other("the archive could not be finished"))))
+                } else {
+                    Poll::Ready(None)
+                }
+            }
+            other => other,
+        }
+    }
+}
+
 /// `GET assets/download?ids=`: the originals of a selection (stacks whole) as one zip,
 /// streamed as it is written (stored, not compressed: photos and videos are compressed
 /// already), each file read beneath its library's root; files that vanished are left out.
@@ -394,6 +478,8 @@ async fn download(State(ctx): State<Ctx>, Query(q): Query<DownloadQuery>, header
     // the idle exit waits for the whole archive, not only its head
     let activity = ctx.activity.clone();
     activity.begin();
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed2 = failed.clone();
     let spawned = std::thread::Builder::new()
         .name("photos-zip".into())
         .spawn(move || {
@@ -414,19 +500,22 @@ async fn download(State(ctx): State<Ctx>, Query(q): Query<DownloadQuery>, header
                 let Ok(mut file) = opened else { continue };
                 let mtime = file.metadata().map(|m| m.mtime()).unwrap_or(0);
                 if zip.add_file(&f.name, mtime, 0o644, &mut file, rynas_zip::Level::Store, &mut none).is_err() {
-                    // the client went away (or a disk error mid-file): the archive ends here
+                    // the client went away, or a disk error mid-file: the archive ends here,
+                    // as a failed download (never one that looks complete)
+                    failed2.store(true, Ordering::SeqCst);
                     return;
                 }
             }
-            if let Ok(mut w) = zip.finish() {
-                let _ = std::io::Write::flush(&mut w);
+            let finished = zip.finish().and_then(|mut w| std::io::Write::flush(&mut w));
+            if finished.is_err() {
+                failed2.store(true, Ordering::SeqCst);
             }
         });
     if let Err(e) = spawned {
         ctx.activity.end();
         return Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()));
     }
-    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(rd, 256 * 1024));
+    let body = axum::body::Body::from_stream(Checked { inner: tokio_util::io::ReaderStream::with_capacity(rd, 256 * 1024), failed, done: false });
     Ok((
         StatusCode::OK,
         [
@@ -485,8 +574,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/timeline/{{month}}"), get(timeline_month))
         .route(&format!("{base}/asset/{{id}}"), get(asset_info))
         .route(&format!("{base}/asset/{{id}}/original"), get(original))
+        .route(&format!("{base}/asset/{{id}}/motion"), get(motion))
         .route(&format!("{base}/asset/{{id}}/thumb"), get(thumb))
         .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
+        .route(&format!("{base}/folders"), get(folders))
         .route(&format!("{base}/assets/mark"), post(mark))
         .route(&format!("{base}/assets/files"), post(asset_files))
         .route(&format!("{base}/assets/download"), get(download))
@@ -748,6 +839,56 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
         let (s, ..) = fetch(&sock, "/v1/plugins/photos/assets/download?ids=", "alice", None).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plays_the_clip_inside_a_motion_photo() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("Photos");
+        std::fs::create_dir_all(&root).unwrap();
+        // 10 bytes of picture, then the clip "CLIPDATA42"
+        std::fs::write(root.join("m.jpg"), b"PICTURE...CLIPDATA42").unwrap();
+        let db = d.path().join("index.db");
+        let c = crate::db::open(&db).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", root.to_str().unwrap()).unwrap();
+        c.execute(
+            "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, motion_offset, motion_length) VALUES
+                (1, ?1, 'm.jpg', 1, 1, 20, 1, 'photo', 10, 10), (2, ?1, 'm.jpg.x', 1, 2, 20, 1, 'photo', 15, 10)",
+            [lib as i64],
+        )
+        .unwrap();
+        let activity: Arc<Activity> = Arc::default();
+        let cache = d.path().join("cache");
+        let work = crate::work::start(db, d.path().join("libraries.json"), cache.clone(), activity.clone()).unwrap();
+        let ctx = Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity, work, cache: Arc::new(cache) };
+        let sock = d.path().join("photos.sock");
+        let listener = PeerChecked { listener: UnixListener::bind(&sock).unwrap(), allowed: allowed_uids() };
+        let server = tokio::spawn(serve(listener, ctx, Duration::from_secs(30)));
+        let get = |range: Option<&'static str>| {
+            let sock = sock.clone();
+            async move {
+                let s = UnixStream::connect(&sock).await.unwrap();
+                let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.unwrap();
+                tokio::spawn(conn);
+                let mut req = axum::http::Request::builder().uri("/v1/plugins/photos/asset/1/motion").header("host", "photos").header(USER_HEADER, "alice");
+                if let Some(r) = range {
+                    req = req.header("range", r);
+                }
+                let r = tx.send_request(req.body(http_body_util::Empty::<axum::body::Bytes>::new()).unwrap()).await.unwrap();
+                let (status, ct) = (r.status(), r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string());
+                (status, ct, r.into_body().collect().await.unwrap().to_bytes())
+            }
+        };
+        let (s, ct, body) = get(None).await;
+        assert_eq!((s, ct.as_str(), &body[..]), (StatusCode::OK, "video/mp4", &b"CLIPDATA42"[..]));
+        let (s, _, body) = get(Some("bytes=4-")).await;
+        assert_eq!((s, &body[..]), (StatusCode::PARTIAL_CONTENT, &b"DATA42"[..]));
+        // a window past the file's end, and a photo without a clip: nothing
+        let (s, ..) = fetch(&sock, "/v1/plugins/photos/asset/2/motion", "alice", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, ..) = fetch(&sock, "/v1/plugins/photos/asset/1/motion", "bob", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
         server.abort();
     }
 

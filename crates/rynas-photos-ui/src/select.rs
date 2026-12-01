@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use rynas_api_types::photos::{AssetFiles, IdList, MarkRequest, MarkResult, Month, View, flag};
+use rynas_api_types::photos::{AssetFiles, IdList, MAX_IDS, MarkRequest, MarkResult, Month, View, flag};
 
 use crate::api;
 use crate::i18n::{t, tn};
@@ -175,15 +175,35 @@ pub fn all_recycled(paths: &[String], with_bin: &HashSet<String>) -> bool {
 
 /// The bar shown over the top bar while photos are selected.
 #[component]
-pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View) -> impl IntoView {
+pub fn ActionBar(
+    sel: Selection,
+    months: StoredValue<Option<Months>>,
+    view: View,
+    /// A folder: every photo stays shown whatever its marks.
+    #[prop(optional)]
+    folder: bool,
+) -> impl IntoView {
     let state = RwSignal::new(State::Idle);
     let count = move || sel.ids.with(|s| s.len());
     let all_fav = move || sel.ids.with(|s| !s.is_empty() && s.values().all(|f| *f));
     let ids_now = move || sel.ids.with_untracked(|s| s.keys().copied().collect::<Vec<i64>>());
     let note = move |key: &'static str| state.set(State::Note(t(key).to_string()));
+    /// Most photos one download takes: their ids travel in the address.
+    const MAX_DOWNLOAD: usize = 1000;
+    // the server takes at most MAX_IDS at once: said here rather than as a failure
+    let too_many = move |ids: &[i64]| {
+        let over = ids.len() > MAX_IDS;
+        if over {
+            note("act.too_many");
+        }
+        over
+    };
 
     let favorite = move || {
         let ids = ids_now();
+        if too_many(&ids) {
+            return;
+        }
         let on = !sel.ids.with_untracked(|s| s.values().all(|f| *f));
         let Some(months) = months.get_value() else { return };
         state.set(State::Busy);
@@ -204,7 +224,10 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
     };
     let archive = move || {
         let ids = ids_now();
-        let on = view != View::Archive;
+        if too_many(&ids) {
+            return;
+        }
+        let on = folder || view != View::Archive;
         let Some(months) = months.get_value() else { return };
         state.set(State::Busy);
         leptos::task::spawn_local(async move {
@@ -212,7 +235,7 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
                 Ok(_) => {
                     // archived photos leave the timeline, unarchived ones the archive; the
                     // favorites show both
-                    if view != View::Favorites {
+                    if view != View::Favorites && !folder {
                         let set: HashSet<i64> = ids.iter().copied().collect();
                         change_months(&months, |m| without(m, &set));
                     }
@@ -225,6 +248,10 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
     };
     let download = move || {
         let ids = ids_now();
+        if ids.len() > MAX_DOWNLOAD {
+            note("act.too_many_download");
+            return;
+        }
         match ids.as_slice() {
             [] => {}
             [one] => api::save(&api::original(*one, true)),
@@ -233,6 +260,9 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
     };
     let ask_delete = move || {
         let ids = ids_now();
+        if too_many(&ids) {
+            return;
+        }
         state.set(State::Busy);
         leptos::task::spawn_local(async move {
             let files = api::post::<_, AssetFiles>("/assets/files", &IdList { ids: ids.clone() }).await;
@@ -269,8 +299,12 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
 
     // keys while something is selected and no photo is open over the grid
     let (a2, d2) = (archive, ask_delete);
-    let _keys = window_event_listener(leptos::ev::keydown, move |ev| {
+    let listener = window_event_listener(leptos::ev::keydown, move |ev| {
         if !sel.active() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() || crate::timeline::asset_of_path(&crate::pathname()).is_some() {
+            return;
+        }
+        // one action at a time, as the disabled buttons say
+        if state.get_untracked() == State::Busy {
             return;
         }
         match (ev.key().as_str(), ev.shift_key()) {
@@ -287,6 +321,8 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
         }
         ev.prevent_default();
     });
+    // a window listener stays after its view unless removed
+    on_cleanup(move || listener.remove());
     // a new selection forgets the last line
     Effect::new(move || {
         if sel.active() && matches!(state.get_untracked(), State::Note(_)) {
@@ -298,9 +334,10 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
     Effect::new(move || {
         if let State::Note(text) = state.get() {
             set_timeout(
+                // the bar may be gone by then (another section)
                 move || {
-                    if state.get_untracked() == State::Note(text) {
-                        state.set(State::Idle);
+                    if state.try_get_untracked() == Some(State::Note(text)) {
+                        state.try_set(State::Idle);
                     }
                 },
                 std::time::Duration::from_secs(5),
@@ -323,7 +360,7 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
                 </button>
                 <button type="button" class="ph-act" disabled=busy title="Shift+A" on:click=move |_| archive()>
                     <span aria-hidden="true">"▣"</span>
-                    <span class="ph-act-label">{t(if view == View::Archive { "act.unarchive" } else { "act.archive" })}</span>
+                    <span class="ph-act-label">{t(if view == View::Archive && !folder { "act.unarchive" } else { "act.archive" })}</span>
                 </button>
                 <button type="button" class="ph-act ph-danger" disabled=busy on:click=move |_| ask_delete()>
                     <span aria-hidden="true">"🗑"</span><span class="ph-act-label">{t("act.delete")}</span>
@@ -347,7 +384,7 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
                         }
                     }>
                         <div class="ph-dialog" role="alertdialog" aria-modal="true">
-                            <p class="ph-dialog-title">{tn("act.delete_files", n)}</p>
+                            <p class="ph-dialog-title">{if n == 1 { t("act.delete_file").to_string() } else { tn("act.delete_files", n) }}</p>
                             <p class:ph-warn=!recycle>{t(if recycle { "act.to_recycle" } else { "act.no_recycle" })}</p>
                             <div class="ph-dialog-buttons">
                                 <button type="button" class="ph-chip" on:click=move |_| state.set(State::Idle)>{t("act.cancel")}</button>

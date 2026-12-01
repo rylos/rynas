@@ -68,11 +68,11 @@ pub fn month_range(m: &str) -> Option<(i64, i64)> {
 /// Width, height and orientation of a row: the file's own, or else those of its thumbnail
 /// (made upright, so orientation 1); a file whose metadata has no size (most pictures saved
 /// by messaging apps) is not shown as a square.
-const SHAPE: &str = "CASE WHEN a.width > 0 AND a.height > 0 THEN a.width ELSE a.thumb_w END,
+pub(crate) const SHAPE: &str = "CASE WHEN a.width > 0 AND a.height > 0 THEN a.width ELSE a.thumb_w END,
                 CASE WHEN a.width > 0 AND a.height > 0 THEN a.height ELSE a.thumb_h END,
                 CASE WHEN a.width > 0 AND a.height > 0 THEN a.orientation ELSE 1 END";
 
-fn ratio(w: Option<i64>, h: Option<i64>, o: Option<i64>) -> u32 {
+pub(crate) fn ratio(w: Option<i64>, h: Option<i64>, o: Option<i64>) -> u32 {
     match (w, h) {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
             let (w, h) = crate::thumb::upright(w as u32, h as u32, o.unwrap_or(1) as u8);
@@ -83,14 +83,14 @@ fn ratio(w: Option<i64>, h: Option<i64>, o: Option<i64>) -> u32 {
 }
 
 /// The renditions' version: "" until made with the current recipe.
-fn version(hash: Option<&[u8]>, rev: Option<i64>) -> String {
+pub(crate) fn version(hash: Option<&[u8]>, rev: Option<i64>) -> String {
     match hash {
         Some(h) if h.len() >= 6 && rev == Some(crate::thumb::RECIPE) => format!("{}{}", crate::thumb::hex(&h[..6]), crate::thumb::RECIPE),
         _ => String::new(),
     }
 }
 
-fn flags(kind: &str, stack_kind: Option<&str>) -> u8 {
+pub(crate) fn flags(kind: &str, stack_kind: Option<&str>) -> u8 {
     let mut f = match kind {
         "video" => flag::VIDEO,
         "live" => flag::LIVE,
@@ -141,7 +141,7 @@ pub fn timeline(c: &Connection, user: &str, space: Space, view: View) -> Result<
     let mut months: BTreeMap<(i32, u32), Acc> = BTreeMap::new();
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, {SHAPE},
-                a.stack_id, a.kind, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime, COALESCE(k.favorite, 0)
+                a.stack_id, CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime, COALESCE(k.favorite, 0)
          {ROWS} WHERE a.taken_at_utc IS NOT NULL AND {}",
         view_filter(view)
     );
@@ -196,7 +196,7 @@ pub fn month(c: &Connection, user: &str, space: Space, view: View, m: &str) -> R
     let Some((start, end)) = month_range(m) else { return Ok(None) };
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60 AS lt, {SHAPE},
-                a.kind, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0)
+                CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0)
          {ROWS}
          WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4 AND {}",
         view_filter(view)
@@ -262,7 +262,7 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
                     a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, a.taken_tz, a.taken_src, a.duration_ms,
                     a.camera_make, a.camera_model, a.lens, a.iso, a.fnum, a.exposure, a.focal, a.lat, a.lon,
                     a.preview_w, a.preview_h, a.hash_b3, a.thumb_rev, a.stack_id,
-                    COALESCE(k.favorite, 0), COALESCE(k.archived, 0)
+                    COALESCE(k.favorite, 0), COALESCE(k.archived, 0), COALESCE(a.motion_length, 0)
              FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
              JOIN library l ON l.id = a.library_id
@@ -308,6 +308,7 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
                     v: version(hash.as_deref(), r.get(25)?),
                     favorite: r.get::<_, i64>(27)? != 0,
                     archived: r.get::<_, i64>(28)? != 0,
+                    motion: r.get::<_, i64>(29)? > 0 || kind == "live",
                 };
                 Ok((info, r.get::<_, Option<i64>>(26)?))
             })
@@ -325,6 +326,35 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
             .map_err(|e| e.to_string())?;
     }
     Ok(Some(info))
+}
+
+/// Where a live or motion photo's clip is, for a user who reads it: (library root, path
+/// inside it, mime, the clip's offset and length inside that file (`None`: the whole file)).
+#[allow(clippy::type_complexity)]
+pub fn motion(c: &Connection, user: &str, id: i64) -> Result<Option<(String, String, Option<String>, Option<(u64, u64)>)>, String> {
+    let inside: Option<(String, String, i64, i64)> = c
+        .prepare_cached(
+            "SELECT l.root, a.rel_path, a.motion_offset, a.motion_length FROM asset a
+             JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
+             JOIN library l ON l.id = a.library_id
+             WHERE a.id = ?1 AND l.root IS NOT NULL AND a.motion_length > 0",
+        )
+        .and_then(|mut st| st.query_row(params![id, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional())
+        .map_err(|e| e.to_string())?;
+    if let Some((root, rel, off, len)) = inside {
+        return Ok(Some((root, rel, Some("video/mp4".into()), Some((off.max(0) as u64, len.max(0) as u64)))));
+    }
+    // a live photo: the video of its stack
+    c.prepare_cached(
+        "SELECT l.root, v.rel_path, v.mime FROM asset a
+         JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
+         JOIN asset v ON v.stack_id = a.stack_id AND v.kind = 'video' AND v.library_id = a.library_id
+         JOIN library l ON l.id = v.library_id
+         WHERE a.id = ?1 AND a.stack_id IS NOT NULL AND l.root IS NOT NULL
+         ORDER BY v.id LIMIT 1",
+    )
+    .and_then(|mut st| st.query_row(params![id, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, None))).optional())
+    .map_err(|e| e.to_string())
 }
 
 /// Where an original is: (library root, path inside it, mime), for a user who reads it.

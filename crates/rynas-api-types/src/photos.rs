@@ -56,6 +56,13 @@ pub struct Library {
     pub name: String,
     pub state: LibraryState,
     pub assets: u64,
+    /// Where the file manager shows it to the asking user: `/home/Photos` for their own
+    /// library, `/<share>` for a shared one (an upload folder below it belongs to it).
+    #[serde(default)]
+    pub path: String,
+    /// The user may change it (upload, delete).
+    #[serde(default)]
+    pub writable: bool,
 }
 
 /// `GET libraries`: the libraries the asking user can see.
@@ -123,6 +130,39 @@ pub enum View {
     Archive,
 }
 
+/// `GET folders?library=&path=`: one folder of a library as it is on the disk: its folders
+/// (each with how many items are below it and the newest as its cover) and its own photos.
+/// Without `library`: the libraries the user reads, as the top folders. Every photo is there,
+/// archived ones too (marks only change the timelines).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FolderList {
+    /// The library, `None` at the top.
+    pub library: Option<u64>,
+    pub kind: Option<LibraryKind>,
+    /// The library's name ("" at the top).
+    pub name: String,
+    /// Path inside the library, `/`-separated, "" for its root.
+    pub path: String,
+    pub folders: Vec<FolderEntry>,
+    /// The photos directly in it, newest first, as a month's columns (one array per field;
+    /// `t` is the date taken, or the file's time while not read).
+    pub assets: Month,
+}
+
+/// A folder inside a [`FolderList`] (a library at the top).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FolderEntry {
+    pub name: String,
+    /// Set at the top: the library this entry opens.
+    pub library: Option<u64>,
+    pub kind: Option<LibraryKind>,
+    /// Items below it, all depths (a stack counts once).
+    pub items: u32,
+    /// The newest item below it and its rendition version ("" until made).
+    pub cover: Option<i64>,
+    pub cover_v: String,
+}
+
 /// `POST assets/mark`: favorite or archive photos for the asking user (marks are per user, so
 /// reading a library is enough). A stack is marked as a whole. Fields left out stay as they are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -163,7 +203,7 @@ pub struct IdList {
     pub ids: Vec<i64>,
 }
 
-/// `GET timeline/{YYYY-MM}?space=&v=`: one month, newest first, column by column (one array
+/// `GET timeline/{YYYY-MM}?space=&view=&v=`: one month, newest first, column by column (one array
 /// per field, the same index across them: a few dozen bytes per item, no per-item objects).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Month {
@@ -228,6 +268,10 @@ pub struct AssetInfo {
     pub favorite: bool,
     #[serde(default)]
     pub archived: bool,
+    /// A live or motion photo: `asset/{id}/motion` plays its clip (inside the file, or the
+    /// video of its stack).
+    #[serde(default)]
+    pub motion: bool,
 }
 
 /// A member of a stack in [`AssetInfo::stack`].

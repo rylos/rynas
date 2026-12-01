@@ -39,8 +39,9 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   priority. The 53 k library was not copied: the maintainer accepted these measurements.
 - **M2 in progress** 2026-12-01: timeline with squares or real shapes, thumbhash placeholders,
   scrubber and viewer (0.9.36–0.9.42); selection with favorite, archive, download (zip) and
-  delete to the recycle bin through the file manager, Favorites and Archive views (0.9.43).
-  Left: folder view, `GET libraries` with the user's paths, embedded motion photos.
+  delete to the recycle bin through the file manager, Favorites and Archive views (0.9.43–0.9.44);
+  folder view, `GET libraries` with the user's paths, live and motion photos played in the
+  viewer (0.9.45). Left for M2: smooth scroll measured over 53 k on a weak laptop.
 
 ## Benchmarks to run before committing to a model (start of M5)
 

@@ -18,6 +18,8 @@ axum = { workspace = true, features = ["query"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "signal", "macros", "fs", "io-util"] }
 tokio-util = { workspace = true, features = ["io", "io-util"] }
 rynas-zip.workspace = true
+# the archive's stream (an error at its end when it could not be finished)
+futures-core = "0.3"
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

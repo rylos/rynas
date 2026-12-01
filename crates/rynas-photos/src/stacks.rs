@@ -217,6 +217,24 @@ pub fn recompute(c: &mut Connection, library: i64) -> Result<usize, String> {
             changed += st.execute(params![a.id, a.kind, a.stack_id, a.stack_kind]).map_err(|e| e.to_string())?;
         }
     }
+    // the users' marks sit on a stack's top (crate::marks): a member that was marked before it
+    // joined the stack (or before another file became its top) hands its marks to the top
+    if changed > 0 {
+        tx.execute(
+            "INSERT INTO mark (user, asset_id, favorite, archived)
+                 SELECT k.user, a.stack_id, MAX(k.favorite), MAX(k.archived) FROM mark k JOIN asset a ON a.id = k.asset_id
+                 WHERE a.library_id = ?1 AND a.stack_id IS NOT NULL AND a.stack_id <> a.id
+                 GROUP BY k.user, a.stack_id
+             ON CONFLICT (user, asset_id) DO UPDATE SET favorite = MAX(favorite, excluded.favorite), archived = MAX(archived, excluded.archived)",
+            params![library],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM mark WHERE asset_id IN (SELECT id FROM asset WHERE library_id = ?1 AND stack_id IS NOT NULL AND stack_id <> id)",
+            params![library],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     tx.execute("UPDATE library SET stacks_dirty = 0 WHERE id = ?1", params![library]).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(changed)
@@ -333,5 +351,22 @@ mod tests {
         assert_eq!(dirty, 0);
         // nothing changes the second time
         assert_eq!(recompute(&mut c, lib).unwrap(), 0);
+    }
+
+    #[test]
+    fn marks_follow_the_stack_top() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = crate::db::open(&d.path().join("index.db")).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/p").unwrap() as i64;
+        c.execute("INSERT INTO asset (library_id, rel_path, dev, ino, size, mtime, kind) VALUES (?1, 'DSC_1.NEF', 1, 1, 1, 1, 'photo')", params![lib]).unwrap();
+        let raw = c.last_insert_rowid();
+        crate::marks::mark(&c, "alice", &rynas_api_types::photos::MarkRequest { ids: vec![raw], favorite: Some(true), archived: Some(true) }).unwrap();
+        // its JPEG arrives later: a stack whose top may be the new file
+        c.execute("INSERT INTO asset (library_id, rel_path, dev, ino, size, mtime, kind) VALUES (?1, 'DSC_1.JPG', 1, 2, 1, 1, 'photo')", params![lib]).unwrap();
+        recompute(&mut c, lib).unwrap();
+        let top: i64 = c.query_row("SELECT stack_id FROM asset WHERE id = ?1", params![raw], |r| r.get(0)).unwrap();
+        let marks: Vec<(i64, i64, i64)> =
+            c.prepare("SELECT asset_id, favorite, archived FROM mark").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(marks, vec![(top, 1, 1)], "the marks moved to the top, once");
     }
 }

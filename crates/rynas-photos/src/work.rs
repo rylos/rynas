@@ -566,7 +566,8 @@ impl Coordinator {
                 .prepare_cached(
                     "UPDATE asset SET mime = ?2, width = ?3, height = ?4, orientation = ?5, taken_at_utc = ?6, taken_tz = ?7,
                         taken_src = ?8, duration_ms = ?9, camera_make = ?10, camera_model = ?11, lens = ?12, iso = ?13,
-                        fnum = ?14, exposure = ?15, focal = ?16, lat = ?17, lon = ?18
+                        fnum = ?14, exposure = ?15, focal = ?16, lat = ?17, lon = ?18,
+                        motion_offset = ?21, motion_length = ?22
                      WHERE id = ?1 AND size = ?19 AND mtime = ?20",
                 )
                 .map_err(|e| e.to_string())?;
@@ -633,7 +634,9 @@ impl Coordinator {
                             m.lat,
                             m.lon,
                             size,
-                            mtime
+                            mtime,
+                            m.motion.map(|c| c.offset as i64),
+                            m.motion.map(|c| c.length as i64)
                         ])
                         .map_err(|e| e.to_string())?;
                         dirty.execute(params![asset]).map_err(|e| e.to_string())?;

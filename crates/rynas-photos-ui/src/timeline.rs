@@ -86,6 +86,66 @@ pub fn layout_month(mo: &Month, g: &Geometry) -> MonthLayout {
     MonthLayout { height: y, items }
 }
 
+/// The year and month of a day count since 1970 (proleptic Gregorian).
+fn year_month(days: i64) -> (i64, u32) {
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m as u32)
+}
+
+/// A folder's photos (newest first) as timeline months: the buckets (with their days' counts
+/// and ratio sums, as the server gives them) and each month's columns.
+pub fn split_months(all: &Month) -> (Vec<Bucket>, Vec<Month>) {
+    let mut buckets: Vec<Bucket> = Vec::new();
+    let mut months: Vec<Month> = Vec::new();
+    for k in 0..all.id.len() {
+        let day = all.t[k].div_euclid(86_400);
+        let (y, m) = year_month(day);
+        let key = format!("{y:04}-{m:02}");
+        if buckets.last().is_none_or(|b| b.m != key) {
+            buckets.push(Bucket { m: key, n: 0, v: String::new(), days: Vec::new() });
+            months.push(Month::default());
+        }
+        let (b, mo) = (buckets.last_mut().expect("pushed"), months.last_mut().expect("pushed"));
+        b.n += 1;
+        let dom = (day - first_of_month(y, m)) as u32 + 1;
+        match b.days.last_mut() {
+            Some(last) if last[0] == dom => {
+                last[1] += 1;
+                last[2] += all.r[k];
+            }
+            _ => b.days.push([dom, 1, all.r[k]]),
+        }
+        mo.id.push(all.id[k]);
+        mo.t.push(all.t[k]);
+        mo.r.push(all.r[k]);
+        mo.f.push(all.f[k]);
+        mo.dur.push(all.dur[k]);
+        mo.th.push(all.th[k].clone());
+        mo.sk.push(all.sk[k]);
+        mo.tv.push(all.tv[k].clone());
+    }
+    (buckets, months)
+}
+
+/// The day count of the first of a month.
+fn first_of_month(y: i64, m: u32) -> i64 {
+    // days_from_civil
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// Estimated height of a month at the grid's measures.
 pub fn estimate_month(b: &Bucket, g: &Geometry) -> f64 {
     MONTH_HEADER + b.days.iter().map(|d| estimate_day(d[1], d[2], g)).sum::<f64>()
@@ -131,7 +191,16 @@ pub fn Timeline(space: RwSignal<Space>, square: RwSignal<bool>, view: View, sel:
                 <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
             }.into_any(),
             Some(Ok(tl)) if tl.buckets.is_empty() => view! { <p class="ph-note">{t(empty)}</p> }.into_any(),
-            Some(Ok(tl)) => view! { <Grid buckets=tl.buckets space=space.get_untracked() square=square view=view sel=sel registry=months /> }.into_any(),
+            Some(Ok(tl)) => {
+                // where a photo opened from its own address goes back to
+                let home = match view {
+                    View::Timeline => "/photos",
+                    View::Favorites => "/photos/favorites",
+                    View::Archive => "/photos/archive",
+                }
+                .to_string();
+                view! { <Grid buckets=tl.buckets space=space.get_untracked() square=square view=view sel=sel registry=months home=home /> }.into_any()
+            }
         }}
     }
 }
@@ -147,8 +216,20 @@ fn throttled(pending: Rc<Cell<bool>>, f: impl FnOnce() + 'static) {
     });
 }
 
+/// The grid of a timeline (months fetched as they come near) or of a folder (`preloaded`:
+/// every month already there); `home` is the address to go back to when a photo opened from
+/// its own address is closed.
 #[component]
-fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, sel: Selection, registry: StoredValue<Option<Months>>) -> impl IntoView {
+pub fn Grid(
+    buckets: Vec<Bucket>,
+    space: Space,
+    square: RwSignal<bool>,
+    view: View,
+    sel: Selection,
+    registry: StoredValue<Option<Months>>,
+    #[prop(optional)] preloaded: Option<Vec<Month>>,
+    #[prop(optional)] home: Option<String>,
+) -> impl IntoView {
     let buckets = Arc::new(buckets);
     let n = buckets.len();
     let scroller = NodeRef::<leptos::html::Div>::new();
@@ -158,7 +239,9 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, 
     // the last scroll: the date label shows while it is recent
     let scrolling = RwSignal::new(false);
     let generation = StoredValue::new(0u32);
-    let months: Months = Arc::new((0..n).map(|_| RwSignal::new(None)).collect());
+    let filled = preloaded.is_some();
+    let mut pre = preloaded.unwrap_or_default().into_iter();
+    let months: Months = Arc::new((0..n).map(|_| RwSignal::new(pre.next().map(Arc::new))).collect());
     // the actions of the selection bar change these months in place
     registry.set_value(Some(months.clone()));
     // only its own: the grid that replaces it may have registered already
@@ -168,7 +251,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, 
             registry.set_value(None);
         }
     });
-    let requested: Rc<Vec<Cell<bool>>> = Rc::new((0..n).map(|_| Cell::new(false)).collect());
+    let requested: Rc<Vec<Cell<bool>>> = Rc::new((0..n).map(|_| Cell::new(filled)).collect());
     let geometry = Memo::new(move |_| Geometry::for_width((width.get() - SCRUBBER).max(100.0), square.get()));
     let layouts: Vec<Memo<Option<Arc<MonthLayout>>>> = months
         .iter()
@@ -280,9 +363,10 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, 
         generation.update_value(|g| *g = g.wrapping_add(1));
         let mine = generation.get_value();
         set_timeout(
+            // the grid may be gone by then (another folder)
             move || {
-                if generation.get_value() == mine {
-                    scrolling.set(false)
+                if generation.try_get_value() == Some(mine) {
+                    scrolling.try_set(false);
                 }
             },
             std::time::Duration::from_millis(1200),
@@ -308,10 +392,12 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, 
     // the viewer: the photo of a `/photos/asset/<id>` address, the loaded photos as its order
     let current = RwSignal::new(asset_of_path(&pathname()));
     let pushed = StoredValue::new(false);
-    let _ = window_event_listener(leptos::ev::popstate, move |_| {
+    let listener = window_event_listener(leptos::ev::popstate, move |_| {
         pushed.set_value(false);
         current.set(asset_of_path(&pathname()));
     });
+    // a window listener stays after its view unless removed
+    on_cleanup(move || listener.remove());
     let m6 = months.clone();
     let order = Signal::derive(move || {
         let mut out = Vec::new();
@@ -332,9 +418,11 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, 
     // a click on a tile: opens it, or selects while a selection is going on
     let pick = Callback::new(move |(id, favorite, shift): (i64, bool, bool)| {
         if shift && let Some(a) = sel.anchor.get_value() {
+            // one pass over the loaded photos, whatever the range's size
             let items: Vec<(i64, bool)> = order.with_untracked(|o| {
                 let ids: Vec<i64> = o.iter().map(|e| e.id).collect();
-                range(&ids, a, id).into_iter().filter_map(|x| o.iter().find(|e| e.id == x).map(|e| (e.id, e.favorite))).collect()
+                let picked: std::collections::HashSet<i64> = range(&ids, a, id).into_iter().collect();
+                o.iter().filter(|e| picked.contains(&e.id)).map(|e| (e.id, e.favorite)).collect()
             });
             sel.set_all(&items, true);
             sel.anchor.set_value(Some(id));
@@ -344,12 +432,28 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, 
     });
     let m7 = months.clone();
     let on_favorite = Callback::new(move |(id, on): (i64, bool)| {
-        crate::select::favorite_changed(&m7, view, &std::collections::HashSet::from([id]), on);
+        let set = std::collections::HashSet::from([id]);
+        if view == View::Favorites && !on && current.get_untracked().is_some() {
+            // still shown while the viewer is open (its neighbours stay): it leaves on close
+            crate::select::change_months(&m7, |m| crate::select::with_favorite(m, &set, false));
+        } else {
+            crate::select::favorite_changed(&m7, view, &set, on);
+        }
         sel.ids.update(|s| {
             if let Some(f) = s.get_mut(&id) {
                 *f = on;
             }
         });
+    });
+    // in Favorites, what stopped being one while the viewer was open leaves once it closes
+    let m8 = months.clone();
+    Effect::new(move || {
+        if view == View::Favorites && current.get().is_none() {
+            crate::select::change_months(&m8, |m| {
+                let gone: std::collections::HashSet<i64> = (0..m.id.len()).filter(|&k| m.f[k] & flag::FAVORITE == 0).map(|k| m.id[k]).collect();
+                if gone.is_empty() { None } else { crate::select::without(m, &gone) }
+            });
+        }
     });
     let open = Callback::new(move |id: i64| {
         if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
@@ -367,7 +471,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, 
             }
         } else {
             if let Some(h) = h {
-                let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/photos"));
+                let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(home.as_deref().unwrap_or("/photos")));
             }
             current.set(None);
         }
@@ -468,6 +572,13 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                             let on = !all();
                             sel.set_all(&of_day(), on);
                         }
+                        on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                            if matches!(ev.key().as_str(), " " | "Enter") {
+                                ev.prevent_default();
+                                let on = !all();
+                                sel.set_all(&of_day(), on);
+                            }
+                        }
                     ></span>
                     {date_label(when, true)}
                 </h3>
@@ -481,6 +592,7 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
             }
             let src = (!mo.tv[idx].is_empty()).then(|| api::thumb(id, &mo.tv[idx]));
             let video = mo.f[idx] & flag::VIDEO != 0;
+            let live = mo.f[idx] & flag::LIVE != 0;
             let (dur, stack) = (mo.dur[idx], mo.sk[idx]);
             // the mark follows the month (changed in place by the actions)
             let favorite = move || month.with(|m| m.as_ref().and_then(|m| m.id.iter().position(|x| *x == id).map(|k| m.f[k] & flag::FAVORITE != 0)).unwrap_or(false));
@@ -490,7 +602,8 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                 <a
                     class="ph-tile"
                     class:selected=move || sel.has(id)
-                    class:selecting=move || sel.active()
+                    aria-label=date_label(mo.t[idx], false)
+                    aria-pressed=move || sel.active().then(|| sel.has(id).to_string())
                     style:background-image=blur
                     href=format!("/photos/asset/{id}")
                     on:click=move |ev: leptos::ev::MouseEvent| {
@@ -511,18 +624,22 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                             open.run(id);
                         }
                     }
+                    // Space selects from the keyboard, as the check does with the pointer
+                    on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                        if ev.key() == " " && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key()) {
+                            ev.prevent_default();
+                            pick.run((id, favorite(), ev.shift_key()));
+                        }
+                    }
                     style:transform=format!("translate({x}px,{y}px)") style:width=format!("{w}px") style:height=format!("{h}px")>
                     {src.map(|s| view! { <img src=s alt="" decoding="async" draggable="false" /> })}
                     // the duration once known, a play mark until then
                     {video.then(|| view! { <span class="ph-badge">{if dur > 0 { duration(dur) } else { "▶".to_string() }}</span> })}
+                    {live.then(|| view! { <span class="ph-badge">"LIVE"</span> })}
                     {(stack > 1).then(|| view! { <span class="ph-badge ph-stack">{stack}</span> })}
                     <Show when=favorite><span class="ph-fav" aria-hidden="true">"★"</span></Show>
-                    <span
-                        class="ph-check"
-                        role="checkbox"
-                        aria-checked=move || sel.has(id).to_string()
-                        aria-label=move || t("act.select")
-                    ></span>
+                    // the tile itself says whether it is selected (aria-pressed)
+                    <span class="ph-check" aria-hidden="true" title=move || t("act.select")></span>
                 </a>
             }
             .into_any()
@@ -709,6 +826,38 @@ mod tests {
         }
         assert_eq!(l.items[5], Item::Day { y: MONTH_HEADER + 40.0 + 1000.0 / 6.0, t: d(9) });
         assert!((l.height - (MONTH_HEADER + 40.0 + 1000.0 / 6.0 + 40.0 + 200.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calendar_both_ways() {
+        // 2024-07-10 is day 19914; 1970-01-01 is 0; 2000-02-29 is 11016
+        assert_eq!(year_month(19_914), (2024, 7));
+        assert_eq!(first_of_month(2024, 7), 19_905);
+        assert_eq!(year_month(0), (1970, 1));
+        assert_eq!(year_month(11_016), (2000, 2));
+        assert_eq!(first_of_month(2000, 3), 11_017);
+        assert_eq!(year_month(-1), (1969, 12));
+    }
+
+    #[test]
+    fn a_folder_splits_into_months() {
+        let d = |day: i64| day * 86_400 + 3600;
+        let all = Month {
+            id: vec![1, 2, 3, 4],
+            t: vec![d(19_914), d(19_914), d(19_904), d(19_903)],
+            r: vec![1000, 1500, 750, 1000],
+            f: vec![0; 4],
+            dur: vec![0; 4],
+            th: vec![String::new(); 4],
+            sk: vec![1; 4],
+            tv: vec![String::new(); 4],
+        };
+        let (b, m) = split_months(&all);
+        assert_eq!(b.iter().map(|b| (b.m.as_str(), b.n, b.days.clone())).collect::<Vec<_>>(), vec![
+            ("2024-07", 2, vec![[10, 2, 2500]]),
+            ("2024-06", 2, vec![[30, 1, 750], [29, 1, 1000]]),
+        ]);
+        assert_eq!((m[0].id.clone(), m[1].id.clone()), (vec![1, 2], vec![3, 4]));
     }
 
     #[test]
