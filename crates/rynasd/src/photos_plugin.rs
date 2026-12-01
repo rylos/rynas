@@ -774,7 +774,7 @@ impl Plugin {
                 Ok(grant(fs, &[r], GroupGrant { gid, user: false, write: false, owner: None }, &|| token.as_ref().is_some_and(|t| t.is_cancelled())))
             })
             .await?;
-            say(&format!("{}: read access for {PLUGIN_USER} on {} of {} entries", share.path, c.acl_entries, c.scanned));
+            say(&format!("{}: read access for {PLUGIN_USER}: {} entries walked, {} ACLs written (folders also get a default ACL)", share.path, c.scanned, c.acl_entries));
             if c.errors > 0 {
                 say(&format!("warning: {}: {} entries could not be changed: {}", share.path, c.errors, c.error_samples.join("; ")));
             } else if !c.cancelled {
