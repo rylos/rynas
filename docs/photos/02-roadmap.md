@@ -33,8 +33,10 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   thumbnails and previews for all in about 100 s (about 20 files/s, 2 min 17 s of CPU),
   no errors. Deleting a folder removes its assets; idle, the plugin exits and rynasd uses
   no CPU. `apt remove` unmounts the libraries; reinstalling mounts them again and the
-  index is kept (2,050 files walked again in about 1 s). Still to do: the 53 k library and
-  the QNAP measurement.
+  index is kept (2,050 files walked again in about 1 s). On a J1800 (2 GB) a shared library
+  of 13,576 items (45 GB): walked in 2 s, metadata at about 37 items/s, thumbnails and previews
+  at about 1.6 JPEG/s with one job at a time (half the cores), a few hours in all at low
+  priority. The 53 k library was not copied: the maintainer accepted these measurements.
 
 ## Benchmarks to run before committing to a model (start of M5)
 
