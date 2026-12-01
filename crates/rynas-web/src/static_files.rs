@@ -63,7 +63,7 @@ pub async fn file_view_headers(req: Request, next: Next) -> Response {
 
 /// Routes of the interface whose last segment may contain a dot (folder names).
 pub fn is_ui_route(path: &str) -> bool {
-    path == "/files" || path.starts_with("/files/")
+    ["/files", "/photos"].iter().any(|r| path == *r || path.strip_prefix(r).is_some_and(|rest| rest.starts_with('/')))
 }
 
 /// Whether a path the UI folder does not have gets the SPA shell (`index.html`): routes of the
@@ -304,6 +304,8 @@ mod tests {
         assert!(is_ui_route("/files"));
         assert!(is_ui_route("/files/photos/2024.summer"));
         assert!(!is_ui_route("/files-app/rynas-files.js"));
+        assert!(is_ui_route("/photos/folder/Foto/2024.07"));
+        assert!(!is_ui_route("/photosx/a.js"));
         assert!(!is_ui_route("/favicon.svg"));
         assert!(FILE_VIEW_CSP.contains("frame-ancestors 'self'"));
         assert!(!FILE_VIEW_CSP.contains("script-src"));

@@ -26,7 +26,7 @@ use axum::routing::{any, get};
 use axum::{Extension, Json, Router};
 use http_body_util::{BodyExt, Limited};
 use rynas_api_types::error_codes;
-use rynas_api_types::plugins::{API_VERSION, Manifest, PluginInfo, PluginList, RUN_DIR, SHARE_DIR, valid_id};
+use rynas_api_types::plugins::{API_VERSION, Manifest, PluginInfo, PluginList, RUN_DIR, SHARE_DIR, ui_url, valid_id, valid_ui_file};
 
 use crate::app::AppState;
 use crate::auth::CurrentSession;
@@ -59,6 +59,11 @@ impl Plugins {
         self.run_dir.join(format!("{id}.sock"))
     }
 
+    /// The interface files of plugin `id` (a valid id).
+    fn ui_dir(&self, id: &str) -> PathBuf {
+        self.share_dir.join(id).join("ui")
+    }
+
     /// The installed plugins, sorted by id. A manifest that cannot be read or whose id is not
     /// its folder's is skipped (logged): a broken package never breaks the list.
     pub fn list(&self) -> PluginList {
@@ -72,13 +77,12 @@ impl Plugins {
                 let m = read_manifest(&e.path().join("manifest.toml"), &id)
                     .map_err(|err| tracing::warn!("plugin {id}: {err}"))
                     .ok()?;
-                Some(PluginInfo {
-                    available: self.socket(&id).exists(),
-                    compatible: m.api <= API_VERSION,
-                    id,
-                    name: m.name,
-                    version: m.version,
-                })
+                let (available, compatible) = (self.socket(&id).exists(), m.api <= API_VERSION);
+                let ui = m
+                    .ui
+                    .filter(|f| available && compatible && valid_ui_file(f) && self.ui_dir(&id).join(f).is_file())
+                    .map(|f| ui_url(&id, &f));
+                Some(PluginInfo { available, compatible, id, name: m.name, version: m.version, ui })
             })
             .collect();
         plugins.sort_by(|a, b| a.id.cmp(&b.id));
@@ -93,6 +97,36 @@ fn read_manifest(path: &Path, id: &str) -> Result<Manifest, String> {
         return Err(format!("{}: id {:?} differs from its folder", path.display(), m.id));
     }
     Ok(m)
+}
+
+/// `GET /plugin-ui/<id>/<file>`: the files of an installed plugin's interface (static, served
+/// to anyone like the rynas interface itself; the plugin's API checks the session). Names with
+/// a content hash are immutable, the rest revalidated; `.br`/`.gz` siblings are used.
+async fn ui_file(State(plugins): State<std::sync::Arc<Plugins>>, UrlPath((id, file)): UrlPath<(String, String)>, req: Request) -> Response {
+    use tower::ServiceExt;
+    if !valid_id(&id) || !valid_ui_file(&file) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = plugins.ui_dir(&id).join(&file);
+    let wasm = file.ends_with(".wasm");
+    let mut r = match tower_http::services::ServeFile::new(&path).precompressed_br().precompressed_gzip().oneshot(req).await {
+        Ok(r) => r.map(Body::new),
+        Err(e) => match e {},
+    };
+    if r.status().is_success() || r.status() == StatusCode::NOT_MODIFIED {
+        let cache = if crate::static_files::is_hashed(&file) { "public, max-age=31536000, immutable" } else { "no-cache" };
+        r.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static(cache));
+        // some MIME tables lack .wasm: streaming compilation needs this type
+        if wasm {
+            r.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/wasm"));
+        }
+    }
+    r
+}
+
+/// The routes of the plugins' interface files (outside `/api`, no session needed).
+pub fn ui_routes(plugins: std::sync::Arc<Plugins>) -> Router {
+    Router::new().route("/plugin-ui/{id}/{*file}", get(ui_file)).with_state(plugins)
 }
 
 pub fn routes() -> Router<AppState> {
@@ -205,5 +239,37 @@ mod tests {
         assert_eq!(l.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["newer", "photos"]);
         assert_eq!((l[1].available, l[1].compatible, l[1].version.as_str()), (true, true, "0.9.28"));
         assert_eq!((l[0].available, l[0].compatible), (false, false));
+    }
+
+    #[tokio::test]
+    async fn interface_files() {
+        use tower::ServiceExt;
+        let t = tempfile::tempdir().unwrap();
+        let (run, share) = (t.path().join("run"), t.path().join("share"));
+        std::fs::create_dir_all(&run).unwrap();
+        manifest(&share, "photos", "id = \"photos\"\nname = \"Photos\"\napi = 1\nui = \"photos-ui-0123456789abcdef.js\"\n");
+        let p = std::sync::Arc::new(Plugins::new(&run, &share));
+        // no file, no socket: no interface
+        assert_eq!(p.list().plugins[0].ui, None);
+        std::fs::create_dir_all(share.join("photos/ui")).unwrap();
+        std::fs::write(share.join("photos/ui/photos-ui-0123456789abcdef.js"), "export {}").unwrap();
+        std::fs::write(share.join("photos/ui/plain.wasm"), "\0asm").unwrap();
+        assert_eq!(p.list().plugins[0].ui, None, "not available without its socket");
+        std::fs::write(run.join("photos.sock"), "").unwrap();
+        assert_eq!(p.list().plugins[0].ui.as_deref(), Some("/plugin-ui/photos/photos-ui-0123456789abcdef.js"));
+
+        let get = |uri: &str| {
+            let app = ui_routes(p.clone());
+            let req = axum::http::Request::builder().uri(uri).body(Body::empty()).unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        let r = get("/plugin-ui/photos/photos-ui-0123456789abcdef.js").await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        let r = get("/plugin-ui/photos/plain.wasm").await;
+        assert_eq!((r.status(), r.headers()[header::CACHE_CONTROL].to_str().unwrap(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "no-cache", "application/wasm"));
+        for bad in ["/plugin-ui/photos/../manifest.toml", "/plugin-ui/photos/%2e%2e/manifest.toml", "/plugin-ui/Photos/x.js", "/plugin-ui/photos/.x", "/plugin-ui/photos/missing.js"] {
+            assert_eq!(get(bad).await.status(), StatusCode::NOT_FOUND, "{bad}");
+        }
     }
 }

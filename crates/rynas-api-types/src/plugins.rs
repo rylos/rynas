@@ -38,6 +38,24 @@ pub struct Manifest {
     /// Version of the plugin package.
     #[serde(default)]
     pub version: String,
+    /// Its interface: the entry module (a file name, see [`valid_ui_file`]) inside
+    /// `<SHARE_DIR>/<id>/ui/`, which rynas-web serves at `/plugin-ui/<id>/` ([`ui_url`]).
+    #[serde(default)]
+    pub ui: Option<String>,
+}
+
+/// Where rynas-web serves the files of a plugin's `ui/` folder.
+pub fn ui_url(id: &str, file: &str) -> String {
+    format!("/plugin-ui/{id}/{file}")
+}
+
+/// A path inside a plugin's `ui/` folder: at most 4 parts of `[A-Za-z0-9._-]`, none starting
+/// with a dot (no `..`, no hidden files).
+pub fn valid_ui_file(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    (1..=4).contains(&parts.len())
+        && path.len() <= 200
+        && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
 }
 
 /// One entry of `GET /api/v1/plugins`.
@@ -50,6 +68,9 @@ pub struct PluginInfo {
     pub available: bool,
     /// It speaks a contract this rynas knows ([`API_VERSION`] or older).
     pub compatible: bool,
+    /// URL of its interface's entry module, when it has one, it is available and compatible.
+    #[serde(default)]
+    pub ui: Option<String>,
 }
 
 /// Answer of `GET /api/v1/plugins`, sorted by id.
@@ -69,6 +90,16 @@ mod tests {
         }
         for bad in ["", "Photos", "0abc", "-x", "a/b", "a.b", "..", "a_b", &"a".repeat(33)] {
             assert!(!valid_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ui_files() {
+        for ok in ["photos-ui-0123456789abcdef.js", "a/b.wasm", "x_y-1.css"] {
+            assert!(valid_ui_file(ok), "{ok}");
+        }
+        for bad in ["", "../x", "a/../b", ".hidden", "a//b", "/abs", "a b", "a/b/c/d/e", "a\\b"] {
+            assert!(!valid_ui_file(bad), "{bad}");
         }
     }
 }

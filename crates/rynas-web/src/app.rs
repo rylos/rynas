@@ -41,6 +41,7 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState, ui_dir: PathBuf) -> Router {
+    let state_plugins = state.plugins.clone();
     let api = crate::api::router(state.clone());
     // outside /api/v1 too: 401 without a session, so /api/v2/x reveals nothing (A23)
     let api_rest = axum::Router::new()
@@ -60,6 +61,7 @@ pub fn router(state: AppState, ui_dir: PathBuf) -> Router {
     Router::new()
         .nest("/api/v1", api)
         .merge(api_rest)
+        .merge(crate::plugins::ui_routes(state_plugins))
         .merge(crate::static_files::router(ui_dir))
         // files the file manager shows inside the page: framed by rynas only, inert
         .layer(axum::middleware::from_fn(crate::static_files::file_view_headers))
