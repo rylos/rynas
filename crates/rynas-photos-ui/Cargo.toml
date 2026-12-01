@@ -25,7 +25,7 @@ thumbhash.workspace = true
 [dependencies.web-sys]
 workspace = true
 features = [
-  "Window", "Document", "Element", "HtmlElement", "Location", "History", "Storage",
+  "Window", "Document", "Element", "DomTokenList", "HtmlElement", "Location", "History", "Storage",
   "Request", "RequestInit", "RequestCredentials", "Response", "Headers", "AbortController", "AbortSignal",
   "Event", "CustomEvent", "CustomEventInit", "EventTarget", "KeyboardEvent", "MouseEvent", "PopStateEvent",
   "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement",

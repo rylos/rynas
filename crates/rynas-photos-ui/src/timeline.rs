@@ -498,7 +498,14 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                             return;
                         }
                         ev.prevent_default();
-                        if sel.active() {
+                        // the check selects; so does any click while selecting (one handler
+                        // for both: the events are delegated, a stopped click of the check
+                        // still reached the tile and undid it)
+                        let on_check = ev
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                            .is_some_and(|e| e.class_list().contains("ph-check"));
+                        if on_check || sel.active() {
                             pick.run((id, favorite(), ev.shift_key()));
                         } else if !ev.shift_key() {
                             open.run(id);
@@ -515,11 +522,6 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                         role="checkbox"
                         aria-checked=move || sel.has(id).to_string()
                         aria-label=move || t("act.select")
-                        on:click=move |ev: leptos::ev::MouseEvent| {
-                            ev.prevent_default();
-                            ev.stop_propagation();
-                            pick.run((id, favorite(), ev.shift_key()));
-                        }
                     ></span>
                 </a>
             }

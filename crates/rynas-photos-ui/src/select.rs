@@ -64,8 +64,10 @@ impl Selection {
         });
     }
 
+    /// Empties it. Reads untracked: an effect that clears it (another section) must not
+    /// wake on every selection and undo it.
     pub fn clear(&self) {
-        if self.active() {
+        if self.ids.with_untracked(|s| !s.is_empty()) {
             self.ids.set(BTreeMap::new());
         }
         self.anchor.set_value(None);
@@ -333,8 +335,18 @@ pub fn ActionBar(sel: Selection, months: StoredValue<Option<Months>>, view: View
                 let n = paths.len();
                 let d = delete;
                 view! {
-                    <div class="ph-dialog-back" on:click=move |_| state.set(State::Idle)>
-                        <div class="ph-dialog" role="alertdialog" aria-modal="true" on:click=|ev| ev.stop_propagation()>
+                    // closed by a click on the shade only (events are delegated: a click
+                    // inside the dialog reaches this handler too)
+                    <div class="ph-dialog-back" on:click=move |ev: leptos::ev::MouseEvent| {
+                        let on_shade = ev
+                            .target()
+                            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+                            .is_some_and(|e| e.class_list().contains("ph-dialog-back"));
+                        if on_shade {
+                            state.set(State::Idle);
+                        }
+                    }>
+                        <div class="ph-dialog" role="alertdialog" aria-modal="true">
                             <p class="ph-dialog-title">{tn("act.delete_files", n)}</p>
                             <p class:ph-warn=!recycle>{t(if recycle { "act.to_recycle" } else { "act.no_recycle" })}</p>
                             <div class="ph-dialog-buttons">
