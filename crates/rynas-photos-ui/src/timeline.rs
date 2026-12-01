@@ -23,6 +23,7 @@ use wasm_bindgen::closure::Closure;
 use crate::api::{self, Fail};
 use crate::i18n::{lang, month_label, t};
 use crate::layout::{Geometry, estimate_day, justify};
+use crate::viewer::{Entry, Viewer};
 
 /// Height of a month's title line.
 pub const MONTH_HEADER: f64 = 56.0;
@@ -266,7 +267,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
 
     // the date at the top of the screen, for the scrubber's label
     let (b4, l4) = (buckets.clone(), layouts.clone());
-    let current = Memo::new(move |_| {
+    let date_now = Memo::new(move |_| {
         let st = top.get() + 8.0;
         let i = offsets.with(|o| find(o, st));
         let off = offsets.with(|o| o[i]);
@@ -277,6 +278,47 @@ fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
                 day.map(|t| date_label(t, false)).unwrap_or_else(|| month_label(&b4[i].m))
             }
             None => month_label(&b4[i].m),
+        }
+    });
+
+    // the viewer: the photo of a `/photos/asset/<id>` address, the loaded photos as its order
+    let current = RwSignal::new(asset_of_path(&pathname()));
+    let pushed = StoredValue::new(false);
+    let _ = window_event_listener(leptos::ev::popstate, move |_| {
+        pushed.set_value(false);
+        current.set(asset_of_path(&pathname()));
+    });
+    let m6 = months.clone();
+    let order = Signal::derive(move || {
+        let mut out = Vec::new();
+        for m in &m6 {
+            m.with(|mo| {
+                if let Some(mo) = mo {
+                    out.extend((0..mo.id.len()).map(|k| Entry { id: mo.id[k], v: mo.tv[k].clone(), video: mo.f[k] & flag::VIDEO != 0 }));
+                }
+            });
+        }
+        out
+    });
+    let open = Callback::new(move |id: i64| {
+        if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+            let _ = h.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&format!("/photos/asset/{id}")));
+        }
+        pushed.set_value(true);
+        current.set(Some(id));
+    });
+    let close = Callback::new(move |_: ()| {
+        let h = web_sys::window().and_then(|w| w.history().ok());
+        if pushed.get_value() {
+            // back to the grid's own address, as the browser's Back button would
+            if let Some(h) = h {
+                let _ = h.back();
+            }
+        } else {
+            if let Some(h) = h {
+                let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/photos"));
+            }
+            current.set(None);
         }
     });
 
@@ -312,7 +354,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
                                 style:height=move || format!("{}px", heights.with(|h| h[i]))
                             >
                                 <h2 class="ph-month-title">{label}<span class="ph-count">{count}" "{t("items")}</span></h2>
-                                <For each=move || items.get() key=item_key children=move |it| item_view(it, month) />
+                                <For each=move || items.get() key=item_key children=move |it| item_view(it, month, open) />
                             </section>
                         }
                     }
@@ -320,7 +362,8 @@ fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
             </div>
         </div>
         // outside the scrolling area: it stays put while the photos move
-        <Scrubber buckets=buckets offsets=offsets total=total top=top vh=vh scroller=scroller scrolling=scrolling current=current />
+        <Scrubber buckets=buckets offsets=offsets total=total top=top vh=vh scroller=scroller scrolling=scrolling current=date_now />
+        <Viewer current=current order=order on_close=close />
         </div>
     }
 }
@@ -333,7 +376,16 @@ fn item_key(it: &Item) -> (i64, i64, i64) {
     }
 }
 
-fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>) -> AnyView {
+/// The photo of a `/photos/asset/<id>` address.
+pub fn asset_of_path(path: &str) -> Option<i64> {
+    path.strip_prefix("/photos/asset/")?.split('/').next()?.parse().ok()
+}
+
+fn pathname() -> String {
+    web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default()
+}
+
+fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>) -> AnyView {
     match it {
         Item::Day { y, t } => view! { <h3 class="ph-day-title" style:top=format!("{y}px")>{date_label(t, true)}</h3> }.into_any(),
         Item::Tile { idx, x, y, w, h } => {
@@ -343,7 +395,16 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>) -> AnyView {
             let video = mo.f[idx] & flag::VIDEO != 0;
             let (dur, stack) = (mo.dur[idx], mo.sk[idx]);
             view! {
-                <a class="ph-tile" href=format!("/photos/asset/{id}") style:transform=format!("translate({x}px,{y}px)") style:width=format!("{w}px") style:height=format!("{h}px")>
+                <a
+                    class="ph-tile"
+                    href=format!("/photos/asset/{id}")
+                    on:click=move |ev: leptos::ev::MouseEvent| {
+                        if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
+                            ev.prevent_default();
+                            open.run(id);
+                        }
+                    }
+                    style:transform=format!("translate({x}px,{y}px)") style:width=format!("{w}px") style:height=format!("{h}px")>
                     {src.map(|s| view! { <img src=s alt="" decoding="async" draggable="false" /> })}
                     // the duration once known, a play mark until then
                     {video.then(|| view! { <span class="ph-badge">{if dur > 0 { duration(dur) } else { "▶".to_string() }}</span> })}

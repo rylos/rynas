@@ -57,3 +57,13 @@ pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Fail> {
 pub fn thumb(id: i64, v: &str) -> String {
     format!("{BASE}/asset/{id}/thumb?v={v}")
 }
+
+/// URL of a preview (1440 px on the short side).
+pub fn preview(id: i64, v: &str) -> String {
+    format!("{BASE}/asset/{id}/preview?v={v}")
+}
+
+/// URL of the original file; `download` asks for it as an attachment.
+pub fn original(id: i64, download: bool) -> String {
+    if download { format!("{BASE}/asset/{id}/original?download=1") } else { format!("{BASE}/asset/{id}/original") }
+}

@@ -7,6 +7,7 @@ pub mod api;
 pub mod i18n;
 pub mod layout;
 mod timeline;
+pub mod viewer;
 
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
