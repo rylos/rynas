@@ -2572,7 +2572,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rynas-api-types"
-version = "0.9.42"
+version = "0.9.43"
 dependencies = [
  "rynas-schedule",
  "serde",
@@ -2581,15 +2581,14 @@ dependencies = [
 
 [[package]]
 name = "rynas-files"
-version = "0.9.42"
+version = "0.9.43"
 dependencies = [
  "aes-gcm 0.10.3",
- "crc32fast",
- "flate2",
  "libc",
  "md-5",
  "nom-exif",
  "rynas-api-types",
+ "rynas-zip",
  "serde",
  "serde_json",
  "sha1",
@@ -2626,9 +2625,18 @@ dependencies = [
 
 [[package]]
 name = "rynas-schedule"
-version = "0.9.42"
+version = "0.9.43"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "rynas-zip"
+version = "0.9.43"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "libc",
 ]
 
 [[package]]
