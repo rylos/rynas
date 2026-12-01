@@ -108,6 +108,59 @@ pub mod flag {
     pub const BURST: u8 = 8;
     /// An edit stacked with its original.
     pub const EDIT: u8 = 16;
+    /// A favorite of the asking user.
+    pub const FAVORITE: u8 = 32;
+}
+
+/// Which of the user's photos a timeline shows (`view=`): the timeline leaves out what the
+/// user archived; favorites (archived ones too) and the archive show only those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    #[default]
+    Timeline,
+    Favorites,
+    Archive,
+}
+
+/// `POST assets/mark`: favorite or archive photos for the asking user (marks are per user, so
+/// reading a library is enough). A stack is marked as a whole. Fields left out stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MarkRequest {
+    pub ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+/// Answer of `POST assets/mark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MarkResult {
+    /// Items the user reads among those asked (a stack counts once).
+    pub marked: u32,
+}
+
+/// Most ids one request takes (mark, files, download).
+pub const MAX_IDS: usize = 10_000;
+
+/// `POST assets/files` (body: [`IdList`]): the files of photos as the file manager names them
+/// (`/<share>/<path>`, `/home/Photos/<path>` for the user's own library), stack members
+/// included, so the client deletes them through the file manager as the user: the kernel's
+/// permissions decide and deletions go to the share's recycle bin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AssetFiles {
+    pub paths: Vec<String>,
+    /// Every one of them is in a library the user may change.
+    pub writable: bool,
+}
+
+/// A list of asset ids.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct IdList {
+    pub ids: Vec<i64>,
 }
 
 /// `GET timeline/{YYYY-MM}?space=&v=`: one month, newest first, column by column (one array
@@ -170,6 +223,11 @@ pub struct AssetInfo {
     pub preview_w: Option<u32>,
     pub preview_h: Option<u32>,
     pub v: String,
+    /// The asking user's marks.
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// A member of a stack in [`AssetInfo::stack`].

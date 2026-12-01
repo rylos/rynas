@@ -37,6 +37,10 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   of 13,576 items (45 GB): walked in 2 s, metadata at about 37 items/s, thumbnails and previews
   at about 1.6 JPEG/s with one job at a time (half the cores), a few hours in all at low
   priority. The 53 k library was not copied: the maintainer accepted these measurements.
+- **M2 in progress** 2026-12-01: timeline with squares or real shapes, thumbhash placeholders,
+  scrubber and viewer (0.9.36–0.9.42); selection with favorite, archive, download (zip) and
+  delete to the recycle bin through the file manager, Favorites and Archive views (0.9.43).
+  Left: folder view, `GET libraries` with the user's paths, embedded motion photos.
 
 ## Benchmarks to run before committing to a model (start of M5)
 

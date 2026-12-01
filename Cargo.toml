@@ -24,6 +24,7 @@ members = [
     "crates/rynas-updates",
     "crates/rynas-nut",
     "crates/rynas-files",
+    "crates/rynas-zip",
     "crates/rynas-removable",
     "crates/rynas-module",
     "crates/rynas-apps",
@@ -70,6 +71,7 @@ rynas-http = { path = "crates/rynas-http" }
 rynas-updates = { path = "crates/rynas-updates" }
 rynas-nut = { path = "crates/rynas-nut" }
 rynas-files = { path = "crates/rynas-files" }
+rynas-zip = { path = "crates/rynas-zip" }
 rynas-removable = { path = "crates/rynas-removable" }
 rynas-module = { path = "crates/rynas-module" }
 rynas-tls = { path = "crates/rynas-tls" }

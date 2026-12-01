@@ -3929,12 +3929,11 @@ name = "rynas-files"
 version = "0.9.42"
 dependencies = [
  "aes-gcm",
- "crc32fast",
- "flate2",
  "libc",
  "md-5",
  "nom-exif",
  "rynas-api-types",
+ "rynas-zip",
  "serde",
  "serde_json",
  "sha1",
@@ -4099,6 +4098,7 @@ dependencies = [
  "nom-exif",
  "rusqlite",
  "rynas-api-types",
+ "rynas-zip",
  "serde",
  "serde_json",
  "tempfile",
@@ -4337,6 +4337,15 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "rynas-zip"
+version = "0.9.42"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "libc",
 ]
 
 [[package]]

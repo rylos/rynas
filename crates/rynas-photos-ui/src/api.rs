@@ -2,6 +2,7 @@
 //! travels with them; a 401 tells the shell that the session is over (window event
 //! `rynas-photos:unauth`, the shell shows its sign-in).
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -35,10 +36,66 @@ pub fn unauth() {
 
 /// `GET <BASE><path>` as JSON.
 pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Fail> {
+    send("GET", &format!("{BASE}{path}"), None).await
+}
+
+/// `POST <BASE><path>` with a JSON body, the answer as JSON.
+pub async fn post<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, Fail> {
+    send("POST", &format!("{BASE}{path}"), Some(serde_json::to_string(body).map_err(|_| Fail::Network)?)).await
+}
+
+/// `GET` of another rynas API (`/api/v1/...`) as JSON.
+pub async fn get_api<T: DeserializeOwned>(url: &str) -> Result<T, Fail> {
+    send("GET", url, None).await
+}
+
+/// `POST` to another rynas API (`/api/v1/...`) with a JSON body.
+pub async fn post_api<B: Serialize, T: DeserializeOwned>(url: &str, body: &B) -> Result<T, Fail> {
+    send("POST", url, Some(serde_json::to_string(body).map_err(|_| Fail::Network)?)).await
+}
+
+thread_local! {
+    /// The session's CSRF token, asked once (`GET /api/v1/auth/session`); the shell keeps its
+    /// own copy, this bundle has no access to it.
+    static CSRF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The token every change needs in `X-CSRF-Token`.
+async fn csrf(again: bool) -> Result<String, Fail> {
+    if !again && let Some(t) = CSRF.with(|c| c.borrow().clone()) {
+        return Ok(t);
+    }
+    let text = raw("GET", "/api/v1/auth/session", None).await?;
+    let s: rynas_api_types::Session = serde_json::from_str(&text).map_err(|_| Fail::Network)?;
+    CSRF.with(|c| *c.borrow_mut() = Some(s.csrf_token.clone()));
+    Ok(s.csrf_token)
+}
+
+async fn send<T: DeserializeOwned>(method: &str, url: &str, body: Option<String>) -> Result<T, Fail> {
+    let text = match &body {
+        None => raw(method, url, None).await?,
+        Some(b) => match raw(method, url, Some((b, csrf(false).await?))).await {
+            // a token of a session renewed meanwhile: asked again, once
+            Err(Fail::Status(403)) => raw(method, url, Some((b, csrf(true).await?))).await?,
+            r => r?,
+        },
+    };
+    serde_json::from_str(&text).map_err(|_| Fail::Network)
+}
+
+/// One request; the answer's text.
+async fn raw(method: &str, url: &str, body: Option<(&String, String)>) -> Result<String, Fail> {
     let init = web_sys::RequestInit::new();
-    init.set_method("GET");
+    init.set_method(method);
     init.set_credentials(web_sys::RequestCredentials::SameOrigin);
-    let r = JsFuture::from(window().fetch_with_str_and_init(&format!("{BASE}{path}"), &init)).await.map_err(|_| Fail::Network)?;
+    if let Some((b, token)) = body {
+        let h = web_sys::Headers::new().map_err(|_| Fail::Network)?;
+        let _ = h.set("Content-Type", "application/json");
+        let _ = h.set(rynas_api_types::CSRF_HEADER, &token);
+        init.set_headers(&h);
+        init.set_body(&wasm_bindgen::JsValue::from_str(b));
+    }
+    let r = JsFuture::from(window().fetch_with_str_and_init(url, &init)).await.map_err(|_| Fail::Network)?;
     let r: web_sys::Response = r.dyn_into().map_err(|_| Fail::Network)?;
     match r.status() {
         200..=299 => {}
@@ -50,7 +107,7 @@ pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Fail> {
         s => return Err(Fail::Status(s)),
     }
     let text = JsFuture::from(r.text().map_err(|_| Fail::Network)?).await.map_err(|_| Fail::Network)?;
-    serde_json::from_str(&text.as_string().unwrap_or_default()).map_err(|_| Fail::Network)
+    Ok(text.as_string().unwrap_or_default())
 }
 
 /// URL of a thumbnail (`v`: the rendition version from the month).
@@ -66,4 +123,23 @@ pub fn preview(id: i64, v: &str) -> String {
 /// URL of the original file; `download` asks for it as an attachment.
 pub fn original(id: i64, download: bool) -> String {
     if download { format!("{BASE}/asset/{id}/original?download=1") } else { format!("{BASE}/asset/{id}/original") }
+}
+
+/// URL of a zip of several photos' originals (stacks whole).
+pub fn download(ids: &[i64]) -> String {
+    let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+    format!("{BASE}/assets/download?ids={}", list.join(","))
+}
+
+/// Starts downloading `url` as a file, without leaving the page.
+pub fn save(url: &str) {
+    if let Some(doc) = window().document()
+        && let Ok(a) = doc.create_element("a")
+    {
+        let _ = a.set_attribute("href", url);
+        let _ = a.set_attribute("download", "");
+        if let Some(a) = a.dyn_ref::<web_sys::HtmlElement>() {
+            a.click();
+        }
+    }
 }

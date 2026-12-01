@@ -43,7 +43,8 @@ pub mod store;
 pub mod thumbs;
 pub mod transfer;
 pub mod wire;
-pub mod zip;
+/// The streaming zip writer, shared with the Photos plugin.
+pub use rynas_zip as zip;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

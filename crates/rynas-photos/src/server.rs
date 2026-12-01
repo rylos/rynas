@@ -215,6 +215,8 @@ struct TimelineQuery {
     #[serde(default)]
     space: rynas_api_types::photos::Space,
     #[serde(default)]
+    view: rynas_api_types::photos::View,
+    #[serde(default)]
     v: Option<String>,
 }
 
@@ -238,7 +240,7 @@ fn json_answer(headers: &axum::http::HeaderMap, body: Vec<u8>, cache_control: &'
 /// `GET timeline?space=`: the months; revalidated each time, 304 while nothing changed.
 async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let t = with_db(&ctx, move |c| crate::timeline::timeline(c, &user, q.space)).await?;
+    let t = with_db(&ctx, move |c| crate::timeline::timeline(c, &user, q.space, q.view)).await?;
     let body = serde_json::to_vec(&t).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
     let etag = format!("\"{}\"", crate::thumb::hex(&blake3::hash(&body).as_bytes()[..12]));
     Ok(json_answer(&headers, body, "private, no-cache", Some(etag)))
@@ -248,8 +250,8 @@ async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, header
 /// [`timeline`]) the URL changes with the contents, so the answer is immutable.
 async fn timeline_month(State(ctx): State<Ctx>, Path(m): Path<String>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let space = q.space;
-    let mo = with_db(&ctx, move |c| crate::timeline::month(c, &user, space, &m)).await?;
+    let (space, view) = (q.space, q.view);
+    let mo = with_db(&ctx, move |c| crate::timeline::month(c, &user, space, view, &m)).await?;
     let Some(mo) = mo else {
         return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "the month is YYYY-MM".into()));
     };
@@ -336,6 +338,107 @@ async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<O
     Ok(r)
 }
 
+fn too_many(ids: &[i64]) -> Result<(), Fail> {
+    use rynas_api_types::photos::MAX_IDS;
+    if ids.is_empty() || ids.len() > MAX_IDS {
+        return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, format!("from 1 to {MAX_IDS} items at once")));
+    }
+    Ok(())
+}
+
+/// `POST assets/mark`: the user's favorites and archive.
+async fn mark(
+    State(ctx): State<Ctx>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::MarkRequest>,
+) -> Result<Json<rynas_api_types::photos::MarkResult>, Fail> {
+    let user = user_of(&headers)?;
+    too_many(&req.ids)?;
+    Ok(Json(with_db(&ctx, move |c| crate::marks::mark(c, &user, &req)).await?))
+}
+
+/// `POST assets/files`: the files of a selection as the file manager names them.
+async fn asset_files(
+    State(ctx): State<Ctx>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::IdList>,
+) -> Result<Json<rynas_api_types::photos::AssetFiles>, Fail> {
+    let user = user_of(&headers)?;
+    too_many(&req.ids)?;
+    Ok(Json(with_db(&ctx, move |c| crate::marks::files(c, &user, &req.ids)).await?))
+}
+
+/// The ids of `GET assets/download?ids=1,2,3`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct DownloadQuery {
+    #[serde(default)]
+    ids: String,
+}
+
+/// `GET assets/download?ids=`: the originals of a selection (stacks whole) as one zip,
+/// streamed as it is written (stored, not compressed: photos and videos are compressed
+/// already), each file read beneath its library's root; files that vanished are left out.
+async fn download(State(ctx): State<Ctx>, Query(q): Query<DownloadQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    use axum::http::header;
+    let user = user_of(&headers)?;
+    let ids: Vec<i64> = q.ids.split(',').filter(|s| !s.is_empty()).map(str::parse).collect::<Result<_, _>>().map_err(|_| {
+        Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "ids are numbers separated by commas".into())
+    })?;
+    too_many(&ids)?;
+    let files = with_db(&ctx, move |c| crate::marks::originals(c, &user, &ids)).await?;
+    if files.is_empty() {
+        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()));
+    }
+    let (rd, wr) = tokio::io::duplex(256 * 1024);
+    let rt = tokio::runtime::Handle::current();
+    // the idle exit waits for the whole archive, not only its head
+    let activity = ctx.activity.clone();
+    activity.begin();
+    let spawned = std::thread::Builder::new()
+        .name("photos-zip".into())
+        .spawn(move || {
+            struct Done(Arc<Activity>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.end();
+                }
+            }
+            let _done = Done(activity);
+            use std::os::fd::AsFd;
+            use std::os::unix::fs::MetadataExt;
+            let out = tokio_util::io::SyncIoBridge::new_with_handle(wr, rt);
+            let mut zip = rynas_zip::ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, out));
+            let mut none = |_n: u64| Ok(());
+            for f in files {
+                let opened = crate::fsafe::open_root(std::path::Path::new(&f.root)).and_then(|r| crate::fsafe::open_beneath(r.as_fd(), &f.rel));
+                let Ok(mut file) = opened else { continue };
+                let mtime = file.metadata().map(|m| m.mtime()).unwrap_or(0);
+                if zip.add_file(&f.name, mtime, 0o644, &mut file, rynas_zip::Level::Store, &mut none).is_err() {
+                    // the client went away (or a disk error mid-file): the archive ends here
+                    return;
+                }
+            }
+            if let Ok(mut w) = zip.finish() {
+                let _ = std::io::Write::flush(&mut w);
+            }
+        });
+    if let Err(e) = spawned {
+        ctx.activity.end();
+        return Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()));
+    }
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(rd, 256 * 1024));
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/zip"),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"photos.zip\""),
+        ],
+        body,
+    )
+        .into_response())
+}
+
 async fn not_found() -> Response {
     error(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such route")
 }
@@ -384,6 +487,9 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/asset/{{id}}/original"), get(original))
         .route(&format!("{base}/asset/{{id}}/thumb"), get(thumb))
         .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
+        .route(&format!("{base}/assets/mark"), post(mark))
+        .route(&format!("{base}/assets/files"), post(asset_files))
+        .route(&format!("{base}/assets/download"), get(download))
         .merge(internal)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(ctx.clone(), track))
@@ -593,6 +699,55 @@ mod tests {
         assert_eq!((s, v["message"].as_str()), (StatusCode::NOT_FOUND, Some("not generated yet")));
         let (s, ..) = fetch(&sock, &format!("{base}/99/thumb"), "alice", None).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn downloads_a_selection_as_one_zip() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("Photos");
+        for (dir, data) in [("x", b"first".as_slice()), ("y", b"second".as_slice())] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("a.jpg"), data).unwrap();
+        }
+        let db = d.path().join("index.db");
+        let c = crate::db::open(&db).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", root.to_str().unwrap()).unwrap();
+        c.execute(
+            "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind) VALUES (1, ?1, 'x/a.jpg', 1, 1, 5, 1, 'photo'), (2, ?1, 'y/a.jpg', 1, 2, 6, 1, 'photo')",
+            [lib as i64],
+        )
+        .unwrap();
+        let activity: Arc<Activity> = Arc::default();
+        let cache = d.path().join("cache");
+        let work = crate::work::start(db, d.path().join("libraries.json"), cache.clone(), activity.clone()).unwrap();
+        let ctx = Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity, work, cache: Arc::new(cache) };
+        let sock = d.path().join("photos.sock");
+        let listener = PeerChecked { listener: UnixListener::bind(&sock).unwrap(), allowed: allowed_uids() };
+        let server = tokio::spawn(serve(listener, ctx, Duration::from_secs(30)));
+
+        let s = UnixStream::connect(&sock).await.unwrap();
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.unwrap();
+        tokio::spawn(conn);
+        let req = axum::http::Request::builder()
+            .uri("/v1/plugins/photos/assets/download?ids=1,2")
+            .header("host", "photos")
+            .header(USER_HEADER, "alice")
+            .body(http_body_util::Empty::<axum::body::Bytes>::new())
+            .unwrap();
+        let r = tx.send_request(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("application/zip"));
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..4], b"PK\x03\x04");
+        let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"first") && has(b"second"), "both files, stored");
+        assert!(has(b"a (2).jpg"), "the second name made unique");
+        // not a reader, or nothing asked: nothing to send
+        let (s, ..) = fetch(&sock, "/v1/plugins/photos/assets/download?ids=1,2", "bob", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, ..) = fetch(&sock, "/v1/plugins/photos/assets/download?ids=", "alice", None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
         server.abort();
     }
 

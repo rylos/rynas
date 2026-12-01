@@ -1,0 +1,12 @@
+[package]
+name = "rynas-zip"
+description = "rynas streaming zip writer (zip64, UTF-8 names, data descriptors), shared by the file manager and the Photos plugin"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+crc32fast = "1.5.3"
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }

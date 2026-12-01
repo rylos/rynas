@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use base64::Engine;
 use rusqlite::{Connection, OptionalExtension, params};
-use rynas_api_types::photos::{AssetInfo, Bucket, LibraryKind, Month, Space, StackMember, Timeline, flag};
+use rynas_api_types::photos::{AssetInfo, Bucket, LibraryKind, Month, Space, StackMember, Timeline, View, flag};
 
 /// Largest offset a local time can have from UTC (UTC+14), with a margin: a month's rows are
 /// read by `taken_at_utc` this much around the month, then picked by local time.
@@ -114,12 +114,24 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// The rows a user reads in a space (`?1` user, `?2` library kind or NULL), with the user's
+/// marks of each row's stack top as `k` (a stack follows its top's marks).
 const ROWS: &str = "FROM asset a
      JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?1
-     JOIN library l ON l.id = a.library_id AND (?2 IS NULL OR l.kind = ?2)";
+     JOIN library l ON l.id = a.library_id AND (?2 IS NULL OR l.kind = ?2)
+     LEFT JOIN mark k ON k.user = ?1 AND k.asset_id = COALESCE(a.stack_id, a.id)";
+
+/// The condition on `k` of a view.
+fn view_filter(view: View) -> &'static str {
+    match view {
+        View::Timeline => "COALESCE(k.archived, 0) = 0",
+        View::Favorites => "k.favorite = 1",
+        View::Archive => "k.archived = 1",
+    }
+}
 
 /// `GET timeline`: the months with photos, newest first.
-pub fn timeline(c: &Connection, user: &str, space: Space) -> Result<Timeline, String> {
+pub fn timeline(c: &Connection, user: &str, space: Space, view: View) -> Result<Timeline, String> {
     #[derive(Default)]
     struct Acc {
         n: u32,
@@ -129,8 +141,9 @@ pub fn timeline(c: &Connection, user: &str, space: Space) -> Result<Timeline, St
     let mut months: BTreeMap<(i32, u32), Acc> = BTreeMap::new();
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, {SHAPE},
-                a.stack_id, a.kind, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime
-         {ROWS} WHERE a.taken_at_utc IS NOT NULL"
+                a.stack_id, a.kind, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime, COALESCE(k.favorite, 0)
+         {ROWS} WHERE a.taken_at_utc IS NOT NULL AND {}",
+        view_filter(view)
     );
     let mut st = c.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = st.query(params![user, space_kind(space)]).map_err(|e| e.to_string())?;
@@ -143,12 +156,14 @@ pub fn timeline(c: &Connection, user: &str, space: Space) -> Result<Timeline, St
         let rev: Option<i64> = r.get(7).ok().flatten();
         let hash: Option<Vec<u8>> = r.get(8).ok().flatten();
         let (size, mtime): (i64, i64) = (r.get(9).unwrap_or(0), r.get(10).unwrap_or(0));
+        let fav: i64 = r.get(11).unwrap_or(0);
         let (y, m, d) = civil(t.div_euclid(86_400));
         let acc = months.entry((y, m)).or_default();
         // every row changes the version (a stack member too: it changes its top's count)
         let mut hv = mix(id as u64) ^ mix(t as u64).rotate_left(7) ^ mix(u64::from(ratio(w, h, o))).rotate_left(13);
         hv ^= mix(stack.unwrap_or(0) as u64).rotate_left(19) ^ mix(rev.unwrap_or(-1) as u64).rotate_left(23);
         hv ^= mix(size as u64 ^ (mtime as u64).rotate_left(32)).rotate_left(29) ^ mix(kind.len() as u64 + u64::from(kind.as_bytes().first().copied().unwrap_or(0))).rotate_left(37);
+        hv ^= mix(fav as u64 + 0x5f).rotate_left(47);
         if let Some(hb) = hash.as_deref() {
             let mut b = [0u8; 8];
             b[..hb.len().min(8)].copy_from_slice(&hb[..hb.len().min(8)]);
@@ -177,13 +192,14 @@ pub fn timeline(c: &Connection, user: &str, space: Space) -> Result<Timeline, St
 }
 
 /// `GET timeline/{YYYY-MM}`: one month, newest first; `None` for a malformed month.
-pub fn month(c: &Connection, user: &str, space: Space, m: &str) -> Result<Option<Month>, String> {
+pub fn month(c: &Connection, user: &str, space: Space, view: View, m: &str) -> Result<Option<Month>, String> {
     let Some((start, end)) = month_range(m) else { return Ok(None) };
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60 AS lt, {SHAPE},
-                a.kind, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id
+                a.kind, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0)
          {ROWS}
-         WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4"
+         WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4 AND {}",
+        view_filter(view)
     );
     let mut st = c.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = st.query(params![user, space_kind(space), start - MAX_OFFSET, end + MAX_OFFSET]).map_err(|e| e.to_string())?;
@@ -217,7 +233,7 @@ pub fn month(c: &Connection, user: &str, space: Space, m: &str) -> Result<Option
             id,
             t,
             r: ratio(r.get(2).ok().flatten(), r.get(3).ok().flatten(), r.get(4).ok().flatten()),
-            f: flags(&kind, sk.as_deref()),
+            f: flags(&kind, sk.as_deref()) | if r.get::<_, i64>(12).unwrap_or(0) != 0 { flag::FAVORITE } else { 0 },
             dur: r.get::<_, Option<i64>>(7).ok().flatten().unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
             th: th.map(|b| b64.encode(b)).unwrap_or_default(),
             tv: version(hash.as_deref(), r.get(9).ok().flatten()),
@@ -245,10 +261,12 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
             "SELECT l.name, l.kind, a.rel_path, a.size, a.mime, a.kind, a.width, a.height, a.orientation,
                     a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, a.taken_tz, a.taken_src, a.duration_ms,
                     a.camera_make, a.camera_model, a.lens, a.iso, a.fnum, a.exposure, a.focal, a.lat, a.lon,
-                    a.preview_w, a.preview_h, a.hash_b3, a.thumb_rev, a.stack_id
+                    a.preview_w, a.preview_h, a.hash_b3, a.thumb_rev, a.stack_id,
+                    COALESCE(k.favorite, 0), COALESCE(k.archived, 0)
              FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
              JOIN library l ON l.id = a.library_id
+             LEFT JOIN mark k ON k.user = ?2 AND k.asset_id = COALESCE(a.stack_id, a.id)
              WHERE a.id = ?1",
         )
         .and_then(|mut st| {
@@ -288,6 +306,8 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
                     preview_w: r.get::<_, Option<i64>>(22)?.map(|v| v as u32),
                     preview_h: r.get::<_, Option<i64>>(23)?.map(|v| v as u32),
                     v: version(hash.as_deref(), r.get(25)?),
+                    favorite: r.get::<_, i64>(27)? != 0,
+                    archived: r.get::<_, i64>(28)? != 0,
                 };
                 Ok((info, r.get::<_, Option<i64>>(26)?))
             })
@@ -400,28 +420,28 @@ mod tests {
         add(&c, 4, 2, d(2024, 1, 10, 9), None, (4000, 3000), Some(3), "photo");
         // not read yet: left out
         c.execute("INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind) VALUES (5, 1, 'n.jpg', 1, 5, 1, 0, 'photo')", []).unwrap();
-        let t = timeline(&c, "bob", Space::All).unwrap();
+        let t = timeline(&c, "bob", Space::All, View::Timeline).unwrap();
         let ms: Vec<_> = t.buckets.iter().map(|b| (b.m.as_str(), b.n, b.days.clone())).collect();
         assert_eq!(ms, vec![("2024-02", 1, vec![[1, 1, 1333]]), ("2024-01", 2, vec![[10, 2, 750 + 1333]])]);
-        let mine = timeline(&c, "bob", Space::Mine).unwrap();
+        let mine = timeline(&c, "bob", Space::Mine, View::Timeline).unwrap();
         assert_eq!(mine.buckets.iter().map(|b| b.n).sum::<u32>(), 2);
-        let ann = timeline(&c, "ann", Space::All).unwrap();
+        let ann = timeline(&c, "ann", Space::All, View::Timeline).unwrap();
         assert_eq!(ann.buckets.len(), 1);
-        assert!(timeline(&c, "eve", Space::All).unwrap().buckets.is_empty());
+        assert!(timeline(&c, "eve", Space::All, View::Timeline).unwrap().buckets.is_empty());
 
-        let m = month(&c, "bob", Space::All, "2024-01").unwrap().unwrap();
+        let m = month(&c, "bob", Space::All, View::Timeline, "2024-01").unwrap().unwrap();
         assert_eq!(m.id, vec![2, 3]);
         assert_eq!(m.f, vec![flag::VIDEO, 0]);
         assert_eq!(m.sk, vec![1, 2]);
         assert_eq!(m.r, vec![750, 1333]);
-        let feb = month(&c, "bob", Space::All, "2024-02").unwrap().unwrap();
+        let feb = month(&c, "bob", Space::All, View::Timeline, "2024-02").unwrap().unwrap();
         assert_eq!((feb.id.clone(), feb.t[0]), (vec![1], d(2024, 2, 1, 0) + 1800));
-        assert!(month(&c, "bob", Space::All, "2024-13").unwrap().is_none());
+        assert!(month(&c, "bob", Space::All, View::Timeline, "2024-13").unwrap().is_none());
 
         // a change in the month changes its version, not the other month's
         let before = t.buckets.clone();
         c.execute("UPDATE asset SET width = 1000 WHERE id = 2", []).unwrap();
-        let after = timeline(&c, "bob", Space::All).unwrap().buckets;
+        let after = timeline(&c, "bob", Space::All, View::Timeline).unwrap().buckets;
         assert_eq!(before[0].v, after[0].v);
         assert_ne!(before[1].v, after[1].v);
 

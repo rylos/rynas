@@ -24,6 +24,8 @@ pub struct Entry {
     /// Rendition version ("" until made).
     pub v: String,
     pub video: bool,
+    /// A favorite of the user.
+    pub favorite: bool,
 }
 
 /// The browser draws these originals itself.
@@ -49,6 +51,8 @@ pub fn Viewer(
     order: Signal<Vec<Entry>>,
     /// Closes the viewer (back to the grid).
     on_close: Callback<()>,
+    /// The photo became a favorite (`true`) or stopped being one.
+    on_favorite: Callback<(i64, bool)>,
 ) -> impl IntoView {
     let info_open = RwSignal::new(false);
     let zoom = RwSignal::new(false);
@@ -57,7 +61,7 @@ pub fn Viewer(
     let drag: StoredValue<Option<(f64, f64, f64, f64)>> = StoredValue::new(None);
     let entry = Memo::new(move |_| {
         let id = current.get()?;
-        Some(order.with(|o| o.iter().find(|e| e.id == id).cloned()).unwrap_or(Entry { id, v: String::new(), video: false }))
+        Some(order.with(|o| o.iter().find(|e| e.id == id).cloned()).unwrap_or(Entry { id, v: String::new(), video: false, favorite: false }))
     });
     let neighbours = Memo::new(move |_| {
         let id = current.get()?;
@@ -109,6 +113,30 @@ pub fn Viewer(
             }
         }
     };
+    // the mark: what was set here, else the grid's, else the details'
+    let fav_set: RwSignal<Option<(i64, bool)>> = RwSignal::new(None);
+    let favorite = move || {
+        let id = current.get()?;
+        if let Some((i, f)) = fav_set.get()
+            && i == id
+        {
+            return Some(f);
+        }
+        details.get().map(|d| d.favorite).or_else(|| entry.get().map(|e| e.favorite))
+    };
+    let toggle_favorite = move || {
+        let Some(id) = current.get_untracked() else { return };
+        let on = !favorite().unwrap_or(false);
+        fav_set.set(Some((id, on)));
+        leptos::task::spawn_local(async move {
+            let req = rynas_api_types::photos::MarkRequest { ids: vec![id], favorite: Some(on), archived: None };
+            match api::post::<_, rynas_api_types::photos::MarkResult>("/assets/mark", &req).await {
+                Ok(_) => on_favorite.run((id, on)),
+                // not saved: the star shows the truth again
+                Err(_) => fav_set.set(Some((id, !on))),
+            }
+        });
+    };
     let _keys = window_event_listener(leptos::ev::keydown, move |ev| {
         if current.get_untracked().is_none() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
@@ -120,6 +148,7 @@ pub fn Viewer(
             "i" => info_open.update(|o| *o = !*o),
             "z" => zoom.update(|z| *z = !*z),
             "d" => download(),
+            "f" => toggle_favorite(),
             _ => return,
         }
         ev.prevent_default();
@@ -193,6 +222,17 @@ pub fn Viewer(
                 <div class="ph-view-bar">
                     <button type="button" class="ph-icon-btn" on:click=move |_| on_close.run(()) title=move || t("close") aria-label=move || t("close")>"✕"</button>
                     <span class="ph-view-title">{move || details.get().map(|d| d.taken.map(|t| when(t, d.tz, d.taken_src.as_deref())).unwrap_or_default())}</span>
+                    <button
+                        type="button"
+                        class="ph-icon-btn"
+                        class:active=move || favorite() == Some(true)
+                        aria-pressed=move || (favorite() == Some(true)).to_string()
+                        on:click=move |_| toggle_favorite()
+                        title=move || format!("{} (F)", t("act.favorite"))
+                        aria-label=move || t("act.favorite")
+                    >
+                        {move || if favorite() == Some(true) { "★" } else { "☆" }}
+                    </button>
                     <button type="button" class="ph-icon-btn" on:click=move |_| download() title=move || t("download") aria-label=move || t("download")>"⤓"</button>
                     <button type="button" class="ph-icon-btn" class:active=move || info_open.get() on:click=move |_| info_open.update(|o| *o = !*o) title=move || t("info") aria-label=move || t("info")>"ⓘ"</button>
                 </div>

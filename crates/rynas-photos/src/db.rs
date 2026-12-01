@@ -142,6 +142,16 @@ const MIGRATIONS: &[&str] = &[
     "INSERT INTO job (kind, asset_id)
         SELECT 'meta', id FROM asset WHERE kind <> 'video' AND (width IS NULL OR height IS NULL)
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 9: each user's own marks (M2, crate::marks): favorites and the archive are per user, so
+    // two readers of a shared library keep theirs apart; a row exists only while one is set
+    "CREATE TABLE mark (
+        user TEXT NOT NULL,
+        asset_id INTEGER NOT NULL REFERENCES asset(id) ON DELETE CASCADE,
+        favorite INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user, asset_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX mark_asset ON mark (asset_id);",
 ];
 
 /// The schema version this build writes.

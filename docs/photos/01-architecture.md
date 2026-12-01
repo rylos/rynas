@@ -397,8 +397,12 @@ later search embeddings). Optional, off by default; the NAS always works alone.
 | `GET libraries` (M2) | each library the user reads with the share and path as the user sees them (or `~/Photos`), so a client knows which space an upload folder belongs to |
 | motion photos (M2) | embedded videos (MotionPhoto / MicroVideo XMP, offset and length; files converted by a phone-migration tool carry only a marker inside the file, found by scanning for it) flagged `LIVE`; the offset and length also in the month's columns, so a viewer starts the clip with one byte range of `original`; full details in `asset/{id}` as `motion {offset, length, mime}` |
 | Ultra HDR | previews keep the gain map of an Ultra HDR JPEG (otherwise HDR shows only on the original) |
-| `PATCH asset/{id}` | favorite, archive, hide, date/place/description fix |
-| `POST assets/delete` · `POST assets/move` | through rynasd + files worker as the user |
+| `GET timeline?view=timeline\|favorites\|archive` | **built (0.9.43)**: the views of the user's own marks; the timeline leaves out what they archived, favorites include archived ones; `f` carries `FAVORITE` |
+| `POST assets/mark {ids, favorite?, archived?}` | **built (0.9.43)**: per-user marks (table `mark`, one row per user and stack top, dropped when both are off), reading the library is enough; a stack follows its top |
+| `POST assets/files {ids}` | **built (0.9.43)**: the selection's files as the file manager names them (`/home/Photos/…`, `/<share>/…`), stack members included, and whether all are writable; the client deletes them with the file manager's `jobs/new` (`op: delete`) as the user: the kernel decides, the files go to the shares' recycle bins (the client says so before, and warns when a share has none) |
+| `GET assets/download?ids=` | **built (0.9.43)**: the originals (stacks whole) as one streamed zip (stored, names made unique), read beneath the library roots; the idle exit waits for the whole archive |
+| `PATCH asset/{id}` | hide (locked folder, M8), date/place/description fix (M3) |
+| `POST assets/move` | through rynasd + files worker as the user |
 | `albums*`, `links*` | albums, members, shared links |
 | `people*` | list, rename, merge, split, hide, faces of a person |
 | `search?q&…` | structured search |

@@ -7,6 +7,7 @@ pub mod api;
 pub mod i18n;
 pub mod layout;
 pub mod placeholder;
+pub mod select;
 mod timeline;
 pub mod viewer;
 
@@ -78,12 +79,23 @@ impl Section {
         Section::ALL.into_iter().find(|s| !s.slug().is_empty() && s.slug() == first).unwrap_or(Section::Timeline)
     }
 
+    /// The photos a section shows as a timeline, `None` for the others.
+    pub fn view(self) -> Option<rynas_api_types::photos::View> {
+        use rynas_api_types::photos::View;
+        match self {
+            Section::Timeline => Some(View::Timeline),
+            Section::Favorites => Some(View::Favorites),
+            Section::Archive => Some(View::Archive),
+            _ => None,
+        }
+    }
+
     fn href(self) -> String {
         if self.slug().is_empty() { "/photos".into() } else { format!("/photos/{}", self.slug()) }
     }
 }
 
-fn pathname() -> String {
+pub(crate) fn pathname() -> String {
     web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default()
 }
 
@@ -93,6 +105,14 @@ pub fn go(href: &str, section: RwSignal<Section>) {
         let _ = h.push_state_with_url(&JsValue::NULL, "", Some(href));
     }
     set_section(section, Section::of_path(href));
+}
+
+/// The section of the page's address now; a photo open over a grid (`/photos/asset/<id>`)
+/// keeps the section it was opened from.
+fn section_now(section: RwSignal<Section>) {
+    if timeline::asset_of_path(&pathname()).is_none() {
+        set_section(section, Section::of_path(&pathname()));
+    }
 }
 
 /// Changes the section only when it is another one: a signal set to the same value still
@@ -115,8 +135,16 @@ fn layout_pref() -> Option<String> {
 fn Root() -> impl IntoView {
     let section = RwSignal::new(Section::of_path(&pathname()));
     // back and forward buttons
-    let _ = window_event_listener(leptos::ev::popstate, move |_| set_section(section, Section::of_path(&pathname())));
+    let _ = window_event_listener(leptos::ev::popstate, move |_| section_now(section));
     let space = RwSignal::new(rynas_api_types::photos::Space::All);
+    // the selection belongs to one grid: another section or space starts without one
+    let sel = select::Selection::new();
+    let months: StoredValue<Option<select::Months>> = StoredValue::new(None);
+    Effect::new(move || {
+        section.track();
+        space.track();
+        sel.clear();
+    });
     // square cells (the default) or each photo's own shape; remembered by this browser
     let square = RwSignal::new(layout_pref().as_deref() != Some("shape"));
     let set_square = move |v: bool| {
@@ -154,7 +182,8 @@ fn Root() -> impl IntoView {
                     .collect_view()}
             </nav>
             <div class="ph-main">
-                <header class="ph-top">
+                <header class="ph-top" class:selecting=move || sel.active()>
+                    {move || section.get().view().map(|v| view! { <select::ActionBar sel=sel months=months view=v /> })}
                     <div class="ph-spaces" role="group">
                         {[(rynas_api_types::photos::Space::All, "space.all"), (rynas_api_types::photos::Space::Mine, "space.mine"), (rynas_api_types::photos::Space::Shared, "space.shared")]
                             .into_iter()
@@ -169,7 +198,10 @@ fn Root() -> impl IntoView {
                     </div>
                 </header>
                 {move || match section.get() {
-                    Section::Timeline => view! { <timeline::Timeline space=space square=square /> }.into_any(),
+                    s if s.view().is_some() => {
+                        let v = s.view().unwrap_or_default();
+                        view! { <timeline::Timeline space=space square=square view=v sel=sel months=months /> }.into_any()
+                    }
                     _ => view! { <p class="ph-note">{t("soon")}</p> }.into_any(),
                 }}
             </div>

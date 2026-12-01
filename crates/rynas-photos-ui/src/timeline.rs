@@ -16,13 +16,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use rynas_api_types::photos::{Bucket, Month, Space, Timeline as TimelineData, flag};
+use rynas_api_types::photos::{Bucket, Month, Space, Timeline as TimelineData, View, flag};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::api::{self, Fail};
 use crate::i18n::{lang, month_label, t};
 use crate::layout::{Geometry, estimate_day, justify, squares};
+use crate::select::{Months, Selection, range};
 use crate::viewer::{Entry, Viewer};
 
 /// Height of a month's title line.
@@ -34,7 +35,7 @@ const SCRUBBER: f64 = 56.0;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Day { y: f64, t: i64 },
-    Tile { idx: usize, x: f64, y: f64, w: f64, h: f64 },
+    Tile { idx: usize, id: i64, x: f64, y: f64, w: f64, h: f64 },
 }
 
 impl Item {
@@ -72,7 +73,7 @@ pub fn layout_month(mo: &Month, g: &Geometry) -> MonthLayout {
             let mut x = 0.0f64;
             for (k, r) in ratios.iter().enumerate().take(row.end).skip(row.start) {
                 let (left, right) = (x.round(), (x + r * row.height).round());
-                items.push(Item::Tile { idx: i + k, x: left, y, w: (right - left).max(1.0), h: row.height.round() });
+                items.push(Item::Tile { idx: i + k, id: mo.id[i + k], x: left, y, w: (right - left).max(1.0), h: row.height.round() });
                 x += r * row.height + g.gap;
             }
             y += row.height;
@@ -95,6 +96,14 @@ pub fn find(offsets: &[f64], y: f64) -> usize {
     offsets.partition_point(|o| *o <= y).saturating_sub(1)
 }
 
+fn view_param(v: View) -> &'static str {
+    match v {
+        View::Timeline => "timeline",
+        View::Favorites => "favorites",
+        View::Archive => "archive",
+    }
+}
+
 fn space_param(s: Space) -> &'static str {
     match s {
         Space::All => "all",
@@ -104,11 +113,16 @@ fn space_param(s: Space) -> &'static str {
 }
 
 #[component]
-pub fn Timeline(space: RwSignal<Space>, square: RwSignal<bool>) -> impl IntoView {
+pub fn Timeline(space: RwSignal<Space>, square: RwSignal<bool>, view: View, sel: Selection, months: StoredValue<Option<Months>>) -> impl IntoView {
     let data = LocalResource::new(move || {
         let s = space.get();
-        async move { api::get::<TimelineData>(&format!("/timeline?space={}", space_param(s))).await }
+        async move { api::get::<TimelineData>(&format!("/timeline?space={}&view={}", space_param(s), view_param(view))).await }
     });
+    let empty = match view {
+        View::Timeline => "empty",
+        View::Favorites => "empty.favorites",
+        View::Archive => "empty.archive",
+    };
     view! {
         {move || match data.get() {
             None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
@@ -116,8 +130,8 @@ pub fn Timeline(space: RwSignal<Space>, square: RwSignal<bool>) -> impl IntoView
             Some(Err(_)) => view! {
                 <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
             }.into_any(),
-            Some(Ok(tl)) if tl.buckets.is_empty() => view! { <p class="ph-note">{t("empty")}</p> }.into_any(),
-            Some(Ok(tl)) => view! { <Grid buckets=tl.buckets space=space.get_untracked() square=square /> }.into_any(),
+            Some(Ok(tl)) if tl.buckets.is_empty() => view! { <p class="ph-note">{t(empty)}</p> }.into_any(),
+            Some(Ok(tl)) => view! { <Grid buckets=tl.buckets space=space.get_untracked() square=square view=view sel=sel registry=months /> }.into_any(),
         }}
     }
 }
@@ -134,7 +148,7 @@ fn throttled(pending: Rc<Cell<bool>>, f: impl FnOnce() + 'static) {
 }
 
 #[component]
-fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl IntoView {
+fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>, view: View, sel: Selection, registry: StoredValue<Option<Months>>) -> impl IntoView {
     let buckets = Arc::new(buckets);
     let n = buckets.len();
     let scroller = NodeRef::<leptos::html::Div>::new();
@@ -144,7 +158,16 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
     // the last scroll: the date label shows while it is recent
     let scrolling = RwSignal::new(false);
     let generation = StoredValue::new(0u32);
-    let months: Vec<RwSignal<Option<Arc<Month>>>> = (0..n).map(|_| RwSignal::new(None)).collect();
+    let months: Months = Arc::new((0..n).map(|_| RwSignal::new(None)).collect());
+    // the actions of the selection bar change these months in place
+    registry.set_value(Some(months.clone()));
+    // only its own: the grid that replaces it may have registered already
+    let mine = months.clone();
+    on_cleanup(move || {
+        if registry.with_value(|r| r.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mine))) {
+            registry.set_value(None);
+        }
+    });
     let requested: Rc<Vec<Cell<bool>>> = Rc::new((0..n).map(|_| Cell::new(false)).collect());
     let geometry = Memo::new(move |_| Geometry::for_width((width.get() - SCRUBBER).max(100.0), square.get()));
     let layouts: Vec<Memo<Option<Arc<MonthLayout>>>> = months
@@ -225,7 +248,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
                     if o + mh < st - 2.0 * h || o > st + 3.0 * h || req[i].replace(true) {
                         continue;
                     }
-                    let path = format!("/timeline/{}?space={}&v={}", b3[i].m, space_param(space), b3[i].v);
+                    let path = format!("/timeline/{}?space={}&view={}&v={}", b3[i].m, space_param(space), view_param(view), b3[i].v);
                     let (slot, req) = (months2[i], req.clone());
                     leptos::task::spawn_local(async move {
                         match api::get::<Month>(&path).await {
@@ -292,14 +315,41 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
     let m6 = months.clone();
     let order = Signal::derive(move || {
         let mut out = Vec::new();
-        for m in &m6 {
+        for m in m6.iter() {
             m.with(|mo| {
                 if let Some(mo) = mo {
-                    out.extend((0..mo.id.len()).map(|k| Entry { id: mo.id[k], v: mo.tv[k].clone(), video: mo.f[k] & flag::VIDEO != 0 }));
+                    out.extend((0..mo.id.len()).map(|k| Entry {
+                        id: mo.id[k],
+                        v: mo.tv[k].clone(),
+                        video: mo.f[k] & flag::VIDEO != 0,
+                        favorite: mo.f[k] & flag::FAVORITE != 0,
+                    }));
                 }
             });
         }
         out
+    });
+    // a click on a tile: opens it, or selects while a selection is going on
+    let pick = Callback::new(move |(id, favorite, shift): (i64, bool, bool)| {
+        if shift && let Some(a) = sel.anchor.get_value() {
+            let items: Vec<(i64, bool)> = order.with_untracked(|o| {
+                let ids: Vec<i64> = o.iter().map(|e| e.id).collect();
+                range(&ids, a, id).into_iter().filter_map(|x| o.iter().find(|e| e.id == x).map(|e| (e.id, e.favorite))).collect()
+            });
+            sel.set_all(&items, true);
+            sel.anchor.set_value(Some(id));
+        } else {
+            sel.toggle(id, favorite);
+        }
+    });
+    let m7 = months.clone();
+    let on_favorite = Callback::new(move |(id, on): (i64, bool)| {
+        crate::select::favorite_changed(&m7, view, &std::collections::HashSet::from([id]), on);
+        sel.ids.update(|s| {
+            if let Some(f) = s.get_mut(&id) {
+                *f = on;
+            }
+        });
     });
     let open = Callback::new(move |id: i64| {
         if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
@@ -325,7 +375,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
 
     let (b5, l5, m5) = (buckets.clone(), layouts.clone(), months.clone());
     view! {
-        <div class="ph-tl" class:ph-square=move || square.get()>
+        <div class="ph-tl" class:ph-square=move || square.get() class:selecting=move || sel.active()>
         <div class="ph-scroll" node_ref=scroller on:scroll=on_scroll>
             <div class="ph-canvas" style:height=move || format!("{}px", total.get())>
                 <For
@@ -334,7 +384,8 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
                     children=move |i| {
                         let (b, layout, month) = (b5[i].clone(), l5[i], m5[i]);
                         let label = month_label(&b.m);
-                        let count = b.n;
+                        // what is loaded (it changes when photos leave), the timeline's count before
+                        let count = move || month.with(|m| m.as_ref().map(|m| m.id.len() as u32).unwrap_or(b.n));
                         // the items within a screen of the screen
                         let items = Memo::new(move |_| {
                             let (st, h) = (top.get(), vh.get());
@@ -355,7 +406,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
                                 style:height=move || format!("{}px", heights.with(|h| h[i]))
                             >
                                 <h2 class="ph-month-title">{label}<span class="ph-count">{count}" "{t("items")}</span></h2>
-                                <For each=move || items.get() key=item_key children=move |it| item_view(it, month, open) />
+                                <For each=move || items.get() key=item_key children=move |it| item_view(it, month, open, pick, sel) />
                             </section>
                         }
                     }
@@ -364,7 +415,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
         </div>
         // outside the scrolling area: it stays put while the photos move
         <Scrubber buckets=buckets offsets=offsets total=total top=top vh=vh scroller=scroller scrolling=scrolling current=date_now />
-        <Viewer current=current order=order on_close=close />
+        <Viewer current=current order=order on_close=close on_favorite=on_favorite />
         </div>
     }
 }
@@ -373,7 +424,8 @@ fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl Into
 fn item_key(it: &Item) -> (i64, i64, i64) {
     match it {
         Item::Day { y, t } => (-1, *t, *y as i64),
-        Item::Tile { idx, x, y, w, .. } => (*idx as i64, ((*x as i64) << 20) | *w as i64, *y as i64),
+        // the photo's own id: a photo that leaves a month must not lend its place to another
+        Item::Tile { id, x, y, w, .. } => (*id, ((*x as i64) << 20) | *w as i64, *y as i64),
     }
 }
 
@@ -386,25 +438,69 @@ fn pathname() -> String {
     web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default()
 }
 
-fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>) -> AnyView {
+fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>, pick: Callback<(i64, bool, bool)>, sel: Selection) -> AnyView {
     match it {
-        Item::Day { y, t } => view! { <h3 class="ph-day-title" style:top=format!("{y}px")>{date_label(t, true)}</h3> }.into_any(),
-        Item::Tile { idx, x, y, w, h } => {
+        Item::Day { y, t: when } => {
+            // the day's photos as (id, favorite), from the month as it is now
+            let day = when.div_euclid(86_400);
+            let of_day = move || {
+                month.with_untracked(|m| {
+                    m.as_ref()
+                        .map(|m| (0..m.id.len()).filter(|&k| m.t[k].div_euclid(86_400) == day).map(|k| (m.id[k], m.f[k] & flag::FAVORITE != 0)).collect::<Vec<_>>())
+                        .unwrap_or_default()
+                })
+            };
+            let all = move || {
+                month.track();
+                let items = of_day();
+                !items.is_empty() && sel.ids.with(|s| items.iter().all(|(id, _)| s.contains_key(id)))
+            };
+            view! {
+                <h3 class="ph-day-title" class:selected=all style:top=format!("{y}px")>
+                    <span
+                        class="ph-check ph-day-check"
+                        role="checkbox"
+                        tabindex="0"
+                        aria-checked=move || all().to_string()
+                        title=move || t("act.select_day")
+                        aria-label=move || t("act.select_day")
+                        on:click=move |_| {
+                            let on = !all();
+                            sel.set_all(&of_day(), on);
+                        }
+                    ></span>
+                    {date_label(when, true)}
+                </h3>
+            }
+            .into_any()
+        }
+        Item::Tile { idx, id, x, y, w, h } => {
             let Some(mo) = month.get_untracked() else { return ().into_any() };
-            let id = mo.id[idx];
+            if mo.id.get(idx) != Some(&id) {
+                return ().into_any();
+            }
             let src = (!mo.tv[idx].is_empty()).then(|| api::thumb(id, &mo.tv[idx]));
             let video = mo.f[idx] & flag::VIDEO != 0;
             let (dur, stack) = (mo.dur[idx], mo.sk[idx]);
+            // the mark follows the month (changed in place by the actions)
+            let favorite = move || month.with(|m| m.as_ref().and_then(|m| m.id.iter().position(|x| *x == id).map(|k| m.f[k] & flag::FAVORITE != 0)).unwrap_or(false));
             // the blurred colours at once, the thumbnail over them when it comes
             let blur = crate::placeholder::url(id, &mo.th[idx]).map(|u| format!("url({u})"));
             view! {
                 <a
                     class="ph-tile"
+                    class:selected=move || sel.has(id)
+                    class:selecting=move || sel.active()
                     style:background-image=blur
                     href=format!("/photos/asset/{id}")
                     on:click=move |ev: leptos::ev::MouseEvent| {
-                        if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
-                            ev.prevent_default();
+                        if ev.ctrl_key() || ev.meta_key() {
+                            return;
+                        }
+                        ev.prevent_default();
+                        if sel.active() {
+                            pick.run((id, favorite(), ev.shift_key()));
+                        } else if !ev.shift_key() {
                             open.run(id);
                         }
                     }
@@ -413,6 +509,18 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>)
                     // the duration once known, a play mark until then
                     {video.then(|| view! { <span class="ph-badge">{if dur > 0 { duration(dur) } else { "▶".to_string() }}</span> })}
                     {(stack > 1).then(|| view! { <span class="ph-badge ph-stack">{stack}</span> })}
+                    <Show when=favorite><span class="ph-fav" aria-hidden="true">"★"</span></Show>
+                    <span
+                        class="ph-check"
+                        role="checkbox"
+                        aria-checked=move || sel.has(id).to_string()
+                        aria-label=move || t("act.select")
+                        on:click=move |ev: leptos::ev::MouseEvent| {
+                            ev.prevent_default();
+                            ev.stop_propagation();
+                            pick.run((id, favorite(), ev.shift_key()));
+                        }
+                    ></span>
                 </a>
             }
             .into_any()
@@ -592,7 +700,7 @@ mod tests {
         let l = layout_month(&mo, &g);
         let rh = (1000.0f64 / 6.0).round();
         assert_eq!(l.items[0], Item::Day { y: MONTH_HEADER, t: d(10) });
-        assert_eq!(l.items[1], Item::Tile { idx: 0, x: 0.0, y: MONTH_HEADER + 40.0, w: 250.0, h: rh });
+        assert_eq!(l.items[1], Item::Tile { idx: 0, id: 1, x: 0.0, y: MONTH_HEADER + 40.0, w: 250.0, h: rh });
         // the last tile of the full row ends at the width
         if let Item::Tile { x, w, .. } = l.items[4] {
             assert_eq!(x + w, 1000.0);

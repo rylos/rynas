@@ -9,13 +9,12 @@ license.workspace = true
 
 [dependencies]
 rynas-api-types.workspace = true
+rynas-zip.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
-crc32fast = "1.5.3"
-flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 aes-gcm = "0.10.3"
 sha2 = { version = "0.10.9", default-features = false }
 # checksums of the info panel (the versions the SMB and SFTP clients already build)
