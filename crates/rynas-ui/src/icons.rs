@@ -88,6 +88,7 @@ pub const EXTERNAL_LINK: &str = r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><
 pub const UNPLUG: &str = r#"<path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/>"#;
 pub const BATTERY_CHARGING: &str = r#"<path d="m11 7-3 5h4l-3 5"/><path d="M14.856 7H16a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-2.935"/><path d="M22 14v-4"/><path d="M5.14 17H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2.936"/>"#;
 pub const CONTAINER: &str = r#"<path d="M22 7.7c0-.6-.4-1.2-.8-1.5l-6.3-3.9a1.72 1.72 0 0 0-1.7 0l-10.3 6c-.5.2-.9.8-.9 1.4v6.6c0 .5.4 1.2.8 1.5l6.3 3.9a1.72 1.72 0 0 0 1.7 0l10.3-6c.5-.3.9-1 .9-1.5Z"/><path d="M10 21.9V14L2.1 9.1"/><path d="m10 14 11.9-6.9"/><path d="M14 19.8v-8.1"/><path d="M18 17.5V9.4"/>"#;
+pub const IMAGES: &str = r#"<path d="M18 22H4a2 2 0 0 1-2-2V6"/><path d="m22 13-1.296-1.296a2.41 2.41 0 0 0-3.408 0L11 18"/><circle cx="12" cy="8" r="2"/><rect width="16" height="16" x="6" y="2" rx="2"/>"#;
 pub const SQUARE: &str = r#"<rect width="18" height="18" x="3" y="3" rx="2"/>"#;
 pub const PLAY: &str = r#"<polygon points="6 3 20 12 6 21 6 3"/>"#;
 pub const PAUSE: &str = r#"<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>"#;

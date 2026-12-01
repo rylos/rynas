@@ -38,7 +38,7 @@ async fn plugins_listed_and_forwarded_with_the_session_user() {
     let r = app.get("/api/v1/plugins", &creds).await;
     assert_eq!(r.status, StatusCode::OK);
     let v: Value = r.json();
-    assert_eq!(v, json!({ "plugins": [{ "id": "photos", "name": "Photos", "version": "", "available": false, "compatible": true }] }));
+    assert_eq!(v, json!({ "plugins": [{ "id": "photos", "name": "Photos", "version": "", "available": false, "compatible": true, "ui": null }] }));
     let r = app.get("/api/v1/plugins/photos/status", &creds).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.json::<Value>()["code"], error_codes::PLUGIN_NOT_INSTALLED);

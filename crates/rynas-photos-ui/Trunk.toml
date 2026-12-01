@@ -1,0 +1,16 @@
+# trunk 0.22 — `trunk build --release` (dist/, packed into the rynas-photos .deb under
+# /usr/share/rynas/plugins/photos/ui/, served by rynas-web at /plugin-ui/photos/)
+[build]
+target = "index.html"
+dist = "dist"
+filehash = true
+minify = "on_release"
+# the bundle is fetched from /plugin-ui/photos/ (its loader finds the .wasm next to itself)
+public_url = "./"
+
+# rynas-photos.js (the <rynas-photos> element) gets the hashed names of the loader and the
+# stylesheet, then a content hash of its own: see the script
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = ["entry.sh"]

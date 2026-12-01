@@ -36,6 +36,7 @@ members = [
     "crates/rynas-tz",
     "crates/rynas-schedule",
     "crates/rynas-photos",
+    "crates/rynas-photos-ui",
 ]
 
 [workspace.package]
@@ -159,6 +160,12 @@ opt-level = "z"
 opt-level = "z"
 [profile.wasm-release.package.rynas-ui]
 opt-level = "z"
+
+# the Photos interface (crates/rynas-photos-ui): outside the shell's size budget, built for
+# speed (layout of large libraries on weak laptops)
+[profile.wasm-photos]
+inherits = "release"
+opt-level = 3
 
 # argon2 is unusably slow without optimizations: keep tests and debug builds realistic
 [profile.dev.package.argon2]

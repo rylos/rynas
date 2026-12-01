@@ -1,0 +1,32 @@
+[package]
+name = "rynas-photos-ui"
+description = "Interface of the rynas Photos plugin (Leptos, client-side rendered WebAssembly), loaded by the rynas shell as <rynas-photos>"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rynas-api-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+leptos.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+console_error_panic_hook.workspace = true
+
+[dependencies.web-sys]
+workspace = true
+features = [
+  "Window", "Document", "Element", "HtmlElement", "Location", "History", "Storage",
+  "Request", "RequestInit", "RequestCredentials", "Response", "Headers", "AbortController", "AbortSignal",
+  "Event", "CustomEvent", "CustomEventInit", "EventTarget", "KeyboardEvent", "MouseEvent", "PopStateEvent",
+  "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement",
+  "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit",
+]

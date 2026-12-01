@@ -1309,7 +1309,7 @@ mod tests {
         let mut b = Board::new(l);
         b.add_pin("/system/scheduler".into(), "Scheduled tasks".into(), "calendar-clock".into());
         assert!(b.move_to("p1", "dashboard"));
-        let no_files = |id: &str| id != "files";
+        let no_files = |id: &str| id != "files" && id != "photos";
         assert_eq!(bottom_ids(&b.layout, &no_files, BOTTOM_ENTRIES), ["dashboard", "p1", "shares"]);
         // Docker first but not installed: not in the bar
         assert!(b.move_to("docker", "p1"));
@@ -1369,7 +1369,7 @@ mod tests {
         let mut b = Board::new(SidebarLayout::default_layout());
         // down in the same group: after the target
         assert!(b.move_to("storage", "shares"));
-        assert_eq!(flat(&b)[1], ["files", "shares", "storage", "snapshots", "backup"]);
+        assert_eq!(flat(&b)[1], ["files", "photos", "shares", "storage", "snapshots", "backup"]);
         // down into another group: before the target
         assert!(b.move_to("storage", "users"));
         assert_eq!(flat(&b)[2][..2], ["storage", "users"]);

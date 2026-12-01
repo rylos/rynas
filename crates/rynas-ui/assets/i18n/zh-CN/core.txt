@@ -7021,3 +7021,7 @@ pca.f.restore_sources	接受恢复请求的来源
 pca.f.restore_sources_help	允许恢复 TUI 请求批准的地址或范围（每行一个，例如 203.0.113.0/24）。留空：仅限本地网络、Tailscale 和本 NAS。
 pca.f.restore_http	接受通过明文 HTTP 发出的恢复请求
 pca.f.restore_http_help	没有 HTTPS 时，批准者输入的代码未绑定证书：网络中可能有人居中拦截。除非链路可信，否则请保持关闭。
+nav.photos	照片
+photos.loading	正在打开照片…
+photos.missing	照片插件未安装或未运行。
+photos.back	rynas

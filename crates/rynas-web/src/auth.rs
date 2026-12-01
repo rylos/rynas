@@ -469,6 +469,14 @@ pub async fn session(
 async fn session_answer(st: &AppState, s: &SessionData) -> Session {
     let mut a = st.auth.sessions().to_api(s);
     a.sections = st.rynasd.ui_sections(&s.user.username).await;
+    // the plugins with an interface are known here, not in rynasd
+    let plugins = st.plugins.clone();
+    let photos = tokio::task::spawn_blocking(move || plugins.list())
+        .await
+        .is_ok_and(|l| l.plugins.iter().any(|p| p.id == rynas_api_types::photos::PLUGIN_ID && p.ui.is_some()));
+    if photos && let Some(s) = a.sections.as_mut() {
+        s.push(rynas_api_types::sections::PHOTOS.to_string());
+    }
     a
 }
 

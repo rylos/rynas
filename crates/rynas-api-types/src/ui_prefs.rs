@@ -28,7 +28,7 @@ pub const PIN_PATH_MAX: usize = 256;
 /// added here (and to the interface's navigation table) by the release that brings it.
 pub const SIDEBAR_DEFAULT: &[&[&str]] = &[
     &["dashboard"],
-    &["storage", "files", "shares", "snapshots", "backup"],
+    &["storage", "files", "photos", "shares", "snapshots", "backup"],
     &["users", "security", "services", "syncthing", "docker", "apps"],
     &["network", "wake", "hardware", "system"],
 ];
@@ -473,7 +473,7 @@ mod tests {
             ids(&[
                 &["network", "wake", "hardware", "system"],
                 &["dashboard"],
-                &["backup", "storage", "files", "shares", "snapshots"],
+                &["backup", "storage", "files", "photos", "shares", "snapshots"],
                 &["users", "security", "services", "syncthing", "docker", "apps"],
             ])
         );

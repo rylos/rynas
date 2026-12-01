@@ -1,5 +1,6 @@
 /target
 /crates/rynas-ui/dist
+/crates/rynas-photos-ui/dist
 # local tools and agents: never in the public repo
 /.claude/
 /.serena/

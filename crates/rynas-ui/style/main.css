@@ -1699,6 +1699,12 @@ kbd {
 .app.bare { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .app.bare .appbar, .app.bare .sidebar, .app.bare .bottombar, .app.bare .dock, .app.bare .scrim { display: none; }
 .app.bare .files-page { height: 100dvh; }
+/* Photos (pages/photos.rs): always a page of its own; the plugin's element brings its styles */
+.main:has(> .photos-page) { padding: 0; }
+.photos-page { display: block; max-width: none; position: relative; min-height: 100dvh; }
+.photos-app { display: block; }
+.photos-app.photos-hidden { visibility: hidden; }
+.photos-wait { position: absolute; inset: var(--s-4); z-index: 1; padding: var(--card-pad); }
 /* phones: above the bottom bar too */
 @media (max-width: 767px) {
   .files-page { height: calc(100dvh - var(--appbar-h) - 56px - env(safe-area-inset-bottom) - var(--clear-dock)); }

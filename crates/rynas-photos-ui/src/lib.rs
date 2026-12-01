@@ -1,0 +1,162 @@
+//! The interface of the rynas Photos plugin (M2, `docs/photos/03-ui.md`): a Leptos app the
+//! `<rynas-photos>` element (`rynas-photos.js`) mounts into itself. The rynas shell shows it at
+//! `/photos` as a page of its own and handles the session; this bundle lives in the plugin's
+//! package, so the shell's wasm carries none of it.
+
+pub mod api;
+pub mod i18n;
+pub mod layout;
+mod timeline;
+
+use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+
+use crate::i18n::t;
+
+/// A mounted interface; dropping it (or `free()` from JavaScript) takes it out of the page.
+#[wasm_bindgen]
+pub struct App {
+    _handle: Box<dyn std::any::Any>,
+}
+
+/// Mounts the interface into `host` (the `<rynas-photos>` element).
+#[wasm_bindgen]
+pub fn mount(host: web_sys::HtmlElement) -> App {
+    console_error_panic_hook::set_once();
+    let handle = leptos::mount::mount_to(host, Root);
+    App { _handle: Box::new(handle) }
+}
+
+/// The sections of the left rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Timeline,
+    Folders,
+    Albums,
+    People,
+    Places,
+    Favorites,
+    Archive,
+    Trash,
+}
+
+impl Section {
+    pub const ALL: [Section; 8] = [Section::Timeline, Section::Folders, Section::Albums, Section::People, Section::Places, Section::Favorites, Section::Archive, Section::Trash];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Section::Timeline => "",
+            Section::Folders => "folders",
+            Section::Albums => "albums",
+            Section::People => "people",
+            Section::Places => "places",
+            Section::Favorites => "favorites",
+            Section::Archive => "archive",
+            Section::Trash => "trash",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Section::Timeline => "nav.timeline",
+            Section::Folders => "nav.folders",
+            Section::Albums => "nav.albums",
+            Section::People => "nav.people",
+            Section::Places => "nav.places",
+            Section::Favorites => "nav.favorites",
+            Section::Archive => "nav.archive",
+            Section::Trash => "nav.trash",
+        }
+    }
+
+    /// The section of a page address (`/photos/<slug>/…`).
+    pub fn of_path(path: &str) -> Section {
+        let rest = path.strip_prefix("/photos").unwrap_or("").trim_start_matches('/');
+        let first = rest.split('/').next().unwrap_or("");
+        Section::ALL.into_iter().find(|s| !s.slug().is_empty() && s.slug() == first).unwrap_or(Section::Timeline)
+    }
+
+    fn href(self) -> String {
+        if self.slug().is_empty() { "/photos".into() } else { format!("/photos/{}", self.slug()) }
+    }
+}
+
+fn pathname() -> String {
+    web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default()
+}
+
+/// Goes to `href` inside Photos without loading the page again.
+pub fn go(href: &str, section: RwSignal<Section>) {
+    if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+        let _ = h.push_state_with_url(&JsValue::NULL, "", Some(href));
+    }
+    section.set(Section::of_path(href));
+}
+
+#[component]
+fn Root() -> impl IntoView {
+    let section = RwSignal::new(Section::of_path(&pathname()));
+    // back and forward buttons
+    let _ = window_event_listener(leptos::ev::popstate, move |_| section.set(Section::of_path(&pathname())));
+    let space = RwSignal::new(rynas_api_types::photos::Space::All);
+    view! {
+        <div class="ph-app">
+            <nav class="ph-rail" aria-label="Photos">
+                <a class="ph-back" href="/" title=move || t("back")>"rynas"</a>
+                {Section::ALL
+                    .into_iter()
+                    .map(|s| {
+                        let href = s.href();
+                        let href2 = href.clone();
+                        view! {
+                            <a
+                                class="ph-rail-item"
+                                class:active=move || section.get() == s
+                                href=href
+                                on:click=move |ev: leptos::ev::MouseEvent| {
+                                    if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
+                                        ev.prevent_default();
+                                        go(&href2, section);
+                                    }
+                                }
+                            >
+                                {t(s.key())}
+                            </a>
+                        }
+                    })
+                    .collect_view()}
+            </nav>
+            <div class="ph-main">
+                <header class="ph-top">
+                    <div class="ph-spaces" role="group">
+                        {[(rynas_api_types::photos::Space::All, "space.all"), (rynas_api_types::photos::Space::Mine, "space.mine"), (rynas_api_types::photos::Space::Shared, "space.shared")]
+                            .into_iter()
+                            .map(|(s, k)| view! {
+                                <button type="button" class="ph-chip" class:active=move || space.get() == s aria-pressed=move || (space.get() == s).to_string() on:click=move |_| space.set(s)>{t(k)}</button>
+                            })
+                            .collect_view()}
+                    </div>
+                </header>
+                {move || match section.get() {
+                    Section::Timeline => view! { <timeline::Timeline space=space /> }.into_any(),
+                    _ => view! { <p class="ph-note">{t("soon")}</p> }.into_any(),
+                }}
+            </div>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections_of_paths() {
+        assert_eq!(Section::of_path("/photos"), Section::Timeline);
+        assert_eq!(Section::of_path("/photos/2024-07"), Section::Timeline);
+        assert_eq!(Section::of_path("/photos/folders/Foto/a"), Section::Folders);
+        assert_eq!(Section::of_path("/photos/trash"), Section::Trash);
+        assert_eq!(Section::Folders.href(), "/photos/folders");
+        assert_eq!(Section::Timeline.href(), "/photos");
+    }
+}

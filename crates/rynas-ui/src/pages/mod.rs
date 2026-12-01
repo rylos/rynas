@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod devices;
 pub mod docker;
 pub mod files;
+pub mod photos;
 pub mod hardware;
 pub mod notifications;
 pub mod schedule;

@@ -723,6 +723,9 @@ pub mod sections {
     /// Syncthing (a catalogue app on Docker): present with Docker; the interface shows it to
     /// administrators only.
     pub const SYNCTHING: &str = "syncthing";
+    /// Photos: while the Photos plugin with its interface is installed and running (added by
+    /// rynas-web, which knows the plugins).
+    pub const PHOTOS: &str = "photos";
     /// The sections that come and go with Docker.
     pub const WITH_DOCKER: &[&str] = &[DOCKER, SYNCTHING];
 

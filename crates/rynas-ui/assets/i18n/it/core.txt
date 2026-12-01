@@ -7089,3 +7089,7 @@ pca.f.restore_sources	Richieste di ripristino accettate da
 pca.f.restore_sources_help	Indirizzi o intervalli (uno per riga, come 203.0.113.0/24) da cui una TUI di ripristino può chiedere un'approvazione. Vuoto: solo rete locale, Tailscale e questo NAS.
 pca.f.restore_http	Accetta richieste di ripristino in HTTP semplice
 pca.f.restore_http_help	Senza HTTPS nessun certificato lega il codice che digita chi approva: qualcuno in rete potrebbe stare in mezzo. Lascialo spento se il collegamento non è fidato.
+nav.photos	Foto
+photos.loading	Apertura di Foto…
+photos.missing	Il plugin Foto non è installato o non è in funzione.
+photos.back	rynas

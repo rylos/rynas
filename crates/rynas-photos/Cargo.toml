@@ -62,6 +62,8 @@ maintainer-scripts = "../../packaging/photos/maintainer-scripts"
 assets = [
     ["target/release/rynas-photosd", "usr/libexec/rynas/", "755"],
     ["../../target/deb-stage/photos-manifest.toml", "usr/share/rynas/plugins/photos/manifest.toml", "644"],
+    # the interface (crates/rynas-photos-ui, staged by packaging/build-deb.sh)
+    ["../../target/deb-stage/photos-ui/*", "usr/share/rynas/plugins/photos/ui/", "644"],
     ["../../packaging/photos/rynas-photos.sysusers", "usr/lib/sysusers.d/rynas-photos.conf", "644"],
     ["../../target/deb-stage/copyright", "usr/share/doc/rynas-photos/copyright", "644"],
 ]

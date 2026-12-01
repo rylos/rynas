@@ -34,8 +34,15 @@ for a in "$@"; do
 done
 
 UI_DIST=crates/rynas-ui/dist
+# the Photos plugin's interface (crates/rynas-photos-ui): its own wasm, in its own package
+PHOTOS_UI_DIST=crates/rynas-photos-ui/dist
 if [ "$BUILD_UI" = 1 ]; then
     (cd crates/rynas-ui && trunk build --release)
+    (cd crates/rynas-photos-ui && trunk build --release)
+fi
+if [ ! -f "$PHOTOS_UI_DIST/entry.txt" ]; then
+    echo "no built Photos interface in $PHOTOS_UI_DIST: run with --build-ui (needs trunk)" >&2
+    exit 1
 fi
 if [ ! -f "$UI_DIST/index.html" ] || ! ls "$UI_DIST"/*.wasm >/dev/null 2>&1; then
     echo "no built UI in $UI_DIST: run with --build-ui (needs trunk)" >&2
@@ -91,15 +98,25 @@ for ref in $(grep -oE '/[A-Za-z0-9_./-]+\.(wasm|js|css|svg|woff2)' "$STAGE/ui/in
     [ -f "$STAGE/ui$ref" ] || { echo "UI incomplete: index.html refers to missing $ref" >&2; exit 1; }
 done
 # precompressed siblings, served as is by rynas-web (index.html is rendered per request)
-find "$STAGE/ui" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.svg' -o -name '*.json' -o -name '*.txt' \) \
-    -print0 | while IFS= read -r -d '' f; do
-        brotli -q 11 -k -f "$f"
-        gzip -9 -n -k -f "$f"
-        # keep the compressed files only when they save something
-        [ "$(stat -c %s "$f.br")" -lt "$(stat -c %s "$f")" ] || rm -f "$f.br"
-        [ "$(stat -c %s "$f.gz")" -lt "$(stat -c %s "$f")" ] || rm -f "$f.gz"
-    done
-find "$STAGE/ui" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+precompress() {
+    find "$1" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.svg' -o -name '*.json' -o -name '*.txt' \) \
+        -print0 | while IFS= read -r -d '' f; do
+            brotli -q 11 -k -f "$f"
+            gzip -9 -n -k -f "$f"
+            # keep the compressed files only when they save something
+            [ "$(stat -c %s "$f.br")" -lt "$(stat -c %s "$f")" ] || rm -f "$f.br"
+            [ "$(stat -c %s "$f.gz")" -lt "$(stat -c %s "$f")" ] || rm -f "$f.gz"
+        done
+    find "$1" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+}
+precompress "$STAGE/ui"
+# the Photos interface: the entry module, the wasm loader and module, the stylesheet (not
+# trunk's page nor its notes); every name has a content hash
+PHOTOS_ENTRY=$(cat "$PHOTOS_UI_DIST/entry.txt")
+mkdir -p "$STAGE/photos-ui"
+(cd "$PHOTOS_UI_DIST" && find . -maxdepth 1 -type f \( -name '*.js' -o -name '*.wasm' -o -name '*.css' \) -print0 | xargs -0 cp -t "$STAGE/photos-ui")
+[ -f "$STAGE/photos-ui/$PHOTOS_ENTRY" ] || { echo "Photos interface incomplete: no $PHOTOS_ENTRY" >&2; exit 1; }
+precompress "$STAGE/photos-ui"
 
 # DEP-5 copyright: header and short licenses + full AGPL-3.0 and OFL-1.1 texts
 fmt_license() { sed -e 's/[[:space:]]*$//' -e 's/^$/./' -e 's/^/ /' "$1"; }
@@ -122,7 +139,7 @@ mkdir -p "$ROOT/target/debian"
 cargo deb -p rynas-web --no-build --no-strip -o "$ROOT/target/debian/"
 # the Photos plugin's manifest with the package version (GET /api/v1/plugins shows it)
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-{ cat packaging/photos/manifest.toml; echo "version = \"$VERSION\""; } > "$STAGE/photos-manifest.toml"
+{ cat packaging/photos/manifest.toml; echo "version = \"$VERSION\""; echo "ui = \"$PHOTOS_ENTRY\""; } > "$STAGE/photos-manifest.toml"
 # the Photos plugin: same version as rynas, and only with it (cargo-deb cannot write that
 # dependency, so it is set in the built package's control file)
 cargo deb -p rynas-photos --no-build --no-strip -o "$ROOT/target/debian/"
