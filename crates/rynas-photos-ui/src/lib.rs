@@ -92,7 +92,16 @@ pub fn go(href: &str, section: RwSignal<Section>) {
     if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
         let _ = h.push_state_with_url(&JsValue::NULL, "", Some(href));
     }
-    section.set(Section::of_path(href));
+    set_section(section, Section::of_path(href));
+}
+
+/// Changes the section only when it is another one: a signal set to the same value still
+/// wakes what reads it, and the timeline would be rebuilt from its top (closing a photo goes
+/// back in the history: same section, other address).
+fn set_section(section: RwSignal<Section>, s: Section) {
+    if section.get_untracked() != s {
+        section.set(s);
+    }
 }
 
 const LAYOUT_KEY: &str = "rynas-photos.layout";
@@ -106,7 +115,7 @@ fn layout_pref() -> Option<String> {
 fn Root() -> impl IntoView {
     let section = RwSignal::new(Section::of_path(&pathname()));
     // back and forward buttons
-    let _ = window_event_listener(leptos::ev::popstate, move |_| section.set(Section::of_path(&pathname())));
+    let _ = window_event_listener(leptos::ev::popstate, move |_| set_section(section, Section::of_path(&pathname())));
     let space = RwSignal::new(rynas_api_types::photos::Space::All);
     // square cells (the default) or each photo's own shape; remembered by this browser
     let square = RwSignal::new(layout_pref().as_deref() != Some("shape"));
@@ -176,6 +185,8 @@ mod tests {
     fn sections_of_paths() {
         assert_eq!(Section::of_path("/photos"), Section::Timeline);
         assert_eq!(Section::of_path("/photos/2024-07"), Section::Timeline);
+        // a photo open over the timeline is still the timeline (closing it must not rebuild it)
+        assert_eq!(Section::of_path("/photos/asset/139"), Section::Timeline);
         assert_eq!(Section::of_path("/photos/folders/Foto/a"), Section::Folders);
         assert_eq!(Section::of_path("/photos/trash"), Section::Trash);
         assert_eq!(Section::Folders.href(), "/photos/folders");
