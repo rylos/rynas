@@ -30,13 +30,15 @@ struct Args {
 
 fn main() -> std::process::ExitCode {
     // the plugin's own lines from INFO; libraries only from WARN (the metadata reader logs
-    // every tag it walks at INFO: a line per tag per photo)
+    // every tag it walks at INFO: a line per tag per photo), and the metadata reader only from
+    // ERROR: it warns about ordinary files (a photo without GPS, a video's container brand)
     use tracing_subscriber::filter::{LevelFilter, Targets};
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let filter = Targets::new()
         .with_target("rynas_photos", LevelFilter::INFO)
         .with_target("rynas_photosd", LevelFilter::INFO)
+        .with_target("nom_exif", LevelFilter::ERROR)
         .with_default(LevelFilter::WARN);
     use std::io::IsTerminal;
     tracing_subscriber::fmt()

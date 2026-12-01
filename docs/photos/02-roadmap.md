@@ -26,6 +26,15 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   120 s idle and starts again on the next request; `systemd-analyze security` 0.7 SAFE;
   only root and rynas-web reach the socket; `apt remove` leaves rynasd and rynas-web running
   without a restart, the index stays until purge.
+- **M1 in progress** 2026-12-01 (0.9.34, DS920+): indexer, thumbnails and previews, rynasd's
+  change recorder (fanotify filesystem marks, btrfs subvolumes through a detached top-level
+  mount) and catch-up when the disks are awake. A phone's 2,038 photos and videos (758 MB)
+  copied into `~/Photos`: picked up 3 s after the copy, walked in 0.14 s, metadata for all,
+  thumbnails and previews for all in about 100 s (about 20 files/s, 2 min 17 s of CPU),
+  no errors. Deleting a folder removes its assets; idle, the plugin exits and rynasd uses
+  no CPU. `apt remove` unmounts the libraries; reinstalling mounts them again and the
+  index is kept (2,050 files walked again in about 1 s). Still to do: the 53 k library and
+  the QNAP measurement.
 
 ## Benchmarks to run before committing to a model (start of M5)
 
