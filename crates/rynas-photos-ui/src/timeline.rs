@@ -22,7 +22,7 @@ use wasm_bindgen::closure::Closure;
 
 use crate::api::{self, Fail};
 use crate::i18n::{lang, month_label, t};
-use crate::layout::{Geometry, estimate_day, justify};
+use crate::layout::{Geometry, estimate_day, justify, squares};
 use crate::viewer::{Entry, Viewer};
 
 /// Height of a month's title line.
@@ -65,8 +65,9 @@ pub fn layout_month(mo: &Month, g: &Geometry) -> MonthLayout {
         }
         items.push(Item::Day { y, t: mo.t[i] });
         y += g.day_header;
-        let ratios: Vec<f64> = mo.r[i..j].iter().map(|r| f64::from(*r) / 1000.0).collect();
-        let rows = justify(&ratios, g);
+        // square cells: every photo 1:1 (the picture shown whole inside)
+        let ratios: Vec<f64> = if g.square { vec![1.0; j - i] } else { mo.r[i..j].iter().map(|r| f64::from(*r) / 1000.0).collect() };
+        let rows = if g.square { squares(j - i, g) } else { justify(&ratios, g) };
         for (n, row) in rows.iter().enumerate() {
             let mut x = 0.0f64;
             for (k, r) in ratios.iter().enumerate().take(row.end).skip(row.start) {
@@ -103,7 +104,7 @@ fn space_param(s: Space) -> &'static str {
 }
 
 #[component]
-pub fn Timeline(space: RwSignal<Space>) -> impl IntoView {
+pub fn Timeline(space: RwSignal<Space>, square: RwSignal<bool>) -> impl IntoView {
     let data = LocalResource::new(move || {
         let s = space.get();
         async move { api::get::<TimelineData>(&format!("/timeline?space={}", space_param(s))).await }
@@ -116,7 +117,7 @@ pub fn Timeline(space: RwSignal<Space>) -> impl IntoView {
                 <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
             }.into_any(),
             Some(Ok(tl)) if tl.buckets.is_empty() => view! { <p class="ph-note">{t("empty")}</p> }.into_any(),
-            Some(Ok(tl)) => view! { <Grid buckets=tl.buckets space=space.get_untracked() /> }.into_any(),
+            Some(Ok(tl)) => view! { <Grid buckets=tl.buckets space=space.get_untracked() square=square /> }.into_any(),
         }}
     }
 }
@@ -133,7 +134,7 @@ fn throttled(pending: Rc<Cell<bool>>, f: impl FnOnce() + 'static) {
 }
 
 #[component]
-fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
+fn Grid(buckets: Vec<Bucket>, space: Space, square: RwSignal<bool>) -> impl IntoView {
     let buckets = Arc::new(buckets);
     let n = buckets.len();
     let scroller = NodeRef::<leptos::html::Div>::new();
@@ -145,7 +146,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
     let generation = StoredValue::new(0u32);
     let months: Vec<RwSignal<Option<Arc<Month>>>> = (0..n).map(|_| RwSignal::new(None)).collect();
     let requested: Rc<Vec<Cell<bool>>> = Rc::new((0..n).map(|_| Cell::new(false)).collect());
-    let geometry = Memo::new(move |_| Geometry::for_width((width.get() - SCRUBBER).max(100.0)));
+    let geometry = Memo::new(move |_| Geometry::for_width((width.get() - SCRUBBER).max(100.0), square.get()));
     let layouts: Vec<Memo<Option<Arc<MonthLayout>>>> = months
         .iter()
         .map(|m| {
@@ -324,7 +325,7 @@ fn Grid(buckets: Vec<Bucket>, space: Space) -> impl IntoView {
 
     let (b5, l5, m5) = (buckets.clone(), layouts.clone(), months.clone());
     view! {
-        <div class="ph-tl">
+        <div class="ph-tl" class:ph-square=move || square.get()>
         <div class="ph-scroll" node_ref=scroller on:scroll=on_scroll>
             <div class="ph-canvas" style:height=move || format!("{}px", total.get())>
                 <For
@@ -565,14 +566,14 @@ mod tests {
 
     #[test]
     fn month_estimate_adds_days() {
-        let g = Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0 };
+        let g = Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0, square: false };
         let b = Bucket { m: "2024-07".into(), n: 3, v: String::new(), days: vec![[7, 2, 3000], [1, 1, 1500]] };
         assert_eq!(estimate_month(&b, &g), MONTH_HEADER + 240.0 + 240.0);
     }
 
     #[test]
     fn months_lay_out_days_and_rows() {
-        let g = Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0 };
+        let g = Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0, square: false };
         // two days: four 3:2 photos (one full row of 4) and one
         let d = |day: i64| day * 86_400 + 3600;
         let mo = Month {

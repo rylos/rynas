@@ -94,16 +94,32 @@ pub fn go(href: &str, section: RwSignal<Section>) {
     section.set(Section::of_path(href));
 }
 
+const LAYOUT_KEY: &str = "rynas-photos.layout";
+
+/// The grid chosen in this browser ("square" or "shape"); nothing when storage is refused.
+fn layout_pref() -> Option<String> {
+    web_sys::window()?.local_storage().ok().flatten()?.get_item(LAYOUT_KEY).ok().flatten()
+}
+
 #[component]
 fn Root() -> impl IntoView {
     let section = RwSignal::new(Section::of_path(&pathname()));
     // back and forward buttons
     let _ = window_event_listener(leptos::ev::popstate, move |_| section.set(Section::of_path(&pathname())));
     let space = RwSignal::new(rynas_api_types::photos::Space::All);
+    // square cells (the default) or each photo's own shape; remembered by this browser
+    let square = RwSignal::new(layout_pref().as_deref() != Some("shape"));
+    let set_square = move |v: bool| {
+        square.set(v);
+        if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = s.set_item(LAYOUT_KEY, if v { "square" } else { "shape" });
+        }
+    };
     view! {
         <div class="ph-app">
             <nav class="ph-rail" aria-label="Photos">
-                <a class="ph-back" href="/" title=move || t("back")>"rynas"</a>
+                // back to the NAS's management pages: said in words, not only the name
+                <a class="ph-back" href="/"><span aria-hidden="true">"← "</span>{t("back")}</a>
                 {Section::ALL
                     .into_iter()
                     .map(|s| {
@@ -137,9 +153,13 @@ fn Root() -> impl IntoView {
                             })
                             .collect_view()}
                     </div>
+                    <div class="ph-spaces" role="group">
+                        <button type="button" class="ph-chip" class:active=move || square.get() aria-pressed=move || square.get().to_string() on:click=move |_| set_square(true)>{t("layout.square")}</button>
+                        <button type="button" class="ph-chip" class:active=move || !square.get() aria-pressed=move || (!square.get()).to_string() on:click=move |_| set_square(false)>{t("layout.shape")}</button>
+                    </div>
                 </header>
                 {move || match section.get() {
-                    Section::Timeline => view! { <timeline::Timeline space=space /> }.into_any(),
+                    Section::Timeline => view! { <timeline::Timeline space=space square=square /> }.into_any(),
                     _ => view! { <p class="ph-note">{t("soon")}</p> }.into_any(),
                 }}
             </div>

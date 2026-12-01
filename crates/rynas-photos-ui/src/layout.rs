@@ -14,14 +14,33 @@ pub struct Geometry {
     pub gap: f64,
     /// Height of a day's header line.
     pub day_header: f64,
+    /// Square cells, the whole picture inside each (else the justified rows).
+    pub square: bool,
 }
 
 impl Geometry {
     /// The measures for a grid `width` wide: lower rows on a phone.
-    pub fn for_width(width: f64) -> Self {
-        let row = if width < 768.0 { 112.0 } else { 220.0 };
-        Self { width: width.max(100.0), row, gap: 3.0, day_header: 40.0 }
+    pub fn for_width(width: f64, square: bool) -> Self {
+        let row = if width < 768.0 { 112.0 } else if square { 180.0 } else { 220.0 };
+        Self { width: width.max(100.0), row, gap: 3.0, day_header: 40.0, square }
     }
+
+    /// Square cells: how many fit across (cells near the target size).
+    pub fn columns(&self) -> usize {
+        (((self.width + self.gap) / (self.row + self.gap)).round() as usize).max(1)
+    }
+
+    /// Square cells: their side, the columns filling the width exactly.
+    pub fn cell(&self) -> f64 {
+        let c = self.columns() as f64;
+        (self.width - self.gap * (c - 1.0)) / c
+    }
+}
+
+/// Rows of `n` square cells (`Geometry::square`): full rows, the last one left aligned.
+pub fn squares(n: usize, g: &Geometry) -> Vec<Row> {
+    let (c, side) = (g.columns(), g.cell());
+    (0..n).step_by(c).map(|start| Row { start, end: (start + c).min(n), height: side }).collect()
 }
 
 /// One row: photos `start..end` of the day, `height` high.
@@ -67,6 +86,11 @@ pub fn estimate_day(n: u32, rsum_milli: u32, g: &Geometry) -> f64 {
     if n == 0 {
         return 0.0;
     }
+    if g.square {
+        // exact: the cells do not depend on the photos' shapes
+        let rows = (n as usize).div_ceil(g.columns()) as f64;
+        return g.day_header + rows * g.cell() + g.gap * (rows - 1.0);
+    }
     let natural = f64::from(rsum_milli) / 1000.0 * g.row + g.gap * f64::from(n.saturating_sub(1));
     let rows = (natural / g.width).ceil().max(1.0);
     g.day_header + rows * g.row + g.gap * (rows - 1.0)
@@ -77,7 +101,19 @@ mod tests {
     use super::*;
 
     fn g() -> Geometry {
-        Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0 }
+        Geometry { width: 1000.0, row: 200.0, gap: 0.0, day_header: 40.0, square: false }
+    }
+
+    #[test]
+    fn squares_fill_the_width() {
+        let g = Geometry { gap: 4.0, square: true, ..g() };
+        // (1000 + 4) / 204 = 4.9 → 5 columns of (1000 - 16) / 5 = 196.8
+        assert_eq!(g.columns(), 5);
+        assert!((g.cell() - 196.8).abs() < 1e-9);
+        let rows = squares(12, &g);
+        assert_eq!(rows.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(), vec![(0, 5), (5, 10), (10, 12)]);
+        // the estimate is the layout
+        assert!((estimate_day(12, 0, &g) - (40.0 + rows_height(&rows, &g))).abs() < 1e-9);
     }
 
     #[test]
