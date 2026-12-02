@@ -10,6 +10,42 @@ use wasm_bindgen_futures::JsFuture;
 /// Where the plugin's API is.
 pub const BASE: &str = "/api/v1/plugins/photos";
 
+thread_local! {
+    /// The API this page talks to: [`BASE`], or a public link's (`/api/v1/public/photos/<key>`).
+    static NOW: std::cell::RefCell<String> = std::cell::RefCell::new(BASE.to_string());
+}
+
+/// The API this page talks to.
+pub fn base() -> String {
+    NOW.with(|b| b.borrow().clone())
+}
+
+/// A public link's page: its API instead of the signed-in one.
+pub fn set_base(b: String) {
+    NOW.with(|n| *n.borrow_mut() = b);
+}
+
+thread_local! {
+    /// Where a photo open over the grid has its address: `/photos/asset/`, or a public link's
+    /// `/s/<key>/asset/`.
+    static ASSETS: std::cell::RefCell<String> = std::cell::RefCell::new("/photos/asset/".to_string());
+}
+
+/// The address of photo `id` open over the grid.
+pub fn asset_href(id: i64) -> String {
+    ASSETS.with(|a| format!("{}{id}", a.borrow()))
+}
+
+/// The start of a photo's address.
+pub fn asset_prefix() -> String {
+    ASSETS.with(|a| a.borrow().clone())
+}
+
+/// A public link's page: its photos' addresses below the page's.
+pub fn set_asset_prefix(p: String) {
+    ASSETS.with(|a| *a.borrow_mut() = p);
+}
+
 /// Why a request failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fail {
@@ -36,12 +72,12 @@ pub fn unauth() {
 
 /// `GET <BASE><path>` as JSON.
 pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Fail> {
-    send("GET", &format!("{BASE}{path}"), None).await
+    send("GET", &format!("{}{path}", base()), None).await
 }
 
 /// `POST <BASE><path>` with a JSON body, the answer as JSON.
 pub async fn post<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, Fail> {
-    send("POST", &format!("{BASE}{path}"), Some(serde_json::to_string(body).map_err(|_| Fail::Network)?)).await
+    send("POST", &format!("{}{path}", base()), Some(serde_json::to_string(body).map_err(|_| Fail::Network)?)).await
 }
 
 /// `GET` of another rynas API (`/api/v1/...`) as JSON.
@@ -57,18 +93,25 @@ pub async fn post_api<B: Serialize, T: DeserializeOwned>(url: &str, body: &B) ->
 /// `PATCH <BASE><path>` with a JSON body.
 pub async fn patch<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, Fail> {
     let b = serde_json::to_string(body).map_err(|_| Fail::Network)?;
-    send("PATCH", &format!("{BASE}{path}"), Some(b)).await
+    send("PATCH", &format!("{}{path}", base()), Some(b)).await
 }
 
 /// `PUT <BASE><path>` with a JSON body.
 pub async fn put<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, Fail> {
     let b = serde_json::to_string(body).map_err(|_| Fail::Network)?;
-    send("PUT", &format!("{BASE}{path}"), Some(b)).await
+    send("PUT", &format!("{}{path}", base()), Some(b)).await
+}
+
+/// `POST <base><path>` without a session (a public link's password): no CSRF token, an empty
+/// answer.
+pub async fn post_anon<B: Serialize>(path: &str, body: &B) -> Result<(), Fail> {
+    let b = serde_json::to_string(body).map_err(|_| Fail::Network)?;
+    raw("POST", &format!("{}{path}", base()), Some((&b, String::new()))).await.map(|_| ())
 }
 
 /// `DELETE <BASE><path>` (an empty answer).
 pub async fn delete(path: &str) -> Result<(), Fail> {
-    let url = format!("{BASE}{path}");
+    let url = format!("{}{path}", base());
     // with a body only to carry the CSRF token, as every request that changes something
     let b = String::from("{}");
     match raw("DELETE", &url, Some((&b, csrf(false).await?))).await {
@@ -135,28 +178,28 @@ async fn raw(method: &str, url: &str, body: Option<(&String, String)>) -> Result
 
 /// URL of a thumbnail (`v`: the rendition version from the month).
 pub fn thumb(id: i64, v: &str) -> String {
-    format!("{BASE}/asset/{id}/thumb?v={v}")
+    format!("{}/asset/{id}/thumb?v={v}", base())
 }
 
 /// URL of a preview (1440 px on the short side).
 pub fn preview(id: i64, v: &str) -> String {
-    format!("{BASE}/asset/{id}/preview?v={v}")
+    format!("{}/asset/{id}/preview?v={v}", base())
 }
 
 /// URL of the clip of a live or motion photo.
 pub fn motion(id: i64) -> String {
-    format!("{BASE}/asset/{id}/motion")
+    format!("{}/asset/{id}/motion", base())
 }
 
 /// URL of the original file; `download` asks for it as an attachment.
 pub fn original(id: i64, download: bool) -> String {
-    if download { format!("{BASE}/asset/{id}/original?download=1") } else { format!("{BASE}/asset/{id}/original") }
+    if download { format!("{}/asset/{id}/original?download=1", base()) } else { format!("{}/asset/{id}/original", base()) }
 }
 
 /// URL of a zip of several photos' originals (stacks whole).
 pub fn download(ids: &[i64]) -> String {
     let list: Vec<String> = ids.iter().map(i64::to_string).collect();
-    format!("{BASE}/assets/download?ids={}", list.join(","))
+    format!("{}/assets/download?ids={}", base(), list.join(","))
 }
 
 /// Starts downloading `url` as a file, without leaving the page.

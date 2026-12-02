@@ -485,3 +485,24 @@ API, so the Android app reuses its authenticated image loader.
   they added; editor also takes out anything, renames and picks the cover; the owner also
   shares, edits a smart album's search and deletes. A member's Delete leaves the album.
   `PUT albums/{id}/members` (owner), `GET users` (who reads a photo library here).
+
+## Public links (M4, 0.9.54)
+
+- `share_link` (schema 15): a random 128-bit key (22 URL-safe characters), the album, an end,
+  an argon2 password hash, downloads allowed, location shown. Any album of its owner; what it
+  shows is the album as the owner reads it now (a photo they lose leaves the link).
+- rynas-web: `/s/<key>` (and `/s/<key>/asset/<id>`) is a small page with the Photos module in
+  link mode (`<rynas-photos share>`); `/api/v1/public/photos/<key>/…` is forwarded outside the
+  session, GET/POST only, bodies ≤ 4 KiB, without a user and without the session cookie; the
+  link's own cookie (`rynas_share`, HttpOnly, path-scoped to that link's API) goes as
+  `x-rynas-share-token`, and only that cookie may come back.
+- rynas-photosd (`share.rs`): every public request checks the key, the end and, with a
+  password, the token `<end>.<blake3 keyed MAC(key|end|password hash)>` (secret in `meta`,
+  a new password closes old tokens; 7 days at most); 5 wrong passwords per minute then 429;
+  every asset asked for must belong to the link's album. Answers carry no library, folder or
+  owner's marks; with the location hidden, no coordinates or places, a JPEG's GPS IFD and a
+  video's `©xyz`/`loci`/ISO 6709 strings are sent as zeros (`send_file` masks), and a picture
+  whose GPS cannot be blanked is downloaded as its preview. Downloads of originals only when
+  the link allows them.
+- Not yet: the administrators' per-library "no public links" restriction (D-PH-PERM), upload
+  from links, link notifications.

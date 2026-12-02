@@ -69,6 +69,8 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::pc_agent::routes())
         // mobile devices: discovery, the phone's side of pairing, token refresh (no session)
         .merge(crate::devices::public_routes())
+        // the Photos plugin's public links: their key, end and password, checked by the plugin
+        .merge(crate::plugins::public_routes())
         .merge(protected)
         // unknown endpoints: 401 without a session, so they do not reveal what exists
         .route("/{*rest}", any(auth::fallback))

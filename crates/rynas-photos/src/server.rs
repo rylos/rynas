@@ -155,12 +155,17 @@ fn etag_matches(header: Option<&axum::http::HeaderValue>, etag: &str) -> bool {
 /// A rendition of an asset the user reads: 404 when the asset is not theirs or the file is
 /// not made yet; streamed from the cache, immutable (the name holds the hash and the recipe).
 async fn rendition(ctx: Ctx, headers: axum::http::HeaderMap, id: i64, which: crate::thumb::Which) -> Result<Response, Fail> {
-    use axum::http::header;
     let user = user_of(&headers)?;
+    // the user's own rights, or those of who put it in an album shared with them
+    let reader = with_db(&ctx, move |c| Ok(crate::albums::reader_for(c, &user, id)?.unwrap_or(user))).await?;
+    rendition_as(ctx, headers, id, which, reader).await
+}
+
+/// [`rendition`] with the rights of `reader`.
+async fn rendition_as(ctx: Ctx, headers: axum::http::HeaderMap, id: i64, which: crate::thumb::Which, reader: String) -> Result<Response, Fail> {
+    use axum::http::header;
     let found = with_db(&ctx, move |c| {
         use rusqlite::OptionalExtension;
-        // the user's own rights, or those of who put it in an album shared with them
-        let reader = crate::albums::reader_for(c, &user, id)?.unwrap_or(user);
         c.prepare_cached(
             "SELECT a.hash_b3, a.thumb_rev FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
@@ -466,7 +471,7 @@ async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<O
     .await?;
     let Some((root, rel, mime)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into())) };
     let name = rel.rsplit('/').next().unwrap_or("photo").to_string();
-    send_file(&headers, root, rel, mime, None, name, q.download.is_some()).await
+    send_file(&headers, root, rel, mime, None, name, q.download.is_some(), Vec::new()).await
 }
 
 /// `GET asset/{id}/motion`: the clip of a live or motion photo (a byte range of the picture
@@ -482,11 +487,51 @@ async fn motion(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http
     // a clip inside a picture is named as a video of its own (`IMG_1.mp4`)
     let file = rel.rsplit('/').next().unwrap_or("clip");
     let name = if window.is_some() { format!("{}.mp4", file.rsplit_once('.').map_or(file, |(s, _)| s)) } else { file.to_string() };
-    send_file(&headers, root, rel, mime, window, name, false).await
+    send_file(&headers, root, rel, mime, window, name, false, Vec::new()).await
+}
+
+/// A file's chunks with some byte ranges (absolute offsets, end excluded) turned to zeros.
+struct Masked<S> {
+    inner: S,
+    pos: u64,
+    mask: Vec<(u64, u64)>,
+}
+
+impl<S: futures_core::Stream<Item = std::io::Result<axum::body::Bytes>> + Unpin> futures_core::Stream for Masked<S> {
+    type Item = std::io::Result<axum::body::Bytes>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let (from, to) = (self.pos, self.pos + chunk.len() as u64);
+                self.pos = to;
+                Poll::Ready(Some(Ok(mask_chunk(chunk, from, &self.mask))))
+            }
+            other => other,
+        }
+    }
+}
+
+/// `chunk` (at offset `from`) with the parts inside `mask` as zeros.
+fn mask_chunk(chunk: axum::body::Bytes, from: u64, mask: &[(u64, u64)]) -> axum::body::Bytes {
+    let to = from + chunk.len() as u64;
+    if !mask.iter().any(|&(s, e)| s < to && e > from) {
+        return chunk;
+    }
+    let mut v = chunk.to_vec();
+    for &(s, e) in mask {
+        let (a, b) = (s.max(from), e.min(to));
+        if a < b {
+            v[(a - from) as usize..(b - from) as usize].fill(0);
+        }
+    }
+    axum::body::Bytes::from(v)
 }
 
 /// Sends `rel` beneath `root` (or the `window` (offset, length) of it) with single byte
 /// ranges, sandboxed, under the file name `name`; `download` as an attachment.
+#[allow(clippy::too_many_arguments, reason = "the parts of one answer, each from its caller")]
 async fn send_file(
     headers: &axum::http::HeaderMap,
     root: String,
@@ -495,6 +540,8 @@ async fn send_file(
     window: Option<(u64, u64)>,
     name: String,
     download: bool,
+    // byte ranges of the file sent as zeros (a public link's hidden location: crate::share)
+    mask: Vec<(u64, u64)>,
 ) -> Result<Response, Fail> {
     use axum::http::header;
     use std::io::{Seek, SeekFrom};
@@ -529,7 +576,12 @@ async fn send_file(
         file.seek(SeekFrom::Start(base + start)).map_err(|_| gone())?;
     }
     let reader = tokio::io::AsyncReadExt::take(tokio::fs::File::from_std(file), len);
-    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(reader));
+    let stream = tokio_util::io::ReaderStream::new(reader);
+    let body = if mask.is_empty() {
+        axum::body::Body::from_stream(stream)
+    } else {
+        axum::body::Body::from_stream(Masked { inner: stream, pos: base + start, mask })
+    };
     let disposition = if download { "attachment" } else { "inline" };
     let ascii: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' }).collect();
     let encoded: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
@@ -745,6 +797,245 @@ async fn root_only(req: Request, next: Next) -> Response {
     }
 }
 
+/// The token of an unlocked link (rynas-web puts the link's cookie in this header).
+fn share_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers.get(rynas_api_types::photos::SHARE_TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+fn closed(c: crate::share::Closed) -> Fail {
+    use crate::share::Closed;
+    match c {
+        Closed::Gone => Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "this link does not work any more".into()),
+        Closed::Locked => Fail(StatusCode::UNAUTHORIZED, error_codes::UNAUTHENTICATED, "this link needs its password".into()),
+        Closed::Wait => Fail(StatusCode::TOO_MANY_REQUESTS, error_codes::RATE_LIMITED, "too many wrong passwords: try again in a minute".into()),
+    }
+}
+
+/// The link of a public request, open.
+async fn link_of(ctx: &Ctx, key: String, headers: &axum::http::HeaderMap) -> Result<crate::share::Link, Fail> {
+    let token = share_token(headers);
+    with_db(ctx, move |c| crate::share::open(c, &key, token.as_deref())).await?.map_err(closed)
+}
+
+/// A public request for one asset: its link, open and holding it.
+async fn link_asset(ctx: &Ctx, key: String, id: i64, headers: &axum::http::HeaderMap) -> Result<crate::share::Link, Fail> {
+    let l = link_of(ctx, key, headers).await?;
+    let l2 = l.clone();
+    if !with_db(ctx, move |c| crate::share::holds(c, &l2, id)).await? {
+        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()));
+    }
+    Ok(l)
+}
+
+/// `GET public/{key}/info`: also for a locked link (the page then asks the password).
+async fn public_info(State(ctx): State<Ctx>, Path(key): Path<String>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PublicInfo>, Fail> {
+    let token = share_token(&headers);
+    let r = with_db(&ctx, move |c| {
+        Ok(match crate::share::open(c, &key, token.as_deref())? {
+            Ok(l) => Ok(crate::share::info(c, &l, false)?),
+            Err(crate::share::Closed::Locked) => {
+                // the name only: nothing of the photos
+                let l = crate::share::open(c, &key, None)?;
+                match l {
+                    Err(crate::share::Closed::Locked) => {
+                        let name: String = c.query_row("SELECT b.name FROM share_link s JOIN album b ON b.id = s.album_id WHERE s.key = ?1", [&key], |r| r.get(0)).map_err(|e| e.to_string())?;
+                        Ok(rynas_api_types::photos::PublicInfo { name, locked: true, ..Default::default() })
+                    }
+                    _ => Err(crate::share::Closed::Gone),
+                }
+            }
+            Err(e) => Err(e),
+        })
+    })
+    .await?;
+    r.map(Json).map_err(closed)
+}
+
+/// `POST public/{key}/unlock`: the cookie that opens the link for a week.
+async fn public_unlock(State(ctx): State<Ctx>, Path(key): Path<String>, Json(req): Json<rynas_api_types::photos::Unlock>) -> Result<Response, Fail> {
+    let k = key.clone();
+    let (token, age) = with_db(&ctx, move |c| crate::share::unlock(c, &k, &req.password)).await?.map_err(closed)?;
+    let cookie = format!(
+        "{}={token}; Path=/api/v1/public/photos/{key}; Max-Age={age}; HttpOnly; SameSite=Lax",
+        rynas_api_types::photos::SHARE_COOKIE
+    );
+    let mut r = StatusCode::NO_CONTENT.into_response();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&cookie) {
+        r.headers_mut().insert(axum::http::header::SET_COOKIE, v);
+    }
+    Ok(r)
+}
+
+/// The timeline query of a public request (the space and the view do not apply).
+#[derive(Debug, Default, serde::Deserialize)]
+struct PublicQuery {
+    #[serde(default)]
+    v: Option<String>,
+}
+
+/// `GET public/{key}/timeline`
+async fn public_timeline(State(ctx): State<Ctx>, Path(key): Path<String>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let l = link_of(&ctx, key, &headers).await?;
+    let t = with_db(&ctx, move |c| match crate::share::scope(c, &l)? {
+        Some(s) => crate::timeline::timeline(c, &l.owner, rynas_api_types::photos::Space::All, s),
+        None => Ok(rynas_api_types::photos::Timeline::default()),
+    })
+    .await?;
+    let body = serde_json::to_vec(&t).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
+    let etag = format!("\"{}\"", crate::thumb::hex(&blake3::hash(&body).as_bytes()[..12]));
+    Ok(json_answer(&headers, body, "private, no-cache", Some(etag)))
+}
+
+/// `GET public/{key}/timeline/{m}`: without the owner's favorites.
+async fn public_month(State(ctx): State<Ctx>, Path((key, m)): Path<(String, String)>, Query(q): Query<PublicQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let l = link_of(&ctx, key, &headers).await?;
+    let mo = with_db(&ctx, move |c| match crate::share::scope(c, &l)? {
+        Some(s) => crate::timeline::month(c, &l.owner, rynas_api_types::photos::Space::All, s, &m),
+        None => Ok(None),
+    })
+    .await?;
+    let Some(mut mo) = mo else { return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "the month is YYYY-MM".into())) };
+    for f in &mut mo.f {
+        *f &= !rynas_api_types::photos::flag::FAVORITE;
+    }
+    let body = serde_json::to_vec(&mo).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
+    let cache = if q.v.is_some() { "private, max-age=86400" } else { "private, no-cache" };
+    Ok(json_answer(&headers, body, cache, None))
+}
+
+/// `GET public/{key}/asset/{id}`
+async fn public_asset(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let l = link_asset(&ctx, key, id, &headers).await?;
+    let a = with_db(&ctx, move |c| Ok(crate::timeline::asset(c, &l.owner, id)?.map(|a| crate::share::public_asset(a, &l)))).await?;
+    let a = a.ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()))?;
+    let body = serde_json::to_vec(&a).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
+    Ok(json_answer(&headers, body, "private, no-cache", None))
+}
+
+/// `GET public/{key}/asset/{id}/thumb`
+async fn public_thumb(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let l = link_asset(&ctx, key, id, &headers).await?;
+    rendition_as(ctx, headers, id, crate::thumb::Which::Thumb, l.owner).await
+}
+
+/// `GET public/{key}/asset/{id}/preview`
+async fn public_preview(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let l = link_asset(&ctx, key, id, &headers).await?;
+    rendition_as(ctx, headers, id, crate::thumb::Which::Preview, l.owner).await
+}
+
+/// `GET public/{key}/asset/{id}/original`: shown inline; downloaded only when the link allows
+/// it. With the location hidden, a JPEG's GPS and a video's location go as zeros, and a
+/// picture whose GPS cannot be blanked (HEIC, RAW…) is its preview.
+async fn public_original(
+    State(ctx): State<Ctx>,
+    Path((key, id)): Path<(String, i64)>,
+    Query(q): Query<OriginalQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fail> {
+    let l = link_asset(&ctx, key, id, &headers).await?;
+    let download = q.download.is_some();
+    if download && !l.allow_download {
+        return Err(Fail(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, "this link does not allow downloads".into()));
+    }
+    let owner = l.owner.clone();
+    let found = with_db(&ctx, move |c| crate::timeline::original(c, &owner, id)).await?;
+    let Some((root, rel, mime)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into())) };
+    let name = rel.rsplit('/').next().unwrap_or("photo").to_string();
+    if l.show_location {
+        return send_file(&headers, root, rel, mime, None, name, download, Vec::new()).await;
+    }
+    let m = mime.clone().unwrap_or_default();
+    let (root2, rel2) = (root.clone(), rel.clone());
+    let mask = tokio::task::spawn_blocking(move || -> Option<Vec<(u64, u64)>> {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::FileExt;
+        let r = crate::fsafe::open_root(std::path::Path::new(&root2)).ok()?;
+        let f = crate::fsafe::open_beneath(r.as_fd(), &rel2).ok()?;
+        if m == "image/jpeg" {
+            let mut head = vec![0u8; 256 << 10];
+            let n = f.read_at(&mut head, 0).ok()?;
+            head.truncate(n);
+            Some(crate::share::jpeg_gps(&head))
+        } else if m.starts_with("video/") {
+            let len = f.metadata().ok()?.len();
+            Some(crate::share::video_location(&f, 0, len))
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    match mask {
+        Some(mask) => send_file(&headers, root, rel, mime, None, name, download, mask).await,
+        // its preview instead, named as a JPEG
+        None => {
+            let mut r = rendition_as(ctx, headers, id, crate::thumb::Which::Preview, l.owner).await?;
+            if download {
+                let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+                let ascii: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || "-_ ".contains(c) { c } else { '_' }).collect();
+                if let Ok(v) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{ascii}.jpg\"")) {
+                    r.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, v);
+                }
+            }
+            Ok(r)
+        }
+    }
+}
+
+/// `GET public/{key}/asset/{id}/motion`: a live photo's clip, its location blanked unless shown.
+async fn public_motion(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let l = link_asset(&ctx, key, id, &headers).await?;
+    let owner = l.owner.clone();
+    let found = with_db(&ctx, move |c| crate::timeline::motion(c, &owner, id)).await?;
+    let Some((root, rel, mime, window)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no clip".into())) };
+    let file = rel.rsplit('/').next().unwrap_or("clip");
+    let name = if window.is_some() { format!("{}.mp4", file.rsplit_once('.').map_or(file, |(s, _)| s)) } else { file.to_string() };
+    let mask = if l.show_location {
+        Vec::new()
+    } else {
+        let (root2, rel2) = (root.clone(), rel.clone());
+        tokio::task::spawn_blocking(move || -> Vec<(u64, u64)> {
+            use std::os::fd::AsFd;
+            let Ok(r) = crate::fsafe::open_root(std::path::Path::new(&root2)) else { return Vec::new() };
+            let Ok(f) = crate::fsafe::open_beneath(r.as_fd(), &rel2) else { return Vec::new() };
+            let (from, to) = match window {
+                Some((o, len)) => (o, o + len),
+                None => (0, f.metadata().map(|m| m.len()).unwrap_or(0)),
+            };
+            crate::share::video_location(&f, from, to)
+        })
+        .await
+        .unwrap_or_default()
+    };
+    send_file(&headers, root, rel, mime, window, name, false, mask).await
+}
+
+/// `GET albums/{id}/links`
+async fn album_links(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::ShareLinks>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(album_op(&ctx, move |c| crate::share::list(c, &user, id)).await?))
+}
+
+/// `POST albums/{id}/links`
+async fn album_link_create(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::ShareLinkCreate>,
+) -> Result<Json<rynas_api_types::photos::ShareLink>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(album_op(&ctx, move |c| crate::share::create(c, &user, id, &req)).await?))
+}
+
+/// `DELETE links/{key}`
+async fn link_delete(State(ctx): State<Ctx>, Path(key): Path<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, Fail> {
+    let user = user_of(&headers)?;
+    album_op(&ctx, move |c| crate::share::delete(c, &user, &key)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn router(ctx: Ctx) -> Router {
     let base = format!("/v1/plugins/{PLUGIN_ID}");
     let internal = Router::new()
@@ -769,6 +1060,18 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/albums/{{id}}/remove"), post(album_remove))
         .route(&format!("{base}/albums/{{id}}/members"), axum::routing::put(album_members))
         .route(&format!("{base}/users"), get(users))
+        .route(&format!("{base}/albums/{{id}}/links"), get(album_links).post(album_link_create))
+        .route(&format!("{base}/links/{{key}}"), axum::routing::delete(link_delete))
+        // public links: no user (rynas-web forwards them without one)
+        .route(&format!("{base}/public/{{key}}/info"), get(public_info))
+        .route(&format!("{base}/public/{{key}}/unlock"), post(public_unlock))
+        .route(&format!("{base}/public/{{key}}/timeline"), get(public_timeline))
+        .route(&format!("{base}/public/{{key}}/timeline/{{m}}"), get(public_month))
+        .route(&format!("{base}/public/{{key}}/asset/{{id}}"), get(public_asset))
+        .route(&format!("{base}/public/{{key}}/asset/{{id}}/thumb"), get(public_thumb))
+        .route(&format!("{base}/public/{{key}}/asset/{{id}}/preview"), get(public_preview))
+        .route(&format!("{base}/public/{{key}}/asset/{{id}}/original"), get(public_original))
+        .route(&format!("{base}/public/{{key}}/asset/{{id}}/motion"), get(public_motion))
         .route(&format!("{base}/assets/mark"), post(mark))
         .route(&format!("{base}/assets/edit"), post(asset_edit))
         .route(&format!("{base}/assets/files"), post(asset_files))

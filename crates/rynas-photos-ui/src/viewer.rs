@@ -179,11 +179,18 @@ pub fn Viewer(
         {
             current.set(Some(e.id));
             if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
-                let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&format!("/photos/asset/{}", e.id)));
+                let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&api::asset_href(e.id)));
             }
         }
     };
+    // a public link's page: no marks; the original only when the link allows it
+    let share = use_context::<crate::share::ShareMode>();
+    let can_mark = share.is_none();
+    let can_download = share.is_none_or(|s| s.allow_download);
     let download = move || {
+        if !can_download {
+            return;
+        }
         if let Some(id) = current.get_untracked()
             && let Some(doc) = web_sys::window().and_then(|w| w.document())
             && let Ok(a) = doc.create_element("a")
@@ -296,6 +303,9 @@ pub fn Viewer(
         details.get().map(|d| d.favorite).or_else(|| entry.get().map(|e| e.favorite))
     };
     let toggle_favorite = move || {
+        if !can_mark {
+            return;
+        }
         let Some(id) = current.get_untracked() else { return };
         let on = !favorite().unwrap_or(false);
         fav_set.set(Some((id, on)));
@@ -523,6 +533,7 @@ pub fn Viewer(
                     <button
                         type="button"
                         class="ph-icon-btn"
+                        class:ph-hidden=!can_mark
                         class:active=move || favorite() == Some(true)
                         aria-pressed=move || (favorite() == Some(true)).to_string()
                         on:click=move |_| toggle_favorite()
@@ -555,7 +566,7 @@ pub fn Viewer(
                             {move || if zoom.get().zoomed() { "⊖" } else { "⊕" }}
                         </button>
                     </Show>
-                    <button type="button" class="ph-icon-btn" on:click=move |_| download() title=move || t("download") aria-label=move || t("download")>"⤓"</button>
+                    <button type="button" class="ph-icon-btn" class:ph-hidden=!can_download on:click=move |_| download() title=move || t("download") aria-label=move || t("download")>"⤓"</button>
                     <button type="button" class="ph-icon-btn" class:active=move || info_open.get() on:click=move |_| info_open.update(|o| *o = !*o) title=move || t("info") aria-label=move || t("info")>"ⓘ"</button>
                 </div>
                 <Show when=move || neighbours.get().is_some_and(|(p, _)| p.is_some())>
@@ -801,7 +812,8 @@ fn info_view(i: AssetInfo) -> impl IntoView {
         Some(p) => format!("{} ({coords})", crate::places::label(p)),
         None => coords,
     };
-    let file = format!("{} / {}", i.library, i.path);
+    // a public link names the file only
+    let file = if i.library.is_empty() { i.path.clone() } else { format!("{} / {}", i.library, i.path) };
     let stack = i.stack.iter().map(|s| s.path.rsplit('/').next().unwrap_or(&s.path).to_string()).collect::<Vec<_>>().join(", ");
     view! {
         <dl class="ph-info-list">

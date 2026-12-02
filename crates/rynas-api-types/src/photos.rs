@@ -300,6 +300,72 @@ pub struct UserList {
     pub users: Vec<String>,
 }
 
+/// A public link to an album (D-PH-LINK): whoever has it sees the album, as its owner reads it
+/// now, without signing in. The page is `/s/<key>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ShareLink {
+    pub key: String,
+    pub created: i64,
+    /// Unix time it stops working, `None` for never.
+    #[serde(default)]
+    pub expires: Option<i64>,
+    pub has_password: bool,
+    pub allow_download: bool,
+    /// Coordinates and place names shown, GPS kept in downloaded originals (off by default).
+    pub show_location: bool,
+}
+
+/// `GET albums/{id}/links`: an album's public links (its owner only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ShareLinks {
+    pub links: Vec<ShareLink>,
+}
+
+/// `POST albums/{id}/links`: a new public link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ShareLinkCreate {
+    #[serde(default)]
+    pub expires: Option<i64>,
+    /// At least [`SHARE_PASSWORD_MIN`] characters; none for a link without one.
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub allow_download: bool,
+    #[serde(default)]
+    pub show_location: bool,
+}
+
+/// Shortest password of a public link.
+pub const SHARE_PASSWORD_MIN: usize = 6;
+/// Most public links of one album.
+pub const MAX_LINKS: usize = 20;
+
+/// `GET public/<key>/info`: what the link's page shows before (and around) the photos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PublicInfo {
+    pub name: String,
+    pub items: u32,
+    pub allow_download: bool,
+    pub show_location: bool,
+    #[serde(default)]
+    pub expires: Option<i64>,
+    /// A password is asked first ([`Unlock`]); the photos answer 401 until then.
+    pub locked: bool,
+}
+
+/// `POST public/<key>/unlock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Unlock {
+    pub password: String,
+}
+
+/// The header rynas-web puts the link's `rynas_share` cookie in for the plugin.
+pub const SHARE_TOKEN_HEADER: &str = "x-rynas-share-token";
+/// The cookie the unlocked page keeps (scoped to the link's API path).
+pub const SHARE_COOKIE: &str = "rynas_share";
+
 /// `GET albums`: the user's albums, newest change first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AlbumList {

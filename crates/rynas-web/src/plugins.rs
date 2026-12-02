@@ -212,6 +212,146 @@ async fn forward(
     out
 }
 
+/// The Photos plugin's public links (D-PH-LINK), outside the session: the page `/s/<key>` and
+/// its API `/api/v1/public/photos/<key>/…`, forwarded without a user (the plugin checks the key,
+/// the link's end and its password). Only GET and POST, small bodies, a link's own cookie as a
+/// header; the session cookie never goes.
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/public/photos/{key}/{*rest}", any(forward_public))
+}
+
+/// The page of a public link (outside `/api`).
+pub fn share_page_routes(plugins: std::sync::Arc<Plugins>) -> Router {
+    // a photo open over the page has its address below it (`/s/<key>/asset/<id>`)
+    Router::new().route("/s/{key}", get(share_page)).route("/s/{key}/{*rest}", get(share_page_below)).with_state(plugins)
+}
+
+/// A link's key as the plugin makes them (22 URL-safe characters).
+fn valid_share_key(key: &str) -> bool {
+    key.len() == 22 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// What follows the key: the plugin's public routes only (letters, digits, `/`, `-`, `_`).
+fn valid_share_rest(rest: &str) -> bool {
+    !rest.is_empty() && rest.len() <= 128 && !rest.contains("//") && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
+}
+
+/// The value of cookie `name` in the request's Cookie headers.
+fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
+}
+
+/// Largest body of a public request (a password).
+const PUBLIC_BODY: usize = 4096;
+
+async fn forward_public(State(st): State<AppState>, UrlPath((key, rest)): UrlPath<(String, String)>, req: Request) -> Response {
+    let gone = || Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "this link does not work any more".to_string()).into_response();
+    if !valid_share_key(&key) || !valid_share_rest(&rest) {
+        return gone();
+    }
+    if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD && req.method() != axum::http::Method::POST {
+        return Error::new(StatusCode::METHOD_NOT_ALLOWED, error_codes::BAD_REQUEST, "not allowed".to_string()).into_response();
+    }
+    let id = rynas_api_types::photos::PLUGIN_ID;
+    let socket = st.plugins.socket(id);
+    if !socket.exists() {
+        return gone();
+    }
+    let (parts, body) = req.into_parts();
+    let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > PUBLIC_BODY as u64) {
+        return Error::new(StatusCode::PAYLOAD_TOO_LARGE, error_codes::PAYLOAD_TOO_LARGE, "request body too large".to_string()).into_response();
+    }
+    let target = match parts.uri.query() {
+        Some(q) => format!("/v1/plugins/{id}/public/{key}/{rest}?{q}"),
+        None => format!("/v1/plugins/{id}/public/{key}/{rest}"),
+    };
+    let mut headers: Vec<_> = REQUEST_HEADERS.iter().filter_map(|n| parts.headers.get(n).map(|v| (n.clone(), v.clone()))).collect();
+    if let Some(t) = cookie_value(&parts.headers, rynas_api_types::photos::SHARE_COOKIE)
+        && let Ok(v) = header::HeaderValue::from_str(&t)
+    {
+        headers.push((HeaderName::from_static(rynas_api_types::photos::SHARE_TOKEN_HEADER), v));
+    }
+    let body = Body::new(Limited::new(body, PUBLIC_BODY).map_err(axum::Error::new));
+    let client = RynasdClient::new(socket);
+    let resp = match client.send_stream_anonymous(parts.method, &target, &headers, body).await {
+        Ok(r) => r,
+        Err(UpstreamError::Unavailable(m)) => {
+            tracing::warn!("plugin {id}: {m}");
+            return Error::new(StatusCode::SERVICE_UNAVAILABLE, error_codes::BACKEND_UNAVAILABLE, format!("the {id} plugin does not answer")).into_response();
+        }
+        Err(e) => return Error::from(e).into_response(),
+    };
+    let (rparts, incoming) = resp.into_parts();
+    let mut out = Response::new(Body::new(incoming));
+    *out.status_mut() = rparts.status;
+    for name in answer_headers() {
+        if let Some(v) = rparts.headers.get(&name) {
+            out.headers_mut().insert(name, v.clone());
+        }
+    }
+    // the link's cookie, only for its own API path
+    if let Some(v) = rparts.headers.get(header::SET_COOKIE)
+        && v.to_str().is_ok_and(|s| s.starts_with(&format!("{}=", rynas_api_types::photos::SHARE_COOKIE)) && s.contains(&format!("Path=/api/v1/public/photos/{key};")))
+    {
+        out.headers_mut().insert(header::SET_COOKIE, v.clone());
+    }
+    out
+}
+
+/// `GET /s/<key>`: a page with the Photos interface in its link mode; 404 without the plugin.
+async fn share_page(State(plugins): State<std::sync::Arc<Plugins>>, UrlPath(key): UrlPath<String>, headers: axum::http::HeaderMap) -> Response {
+    if !valid_share_key(&key) {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+    let p = plugins.clone();
+    let ui = tokio::task::spawn_blocking(move || p.list())
+        .await
+        .ok()
+        .and_then(|l| l.plugins.into_iter().find(|p| p.id == rynas_api_types::photos::PLUGIN_ID).and_then(|p| p.ui));
+    let Some(ui) = ui else { return (StatusCode::NOT_FOUND, "Not found").into_response() };
+    // the page's language from the browser's (the interface's texts follow it)
+    let lang = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|l| l.split(';').next().unwrap_or("").trim().to_string())
+        .filter(|l| l.len() <= 16 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .unwrap_or_else(|| "en".into());
+    let html = format!(
+        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<meta name=\"referrer\" content=\"no-referrer\"><meta name=\"robots\" content=\"noindex\"><title>Photos</title>\
+<style>html,body{{margin:0;height:100%;background:#14171c;color:#e6e7ed;font-family:system-ui,sans-serif}}rynas-photos{{display:block;height:100%}}</style>\
+<script type=\"module\" src=\"{ui}\"></script></head><body><rynas-photos share=\"{key}\"></rynas-photos></body></html>"
+    );
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+/// `GET /s/<key>/asset/<id>`: the same page (the interface opens the photo).
+async fn share_page_below(State(plugins): State<std::sync::Arc<Plugins>>, UrlPath((key, rest)): UrlPath<(String, String)>, headers: axum::http::HeaderMap) -> Response {
+    let ok = rest.strip_prefix("asset/").is_some_and(|id| !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()));
+    if !ok {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+    share_page(State(plugins), UrlPath(key), headers).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -612,7 +612,7 @@ pub fn ActionBar(
                     <button type="button" role="menuitem" class="ph-menu-item" on:click=move |_| {
                         sel.close_menu();
                         if let Some(w) = web_sys::window() {
-                            let _ = w.open_with_url_and_target(&format!("/photos/asset/{}", m.id), "_blank");
+                            let _ = w.open_with_url_and_target(&api::asset_href(m.id), "_blank");
                         }
                     }>{t("menu.new_tab")}</button>
                     <button type="button" role="menuitem" class="ph-menu-item" on:click=move |_| {

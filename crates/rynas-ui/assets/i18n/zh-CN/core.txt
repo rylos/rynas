@@ -5366,6 +5366,10 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.0954.share.title	照片中的共享相册
+news.0954.share.text	与 NAS 上的其他人共享相册：他们可以查看、添加自己的照片或编辑相册，并能看到其中你个人图库中的照片。
+news.0954.links.title	照片中的公开链接
+news.0954.links.text	把相册链接发给任何人，可设置密码和有效期；除非你选择显示，否则会移除位置信息。
 news.0953.edit.title	照片中的星级、描述和日期
 news.0953.edit.text	在照片详情中可以打星、添加描述、修正日期和地点；其他照片应用写入的评分和描述也会显示。
 news.0953.places.title	照片中的地点

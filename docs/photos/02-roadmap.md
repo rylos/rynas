@@ -59,3 +59,7 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
 2. Speed on DS920+ (J4125), QNAP (J1800) and Ryzen 1800X, with and without `ort`.
 3. Accuracy on ~500 of the maintainer's photos with ~20 labelled people (group shots,
    children over years, profiles), against the YuNet + SFace baseline.
+- **M4 in progress** 2026-12-03 (0.9.54): shared albums (viewer, contributor, editor; items
+  shown while their adder reads them) and public links (password, end, downloads, location off
+  by default with GPS blanked in originals). Left for M4: per-library restrictions, upload
+  through links, notifications on shares.

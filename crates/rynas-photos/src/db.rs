@@ -300,6 +300,18 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX album_member_user ON album_member (user);
     ALTER TABLE album_asset ADD COLUMN added_by TEXT;
     UPDATE album_asset SET added_by = (SELECT owner FROM album WHERE album.id = album_asset.album_id);",
+    // 15: public links (M4, crate::share): an album shown to whoever has the link, with what its
+    // owner reads now; a password (argon2), an end, downloads and the location are the link's
+    "CREATE TABLE share_link (
+        key TEXT PRIMARY KEY,
+        album_id INTEGER NOT NULL REFERENCES album(id) ON DELETE CASCADE,
+        created INTEGER NOT NULL,
+        expires INTEGER,
+        pass_hash TEXT,
+        allow_download INTEGER NOT NULL DEFAULT 1,
+        show_location INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE INDEX share_link_album ON share_link (album_id);",
 ];
 
 /// The schema version this build writes.

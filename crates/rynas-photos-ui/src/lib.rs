@@ -12,6 +12,7 @@ pub mod placeholder;
 pub mod places;
 pub mod search;
 pub mod select;
+pub mod share;
 mod timeline;
 pub mod viewer;
 
@@ -30,6 +31,13 @@ pub struct App {
 #[wasm_bindgen]
 pub fn mount(host: web_sys::HtmlElement) -> App {
     console_error_panic_hook::set_once();
+    // a public link's page (`<rynas-photos share="<key>">`, `/s/<key>`): its own API and page
+    if let Some(key) = host.get_attribute("share").filter(|k| share::valid_key(k)) {
+        api::set_base(format!("/api/v1/public/photos/{key}"));
+        api::set_asset_prefix(format!("/s/{key}/asset/"));
+        let handle = leptos::mount::mount_to(host, share::ShareRoot);
+        return App { _handle: Box::new(handle) };
+    }
     let handle = leptos::mount::mount_to(host, Root);
     App { _handle: Box::new(handle) }
 }

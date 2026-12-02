@@ -4631,6 +4631,10 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.0954.share.title	Album condivisi in Foto
+news.0954.share.text	Condividi un album con le altre persone del NAS: possono guardarlo, aggiungere le loro foto o anche modificarlo, e vedono le tue foto anche della tua libreria personale.
+news.0954.links.title	Link pubblici in Foto
+news.0954.links.text	Manda a chiunque il link di un album, se vuoi con password e scadenza; la posizione viene tolta, a meno che tu non scelga di mostrarla.
 news.0953.edit.title	Stelle, descrizioni e date in Foto
 news.0953.edit.text	Nei dettagli di una foto puoi darle le stelle, una descrizione, la data e il luogo giusti; compaiono anche valutazioni e descrizioni scritte da altri programmi di foto.
 news.0953.places.title	Luoghi in Foto

@@ -23,6 +23,7 @@ pub mod raw;
 pub mod scan;
 pub mod search;
 pub mod server;
+pub mod share;
 pub mod stacks;
 pub mod sync;
 pub mod thumb;

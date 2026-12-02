@@ -61,7 +61,8 @@ pub fn router(state: AppState, ui_dir: PathBuf) -> Router {
     Router::new()
         .nest("/api/v1", api)
         .merge(api_rest)
-        .merge(crate::plugins::ui_routes(state_plugins))
+        .merge(crate::plugins::ui_routes(state_plugins.clone()))
+        .merge(crate::plugins::share_page_routes(state_plugins))
         .merge(crate::static_files::router(ui_dir))
         // files the file manager shows inside the page: framed by rynas only, inert
         .layer(axum::middleware::from_fn(crate::static_files::file_view_headers))

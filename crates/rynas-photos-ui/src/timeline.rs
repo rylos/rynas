@@ -485,7 +485,7 @@ pub fn Grid(
     });
     let open = Callback::new(move |id: i64| {
         if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
-            let _ = h.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&format!("/photos/asset/{id}")));
+            let _ = h.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&api::asset_href(id)));
         }
         pushed.set_value(true);
         current.set(Some(id));
@@ -563,7 +563,7 @@ fn item_key(it: &Item) -> (i64, i64, i64) {
 
 /// The photo of a `/photos/asset/<id>` address.
 pub fn asset_of_path(path: &str) -> Option<i64> {
-    path.strip_prefix("/photos/asset/")?.split('/').next()?.parse().ok()
+    path.strip_prefix(api::asset_prefix().as_str())?.split('/').next()?.parse().ok()
 }
 
 fn pathname() -> String {
@@ -633,7 +633,7 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                     aria-label=date_label(mo.t[idx], false)
                     aria-pressed=move || sel.active().then(|| sel.has(id).to_string())
                     style:background-image=blur
-                    href=format!("/photos/asset/{id}")
+                    href=api::asset_href(id)
                     on:click=move |ev: leptos::ev::MouseEvent| {
                         if ev.ctrl_key() || ev.meta_key() {
                             return;

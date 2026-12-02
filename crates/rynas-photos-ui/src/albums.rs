@@ -4,7 +4,10 @@
 //! photos themselves never move.
 
 use leptos::prelude::*;
-use rynas_api_types::photos::{Album, AlbumChange, AlbumCreate, AlbumKind, AlbumList, AlbumMember, AlbumMembers, AlbumPatch, AlbumRole, IdList, Space, UserList, View};
+use rynas_api_types::photos::{
+    Album, AlbumChange, AlbumCreate, AlbumKind, AlbumList, AlbumMember, AlbumMembers, AlbumPatch, AlbumRole, IdList, ShareLink, ShareLinkCreate, ShareLinks, Space,
+    UserList, View,
+};
 use wasm_bindgen::JsValue;
 
 use crate::api::{self, Fail};
@@ -133,6 +136,7 @@ enum Ask {
     Query,
     Delete,
     Share,
+    Links,
 }
 
 #[component]
@@ -215,6 +219,9 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
                             {(owner && kind == AlbumKind::Manual).then(|| view! {
                                 <button type="button" class="ph-chip" on:click=move |_| { failed.set(false); ask.set(Ask::Share); }>{t("album.share")}</button>
                             })}
+                            {owner.then(|| view! {
+                                <button type="button" class="ph-chip" on:click=move |_| { failed.set(false); ask.set(Ask::Links); }>{t("link.button")}</button>
+                            })}
                             {renames.then(|| view! {
                                 <button type="button" class="ph-chip" on:click=move |_| { text.set(n1.clone()); failed.set(false); ask.set(Ask::Rename); }>{t("album.rename")}</button>
                             })}
@@ -238,6 +245,7 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
             {move || match ask.get() {
                 Ask::None => ().into_any(),
                 Ask::Share => ().into_any(),
+                Ask::Links => view! { <LinksDialog id on_close=Callback::new(move |_| ask.set(Ask::None)) /> }.into_any(),
                 Ask::Delete => view! {
                     <Dialog title=t(if mine.get_untracked() { "album.delete_q" } else { "album.leave_q" }).to_string() on_close=Callback::new(move |_| ask.set(Ask::None))>
                         <p>{t(if mine.get_untracked() { "album.delete_text" } else { "album.leave_text" })}</p>
@@ -353,6 +361,137 @@ fn role_value(r: AlbumRole) -> &'static str {
         AlbumRole::Editor => "editor",
         AlbumRole::Contributor => "contributor",
         _ => "viewer",
+    }
+}
+
+/// A public link's address on this NAS.
+fn link_url(key: &str) -> String {
+    let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
+    format!("{origin}/s/{key}")
+}
+
+/// An album's public links: the list (address, what it allows, copy, remove) and a new one.
+#[component]
+fn LinksDialog(id: i64, on_close: Callback<()>) -> impl IntoView {
+    let links = LocalResource::new(move || {
+        let p = format!("/albums/{id}/links");
+        async move { api::get::<ShareLinks>(&p).await }
+    });
+    let password = RwSignal::new(String::new());
+    let until = RwSignal::new(String::new());
+    let download = RwSignal::new(true);
+    let location = RwSignal::new(false);
+    let failed = RwSignal::new(None::<&'static str>);
+    let copied = RwSignal::new(None::<String>);
+    let create = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let pw = password.get_untracked();
+        let expires = {
+            let u = until.get_untracked();
+            if u.is_empty() {
+                None
+            } else {
+                // the end of that day, in the browser's time
+                let ms = js_sys::Date::new(&wasm_bindgen::JsValue::from_str(&format!("{u}T23:59:59"))).get_time();
+                if ms.is_nan() {
+                    failed.set(Some("act.failed"));
+                    return;
+                }
+                Some((ms / 1000.0) as i64)
+            }
+        };
+        let req = ShareLinkCreate {
+            expires,
+            password: (!pw.is_empty()).then_some(pw),
+            allow_download: download.get_untracked(),
+            show_location: location.get_untracked(),
+        };
+        if req.password.as_ref().is_some_and(|p| p.chars().count() < rynas_api_types::photos::SHARE_PASSWORD_MIN) {
+            failed.set(Some("link.short"));
+            return;
+        }
+        failed.set(None);
+        leptos::task::spawn_local(async move {
+            match api::post::<_, ShareLink>(&format!("/albums/{id}/links"), &req).await {
+                Ok(_) => {
+                    password.set(String::new());
+                    links.refetch();
+                }
+                Err(_) => failed.set(Some("act.failed")),
+            }
+        });
+    };
+    let remove = move |key: String| {
+        leptos::task::spawn_local(async move {
+            match api::delete(&format!("/links/{key}")).await {
+                Ok(()) => links.refetch(),
+                Err(_) => failed.set(Some("act.failed")),
+            }
+        });
+    };
+    let copy = move |url: String| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.navigator().clipboard().write_text(&url);
+        }
+        copied.set(Some(url));
+    };
+    view! {
+        <Dialog title=t("link.title").to_string() on_close=on_close>
+            <p class="ph-hint">{t("link.hint")}</p>
+            {move || match links.get() {
+                None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
+                Some(Err(_)) => view! { <p class="ph-error">{t("error")}</p> }.into_any(),
+                Some(Ok(l)) if l.links.is_empty() => ().into_any(),
+                Some(Ok(l)) => view! {
+                    <ul class="ph-pick ph-links">
+                        {l.links.into_iter().map(|k| {
+                            let url = link_url(&k.key);
+                            let (u1, u2) = (url.clone(), url.clone());
+                            let key = k.key.clone();
+                            let mut what = vec![t(if k.allow_download { "link.download_on" } else { "link.download_off" }).to_string()];
+                            if k.has_password {
+                                what.push(t("link.with_password").to_string());
+                            }
+                            if k.show_location {
+                                what.push(t("link.location_on").to_string());
+                            }
+                            if let Some(e) = k.expires {
+                                let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(e as f64 * 1000.0));
+                                what.push(t("link.until").replace("{date}", &d.to_locale_date_string(&crate::i18n::lang(), &js_sys::Object::new()).as_string().unwrap_or_default()));
+                            }
+                            view! {
+                                <li class="ph-link-row">
+                                    <span class="ph-link-text">
+                                        <code class="ph-query">{url}</code>
+                                        <span class="ph-hint">{what.join(" · ")}</span>
+                                    </span>
+                                    <button type="button" class="ph-chip" on:click=move |_| copy(u1.clone())>
+                                        {move || t(if copied.get().as_deref() == Some(u2.as_str()) { "link.copied" } else { "link.copy" })}
+                                    </button>
+                                    <button type="button" class="ph-chip ph-danger" on:click=move |_| remove(key.clone())>{t("link.remove")}</button>
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ul>
+                }.into_any(),
+            }}
+            <form class="ph-link-new" on:submit=create>
+                <p class="ph-dialog-title">{t("link.new")}</p>
+                <label class="ph-label">{t("link.password")}
+                    <input class="ph-input" type="password" autocomplete="new-password" placeholder=move || t("link.optional") prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) />
+                </label>
+                <label class="ph-label">{t("link.expires")}
+                    <input class="ph-input" type="date" prop:value=move || until.get() on:input=move |ev| until.set(event_target_value(&ev)) />
+                </label>
+                <label class="ph-check-row"><input type="checkbox" prop:checked=move || download.get() on:change=move |ev| download.set(event_target_checked(&ev)) />{t("link.allow_download")}</label>
+                <label class="ph-check-row"><input type="checkbox" prop:checked=move || location.get() on:change=move |ev| location.set(event_target_checked(&ev)) />{t("link.show_location")}</label>
+                {move || failed.get().map(|k| view! { <p class="ph-error">{t(k)}</p> })}
+                <div class="ph-dialog-buttons">
+                    <button type="button" class="ph-chip" on:click=move |_| on_close.run(())>{t("close")}</button>
+                    <button type="submit" class="ph-chip active">{t("link.create")}</button>
+                </div>
+            </form>
+        </Dialog>
     }
 }
 
