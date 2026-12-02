@@ -570,9 +570,16 @@ fn video(f: &File, job: &Input) -> Result<Src, Error> {
     if !child::installed(FFMPEG) {
         return Err(fail(FFMPEG_MISSING));
     }
-    let hdr = child::installed(FFPROBE)
-        && child::run(FFPROBE, &child::ffprobe_args(), f, child::VIDEO_TIMEOUT, 4096)
-            .is_ok_and(|r| r.ok && child::is_hdr(&String::from_utf8_lossy(&r.stdout)));
+    let probe = if child::installed(FFPROBE) {
+        child::run(FFPROBE, &child::ffprobe_args(), f, child::VIDEO_TIMEOUT, 4096)
+            .ok()
+            .filter(|r| r.ok)
+            .map(|r| child::probe(&String::from_utf8_lossy(&r.stdout)))
+            .unwrap_or_default()
+    } else {
+        child::Probe::default()
+    };
+    let hdr = probe.hdr;
     let at = child::poster_time(job.duration_ms);
     // tone mapping and the seek dropped in turn when they give nothing
     let mut tries = vec![(at, hdr)];
@@ -587,7 +594,7 @@ fn video(f: &File, job: &Input) -> Result<Src, Error> {
     }
     let mut why = String::from("ffmpeg: no frame");
     for (t, tonemap) in tries {
-        let r = child::run(FFMPEG, &child::ffmpeg_args(t, tonemap), f, child::VIDEO_TIMEOUT, MAX_POSTER).map_err(retry)?;
+        let r = child::run(FFMPEG, &child::ffmpeg_args(t, tonemap, probe.color_fix.as_deref()), f, child::VIDEO_TIMEOUT, MAX_POSTER).map_err(retry)?;
         if r.timed_out {
             return Err(retry(r.why(FFMPEG)));
         }
@@ -599,6 +606,22 @@ fn video(f: &File, job: &Input) -> Result<Src, Error> {
         }
     }
     Err(fail(why))
+}
+
+/// A picture the in-process decoder refuses, through ffmpeg (a damaged JPEG: what it can
+/// read); `why` stays the reason when ffmpeg gives nothing either.
+fn still(f: &File, why: String) -> Result<Src, Error> {
+    if !child::installed(FFMPEG) {
+        return Err(Error::Fail(why));
+    }
+    let r = child::run(FFMPEG, &child::ffmpeg_still_args(), f, child::PHOTO_TIMEOUT, MAX_POSTER).map_err(retry)?;
+    if r.timed_out {
+        return Err(retry(r.why(FFMPEG)));
+    }
+    if r.ok && !r.stdout.is_empty() {
+        return decode_image(io::Cursor::new(r.stdout), Some(image::ImageFormat::Png));
+    }
+    Err(Error::Fail(why))
 }
 
 /// Writes a cache file all at once (temporary name, then rename), 0600.
@@ -653,12 +676,26 @@ pub fn make(root: &OwnedFd, cache: &Path, job: &Input) -> Result<Outcome, String
                 let data = raw::preview(&f, sensor, THUMB_SHORT).map_err(Error::Fail)?;
                 render(decode_jpeg(&data, o)?, o)
             }
-            Media::Photo if matches!(ext.as_str(), "heic" | "heif" | "avif") => render(heif(&f, cache, job)?, 1),
             Media::Photo => {
+                // by content, not by name: a HEIC exported as .jpg is still a HEIC, a JPEG
+                // named .png still a JPEG
+                let mut head = [0u8; 64];
+                let n = std::os::unix::fs::FileExt::read_at(&f, &mut head, 0).unwrap_or(0);
+                let sniffed = crate::meta::sniff(&head[..n]);
+                if sniffed.map_or(matches!(ext.as_str(), "heic" | "heif" | "avif"), crate::meta::is_heif) {
+                    return render(heif(&f, cache, job)?, 1);
+                }
                 let data = read_all(&f)?;
-                // by content, not by name: a JPEG named .png is still a JPEG
-                if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                    render(decode_jpeg(&data, o)?, o)
+                if sniffed == Some("image/jpeg") {
+                    match decode_jpeg(&data, o) {
+                        Ok(src) => render(src, o),
+                        // damaged data after a sound header (not one refused for its size): what
+                        // ffmpeg can read of it
+                        Err(Error::Fail(why)) if jpeg_size(&data).is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PROGRESSIVE_PIXELS) => {
+                            render(still(&f, why)?, o)
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     render(decode_image(io::Cursor::new(data), None)?, o)
                 }

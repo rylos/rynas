@@ -73,6 +73,49 @@ pub fn mime(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// The picture type of a file's first bytes (its first 64 are enough), `None` when they say
+/// none: a picture saved under another extension (a HEIC exported as `.jpg`) is read and
+/// served as what it is.
+pub fn sniff(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
+        return Some("image/tiff");
+    }
+    // ISO BMFF: `ftyp`, then the major brand, the minor version and the compatible brands
+    if head.len() >= 16 && &head[4..8] == b"ftyp" {
+        let size = (u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize).clamp(16, head.len());
+        let major = [head[8], head[9], head[10], head[11]];
+        let brands: Vec<[u8; 4]> = std::iter::once(major).chain(head[16..size].as_chunks::<4>().0.iter().copied()).collect();
+        let has = |list: &[&[u8; 4]]| brands.iter().any(|b| list.contains(&b));
+        if has(&[b"avif", b"avis"]) {
+            return Some("image/avif");
+        }
+        if has(&[b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs"]) {
+            return Some("image/heic");
+        }
+        if has(&[b"mif1", b"msf1"]) {
+            return Some("image/heif");
+        }
+    }
+    None
+}
+
+/// A HEIF or AVIF picture by its MIME type.
+pub fn is_heif(mime: &str) -> bool {
+    matches!(mime, "image/heic" | "image/heif" | "image/avif")
+}
+
 /// Days from 1970-01-01 to a date of the proleptic Gregorian calendar.
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -202,11 +245,19 @@ fn gps_time(e: &nom_exif::Exif) -> Option<i64> {
 /// modification time (the last resort for the date).
 pub fn read(file: File, name: &str, mtime: i64) -> Meta {
     let ext = crate::scan::ext(name).unwrap_or_default();
-    let mut m = Meta { mime: mime(&ext), ..Default::default() };
+    // a picture is what its first bytes say, whatever its extension ([`sniff`])
+    let sniffed = if crate::scan::media(name) == Some(crate::scan::Media::Photo) {
+        let mut head = [0u8; 64];
+        let n = std::os::unix::fs::FileExt::read_at(&file, &mut head, 0).unwrap_or(0);
+        sniff(&head[..n])
+    } else {
+        None
+    };
+    let mut m = Meta { mime: sniffed.or_else(|| mime(&ext)), ..Default::default() };
     let mut taken: Option<(i64, Option<i32>, &'static str)> = None;
     // a HEIF whose metadata the library cannot reach (written after the image data) is read
     // again through its `meta` box (crate::heif)
-    let heif = matches!(ext.as_str(), "heic" | "heif" | "hif" | "avif");
+    let heif = sniffed.map_or(matches!(ext.as_str(), "heic" | "heif" | "hif" | "avif"), is_heif);
     // an MP4 / QuickTime video: its boxes are read by hand when the library gives no
     // duration or size (crate::mp4)
     let iso = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "3gp" | "3g2");
@@ -216,7 +267,7 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
     // header has it
     let spare_image = if !heif && !iso { file.try_clone().ok() } else { None };
     // a motion photo's clip inside the picture (crate::motion)
-    let spare_motion = if heif || matches!(ext.as_str(), "jpg" | "jpeg") { file.try_clone().ok() } else { None };
+    let spare_motion = if heif || m.mime == Some("image/jpeg") { file.try_clone().ok() } else { None };
     let mut found = false;
     if let Ok(ms) = MediaSource::seekable(file) {
         let mut parser = MediaParser::new();
@@ -517,5 +568,55 @@ pub(crate) mod tests {
         let m = read(File::open(&p).unwrap(), "20261126_153513.heic", 5);
         assert_eq!((m.camera_make.as_deref(), m.camera_model.as_deref()), (Some("samsung"), Some("Galaxy S25")));
         assert_eq!((m.taken_at_utc, m.taken_tz, m.taken_src), (at(2026, 11, 26, 14, 35, 12), Some(60), "exif"));
+    }
+
+    #[test]
+    fn pictures_known_by_their_first_bytes() {
+        let ftyp = |major: &[u8; 4], compat: &[&[u8; 4]]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&((16 + 4 * compat.len()) as u32).to_be_bytes());
+            v.extend_from_slice(b"ftyp");
+            v.extend_from_slice(major);
+            v.extend_from_slice(&[0; 4]);
+            for c in compat {
+                v.extend_from_slice(*c);
+            }
+            v.extend_from_slice(b"\0\0\0\x08meta");
+            v
+        };
+        assert_eq!(sniff(&ftyp(b"heic", &[b"mif1", b"heic"])), Some("image/heic"));
+        assert_eq!(sniff(&ftyp(b"mif1", &[b"heic"])), Some("image/heic"));
+        assert_eq!(sniff(&ftyp(b"mif1", &[b"miaf", b"MA1B"])), Some("image/heif"));
+        assert_eq!(sniff(&ftyp(b"avif", &[b"mif1", b"miaf"])), Some("image/avif"));
+        assert_eq!(sniff(&ftyp(b"mif1", &[b"avif"])), Some("image/avif"));
+        // a video's brands, and brands beyond the box's size, say nothing
+        assert_eq!(sniff(&ftyp(b"isom", &[b"mp42"])), None);
+        let mut short = ftyp(b"isom", &[]);
+        short.extend_from_slice(b"heic");
+        assert_eq!(sniff(&short), None);
+        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE1]), Some("image/jpeg"));
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(sniff(b"GIF89a"), Some("image/gif"));
+        assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniff(b"MM\0*\0\0\0\x08"), Some("image/tiff"));
+        assert_eq!(sniff(b"hello"), None);
+        assert_eq!(sniff(&[]), None);
+        assert!(is_heif("image/avif") && !is_heif("image/jpeg"));
+    }
+
+    #[test]
+    fn a_heic_named_jpg_is_a_heic() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("IMG_0001.jpg");
+        let mut data = Vec::new();
+        data.extend_from_slice(&24u32.to_be_bytes());
+        data.extend_from_slice(b"ftypheic\0\0\0\0mif1heic");
+        std::fs::write(&p, &data).unwrap();
+        let m = read(File::open(&p).unwrap(), "IMG_0001.jpg", 0);
+        assert_eq!(m.mime, Some("image/heic"));
+        // a video keeps the type of its extension
+        let v = dir.path().join("clip.mp4");
+        std::fs::write(&v, &data).unwrap();
+        assert_eq!(read(File::open(&v).unwrap(), "clip.mp4", 0).mime, Some("video/mp4"));
     }
 }

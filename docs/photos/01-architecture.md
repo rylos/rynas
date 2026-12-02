@@ -294,7 +294,15 @@ looking at):
   0.5 s for a 12 MP phone photo, where `heif-thumbnailer`'s PNG took 1.9 s), then the JPEG
   path, no EXIF orientation on top. Video: `ffmpeg` keyframe at 1 s (0 under
   2 s, then 0 when nothing came), autorotated, bounded to 4096 px, PQ/HLG tone mapped
-  (`zscale` + `tonemap=hable`) when `ffprobe` says so.
+  (`zscale` + `tonemap=hable`) when `ffprobe` says so; a stream whose color description says
+  "reserved" (some phone and messaging apps) gets `h264_metadata`/`hevc_metadata` as an input
+  filter marking it unspecified, else ffmpeg stops with "Invalid color space".
+- **By content** (0.9.51): a picture is what its first 64 bytes say (`meta::sniff`: JPEG, PNG,
+  GIF, WebP, TIFF, and the `ftyp` brands of HEIC/HEIF/AVIF), whatever its extension: a HEIC
+  exported as `.jpg` goes to `heif-dec` and its MIME type is `image/heic` (the viewer then
+  shows the preview, not the original). A JPEG with a sound header (≤ 50 MP) that the decoder
+  refuses (damaged or cut data) is drawn by `ffmpeg` (`-noautorotate`, the EXIF orientation
+  applied afterwards). Schema 11 reads again the items whose renditions failed.
 - **Helpers** (`child.rs`): the original goes to the child as descriptor 3 (`/proc/self/fd/3`),
   never by a path; own process group killed after 60 s (photo) / 120 s (video), empty
   environment, stdout/stderr bounded, the worker's low priority inherited; heif-dec's

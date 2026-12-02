@@ -172,22 +172,98 @@ pub fn is_hdr(transfer: &str) -> bool {
     matches!(transfer.trim(), "smpte2084" | "arib-std-b67")
 }
 
-/// ffprobe's arguments for the transfer function of the first video stream.
+/// ffprobe's arguments for the codec and the color description of the first video stream, as
+/// `key=value` lines.
 pub fn ffprobe_args() -> Vec<OsString> {
-    ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0", INPUT]
-        .iter()
-        .map(OsString::from)
-        .collect()
+    [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,color_space,color_transfer,color_primaries",
+        "-of",
+        "default=noprint_wrappers=1",
+        INPUT,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect()
+}
+
+/// What ffprobe says of a video ([`ffprobe_args`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    /// PQ or HLG: tone mapped.
+    pub hdr: bool,
+    /// A bitstream filter that marks the color description as unspecified: a stream that says
+    /// "reserved" (some phone and messaging apps write it) stops ffmpeg's filters with "Invalid
+    /// color space"; only H.264 and HEVC have such a filter.
+    pub color_fix: Option<String>,
+}
+
+pub fn probe(out: &str) -> Probe {
+    let mut codec = "";
+    let (mut hdr, mut reserved) = (false, false);
+    for (k, v) in out.lines().filter_map(|l| l.split_once('=')) {
+        match k.trim() {
+            "codec_name" => codec = v.trim(),
+            "color_transfer" if is_hdr(v) => hdr = true,
+            "color_space" | "color_transfer" | "color_primaries" if v.trim() == "reserved" => reserved = true,
+            _ => {}
+        }
+    }
+    let bsf = match codec {
+        "h264" => Some("h264_metadata"),
+        "hevc" => Some("hevc_metadata"),
+        _ => None,
+    };
+    let color_fix = bsf.filter(|_| reserved).map(|b| format!("{b}=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2"));
+    Probe { hdr, color_fix }
+}
+
+/// ffmpeg's arguments for a picture the in-process decoders refuse (a damaged JPEG: ffmpeg
+/// draws what it can read), as PNG on stdout like a poster; not turned (the EXIF orientation is
+/// applied afterwards, as for every picture).
+pub fn ffmpeg_still_args() -> Vec<OsString> {
+    let scale = format!("scale=w='min(iw,{POSTER_BOX})':h='min(ih,{POSTER_BOX})':force_original_aspect_ratio=decrease");
+    [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-noautorotate",
+        "-i",
+        INPUT,
+        "-frames:v",
+        "1",
+        "-vf",
+        &scale,
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-compression_level",
+        "1",
+        "pipe:1",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect()
 }
 
 /// ffmpeg's arguments for one poster frame at `at` seconds, as PNG on stdout. Keyframes only
 /// (cheap), one thread, autorotated (ffmpeg's default), never upscaled, at most
 /// [`POSTER_BOX`] on either side.
-pub fn ffmpeg_args(at: f64, tonemap: bool) -> Vec<OsString> {
+pub fn ffmpeg_args(at: f64, tonemap: bool, color_fix: Option<&str>) -> Vec<OsString> {
     let scale = format!("scale=w='min(iw,{POSTER_BOX})':h='min(ih,{POSTER_BOX})':force_original_aspect_ratio=decrease");
     let vf = if tonemap { format!("{TONEMAP},{scale}") } else { scale };
     let at = format!("{at}");
-    [
+    let mut a: Vec<OsString> = [
         "-nostdin",
         "-hide_banner",
         "-loglevel",
@@ -218,7 +294,13 @@ pub fn ffmpeg_args(at: f64, tonemap: bool) -> Vec<OsString> {
     ]
     .iter()
     .map(OsString::from)
-    .collect()
+    .collect();
+    if let Some(bsf) = color_fix {
+        // an input option: before `-i`
+        let i = a.iter().position(|x| x == "-i").unwrap_or(0);
+        a.splice(i..i, [OsString::from("-bsf:v"), OsString::from(bsf)]);
+    }
+    a
 }
 
 /// heif-dec's arguments: the primary image at full size, grids stitched and `irot`/`imir`
@@ -242,7 +324,7 @@ mod tests {
 
     #[test]
     fn command_lines() {
-        let a = s(&ffmpeg_args(1.0, false));
+        let a = s(&ffmpeg_args(1.0, false, None));
         let at = a.iter().position(|x| x == "-ss").unwrap();
         assert_eq!(a[at + 1], "1");
         let i = a.iter().position(|x| x == "-i").unwrap();
@@ -251,7 +333,7 @@ mod tests {
         assert_eq!(a.last().map(String::as_str), Some("pipe:1"));
         let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
         assert!(vf.starts_with("scale=") && !vf.contains("tonemap"), "{vf}");
-        let a = s(&ffmpeg_args(0.0, true));
+        let a = s(&ffmpeg_args(0.0, true, None));
         let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
         assert!(vf.starts_with("zscale=t=linear") && vf.ends_with("force_original_aspect_ratio=decrease"), "{vf}");
         assert_eq!(a[a.iter().position(|x| x == "-ss").unwrap() + 1], "0");
@@ -259,6 +341,20 @@ mod tests {
         assert_eq!(s(&heif_args(Path::new("/tmp/1.jpg"))), ["--quiet", "--tile-threads", "2", "-q", "92", "-o", "/tmp/1.jpg", INPUT]);
         assert_eq!(s(&ffprobe_args()).last().map(String::as_str), Some(INPUT));
         assert!(is_hdr("arib-std-b67\n") && is_hdr("smpte2084") && !is_hdr("bt709") && !is_hdr(""));
+        // a stream whose color description says "reserved": the input filter goes before -i
+        let p = probe("codec_name=h264\ncolor_space=reserved\ncolor_transfer=reserved\ncolor_primaries=reserved\n");
+        assert_eq!(p, Probe { hdr: false, color_fix: Some("h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2".into()) });
+        let a = s(&ffmpeg_args(1.0, false, p.color_fix.as_deref()));
+        let b = a.iter().position(|x| x == "-bsf:v").unwrap();
+        assert_eq!(b + 2, a.iter().position(|x| x == "-i").unwrap());
+        assert!(a[b + 1].starts_with("h264_metadata="));
+        assert_eq!(probe("codec_name=hevc\ncolor_space=bt2020nc\ncolor_transfer=smpte2084\n"), Probe { hdr: true, color_fix: None });
+        assert!(probe("codec_name=hevc\ncolor_primaries=reserved\n").color_fix.unwrap().starts_with("hevc_metadata="));
+        assert_eq!(probe("codec_name=vp9\ncolor_space=reserved\n"), Probe::default());
+        assert_eq!(probe(""), Probe::default());
+        let a = s(&ffmpeg_still_args());
+        assert!(a.iter().position(|x| x == "-noautorotate").unwrap() < a.iter().position(|x| x == "-i").unwrap());
+        assert!(!a.iter().any(|x| x == "-ss" || x == "-skip_frame"));
         assert_eq!((poster_time(Some(1500)), poster_time(Some(2000)), poster_time(None)), (0.0, 1.0, 1.0));
     }
 

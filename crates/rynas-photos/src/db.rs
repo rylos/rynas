@@ -161,6 +161,15 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO job (kind, asset_id)
         SELECT 'meta', id FROM asset WHERE mime IN ('image/jpeg', 'image/heic', 'image/heif')
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 11: pictures known by their content (a HEIC exported as .jpg, crate::meta::sniff), damaged
+    // JPEGs drawn by ffmpeg, videos whose color description says "reserved" (crate::thumb):
+    // the items without renditions are read again
+    "INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset WHERE thumb_error IS NOT NULL
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;
+    INSERT INTO job (kind, asset_id)
+        SELECT 'thumb', id FROM asset WHERE thumb_error IS NOT NULL AND hash_b3 IS NOT NULL
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.
