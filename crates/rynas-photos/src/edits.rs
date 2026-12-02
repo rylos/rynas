@@ -114,12 +114,12 @@ pub fn edit(c: &Connection, user: &str, req: &AssetEdit) -> Result<Result<EditRe
             if req.rating.is_some() || req.description.is_some() {
                 ensure.execute(params![t, user, at]).map_err(e)?;
                 touch.execute(params![t, user, at]).map_err(e)?;
+                // 0 and "" are kept: they hide what the file's XMP says
                 if let Some(r) = req.rating {
-                    tx.execute("UPDATE asset_edit SET rating = ?2 WHERE asset_id = ?1", params![t, (r > 0).then_some(r)]).map_err(e)?;
+                    tx.execute("UPDATE asset_edit SET rating = ?2 WHERE asset_id = ?1", params![t, r]).map_err(e)?;
                 }
                 if let Some(d) = &req.description {
-                    let d = d.trim();
-                    tx.execute("UPDATE asset_edit SET description = ?2 WHERE asset_id = ?1", params![t, (!d.is_empty()).then_some(d)]).map_err(e)?;
+                    tx.execute("UPDATE asset_edit SET description = ?2 WHERE asset_id = ?1", params![t, d.trim()]).map_err(e)?;
                 }
             }
             for (m, utc) in &ms {
@@ -166,13 +166,19 @@ pub fn edit(c: &Connection, user: &str, req: &AssetEdit) -> Result<Result<EditRe
 /// The edits part of an asset's details.
 pub fn fill(c: &Connection, user: &str, id: i64, stack: Option<i64>, info: &mut AssetInfo) -> Result<(), String> {
     let top = stack.unwrap_or(id);
+    // an edit, else what the file's XMP says
     let (rating, description): (Option<i64>, Option<String>) = c
-        .query_row("SELECT rating, description FROM asset_edit WHERE asset_id = ?1", params![top], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(
+            "SELECT COALESCE(e.rating, a.rating), COALESCE(e.description, a.description)
+             FROM asset a LEFT JOIN asset_edit e ON e.asset_id = a.id WHERE a.id = ?1",
+            params![top],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()
         .map_err(|e| e.to_string())?
         .unwrap_or((None, None));
     info.rating = rating.unwrap_or(0).clamp(0, 5) as u8;
-    info.description = description;
+    info.description = description.filter(|d| !d.is_empty());
     info.edited = c
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM asset_edit WHERE asset_id = ?1 OR asset_id IN (SELECT id FROM asset WHERE stack_id = ?1))",
@@ -239,8 +245,18 @@ mod tests {
         assert_eq!(edit(&c, "bob", &AssetEdit { rating: Some(1), ..req(&[10]) }).unwrap().unwrap(), EditResult { edited: 0, read_only: 1 });
         edit(&c, "ann", &AssetEdit { rating: Some(0), description: Some(String::new()), ..req(&[11]) }).unwrap().unwrap();
         let i = info(&c, "ann", 11);
-        assert_eq!((i.rating, i.description, i.edited), (0, None, false));
+        // kept as edits: they hide what the file says
+        assert_eq!((i.rating, i.description, i.edited), (0, None, true));
         assert_eq!(n("mare"), 0);
+        // the file's own XMP shows while nothing is edited
+        c.execute("UPDATE asset SET rating = 3, description = 'Spiaggia' WHERE id = 10", []).unwrap();
+        let i = info(&c, "ann", 10);
+        assert_eq!((i.rating, i.description.as_deref(), i.edited), (3, Some("Spiaggia"), false));
+        assert_eq!(n("spiaggia"), 1);
+        assert_eq!(n("rating:3"), 1);
+        edit(&c, "ann", &AssetEdit { rating: Some(0), ..req(&[10]) }).unwrap().unwrap();
+        assert_eq!(info(&c, "ann", 10).rating, 0);
+        assert_eq!(n("rating:3"), 0);
     }
 
     #[test]

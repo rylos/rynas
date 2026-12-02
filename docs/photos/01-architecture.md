@@ -435,3 +435,19 @@ API, so the Android app reuses its authenticated image loader.
   become SQL conditions (date ranges in local time, type, favorite of the asking user, album
   name). Values are SQL literals quoted and escaped in one place; FTS terms are quoted strings,
   so nothing typed is SQL or FTS syntax. A search it cannot read answers 400.
+
+## Edits and XMP (M3, 0.9.53)
+
+- **Edits** (`edits.rs`, schema 13, `POST assets/edit`): rating, description, date taken with
+  its zone (or a shift of many dates), place; Undo edits. Kept in `asset_edit`, shared by who
+  reads the library, made by who may write it (`library_reader.write`); a stack's rating and
+  description sit on its top, its date and place on every member. A trigger puts the edited
+  date and place back whenever the metadata are read again; Undo drops the edits, queues the
+  members' metadata and wakes the coordinator. Rating 0 and an empty description are edits
+  too: they hide what the file says. The files are not written (XMP write-back comes later).
+- **XMP read** (`xmp.rs`): `xmp:Rating` and `dc:description` from a sidecar (`IMG.jpg.xmp`,
+  `IMG.xmp`, opened beneath the root; it wins) or the JPEG's APP1 packet, into `asset.rating`
+  and `asset.description`; schema 13 reads every photo's metadata again once. A sidecar
+  changed alone is read at the next reading of its photo.
+- **Search**: `rating:N` (at least N, `rating:0` none) and `description:`; free words find
+  descriptions too (FTS5 column `text` = the edit, else the file's).

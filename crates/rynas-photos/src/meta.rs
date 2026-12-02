@@ -38,6 +38,8 @@ pub struct Meta {
     pub lon: Option<f64>,
     /// The clip of a motion photo inside the file (crate::motion).
     pub motion: Option<crate::motion::Clip>,
+    /// Rating and description of the XMP inside the file (a sidecar's wins: crate::work).
+    pub xmp: crate::xmp::Xmp,
 }
 
 /// The MIME type of a media extension (lower case).
@@ -254,6 +256,13 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
         None
     };
     let mut m = Meta { mime: sniffed.or_else(|| mime(&ext)), ..Default::default() };
+    // a JPEG's XMP packet sits in its first segments
+    if m.mime == Some("image/jpeg") {
+        let mut head = vec![0u8; 256 << 10];
+        let n = std::os::unix::fs::FileExt::read_at(&file, &mut head, 0).unwrap_or(0);
+        head.truncate(n);
+        m.xmp = crate::xmp::from_jpeg(&head).map(crate::xmp::parse).unwrap_or_default();
+    }
     let mut taken: Option<(i64, Option<i32>, &'static str)> = None;
     // a HEIF whose metadata the library cannot reach (written after the image data) is read
     // again through its `meta` box (crate::heif)

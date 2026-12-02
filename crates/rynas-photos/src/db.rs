@@ -210,11 +210,15 @@ const MIGRATIONS: &[&str] = &[
     END;",
     // 13: edits (M3, crate::edits): rating and description of a stack top, date and place of
     // every member, shared by who reads the library and made by who writes it; a trigger puts
-    // the edited date and place back whenever the metadata are read again. The search index
-    // gets the descriptions (column `text`).
-    "CREATE TABLE asset_edit (
+    // the edited date and place back whenever the metadata are read again. The rating and the
+    // description the file itself carries (XMP, crate::xmp) go in `asset`; an edit wins over
+    // them (rating 0 and "" are edits too). The search index gets the descriptions (column
+    // `text`). The photos are read again for their XMP.
+    "ALTER TABLE asset ADD COLUMN rating INTEGER;
+    ALTER TABLE asset ADD COLUMN description TEXT;
+    CREATE TABLE asset_edit (
         asset_id INTEGER PRIMARY KEY REFERENCES asset(id) ON DELETE CASCADE,
-        rating INTEGER CHECK (rating BETWEEN 1 AND 5),
+        rating INTEGER CHECK (rating BETWEEN 0 AND 5),
         description TEXT,
         taken_utc INTEGER,
         taken_tz INTEGER,
@@ -249,13 +253,13 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER asset_fts_insert AFTER INSERT ON asset BEGIN
         INSERT INTO asset_fts (rowid, path, camera, lens, text)
             VALUES (new.id, new.rel_path, trim(COALESCE(new.camera_make, '') || ' ' || COALESCE(new.camera_model, '')), COALESCE(new.lens, ''),
-                COALESCE((SELECT description FROM asset_edit WHERE asset_id = new.id), ''));
+                COALESCE((SELECT description FROM asset_edit WHERE asset_id = new.id), new.description, ''));
     END;
-    CREATE TRIGGER asset_fts_update AFTER UPDATE OF rel_path, camera_make, camera_model, lens ON asset BEGIN
+    CREATE TRIGGER asset_fts_update AFTER UPDATE OF rel_path, camera_make, camera_model, lens, description ON asset BEGIN
         DELETE FROM asset_fts WHERE rowid = old.id;
         INSERT INTO asset_fts (rowid, path, camera, lens, text)
             VALUES (new.id, new.rel_path, trim(COALESCE(new.camera_make, '') || ' ' || COALESCE(new.camera_model, '')), COALESCE(new.lens, ''),
-                COALESCE((SELECT description FROM asset_edit WHERE asset_id = new.id), ''));
+                COALESCE((SELECT description FROM asset_edit WHERE asset_id = new.id), new.description, ''));
     END;
     CREATE TRIGGER asset_fts_delete AFTER DELETE ON asset BEGIN
         DELETE FROM asset_fts WHERE rowid = old.id;
@@ -263,7 +267,7 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER asset_fts_text AFTER UPDATE OF description ON asset_edit BEGIN
         DELETE FROM asset_fts WHERE rowid = new.asset_id;
         INSERT INTO asset_fts (rowid, path, camera, lens, text)
-            SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), COALESCE(new.description, '')
+            SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), COALESCE(new.description, description, '')
             FROM asset WHERE id = new.asset_id;
     END;
     CREATE TRIGGER asset_fts_text_new AFTER INSERT ON asset_edit WHEN new.description IS NOT NULL BEGIN
@@ -275,9 +279,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER asset_fts_text_gone AFTER DELETE ON asset_edit WHEN old.description IS NOT NULL BEGIN
         DELETE FROM asset_fts WHERE rowid = old.asset_id;
         INSERT INTO asset_fts (rowid, path, camera, lens, text)
-            SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), ''
+            SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), COALESCE(description, '')
             FROM asset WHERE id = old.asset_id;
-    END;",
+    END;
+    INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset WHERE kind <> 'video'
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.

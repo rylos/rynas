@@ -573,7 +573,7 @@ impl Coordinator {
                     "UPDATE asset SET mime = ?2, width = ?3, height = ?4, orientation = ?5, taken_at_utc = ?6, taken_tz = ?7,
                         taken_src = ?8, duration_ms = ?9, camera_make = ?10, camera_model = ?11, lens = ?12, iso = ?13,
                         fnum = ?14, exposure = ?15, focal = ?16, lat = ?17, lon = ?18,
-                        motion_offset = ?21, motion_length = ?22
+                        motion_offset = ?21, motion_length = ?22, rating = ?23, description = ?24
                      WHERE id = ?1 AND size = ?19 AND mtime = ?20",
                 )
                 .map_err(|e| e.to_string())?;
@@ -642,7 +642,9 @@ impl Coordinator {
                             size,
                             mtime,
                             m.motion.map(|c| c.offset as i64),
-                            m.motion.map(|c| c.length as i64)
+                            m.motion.map(|c| c.length as i64),
+                            m.xmp.rating,
+                            m.xmp.description
                         ])
                         .map_err(|e| e.to_string())?;
                         dirty.execute(params![asset]).map_err(|e| e.to_string())?;
@@ -772,6 +774,20 @@ impl Coordinator {
     }
 }
 
+/// The XMP of the first sidecar of `rel` there is (opened beneath the root, at most
+/// [`crate::xmp::MAX_XMP`]).
+fn sidecar_xmp(root: &OwnedFd, rel: &str) -> Option<crate::xmp::Xmp> {
+    use std::io::Read;
+    for s in crate::xmp::sidecars(rel) {
+        if let Ok(f) = fsafe::open_beneath(root.as_fd(), &s) {
+            let mut text = String::new();
+            f.take(crate::xmp::MAX_XMP as u64).read_to_string(&mut text).ok()?;
+            return Some(crate::xmp::parse(&text));
+        }
+    }
+    None
+}
+
 fn run_job(kind: Kind, root: &OwnedFd, rel: &str, mtime: i64, thumb_input: Option<&thumb::Input>, cache: &Path) -> Result<Out, String> {
     if kind == Kind::Thumb {
         let input = thumb_input.ok_or("no thumb input")?;
@@ -780,7 +796,14 @@ fn run_job(kind: Kind, root: &OwnedFd, rel: &str, mtime: i64, thumb_input: Optio
     let f = fsafe::open_beneath(root.as_fd(), rel).map_err(|e| format!("{rel}: {e}"))?;
     if kind == Kind::Meta {
         let name = rel.rsplit('/').next().unwrap_or(rel);
-        Ok(Out::Meta(Box::new(crate::meta::read(f, name, mtime))))
+        let mut m = crate::meta::read(f, name, mtime);
+        // an editor's sidecar wins over the XMP inside the file
+        if let Some(x) = sidecar_xmp(root, rel)
+            && !x.is_empty()
+        {
+            m.xmp = x;
+        }
+        Ok(Out::Meta(Box::new(m)))
     } else {
         hash(f).map(Out::Hash).map_err(|e| format!("{rel}: {e}"))
     }

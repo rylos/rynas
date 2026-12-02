@@ -156,7 +156,9 @@ pub fn parse(q: &str) -> Result<Cond, Bad> {
             }
             Some(("rating", v)) => {
                 let n: u8 = v.trim_start_matches(">=").parse().ok().filter(|n| *n <= 5).ok_or_else(|| Bad(format!("rating: {v}: 0 to 5")))?;
-                let r = "COALESCE((SELECT e.rating FROM asset_edit e WHERE e.asset_id = COALESCE(a.stack_id, a.id)), 0)";
+                // an edit, else the file's XMP
+                let r = "COALESCE((SELECT e.rating FROM asset_edit e WHERE e.asset_id = COALESCE(a.stack_id, a.id)),
+                         (SELECT t.rating FROM asset t WHERE t.id = COALESCE(a.stack_id, a.id)), 0)";
                 sql.push(if n == 0 { format!("{r} = 0") } else { format!("{r} >= {n}") });
             }
             Some(("album", v)) => sql.push(format!(

@@ -27,3 +27,4 @@ pub mod sync;
 pub mod thumb;
 pub mod timeline;
 pub mod work;
+pub mod xmp;
