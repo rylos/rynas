@@ -73,7 +73,7 @@ fn en(key: &str) -> Option<&'static str> {
         "search.this_year" => "This year",
         "search.last_year" => "Last year",
         "search.save" => "Save as smart album",
-        "search.help" => "Words find folder and file names, cameras and lenses. Filters: date:2024, date:2024-05, date:2023-06..2024-02, type:photo|video|live|raw, favorite:yes, camera:, lens:, folder:, album:, rating:3, description:.",
+        "search.help" => "Words find folder and file names, cameras and lenses. Filters: date:2024, date:2024-05, date:2023-06..2024-02, type:photo|video|live|raw, favorite:yes, camera:, lens:, folder:, album:, rating:3, description:, place:.",
         "search.bad" => "This search could not be read.",
         "search.none" => "Nothing found.",
         "edit.rating" => "Rating",
@@ -89,6 +89,8 @@ fn en(key: &str) -> Option<&'static str> {
         "edit.lat" => "Latitude",
         "edit.lon" => "Longitude",
         "edit.no_place" => "No place",
+        "places.none" => "No places yet. Photos with a location (most phones save it) appear here by their town.",
+        "places.credit" => "Place names: GeoNames (CC BY 4.0), found on the NAS without the internet.",
         "space.all" => "All",
         "space.mine" => "Mine",
         "space.shared" => "Shared",
@@ -199,7 +201,7 @@ fn it(key: &str) -> Option<&'static str> {
         "search.this_year" => "Quest'anno",
         "search.last_year" => "L'anno scorso",
         "search.save" => "Salva come album intelligente",
-        "search.help" => "Le parole cercano nei nomi di cartelle e file, nelle fotocamere e negli obiettivi. Filtri: date:2024, date:2024-05, date:2023-06..2024-02, type:photo|video|live|raw, favorite:yes, camera:, lens:, folder:, album:, rating:3, description: (anche in italiano: data:, tipo:foto, preferito:sì, cartella:, stelle:3, descrizione:).",
+        "search.help" => "Le parole cercano nei nomi di cartelle e file, nelle fotocamere e negli obiettivi. Filtri: date:2024, date:2024-05, date:2023-06..2024-02, type:photo|video|live|raw, favorite:yes, camera:, lens:, folder:, album:, rating:3, description:, place: (anche in italiano: data:, tipo:foto, preferito:sì, cartella:, stelle:3, descrizione:).",
         "search.bad" => "Questa ricerca non si riesce a leggere.",
         "search.none" => "Nessun risultato.",
         "edit.rating" => "Valutazione",
@@ -215,6 +217,8 @@ fn it(key: &str) -> Option<&'static str> {
         "edit.lat" => "Latitudine",
         "edit.lon" => "Longitudine",
         "edit.no_place" => "Nessun luogo",
+        "places.none" => "Nessun luogo per ora. Le foto con la posizione (quasi tutti i telefoni la salvano) compaiono qui per città.",
+        "places.credit" => "Nomi dei luoghi: GeoNames (CC BY 4.0), trovati sul NAS senza internet.",
         "space.all" => "Tutte",
         "space.mine" => "Mie",
         "space.shared" => "Condivise",
@@ -325,7 +329,7 @@ fn ru(key: &str) -> Option<&'static str> {
         "search.this_year" => "Этот год",
         "search.last_year" => "Прошлый год",
         "search.save" => "Сохранить как умный альбом",
-        "search.help" => "Слова ищутся в именах папок и файлов, камерах и объективах. Фильтры: date:2024, date:2024-05, date:2023-06..2024-02, type:photo|video|live|raw, favorite:yes, camera:, lens:, folder:, album:, rating:3, description:.",
+        "search.help" => "Слова ищутся в именах папок и файлов, камерах и объективах. Фильтры: date:2024, date:2024-05, date:2023-06..2024-02, type:photo|video|live|raw, favorite:yes, camera:, lens:, folder:, album:, rating:3, description:, place:.",
         "search.bad" => "Не удалось разобрать этот поиск.",
         "search.none" => "Ничего не найдено.",
         "edit.rating" => "Оценка",
@@ -341,6 +345,8 @@ fn ru(key: &str) -> Option<&'static str> {
         "edit.lat" => "Широта",
         "edit.lon" => "Долгота",
         "edit.no_place" => "Без места",
+        "places.none" => "Мест пока нет. Фото с геопозицией (её сохраняет большинство телефонов) появятся здесь по городам.",
+        "places.credit" => "Названия мест: GeoNames (CC BY 4.0), определяются на NAS без интернета.",
         "space.all" => "Все",
         "space.mine" => "Мои",
         "space.shared" => "Общие",
@@ -451,7 +457,7 @@ fn zh(key: &str) -> Option<&'static str> {
         "search.this_year" => "今年",
         "search.last_year" => "去年",
         "search.save" => "保存为智能相册",
-        "search.help" => "关键词会在文件夹和文件名、相机和镜头中查找。筛选：date:2024、date:2024-05、date:2023-06..2024-02、type:photo|video|live|raw、favorite:yes、camera:、lens:、folder:、album:、rating:3、description:。",
+        "search.help" => "关键词会在文件夹和文件名、相机和镜头中查找。筛选：date:2024、date:2024-05、date:2023-06..2024-02、type:photo|video|live|raw、favorite:yes、camera:、lens:、folder:、album:、rating:3、description:、place:。",
         "search.bad" => "无法识别此搜索。",
         "search.none" => "没有找到结果。",
         "edit.rating" => "评分",
@@ -467,6 +473,8 @@ fn zh(key: &str) -> Option<&'static str> {
         "edit.lat" => "纬度",
         "edit.lon" => "经度",
         "edit.no_place" => "无地点",
+        "places.none" => "还没有地点。带位置信息的照片（大多数手机会保存）会按城市显示在这里。",
+        "places.credit" => "地名：GeoNames（CC BY 4.0），在 NAS 上离线查找。",
         "space.all" => "全部",
         "space.mine" => "我的",
         "space.shared" => "共享",
@@ -549,6 +557,23 @@ pub fn month_label(m: &str) -> String {
     d.to_locale_date_string(&lang(), &opts).as_string().unwrap_or_else(|| m.to_string())
 }
 
+/// A country's name in the page's language (`cc`: ISO 3166-1 alpha-2), from the browser
+/// (`Intl.DisplayNames`); `fallback` when the browser has none.
+pub fn country_name(cc: &str, fallback: &str) -> String {
+    use wasm_bindgen::{JsCast, JsValue};
+    let make = || -> Option<String> {
+        let intl = js_sys::Reflect::get(&js_sys::global(), &"Intl".into()).ok()?;
+        let ctor: js_sys::Function = js_sys::Reflect::get(&intl, &"DisplayNames".into()).ok()?.dyn_into().ok()?;
+        let opts = js_sys::Object::new();
+        js_sys::Reflect::set(&opts, &"type".into(), &"region".into()).ok()?;
+        let langs = js_sys::Array::of1(&JsValue::from_str(&lang()));
+        let dn = js_sys::Reflect::construct(&ctor, &js_sys::Array::of2(&langs, &opts)).ok()?;
+        let of: js_sys::Function = js_sys::Reflect::get(&dn, &"of".into()).ok()?.dyn_into().ok()?;
+        of.call1(&dn, &JsValue::from_str(cc)).ok()?.as_string()
+    };
+    make().filter(|s| !s.is_empty() && s != cc).unwrap_or_else(|| fallback.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,7 +592,7 @@ mod tests {
             "search.placeholder", "search.filters", "search.photos", "search.videos", "search.live", "search.favorites", "search.this_year",
             "search.last_year", "search.save", "search.help", "search.bad", "search.none",
             "edit.rating", "edit.stars", "edit.description", "edit.date", "edit.place", "edit.reset", "edit.reset_hint", "edit.save",
-            "edit.zone", "edit.no_zone", "edit.lat", "edit.lon", "edit.no_place",
+            "edit.zone", "edit.no_zone", "edit.lat", "edit.lon", "edit.no_place", "places.none", "places.credit",
         ];
         for k in keys {
             assert!(en(k).is_some(), "en {k}");

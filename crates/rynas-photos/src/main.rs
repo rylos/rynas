@@ -26,6 +26,9 @@ struct Args {
     /// The libraries rynasd decides (read at start and on `POST internal/sync`).
     #[arg(long, default_value = rynas_api_types::photos::internal::LIBRARIES_FILE)]
     libraries_file: PathBuf,
+    /// The places for offline reverse geocoding (GeoNames' cities500, `tools/geo`).
+    #[arg(long, default_value = rynas_photos::geo::DEFAULT_FILE)]
+    places_file: PathBuf,
 }
 
 fn main() -> std::process::ExitCode {
@@ -64,6 +67,7 @@ fn run(args: Args) -> Result<(), String> {
         None => activation::bind(&args.socket)?,
     };
     let index = args.state_dir.join("index.db");
+    rynas_photos::geo::set_file(args.places_file.clone());
     let conn = db::open(&index)?;
     let activity: Arc<server::Activity> = Arc::default();
     // the index work: its own threads, never the async runtime's

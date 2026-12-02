@@ -118,6 +118,15 @@ mkdir -p "$STAGE/photos-ui"
 [ -f "$STAGE/photos-ui/$PHOTOS_ENTRY" ] || { echo "Photos interface incomplete: no $PHOTOS_ENTRY" >&2; exit 1; }
 precompress "$STAGE/photos-ui"
 
+# the Photos plugin's places for offline reverse geocoding (GeoNames cities500, CC BY 4.0,
+# tools/geo/build_places.py); without the network the package goes without them (photos then
+# keep their coordinates and get no place names)
+mkdir -p "$ROOT/target/geo"
+if ! python3 -I tools/geo/build_places.py "$STAGE/places.bin" "$ROOT/target/geo"; then
+    echo "warning: no GeoNames data: rynas-photos goes without place names" >&2
+    : > "$STAGE/places.bin"
+fi
+
 # DEP-5 copyright: header and short licenses + full AGPL-3.0 and OFL-1.1 texts
 fmt_license() { sed -e 's/[[:space:]]*$//' -e 's/^$/./' -e 's/^/ /' "$1"; }
 {

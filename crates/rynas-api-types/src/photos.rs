@@ -425,7 +425,40 @@ pub struct AssetInfo {
     /// Something of it was edited (Reset shows).
     #[serde(default)]
     pub edited: bool,
+    /// The place its coordinates are at (offline, GeoNames).
+    #[serde(default)]
+    pub place: Option<PlaceName>,
 }
+
+/// A place found for coordinates: the town, its region, the country (ISO 3166-1 alpha-2; the
+/// interface writes the country's name in its own language, `country` is the English one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlaceName {
+    pub city: String,
+    #[serde(default)]
+    pub admin: Option<String>,
+    pub cc: String,
+    pub country: String,
+}
+
+/// One place of `GET places`: its name, how many of the user's photos are there and the
+/// newest as the cover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlaceEntry {
+    pub place: PlaceName,
+    pub items: u32,
+    pub cover: Option<i64>,
+    pub cover_v: String,
+}
+
+/// `GET places`: the places of the user's photos (not archived), most photos first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlaceList {
+    pub places: Vec<PlaceEntry>,
+}
+
+/// Most places `GET places` lists.
+pub const MAX_PLACES: usize = 500;
 
 /// A member of a stack in [`AssetInfo::stack`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

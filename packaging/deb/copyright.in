@@ -45,6 +45,12 @@ License: MIT
 Comment: smb-transport 0.12.1 from crates.io with fixes by Marco Ziliani (2026),
  marked "rynas patch".
 
+Files: usr/share/rynas-photos/places.bin
+Copyright: GeoNames (https://www.geonames.org/)
+License: CC-BY-4.0
+Comment: built from cities500, admin1CodesASCII and countryInfo by
+ tools/geo/build_places.py; https://creativecommons.org/licenses/by/4.0/
+
 License: Apache-2.0
  Licensed under the Apache License, Version 2.0 (the "License");
  you may not use this file except in compliance with the License.

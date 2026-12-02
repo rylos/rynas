@@ -157,9 +157,11 @@ if [ -n "${FAKE_PHOTOS:-}" ]; then
   READERS=$(printf '"%s",' tester "$(id -un)"); READERS="[${READERS%,}]"
   printf '{"revision": %s, "libraries": [{"key": "shared:Foto", "kind": "shared", "name": "Foto", "root": "%s", "readers": %s, "writers": ["%s"]}]}\n' \
     "$(date +%s)" "$R/photos/lib" "$READERS" "$(id -un)" > "$R/photos/libraries.json"
+  # the places for reverse geocoding, when the build box reaches GeoNames
+  [ -s "$R/photos/places.bin" ] || python3 -I "$REPO/tools/geo/build_places.py" "$R/photos/places.bin" "$R/photos/geo" || true
   rm -f "$R/plugins/run/photos.sock"
   target/release/rynas-photosd --socket "$R/plugins/run/photos.sock" --state-dir "$R/photos/state" --cache-dir "$R/photos/cache" \
-    --libraries-file "$R/photos/libraries.json" --idle-exit 86400 > "$R/photos.log" 2>&1 &
+    --libraries-file "$R/photos/libraries.json" --places-file "$R/photos/places.bin" --idle-exit 86400 > "$R/photos.log" 2>&1 &
   echo $! >> "$R/pids"; sleep 1
 fi
 target/release/rynas-web --listen "127.0.0.1:$PORT" --rynasd-socket "$R/rynasd.sock" --users-file "$USERS" \

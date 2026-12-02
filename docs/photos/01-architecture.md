@@ -451,3 +451,19 @@ API, so the Android app reuses its authenticated image loader.
   changed alone is read at the next reading of its photo.
 - **Search**: `rating:N` (at least N, `rating:0` none) and `description:`; free words find
   descriptions too (FTS5 column `text` = the edit, else the file's).
+
+## Places (M3, 0.9.53)
+
+- **Offline reverse geocoding** (`geo.rs`, D-PH-GEO): GeoNames cities500 (CC BY 4.0) without
+  sections of towns, historical, abandoned or destroyed places, built at package time by
+  `tools/geo/build_places.py` into `/usr/share/rynas-photos/places.bin` (about 5.7 MB: places,
+  regions, countries, names); a package built without the network has an empty file and
+  photos then get no place names. Read on the first lookup into a grid of one-degree cells
+  (instead of the k-d tree of D-PH-GEO: same answers, simpler); the nearest place within 40 km.
+- An asset's `place_city`, `place_admin`, `place_cc` and `place_country` (English) follow its
+  coordinates: set when its metadata are read and when its place is edited; every asset again
+  when the places file changes (`meta` key `places`).
+- `GET places`: the places of the user's photos (stack tops, not archived), most photos first,
+  at most 500, each with its newest photo. Search `place:` (town, region, English country).
+  The interface writes the country in its own language (`Intl.DisplayNames`); the town's name
+  is GeoNames' own.

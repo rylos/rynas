@@ -11,7 +11,8 @@
 //! - `camera:`, `lens:`, `folder:` (also `path:`, `file:`): words of that field only;
 //! - `album:` the start of the name of one of the user's albums;
 //! - `rating:3` three stars or more (`rating:0`: none), `description:` words of the
-//!   description only (free words find descriptions too).
+//!   description only (free words find descriptions too);
+//! - `place:` words of the place found for the coordinates (town, region, English country).
 //!
 //! Italian names of the filters and values are accepted too (`data:`, `tipo:foto`,
 //! `preferito:sì`…). Values go into the SQL as literals, quoted and escaped here: nothing the
@@ -80,6 +81,7 @@ fn key(k: &str) -> Option<&'static str> {
         "album" => "album",
         "rating" | "stars" | "valutazione" | "stelle" => "rating",
         "description" | "caption" | "descrizione" | "didascalia" => "text",
+        "place" | "city" | "country" | "luogo" | "città" | "citta" | "paese" => "place",
         _ => return None,
     })
 }

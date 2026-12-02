@@ -277,6 +277,12 @@ async fn asset_edit(
     Ok(r)
 }
 
+/// `GET places`
+async fn places(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PlaceList>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(with_db(&ctx, move |c| crate::geo::list(c, &user)).await?))
+}
+
 /// `GET albums`
 async fn albums(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::AlbumList>, Fail> {
     let user = user_of(&headers)?;
@@ -715,6 +721,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/asset/{{id}}/thumb"), get(thumb))
         .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
         .route(&format!("{base}/folders"), get(folders))
+        .route(&format!("{base}/places"), get(places))
         .route(&format!("{base}/albums"), get(albums).post(album_create))
         .route(&format!("{base}/albums/{{id}}"), get(album_get).patch(album_update).delete(album_delete))
         .route(&format!("{base}/albums/{{id}}/add"), post(album_add))

@@ -13,6 +13,7 @@ pub mod dirty;
 pub mod edits;
 pub mod folders;
 pub mod fsafe;
+pub mod geo;
 pub mod heif;
 pub mod marks;
 pub mod meta;

@@ -172,6 +172,10 @@ fn now() -> i64 {
 pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, activity: Arc<Activity>) -> Result<Handle, String> {
     let c = crate::db::open(&db_path)?;
     thumb::clean_tmp(&cache_dir);
+    // a new places file: every photo with coordinates is looked up again
+    if let Err(e) = crate::geo::refresh(&c) {
+        tracing::warn!("places: {e}");
+    }
     // renditions of an older recipe are made again (and their files swept once idle)
     let stale = c
         .execute(
@@ -647,6 +651,8 @@ impl Coordinator {
                             m.xmp.description
                         ])
                         .map_err(|e| e.to_string())?;
+                        // its place follows its coordinates (an edited place included)
+                        crate::geo::set_place(&tx, asset)?;
                         dirty.execute(params![asset]).map_err(|e| e.to_string())?;
                         ok.execute(params![job]).map_err(|e| e.to_string())?;
                     }

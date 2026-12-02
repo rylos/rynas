@@ -243,44 +243,45 @@ const MIGRATIONS: &[&str] = &[
                 THEN (SELECT lon FROM asset_edit WHERE asset_id = new.id) ELSE new.lon END
         WHERE id = new.id;
     END;
+    ALTER TABLE asset ADD COLUMN place_city TEXT;
+    ALTER TABLE asset ADD COLUMN place_admin TEXT;
+    ALTER TABLE asset ADD COLUMN place_cc TEXT;
+    ALTER TABLE asset ADD COLUMN place_country TEXT;
+    CREATE INDEX asset_place ON asset (place_cc, place_city) WHERE place_city IS NOT NULL;
     DROP TRIGGER asset_fts_insert;
     DROP TRIGGER asset_fts_update;
     DROP TRIGGER asset_fts_delete;
     DROP TABLE asset_fts;
-    CREATE VIRTUAL TABLE asset_fts USING fts5(path, camera, lens, text, tokenize = 'unicode61 remove_diacritics 2');
-    INSERT INTO asset_fts (rowid, path, camera, lens, text)
-        SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), '' FROM asset;
+    CREATE VIRTUAL TABLE asset_fts USING fts5(path, camera, lens, text, place, tokenize = 'unicode61 remove_diacritics 2');
+    CREATE VIEW asset_fts_src AS
+        SELECT a.id, a.rel_path AS path,
+            trim(COALESCE(a.camera_make, '') || ' ' || COALESCE(a.camera_model, '')) AS camera,
+            COALESCE(a.lens, '') AS lens,
+            COALESCE(e.description, a.description, '') AS text,
+            trim(COALESCE(a.place_city, '') || ' ' || COALESCE(a.place_admin, '') || ' ' || COALESCE(a.place_country, '')) AS place
+        FROM asset a LEFT JOIN asset_edit e ON e.asset_id = a.id;
+    INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src;
     CREATE TRIGGER asset_fts_insert AFTER INSERT ON asset BEGIN
-        INSERT INTO asset_fts (rowid, path, camera, lens, text)
-            VALUES (new.id, new.rel_path, trim(COALESCE(new.camera_make, '') || ' ' || COALESCE(new.camera_model, '')), COALESCE(new.lens, ''),
-                COALESCE((SELECT description FROM asset_edit WHERE asset_id = new.id), new.description, ''));
+        INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src WHERE id = new.id;
     END;
-    CREATE TRIGGER asset_fts_update AFTER UPDATE OF rel_path, camera_make, camera_model, lens, description ON asset BEGIN
+    CREATE TRIGGER asset_fts_update AFTER UPDATE OF rel_path, camera_make, camera_model, lens, description, place_city, place_admin, place_country ON asset BEGIN
         DELETE FROM asset_fts WHERE rowid = old.id;
-        INSERT INTO asset_fts (rowid, path, camera, lens, text)
-            VALUES (new.id, new.rel_path, trim(COALESCE(new.camera_make, '') || ' ' || COALESCE(new.camera_model, '')), COALESCE(new.lens, ''),
-                COALESCE((SELECT description FROM asset_edit WHERE asset_id = new.id), new.description, ''));
+        INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src WHERE id = new.id;
     END;
     CREATE TRIGGER asset_fts_delete AFTER DELETE ON asset BEGIN
         DELETE FROM asset_fts WHERE rowid = old.id;
     END;
     CREATE TRIGGER asset_fts_text AFTER UPDATE OF description ON asset_edit BEGIN
         DELETE FROM asset_fts WHERE rowid = new.asset_id;
-        INSERT INTO asset_fts (rowid, path, camera, lens, text)
-            SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), COALESCE(new.description, description, '')
-            FROM asset WHERE id = new.asset_id;
+        INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src WHERE id = new.asset_id;
     END;
     CREATE TRIGGER asset_fts_text_new AFTER INSERT ON asset_edit WHEN new.description IS NOT NULL BEGIN
         DELETE FROM asset_fts WHERE rowid = new.asset_id;
-        INSERT INTO asset_fts (rowid, path, camera, lens, text)
-            SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), new.description
-            FROM asset WHERE id = new.asset_id;
+        INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src WHERE id = new.asset_id;
     END;
     CREATE TRIGGER asset_fts_text_gone AFTER DELETE ON asset_edit WHEN old.description IS NOT NULL BEGIN
         DELETE FROM asset_fts WHERE rowid = old.asset_id;
-        INSERT INTO asset_fts (rowid, path, camera, lens, text)
-            SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, ''), COALESCE(description, '')
-            FROM asset WHERE id = old.asset_id;
+        INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src WHERE id = old.asset_id;
     END;
     INSERT INTO job (kind, asset_id)
         SELECT 'meta', id FROM asset WHERE kind <> 'video'

@@ -69,6 +69,7 @@ assets = [
     ["../../target/deb-stage/photos-ui/*", "usr/share/rynas/plugins/photos/ui/", "644"],
     ["../../packaging/photos/rynas-photos.sysusers", "usr/lib/sysusers.d/rynas-photos.conf", "644"],
     ["../../target/deb-stage/copyright", "usr/share/doc/rynas-photos/copyright", "644"],
+    ["../../target/deb-stage/places.bin", "usr/share/rynas-photos/places.bin", "644"],
 ]
 systemd-units = [
     # enabled socket; started by the postinst (the socket only: the service starts on the

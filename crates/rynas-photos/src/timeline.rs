@@ -343,6 +343,7 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
         .map_err(|e| e.to_string())?;
     let Some((mut info, stack)) = found else { return Ok(None) };
     crate::edits::fill(c, user, id, stack, &mut info)?;
+    info.place = crate::geo::name_of(c, id)?;
     if let Some(s) = stack {
         let mut st = c
             .prepare_cached("SELECT id, rel_path, kind, mime FROM asset WHERE stack_id = ?1 AND id != ?2 ORDER BY id = ?1 DESC, rel_path")

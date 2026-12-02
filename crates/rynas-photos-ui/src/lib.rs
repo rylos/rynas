@@ -9,6 +9,7 @@ pub mod folders;
 pub mod i18n;
 pub mod layout;
 pub mod placeholder;
+pub mod places;
 pub mod search;
 pub mod select;
 mod timeline;
@@ -80,6 +81,8 @@ impl Section {
 
     /// The section of a page address (`/photos/<slug>/…`).
     pub fn of_path(path: &str) -> Section {
+        // an address may carry a query (`/photos/search?q=…`)
+        let path = path.split(['?', '#']).next().unwrap_or(path);
         let rest = path.strip_prefix("/photos").unwrap_or("").trim_start_matches('/');
         let first = rest.split('/').next().unwrap_or("");
         Section::ALL.into_iter().find(|s| !s.slug().is_empty() && s.slug() == first).unwrap_or(Section::Timeline)
@@ -227,6 +230,7 @@ fn Root() -> impl IntoView {
                     }
                     Section::Folders => view! { <folders::FolderView square=square sel=sel months=months nav=nav /> }.into_any(),
                     Section::Albums => view! { <albums::AlbumsView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
+                    Section::Places => view! { <places::PlacesView nav=nav /> }.into_any(),
                     Section::Search => view! { <search::SearchView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
                     _ => view! { <p class="ph-note">{t("soon")}</p> }.into_any(),
                 }}
@@ -247,6 +251,8 @@ mod tests {
         assert_eq!(Section::of_path("/photos/asset/139"), Section::Timeline);
         assert_eq!(Section::of_path("/photos/folders/Foto/a"), Section::Folders);
         assert_eq!(Section::of_path("/photos/trash"), Section::Trash);
+        assert_eq!(Section::of_path("/photos/search?q=place%3A%22Rome%22"), Section::Search);
+        assert_eq!(Section::of_path("/photos/albums/3"), Section::Albums);
         assert_eq!(Section::Folders.href(), "/photos/folders");
         assert_eq!(Section::Timeline.href(), "/photos");
     }

@@ -150,6 +150,9 @@ pub fn edit(c: &Connection, user: &str, req: &AssetEdit) -> Result<Result<EditRe
                 }
                 // the trigger copies the edited date and place into the asset
                 tx.execute("UPDATE asset SET taken_src = taken_src WHERE id = ?1", params![m]).map_err(e)?;
+                if req.place.is_some() {
+                    crate::geo::set_place(&tx, *m)?;
+                }
             }
         }
         // rows left with nothing in them

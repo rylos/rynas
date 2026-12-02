@@ -793,9 +793,13 @@ fn info_view(i: AssetInfo) -> impl IntoView {
         (Some(w), Some(h)) => format!("{w} × {h} ({:.1} MP)", f64::from(w) * f64::from(h) / 1e6),
         _ => String::new(),
     };
-    let place = match (i.lat, i.lon) {
+    let coords = match (i.lat, i.lon) {
         (Some(a), Some(b)) => format!("{a:.5}, {b:.5}"),
         _ => String::new(),
+    };
+    let place = match &i.place {
+        Some(p) => format!("{} ({coords})", crate::places::label(p)),
+        None => coords,
     };
     let file = format!("{} / {}", i.library, i.path);
     let stack = i.stack.iter().map(|s| s.path.rsplit('/').next().unwrap_or(&s.path).to_string()).collect::<Vec<_>>().join(", ");

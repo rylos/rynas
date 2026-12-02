@@ -446,3 +446,10 @@ video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; objec
 .ph-edit-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .ph-edit-form { display: flex; flex-wrap: wrap; gap: 6px; }
 .ph-edit-form .ph-input { flex: 1 1 140px; width: auto; }
+
+/* places (M3) */
+.ph-places { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.ph-place-group { margin-bottom: 8px; }
+.ph-place-country { margin: 4px 0 10px; font-size: 1rem; font-weight: 600; }
+.ph-places .ph-cards { overflow: visible; }
+.ph-credit { flex: none; padding: 8px 0; }
