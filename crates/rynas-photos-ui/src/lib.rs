@@ -150,6 +150,7 @@ fn Root() -> impl IntoView {
     // the selection belongs to one grid: another section or space starts without one
     let sel = select::Selection::new();
     let months: StoredValue<Option<select::Months>> = StoredValue::new(None);
+    let nav = Callback::new(move |href: String| go(&href, section));
     Effect::new(move || {
         section.track();
         space.track();
@@ -194,8 +195,8 @@ fn Root() -> impl IntoView {
             <div class="ph-main">
                 <header class="ph-top" class:selecting=move || sel.active()>
                     {move || match section.get() {
-                        Section::Folders => Some(view! { <select::ActionBar sel=sel months=months view=rynas_api_types::photos::View::Timeline folder=true /> }),
-                        s => s.view().map(|v| view! { <select::ActionBar sel=sel months=months view=v /> }),
+                        Section::Folders => Some(view! { <select::ActionBar sel=sel months=months view=rynas_api_types::photos::View::Timeline folder=true nav=nav /> }),
+                        s => s.view().map(|v| view! { <select::ActionBar sel=sel months=months view=v nav=nav /> }),
                     }}
                     // the folders show every library as a folder of its own: no spaces there
                     <div class="ph-spaces" role="group" class:ph-hidden=move || section.get() == Section::Folders>

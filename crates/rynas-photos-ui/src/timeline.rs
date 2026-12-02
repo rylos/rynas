@@ -624,6 +624,22 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                             open.run(id);
                         }
                     }
+                    // the right click's menu (`select::Menu`); with Shift the browser's own. The
+                    // menu key and Shift+F10 come here too, at the tile instead of a pointer
+                    on:contextmenu=move |ev: leptos::ev::MouseEvent| {
+                        if ev.shift_key() {
+                            return;
+                        }
+                        ev.prevent_default();
+                        let (mut x, mut y) = (f64::from(ev.client_x()), f64::from(ev.client_y()));
+                        if x == 0.0 && y == 0.0
+                            && let Some(e) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|e| e.closest("a.ph-tile").ok().flatten())
+                        {
+                            let r = e.get_bounding_client_rect();
+                            (x, y) = (r.left() + r.width() / 2.0, r.top() + r.height() / 2.0);
+                        }
+                        sel.open_menu(crate::select::Menu { x, y, id, open }, favorite());
+                    }
                     // Space selects from the keyboard, as the check does with the pointer
                     on:keydown=move |ev: leptos::ev::KeyboardEvent| {
                         if ev.key() == " " && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key()) {

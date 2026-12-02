@@ -28,6 +28,6 @@ features = [
   "Window", "Document", "Element", "DomTokenList", "HtmlElement", "Location", "History", "Storage",
   "Request", "RequestInit", "RequestCredentials", "Response", "Headers", "AbortController", "AbortSignal",
   "Event", "CustomEvent", "CustomEventInit", "EventTarget", "KeyboardEvent", "MouseEvent", "PopStateEvent",
-  "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "WheelEvent", "PointerEvent", "AddEventListenerOptions",
+  "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "WheelEvent", "PointerEvent", "AddEventListenerOptions", "NodeList", "Node",
   "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit",
 ]

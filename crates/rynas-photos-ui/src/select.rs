@@ -5,6 +5,9 @@
 //!   Shift+click takes the range from the last one clicked;
 //! - the bar over the top bar: how many, favorite, download, archive (or back from the
 //!   archive), delete; `Esc` empties the selection, `Shift+A` archives, `Delete` deletes;
+//! - a right click on a photo opens a menu with the same actions (and Open, a new tab, Select,
+//!   Show in folder): on a photo outside the selection it acts on that one alone and the
+//!   selection comes back after; `Shift` gives the browser's menu;
 //! - the grid changes in place: favorites change their mark, what leaves the view leaves the
 //!   loaded months (no reload, the scroll position stays);
 //! - deleting goes through the file manager as the user (`POST assets/files` names the files,
@@ -15,7 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use rynas_api_types::photos::{AssetFiles, IdList, MAX_IDS, MarkRequest, MarkResult, Month, View, flag};
+use rynas_api_types::photos::{AssetFiles, AssetInfo, IdList, LibraryList, MAX_IDS, MarkRequest, MarkResult, Month, View, flag};
 
 use crate::api;
 use crate::i18n::{t, tn};
@@ -27,11 +30,75 @@ pub struct Selection {
     pub ids: RwSignal<BTreeMap<i64, bool>>,
     /// The last photo clicked: Shift+click selects from it.
     pub anchor: StoredValue<Option<i64>>,
+    /// The menu of a right click, while open.
+    pub menu: RwSignal<Option<Menu>>,
+    /// The selection before a right click on a photo outside it: back when the menu closes.
+    restore: StoredValue<Option<BTreeMap<i64, bool>>>,
+}
+
+/// A right click on a photo of a grid.
+#[derive(Clone, Copy)]
+pub struct Menu {
+    /// Where, in the window.
+    pub x: f64,
+    pub y: f64,
+    /// The photo clicked.
+    pub id: i64,
+    /// Opens a photo in the grid's viewer.
+    pub open: Callback<i64>,
 }
 
 impl Selection {
     pub fn new() -> Self {
-        Selection { ids: RwSignal::new(BTreeMap::new()), anchor: StoredValue::new(None) }
+        Selection { ids: RwSignal::new(BTreeMap::new()), anchor: StoredValue::new(None), menu: RwSignal::new(None), restore: StoredValue::new(None) }
+    }
+
+    /// Opens the menu of a right click. On a photo outside the selection the menu acts on that
+    /// photo alone (it is shown selected), and the selection comes back when the menu closes;
+    /// on a selected photo it acts on the whole selection.
+    pub fn open_menu(&self, m: Menu, favorite: bool) {
+        self.close_menu();
+        if !self.ids.with_untracked(|s| s.contains_key(&m.id)) {
+            self.restore.set_value(Some(self.ids.get_untracked()));
+            self.ids.set(BTreeMap::from([(m.id, favorite)]));
+        }
+        self.menu.set(Some(m));
+    }
+
+    /// Closes the menu: the selection from before it again, when it changed it.
+    pub fn close_menu(&self) {
+        if self.menu.get_untracked().is_some() {
+            self.menu.set(None);
+        }
+        if let Some(before) = self.restore.get_value() {
+            self.restore.set_value(None);
+            self.ids.set(before);
+        }
+    }
+
+    /// The menu's photo stays selected when the menu closes.
+    pub fn keep_menu_photo(&self) {
+        if let (Some(m), Some(mut before)) = (self.menu.get_untracked(), self.restore.get_value()) {
+            let f = self.ids.with_untracked(|s| s.get(&m.id).copied().unwrap_or(false));
+            before.insert(m.id, f);
+            self.restore.set_value(Some(before));
+            self.anchor.set_value(Some(m.id));
+        }
+    }
+
+    /// The menu acts on a photo outside the selection (shown selected only meanwhile).
+    pub fn menu_alone(&self) -> bool {
+        self.restore.with_value(Option::is_some)
+    }
+
+    /// Leaves `ids` out (gone from the view, or acted on).
+    pub fn drop_ids(&self, ids: &HashSet<i64>) {
+        self.ids.update(|s| s.retain(|k, _| !ids.contains(k)));
+        self.restore.update_value(|r| {
+            if let Some(r) = r {
+                r.retain(|k, _| !ids.contains(k));
+            }
+        });
     }
 
     pub fn active(&self) -> bool {
@@ -67,6 +134,10 @@ impl Selection {
     /// Empties it. Reads untracked: an effect that clears it (another section) must not
     /// wake on every selection and undo it.
     pub fn clear(&self) {
+        self.restore.set_value(None);
+        if self.menu.get_untracked().is_some() {
+            self.menu.set(None);
+        }
         if self.ids.with_untracked(|s| !s.is_empty()) {
             self.ids.set(BTreeMap::new());
         }
@@ -173,6 +244,25 @@ pub fn all_recycled(paths: &[String], with_bin: &HashSet<String>) -> bool {
     paths.iter().all(|p| p.trim_start_matches('/').split('/').next().is_some_and(|s| with_bin.contains(s)))
 }
 
+/// Moves the focus through the open menu's items: `0` to the first, `1` down, `-1` up (round).
+fn menu_focus(step: i32) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Ok(list) = doc.query_selector_all(".ph-menu .ph-menu-item:not([disabled])") else { return };
+    let n = list.length() as i32;
+    if n == 0 {
+        return;
+    }
+    let now = doc.active_element();
+    let at = (0..n).find(|i| list.item(*i as u32).zip(now.as_ref()).is_some_and(|(a, b)| a.is_same_node(Some(b))));
+    let next = match (step, at) {
+        (0, _) | (_, None) => 0,
+        (s, Some(i)) => (i + s).rem_euclid(n),
+    };
+    if let Some(el) = list.item(next as u32).and_then(|e| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(e).ok()) {
+        let _ = el.focus();
+    }
+}
+
 /// The bar shown over the top bar while photos are selected.
 #[component]
 pub fn ActionBar(
@@ -182,6 +272,8 @@ pub fn ActionBar(
     /// A folder: every photo stays shown whatever its marks.
     #[prop(optional)]
     folder: bool,
+    /// Goes to an address inside Photos (the menu's "Show in folder").
+    nav: Callback<String>,
 ) -> impl IntoView {
     let state = RwSignal::new(State::Idle);
     let count = move || sel.ids.with(|s| s.len());
@@ -212,9 +304,16 @@ pub fn ActionBar(
                 Ok(_) => {
                     let set: HashSet<i64> = ids.iter().copied().collect();
                     favorite_changed(&months, view, &set, on);
-                    sel.ids.update(|s| s.values_mut().for_each(|f| *f = on));
+                    // only these: a right click's menu may have given the selection back meanwhile
+                    sel.ids.update(|s| {
+                        for id in &ids {
+                            if let Some(f) = s.get_mut(id) {
+                                *f = on;
+                            }
+                        }
+                    });
                     if view == View::Favorites && !on {
-                        sel.clear();
+                        sel.drop_ids(&set);
                     }
                     state.set(State::Idle);
                 }
@@ -235,11 +334,11 @@ pub fn ActionBar(
                 Ok(_) => {
                     // archived photos leave the timeline, unarchived ones the archive; the
                     // favorites show both
+                    let set: HashSet<i64> = ids.iter().copied().collect();
                     if view != View::Favorites && !folder {
-                        let set: HashSet<i64> = ids.iter().copied().collect();
                         change_months(&months, |m| without(m, &set));
                     }
-                    sel.clear();
+                    sel.drop_ids(&set);
                     note(if on { "act.archived" } else { "act.unarchived" });
                 }
                 Err(_) => note("act.failed"),
@@ -289,7 +388,7 @@ pub fn ActionBar(
                 Ok(_) => {
                     let set: HashSet<i64> = ids.iter().copied().collect();
                     change_months(&months, |m| without(m, &set));
-                    sel.clear();
+                    sel.drop_ids(&set);
                     note("act.deleted");
                 }
                 Err(_) => note("act.failed"),
@@ -300,6 +399,20 @@ pub fn ActionBar(
     // keys while something is selected and no photo is open over the grid
     let (a2, d2) = (archive, ask_delete);
     let listener = window_event_listener(leptos::ev::keydown, move |ev| {
+        // the menu of a right click: Esc closes it, the arrows go through its items
+        if sel.menu.get_untracked().is_some() {
+            match ev.key().as_str() {
+                "Escape" => sel.close_menu(),
+                "ArrowDown" => menu_focus(1),
+                "ArrowUp" => menu_focus(-1),
+                "Tab" => sel.close_menu(),
+                _ => return,
+            }
+            if ev.key() != "Tab" {
+                ev.prevent_default();
+            }
+            return;
+        }
         if !sel.active() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() || crate::timeline::asset_of_path(&crate::pathname()).is_some() {
             return;
         }
@@ -345,6 +458,26 @@ pub fn ActionBar(
         }
     });
     let busy = move || state.with(|s| *s == State::Busy);
+    // the menu's "Show in folder": the folder of the photo's file, in the folder view
+    let show_folder = move |id: i64| {
+        leptos::task::spawn_local(async move {
+            let info = api::get::<AssetInfo>(&format!("/asset/{id}")).await;
+            let libs = api::get::<LibraryList>("/libraries").await;
+            match (info, libs) {
+                (Ok(i), Ok(l)) => match l.libraries.iter().find(|x| x.kind == i.library_kind && x.name == i.library) {
+                    Some(lib) => nav.run(crate::folders::href(Some(lib.id), i.path.rsplit_once('/').map(|(d, _)| d).unwrap_or(""))),
+                    None => note("act.failed"),
+                },
+                _ => note("act.failed"),
+            }
+        });
+    };
+    // the menu takes the keyboard: its first item gets the focus
+    Effect::new(move || {
+        if sel.menu.with(Option::is_some) {
+            set_timeout(|| menu_focus(0), std::time::Duration::ZERO);
+        }
+    });
     view! {
         <Show when=move || sel.active()>
             <div class="ph-selbar" role="toolbar" aria-label=move || t("act.selection")>
@@ -397,6 +530,77 @@ pub fn ActionBar(
             State::Note(text) => view! { <div class="ph-toast" role="status" on:click=move |_| state.set(State::Idle)>{text}</div> }.into_any(),
             _ => ().into_any(),
         }}
+        {move || sel.menu.get().map(|m| {
+            let n = count();
+            let alone = sel.menu_alone();
+            let one = n == 1;
+            // kept inside the window
+            let (vw, vh) = web_sys::window()
+                .map(|w| (w.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1e4), w.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(1e4)))
+                .unwrap_or((1e4, 1e4));
+            let rows = 8.0 + if one && !folder { 1.0 } else { 0.0 } + if one { 0.0 } else { 1.0 };
+            let left = m.x.min(vw - 248.0).max(4.0);
+            let top = m.y.min(vh - rows * 38.0 - 16.0).max(4.0);
+            let (fav, dl, arch, del) = (favorite, download, archive, ask_delete);
+            view! {
+                <div
+                    class="ph-menu-back"
+                    on:click=move |_| sel.close_menu()
+                    on:wheel=move |_| sel.close_menu()
+                    on:contextmenu=move |ev: leptos::ev::MouseEvent| {
+                        ev.prevent_default();
+                        sel.close_menu();
+                    }
+                ></div>
+                <div class="ph-menu" role="menu" style:left=format!("{left}px") style:top=format!("{top}px")>
+                    {(!one).then(|| view! { <p class="ph-menu-head">{tn("act.selected", n)}</p> })}
+                    <button type="button" role="menuitem" class="ph-menu-item" on:click=move |_| {
+                        sel.close_menu();
+                        m.open.run(m.id);
+                    }>{t("menu.open")}</button>
+                    <button type="button" role="menuitem" class="ph-menu-item" on:click=move |_| {
+                        sel.close_menu();
+                        if let Some(w) = web_sys::window() {
+                            let _ = w.open_with_url_and_target(&format!("/photos/asset/{}", m.id), "_blank");
+                        }
+                    }>{t("menu.new_tab")}</button>
+                    <button type="button" role="menuitem" class="ph-menu-item" on:click=move |_| {
+                        if alone {
+                            sel.keep_menu_photo();
+                        } else {
+                            sel.ids.update(|s| {
+                                s.remove(&m.id);
+                            });
+                        }
+                        sel.close_menu();
+                    }>{t(if alone { "menu.select" } else { "menu.deselect" })}</button>
+                    <hr class="ph-menu-sep" />
+                    <button type="button" role="menuitem" class="ph-menu-item" disabled=busy on:click=move |_| {
+                        fav();
+                        sel.close_menu();
+                    }>{move || t(if all_fav() { "act.unfavorite" } else { "act.favorite" })}</button>
+                    <button type="button" role="menuitem" class="ph-menu-item" on:click=move |_| {
+                        dl();
+                        sel.close_menu();
+                    }>{t("act.download")}</button>
+                    <button type="button" role="menuitem" class="ph-menu-item" disabled=busy on:click=move |_| {
+                        arch();
+                        sel.close_menu();
+                    }>{t(if view == View::Archive && !folder { "act.unarchive" } else { "act.archive" })}</button>
+                    {(one && !folder).then(|| view! {
+                        <button type="button" role="menuitem" class="ph-menu-item" on:click=move |_| {
+                            sel.close_menu();
+                            show_folder(m.id);
+                        }>{t("menu.folder")}</button>
+                    })}
+                    <hr class="ph-menu-sep" />
+                    <button type="button" role="menuitem" class="ph-menu-item ph-danger" disabled=busy on:click=move |_| {
+                        del();
+                        sel.close_menu();
+                    }>{t("act.delete")}</button>
+                </div>
+            }
+        })}
     }
 }
 

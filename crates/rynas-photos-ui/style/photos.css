@@ -390,3 +390,13 @@ video.ph-media { width: 100%; height: 100%; }
 .ph-stage { position: relative; }
 video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: transparent; pointer-events: none; }
 .ph-live-btn { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; width: auto; padding: 0 12px; border-radius: 999px; }
+
+/* the menu of a right click on a photo: over everything, a transparent shade closes it */
+.ph-menu-back { position: fixed; inset: 0; z-index: 60; }
+.ph-menu { position: fixed; z-index: 61; min-width: 220px; max-width: calc(100vw - 8px); padding: 6px; border-radius: 10px; background: var(--surface-menu, var(--bg, #1e2126)); color: var(--text, #f2f2f2); border: 1px solid var(--border, rgba(127, 127, 127, 0.3)); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); display: flex; flex-direction: column; }
+.ph-menu-head { margin: 4px 10px 6px; font-size: 0.85rem; opacity: 0.7; }
+.ph-menu-item { font: inherit; text-align: left; padding: 8px 12px; border: none; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ph-menu-item:hover, .ph-menu-item:focus-visible { background: var(--surface-hover, rgba(127, 127, 127, 0.16)); outline: none; }
+.ph-menu-item:disabled { opacity: 0.45; cursor: default; }
+.ph-menu-item.ph-danger { color: var(--danger, #ff6b6b); }
+.ph-menu-sep { border: none; border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25)); margin: 4px 6px; }
