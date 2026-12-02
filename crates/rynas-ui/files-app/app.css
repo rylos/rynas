@@ -296,23 +296,23 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 }
 
 /* eza colours: names, permissions, sizes, dates */
-.ez-dir { color: var(--t-blue); font-weight: 700; }
+.ez-dir { color: var(--t-blue); font-weight: 600; }
 /* system folders in grey (Settings → Look); a colour given by hand, ic-*, wins */
 .grey-system .ez-sys { color: var(--sys); font-weight: 400; }
 .ez-link { color: var(--t-cyan); }
-.ez-exec { color: var(--t-green); font-weight: 700; }
+.ez-exec { color: var(--t-green); font-weight: 600; }
 .ez-special { color: var(--t-yellow); }
 .ez-image { color: var(--t-purple); }
-.ez-video { color: var(--t-purple); font-weight: 700; }
+.ez-video { color: var(--t-purple); font-weight: 600; }
 .ez-music { color: var(--t-cyan); }
-.ez-lossless { color: var(--t-cyan); font-weight: 700; }
-.ez-crypto { color: var(--t-green); font-weight: 700; }
+.ez-lossless { color: var(--t-cyan); font-weight: 600; }
+.ez-crypto { color: var(--t-green); font-weight: 600; }
 .ez-document { color: var(--t-green); }
 .ez-compressed { color: var(--t-red); }
 .ez-temp { color: var(--faint); }
 .ez-compiled { color: var(--t-yellow); }
-.ez-build { color: var(--t-yellow); font-weight: 700; text-decoration: underline; }
-.ez-source { color: var(--t-yellow); font-weight: 700; }
+.ez-build { color: var(--t-yellow); font-weight: 600; text-decoration: underline; }
+.ez-source { color: var(--t-yellow); font-weight: 600; }
 .no-colors [class^="ez-"], .no-colors [class*=" ez-"] { color: inherit !important; font-weight: inherit !important; text-decoration: none !important; }
 .no-colors .gi { color: var(--muted) !important; }
 .no-colors .row .gi.ez-dir, .no-colors .gi.dir { color: var(--accent) !important; }
