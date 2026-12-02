@@ -6078,6 +6078,8 @@ dict! { BLOB, LENS;
     "news.open" => "Open";
     "news.kind.new" => "New";
     "news.kind.fix" => "Fixed";
+    "news.0951.photos.title" => "More photos and videos in Photos";
+    "news.0951.photos.text" => "Pictures saved under another extension (such as HEIC photos exported as .jpg), damaged JPEGs and some phone videos now get their thumbnails.";
     "news.0950.whatsnew.text" => "After an update, this window shows what changed since your last visit. You can open it again from the user menu.";
     "news.0949.photos.title" => "Photos from Plugins";
     "news.0949.photos.text" => "Install the Photos plugin with one click in Apps and plugins › Plugins.";

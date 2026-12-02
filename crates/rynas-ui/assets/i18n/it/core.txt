@@ -4631,6 +4631,8 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.0951.photos.title	Più foto e video in Foto
+news.0951.photos.text	Le immagini salvate con un'altra estensione (come le foto HEIC esportate in .jpg), i JPEG danneggiati e alcuni video del telefono ora hanno la loro anteprima.
 news.0950.whatsnew.text	Dopo un aggiornamento questa finestra mostra cosa è cambiato dall'ultima visita. Puoi riaprirla dal menu utente.
 news.0949.photos.title	Foto dai Plugin
 news.0949.photos.text	Installa il plugin Foto con un clic in App e plugin › Plugin.

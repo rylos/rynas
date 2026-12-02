@@ -5366,6 +5366,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.0951.photos.title	照片中显示更多照片和视频
+news.0951.photos.text	以其他扩展名保存的图片（例如导出为 .jpg 的 HEIC 照片）、损坏的 JPEG 以及部分手机视频现在都能生成缩略图。
 news.0950.whatsnew.text	更新后，此窗口会显示自您上次访问以来的变化。可随时从用户菜单再次打开。
 news.0949.photos.title	从插件安装照片
 news.0949.photos.text	在“应用和插件 › 插件”中一键安装照片插件。

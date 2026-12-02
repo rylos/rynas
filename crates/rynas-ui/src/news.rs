@@ -30,7 +30,6 @@ const OLD_PHOTOS_TIP_KEY: &str = "rynas.tip.photos";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     New,
-    #[allow(dead_code, reason = "for the releases whose news include a fix")]
     Fix,
 }
 
@@ -43,6 +42,8 @@ pub struct Item {
     pub text: &'static str,
     /// The page it is about.
     pub href: Option<&'static str>,
+    /// Only where this section is present (a plugin's, [`rynas_api_types::sections`]).
+    pub section: Option<&'static str>,
 }
 
 pub struct Release {
@@ -53,14 +54,18 @@ pub struct Release {
 /// Newest first. A release with nothing worth telling has no entry.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.9.51",
+        items: &[Item { kind: Kind::Fix, admin: false, title: "news.0951.photos.title", text: "news.0951.photos.text", href: Some("/photos"), section: Some(rynas_api_types::sections::PHOTOS) }],
+    },
+    Release {
         version: "0.9.50",
-        items: &[Item { kind: Kind::New, admin: false, title: "news.title", text: "news.0950.whatsnew.text", href: None }],
+        items: &[Item { kind: Kind::New, admin: false, title: "news.title", text: "news.0950.whatsnew.text", href: None, section: None }],
     },
     Release {
         version: "0.9.49",
         items: &[
-            Item { kind: Kind::New, admin: true, title: "news.0949.photos.title", text: "news.0949.photos.text", href: Some("/plugins") },
-            Item { kind: Kind::New, admin: false, title: "news.0949.menu.title", text: "news.0949.menu.text", href: Some("/files") },
+            Item { kind: Kind::New, admin: true, title: "news.0949.photos.title", text: "news.0949.photos.text", href: Some("/plugins"), section: None },
+            Item { kind: Kind::New, admin: false, title: "news.0949.menu.title", text: "news.0949.menu.text", href: Some("/files"), section: None },
         ],
     },
 ];
@@ -122,12 +127,12 @@ pub fn open_history() {
     use_news().open.set(Some(Show::History));
 }
 
-fn visible(item: &Item, admin: bool) -> bool {
-    admin || !item.admin
+fn visible(item: &Item, admin: bool, has: &dyn Fn(&str) -> bool) -> bool {
+    (admin || !item.admin) && item.section.is_none_or(has)
 }
 
 /// The releases a window shows, each with the items for this user; none without items.
-fn releases(show: Show, admin: bool) -> Vec<(&'static str, Vec<&'static Item>)> {
+fn releases(show: Show, admin: bool, has: &dyn Fn(&str) -> bool) -> Vec<(&'static str, Vec<&'static Item>)> {
     let cur = version_parts(VERSION);
     RELEASES
         .iter()
@@ -139,7 +144,7 @@ fn releases(show: Show, admin: bool) -> Vec<(&'static str, Vec<&'static Item>)> 
                 Show::Since(Some(s)) => v > Some(s) && v <= cur,
             }
         })
-        .map(|r| (r.version, r.items.iter().filter(|i| visible(i, admin)).collect::<Vec<_>>()))
+        .map(|r| (r.version, r.items.iter().filter(|i| visible(i, admin, has)).collect::<Vec<_>>()))
         .filter(|(_, items)| !items.is_empty())
         .collect()
 }
@@ -168,28 +173,37 @@ pub fn NewsHost() -> impl IntoView {
     let news = use_news();
     spawn_local(async move {
         let Ok(mut p) = api::get::<NewsPrefs>(URL).await else { return };
-        let mut changed = false;
         if crate::prefs::storage_get(OLD_PHOTOS_TIP_KEY).is_some() && !p.dismissed.iter().any(|d| d == "photos") {
             p.dismissed.push("photos".into());
-            changed = true;
-        }
-        let seen = p.seen.as_deref().and_then(version_parts);
-        let quiet = p.quiet;
-        news.prefs.set(Some(p.clone()));
-        if changed {
             save(news, p);
+        } else {
+            news.prefs.set(Some(p));
         }
+    });
+    // decided once both what the user saw and the sections (the items of a plugin) are known
+    let decided = StoredValue::new(false);
+    Effect::new(move || {
+        let Some(seen) = news.prefs.with(|p| p.as_ref().map(|p| (p.seen.as_deref().and_then(version_parts), p.quiet))) else { return };
+        if crate::sections::has("").is_none() || decided.get_value() {
+            return;
+        }
+        decided.set_value(true);
+        let (seen, quiet) = seen;
         if seen >= version_parts(VERSION) {
             return;
         }
         let show = Show::Since(seen);
-        if !quiet && !releases(show, crate::shell::is_admin()).is_empty() {
+        if !quiet && !releases(show, crate::shell::is_admin(), &has_section).is_empty() {
             news.open.set(Some(show));
         } else {
             mark_seen(news);
         }
     });
     move || news.open.get().map(|show| view! { <NewsDialog show /> })
+}
+
+fn has_section(s: &str) -> bool {
+    crate::sections::has(s).unwrap_or(false)
 }
 
 #[component]
@@ -199,7 +213,7 @@ fn NewsDialog(show: Show) -> impl IntoView {
         news.open.set(None);
         mark_seen(news);
     });
-    let rels = releases(show, crate::shell::is_admin());
+    let rels = releases(show, crate::shell::is_admin(), &has_section);
     let title = Signal::derive(move || t("news.title").to_string());
     let shown = move || news.prefs.with(|p| p.as_ref().is_none_or(|p| !p.quiet));
     let toggle = move |on: bool| {
@@ -343,16 +357,20 @@ mod tests {
     fn window_contents() {
         let cur = version_parts(VERSION).unwrap();
         // a user who never saw news: only the running release (when it has an entry)
-        let only = releases(Show::Since(None), true);
+        let only = releases(Show::Since(None), true, &|_| true);
         assert!(only.iter().all(|(v, _)| version_parts(v) == Some(cur)));
         // after 0.9.48: everything since, newest first
-        let since = releases(Show::Since(Some((0, 9, 48))), true);
+        let since = releases(Show::Since(Some((0, 9, 48))), true, &|_| true);
         assert!(since.iter().any(|(v, _)| *v == "0.9.49"));
         // seen the running one: nothing
-        assert!(releases(Show::Since(Some(cur)), true).is_empty());
+        assert!(releases(Show::Since(Some(cur)), true, &|_| true).is_empty());
         // administrators' items stay hidden from the others
-        let user = releases(Show::History, false);
+        let user = releases(Show::History, false, &|_| true);
         assert!(user.iter().flat_map(|(_, i)| i).all(|i| !i.admin));
-        assert!(releases(Show::History, true).iter().flat_map(|(_, i)| i).any(|i| i.admin));
+        assert!(releases(Show::History, true, &|_| true).iter().flat_map(|(_, i)| i).any(|i| i.admin));
+        // a plugin's items only where the plugin is
+        let photos = |r: &[(&str, Vec<&Item>)]| r.iter().flat_map(|(_, i)| i).any(|i| i.section == Some(rynas_api_types::sections::PHOTOS));
+        assert!(photos(&releases(Show::History, true, &|_| true)));
+        assert!(!photos(&releases(Show::History, true, &|_| false)));
     }
 }
