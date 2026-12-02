@@ -350,6 +350,59 @@ fn place_default(groups: &mut Vec<Vec<String>>, gi: usize, pos: usize, id: &str)
     }
 }
 
+/// Largest stored news state, in bytes of JSON (`PUT` answers 413 above it).
+pub const NEWS_MAX_BYTES: usize = 8 * 1024;
+/// Most dismissed tips remembered.
+pub const MAX_DISMISSED: usize = 64;
+/// Longest id of a dismissed tip and longest version, in bytes.
+pub const NEWS_ID_MAX: usize = 48;
+
+/// `GET|PUT /api/v1/prefs/news`: what the user already saw of the news of the releases
+/// ("What's new") and of the tips on the dashboard. Nothing stored reads as the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsPrefs {
+    /// The last release whose news the user saw (`X.Y.Z`); `None` before the first time.
+    #[serde(default)]
+    pub seen: Option<String>,
+    /// Ids of the tips the user closed.
+    #[serde(default)]
+    pub dismissed: Vec<String>,
+    /// No "What's new" window after an update (the history stays in the user menu).
+    #[serde(default)]
+    pub quiet: bool,
+}
+
+impl NewsPrefs {
+    /// Nothing to remember: the file can go.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        let id_ok = |s: &str| !s.is_empty() && s.len() <= NEWS_ID_MAX && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if let Some(v) = &self.seen
+            && (!id_ok(v) || version_parts(v).is_none())
+        {
+            return Err(err("seen", "not a version (X.Y.Z)"));
+        }
+        if self.dismissed.len() > MAX_DISMISSED {
+            return Err(err("dismissed", format!("at most {MAX_DISMISSED} tips")));
+        }
+        if let Some(bad) = self.dismissed.iter().find(|d| !id_ok(d)) {
+            return Err(err("dismissed", format!("invalid tip id {bad:?}")));
+        }
+        Ok(())
+    }
+}
+
+/// `X.Y.Z` as numbers (a `-suffix` is ignored), to order releases.
+pub fn version_parts(v: &str) -> Option<(u32, u32, u32)> {
+    let core = v.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|p| p.parse::<u32>().ok());
+    let parts = (it.next()??, it.next()??, it.next()??);
+    it.next().is_none().then_some(parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +595,33 @@ mod tests {
         assert!(l.hidden.is_empty() && l.pins.is_empty() && l.known.is_empty());
         let p = SidebarPrefs { layout: None };
         assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"layout":null}"#);
+    }
+
+    #[test]
+    fn news_versions_and_validation() {
+        assert_eq!(version_parts("0.9.50"), Some((0, 9, 50)));
+        assert_eq!(version_parts("1.2.3-rc1"), Some((1, 2, 3)));
+        assert!(version_parts("0.9.4") < version_parts("0.9.50"));
+        for bad in ["", "1.2", "1.2.3.4", "a.b.c"] {
+            assert_eq!(version_parts(bad), None, "{bad}");
+        }
+        let mut n = NewsPrefs::default();
+        assert!(n.is_default() && n.validate().is_ok());
+        n.seen = Some("0.9.50".into());
+        n.dismissed = vec!["photos".into(), "plugin.x-y_1".into()];
+        assert!(n.validate().is_ok());
+        n.dismissed.push("../etc".into());
+        assert_eq!(n.validate().unwrap_err().field, "dismissed");
+        n.dismissed.pop();
+        n.seen = Some("latest".into());
+        assert_eq!(n.validate().unwrap_err().field, "seen");
+        n.seen = None;
+        n.dismissed = (0..=MAX_DISMISSED).map(|i| format!("t{i}")).collect();
+        assert_eq!(n.validate().unwrap_err().field, "dismissed");
+        // older and newer files read fine
+        let old: NewsPrefs = serde_json::from_str("{}").unwrap();
+        assert!(old.is_default());
+        let newer: NewsPrefs = serde_json::from_str(r#"{"seen":"9.9.9","extra":1}"#).unwrap();
+        assert_eq!(newer.seen.as_deref(), Some("9.9.9"));
     }
 }

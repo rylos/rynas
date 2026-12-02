@@ -198,6 +198,7 @@ fn Shell() -> impl IntoView {
     let ui = use_ui();
     let location = use_location();
     let query = use_query_map();
+    crate::news::provide();
     pages::files::bridge();
     pages::files::warm();
     let main = NodeRef::<leptos::html::Main>::new();
@@ -308,6 +309,7 @@ fn Shell() -> impl IntoView {
         <SessionNotice />
         <crate::toast::Toasts />
         <Palette />
+        <crate::news::NewsHost />
         <crate::sidebar::PinDialog />
         <crate::sidebar::ResetAsk />
         <crate::power::PowerHost />
@@ -476,6 +478,9 @@ fn UserMenu() -> impl IntoView {
                     </a>
                     <button class="menu-item" role="menuitem" on:click=move |_| { open.set(false); ui.palette_open.set(true); }>
                         <Icon icon=icons::COMMAND size=16 />{tr("bar.search")}<kbd>"Ctrl K"</kbd>
+                    </button>
+                    <button class="menu-item" role="menuitem" on:click=move |_| { open.set(false); crate::news::open_history(); }>
+                        <Icon icon=icons::SPARKLES size=16 />{tr("news.title")}
                     </button>
                     <div class="menu-sep"></div>
                     <button class="menu-item" role="menuitem" disabled=demo on:click=move |_| { open.set(false); crate::power::ask(rynas_api_types::power::SystemPowerAction::Restart); }>

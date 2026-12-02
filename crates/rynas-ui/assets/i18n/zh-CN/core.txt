@@ -5360,6 +5360,17 @@ plg.photos.remove_text	“照片”页面将对所有人消失。照片本身不
 plg.tip.new	新功能
 plg.tip.text	安装“照片”插件：每位家庭成员都能直接在 NAS 上按时间线浏览自己的照片。
 plg.tip.go	了解
+news.title	新功能
+news.show_after	更新后显示
+news.empty	暂无新内容。
+news.open	打开
+news.kind.new	新增
+news.kind.fix	修复
+news.0950.whatsnew.text	更新后，此窗口会显示自您上次访问以来的变化。可随时从用户菜单再次打开。
+news.0949.photos.title	从插件安装照片
+news.0949.photos.text	在“应用和插件 › 插件”中一键安装照片插件。
+news.0949.menu.title	更整齐的文件管理器菜单
+news.0949.menu.text	文件管理器的项目菜单遵循统一顺序：打开、剪贴板、传输、整理、工具，然后是删除和属性。
 task.plugins.install	安装插件
 task.plugins.remove	移除插件
 apps.tab.featured	精选

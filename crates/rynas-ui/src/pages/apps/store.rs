@@ -1,6 +1,6 @@
 //! rynas's optional plugins installed from the interface (`/api/v1/plugin-store`): the Photos
-//! card of the Plugins section (what it does, Install, then Open and Remove) and the
-//! dashboard's one-time tip that points to it. Administrators only.
+//! card of the Plugins section (what it does, Install, then Open and Remove; the dashboard's
+//! tip that points to it is in [`crate::news::TIPS`]). Administrators only.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -10,13 +10,10 @@ use crate::api;
 use crate::form::{form_error, spinner};
 use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
-use crate::prefs::{storage_get, storage_set};
 use crate::tasks::TaskRun;
 use crate::ui::{self, Remote, Tone, WidgetHead};
 
 const STORE: &str = "/api/v1/plugin-store";
-/// The dashboard tip was closed (this browser).
-const TIP_KEY: &str = "rynas.tip.photos";
 
 fn photos(s: &PluginStore) -> Option<PluginOffer> {
     s.plugins.iter().find(|p| p.id == "photos").cloned()
@@ -116,32 +113,3 @@ pub fn PhotosCard() -> impl IntoView {
     .into_any()
 }
 
-/// The dashboard's tip: Photos can be installed. Administrators, until closed in this browser.
-#[component]
-pub fn PhotosTip() -> impl IntoView {
-    let closed = RwSignal::new(storage_get(TIP_KEY).is_some());
-    if closed.get_untracked() || !crate::shell::is_admin() {
-        return ().into_any();
-    }
-    let store = Remote::<PluginStore>::new(STORE);
-    let show = move || !closed.get() && store.data.with(|s| s.as_ref().and_then(photos).is_some_and(|o| !o.installed && o.blocked.is_none()));
-    view! {
-        <Show when=show>
-            <section class="card plg-tip" aria-labelledby="plg-tip-title">
-                <span class="plg-tip-icon"><Icon icon=icons::IMAGES size=22 /></span>
-                <div class="plg-tip-text">
-                    <h2 id="plg-tip-title"><span class="chip accent2"><Icon icon=icons::SPARKLES size=12 />{tr("plg.tip.new")}</span>{tr("plg.photos.title")}</h2>
-                    <p class="muted small">{tr("plg.tip.text")}</p>
-                </div>
-                <a class="btn primary sm" href="/plugins">{tr("plg.tip.go")}</a>
-                <button type="button" class="icon-btn sm" aria-label=tr("close") title=tr("close") on:click=move |_| {
-                    storage_set(TIP_KEY, "1");
-                    closed.set(true);
-                }>
-                    <Icon icon=icons::X size=16 />
-                </button>
-            </section>
-        </Show>
-    }
-    .into_any()
-}

@@ -22,7 +22,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use rynas_api_types::error_codes;
-use rynas_api_types::ui_prefs::{SIDEBAR_MAX_BYTES, SidebarLayout, SidebarPrefs};
+use rynas_api_types::ui_prefs::{NEWS_MAX_BYTES, NewsPrefs, SIDEBAR_MAX_BYTES, SidebarLayout, SidebarPrefs};
 use rynas_auth::ipc::{REALM_HEADER, USER_HEADER};
 use sha2::{Digest, Sha256};
 
@@ -36,6 +36,7 @@ pub struct UiPrefs {
 pub type PrefsState = Option<Arc<UiPrefs>>;
 
 const SIDEBAR_FILE: &str = "sidebar.json";
+const NEWS_FILE: &str = "news.json";
 /// Longest user name and realm accepted from rynas-web, in bytes.
 const NAME_MAX: usize = 256;
 const REALM_MAX: usize = 64;
@@ -73,8 +74,43 @@ impl UiPrefs {
     }
 
     fn file(&self, key: &str) -> PathBuf {
+        self.file_of(key, SIDEBAR_FILE)
+    }
+
+    fn file_of(&self, key: &str, name: &str) -> PathBuf {
         // `key` is a hex digest ([`owner_key`])
-        self.dir.join(key).join(SIDEBAR_FILE)
+        self.dir.join(key).join(name)
+    }
+
+    /// What the owner `key` saw of the news; the default without a file (or with an
+    /// unreadable one, logged).
+    pub fn news(&self, key: &str) -> io::Result<NewsPrefs> {
+        let p = self.file_of(key, NEWS_FILE);
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(NewsPrefs::default()),
+            Err(e) => return Err(e),
+        };
+        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            tracing::warn!("ui prefs: {} unreadable, ignored: {e}", p.display());
+            NewsPrefs::default()
+        }))
+    }
+
+    /// Stores `news` for the owner `key` (validated by the caller); the default removes the
+    /// file.
+    pub fn set_news(&self, key: &str, news: &NewsPrefs) -> io::Result<()> {
+        if news.is_default() {
+            return match std::fs::remove_file(self.file_of(key, NEWS_FILE)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let data = serde_json::to_vec(news).map_err(io::Error::other)?;
+        let dir = self.dir.join(key);
+        make_private_dir(&self.dir)?;
+        make_private_dir(&dir)?;
+        crate::tls::write_atomic(&dir.join(NEWS_FILE), &data, 0o600, None)
     }
 
     /// The saved layout of the owner `key`, `None` without one (or with an unreadable one,
@@ -125,13 +161,35 @@ fn make_private_dir(dir: &std::path::Path) -> io::Result<()> {
     }
 }
 
-/// `GET|PUT|DELETE /v1/prefs/sidebar`: every signed-in user, for themselves.
+/// `GET|PUT|DELETE /v1/prefs/sidebar`, `GET|PUT /v1/prefs/news`: every signed-in user, for
+/// themselves.
 pub fn router(st: PrefsState) -> Router {
     Router::new()
-        .route("/v1/prefs/sidebar", get(sidebar_get).put(sidebar_put).delete(sidebar_delete))
         // the cap is the whole JSON body (413 above it)
-        .layer(DefaultBodyLimit::max(SIDEBAR_MAX_BYTES))
+        .route(
+            "/v1/prefs/sidebar",
+            get(sidebar_get).put(sidebar_put).delete(sidebar_delete).layer(DefaultBodyLimit::max(SIDEBAR_MAX_BYTES)),
+        )
+        .route("/v1/prefs/news", get(news_get).put(news_put).layer(DefaultBodyLimit::max(NEWS_MAX_BYTES)))
         .with_state(st)
+}
+
+async fn news_get(State(st): State<PrefsState>, hd: HeaderMap) -> Res<Json<NewsPrefs>> {
+    let (p, key) = (prefs(&st)?, owner(&hd)?);
+    Ok(Json(blocking(move || p.news(&key)).await?))
+}
+
+async fn news_put(
+    State(st): State<PrefsState>,
+    hd: HeaderMap,
+    body: Result<Json<NewsPrefs>, JsonRejection>,
+) -> Res<Json<NewsPrefs>> {
+    let (p, key) = (prefs(&st)?, owner(&hd)?);
+    let Json(news) = body?;
+    news.validate().map_err(|e| Error::invalid(e.field, e.message))?;
+    let stored = news.clone();
+    blocking(move || p.set_news(&key, &news)).await?;
+    Ok(Json(stored))
 }
 
 fn prefs(st: &PrefsState) -> Res<Arc<UiPrefs>> {
@@ -343,5 +401,50 @@ mod tests {
         std::fs::write(d.join("sidebar.json"), b"not json").unwrap();
         let (s, v) = call(&app, "GET", Some(ALICE), None).await;
         assert_eq!((s, v), (StatusCode::OK, serde_json::json!({ "layout": null })));
+    }
+
+    #[tokio::test]
+    async fn news_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path());
+        let req = |method: &str, who: (&str, &str), body: Option<String>| {
+            let b = Request::builder().method(method).uri("/v1/prefs/news").header(REALM_HEADER, who.0).header(USER_HEADER, who.1);
+            match body {
+                Some(s) => b.header("content-type", "application/json").body(Body::from(s)).unwrap(),
+                None => b.body(Body::empty()).unwrap(),
+            }
+        };
+        let send = |r: Request<Body>| {
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(r).await.unwrap();
+                let s = r.status();
+                let bytes = r.into_body().collect().await.unwrap().to_bytes();
+                (s, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null))
+            }
+        };
+        let (s, v) = send(req("GET", ALICE, None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v, serde_json::json!({ "seen": null, "dismissed": [], "quiet": false }));
+
+        let body = r#"{"seen":"0.9.50","dismissed":["photos"],"quiet":true}"#.to_string();
+        let (s, _) = send(req("PUT", ALICE, Some(body))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = send(req("GET", ALICE, None)).await;
+        assert_eq!(v["seen"], "0.9.50");
+        assert_eq!(v["dismissed"][0], "photos");
+        // another user sees their own
+        let (_, v) = send(req("GET", ("pam", "bob"), None)).await;
+        assert_eq!(v["seen"], serde_json::Value::Null);
+        // refused values, then the default removes the file
+        let (s, _) = send(req("PUT", ALICE, Some(r#"{"seen":"x"}"#.into()))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let big = format!(r#"{{"dismissed":["{}"]}}"#, "a".repeat(NEWS_MAX_BYTES));
+        let (s, _) = send(req("PUT", ALICE, Some(big))).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+        let (s, _) = send(req("PUT", ALICE, Some("{}".into()))).await;
+        assert_eq!(s, StatusCode::OK);
+        let f = tmp.path().join("ui-prefs").join(owner_key(ALICE.0, ALICE.1)).join(NEWS_FILE);
+        assert!(!f.exists());
     }
 }

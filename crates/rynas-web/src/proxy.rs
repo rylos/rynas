@@ -527,7 +527,9 @@ fn passed_headers() -> [HeaderName; 9] {
 /// The signed-in user's own preferences of the interface (the sidebar layout): every user,
 /// whatever the role, for themselves (rynasd keys them by the forwarded user).
 pub fn own_routes() -> Router<AppState> {
-    Router::new().route("/prefs/sidebar", get(forward_own).put(forward_own).delete(forward_own))
+    Router::new()
+        .route("/prefs/sidebar", get(forward_own).put(forward_own).delete(forward_own))
+        .route("/prefs/news", get(forward_own).put(forward_own))
 }
 
 /// Wake-on-LAN for every signed-in user: the overview, wake and sleep. rynasd shows a user

@@ -6071,6 +6071,18 @@ dict! { BLOB, LENS;
     "plg.tip.new" => "New";
     "plg.tip.text" => "Install the Photos plugin: every family member gets a timeline of their photos, right on the NAS.";
     "plg.tip.go" => "Discover";
+    // news of the releases (news.rs)
+    "news.title" => "What's new";
+    "news.show_after" => "Show after updates";
+    "news.empty" => "Nothing new to show.";
+    "news.open" => "Open";
+    "news.kind.new" => "New";
+    "news.kind.fix" => "Fixed";
+    "news.0950.whatsnew.text" => "After an update, this window shows what changed since your last visit. You can open it again from the user menu.";
+    "news.0949.photos.title" => "Photos from Plugins";
+    "news.0949.photos.text" => "Install the Photos plugin with one click in Apps and plugins › Plugins.";
+    "news.0949.menu.title" => "Tidier File menu";
+    "news.0949.menu.text" => "The item menu in File follows one order: open, clipboard, transfer, organize, tools, then delete and properties.";
     "task.plugins.install" => "Install a plugin";
     "task.plugins.remove" => "Remove a plugin";
     "apps.tab.featured" =>"Featured";

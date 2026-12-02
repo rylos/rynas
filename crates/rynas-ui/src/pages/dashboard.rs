@@ -123,7 +123,7 @@ pub fn Dashboard() -> impl IntoView {
                     </Show>
                 </div>
             </Show>
-            <crate::pages::apps::store::PhotosTip />
+            <crate::news::Tips />
             <div class="sr-only" aria-live="polite">{move || board.announce.get()}</div>
             <div class="grid dash" class:editing=move || edit.get() class:ready=move || ready.get() node_ref=board.grid>
                 <For each=move || visible.get() key=|w| *w let:w>

@@ -2326,6 +2326,16 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 .plg-tip-text { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
 .plg-tip-text h2 { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin: 0 0 var(--s-1); font-size: 1rem; }
 .plg-tip-text p { margin: 0; }
+.news { display: flex; flex-direction: column; gap: var(--s-4); }
+.news-rel { display: flex; flex-direction: column; gap: var(--s-2); }
+.news-ver { font-size: var(--fs-13); font-weight: 600; margin: 0; color: var(--text-muted); }
+.news-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-2); }
+.news-item { display: flex; align-items: flex-start; gap: var(--s-3); padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-lg); }
+.news-item > .chip { flex: none; }
+.news-item-text { flex: 1; min-width: 0; }
+.news-item-text p { margin: var(--s-1) 0 0; }
+.news-item > .btn { flex: none; }
+.dialog-foot .news-quiet { margin-right: auto; }
 .apps-sec { display: flex; flex-direction: column; gap: var(--s-2); }
 .apps-sec-title { font-size: var(--fs-16); font-weight: 600; margin: 0; }
 .app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: var(--s-3); }

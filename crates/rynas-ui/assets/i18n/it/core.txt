@@ -4625,6 +4625,17 @@ plg.photos.remove_text	La pagina Foto sparisce per tutti. Le foto non vengono to
 plg.tip.new	Novità
 plg.tip.text	Installa il plugin Foto: ogni familiare avrà la linea del tempo delle sue foto, direttamente sul NAS.
 plg.tip.go	Scopri
+news.title	Novità
+news.show_after	Mostra dopo gli aggiornamenti
+news.empty	Nessuna novità da mostrare.
+news.open	Apri
+news.kind.new	Nuovo
+news.kind.fix	Corretto
+news.0950.whatsnew.text	Dopo un aggiornamento questa finestra mostra cosa è cambiato dall'ultima visita. Puoi riaprirla dal menu utente.
+news.0949.photos.title	Foto dai Plugin
+news.0949.photos.text	Installa il plugin Foto con un clic in App e plugin › Plugin.
+news.0949.menu.title	Menu di File più ordinato
+news.0949.menu.text	Il menu degli elementi in File segue un solo ordine: apri, appunti, trasferimento, organizza, strumenti, poi elimina e proprietà.
 task.plugins.install	Installazione di un plugin
 task.plugins.remove	Rimozione di un plugin
 apps.tab.featured	In evidenza
