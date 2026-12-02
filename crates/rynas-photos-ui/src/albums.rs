@@ -1,0 +1,405 @@
+//! Albums (M3, `GET albums`): the user's albums as cards, one album as a timeline
+//! (`/photos/albums/<id>`), a new album (manual, or smart from a search), and the selection's
+//! "Add to album" picker. A manual album's page lets the selection be taken out of it; the
+//! photos themselves never move.
+
+use leptos::prelude::*;
+use rynas_api_types::photos::{Album, AlbumChange, AlbumCreate, AlbumKind, AlbumList, AlbumPatch, IdList, Space, View};
+use wasm_bindgen::JsValue;
+
+use crate::api::{self, Fail};
+use crate::i18n::{t, tn};
+use crate::select::{Months, Selection};
+use crate::timeline::{Timeline, asset_of_path};
+
+/// The album open now (its page), for the selection bar's "Remove from album".
+#[derive(Clone, Copy)]
+pub struct OpenAlbum(pub RwSignal<Option<(i64, AlbumKind)>>);
+
+/// The album of an address (`/photos/albums/<id>`).
+pub fn album_of_path(path: &str) -> Option<i64> {
+    path.strip_prefix("/photos/albums/")?.split('/').next()?.parse().ok()
+}
+
+pub fn href(id: i64) -> String {
+    format!("/photos/albums/{id}")
+}
+
+fn kind_key(k: AlbumKind) -> &'static str {
+    match k {
+        AlbumKind::Manual => "album.manual",
+        AlbumKind::Smart => "album.smart",
+        AlbumKind::Folder => "album.folder",
+    }
+}
+
+/// A link inside Photos that moves without loading the page (a modified click opens a tab).
+fn inner_link(label: String, to: String, nav: Callback<String>, class: &'static str) -> impl IntoView {
+    let h = to.clone();
+    view! {
+        <a class=class href=h on:click=move |ev: leptos::ev::MouseEvent| {
+            if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
+                ev.prevent_default();
+                nav.run(to.clone());
+            }
+        }>{label}</a>
+    }
+}
+
+#[component]
+pub fn AlbumsView(space: RwSignal<Space>, square: RwSignal<bool>, sel: Selection, months: StoredValue<Option<Months>>, nav: Callback<String>) -> impl IntoView {
+    let current = RwSignal::new(album_of_path(&crate::pathname()));
+    let listener = window_event_listener(leptos::ev::popstate, move |_| {
+        let p = crate::pathname();
+        if asset_of_path(&p).is_none() && p.starts_with("/photos/albums") {
+            let now = album_of_path(&p);
+            if current.get_untracked() != now {
+                sel.clear();
+                current.set(now);
+            }
+        }
+    });
+    on_cleanup(move || listener.remove());
+    move || match current.get() {
+        Some(id) => view! { <AlbumPage id space square sel months nav /> }.into_any(),
+        None => view! { <AlbumGrid nav /> }.into_any(),
+    }
+}
+
+#[component]
+fn AlbumGrid(nav: Callback<String>) -> impl IntoView {
+    let data = LocalResource::new(|| api::get::<AlbumList>("/albums"));
+    let creating = RwSignal::new(false);
+    view! {
+        <div class="ph-folders">
+            <div class="ph-page-head">
+                <h2 class="ph-page-title">{t("nav.albums")}</h2>
+                <button type="button" class="ph-chip active" on:click=move |_| creating.set(true)>{t("album.new")}</button>
+            </div>
+            {move || match data.get() {
+                None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
+                Some(Err(Fail::Missing)) => view! { <p class="ph-note">{t("missing")}</p> }.into_any(),
+                Some(Err(_)) => view! {
+                    <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
+                }.into_any(),
+                Some(Ok(l)) if l.albums.is_empty() => view! { <p class="ph-note">{t("album.none")}</p> }.into_any(),
+                Some(Ok(l)) => view! { <div class="ph-cards">{l.albums.into_iter().map(|a| card(a, nav)).collect_view()}</div> }.into_any(),
+            }}
+            <Show when=move || creating.get()>
+                <NewAlbum ids=Vec::new() query=String::new() on_close=Callback::new(move |_| creating.set(false)) on_done=Callback::new(move |a: Album| nav.run(href(a.id))) />
+            </Show>
+        </div>
+    }
+}
+
+fn card(a: Album, nav: Callback<String>) -> impl IntoView {
+    let cover = a.cover.filter(|_| !a.cover_v.is_empty()).map(|id| api::thumb(id, &a.cover_v));
+    let to = href(a.id);
+    let h = to.clone();
+    let name = a.name.clone();
+    let items = a.items;
+    let kind = a.kind;
+    view! {
+        <a class="ph-folder" href=h title=a.name on:click=move |ev: leptos::ev::MouseEvent| {
+            if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
+                ev.prevent_default();
+                nav.run(to.clone());
+            }
+        }>
+            <span class="ph-folder-cover">
+                {match cover {
+                    Some(src) => view! { <img src=src alt="" loading="lazy" decoding="async" draggable="false" /> }.into_any(),
+                    None => view! { <span class="ph-folder-icon" aria-hidden="true"></span> }.into_any(),
+                }}
+                {(kind != AlbumKind::Manual).then(|| view! { <span class="ph-badge">{t(kind_key(kind))}</span> })}
+            </span>
+            <span class="ph-folder-name">{name}</span>
+            <span class="ph-folder-count">{items}" "{t("items")}</span>
+        </a>
+    }
+}
+
+/// What the album page asks.
+#[derive(Clone, PartialEq)]
+enum Ask {
+    None,
+    Rename,
+    Query,
+    Delete,
+}
+
+#[component]
+fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selection, months: StoredValue<Option<Months>>, nav: Callback<String>) -> impl IntoView {
+    let data = LocalResource::new(move || {
+        let path = format!("/albums/{id}");
+        async move { api::get::<Album>(&path).await }
+    });
+    let open = use_context::<OpenAlbum>();
+    // the timeline is drawn again (from its top) when the album's contents change
+    let round = RwSignal::new(0u32);
+    Effect::new(move || {
+        if let (Some(o), Some(Ok(a))) = (open, data.get()) {
+            o.0.set(Some((a.id, a.kind)));
+        }
+    });
+    on_cleanup(move || {
+        if let Some(o) = open {
+            o.0.try_set(None);
+        }
+    });
+    let ask = RwSignal::new(Ask::None);
+    let text = RwSignal::new(String::new());
+    let failed = RwSignal::new(false);
+    let save = move |p: AlbumPatch| {
+        leptos::task::spawn_local(async move {
+            match api::patch::<_, Album>(&format!("/albums/{id}"), &p).await {
+                Ok(_) => {
+                    ask.set(Ask::None);
+                    data.refetch();
+                    round.update(|r| *r += 1);
+                }
+                Err(_) => failed.set(true),
+            }
+        });
+    };
+    let remove = move || {
+        leptos::task::spawn_local(async move {
+            match api::delete(&format!("/albums/{id}")).await {
+                Ok(()) => nav.run("/photos/albums".into()),
+                Err(_) => failed.set(true),
+            }
+        });
+    };
+    view! {
+        <div class="ph-folders">
+            {move || match data.get() {
+                None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
+                Some(Err(Fail::Missing)) => view! {
+                    <p class="ph-note">{t("album.gone")}" "{inner_link(t("nav.albums").to_string(), "/photos/albums".into(), nav, "ph-chip")}</p>
+                }.into_any(),
+                Some(Err(_)) => view! {
+                    <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
+                }.into_any(),
+                Some(Ok(a)) => {
+                    let (name, query, kind) = (a.name.clone(), a.query.clone().unwrap_or_default(), a.kind);
+                    let (n1, q1) = (name.clone(), query.clone());
+                    view! {
+                        <nav class="ph-crumbs" aria-label=move || t("nav.albums")>
+                            {inner_link(t("nav.albums").to_string(), "/photos/albums".into(), nav, "ph-crumb")}
+                            <span class="ph-crumb-sep" aria-hidden="true">"›"</span>
+                            <span class="ph-crumb-here" aria-current="page">{name.clone()}</span>
+                        </nav>
+                        <div class="ph-page-head">
+                            <span class="ph-page-meta">
+                                {tn("album.items", a.items as usize)}
+                                {(kind != AlbumKind::Manual).then(|| view! { " · " {t(kind_key(kind))} })}
+                                {(kind == AlbumKind::Smart).then(|| view! { " · " <code class="ph-query">{query.clone()}</code> })}
+                            </span>
+                            <span class="ph-sel-gap"></span>
+                            <button type="button" class="ph-chip" on:click=move |_| { text.set(n1.clone()); failed.set(false); ask.set(Ask::Rename); }>{t("album.rename")}</button>
+                            {(kind == AlbumKind::Smart).then(|| view! {
+                                <button type="button" class="ph-chip" on:click=move |_| { text.set(q1.clone()); failed.set(false); ask.set(Ask::Query); }>{t("album.edit_query")}</button>
+                            })}
+                            <button type="button" class="ph-chip ph-danger" on:click=move |_| { failed.set(false); ask.set(Ask::Delete); }>{t("album.delete")}</button>
+                        </div>
+                    }.into_any()
+                }
+            }}
+            {move || {
+                round.track();
+                view! {
+                    <Timeline space square view=View::Timeline sel months filter=format!("&album={id}") home=href(id) empty="album.empty" />
+                }
+            }}
+            {move || match ask.get() {
+                Ask::None => ().into_any(),
+                Ask::Delete => view! {
+                    <Dialog title=t("album.delete_q").to_string() on_close=Callback::new(move |_| ask.set(Ask::None))>
+                        <p>{t("album.delete_text")}</p>
+                        {move || failed.get().then(|| view! { <p class="ph-error">{t("act.failed")}</p> })}
+                        <div class="ph-dialog-buttons">
+                            <button type="button" class="ph-chip" on:click=move |_| ask.set(Ask::None)>{t("act.cancel")}</button>
+                            <button type="button" class="ph-chip ph-danger" on:click=move |_| remove()>{t("album.delete")}</button>
+                        </div>
+                    </Dialog>
+                }.into_any(),
+                which => {
+                    let rename = which == Ask::Rename;
+                    view! {
+                        <Dialog title=t(if rename { "album.rename" } else { "album.edit_query" }).to_string() on_close=Callback::new(move |_| ask.set(Ask::None))>
+                            <form on:submit=move |ev: leptos::ev::SubmitEvent| {
+                                ev.prevent_default();
+                                let v = text.get_untracked();
+                                save(if rename { AlbumPatch { name: Some(v), ..Default::default() } } else { AlbumPatch { query: Some(v), ..Default::default() } });
+                            }>
+                                <input class="ph-input" type="text" maxlength=if rename { "100" } else { "512" } prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev)) autofocus=true />
+                                {(!rename).then(|| view! { <p class="ph-hint">{t("search.help")}</p> })}
+                                {move || failed.get().then(|| view! { <p class="ph-error">{t(if rename { "act.failed" } else { "search.bad" })}</p> })}
+                                <div class="ph-dialog-buttons">
+                                    <button type="button" class="ph-chip" on:click=move |_| ask.set(Ask::None)>{t("act.cancel")}</button>
+                                    <button type="submit" class="ph-chip active">{t("album.save")}</button>
+                                </div>
+                            </form>
+                        </Dialog>
+                    }.into_any()
+                }
+            }}
+        </div>
+    }
+}
+
+/// A dialog over the page, closed by Esc or a click on the shade.
+#[component]
+pub fn Dialog(title: String, on_close: Callback<()>, children: Children) -> impl IntoView {
+    let listener = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == "Escape" {
+            ev.stop_propagation();
+            on_close.run(());
+        }
+    });
+    on_cleanup(move || listener.remove());
+    let label = title.clone();
+    view! {
+        <div class="ph-dialog-back" on:click=move |ev: leptos::ev::MouseEvent| {
+            let on_shade = ev
+                .target()
+                .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+                .is_some_and(|e| e.class_list().contains("ph-dialog-back"));
+            if on_shade {
+                on_close.run(());
+            }
+        }>
+            <div class="ph-dialog" role="dialog" aria-modal="true" aria-label=label>
+                <p class="ph-dialog-title">{title}</p>
+                {children()}
+            </div>
+        </div>
+    }
+}
+
+/// A new album: manual (with `ids` in it) or, with a `query`, smart.
+#[component]
+pub fn NewAlbum(ids: Vec<i64>, query: String, on_close: Callback<()>, on_done: Callback<Album>) -> impl IntoView {
+    let smart = !query.is_empty();
+    let name = RwSignal::new(if smart { query.clone() } else { String::new() });
+    let failed = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        let req = AlbumCreate {
+            name: name.get_untracked(),
+            kind: if smart { AlbumKind::Smart } else { AlbumKind::Manual },
+            query: smart.then(|| query.clone()),
+            ids: ids.clone(),
+            ..Default::default()
+        };
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            match api::post::<_, Album>("/albums", &req).await {
+                Ok(a) => {
+                    on_close.run(());
+                    on_done.run(a);
+                }
+                Err(_) => {
+                    busy.set(false);
+                    failed.set(true);
+                }
+            }
+        });
+    };
+    view! {
+        <Dialog title=t(if smart { "album.new_smart" } else { "album.new" }).to_string() on_close=on_close>
+            <form on:submit=submit>
+                <label class="ph-label">{t("album.name")}
+                    <input class="ph-input" type="text" maxlength="100" required=true prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) autofocus=true />
+                </label>
+                {smart.then(|| view! { <p class="ph-hint">{t("album.smart_hint")}</p> })}
+                {move || failed.get().then(|| view! { <p class="ph-error">{t("act.failed")}</p> })}
+                <div class="ph-dialog-buttons">
+                    <button type="button" class="ph-chip" on:click=move |_| on_close.run(())>{t("act.cancel")}</button>
+                    <button type="submit" class="ph-chip active" disabled=move || busy.get() || name.with(|n| n.trim().is_empty())>{t("album.create")}</button>
+                </div>
+            </form>
+        </Dialog>
+    }
+}
+
+/// "Add to album": the user's manual albums, or a new one. `on_done` gets the line to show.
+#[component]
+pub fn AddToAlbum(ids: Vec<i64>, on_close: Callback<()>, on_done: Callback<String>) -> impl IntoView {
+    let data = LocalResource::new(|| api::get::<AlbumList>("/albums"));
+    let creating = RwSignal::new(false);
+    let failed = RwSignal::new(false);
+    let ids = StoredValue::new(ids);
+    let add = move |a: Album| {
+        let ids = ids.get_value();
+        leptos::task::spawn_local(async move {
+            match api::post::<_, AlbumChange>(&format!("/albums/{}/add", a.id), &IdList { ids }).await {
+                Ok(ch) => {
+                    on_close.run(());
+                    on_done.run(tn("album.added", ch.changed as usize).replace("{album}", &a.name));
+                }
+                Err(_) => failed.set(true),
+            }
+        });
+    };
+    view! {
+        <Show
+            when=move || creating.get()
+            fallback=move || view! {
+                <Dialog title=t("album.add").to_string() on_close=on_close>
+                    {move || match data.get() {
+                        None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
+                        Some(Err(_)) => view! { <p class="ph-error">{t("error")}</p> }.into_any(),
+                        Some(Ok(l)) => {
+                            let manual: Vec<Album> = l.albums.into_iter().filter(|a| a.kind == AlbumKind::Manual).collect();
+                            if manual.is_empty() {
+                                view! { <p class="ph-hint">{t("album.none")}</p> }.into_any()
+                            } else {
+                                view! {
+                                    <ul class="ph-pick">
+                                        {manual.into_iter().map(|a| {
+                                            let label = format!("{} · {}", a.name, tn("album.items", a.items as usize));
+                                            view! { <li><button type="button" class="ph-pick-item" on:click=move |_| add(a.clone())>{label}</button></li> }
+                                        }).collect_view()}
+                                    </ul>
+                                }.into_any()
+                            }
+                        }
+                    }}
+                    {move || failed.get().then(|| view! { <p class="ph-error">{t("act.failed")}</p> })}
+                    <div class="ph-dialog-buttons">
+                        <button type="button" class="ph-chip" on:click=move |_| on_close.run(())>{t("act.cancel")}</button>
+                        <button type="button" class="ph-chip active" on:click=move |_| creating.set(true)>{t("album.new")}</button>
+                    </div>
+                </Dialog>
+            }
+        >
+            <NewAlbum ids=ids.get_value() query=String::new() on_close=on_close on_done=Callback::new(move |a: Album| on_done.run(tn("album.added", a.items as usize).replace("{album}", &a.name))) />
+        </Show>
+    }
+}
+
+/// Goes to `href` inside Photos as a push of the history (for code outside a section).
+pub fn push(href: &str) {
+    if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+        let _ = h.push_state_with_url(&JsValue::NULL, "", Some(href));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_addresses() {
+        assert_eq!(album_of_path("/photos/albums/12"), Some(12));
+        assert_eq!(album_of_path("/photos/albums/12/x"), Some(12));
+        assert_eq!(album_of_path("/photos/albums"), None);
+        assert_eq!(album_of_path("/photos/albums/x"), None);
+        assert_eq!(href(5), "/photos/albums/5");
+    }
+}

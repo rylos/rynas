@@ -4631,6 +4631,12 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.0952.albums.title	Album in Foto
+news.0952.albums.text	Metti le foto negli album dalla selezione, salva una ricerca come album intelligente che si aggiorna da solo oppure trasforma una cartella in un album.
+news.0952.search.title	Ricerca in Foto
+news.0952.search.text	Trova le foto per nome di cartella e file, fotocamera e obiettivo, con filtri per data, tipo e preferiti.
+news.0952.viewer.title	Visore più pulito
+news.0952.viewer.text	Con una foto aperta, la barra e le frecce spariscono dopo un momento senza muovere il puntatore.
 news.0951.photos.title	Più foto e video in Foto
 news.0951.photos.text	Le immagini salvate con un'altra estensione (come le foto HEIC esportate in .jpg), i JPEG danneggiati e alcuni video del telefono ora hanno la loro anteprima.
 news.0950.whatsnew.text	Dopo un aggiornamento questa finestra mostra cosa è cambiato dall'ultima visita. Puoi riaprirla dal menu utente.

@@ -276,6 +276,8 @@ pub fn ActionBar(
     nav: Callback<String>,
 ) -> impl IntoView {
     let state = RwSignal::new(State::Idle);
+    // the "Add to album" picker, open with these ids (it takes the keys meanwhile)
+    let adding: RwSignal<Option<Vec<i64>>> = RwSignal::new(None);
     let count = move || sel.ids.with(|s| s.len());
     let all_fav = move || sel.ids.with(|s| !s.is_empty() && s.values().all(|f| *f));
     let ids_now = move || sel.ids.with_untracked(|s| s.keys().copied().collect::<Vec<i64>>());
@@ -413,7 +415,7 @@ pub fn ActionBar(
             }
             return;
         }
-        if !sel.active() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() || crate::timeline::asset_of_path(&crate::pathname()).is_some() {
+        if !sel.active() || adding.get_untracked().is_some() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() || crate::timeline::asset_of_path(&crate::pathname()).is_some() {
             return;
         }
         // one action at a time, as the disabled buttons say
@@ -458,6 +460,35 @@ pub fn ActionBar(
         }
     });
     let busy = move || state.with(|s| *s == State::Busy);
+    // "Remove from album" on a manual album's page
+    let open_album = use_context::<crate::albums::OpenAlbum>();
+    let in_album = move || open_album.and_then(|o| o.0.get()).filter(|(_, k)| *k == rynas_api_types::photos::AlbumKind::Manual).map(|(id, _)| id);
+    let add_to_album = move || {
+        let ids = ids_now();
+        if !too_many(&ids) {
+            adding.set(Some(ids));
+        }
+    };
+    let remove_from_album = move || {
+        let ids = ids_now();
+        let Some(album) = in_album() else { return };
+        if too_many(&ids) {
+            return;
+        }
+        let Some(months) = months.get_value() else { return };
+        state.set(State::Busy);
+        leptos::task::spawn_local(async move {
+            match api::post::<_, rynas_api_types::photos::AlbumChange>(&format!("/albums/{album}/remove"), &IdList { ids: ids.clone() }).await {
+                Ok(_) => {
+                    let set: HashSet<i64> = ids.iter().copied().collect();
+                    change_months(&months, |m| without(m, &set));
+                    sel.drop_ids(&set);
+                    note("album.removed");
+                }
+                Err(_) => note("act.failed"),
+            }
+        });
+    };
     // the menu's "Show in folder": the folder of the photo's file, in the folder view
     let show_folder = move |id: i64| {
         leptos::task::spawn_local(async move {
@@ -491,6 +522,14 @@ pub fn ActionBar(
                 <button type="button" class="ph-act" on:click=move |_| download()>
                     <span aria-hidden="true">"⤓"</span><span class="ph-act-label">{t("act.download")}</span>
                 </button>
+                <button type="button" class="ph-act" disabled=busy on:click=move |_| add_to_album()>
+                    <span aria-hidden="true">"＋"</span><span class="ph-act-label">{t("album.add")}</span>
+                </button>
+                <Show when=move || in_album().is_some()>
+                    <button type="button" class="ph-act" disabled=busy on:click=move |_| remove_from_album()>
+                        <span aria-hidden="true">"−"</span><span class="ph-act-label">{t("album.remove")}</span>
+                    </button>
+                </Show>
                 <button type="button" class="ph-act" disabled=busy title="Shift+A" on:click=move |_| archive()>
                     <span aria-hidden="true">"▣"</span>
                     <span class="ph-act-label">{t(if view == View::Archive && !folder { "act.unarchive" } else { "act.archive" })}</span>
@@ -500,6 +539,13 @@ pub fn ActionBar(
                 </button>
             </div>
         </Show>
+        {move || adding.get().map(|ids| view! {
+            <crate::albums::AddToAlbum
+                ids=ids
+                on_close=Callback::new(move |_| adding.set(None))
+                on_done=Callback::new(move |line: String| state.set(State::Note(line)))
+            />
+        })}
         {move || match state.get() {
             State::Confirm { paths, recycle, .. } => {
                 let n = paths.len();

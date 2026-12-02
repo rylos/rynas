@@ -29,5 +29,5 @@ features = [
   "Request", "RequestInit", "RequestCredentials", "Response", "Headers", "AbortController", "AbortSignal",
   "Event", "CustomEvent", "CustomEventInit", "EventTarget", "KeyboardEvent", "MouseEvent", "PopStateEvent",
   "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "WheelEvent", "PointerEvent", "AddEventListenerOptions", "NodeList", "Node",
-  "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit",
+  "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "UrlSearchParams", "SubmitEvent", "HtmlInputElement",
 ]

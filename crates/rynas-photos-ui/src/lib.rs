@@ -3,11 +3,13 @@
 //! `/photos` as a page of its own and handles the session; this bundle lives in the plugin's
 //! package, so the shell's wasm carries none of it.
 
+pub mod albums;
 pub mod api;
 pub mod folders;
 pub mod i18n;
 pub mod layout;
 pub mod placeholder;
+pub mod search;
 pub mod select;
 mod timeline;
 pub mod viewer;
@@ -35,6 +37,7 @@ pub fn mount(host: web_sys::HtmlElement) -> App {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Timeline,
+    Search,
     Folders,
     Albums,
     People,
@@ -45,11 +48,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [Section::Timeline, Section::Folders, Section::Albums, Section::People, Section::Places, Section::Favorites, Section::Archive, Section::Trash];
+    pub const ALL: [Section; 9] = [Section::Timeline, Section::Search, Section::Folders, Section::Albums, Section::People, Section::Places, Section::Favorites, Section::Archive, Section::Trash];
 
     pub fn slug(self) -> &'static str {
         match self {
             Section::Timeline => "",
+            Section::Search => "search",
             Section::Folders => "folders",
             Section::Albums => "albums",
             Section::People => "people",
@@ -63,6 +67,7 @@ impl Section {
     fn key(self) -> &'static str {
         match self {
             Section::Timeline => "nav.timeline",
+            Section::Search => "nav.search",
             Section::Folders => "nav.folders",
             Section::Albums => "nav.albums",
             Section::People => "nav.people",
@@ -151,6 +156,8 @@ fn Root() -> impl IntoView {
     let sel = select::Selection::new();
     let months: StoredValue<Option<select::Months>> = StoredValue::new(None);
     let nav = Callback::new(move |href: String| go(&href, section));
+    let open_album = albums::OpenAlbum(RwSignal::new(None));
+    provide_context(open_album);
     Effect::new(move || {
         section.track();
         space.track();
@@ -195,7 +202,8 @@ fn Root() -> impl IntoView {
             <div class="ph-main">
                 <header class="ph-top" class:selecting=move || sel.active()>
                     {move || match section.get() {
-                        Section::Folders => Some(view! { <select::ActionBar sel=sel months=months view=rynas_api_types::photos::View::Timeline folder=true nav=nav /> }),
+                        // a folder, an album and a search show every photo whatever its marks
+                        Section::Folders | Section::Albums | Section::Search => Some(view! { <select::ActionBar sel=sel months=months view=rynas_api_types::photos::View::Timeline folder=true nav=nav /> }),
                         s => s.view().map(|v| view! { <select::ActionBar sel=sel months=months view=v nav=nav /> }),
                     }}
                     // the folders show every library as a folder of its own: no spaces there
@@ -217,7 +225,9 @@ fn Root() -> impl IntoView {
                         let v = s.view().unwrap_or_default();
                         view! { <timeline::Timeline space=space square=square view=v sel=sel months=months /> }.into_any()
                     }
-                    Section::Folders => view! { <folders::FolderView square=square sel=sel months=months /> }.into_any(),
+                    Section::Folders => view! { <folders::FolderView square=square sel=sel months=months nav=nav /> }.into_any(),
+                    Section::Albums => view! { <albums::AlbumsView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
+                    Section::Search => view! { <search::SearchView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
                     _ => view! { <p class="ph-note">{t("soon")}</p> }.into_any(),
                 }}
             </div>

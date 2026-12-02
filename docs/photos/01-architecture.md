@@ -421,3 +421,17 @@ later search embeddings). Optional, off by default; the NAS always works alone.
 
 Thumbnails and previews accept the same session cookie or device bearer token as the files
 API, so the Android app reuses its authenticated image loader.
+
+## Albums and search (M3, 0.9.52)
+
+- **Albums** (`albums.rs`, schema 12): `album` (owner, name, kind manual|smart|folder, query,
+  library and path, cover) and `album_asset` (stack tops). Each user's own until M4. An album
+  is a condition on the timeline's rows (`timeline::Scope::Rows`): manual = its tops, smart =
+  its search, folder = `library_id` and a path prefix (LIKE, escaped). Counts, dates and the
+  cover cover only what the user reads now. Routes: `GET|POST albums`, `GET|PATCH|DELETE
+  albums/{id}`, `POST albums/{id}/add|remove`; `timeline?album=` and `timeline/{m}?album=`.
+- **Search** (`search.rs`): `timeline?q=`. Words go to an FTS5 table `asset_fts` (path, camera,
+  lens; `unicode61 remove_diacritics 2`, prefix terms) kept by triggers on `asset`; filters
+  become SQL conditions (date ranges in local time, type, favorite of the asking user, album
+  name). Values are SQL literals quoted and escaped in one place; FTS terms are quoted strings,
+  so nothing typed is SQL or FTS syntax. A search it cannot read answers 400.

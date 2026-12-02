@@ -36,6 +36,10 @@
 # TLS_LISTEN=off: rynas-web without its HTTPS port (8443 is taken when another instance runs).
 # FAKE_LEDS=1: synohwd's status says the front LED level chip is driven (synodeb 4.8, scale 0..3):
 # Hardware > Synology shows the front LED brightness schedule card.
+# FAKE_PHOTOS=1: the Photos plugin as installed: the real rynas-photosd (built if missing) on a socket
+# below the instance folder, its interface (crates/rynas-photos-ui/dist) and manifest in a plugins
+# folder rynas-web is pointed at, and a shared library "Foto" of generated pictures
+# (photos_fixture.py) read by every login; no ACLs, no rynasd: the libraries file is written here.
 # GENERIC=1: a plain PC instead of the DS920+ (no Synology platform, no synohwd status), to check
 # that no Synology screen, tab or hint shows up on generic hardware (G8d).
 set -e
@@ -141,8 +145,25 @@ fi
 DOCKER_HOST=unix://$R/docker.sock target/release/rynasd --socket "$R/rynasd.sock" --state-dir "$R/state" --dry-system --hw-root "$H" \
   --notify-socket "" --storage-check-interval 0 --apps-dir "$REPO/apps" --caddy-admin "$CADDY_SOCK" "${RYNASD_UPS[@]}" "${DOCKER_ARGS[@]}" "${TS_ARGS[@]}" ${FAKE_USB:+--removable-demo} > "$R/rynasd.log" 2>&1 &
 echo $! >> "$R/pids"; sleep 1.5
+PLUGIN_ARGS=(--plugins-run-dir "$R/plugins/run" --plugins-share-dir "$R/plugins/share")
+if [ -n "${FAKE_PHOTOS:-}" ]; then
+  [ -x target/release/rynas-photosd ] || cargo build --release -p rynas-photos
+  [ -f crates/rynas-photos-ui/dist/entry.txt ] || (cd crates/rynas-photos-ui && trunk build --release)
+  PS=$R/plugins/share/photos
+  rm -rf "$PS/ui"; mkdir -p "$R/plugins/run" "$PS/ui" "$R/photos/state" "$R/photos/cache" "$R/photos/lib"
+  (cd crates/rynas-photos-ui/dist && cp -- *.js *.wasm *.css "$PS/ui/")
+  { cat packaging/photos/manifest.toml; echo 'version = "0.0.0"'; echo "ui = \"$(cat crates/rynas-photos-ui/dist/entry.txt)\""; } > "$PS/manifest.toml"
+  python3 -I "$HERE/photos_fixture.py" "$R/photos/lib"
+  READERS=$(printf '"%s",' tester "$(id -un)"); READERS="[${READERS%,}]"
+  printf '{"revision": %s, "libraries": [{"key": "shared:Foto", "kind": "shared", "name": "Foto", "root": "%s", "readers": %s, "writers": ["%s"]}]}\n' \
+    "$(date +%s)" "$R/photos/lib" "$READERS" "$(id -un)" > "$R/photos/libraries.json"
+  rm -f "$R/plugins/run/photos.sock"
+  target/release/rynas-photosd --socket "$R/plugins/run/photos.sock" --state-dir "$R/photos/state" --cache-dir "$R/photos/cache" \
+    --libraries-file "$R/photos/libraries.json" --idle-exit 86400 > "$R/photos.log" 2>&1 &
+  echo $! >> "$R/pids"; sleep 1
+fi
 target/release/rynas-web --listen "127.0.0.1:$PORT" --rynasd-socket "$R/rynasd.sock" --users-file "$USERS" \
-  --auth-state-dir "$R/web" --ui-dir "${UI_DIR:-crates/rynas-ui/dist}" --hw-root "$H" "${UPSD_ARG[@]}" ${TLS_LISTEN:+--tls-listen "$TLS_LISTEN"} > "$R/web.log" 2>&1 &
+  --auth-state-dir "$R/web" --ui-dir "${UI_DIR:-crates/rynas-ui/dist}" --hw-root "$H" "${PLUGIN_ARGS[@]}" "${UPSD_ARG[@]}" ${TLS_LISTEN:+--tls-listen "$TLS_LISTEN"} > "$R/web.log" 2>&1 &
 echo $! >> "$R/pids"
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && { echo "up on http://127.0.0.1:$PORT"; exit 0; }; sleep 0.1; done
 echo down; tail -n 5 "$R/rynasd.log" "$R/web.log"; exit 1

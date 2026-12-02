@@ -42,6 +42,12 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   delete to the recycle bin through the file manager, Favorites and Archive views (0.9.43–0.9.44);
   folder view, `GET libraries` with the user's paths, live and motion photos played in the
   viewer (0.9.45). Left for M2: smooth scroll measured over 53 k on a weak laptop.
+- **M3 in progress** 2026-12-02 (0.9.52): albums (manual, smart = a saved search, from a folder:
+  a live view of it), each user's own, shown as timelines; search on the timeline's rows with
+  words (FTS5 on paths, cameras, lenses) and `filter:value` terms (date, type, favorite, camera,
+  lens, folder, album; Italian names too), filter chips, "Save as smart album". The viewer's bar
+  and arrows hide after 2.5 s without the pointer. Left for M3: rating, metadata edits with XMP
+  write-back, places (offline geocoding) and the map.
 
 ## Benchmarks to run before committing to a model (start of M5)
 

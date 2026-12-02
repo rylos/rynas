@@ -170,6 +170,44 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO job (kind, asset_id)
         SELECT 'thumb', id FROM asset WHERE thumb_error IS NOT NULL AND hash_b3 IS NOT NULL
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 12: albums (M3, crate::albums): each user's own, manual (a list of stack tops), smart (a
+    // saved search) or from a folder (a live view of it); search (crate::search) on an FTS5
+    // index of the paths, cameras and lenses, kept by triggers
+    "CREATE TABLE album (
+        id INTEGER PRIMARY KEY,
+        owner TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('manual', 'smart', 'folder')),
+        query TEXT,
+        library_id INTEGER REFERENCES library(id) ON DELETE CASCADE,
+        path TEXT,
+        cover INTEGER REFERENCES asset(id) ON DELETE SET NULL,
+        created INTEGER NOT NULL,
+        updated INTEGER NOT NULL
+    );
+    CREATE INDEX album_owner ON album (owner);
+    CREATE TABLE album_asset (
+        album_id INTEGER NOT NULL REFERENCES album(id) ON DELETE CASCADE,
+        asset_id INTEGER NOT NULL REFERENCES asset(id) ON DELETE CASCADE,
+        added INTEGER NOT NULL,
+        PRIMARY KEY (album_id, asset_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX album_asset_asset ON album_asset (asset_id);
+    CREATE VIRTUAL TABLE asset_fts USING fts5(path, camera, lens, tokenize = 'unicode61 remove_diacritics 2');
+    INSERT INTO asset_fts (rowid, path, camera, lens)
+        SELECT id, rel_path, trim(COALESCE(camera_make, '') || ' ' || COALESCE(camera_model, '')), COALESCE(lens, '') FROM asset;
+    CREATE TRIGGER asset_fts_insert AFTER INSERT ON asset BEGIN
+        INSERT INTO asset_fts (rowid, path, camera, lens)
+            VALUES (new.id, new.rel_path, trim(COALESCE(new.camera_make, '') || ' ' || COALESCE(new.camera_model, '')), COALESCE(new.lens, ''));
+    END;
+    CREATE TRIGGER asset_fts_update AFTER UPDATE OF rel_path, camera_make, camera_model, lens ON asset BEGIN
+        DELETE FROM asset_fts WHERE rowid = old.id;
+        INSERT INTO asset_fts (rowid, path, camera, lens)
+            VALUES (new.id, new.rel_path, trim(COALESCE(new.camera_make, '') || ' ' || COALESCE(new.camera_model, '')), COALESCE(new.lens, ''));
+    END;
+    CREATE TRIGGER asset_fts_delete AFTER DELETE ON asset BEGIN
+        DELETE FROM asset_fts WHERE rowid = old.id;
+    END;",
 ];
 
 /// The schema version this build writes.

@@ -203,6 +203,94 @@ pub struct IdList {
     pub ids: Vec<i64>,
 }
 
+/// What an album holds (D-PH-ALBUM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlbumKind {
+    /// The photos put in it.
+    #[default]
+    Manual,
+    /// What a saved search finds, now.
+    Smart,
+    /// A folder of a library and everything below it, as it is now.
+    Folder,
+}
+
+/// Longest album name, in characters.
+pub const ALBUM_NAME_MAX: usize = 100;
+/// Most albums of one user.
+pub const MAX_ALBUMS: usize = 1000;
+
+/// One of the user's albums (`GET albums`). Counts and the cover cover only what the user
+/// reads now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Album {
+    pub id: i64,
+    pub name: String,
+    pub kind: AlbumKind,
+    /// The search of a smart album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// The folder of a folder album: its library and the path inside ("" for its root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Items (a stack counts once).
+    pub items: u32,
+    /// The cover chosen, else the newest item, and its rendition version ("" until made).
+    pub cover: Option<i64>,
+    pub cover_v: String,
+    /// Oldest and newest date taken, local time.
+    pub first: Option<i64>,
+    pub last: Option<i64>,
+}
+
+/// `GET albums`: the user's albums, newest change first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlbumList {
+    pub albums: Vec<Album>,
+}
+
+/// `POST albums`: a new album; `ids` go into a manual one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AlbumCreate {
+    pub name: String,
+    #[serde(default)]
+    pub kind: AlbumKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<i64>,
+}
+
+/// `PATCH albums/{id}`: fields left out stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AlbumPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// An item the user reads; `0` goes back to the newest item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<i64>,
+    /// The search of a smart album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+/// Answer of `POST albums/{id}/add` and `/remove`: the items it holds now and how many
+/// changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlbumChange {
+    pub changed: u32,
+    pub items: u32,
+}
+
 /// `GET timeline/{YYYY-MM}?space=&view=&v=`: one month, newest first, column by column (one array
 /// per field, the same index across them: a few dozen bytes per item, no per-item objects).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

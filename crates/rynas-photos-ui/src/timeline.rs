@@ -172,34 +172,59 @@ fn space_param(s: Space) -> &'static str {
     }
 }
 
+/// A timeline of a view, or (`filter`: `&album=…`, `&q=…`) of an album or a search; `home` is
+/// where a photo opened from its own address goes back to, `empty` the text without photos.
 #[component]
-pub fn Timeline(space: RwSignal<Space>, square: RwSignal<bool>, view: View, sel: Selection, months: StoredValue<Option<Months>>) -> impl IntoView {
+pub fn Timeline(
+    space: RwSignal<Space>,
+    square: RwSignal<bool>,
+    view: View,
+    sel: Selection,
+    months: StoredValue<Option<Months>>,
+    #[prop(optional, into)] filter: String,
+    #[prop(optional)] home: Option<String>,
+    #[prop(optional)] empty: Option<&'static str>,
+    /// Told when the server refuses the filter (a search it cannot read).
+    #[prop(optional)]
+    on_bad: Option<Callback<()>>,
+) -> impl IntoView {
+    let f2 = filter.clone();
     let data = LocalResource::new(move || {
         let s = space.get();
-        async move { api::get::<TimelineData>(&format!("/timeline?space={}&view={}", space_param(s), view_param(view))).await }
+        let f = f2.clone();
+        async move { api::get::<TimelineData>(&format!("/timeline?space={}&view={}{f}", space_param(s), view_param(view))).await }
     });
-    let empty = match view {
+    let empty = empty.unwrap_or(match view {
         View::Timeline => "empty",
         View::Favorites => "empty.favorites",
         View::Archive => "empty.archive",
-    };
+    });
+    let home_given = home;
     view! {
         {move || match data.get() {
             None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
             Some(Err(Fail::Missing)) => view! { <p class="ph-note">{t("missing")}</p> }.into_any(),
+            Some(Err(Fail::Status(400))) if on_bad.is_some() => {
+                if let Some(cb) = on_bad {
+                    cb.run(());
+                }
+                ().into_any()
+            }
             Some(Err(_)) => view! {
                 <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
             }.into_any(),
             Some(Ok(tl)) if tl.buckets.is_empty() => view! { <p class="ph-note">{t(empty)}</p> }.into_any(),
             Some(Ok(tl)) => {
                 // where a photo opened from its own address goes back to
-                let home = match view {
-                    View::Timeline => "/photos",
-                    View::Favorites => "/photos/favorites",
-                    View::Archive => "/photos/archive",
-                }
-                .to_string();
-                view! { <Grid buckets=tl.buckets space=space.get_untracked() square=square view=view sel=sel registry=months home=home /> }.into_any()
+                let home = home_given.clone().unwrap_or_else(|| {
+                    match view {
+                        View::Timeline => "/photos",
+                        View::Favorites => "/photos/favorites",
+                        View::Archive => "/photos/archive",
+                    }
+                    .to_string()
+                });
+                view! { <Grid buckets=tl.buckets space=space.get_untracked() square=square view=view sel=sel registry=months home=home filter=filter.clone() /> }.into_any()
             }
         }}
     }
@@ -229,6 +254,9 @@ pub fn Grid(
     registry: StoredValue<Option<Months>>,
     #[prop(optional)] preloaded: Option<Vec<Month>>,
     #[prop(optional)] home: Option<String>,
+    /// Added to the months' addresses (an album, a search).
+    #[prop(optional, into)]
+    filter: String,
 ) -> impl IntoView {
     let buckets = Arc::new(buckets);
     let n = buckets.len();
@@ -331,7 +359,7 @@ pub fn Grid(
                     if o + mh < st - 2.0 * h || o > st + 3.0 * h || req[i].replace(true) {
                         continue;
                     }
-                    let path = format!("/timeline/{}?space={}&view={}&v={}", b3[i].m, space_param(space), view_param(view), b3[i].v);
+                    let path = format!("/timeline/{}?space={}&view={}{}&v={}", b3[i].m, space_param(space), view_param(view), filter, b3[i].v);
                     let (slot, req) = (months2[i], req.clone());
                     leptos::task::spawn_local(async move {
                         match api::get::<Month>(&path).await {

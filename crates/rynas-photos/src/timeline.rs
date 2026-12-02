@@ -130,8 +130,32 @@ fn view_filter(view: View) -> &'static str {
     }
 }
 
+/// What a timeline shows: one of the user's views, or the rows of a condition on `a` and `k`
+/// (an album, a search: archived photos too).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    View(View),
+    Rows(String),
+}
+
+impl From<View> for Scope {
+    fn from(v: View) -> Self {
+        Scope::View(v)
+    }
+}
+
+impl Scope {
+    fn cond(&self) -> &str {
+        match self {
+            Scope::View(v) => view_filter(*v),
+            Scope::Rows(c) => c,
+        }
+    }
+}
+
 /// `GET timeline`: the months with photos, newest first.
-pub fn timeline(c: &Connection, user: &str, space: Space, view: View) -> Result<Timeline, String> {
+pub fn timeline(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>) -> Result<Timeline, String> {
+    let scope = scope.into();
     #[derive(Default)]
     struct Acc {
         n: u32,
@@ -142,8 +166,8 @@ pub fn timeline(c: &Connection, user: &str, space: Space, view: View) -> Result<
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, {SHAPE},
                 a.stack_id, CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime, COALESCE(k.favorite, 0)
-         {ROWS} WHERE a.taken_at_utc IS NOT NULL AND {}",
-        view_filter(view)
+         {ROWS} WHERE a.taken_at_utc IS NOT NULL AND ({})",
+        scope.cond()
     );
     let mut st = c.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = st.query(params![user, space_kind(space)]).map_err(|e| e.to_string())?;
@@ -192,14 +216,15 @@ pub fn timeline(c: &Connection, user: &str, space: Space, view: View) -> Result<
 }
 
 /// `GET timeline/{YYYY-MM}`: one month, newest first; `None` for a malformed month.
-pub fn month(c: &Connection, user: &str, space: Space, view: View, m: &str) -> Result<Option<Month>, String> {
+pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, m: &str) -> Result<Option<Month>, String> {
+    let scope = scope.into();
     let Some((start, end)) = month_range(m) else { return Ok(None) };
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60 AS lt, {SHAPE},
                 CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0)
          {ROWS}
-         WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4 AND {}",
-        view_filter(view)
+         WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4 AND ({})",
+        scope.cond()
     );
     let mut st = c.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = st.query(params![user, space_kind(space), start - MAX_OFFSET, end + MAX_OFFSET]).map_err(|e| e.to_string())?;

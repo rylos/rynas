@@ -6,6 +6,7 @@
 //! `/api/v1/plugins/photos/…` to it with the session user (`rynas_web::plugins`).
 
 pub mod activation;
+pub mod albums;
 pub mod child;
 pub mod db;
 pub mod dirty;
@@ -18,6 +19,7 @@ pub mod motion;
 pub mod mp4;
 pub mod raw;
 pub mod scan;
+pub mod search;
 pub mod server;
 pub mod stacks;
 pub mod sync;

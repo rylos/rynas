@@ -216,8 +216,114 @@ struct TimelineQuery {
     space: rynas_api_types::photos::Space,
     #[serde(default)]
     view: rynas_api_types::photos::View,
+    /// One of the user's albums instead of the view.
+    #[serde(default)]
+    album: Option<i64>,
+    /// A search instead of the view ([`crate::search`]).
+    #[serde(default)]
+    q: Option<String>,
     #[serde(default)]
     v: Option<String>,
+}
+
+/// What a timeline route shows: an album, a search or a view.
+fn scope_of(c: &Connection, user: &str, q: &TimelineQuery) -> Result<Result<crate::timeline::Scope, Fail>, String> {
+    use crate::timeline::Scope;
+    if let Some(id) = q.album {
+        return Ok(match crate::albums::cond(c, user, id)? {
+            Some(cond) => Ok(Scope::Rows(cond)),
+            None => Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such album".into())),
+        });
+    }
+    if let Some(text) = q.q.as_deref() {
+        return Ok(crate::search::parse(text).map(|c| Scope::Rows(c.0)).map_err(|b| Fail(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, b.0)));
+    }
+    Ok(Ok(Scope::View(q.view)))
+}
+
+fn refused(r: crate::albums::Refused) -> Fail {
+    use crate::albums::Refused;
+    match r {
+        Refused::Missing => Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such album".into()),
+        Refused::Bad(field, msg) => Fail(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, format!("{field}: {msg}")),
+        Refused::Db(e) => {
+            tracing::error!("index: {e}");
+            Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, "the photo index could not be read".into())
+        }
+    }
+}
+
+/// Runs an album operation on the index.
+async fn album_op<T: Send + 'static>(ctx: &Ctx, f: impl FnOnce(&Connection) -> Result<T, crate::albums::Refused> + Send + 'static) -> Result<T, Fail> {
+    with_db(ctx, move |c| Ok(f(c))).await?.map_err(refused)
+}
+
+/// `GET albums`
+async fn albums(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::AlbumList>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(with_db(&ctx, move |c| crate::albums::list(c, &user)).await?))
+}
+
+/// `POST albums`
+async fn album_create(
+    State(ctx): State<Ctx>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::AlbumCreate>,
+) -> Result<Json<rynas_api_types::photos::Album>, Fail> {
+    let user = user_of(&headers)?;
+    if req.ids.len() > rynas_api_types::photos::MAX_IDS {
+        too_many(&req.ids)?;
+    }
+    Ok(Json(album_op(&ctx, move |c| crate::albums::create(c, &user, &req)).await?))
+}
+
+/// `GET albums/{id}`
+async fn album_get(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::Album>, Fail> {
+    let user = user_of(&headers)?;
+    let found = with_db(&ctx, move |c| crate::albums::get(c, &user, id)).await?;
+    found.map(Json).ok_or_else(|| refused(crate::albums::Refused::Missing))
+}
+
+/// `PATCH albums/{id}`
+async fn album_update(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::AlbumPatch>,
+) -> Result<Json<rynas_api_types::photos::Album>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(album_op(&ctx, move |c| crate::albums::update(c, &user, id, &req)).await?))
+}
+
+/// `DELETE albums/{id}`
+async fn album_delete(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<StatusCode, Fail> {
+    let user = user_of(&headers)?;
+    album_op(&ctx, move |c| crate::albums::delete(c, &user, id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST albums/{id}/add`
+async fn album_add(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::IdList>,
+) -> Result<Json<rynas_api_types::photos::AlbumChange>, Fail> {
+    let user = user_of(&headers)?;
+    too_many(&req.ids)?;
+    Ok(Json(album_op(&ctx, move |c| crate::albums::add(c, &user, id, &req.ids)).await?))
+}
+
+/// `POST albums/{id}/remove`
+async fn album_remove(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::IdList>,
+) -> Result<Json<rynas_api_types::photos::AlbumChange>, Fail> {
+    let user = user_of(&headers)?;
+    too_many(&req.ids)?;
+    Ok(Json(album_op(&ctx, move |c| crate::albums::remove(c, &user, id, &req.ids)).await?))
 }
 
 /// A JSON answer with its cache policy; `etag` answers 304 to a matching `If-None-Match`.
@@ -240,7 +346,13 @@ fn json_answer(headers: &axum::http::HeaderMap, body: Vec<u8>, cache_control: &'
 /// `GET timeline?space=&view=`: the months; revalidated each time, 304 while nothing changed.
 async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let t = with_db(&ctx, move |c| crate::timeline::timeline(c, &user, q.space, q.view)).await?;
+    let t = with_db(&ctx, move |c| {
+        Ok(match scope_of(c, &user, &q)? {
+            Ok(scope) => Ok(crate::timeline::timeline(c, &user, q.space, scope)?),
+            Err(f) => Err(f),
+        })
+    })
+    .await??;
     let body = serde_json::to_vec(&t).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
     let etag = format!("\"{}\"", crate::thumb::hex(&blake3::hash(&body).as_bytes()[..12]));
     Ok(json_answer(&headers, body, "private, no-cache", Some(etag)))
@@ -250,13 +362,19 @@ async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, header
 /// [`timeline`]) the URL changes with the contents, so the answer is immutable.
 async fn timeline_month(State(ctx): State<Ctx>, Path(m): Path<String>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let (space, view) = (q.space, q.view);
-    let mo = with_db(&ctx, move |c| crate::timeline::month(c, &user, space, view, &m)).await?;
+    let immutable = q.v.is_some();
+    let mo = with_db(&ctx, move |c| {
+        Ok(match scope_of(c, &user, &q)? {
+            Ok(scope) => Ok(crate::timeline::month(c, &user, q.space, scope, &m)?),
+            Err(f) => Err(f),
+        })
+    })
+    .await??;
     let Some(mo) = mo else {
         return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "the month is YYYY-MM".into()));
     };
     let body = serde_json::to_vec(&mo).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
-    let cache = if q.v.is_some() { "private, max-age=31536000, immutable" } else { "private, no-cache" };
+    let cache = if immutable { "private, max-age=31536000, immutable" } else { "private, no-cache" };
     Ok(json_answer(&headers, body, cache, None))
 }
 
@@ -578,6 +696,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/asset/{{id}}/thumb"), get(thumb))
         .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
         .route(&format!("{base}/folders"), get(folders))
+        .route(&format!("{base}/albums"), get(albums).post(album_create))
+        .route(&format!("{base}/albums/{{id}}"), get(album_get).patch(album_update).delete(album_delete))
+        .route(&format!("{base}/albums/{{id}}/add"), post(album_add))
+        .route(&format!("{base}/albums/{{id}}/remove"), post(album_remove))
         .route(&format!("{base}/assets/mark"), post(mark))
         .route(&format!("{base}/assets/files"), post(asset_files))
         .route(&format!("{base}/assets/download"), get(download))

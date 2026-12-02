@@ -47,6 +47,12 @@ struct Args {
     /// tree).
     #[arg(long, default_value = "/")]
     hw_root: PathBuf,
+    /// Where the plugins' sockets are (development and tests: a plugin daemon run by hand).
+    #[arg(long, default_value = rynas_api_types::plugins::RUN_DIR)]
+    plugins_run_dir: PathBuf,
+    /// Where the plugins' manifests and interface files are.
+    #[arg(long, default_value = rynas_api_types::plugins::SHARE_DIR)]
+    plugins_share_dir: PathBuf,
     /// NUT upsd (UPS status, plain-text protocol).
     #[arg(long, default_value = rynas_web::ups::UPSD)]
     upsd: String,
@@ -296,7 +302,7 @@ fn main() -> std::io::Result<()> {
             ups: rynas_web::ups::UpsMonitor::new(&args.upsd),
             tls: tls.clone(),
             devices: Default::default(),
-            plugins: Default::default(),
+            plugins: std::sync::Arc::new(rynas_web::plugins::Plugins::new(args.plugins_run_dir.clone(), args.plugins_share_dir.clone())),
         };
         state.ups.spawn();
         rynas_web::devices::spawn_sweeper(state.clone());

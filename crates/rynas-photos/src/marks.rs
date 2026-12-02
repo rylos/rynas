@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use rynas_api_types::photos::{AssetFiles, MAX_IDS, MarkRequest, MarkResult};
 
 /// The stack tops of `ids` the user reads, each once, in the order asked.
-fn tops(c: &Connection, user: &str, ids: &[i64]) -> Result<Vec<i64>, String> {
+pub(crate) fn tops(c: &Connection, user: &str, ids: &[i64]) -> Result<Vec<i64>, String> {
     if ids.len() > MAX_IDS {
         return Err(format!("at most {MAX_IDS} items at once"));
     }

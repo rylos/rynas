@@ -5366,6 +5366,12 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.0952.albums.title	照片中的相册
+news.0952.albums.text	从选中的照片添加到相册，把搜索保存为自动更新的智能相册，或将文件夹变成相册。
+news.0952.search.title	照片中的搜索
+news.0952.search.text	按文件夹和文件名、相机和镜头查找照片，并可按日期、类型和收藏筛选。
+news.0952.viewer.title	更清爽的查看器
+news.0952.viewer.text	打开照片后，指针静止片刻，工具栏和箭头就会隐藏。
 news.0951.photos.title	照片中显示更多照片和视频
 news.0951.photos.text	以其他扩展名保存的图片（例如导出为 .jpg 的 HEIC 照片）、损坏的 JPEG 以及部分手机视频现在都能生成缩略图。
 news.0950.whatsnew.text	更新后，此窗口会显示自您上次访问以来的变化。可随时从用户菜单再次打开。

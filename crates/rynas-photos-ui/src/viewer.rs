@@ -112,6 +112,9 @@ fn spread(p: &[(i32, f64, f64)]) -> (f64, (f64, f64)) {
     (((a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt().max(1.0), ((a.1 + b.1) / 2.0, (a.2 + b.2) / 2.0))
 }
 
+/// How long the bar and the arrows stay without the pointer or a key moving.
+const IDLE_MS: u64 = 2500;
+
 #[component]
 pub fn Viewer(
     /// The photo shown, `None` when closed.
@@ -305,10 +308,35 @@ pub fn Viewer(
             }
         });
     };
+    // the bar and the arrows go after a moment without the pointer or a key moving, and come
+    // back with them (the bar stays while the pointer is over it: CSS)
+    let idle = RwSignal::new(false);
+    let activity = StoredValue::new(0u64);
+    let wake = move || {
+        let n = activity.get_value().wrapping_add(1);
+        activity.set_value(n);
+        if idle.get_untracked() {
+            idle.set(false);
+        }
+        set_timeout(
+            move || {
+                if activity.try_get_value() == Some(n) {
+                    idle.try_set(true);
+                }
+            },
+            std::time::Duration::from_millis(IDLE_MS),
+        );
+    };
+    Effect::new(move || {
+        if current.get().is_some() {
+            wake();
+        }
+    });
     let listener = window_event_listener(leptos::ev::keydown, move |ev| {
         if current.get_untracked().is_none() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
         }
+        wake();
         match ev.key().as_str() {
             "ArrowRight" => step(true),
             "ArrowLeft" => step(false),
@@ -348,7 +376,17 @@ pub fn Viewer(
 
     view! {
         <Show when=move || current.get().is_some()>
-            <div class="ph-viewer" class:info=move || info_open.get() role="dialog" aria-modal="true">
+            <div
+                class="ph-viewer"
+                class:info=move || info_open.get()
+                class:idle=move || idle.get()
+                role="dialog"
+                aria-modal="true"
+                on:pointermove=move |_| wake()
+                on:pointerdown=move |_| wake()
+                on:wheel=move |_| wake()
+                on:focusin=move |_| wake()
+            >
                 <div
                     class="ph-stage"
                     node_ref=stage_ref

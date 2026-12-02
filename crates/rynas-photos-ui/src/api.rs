@@ -54,6 +54,23 @@ pub async fn post_api<B: Serialize, T: DeserializeOwned>(url: &str, body: &B) ->
     send("POST", url, Some(serde_json::to_string(body).map_err(|_| Fail::Network)?)).await
 }
 
+/// `PATCH <BASE><path>` with a JSON body.
+pub async fn patch<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, Fail> {
+    let b = serde_json::to_string(body).map_err(|_| Fail::Network)?;
+    send("PATCH", &format!("{BASE}{path}"), Some(b)).await
+}
+
+/// `DELETE <BASE><path>` (an empty answer).
+pub async fn delete(path: &str) -> Result<(), Fail> {
+    let url = format!("{BASE}{path}");
+    // with a body only to carry the CSRF token, as every request that changes something
+    let b = String::from("{}");
+    match raw("DELETE", &url, Some((&b, csrf(false).await?))).await {
+        Err(Fail::Status(403)) => raw("DELETE", &url, Some((&b, csrf(true).await?))).await.map(|_| ()),
+        r => r.map(|_| ()),
+    }
+}
+
 thread_local! {
     /// The session's CSRF token, asked once (`GET /api/v1/auth/session`); the shell keeps its
     /// own copy, this bundle has no access to it.

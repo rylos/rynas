@@ -4,7 +4,7 @@
 //! place (`/photos/folders/<library>/<path>`), so Back, a bookmark or a link open it again.
 
 use leptos::prelude::*;
-use rynas_api_types::photos::{FolderEntry, FolderList, LibraryKind, Space, View};
+use rynas_api_types::photos::{Album, AlbumCreate, AlbumKind, FolderEntry, FolderList, LibraryKind, Space, View};
 use wasm_bindgen::JsValue;
 
 use crate::api::{self, Fail};
@@ -49,7 +49,7 @@ fn library_label(kind: Option<LibraryKind>, name: &str) -> String {
 }
 
 #[component]
-pub fn FolderView(square: RwSignal<bool>, sel: Selection, months: StoredValue<Option<Months>>) -> impl IntoView {
+pub fn FolderView(square: RwSignal<bool>, sel: Selection, months: StoredValue<Option<Months>>, nav: Callback<String>) -> impl IntoView {
     let place = RwSignal::new(place_of(&pathname()));
     // Back and Forward between folders (a photo's address keeps the folder under it)
     let listener = window_event_listener(leptos::ev::popstate, move |_| {
@@ -92,7 +92,7 @@ pub fn FolderView(square: RwSignal<bool>, sel: Selection, months: StoredValue<Op
                 Some(Err(_)) => view! {
                     <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
                 }.into_any(),
-                Some(Ok(fl)) => page(fl, open, square, sel, months).into_any(),
+                Some(Ok(fl)) => page(fl, open, square, sel, months, nav).into_any(),
             }}
         </div>
     }
@@ -112,7 +112,7 @@ fn place_link(label: String, to: Place, open: Callback<Place>, class: &'static s
     }
 }
 
-fn page(fl: FolderList, open: Callback<Place>, square: RwSignal<bool>, sel: Selection, months: StoredValue<Option<Months>>) -> impl IntoView {
+fn page(fl: FolderList, open: Callback<Place>, square: RwSignal<bool>, sel: Selection, months: StoredValue<Option<Months>>, nav: Callback<String>) -> impl IntoView {
     // the path: Folders › library › each folder
     let mut crumbs = vec![(t("nav.folders").to_string(), (None, String::new()))];
     if let Some(l) = fl.library {
@@ -152,8 +152,25 @@ fn page(fl: FolderList, open: Callback<Place>, square: RwSignal<bool>, sel: Sele
         let home = href(lib, &path);
         view! { <Grid buckets=buckets space=Space::All square=square view=View::Timeline sel=sel registry=months preloaded=preloaded home=home /> }
     });
+    // a folder (or a whole library) as an album that follows it
+    let make_album = lib.map(|l| {
+        let album_name = if path.is_empty() { library_label(fl.kind, &fl.name) } else { path.rsplit('/').next().unwrap_or(&path).to_string() };
+        let req = AlbumCreate { name: album_name, kind: AlbumKind::Folder, library: Some(l), path: Some(path.clone()), ..Default::default() };
+        let failed = RwSignal::new(false);
+        view! {
+            <button type="button" class="ph-chip ph-crumb-act" title=move || t("album.from_folder_hint") on:click=move |_| {
+                let req = req.clone();
+                leptos::task::spawn_local(async move {
+                    match api::post::<_, Album>("/albums", &req).await {
+                        Ok(a) => nav.run(crate::albums::href(a.id)),
+                        Err(_) => failed.set(true),
+                    }
+                });
+            }>{move || t(if failed.get() { "act.failed" } else { "album.from_folder" })}</button>
+        }
+    });
     view! {
-        <nav class="ph-crumbs" aria-label=move || t("nav.folders")>{crumbs_view}</nav>
+        <nav class="ph-crumbs" aria-label=move || t("nav.folders")>{crumbs_view}{make_album}</nav>
         {has_folders.then(|| view! { <div class="ph-cards" class:ph-cards-short=has_photos>{cards}</div> })}
         {empty.then(|| view! { <p class="ph-note">{t("folders.empty")}</p> })}
         {grid}
