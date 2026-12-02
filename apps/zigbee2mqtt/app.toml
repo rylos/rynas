@@ -1,8 +1,8 @@
 schema = 1
 id = "zigbee2mqtt"
 name = "Zigbee2MQTT"
-version = "1.0.0"
-app_version = "2.14.3"
+version = "1.0.1"
+app_version = "2.14.4"
 update_policy = "minor"
 description = "Bridge between Zigbee devices and MQTT: use thousands of sensors and lights without vendor hubs."
 homepage = "https://www.zigbee2mqtt.io"
