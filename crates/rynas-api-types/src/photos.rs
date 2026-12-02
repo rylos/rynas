@@ -291,6 +291,60 @@ pub struct AlbumChange {
     pub items: u32,
 }
 
+/// Longest description, in characters.
+pub const DESCRIPTION_MAX: usize = 2000;
+
+/// A new date taken: the local time read as UTC (as [`Month::t`]) and its offset from UTC in
+/// minutes, `None` for the camera's wall clock without a zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenEdit {
+    pub local: i64,
+    #[serde(default)]
+    pub tz: Option<i32>,
+}
+
+/// A new place; both `None` take the location away.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct PlaceEdit {
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lon: Option<f64>,
+}
+
+/// `POST assets/edit`: changes to photos of libraries the user may write, shared by everyone
+/// who reads them (D-PH-META). A stack is edited as a whole. Fields left out stay as they are;
+/// `reset` drops every edit and reads the files' own metadata again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AssetEdit {
+    pub ids: Vec<i64>,
+    /// 0 takes the rating away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<u8>,
+    /// "" takes the description away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken: Option<TakenEdit>,
+    /// Moves every date by this many minutes (a camera's clock that was wrong).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift_minutes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PlaceEdit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
+}
+
+/// Answer of `POST assets/edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EditResult {
+    /// Items changed (a stack counts once).
+    pub edited: u32,
+    /// Items the user reads but may not change.
+    pub read_only: u32,
+}
+
 /// `GET timeline/{YYYY-MM}?space=&view=&v=`: one month, newest first, column by column (one array
 /// per field, the same index across them: a few dozen bytes per item, no per-item objects).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -360,6 +414,17 @@ pub struct AssetInfo {
     /// video of its stack).
     #[serde(default)]
     pub motion: bool,
+    /// 1 to 5 stars, 0 without.
+    #[serde(default)]
+    pub rating: u8,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The user may edit it ([`AssetEdit`]).
+    #[serde(default)]
+    pub editable: bool,
+    /// Something of it was edited (Reset shows).
+    #[serde(default)]
+    pub edited: bool,
 }
 
 /// A member of a stack in [`AssetInfo::stack`].

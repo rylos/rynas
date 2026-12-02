@@ -51,6 +51,11 @@ impl Handle {
     pub fn changed(&self, changes: Changed) {
         let _ = self.tx.send(Msg::Changed(changes));
     }
+
+    /// Looks at the queue again (jobs added by a request: an edit's Reset).
+    pub fn wake(&self) {
+        let _ = self.tx.send(Msg::Wake);
+    }
 }
 
 /// The walks of one batch of folders of a library: each folder with its walk.
@@ -58,6 +63,7 @@ type Walks = Vec<(String, std::io::Result<Result<Walk, scan::Stopped>>)>;
 
 enum Msg {
     Sync,
+    Wake,
     Changed(Changed),
     Scanned { library: i64, root: String, picked: Vec<(String, i64)>, walks: Walks },
     Done { job: i64, asset: i64, kind: Kind, size: i64, mtime: i64, out: Result<Out, String> },
@@ -283,7 +289,7 @@ impl Coordinator {
                     synced = true;
                     self.sync()
                 }
-                Msg::Sync => Ok(()),
+                Msg::Sync | Msg::Wake => Ok(()),
                 Msg::Changed(ch) => self.changed(ch),
                 Msg::Scanned { library, root, picked, walks } => self.scanned(library, &root, &picked, walks),
                 Msg::Done { job, asset, kind, size, mtime, out } => {

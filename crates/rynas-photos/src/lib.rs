@@ -10,6 +10,7 @@ pub mod albums;
 pub mod child;
 pub mod db;
 pub mod dirty;
+pub mod edits;
 pub mod folders;
 pub mod fsafe;
 pub mod heif;

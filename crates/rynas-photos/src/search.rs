@@ -9,7 +9,9 @@
 //! - `type:` `photo`, `video`, `live`, `raw`;
 //! - `favorite:yes|no`;
 //! - `camera:`, `lens:`, `folder:` (also `path:`, `file:`): words of that field only;
-//! - `album:` the start of the name of one of the user's albums.
+//! - `album:` the start of the name of one of the user's albums;
+//! - `rating:3` three stars or more (`rating:0`: none), `description:` words of the
+//!   description only (free words find descriptions too).
 //!
 //! Italian names of the filters and values are accepted too (`data:`, `tipo:foto`,
 //! `preferito:sì`…). Values go into the SQL as literals, quoted and escaped here: nothing the
@@ -76,6 +78,8 @@ fn key(k: &str) -> Option<&'static str> {
         "lens" | "obiettivo" => "lens",
         "folder" | "path" | "file" | "cartella" | "percorso" => "path",
         "album" => "album",
+        "rating" | "stars" | "valutazione" | "stelle" => "rating",
+        "description" | "caption" | "descrizione" | "didascalia" => "text",
         _ => return None,
     })
 }
@@ -149,6 +153,11 @@ pub fn parse(q: &str) -> Result<Cond, Bad> {
             Some(("favorite", v)) => {
                 let yes = yes_no(v).ok_or_else(|| Bad(format!("favorite: {v}: yes or no")))?;
                 sql.push(if yes { "k.favorite = 1".into() } else { "COALESCE(k.favorite, 0) = 0".into() });
+            }
+            Some(("rating", v)) => {
+                let n: u8 = v.trim_start_matches(">=").parse().ok().filter(|n| *n <= 5).ok_or_else(|| Bad(format!("rating: {v}: 0 to 5")))?;
+                let r = "COALESCE((SELECT e.rating FROM asset_edit e WHERE e.asset_id = COALESCE(a.stack_id, a.id)), 0)";
+                sql.push(if n == 0 { format!("{r} = 0") } else { format!("{r} >= {n}") });
             }
             Some(("album", v)) => sql.push(format!(
                 "COALESCE(a.stack_id, a.id) IN (SELECT x.asset_id FROM album_asset x JOIN album b ON b.id = x.album_id

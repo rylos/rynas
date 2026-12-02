@@ -334,6 +334,7 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
                     favorite: r.get::<_, i64>(27)? != 0,
                     archived: r.get::<_, i64>(28)? != 0,
                     motion: r.get::<_, i64>(29)? > 0 || kind == "live",
+                    ..Default::default()
                 };
                 Ok((info, r.get::<_, Option<i64>>(26)?))
             })
@@ -341,6 +342,7 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
         })
         .map_err(|e| e.to_string())?;
     let Some((mut info, stack)) = found else { return Ok(None) };
+    crate::edits::fill(c, user, id, stack, &mut info)?;
     if let Some(s) = stack {
         let mut st = c
             .prepare_cached("SELECT id, rel_path, kind, mime FROM asset WHERE stack_id = ?1 AND id != ?2 ORDER BY id = ?1 DESC, rel_path")

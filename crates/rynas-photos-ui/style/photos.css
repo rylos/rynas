@@ -435,3 +435,14 @@ video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; objec
 .ph-viewer.idle .ph-view-bar:not(:hover) > * { pointer-events: none; }
 .ph-viewer.idle .ph-stage:not(.zoomed) { cursor: none; }
 @media (prefers-reduced-motion: reduce) { .ph-view-bar, .ph-nav { transition: none; } }
+
+/* edits in the info panel (M3) */
+.ph-edit { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25)); }
+.ph-stars { display: flex; gap: 2px; }
+.ph-star { font: inherit; font-size: 1.4rem; line-height: 1; width: 34px; height: 34px; border: none; border-radius: 6px; background: transparent; color: inherit; opacity: 0.55; cursor: pointer; }
+.ph-star.lit { color: var(--warn, #f5b301); opacity: 1; }
+.ph-star:hover, .ph-star:focus-visible { background: var(--surface-hover, rgba(127, 127, 127, 0.16)); outline: none; }
+.ph-desc { resize: vertical; min-height: 2.6em; }
+.ph-edit-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.ph-edit-form { display: flex; flex-wrap: wrap; gap: 6px; }
+.ph-edit-form .ph-input { flex: 1 1 140px; width: auto; }

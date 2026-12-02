@@ -14,11 +14,11 @@
 //! - the info panel (`i`): date with its zone, file, size, camera and exposure, place, stack.
 
 use leptos::prelude::*;
-use rynas_api_types::photos::AssetInfo;
+use rynas_api_types::photos::{AssetEdit, AssetInfo, EditResult, PlaceEdit, TakenEdit};
 use wasm_bindgen::JsCast;
 
 use crate::api;
-use crate::i18n::{lang, t};
+use crate::i18n::{lang, t, tn};
 
 /// One photo the viewer can show: what the timeline knows of it.
 #[derive(Debug, Clone, PartialEq)]
@@ -565,7 +565,16 @@ pub fn Viewer(
                     <button type="button" class="ph-nav ph-next" on:click=move |_| step(true) aria-label=move || t("next")>"›"</button>
                 </Show>
                 <Show when=move || info_open.get()>
-                    <aside class="ph-info">{move || details.get().map(info_view)}</aside>
+                    <aside class="ph-info">
+                        {move || details.get().map(|i| {
+                            let editable = i.editable;
+                            let i2 = i.clone();
+                            view! {
+                                {editable.then(|| view! { <EditPanel i=i2 saved=Callback::new(move |_| info.refetch()) /> })}
+                                {info_view(i)}
+                            }
+                        })}
+                    </aside>
                 </Show>
             </div>
         </Show>
@@ -621,6 +630,160 @@ pub fn exposure(i: &AssetInfo) -> String {
         parts.push(format!("ISO {iso}"));
     }
     parts.join(" · ")
+}
+
+/// Local seconds (read as UTC) as a `datetime-local` value.
+fn local_input(t: i64) -> String {
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(t as f64 * 1000.0));
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}", d.get_utc_full_year(), d.get_utc_month() + 1, d.get_utc_date(), d.get_utc_hours(), d.get_utc_minutes())
+}
+
+/// A `datetime-local` value as local seconds (read as UTC).
+fn parse_local(v: &str) -> Option<i64> {
+    let ms = js_sys::Date::parse(&format!("{v}:00Z"));
+    (!ms.is_nan()).then(|| (ms / 1000.0) as i64)
+}
+
+/// "UTC+02:00" for an offset in minutes.
+fn offset_label(z: i32) -> String {
+    format!("UTC{}{:02}:{:02}", if z < 0 { '−' } else { '+' }, z.abs() / 60, z.abs() % 60)
+}
+
+/// What a user who may write the library changes: stars, description, date, place, Reset.
+#[component]
+fn EditPanel(i: AssetInfo, saved: Callback<()>) -> impl IntoView {
+    let id = i.id;
+    let rating = RwSignal::new(i.rating);
+    let desc = RwSignal::new(i.description.clone().unwrap_or_default());
+    let desc_saved = StoredValue::new(i.description.clone().unwrap_or_default());
+    let failed = RwSignal::new(false);
+    let editing_date = RwSignal::new(false);
+    let editing_place = RwSignal::new(false);
+    let date_v = RwSignal::new(i.taken.map(local_input).unwrap_or_default());
+    let tz_v = RwSignal::new(i.tz.map(|z| z.to_string()).unwrap_or_default());
+    let lat_v = RwSignal::new(i.lat.map(|v| format!("{v:.6}")).unwrap_or_default());
+    let lon_v = RwSignal::new(i.lon.map(|v| format!("{v:.6}")).unwrap_or_default());
+    let send = move |e: AssetEdit, reload: bool| {
+        failed.set(false);
+        leptos::task::spawn_local(async move {
+            match api::post::<_, EditResult>("/assets/edit", &AssetEdit { ids: vec![id], ..e }).await {
+                Ok(r) if r.edited > 0 => {
+                    if reload {
+                        saved.run(());
+                    }
+                }
+                _ => failed.set(true),
+            }
+        });
+    };
+    let rate = move |n: u8| {
+        let n = if rating.get_untracked() == n { 0 } else { n };
+        rating.set(n);
+        send(AssetEdit { rating: Some(n), ..Default::default() }, false);
+    };
+    let save_desc = move || {
+        let d = desc.get_untracked();
+        if d != desc_saved.get_value() {
+            desc_saved.set_value(d.clone());
+            send(AssetEdit { description: Some(d), ..Default::default() }, false);
+        }
+    };
+    let save_date = move || {
+        let Some(local) = parse_local(&date_v.get_untracked()) else {
+            failed.set(true);
+            return;
+        };
+        let tz = tz_v.get_untracked().parse::<i32>().ok();
+        editing_date.set(false);
+        send(AssetEdit { taken: Some(TakenEdit { local, tz }), ..Default::default() }, true);
+    };
+    let save_place = move |clear: bool| {
+        let p = if clear {
+            PlaceEdit::default()
+        } else {
+            match (lat_v.get_untracked().trim().replace(',', ".").parse::<f64>(), lon_v.get_untracked().trim().replace(',', ".").parse::<f64>()) {
+                (Ok(a), Ok(b)) => PlaceEdit { lat: Some(a), lon: Some(b) },
+                _ => {
+                    failed.set(true);
+                    return;
+                }
+            }
+        };
+        editing_place.set(false);
+        send(AssetEdit { place: Some(p), ..Default::default() }, true);
+    };
+    // the stars from the keyboard too (1 to 5; the same number again takes them away)
+    let listener = window_event_listener(leptos::ev::keydown, move |ev| {
+        let typing = ev
+            .target()
+            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+            .is_some_and(|e| matches!(e.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"));
+        if typing || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+            return;
+        }
+        if let Ok(n) = ev.key().parse::<u8>()
+            && (1..=5).contains(&n)
+        {
+            ev.prevent_default();
+            rate(n);
+        }
+    });
+    on_cleanup(move || listener.remove());
+    let offsets: Vec<i32> = (-48..=56).map(|q| q * 15).collect();
+    let edited = i.edited;
+    view! {
+        <div class="ph-edit">
+            <div class="ph-stars" role="group" aria-label=move || t("edit.rating")>
+                {(1..=5u8).map(|n| view! {
+                    <button
+                        type="button"
+                        class="ph-star"
+                        class:lit={move || rating.get() >= n}
+                        aria-pressed={move || (rating.get() >= n).to_string()}
+                        title=move || format!("{} ({n})", tn("edit.stars", n as usize))
+                        aria-label=move || tn("edit.stars", n as usize)
+                        on:click=move |_| rate(n)
+                    >{move || if rating.get() >= n { "★" } else { "☆" }}</button>
+                }).collect_view()}
+            </div>
+            <textarea
+                class="ph-input ph-desc"
+                rows="2"
+                maxlength="2000"
+                placeholder=move || t("edit.description")
+                aria-label=move || t("edit.description")
+                prop:value=move || desc.get()
+                on:input=move |ev| desc.set(event_target_value(&ev))
+                on:blur=move |_| save_desc()
+            ></textarea>
+            <div class="ph-edit-row">
+                <button type="button" class="ph-chip" on:click=move |_| editing_date.update(|v| *v = !*v)>{t("edit.date")}</button>
+                <button type="button" class="ph-chip" on:click=move |_| editing_place.update(|v| *v = !*v)>{t("edit.place")}</button>
+                {edited.then(|| view! {
+                    <button type="button" class="ph-chip" title=move || t("edit.reset_hint") on:click=move |_| send(AssetEdit { reset: true, ..Default::default() }, true)>{t("edit.reset")}</button>
+                })}
+            </div>
+            <Show when=move || editing_date.get()>
+                <form class="ph-edit-form" on:submit=move |ev: leptos::ev::SubmitEvent| { ev.prevent_default(); save_date(); }>
+                    <input class="ph-input" type="datetime-local" aria-label=move || t("info.date") prop:value=move || date_v.get() on:input=move |ev| date_v.set(event_target_value(&ev)) />
+                    <select class="ph-input" aria-label=move || t("edit.zone") prop:value=move || tz_v.get() on:change=move |ev| tz_v.set(event_target_value(&ev))>
+                        <option value="">{t("edit.no_zone")}</option>
+                        {offsets.clone().into_iter().map(|z| view! { <option value=z.to_string()>{offset_label(z)}</option> }).collect_view()}
+                    </select>
+                    <button type="submit" class="ph-chip active">{t("edit.save")}</button>
+                </form>
+            </Show>
+            <Show when=move || editing_place.get()>
+                <form class="ph-edit-form" on:submit=move |ev: leptos::ev::SubmitEvent| { ev.prevent_default(); save_place(false); }>
+                    <input class="ph-input" inputmode="decimal" placeholder=move || t("edit.lat") aria-label=move || t("edit.lat") prop:value=move || lat_v.get() on:input=move |ev| lat_v.set(event_target_value(&ev)) />
+                    <input class="ph-input" inputmode="decimal" placeholder=move || t("edit.lon") aria-label=move || t("edit.lon") prop:value=move || lon_v.get() on:input=move |ev| lon_v.set(event_target_value(&ev)) />
+                    <button type="submit" class="ph-chip active">{t("edit.save")}</button>
+                    <button type="button" class="ph-chip" on:click=move |_| save_place(true)>{t("edit.no_place")}</button>
+                </form>
+            </Show>
+            {move || failed.get().then(|| view! { <p class="ph-error">{t("act.failed")}</p> })}
+        </div>
+    }
 }
 
 fn info_view(i: AssetInfo) -> impl IntoView {

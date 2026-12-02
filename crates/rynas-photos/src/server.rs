@@ -258,6 +258,25 @@ async fn album_op<T: Send + 'static>(ctx: &Ctx, f: impl FnOnce(&Connection) -> R
     with_db(ctx, move |c| Ok(f(c))).await?.map_err(refused)
 }
 
+/// `POST assets/edit`
+async fn asset_edit(
+    State(ctx): State<Ctx>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::AssetEdit>,
+) -> Result<Json<rynas_api_types::photos::EditResult>, Fail> {
+    let user = user_of(&headers)?;
+    let reset = req.reset;
+    let r = with_db(&ctx, move |c| crate::edits::edit(c, &user, &req))
+        .await?
+        .map(Json)
+        .map_err(|b| Fail(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, format!("{}: {}", b.0, b.1)))?;
+    if reset {
+        // the files' own metadata are read again
+        ctx.work.wake();
+    }
+    Ok(r)
+}
+
 /// `GET albums`
 async fn albums(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::AlbumList>, Fail> {
     let user = user_of(&headers)?;
@@ -701,6 +720,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/albums/{{id}}/add"), post(album_add))
         .route(&format!("{base}/albums/{{id}}/remove"), post(album_remove))
         .route(&format!("{base}/assets/mark"), post(mark))
+        .route(&format!("{base}/assets/edit"), post(asset_edit))
         .route(&format!("{base}/assets/files"), post(asset_files))
         .route(&format!("{base}/assets/download"), get(download))
         .merge(internal)
