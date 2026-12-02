@@ -465,5 +465,8 @@ API, so the Android app reuses its authenticated image loader.
   when the places file changes (`meta` key `places`).
 - `GET places`: the places of the user's photos (stack tops, not archived), most photos first,
   at most 500, each with its newest photo. Search `place:` (town, region, English country).
-  The interface writes the country in its own language (`Intl.DisplayNames`); the town's name
-  is GeoNames' own.
+  The interface writes the country in its own language (`Intl.DisplayNames`) and the town and
+  region in Italian, Russian or Chinese where GeoNames has a name of their own (alternateNamesV2,
+  the everyday "short" name first: Roma, Lombardia, Monaco di Baviera), else the international
+  one; `place_local` keeps them and the search finds them too. The CI caches GeoNames' files
+  for a month.

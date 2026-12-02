@@ -23,11 +23,12 @@ RUST_IMAGE=${RUST_IMAGE:-rust:1.98-trixie}
 CARGO_DEB_VERSION=${CARGO_DEB_VERSION:-3.8.0}
 BUILD_UI=0
 DOCKER=1
+INSIDE=0
 for a in "$@"; do
     case "$a" in
         --build-ui) BUILD_UI=1 ;;
         --no-docker) DOCKER=0 ;;
-        --inside) DOCKER=0 ;;
+        --inside) DOCKER=0; INSIDE=1 ;;
         -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
@@ -47,6 +48,18 @@ fi
 if [ ! -f "$UI_DIST/index.html" ] || ! ls "$UI_DIST"/*.wasm >/dev/null 2>&1; then
     echo "no built UI in $UI_DIST: run with --build-ui (needs trunk)" >&2
     exit 1
+fi
+
+# the Photos plugin's places for offline reverse geocoding (GeoNames cities500 and the names in
+# the interface's languages, CC BY 4.0; tools/geo/build_places.py), on the host (the container
+# has no Python); without the network the package goes without them (photos then keep their
+# coordinates and get no place names)
+if [ "$INSIDE" = 0 ]; then
+    mkdir -p "$ROOT/target/geo"
+    if ! python3 -I tools/geo/build_places.py "$ROOT/target/geo/places.bin" "$ROOT/target/geo"; then
+        echo "warning: no GeoNames data: rynas-photos goes without place names" >&2
+        rm -f "$ROOT/target/geo/places.bin"
+    fi
 fi
 
 if [ "$DOCKER" = 1 ]; then
@@ -118,14 +131,8 @@ mkdir -p "$STAGE/photos-ui"
 [ -f "$STAGE/photos-ui/$PHOTOS_ENTRY" ] || { echo "Photos interface incomplete: no $PHOTOS_ENTRY" >&2; exit 1; }
 precompress "$STAGE/photos-ui"
 
-# the Photos plugin's places for offline reverse geocoding (GeoNames cities500, CC BY 4.0,
-# tools/geo/build_places.py); without the network the package goes without them (photos then
-# keep their coordinates and get no place names)
-mkdir -p "$ROOT/target/geo"
-if ! python3 -I tools/geo/build_places.py "$STAGE/places.bin" "$ROOT/target/geo"; then
-    echo "warning: no GeoNames data: rynas-photos goes without place names" >&2
-    : > "$STAGE/places.bin"
-fi
+# the places file made before the container (below)
+cp "$ROOT/target/geo/places.bin" "$STAGE/places.bin" 2>/dev/null || : > "$STAGE/places.bin"
 
 # DEP-5 copyright: header and short licenses + full AGPL-3.0 and OFL-1.1 texts
 fmt_license() { sed -e 's/[[:space:]]*$//' -e 's/^$/./' -e 's/^/ /' "$1"; }

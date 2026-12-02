@@ -439,6 +439,19 @@ pub struct PlaceName {
     pub admin: Option<String>,
     pub cc: String,
     pub country: String,
+    /// The town and region in other languages (`it`, `ru`, `zh`), where they have a name of
+    /// their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local: Vec<LocalPlace>,
+}
+
+/// A place's names in one language.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LocalPlace {
+    pub lang: String,
+    pub city: String,
+    #[serde(default)]
+    pub admin: Option<String>,
 }
 
 /// One place of `GET places`: its name, how many of the user's photos are there and the

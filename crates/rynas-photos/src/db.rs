@@ -247,6 +247,7 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE asset ADD COLUMN place_admin TEXT;
     ALTER TABLE asset ADD COLUMN place_cc TEXT;
     ALTER TABLE asset ADD COLUMN place_country TEXT;
+    ALTER TABLE asset ADD COLUMN place_local TEXT;
     CREATE INDEX asset_place ON asset (place_cc, place_city) WHERE place_city IS NOT NULL;
     DROP TRIGGER asset_fts_insert;
     DROP TRIGGER asset_fts_update;
@@ -258,13 +259,14 @@ const MIGRATIONS: &[&str] = &[
             trim(COALESCE(a.camera_make, '') || ' ' || COALESCE(a.camera_model, '')) AS camera,
             COALESCE(a.lens, '') AS lens,
             COALESCE(e.description, a.description, '') AS text,
-            trim(COALESCE(a.place_city, '') || ' ' || COALESCE(a.place_admin, '') || ' ' || COALESCE(a.place_country, '')) AS place
+            trim(COALESCE(a.place_city, '') || ' ' || COALESCE(a.place_admin, '') || ' ' || COALESCE(a.place_country, '') || ' '
+                || replace(replace(COALESCE(a.place_local, ''), char(9), ' '), char(10), ' ')) AS place
         FROM asset a LEFT JOIN asset_edit e ON e.asset_id = a.id;
     INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src;
     CREATE TRIGGER asset_fts_insert AFTER INSERT ON asset BEGIN
         INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src WHERE id = new.id;
     END;
-    CREATE TRIGGER asset_fts_update AFTER UPDATE OF rel_path, camera_make, camera_model, lens, description, place_city, place_admin, place_country ON asset BEGIN
+    CREATE TRIGGER asset_fts_update AFTER UPDATE OF rel_path, camera_make, camera_model, lens, description, place_city, place_admin, place_country, place_local ON asset BEGIN
         DELETE FROM asset_fts WHERE rowid = old.id;
         INSERT INTO asset_fts (rowid, path, camera, lens, text, place) SELECT id, path, camera, lens, text, place FROM asset_fts_src WHERE id = new.id;
     END;

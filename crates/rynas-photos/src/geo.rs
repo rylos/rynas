@@ -28,7 +28,12 @@ pub struct Place {
     pub cc: String,
     /// The country's English name (the interface shows its own language's).
     pub country: String,
+    /// The town and region in the interface's other languages, where GeoNames has them.
+    pub local: Vec<rynas_api_types::photos::LocalPlace>,
 }
+
+/// The languages of translated names, by their code in the places file.
+const LANGS: [&str; 4] = ["en", "it", "ru", "zh"];
 
 struct Rec {
     lat: i32,
@@ -44,6 +49,9 @@ pub struct Places {
     countries: Vec<([u8; 2], u32)>,
     text: Vec<u8>,
     grid: HashMap<(i16, i16), Vec<u32>>,
+    /// Translated names: place (or region) → (language, name).
+    place_names: HashMap<u32, Vec<(u8, u32)>>,
+    admin_names: HashMap<u16, Vec<(u8, u32)>>,
     /// The file's identity (size and time), to tell when it changed.
     pub stamp: String,
 }
@@ -56,12 +64,13 @@ impl Places {
     /// Reads a places file.
     pub fn parse(bytes: &[u8], stamp: String) -> Result<Places, String> {
         let bad = || "not a places file".to_string();
-        if !bytes.starts_with(b"RYGEO1\0\0") || bytes.len() < 24 {
+        if !bytes.starts_with(b"RYGEO2\0\0") || bytes.len() < 32 {
             return Err(bad());
         }
         let u32_at = |i: usize| -> Result<u32, String> { Ok(u32::from_le_bytes(bytes.get(i..i + 4).ok_or_else(bad)?.try_into().map_err(|_| bad())?)) };
         let (np, na, nc, nt) = (u32_at(8)? as usize, u32_at(12)? as usize, u32_at(16)? as usize, u32_at(20)? as usize);
-        let mut i = 24;
+        let (npn, nan) = (u32_at(24)? as usize, u32_at(28)? as usize);
+        let mut i = 32;
         let mut countries = Vec::with_capacity(nc);
         for _ in 0..nc {
             let code = bytes.get(i..i + 2).ok_or_else(bad)?;
@@ -86,12 +95,24 @@ impl Places {
             });
             i += 16;
         }
+        let mut place_names: HashMap<u32, Vec<(u8, u32)>> = HashMap::new();
+        for _ in 0..npn {
+            let b = bytes.get(i..i + 9).ok_or_else(bad)?;
+            place_names.entry(u32::from_le_bytes([b[0], b[1], b[2], b[3]])).or_default().push((b[4], u32::from_le_bytes([b[5], b[6], b[7], b[8]])));
+            i += 9;
+        }
+        let mut admin_names: HashMap<u16, Vec<(u8, u32)>> = HashMap::new();
+        for _ in 0..nan {
+            let b = bytes.get(i..i + 7).ok_or_else(bad)?;
+            admin_names.entry(u16::from_le_bytes([b[0], b[1]])).or_default().push((b[2], u32::from_le_bytes([b[3], b[4], b[5], b[6]])));
+            i += 7;
+        }
         let text = bytes.get(i..i + nt).ok_or_else(bad)?.to_vec();
         let mut grid: HashMap<(i16, i16), Vec<u32>> = HashMap::new();
         for (n, r) in recs.iter().enumerate() {
             grid.entry(cell(f64::from(r.lat) / 1e5, f64::from(r.lon) / 1e5)).or_default().push(n as u32);
         }
-        Ok(Places { recs, admins, countries, text, grid, stamp })
+        Ok(Places { recs, admins, countries, text, grid, place_names, admin_names, stamp })
     }
 
     fn name(&self, off: u32) -> String {
@@ -131,7 +152,21 @@ impl Places {
         let r = &self.recs[n as usize];
         let (code, cname) = self.countries.get(usize::from(r.country))?;
         let admin = (r.admin != 0xFFFF).then(|| self.admins.get(usize::from(r.admin)).map(|(_, a)| self.name(*a))).flatten().filter(|a| !a.is_empty());
-        Some(Place { city: self.name(r.name), admin, cc: String::from_utf8_lossy(code).into_owned(), country: self.name(*cname) })
+        let city = self.name(r.name);
+        // each language with a name of its own for the town or the region
+        let tr = |list: Option<&Vec<(u8, u32)>>, lang: u8| list.and_then(|l| l.iter().find(|(x, _)| *x == lang)).map(|(_, o)| self.name(*o));
+        let local = (1..LANGS.len() as u8)
+            .filter_map(|lang| {
+                let c = tr(self.place_names.get(&n), lang);
+                let a = (r.admin != 0xFFFF).then(|| tr(self.admin_names.get(&r.admin), lang)).flatten();
+                (c.is_some() || a.is_some()).then(|| rynas_api_types::photos::LocalPlace {
+                    lang: LANGS[usize::from(lang)].to_string(),
+                    city: c.unwrap_or_else(|| city.clone()),
+                    admin: a.or_else(|| admin.clone()),
+                })
+            })
+            .collect();
+        Some(Place { city, admin, cc: String::from_utf8_lossy(code).into_owned(), country: self.name(*cname), local })
     }
 }
 
@@ -173,17 +208,34 @@ pub fn set_place(c: &Connection, id: i64) -> Result<(), String> {
         (Some((Some(la), Some(lo))), Some(pl)) => pl.lookup(la, lo),
         _ => None,
     };
-    let (city, admin, cc, country) = match &found {
-        Some(p) => (Some(p.city.as_str()), p.admin.as_deref(), Some(p.cc.as_str()), Some(p.country.as_str())),
-        None => (None, None, None, None),
+    let (city, admin, cc, country, local) = match &found {
+        Some(p) => (Some(p.city.as_str()), p.admin.as_deref(), Some(p.cc.as_str()), Some(p.country.as_str()), encode_local(&p.local)),
+        None => (None, None, None, None, None),
     };
     c.execute(
-        "UPDATE asset SET place_city = ?2, place_admin = ?3, place_cc = ?4, place_country = ?5
-         WHERE id = ?1 AND (place_city IS NOT ?2 OR place_admin IS NOT ?3 OR place_cc IS NOT ?4 OR place_country IS NOT ?5)",
-        params![id, city, admin, cc, country],
+        "UPDATE asset SET place_city = ?2, place_admin = ?3, place_cc = ?4, place_country = ?5, place_local = ?6
+         WHERE id = ?1 AND (place_city IS NOT ?2 OR place_admin IS NOT ?3 OR place_cc IS NOT ?4 OR place_country IS NOT ?5 OR place_local IS NOT ?6)",
+        params![id, city, admin, cc, country, local],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The translated names as stored: one line per language, `lang\tcity\tregion`.
+fn encode_local(l: &[rynas_api_types::photos::LocalPlace]) -> Option<String> {
+    let clean = |s: &str| s.replace(['\t', '\n'], " ");
+    (!l.is_empty()).then(|| l.iter().map(|p| format!("{}\t{}\t{}", p.lang, clean(&p.city), clean(p.admin.as_deref().unwrap_or("")))).collect::<Vec<_>>().join("\n"))
+}
+
+fn decode_local(s: Option<String>) -> Vec<rynas_api_types::photos::LocalPlace> {
+    s.unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (lang, city, admin) = (f.next()?, f.next()?, f.next().unwrap_or(""));
+            Some(rynas_api_types::photos::LocalPlace { lang: lang.into(), city: city.into(), admin: (!admin.is_empty()).then(|| admin.into()) })
+        })
+        .collect()
 }
 
 /// When the places file is not the one the places were found with: every asset with
@@ -213,9 +265,17 @@ pub fn refresh(c: &Connection) -> Result<(), String> {
 pub fn name_of(c: &Connection, id: i64) -> Result<Option<rynas_api_types::photos::PlaceName>, String> {
     use rusqlite::OptionalExtension;
     c.query_row(
-        "SELECT place_city, place_admin, place_cc, place_country FROM asset WHERE id = ?1 AND place_city IS NOT NULL",
+        "SELECT place_city, place_admin, place_cc, place_country, place_local FROM asset WHERE id = ?1 AND place_city IS NOT NULL",
         params![id],
-        |r| Ok(rynas_api_types::photos::PlaceName { city: r.get(0)?, admin: r.get(1)?, cc: r.get::<_, Option<String>>(2)?.unwrap_or_default(), country: r.get::<_, Option<String>>(3)?.unwrap_or_default() }),
+        |r| {
+            Ok(rynas_api_types::photos::PlaceName {
+                city: r.get(0)?,
+                admin: r.get(1)?,
+                cc: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                country: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                local: decode_local(r.get(4)?),
+            })
+        },
     )
     .optional()
     .map_err(|e| e.to_string())
@@ -228,7 +288,7 @@ pub fn list(c: &Connection, user: &str) -> Result<rynas_api_types::photos::Place
     // SQLite gives the other columns of the row MAX() picked
     let mut st = c
         .prepare_cached(&format!(
-            "SELECT a.place_city, a.place_admin, a.place_cc, a.place_country, COUNT(*), MAX(a.taken_at_utc), a.id, a.hash_b3, a.thumb_rev
+            "SELECT a.place_city, a.place_admin, a.place_cc, a.place_country, COUNT(*), MAX(a.taken_at_utc), a.id, a.hash_b3, a.thumb_rev, a.place_local
              FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?1
              LEFT JOIN mark k ON k.user = ?1 AND k.asset_id = COALESCE(a.stack_id, a.id)
@@ -242,7 +302,13 @@ pub fn list(c: &Connection, user: &str) -> Result<rynas_api_types::photos::Place
         .query_map(params![user], |r| {
             let hash: Option<Vec<u8>> = r.get(7)?;
             Ok(PlaceEntry {
-                place: PlaceName { city: r.get(0)?, admin: r.get(1)?, cc: r.get::<_, Option<String>>(2)?.unwrap_or_default(), country: r.get::<_, Option<String>>(3)?.unwrap_or_default() },
+                place: PlaceName {
+                    city: r.get(0)?,
+                    admin: r.get(1)?,
+                    cc: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    country: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    local: decode_local(r.get(9)?),
+                },
                 items: r.get::<_, i64>(4)?.clamp(0, i64::from(u32::MAX)) as u32,
                 cover: Some(r.get(6)?),
                 cover_v: crate::timeline::version(hash.as_deref(), r.get(8)?),
@@ -257,7 +323,8 @@ pub fn list(c: &Connection, user: &str) -> Result<rynas_api_types::photos::Place
 pub(crate) mod tests {
     use super::*;
 
-    /// A places file with Rome, Milan, a hamlet near Milan and a place near the antimeridian.
+    /// A places file with Rome, Milan, a hamlet near Milan and a place near the antimeridian;
+    /// Rome and Lombardy have Italian and Russian names.
     pub fn sample() -> Vec<u8> {
         let mut text = Vec::new();
         let mut at = |s: &str| {
@@ -269,8 +336,9 @@ pub(crate) mod tests {
         let (it, fj) = (at("Italy"), at("Fiji"));
         let (lazio, lombardy) = (at("Lazio"), at("Lombardy"));
         let (roma, milano, frazione, taveuni) = (at("Rome"), at("Milan"), at("Cascina"), at("Waiyevo"));
-        let mut b = b"RYGEO1\0\0".to_vec();
-        for v in [4u32, 2, 2, text.len() as u32] {
+        let (roma_it, roma_ru, lombardia_it) = (at("Roma"), at("Рим"), at("Lombardia"));
+        let mut b = b"RYGEO2\0\0".to_vec();
+        for v in [4u32, 2, 2, text.len() as u32, 2, 1] {
             b.extend(v.to_le_bytes());
         }
         for (c, n) in [(b"IT", it), (b"FJ", fj)] {
@@ -288,6 +356,14 @@ pub(crate) mod tests {
             b.extend(a.to_le_bytes());
             b.extend(c.to_le_bytes());
         }
+        for (p, lang, n) in [(0u32, 1u8, roma_it), (0, 2, roma_ru)] {
+            b.extend(p.to_le_bytes());
+            b.push(lang);
+            b.extend(n.to_le_bytes());
+        }
+        b.extend(1u16.to_le_bytes());
+        b.push(1u8);
+        b.extend(lombardia_it.to_le_bytes());
         b.extend(text);
         b
     }
@@ -297,7 +373,15 @@ pub(crate) mod tests {
         let p = Places::parse(&sample(), "x".into()).unwrap();
         let roma = p.lookup(41.9028, 12.4964).unwrap();
         assert_eq!((roma.city.as_str(), roma.admin.as_deref(), roma.cc.as_str(), roma.country.as_str()), ("Rome", Some("Lazio"), "IT", "Italy"));
-        assert_eq!(p.lookup(45.47, 9.19).unwrap().city, "Milan");
+        let local = |l: &str, p: &Place| p.local.iter().find(|x| x.lang == l).map(|x| (x.city.clone(), x.admin.clone()));
+        assert_eq!(local("it", &roma), Some(("Roma".into(), Some("Lazio".into()))));
+        assert_eq!(local("ru", &roma), Some(("Рим".into(), Some("Lazio".into()))));
+        assert_eq!(local("zh", &roma), None);
+        let milan = p.lookup(45.47, 9.19).unwrap();
+        assert_eq!(milan.city, "Milan");
+        // only the region has an Italian name: the town keeps its own
+        assert_eq!(local("it", &milan), Some(("Milan".into(), Some("Lombardia".into()))));
+        assert_eq!(decode_local(encode_local(&roma.local)), roma.local);
         assert_eq!(p.lookup(45.515, 9.245).unwrap().city, "Cascina");
         // across the antimeridian, no region
         let fj = p.lookup(-16.8, -179.99).unwrap();

@@ -6,23 +6,36 @@ use leptos::prelude::*;
 use rynas_api_types::photos::{PlaceEntry, PlaceList, PlaceName};
 
 use crate::api::{self, Fail};
-use crate::i18n::{country_name, t};
+use crate::i18n::{country_name, lang, t};
 
-/// The search that shows a place's photos.
+/// The town and region in the page's language: its own names where GeoNames has them
+/// ("Roma", "Lombardia" in Italian), else the international ones.
+pub fn names(p: &PlaceName) -> (String, Option<String>) {
+    let lang = lang();
+    let base = lang.split('-').next().unwrap_or(&lang);
+    match p.local.iter().find(|l| l.lang == base) {
+        Some(l) => (l.city.clone(), l.admin.clone()),
+        None => (p.city.clone(), p.admin.clone()),
+    }
+}
+
+/// The search that shows a place's photos (the translated names are searched too).
 pub fn search_href(p: &PlaceName) -> String {
-    let words = match &p.admin {
-        Some(a) => format!("{} {a}", p.city),
-        None => p.city.clone(),
+    let (city, admin) = names(p);
+    let words = match admin {
+        Some(a) if a != city => format!("{city} {a}"),
+        _ => city,
     };
     format!("/photos/search?q={}", String::from(js_sys::encode_uri_component(&format!("place:\"{words}\""))))
 }
 
-/// "Rome, Lazio, Italy" in the page's language.
+/// "Roma, Lazio, Italia" in the page's language.
 pub fn label(p: &PlaceName) -> String {
     let country = country_name(&p.cc, &p.country);
-    match &p.admin {
-        Some(a) if a != &p.city => format!("{}, {a}, {country}", p.city),
-        _ => format!("{}, {country}", p.city),
+    let (city, admin) = names(p);
+    match admin {
+        Some(a) if a != city => format!("{city}, {a}, {country}"),
+        _ => format!("{city}, {country}"),
     }
 }
 
@@ -74,7 +87,8 @@ fn card(e: PlaceEntry, nav: Callback<String>) -> impl IntoView {
     let to = search_href(&e.place);
     let h = to.clone();
     let title = label(&e.place);
-    let sub = e.place.admin.clone().filter(|a| a != &e.place.city).unwrap_or_default();
+    let (city, admin) = names(&e.place);
+    let sub = admin.filter(|a| a != &city).unwrap_or_default();
     view! {
         <a class="ph-folder" href=h title=title on:click=move |ev: leptos::ev::MouseEvent| {
             if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
@@ -88,7 +102,7 @@ fn card(e: PlaceEntry, nav: Callback<String>) -> impl IntoView {
                     None => view! { <span class="ph-folder-icon" aria-hidden="true"></span> }.into_any(),
                 }}
             </span>
-            <span class="ph-folder-name">{e.place.city.clone()}</span>
+            <span class="ph-folder-name">{city}</span>
             <span class="ph-folder-count">{(!sub.is_empty()).then(|| format!("{sub} · "))}{e.items}" "{t("items")}</span>
         </a>
     }

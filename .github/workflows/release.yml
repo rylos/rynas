@@ -73,6 +73,17 @@ jobs:
           echo "$TRUNK_SHA256  $RUNNER_TEMP/trunk.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/trunk.tgz" -C "$RUNNER_TEMP" trunk
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      # GeoNames' files for the Photos places, downloaded once a month (build_places.py reuses
+      # what target/geo holds)
+      - name: Month
+        id: month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4.2.3
+        with:
+          path: |
+            target/geo/*.zip
+            target/geo/*.txt
+          key: geonames-${{ steps.month.outputs.month }}
       # the UI with trunk here, the binaries and cargo deb in a Debian 13 container
       - run: packaging/build-deb.sh --build-ui
       - uses: actions/upload-artifact@v7.0.2
