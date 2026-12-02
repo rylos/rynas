@@ -62,7 +62,9 @@ export function openMenu(x, y, items) {
   for (const item of items) {
     if (!item) continue;
     if (item === "-") {
-      menu.append(document.createElement("hr"));
+      // no divider at the top, twice in a row or right under a title: empty groups leave none
+      const last = menu.lastElementChild;
+      if (last && last.tagName !== "HR" && !last.classList.contains("mlabel")) menu.append(document.createElement("hr"));
       continue;
     }
     if (item.title) {
@@ -79,6 +81,7 @@ export function openMenu(x, y, items) {
     menu.append(b);
     buttons.push(b);
   }
+  if (menu.lastElementChild?.tagName === "HR") menu.lastElementChild.remove();
   menu.hidden = false;
   // at the pointer, down and to the right; pushed back only where it would leave the app
   const r = menu.getBoundingClientRect();
