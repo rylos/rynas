@@ -5,8 +5,11 @@
 //!   reloaded: alone, without neighbours, until the timeline around it is loaded);
 //! - the thumbnail first (already in the browser's cache), the preview over it when it arrives;
 //!   the next and the previous previews are fetched ahead;
-//! - zoom (double click, `z`) shows the original when the browser can draw it (JPEG, PNG, WebP,
-//!   GIF, AVIF), else the preview, and is moved by dragging;
+//! - zoom up to 10×: the wheel and a trackpad's pinch around the pointer, two fingers around
+//!   their middle, a double click at its point (2×, again back), `z` or the bar's button, `+`
+//!   `−` `0`; the photo is moved by dragging, without leaving an empty band; the original is
+//!   fetched on the first zoom when the browser can draw it (JPEG, PNG, WebP, GIF, AVIF) and
+//!   shown once loaded, else the preview stays;
 //! - swipe or arrows for the neighbours, `Esc` or the close button to go back to the grid;
 //! - the info panel (`i`): date with its zone, file, size, camera and exposure, place, stack.
 
@@ -43,6 +46,72 @@ fn preload(e: &Entry) {
     }
 }
 
+/// A size or a point, in px.
+type Pair = (f64, f64);
+
+/// How far a photo is zoomed and moved: `s` times its fitted size, its centre moved by
+/// (`x`, `y`) px from the stage's centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zoom {
+    pub s: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Zoom {
+    /// The whole photo fitted in the stage.
+    pub const FIT: Zoom = Zoom { s: 1.0, x: 0.0, y: 0.0 };
+    /// The zoom of a double click, a key or the bar's button.
+    pub const STEP: f64 = 2.0;
+
+    pub fn zoomed(self) -> bool {
+        self.s > 1.001
+    }
+
+    /// Kept inside the stage: no empty band on a side the photo overflows, centred on an axis
+    /// it does not fill. `fit` is the photo's fitted size, `stage` the stage's.
+    pub fn clamp(self, fit: (f64, f64), stage: (f64, f64)) -> Zoom {
+        let half = |f: f64, st: f64| ((f * self.s - st) / 2.0).max(0.0);
+        let (hx, hy) = (half(fit.0, stage.0), half(fit.1, stage.1));
+        Zoom { s: self.s, x: self.x.clamp(-hx, hx), y: self.y.clamp(-hy, hy) }
+    }
+
+    /// Zoomed to `s` (within 1..=`max`) keeping the point at (`px`, `py`) from the stage's
+    /// centre where it is: the spot under the pointer stays under it.
+    pub fn at(self, s: f64, px: f64, py: f64, max: f64, fit: (f64, f64), stage: (f64, f64)) -> Zoom {
+        let s = s.clamp(1.0, max.max(1.0));
+        let k = s / self.s;
+        Zoom { s, x: px - (px - self.x) * k, y: py - (py - self.y) * k }.clamp(fit, stage)
+    }
+}
+
+/// The largest zoom (10× the fitted photo, as the best viewers allow).
+pub const MAX_ZOOM: f64 = 10.0;
+
+/// The zoom factor of a wheel turn: `delta` px (lines already turned into px); a trackpad's
+/// pinch (the wheel with Ctrl) moves in smaller steps, so it counts more.
+pub fn wheel_factor(delta: f64, pinch: bool) -> f64 {
+    let d = delta.clamp(-200.0, 200.0);
+    (-d * if pinch { 0.01 } else { 0.002 }).exp()
+}
+
+/// What the pointers down on the stage are doing.
+#[derive(Debug, Clone, Copy)]
+enum Gesture {
+    /// One pointer: a swipe when not zoomed, a move of the photo when zoomed.
+    Drag { x0: f64, y0: f64, start: Zoom },
+    /// Two fingers: zoom by their distance around their middle, moved with it.
+    Pinch { d0: f64, mid0: (f64, f64), start: Zoom },
+    /// A pinch ended with a finger still down: nothing until all are up.
+    Done,
+}
+
+/// The distance of two pointers and their middle.
+fn spread(p: &[(i32, f64, f64)]) -> (f64, (f64, f64)) {
+    let (a, b) = (p[0], p[1]);
+    (((a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt().max(1.0), ((a.1 + b.1) / 2.0, (a.2 + b.2) / 2.0))
+}
+
 #[component]
 pub fn Viewer(
     /// The photo shown, `None` when closed.
@@ -55,10 +124,19 @@ pub fn Viewer(
     on_favorite: Callback<(i64, bool)>,
 ) -> impl IntoView {
     let info_open = RwSignal::new(false);
-    let zoom = RwSignal::new(false);
-    let pan = RwSignal::new((0.0f64, 0.0f64));
+    let zoom = RwSignal::new(Zoom::FIT);
+    // a finger or the mouse moving the photo: no easing, it follows
+    let moving = RwSignal::new(false);
     let preview_ready = RwSignal::new(false);
-    let drag: StoredValue<Option<(f64, f64, f64, f64)>> = StoredValue::new(None);
+    // the pointers down on the stage (id, x, y) and the gesture they started
+    let pointers: StoredValue<Vec<(i32, f64, f64)>> = StoredValue::new(Vec::new());
+    let gesture: StoredValue<Option<Gesture>> = StoredValue::new(None);
+    // the photo whose original is loaded (shown from then on), and the one being fetched
+    let hi_res: RwSignal<Option<i64>> = RwSignal::new(None);
+    let fetching: StoredValue<Option<i64>> = StoredValue::new(None);
+    let stage_ref = NodeRef::<leptos::html::Div>::new();
+    let img_ref = NodeRef::<leptos::html::Img>::new();
+    let wheel_cb = StoredValue::new_local(None::<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::WheelEvent)>>);
     let entry = Memo::new(move |_| {
         let id = current.get()?;
         Some(order.with(|o| o.iter().find(|e| e.id == id).cloned()).unwrap_or(Entry { id, v: String::new(), video: false, favorite: false }))
@@ -85,8 +163,8 @@ pub fn Viewer(
     // a new photo: fresh view, neighbours fetched ahead
     Effect::new(move || {
         current.track();
-        zoom.set(false);
-        pan.set((0.0, 0.0));
+        zoom.set(Zoom::FIT);
+        hi_res.set(None);
         preview_ready.set(false);
         if let Some((p, n)) = neighbours.get() {
             n.iter().chain(p.iter()).for_each(preload);
@@ -114,6 +192,80 @@ pub fn Viewer(
         }
     };
     let video = move || entry.get().is_some_and(|e| e.video) || details.get().is_some_and(|d| d.video);
+    // the sizes zoom works with: the photo fitted, the stage, and where the stage is
+    let measure = move || -> Option<(Pair, Pair, Pair)> {
+        let img = img_ref.get_untracked()?;
+        let r = stage_ref.get_untracked()?.get_bounding_client_rect();
+        let fit = (f64::from(img.offset_width()), f64::from(img.offset_height()));
+        (fit.0 > 0.0 && fit.1 > 0.0).then_some((fit, (r.width(), r.height()), (r.left(), r.top())))
+    };
+    // a point of the window from the stage's centre
+    let from_centre = move |cx: f64, cy: f64| match measure() {
+        Some((_, st, (l, t))) => (cx - l - st.0 / 2.0, cy - t - st.1 / 2.0),
+        None => (0.0, 0.0),
+    };
+    // the original, when the browser draws it: fetched on the first zoom, shown once loaded
+    let load_original = move || {
+        let Some(id) = current.get_untracked() else { return };
+        if hi_res.get_untracked() == Some(id)
+            || fetching.get_value() == Some(id)
+            || !details.get_untracked().is_some_and(|d| d.id == id && drawable(d.mime.as_deref()))
+        {
+            return;
+        }
+        fetching.set_value(Some(id));
+        if let Ok(img) = web_sys::HtmlImageElement::new() {
+            let done = wasm_bindgen::closure::Closure::once_into_js(move || {
+                if current.try_get_untracked().flatten() == Some(id) {
+                    hi_res.try_set(Some(id));
+                }
+            });
+            img.set_onload(Some(done.unchecked_ref()));
+            img.set_src(&api::original(id, false));
+        }
+    };
+    // zoomed to `s` around a point from the stage's centre
+    let zoom_to = move |s: f64, px: f64, py: f64| {
+        if video() {
+            return;
+        }
+        let Some((fit, st, _)) = measure() else { return };
+        let z = zoom.get_untracked().at(s, px, py, MAX_ZOOM, fit, st);
+        zoom.set(z);
+        if z.zoomed() {
+            load_original();
+        }
+    };
+    // the double click, `z` and the bar's button: in to 2× at the point, or back out
+    let toggle_zoom = move |px: f64, py: f64| {
+        if zoom.get_untracked().zoomed() {
+            zoom.set(Zoom::FIT);
+        } else {
+            zoom_to(Zoom::STEP, px, py);
+        }
+    };
+    // the wheel zooms around the pointer; listened on the stage itself and not passive, so
+    // the page (or the browser, with Ctrl) does not zoom instead
+    Effect::new(move || {
+        let Some(el) = stage_ref.get() else { return };
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::WheelEvent)>::new(move |ev: web_sys::WheelEvent| {
+            ev.prevent_default();
+            let Some(z) = zoom.try_get_untracked() else { return };
+            let d = ev.delta_y()
+                * match ev.delta_mode() {
+                    1 => 16.0,
+                    2 => 400.0,
+                    _ => 1.0,
+                };
+            let (px, py) = from_centre(f64::from(ev.client_x()), f64::from(ev.client_y()));
+            zoom_to(z.s * wheel_factor(d, ev.ctrl_key()), px, py);
+        });
+        let opts = web_sys::AddEventListenerOptions::new();
+        opts.set_passive(false);
+        let _ = el.add_event_listener_with_callback_and_add_event_listener_options("wheel", cb.as_ref().unchecked_ref(), &opts);
+        // kept as long as the stage: a new stage replaces it
+        wheel_cb.set_value(Some(cb));
+    });
     // a live or motion photo: its clip plays once over the picture when it opens, again with
     // the LIVE button or `L`
     // keyed on the photo and its details only: a favorite toggled (which changes the
@@ -162,7 +314,10 @@ pub fn Viewer(
             "ArrowLeft" => step(false),
             "Escape" => on_close.run(()),
             "i" => info_open.update(|o| *o = !*o),
-            "z" => zoom.update(|z| *z = !*z),
+            "z" => toggle_zoom(0.0, 0.0),
+            "+" | "=" => zoom_to(zoom.get_untracked().s * 1.5, 0.0, 0.0),
+            "-" => zoom_to(zoom.get_untracked().s / 1.5, 0.0, 0.0),
+            "0" => zoom.set(Zoom::FIT),
             "d" => download(),
             "f" => toggle_favorite(),
             "l" => {
@@ -181,7 +336,7 @@ pub fn Viewer(
         let e = entry.get()?;
         let d = details.get();
         let v = if e.v.is_empty() { d.as_ref().map(|d| d.v.clone()).unwrap_or_default() } else { e.v.clone() };
-        if zoom.get() && d.as_ref().is_some_and(|d| drawable(d.mime.as_deref())) {
+        if hi_res.get() == Some(e.id) {
             return Some(api::original(e.id, false));
         }
         (!v.is_empty()).then(|| api::preview(e.id, &v))
@@ -196,31 +351,99 @@ pub fn Viewer(
             <div class="ph-viewer" class:info=move || info_open.get() role="dialog" aria-modal="true">
                 <div
                     class="ph-stage"
-                    class:zoomed=move || zoom.get()
-                    on:dblclick=move |_| {
-                        zoom.update(|z| *z = !*z);
-                        pan.set((0.0, 0.0));
+                    node_ref=stage_ref
+                    class:zoomed=move || zoom.get().zoomed()
+                    class:moving=move || moving.get()
+                    on:dblclick=move |ev: leptos::ev::MouseEvent| {
+                        let (px, py) = from_centre(f64::from(ev.client_x()), f64::from(ev.client_y()));
+                        toggle_zoom(px, py);
                     }
                     on:pointerdown=move |ev: leptos::ev::PointerEvent| {
-                        let (px, py) = pan.get_untracked();
-                        drag.set_value(Some((f64::from(ev.client_x()), f64::from(ev.client_y()), px, py)));
+                        if ev.button() > 0 {
+                            return;
+                        }
+                        if let Some(el) = stage_ref.get_untracked() {
+                            let _ = el.set_pointer_capture(ev.pointer_id());
+                        }
+                        let (x, y) = (f64::from(ev.client_x()), f64::from(ev.client_y()));
+                        pointers.update_value(|p| {
+                            p.retain(|q| q.0 != ev.pointer_id());
+                            p.push((ev.pointer_id(), x, y));
+                        });
+                        let z = zoom.get_untracked();
+                        let p = pointers.get_value();
+                        gesture.set_value(match p.len() {
+                            1 => Some(Gesture::Drag { x0: x, y0: y, start: z }),
+                            2 => {
+                                let (d0, (mx, my)) = spread(&p);
+                                Some(Gesture::Pinch { d0, mid0: from_centre(mx, my), start: z })
+                            }
+                            _ => Some(Gesture::Done),
+                        });
                     }
                     on:pointermove=move |ev: leptos::ev::PointerEvent| {
-                        if let (true, Some((x0, y0, px, py))) = (zoom.get_untracked(), drag.get_value()) {
-                            pan.set((px + f64::from(ev.client_x()) - x0, py + f64::from(ev.client_y()) - y0));
+                        let (x, y) = (f64::from(ev.client_x()), f64::from(ev.client_y()));
+                        let mut known = false;
+                        pointers.update_value(|p| {
+                            if let Some(q) = p.iter_mut().find(|q| q.0 == ev.pointer_id()) {
+                                (q.1, q.2) = (x, y);
+                                known = true;
+                            }
+                        });
+                        if !known {
+                            return;
+                        }
+                        let Some((fit, st, _)) = measure() else { return };
+                        match gesture.get_value() {
+                            Some(Gesture::Drag { x0, y0, start }) if start.zoomed() => {
+                                moving.set(true);
+                                zoom.set(Zoom { x: start.x + x - x0, y: start.y + y - y0, ..start }.clamp(fit, st));
+                            }
+                            Some(Gesture::Pinch { d0, mid0, start }) => {
+                                let p = pointers.get_value();
+                                if p.len() < 2 {
+                                    return;
+                                }
+                                moving.set(true);
+                                let (d, (mx, my)) = spread(&p);
+                                let mid = from_centre(mx, my);
+                                // the spot under the fingers' first middle follows their middle
+                                let s = (start.s * d / d0).clamp(1.0, MAX_ZOOM);
+                                let k = s / start.s;
+                                let z = Zoom { s, x: mid.0 - (mid0.0 - start.x) * k, y: mid.1 - (mid0.1 - start.y) * k }.clamp(fit, st);
+                                zoom.set(z);
+                                if z.zoomed() {
+                                    load_original();
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     on:pointerup=move |ev: leptos::ev::PointerEvent| {
-                        // a swipe: a mostly horizontal move of more than 60 px, when not zoomed
-                        if let Some((x0, y0, _, _)) = drag.get_value()
-                            && !zoom.get_untracked()
+                        // a swipe: one pointer, a mostly horizontal move of more than 60 px,
+                        // when not zoomed
+                        if let Some(Gesture::Drag { x0, y0, start }) = gesture.get_value()
+                            && !start.zoomed()
+                            && !zoom.get_untracked().zoomed()
                         {
                             let (dx, dy) = (f64::from(ev.client_x()) - x0, f64::from(ev.client_y()) - y0);
                             if dx.abs() > 60.0 && dx.abs() > 2.0 * dy.abs() {
                                 step(dx < 0.0);
                             }
                         }
-                        drag.set_value(None);
+                        pointers.update_value(|p| p.retain(|q| q.0 != ev.pointer_id()));
+                        let left = pointers.with_value(Vec::len);
+                        gesture.set_value(if left == 0 { None } else { Some(Gesture::Done) });
+                        if left == 0 {
+                            moving.set(false);
+                        }
+                    }
+                    on:pointercancel=move |ev: leptos::ev::PointerEvent| {
+                        pointers.update_value(|p| p.retain(|q| q.0 != ev.pointer_id()));
+                        if pointers.with_value(Vec::is_empty) {
+                            gesture.set_value(None);
+                            moving.set(false);
+                        }
                     }
                 >
                     {move || if video() {
@@ -232,13 +455,17 @@ pub fn Viewer(
                                 class="ph-media"
                                 class:ready=move || preview_ready.get()
                                 style:background-image=thumb
-                                style:transform=move || if zoom.get() { let (x, y) = pan.get(); format!("translate({x}px,{y}px) scale(2.5)") } else { String::new() }
+                                node_ref=img_ref
+                                style:transform=move || {
+                                    let z = zoom.get();
+                                    if z.zoomed() { format!("translate({}px,{}px) scale({})", z.x, z.y, z.s) } else { String::new() }
+                                }
                                 src=move || src().unwrap_or_default()
                                 alt=""
                                 draggable="false"
                                 on:load=move |_| preview_ready.set(true)
                             />
-                            <Show when=move || playing.get() && !zoom.get()>
+                            <Show when=move || playing.get() && !zoom.get().zoomed()>
                                 <video
                                     class="ph-motion"
                                     src=move || current.get().map(api::motion).unwrap_or_default()
@@ -276,6 +503,19 @@ pub fn Viewer(
                             title=move || format!("{} (L)", t("live"))
                             aria-label=move || t("live")
                         >"LIVE"</button>
+                    </Show>
+                    <Show when=move || !video()>
+                        <button
+                            type="button"
+                            class="ph-icon-btn ph-zoom-btn"
+                            class:active=move || zoom.get().zoomed()
+                            aria-pressed=move || zoom.get().zoomed().to_string()
+                            on:click=move |_| toggle_zoom(0.0, 0.0)
+                            title=move || format!("{} (Z, +, −, 0)", t("zoom"))
+                            aria-label=move || t("zoom")
+                        >
+                            {move || if zoom.get().zoomed() { "⊖" } else { "⊕" }}
+                        </button>
                     </Show>
                     <button type="button" class="ph-icon-btn" on:click=move |_| download() title=move || t("download") aria-label=move || t("download")>"⤓"</button>
                     <button type="button" class="ph-icon-btn" class:active=move || info_open.get() on:click=move |_| info_open.update(|o| *o = !*o) title=move || t("info") aria-label=move || t("info")>"ⓘ"</button>
@@ -386,5 +626,28 @@ mod tests {
         assert_eq!(exposure(&AssetInfo::default()), "");
         assert!(drawable(Some("image/jpeg")));
         assert!(!drawable(Some("image/heic")));
+    }
+
+    #[test]
+    fn zoom_keeps_the_pointed_spot_and_the_edges() {
+        let (fit, stage) = ((800.0, 600.0), (1000.0, 600.0));
+        // 2× at the centre: nothing moves
+        let z = Zoom::FIT.at(2.0, 0.0, 0.0, MAX_ZOOM, fit, stage);
+        assert_eq!(z, Zoom { s: 2.0, x: 0.0, y: 0.0 });
+        // 2× at 100 px right of the centre: the spot stays under the pointer
+        let z = Zoom::FIT.at(2.0, 100.0, 50.0, MAX_ZOOM, fit, stage);
+        assert_eq!(z, Zoom { s: 2.0, x: -100.0, y: -50.0 });
+        // at the photo's right edge: no empty band (1600 wide in 1000: 300 px each side)
+        let z = Zoom::FIT.at(2.0, 400.0, 0.0, MAX_ZOOM, fit, stage);
+        assert_eq!(z.x, -300.0);
+        // within 1..=max
+        assert_eq!(Zoom::FIT.at(50.0, 0.0, 0.0, MAX_ZOOM, fit, stage).s, MAX_ZOOM);
+        assert_eq!(z.at(0.2, 0.0, 0.0, MAX_ZOOM, fit, stage), Zoom::FIT);
+        // an axis the photo does not fill stays centred
+        let z = Zoom { s: 1.2, x: 50.0, y: 40.0 }.clamp(fit, stage);
+        assert_eq!((z.x, z.y), (0.0, 40.0));
+        // the wheel: down zooms out, up zooms in, a pinch counts more
+        assert!(wheel_factor(100.0, false) < 1.0 && wheel_factor(-100.0, false) > 1.0);
+        assert!(wheel_factor(-10.0, true) > wheel_factor(-10.0, false));
     }
 }

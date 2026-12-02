@@ -198,6 +198,7 @@ rynas-photos {
   cursor: zoom-in;
 }
 .ph-stage.zoomed { cursor: grab; }
+.ph-stage.zoomed.moving { cursor: grabbing; }
 .ph-media {
   max-width: 100%;
   max-height: 100%;
@@ -209,7 +210,7 @@ rynas-photos {
   background-repeat: no-repeat;
   transition: transform 0.15s ease-out;
 }
-.ph-stage.zoomed .ph-media { transition: none; }
+.ph-stage.moving .ph-media { transition: none; }
 video.ph-media { width: 100%; height: 100%; }
 .ph-view-bar {
   position: absolute;

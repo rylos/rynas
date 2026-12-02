@@ -92,6 +92,7 @@ fn en(key: &str) -> Option<&'static str> {
         "folders.empty" => "No photos in this folder yet.",
         "folders.gone" => "This folder is not there any more, or you cannot see it.",
         "live" => "Play the motion",
+        "zoom" => "Zoom",
         "act.too_many" => "Too many photos at once: select at most 10,000.",
         "act.too_many_download" => "Download at most 1,000 photos at a time.",
         "act.delete_file" => "Delete this file?",
@@ -162,6 +163,7 @@ fn it(key: &str) -> Option<&'static str> {
         "folders.empty" => "In questa cartella non ci sono ancora foto.",
         "folders.gone" => "Questa cartella non c'è più, oppure non puoi vederla.",
         "live" => "Riproduci il movimento",
+        "zoom" => "Ingrandisci",
         "act.too_many" => "Troppe foto insieme: selezionane al massimo 10.000.",
         "act.too_many_download" => "Scarica al massimo 1.000 foto alla volta.",
         "act.delete_file" => "Eliminare questo file?",
@@ -232,6 +234,7 @@ fn ru(key: &str) -> Option<&'static str> {
         "folders.empty" => "В этой папке пока нет фото.",
         "folders.gone" => "Этой папки больше нет, или у вас нет к ней доступа.",
         "live" => "Воспроизвести движение",
+        "zoom" => "Масштаб",
         "act.too_many" => "Слишком много фото сразу: выберите не более 10 000.",
         "act.too_many_download" => "Скачивайте не более 1 000 фото за раз.",
         "act.delete_file" => "Удалить этот файл?",
@@ -302,6 +305,7 @@ fn zh(key: &str) -> Option<&'static str> {
         "folders.empty" => "此文件夹中还没有照片。",
         "folders.gone" => "此文件夹已不存在，或你无权查看。",
         "live" => "播放动态",
+        "zoom" => "缩放",
         "act.too_many" => "一次选择的照片太多：最多选择 10,000 张。",
         "act.too_many_download" => "每次最多下载 1,000 张照片。",
         "act.delete_file" => "删除此文件？",
@@ -336,7 +340,7 @@ mod tests {
             "space.all", "space.mine", "space.shared", "layout.square", "layout.shape", "soon", "empty", "missing", "error", "retry", "items", "back",
             "close", "download", "info", "prev", "next", "info.date", "info.file", "info.size", "info.dimensions", "info.camera",
             "info.lens", "info.exposure", "info.place", "info.stack",
-            "act.selection", "act.clear", "act.selected", "act.select", "act.select_day", "act.favorite", "act.unfavorite", "act.download", "act.archive", "act.unarchive", "act.delete", "act.delete_forever", "act.cancel", "act.delete_files", "act.to_recycle", "act.no_recycle", "act.read_only", "act.failed", "act.archived", "act.unarchived", "act.deleted", "empty.favorites", "empty.archive", "folders.mine", "folders.empty", "folders.gone", "live", "act.too_many", "act.too_many_download", "act.delete_file",
+            "act.selection", "act.clear", "act.selected", "act.select", "act.select_day", "act.favorite", "act.unfavorite", "act.download", "act.archive", "act.unarchive", "act.delete", "act.delete_forever", "act.cancel", "act.delete_files", "act.to_recycle", "act.no_recycle", "act.read_only", "act.failed", "act.archived", "act.unarchived", "act.deleted", "empty.favorites", "empty.archive", "folders.mine", "folders.empty", "folders.gone", "live", "zoom", "act.too_many", "act.too_many_download", "act.delete_file",
         ];
         for k in keys {
             assert!(en(k).is_some(), "en {k}");
