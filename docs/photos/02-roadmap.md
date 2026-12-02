@@ -46,8 +46,12 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   a live view of it), each user's own, shown as timelines; search on the timeline's rows with
   words (FTS5 on paths, cameras, lenses) and `filter:value` terms (date, type, favorite, camera,
   lens, folder, album; Italian names too), filter chips, "Save as smart album". The viewer's bar
-  and arrows hide after 2.5 s without the pointer. Left for M3: rating, metadata edits with XMP
-  write-back, places (offline geocoding) and the map.
+  and arrows hide after 2.5 s without the pointer.
+- 0.9.53: rating, description, date (zone, shift) and place edits shared by the library's
+  readers, made by its writers, surviving new readings; XMP rating and description read from
+  sidecars and JPEGs; places found offline (GeoNames cities500 in the package), the Places view
+  and `place:`. Left for M3: XMP write-back and the map (MapLibre with a local low-zoom world
+  extract downloaded on first use).
 
 ## Benchmarks to run before committing to a model (start of M5)
 

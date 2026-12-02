@@ -4631,6 +4631,10 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.0953.edit.title	Stelle, descrizioni e date in Foto
+news.0953.edit.text	Nei dettagli di una foto puoi darle le stelle, una descrizione, la data e il luogo giusti; compaiono anche valutazioni e descrizioni scritte da altri programmi di foto.
+news.0953.places.title	Luoghi in Foto
+news.0953.places.text	Le foto con la posizione sono raggruppate per città e paese, trovati sul NAS senza internet; cercale con place:.
 news.0952.albums.title	Album in Foto
 news.0952.albums.text	Metti le foto negli album dalla selezione, salva una ricerca come album intelligente che si aggiorna da solo oppure trasforma una cartella in un album.
 news.0952.search.title	Ricerca in Foto

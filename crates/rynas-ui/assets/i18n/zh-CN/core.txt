@@ -5366,6 +5366,10 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.0953.edit.title	照片中的星级、描述和日期
+news.0953.edit.text	在照片详情中可以打星、添加描述、修正日期和地点；其他照片应用写入的评分和描述也会显示。
+news.0953.places.title	照片中的地点
+news.0953.places.text	带位置信息的照片按城市和国家分组，在 NAS 上离线识别；可用 place: 搜索。
 news.0952.albums.title	照片中的相册
 news.0952.albums.text	从选中的照片添加到相册，把搜索保存为自动更新的智能相册，或将文件夹变成相册。
 news.0952.search.title	照片中的搜索
