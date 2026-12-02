@@ -2320,6 +2320,12 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 .apps-first-note { margin-bottom: var(--s-3); }
 .plg-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-2); }
 .plg-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); overflow-wrap: anywhere; }
+/* the dashboard's tip for an optional plugin (one line, wraps on narrow screens) */
+.plg-tip { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); margin-bottom: var(--s-4); min-width: 0; }
+.plg-tip-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-lg); flex: none; color: var(--accent); background: color-mix(in oklch, var(--accent) 12%, var(--surface)); }
+.plg-tip-text { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+.plg-tip-text h2 { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin: 0 0 var(--s-1); font-size: 1rem; }
+.plg-tip-text p { margin: 0; }
 .apps-sec { display: flex; flex-direction: column; gap: var(--s-2); }
 .apps-sec-title { font-size: var(--fs-16); font-weight: 600; margin: 0; }
 .app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: var(--s-3); }

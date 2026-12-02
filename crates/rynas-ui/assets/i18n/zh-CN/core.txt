@@ -5345,6 +5345,23 @@ apps.plg.installed	已安装的插件
 apps.plg.ready	已安装
 apps.plg.no_socket	已安装，但其服务未在监听：请重新安装软件包
 apps.plg.incompatible	需要更新版本的 rynas：请更新 rynas
+plg.install	安装
+plg.blocked_arch	rynas 没有适用于本机处理器的此插件软件包。
+plg.blocked_apt	此系统没有 apt：请手动安装插件的软件包。
+plg.photos.title	照片
+plg.photos.text	按时间线展示每个用户“照片”文件夹及您所选共享文件夹中的照片和视频：缩略图、收藏、归档以及可缩放的查看器。每位家庭成员可在 /photos 查看自己的照片。
+plg.photos.p1	下载与此 rynas 版本相同的“照片”软件包，并连同所需组件（用于视频和 HEIC 照片的 ffmpeg 和 libheif）一起安装。
+plg.photos.p2	其服务仅在有人打开“照片”时启动，空闲时停止：不使用时不占用内存。
+plg.photos.p3	以后移除时，索引和缩略图会保留。
+plg.photos.open	打开照片
+plg.photos.remove	移除
+plg.photos.remove_q	移除“照片”？
+plg.photos.remove_text	“照片”页面将对所有人消失。照片本身不受影响；索引和缩略图会保留，供以后重新安装使用。
+plg.tip.new	新功能
+plg.tip.text	安装“照片”插件：每位家庭成员都能直接在 NAS 上按时间线浏览自己的照片。
+plg.tip.go	了解
+task.plugins.install	安装插件
+task.plugins.remove	移除插件
 apps.tab.featured	精选
 apps.tab.apps	应用
 apps.tab.plugins	插件

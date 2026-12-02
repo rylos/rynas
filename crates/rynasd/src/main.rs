@@ -1345,6 +1345,7 @@ fn main() -> std::io::Result<()> {
             zram: Arc::new(rynasd::zram::Zram::new(config_root(&args), args.dry_system)),
             ops: ops.clone(),
         }));
+        state.plugin_store = Some(Arc::new(rynasd::plugin_store::PluginStoreSvc::new(ops.clone(), config_root(&args), args.dry_system)));
         // date, time and time zone; the sync state is watched for notifications
         let clock = Arc::new(rynasd::clock::Clock::new(config_root(&args), args.dry_system));
         rynasd::clock::spawn_watch(clock.clone(), notifier.clone());

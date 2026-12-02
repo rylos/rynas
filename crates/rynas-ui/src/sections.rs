@@ -79,6 +79,15 @@ pub fn docker_seen(present: bool) {
     set(sections::with_docker(&cur, present));
 }
 
+/// The Photos plugin installed or removed from the interface: its page follows at once.
+pub fn photos_seen(present: bool) {
+    let mut v: Vec<String> = known().get_untracked().unwrap_or_default().into_iter().filter(|s| s != sections::PHOTOS).collect();
+    if present {
+        v.push(sections::PHOTOS.to_string());
+    }
+    set(v);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

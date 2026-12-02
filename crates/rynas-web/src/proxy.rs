@@ -266,6 +266,10 @@ pub fn routes() -> Router<AppState> {
         .route("/system/power", get(forward).post(forward))
         .route("/system/power/cancel", post(forward))
         .route("/system/zram", get(forward).post(forward))
+        // optional plugins installed from the interface
+        .route("/plugin-store", get(forward))
+        .route("/plugin-store/{id}/install", post(forward))
+        .route("/plugin-store/{id}/remove", post(forward))
         // processes (D-PROCESSES; administrators, reads included, checked in rynasd)
         .route("/processes", get(forward))
         .route("/processes/{pid}", get(forward))

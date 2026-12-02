@@ -77,6 +77,7 @@ pub mod ups;
 pub mod ups_netserver;
 pub mod ups_setup;
 pub mod ups_update;
+pub mod plugin_store;
 pub mod web_access;
 pub mod wol;
 pub mod zram;

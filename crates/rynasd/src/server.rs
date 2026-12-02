@@ -85,6 +85,8 @@ pub struct DaemonState {
     pub system_power: crate::system_power::SpState,
     /// Compressed swap in RAM ([`crate::zram`]).
     pub zram: crate::zram::ZramHandle,
+    /// Optional plugins installed from the interface ([`crate::plugin_store`]).
+    pub plugin_store: crate::plugin_store::PsState,
     /// Date, time and time zone ([`crate::clock`]).
     pub clock: crate::clock::ClockHandle,
     /// PC backup, receive side ([`crate::pc_backup`]).
@@ -150,6 +152,7 @@ impl DaemonState {
             tailscale: None,
             system_power: None,
             zram: None,
+            plugin_store: None,
             clock: None,
             pc_backup: None,
             pc_agent: None,
@@ -253,6 +256,7 @@ pub fn router(state: DaemonState) -> Router {
         .merge(crate::tailscale::router(state.tailscale))
         .merge(crate::system_power::router(state.system_power))
         .merge(crate::zram::router(state.zram))
+        .merge(crate::plugin_store::router(state.plugin_store))
         .merge(crate::clock::router(state.clock))
         .merge(crate::pc_backup::router(state.pc_backup))
         .merge(crate::pc_agent::router(state.pc_agent))

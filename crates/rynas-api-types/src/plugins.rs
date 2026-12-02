@@ -79,6 +79,33 @@ pub struct PluginList {
     pub plugins: Vec<PluginInfo>,
 }
 
+/// One optional plugin rynas can install itself (`GET /api/v1/plugin-store`): the package of
+/// the same release as rynas, downloaded from rynas's releases.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginOffer {
+    /// The plugin id ([`valid_id`]).
+    pub id: String,
+    /// Its Debian package.
+    pub package: String,
+    /// Its manifest is installed.
+    pub installed: bool,
+    /// The version an install brings (rynas's own).
+    pub version: String,
+    /// Why it cannot be installed here (`arch`: no package for this architecture; `apt`:
+    /// no apt); `None` when it can.
+    #[serde(default)]
+    pub blocked: Option<String>,
+    /// The install or removal running now, if any.
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+/// Answer of `GET /api/v1/plugin-store`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PluginStore {
+    pub plugins: Vec<PluginOffer>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

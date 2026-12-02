@@ -14,6 +14,7 @@
 mod catalog;
 pub(crate) mod texts;
 mod installed;
+pub(crate) mod store;
 pub(crate) mod wizard;
 
 use leptos::prelude::*;
@@ -273,6 +274,7 @@ fn plugins() -> AnyView {
                 Some(false) => view! { <div class="card w-12">{ui::note(Tone::Info, icons::CONTAINER, ui::text(t("apps.plg.docker_above").to_string()))}</div> }.into_any(),
                 None => view! { <div class="card w-12">{ui::loading(d.status_err.into(), Callback::new(move |_| d.refresh()), 4)}</div> }.into_any(),
             }}
+            <store::PhotosCard />
             {installed_plugins()}
             <div class="card soon w-12">
                 <EmptyState icon=icons::PUZZLE title=Signal::derive(move || t("soon").to_string()) text=Signal::derive(move || t("soon.plugins").to_string())>
@@ -290,10 +292,12 @@ fn installed_plugins() -> impl IntoView {
     let list = Remote::<rynas_api_types::plugins::PluginList>::new("/api/v1/plugins");
     move || {
         list.data.with(|l| {
-            let l = l.as_ref().filter(|l| !l.plugins.is_empty())?;
+            // Photos has its own card above
+            let l = l.as_ref().filter(|l| l.plugins.iter().any(|p| p.id != "photos"))?;
             let rows = l
                 .plugins
                 .iter()
+                .filter(|p| p.id != "photos")
                 .map(|p| {
                     let (tone, key) = match (p.compatible, p.available) {
                         (false, _) => (Tone::Warn, "apps.plg.incompatible"),

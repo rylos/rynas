@@ -4610,6 +4610,23 @@ apps.plg.installed	Plugin installati
 apps.plg.ready	Installato
 apps.plg.no_socket	Installato, ma il suo servizio non è in ascolto: reinstalla il pacchetto
 apps.plg.incompatible	Fatto per una versione più recente di rynas: aggiorna rynas
+plg.install	Installa
+plg.blocked_arch	rynas non ha un pacchetto di questo plugin per il processore di questa macchina.
+plg.blocked_apt	Questo sistema non ha apt: installa a mano il pacchetto del plugin.
+plg.photos.title	Foto
+plg.photos.text	Una linea del tempo delle foto e dei video nella cartella Foto di ogni utente e nelle cartelle condivise che scegli: miniature, preferiti, archivio e un visualizzatore con zoom. Ogni familiare vede le sue foto su /photos.
+plg.photos.p1	Scarica il pacchetto Foto di questa versione di rynas e lo installa con quello che gli serve (ffmpeg e libheif, per i video e le foto HEIC).
+plg.photos.p2	Il suo servizio parte solo quando qualcuno apre Foto e si ferma quando è inattivo: se non lo usi, non occupa memoria.
+plg.photos.p3	Se poi lo rimuovi, indice e miniature restano.
+plg.photos.open	Apri Foto
+plg.photos.remove	Rimuovi
+plg.photos.remove_q	Rimuovere Foto?
+plg.photos.remove_text	La pagina Foto sparisce per tutti. Le foto non vengono toccate; indice e miniature restano per una futura installazione.
+plg.tip.new	Novità
+plg.tip.text	Installa il plugin Foto: ogni familiare avrà la linea del tempo delle sue foto, direttamente sul NAS.
+plg.tip.go	Scopri
+task.plugins.install	Installazione di un plugin
+task.plugins.remove	Rimozione di un plugin
 apps.tab.featured	In evidenza
 apps.tab.apps	App
 apps.tab.plugins	Plugin
