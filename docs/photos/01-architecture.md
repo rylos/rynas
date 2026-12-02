@@ -470,3 +470,18 @@ API, so the Android app reuses its authenticated image loader.
   the everyday "short" name first: Roma, Lombardia, Monaco di Baviera), else the international
   one; `place_local` keeps them and the search finds them too. The CI caches GeoNames' files
   for a month.
+
+## Shared albums (M4, 0.9.54)
+
+- `album_member` (album, user, role viewer|contributor|editor) and `album_asset.added_by`
+  (schema 14). Only manual albums are shared. Each item shows to everyone who sees the album
+  while the user who put it in still reads it, so an owner shares photos of their personal
+  library and a member sees them without reading that library; when the adder loses access
+  the item leaves the album for everyone. `albums::reader_for` answers whose rights let a user
+  see an asset (their own, else the adder's through an album shared with them): thumbnails,
+  previews, the details (without the adder's marks or edit rights), originals, clips and the
+  zip download go through it; marks, edits and deletions never do.
+- Roles: viewer sees and downloads; contributor also adds photos they read and takes out what
+  they added; editor also takes out anything, renames and picks the cover; the owner also
+  shares, edits a smart album's search and deletes. A member's Delete leaves the album.
+  `PUT albums/{id}/members` (owner), `GET users` (who reads a photo library here).

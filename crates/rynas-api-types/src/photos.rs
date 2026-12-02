@@ -244,6 +244,60 @@ pub struct Album {
     /// Oldest and newest date taken, local time.
     pub first: Option<i64>,
     pub last: Option<i64>,
+    /// Who made it, when it is someone else's album shared with the asking user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// What the asking user may do with it.
+    #[serde(default)]
+    pub role: AlbumRole,
+    /// Who it is shared with (only its owner sees the list).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<AlbumMember>,
+}
+
+/// What a user may do with an album (D-PH-ROLES).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlbumRole {
+    /// Made it: everything, sharing included.
+    #[default]
+    Owner,
+    /// Adds and removes photos, renames it, picks its cover.
+    Editor,
+    /// Adds photos they read, removes the ones they added.
+    Contributor,
+    /// Sees it and downloads.
+    Viewer,
+}
+
+impl AlbumRole {
+    pub fn can_add(self) -> bool {
+        self != AlbumRole::Viewer
+    }
+}
+
+/// A user an album is shared with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumMember {
+    pub user: String,
+    pub role: AlbumRole,
+}
+
+/// `PUT albums/{id}/members`: everyone it is shared with now (a manual album; owner only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AlbumMembers {
+    pub members: Vec<AlbumMember>,
+}
+
+/// Most members of one album.
+pub const MAX_MEMBERS: usize = 100;
+
+/// `GET users`: the users an album can be shared with (who reads a photo library on this NAS),
+/// the asking user left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UserList {
+    pub users: Vec<String>,
 }
 
 /// `GET albums`: the user's albums, newest change first.

@@ -159,12 +159,14 @@ async fn rendition(ctx: Ctx, headers: axum::http::HeaderMap, id: i64, which: cra
     let user = user_of(&headers)?;
     let found = with_db(&ctx, move |c| {
         use rusqlite::OptionalExtension;
+        // the user's own rights, or those of who put it in an album shared with them
+        let reader = crate::albums::reader_for(c, &user, id)?.unwrap_or(user);
         c.prepare_cached(
             "SELECT a.hash_b3, a.thumb_rev FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
              WHERE a.id = ?1",
         )
-        .and_then(|mut st| st.query_row(rusqlite::params![id, user], |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<i64>>(1)?))).optional())
+        .and_then(|mut st| st.query_row(rusqlite::params![id, reader], |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<i64>>(1)?))).optional())
         .map_err(|e| e.to_string())
     })
     .await?;
@@ -231,7 +233,7 @@ fn scope_of(c: &Connection, user: &str, q: &TimelineQuery) -> Result<Result<crat
     use crate::timeline::Scope;
     if let Some(id) = q.album {
         return Ok(match crate::albums::cond(c, user, id)? {
-            Some(cond) => Ok(Scope::Rows(cond)),
+            Some(scope) => Ok(scope),
             None => Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such album".into())),
         });
     }
@@ -245,6 +247,7 @@ fn refused(r: crate::albums::Refused) -> Fail {
     use crate::albums::Refused;
     match r {
         Refused::Missing => Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such album".into()),
+        Refused::Forbidden => Fail(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, "your role in this album does not allow it".into()),
         Refused::Bad(field, msg) => Fail(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, format!("{field}: {msg}")),
         Refused::Db(e) => {
             tracing::error!("index: {e}");
@@ -275,6 +278,23 @@ async fn asset_edit(
         ctx.work.wake();
     }
     Ok(r)
+}
+
+/// `PUT albums/{id}/members`
+async fn album_members(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<rynas_api_types::photos::AlbumMembers>,
+) -> Result<Json<rynas_api_types::photos::Album>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(album_op(&ctx, move |c| crate::albums::set_members(c, &user, id, &req)).await?))
+}
+
+/// `GET users`
+async fn users(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::UserList>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(with_db(&ctx, move |c| crate::albums::users(c, &user)).await?))
 }
 
 /// `GET places`
@@ -406,7 +426,20 @@ async fn timeline_month(State(ctx): State<Ctx>, Path(m): Path<String>, Query(q):
 /// `GET asset/{id}`: the info panel.
 async fn asset_info(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let a = with_db(&ctx, move |c| crate::timeline::asset(c, &user, id)).await?;
+    let a = with_db(&ctx, move |c| {
+        let Some(reader) = crate::albums::reader_for(c, &user, id)? else { return Ok(None) };
+        let mut a = crate::timeline::asset(c, &reader, id)?;
+        // seen through someone else's shared album: their marks and rights are not this user's
+        if reader != user
+            && let Some(a) = a.as_mut()
+        {
+            a.favorite = false;
+            a.archived = false;
+            a.editable = false;
+        }
+        Ok(a)
+    })
+    .await?;
     let Some(a) = a else {
         return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()));
     };
@@ -426,7 +459,11 @@ struct OriginalQuery {
 /// as a page of the NAS.
 async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<OriginalQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let found = with_db(&ctx, move |c| crate::timeline::original(c, &user, id)).await?;
+    let found = with_db(&ctx, move |c| {
+        let reader = crate::albums::reader_for(c, &user, id)?.unwrap_or(user);
+        crate::timeline::original(c, &reader, id)
+    })
+    .await?;
     let Some((root, rel, mime)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into())) };
     let name = rel.rsplit('/').next().unwrap_or("photo").to_string();
     send_file(&headers, root, rel, mime, None, name, q.download.is_some()).await
@@ -436,7 +473,11 @@ async fn original(State(ctx): State<Ctx>, Path(id): Path<i64>, Query(q): Query<O
 /// file, or the video of its stack), with byte ranges like an original.
 async fn motion(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let found = with_db(&ctx, move |c| crate::timeline::motion(c, &user, id)).await?;
+    let found = with_db(&ctx, move |c| {
+        let reader = crate::albums::reader_for(c, &user, id)?.unwrap_or(user);
+        crate::timeline::motion(c, &reader, id)
+    })
+    .await?;
     let Some((root, rel, mime, window)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no clip".into())) };
     // a clip inside a picture is named as a video of its own (`IMG_1.mp4`)
     let file = rel.rsplit('/').next().unwrap_or("clip");
@@ -726,6 +767,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/albums/{{id}}"), get(album_get).patch(album_update).delete(album_delete))
         .route(&format!("{base}/albums/{{id}}/add"), post(album_add))
         .route(&format!("{base}/albums/{{id}}/remove"), post(album_remove))
+        .route(&format!("{base}/albums/{{id}}/members"), axum::routing::put(album_members))
+        .route(&format!("{base}/users"), get(users))
         .route(&format!("{base}/assets/mark"), post(mark))
         .route(&format!("{base}/assets/edit"), post(asset_edit))
         .route(&format!("{base}/assets/files"), post(asset_files))

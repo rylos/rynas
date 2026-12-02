@@ -60,6 +60,12 @@ pub async fn patch<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> R
     send("PATCH", &format!("{BASE}{path}"), Some(b)).await
 }
 
+/// `PUT <BASE><path>` with a JSON body.
+pub async fn put<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, Fail> {
+    let b = serde_json::to_string(body).map_err(|_| Fail::Network)?;
+    send("PUT", &format!("{BASE}{path}"), Some(b)).await
+}
+
 /// `DELETE <BASE><path>` (an empty answer).
 pub async fn delete(path: &str) -> Result<(), Fail> {
     let url = format!("{BASE}{path}");

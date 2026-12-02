@@ -462,7 +462,12 @@ pub fn ActionBar(
     let busy = move || state.with(|s| *s == State::Busy);
     // "Remove from album" on a manual album's page
     let open_album = use_context::<crate::albums::OpenAlbum>();
-    let in_album = move || open_album.and_then(|o| o.0.get()).filter(|(_, k)| *k == rynas_api_types::photos::AlbumKind::Manual).map(|(id, _)| id);
+    let in_album = move || {
+        open_album
+            .and_then(|o| o.0.get())
+            .filter(|(_, k, r)| *k == rynas_api_types::photos::AlbumKind::Manual && r.can_add())
+            .map(|(id, _, _)| id)
+    };
     let add_to_album = move || {
         let ids = ids_now();
         if !too_many(&ids) {

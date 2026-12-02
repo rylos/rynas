@@ -453,3 +453,8 @@ video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; objec
 .ph-place-country { margin: 4px 0 10px; font-size: 1rem; font-weight: 600; }
 .ph-places .ph-cards { overflow: visible; }
 .ph-credit { flex: none; padding: 8px 0; }
+
+/* sharing an album (M4) */
+.ph-share-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.ph-share-user { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-share-row .ph-input { flex: 0 1 170px; width: auto; }

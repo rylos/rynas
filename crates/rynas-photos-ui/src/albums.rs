@@ -4,7 +4,7 @@
 //! photos themselves never move.
 
 use leptos::prelude::*;
-use rynas_api_types::photos::{Album, AlbumChange, AlbumCreate, AlbumKind, AlbumList, AlbumPatch, IdList, Space, View};
+use rynas_api_types::photos::{Album, AlbumChange, AlbumCreate, AlbumKind, AlbumList, AlbumMember, AlbumMembers, AlbumPatch, AlbumRole, IdList, Space, UserList, View};
 use wasm_bindgen::JsValue;
 
 use crate::api::{self, Fail};
@@ -14,7 +14,7 @@ use crate::timeline::{Timeline, asset_of_path};
 
 /// The album open now (its page), for the selection bar's "Remove from album".
 #[derive(Clone, Copy)]
-pub struct OpenAlbum(pub RwSignal<Option<(i64, AlbumKind)>>);
+pub struct OpenAlbum(pub RwSignal<Option<(i64, AlbumKind, AlbumRole)>>);
 
 /// The album of an address (`/photos/albums/<id>`).
 pub fn album_of_path(path: &str) -> Option<i64> {
@@ -99,6 +99,8 @@ fn card(a: Album, nav: Callback<String>) -> impl IntoView {
     let name = a.name.clone();
     let items = a.items;
     let kind = a.kind;
+    let owner = a.owner.clone();
+    let shared = !a.members.is_empty();
     view! {
         <a class="ph-folder" href=h title=a.name on:click=move |ev: leptos::ev::MouseEvent| {
             if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
@@ -114,7 +116,11 @@ fn card(a: Album, nav: Callback<String>) -> impl IntoView {
                 {(kind != AlbumKind::Manual).then(|| view! { <span class="ph-badge">{t(kind_key(kind))}</span> })}
             </span>
             <span class="ph-folder-name">{name}</span>
-            <span class="ph-folder-count">{items}" "{t("items")}</span>
+            <span class="ph-folder-count">
+                {items}" "{t("items")}
+                {owner.map(|o| format!(" · {}", t("album.shared_by").replace("{user}", &o)))}
+                {shared.then(|| format!(" · {}", t("album.shared")))}
+            </span>
         </a>
     }
 }
@@ -126,6 +132,7 @@ enum Ask {
     Rename,
     Query,
     Delete,
+    Share,
 }
 
 #[component]
@@ -139,7 +146,7 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
     let round = RwSignal::new(0u32);
     Effect::new(move || {
         if let (Some(o), Some(Ok(a))) = (open, data.get()) {
-            o.0.set(Some((a.id, a.kind)));
+            o.0.set(Some((a.id, a.kind, a.role)));
         }
     });
     on_cleanup(move || {
@@ -150,6 +157,8 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
     let ask = RwSignal::new(Ask::None);
     let text = RwSignal::new(String::new());
     let failed = RwSignal::new(false);
+    // the owner deletes it, a member leaves it
+    let mine = Memo::new(move |_| data.get().and_then(Result::ok).is_none_or(|a| a.role == AlbumRole::Owner));
     let save = move |p: AlbumPatch| {
         leptos::task::spawn_local(async move {
             match api::patch::<_, Album>(&format!("/albums/{id}"), &p).await {
@@ -181,8 +190,13 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
                     <p class="ph-note">{t("error")}" "<button type="button" class="ph-chip" on:click=move |_| data.refetch()>{t("retry")}</button></p>
                 }.into_any(),
                 Some(Ok(a)) => {
-                    let (name, query, kind) = (a.name.clone(), a.query.clone().unwrap_or_default(), a.kind);
+                    let (name, query, kind, role) = (a.name.clone(), a.query.clone().unwrap_or_default(), a.kind, a.role);
                     let (n1, q1) = (name.clone(), query.clone());
+                    let owner = role == AlbumRole::Owner;
+                    let renames = matches!(role, AlbumRole::Owner | AlbumRole::Editor);
+                    let by = a.owner.clone().map(|o| format!(" · {} · {}", t("album.shared_by").replace("{user}", &o), t(role_key(role))));
+                    let members = a.members.clone();
+                    let shared_with = (!members.is_empty()).then(|| format!(" · {}", t("album.shared_with").replace("{n}", &members.len().to_string())));
                     view! {
                         <nav class="ph-crumbs" aria-label=move || t("nav.albums")>
                             {inner_link(t("nav.albums").to_string(), "/photos/albums".into(), nav, "ph-crumb")}
@@ -194,14 +208,24 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
                                 {tn("album.items", a.items as usize)}
                                 {(kind != AlbumKind::Manual).then(|| view! { " · " {t(kind_key(kind))} })}
                                 {(kind == AlbumKind::Smart).then(|| view! { " · " <code class="ph-query">{query.clone()}</code> })}
+                                {by}
+                                {shared_with}
                             </span>
                             <span class="ph-sel-gap"></span>
-                            <button type="button" class="ph-chip" on:click=move |_| { text.set(n1.clone()); failed.set(false); ask.set(Ask::Rename); }>{t("album.rename")}</button>
-                            {(kind == AlbumKind::Smart).then(|| view! {
+                            {(owner && kind == AlbumKind::Manual).then(|| view! {
+                                <button type="button" class="ph-chip" on:click=move |_| { failed.set(false); ask.set(Ask::Share); }>{t("album.share")}</button>
+                            })}
+                            {renames.then(|| view! {
+                                <button type="button" class="ph-chip" on:click=move |_| { text.set(n1.clone()); failed.set(false); ask.set(Ask::Rename); }>{t("album.rename")}</button>
+                            })}
+                            {(owner && kind == AlbumKind::Smart).then(|| view! {
                                 <button type="button" class="ph-chip" on:click=move |_| { text.set(q1.clone()); failed.set(false); ask.set(Ask::Query); }>{t("album.edit_query")}</button>
                             })}
-                            <button type="button" class="ph-chip ph-danger" on:click=move |_| { failed.set(false); ask.set(Ask::Delete); }>{t("album.delete")}</button>
+                            <button type="button" class="ph-chip ph-danger" on:click=move |_| { failed.set(false); ask.set(Ask::Delete); }>{t(if owner { "album.delete" } else { "album.leave" })}</button>
                         </div>
+                        {move || (ask.get() == Ask::Share).then(|| view! {
+                            <ShareDialog id members=members.clone() on_close=Callback::new(move |_| ask.set(Ask::None)) on_done=Callback::new(move |_| { ask.set(Ask::None); data.refetch(); }) />
+                        })}
                     }.into_any()
                 }
             }}
@@ -213,13 +237,14 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
             }}
             {move || match ask.get() {
                 Ask::None => ().into_any(),
+                Ask::Share => ().into_any(),
                 Ask::Delete => view! {
-                    <Dialog title=t("album.delete_q").to_string() on_close=Callback::new(move |_| ask.set(Ask::None))>
-                        <p>{t("album.delete_text")}</p>
+                    <Dialog title=t(if mine.get_untracked() { "album.delete_q" } else { "album.leave_q" }).to_string() on_close=Callback::new(move |_| ask.set(Ask::None))>
+                        <p>{t(if mine.get_untracked() { "album.delete_text" } else { "album.leave_text" })}</p>
                         {move || failed.get().then(|| view! { <p class="ph-error">{t("act.failed")}</p> })}
                         <div class="ph-dialog-buttons">
                             <button type="button" class="ph-chip" on:click=move |_| ask.set(Ask::None)>{t("act.cancel")}</button>
-                            <button type="button" class="ph-chip ph-danger" on:click=move |_| remove()>{t("album.delete")}</button>
+                            <button type="button" class="ph-chip ph-danger" on:click=move |_| remove()>{t(if mine.get_untracked() { "album.delete" } else { "album.leave" })}</button>
                         </div>
                     </Dialog>
                 }.into_any(),
@@ -245,6 +270,89 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
                 }
             }}
         </div>
+    }
+}
+
+fn role_key(r: AlbumRole) -> &'static str {
+    match r {
+        AlbumRole::Owner => "album.role.owner",
+        AlbumRole::Editor => "album.role.editor",
+        AlbumRole::Contributor => "album.role.contributor",
+        AlbumRole::Viewer => "album.role.viewer",
+    }
+}
+
+/// Who a manual album is shared with: every user who reads a photo library here, each not
+/// shared, viewer, contributor or editor.
+#[component]
+fn ShareDialog(id: i64, members: Vec<AlbumMember>, on_close: Callback<()>, on_done: Callback<()>) -> impl IntoView {
+    let users = LocalResource::new(|| api::get::<UserList>("/users"));
+    // the role chosen for each user ("" = not shared)
+    let chosen: RwSignal<Vec<(String, String)>> = RwSignal::new(members.iter().map(|m| (m.user.clone(), role_value(m.role).to_string())).collect());
+    let failed = RwSignal::new(false);
+    let set = move |u: String, v: String| {
+        chosen.update(|c| {
+            c.retain(|(x, _)| *x != u);
+            if !v.is_empty() {
+                c.push((u, v));
+            }
+        });
+    };
+    let save = move || {
+        let members: Vec<AlbumMember> = chosen
+            .get_untracked()
+            .into_iter()
+            .map(|(user, v)| AlbumMember { user, role: match v.as_str() { "editor" => AlbumRole::Editor, "contributor" => AlbumRole::Contributor, _ => AlbumRole::Viewer } })
+            .collect();
+        leptos::task::spawn_local(async move {
+            match api::put::<_, Album>(&format!("/albums/{id}/members"), &AlbumMembers { members }).await {
+                Ok(_) => on_done.run(()),
+                Err(_) => failed.set(true),
+            }
+        });
+    };
+    view! {
+        <Dialog title=t("album.share").to_string() on_close=on_close>
+            <p class="ph-hint">{t("album.share_hint")}</p>
+            {move || match users.get() {
+                None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
+                Some(Err(_)) => view! { <p class="ph-error">{t("error")}</p> }.into_any(),
+                Some(Ok(l)) if l.users.is_empty() => view! { <p class="ph-hint">{t("album.no_users")}</p> }.into_any(),
+                Some(Ok(l)) => view! {
+                    <ul class="ph-pick ph-share">
+                        {l.users.into_iter().map(|u| {
+                            let (u2, u3) = (u.clone(), u.clone());
+                            let current = move || chosen.with(|c| c.iter().find(|(x, _)| *x == u2).map(|(_, v)| v.clone()).unwrap_or_default());
+                            view! {
+                                <li class="ph-share-row">
+                                    <span class="ph-share-user">{u.clone()}</span>
+                                    <select class="ph-input" aria-label=u.clone() prop:value=current on:change=move |ev| set(u3.clone(), event_target_value(&ev))>
+                                        <option value="">{t("album.not_shared")}</option>
+                                        <option value="viewer">{t("album.role.viewer")}</option>
+                                        <option value="contributor">{t("album.role.contributor")}</option>
+                                        <option value="editor">{t("album.role.editor")}</option>
+                                    </select>
+                                </li>
+                            }
+                        }).collect_view()}
+                    </ul>
+                }.into_any(),
+            }}
+            <p class="ph-hint">{t("album.roles_hint")}</p>
+            {move || failed.get().then(|| view! { <p class="ph-error">{t("act.failed")}</p> })}
+            <div class="ph-dialog-buttons">
+                <button type="button" class="ph-chip" on:click=move |_| on_close.run(())>{t("act.cancel")}</button>
+                <button type="button" class="ph-chip active" on:click=move |_| save()>{t("album.save")}</button>
+            </div>
+        </Dialog>
+    }
+}
+
+fn role_value(r: AlbumRole) -> &'static str {
+    match r {
+        AlbumRole::Editor => "editor",
+        AlbumRole::Contributor => "contributor",
+        _ => "viewer",
     }
 }
 
@@ -355,7 +463,7 @@ pub fn AddToAlbum(ids: Vec<i64>, on_close: Callback<()>, on_done: Callback<Strin
                         None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
                         Some(Err(_)) => view! { <p class="ph-error">{t("error")}</p> }.into_any(),
                         Some(Ok(l)) => {
-                            let manual: Vec<Album> = l.albums.into_iter().filter(|a| a.kind == AlbumKind::Manual).collect();
+                            let manual: Vec<Album> = l.albums.into_iter().filter(|a| a.kind == AlbumKind::Manual && a.role.can_add()).collect();
                             if manual.is_empty() {
                                 view! { <p class="ph-hint">{t("album.none")}</p> }.into_any()
                             } else {

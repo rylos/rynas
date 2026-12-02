@@ -117,7 +117,7 @@ fn mix(mut x: u64) -> u64 {
 /// The rows a user reads in a space (`?1` user, `?2` library kind or NULL), with the user's
 /// marks of each row's stack top as `k` (a stack follows its top's marks).
 const ROWS: &str = "FROM asset a
-     JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?1
+     LEFT JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?1
      JOIN library l ON l.id = a.library_id AND (?2 IS NULL OR l.kind = ?2)
      LEFT JOIN mark k ON k.user = ?1 AND k.asset_id = COALESCE(a.stack_id, a.id)";
 
@@ -135,7 +135,11 @@ fn view_filter(view: View) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     View(View),
+    /// Rows the user reads that match the condition.
     Rows(String),
+    /// An album's rows: the condition decides alone who sees what (a shared album shows its
+    /// members what the users who put it in still read).
+    Album(String),
 }
 
 impl From<View> for Scope {
@@ -145,10 +149,11 @@ impl From<View> for Scope {
 }
 
 impl Scope {
-    fn cond(&self) -> &str {
+    fn cond(&self) -> String {
         match self {
-            Scope::View(v) => view_filter(*v),
-            Scope::Rows(c) => c,
+            Scope::View(v) => format!("r.user IS NOT NULL AND {}", view_filter(*v)),
+            Scope::Rows(c) => format!("r.user IS NOT NULL AND ({c})"),
+            Scope::Album(c) => c.clone(),
         }
     }
 }

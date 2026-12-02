@@ -288,6 +288,18 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO job (kind, asset_id)
         SELECT 'meta', id FROM asset WHERE kind <> 'video'
         ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
+    // 14: shared albums (M4, crate::albums): members with a role (viewer, contributor, editor);
+    // each item remembers who put it in (its owner before), and members see it while that user
+    // still reads it
+    "CREATE TABLE album_member (
+        album_id INTEGER NOT NULL REFERENCES album(id) ON DELETE CASCADE,
+        user TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('viewer', 'contributor', 'editor')),
+        PRIMARY KEY (album_id, user)
+    ) WITHOUT ROWID;
+    CREATE INDEX album_member_user ON album_member (user);
+    ALTER TABLE album_asset ADD COLUMN added_by TEXT;
+    UPDATE album_asset SET added_by = (SELECT owner FROM album WHERE album.id = album_asset.album_id);",
 ];
 
 /// The schema version this build writes.

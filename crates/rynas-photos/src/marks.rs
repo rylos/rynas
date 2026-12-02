@@ -113,16 +113,25 @@ pub struct Original {
     pub name: String,
 }
 
-/// `GET assets/download`: the originals with names unique inside the archive (`IMG_1.JPG`,
-/// `IMG_1 (2).JPG`...), libraries without a root left out.
 pub fn originals(c: &Connection, user: &str, ids: &[i64]) -> Result<Vec<Original>, String> {
+    if ids.len() > MAX_IDS {
+        return Err(format!("at most {MAX_IDS} items at once"));
+    }
     let mut used = HashSet::new();
     let mut out = Vec::new();
-    for m in members(c, user, ids)? {
-        let Some(root) = m.root else { continue };
-        let base = m.rel.rsplit('/').next().unwrap_or(&m.rel).to_string();
-        let name = unique(&base, &mut used);
-        out.push(Original { root, rel: m.rel, name });
+    // each one with the rights that let the user see it: their own, or those of who put it
+    // in an album shared with them (downloading only: marks and deletions never go this way)
+    for &id in ids {
+        let Some(reader) = crate::albums::reader_for(c, user, id)? else { continue };
+        for m in members(c, &reader, &[id])? {
+            let Some(root) = m.root else { continue };
+            let base = m.rel.rsplit('/').next().unwrap_or(&m.rel).to_string();
+            if !used.contains(&format!("\0{root}/{}", m.rel)) {
+                used.insert(format!("\0{root}/{}", m.rel));
+                let name = unique(&base, &mut used);
+                out.push(Original { root, rel: m.rel, name });
+            }
+        }
     }
     Ok(out)
 }
