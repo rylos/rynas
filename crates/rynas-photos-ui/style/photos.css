@@ -57,6 +57,10 @@ rynas-photos {
   gap: 8px;
   padding: 10px 56px 10px 0;
   background: var(--bg, #14171c);
+  /* the selection bar lies over it: its height never changes when selecting starts */
+  position: relative;
+  min-height: 56px;
+  box-sizing: border-box;
 }
 .ph-spaces { display: flex; gap: 6px; }
 .ph-chip {
@@ -293,12 +297,15 @@ video.ph-media { width: 100%; height: 100%; }
   .ph-app { overflow: hidden; }
   .ph-main { min-height: 0; }
   .ph-rail { position: static; }
-  .ph-top { position: static; }
+  .ph-top { position: relative; }
 }
 
 /* selection (M2): a check in each tile's corner on hover, always while selecting */
-.ph-top.selecting > .ph-spaces { display: none; }
-.ph-selbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: 1 1 100%; min-width: 0; }
+.ph-top.selecting > .ph-spaces { visibility: hidden; }
+.ph-selbar { position: absolute; inset: 0 56px 0 0; z-index: 2; display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; min-width: 0; overflow: hidden; background: var(--bg, #14171c); }
+.ph-selbar > * { flex-shrink: 0; }
+.ph-selbar > .ph-sel-gap { flex: 1 1 auto; min-width: 0; }
+.ph-sel-count { white-space: nowrap; }
 .ph-sel-count { font-weight: 600; margin-left: 4px; }
 .ph-sel-gap { flex: 1 1 auto; }
 .ph-act {
