@@ -462,6 +462,52 @@ pub fn move_face(c: &Connection, user: &str, id: i64, m: &FaceMove) -> Result<Op
     Ok(Some(to))
 }
 
+/// Names people from another photo app's (M8 import): each `(name, photos here)` goes to the
+/// person here whose faces are in most of those photos, when in at least [`MIN_FACES`] of them
+/// and in at least half; never over a name the user gave, and one name per person (the one with
+/// more photos wins). Returns the people named.
+pub fn name_from(c: &Connection, user: &str, people: &[(String, Vec<i64>)]) -> Result<u32, String> {
+    use std::collections::HashMap;
+    let mut best: HashMap<i64, (usize, &str)> = HashMap::new();
+    {
+        let mut st = c
+            .prepare_cached("SELECT DISTINCT f.person_id FROM face f JOIN asset a ON a.hash_b3 = f.hash WHERE a.id = ?1 AND f.person_id IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        for (name, ids) in people {
+            let mut votes: HashMap<i64, usize> = HashMap::new();
+            for id in ids {
+                for p in st.query_map(params![id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? {
+                    *votes.entry(p.map_err(|e| e.to_string())?).or_default() += 1;
+                }
+            }
+            let Some((p, n)) = votes.into_iter().max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id))) else { continue };
+            if n < MIN_FACES || n * 2 < ids.len() {
+                continue;
+            }
+            if best.get(&p).is_none_or(|(m, _)| n > *m) {
+                best.insert(p, (n, name.as_str()));
+            }
+        }
+    }
+    let mut named = 0;
+    for (p, (_, name)) in best {
+        let has: bool = c
+            .query_row("SELECT EXISTS (SELECT 1 FROM person_name WHERE person_id = ?1 AND user = ?2 AND name != '')", params![p, user], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if has {
+            continue;
+        }
+        let name: String = name.chars().filter(|c| !c.is_control()).take(PERSON_NAME_MAX).collect();
+        c.execute(
+            "INSERT INTO person_name (person_id, user, name) VALUES (?1, ?2, ?3) ON CONFLICT (person_id, user) DO UPDATE SET name = excluded.name",
+            params![p, user, name],
+        )
+        .map_err(|e| e.to_string())?;
+        named += 1;
+    }
+    Ok(named)
+}
+
 /// `GET face/{id}/thumb`, under the index lock: where the face is; `None` when the user reads
 /// no photo with it. The picture is cut by [`face_thumb`].
 pub fn face_box(c: &Connection, user: &str, id: i64) -> Result<Option<FaceBox>, String> {
@@ -614,5 +660,37 @@ mod tests {
         // others cannot move it, nor to a person they do not see
         assert_eq!(move_face(&c, "bob", f1, &FaceMove { person: None, new_person: false }).unwrap(), None);
         assert_eq!(move_face(&c, "alice", f1, &FaceMove { person: Some(9999), new_person: false }).unwrap(), None);
+    }
+
+    #[test]
+    fn names_come_from_another_app_by_the_faces() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&dir.path().join("i.db")).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/home/alice/Photos").unwrap();
+        let h = |n: u8| [n; 32];
+        // photos 1-4: the same face; photo 5: another one
+        for (n, e) in [(1u8, [1.0, 0.1, 0.0]), (2, [1.0, 0.0, 0.1]), (3, [0.9, 0.1, 0.1]), (4, [1.0, 0.05, 0.05]), (5, [0.0, 1.0, 0.0])] {
+            c.execute(
+                "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, hash_b3) VALUES (?1, ?2, ?3, 1, ?1, 1, 1, 'photo', ?4)",
+                params![i64::from(n), lib as i64, format!("{n}.jpg"), &h(n)[..]],
+            )
+            .unwrap();
+            store(&c, &h(n), Ok(Found { w: 100, h: 100, faces: vec![face(e)] })).unwrap();
+        }
+        group_loose(&c).unwrap();
+        let pid: i64 = c.query_row("SELECT id FROM person", [], |r| r.get(0)).unwrap();
+        let people = vec![
+            ("Giada".to_string(), vec![1, 2, 3, 5]),
+            // too few photos to tell
+            ("Bruno".to_string(), vec![5]),
+        ];
+        assert_eq!(name_from(&c, "alice", &people).unwrap(), 1);
+        let name = |u: &str| c.query_row("SELECT name FROM person_name WHERE person_id = ?1 AND user = ?2", params![pid, u], |r| r.get::<_, String>(0)).ok();
+        assert_eq!(name("alice").as_deref(), Some("Giada"));
+        assert_eq!(name("bob"), None, "names are per user");
+        // a name the user gave stays
+        patch(&c, "alice", pid, &PersonPatch { name: Some("Giada M.".into()), hidden: None }).unwrap().unwrap();
+        assert_eq!(name_from(&c, "alice", &people).unwrap(), 0);
+        assert_eq!(name("alice").as_deref(), Some("Giada M."));
     }
 }

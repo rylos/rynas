@@ -551,7 +551,12 @@ fn ImportDialog(on_close: Callback<()>, on_done: Callback<()>) -> impl IntoView 
                             .replace("{favorites}", &r.favorites.to_string())}
                     </p>
                     {(r.photos_missing > 0).then(|| view! { <p class="ph-hint">{t("import.missing").replace("{n}", &r.photos_missing.to_string())}</p> })}
-                    {(r.people > 0).then(|| view! { <p class="ph-hint">{t("import.people").replace("{n}", &r.people.to_string())}</p> })}
+                    {(r.people_named > 0).then(|| view! {
+                        <p class="ph-hint">{t("import.people").replace("{named}", &r.people_named.to_string()).replace("{n}", &r.people.to_string())}</p>
+                    })}
+                    {(r.people > r.people_named).then(|| view! {
+                        <p class="ph-hint">{t("import.people_later").replace("{n}", &(r.people - r.people_named).to_string())}</p>
+                    })}
                 }.into_any(),
             }}
             <div class="ph-dialog-buttons">

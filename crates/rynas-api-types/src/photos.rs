@@ -353,8 +353,12 @@ pub struct ImportResult {
     /// Photos of the export's albums not found among the photos the user sees here.
     pub photos_missing: u32,
     pub favorites: u32,
-    /// Named people in the export (their names come over with faces, later).
+    /// Named people in the export.
     pub people: u32,
+    /// People here who got their name from the export (by their faces in the same photos);
+    /// the others come over on a later import, once the NAS has found the faces.
+    #[serde(default)]
+    pub people_named: u32,
 }
 
 /// Where the playable copy of a video is (M7): made, being made, waiting its turn, or failed.

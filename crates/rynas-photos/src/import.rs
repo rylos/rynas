@@ -26,7 +26,17 @@ pub struct Export {
     #[serde(default)]
     favorites: Vec<Favorite>,
     #[serde(default)]
-    people: Vec<serde_json::Value>,
+    people: Vec<Person>,
+}
+
+/// A named person of the old app: its user (0 for the shared space) and the files they are in.
+#[derive(Debug, Deserialize)]
+struct Person {
+    #[serde(default)]
+    user: i64,
+    name: String,
+    #[serde(default)]
+    files: Vec<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +173,16 @@ pub fn import(c: &Connection, user: &str, x: &Export) -> Result<Result<ImportRes
         let r = crate::marks::mark(c, user, &rynas_api_types::photos::MarkRequest { ids: favs, favorite: Some(true), archived: None })?;
         res.favorites = r.marked;
     }
+
+    // the names of people: the user's own and those of the shared space (user 0)
+    let named: Vec<(String, Vec<i64>)> = x
+        .people
+        .iter()
+        .filter(|p| (p.user == me || p.user == 0) && !p.name.trim().is_empty())
+        .map(|p| (p.name.trim().to_string(), p.files.iter().filter_map(|f| by_file.get(f)).filter_map(|f| found(f)).collect()))
+        .collect();
+    res.people = named.len() as u32;
+    res.people_named = crate::people::name_from(c, user, &named)?;
     Ok(Ok(res))
 }
 
@@ -199,7 +219,7 @@ mod tests {
         let x: Export = serde_json::from_str(json).unwrap();
         let r = import(&c, "marco", &x).unwrap().unwrap();
         // 1 by its path, 2 by its unique name and size, 3 in the shared space; DUP is ambiguous, GONE missing
-        assert_eq!(r, ImportResult { user_found: true, albums_created: 1, albums_updated: 0, photos_added: 3, photos_missing: 2, favorites: 1, people: 1 });
+        assert_eq!(r, ImportResult { user_found: true, albums_created: 1, albums_updated: 0, photos_added: 3, photos_missing: 2, favorites: 1, people: 1, people_named: 0 });
         let albums = crate::albums::list(&c, "marco").unwrap().albums;
         assert_eq!((albums.len(), albums[0].name.as_str(), albums[0].items), (1, "Croazia", 3));
         // again: completed, nothing twice
