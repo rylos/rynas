@@ -166,6 +166,65 @@ pub fn edit(c: &Connection, user: &str, req: &AssetEdit) -> Result<Result<EditRe
     Ok(Ok(EditResult { edited: tops.len() as u32, read_only }))
 }
 
+/// `GET asset/{id}/xmp`: the sidecar of photo `id` with its values as they are now (the user's
+/// edits over the file's), to write next to it: the editor's sidecar it already has (kept but for
+/// these values), else `<name>.xmp`. `None` when the user may not change the photo, or its
+/// sidecar is not one Photos can write into.
+pub fn sidecar(c: &Connection, user: &str, id: i64) -> Result<Option<rynas_api_types::photos::XmpSidecar>, String> {
+    use std::os::fd::AsFd;
+    let row = c
+        .query_row(
+            "SELECT a.rel_path, l.kind, l.name, l.root, COALESCE(e.rating, a.rating), COALESCE(e.description, a.description),
+                    a.taken_at_utc, a.taken_tz, a.lat, a.lon
+             FROM asset a JOIN library l ON l.id = a.library_id
+             JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 AND r.write = 1
+             LEFT JOIN asset_edit e ON e.asset_id = a.id
+             WHERE a.id = ?1",
+            params![id, user],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    crate::xmp::Values {
+                        rating: r.get::<_, Option<i64>>(4)?.and_then(|v| u8::try_from(v).ok()),
+                        description: r.get(5)?,
+                        taken: r.get::<_, Option<i64>>(6)?.map(|t| (t, None)),
+                        gps: None,
+                    },
+                    r.get::<_, Option<i32>>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((rel, kind, library, Some(root), mut values, tz, lat, lon)) = row else { return Ok(None) };
+    values.taken = values.taken.map(|(t, _)| (t, tz));
+    values.gps = lat.zip(lon);
+    // the sidecar an editor wrote, read as the daemon reads the library
+    let dir = crate::fsafe::open_root(std::path::Path::new(&root)).map_err(|e| e.to_string())?;
+    let existing = crate::xmp::sidecars(&rel).into_iter().find_map(|s| {
+        let f = crate::fsafe::open_beneath(dir.as_fd(), &s).ok()?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(f, crate::xmp::MAX_XMP as u64), &mut text).ok()?;
+        Some((s, text))
+    });
+    let (target, text, exists, ours) = match existing {
+        Some((s, t)) => match crate::xmp::write(Some(&t), &values) {
+            Some(text) => (s, text, true, t.contains(crate::xmp::TOOLKIT)),
+            None => return Ok(None),
+        },
+        None => (format!("{rel}.xmp"), crate::xmp::write(None, &values).unwrap_or_default(), false, false),
+    };
+    let (folder, name) = target.rsplit_once('/').map_or(("", target.as_str()), |(d, n)| (d, n));
+    let base = if kind == "personal" { "/home/Photos".to_string() } else { format!("/{library}") };
+    let dir = if folder.is_empty() { base } else { format!("{base}/{folder}") };
+    Ok(Some(rynas_api_types::photos::XmpSidecar { dir, name: name.to_string(), text, exists, ours }))
+}
+
 /// The edits part of an asset's details.
 pub fn fill(c: &Connection, user: &str, id: i64, stack: Option<i64>, info: &mut AssetInfo) -> Result<(), String> {
     let top = stack.unwrap_or(id);

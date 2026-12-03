@@ -90,6 +90,11 @@ pub async fn post_api<B: Serialize, T: DeserializeOwned>(url: &str, body: &B) ->
     send("POST", url, Some(serde_json::to_string(body).map_err(|_| Fail::Network)?)).await
 }
 
+/// `POST` to another rynas API (`/api/v1/...`) with a body sent as it is (a file's text).
+pub async fn post_api_text<T: DeserializeOwned>(url: &str, text: String) -> Result<T, Fail> {
+    send("POST", url, Some(text)).await
+}
+
 /// `PATCH <BASE><path>` with a JSON body.
 pub async fn patch<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Result<T, Fail> {
     let b = serde_json::to_string(body).map_err(|_| Fail::Network)?;

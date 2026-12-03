@@ -14,7 +14,8 @@ whose only item was refused (`permission_denied`), for the error list and summar
 (the transfer window's "Close at the end"); mode `photos <folder>`: one shared folder `Foto`
 with a recycle bin, the Photos test library's folder, where `exists` and the jobs `delete`
 (into `#recycle/<folders>/<name>`, `Copy #n of <name>` when taken, or for good) and `move`
-(a name taken keeps both: `<stem> (2).<ext>`) really happen, for the Photos Trash.
+(a name taken keeps both: `<stem> (2).<ext>`) and `upload` (one chunk, over the file) really
+happen, for the Photos Trash and sidecars.
 Test only: no file is read or written, except in mode `photos` inside the folder given.
 """
 import http.client
@@ -196,6 +197,12 @@ def route(name, q, body=None):
         return photos_job(body)
     if MODE == "photos" and name == "exists":
         return photos_exists(path, body)
+    if MODE == "photos" and name == "upload":
+        import os
+        target = os.path.join(real(q["dir"][0]), os.path.basename(q["name"][0]))
+        with open(target, "wb") as f:
+            f.write(body or b"")
+        return {"received": len(body or b""), "done": True}
     if name == "init":
         return {"whoami": {"user": "tester", "version": "0.1.0", "setup": True, "daemon": True}, "prefs": {},
                 "shares": shares_info(), "conns": {"conns": [], "key": None}}

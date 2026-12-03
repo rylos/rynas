@@ -1264,6 +1264,15 @@ async fn hover(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http:
     send_file(&headers, ctx.cache.to_string_lossy().into_owned(), rel, Some("video/mp4".into()), None, "preview.mp4".into(), false, Vec::new()).await
 }
 
+/// `GET asset/{id}/xmp`: the sidecar the page writes after an edit.
+async fn asset_xmp(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::XmpSidecar>, Fail> {
+    let user = user_of(&headers)?;
+    with_db(&ctx, move |c| crate::edits::sidecar(c, &user, id))
+        .await?
+        .map(Json)
+        .ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no sidecar to write".into()))
+}
+
 /// `GET public/{key}/asset/{id}/play/status`
 async fn public_play_status(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PlayStatus>, Fail> {
     let l = link_asset(&ctx, key, id, &headers).await?;
@@ -1359,6 +1368,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/asset/{{id}}/play"), get(play))
         .route(&format!("{base}/asset/{{id}}/play/status"), get(play_status))
         .route(&format!("{base}/asset/{{id}}/hover"), get(hover))
+        .route(&format!("{base}/asset/{{id}}/xmp"), get(asset_xmp))
         .route(&format!("{base}/assets/mark"), post(mark))
         .route(&format!("{base}/assets/edit"), post(asset_edit))
         .route(&format!("{base}/assets/files"), post(asset_files))

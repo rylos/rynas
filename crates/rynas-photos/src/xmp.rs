@@ -152,6 +152,176 @@ pub fn sidecars(rel: &str) -> Vec<String> {
     out
 }
 
+/// What Photos writes into a sidecar (the photo's values with the user's edits): read by photo
+/// editors and other photo apps, and by Photos itself when the index is made again.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Values {
+    /// 1 to 5; none or 0 writes no rating.
+    pub rating: Option<u8>,
+    pub description: Option<String>,
+    /// When it was taken: UTC seconds and the zone in minutes (without a zone the seconds are the
+    /// local time, written without an offset).
+    pub taken: Option<(i64, Option<i32>)>,
+    pub gps: Option<(f64, f64)>,
+}
+
+/// How a sidecar Photos made says so (`x:xmptk`).
+pub const TOOLKIT: &str = "x:xmptk=\"rynas Photos\"";
+
+/// The properties Photos writes, removed from an editor's sidecar before its own go in.
+const OURS: [&str; 6] = ["xmp:Rating", "dc:description", "exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// `2024-07-07T15:30:00+02:00` (or without an offset).
+fn xmp_date(secs: i64, tz: Option<i32>) -> String {
+    let local = secs + i64::from(tz.unwrap_or(0)) * 60;
+    let (days, rem) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let base = format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60);
+    match tz {
+        Some(z) => format!("{base}{}{:02}:{:02}", if z < 0 { '-' } else { '+' }, z.abs() / 60, z.abs() % 60),
+        None => base,
+    }
+}
+
+/// `45,27.852000N`: the EXIF schema's degrees and decimal minutes.
+fn xmp_gps(v: f64, pos: char, neg: char) -> String {
+    let a = v.abs();
+    format!("{},{:.6}{}", a.trunc() as i64, a.fract() * 60.0, if v < 0.0 { neg } else { pos })
+}
+
+/// `text` without property `name`: as an attribute (`name="…"`) and as an element (`<name>…</name>`,
+/// `<name/>`).
+fn without(text: &str, name: &str) -> String {
+    let mut s = text.to_string();
+    // attributes
+    let mut from = 0;
+    while let Some(i) = s[from..].find(name).map(|i| from + i) {
+        let whole = i > 0 && s[..i].ends_with(|c: char| c.is_whitespace()) && !s[..i].trim_end().ends_with('<');
+        let after = &s[i + name.len()..];
+        let eq = after.trim_start();
+        if whole && let Some(v) = eq.strip_prefix('=') {
+            let v = v.trim_start();
+            if let Some(q) = v.chars().next().filter(|q| *q == '"' || *q == '\'')
+                && let Some(end) = v[1..].find(q)
+            {
+                let value_at = s.len() - v.len();
+                let start = s[..i].trim_end().len();
+                s.replace_range(start..value_at + 1 + end + 1, "");
+                from = start;
+                continue;
+            }
+        }
+        from = i + name.len();
+    }
+    // elements
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut from = 0;
+    while let Some(i) = s[from..].find(&open).map(|i| from + i) {
+        let rest = &s[i + open.len()..];
+        if !rest.starts_with(['>', ' ', '\t', '\n', '\r', '/']) {
+            from = i + open.len();
+            continue;
+        }
+        let Some(gt) = rest.find('>') else { break };
+        let end = if rest[..gt].ends_with('/') {
+            i + open.len() + gt + 1
+        } else {
+            match s[i..].find(&close) {
+                Some(c) => i + c + close.len(),
+                None => break,
+            }
+        };
+        // with the blank line it leaves
+        let start = s[..i].trim_end_matches([' ', '\t']).len();
+        s.replace_range(start..end, "");
+        from = start;
+    }
+    s
+}
+
+/// `text` without the description Photos put in an editor's sidecar before (it declares the
+/// `rynas` namespace), so that edits replace it instead of piling up.
+fn without_our_block(text: &str) -> String {
+    let mut s = text.to_string();
+    let mut from = 0;
+    while let Some(i) = s[from..].find("<rdf:Description").map(|i| from + i) {
+        let Some(gt) = s[i..].find('>').map(|g| i + g) else { break };
+        if !s[i..gt].contains("xmlns:rynas=") {
+            from = gt;
+            continue;
+        }
+        let end = if s[..gt].ends_with('/') {
+            gt + 1
+        } else {
+            match s[gt..].find("</rdf:Description>") {
+                Some(c) => gt + c + "</rdf:Description>".len(),
+                None => break,
+            }
+        };
+        // with the line it stood on
+        let start = s[..i].trim_end_matches([' ', '\t']).len();
+        let end = if s[end..].starts_with('\n') { end + 1 } else { end };
+        s.replace_range(start..end, "");
+        from = start;
+    }
+    s
+}
+
+/// The sidecar to write: `existing` (an editor's, kept whole but for the properties Photos
+/// writes) with Photos' values in a description of their own, or a new one. `None` when
+/// `existing` is not an XMP packet Photos can place them in.
+pub fn write(existing: Option<&str>, v: &Values) -> Option<String> {
+    let mut attrs = String::new();
+    if let Some(r) = v.rating.filter(|r| (1..=5).contains(r)) {
+        attrs.push_str(&format!("\n   xmp:Rating=\"{r}\""));
+    }
+    if let Some((secs, tz)) = v.taken {
+        let d = xmp_date(secs, tz);
+        attrs.push_str(&format!("\n   exif:DateTimeOriginal=\"{d}\"\n   photoshop:DateCreated=\"{d}\""));
+    }
+    if let Some((lat, lon)) = v.gps {
+        attrs.push_str(&format!("\n   exif:GPSLatitude=\"{}\"\n   exif:GPSLongitude=\"{}\"", xmp_gps(lat, 'N', 'S'), xmp_gps(lon, 'E', 'W')));
+    }
+    let desc = v.description.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(|d| {
+        format!("\n   <dc:description>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n    </rdf:Alt>\n   </dc:description>", escape(d))
+    });
+    let ns = "xmlns:rynas=\"https://github.com/rylos/rynas/ns/photos/1.0/\"\n   xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n   xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n   xmlns:exif=\"http://ns.adobe.com/exif/1.0/\"\n   xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"";
+    let block = match desc {
+        Some(d) => format!("  <rdf:Description rdf:about=\"\"\n   {ns}{attrs}>{d}\n  </rdf:Description>\n"),
+        None => format!("  <rdf:Description rdf:about=\"\"\n   {ns}{attrs}/>\n"),
+    };
+    // one Photos made: written again from the start
+    let existing = existing.filter(|t| !t.contains(TOOLKIT));
+    match existing {
+        None => Some(format!(
+            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" {TOOLKIT}>\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n{block} </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n"
+        )),
+        Some(text) => {
+            let mut s = without_our_block(text);
+            for n in OURS {
+                s = without(&s, n);
+            }
+            let at = s.rfind("</rdf:RDF>")?;
+            s.insert_str(at, &block);
+            Some(s)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +372,41 @@ mod tests {
     fn sidecar_names() {
         assert_eq!(sidecars("2024/IMG_1.CR2"), ["2024/IMG_1.CR2.xmp", "2024/IMG_1.CR2.XMP", "2024/IMG_1.xmp", "2024/IMG_1.XMP"]);
         assert_eq!(sidecars("a.b/noext"), ["a.b/noext.xmp", "a.b/noext.XMP"]);
+    }
+
+    #[test]
+    fn sidecars_written_and_read_back() {
+        let v = Values {
+            rating: Some(5),
+            description: Some("Cena <da> \"Gigi\" & co".into()),
+            // 2024-07-07 13:30 UTC, in Rome (+02:00)
+            taken: Some((1_720_359_000, Some(120))),
+            gps: Some((45.4642, -9.19)),
+        };
+        let new = write(None, &v).unwrap();
+        let x = parse(&new);
+        assert_eq!((x.rating, x.description.as_deref()), (Some(5), Some("Cena <da> \"Gigi\" & co")));
+        assert!(new.contains("exif:DateTimeOriginal=\"2024-07-07T15:30:00+02:00\""), "{new}");
+        assert!(new.contains("exif:GPSLatitude=\"45,27.852000N\"") && new.contains("exif:GPSLongitude=\"9,11.400000W\""), "{new}");
+        // an editor's sidecar: its own values replaced, everything else kept
+        let ed = write(Some(LIGHTROOM), &Values { rating: Some(2), description: None, taken: None, gps: None }).unwrap();
+        let x = parse(&ed);
+        assert_eq!((x.rating, x.description), (Some(2), None));
+        assert!(ed.contains("xmp:RatingPercent=\"80\""), "a property Photos does not write stays: {ed}");
+        assert_eq!(ed.matches("xmp:Rating=").count(), 1, "{ed}");
+        // edited again: Photos' description replaced, not added
+        let again = write(Some(&ed), &Values { rating: Some(3), ..Default::default() }).unwrap();
+        assert_eq!((again.matches("xmlns:rynas=").count(), again.matches("<rdf:Description").count()), (1, 2), "{again}");
+        assert_eq!(parse(&again).rating, Some(3));
+        // one Photos made: written again from the start
+        assert_eq!(write(Some(&new), &v), write(None, &v));
+        // no rating, no date: only the namespaces
+        let empty = write(None, &Values::default()).unwrap();
+        assert_eq!(parse(&empty), Xmp::default());
+        // not an XMP packet: nothing written over it
+        assert_eq!(write(Some("hello"), &v), None);
+        // a date without a zone, and before 1970
+        assert_eq!(xmp_date(0, None), "1970-01-01T00:00:00");
+        assert_eq!(xmp_date(-86_400, Some(-300)), "1969-12-30T19:00:00-05:00");
     }
 }

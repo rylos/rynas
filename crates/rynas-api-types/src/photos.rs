@@ -232,6 +232,20 @@ pub struct TrashList {
     pub entries: Vec<TrashEntry>,
 }
 
+/// `GET asset/{id}/xmp`: the sidecar to write next to a photo after an edit (its rating,
+/// description, date and place, for photo editors and other photo apps), written by the page
+/// through the file manager (as the user) into folder `dir` (`/<share>/…`) as `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XmpSidecar {
+    pub dir: String,
+    pub name: String,
+    pub text: String,
+    /// It is there already.
+    pub exists: bool,
+    /// The one there was written by Photos (a Reset of the edits takes it away; an editor's stays).
+    pub ours: bool,
+}
+
 /// A list of asset ids.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]

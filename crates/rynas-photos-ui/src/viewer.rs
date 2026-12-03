@@ -720,6 +720,44 @@ fn offset_label(z: i32) -> String {
     format!("UTC{}{:02}:{:02}", if z < 0 { '−' } else { '+' }, z.abs() / 60, z.abs() % 60)
 }
 
+/// Whether edits are also written next to the photo, in a sidecar (`XMP`), for photo editors
+/// and other photo apps: this browser's choice, on unless turned off.
+const XMP_KEY: &str = "rynas.photos.xmp";
+
+fn store() -> Option<web_sys::Storage> {
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
+
+fn xmp_on() -> bool {
+    store().and_then(|s| s.get_item(XMP_KEY).ok().flatten()).as_deref() != Some("0")
+}
+
+fn enc(s: &str) -> String {
+    String::from(js_sys::encode_uri_component(s))
+}
+
+/// Writes photo `id`'s sidecar through the file manager (as the user: their rights decide), over
+/// the one there was.
+async fn write_sidecar(id: i64) -> Result<(), api::Fail> {
+    let s = api::get::<rynas_api_types::photos::XmpSidecar>(&format!("/asset/{id}/xmp")).await?;
+    const DIGITS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let upload: String = (0..16).map(|_| DIGITS[(js_sys::Math::random() * DIGITS.len() as f64) as usize % DIGITS.len()] as char).collect();
+    let url = format!("/api/v1/files/upload?dir={}&name={}&id={upload}&total={}&overwrite=1", enc(&s.dir), enc(&s.name), s.text.len());
+    api::post_api_text::<serde_json::Value>(&url, s.text).await.map(|_| ())
+}
+
+/// Before a Reset of the edits: the sidecar Photos wrote goes to the recycle bin (the file is read
+/// again without it); an editor's stays.
+async fn drop_sidecar(id: i64) {
+    if let Ok(s) = api::get::<rynas_api_types::photos::XmpSidecar>(&format!("/asset/{id}/xmp")).await
+        && s.exists
+        && s.ours
+    {
+        let job = serde_json::json!({ "op": "delete", "sources": [format!("{}/{}", s.dir, s.name)] });
+        let _ = api::post_api::<_, serde_json::Value>("/api/v1/files/jobs/new", &job).await;
+    }
+}
+
 /// What a user who may write the library changes: stars, description, date, place, Reset.
 #[component]
 fn EditPanel(i: AssetInfo, saved: Callback<()>) -> impl IntoView {
@@ -734,11 +772,20 @@ fn EditPanel(i: AssetInfo, saved: Callback<()>) -> impl IntoView {
     let tz_v = RwSignal::new(i.tz.map(|z| z.to_string()).unwrap_or_default());
     let lat_v = RwSignal::new(i.lat.map(|v| format!("{v:.6}")).unwrap_or_default());
     let lon_v = RwSignal::new(i.lon.map(|v| format!("{v:.6}")).unwrap_or_default());
+    let xmp = RwSignal::new(xmp_on());
     let send = move |e: AssetEdit, reload: bool| {
         failed.set(false);
+        let (reset, sidecar) = (e.reset, xmp.get_untracked());
         leptos::task::spawn_local(async move {
+            if reset && sidecar {
+                drop_sidecar(id).await;
+            }
             match api::post::<_, EditResult>("/assets/edit", &AssetEdit { ids: vec![id], ..e }).await {
                 Ok(r) if r.edited > 0 => {
+                    // the new values next to the photo too
+                    if sidecar && !reset && write_sidecar(id).await.is_err() {
+                        failed.set(true);
+                    }
                     if reload {
                         saved.run(());
                     }
@@ -852,6 +899,17 @@ fn EditPanel(i: AssetInfo, saved: Callback<()>) -> impl IntoView {
                     <button type="button" class="ph-chip" on:click=move |_| save_place(true)>{t("edit.no_place")}</button>
                 </form>
             </Show>
+            <label class="ph-check-row" title=move || t("edit.xmp_hint")>
+                <input type="checkbox" prop:checked=move || xmp.get()
+                    on:change=move |ev| {
+                        let on = event_target_checked(&ev);
+                        xmp.set(on);
+                        if let Some(s) = store() {
+                            let _ = s.set_item(XMP_KEY, if on { "1" } else { "0" });
+                        }
+                    } />
+                <span>{t("edit.xmp")}</span>
+            </label>
             {move || failed.get().then(|| view! { <p class="ph-error">{t("act.failed")}</p> })}
         </div>
     }
