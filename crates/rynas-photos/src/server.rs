@@ -410,6 +410,29 @@ async fn face_thumb(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::
     Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=604800")], jpeg).into_response())
 }
 
+/// `GET asset/{id}/faces`
+async fn asset_faces(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::AssetFaces>, Fail> {
+    let user = user_of(&headers)?;
+    with_db(&ctx, move |c| crate::people::asset_faces(c, &user, id))
+        .await?
+        .map(Json)
+        .ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such photo".into()))
+}
+
+/// `PATCH face/{id}`
+async fn face_move(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    Json(m): Json<rynas_api_types::photos::FaceMove>,
+) -> Result<Json<rynas_api_types::photos::FaceMoved>, Fail> {
+    let user = user_of(&headers)?;
+    with_db(&ctx, move |c| crate::people::move_face(c, &user, id, &m))
+        .await?
+        .map(|person| Json(rynas_api_types::photos::FaceMoved { person }))
+        .ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such face or person".into()))
+}
+
 /// `POST upload/check`
 async fn upload_check(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Json(q): Json<rynas_api_types::photos::UploadCheck>) -> Result<Json<rynas_api_types::photos::UploadKnown>, Fail> {
     let user = user_of(&headers)?;
@@ -1235,6 +1258,8 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/people/merge"), post(people_merge))
         .route(&format!("{base}/person/{{id}}"), axum::routing::patch(person_patch))
         .route(&format!("{base}/face/{{id}}/thumb"), get(face_thumb))
+        .route(&format!("{base}/face/{{id}}"), axum::routing::patch(face_move))
+        .route(&format!("{base}/asset/{{id}}/faces"), get(asset_faces))
         .route(&format!("{base}/upload/check"), post(upload_check))
         .route(&format!("{base}/memories"), get(memories))
         .route(&format!("{base}/albums"), get(albums).post(album_create))

@@ -449,6 +449,44 @@ pub struct PeopleMerge {
     pub from: Vec<i64>,
 }
 
+/// One face of a photo (`GET asset/{id}/faces`): its box as fractions (0..1) of the picture as
+/// shown (turned upright, the frame of the preview) and whose it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaceEntry {
+    pub id: i64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// The person, `None` for nobody (not grouped yet, or "not this person").
+    pub person: Option<i64>,
+    /// The user's name for the person; empty when none.
+    pub name: String,
+}
+
+/// `GET asset/{id}/faces`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AssetFaces {
+    pub faces: Vec<FaceEntry>,
+}
+
+/// `PATCH face/{id}`: the face belongs to `person`, or to nobody ("not this person") when it is
+/// `None`; with `new_person` it starts a person of its own. A face placed by hand stays where
+/// it was put (the grouping leaves it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FaceMove {
+    #[serde(default)]
+    pub person: Option<i64>,
+    #[serde(default)]
+    pub new_person: bool,
+}
+
+/// The answer of `PATCH face/{id}`: where the face is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FaceMoved {
+    pub person: Option<i64>,
+}
+
 /// Longest name of a person.
 pub const PERSON_NAME_MAX: usize = 100;
 

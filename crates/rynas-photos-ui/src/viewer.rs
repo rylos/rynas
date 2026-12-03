@@ -216,6 +216,10 @@ pub fn Viewer(
         }
     });
     let details = Memo::new(move |_| info.get().flatten().filter(|i| Some(i.id) == current.get()));
+    // the faces, while the panel is open (not on a public link's page: no people there)
+    let with_faces = use_context::<crate::share::ShareMode>().is_none();
+    let faces = crate::faces::load(current, Signal::derive(move || with_faces && info_open.get()));
+    let lit_face: RwSignal<Option<i64>> = RwSignal::new(None);
     // a new photo: fresh view, neighbours fetched ahead
     Effect::new(move || {
         current.track();
@@ -566,6 +570,8 @@ pub fn Viewer(
                                 draggable="false"
                                 on:load=move |_| preview_ready.set(true)
                             />
+                            <crate::faces::FaceBoxes faces img=img_ref stage=stage_ref lit=lit_face
+                                show=Signal::derive(move || info_open.get() && preview_ready.get() && !zoom.get().zoomed()) />
                             <Show when=move || playing.get() && !zoom.get().zoomed()>
                                 <video
                                     class="ph-motion"
@@ -638,6 +644,7 @@ pub fn Viewer(
                                 {info_view(i)}
                             }
                         })}
+                        {with_faces.then(|| view! { <crate::faces::FacesPanel faces lit=lit_face /> })}
                     </aside>
                 </Show>
             </div>

@@ -348,6 +348,8 @@ const MIGRATIONS: &[&str] = &[
         hidden INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (person_id, user)
     ) WITHOUT ROWID;",
+    // a face placed by hand (moved, "not this person"): the grouping leaves it where it is
+    "ALTER TABLE face ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build writes.

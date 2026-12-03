@@ -84,5 +84,11 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   0.55, other people 99th percentile 0.30; greedy grouping at 0.40: 15 groups for 14 people
   with 3+ faces, 100% pure, 93% of the faces grouped; 192 ms per picture (preview, all its
   faces) on one Ryzen 1800X core. People are groups of faces shared by the NAS; each user names
-  or hides them for themselves; `person:` in search; "Same person" merges. Left: faces in the
-  viewer, moving one face to another person, the heavier models of the benchmark list.
+  or hides them for themselves; `person:` in search; "Same person" merges.
+- 0.9.59 (2026-12-03): **faces in the viewer** (boxes over the photo while the info panel is
+  open, a row per face with the person's name, typed there too) and **faces placed by hand**
+  (`PATCH face/{id}`: to a named person, a new person, or "not this person"; the grouping
+  leaves them, migration 17 `face.manual`); face pictures cut outside the index lock and the
+  daemon's blocking threads capped at 8 (a People page asking for all its faces ran the unit
+  out of tasks: the JPEG decoder's threads failed with EAGAIN). Left: people's names from the
+  previous NAS photo app (M8), the heavier models of the benchmark list.

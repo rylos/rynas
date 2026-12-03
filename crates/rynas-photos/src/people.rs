@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use rynas_api_types::photos::{PERSON_NAME_MAX, People, PersonEntry, PersonPatch};
+use rynas_api_types::photos::{AssetFaces, FaceEntry, FaceMove, PERSON_NAME_MAX, People, PersonEntry, PersonPatch};
 
 use crate::faces::{self, Face, Models};
 
@@ -219,7 +219,7 @@ pub fn store(c: &Connection, hash: &[u8; 32], found: Result<Found, String>) -> R
 /// people made.
 pub fn group_loose(c: &Connection) -> Result<usize, String> {
     let loose: Vec<(i64, Vec<f32>)> = {
-        let mut st = c.prepare_cached("SELECT id, embedding FROM face WHERE person_id IS NULL ORDER BY score DESC, id").map_err(|e| e.to_string())?;
+        let mut st = c.prepare_cached("SELECT id, embedding FROM face WHERE person_id IS NULL AND manual = 0 ORDER BY score DESC, id").map_err(|e| e.to_string())?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?)))).map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
     };
@@ -374,6 +374,94 @@ pub fn merge(c: &Connection, user: &str, into: i64, from: &[i64]) -> Result<bool
     Ok(true)
 }
 
+/// `GET asset/{id}/faces`: `None` when the user does not read the photo.
+pub fn asset_faces(c: &Connection, user: &str, asset: i64) -> Result<Option<AssetFaces>, String> {
+    let hash: Option<Vec<u8>> = c
+        .query_row(
+            "SELECT a.hash_b3 FROM asset a JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 WHERE a.id = ?1",
+            params![asset, user],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let Some(hash) = hash else {
+        // a photo without its hash yet has no faces; one the user does not read is not there
+        let reads: bool = c
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM asset a JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 WHERE a.id = ?1)",
+                params![asset, user],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(reads.then(AssetFaces::default));
+    };
+    let mut st = c
+        .prepare_cached(
+            "SELECT f.id, f.x, f.y, f.w, f.h, f.person_id, COALESCE(n.name, '') FROM face f
+             LEFT JOIN person_name n ON n.person_id = f.person_id AND n.user = ?2
+             WHERE f.hash = ?1 ORDER BY f.x",
+        )
+        .map_err(|e| e.to_string())?;
+    let faces = st
+        .query_map(params![hash, user], |r| {
+            Ok(FaceEntry { id: r.get(0)?, x: r.get(1)?, y: r.get(2)?, w: r.get(3)?, h: r.get(4)?, person: r.get(5)?, name: r.get(6)? })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(Some(AssetFaces { faces }))
+}
+
+/// The mean and the count of a person again from their faces.
+fn refresh(c: &Connection, person: i64) -> Result<(), String> {
+    let mut sum = vec![0f32; faces::DIM];
+    let mut n = 0i64;
+    {
+        let mut st = c.prepare_cached("SELECT embedding FROM face WHERE person_id = ?1").map_err(|e| e.to_string())?;
+        let rows = st.query_map(params![person], |r| r.get::<_, Vec<u8>>(0)).map_err(|e| e.to_string())?;
+        for b in rows {
+            sum.iter_mut().zip(from_blob(&b.map_err(|e| e.to_string())?)).for_each(|(a, x)| *a += x);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        c.execute("DELETE FROM person WHERE id = ?1", params![person]).map_err(|e| e.to_string())?;
+    } else {
+        c.execute("UPDATE person SET centroid = ?2, faces = ?3 WHERE id = ?1", params![person, to_blob(&sum), n]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// `PATCH face/{id}`: `None` when the user does not read the face's photo or does not see the
+/// person it goes to; else where the face is now. A person left without faces goes.
+pub fn move_face(c: &Connection, user: &str, id: i64, m: &FaceMove) -> Result<Option<Option<i64>>, String> {
+    if face_box(c, user, id)?.is_none() {
+        return Ok(None);
+    }
+    if !m.new_person
+        && let Some(p) = m.person
+        && !sees(c, user, p)?
+    {
+        return Ok(None);
+    }
+    let old: Option<i64> = c.query_row("SELECT person_id FROM face WHERE id = ?1", params![id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
+    let to = if m.new_person {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        tx.execute("INSERT INTO person (centroid, faces, created) VALUES (?1, 0, ?2)", params![to_blob(&vec![0f32; faces::DIM]), now]).map_err(|e| e.to_string())?;
+        Some(tx.last_insert_rowid())
+    } else {
+        m.person
+    };
+    tx.execute("UPDATE face SET person_id = ?2, manual = 1 WHERE id = ?1", params![id, to]).map_err(|e| e.to_string())?;
+    for p in [old, to].into_iter().flatten() {
+        refresh(&tx, p)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(to))
+}
+
 /// `GET face/{id}/thumb`, under the index lock: where the face is; `None` when the user reads
 /// no photo with it. The picture is cut by [`face_thumb`].
 pub fn face_box(c: &Connection, user: &str, id: i64) -> Result<Option<FaceBox>, String> {
@@ -490,5 +578,41 @@ mod tests {
         assert_eq!(c.query_row("SELECT COUNT(*) FROM person", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert!(search_cond("12", "'ann'").contains("person_id = 12"));
         assert!(search_cond("Ann's", "'ann'").contains("'%Ann''s%'"));
+    }
+
+    #[test]
+    fn faces_move_by_hand_and_stay_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&dir.path().join("i.db")).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/home/alice/Photos").unwrap();
+        let h = |n: u8| [n; 32];
+        for (n, e) in [(1u8, [1.0, 0.1, 0.0]), (2, [1.0, 0.0, 0.1]), (3, [0.9, 0.1, 0.1]), (4, [0.0, 1.0, 0.0])] {
+            c.execute(
+                "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, hash_b3) VALUES (?1, ?2, ?3, 1, ?1, 1, 1, 'photo', ?4)",
+                params![i64::from(n), lib as i64, format!("{n}.jpg"), &h(n)[..]],
+            )
+            .unwrap();
+            store(&c, &h(n), Ok(Found { w: 100, h: 100, faces: vec![face(e)] })).unwrap();
+        }
+        group_loose(&c).unwrap();
+        let pid: i64 = c.query_row("SELECT id FROM person", [], |r| r.get(0)).unwrap();
+        let faces = asset_faces(&c, "alice", 1).unwrap().unwrap().faces;
+        assert_eq!((faces.len(), faces[0].person), (1, Some(pid)));
+        assert!(asset_faces(&c, "bob", 1).unwrap().is_none(), "bob does not read the photo");
+        let f1 = faces[0].id;
+        // not this person: nobody, and the grouping leaves it alone
+        assert_eq!(move_face(&c, "alice", f1, &FaceMove { person: None, new_person: false }).unwrap(), Some(None));
+        group_loose(&c).unwrap();
+        assert_eq!(c.query_row("SELECT person_id FROM face WHERE id = ?1", params![f1], |r| r.get::<_, Option<i64>>(0)).unwrap(), None);
+        assert_eq!(c.query_row("SELECT faces FROM person WHERE id = ?1", params![pid], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        // a person of its own, then back
+        let mine = move_face(&c, "alice", f1, &FaceMove { person: None, new_person: true }).unwrap().unwrap().unwrap();
+        assert_ne!(mine, pid);
+        assert_eq!(move_face(&c, "alice", f1, &FaceMove { person: Some(pid), new_person: false }).unwrap(), Some(Some(pid)));
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM person WHERE id = ?1", params![mine], |r| r.get::<_, i64>(0)).unwrap(), 0, "left empty, gone");
+        assert_eq!(c.query_row("SELECT faces FROM person WHERE id = ?1", params![pid], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        // others cannot move it, nor to a person they do not see
+        assert_eq!(move_face(&c, "bob", f1, &FaceMove { person: None, new_person: false }).unwrap(), None);
+        assert_eq!(move_face(&c, "alice", f1, &FaceMove { person: Some(9999), new_person: false }).unwrap(), None);
     }
 }

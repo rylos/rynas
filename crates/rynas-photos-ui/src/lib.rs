@@ -6,6 +6,7 @@
 pub mod albums;
 pub mod api;
 pub mod data;
+pub mod faces;
 pub mod folders;
 pub mod i18n;
 pub mod layout;
