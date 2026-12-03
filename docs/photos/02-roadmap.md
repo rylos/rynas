@@ -90,5 +90,16 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   (`PATCH face/{id}`: to a named person, a new person, or "not this person"; the grouping
   leaves them, migration 17 `face.manual`); face pictures cut outside the index lock and the
   daemon's blocking threads capped at 8 (a People page asking for all its faces ran the unit
-  out of tasks: the JPEG decoder's threads failed with EAGAIN). Left: people's names from the
-  previous NAS photo app (M8), the heavier models of the benchmark list.
+  out of tasks: the JPEG decoder's threads failed with EAGAIN). Left: the heavier models of
+  the benchmark list.
+- 0.9.60 (2026-12-03): **Trash** (photos deleted from Photos recorded before they go to the
+  shared folder's recycle bin; the page finds their files there by size and date, `Copy #n of`
+  included, puts them back with a move of the file manager or deletes them for good; once
+  indexed again they get their albums, marks and edits back; thumbnails kept meanwhile).
+  **Hover previews** (M7: three silent seconds at 480 px, made on the first request through the
+  copies' GPU steps, one at a time, others answered busy, kept up to 512 MB; DS920+: 0.6-2 s
+  the first time on the GPU, 85-280 KB). **XMP write-back** (M3: rating, description, date,
+  place into `<name>.xmp` or the editor's sidecar, whose other properties stay; written by the
+  page through the file manager as the user; Undo edits takes Photos' sidecar to the bin).
+  **Names from Synology Photos** (M8: each named person goes to the person whose faces are in
+  most of their photos). A person needs three pictures, not three faces.
