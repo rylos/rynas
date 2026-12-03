@@ -336,6 +336,27 @@ pub struct ShareLinkCreate {
     pub show_location: bool,
 }
 
+/// Largest export `POST import/synology-photos` takes, in bytes.
+pub const IMPORT_MAX_BYTES: usize = 64 << 20;
+
+/// Answer of `POST import/synology-photos` (D-PH-MIGRATE): what came over for the asking user
+/// (the Synology user of the same name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ImportResult {
+    /// The export has a user of the asking user's name.
+    pub user_found: bool,
+    pub albums_created: u32,
+    /// Albums of the same name already here, completed.
+    pub albums_updated: u32,
+    /// Photos put in albums (each once per album).
+    pub photos_added: u32,
+    /// Photos of the export's albums not found among the photos the user sees here.
+    pub photos_missing: u32,
+    pub favorites: u32,
+    /// Named people in the export (their names come over with faces, later).
+    pub people: u32,
+}
+
 /// Shortest password of a public link.
 pub const SHARE_PASSWORD_MIN: usize = 6;
 /// Most public links of one album.

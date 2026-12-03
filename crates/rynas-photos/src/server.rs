@@ -1012,6 +1012,21 @@ async fn public_motion(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i6
     send_file(&headers, root, rel, mime, window, name, false, mask).await
 }
 
+/// `POST import/synology-photos`: the export of tools/import/synology-photos-export.sh.
+async fn import_synology(
+    State(ctx): State<Ctx>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<rynas_api_types::photos::ImportResult>, Fail> {
+    let user = user_of(&headers)?;
+    let x: crate::import::Export =
+        serde_json::from_slice(&body).map_err(|e| Fail(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, format!("not an export of Synology Photos: {e}")))?;
+    with_db(&ctx, move |c| crate::import::import(c, &user, &x))
+        .await?
+        .map(Json)
+        .map_err(|e| Fail(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, e))
+}
+
 /// `GET albums/{id}/links`
 async fn album_links(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::ShareLinks>, Fail> {
     let user = user_of(&headers)?;
@@ -1062,6 +1077,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/users"), get(users))
         .route(&format!("{base}/albums/{{id}}/links"), get(album_links).post(album_link_create))
         .route(&format!("{base}/links/{{key}}"), axum::routing::delete(link_delete))
+        .route(
+            &format!("{base}/import/synology-photos"),
+            post(import_synology).layer(axum::extract::DefaultBodyLimit::max(rynas_api_types::photos::IMPORT_MAX_BYTES)),
+        )
         // public links: no user (rynas-web forwards them without one)
         .route(&format!("{base}/public/{{key}}/info"), get(public_info))
         .route(&format!("{base}/public/{{key}}/unlock"), post(public_unlock))

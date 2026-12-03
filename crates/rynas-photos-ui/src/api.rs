@@ -109,6 +109,11 @@ pub async fn post_anon<B: Serialize>(path: &str, body: &B) -> Result<(), Fail> {
     raw("POST", &format!("{}{path}", base()), Some((&b, String::new()))).await.map(|_| ())
 }
 
+/// `POST <base><path>` with a body that is JSON already (a file the user picked).
+pub async fn post_json_text<T: DeserializeOwned>(path: &str, text: String) -> Result<T, Fail> {
+    send("POST", &format!("{}{path}", base()), Some(text)).await
+}
+
 /// `DELETE <BASE><path>` (an empty answer).
 pub async fn delete(path: &str) -> Result<(), Fail> {
     let url = format!("{}{path}", base());

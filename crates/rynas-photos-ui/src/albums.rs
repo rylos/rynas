@@ -5,7 +5,7 @@
 
 use leptos::prelude::*;
 use rynas_api_types::photos::{
-    Album, AlbumChange, AlbumCreate, AlbumKind, AlbumList, AlbumMember, AlbumMembers, AlbumPatch, AlbumRole, IdList, ShareLink, ShareLinkCreate, ShareLinks, Space,
+    Album, AlbumChange, AlbumCreate, AlbumKind, AlbumList, AlbumMember, AlbumMembers, AlbumPatch, AlbumRole, IdList, ImportResult, ShareLink, ShareLinkCreate, ShareLinks, Space,
     UserList, View,
 };
 use wasm_bindgen::JsValue;
@@ -73,12 +73,18 @@ pub fn AlbumsView(space: RwSignal<Space>, square: RwSignal<bool>, sel: Selection
 fn AlbumGrid(nav: Callback<String>) -> impl IntoView {
     let data = LocalResource::new(|| api::get::<AlbumList>("/albums"));
     let creating = RwSignal::new(false);
+    let importing = RwSignal::new(false);
     view! {
         <div class="ph-folders">
             <div class="ph-page-head">
                 <h2 class="ph-page-title">{t("nav.albums")}</h2>
                 <button type="button" class="ph-chip active" on:click=move |_| creating.set(true)>{t("album.new")}</button>
+                <span class="ph-sel-gap"></span>
+                <button type="button" class="ph-chip" on:click=move |_| importing.set(true)>{t("import.button")}</button>
             </div>
+            <Show when=move || importing.get()>
+                <ImportDialog on_close=Callback::new(move |_| importing.set(false)) on_done=Callback::new(move |_| data.refetch()) />
+            </Show>
             {move || match data.get() {
                 None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
                 Some(Err(Fail::Missing)) => view! { <p class="ph-note">{t("missing")}</p> }.into_any(),
@@ -491,6 +497,66 @@ fn LinksDialog(id: i64, on_close: Callback<()>) -> impl IntoView {
                     <button type="submit" class="ph-chip active">{t("link.create")}</button>
                 </div>
             </form>
+        </Dialog>
+    }
+}
+
+/// The command that writes the export on the Synology NAS.
+const EXPORT_COMMAND: &str = "curl -fsSL https://raw.githubusercontent.com/rylos/rynas/main/tools/import/synology-photos-export.sh | sudo sh > synology-photos.json";
+
+/// Import from Synology Photos: the command to run there, the file, what came over.
+#[component]
+fn ImportDialog(on_close: Callback<()>, on_done: Callback<()>) -> impl IntoView {
+    let state = RwSignal::new(None::<Result<ImportResult, &'static str>>);
+    let busy = RwSignal::new(false);
+    let picked = move |ev: leptos::ev::Event| {
+        let Some(input) = ev.target().and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlInputElement>(t).ok()) else { return };
+        let Some(file) = input.files().and_then(|f| f.get(0)) else { return };
+        if file.size() > rynas_api_types::photos::IMPORT_MAX_BYTES as f64 {
+            state.set(Some(Err("import.too_big")));
+            return;
+        }
+        busy.set(true);
+        state.set(None);
+        leptos::task::spawn_local(async move {
+            let text = wasm_bindgen_futures::JsFuture::from(file.text()).await.ok().and_then(|v| v.as_string());
+            let r = match text {
+                Some(t) => api::post_json_text::<ImportResult>("/import/synology-photos", t).await.map_err(|_| "import.bad"),
+                None => Err("import.bad"),
+            };
+            if r.is_ok() {
+                on_done.run(());
+            }
+            state.set(Some(r));
+            busy.set(false);
+        });
+    };
+    view! {
+        <Dialog title=t("import.title").to_string() on_close=on_close>
+            <p class="ph-hint">{t("import.step1")}</p>
+            <code class="ph-query ph-command">{EXPORT_COMMAND}</code>
+            <p class="ph-hint">{t("import.step2")}</p>
+            <input class="ph-input" type="file" accept=".json,application/json" aria-label=move || t("import.title") disabled=move || busy.get() on:change=picked />
+            {move || busy.get().then(|| view! { <p class="ph-hint">{t("import.working")}</p> })}
+            {move || match state.get() {
+                None => ().into_any(),
+                Some(Err(k)) => view! { <p class="ph-error">{t(k)}</p> }.into_any(),
+                Some(Ok(r)) if !r.user_found => view! { <p class="ph-error">{t("import.no_user")}</p> }.into_any(),
+                Some(Ok(r)) => view! {
+                    <p class="ph-import-done">
+                        {t("import.done")
+                            .replace("{created}", &r.albums_created.to_string())
+                            .replace("{updated}", &r.albums_updated.to_string())
+                            .replace("{photos}", &r.photos_added.to_string())
+                            .replace("{favorites}", &r.favorites.to_string())}
+                    </p>
+                    {(r.photos_missing > 0).then(|| view! { <p class="ph-hint">{t("import.missing").replace("{n}", &r.photos_missing.to_string())}</p> })}
+                    {(r.people > 0).then(|| view! { <p class="ph-hint">{t("import.people").replace("{n}", &r.people.to_string())}</p> })}
+                }.into_any(),
+            }}
+            <div class="ph-dialog-buttons">
+                <button type="button" class="ph-chip" on:click=move |_| on_close.run(())>{t("close")}</button>
+            </div>
         </Dialog>
     }
 }

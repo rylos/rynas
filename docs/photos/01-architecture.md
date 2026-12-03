@@ -506,3 +506,18 @@ API, so the Android app reuses its authenticated image loader.
   the link allows them.
 - Not yet: the administrators' per-library "no public links" restriction (D-PH-PERM), upload
   from links, link notifications.
+
+## Import from Synology Photos (M8)
+
+- `tools/import/synology-photos-export.sh`, run on the Synology NAS as an administrator, reads
+  Synology Photos' PostgreSQL database `synofoto` in a read-only transaction and prints one
+  JSON (`format: synology-photos-1`): users (`user_info`; id 0 is the shared space), folders
+  (paths below each space's root), files (`unit`: folder, name, size, item), albums
+  (`normal_album` with their items in order), favorites and named people. A library of 53,691
+  files is about 7 MB.
+- `POST import/synology-photos` (`import.rs`, body ≤ 64 MiB): for the Synology user of the asking
+  user's name, each album item's first file is found among the photos the user sees here, by
+  its path inside a library (the personal space's `PhotoLibrary/…` below `~/Photos`, the shared
+  space's folders below the shared library), else by name and size when only one photo has
+  them; albums of the same name are completed (the import runs again after more copies),
+  favorites are marked. People's names wait for faces (M5). Immich comes later.

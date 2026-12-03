@@ -15,6 +15,7 @@ pub mod folders;
 pub mod fsafe;
 pub mod geo;
 pub mod heif;
+pub mod import;
 pub mod marks;
 pub mod meta;
 pub mod motion;
