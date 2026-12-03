@@ -90,6 +90,7 @@ function body(section) {
         row("files.settings.item_already_exists", "files.settings.starting_choice_copies_moves_uploads", sel("conflict", [["ask", "files.settings.ask"], ["rename", "files.common.keep_both"], ["skip", "files.common.skip"], ["overwrite", "files.common.overwrite"], ["newer", "files.common.overwrite_newer"]])) +
         row("files.common.speed_limit", "files.settings.can_changed_during_transfer", sel("limit", [[0, "files.settings.none"], ...[10, 25, 50, 100, 200].map((n) => [n, t("files.fmt.rate", { size: `${n} ${t("files.fmt.unit.mib")}` })])])) +
         row("files.settings.open_dialog_on_start", "files.settings.otherwise_transfer_starts_in_background", sw("openDialog")) +
+        row("files.settings.close_at_end", "files.settings.close_at_end_hint", sw("closeAtEnd")) +
         row("files.settings.browser_notification_end", "files.settings.page_not_in_front", sw("notify"))
       );
     case "keys":

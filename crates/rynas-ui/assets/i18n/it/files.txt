@@ -291,6 +291,7 @@ files.transfers.minimize_keeps_running	Riduci (continua in background)
 files.transfers.legend_speed	velocità
 files.transfers.legend_average	media
 files.transfers.limit	Limite
+files.transfers.close_at_end	Chiudi alla fine
 files.transfers.none	nessuno
 files.transfers.start_now	Avvia ora
 files.transfers.open_destination	Apri destinazione
@@ -389,6 +390,8 @@ files.settings.open_dialog_on_start	Apri il dialogo all'avvio
 files.settings.otherwise_transfer_starts_in_background	Altrimenti il trasferimento parte in background
 files.settings.browser_notification_end	Notifica del browser alla fine
 files.settings.page_not_in_front	Quando la pagina non è in primo piano
+files.settings.close_at_end	Chiudi la finestra del trasferimento alla fine
+files.settings.close_at_end_hint	Se la copia finisce senza errori; ogni finestra ha anche la sua casella
 files.key.ctrl	Ctrl
 files.key.backspace	Backspace
 files.key.insert	Insert

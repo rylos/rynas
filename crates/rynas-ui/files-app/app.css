@@ -1091,3 +1091,5 @@ dialog.dlg.space { max-width: min(96vw, 940px); }
 .mfile .preview-box .gi { font-size: 64px; width: auto; }
 .mfname { font-weight: 600; word-break: break-word; }
 .mfsub { color: var(--muted); font-size: 12px; }
+.xf-foot .lim, .xf-foot .close-end { display: flex; align-items: center; gap: 5px; }
+.xf-foot .close-end { margin-left: 8px; cursor: pointer; }

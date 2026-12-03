@@ -283,6 +283,7 @@ files.transfers.minimize_keeps_running	最小化（任务继续运行）
 files.transfers.legend_speed	当前速度
 files.transfers.legend_average	平均速度
 files.transfers.limit	限速
+files.transfers.close_at_end	完成后关闭
 files.transfers.none	无
 files.transfers.start_now	立即开始
 files.transfers.open_destination	打开目标文件夹
@@ -381,6 +382,8 @@ files.settings.open_dialog_on_start	传输开始时打开对话框
 files.settings.otherwise_transfer_starts_in_background	关闭后，传输会在后台开始。
 files.settings.browser_notification_end	传输结束时显示浏览器通知
 files.settings.page_not_in_front	仅在此页面不处于前台时通知。
+files.settings.close_at_end	传输完成后关闭传输窗口
+files.settings.close_at_end_hint	复制无错误完成时；每个窗口也有自己的复选框
 files.key.ctrl	Ctrl
 files.key.backspace	退格键
 files.key.insert	插入键

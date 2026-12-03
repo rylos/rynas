@@ -36,6 +36,7 @@ export const DEFAULTS = {
   conflict: "ask",
   limit: 0,
   openDialog: true,
+  closeAtEnd: true, // the transfer window closes itself when the transfer ends without errors
   notify: true,
   favorites: [],
   folderIcons: { paths: {}, names: {} }, // icons given by hand: by path, or to every folder of a name

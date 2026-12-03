@@ -672,7 +672,7 @@ class JobDialog {
         <div class="xf-summary" role="status" hidden></div>
       </div>
       <div class="xf-foot">
-        <div class="left">${svg("zap")}<span>${t("files.transfers.limit")}</span><select class="limit" aria-label="${t("files.common.speed_limit")}">${LIMITS.map((l) => `<option value="${l}">${l ? speed(l * 1024 * 1024) : t("files.transfers.none")}</option>`).join("")}</select></div>
+        <div class="left"><span class="lim">${svg("zap")}<span>${t("files.transfers.limit")}</span></span><select class="limit" aria-label="${t("files.common.speed_limit")}">${LIMITS.map((l) => `<option value="${l}">${l ? speed(l * 1024 * 1024) : t("files.transfers.none")}</option>`).join("")}</select><label class="close-end"><input type="checkbox" class="b-endclose">${t("files.transfers.close_at_end")}</label></div>
         <button class="btn b-start" hidden>${t("files.transfers.start_now")}</button>
         <button class="btn b-pause"></button>
         <button class="btn b-cancel">${svg("stop")} ${t("files.common.cancel")}</button>
@@ -687,6 +687,11 @@ class JobDialog {
     this.tip = null;
     this.hoverX = null;
     $(".b-min", this.dlg).onclick = () => this.dlg.close();
+    // "Close at the end": from the settings, changed for this transfer by its box; the window
+    // closes itself only when it was open while the transfer ran and the transfer ended well
+    this.closeAtEnd = !!prefs.closeAtEnd;
+    this.sawRunning = false;
+    $(".b-endclose", this.dlg).onchange = (e) => (this.closeAtEnd = e.target.checked);
     $(".b-close", this.dlg).onclick = () => this.dlg.close();
     $(".b-cancel", this.dlg).onclick = () => control(this.job, "cancel");
     $(".b-start", this.dlg).onclick = () => control(this.job, "start");
@@ -871,6 +876,12 @@ class JobDialog {
 
   update(job, tickOnly = false) {
     this.job = job;
+    if (!finished(job)) this.sawRunning = true;
+    else if (this.sawRunning && this.closeAtEnd && this.dlg.open && job.state === "done" && !job.progress.errors) {
+      // errors, a cancel or a failure keep the window open
+      this.dlg.close();
+      return;
+    }
     // worked out once per update, for the bars, the numbers and the chart alike
     const st = stats(job);
     this.st = st;
@@ -1024,6 +1035,7 @@ class JobDialog {
     pause.disabled = cancel.disabled = !!job.cancelling;
     $(".b-start", d).hidden = job.state !== "queued" || job.source === "local";
     $(".b-close", d).hidden = !finished(job);
+    $(".b-endclose", d).checked = this.closeAtEnd;
     $(".b-open", d).hidden = !finished(job) || !job.info.dest;
     $(".b-retry", d).hidden = !job.interrupted;
     // its temporary files are still being removed: Retry once that is over
@@ -1041,7 +1053,9 @@ class JobDialog {
     // no speed limit for uploads from this computer: the browser sends as fast as it can
     // a finished job has no speed limit: the place goes to its buttons (a phone is narrow)
     $(".xf-foot .left", d).style.display = finished(job) ? "none" : "";
-    $(".xf-foot .left", d).style.visibility = job.op === "delete" || job.source === "local" ? "hidden" : "visible";
+    // (the box "Close at the end" stays: it is in .left, shown while the transfer runs)
+    const noLimit = job.op === "delete" || job.source === "local";
+    for (const el of [$(".xf-foot .lim", d), $(".limit", d)]) el.style.visibility = noLimit ? "hidden" : "visible";
     const sel = $(".limit", d);
     const mb = Math.round((job.limit || 0) / 1024 / 1024);
     if (activeElement() !== sel) {

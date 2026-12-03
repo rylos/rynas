@@ -307,6 +307,7 @@ files.transfers.minimize_keeps_running	Свернуть (продолжит ра
 files.transfers.legend_speed	скорость
 files.transfers.legend_average	среднее
 files.transfers.limit	Ограничение
+files.transfers.close_at_end	Закрыть по завершении
 files.transfers.none	нет
 files.transfers.start_now	Начать сейчас
 files.transfers.open_destination	Открыть папку назначения
@@ -405,6 +406,8 @@ files.settings.open_dialog_on_start	Открывать окно при запу�
 files.settings.otherwise_transfer_starts_in_background	Иначе передача начнётся в фоне
 files.settings.browser_notification_end	Уведомление браузера по завершении
 files.settings.page_not_in_front	Когда страница не на переднем плане
+files.settings.close_at_end	Закрывать окно передачи по завершении
+files.settings.close_at_end_hint	Если копирование завершилось без ошибок; в каждом окне есть и свой флажок
 files.key.ctrl	Ctrl
 files.key.backspace	Backspace
 files.key.insert	Insert

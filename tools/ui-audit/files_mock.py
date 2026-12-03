@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A tiny stand-in for the files API, for screenshots of the file manager before its backend exists.
 
-    files_mock.py <listen-port> <rynas-web-port> [empty|error|xfer|denied]
+    files_mock.py <listen-port> <rynas-web-port> [empty|error|xfer|xferdone|xfererr|denied]
 
 Listens on 127.0.0.1:<listen-port>: `/api/v1/files/<route>` answers from fake data with SynoFile's
 JSON shapes (init, shares, list, stat, jobs, prefs, conns); everything else is forwarded to
@@ -9,7 +9,9 @@ rynas-web on <rynas-web-port> (login, session, the UI files). Mode `empty`: no s
 mode `error`: every files route answers 503 `backend_unavailable` (the "unavailable" banner);
 mode `xfer`: one running tar.zst compression with bursty speed samples (a pause included), for
 the transfer dialog's speed chart (open it with `/files?xfer=last`); mode `denied`: a finished copy
-whose only item was refused (`permission_denied`), for the error list and summary.
+whose only item was refused (`permission_denied`), for the error list and summary; modes
+`xferdone` and `xfererr`: the compression ends 25 s after the mock starts, well or with an error
+(the transfer window's "Close at the end").
 Test only: no file is read or written.
 """
 import http.client
@@ -25,6 +27,7 @@ MODE = sys.argv[3] if len(sys.argv) > 3 else "full"
 NOW = int(time.time())
 STARTED = time.time() - 75  # the compression has been running for 75 s when the mock starts
 MIB = 1 << 20
+MOCK_START = time.time()
 XFER_TOTAL = 20 * 1024 * MIB
 
 
@@ -63,6 +66,18 @@ def xfer_job():
                      "dirs": 120, "errors": 0, "verify_bytes": 0, "scanning": False, "phase": "compress", "method": "zstd",
                      "current": "/documents/Projects/render/frames.bin", "current_size": 2 << 30, "current_done": done % (2 << 30)},
         "samples": s, "active_ms": ms - 6000, "errors": [], "msg": "",
+    } if MODE == "xfer" or time.time() - MOCK_START < 25 else ended_job(s, ms, done)
+
+
+def ended_job(s, ms, done):
+    """The compression over (modes `xferdone`, `xfererr`)."""
+    errs = [{"path": "Projects/locked.bin", "msg": "permission denied", "code": "permission_denied"}] if MODE == "xfererr" else []
+    return {
+        "id": 4242, "op": "compress", "state": "done", "source": "nas", "created": NOW - 75, "started": int(STARTED * 1000), "finished": int(time.time()), "verify": False,
+        "info": {"sources": ["/documents/Projects"], "dest": "/documents/Projects.tar.zst"},
+        "progress": {"bytes_done": done, "bytes_total": done, "files_done": s[-1][2], "files_total": s[-1][2], "dirs": 120, "errors": len(errs),
+                     "skipped": 0, "verify_bytes": 0, "scanning": False, "phase": "end", "method": "zstd", "current": "", "current_size": 0, "current_done": 0},
+        "samples": s, "active_ms": ms - 6000, "errors": errs, "msg": "", "code": "",
     }
 
 def denied_job():
@@ -135,7 +150,7 @@ def route(name, q):
         base = path.rsplit("/", 1)[-1]
         return {**entry(base, size=1000), "owner": "tester", "group": "users"}
     if name == "jobs":
-        return {"jobs": [xfer_job()] if MODE == "xfer" else [denied_job()] if MODE == "denied" else [], "now": int(time.time() * 1000)}
+        return {"jobs": [xfer_job()] if MODE in ("xfer", "xferdone", "xfererr") else [denied_job()] if MODE == "denied" else [], "now": int(time.time() * 1000)}
     if name in ("prefs", "conns"):
         return {} if name == "prefs" else {"conns": [], "key": None}
     if name in ("usage", "media"):
