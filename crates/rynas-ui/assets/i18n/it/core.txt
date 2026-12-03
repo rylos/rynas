@@ -4631,6 +4631,10 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.0956.memories.title	In questo giorno
+news.0956.memories.text	Sopra la cronologia, le foto scattate in questa data negli anni passati.
+news.0956.dups.title	Trova i duplicati
+news.0956.dups.text	Cerca › Duplicati mostra le foto salvate più di una volta.
 news.0955.import.title	Album dal programma di foto precedente
 news.0955.import.text	Porta qui album e preferiti dal programma di foto del tuo NAS precedente: Foto › Album spiega come.
 news.0955.video.title	Ogni video si vede

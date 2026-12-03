@@ -5366,6 +5366,10 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.0956.memories.title	那年今日
+news.0956.memories.text	在时间线上方显示往年今天拍摄的照片。
+news.0956.dups.title	查找重复项
+news.0956.dups.text	搜索 › 重复项 会显示保存了多份的照片。
 news.0955.import.title	从以前的照片应用导入相册
 news.0955.import.text	把以前 NAS 上照片应用中的相册和收藏导入：照片 › 相册 中有说明。
 news.0955.video.title	所有视频都能播放
