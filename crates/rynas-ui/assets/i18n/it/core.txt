@@ -4631,8 +4631,8 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
-news.0955.import.title	Album da Synology Photos
-news.0955.import.text	Porta qui album e preferiti da Synology Photos: Foto › Album › Importa da Synology Photos spiega come.
+news.0955.import.title	Album dal programma di foto precedente
+news.0955.import.text	Porta qui album e preferiti dal programma di foto del tuo NAS precedente: Foto › Album spiega come.
 news.0955.video.title	Ogni video si vede
 news.0955.video.text	Quando il browser non riesce a riprodurre un video (come quelli dell'iPhone in Firefox), il NAS prepara una copia che può riprodurre.
 news.0954.share.title	Album condivisi in Foto

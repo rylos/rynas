@@ -5366,8 +5366,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
-news.0955.import.title	从 Synology Photos 导入相册
-news.0955.import.text	把相册和收藏从 Synology Photos 导入：照片 › 相册 › 从 Synology Photos 导入 中有说明。
+news.0955.import.title	从以前的照片应用导入相册
+news.0955.import.text	把以前 NAS 上照片应用中的相册和收藏导入：照片 › 相册 中有说明。
 news.0955.video.title	所有视频都能播放
 news.0955.video.text	当浏览器无法播放视频（例如 Firefox 中的 iPhone 视频）时，NAS 会准备可播放的副本。
 news.0954.share.title	照片中的共享相册

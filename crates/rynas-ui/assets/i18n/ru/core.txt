@@ -4701,8 +4701,8 @@ news.empty	Новостей пока нет.
 news.open	Открыть
 news.kind.new	Новое
 news.kind.fix	Исправлено
-news.0955.import.title	Альбомы из Synology Photos
-news.0955.import.text	Перенесите альбомы и избранное из Synology Photos: «Фото» › «Альбомы» › «Импорт из Synology Photos» объясняет как.
+news.0955.import.title	Альбомы из прежнего приложения для фото
+news.0955.import.text	Перенесите альбомы и избранное из приложения для фото вашего прежнего NAS: «Фото» › «Альбомы» объясняет как.
 news.0955.video.title	Любое видео воспроизводится
 news.0955.video.text	Если браузер не может воспроизвести видео (например, с iPhone в Firefox), NAS готовит копию, которую он сможет показать.
 news.0954.share.title	Общие альбомы в «Фото»
