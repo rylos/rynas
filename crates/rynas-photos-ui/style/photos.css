@@ -597,3 +597,9 @@ video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; objec
 .ph-trash-ask p { margin: 0; flex: 1 1 240px; }
 @media (max-width: 767px) { .ph-trash { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); } }
 .ph-trash-tools .ph-chip:disabled { opacity: 0.45; cursor: default; }
+
+/* a video's few silent seconds (a live photo's clip) while the mouse rests on its tile */
+.ph-hover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.2s; pointer-events: none; background: transparent; }
+.ph-hover.shown { opacity: 1; }
+.ph-square .ph-hover { object-fit: contain; }
+@media (prefers-reduced-motion: reduce) { .ph-hover { transition: none; } }

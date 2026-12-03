@@ -1241,6 +1241,29 @@ async fn play(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::
     play_as(&ctx, &headers, id, reader).await
 }
 
+/// `GET asset/{id}/hover`: the video's hover preview, made on the first request (a few
+/// seconds; the grid asks only while the pointer stays on the tile).
+async fn hover(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let user = user_of(&headers)?;
+    let reader = with_db(&ctx, move |c| Ok(crate::albums::reader_for(c, &user, id)?.unwrap_or(user))).await?;
+    let job = with_db(&ctx, move |c| crate::video::job_of(c, &reader, id)).await?;
+    let none = || Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no preview".into());
+    let job = job.ok_or_else(none)?;
+    let cache = ctx.cache.clone();
+    // the work counts as activity: the daemon does not leave meanwhile
+    ctx.activity.begin();
+    let made = tokio::task::spawn_blocking(move || crate::video::preview(&cache, &job)).await;
+    ctx.activity.end();
+    let p = match made {
+        Ok(crate::video::Preview::Ready(p)) => p,
+        // the grid asks again while the pointer stays
+        Ok(crate::video::Preview::Busy) => return Err(Fail(StatusCode::SERVICE_UNAVAILABLE, error_codes::BUSY, "another preview is being made".into())),
+        _ => return Err(none()),
+    };
+    let rel = p.strip_prefix(ctx.cache.as_path()).map(|r| r.to_string_lossy().into_owned()).map_err(|_| none())?;
+    send_file(&headers, ctx.cache.to_string_lossy().into_owned(), rel, Some("video/mp4".into()), None, "preview.mp4".into(), false, Vec::new()).await
+}
+
 /// `GET public/{key}/asset/{id}/play/status`
 async fn public_play_status(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PlayStatus>, Fail> {
     let l = link_asset(&ctx, key, id, &headers).await?;
@@ -1335,6 +1358,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/public/{{key}}/asset/{{id}}/play/status"), get(public_play_status))
         .route(&format!("{base}/asset/{{id}}/play"), get(play))
         .route(&format!("{base}/asset/{{id}}/play/status"), get(play_status))
+        .route(&format!("{base}/asset/{{id}}/hover"), get(hover))
         .route(&format!("{base}/assets/mark"), post(mark))
         .route(&format!("{base}/assets/edit"), post(asset_edit))
         .route(&format!("{base}/assets/files"), post(asset_files))

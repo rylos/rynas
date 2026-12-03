@@ -191,6 +191,11 @@ pub fn preview(id: i64, v: &str) -> String {
     format!("{}/asset/{id}/preview?v={v}", base())
 }
 
+/// URL of a video's hover preview (a few silent seconds, made by the NAS on the first request).
+pub fn hover(id: i64, v: &str) -> String {
+    format!("{}/asset/{id}/hover?v={v}", base())
+}
+
 /// URL of the clip of a live or motion photo.
 pub fn motion(id: i64) -> String {
     format!("{}/asset/{id}/motion", base())

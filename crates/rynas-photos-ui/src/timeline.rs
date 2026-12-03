@@ -626,6 +626,18 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
             let favorite = move || month.with(|m| m.as_ref().and_then(|m| m.id.iter().position(|x| *x == id).map(|k| m.f[k] & flag::FAVORITE != 0)).unwrap_or(false));
             // the blurred colours at once, the thumbnail over them when it comes
             let blur = crate::placeholder::url(id, &mo.th[idx]).map(|u| format!("url({u})"));
+            // a video plays a few silent seconds while the mouse rests on it, a live photo its clip
+            let clip = if video { Some(api::hover(id, &mo.tv[idx])) } else if live { Some(api::motion(id)) } else { None };
+            let has_clip = clip.is_some();
+            let hovering = RwSignal::new(false);
+            let timer: StoredValue<Option<leptos::leptos_dom::helpers::TimeoutHandle>> = StoredValue::new(None);
+            let stop_hover = move || {
+                if let Some(h) = timer.get_value() {
+                    h.clear();
+                }
+                timer.set_value(None);
+                hovering.set(false);
+            };
             view! {
                 <a
                     class="ph-tile"
@@ -634,6 +646,15 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                     aria-pressed=move || sel.active().then(|| sel.has(id).to_string())
                     style:background-image=blur
                     href=api::asset_href(id)
+                    on:pointerenter=move |ev: leptos::ev::PointerEvent| {
+                        // a mouse only: a finger's touch opens the photo
+                        if has_clip && ev.pointer_type() == "mouse" {
+                            let h = set_timeout_with_handle(move || { let _ = hovering.try_set(true); }, std::time::Duration::from_millis(450));
+                            timer.set_value(h.ok());
+                        }
+                    }
+                    on:pointerleave=move |_| stop_hover()
+                    on:pointerdown=move |_| stop_hover()
                     on:click=move |ev: leptos::ev::MouseEvent| {
                         if ev.ctrl_key() || ev.meta_key() {
                             return;
@@ -677,6 +698,7 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                     }
                     style:transform=format!("translate({x}px,{y}px)") style:width=format!("{w}px") style:height=format!("{h}px")>
                     {src.map(|s| view! { <img src=s alt="" decoding="async" draggable="false" /> })}
+                    {clip.map(|url| view! { <Show when=move || hovering.get()><HoverClip url=url.clone() /></Show> })}
                     // the duration once known, a play mark until then
                     {video.then(|| view! { <span class="ph-badge">{if dur > 0 { duration(dur) } else { "▶".to_string() }}</span> })}
                     {live.then(|| view! { <span class="ph-badge">"LIVE"</span> })}
@@ -688,6 +710,36 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
             }
             .into_any()
         }
+    }
+}
+
+/// The clip played over a tile while the mouse rests on it: muted, looping, shown once it plays
+/// (until then the thumbnail stays). The NAS answers "busy" while it makes another video's
+/// preview: asked again a few times.
+#[component]
+fn HoverClip(url: String) -> impl IntoView {
+    let attempt = RwSignal::new(0u32);
+    let shown = RwSignal::new(false);
+    let sep = if url.contains('?') { '&' } else { '?' };
+    view! {
+        <video
+            class="ph-hover"
+            class:shown=move || shown.get()
+            src=move || if attempt.get() == 0 { url.clone() } else { format!("{url}{sep}n={}", attempt.get()) }
+            muted=true
+            prop:muted=true
+            autoplay=true
+            loop=true
+            playsinline=true
+            disablepictureinpicture=true
+            aria-hidden="true"
+            on:playing=move |_| shown.set(true)
+            on:error=move |_| {
+                if attempt.get_untracked() < 4 {
+                    set_timeout(move || { let _ = attempt.try_update(|a| *a += 1); }, std::time::Duration::from_millis(1500));
+                }
+            }
+        ></video>
     }
 }
 
