@@ -612,4 +612,20 @@ mod tests {
         assert_eq!(count(&c, "bob", crate::search::parse("pixel").unwrap().0), 0, "not a library bob reads");
         assert_eq!(n(r#"x" OR "y"#), 0);
     }
+
+    #[test]
+    fn memories_and_duplicates() {
+        let c = index();
+        // 10 and 11 were taken on 2024-06-01 and 2024-06-02 (UTC), 20 on 2023-11-14
+        let m = crate::timeline::memories(&c, "ann", "11-14", 2026).unwrap().unwrap();
+        assert_eq!(m.years.iter().map(|y| (y.year, y.count, y.cover)).collect::<Vec<_>>(), [(2023, 1, 20)]);
+        assert!(crate::timeline::memories(&c, "ann", "11-14", 2023).unwrap().unwrap().years.is_empty(), "not this year");
+        assert!(crate::timeline::memories(&c, "bob", "11-14", 2026).unwrap().unwrap().years.is_empty(), "not his library");
+        assert!(crate::timeline::memories(&c, "ann", "13-01", 2026).unwrap().is_none());
+        // the same bytes twice: one in each library
+        c.execute_batch("UPDATE asset SET hash_b3 = x'01' WHERE id IN (10, 20); UPDATE asset SET hash_b3 = x'02' WHERE id = 13;").unwrap();
+        assert_eq!(count(&c, "ann", crate::search::parse("duplicate:yes").unwrap().0), 2);
+        // bob reads one of the two only: no duplicate for him
+        assert_eq!(count(&c, "bob", crate::search::parse("duplicate:yes").unwrap().0), 0);
+    }
 }

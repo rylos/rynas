@@ -12,7 +12,8 @@
 //! - `album:` the start of the name of one of the user's albums;
 //! - `rating:3` three stars or more (`rating:0`: none), `description:` words of the
 //!   description only (free words find descriptions too);
-//! - `place:` words of the place found for the coordinates (town, region, English country).
+//! - `place:` words of the place found for the coordinates (town, region, English country);
+//! - `duplicate:yes` files with the same bytes as another one the user reads.
 //!
 //! Italian names of the filters and values are accepted too (`data:`, `tipo:foto`,
 //! `preferito:sì`…). Values go into the SQL as literals, quoted and escaped here: nothing the
@@ -82,6 +83,7 @@ fn key(k: &str) -> Option<&'static str> {
         "rating" | "stars" | "valutazione" | "stelle" => "rating",
         "description" | "caption" | "descrizione" | "didascalia" => "text",
         "place" | "city" | "country" | "luogo" | "città" | "citta" | "paese" => "place",
+        "duplicate" | "duplicates" | "duplicato" | "duplicati" => "duplicate",
         _ => return None,
     })
 }
@@ -155,6 +157,13 @@ pub fn parse(q: &str) -> Result<Cond, Bad> {
             Some(("favorite", v)) => {
                 let yes = yes_no(v).ok_or_else(|| Bad(format!("favorite: {v}: yes or no")))?;
                 sql.push(if yes { "k.favorite = 1".into() } else { "COALESCE(k.favorite, 0) = 0".into() });
+            }
+            Some(("duplicate", v)) => {
+                let yes = yes_no(v).ok_or_else(|| Bad(format!("duplicate: {v}: yes or no")))?;
+                // the same bytes as another file (BLAKE3) among the ones the user reads
+                let dup = "a.hash_b3 IN (SELECT x.hash_b3 FROM asset x JOIN library_reader r3 ON r3.library_id = x.library_id AND r3.user = ?1
+                           WHERE x.hash_b3 IS NOT NULL GROUP BY x.hash_b3 HAVING COUNT(*) > 1)";
+                sql.push(if yes { dup.to_string() } else { format!("NOT ({dup})") });
             }
             Some(("rating", v)) => {
                 let n: u8 = v.trim_start_matches(">=").parse().ok().filter(|n| *n <= 5).ok_or_else(|| Bad(format!("rating: {v}: 0 to 5")))?;

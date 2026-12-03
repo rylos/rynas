@@ -8,6 +8,7 @@ pub mod api;
 pub mod folders;
 pub mod i18n;
 pub mod layout;
+pub mod memories;
 pub mod placeholder;
 pub mod places;
 pub mod search;
@@ -234,7 +235,9 @@ fn Root() -> impl IntoView {
                 {move || match section.get() {
                     s if s.view().is_some() => {
                         let v = s.view().unwrap_or_default();
-                        view! { <timeline::Timeline space=space square=square view=v sel=sel months=months /> }.into_any()
+                        // "on this day" above the timeline itself
+                        let memories = (s == Section::Timeline).then(|| view! { <memories::MemoriesStrip nav=nav /> });
+                        view! { {memories}<timeline::Timeline space=space square=square view=v sel=sel months=months /> }.into_any()
                     }
                     Section::Folders => view! { <folders::FolderView square=square sel=sel months=months nav=nav /> }.into_any(),
                     Section::Albums => view! { <albums::AlbumsView space=space square=square sel=sel months=months nav=nav /> }.into_any(),

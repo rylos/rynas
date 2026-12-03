@@ -481,3 +481,13 @@ video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; objec
 /* a video being made playable for this browser */
 .ph-video-note { max-width: 40ch; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px; color: #f2f2f2; }
 .ph-video-pct { font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+
+/* "on this day" (M8): cards that wrap, never a strip scrolling sideways */
+.ph-memories { flex: none; padding: 0 56px 12px 0; }
+.ph-memories-title { margin: 0 0 8px; font-size: 1rem; font-weight: 600; }
+.ph-memory-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; max-height: 136px; overflow: hidden; }
+.ph-memory { position: relative; display: block; height: 120px; border-radius: 10px; overflow: hidden; color: #fff; text-decoration: none; background: var(--surface-2, rgba(127, 127, 127, 0.25)); }
+.ph-memory img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ph-memory-text { position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 10px 8px; display: flex; flex-direction: column; font-size: 0.85rem; background: linear-gradient(transparent, rgba(0, 0, 0, 0.7)); }
+.ph-memory:focus-visible { outline: 3px solid var(--accent, #4c8dff); outline-offset: 2px; }
+@media (max-width: 640px) { .ph-memories { padding-right: 8px; } .ph-memory-row { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); } .ph-memory { height: 96px; } }

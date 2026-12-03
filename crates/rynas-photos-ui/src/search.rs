@@ -70,6 +70,7 @@ pub fn SearchView(space: RwSignal<Space>, square: RwSignal<bool>, sel: Selection
         ("search.favorites", "favorite:yes".into()),
         ("search.this_year", format!("date:{year}")),
         ("search.last_year", format!("date:{}", year - 1)),
+        ("search.duplicates", "duplicate:yes".into()),
     ];
     view! {
         <div class="ph-folders">

@@ -284,6 +284,39 @@ pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, 
     Ok(Some(mo))
 }
 
+/// `GET memories?day=MM-DD`: the years before `this_year` with photos taken on that month and
+/// day (local time), newest first, each with its newest photo; `None` for a malformed day.
+pub fn memories(c: &Connection, user: &str, day: &str, this_year: i32) -> Result<Option<rynas_api_types::photos::Memories>, String> {
+    use rynas_api_types::photos::{Memories, MemoryYear};
+    let ok = day.len() == 5 && day.as_bytes()[2] == b'-' && day[..2].parse::<u32>().is_ok_and(|m| (1..=12).contains(&m)) && day[3..].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d));
+    if !ok {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT strftime('%Y', a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, 'unixepoch') AS y, COUNT(*),
+                MAX(a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60), a.id, a.hash_b3, a.thumb_rev
+         {ROWS}
+         WHERE r.user IS NOT NULL AND a.taken_at_utc IS NOT NULL AND (a.stack_id IS NULL OR a.stack_id = a.id) AND COALESCE(k.archived, 0) = 0
+           AND strftime('%m-%d', a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, 'unixepoch') = ?3
+         GROUP BY y HAVING CAST(y AS INTEGER) < ?4 ORDER BY y DESC LIMIT 30"
+    );
+    let mut st = c.prepare_cached(&sql).map_err(|e| e.to_string())?;
+    // the other columns are those of the row MAX() picked (SQLite)
+    let years = st
+        .query_map(params![user, Option::<&str>::None, day, this_year], |r| {
+            let hash: Option<Vec<u8>> = r.get(4)?;
+            Ok(MemoryYear {
+                year: r.get::<_, String>(0)?.parse().unwrap_or(0),
+                count: r.get::<_, i64>(1)?.clamp(0, i64::from(u32::MAX)) as u32,
+                cover: r.get(3)?,
+                cover_v: version(hash.as_deref(), r.get(5)?),
+            })
+        })
+        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| e.to_string())?;
+    Ok(Some(Memories { years }))
+}
+
 /// `GET asset/{id}`: `None` when the user does not read it.
 pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, String> {
     let found = c

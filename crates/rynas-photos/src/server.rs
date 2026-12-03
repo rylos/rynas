@@ -302,6 +302,22 @@ async fn users(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result
     Ok(Json(with_db(&ctx, move |c| crate::albums::users(c, &user)).await?))
 }
 
+/// The `day` (MM-DD) and `year` of the browser for `GET memories`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct MemoriesQuery {
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    year: i32,
+}
+
+/// `GET memories?day=MM-DD&year=YYYY`
+async fn memories(State(ctx): State<Ctx>, Query(q): Query<MemoriesQuery>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::Memories>, Fail> {
+    let user = user_of(&headers)?;
+    let m = with_db(&ctx, move |c| crate::timeline::memories(c, &user, &q.day, q.year)).await?;
+    m.map(Json).ok_or_else(|| Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "day is MM-DD".into()))
+}
+
 /// `GET places`
 async fn places(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PlaceList>, Fail> {
     let user = user_of(&headers)?;
@@ -1117,6 +1133,7 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
         .route(&format!("{base}/folders"), get(folders))
         .route(&format!("{base}/places"), get(places))
+        .route(&format!("{base}/memories"), get(memories))
         .route(&format!("{base}/albums"), get(albums).post(album_create))
         .route(&format!("{base}/albums/{{id}}"), get(album_get).patch(album_update).delete(album_delete))
         .route(&format!("{base}/albums/{{id}}/add"), post(album_add))

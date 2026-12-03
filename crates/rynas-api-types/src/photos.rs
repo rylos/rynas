@@ -379,6 +379,22 @@ pub struct PlayStatus {
     pub error: Option<String>,
 }
 
+/// One year of `GET memories`: the photos taken on this day that year.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemoryYear {
+    pub year: i32,
+    pub count: u32,
+    pub cover: i64,
+    pub cover_v: String,
+}
+
+/// `GET memories?day=MM-DD&year=YYYY` ("on this day", M8): the earlier years with photos taken on
+/// that day (the browser's today), newest first; archived photos left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Memories {
+    pub years: Vec<MemoryYear>,
+}
+
 /// Shortest password of a public link.
 pub const SHARE_PASSWORD_MIN: usize = 6;
 /// Most public links of one album.
