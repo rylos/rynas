@@ -1,8 +1,8 @@
 schema = 1
 id = "actual-budget"
 name = "Actual Budget"
-version = "1.0.0"
-app_version = "26.11.0"
+version = "1.0.1"
+app_version = "26.12.0"
 update_policy = "patch"
 description = "Private envelope budgeting app with sync across devices and optional end-to-end encryption."
 homepage = "https://actualbudget.org"
