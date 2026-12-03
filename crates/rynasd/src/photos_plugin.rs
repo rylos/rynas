@@ -816,6 +816,23 @@ fn plugin() -> Res<Arc<Plugin>> {
     PLUGIN.get().cloned().ok_or_else(|| Error::new(StatusCode::SERVICE_UNAVAILABLE, error_codes::BACKEND_UNAVAILABLE, "the Photos libraries are not managed by this rynasd".into()))
 }
 
+/// The services the Photos map shares with the libraries (crate::photos_map): the task list,
+/// the administrators and the configuration root.
+pub(crate) fn docker_svc() -> Res<Arc<DockerSvc>> {
+    Ok(plugin()?.docker().clone())
+}
+
+/// Tells the Photos daemon to read its data again (after the map or the face models changed);
+/// nothing when it is not installed or not managed here.
+pub(crate) async fn poke_daemon() {
+    if let Ok(p) = plugin() {
+        let socket = p.paths.socket.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || poke(&socket)).await {
+            tracing::debug!("photos: poke after a download: {e}");
+        }
+    }
+}
+
 /// `GET /v1/photos/libraries` (administrators).
 async fn libraries_get(hd: HeaderMap) -> Res<Json<PhotosAdmin>> {
     let p = plugin()?;

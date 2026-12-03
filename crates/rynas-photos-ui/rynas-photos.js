@@ -5,6 +5,9 @@
 // loader alone would look for the wasm under its unhashed name).
 import init, { mount } from "./__LOADER__";
 
+// the map's modules (map/, served next to this file) are loaded only when the map opens
+globalThis.rynasPhotosImport ??= (path) => import(new URL(path, import.meta.url).href);
+
 const ready = init({ module_or_path: new URL("./__WASM__", import.meta.url) });
 const css = new URL("./__CSS__", import.meta.url).href;
 if (!document.querySelector(`link[href="${css}"]`)) {

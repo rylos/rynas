@@ -50,8 +50,7 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
 - 0.9.53: rating, description, date (zone, shift) and place edits shared by the library's
   readers, made by its writers, surviving new readings; XMP rating and description read from
   sidecars and JPEGs; places found offline (GeoNames cities500 in the package), the Places view
-  and `place:`. Left for M3: XMP write-back and the map (MapLibre with a local low-zoom world
-  extract downloaded on first use).
+  and `place:`. Left for M3: XMP write-back (the map came with 0.9.57).
 
 ## Benchmarks to run before committing to a model (start of M5)
 
@@ -66,3 +65,24 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
 - **M7 started, M8 started** 2026-12-03 (0.9.55): playable copies of videos the browser cannot
   play (software H.264, cached); import of albums and favorites from Synology Photos. Left:
   VAAPI, hover previews; people's names (with M5); Immich.
+- 0.9.57 (2026-12-03): **map** in Places (MapLibre 6 + PMTiles, vendored and served by the NAS;
+  the world extract, zoom 0–6, 45 MB, is published by the `map` workflow at the fixed release
+  `map` and downloaded by rynasd when an administrator asks; clusters, the photos in view below,
+  the viewer on a click). **VAAPI** for the video copies, as the best media servers do it: on
+  by default when the render node opens, decode+scale+encode on the GPU (`scale_vaapi`,
+  `h264_vaapi`), software decode + GPU encode for turned or HDR videos and codecs the GPU
+  cannot decode, the processor last; a step that failed for a codec is skipped until the next
+  start; `--video-hardware off`. The unit opens only the DRM nodes (`DevicePolicy=closed`,
+  `DeviceAllow=char-drm rw`, the user in `render`); MemoryDenyWriteExecute holds with iHD and
+  i965. Measured under the unit's sandbox: DS920+ (J4125, iHD) 10 s of 1080p in 3 s on the GPU
+  against 8 s in software; QNAP (J1800, i965) encode on the GPU, HEVC decode in software.
+- **M5 started** (0.9.57): **faces** with YuNet 2023mar (detection, MIT) and SFace 2021dec
+  (recognition, Apache-2.0) from OpenCV Zoo, run in process by tract 0.23 (pure Rust, no JIT);
+  the models (39 MB) published by the `faces` workflow at the release `faces`, downloaded by rynasd
+  when an administrator turns faces on. Measured on 248 labelled faces of 18 people of the
+  maintainer's Synology Photos (read only): 225 found (91%); same person median similarity
+  0.55, other people 99th percentile 0.30; greedy grouping at 0.40: 15 groups for 14 people
+  with 3+ faces, 100% pure, 93% of the faces grouped; 192 ms per picture (preview, all its
+  faces) on one Ryzen 1800X core. People are groups of faces shared by the NAS; each user names
+  or hides them for themselves; `person:` in search; "Same person" merges. Left: faces in the
+  viewer, moving one face to another person, the heavier models of the benchmark list.

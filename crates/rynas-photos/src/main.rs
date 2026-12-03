@@ -29,6 +29,15 @@ struct Args {
     /// The places for offline reverse geocoding (GeoNames' cities500, `tools/geo`).
     #[arg(long, default_value = rynas_photos::geo::DEFAULT_FILE)]
     places_file: PathBuf,
+    /// Video copies on the GPU (VAAPI) when it works (`on`), or always on the processor (`off`).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    video_hardware: String,
+    /// Where rynasd keeps the offline map.
+    #[arg(long, default_value = rynas_api_types::photos::map::DIR)]
+    map_dir: String,
+    /// Where rynasd keeps the face models.
+    #[arg(long, default_value = rynas_api_types::photos::faces::DIR)]
+    faces_dir: String,
 }
 
 fn main() -> std::process::ExitCode {
@@ -68,6 +77,9 @@ fn run(args: Args) -> Result<(), String> {
     };
     let index = args.state_dir.join("index.db");
     rynas_photos::geo::set_file(args.places_file.clone());
+    rynas_photos::video::set_hardware(args.video_hardware == "on");
+    let _ = rynas_photos::server::MAP_DIR.set(args.map_dir.clone());
+    let _ = rynas_photos::people::DIR.set(args.faces_dir.clone());
     let conn = db::open(&index)?;
     let activity: Arc<server::Activity> = Arc::default();
     // the index work: its own threads, never the async runtime's

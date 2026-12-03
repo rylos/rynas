@@ -1,6 +1,6 @@
 //! Places (M3, `GET places`): the towns of the user's photos, found offline from their
 //! coordinates, as cards under their country (its name in the page's language); a card opens
-//! the search of that place. The map comes later.
+//! the search of that place; or the map of the photos (crate::map), the page's first view.
 
 use leptos::prelude::*;
 use rynas_api_types::photos::{PlaceEntry, PlaceList, PlaceName};
@@ -39,12 +39,41 @@ pub fn label(p: &PlaceName) -> String {
     }
 }
 
+/// localStorage key of the map or list choice.
+const MODE_KEY: &str = "rynas.photos.places";
+
 #[component]
 pub fn PlacesView(nav: Callback<String>) -> impl IntoView {
     let data = LocalResource::new(|| api::get::<PlaceList>("/places"));
+    // the map or the list, remembered in this browser
+    let store = || web_sys::window().and_then(|w| w.local_storage().ok().flatten());
+    let as_map = RwSignal::new(store().and_then(|s| s.get_item(MODE_KEY).ok().flatten()).as_deref() != Some("list"));
+    let set_mode = move |m: bool| {
+        as_map.set(m);
+        if let Some(s) = store() {
+            let _ = s.set_item(MODE_KEY, if m { "map" } else { "list" });
+        }
+    };
     view! {
-        <div class="ph-folders">
-            <div class="ph-page-head"><h2 class="ph-page-title">{t("nav.places")}</h2></div>
+        <div class="ph-folders" class:ph-places-map=move || as_map.get()>
+            <div class="ph-page-head">
+                <h2 class="ph-page-title">{t("nav.places")}</h2>
+                <div class="ph-spaces" role="group">
+                    <button type="button" class="ph-chip" class:active=move || as_map.get() aria-pressed=move || as_map.get().to_string() on:click=move |_| set_mode(true)>{t("map.title")}</button>
+                    <button type="button" class="ph-chip" class:active=move || !as_map.get() aria-pressed=move || (!as_map.get()).to_string() on:click=move |_| set_mode(false)>{t("places.list")}</button>
+                </div>
+            </div>
+            {move || as_map.get().then(|| view! { <crate::map::MapView /> })}
+            {move || (!as_map.get()).then(|| view! { <PlaceCards data=data nav=nav /> })}
+        </div>
+    }
+}
+
+/// The towns as cards under their countries.
+#[component]
+fn PlaceCards(data: LocalResource<Result<PlaceList, Fail>>, nav: Callback<String>) -> impl IntoView {
+    view! {
+        <div>
             {move || match data.get() {
                 None => view! { <div class="ph-loading" aria-busy="true"></div> }.into_any(),
                 Some(Err(Fail::Missing)) => view! { <p class="ph-note">{t("missing")}</p> }.into_any(),

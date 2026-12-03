@@ -35,6 +35,7 @@ jpeg-encoder.workspace = true
 fast_image_resize.workspace = true
 image.workspace = true
 thumbhash.workspace = true
+tract-onnx.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
@@ -69,6 +70,8 @@ assets = [
     ["../../target/deb-stage/photos-manifest.toml", "usr/share/rynas/plugins/photos/manifest.toml", "644"],
     # the interface (crates/rynas-photos-ui, staged by packaging/build-deb.sh)
     ["../../target/deb-stage/photos-ui/*", "usr/share/rynas/plugins/photos/ui/", "644"],
+    # the map's renderer, style, glyphs and sprites (subfolders kept)
+    ["../../target/deb-stage/photos-ui/map/**/*", "usr/share/rynas/plugins/photos/ui/map/", "644"],
     ["../../packaging/photos/rynas-photos.sysusers", "usr/lib/sysusers.d/rynas-photos.conf", "644"],
     ["../../target/deb-stage/copyright", "usr/share/doc/rynas-photos/copyright", "644"],
     ["../../target/deb-stage/places.bin", "usr/share/rynas-photos/places.bin", "644"],

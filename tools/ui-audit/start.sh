@@ -151,7 +151,7 @@ if [ -n "${FAKE_PHOTOS:-}" ]; then
   [ -f crates/rynas-photos-ui/dist/entry.txt ] || (cd crates/rynas-photos-ui && trunk build --release)
   PS=$R/plugins/share/photos
   rm -rf "$PS/ui"; mkdir -p "$R/plugins/run" "$PS/ui" "$R/photos/state" "$R/photos/cache" "$R/photos/lib"
-  (cd crates/rynas-photos-ui/dist && cp -- *.js *.wasm *.css "$PS/ui/")
+  (cd crates/rynas-photos-ui/dist && cp -- *.js *.wasm *.css "$PS/ui/" && cp -r map "$PS/ui/")
   { cat packaging/photos/manifest.toml; echo 'version = "0.0.0"'; echo "ui = \"$(cat crates/rynas-photos-ui/dist/entry.txt)\""; } > "$PS/manifest.toml"
   python3 -I "$HERE/photos_fixture.py" "$R/photos/lib"
   READERS=$(printf '"%s",' tester "$(id -un)"); READERS="[${READERS%,}]"
@@ -161,7 +161,8 @@ if [ -n "${FAKE_PHOTOS:-}" ]; then
   [ -s "$R/photos/places.bin" ] || python3 -I "$REPO/tools/geo/build_places.py" "$R/photos/places.bin" "$R/photos/geo" || true
   rm -f "$R/plugins/run/photos.sock"
   target/release/rynas-photosd --socket "$R/plugins/run/photos.sock" --state-dir "$R/photos/state" --cache-dir "$R/photos/cache" \
-    --libraries-file "$R/photos/libraries.json" --places-file "$R/photos/places.bin" --idle-exit 86400 > "$R/photos.log" 2>&1 &
+    --libraries-file "$R/photos/libraries.json" --places-file "$R/photos/places.bin" --idle-exit 86400 \
+    --map-dir "$R/state/dry-root/var/cache/rynas/maps" --faces-dir "$R/state/dry-root/var/cache/rynas/faces" > "$R/photos.log" 2>&1 &
   echo $! >> "$R/pids"; sleep 1
 fi
 target/release/rynas-web --listen "127.0.0.1:$PORT" --rynasd-socket "$R/rynasd.sock" --users-file "$USERS" \

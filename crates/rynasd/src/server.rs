@@ -250,6 +250,7 @@ pub fn router(state: DaemonState) -> Router {
         .merge(crate::syncthing::router(state.apps.clone()))
         .merge(crate::photos::router(state.apps.clone()))
         .merge(crate::photos_plugin::router())
+        .merge(crate::photos_data::router())
         .merge(crate::apps::router(state.apps))
         .merge(crate::tls::router(state.tls, admins))
         .merge(crate::web_access::router(state.web_access))

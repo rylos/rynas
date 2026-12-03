@@ -40,12 +40,17 @@ Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=262144:glibc.malloc.trim_
 # and ProcSubset=pid: a process sees its own entries); heif-dec writes its JPEG to the
 # private /tmp (PrivateTmp; in memory on Debian 13); ffmpeg and
 # libde265/dav1d decode in software without JIT, so MemoryDenyWriteExecute and the
-# @system-service filter are fine; PrivateDevices hides /dev/dri: no VAAPI here.
+# @system-service filter are fine. The video copies may use the GPU (VAAPI): of /dev only
+# the DRM nodes open (the user is in the render group,
+# sysusers), the standard pseudo devices aside; a driver that needs to write code in memory fails
+# here and the copy is made on the processor; --video-hardware off keeps them there.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
-PrivateDevices=yes
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=char-drm rw
 PrivateNetwork=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

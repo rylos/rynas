@@ -695,10 +695,12 @@ async fn list(
 
 /// The Android app published on GitHub, as rynasd last read it (`rynasd::android_app`); an
 /// unreachable rynasd is "unavailable" too: the page links the APK anyway.
-async fn android_app(State(st): State<AppState>) -> Json<AndroidApp> {
+async fn android_app(State(st): State<AppState>, axum::extract::RawQuery(q): axum::extract::RawQuery) -> Json<AndroidApp> {
+    // the RyNAS Photos app (`?app=photos`), else the management app
+    let path = if q.as_deref() == Some("app=photos") { "/v1/devices/android-app?app=photos" } else { "/v1/devices/android-app" };
     Json(
         st.rynasd
-            .call(Method::GET, "/v1/devices/android-app", None, None::<&()>)
+            .call(Method::GET, path, None, None::<&()>)
             .await
             .unwrap_or_default(),
     )

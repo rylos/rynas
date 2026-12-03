@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::{Json, Router, routing::get};
 use rynas_api_types::devices::{
-    ANDROID_METADATA_URL, ANDROID_RELEASE_PREFIX, AndroidApp, AndroidRelease,
+    ANDROID_METADATA_URL, ANDROID_PHOTOS_METADATA_URL, ANDROID_RELEASE_PREFIX, AndroidApp, AndroidRelease,
 };
 use serde::Deserialize;
 
@@ -104,9 +104,11 @@ impl Cache {
 }
 
 static CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(Default::default);
+/// The same for the RyNAS Photos app ([`ANDROID_PHOTOS_METADATA_URL`]).
+static PHOTOS_CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(Default::default);
 
 /// The metadata file as downloaded, or why it could not be read.
-async fn download() -> Result<Vec<u8>, String> {
+async fn download(url: &str) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(TIMEOUT)
@@ -114,7 +116,7 @@ async fn download() -> Result<Vec<u8>, String> {
         .user_agent(concat!("rynas/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut resp = client.get(ANDROID_METADATA_URL).send().await.map_err(|e| e.to_string())?;
+    let mut resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
@@ -135,32 +137,41 @@ async fn download() -> Result<Vec<u8>, String> {
 fn answer(body: Result<Vec<u8>, String>) -> AndroidApp {
     match body {
         Err(e) => {
-            tracing::warn!("android app: cannot read {ANDROID_METADATA_URL}: {e}");
+            tracing::warn!("android app: cannot read its metadata: {e}");
             AndroidApp::Unavailable
         }
         Ok(b) => match parse(&b) {
             Ok(r) => AndroidApp::Available(r),
             Err(e) => {
-                tracing::warn!("android app: {ANDROID_METADATA_URL} is not valid: {e}");
+                tracing::warn!("android app: its metadata is not valid: {e}");
                 AndroidApp::Invalid
             }
         },
     }
 }
 
-/// The app as last read, read again when the kept answer is stale.
-pub async fn current() -> AndroidApp {
-    let mut cache = CACHE.lock().await;
+/// The app as last read (the management app, or RyNAS Photos with `photos`), read again when
+/// the kept answer is stale.
+pub async fn current(photos: bool) -> AndroidApp {
+    let (cache, url) = if photos { (&*PHOTOS_CACHE, ANDROID_PHOTOS_METADATA_URL) } else { (&*CACHE, ANDROID_METADATA_URL) };
+    let mut cache = cache.lock().await;
     if let Some(v) = cache.fresh(Instant::now()) {
         return v;
     }
-    let v = answer(download().await);
+    let v = answer(download(url).await);
     cache.store(Instant::now(), v.clone());
     v
 }
 
-async fn app_get() -> Json<AndroidApp> {
-    Json(current().await)
+/// `?app=photos`: the RyNAS Photos app.
+#[derive(Deserialize, Default)]
+struct AppQuery {
+    #[serde(default)]
+    app: Option<String>,
+}
+
+async fn app_get(axum::extract::Query(q): axum::extract::Query<AppQuery>) -> Json<AndroidApp> {
+    Json(current(q.app.as_deref() == Some("photos")).await)
 }
 
 pub fn router() -> Router {

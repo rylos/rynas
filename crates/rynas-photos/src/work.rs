@@ -68,6 +68,7 @@ enum Msg {
     Scanned { library: i64, root: String, picked: Vec<(String, i64)>, walks: Walks },
     Done { job: i64, asset: i64, kind: Kind, size: i64, mtime: i64, out: Result<Out, String> },
     Swept { removed: usize },
+    Faces { results: Vec<([u8; 32], Result<crate::people::Found, String>)>, broken: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +217,10 @@ pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, acti
         sweeping: false,
         roots: HashMap::new(),
         stop: Arc::new(AtomicBool::new(false)),
+        faces_running: false,
+        // a start groups the loose faces once the pictures are looked at
+        faces_new: 1,
+        faces_broken: false,
     };
     // jobs a stopped daemon left running run again; that counts as an attempt, so a file that
     // brings the daemon down (panic = abort) is left failed instead of crashing every start
@@ -253,6 +258,12 @@ struct Coordinator {
     roots: HashMap<i64, Arc<OwnedFd>>,
     /// Never set yet: the process ends with the daemon, and an interrupted walk applies nothing.
     stop: Arc<AtomicBool>,
+    /// A batch of pictures is in the faces thread.
+    faces_running: bool,
+    /// Faces stored since the loose ones were last grouped.
+    faces_new: usize,
+    /// The models did not load: no faces until the next start.
+    faces_broken: bool,
 }
 
 impl Coordinator {
@@ -306,6 +317,7 @@ impl Coordinator {
                     done.push((job, asset, kind, size, mtime, out));
                     Ok(())
                 }
+                Msg::Faces { results, broken } => self.faces_done(results, broken),
                 Msg::Swept { removed } => {
                     self.sweeping = false;
                     if removed > 0 {
@@ -764,6 +776,8 @@ impl Coordinator {
                 }
             }
         };
+        // faces once the index has nothing else to do
+        let busy = busy || self.faces();
         if !busy && self.sweep_due && !self.sweeping {
             self.sweep();
         }
@@ -777,6 +791,73 @@ impl Coordinator {
             }
         }
         retry
+    }
+
+    /// Faces (crate::people): while the models are there, the next pictures go to one thread at
+    /// the lowest priority, a batch at a time; when none is left the loose faces are grouped.
+    /// Whether faces work is going on (the daemon stays up for it).
+    fn faces(&mut self) -> bool {
+        if self.faces_running {
+            return true;
+        }
+        if self.faces_broken || !crate::people::enabled() {
+            return false;
+        }
+        let todo = match crate::people::pending(&self.c, crate::people::BATCH) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("faces: {e}");
+                return false;
+            }
+        };
+        if todo.is_empty() {
+            if self.faces_new > 0 {
+                self.faces_new = 0;
+                match crate::people::group_loose(&self.c).and_then(|n| crate::people::sweep(&self.c).map(|()| n)) {
+                    Ok(n) => tracing::info!("faces: every picture looked at; {n} new people"),
+                    Err(e) => tracing::warn!("faces: {e}"),
+                }
+            }
+            return false;
+        }
+        self.faces_running = true;
+        let (tx, cache) = (self.tx.clone(), self.cache.clone());
+        let spawned = std::thread::Builder::new().name("photos-faces".into()).spawn(move || {
+            lower_priority();
+            // models that do not load: nothing is marked looked at, faces wait for a restart
+            if let Err(e) = crate::people::models() {
+                let _ = tx.send(Msg::Faces { results: Vec::new(), broken: Some(e) });
+                return;
+            }
+            let results = todo.into_iter().map(|h| (h, crate::people::analyze(&cache, &h))).collect();
+            let _ = tx.send(Msg::Faces { results, broken: None });
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("faces: {e}");
+            self.faces_running = false;
+            return false;
+        }
+        true
+    }
+
+    fn faces_done(&mut self, results: Vec<([u8; 32], Result<crate::people::Found, String>)>, broken: Option<String>) -> Result<(), String> {
+        self.faces_running = false;
+        if let Some(e) = broken {
+            tracing::warn!("faces: the models do not load ({e}); faces wait for the next start");
+            self.faces_broken = true;
+            return Ok(());
+        }
+        for (h, r) in results {
+            if let Err(e) = &r {
+                tracing::debug!("faces of {}: {e}", thumb::hex(&h[..6]));
+            }
+            self.faces_new += crate::people::store(&self.c, &h, r)?;
+        }
+        if self.faces_new >= crate::people::REGROUP_EVERY {
+            self.faces_new = 0;
+            crate::people::group_loose(&self.c)?;
+        }
+        Ok(())
     }
 }
 

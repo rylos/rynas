@@ -244,7 +244,7 @@ pub fn ffprobe_args() -> Vec<OsString> {
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=codec_name,color_space,color_transfer,color_primaries",
+        "stream=codec_name,color_space,color_transfer,color_primaries:stream_side_data=rotation",
         "-of",
         "default=noprint_wrappers=1",
         INPUT,
@@ -263,14 +263,19 @@ pub struct Probe {
     /// "reserved" (some phone and messaging apps write it) stops ffmpeg's filters with "Invalid
     /// color space"; only H.264 and HEVC have such a filter.
     pub color_fix: Option<String>,
+    /// The codec's name (`h264`, `hevc`…).
+    pub codec: String,
+    /// A display matrix that turns the picture (a phone held upright).
+    pub rotated: bool,
 }
 
 pub fn probe(out: &str) -> Probe {
     let mut codec = "";
-    let (mut hdr, mut reserved) = (false, false);
+    let (mut hdr, mut reserved, mut rotated) = (false, false, false);
     for (k, v) in out.lines().filter_map(|l| l.split_once('=')) {
         match k.trim() {
             "codec_name" => codec = v.trim(),
+            "rotation" => rotated |= v.trim().parse::<f64>().is_ok_and(|r| r.rem_euclid(360.0) != 0.0),
             "color_transfer" if is_hdr(v) => hdr = true,
             "color_space" | "color_transfer" | "color_primaries" if v.trim() == "reserved" => reserved = true,
             _ => {}
@@ -282,7 +287,7 @@ pub fn probe(out: &str) -> Probe {
         _ => None,
     };
     let color_fix = bsf.filter(|_| reserved).map(|b| format!("{b}=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2"));
-    Probe { hdr, color_fix }
+    Probe { hdr, color_fix, codec: codec.to_string(), rotated }
 }
 
 /// ffmpeg's arguments for a picture the in-process decoders refuse (a damaged JPEG: ffmpeg
@@ -406,14 +411,15 @@ mod tests {
         assert!(is_hdr("arib-std-b67\n") && is_hdr("smpte2084") && !is_hdr("bt709") && !is_hdr(""));
         // a stream whose color description says "reserved": the input filter goes before -i
         let p = probe("codec_name=h264\ncolor_space=reserved\ncolor_transfer=reserved\ncolor_primaries=reserved\n");
-        assert_eq!(p, Probe { hdr: false, color_fix: Some("h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2".into()) });
+        assert_eq!(p, Probe { hdr: false, color_fix: Some("h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2".into()), codec: "h264".into(), rotated: false });
         let a = s(&ffmpeg_args(1.0, false, p.color_fix.as_deref()));
         let b = a.iter().position(|x| x == "-bsf:v").unwrap();
         assert_eq!(b + 2, a.iter().position(|x| x == "-i").unwrap());
         assert!(a[b + 1].starts_with("h264_metadata="));
-        assert_eq!(probe("codec_name=hevc\ncolor_space=bt2020nc\ncolor_transfer=smpte2084\n"), Probe { hdr: true, color_fix: None });
+        assert_eq!(probe("codec_name=hevc\ncolor_space=bt2020nc\ncolor_transfer=smpte2084\n"), Probe { hdr: true, color_fix: None, codec: "hevc".into(), rotated: false });
+        assert!(probe("codec_name=hevc\nrotation=-90\n").rotated && !probe("codec_name=hevc\nrotation=0\n").rotated);
         assert!(probe("codec_name=hevc\ncolor_primaries=reserved\n").color_fix.unwrap().starts_with("hevc_metadata="));
-        assert_eq!(probe("codec_name=vp9\ncolor_space=reserved\n"), Probe::default());
+        assert_eq!(probe("codec_name=vp9\ncolor_space=reserved\n"), Probe { codec: "vp9".into(), ..Probe::default() });
         assert_eq!(probe(""), Probe::default());
         let a = s(&ffmpeg_still_args());
         assert!(a.iter().position(|x| x == "-noautorotate").unwrap() < a.iter().position(|x| x == "-i").unwrap());

@@ -5366,6 +5366,12 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.0957.map.title	地图上的照片
+news.0957.map.text	地点 › 地图 在保存在 NAS 上的世界地图上显示照片的拍摄地点：管理员下载一次即可。
+news.0957.faces.title	照片中的人物
+news.0957.faces.text	照片 › 人物 将照片中的人脸分组，人脸在 NAS 上识别：为他们命名并按人物搜索。由管理员开启。
+news.0957.gpu.title	用图形芯片制作视频副本
+news.0957.gpu.text	在带图形芯片的 NAS 上，浏览器无法播放的视频副本由芯片制作：更快，处理器保持空闲。
 news.0956.memories.title	那年今日
 news.0956.memories.text	在时间线上方显示往年今天拍摄的照片。
 news.0956.dups.title	查找重复项

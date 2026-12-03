@@ -312,6 +312,42 @@ const MIGRATIONS: &[&str] = &[
         show_location INTEGER NOT NULL DEFAULT 0
     ) WITHOUT ROWID;
     CREATE INDEX share_link_album ON share_link (album_id);",
+    // 16: faces (M5, crate::faces, crate::people): the faces of a picture by its content (the
+    // same photo in two libraries is looked at once), each with its description; people are
+    // groups of faces, named by each user for themselves (person_name); face_scan says which
+    // pictures were looked at with which models
+    "CREATE TABLE person (
+        id INTEGER PRIMARY KEY,
+        centroid BLOB NOT NULL,
+        faces INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL
+    );
+    CREATE TABLE face (
+        id INTEGER PRIMARY KEY,
+        hash BLOB NOT NULL,
+        x REAL NOT NULL,
+        y REAL NOT NULL,
+        w REAL NOT NULL,
+        h REAL NOT NULL,
+        score REAL NOT NULL,
+        embedding BLOB NOT NULL,
+        person_id INTEGER REFERENCES person(id) ON DELETE SET NULL
+    );
+    CREATE INDEX face_hash ON face (hash);
+    CREATE INDEX face_person ON face (person_id);
+    CREATE TABLE face_scan (
+        hash BLOB PRIMARY KEY,
+        rev INTEGER NOT NULL,
+        faces INTEGER NOT NULL DEFAULT 0,
+        error TEXT
+    ) WITHOUT ROWID;
+    CREATE TABLE person_name (
+        person_id INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
+        user TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        hidden INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (person_id, user)
+    ) WITHOUT ROWID;",
 ];
 
 /// The schema version this build writes.

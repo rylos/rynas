@@ -42,6 +42,7 @@ pub mod notifications;
 pub mod ops;
 pub mod pam;
 pub mod photos;
+pub mod photos_data;
 pub mod photos_mount;
 pub mod photos_plugin;
 pub mod photos_watch;

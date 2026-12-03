@@ -324,6 +324,94 @@ async fn places(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Resul
     Ok(Json(with_db(&ctx, move |c| crate::geo::list(c, &user)).await?))
 }
 
+/// Where rynasd puts the map (`--map-dir`; [`rynas_api_types::photos::map::DIR`] by default).
+pub static MAP_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `GET map/points`
+async fn map_points(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::MapPoints>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(with_db(&ctx, move |c| crate::timeline::map_points(c, &user)).await?))
+}
+
+/// `GET map/world.pmtiles`: the offline map rynasd downloaded, in ranges (the browser's PMTiles
+/// reader asks for the parts it draws). Kept by the browser for a day, its version in the ETag.
+async fn map_file(headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    use axum::http::header;
+    user_of(&headers)?;
+    let dir = MAP_DIR.get().cloned().unwrap_or_else(|| rynas_api_types::photos::map::DIR.to_string());
+    let file = rynas_api_types::photos::map::FILE.to_string();
+    let meta = std::fs::metadata(std::path::Path::new(&dir).join(&file)).map_err(|_| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no map on this NAS".into()))?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let etag = format!("\"{:x}-{:x}\"", meta.len(), mtime);
+    let mut r = send_file(&headers, dir, file.clone(), Some("application/octet-stream".into()), None, file, false, Vec::new()).await?;
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, max-age=86400"));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
+    Ok(r)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct PeopleQuery {
+    #[serde(default)]
+    hidden: bool,
+}
+
+/// `GET people?hidden=`
+async fn people(State(ctx): State<Ctx>, Query(q): Query<PeopleQuery>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::People>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(with_db(&ctx, move |c| crate::people::list(c, &user, q.hidden)).await?))
+}
+
+/// `PATCH person/{id}`
+async fn person_patch(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+    Json(p): Json<rynas_api_types::photos::PersonPatch>,
+) -> Result<Json<serde_json::Value>, Fail> {
+    let user = user_of(&headers)?;
+    match with_db(&ctx, move |c| crate::people::patch(c, &user, id, &p)).await? {
+        Ok(true) => Ok(Json(serde_json::json!({}))),
+        Ok(false) => Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such person".into())),
+        Err(e) => Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, e)),
+    }
+}
+
+/// `POST people/merge`
+async fn people_merge(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Json(m): Json<rynas_api_types::photos::PeopleMerge>) -> Result<Json<serde_json::Value>, Fail> {
+    let user = user_of(&headers)?;
+    if m.from.len() > 100 {
+        return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "at most 100 people at once".into()));
+    }
+    if with_db(&ctx, move |c| crate::people::merge(c, &user, m.into, &m.from)).await? {
+        Ok(Json(serde_json::json!({})))
+    } else {
+        Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such person".into()))
+    }
+}
+
+/// `GET face/{id}/thumb`
+async fn face_thumb(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    use axum::http::header;
+    let user = user_of(&headers)?;
+    let cache = ctx.cache.clone();
+    let jpeg = with_db(&ctx, move |c| crate::people::face_thumb(c, &cache, &user, id)).await?;
+    let jpeg = jpeg.ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such face".into()))?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=604800")], jpeg).into_response())
+}
+
+/// `POST upload/check`
+async fn upload_check(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Json(q): Json<rynas_api_types::photos::UploadCheck>) -> Result<Json<rynas_api_types::photos::UploadKnown>, Fail> {
+    let user = user_of(&headers)?;
+    if q.hashes.len() > rynas_api_types::photos::UPLOAD_CHECK_MAX {
+        return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, format!("at most {} hashes", rynas_api_types::photos::UPLOAD_CHECK_MAX)));
+    }
+    let known = with_db(&ctx, move |c| crate::people::known(c, &user, &q.hashes)).await?;
+    Ok(Json(rynas_api_types::photos::UploadKnown { known }))
+}
+
 /// `GET albums`
 async fn albums(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::AlbumList>, Fail> {
     let user = user_of(&headers)?;
@@ -1133,6 +1221,13 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/asset/{{id}}/preview"), get(preview))
         .route(&format!("{base}/folders"), get(folders))
         .route(&format!("{base}/places"), get(places))
+        .route(&format!("{base}/map/points"), get(map_points))
+        .route(&format!("{base}/map/world.pmtiles"), get(map_file))
+        .route(&format!("{base}/people"), get(people))
+        .route(&format!("{base}/people/merge"), post(people_merge))
+        .route(&format!("{base}/person/{{id}}"), axum::routing::patch(person_patch))
+        .route(&format!("{base}/face/{{id}}/thumb"), get(face_thumb))
+        .route(&format!("{base}/upload/check"), post(upload_check))
         .route(&format!("{base}/memories"), get(memories))
         .route(&format!("{base}/albums"), get(albums).post(album_create))
         .route(&format!("{base}/albums/{{id}}"), get(album_get).patch(album_update).delete(album_delete))

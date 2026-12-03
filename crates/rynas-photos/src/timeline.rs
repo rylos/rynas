@@ -317,6 +317,33 @@ pub fn memories(c: &Connection, user: &str, day: &str, this_year: i32) -> Result
     Ok(Some(Memories { years }))
 }
 
+/// `GET map/points`: the photos with a location the user reads, newest first.
+pub fn map_points(c: &Connection, user: &str) -> Result<rynas_api_types::photos::MapPoints, String> {
+    let sql = format!(
+        "SELECT a.id, a.hash_b3, a.thumb_rev, a.lat, a.lon
+         {ROWS}
+         WHERE r.user IS NOT NULL AND a.lat IS NOT NULL AND a.lon IS NOT NULL AND (a.lat != 0 OR a.lon != 0)
+           AND (a.stack_id IS NULL OR a.stack_id = a.id) AND COALESCE(k.archived, 0) = 0
+         ORDER BY a.taken_at_utc DESC, a.id DESC"
+    );
+    let mut st = c.prepare_cached(&sql).map_err(|e| e.to_string())?;
+    let mut rows = st.query(params![user, Option::<&str>::None]).map_err(|e| e.to_string())?;
+    let mut out = rynas_api_types::photos::MapPoints::default();
+    let round = |x: f64| (x * 1e5).round() / 1e5;
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        let hash: Option<Vec<u8>> = r.get(1).map_err(|e| e.to_string())?;
+        let (lat, lon): (f64, f64) = (r.get(3).map_err(|e| e.to_string())?, r.get(4).map_err(|e| e.to_string())?);
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            continue;
+        }
+        out.ids.push(r.get(0).map_err(|e| e.to_string())?);
+        out.v.push(version(hash.as_deref(), r.get(2).map_err(|e| e.to_string())?));
+        out.lat.push(round(lat));
+        out.lon.push(round(lon));
+    }
+    Ok(out)
+}
+
 /// `GET asset/{id}`: `None` when the user does not read it.
 pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, String> {
     let found = c

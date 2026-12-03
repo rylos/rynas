@@ -112,7 +112,7 @@ for ref in $(grep -oE '/[A-Za-z0-9_./-]+\.(wasm|js|css|svg|woff2)' "$STAGE/ui/in
 done
 # precompressed siblings, served as is by rynas-web (index.html is rendered per request)
 precompress() {
-    find "$1" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.svg' -o -name '*.json' -o -name '*.txt' \) \
+    find "$1" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.mjs' -o -name '*.css' -o -name '*.svg' -o -name '*.json' -o -name '*.txt' \) \
         -print0 | while IFS= read -r -d '' f; do
             brotli -q 11 -k -f "$f"
             gzip -9 -n -k -f "$f"
@@ -128,6 +128,8 @@ precompress "$STAGE/ui"
 PHOTOS_ENTRY=$(cat "$PHOTOS_UI_DIST/entry.txt")
 mkdir -p "$STAGE/photos-ui"
 (cd "$PHOTOS_UI_DIST" && find . -maxdepth 1 -type f \( -name '*.js' -o -name '*.wasm' -o -name '*.css' \) -print0 | xargs -0 cp -t "$STAGE/photos-ui")
+# the map's renderer, style, glyphs and sprites (vendored, tools/map/vendor.sh)
+cp -r "$PHOTOS_UI_DIST/map" "$STAGE/photos-ui/map"
 [ -f "$STAGE/photos-ui/$PHOTOS_ENTRY" ] || { echo "Photos interface incomplete: no $PHOTOS_ENTRY" >&2; exit 1; }
 precompress "$STAGE/photos-ui"
 

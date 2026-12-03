@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use rynas_api_types::photos::Memories;
 
 use crate::api;
-use crate::i18n::{t, tn};
+use crate::i18n::{items, t, tn};
 
 /// Most years shown.
 const MAX_YEARS: usize = 6;
@@ -43,7 +43,7 @@ pub fn MemoriesStrip(nav: Callback<String>) -> impl IntoView {
                                     {src.map(|s| view! { <img src=s alt="" loading="lazy" decoding="async" draggable="false" /> })}
                                     <span class="ph-memory-text">
                                         <strong>{if ago == 1 { t("memories.one_year").to_string() } else { tn("memories.years", ago) }}</strong>
-                                        <span>{y.year}" · "{y.count}" "{t("items")}</span>
+                                        <span>{y.year}" · "{items(y.count as usize)}</span>
                                     </span>
                                 </a>
                             }

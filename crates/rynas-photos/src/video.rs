@@ -1,13 +1,15 @@
 //! Playback of videos the browser cannot play (M7): HEVC in Firefox, a codec a
 //! phone records that a desktop browser lacks. The viewer tries the original first; when it
-//! fails it asks for a copy, made here once with ffmpeg in software (H.264 High, at most 1080p,
-//! AAC, no metadata: no location either), one at a time at low priority, and kept in the cache
+//! fails it asks for a copy, made here once with ffmpeg (H.264, at most 1080p, AAC, no metadata:
+//! no location either; on the GPU through VAAPI when there is one, see [`Accel`]), one at a time
+//! at low priority, and kept in the cache
 //! (`<cache>/v/`) while the cache of copies stays under [`MAX_BYTES`], oldest first out.
 //!
 //! The state of each copy is in memory: a daemon that leaves when idle forgets the copies being
 //! made (they start again on the next request), never the ones made.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::OsString;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
@@ -142,18 +144,96 @@ fn work(cache: &Path) {
     }
 }
 
+/// How a copy is encoded. The GPU (VAAPI) when the box has one that works, the processor
+/// otherwise: a copy that fails on the GPU is made again a step lower, and the step that failed
+/// for that codec is not tried again until the daemon restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Accel {
+    Full,
+    Upload,
+    Soft,
+}
+
+/// What ffmpeg is told for one copy.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub accel: Accel,
+    pub device: PathBuf,
+    pub hdr: bool,
+    pub color_fix: Option<String>,
+}
+
+/// The render node VAAPI uses.
+pub const RENDER_NODE: &str = "/dev/dri/renderD128";
+
+static HARDWARE: AtomicBool = AtomicBool::new(true);
+static FAILED: Mutex<Option<HashSet<(Accel, String)>>> = Mutex::new(None);
+
+/// `--video-hardware off` keeps the copies on the processor.
+pub fn set_hardware(on: bool) {
+    HARDWARE.store(on, Ordering::Relaxed);
+}
+
+/// Whether the GPU can be asked: allowed, and its render node opens (the unit lets the daemon
+/// reach `/dev/dri` and nothing else of `/dev`).
+fn gpu() -> bool {
+    HARDWARE.load(Ordering::Relaxed) && std::fs::OpenOptions::new().read(true).write(true).open(RENDER_NODE).is_ok()
+}
+
+/// The steps to try for a video, best first. The GPU's decoders cannot turn the picture nor tone
+/// map: a turned or HDR video is decoded in software and only encoded by the GPU.
+pub fn steps(gpu: bool, p: &child::Probe, failed: &HashSet<(Accel, String)>) -> Vec<Accel> {
+    let mut v = Vec::new();
+    if gpu {
+        if !p.hdr && !p.rotated {
+            v.push(Accel::Full);
+        }
+        v.push(Accel::Upload);
+    }
+    v.retain(|a| !failed.contains(&(*a, p.codec.clone())));
+    v.push(Accel::Soft);
+    v
+}
+
+fn failed_now() -> HashSet<(Accel, String)> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn mark_failed(a: Accel, codec: &str) {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert((a, codec.to_string()));
+}
+
 /// ffmpeg's arguments for a copy written to `out`.
-pub fn args(out: &Path, hdr: bool) -> Vec<OsString> {
-    let scale = "scale=w='min(1920,iw)':h=-2:force_original_aspect_ratio=decrease";
-    let vf = if hdr { format!("{},{scale}", child::TONEMAP) } else { scale.to_string() };
-    let mut a: Vec<OsString> = [
-        "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-threads", "2", "-i", child::INPUT, "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf", &vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "high", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-        "-ac", "2", "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-f", "mp4", "-y",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
+pub fn args(out: &Path, plan: &Plan) -> Vec<OsString> {
+    let size = "w='min(1920,iw)':h=-2";
+    let fit = format!("scale={size}:force_original_aspect_ratio=decrease");
+    let soft = if plan.hdr { format!("{},{fit}", child::TONEMAP) } else { fit };
+    let dev = plan.device.as_os_str().to_string_lossy().into_owned();
+    let (input, vf, codec): (Vec<String>, String, Vec<&str>) = match plan.accel {
+        Accel::Soft => (vec![], soft, vec!["libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "high", "-pix_fmt", "yuv420p"]),
+        // decoded in software (turned, tone mapped), encoded by the GPU
+        Accel::Upload => (vec!["-vaapi_device".into(), dev], format!("{soft},format=nv12,hwupload"), vec!["h264_vaapi", "-qp", "24"]),
+        // decoded, scaled and encoded by the GPU: the frames never come back to memory
+        Accel::Full => (
+            ["-hwaccel", "vaapi", "-hwaccel_device", &dev, "-hwaccel_output_format", "vaapi"].map(String::from).to_vec(),
+            format!("scale_vaapi={size}:format=nv12"),
+            vec!["h264_vaapi", "-qp", "24"],
+        ),
+    };
+    let mut a: Vec<OsString> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-threads", "2"].iter().map(OsString::from).collect();
+    a.extend(input.into_iter().map(OsString::from));
+    if let Some(bsf) = &plan.color_fix {
+        a.extend([OsString::from("-bsf:v"), OsString::from(bsf)]);
+    }
+    a.extend(["-i", child::INPUT, "-map", "0:v:0", "-map", "0:a:0?", "-vf", &vf, "-c:v"].iter().map(OsString::from));
+    a.extend(codec.iter().map(OsString::from));
+    a.extend(
+        [
+            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-f", "mp4", "-y",
+        ]
+        .iter()
+        .map(OsString::from),
+    );
     a.push(out.as_os_str().to_owned());
     a
 }
@@ -168,27 +248,44 @@ fn make(cache: &Path, job: &Job) -> Result<(), String> {
     let tmp = dir.join(format!(".{}.part.mp4", std::process::id()));
     let root = crate::fsafe::open_root(Path::new(&job.root)).map_err(|e| e.to_string())?;
     let f = crate::fsafe::open_beneath(root.as_fd(), &job.rel).map_err(|e| e.to_string())?;
-    let hdr = child::installed(child::FFPROBE)
-        && child::run(child::FFPROBE, &child::ffprobe_args(), &f, child::VIDEO_TIMEOUT, 4096).is_ok_and(|r| r.ok && child::probe(&String::from_utf8_lossy(&r.stdout)).hdr);
+    let probe = if child::installed(child::FFPROBE) {
+        child::run(child::FFPROBE, &child::ffprobe_args(), &f, child::VIDEO_TIMEOUT, 4096)
+            .ok()
+            .filter(|r| r.ok)
+            .map(|r| child::probe(&String::from_utf8_lossy(&r.stdout)))
+            .unwrap_or_default()
+    } else {
+        child::Probe::default()
+    };
     let total_us = job.duration_ms.filter(|d| *d > 0).map(|d| d * 1000);
     // slow boxes need time: twenty times the length, two minutes at least, six hours at most
     let timeout = Duration::from_secs((total_us.unwrap_or(600_000_000) / 1_000_000 * 20).clamp(120, 6 * 3600) as u64);
     let h = job.hash;
-    set(&h, PlayStatus { state: PlayState::Working, percent: 0, error: None });
-    let r = child::run_lines(FFMPEG, &args(&tmp, hdr), &f, timeout, |l| {
-        if let (Some(v), Some(total)) = (l.strip_prefix("out_time_us="), total_us)
-            && let Ok(done) = v.trim().parse::<i64>()
-        {
-            let p = (done.max(0) * 100 / total.max(1)).clamp(0, 99) as u8;
-            set(&h, PlayStatus { state: PlayState::Working, percent: p, error: None });
+    let mut last = String::new();
+    for accel in steps(gpu(), &probe, &failed_now()) {
+        set(&h, PlayStatus { state: PlayState::Working, percent: 0, error: None });
+        let plan = Plan { accel, device: PathBuf::from(RENDER_NODE), hdr: probe.hdr, color_fix: probe.color_fix.clone() };
+        let r = child::run_lines(FFMPEG, &args(&tmp, &plan), &f, timeout, |l| {
+            if let (Some(v), Some(total)) = (l.strip_prefix("out_time_us="), total_us)
+                && let Ok(done) = v.trim().parse::<i64>()
+            {
+                let p = (done.max(0) * 100 / total.max(1)).clamp(0, 99) as u8;
+                set(&h, PlayStatus { state: PlayState::Working, percent: p, error: None });
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        if r.ok {
+            return std::fs::rename(&tmp, &out).map_err(|e| e.to_string());
         }
-    })
-    .map_err(|e| e.to_string())?;
-    if !r.ok {
         let _ = std::fs::remove_file(&tmp);
-        return Err(r.why(FFMPEG));
+        last = r.why(FFMPEG);
+        if r.timed_out || accel == Accel::Soft {
+            break;
+        }
+        tracing::info!("video copy of {} on {accel:?} failed ({last}): a step lower", job.rel);
+        mark_failed(accel, &probe.codec);
     }
-    std::fs::rename(&tmp, &out).map_err(|e| e.to_string())
+    Err(last)
 }
 
 /// Keeps the copies under `max` bytes, the least recently made first out; stale temporaries go.
@@ -229,12 +326,30 @@ mod tests {
 
     #[test]
     fn arguments_and_sweep() {
-        let a: Vec<String> = args(Path::new("/c/v/x.mp4"), false).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        let s = |v: Vec<OsString>| v.iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<String>>();
+        let plan = |accel, hdr| Plan { accel, device: PathBuf::from(RENDER_NODE), hdr, color_fix: None };
+        let a = s(args(Path::new("/c/v/x.mp4"), &plan(Accel::Soft, false)));
         assert_eq!(a.last().map(String::as_str), Some("/c/v/x.mp4"));
         assert!(a.windows(2).any(|w| w == ["-map_metadata", "-1"]), "no metadata, no location");
         assert!(a.windows(2).any(|w| w == ["-c:v", "libx264"]));
-        let hdr: Vec<String> = args(Path::new("/o"), true).iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert!(hdr.iter().any(|x| x.starts_with("zscale")));
+        let hdr = s(args(Path::new("/o"), &plan(Accel::Upload, true)));
+        let vf = &hdr[hdr.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert!(vf.starts_with("zscale") && vf.ends_with("format=nv12,hwupload"), "{vf}");
+        assert!(hdr.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        let full = s(args(Path::new("/o"), &Plan { color_fix: Some("hevc_metadata=x".into()), ..plan(Accel::Full, false) }));
+        let i = full.iter().position(|x| x == "-i").unwrap();
+        assert!(full.iter().position(|x| x == "-hwaccel").unwrap() < i && full.iter().position(|x| x == "-bsf:v").unwrap() < i, "input options before -i");
+        assert!(full.iter().any(|x| x.starts_with("scale_vaapi=")));
+        // the steps: the GPU first, a turned or HDR video only encoded there, what failed skipped
+        let p = |codec: &str, hdr, rotated| child::Probe { codec: codec.into(), hdr, rotated, color_fix: None };
+        let none = HashSet::new();
+        assert_eq!(steps(true, &p("hevc", false, false), &none), [Accel::Full, Accel::Upload, Accel::Soft]);
+        assert_eq!(steps(true, &p("hevc", false, true), &none), [Accel::Upload, Accel::Soft]);
+        assert_eq!(steps(true, &p("hevc", true, false), &none), [Accel::Upload, Accel::Soft]);
+        assert_eq!(steps(false, &p("hevc", false, false), &none), [Accel::Soft]);
+        let failed: HashSet<_> = [(Accel::Full, "hevc".to_string())].into();
+        assert_eq!(steps(true, &p("hevc", false, false), &failed), [Accel::Upload, Accel::Soft]);
+        assert_eq!(steps(true, &p("h264", false, false), &failed), [Accel::Full, Accel::Upload, Accel::Soft]);
 
         let dir = tempfile::tempdir().unwrap();
         let h = [7u8; 32];

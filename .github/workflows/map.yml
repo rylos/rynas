@@ -1,0 +1,63 @@
+# The offline world map of the Photos map: a PMTiles extract (zoom 0–6, ~45 MB) of the latest
+# Protomaps daily build (OpenStreetMap data, ODbL), published at the fixed release `map` with
+# map.json (version; the file's size, SHA-256 and address) that rynasd reads (crates/rynasd/src/photos_data.rs).
+# Monthly and by hand; the file's name carries its version, the older one is removed after.
+name: map
+on:
+  schedule:
+    - cron: "17 4 3 * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: { group: map, cancel-in-progress: false }
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    env:
+      PMTILES: "1.31.2"
+      PMTILES_SHA256: "3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f"
+      MAXZOOM: "6"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: pmtiles CLI
+        run: |
+          curl -fsSL -o pm.tgz "https://github.com/protomaps/go-pmtiles/releases/download/v$PMTILES/go-pmtiles_${PMTILES}_Linux_x86_64.tar.gz"
+          echo "$PMTILES_SHA256  pm.tgz" | sha256sum -c -
+          tar xzf pm.tgz pmtiles
+      - name: Extract
+        run: |
+          KEY=$(curl -fsSL https://build-metadata.protomaps.dev/builds.json | jq -r '[.[] | select(.key | test("^[0-9]{8}\\.pmtiles$"))] | sort_by(.key) | last | .key')
+          DAY=${KEY%.pmtiles}
+          VERSION="${DAY:0:4}-${DAY:4:2}-${DAY:6:2}"
+          NAME="world-$DAY.pmtiles"
+          if gh release view map -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$NAME"; then
+            echo "$NAME already published"; echo "SKIP=1" >> "$GITHUB_ENV"; exit 0
+          fi
+          ./pmtiles extract "https://build.protomaps.com/$KEY" "$NAME" --maxzoom="$MAXZOOM"
+          ./pmtiles verify "$NAME"
+          SIZE=$(stat -c %s "$NAME")
+          [ "$SIZE" -gt $((8 << 20)) ] && [ "$SIZE" -lt $((512 << 20)) ] || { echo "implausible size $SIZE" >&2; exit 1; }
+          SHA=$(sha256sum "$NAME" | cut -d' ' -f1)
+          jq -n --arg v "$VERSION" --argjson s "$SIZE" --arg h "$SHA" --arg u "https://github.com/$GITHUB_REPOSITORY/releases/download/map/$NAME" \
+            '{version: $v, files: [{name: "world.pmtiles", size: $s, sha256: $h, url: $u}], maxzoom: 6, source: "Protomaps daily build (OpenStreetMap data, ODbL)"}' > map.json
+          cat map.json
+          echo "NAME=$NAME" >> "$GITHUB_ENV"; echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Publish
+        if: env.SKIP != '1'
+        run: |
+          R="$GITHUB_REPOSITORY"
+          NOTES="Offline world map of the Photos map (rynas downloads it when an administrator asks): zoom 0–6, OpenStreetMap data of $VERSION through the Protomaps daily build.
+
+          © OpenStreetMap contributors, Open Database License (ODbL) 1.0: https://www.openstreetmap.org/copyright"
+          OLD=$(gh release view map -R "$R" --json assets -q '.assets[].name' 2>/dev/null | grep -E '^world-[0-9]{8}\.pmtiles$' || true)
+          if gh release view map -R "$R" >/dev/null 2>&1; then
+            gh release edit map -R "$R" --title "Photos map $VERSION" --notes "$NOTES" --latest=false
+            gh release upload map -R "$R" --clobber "$NAME"
+          else
+            gh release create map -R "$R" --target main --title "Photos map $VERSION" --notes "$NOTES" --latest=false "$NAME"
+          fi
+          # the description last: whoever reads the new version finds the file already there
+          gh release upload map -R "$R" --clobber map.json
+          # the previous file stays (a download that started from the old description ends), older ones go
+          KEEP=$(printf '%s\n' $OLD | sort | tail -1)
+          for o in $OLD; do [ "$o" = "$NAME" ] || [ "$o" = "$KEEP" ] || gh release delete-asset map -R "$R" "$o" -y; done

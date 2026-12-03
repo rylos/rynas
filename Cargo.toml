@@ -133,6 +133,8 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 fast_image_resize = "5.5.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "gif", "webp", "tiff"] }
 thumbhash = "0.1.0"
+# faces of the Photos plugin: ONNX models in pure Rust (no JIT, no native library)
+tract-onnx = "0.23.11"
 # web UI (crates/rynas-ui)
 leptos = { version = "0.8.23", features = ["csr"] }
 leptos_router = "0.8"

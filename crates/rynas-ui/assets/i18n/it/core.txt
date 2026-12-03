@@ -4631,6 +4631,12 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.0957.map.title	Le tue foto sulla mappa
+news.0957.map.text	Luoghi › Mappa mostra dove sono state scattate le foto, su una mappa del mondo che resta sul NAS: un amministratore la scarica una volta.
+news.0957.faces.title	Le persone nelle tue foto
+news.0957.faces.text	Foto › Persone raggruppa i volti delle tue foto, trovati sul NAS stesso: dai i nomi e cerca per persona. Lo attiva un amministratore.
+news.0957.gpu.title	Copie dei video con il chip grafico
+news.0957.gpu.text	Su un NAS con chip grafico, le copie dei video che il browser non riproduce le fa il chip: più veloce, e il processore resta libero.
 news.0956.memories.title	In questo giorno
 news.0956.memories.text	Sopra la cronologia, le foto scattate in questa data negli anni passati.
 news.0956.dups.title	Trova i duplicati

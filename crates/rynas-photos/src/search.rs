@@ -13,7 +13,8 @@
 //! - `rating:3` three stars or more (`rating:0`: none), `description:` words of the
 //!   description only (free words find descriptions too);
 //! - `place:` words of the place found for the coordinates (town, region, English country);
-//! - `duplicate:yes` files with the same bytes as another one the user reads.
+//! - `duplicate:yes` files with the same bytes as another one the user reads;
+//! - `person:` a person by the user's name for them (part of it) or by number (crate::people).
 //!
 //! Italian names of the filters and values are accepted too (`data:`, `tipo:foto`,
 //! `preferito:sì`…). Values go into the SQL as literals, quoted and escaped here: nothing the
@@ -84,6 +85,7 @@ fn key(k: &str) -> Option<&'static str> {
         "description" | "caption" | "descrizione" | "didascalia" => "text",
         "place" | "city" | "country" | "luogo" | "città" | "citta" | "paese" => "place",
         "duplicate" | "duplicates" | "duplicato" | "duplicati" => "duplicate",
+        "person" | "people" | "persona" | "persone" | "chi" | "who" => "person",
         _ => return None,
     })
 }
@@ -172,6 +174,7 @@ pub fn parse(q: &str) -> Result<Cond, Bad> {
                          (SELECT t.rating FROM asset t WHERE t.id = COALESCE(a.stack_id, a.id)), 0)";
                 sql.push(if n == 0 { format!("{r} = 0") } else { format!("{r} >= {n}") });
             }
+            Some(("person", v)) => sql.push(crate::people::search_cond(v, "?1")),
             Some(("album", v)) => sql.push(format!(
                 "COALESCE(a.stack_id, a.id) IN (SELECT x.asset_id FROM album_asset x JOIN album b ON b.id = x.album_id
                  WHERE b.owner = ?1 AND b.kind = 'manual' AND lower(b.name) LIKE {} ESCAPE '\\')",

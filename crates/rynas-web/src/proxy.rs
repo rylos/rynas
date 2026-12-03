@@ -399,6 +399,8 @@ pub fn routes() -> Router<AppState> {
         .route("/photos/libraries", get(forward))
         .route("/photos/libraries/shared", put(forward))
         .route("/photos/sync", post(forward))
+        .route("/photos/map", get(forward).post(forward).delete(forward))
+        .route("/photos/faces", get(forward).post(forward).delete(forward))
         .route("/apps/installed/{stack}/{action}", post(forward))
         // Syncthing adoption (docs/phase2/syncthing.md §3)
         .route("/syncthing/adopt/preview", post(forward))

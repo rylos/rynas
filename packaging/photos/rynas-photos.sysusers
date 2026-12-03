@@ -1,2 +1,5 @@
 # the user of rynas-photosd (Photos plugin): reads the photo libraries through the ACLs rynasd grants
 u rynas-photos - "rynas Photos plugin" /var/lib/rynas-photos /usr/sbin/nologin
+# and may use the GPU's render node (VAAPI) for the video copies; the unit opens /dev/dri and nothing else of /dev
+g render -
+m rynas-photos render

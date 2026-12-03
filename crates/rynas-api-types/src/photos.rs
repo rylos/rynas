@@ -395,6 +395,146 @@ pub struct Memories {
     pub years: Vec<MemoryYear>,
 }
 
+/// `GET map/points` (M4): the photos with a location the user reads, newest first, as columns
+/// (one array per field; archived photos and the hidden members of a stack left out).
+/// Coordinates rounded to about a metre.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MapPoints {
+    pub ids: Vec<i64>,
+    /// The thumbnail's version (`asset/{id}/thumb?v=`); empty while it is not made.
+    pub v: Vec<String>,
+    pub lat: Vec<f64>,
+    pub lon: Vec<f64>,
+}
+
+/// A person of `GET people` (M5): a group of faces found on the NAS, named by each user for
+/// themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonEntry {
+    pub id: i64,
+    /// The user's name for them; empty until named.
+    pub name: String,
+    /// Hidden by the user (left out of the list unless asked).
+    pub hidden: bool,
+    /// The user's photos with them.
+    pub items: u32,
+    /// The face shown for them (`face/{id}/thumb`).
+    pub cover: i64,
+}
+
+/// `GET people`: the people of the photos the user reads, most photos first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct People {
+    pub people: Vec<PersonEntry>,
+    /// The face models are installed (faces are being or were looked for).
+    pub enabled: bool,
+    /// Pictures looked at, of all those to look at (every library's).
+    pub scanned: u32,
+    pub total: u32,
+}
+
+/// `PATCH person/{id}`: the user's own name for a person, and whether they hide them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PersonPatch {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub hidden: Option<bool>,
+}
+
+/// `POST people/merge`: the people of `from` are the same as `into` (their faces join it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeopleMerge {
+    pub into: i64,
+    pub from: Vec<i64>,
+}
+
+/// Longest name of a person.
+pub const PERSON_NAME_MAX: usize = 100;
+
+/// `POST upload/check` (the phone app's backup, D-PH-UPLOAD): the BLAKE3 (hex) of files it may
+/// upload, at most [`UPLOAD_CHECK_MAX`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UploadCheck {
+    pub hashes: Vec<String>,
+}
+
+/// The answer: those the user already has in a library they read (indexed: a file uploaded a
+/// moment ago counts once the index has read it, seconds later).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UploadKnown {
+    pub known: Vec<String>,
+}
+
+/// Most hashes per `upload/check`.
+pub const UPLOAD_CHECK_MAX: usize = 1000;
+
+/// Data the Photos plugin downloads on an administrator's request (the map, the face models):
+/// its version and total size in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataFile {
+    pub version: String,
+    pub size: u64,
+}
+
+/// `GET /api/v1/photos/map` and `GET /api/v1/photos/faces` (rynasd): data published with
+/// rynas's releases, downloaded once by an administrator (nothing is downloaded until then).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DataState {
+    /// What is on this NAS.
+    pub installed: Option<DataFile>,
+    /// What is published (read for administrators only; `None` when it could not be read).
+    pub available: Option<DataFile>,
+    /// The caller may download, update or remove it (an administrator).
+    pub manage: bool,
+    /// The download running.
+    pub task: Option<String>,
+}
+
+/// One downloadable set of files: where it lives and where it comes from. The published
+/// description (`<release>/<name>.json`) is `{version, files: [{name, size, sha256, url}]}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataSet {
+    /// The set's name: the release tag, the API path (`/v1/photos/<name>`), the description's name.
+    pub name: &'static str,
+    /// The folder (rynasd's cache, root 0755: the Photos daemon reads it).
+    pub dir: &'static str,
+    /// The files it holds; any other name in a description is refused.
+    pub files: &'static [&'static str],
+    /// Bounds of the whole set's size.
+    pub min_size: u64,
+    pub max_size: u64,
+}
+
+impl DataSet {
+    /// The published description.
+    pub fn metadata_url(&self) -> String {
+        format!("{}{}.json", self.release_prefix(), self.name)
+    }
+    /// The only place its files may come from.
+    pub fn release_prefix(&self) -> String {
+        format!("https://github.com/rylos/rynas/releases/download/{}/", self.name)
+    }
+}
+
+/// The name of the file that says what is installed ([`DataFile`] as JSON), in the set's folder.
+pub const DATA_INFO: &str = "installed.json";
+
+/// Where the map lives: one PMTiles archive (vector tiles, zoom 0–6, OpenStreetMap data).
+pub mod map {
+    pub const DIR: &str = "/var/cache/rynas/maps";
+    pub const FILE: &str = "world.pmtiles";
+    pub const SET: super::DataSet = super::DataSet { name: "map", dir: DIR, files: &[FILE], min_size: 1 << 20, max_size: 1 << 30 };
+}
+
+/// The face models (M5): YuNet finds faces, SFace describes them (OpenCV Zoo, MIT and Apache-2.0).
+pub mod faces {
+    pub const DIR: &str = "/var/cache/rynas/faces";
+    pub const DETECTOR: &str = "yunet.onnx";
+    pub const RECOGNIZER: &str = "sface.onnx";
+    pub const SET: super::DataSet = super::DataSet { name: "faces", dir: DIR, files: &[DETECTOR, RECOGNIZER], min_size: 1 << 20, max_size: 512 << 20 };
+}
+
 /// Shortest password of a public link.
 pub const SHARE_PASSWORD_MIN: usize = 6;
 /// Most public links of one album.

@@ -5,9 +5,12 @@
 
 pub mod albums;
 pub mod api;
+pub mod data;
 pub mod folders;
 pub mod i18n;
 pub mod layout;
+pub mod map;
+pub mod people;
 pub mod memories;
 pub mod placeholder;
 pub mod places;
@@ -242,6 +245,7 @@ fn Root() -> impl IntoView {
                     Section::Folders => view! { <folders::FolderView square=square sel=sel months=months nav=nav /> }.into_any(),
                     Section::Albums => view! { <albums::AlbumsView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
                     Section::Places => view! { <places::PlacesView nav=nav /> }.into_any(),
+                    Section::People => view! { <people::PeopleView nav=nav /> }.into_any(),
                     Section::Search => view! { <search::SearchView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
                     _ => view! { <p class="ph-note">{t("soon")}</p> }.into_any(),
                 }}
