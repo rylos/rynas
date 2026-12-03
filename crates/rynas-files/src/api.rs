@@ -964,6 +964,28 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
             let _ = std::fs::remove_file(transfer::LocalUpload::new(&dir, name, &id).part());
             reply(out, &json!({ "ok": true }))
         }
+        "empties" => {
+            // which of these folders of `path` show nothing inside (SynoFile's contract): the
+            // details view drops their arrow, as Dolphin does. Each is read only up to its first
+            // item shown; names with a dot count when `hidden` (the user shows hidden files)
+            #[derive(serde::Deserialize)]
+            struct Ask {
+                names: Vec<String>,
+                #[serde(default)]
+                hidden: bool,
+            }
+            method(req, "POST")?;
+            let dir = path_param("path")?;
+            let ask: Ask = req.json()?;
+            let empty: Vec<&String> = ask
+                .names
+                .iter()
+                .take(500)
+                .filter(|n| shares::valid_name(n).is_ok())
+                .filter(|n| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.is_dir()) && !fsops::has_children(&dir.join(n), ask.hidden))
+                .collect();
+            reply(out, &json!({ "empty": empty }))
+        }
         "exists" => {
             // which of these names are taken in a folder: the upload asks before sending
             method(req, "POST")?;
@@ -1220,6 +1242,26 @@ mod tests {
         let user = Context { shares: ctx.shares[..1].to_vec(), ..Default::default() };
         assert_eq!(call(&user, "GET", "list", &[("path", "/@backups")]).unwrap_err().status, 404);
         assert_eq!(call(&user, "GET", "stat", &[("path", "/@backups")]).unwrap_err().status, 404);
+    }
+
+    #[test]
+    fn folders_that_show_nothing_lose_their_arrow() {
+        let t = tempfile::tempdir().unwrap();
+        let ctx = with_backup(t.path());
+        let docs = t.path().join("Docs");
+        for d in ["empty", "dots", "full", "thumbs"] {
+            std::fs::create_dir_all(docs.join(d)).unwrap();
+        }
+        std::fs::write(docs.join("dots/.config"), "x").unwrap();
+        std::fs::write(docs.join("full/a.txt"), "x").unwrap();
+        // a thumbnail folder alone shows nothing
+        std::fs::create_dir_all(docs.join("thumbs/@eaDir")).unwrap();
+        let ask = |hidden: bool| serde_json::to_vec(&json!({ "names": ["empty", "dots", "full", "thumbs", "missing", "../x"], "hidden": hidden })).unwrap();
+        let v = call_with(&ctx, "POST", "empties", &[("path", "/Docs")], ask(false)).unwrap();
+        assert_eq!(v["empty"], json!(["empty", "dots", "thumbs"]));
+        // hidden files shown: the folder of dot files has something to open
+        let v = call_with(&ctx, "POST", "empties", &[("path", "/Docs")], ask(true)).unwrap();
+        assert_eq!(v["empty"], json!(["empty", "thumbs"]));
     }
 
     #[test]

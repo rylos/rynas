@@ -129,6 +129,13 @@ export class Pane {
     this.entries = [];
     this.visible = [];
     this.sel = new Set();
+    // what the folders on screen hold, by path: {has, gen, hidden}; a folder with nothing to
+    // show loses its arrow (as Dolphin does). Asked again after each load (`kidsGen`); the old
+    // answers stay meanwhile, so the arrows do not flicker
+    this.kids = new Map();
+    this.kidsGen = 0;
+    this.kidsAsked = new Set();
+    this.kidsTimer = 0;
     // checksums computed in the info panel, by path, size, date and algorithm
     this.sums = new Map();
     // the checksum being computed: {key, path, pct, controller, refresh}
@@ -275,6 +282,8 @@ export class Pane {
 
   // ---------- navigation ----------
   async go(path, { push = true, select } = {}) {
+    // another folder: what was known of the last one's folders goes (a reload keeps it)
+    this.kids = new Map();
     path = "/" + path.split("/").filter(Boolean).join("/");
     if (push && path !== this.path) {
       this.back.push(this.path);
@@ -344,6 +353,8 @@ export class Pane {
   async load() {
     // A→B→A: only the latest load may show, even for the same path
     const seq = ++this.loadSeq;
+    this.kidsGen++;
+    this.kidsAsked = new Set();
     const stale = () => seq !== this.loadSeq;
     this.loading = true;
     this.error = null;
@@ -549,6 +560,53 @@ export class Pane {
   /** A folder that opens in place: a folder (or a link to one) the list route can read. */
   canOpen(e) {
     return !!e && this.treeOn() && isDirLike(e) && e.full === undefined && !isWholeBackup(e.path);
+  }
+
+  /** A folder known to show nothing inside (as hidden files are shown or not), not open in place. */
+  holdsNothing(e) {
+    const k = this.kids.get(e.path);
+    return !!k && k.has === false && k.hidden === !!prefs.showHidden && !this.tree.has(e.path);
+  }
+
+  /** Asks which folders among the rows `first`..`last` of `list` show nothing inside: once per
+   * load and per hidden-files setting, a moment later, for the rows still on screen then. */
+  askKids(list, first, last) {
+    if (!this.treeOn() || this.archive || this.path === "/" || isRemote(this.path)) return;
+    const hidden = !!prefs.showHidden;
+    const key = (e) => `${hidden ? 1 : 0}${e.path}`;
+    const todo = list.slice(first, last).filter((e) => e.kind === "d" && !e.share && this.canOpen(e) && !isRemote(e.path) && !this.kidsAsked.has(key(e)));
+    if (!todo.length) return;
+    clearTimeout(this.kidsTimer);
+    this.kidsTimer = setTimeout(() => {
+      const shown = new Set(this.visible.slice(this.paintFirst || 0, this.paintLast || 0).map((e) => e.path));
+      const gen = this.kidsGen;
+      const byParent = new Map();
+      for (const e of todo) {
+        if (!shown.has(e.path) || this.kidsAsked.has(key(e))) continue;
+        this.kidsAsked.add(key(e));
+        const p = parentOf(e.path);
+        if (!byParent.has(p)) byParent.set(p, []);
+        byParent.get(p).push(baseName(e.path));
+      }
+      for (const [parent, names] of byParent) {
+        api.empties(parent, names, hidden).then(
+          (r) => {
+            const empty = new Set(r.empty || []);
+            let changed = false;
+            for (const n of names) {
+              const path = joinPath(parent, n);
+              const was = this.kids.get(path);
+              const has = !empty.has(n);
+              if (!was || was.has !== has || was.hidden !== hidden) changed = true;
+              this.kids.set(path, { has, gen, hidden });
+            }
+            if (changed) this.paint(true);
+          },
+          // an older worker without the route, a folder gone: the arrows stay
+          () => {},
+        );
+      }
+    }, 120);
   }
 
   /** Redraws after the tree changed, the cursor staying on its item (or on `at`). */
@@ -1193,6 +1251,8 @@ export class Pane {
     if (!full && key === this.paintKey && list === this.paintList) return this.refreshMarks();
     this.paintKey = key;
     this.paintList = list;
+    this.paintFirst = first;
+    this.paintLast = last;
     const cols = this.cols || this.columns();
     const cut = this.app.cutPaths();
     let html = "";
@@ -1204,6 +1264,7 @@ export class Pane {
       html += `</div>`;
     }
     this.rowsEl.innerHTML = html;
+    this.askKids(list, first, last);
   }
 
   cell(e, c) {
@@ -1249,7 +1310,7 @@ export class Pane {
     // indented by level, never more than 6 levels: deep trees ellipsize their names instead
     const pad = Math.min(this.depthOf(e), 6) * 16;
     const style = pad ? ` style="margin-left:${pad}px"` : "";
-    if (!this.canOpen(e)) return `<span class="twisty leaf"${style}></span>`;
+    if (!this.canOpen(e) || this.holdsNothing(e)) return `<span class="twisty leaf"${style}></span>`;
     const state = this.tree.has(e.path) ? (this.tree.get(e.path) ? "open" : "open wait") : "";
     const label = esc(t(this.tree.has(e.path) ? "files.pane.collapse_folder" : "files.pane.expand_folder"));
     return `<span class="twisty ${state}" data-twisty role="button" aria-expanded="${this.tree.has(e.path)}" aria-label="${label}" title="${label}"${style}>${svg("chev")}</span>`;

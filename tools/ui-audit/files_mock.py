@@ -212,6 +212,11 @@ def route(name, q, body=None):
         return shares_info()
     if name == "list":
         return listing(path)
+    if name == "empties":
+        # a folder the mock has no listing for is empty, but "Projects"; "Contracts" holds hidden files only
+        ask = json.loads(body or b"{}")
+        hidden = ask.get("hidden", False)
+        return {"empty": [n for n in ask.get("names", []) if f"{path}/{n}" not in FOLDERS and n != "Projects" and not (n == "Contracts" and hidden)]}
     if name == "stat":
         base = path.rsplit("/", 1)[-1]
         return {**entry(base, size=1000), "owner": "tester", "group": "users"}

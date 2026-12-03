@@ -28,6 +28,16 @@ pub fn is_system_name(name: &str) -> bool {
         || name.ends_with(".synofile-upload")
 }
 
+/// Whether folder `dir` shows anything inside: its first name not of the system (a name with a
+/// dot only when `hidden`). A folder that cannot be read counts as full (its arrow stays).
+pub fn has_children(dir: &Path, hidden: bool) -> bool {
+    let Ok(rd) = crate::confine::read_dir(dir) else { return true };
+    rd.flatten().any(|i| {
+        let name = i.file_name().to_string_lossy().into_owned();
+        !is_system_name(&name) && (hidden || !name.starts_with('.'))
+    })
+}
+
 #[derive(Serialize)]
 pub struct Entry {
     pub name: String,

@@ -207,6 +207,8 @@ export const api = {
   editOpen: (path) => call("edit", { params: { path } }),
   editSave: (path, text, stamp, force) => call("edit/save", { params: { path, stamp, force: force ? 1 : undefined }, body: text, raw: true }),
   exists: (path, names) => call("exists", { params: { path }, body: names }),
+  // which of these folders of `path` show nothing inside: {empty}
+  empties: (path, names, hidden) => call("empties", { params: { path }, body: { names, hidden } }),
   prefs: () => call("prefs"),
   savePrefs: (p, keepalive) => call("prefs", { body: p, keepalive }),
   jobs: (since) => call("jobs", { params: { since } }),
