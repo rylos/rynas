@@ -155,6 +155,28 @@ pub fn installed(dir: &Path, set: &DataSet) -> Option<DataFile> {
     (size == info.size).then_some(info)
 }
 
+/// The folder 0755 and its files 0644, whatever rynasd's umask (0077) made of them: the Photos
+/// daemon runs as its own user and reads them. Also mends what 0.9.57 wrote.
+pub fn readable(dir: &Path, set: &DataSet) {
+    use std::os::unix::fs::PermissionsExt;
+    if !dir.is_dir() {
+        return;
+    }
+    let set_mode = |p: &Path, m: u32| {
+        if let Ok(meta) = std::fs::symlink_metadata(p)
+            && !meta.file_type().is_symlink()
+            && meta.permissions().mode() & 0o777 != m
+            && let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(m))
+        {
+            tracing::warn!("photos {}: {}: {e}", set.name, p.display());
+        }
+    };
+    set_mode(dir, 0o755);
+    for f in set.files.iter().copied().chain([DATA_INFO]) {
+        set_mode(&dir.join(f), 0o644);
+    }
+}
+
 /// One download per set at a time (the task list's own guard is per subject).
 static LOCKS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
@@ -167,7 +189,12 @@ async fn state(set: &'static DataSet, hd: HeaderMap) -> Res<Json<DataState>> {
     let d = crate::photos_plugin::docker_svc()?;
     let manage = d.ops.admins.is_admin(&who);
     let path = dir(&d.root, set);
-    let installed = tokio::task::spawn_blocking(move || installed(&path, set)).await.map_err(Error::internal)?;
+    let installed = tokio::task::spawn_blocking(move || {
+        readable(&path, set);
+        installed(&path, set)
+    })
+    .await
+    .map_err(Error::internal)?;
     let available = if manage { published(set, false).await.map(|p| DataFile { size: p.size(), version: p.version }) } else { None };
     Ok(Json(DataState { installed, available, manage, task: d.ops.tasks.running(&task_kind(set), set.name).map(|t| t.id) }))
 }
@@ -190,6 +217,7 @@ async fn start(set: &'static DataSet, hd: HeaderMap) -> Res<Response> {
             let p = published(set, true).await.ok_or("cannot read the published description (no network?)")?;
             ctx.log(&format!("downloading {} {} ({} MB)", set.name, p.version, p.size() >> 20));
             download(&path, &p, &ctx).await?;
+            readable(&path, set);
             ctx.log("in place");
             // the Photos daemon reads the folder again (a no-op when it is not installed)
             crate::photos_plugin::poke_daemon().await;
@@ -287,7 +315,8 @@ async fn download(dir: &Path, p: &Published, ctx: &rynas_tasks::TaskCtx) -> Resu
         std::fs::rename(part, dir.join(&f.name)).map_err(|e| e.to_string())?;
     }
     let info = serde_json::to_vec(&DataFile { version: p.version.clone(), size: p.size() }).map_err(|e| e.to_string())?;
-    files::write_synced(&dir.join(DATA_INFO), &info, 0o644).map_err(|e| e.to_string())
+    files::write_synced(&dir.join(DATA_INFO), &info, 0o644).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 macro_rules! routes {
@@ -349,5 +378,19 @@ mod tests {
         assert_eq!(installed(dir.path(), &map::SET), None, "a size that differs is not the set");
         std::fs::write(dir.path().join(DATA_INFO), br#"{"version":"v","size":10}"#).unwrap();
         assert_eq!(installed(dir.path(), &map::SET), Some(DataFile { version: "v".into(), size: 10 }));
+    }
+
+    #[test]
+    fn files_are_made_readable_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path().join("maps");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(d.join(map::FILE), b"x").unwrap();
+        std::fs::set_permissions(d.join(map::FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+        readable(&d, &map::SET);
+        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(d.join(map::FILE)).unwrap().permissions().mode() & 0o777, 0o644);
     }
 }
