@@ -218,16 +218,27 @@ pub fn store(c: &Connection, hash: &[u8; 32], found: Result<Found, String>) -> R
 /// least [`JOIN`] alike, else starts one; groups of [`MIN_FACES`] become people. Returns the
 /// people made.
 pub fn group_loose(c: &Connection) -> Result<usize, String> {
-    let loose: Vec<(i64, Vec<f32>)> = {
-        let mut st = c.prepare_cached("SELECT id, embedding FROM face WHERE person_id IS NULL AND manual = 0 ORDER BY score DESC, id").map_err(|e| e.to_string())?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?)))).map_err(|e| e.to_string())?;
+    // someone is in a picture once: a "person" of a single picture (a collage, a crowd of alike
+    // faces, made by older versions) goes back to loose faces, unless a user named them or
+    // placed a face there by hand
+    c.execute_batch(
+        "UPDATE face SET person_id = NULL WHERE person_id IN (
+             SELECT person_id FROM face WHERE person_id IS NOT NULL GROUP BY person_id
+             HAVING COUNT(DISTINCT hash) < 2 AND SUM(manual) = 0
+                AND person_id NOT IN (SELECT person_id FROM person_name WHERE name != ''));
+         DELETE FROM person WHERE id NOT IN (SELECT person_id FROM face WHERE person_id IS NOT NULL);",
+    )
+    .map_err(|e| e.to_string())?;
+    let loose: Vec<(i64, Vec<f32>, Vec<u8>)> = {
+        let mut st = c.prepare_cached("SELECT id, embedding, hash FROM face WHERE person_id IS NULL AND manual = 0 ORDER BY score DESC, id").map_err(|e| e.to_string())?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?), r.get(2)?))).map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
     };
     // first against the people as they are now (a person made meanwhile, a merge)
     let mut ms = means(c)?;
     let mut groups: Vec<(Vec<f32>, Vec<f32>, Vec<usize>)> = Vec::new();
     let mut joined: Vec<(i64, i64)> = Vec::new();
-    for (i, (id, e)) in loose.iter().enumerate() {
+    for (i, (id, e, _)) in loose.iter().enumerate() {
         if let Some(m) = best(&mut ms, e) {
             m.sum.iter_mut().zip(e).for_each(|(a, b)| *a += b);
             m.unit = normalized(&m.sum);
@@ -254,7 +265,9 @@ pub fn group_loose(c: &Connection) -> Result<usize, String> {
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let mut made = 0;
-    for (sum, _, members) in groups.iter().filter(|g| g.2.len() >= MIN_FACES) {
+    // in enough pictures, not just enough faces
+    let pictures = |m: &[usize]| m.iter().map(|i| loose[*i].2.as_slice()).collect::<std::collections::HashSet<_>>().len();
+    for (sum, _, members) in groups.iter().filter(|g| pictures(&g.2) >= MIN_FACES) {
         tx.execute("INSERT INTO person (centroid, faces, created) VALUES (?1, ?2, ?3)", params![to_blob(sum), members.len() as i64, now]).map_err(|e| e.to_string())?;
         let pid = tx.last_insert_rowid();
         for i in members {
@@ -624,6 +637,26 @@ mod tests {
         assert_eq!(c.query_row("SELECT COUNT(*) FROM person", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert!(search_cond("12", "'ann'").contains("person_id = 12"));
         assert!(search_cond("Ann's", "'ann'").contains("'%Ann''s%'"));
+    }
+
+    #[test]
+    fn a_person_takes_pictures_not_just_faces() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&dir.path().join("i.db")).unwrap();
+        // a collage: three alike faces in one picture make nobody
+        store(&c, &[1; 32], Ok(Found { w: 100, h: 100, faces: vec![face([1.0, 0.1, 0.0]), face([1.0, 0.0, 0.1]), face([0.9, 0.1, 0.1])] })).unwrap();
+        assert_eq!(group_loose(&c).unwrap(), 0);
+        // such a person made before goes back to loose faces
+        c.execute("INSERT INTO person (id, centroid, faces, created) VALUES (7, x'00', 3, 0)", []).unwrap();
+        c.execute("UPDATE face SET person_id = 7", []).unwrap();
+        group_loose(&c).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM person", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        // unless a user named them
+        c.execute("INSERT INTO person (id, centroid, faces, created) VALUES (8, x'00', 3, 0)", []).unwrap();
+        c.execute("UPDATE face SET person_id = 8", []).unwrap();
+        c.execute("INSERT INTO person_name (person_id, user, name) VALUES (8, 'alice', 'Poster')", []).unwrap();
+        group_loose(&c).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM face WHERE person_id = 8", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
     }
 
     #[test]
