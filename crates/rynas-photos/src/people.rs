@@ -374,9 +374,9 @@ pub fn merge(c: &Connection, user: &str, into: i64, from: &[i64]) -> Result<bool
     Ok(true)
 }
 
-/// `GET face/{id}/thumb`: the face cut from the preview (square, a margin around it), as JPEG;
-/// `None` when the user reads no photo with it.
-pub fn face_thumb(c: &Connection, cache: &Path, user: &str, id: i64) -> Result<Option<Vec<u8>>, String> {
+/// `GET face/{id}/thumb`, under the index lock: where the face is; `None` when the user reads
+/// no photo with it. The picture is cut by [`face_thumb`].
+pub fn face_box(c: &Connection, user: &str, id: i64) -> Result<Option<FaceBox>, String> {
     let row: Option<(Vec<u8>, f64, f64, f64, f64)> = c
         .query_row(
             "SELECT f.hash, f.x, f.y, f.w, f.h FROM face f
@@ -388,6 +388,22 @@ pub fn face_thumb(c: &Connection, cache: &Path, user: &str, id: i64) -> Result<O
         .map_err(|e| e.to_string())?;
     let Some((hash, x, y, w, h)) = row else { return Ok(None) };
     let hash: [u8; 32] = hash.as_slice().try_into().map_err(|_| "bad hash".to_string())?;
+    Ok(Some(FaceBox { hash, x, y, w, h }))
+}
+
+/// Where a face is: its picture and its box as fractions of it.
+#[derive(Clone, Copy)]
+pub struct FaceBox {
+    hash: [u8; 32],
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// A face's square picture, cut from its picture's preview (outside the index lock).
+pub fn face_thumb(cache: &Path, b: &FaceBox) -> Result<Vec<u8>, String> {
+    let FaceBox { hash, x, y, w, h } = *b;
     let (rgb, pw, ph) = preview(cache, &hash)?;
     let (pwf, phf) = (pw as f64, ph as f64);
     let side = (w * pwf).max(h * phf) * 1.6;
@@ -403,7 +419,7 @@ pub fn face_thumb(c: &Connection, cache: &Path, user: &str, id: i64) -> Result<O
     let small = faces::resize(&crop, s, s, THUMB, THUMB);
     let mut out = Vec::new();
     jpeg_encoder::Encoder::new(&mut out, 85).encode(&small, THUMB as u16, THUMB as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())?;
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// The condition of `person:` in a search: the photos with a face of the person, by id or by

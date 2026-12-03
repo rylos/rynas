@@ -92,7 +92,12 @@ fn run(args: Args) -> Result<(), String> {
         cache: Arc::new(args.cache_dir),
     };
     // one thread is plenty for the API
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        // few blocking threads: requests wait on the index lock anyway, and the unit's
+        // TasksMax must leave room for the decoders' own threads
+        .max_blocking_threads(8)
+        .enable_all()
+        .build().map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let listener = server::PeerChecked {
             listener: tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?,

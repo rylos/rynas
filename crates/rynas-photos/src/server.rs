@@ -392,13 +392,21 @@ async fn people_merge(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Js
     }
 }
 
-/// `GET face/{id}/thumb`
 async fn face_thumb(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     use axum::http::header;
     let user = user_of(&headers)?;
+    let face = with_db(&ctx, move |c| crate::people::face_box(c, &user, id)).await?;
+    let face = face.ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such face".into()))?;
+    // cut outside the index lock: a page asks for many faces at once
     let cache = ctx.cache.clone();
-    let jpeg = with_db(&ctx, move |c| crate::people::face_thumb(c, &cache, &user, id)).await?;
-    let jpeg = jpeg.ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such face".into()))?;
+    let jpeg = tokio::task::spawn_blocking(move || crate::people::face_thumb(&cache, &face))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map_err(|e| {
+            tracing::warn!("face {id}: {e}");
+            Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, "the face could not be cut".into())
+        })?;
     Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=604800")], jpeg).into_response())
 }
 
