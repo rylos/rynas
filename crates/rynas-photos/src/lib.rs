@@ -31,6 +31,7 @@ pub mod stacks;
 pub mod sync;
 pub mod thumb;
 pub mod timeline;
+pub mod trash;
 pub mod video;
 pub mod work;
 pub mod xmp;

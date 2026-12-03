@@ -381,10 +381,15 @@ pub fn ActionBar(
         });
     };
     let delete = move || {
-        let State::Confirm { ids, paths, .. } = state.get_untracked() else { return };
+        let State::Confirm { ids, paths, recycle } = state.get_untracked() else { return };
         let Some(months) = months.get_value() else { return };
         state.set(State::Busy);
         leptos::task::spawn_local(async move {
+            // into the recycle bin: the Trash remembers them first (a failed job leaves an
+            // entry whose files the Trash page does not find, and forgets)
+            if recycle {
+                let _ = api::post::<_, serde_json::Value>("/trash", &IdList { ids: ids.clone() }).await;
+            }
             let job = serde_json::json!({ "op": "delete", "sources": paths });
             match api::post_api::<_, serde_json::Value>("/api/v1/files/jobs/new", &job).await {
                 Ok(_) => {

@@ -433,6 +433,49 @@ async fn face_move(
         .ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such face or person".into()))
 }
 
+/// `GET trash`
+async fn trash_list(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::TrashList>, Fail> {
+    let user = user_of(&headers)?;
+    Ok(Json(with_db(&ctx, move |c| crate::trash::list(c, &user)).await?))
+}
+
+/// `POST trash`: the photos about to go to the recycle bin.
+async fn trash_put(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Json(req): Json<rynas_api_types::photos::IdList>) -> Result<Json<serde_json::Value>, Fail> {
+    let user = user_of(&headers)?;
+    too_many(&req.ids)?;
+    let n = with_db(&ctx, move |c| crate::trash::put(c, &user, &req.ids)).await?;
+    Ok(Json(serde_json::json!({ "recorded": n })))
+}
+
+/// `POST trash/restore`: the page moved their files back.
+async fn trash_restore(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Json(req): Json<rynas_api_types::photos::IdList>) -> Result<Json<serde_json::Value>, Fail> {
+    let user = user_of(&headers)?;
+    too_many(&req.ids)?;
+    let n = with_db(&ctx, move |c| crate::trash::restore(c, &user, &req.ids)).await?;
+    // rynasd reports the moved files' folders; the queue looks again for what came back
+    ctx.work.wake();
+    Ok(Json(serde_json::json!({ "restoring": n })))
+}
+
+/// `POST trash/forget`: entries whose files are gone for good.
+async fn trash_forget(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Json(req): Json<rynas_api_types::photos::IdList>) -> Result<Json<serde_json::Value>, Fail> {
+    let user = user_of(&headers)?;
+    too_many(&req.ids)?;
+    let n = with_db(&ctx, move |c| crate::trash::forget(c, &user, &req.ids)).await?;
+    Ok(Json(serde_json::json!({ "forgotten": n })))
+}
+
+/// `GET trash/{id}/thumb`: the thumbnail the cache kept.
+async fn trash_thumb(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    use axum::http::header;
+    let user = user_of(&headers)?;
+    let hash = with_db(&ctx, move |c| crate::trash::hash_of(c, &user, id)).await?;
+    let not_found = || Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no thumbnail".into());
+    let hash = hash.ok_or_else(not_found)?;
+    let jpeg = tokio::fs::read(crate::thumb::cache_path(&ctx.cache, crate::thumb::Which::Thumb, &hash)).await.map_err(|_| not_found())?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=604800")], jpeg).into_response())
+}
+
 /// `POST upload/check`
 async fn upload_check(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, Json(q): Json<rynas_api_types::photos::UploadCheck>) -> Result<Json<rynas_api_types::photos::UploadKnown>, Fail> {
     let user = user_of(&headers)?;
@@ -1260,6 +1303,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/face/{{id}}/thumb"), get(face_thumb))
         .route(&format!("{base}/face/{{id}}"), axum::routing::patch(face_move))
         .route(&format!("{base}/asset/{{id}}/faces"), get(asset_faces))
+        .route(&format!("{base}/trash"), get(trash_list).post(trash_put))
+        .route(&format!("{base}/trash/restore"), post(trash_restore))
+        .route(&format!("{base}/trash/forget"), post(trash_forget))
+        .route(&format!("{base}/trash/{{id}}/thumb"), get(trash_thumb))
         .route(&format!("{base}/upload/check"), post(upload_check))
         .route(&format!("{base}/memories"), get(memories))
         .route(&format!("{base}/albums"), get(albums).post(album_create))

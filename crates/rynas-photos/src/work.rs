@@ -707,6 +707,11 @@ impl Coordinator {
             let n = stacks::recompute(&mut self.c, id)?;
             tracing::debug!("library {id}: stacks, {n} assets changed");
         }
+        // photos put back from the Trash, indexed with their stacks: their albums, marks, edits
+        let back = crate::trash::reattach(&self.c)?;
+        if back > 0 {
+            tracing::info!("trash: {back} photos back");
+        }
         Ok(())
     }
 
@@ -714,7 +719,11 @@ impl Coordinator {
     /// files a job writes meanwhile are young and stay).
     fn sweep(&mut self) {
         let keep: Result<HashSet<[u8; 32]>, String> = (|| {
-            let mut st = self.c.prepare("SELECT DISTINCT hash_b3 FROM asset WHERE hash_b3 IS NOT NULL").map_err(|e| e.to_string())?;
+            // the Trash's pictures keep their thumbnails
+            let mut st = self
+                .c
+                .prepare("SELECT DISTINCT hash_b3 FROM asset WHERE hash_b3 IS NOT NULL UNION SELECT hash FROM trash WHERE hash IS NOT NULL")
+                .map_err(|e| e.to_string())?;
             let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(|e| e.to_string())?;
             let mut keep = HashSet::new();
             for h in rows {

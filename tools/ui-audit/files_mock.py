@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A tiny stand-in for the files API, for screenshots of the file manager before its backend exists.
 
-    files_mock.py <listen-port> <rynas-web-port> [empty|error|xfer|xferdone|xfererr|denied]
+    files_mock.py <listen-port> <rynas-web-port> [empty|error|xfer|xferdone|xfererr|denied|photos <folder>]
 
 Listens on 127.0.0.1:<listen-port>: `/api/v1/files/<route>` answers from fake data with SynoFile's
 JSON shapes (init, shares, list, stat, jobs, prefs, conns); everything else is forwarded to
@@ -11,8 +11,11 @@ mode `xfer`: one running tar.zst compression with bursty speed samples (a pause 
 the transfer dialog's speed chart (open it with `/files?xfer=last`); mode `denied`: a finished copy
 whose only item was refused (`permission_denied`), for the error list and summary; modes
 `xferdone` and `xfererr`: the compression ends 25 s after the mock starts, well or with an error
-(the transfer window's "Close at the end").
-Test only: no file is read or written.
+(the transfer window's "Close at the end"); mode `photos <folder>`: one shared folder `Foto`
+with a recycle bin, the Photos test library's folder, where `exists` and the jobs `delete`
+(into `#recycle/<folders>/<name>`, `Copy #n of <name>` when taken, or for good) and `move`
+(a name taken keeps both: `<stem> (2).<ext>`) really happen, for the Photos Trash.
+Test only: no file is read or written, except in mode `photos` inside the folder given.
 """
 import http.client
 import http.server
@@ -24,6 +27,8 @@ import urllib.parse
 
 LISTEN, UPSTREAM = int(sys.argv[1]), int(sys.argv[2])
 MODE = sys.argv[3] if len(sys.argv) > 3 else "full"
+FOTO = sys.argv[4] if MODE == "photos" else None
+JOB_ID = [5000]
 NOW = int(time.time())
 STARTED = time.time() - 75  # the compression has been running for 75 s when the mock starts
 MIB = 1 << 20
@@ -94,7 +99,8 @@ def denied_job():
     }
 
 
-SHARES = [] if MODE == "empty" else [
+SHARES = [{"name": "Foto", "volume": "volume1", "comment": "", "recycle": True, "hidden": False, "encrypted": False, "home": False,
+           "free": 1_600_000_000_000, "total": 3_900_000_000_000, "readable": True, "writable": True}] if MODE == "photos" else [] if MODE == "empty" else [
     {"name": "documents", "volume": "volume1", "comment": "Office documents", "recycle": True, "hidden": False, "encrypted": False, "home": False,
      "free": 1_600_000_000_000, "total": 3_900_000_000_000, "readable": True, "writable": True},
     {"name": "photos", "volume": "volume1", "comment": "", "recycle": True, "hidden": False, "encrypted": False, "home": False,
@@ -135,8 +141,61 @@ def shares_info():
             "backups": [{"name": "laptop"}]}
 
 
-def route(name, q):
+def real(vpath):
+    """The folder of `/Foto/...` (mode `photos`), refusing anything outside it."""
+    import os.path
+    parts = [p for p in vpath.split("/") if p]
+    if not parts or parts[0] != "Foto" or any(p in ("..", ".") for p in parts):
+        raise ValueError(vpath)
+    return os.path.join(FOTO, *parts[1:])
+
+
+def photos_job(body):
+    import os
+    j = json.loads(body or b"{}")
+    for src in j.get("sources", []):
+        path = real(src)
+        if j.get("op") == "delete" and j.get("permanent"):
+            os.remove(path)
+        elif j.get("op") == "delete":
+            rel = os.path.relpath(path, FOTO)
+            folder, name = os.path.split(os.path.join(FOTO, "#recycle", rel))
+            os.makedirs(folder, exist_ok=True)
+            target, n = os.path.join(folder, name), 1
+            while os.path.exists(target):
+                target, n = os.path.join(folder, f"Copy #{n} of {name}"), n + 1
+            os.rename(path, target)
+        elif j.get("op") == "move":
+            dest = real(j["dest"])
+            os.makedirs(dest, exist_ok=True)
+            name = os.path.basename(path)
+            target, n = os.path.join(dest, name), 2
+            stem, ext = os.path.splitext(name)
+            while os.path.exists(target):
+                target, n = os.path.join(dest, f"{stem} ({n}){ext}"), n + 1
+            os.rename(path, target)
+    JOB_ID[0] += 1
+    return {"id": JOB_ID[0]}
+
+
+def photos_exists(path, body):
+    import os
+    out = []
+    for n in json.loads(body or b"[]"):
+        try:
+            m = os.lstat(os.path.join(real(path), n))
+        except (OSError, ValueError):
+            continue
+        out.append({"name": n, "size": m.st_size, "mtime": int(m.st_mtime), "dir": os.path.isdir(os.path.join(real(path), n)), "ino": m.st_ino})
+    return {"taken": out}
+
+
+def route(name, q, body=None):
     path = q.get("path", [""])[0]
+    if MODE == "photos" and name == "jobs/new":
+        return photos_job(body)
+    if MODE == "photos" and name == "exists":
+        return photos_exists(path, body)
     if name == "init":
         return {"whoami": {"user": "tester", "version": "0.1.0", "setup": True, "daemon": True}, "prefs": {},
                 "shares": shares_info(), "conns": {"conns": [], "key": None}}
@@ -182,7 +241,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.answer(401, {"code": "unauthenticated", "message": "no session"})
             if MODE == "error":
                 return self.answer(503, {"code": "backend_unavailable", "message": "files worker down (mock)"})
-            out = route(u.path[len("/api/v1/files/"):], urllib.parse.parse_qs(u.query))
+            out = route(u.path[len("/api/v1/files/"):], urllib.parse.parse_qs(u.query), body)
             if out is None:
                 return self.answer(404, {"code": "not_found", "message": "not in the mock"})
             return self.answer(200, out)

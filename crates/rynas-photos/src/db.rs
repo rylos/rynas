@@ -350,6 +350,24 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;",
     // a face placed by hand (moved, "not this person"): the grouping leaves it where it is
     "ALTER TABLE face ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;",
+    // 18: the Trash (crate::trash): photos deleted from Photos into their shared folder's
+    // recycle bin, with what to give back when they return (albums, marks, edits)
+    "CREATE TABLE trash (
+        id INTEGER PRIMARY KEY,
+        library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+        rel_path TEXT NOT NULL,
+        hash BLOB,
+        kind TEXT NOT NULL,
+        taken INTEGER,
+        width INTEGER,
+        height INTEGER,
+        files TEXT NOT NULL,
+        keep TEXT NOT NULL,
+        by_user TEXT NOT NULL,
+        deleted INTEGER NOT NULL,
+        restoring INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX trash_library ON trash (library_id, deleted);",
 ];
 
 /// The schema version this build writes.

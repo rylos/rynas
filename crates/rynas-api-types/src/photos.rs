@@ -196,6 +196,42 @@ pub struct AssetFiles {
     pub writable: bool,
 }
 
+/// One file of a photo in the Trash: where the shared folder's recycle bin keeps it and where
+/// it came from, as the file manager names them (`/<share>/…`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashFile {
+    /// The bin's folder (`/<share>/#recycle/<folders>`).
+    pub bin_dir: String,
+    pub name: String,
+    pub size: u64,
+    /// Seconds; a move to the bin keeps it, so the right copy is found among `Copy #n of`.
+    pub mtime: i64,
+    /// The folder it is put back in.
+    pub dest_dir: String,
+}
+
+/// A photo (with the files of its stack) deleted from Photos: `GET trash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashEntry {
+    pub id: i64,
+    pub kind: String,
+    pub taken: Option<i64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// When it was deleted (seconds), and by whom.
+    pub deleted: i64,
+    pub by: String,
+    pub files: Vec<TrashFile>,
+    /// The user may put it back (its library is writable for them).
+    pub writable: bool,
+}
+
+/// `GET trash`: newest deletion first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrashList {
+    pub entries: Vec<TrashEntry>,
+}
+
 /// A list of asset ids.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]

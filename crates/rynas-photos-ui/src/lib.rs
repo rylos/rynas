@@ -18,6 +18,7 @@ pub mod places;
 pub mod search;
 pub mod select;
 pub mod share;
+pub mod trash;
 mod timeline;
 pub mod viewer;
 
@@ -247,6 +248,7 @@ fn Root() -> impl IntoView {
                     Section::Albums => view! { <albums::AlbumsView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
                     Section::Places => view! { <places::PlacesView nav=nav /> }.into_any(),
                     Section::People => view! { <people::PeopleView nav=nav /> }.into_any(),
+                    Section::Trash => view! { <trash::TrashView /> }.into_any(),
                     Section::Search => view! { <search::SearchView space=space square=square sel=sel months=months nav=nav /> }.into_any(),
                     _ => view! { <p class="ph-note">{t("soon")}</p> }.into_any(),
                 }}
