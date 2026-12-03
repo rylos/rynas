@@ -478,3 +478,6 @@ video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; objec
 .ph-dialog { max-height: calc(100vh - 32px); overflow-y: auto; overflow-x: hidden; box-sizing: border-box; }
 .ph-command { display: block; padding: 8px 10px; margin: 6px 0; overflow-wrap: anywhere; user-select: all; }
 .ph-import-done { margin: 10px 0 0; }
+/* a video being made playable for this browser */
+.ph-video-note { max-width: 40ch; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px; color: #f2f2f2; }
+.ph-video-pct { font-size: 1.6rem; font-variant-numeric: tabular-nums; }

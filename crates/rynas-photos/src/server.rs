@@ -1027,6 +1027,54 @@ async fn import_synology(
         .map_err(|e| Fail(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, e))
 }
 
+/// The video copy's state for `reader`, asked for when needed.
+async fn play_status_as(ctx: &Ctx, id: i64, reader: String) -> Result<Json<rynas_api_types::photos::PlayStatus>, Fail> {
+    let job = with_db(ctx, move |c| crate::video::job_of(c, &reader, id)).await?;
+    let Some(job) = job else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such video".into())) };
+    Ok(Json(crate::video::ask(ctx.cache.clone(), ctx.activity.clone(), job)))
+}
+
+/// The video copy for `reader`, once made.
+async fn play_as(ctx: &Ctx, headers: &axum::http::HeaderMap, id: i64, reader: String) -> Result<Response, Fail> {
+    let job = with_db(ctx, move |c| crate::video::job_of(c, &reader, id)).await?;
+    let Some(job) = job else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such video".into())) };
+    let p = crate::video::path(&ctx.cache, &job.hash);
+    let Ok(rel) = p.strip_prefix(ctx.cache.as_path()).map(|r| r.to_string_lossy().into_owned()) else {
+        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "not made yet".into()));
+    };
+    if !p.is_file() {
+        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "not made yet".into()));
+    }
+    let name = format!("{}.mp4", job.rel.rsplit('/').next().unwrap_or("video").rsplit_once('.').map_or("video", |(s, _)| s));
+    send_file(headers, ctx.cache.to_string_lossy().into_owned(), rel, Some("video/mp4".into()), None, name, false, Vec::new()).await
+}
+
+/// `GET asset/{id}/play/status`
+async fn play_status(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PlayStatus>, Fail> {
+    let user = user_of(&headers)?;
+    let reader = with_db(&ctx, move |c| Ok(crate::albums::reader_for(c, &user, id)?.unwrap_or(user))).await?;
+    play_status_as(&ctx, id, reader).await
+}
+
+/// `GET asset/{id}/play`
+async fn play(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let user = user_of(&headers)?;
+    let reader = with_db(&ctx, move |c| Ok(crate::albums::reader_for(c, &user, id)?.unwrap_or(user))).await?;
+    play_as(&ctx, &headers, id, reader).await
+}
+
+/// `GET public/{key}/asset/{id}/play/status`
+async fn public_play_status(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PlayStatus>, Fail> {
+    let l = link_asset(&ctx, key, id, &headers).await?;
+    play_status_as(&ctx, id, l.owner).await
+}
+
+/// `GET public/{key}/asset/{id}/play`: the copy has no metadata, so no location either.
+async fn public_play(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
+    let l = link_asset(&ctx, key, id, &headers).await?;
+    play_as(&ctx, &headers, id, l.owner).await
+}
+
 /// `GET albums/{id}/links`
 async fn album_links(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::ShareLinks>, Fail> {
     let user = user_of(&headers)?;
@@ -1091,6 +1139,10 @@ pub fn router(ctx: Ctx) -> Router {
         .route(&format!("{base}/public/{{key}}/asset/{{id}}/preview"), get(public_preview))
         .route(&format!("{base}/public/{{key}}/asset/{{id}}/original"), get(public_original))
         .route(&format!("{base}/public/{{key}}/asset/{{id}}/motion"), get(public_motion))
+        .route(&format!("{base}/public/{{key}}/asset/{{id}}/play"), get(public_play))
+        .route(&format!("{base}/public/{{key}}/asset/{{id}}/play/status"), get(public_play_status))
+        .route(&format!("{base}/asset/{{id}}/play"), get(play))
+        .route(&format!("{base}/asset/{{id}}/play/status"), get(play_status))
         .route(&format!("{base}/assets/mark"), post(mark))
         .route(&format!("{base}/assets/edit"), post(asset_edit))
         .route(&format!("{base}/assets/files"), post(asset_files))

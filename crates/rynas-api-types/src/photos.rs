@@ -357,6 +357,28 @@ pub struct ImportResult {
     pub people: u32,
 }
 
+/// Where the playable copy of a video is (M7): made, being made, waiting its turn, or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayState {
+    Ready,
+    Working,
+    #[default]
+    Waiting,
+    Failed,
+}
+
+/// `GET asset/{id}/play/status`: asks for the copy when there is none yet; `asset/{id}/play` is
+/// the copy once ready.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlayStatus {
+    pub state: PlayState,
+    /// 0 to 100 while being made.
+    pub percent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Shortest password of a public link.
 pub const SHARE_PASSWORD_MIN: usize = 6;
 /// Most public links of one album.

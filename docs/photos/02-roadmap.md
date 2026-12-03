@@ -63,3 +63,6 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   shown while their adder reads them) and public links (password, end, downloads, location off
   by default with GPS blanked in originals). Left for M4: per-library restrictions, upload
   through links, notifications on shares.
+- **M7 started, M8 started** 2026-12-03 (0.9.55): playable copies of videos the browser cannot
+  play (software H.264, cached); import of albums and favorites from Synology Photos. Left:
+  VAAPI, hover previews; people's names (with M5); Immich.

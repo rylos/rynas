@@ -115,6 +115,59 @@ fn spread(p: &[(i32, f64, f64)]) -> (f64, (f64, f64)) {
 /// How long the bar and the arrows stay without the pointer or a key moving.
 const IDLE_MS: u64 = 2500;
 
+/// A video: the original, and when this browser cannot play it a copy the NAS makes once
+/// (`asset/{id}/play`), with how far it has got meanwhile.
+#[component]
+fn VideoPlayer(id: i64, poster: Signal<String>) -> impl IntoView {
+    use rynas_api_types::photos::{PlayState, PlayStatus};
+    // None: the original; Some: the copy's state
+    let copy = RwSignal::new(None::<PlayStatus>);
+    let alive = StoredValue::new(true);
+    on_cleanup(move || alive.set_value(false));
+    let poll = move || {
+        leptos::task::spawn_local(async move {
+            loop {
+                if !alive.try_get_value().unwrap_or(false) {
+                    return;
+                }
+                let s = api::get::<PlayStatus>(&format!("/asset/{id}/play/status")).await;
+                let done = match s {
+                    Ok(s) => {
+                        let end = matches!(s.state, PlayState::Ready | PlayState::Failed);
+                        copy.try_set(Some(s));
+                        end
+                    }
+                    Err(_) => {
+                        copy.try_set(Some(PlayStatus { state: PlayState::Failed, percent: 0, error: None }));
+                        true
+                    }
+                };
+                if done {
+                    return;
+                }
+                api::sleep_ms(2000).await;
+            }
+        });
+    };
+    let failed_original = move |_| {
+        if copy.get_untracked().is_none() {
+            copy.set(Some(PlayStatus::default()));
+            poll();
+        }
+    };
+    move || match copy.get() {
+        None => view! { <video class="ph-media" src=api::original(id, false) controls autoplay playsinline poster=poster on:error=failed_original></video> }.into_any(),
+        Some(s) if s.state == PlayState::Ready => view! { <video class="ph-media" src=api::play(id) controls autoplay playsinline poster=poster></video> }.into_any(),
+        Some(s) if s.state == PlayState::Failed => view! { <p class="ph-video-note">{t("video.failed")}</p> }.into_any(),
+        Some(s) => view! {
+            <div class="ph-video-note" role="status">
+                <span>{t("video.preparing")}</span>
+                <span class="ph-video-pct">{format!("{}%", s.percent)}</span>
+            </div>
+        }.into_any(),
+    }
+}
+
 #[component]
 pub fn Viewer(
     /// The photo shown, `None` when closed.
@@ -496,7 +549,7 @@ pub fn Viewer(
                 >
                     {move || if video() {
                         let id = current.get().unwrap_or_default();
-                        view! { <video class="ph-media" src=api::original(id, false) controls autoplay playsinline poster=move || src().unwrap_or_default()></video> }.into_any()
+                        view! { <VideoPlayer id poster=Signal::derive(move || src().unwrap_or_default()) /> }.into_any()
                     } else {
                         view! {
                             <img

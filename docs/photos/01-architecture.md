@@ -521,3 +521,17 @@ API, so the Android app reuses its authenticated image loader.
   space's folders below the shared library), else by name and size when only one photo has
   them; albums of the same name are completed (the import runs again after more copies),
   favorites are marked. People's names wait for faces (M5). Immich comes later.
+
+## Videos a browser cannot play (M7, 0.9.55)
+
+- The viewer plays the original; when the browser fails (HEVC in Firefox, a codec it lacks) it
+  asks `asset/{id}/play/status` (`video.rs`), which queues a copy and answers its state
+  (waiting, working with a percentage from ffmpeg's `-progress`, ready, failed), polled every
+  2 s; once ready `asset/{id}/play` is the copy (ranges, seekable). Public links have both too.
+- The copy: ffmpeg in software, H.264 High CRF 23 `veryfast`, at most 1920 px wide, AAC 128k
+  stereo, `-map_metadata -1` (no location), `+faststart`; PQ/HLG tone mapped; one at a time in
+  a thread of the daemon (counted as activity, so it does not leave meanwhile), timeout twenty
+  times the length (2 min to 6 h). Kept in `<cache>/v/<h0h1>/<hash>-v<recipe>.mp4`, the cache of
+  copies under 4 GiB (oldest out). A failed copy stays failed until the daemon starts again.
+- Not yet: VAAPI (the unit's `PrivateDevices` hides `/dev/dri`; to measure on the DS920+ first),
+  short hover previews.

@@ -63,6 +63,13 @@ def main():
             t = time.mktime((y, m, d + i // 4, 9 + (i % 4) * 3, 15, 0, 0, 0, -1))
             os.utime(p, (t, t))
             n += 1
+    # a "video" no browser plays (and no decoder reads): the viewer's fallback to a copy
+    os.makedirs(os.path.join(root, "Video"), exist_ok=True)
+    clip = os.path.join(root, "Video", "clip.mp4")
+    with open(clip, "wb") as f:
+        f.write(b"\0\0\0\x18ftypmp42" + bytes(range(256)) * 16)
+    t = time.mktime((2025, 4, 2, 12, 0, 0, 0, 0, -1))
+    os.utime(clip, (t, t))
     open(os.path.join(root, ".fixture-done"), "w").close()
 
 

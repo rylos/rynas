@@ -196,6 +196,21 @@ pub fn motion(id: i64) -> String {
     format!("{}/asset/{id}/motion", base())
 }
 
+/// URL of a video's playable copy (made by the NAS for a browser that cannot play the original).
+pub fn play(id: i64) -> String {
+    format!("{}/asset/{id}/play", base())
+}
+
+/// Waits `ms` milliseconds.
+pub async fn sleep_ms(ms: i32) {
+    let p = js_sys::Promise::new(&mut |res, _| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&res, ms);
+        }
+    });
+    let _ = JsFuture::from(p).await;
+}
+
 /// URL of the original file; `download` asks for it as an attachment.
 pub fn original(id: i64, download: bool) -> String {
     if download { format!("{}/asset/{id}/original?download=1", base()) } else { format!("{}/asset/{id}/original", base()) }

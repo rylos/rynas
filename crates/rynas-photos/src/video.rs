@@ -1,0 +1,256 @@
+//! Playback of videos the browser cannot play (M7): HEVC in Firefox, a codec a
+//! phone records that a desktop browser lacks. The viewer tries the original first; when it
+//! fails it asks for a copy, made here once with ffmpeg in software (H.264 High, at most 1080p,
+//! AAC, no metadata: no location either), one at a time at low priority, and kept in the cache
+//! (`<cache>/v/`) while the cache of copies stays under [`MAX_BYTES`], oldest first out.
+//!
+//! The state of each copy is in memory: a daemon that leaves when idle forgets the copies being
+//! made (they start again on the next request), never the ones made.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rynas_api_types::photos::{PlayState, PlayStatus};
+
+use crate::child::{self, FFMPEG};
+
+/// Bumped when the copies are made differently (older ones are swept).
+pub const RECIPE: u32 = 1;
+/// Largest total of the copies kept.
+pub const MAX_BYTES: u64 = 4 << 30;
+
+/// A copy to make.
+#[derive(Clone)]
+pub struct Job {
+    pub hash: [u8; 32],
+    pub root: String,
+    pub rel: String,
+    pub duration_ms: Option<i64>,
+}
+
+struct Queue {
+    states: HashMap<[u8; 32], PlayStatus>,
+    waiting: VecDeque<Job>,
+    running: bool,
+}
+
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+fn with_queue<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(|| Queue { states: HashMap::new(), waiting: VecDeque::new(), running: false }))
+}
+
+/// Where the copy of a video of hash `h` is.
+pub fn path(cache: &Path, h: &[u8; 32]) -> PathBuf {
+    let hex = crate::thumb::hex(h);
+    cache.join("v").join(&hex[..2]).join(format!("{hex}-v{RECIPE}.mp4"))
+}
+
+/// The copy to make of video `id` that `reader` reads, `None` when it is not one (or not read
+/// yet: no hash, no root).
+pub fn job_of(c: &rusqlite::Connection, reader: &str, id: i64) -> Result<Option<Job>, String> {
+    use rusqlite::OptionalExtension;
+    c.query_row(
+        "SELECT l.root, a.rel_path, a.hash_b3, a.duration_ms FROM asset a
+         JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
+         JOIN library l ON l.id = a.library_id
+         WHERE a.id = ?1 AND a.kind = 'video' AND l.root IS NOT NULL AND a.hash_b3 IS NOT NULL",
+        rusqlite::params![id, reader],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Option<i64>>(3)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+    .map(|o| o.and_then(|(root, rel, h, duration_ms)| Some(Job { hash: <[u8; 32]>::try_from(h.as_slice()).ok()?, root, rel, duration_ms })))
+}
+
+/// The copy's state, `None` when nothing was asked for it yet.
+pub fn status(cache: &Path, h: &[u8; 32]) -> Option<PlayStatus> {
+    if path(cache, h).is_file() {
+        return Some(PlayStatus { state: PlayState::Ready, percent: 100, error: None });
+    }
+    with_queue(|q| q.states.get(h).cloned())
+}
+
+/// The copy's state, asking for it when it is neither made nor on its way.
+pub fn ask(cache: Arc<PathBuf>, activity: Arc<crate::server::Activity>, job: Job) -> PlayStatus {
+    // a failed copy stays failed while the daemon runs (asking again would loop)
+    if let Some(s) = status(&cache, &job.hash) {
+        return s;
+    }
+    let start = with_queue(|q| {
+        q.states.insert(job.hash, PlayStatus { state: PlayState::Waiting, percent: 0, error: None });
+        q.waiting.push_back(job.clone());
+        !std::mem::replace(&mut q.running, true)
+    });
+    if start {
+        // the index work counts as activity: the daemon does not leave meanwhile
+        activity.begin();
+        let a2 = activity.clone();
+        let spawned = std::thread::Builder::new().name("photos-video".into()).spawn(move || {
+            work(&cache);
+            a2.end();
+        });
+        if spawned.is_err() {
+            with_queue(|q| q.running = false);
+            activity.end();
+        }
+    }
+    status_now(&job.hash)
+}
+
+fn status_now(h: &[u8; 32]) -> PlayStatus {
+    with_queue(|q| q.states.get(h).cloned()).unwrap_or(PlayStatus { state: PlayState::Waiting, percent: 0, error: None })
+}
+
+fn set(h: &[u8; 32], s: PlayStatus) {
+    with_queue(|q| {
+        q.states.insert(*h, s);
+    });
+}
+
+fn work(cache: &Path) {
+    loop {
+        let Some(job) = with_queue(|q| {
+            let j = q.waiting.pop_front();
+            if j.is_none() {
+                q.running = false;
+            }
+            j
+        }) else {
+            return;
+        };
+        if path(cache, &job.hash).is_file() {
+            set(&job.hash, PlayStatus { state: PlayState::Ready, percent: 100, error: None });
+            continue;
+        }
+        let r = make(cache, &job);
+        match r {
+            Ok(()) => {
+                set(&job.hash, PlayStatus { state: PlayState::Ready, percent: 100, error: None });
+                sweep(cache, MAX_BYTES);
+            }
+            Err(e) => {
+                tracing::warn!("video copy of {}: {e}", job.rel);
+                set(&job.hash, PlayStatus { state: PlayState::Failed, percent: 0, error: Some(e) });
+            }
+        }
+    }
+}
+
+/// ffmpeg's arguments for a copy written to `out`.
+pub fn args(out: &Path, hdr: bool) -> Vec<OsString> {
+    let scale = "scale=w='min(1920,iw)':h=-2:force_original_aspect_ratio=decrease";
+    let vf = if hdr { format!("{},{scale}", child::TONEMAP) } else { scale.to_string() };
+    let mut a: Vec<OsString> = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-threads", "2", "-i", child::INPUT, "-map", "0:v:0", "-map", "0:a:0?",
+        "-vf", &vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "high", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+        "-ac", "2", "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-f", "mp4", "-y",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    a.push(out.as_os_str().to_owned());
+    a
+}
+
+fn make(cache: &Path, job: &Job) -> Result<(), String> {
+    if !child::installed(FFMPEG) {
+        return Err("ffmpeg is not installed".into());
+    }
+    let out = path(cache, &job.hash);
+    let dir = out.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".{}.part.mp4", std::process::id()));
+    let root = crate::fsafe::open_root(Path::new(&job.root)).map_err(|e| e.to_string())?;
+    let f = crate::fsafe::open_beneath(root.as_fd(), &job.rel).map_err(|e| e.to_string())?;
+    let hdr = child::installed(child::FFPROBE)
+        && child::run(child::FFPROBE, &child::ffprobe_args(), &f, child::VIDEO_TIMEOUT, 4096).is_ok_and(|r| r.ok && child::probe(&String::from_utf8_lossy(&r.stdout)).hdr);
+    let total_us = job.duration_ms.filter(|d| *d > 0).map(|d| d * 1000);
+    // slow boxes need time: twenty times the length, two minutes at least, six hours at most
+    let timeout = Duration::from_secs((total_us.unwrap_or(600_000_000) / 1_000_000 * 20).clamp(120, 6 * 3600) as u64);
+    let h = job.hash;
+    set(&h, PlayStatus { state: PlayState::Working, percent: 0, error: None });
+    let r = child::run_lines(FFMPEG, &args(&tmp, hdr), &f, timeout, |l| {
+        if let (Some(v), Some(total)) = (l.strip_prefix("out_time_us="), total_us)
+            && let Ok(done) = v.trim().parse::<i64>()
+        {
+            let p = (done.max(0) * 100 / total.max(1)).clamp(0, 99) as u8;
+            set(&h, PlayStatus { state: PlayState::Working, percent: p, error: None });
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    if !r.ok {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(r.why(FFMPEG));
+    }
+    std::fs::rename(&tmp, &out).map_err(|e| e.to_string())
+}
+
+/// Keeps the copies under `max` bytes, the least recently made first out; stale temporaries go.
+pub fn sweep(cache: &Path, max: u64) {
+    let root = cache.join("v");
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let Ok(dirs) = std::fs::read_dir(&root) else { return };
+    for d in dirs.flatten() {
+        let Ok(inner) = std::fs::read_dir(d.path()) else { continue };
+        for f in inner.flatten() {
+            let p = f.path();
+            let Ok(m) = f.metadata() else { continue };
+            let name = f.file_name().to_string_lossy().into_owned();
+            let current = name.ends_with(&format!("-v{RECIPE}.mp4")) && !name.starts_with('.');
+            let old_tmp = name.starts_with('.') && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > Duration::from_secs(6 * 3600));
+            if !current {
+                if old_tmp || (!name.starts_with('.') && name.ends_with(".mp4")) {
+                    let _ = std::fs::remove_file(&p);
+                }
+                continue;
+            }
+            files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), p));
+        }
+    }
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut total = 0u64;
+    for (_, len, p) in files {
+        total += len;
+        if total > max {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_and_sweep() {
+        let a: Vec<String> = args(Path::new("/c/v/x.mp4"), false).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert_eq!(a.last().map(String::as_str), Some("/c/v/x.mp4"));
+        assert!(a.windows(2).any(|w| w == ["-map_metadata", "-1"]), "no metadata, no location");
+        assert!(a.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        let hdr: Vec<String> = args(Path::new("/o"), true).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert!(hdr.iter().any(|x| x.starts_with("zscale")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let h = [7u8; 32];
+        let p = path(dir.path(), &h);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, vec![0u8; 100]).unwrap();
+        let older = dir.path().join("v").join("07").join(format!("{}-v{RECIPE}.mp4", "0".repeat(64)));
+        std::fs::write(&older, vec![0u8; 100]).unwrap();
+        let f = std::fs::File::options().write(true).open(&older).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let stale = dir.path().join("v").join("07").join("x-v0.mp4");
+        std::fs::write(&stale, b"x").unwrap();
+        sweep(dir.path(), 150);
+        assert!(p.is_file(), "the newest stays");
+        assert!(!older.exists(), "over the limit, the older goes");
+        assert!(!stale.exists(), "another recipe goes");
+        assert_eq!(status(dir.path(), &h).map(|s| s.state), Some(PlayState::Ready));
+    }
+}

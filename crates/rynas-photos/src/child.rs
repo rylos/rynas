@@ -153,6 +153,69 @@ pub fn run(prog: &str, args: &[OsString], input: &File, timeout: Duration, stdou
     Ok(Ran { ok, stdout: out, stderr, timed_out, overflow })
 }
 
+/// Like [`run`] for a long job: each line of stdout goes to `line` as it comes (ffmpeg's
+/// `-progress pipe:1`), nothing of it is kept; killed with its process group after `timeout`.
+pub fn run_lines(prog: &str, args: &[OsString], input: &File, timeout: Duration, mut line: impl FnMut(&str)) -> io::Result<Ran> {
+    use std::io::BufRead;
+    let mut cmd = Command::new(prog);
+    let fd = input.as_raw_fd();
+    // SAFETY: as in `run`: only dup2/fcntl between fork and exec
+    unsafe {
+        cmd.pre_exec(move || as_fd3(fd));
+    }
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd.spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    let kill = move || {
+        // SAFETY: a signal to the child's own process group
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    };
+    let stdout = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| io::Error::other("no stderr"))?;
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let watchdog = std::thread::Builder::new().name("photos-child-timer".into()).spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(timeout) {
+            kill();
+            return true;
+        }
+        false
+    })?;
+    let err_reader = std::thread::Builder::new().name("photos-child-err".into()).spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = STDERR_CAP.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })?;
+    for l in io::BufReader::new(stdout).lines() {
+        match l {
+            Ok(l) => line(&l),
+            Err(_) => break,
+        }
+    }
+    let status = child.wait();
+    let _ = done_tx.send(());
+    let timed_out = watchdog.join().unwrap_or(false);
+    let stderr = err_reader.join().unwrap_or_default();
+    let ok = status.map(|s| s.success()).unwrap_or(false) && !timed_out;
+    Ok(Ran { ok, stdout: Vec::new(), stderr, timed_out, overflow: false })
+}
+
 /// The seek time of a video poster: 1 s in, the start for clips under 2 s.
 pub fn poster_time(duration_ms: Option<i64>) -> f64 {
     match duration_ms {
