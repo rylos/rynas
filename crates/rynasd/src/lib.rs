@@ -66,6 +66,7 @@ pub mod snapshots;
 pub mod space;
 pub mod storage_ops;
 pub mod ssh;
+pub mod firewall;
 pub mod syncthing;
 pub mod system_power;
 pub mod sysevents;

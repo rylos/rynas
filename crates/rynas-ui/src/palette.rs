@@ -29,6 +29,7 @@ pub const DEEP: &[(&[&str], &str, &str)] = &[
     (&["nav.docker", "dk.tab.images"], "/docker?tab=3", icons::CONTAINER),
     (&["nav.network", "wa.title"], "/network/web-access", icons::SHIELD_CHECK),
     (&["nav.network", "ts.title"], "/network/remote-access", icons::LINK),
+    (&["nav.network", "fw.title"], "/network/firewall", icons::SHIELD_ALERT),
     (&["nav.system", "upd.title"], "/system/updates", icons::DOWNLOAD),
     (&["nav.system", "upd.title", "upd.kernel"], "/system/updates#kernel", icons::CPU),
     (&["nav.system", "repo.title"], "/system/repositories", icons::DATABASE),

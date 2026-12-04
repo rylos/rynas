@@ -132,6 +132,10 @@ pub fn routes() -> Router<AppState> {
         .route("/services/ssh/logins", get(forward))
         .route("/services/ssh/keys/{user}", get(forward).post(forward))
         .route("/services/ssh/keys/{user}/remove", post(forward))
+        // the firewall: the client's and the local address, for the lockout guard
+        .route("/network/firewall", get(forward_client).put(forward_client))
+        .route("/network/firewall/confirm", post(forward_client))
+        .route("/network/firewall/rollback", post(forward_client))
         // user homes: setting, home moves (plan, task, confirm, undo)
         .route("/services/homes", get(forward).put(forward))
         .route("/services/homes/move/plan", post(forward))

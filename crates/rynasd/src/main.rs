@@ -1581,6 +1581,23 @@ fn main() -> std::io::Result<()> {
             state.apps = Some(apps);
             state.docker = Some(docker);
         }
+        // the firewall (after Docker: the containers' published ports): nft on the machine,
+        // or (--dry-system) a stand-in that keeps the "loaded" table in a file of the state
+        // directory
+        {
+            let runner: Arc<dyn rynas_services::firewall::FwRunner> = if args.dry_system {
+                Arc::new(rynas_services::firewall::fake::FakeRunner::new(args.state_dir.join("firewall-dry")))
+            } else {
+                Arc::new(rynas_services::firewall::HostRunner)
+            };
+            let svc = Arc::new(rynasd::firewall::FwSvc {
+                fw: Arc::new(rynas_services::firewall::Firewall::new(&args.state_dir, runner)),
+                docker: state.docker.clone(),
+                admins: ops.admins.clone(),
+            });
+            rynasd::firewall::spawn(svc.clone());
+            state.firewall = Some(svc);
+        }
         // the scheduler tasks of rynas's own jobs (updates check, Docker, app catalog, PC
         // backups, deduplication windows): created on the first start after the upgrade from
         // the features' settings, and kept in line with the applied settings afterwards (a

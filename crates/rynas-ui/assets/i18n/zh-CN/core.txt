@@ -7083,3 +7083,76 @@ nav.photos	照片
 photos.loading	正在打开照片…
 photos.missing	照片插件未安装或未运行。
 photos.back	rynas
+fw.title	防火墙
+fw.subtitle	谁可以访问此 NAS 及其容器
+fw.open_text	防火墙：每项服务可以从哪里访问（局域网、VPN、互联网）。
+fw.state	状态
+fw.on	已开启
+fw.off	已关闭
+fw.not_loaded	已开启，规则未加载
+fw.still_loaded	已关闭，规则仍在加载中
+fw.enabled	开启防火墙
+fw.enabled_help	阻止下方任何一行都不允许的连接。NAS 自己发起的连接及其回复始终放行。
+fw.client	此浏览器：{address}（{place}），端口 {port}。
+fw.first	尚未保存：下方各行是建议，包含当前正在监听的所有服务和容器，可从局域网和 VPN 访问（Web 访问代理和 Tailscale 可从任何地方访问）。
+fw.rows	服务和端口
+fw.rows_help	勾选每一行可以从哪里访问。局域网指私有地址（以及 NAS 自己的家庭网络）；VPN 指 Tailscale、WireGuard 等；互联网指其他所有来源，即使经由家用路由器到达。
+fw.cards	网卡
+fw.cards_help	每块网卡被视为什么。“自动”适用于家用路由器后面只有一块网卡的 NAS；直接连接运营商的网卡选择“互联网”，信任其所有地址的网卡选择“局域网”。
+fw.lockout	使用这些规则后，此浏览器将无法再访问 NAS：请在它所用端口的那一行允许它的来源或地址。
+fw.trial_note	保存后新规则进入试用：请在 90 秒内确认，否则会自动恢复。
+fw.saved	防火墙已关闭。
+fw.kept	防火墙规则已保留。
+fw.undone	防火墙规则已恢复。
+fw.trial_title	测试新的防火墙规则
+fw.trial_text	如果此页面仍有响应，说明规则对你有效：请保留。否则倒计时结束后会自动恢复。
+fw.trial_other	{user} 正在测试新的防火墙规则；如果不确认，会自动恢复。
+fw.keep	保留规则
+fw.zone_lan	局域网
+fw.zone_vpn	VPN
+fw.zone_internet	互联网
+fw.ping	Ping
+fw.ping_help	回应 ping（ICMP echo）
+fw.other	其他所有
+fw.other_help	任何一行都未列出的端口，包括以后出现的服务和容器
+fw.port_named	端口 {port}
+fw.container	容器
+fw.not_listening	未在监听
+fw.addresses	地址
+fw.addresses_label	无论位于何处，也允许来自这些地址或网络（用逗号分隔）
+fw.remove_row	删除此行
+fw.v.address	请填写地址或网络，例如 203.0.113.7 或 198.51.100.0/24。
+fw.v.ports	请填写端口，例如 8080、8000-8010 或 udp 27015。
+fw.v.name	请为此行起一个不超过 64 个字符的名称。
+fw.add	添加端口
+fw.new_name	名称
+fw.new_ports	端口
+fw.new_ports_help	用逗号分隔；未写 udp 时为 TCP。
+fw.add_row	添加此行
+fw.card_auto	自动
+fw.card_auto_vpn	自动：按名称视为 VPN。
+fw.card_auto_home	自动：私有地址视为局域网，其他视为互联网。
+fw.card_down	未连接
+fw.no_cards	未找到网卡。
+fw.p.nft_missing	防火墙需要 nftables，但尚未安装：`apt install nftables`。
+fw.p.other_firewall	{name} 也在运行：两者都会过滤，阻止的一方生效。
+fw.p.not_loaded	防火墙已开启，但其规则未加载（被手动或其他程序删除）。保存即可重新加载。
+fw.p.ports_changed	现在在其他端口上监听：{rows}。保存即可更新这些行。
+fw.svc.smb	文件共享（SMB）
+fw.svc.nfs	文件共享（NFS）
+fw.svc.ssh	SSH
+fw.svc.rynas	rynas 网页界面
+fw.svc.web_access	Web 访问（HTTPS 代理）
+fw.svc.ups	UPS 服务器
+fw.svc.rsync	rsync
+fw.svc.mdns	发现（mDNS）
+fw.svc.wsd	Windows 发现（WSD）
+fw.svc.tailscale	Tailscale
+fw.svc.syncthing	Syncthing
+fw.svc.ftp	FTP
+fw.svc.dlna	媒体服务器（DLNA）
+fw.svc.printing	打印
+fw.svc.ntp	时间服务器（NTP）
+err.firewall_lockout	使用这些防火墙规则后，此浏览器将无法再访问 NAS。
+fw.local_networks	其他局域网
+fw.local_networks_help	私有地址和 NAS 自身网卡所在的网络（包括运营商分配的前缀，变化时会自动跟随）已视为局域网。这里只需添加家用路由器后面的其他家庭网络，用逗号分隔。

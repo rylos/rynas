@@ -265,6 +265,7 @@ fn Shell() -> impl IntoView {
                     <Route path=path!("/network") view=pages::network::Network />
                     <Route path=path!("/network/web-access") view=pages::web_access::WebAccess />
                     <Route path=path!("/network/remote-access") view=pages::network::remote::RemoteAccess />
+                    <Route path=path!("/network/firewall") view=pages::network::firewall::Firewall />
                     <Route path=path!("/wake") view=pages::wake::WakePage />
                     <Route path=path!("/hardware") view=pages::hardware::Hardware />
                     <Route path=path!("/system") view=pages::system::System />

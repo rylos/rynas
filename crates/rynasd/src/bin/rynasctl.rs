@@ -137,11 +137,26 @@ enum Command {
         #[command(subcommand)]
         action: SshCmd,
     },
+    /// Firewall.
+    Firewall {
+        /// rynasd's state directory (the change under test in `firewall/trial.json`).
+        #[arg(long, default_value = "/var/lib/rynas")]
+        state_dir: PathBuf,
+        #[command(subcommand)]
+        action: FirewallCmd,
+    },
     /// QNAP module: the Super I/O worker and the first-boot LED test (see docs/plugins/qnap.md).
     Qnap {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum FirewallCmd {
+    /// Put back the firewall settings an unconfirmed change replaced
+    /// (rynas-firewall-rollback.timer); works without rynasd.
+    Rollback,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1163,6 +1178,26 @@ fn main() -> ExitCode {
                 }
                 Ok(false) => {
                     println!("rynas: no SSH change to undo");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("rynasctl: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Firewall {
+            state_dir,
+            action: FirewallCmd::Rollback,
+        } => {
+            let fw = rynas_services::firewall::Firewall::new(&state_dir, std::sync::Arc::new(rynas_services::firewall::HostRunner));
+            match fw.rollback("timeout") {
+                Ok(true) => {
+                    println!("rynas: the unconfirmed firewall change was undone");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    println!("rynas: no firewall change to undo");
                     ExitCode::SUCCESS
                 }
                 Err(e) => {

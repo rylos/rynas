@@ -11,6 +11,7 @@
 
 pub mod bond;
 pub mod edit;
+pub mod firewall;
 pub mod remote;
 pub mod tools;
 pub mod trial;
@@ -101,6 +102,14 @@ pub fn Network() -> impl IntoView {
                     <p class="muted small">{tr("ts.open_text")}</p>
                 </div>
                 <a class="btn ghost" href="/network/remote-access">{tr("open")}<Icon icon=icons::CHEVRON_RIGHT size=16 /></a>
+            </section>
+            <section class="card widget w-12 link-card">
+                <span class="w-icon"><Icon icon=icons::SHIELD_ALERT size=18 /></span>
+                <div class="link-card-text">
+                    <h2 class="w-title">{tr("fw.title")}</h2>
+                    <p class="muted small">{tr("fw.open_text")}</p>
+                </div>
+                <a class="btn ghost" href="/network/firewall">{tr("open")}<Icon icon=icons::CHEVRON_RIGHT size=16 /></a>
             </section>
             <section class="card widget w-12">
                 {tabs("net", &["net.tab_ifaces", "net.tab_revisions", "net.tab_rescue", "net.tab_tools"], tab, "net.title")}

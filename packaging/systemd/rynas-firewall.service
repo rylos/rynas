@@ -1,0 +1,24 @@
+# rynas firewall (D-FIREWALL, docs/phase2/firewall.md): loads the confirmed rules, the table
+# `inet rynas`, before the network comes up. rynasd writes the file only when a change is
+# confirmed and removes it when the firewall is turned off; a change under test never reaches
+# it, so a restart during a trial comes back with the confirmed rules.
+# Without the file it does not even start (see the condition).
+[Unit]
+Description=rynas firewall rules
+Documentation=https://github.com/rylos/rynas
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+RequiresMountsFor=/var/lib/rynas
+ConditionPathExists=/var/lib/rynas/firewall/rules.nft
+ConditionPathExists=/usr/sbin/nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /var/lib/rynas/firewall/rules.nft
+
+[Install]
+WantedBy=sysinit.target

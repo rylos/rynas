@@ -15,6 +15,7 @@ pub mod clock;
 pub mod dedup;
 pub mod devices;
 pub mod docker;
+pub mod firewall;
 pub mod network;
 pub mod notify;
 pub mod pcagent;
@@ -488,6 +489,8 @@ pub mod error_codes {
     /// SSH: the change would leave no administrator able to log in (password login off
     /// without a key, nobody allowed) (409); the message says why.
     pub const SSH_LOCKOUT: &str = "ssh_lockout";
+    /// Firewall: the change would block the browser that sends it from the page (409).
+    pub const FIREWALL_LOCKOUT: &str = "firewall_lockout";
     /// Processes: the system or rynas cannot do without this process or service (PID 1,
     /// kernel threads, rynasd, rynas-web, sshd, journald…): no signal, priority or restart (403).
     pub const PROCESS_PROTECTED: &str = "process_protected";
@@ -626,6 +629,7 @@ pub mod error_codes {
         CRYPT_BUSY,
         CRYPT_NOT_INSTALLED,
         SSH_LOCKOUT,
+        FIREWALL_LOCKOUT,
         PROCESS_PROTECTED,
         PAIRING_INVALID,
         PAIRING_REJECTED,

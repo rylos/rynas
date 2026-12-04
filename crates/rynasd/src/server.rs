@@ -97,6 +97,8 @@ pub struct DaemonState {
     pub wol: crate::wol::WolState,
     /// The SSH service ([`crate::ssh`]).
     pub ssh: crate::ssh::SshHandle,
+    /// The firewall ([`crate::firewall`]).
+    pub firewall: crate::firewall::FwHandle,
     /// Backups to another NAS, a disk or the cloud; `None` answers 503 on its endpoints.
     pub restic: crate::restic_backup::RsState,
     /// Deduplication of shared folders ([`crate::dedup`]); `None` answers 503.
@@ -158,6 +160,7 @@ impl DaemonState {
             pc_agent: None,
             wol: None,
             ssh: None,
+            firewall: None,
             restic: None,
             dedup: None,
             processes: None,
@@ -263,6 +266,7 @@ pub fn router(state: DaemonState) -> Router {
         .merge(crate::pc_agent::router(state.pc_agent))
         .merge(crate::wol::router(state.wol))
         .merge(crate::ssh::router(state.ssh))
+        .merge(crate::firewall::router(state.firewall))
         .merge(crate::restic_backup::router(state.restic))
         .merge(crate::dedup::router(state.dedup))
         .merge(crate::processes::router(state.processes))

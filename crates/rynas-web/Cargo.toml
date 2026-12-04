@@ -76,8 +76,8 @@ depends = "$auto, adduser, libpam-runtime"
 # (unattended-upgrades), removable drives (cryptsetup-bin for encrypted sticks, ntfs-3g as
 # the NTFS fallback driver, exfatprogs and dosfstools for checks), backups (restic: the
 # safety net that opens and repairs the same repositories; openssh-client: SFTP destinations
-# and their keys)
-recommends = "rsync, samba, nfs-kernel-server, acl, avahi-daemon, wsdd2, btrbk, btrfs-progs, mdadm, lvm2, cryptsetup-bin, systemd-cryptsetup, smartmontools, hdparm, gdisk, iputils-arping, iputils-ping, 7zip, zstd, ffmpeg, unattended-upgrades, ntfs-3g, exfatprogs, dosfstools, restic, openssh-client"
+# and their keys), the firewall (nftables)
+recommends = "rsync, samba, nfs-kernel-server, acl, avahi-daemon, wsdd2, btrbk, btrfs-progs, mdadm, lvm2, cryptsetup-bin, systemd-cryptsetup, smartmontools, hdparm, gdisk, iputils-arping, iputils-ping, 7zip, zstd, ffmpeg, unattended-upgrades, ntfs-3g, exfatprogs, dosfstools, restic, openssh-client, nftables"
 # mtr-tiny: traceroute diagnostics as JSON; rclone: backup destinations such as Google Drive
 # or OneDrive; restic-rest-server: receiving backups of another NAS
 suggests = "fail2ban, mtr-tiny, unrar, rclone, restic-rest-server"
@@ -135,4 +135,6 @@ systemd-units = [
     { unit-scripts = "../../packaging/systemd", unit-name = "rynas-crypt-unlock", enable = true, start = false },
     # photos (D-PHOTOS): the chosen users' Photos folders mounted for photo apps, before Docker
     { unit-scripts = "../../packaging/systemd", unit-name = "rynas-photos-mounts", enable = true, start = false },
+    # firewall (D-FIREWALL): the confirmed rules loaded at boot, before the network
+    { unit-scripts = "../../packaging/systemd", unit-name = "rynas-firewall", enable = true, start = false },
 ]

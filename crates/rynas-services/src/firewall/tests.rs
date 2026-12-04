@@ -1,0 +1,329 @@
+use std::sync::Arc;
+
+use rynas_api_types::firewall::*;
+
+use super::fake::{FakeRunner, SS};
+use super::*;
+
+const NFS_PORTS: [FwPorts; 4] = [
+    FwPorts { proto: FwProto::Tcp, from: 2049, to: 2049 },
+    FwPorts { proto: FwProto::Tcp, from: 32768, to: 32768 },
+    FwPorts { proto: FwProto::Udp, from: 111, to: 111 },
+    FwPorts { proto: FwProto::Tcp, from: 111, to: 111 },
+];
+
+fn ids(s: &[FwService]) -> Vec<&str> {
+    s.iter().map(|x| x.id.as_str()).collect()
+}
+
+#[test]
+fn what_listens_is_grouped_by_service() {
+    let s = inventory(SS, (32768, 60999), &NFS_PORTS);
+    assert_eq!(
+        ids(&s),
+        ["mdns", "nfs", "port:udp/1900", "proc:jellyfin", "rynas", "smb", "ssh", "tailscale", "web_access", "wsd"]
+    );
+    let get = |id: &str| s.iter().find(|x| x.id == id).unwrap();
+    // Avahi's random reply port is not a service
+    assert_eq!(get("mdns").ports, [FwPorts::one(FwProto::Udp, 5353)]);
+    // the lockd port without a program goes with NFS, rpcbind's socket activation too
+    assert!(get("nfs").ports.contains(&FwPorts::one(FwProto::Tcp, 32768)));
+    assert_eq!(get("nfs").programs, ["rpcbind"]);
+    // loopback only (rynas-web's 8080, upsd) is not reachable: left out
+    assert_eq!(get("rynas").ports, [FwPorts::one(FwProto::Tcp, 8443)]);
+    assert!(!ids(&s).contains(&"ups"));
+    assert_eq!(get("web_access").ports.len(), 3);
+}
+
+fn settings(enabled: bool) -> FwSettings {
+    let mut s = suggestion(&inventory(SS, (32768, 60999), &NFS_PORTS), &[FwContainer {
+        name: "jellyfin".into(),
+        running: true,
+        ports: vec![FwPorts::one(FwProto::Tcp, 8096)],
+    }]);
+    s.enabled = enabled;
+    s
+}
+
+#[test]
+fn the_suggestion_keeps_the_nas_reachable_at_home() {
+    let s = settings(true);
+    let lan: IpAddr = "192.168.1.30".parse().unwrap();
+    let far: IpAddr = "198.51.100.4".parse().unwrap();
+    assert!(allows(&s, FwZone::Lan, &lan, FwProto::Tcp, 445));
+    assert!(allows(&s, FwZone::Lan, &lan, FwProto::Tcp, 8443));
+    assert!(!allows(&s, FwZone::Internet, &far, FwProto::Tcp, 8443));
+    assert!(allows(&s, FwZone::Internet, &far, FwProto::Tcp, 443));
+    assert!(allows(&s, FwZone::Internet, &far, FwProto::Udp, 41641));
+    assert!(s.rules.iter().any(|r| r.id == "ctr:jellyfin"));
+}
+
+#[test]
+fn settings_are_checked_and_normalized() {
+    let mut s = settings(true);
+    s.rules.push(FwRule {
+        id: "custom:1".into(),
+        kind: FwRuleKind::Custom,
+        label: "  Game server ".into(),
+        ports: vec![FwPorts { proto: FwProto::Udp, from: 27015, to: 27030 }, FwPorts::one(FwProto::Udp, 27015)],
+        allow: FwAllow { zones: vec![FwZone::Vpn, FwZone::Lan, FwZone::Vpn], addresses: vec!["198.51.100.77/24".into(), "2001:db8::1".into()] },
+    });
+    s.interfaces = vec![FwIface { name: "eth1".into(), zone: FwIfaceZone::Internet }, FwIface { name: "eth0".into(), zone: FwIfaceZone::Auto }];
+    validate(&mut s).unwrap();
+    let c = s.rules.last().unwrap();
+    assert_eq!(c.label, "Game server");
+    assert_eq!(c.allow.zones, [FwZone::Lan, FwZone::Vpn]);
+    assert_eq!(c.allow.addresses, ["198.51.100.0/24", "2001:db8::1"]);
+    assert_eq!(s.interfaces.len(), 1, "auto cards are not stored");
+
+    let bad = |f: &dyn Fn(&mut FwSettings)| {
+        let mut s = settings(true);
+        f(&mut s);
+        validate(&mut s).is_err()
+    };
+    assert!(bad(&|s| s.rules.retain(|r| r.kind != FwRuleKind::Other)));
+    assert!(bad(&|s| s.rules[0].ports.clear()));
+    assert!(bad(&|s| s.rules[0].ports[0].from = 0));
+    assert!(bad(&|s| s.rules[0].allow.addresses.push("300.1.1.1".into())));
+    assert!(bad(&|s| s.rules[0].allow.addresses.push("10.0.0.0/33".into())));
+    assert!(bad(&|s| s.interfaces.push(FwIface { name: "eth0; drop".into(), zone: FwIfaceZone::Lan })));
+    assert!(bad(&|s| {
+        let r = s.rules[0].clone();
+        s.rules.push(r)
+    }));
+    assert!(bad(&|s| s.rules[0].id = "ctr:x".into()));
+}
+
+#[test]
+fn the_table_follows_the_rows() {
+    let mut s = settings(true);
+    // SSH only over the VPN and from one address; ping nowhere; a card that is the internet
+    let ssh = s.rules.iter_mut().find(|r| r.id == "svc:ssh").unwrap();
+    ssh.allow = FwAllow { zones: vec![FwZone::Vpn], addresses: vec!["203.0.113.9".into()] };
+    s.rules.iter_mut().find(|r| r.id == "ping").unwrap().allow.zones.clear();
+    s.interfaces.push(FwIface { name: "eth1".into(), zone: FwIfaceZone::Internet });
+    validate(&mut s).unwrap();
+    let t = render(&s, &render::Local::default());
+    assert!(t.starts_with("# rynas firewall"));
+    assert!(t.contains("table inet rynas\ndelete table inet rynas\ntable inet rynas {\n"));
+    assert!(t.contains("type filter hook input priority filter - 5; policy accept;"));
+    assert!(t.contains("\t\tip saddr { 203.0.113.9 } tcp dport { 22 } accept\n"));
+    assert!(t.contains("\t\tiifname \"eth1\" goto in_internet\n"));
+    // the card chosen first, then VPN names, then private addresses
+    let (a, b, c) = (t.find("\"eth1\" goto in_").unwrap(), t.find("\"tailscale*\" goto in_vpn").unwrap(), t.find("goto in_lan").unwrap());
+    assert!(a < b && b < c);
+    let lan = &t[t.find("chain in_lan {").unwrap()..];
+    let lan = &lan[..lan.find("\t}\n").unwrap()];
+    assert!(lan.contains("tcp dport { 22 } drop"), "{lan}");
+    assert!(lan.contains("tcp dport { 139, 445 } accept"), "{lan}");
+    assert!(lan.contains("icmp type echo-request drop"), "{lan}");
+    assert!(lan.trim_end().ends_with("accept"), "everything else from home");
+    let net = &t[t.find("chain in_internet {").unwrap()..];
+    let net = &net[..net.find("\t}\n").unwrap()];
+    assert!(net.contains("tcp dport { 80, 443 } accept") && net.trim_end().ends_with("counter drop"), "{net}");
+    assert!(!net.contains("dport { 22 }"), "the closing drop covers SSH: {net}");
+    // containers: their published port, after Docker's address translation
+    assert!(t.contains("ct status dnat oifname \"docker0\" jump containers"));
+    assert!(t.contains("meta l4proto tcp ct original proto-dst { 8096 } accept"));
+    // ranges that overlap are joined
+    let mut s = settings(true);
+    s.rules[0].ports = vec![FwPorts { proto: FwProto::Tcp, from: 8000, to: 8010 }, FwPorts::one(FwProto::Tcp, 8005), FwPorts::one(FwProto::Tcp, 8011)];
+    validate(&mut s).unwrap();
+    assert!(render(&s, &render::Local::default()).contains("tcp dport { 8000-8011 }"));
+}
+
+#[test]
+fn everything_else_by_address_leaves_the_rows_alone() {
+    let mut s = settings(true);
+    s.rules.iter_mut().find(|r| r.id == "other").unwrap().allow.addresses = vec!["198.51.100.0/24".into()];
+    validate(&mut s).unwrap();
+    let t = render(&s, &render::Local::default());
+    assert!(t.contains("ip saddr { 198.51.100.0/24 } jump other_by_address"));
+    let oba = &t[t.find("chain other_by_address {").unwrap()..];
+    let oba = &oba[..oba.find("\t}\n").unwrap()];
+    assert!(oba.contains("tcp dport { 22 } return") && oba.trim_end().ends_with("accept"), "{oba}");
+}
+
+fn engine() -> (tempfile::TempDir, Arc<FakeRunner>, Firewall) {
+    let d = tempfile::tempdir().unwrap();
+    let run = Arc::new(FakeRunner::new(d.path().join("fake")));
+    let fw = Firewall::new(d.path(), run.clone());
+    (d, run, fw)
+}
+
+fn home() -> Client {
+    Client { ip: "192.168.1.30".parse().unwrap(), local: Some("192.168.1.20:8443".parse().unwrap()) }
+}
+
+#[test]
+fn a_change_is_kept_only_when_confirmed() {
+    let (_d, run, fw) = engine();
+    let st = fw.state(Some(&home()), vec![], &NFS_PORTS);
+    assert!(!st.configured && !st.active && !st.settings.enabled);
+    assert_eq!(st.client.as_ref().map(|c| (c.zone, c.port)), Some((FwZone::Lan, 8443)));
+
+    let mut s = st.settings.clone();
+    s.enabled = true;
+    let trial = fw.apply(s.clone(), None, "marco", Some(&home())).unwrap().expect("a trial");
+    assert_eq!(trial.timeout_s, FW_TIMEOUT_DEFAULT_S);
+    assert!(run.loaded().is_some(), "loaded at once");
+    assert!(!fw.boot_rules().exists(), "not for the boot before the confirmation");
+    assert!(run.log.lock().unwrap().iter().any(|c| c.starts_with("systemd-run --unit=rynas-firewall-rollback")));
+    let st = fw.state(None, vec![], &NFS_PORTS);
+    assert!(st.configured && st.active && st.trial.is_some());
+    // a second change waits for the first
+    assert!(matches!(fw.apply(s.clone(), None, "marco", None), Err(FwError::Conflict(_))));
+    assert!(matches!(fw.confirm("nope"), Err(FwError::Invalid(..))));
+    fw.confirm(&trial.token).unwrap();
+    assert!(fw.boot_rules().exists() && fw.saved().is_some_and(|x| x.enabled));
+    assert!(fw.state(None, vec![], &NFS_PORTS).trial.is_none());
+
+    // an unconfirmed change goes back to the confirmed one
+    let mut t = s.clone();
+    t.rules.iter_mut().find(|r| r.id == "ping").unwrap().allow.zones.clear();
+    fw.apply(t, None, "marco", Some(&home())).unwrap().expect("a trial");
+    assert!(run.loaded().unwrap().contains("icmp type echo-request drop"));
+    assert!(fw.rollback("manual").unwrap());
+    assert!(!run.loaded().unwrap().contains("icmp type echo-request drop"));
+    assert!(!fw.rollback("manual").unwrap());
+
+    // off: at once, for good
+    let mut off = s;
+    off.enabled = false;
+    assert!(fw.apply(off, None, "marco", None).unwrap().is_none());
+    assert!(run.loaded().is_none() && !fw.boot_rules().exists());
+}
+
+#[test]
+fn the_first_trial_undone_leaves_the_firewall_off() {
+    let (_d, run, fw) = engine();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    fw.apply(s, Some(30), "marco", None).unwrap().expect("a trial");
+    // the deadline passed (no boot data in the trial: the wall clock decides)
+    let mut t: Trial = fw.read_trial().unwrap();
+    t.boot_id.clear();
+    t.deadline_ms = 1;
+    fw.write_trial(Some(&t)).unwrap();
+    assert!(fw.expire(rynas_tasks::now_ms()).unwrap());
+    assert!(run.loaded().is_none() && fw.saved().is_none());
+}
+
+#[test]
+fn the_browser_that_saves_is_never_shut_out() {
+    let (_d, _run, fw) = engine();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    // the interface from the internet: refused
+    let far = Client { ip: "198.51.100.4".parse().unwrap(), local: Some("192.168.1.20:8443".parse().unwrap()) };
+    assert!(matches!(fw.apply(s.clone(), None, "marco", Some(&far)), Err(FwError::Lockout(_))));
+    // through the web access proxy (443 from everywhere): fine
+    let proxied = Client { ip: "198.51.100.4".parse().unwrap(), local: Some("127.0.0.1:8080".parse().unwrap()) };
+    assert!(fw.apply(s.clone(), None, "marco", Some(&proxied)).unwrap().is_some());
+    fw.rollback("test").unwrap();
+    // a home card marked internet: the local browser would be cut off
+    s.interfaces.push(FwIface { name: "eth0".into(), zone: FwIfaceZone::Internet });
+    assert!(matches!(fw.apply(s, None, "marco", Some(&home())), Err(FwError::Lockout(_))));
+}
+
+#[test]
+fn without_nft_it_only_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    let fw = Firewall::new(d.path(), Arc::new(FakeRunner::new(d.path()).without_nft()));
+    let st = fw.state(None, vec![], &NFS_PORTS);
+    assert!(st.problems.iter().any(|p| p.code == FwProblemCode::NftMissing));
+    let mut s = st.settings;
+    s.enabled = true;
+    assert!(matches!(fw.apply(s, None, "marco", None), Err(FwError::NoNft)));
+}
+
+#[test]
+fn a_failed_load_changes_nothing() {
+    let (_d, run, fw) = engine();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    *run.refuse.lock().unwrap() = true;
+    assert!(matches!(fw.apply(s, None, "marco", None), Err(FwError::Failed(_))));
+    assert!(fw.read_trial().is_none() && fw.saved().is_none());
+}
+
+#[test]
+fn rows_notice_new_ports() {
+    let s = settings(true);
+    let mut services = inventory(SS, (32768, 60999), &NFS_PORTS);
+    services.iter_mut().find(|x| x.id == "ssh").unwrap().ports = vec![FwPorts::one(FwProto::Tcp, 2222)];
+    assert_eq!(ports_changed(&s, &services, &[]), ["svc:ssh"]);
+}
+
+#[test]
+fn the_providers_prefix_is_home_too() {
+    let card = |name: &str, zone: FwIfaceZone, addrs: &[&str]| FwIfaceInfo {
+        name: name.into(),
+        zone,
+        auto_vpn: vpn_name(name),
+        addresses: addrs.iter().map(|a| a.to_string()).collect(),
+        up: true,
+    };
+    let cards = vec![
+        card("eth0", FwIfaceZone::Auto, &["192.168.1.20/24", "2a02:1:2:3::20/64", "2a02:1:2:3:aa::9/128", "fe80::2/64"]),
+        card("eth1", FwIfaceZone::Internet, &["2a03:9::1/64"]),
+        card("tailscale0", FwIfaceZone::Auto, &["100.101.102.103/32", "fd7a:115c:a1e0::1/128"]),
+    ];
+    let s = FwSettings { enabled: true, interfaces: vec![FwIface { name: "eth1".into(), zone: FwIfaceZone::Internet }], rules: vec![], local_networks: vec![] };
+    let l = render::local_nets(&s, &cards);
+    assert_eq!(l.v6, ["2a02:1:2:3::/64"]);
+    assert!(l.v4.is_empty());
+    let set = render::set_update(&l);
+    assert!(set.contains("add element inet rynas local6 { fc00::/7, fe80::/10, 2a02:1:2:3::/64 }"), "{set}");
+    // a laptop at home on the provider's prefix is local network, one elsewhere is not
+    let nas: IpAddr = "2a02:1:2:3::20".parse().unwrap();
+    assert_eq!(zone_of(&"2a02:1:2:3::77".parse().unwrap(), Some(&nas), &cards, &[]), FwZone::Lan);
+    assert_eq!(zone_of(&"2a01:5::1".parse().unwrap(), Some(&nas), &cards, &[]), FwZone::Internet);
+    assert_eq!(zone_of(&"100.64.1.1".parse().unwrap(), Some(&"100.101.102.103".parse().unwrap()), &cards, &[]), FwZone::Vpn);
+    // another subnet of the home behind its router, named by hand
+    let other_subnet: IpAddr = "2a02:1:2:9::5".parse().unwrap();
+    assert_eq!(zone_of(&other_subnet, Some(&nas), &cards, &["2a02:1:2::/48".into()]), FwZone::Lan);
+    let s = FwSettings { local_networks: vec!["2a02:1:2::/48".into(), "203.0.113.0/24".into()], ..s };
+    let l = render::local_nets(&s, &cards);
+    assert_eq!(l.v4, ["203.0.113.0/24"]);
+    assert!(l.v6.contains(&"2a02:1:2::/48".to_string()));
+}
+
+#[test]
+fn new_addresses_reach_the_loaded_sets() {
+    let (_d, run, fw) = engine();
+    assert!(!fw.refresh_local().unwrap(), "off: nothing");
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    let t = fw.apply(s, None, "marco", Some(&home())).unwrap().unwrap();
+    fw.confirm(&t.token).unwrap();
+    assert!(run.loaded().unwrap().contains("set local6 {"));
+    // the stand-in's cards have not changed since the load
+    assert!(!fw.refresh_local().unwrap());
+    std::fs::remove_file(fw.state.join("local.json")).unwrap();
+    assert!(fw.refresh_local().unwrap());
+}
+
+/// `RYNAS_FW_DUMP=<file> cargo test -p rynas-services dump_a_table -- --ignored`: a table with
+/// every kind of row, for `nft -c -f <file>` on a real system.
+#[test]
+#[ignore]
+fn dump_a_table() {
+    let mut s = settings(true);
+    s.rules.iter_mut().find(|r| r.id == "svc:ssh").unwrap().allow =
+        FwAllow { zones: vec![FwZone::Vpn], addresses: vec!["203.0.113.9".into(), "2001:db8::/32".into()] };
+    s.rules.iter_mut().find(|r| r.id == "ping").unwrap().allow = FwAllow { zones: vec![FwZone::Lan], addresses: vec!["2001:db8::7".into()] };
+    s.rules.iter_mut().find(|r| r.id == "other").unwrap().allow.addresses = vec!["198.51.100.0/24".into(), "2001:db8:1::/48".into()];
+    s.rules.iter_mut().find(|r| r.id == "ctr:jellyfin").unwrap().allow.addresses = vec!["192.0.2.1".into()];
+    s.rules.push(FwRule {
+        id: "custom:1".into(),
+        kind: FwRuleKind::Custom,
+        label: "Games".into(),
+        ports: vec![FwPorts { proto: FwProto::Udp, from: 27015, to: 27030 }],
+        allow: FwAllow { zones: vec![FwZone::Internet], addresses: vec![] },
+    });
+    s.interfaces.push(FwIface { name: "eth1".into(), zone: FwIfaceZone::Internet });
+    s.interfaces.push(FwIface { name: "lan2".into(), zone: FwIfaceZone::Lan });
+    validate(&mut s).unwrap();
+    std::fs::write(std::env::var("RYNAS_FW_DUMP").unwrap(), render(&s, &render::Local::default())).unwrap();
+}

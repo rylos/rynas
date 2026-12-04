@@ -7151,3 +7151,76 @@ nav.photos	Foto
 photos.loading	Apertura di Foto…
 photos.missing	Il plugin Foto non è installato o non è in funzione.
 photos.back	rynas
+fw.title	Firewall
+fw.subtitle	Chi può raggiungere questo NAS e i suoi container
+fw.open_text	Firewall: da dove si può raggiungere ogni servizio (rete locale, VPN, internet).
+fw.state	Stato
+fw.on	Attivo
+fw.off	Spento
+fw.not_loaded	Attivo, regole non caricate
+fw.still_loaded	Spento, regole ancora caricate
+fw.enabled	Firewall attivo
+fw.enabled_help	Blocca le connessioni che nessuna riga qui sotto consente. Le connessioni aperte dal NAS stesso, e le loro risposte, passano sempre.
+fw.client	Questo browser: {address} ({place}), porta {port}.
+fw.first	Mai salvato: le righe qui sotto sono una proposta con tutti i servizi e i container in ascolto adesso, raggiungibili dalla rete locale e dalle VPN (il proxy dell'accesso web e Tailscale da ovunque).
+fw.rows	Servizi e porte
+fw.rows_help	Spunta da dove si può raggiungere ogni riga. Rete locale vuol dire indirizzi privati (e le reti di casa del NAS); VPN vuol dire Tailscale, WireGuard e simili; internet è tutto il resto, anche quando arriva dal router di casa.
+fw.cards	Schede di rete
+fw.cards_help	Cosa conta ogni scheda. Automatico va bene per un NAS con una scheda dietro il router di casa; scegli Internet per una scheda collegata direttamente al provider, Rete locale per una scheda di cui ti fidi per ogni indirizzo.
+fw.lockout	Con queste regole questo browser non raggiungerebbe più il NAS: consenti la sua provenienza o il suo indirizzo sulla riga della porta che usa.
+fw.trial_note	Dopo il salvataggio le nuove regole sono in prova: confermale entro 90 secondi, altrimenti tornano indietro da sole.
+fw.saved	Firewall spento.
+fw.kept	Regole del firewall confermate.
+fw.undone	Regole del firewall rimesse come prima.
+fw.trial_title	Prova le nuove regole del firewall
+fw.trial_text	Se questa pagina risponde ancora, le regole vanno bene per te: confermale. Altrimenti tornano indietro da sole alla fine del conto alla rovescia.
+fw.trial_other	{user} sta provando nuove regole del firewall; tornano indietro da sole se non vengono confermate.
+fw.keep	Conferma le regole
+fw.zone_lan	Rete locale
+fw.zone_vpn	VPN
+fw.zone_internet	Internet
+fw.ping	Ping
+fw.ping_help	Risposte al ping (ICMP echo)
+fw.other	Tutto il resto
+fw.other_help	Ogni porta che nessuna riga nomina, anche di servizi e container che arriveranno dopo
+fw.port_named	Porta {port}
+fw.container	container
+fw.not_listening	non in ascolto
+fw.addresses	Indirizzi
+fw.addresses_label	Consentita anche da questi indirizzi o reti, ovunque si trovino (separati da virgole)
+fw.remove_row	Togli la riga
+fw.v.address	Scrivi indirizzi o reti come 203.0.113.7 o 198.51.100.0/24.
+fw.v.ports	Scrivi porte come 8080, 8000-8010 o udp 27015.
+fw.v.name	Dai alla riga un nome di al massimo 64 caratteri.
+fw.add	Aggiungi porte
+fw.new_name	Nome
+fw.new_ports	Porte
+fw.new_ports_help	Separate da virgole; TCP se non scrivi udp.
+fw.add_row	Aggiungi la riga
+fw.card_auto	Automatico
+fw.card_auto_vpn	Automatico: VPN, dal nome.
+fw.card_auto_home	Automatico: rete locale per gli indirizzi privati, internet per gli altri.
+fw.card_down	non collegata
+fw.no_cards	Nessuna scheda di rete trovata.
+fw.p.nft_missing	Il firewall ha bisogno di nftables, che non è installato: `apt install nftables`.
+fw.p.other_firewall	È attivo anche {name}: filtrano tutti e due, e vince quello che blocca.
+fw.p.not_loaded	Il firewall è attivo ma le sue regole non sono caricate (tolte a mano o da un altro programma). Salva per caricarle di nuovo.
+fw.p.ports_changed	Adesso in ascolto su altre porte: {rows}. Salva per aggiornare le righe.
+fw.svc.smb	Condivisione file (SMB)
+fw.svc.nfs	Condivisione file (NFS)
+fw.svc.ssh	SSH
+fw.svc.rynas	Interfaccia web di rynas
+fw.svc.web_access	Accesso web (proxy HTTPS)
+fw.svc.ups	Server UPS
+fw.svc.rsync	rsync
+fw.svc.mdns	Rilevamento (mDNS)
+fw.svc.wsd	Rilevamento Windows (WSD)
+fw.svc.tailscale	Tailscale
+fw.svc.syncthing	Syncthing
+fw.svc.ftp	FTP
+fw.svc.dlna	Server multimediale (DLNA)
+fw.svc.printing	Stampa
+fw.svc.ntp	Server dell'ora (NTP)
+err.firewall_lockout	Con queste regole del firewall questo browser non raggiungerebbe più il NAS.
+fw.local_networks	Altre reti locali
+fw.local_networks_help	Gli indirizzi privati e le reti delle schede del NAS (anche il prefisso del provider, seguito quando cambia) sono già rete locale. Aggiungi qui solo le altre reti di casa dietro il suo router, separate da virgole.
