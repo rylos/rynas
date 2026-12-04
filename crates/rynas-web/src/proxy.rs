@@ -362,6 +362,9 @@ pub fn routes() -> Router<AppState> {
         .route("/docker/stacks", get(forward).post(forward))
         .route("/docker/stacks/validate", post(forward))
         .route("/docker/convert-run", post(forward))
+        .route("/docker/images/search", get(forward))
+        .route("/docker/images/tags", get(forward))
+        .route("/docker/images/compose", post(forward))
         // adoption (§5.7): preview GET, adopt POST; import and its preview
         .route("/docker/stacks/import", post(forward))
         .route("/docker/stacks/import/preview", post(forward))

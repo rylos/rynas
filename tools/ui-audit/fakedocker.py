@@ -1,7 +1,7 @@
 """Fake Docker Engine API on a Unix socket, for the UI audits (rynasd --docker-socket).
 
 Serves the read endpoints bollard calls (/_ping, /version, /info, /containers/json,
-/containers/{id}/json, /containers/{id}/logs, /images/json, /images/{name}/json, DELETE /images/{id},
+/containers/{id}/json, /containers/{id}/logs, /images/json, /images/search, /images/{name}/json, DELETE /images/{id},
 /distribution/{name}/json, /volumes, /networks, /system/df, /events) with a few stacks:
 
 - `media` (managed by rynas: working dir /volume1/docker/stacks/media), two services;
@@ -267,6 +267,13 @@ async def handle(r, w):
                 await send(w, 200, [container_json(c) for c in C])
             elif path == "/images/json":
                 await send(w, 200, images_json())
+            elif path == "/images/search":
+                # Docker Hub's search, answered offline: two hits for any term
+                term = q.get("term", "")
+                await send(w, 200, [
+                    {"name": term, "description": f"Official build of {term}", "star_count": 21000, "is_official": True},
+                    {"name": f"linuxserver/{term}", "description": f"A {term} container by LinuxServer.io", "star_count": 900, "is_official": False},
+                ])
             elif path == "/volumes":
                 await send(w, 200, volumes_json())
             elif path == "/networks":

@@ -13,7 +13,7 @@ use leptos::task::spawn_local;
 use rynas_api_types::docker::{
     AutoOutcome, CreateStackRequest, DockerSettingsState, HoldReason, RemoveStackRequest, RollbackRequest, StackAutoUpdate, StackCreated, StackDetail, StackFiles, StackManager, StackSnapshot,
     StackState, StackSummary, StackUpdate, StackValidation, UpdatePolicy, UpdateStackRequest, UpdateVerdict, ValidateStackRequest, valid_stack_name,
-    ConvertRunRequest, ConvertRunResult, StackRisk, StackRiskKind,
+    ConvertRunRequest, ConvertRunResult, ImageComposeRequest, ImageSearchHit, StackRisk, StackRiskKind,
 };
 
 use super::{Busy, act, action_url, container_pill, done_toast, empty, image_ref, manager_key, page, remote, row_btn, update_chip, updatable};
@@ -736,6 +736,152 @@ fn run_import(ok: Callback<ConvertRunResult>, close: Callback<()>) -> AnyView {
     ui::dialog(ui::DlgKind::Wide, Signal::stored(t("dk.run.open").to_string()), close, body, Some(foot))
 }
 
+/// "Find an image": Docker Hub's search (or an image name of any registry typed in full), a
+/// tag of the chosen image, and a compose file made from its configuration (`ok` gets it).
+fn image_pick(ok: Callback<ConvertRunResult>, close: Callback<()>) -> AnyView {
+    let q = RwSignal::new(String::new());
+    let hits = RwSignal::new(None::<Vec<ImageSearchHit>>);
+    let chosen = RwSignal::new(None::<String>);
+    let tags = RwSignal::new(None::<Vec<String>>);
+    let tag = RwSignal::new(String::new());
+    let err = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let choose = move |name: String| {
+        chosen.set(Some(name.clone()));
+        tags.set(None);
+        tag.set(String::new());
+        err.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            let r = api::get::<Vec<String>>(&format!("/api/v1/docker/images/tags?image={}", api::encode(&name))).await;
+            let _ = busy.try_set(false);
+            match r {
+                Ok(list) => {
+                    let _ = tag.try_set(list.first().cloned().unwrap_or_else(|| "latest".into()));
+                    let _ = tags.try_set(Some(list));
+                }
+                Err(e) => {
+                    // no list (a private registry, a limit): the tag is typed
+                    let _ = tag.try_set("latest".into());
+                    let _ = tags.try_set(Some(Vec::new()));
+                    let _ = err.try_set(Some(e.text()));
+                }
+            }
+        });
+    };
+    let search = move || {
+        let term = q.get_untracked().trim().to_string();
+        if term.is_empty() {
+            return;
+        }
+        // a full name with a registry host (`ghcr.io/org/app`) is not searched: it is chosen
+        if term.split('/').next().is_some_and(|h| term.contains('/') && (h.contains('.') || h.contains(':'))) {
+            choose(term);
+            return;
+        }
+        busy.set(true);
+        err.set(None);
+        chosen.set(None);
+        spawn_local(async move {
+            let r = api::get::<Vec<ImageSearchHit>>(&format!("/api/v1/docker/images/search?q={}", api::encode(&term))).await;
+            let _ = busy.try_set(false);
+            match r {
+                Ok(h) => {
+                    let _ = hits.try_set(Some(h));
+                }
+                Err(e) => {
+                    let _ = err.try_set(Some(e.text()));
+                }
+            }
+        });
+    };
+    let use_it = move |_| {
+        let Some(name) = chosen.get_untracked() else { return };
+        let image = format!("{name}:{}", tag.get_untracked().trim());
+        busy.set(true);
+        err.set(None);
+        spawn_local(async move {
+            let body = ImageComposeRequest { image };
+            let r = api::post::<_, ConvertRunResult>("/api/v1/docker/images/compose", Some(&body)).await;
+            let _ = busy.try_set(false);
+            match r {
+                Ok(c) => {
+                    ok.run(c);
+                    close.run(());
+                }
+                Err(e) => {
+                    let _ = err.try_set(Some(e.text()));
+                }
+            }
+        });
+    };
+    let results = move || {
+        hits.get().map(|h| {
+            if h.is_empty() {
+                return ui::note(Tone::Info, icons::SEARCH, ui::text(t("dk.img.none").to_string()));
+            }
+            view! {
+                <div class="pick-list" role="radiogroup" aria-label=move || t("dk.img.query")>
+                    {h.into_iter().map(|x| {
+                        let (name, name2) = (x.name.clone(), x.name.clone());
+                        let stars = tf("dk.img.stars", &[("n", &x.stars.to_string())]);
+                        view! {
+                            <label class="pick">
+                                <input type="radio" name="dk-img-hit" prop:checked=move || chosen.with(|c| c.as_deref() == Some(name2.as_str())) on:change=move |_| choose(name.clone()) />
+                                <span class="pick-main">
+                                    <span class="strong mono">{x.name.clone()}</span>
+                                    <span class="muted">{x.description.clone()}</span>
+                                </span>
+                                {x.official.then(|| ui::chip(Tone::Ok, ui::text(t("dk.img.official").to_string())))}
+                                <span class="muted small">{stars}</span>
+                            </label>
+                        }
+                    }).collect_view()}
+                </div>
+            }
+            .into_any()
+        })
+    };
+    let picker = move || {
+        chosen.get().map(|name| {
+            let list = tags.get();
+            view! {
+                {(!hits.with(|h| h.as_ref().is_some_and(|h| h.iter().any(|x| x.name == name)))).then(|| view! { <p class="dialog-text"><span class="mono">{name.clone()}</span></p> })}
+                {match list {
+                    None => spinner(busy).into_any(),
+                    Some(l) if l.is_empty() => text_field("dk.img.tag", tag.into(), Callback::new(move |v: String| tag.set(v.trim().to_string())), Signal::stored(None), In { mono: true, maxlength: 128, ..In::default() }),
+                    Some(l) => view! {
+                        <label class="field">
+                            <span class="field-label">{tr("dk.img.tag")}</span>
+                            <select class="input mono" on:change=move |ev| tag.set(event_target_value(&ev))>
+                                {l.into_iter().map(|v| { let (v1, v2) = (v.clone(), v.clone()); view! { <option value=v1 selected=move || tag.with(|x| *x == v2)>{v}</option> } }).collect_view()}
+                            </select>
+                        </label>
+                    }.into_any(),
+                }}
+                <p class="field-help">{tr("dk.img.tag_help")}</p>
+            }
+        })
+    };
+    let body = view! {
+        <p class="dialog-text">{tr("dk.img.text")}</p>
+        <form class="img-search" on:submit=move |ev: leptos::ev::SubmitEvent| { ev.prevent_default(); search(); }>
+            {text_field("dk.img.query", q.into(), Callback::new(move |v| q.set(v)), Signal::stored(None), In { maxlength: 100, ..In::default() })}
+            <button type="submit" class="btn" disabled=move || busy.get() || q.with(|v| v.trim().is_empty())><Icon icon=icons::SEARCH size=16 />{tr("dk.img.search")}</button>
+        </form>
+        {results}
+        {picker}
+        {form_error(err)}
+    }
+    .into_any();
+    let foot = view! {
+        <button type="button" class="btn ghost" disabled=move || busy.get() on:click=move |_| close.run(())>{tr("cancel")}</button>
+        <button type="button" class="btn primary" disabled=move || busy.get() || chosen.with(Option::is_none) || tag.with(|t| t.trim().is_empty()) on:click=use_it>{spinner(busy)}{tr("dk.img.use")}</button>
+    }
+    .into_any();
+    ui::dialog(ui::DlgKind::Wide, Signal::stored(t("dk.img.open").to_string()), close, body, Some(foot))
+}
+
 /// Create (`None`) or edit (`Some(name)`) a rynas stack.
 fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Callback<()>) -> AnyView {
     let creating = name.is_none();
@@ -799,13 +945,16 @@ fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Ca
         });
     };
     let importing = RwSignal::new(false);
+    let picking = RwSignal::new(false);
     let ignored = RwSignal::new(Vec::<String>::new());
+    let config_error = RwSignal::new(None::<String>);
     let imported = Callback::new(move |c: ConvertRunResult| {
         compose.set(c.compose);
         if n.with_untracked(|v| v.is_empty()) {
             n.set(c.name);
         }
         ignored.set(c.ignored);
+        config_error.set(c.config_error);
         validation.set(None);
     });
     // the risky settings of the files being saved, waiting for a confirmation
@@ -906,10 +1055,12 @@ fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Ca
                 {move || other_files.with(|o| (!o.is_empty()).then(|| ui::note(Tone::Info, icons::FILE, ui::text(tf("dk.ad.ed_others", &[("files", &o.join(", "))])))))}
                 {creating.then(|| view! {
                     <div class="btn-row">
+                        <button type="button" class="btn ghost" on:click=move |_| picking.set(true)><Icon icon=icons::SEARCH size=16 />{tr("dk.img.open")}</button>
                         <button type="button" class="btn ghost" on:click=move |_| importing.set(true)><Icon icon=icons::IMPORT size=16 />{tr("dk.run.open")}</button>
                     </div>
                 })}
                 {move || ignored.with(|i| (!i.is_empty()).then(|| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(tf("dk.run.ignored", &[("options", &i.join(", "))])))))}
+                {move || config_error.get().map(|e| ui::note(Tone::Info, icons::INFO, view! { {t("dk.img.no_config")}{ui::tech_detail(e)} }.into_any()))}
                 {code_field("dk.ed.compose", compose.into(), Callback::new(move |v| { compose.set(v); validation.set(None); }), compose_err.into(), 16, (!read_only.get_untracked()).then_some(".yaml,.yml,text/yaml,application/yaml"))}
                 {code_field("dk.ed.env", env.into(), Callback::new(move |v| { env.set(v); validation.set(None); }), Signal::stored(None), 5, (!read_only.get_untracked()).then_some(".env,text/plain"))}
                 <p class="field-help">{tr("dk.ed.env_help")}</p>
@@ -934,5 +1085,6 @@ fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Ca
         None => t("dk.s.create").to_string(),
     };
     let import_dialog = move || importing.get().then(|| run_import(imported, Callback::new(move |_| importing.set(false))));
-    ui::drawer(Signal::stored(title), close, view! { {body}{import_dialog}{risk_dialog} }.into_any(), foot)
+    let pick_dialog = move || picking.get().then(|| image_pick(imported, Callback::new(move |_| picking.set(false))));
+    ui::drawer(Signal::stored(title), close, view! { {body}{import_dialog}{pick_dialog}{risk_dialog} }.into_any(), foot)
 }

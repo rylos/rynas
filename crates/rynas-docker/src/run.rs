@@ -356,6 +356,57 @@ pub fn convert(cmd: &str) -> Result<Converted, String> {
     Ok(Converted { compose, name: service, ignored })
 }
 
+/// A compose file for one image chosen from a registry: its declared ports published on the
+/// same numbers, its volumes as folders of the stack (`./config`); its environment defaults
+/// stay in the image (internal values mostly, the app's documentation tells which to set).
+/// `cfg` is `None` when the configuration could not be read.
+pub fn from_image(image: &str, cfg: Option<&crate::registry::ImageConfig>) -> Converted {
+    let service = stack_name(image_name(image));
+    let mut body: Vec<(String, Node)> = vec![
+        ("image".into(), Node::Str(image.to_string())),
+        ("restart".into(), Node::Str("unless-stopped".into())),
+    ];
+    if let Some(c) = cfg {
+        let ports: Vec<Node> = c
+            .ports
+            .iter()
+            .filter_map(|p| {
+                let (n, proto) = p.split_once('/').unwrap_or((p.as_str(), "tcp"));
+                n.parse::<u16>().ok().map(|n| {
+                    Node::Str(if proto == "tcp" { format!("{n}:{n}") } else { format!("{n}:{n}/{proto}") })
+                })
+            })
+            .collect();
+        if !ports.is_empty() {
+            body.push(("ports".into(), Node::List(ports)));
+        }
+        let mut used: Vec<String> = Vec::new();
+        let vols: Vec<Node> = c
+            .volumes
+            .iter()
+            .filter(|v| v.starts_with('/'))
+            .map(|v| {
+                let base = stack_name(v.trim_end_matches('/').rsplit('/').next().unwrap_or("data"));
+                let mut name = base.clone();
+                let mut i = 2;
+                while used.contains(&name) {
+                    name = format!("{base}-{i}");
+                    i += 1;
+                }
+                used.push(name.clone());
+                Node::Str(format!("./{name}:{v}"))
+            })
+            .collect();
+        if !vols.is_empty() {
+            body.push(("volumes".into(), Node::List(vols)));
+        }
+    }
+    let top = vec![("services".to_string(), Node::Map(vec![(service.clone(), Node::Map(body))]))];
+    let mut compose = String::new();
+    emit_map(&top, 0, &mut compose);
+    Converted { compose, name: service, ignored: Vec::new() }
+}
+
 /// `--mount type=bind,source=/a,target=/b,readonly` in the long volume syntax.
 fn mount(spec: &str) -> Option<Node> {
     let mut out: Vec<(String, Node)> = Vec::new();
@@ -502,5 +553,21 @@ mod tests {
         assert!(convert("docker run -p").is_err());
         assert_eq!(convert("busybox").unwrap().name, "busybox");
         assert_eq!(convert("run ghcr.io/a/B.c:1@sha256:00").unwrap().name, "b-c");
+    }
+
+    #[test]
+    fn a_file_from_an_image() {
+        let cfg = crate::registry::ImageConfig {
+            ports: vec!["8096/tcp".into(), "1900/udp".into(), "x/tcp".into()],
+            volumes: vec!["/config".into(), "/data/config".into(), "rel".into()],
+            env: vec!["TZ=Etc/UTC".into()],
+        };
+        let c = from_image("lscr.io/linuxserver/jellyfin:10.11.0", Some(&cfg));
+        assert_eq!(c.name, "jellyfin");
+        assert_eq!(
+            c.compose,
+            "services:\n  jellyfin:\n    image: \"lscr.io/linuxserver/jellyfin:10.11.0\"\n    restart: \"unless-stopped\"\n    ports:\n      - \"8096:8096\"\n      - \"1900:1900/udp\"\n    volumes:\n      - \"./config:/config\"\n      - \"./config-2:/data/config\"\n"
+        );
+        assert_eq!(from_image("nginx:1.27", None).compose, "services:\n  nginx:\n    image: \"nginx:1.27\"\n    restart: \"unless-stopped\"\n");
     }
 }

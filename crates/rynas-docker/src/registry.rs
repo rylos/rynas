@@ -113,7 +113,7 @@ fn token_client() -> Result<reqwest::Client, String> {
 /// The body of `r`, refused past `cap` bytes (by `Content-Length` before reading, and while
 /// reading).
 async fn read_capped(mut r: reqwest::Response, cap: usize) -> Result<Vec<u8>, RegistryError> {
-    let too_big = || RegistryError::Failed(format!("token answer: more than {} KiB", cap / 1024));
+    let too_big = || RegistryError::Failed(format!("registry answer: more than {} KiB", cap / 1024));
     if r.content_length().is_some_and(|n| n > cap as u64) {
         return Err(too_big());
     }
@@ -121,7 +121,7 @@ async fn read_capped(mut r: reqwest::Response, cap: usize) -> Result<Vec<u8>, Re
     while let Some(chunk) = r
         .chunk()
         .await
-        .map_err(|e| RegistryError::Failed(format!("token answer: {e}")))?
+        .map_err(|e| RegistryError::Failed(format!("registry answer: {e}")))?
     {
         if body.len() + chunk.len() > cap {
             return Err(too_big());
@@ -129,6 +129,88 @@ async fn read_capped(mut r: reqwest::Response, cap: usize) -> Result<Vec<u8>, Re
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// The most a manifest, tag list or image configuration may be.
+const BODY_MAX: usize = 4 << 20;
+
+/// What an image's configuration says (the defaults a compose file starts from).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageConfig {
+    /// `8096/tcp`, `1900/udp`.
+    pub ports: Vec<String>,
+    /// Container paths the image declares as volumes.
+    pub volumes: Vec<String>,
+    /// `NAME=value` defaults (PATH and the locale left out).
+    pub env: Vec<String>,
+}
+
+/// The parts of an image configuration blob ([`ImageConfig`]).
+pub fn parse_image_config(v: &serde_json::Value) -> ImageConfig {
+    let c = v.get("config").unwrap_or(&serde_json::Value::Null);
+    let keys = |k: &str| -> Vec<String> {
+        c.get(k).and_then(|m| m.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    };
+    let env = c
+        .get("Env")
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str())
+        .filter(|e| {
+            let name = e.split('=').next().unwrap_or("");
+            !matches!(name, "PATH" | "HOME" | "HOSTNAME" | "TERM" | "LANG" | "LANGUAGE" | "SHLVL")
+                && !name.starts_with("LC_")
+        })
+        .map(str::to_string)
+        .collect();
+    ImageConfig { ports: keys("ExposedPorts"), volumes: keys("Volumes"), env }
+}
+
+/// The platform name of this machine in image indexes (`amd64`, `arm64`…).
+pub fn host_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        "powerpc64" => "ppc64le",
+        a => a,
+    }
+}
+
+/// `sha256:` and 64 hex digits.
+fn is_digest(d: &str) -> bool {
+    d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The tags worth offering, newest version first: releases, then the moving names
+/// (`latest`, `stable`), then the rest; signatures and attestations (`sha256-….sig`) left out.
+pub fn sort_tags(tags: Vec<String>, keep_order: bool) -> Vec<String> {
+    use crate::policy::{TagVersion, parse_tag};
+    let mut tags: Vec<String> = tags
+        .into_iter()
+        .filter(|t| !t.starts_with("sha256-") && !t.ends_with(".sig") && !t.ends_with(".att") && !t.ends_with(".sbom"))
+        // per-architecture tags (`arm64v8-1.2`): the plain tag picks the platform itself
+        .filter(|t| !["amd64-", "arm64v8-", "arm32v7-", "arm32v6-", "i386-", "ppc64le-", "s390x-", "riscv64-"].iter().any(|p| t.starts_with(p)))
+        .collect();
+    if keep_order {
+        // the registry's order (Docker Hub: updated last first), releases ahead of the rest
+        let (mut rel, rest): (Vec<String>, Vec<String>) =
+            tags.into_iter().partition(|t| matches!(parse_tag(t), TagVersion::Version { pre: false, .. }));
+        rel.extend(rest);
+        return rel;
+    }
+    let rank = |t: &str| match parse_tag(t) {
+        TagVersion::Version { pre: false, nums, build, .. } => (0, nums, build),
+        TagVersion::Floating => (1, Vec::new(), Vec::new()),
+        TagVersion::Version { nums, build, .. } => (2, nums, build),
+        TagVersion::Unknown => (3, Vec::new(), Vec::new()),
+    };
+    tags.sort_by(|a, b| {
+        let (ra, rb) = (rank(a), rank(b));
+        ra.0.cmp(&rb.0).then_with(|| rb.1.cmp(&ra.1)).then_with(|| rb.2.cmp(&ra.2)).then_with(|| a.cmp(b))
+    });
+    tags
 }
 
 /// A small HTTPS client for manifest HEAD requests (a HEAD answer has no body to read).
@@ -202,6 +284,99 @@ impl Registry {
             .and_then(|t| t.as_str())
             .map(str::to_string)
             .ok_or_else(|| RegistryError::Unsupported("the token service gave no token".into()))
+    }
+
+    /// A JSON GET with the anonymous token flow (one token per call chain, in `token`).
+    async fn get_json(&self, url: &str, accept: &str, token: &mut Option<String>) -> Result<serde_json::Value, RegistryError> {
+        for _ in 0..2 {
+            let mut rq = self.http.get(url).header("Accept", accept);
+            if let Some(t) = token.as_deref() {
+                rq = rq.bearer_auth(t);
+            }
+            let r = rq
+                .send()
+                .await
+                .map_err(|e| RegistryError::Failed(format!("registry not reachable: {e}")))?;
+            match r.status().as_u16() {
+                401 if token.is_none() => {
+                    let h = r.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    *token = Some(self.token(&h).await?);
+                }
+                200 => {
+                    let body = read_capped(r, BODY_MAX).await?;
+                    return serde_json::from_slice(&body).map_err(|e| RegistryError::Failed(format!("registry answer: {e}")));
+                }
+                429 => {
+                    return Err(RegistryError::RateLimited(retry_after(
+                        r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                    )));
+                }
+                401 | 403 => return Err(RegistryError::Unsupported("the registry refuses anonymous access (private image)".into())),
+                404 => return Err(RegistryError::Failed("not in the registry".into())),
+                s => return Err(RegistryError::Failed(format!("the registry answered {s}"))),
+            }
+        }
+        Err(RegistryError::Unsupported("the registry refuses anonymous access (private image)".into()))
+    }
+
+    /// The tags of a repository ([`sort_tags`]): on Docker Hub the 100 updated last (its own
+    /// API), elsewhere the registry's list (`/v2/…/tags/list`, at most 1000).
+    pub async fn tags(&self, image: &str) -> Result<Vec<String>, RegistryError> {
+        let (repo, _) = split_ref(image);
+        let (host, path) = endpoint(&repo);
+        let mut token = None;
+        let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
+            v.and_then(|a| a.as_array()).into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect()
+        };
+        if host == "registry-1.docker.io" {
+            let url = format!("https://hub.docker.com/v2/repositories/{path}/tags?page_size=100&ordering=last_updated");
+            let v = self.get_json(&url, "application/json", &mut token).await?;
+            let names = v
+                .get("results")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect();
+            return Ok(sort_tags(names, true));
+        }
+        let url = format!("https://{host}/v2/{path}/tags/list?n=1000");
+        let v = self.get_json(&url, "application/json", &mut token).await?;
+        Ok(sort_tags(strings(v.get("tags")), false))
+    }
+
+    /// The configuration of `image` (a tag) for this machine's platform: index, manifest,
+    /// configuration blob. A manifest GET counts as a pull on Docker Hub's anonymous limit.
+    pub async fn config(&self, image: &str) -> Result<ImageConfig, RegistryError> {
+        let (repo, tag) = split_ref(image);
+        let tag = tag.ok_or_else(|| RegistryError::Unsupported("not a tag".into()))?;
+        let (host, path) = endpoint(&repo);
+        let mut token = None;
+        let mut m = self.get_json(&format!("https://{host}/v2/{path}/manifests/{tag}"), ACCEPT, &mut token).await?;
+        if let Some(list) = m.get("manifests").and_then(|l| l.as_array()) {
+            let os_arch = |x: &serde_json::Value| {
+                let p = x.get("platform");
+                let g = |k: &str| p.and_then(|p| p.get(k)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                (g("os"), g("architecture"))
+            };
+            let d = list
+                .iter()
+                .find(|x| os_arch(x) == ("linux".into(), host_arch().into()))
+                .and_then(|x| x.get("digest").and_then(|d| d.as_str()))
+                .filter(|d| is_digest(d))
+                .ok_or_else(|| RegistryError::Unsupported(format!("no image for linux/{}", host_arch())))?
+                .to_string();
+            m = self.get_json(&format!("https://{host}/v2/{path}/manifests/{d}"), ACCEPT, &mut token).await?;
+        }
+        let cd = m
+            .get("config")
+            .and_then(|c| c.get("digest"))
+            .and_then(|d| d.as_str())
+            .filter(|d| is_digest(d))
+            .ok_or_else(|| RegistryError::Unsupported("the manifest names no configuration".into()))?
+            .to_string();
+        let c = self.get_json(&format!("https://{host}/v2/{path}/blobs/{cd}"), "*/*", &mut token).await?;
+        Ok(parse_image_config(&c))
     }
 
     /// The digest the registry has for `image` (a tag reference) now.
@@ -288,6 +463,28 @@ mod tests {
             let _ = s.shutdown().await;
         });
         format!("http://{addr}/token")
+    }
+
+    #[test]
+    fn tags_and_configs() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            sort_tags(t(&["latest", "1.2", "1.10", "1.10-rc1", "sha256-ab.sig", "main-abc123", "2.0.1"]), false),
+            t(&["2.0.1", "1.10", "1.2", "latest", "1.10-rc1", "main-abc123"])
+        );
+        assert_eq!(
+            sort_tags(t(&["latest", "nightly-2026", "10.11.1", "arm64v8-10.11.1", "10.11.0", "10.11-rc1"]), true),
+            t(&["10.11.1", "10.11.0", "latest", "nightly-2026", "10.11-rc1"])
+        );
+        let c = parse_image_config(&serde_json::json!({"config": {
+            "ExposedPorts": {"8096/tcp": {}, "1900/udp": {}},
+            "Volumes": {"/config": {}},
+            "Env": ["PATH=/usr/bin", "LC_ALL=C", "PUID=1000", "TZ=Etc/UTC"]}}));
+        assert_eq!(c.ports, t(&["1900/udp", "8096/tcp"]));
+        assert_eq!(c.volumes, t(&["/config"]));
+        assert_eq!(c.env, t(&["PUID=1000", "TZ=Etc/UTC"]));
+        assert!(is_digest(&format!("sha256:{}", "a".repeat(64))));
+        assert!(!is_digest("sha256:../x"));
     }
 
     #[tokio::test]

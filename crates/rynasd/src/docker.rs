@@ -2622,6 +2622,89 @@ async fn convert_run(
         compose: c.compose,
         name: c.name,
         ignored: c.ignored,
+        config_error: None,
+    }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ImageQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    image: String,
+}
+
+fn registry_err(e: rynas_docker::registry::RegistryError) -> Error {
+    Error::invalid("image", e.to_string())
+}
+
+/// `GET /v1/docker/images/search?q=`: Docker Hub's search through the engine, 25 results.
+async fn image_search(
+    State(st): State<DkState>,
+    hd: HeaderMap,
+    Query(q): Query<ImageQuery>,
+) -> Res<Json<Vec<rynas_api_types::docker::ImageSearchHit>>> {
+    let (s, who) = (dsvc(&st)?, user(&hd)?);
+    s.ops.admins.require_admin(&who, "Docker stacks")?;
+    let term = q.q.trim().to_string();
+    if term.is_empty() || term.len() > 100 || term.chars().any(char::is_control) {
+        return Err(Error::invalid("q", "a search of 1 to 100 characters"));
+    }
+    let hits = s.call(move |e| async move { e.search_images(&term, 25).await }).await?;
+    Ok(Json(
+        hits.into_iter()
+            .filter_map(|h| {
+                Some(rynas_api_types::docker::ImageSearchHit {
+                    name: h.name?,
+                    description: h.description.unwrap_or_default(),
+                    stars: h.star_count.unwrap_or(0).max(0) as u64,
+                    official: h.is_official.unwrap_or(false),
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// `GET /v1/docker/images/tags?image=`: the tags of a repository, newest version first.
+async fn image_tags(
+    State(st): State<DkState>,
+    hd: HeaderMap,
+    Query(q): Query<ImageQuery>,
+) -> Res<Json<Vec<String>>> {
+    let (s, who) = (dsvc(&st)?, user(&hd)?);
+    s.ops.admins.require_admin(&who, "Docker stacks")?;
+    if !rynas_api_types::docker::valid_image_ref(&q.image) {
+        return Err(Error::invalid("image", "not an image name"));
+    }
+    let reg = rynas_docker::registry::Registry::new().map_err(Error::internal)?;
+    Ok(Json(reg.tags(&q.image).await.map_err(registry_err)?))
+}
+
+/// `POST /v1/docker/images/compose`: a compose file for one image, from the configuration
+/// its registry gives (ports, volumes); the image alone when that cannot be read.
+async fn image_compose(
+    State(st): State<DkState>,
+    hd: HeaderMap,
+    body: Result<Json<rynas_api_types::docker::ImageComposeRequest>, JsonRejection>,
+) -> Res<Json<rynas_api_types::docker::ConvertRunResult>> {
+    let (s, who) = (dsvc(&st)?, user(&hd)?);
+    s.ops.admins.require_admin(&who, "Docker stacks")?;
+    let Json(req) = body?;
+    let image = req.image.trim().to_string();
+    if !rynas_api_types::docker::valid_image_ref(&image) {
+        return Err(Error::invalid("image", "not an image name"));
+    }
+    let reg = rynas_docker::registry::Registry::new().map_err(Error::internal)?;
+    let (cfg, config_error) = match reg.config(&image).await {
+        Ok(c) => (Some(c), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let c = rynas_docker::run::from_image(&image, cfg.as_ref());
+    Ok(Json(rynas_api_types::docker::ConvertRunResult {
+        compose: c.compose,
+        name: c.name,
+        ignored: c.ignored,
+        config_error,
     }))
 }
 
@@ -4077,6 +4160,9 @@ fn docker_routes(st: DkState) -> Router {
         .route("/v1/docker/stacks", get(stacks).post(stack_create))
         .route("/v1/docker/stacks/validate", post(stack_validate))
         .route("/v1/docker/convert-run", post(convert_run))
+        .route("/v1/docker/images/search", get(image_search))
+        .route("/v1/docker/images/tags", get(image_tags))
+        .route("/v1/docker/images/compose", post(image_compose))
         .route(
             "/v1/docker/stacks/import/preview",
             post(crate::docker_adopt::import_preview),

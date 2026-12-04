@@ -250,6 +250,16 @@ impl Engine {
         })
     }
 
+    /// Docker Hub's search, through the engine (its proxy and mirror settings apply).
+    pub async fn search_images(&self, term: &str, limit: i32) -> Result<Vec<bm::ImageSearchResponseItem>, DockerError> {
+        let o = qp::SearchImagesOptions {
+            term: term.to_string(),
+            limit: Some(limit),
+            filters: None,
+        };
+        Ok(self.docker.search_images(o).await?)
+    }
+
     /// The registry digest (`sha256:…`) of `image` now, without pulling.
     pub async fn registry_digest(&self, image: &str) -> Result<String, String> {
         match self.docker.inspect_registry_image(image, None).await {

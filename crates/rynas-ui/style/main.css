@@ -1864,6 +1864,8 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 .pick input { width: 16px; height: 16px; accent-color: var(--accent); flex: none; }
 .pick-main { display: flex; flex-direction: column; flex: 1; min-width: 0; font-size: var(--fs-13); }
 .pick-main .strong { overflow-wrap: anywhere; }
+.img-search { display: flex; align-items: flex-end; gap: var(--s-2); }
+.img-search .field { flex: 1; min-width: 0; }
 
 /* wizard */
 .stepper { display: flex; gap: var(--s-2); counter-reset: none; overflow-x: auto; }

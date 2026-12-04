@@ -4555,7 +4555,7 @@ dk.ed.name_invalid	Usa da 1 a 63 lettere minuscole, cifre, - o _, iniziando con 
 dk.ed.volume	Volume
 dk.ed.compose	compose.yaml
 dk.ed.env	.env
-dk.ed.env_help	Variabili per il file compose (NOME=valore per riga). Leggibile solo da root.
+dk.ed.env_help	Variabili per il file compose (NOME=valore per riga). Leggibile solo da root e dal gruppo docker-apps (gestori di container).
 dk.ed.start	Avvia lo stack dopo averlo creato
 dk.ad.start_import	Avvia lo stack dopo averlo importato
 dk.ed.validate	Controlla
@@ -4584,6 +4584,17 @@ dk.run.text	Incolla il comando docker run dalla documentazione dell'app: diventa
 dk.run.command	Comando docker run
 dk.run.convert	Converti
 dk.run.ignored	Opzioni non convertite, da aggiungere a mano se servono: {options}
+dk.img.open	Cerca un'immagine
+dk.img.text	Cerca su Docker Hub, oppure scrivi il nome completo di un'immagine di un altro registro (ghcr.io/org/app). Il file compose viene creato dalle impostazioni dell'immagine: le sue porte e le sue cartelle, tenute nella cartella dello stack.
+dk.img.query	Immagine
+dk.img.search	Cerca
+dk.img.none	Nessuna immagine trovata.
+dk.img.official	Ufficiale
+dk.img.stars	{n} stelle
+dk.img.tag	Versione (tag)
+dk.img.tag_help	Un numero di versione viene aggiornato secondo la politica di aggiornamento dello stack; latest cambia senza dire cosa è cambiato.
+dk.img.use	Usa questa immagine
+dk.img.no_config	Non è stato possibile leggere le impostazioni dell'immagine: il file contiene solo l'immagine, aggiungi porte e cartelle dalla sua documentazione.
 dk.i.title	Immagini
 dk.i.total	{n} · {size}
 dk.i.none	Nessuna immagine

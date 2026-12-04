@@ -4625,7 +4625,7 @@ dk.ed.name_invalid	Используйте от 1 до 63 строчных бук
 dk.ed.volume	Том
 dk.ed.compose	compose.yaml
 dk.ed.env	.env
-dk.ed.env_help	Переменные для файла compose (NAME=value, по одной на строку). Доступны для чтения только root.
+dk.ed.env_help	Переменные для файла compose (NAME=value, по одной на строку). Доступны для чтения только root и группе docker-apps (менеджеры контейнеров).
 dk.ed.start	Запустить стек после создания
 dk.ad.start_import	Запустить стек после импорта
 dk.ed.validate	Проверить
@@ -4654,6 +4654,17 @@ dk.run.text	Вставьте команду docker run из документац
 dk.run.command	Команда docker run
 dk.run.convert	Преобразовать
 dk.run.ignored	Непреобразованные параметры, добавьте вручную, если они нужны: {options}
+dk.img.open	Найти образ
+dk.img.text	Поиск в Docker Hub или полное имя образа из другого реестра (ghcr.io/org/app). Файл compose создаётся из настроек самого образа: его портов и папок, которые хранятся в папке стека.
+dk.img.query	Образ
+dk.img.search	Искать
+dk.img.none	Образы не найдены.
+dk.img.official	Официальный
+dk.img.stars	Звёзд: {n}
+dk.img.tag	Версия (тег)
+dk.img.tag_help	Номер версии обновляется по политике обновлений стека; latest меняется, не сообщая, что изменилось.
+dk.img.use	Использовать этот образ
+dk.img.no_config	Не удалось прочитать настройки образа: в файле только образ, добавьте порты и папки по его документации.
 dk.i.title	Образы
 dk.i.total	{n} · {size}
 dk.i.none	Нет образов

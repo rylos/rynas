@@ -859,6 +859,43 @@ pub struct ConvertRunResult {
     pub name: String,
     /// Options not converted, as written: to be added by hand if they matter.
     pub ignored: Vec<String>,
+    /// Why the image's own settings (ports, folders) could not be read: the file has the
+    /// image only (`POST /api/v1/docker/images/compose`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+}
+
+/// One result of `GET /api/v1/docker/images/search?q=` (Docker Hub, through the engine).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ImageSearchHit {
+    /// `nginx`, `linuxserver/jellyfin`.
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub stars: u64,
+    /// A Docker Official Image.
+    #[serde(default)]
+    pub official: bool,
+}
+
+/// Body of `POST /api/v1/docker/images/compose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ImageComposeRequest {
+    /// `repo:tag` (any registry; anonymous access).
+    pub image: String,
+}
+
+/// A plausible image reference: lower-case repository, optional registry host and port, a
+/// tag; no digest, no spaces, at most 255 characters.
+pub fn valid_image_ref(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 255
+        && !s.starts_with(['/', ':', '.', '-'])
+        && !s.contains("..")
+        && !s.contains("//")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':'))
 }
 
 /// Body of `POST /api/v1/docker/stacks/{name}/update` (and `pull`).

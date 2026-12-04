@@ -5097,7 +5097,7 @@ dk.ed.name_invalid	请输入 1 至 63 个字符，可用小写英文字母、数
 dk.ed.volume	存储卷
 dk.ed.compose	compose.yaml
 dk.ed.env	.env 文件
-dk.ed.env_help	填写 Compose 变量，每行使用 NAME=value 格式。文件仅 root 可读取。
+dk.ed.env_help	填写 Compose 变量，每行使用 NAME=value 格式。文件仅 root 和 docker-apps 组（容器管理器）可读取。
 dk.ed.start	创建后启动堆栈
 dk.ad.start_import	导入后启动堆栈
 dk.ed.validate	检查
@@ -5126,6 +5126,17 @@ dk.run.text	粘贴应用文档中的 docker run 命令：它将成为堆栈的 c
 dk.run.command	docker run 命令
 dk.run.convert	转换
 dk.run.ignored	未转换的选项，如有需要请手动添加：{options}
+dk.img.open	查找镜像
+dk.img.text	搜索 Docker Hub，或输入其他镜像仓库中镜像的完整名称（ghcr.io/org/app）。compose 文件根据镜像自身的设置生成：其端口和目录，目录保存在堆栈文件夹中。
+dk.img.query	镜像
+dk.img.search	搜索
+dk.img.none	未找到镜像。
+dk.img.official	官方
+dk.img.stars	{n} 星
+dk.img.tag	版本（标签）
+dk.img.tag_help	版本号按堆栈的更新策略更新；latest 会在不说明改动的情况下变化。
+dk.img.use	使用此镜像
+dk.img.no_config	无法读取镜像的设置：文件中只有镜像，请根据其文档添加端口和目录。
 dk.i.title	镜像
 dk.i.total	{n} · {size}
 dk.i.none	无镜像
