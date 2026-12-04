@@ -804,7 +804,8 @@ impl AppsSvc {
             rynas_ok: rynas.is_none_or(|v| v >= m.min_rynas),
             manager: m.manager,
             reverse_proxy: m.reverse_proxy,
-            featured: m.featured,
+            featured: m.featured && !m.retired,
+            retired: m.retired,
             icon: format!("/api/v1/apps/catalog/{}/icon", m.id),
             installed: installed.iter().map(|d| d.stack.clone()).collect(),
             update_available: installed.iter().any(|d| Self::update_available(cat, d)),
@@ -823,12 +824,14 @@ impl AppsSvc {
         let mut apps: Vec<AppCard> = cat
             .apps
             .values()
-            .map(|a| {
+            .filter_map(|a| {
                 let mine: Vec<&OnDisk> = disk
                     .iter()
                     .filter(|d| d.meta.app == a.manifest.id)
                     .collect();
-                self.card(a, &mine, &cat, lang, installed_ram_mb)
+                // a retired entry only where it is installed
+                (!a.manifest.retired || !mine.is_empty())
+                    .then(|| self.card(a, &mine, &cat, lang, installed_ram_mb))
             })
             .collect();
         apps.sort_by_key(|a| a.name.to_lowercase());
@@ -1033,6 +1036,13 @@ impl AppsSvc {
             .get(id)
             .ok_or_else(|| Error::not_found(format!("no app {id} in the catalog")))?;
         let m = &app.manifest;
+        if m.retired {
+            return Err(conflict(format!(
+                "{} was taken out of the catalog: installs already made keep their updates, a \
+                 new one can be made from its image as a stack",
+                m.name
+            )));
+        }
         let root = self.docker.root.clone();
         let docker_installed = self.docker.facts(false).await.installed;
         let layout = self.docker.layout();

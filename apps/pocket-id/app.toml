@@ -16,6 +16,7 @@ arch = ["amd64", "arm64"]
 # passkeys (WebAuthn) need a secure context
 antifeatures = ["requires-https"]
 main_service = "pocket-id"
+retired = true
 
 [resources]
 ram_min_mb = 128

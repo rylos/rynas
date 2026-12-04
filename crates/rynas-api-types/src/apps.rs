@@ -155,6 +155,10 @@ pub struct AppCard {
     /// Curated pick for the Featured section (`app.toml` `featured`).
     #[serde(default)]
     pub featured: bool,
+    /// Taken out of the catalogue (`app.toml` `retired`): listed only where installed, kept
+    /// up to date, never installed again.
+    #[serde(default)]
+    pub retired: bool,
     /// Relative URL of the icon (`/api/v1/apps/catalog/<id>/icon`, SVG).
     pub icon: String,
     /// Stacks where this entry is installed (usually zero or one, named after the id).

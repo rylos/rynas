@@ -5084,7 +5084,7 @@ dk.snap.r_update	更新前
 dk.snap.r_pull	拉取镜像前
 dk.snap.r_rollback	回滚前
 dk.snap.rollback_title	回滚到 {when} 的快照？
-dk.snap.rollback_text	将先停止应用栈并保存当前状态的快照，再恢复 {when} 的目录内容和镜像，最后重新启动应用栈。
+dk.snap.rollback_text	将先停止应用栈并保存当前状态的快照，再恢复 {when} 的目录内容和镜像，最后重新启动应用栈。{when} 之后写入该目录的数据也会被替换；共享文件夹不受影响。
 dk.snap.delete	删除{when}的快照？
 dk.snap.delete_text	删除 {when} 的快照后，将无法回滚到该状态。
 dk.rm.title	移除 {name} ?
@@ -5467,6 +5467,7 @@ apps.block.docker	请先安装 Docker
 apps.block.volume	请先在 Docker 设置中选择存储卷。
 apps.block.arch	当前处理器架构不受支持
 apps.block.rynas	需要更高版本的 rynas
+apps.block.retired	已从目录中移除：已安装的副本仍会更新，不能再新安装
 apps.block.ram	内存不足，无法安装
 apps.block.reverse_proxy	此代理需要使用端口 80 和 443。请先在「网页访问」中切换到外部代理模式。
 apps.block.to_mode	更改模式
@@ -6157,7 +6158,7 @@ apps.un.grants	同时移除应用添加的共享权限
 apps.un.grants_text	关闭时会保留这些授权，此账号仍可访问共享文件夹，包括通过 SMB 和 NFS 访问。
 apps.un.grant_user	用户 {name}
 apps.un.grant_group	用户组 {name}
-apps.rb.text	此应用将恢复到 {when} 的快照，包括应用栈目录中的文件、数据及当时的镜像版本。执行前会先为当前状态创建快照。
+apps.rb.text	此应用将恢复到 {when} 的快照，包括应用栈目录中的文件、数据及当时的镜像版本。应用在 {when} 之后写入该目录的内容也会被替换；它使用的共享文件夹不受影响。执行前会先为当前状态创建快照，因此不会丢失任何内容。
 apps.upd.app_version	应用版本
 apps.upd.pkg_version	目录软件包版本
 apps.upd.images	镜像变更

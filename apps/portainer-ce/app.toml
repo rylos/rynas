@@ -15,6 +15,7 @@ min_rynas = "0.9.21"
 arch = ["amd64", "arm64"]
 antifeatures = ["root-access", "telemetry"]
 main_service = "portainer"
+retired = true
 manager = true
 
 [resources]

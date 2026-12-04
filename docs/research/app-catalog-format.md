@@ -226,8 +226,17 @@ Full digests are in each `apps/<id>/compose.yaml`.
   needs no new code: rynasd already counts the proxy's ports as used unless external mode, so
   the port check refuses the fixed 80/443. `AppCard.reverse_proxy` lets the UI say so upfront.
 - **`featured`**: the curated Featured pick (Immich, Jellyfin, Nextcloud, Vaultwarden, Home
-  Assistant, Paperless-ngx, Dockhand), exposed as `AppCard.featured`. Presentation only: setting
+  Assistant, Paperless-ngx), exposed as `AppCard.featured`. Presentation only: setting
   it does not bump the package version.
+- **`retired`** (2026-12-04): the entry left the curated catalogue. It stays in `apps/` so
+  stacks already installed keep their updates, web access and share sets (dropping the folder
+  would orphan them: "no longer in the catalog"), but the catalogue lists it only where it is
+  installed and a new install is refused (409); `AppCard.retired` lets the UI say so. Like
+  `featured`, it does not bump the package version. Retired on 2026-12-04, leaving a
+  catalogue of 14: actual-budget, cloudflared, dockge, dockhand, forgejo, frigate,
+  jdownloader, mealie, nginx-proxy-manager, pigallery2, pocket-id, portainer-ce,
+  stirling-pdf (Arcane is the one container manager kept: free licence, active; anything
+  else installs from its image as a stack).
 - **`security.devices`**: services allowed to map host devices that are not a GPU (a USB
   Zigbee coordinator). Before, any `devices:` needed `hardware.gpu`, which would have forced a
   false GPU claim on Zigbee2MQTT.

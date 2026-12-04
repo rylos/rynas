@@ -4542,7 +4542,7 @@ dk.snap.r_update	Prima di un aggiornamento
 dk.snap.r_pull	Prima di uno scaricamento
 dk.snap.r_rollback	Prima di un ritorno alla versione precedente
 dk.snap.rollback_title	Tornare allo snapshot del {when}?
-dk.snap.rollback_text	Lo stack viene fermato, la sua cartella torna allo snapshot del {when} con le immagini di allora, poi riparte. Lo stato attuale resta come snapshot.
+dk.snap.rollback_text	Lo stack viene fermato, la sua cartella torna allo snapshot del {when} con le immagini di allora, poi riparte. Anche i dati scritti nella cartella dopo il {when} vengono sostituiti; le cartelle condivise non vengono toccate. Lo stato attuale resta come snapshot.
 dk.snap.delete	Eliminare lo snapshot del {when}?
 dk.snap.delete_text	Lo snapshot del {when} viene eliminato: non sarà più possibile tornarci.
 dk.rm.title	Rimuovere {name}?
@@ -4732,6 +4732,7 @@ apps.block.docker	Installa prima Docker
 apps.block.volume	Docker non ha ancora un volume: sceglilo nelle impostazioni di Docker
 apps.block.arch	Non disponibile per questo processore
 apps.block.rynas	Richiede un rynas più recente
+apps.block.retired	Tolta dal catalogo: la copia installata continua ad aggiornarsi, nuove installazioni no
 apps.block.ram	RAM insufficiente per l'installazione
 apps.block.reverse_proxy	Questo proxy richiede le porte 80 e 443: prima passa l'accesso web alla modalità proxy esterno.
 apps.block.to_mode	Cambia la modalità
@@ -5450,7 +5451,7 @@ apps.un.grants	Rimuovi anche i permessi delle cartelle condivise aggiunti dall'a
 apps.un.grants_text	Disattivato: le voci restano e continuano a far entrare questo account nelle cartelle condivise, anche via SMB e NFS.
 apps.un.grant_user	utente {name}
 apps.un.grant_group	gruppo {name}
-apps.rb.text	L'app torna allo snapshot del {when}: file, dati nella cartella dello stack e versioni delle immagini. Prima viene creato uno snapshot dello stato attuale.
+apps.rb.text	L'app torna allo snapshot del {when}: file, dati nella cartella dello stack e versioni delle immagini. Anche quello che l'app ha scritto lì dopo il {when} viene sostituito; le cartelle condivise che usa non vengono toccate. Prima viene creato uno snapshot dello stato attuale, quindi non si perde nulla.
 apps.upd.app_version	Versione dell'app
 apps.upd.pkg_version	Pacchetto del catalogo
 apps.upd.images	Modifiche alle immagini

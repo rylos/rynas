@@ -93,6 +93,11 @@ fn catalogue() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps")
 }
 
+thread_local! {
+    /// A retired entry the next [`env`] on this thread installs as if it were not retired.
+    static UNRETIRED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 fn env() -> Env {
     env_opts(None)
 }
@@ -204,7 +209,19 @@ fn env_full(web: Option<bool>, auto: rynasd::docker_auto::AutoState) -> Env {
     ));
     let mut st = DaemonState::new(Arc::new(NoAuth), totp, clock);
     st.ops = Some(ops.clone());
-    let apps = AppsSvc::new(svc.clone(), catalogue());
+    let cat = match UNRETIRED.get() {
+        Some(id) => {
+            // a copy of the catalogue with this retired entry back, to test what it does
+            let c = dir.path().join("catalogue");
+            copy_dir(&catalogue(), &c);
+            let t = c.join(id).join("app.toml");
+            let text = std::fs::read_to_string(&t).unwrap().replace("\nretired = true\n", "\n");
+            std::fs::write(&t, text).unwrap();
+            c
+        }
+        None => catalogue(),
+    };
+    let apps = AppsSvc::new(svc.clone(), cat);
     // as rynasd wires them: the automatic update reaches the catalogue through Docker
     let _ = svc.apps.set(Arc::downgrade(&apps));
     if let Some((w, _)) = &web {
@@ -362,7 +379,7 @@ async fn downloaded_catalogue_is_merged() {
     let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
     let c: AppCatalog = json_of(s, &b);
     assert!(c.issues.is_empty(), "{:?}", c.issues);
-    assert_eq!(c.apps.len(), 27);
+    assert_eq!(c.apps.len(), 14);
     let uk = c.apps.iter().find(|a| a.id == "uptime-kuma").unwrap();
     assert_eq!(uk.version, "99.0.0");
     let (s, b) = call(&e, "GET", "/v1/apps/catalog-source", None).await;
@@ -386,7 +403,11 @@ async fn catalogue_cards_detail_and_images() {
     let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
     let c: AppCatalog = json_of(s, &b);
     assert!(c.issues.is_empty(), "{:?}", c.issues);
-    assert_eq!(c.apps.len(), 27);
+    // the curated 14: retired entries are listed only where installed, never installed again
+    assert_eq!(c.apps.len(), 14);
+    assert!(!c.apps.iter().any(|a| a.retired || a.id == "portainer-ce"));
+    let (s, b) = call(&e, "POST", "/v1/apps/catalog/portainer-ce/plan", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
     assert_eq!(c.installed_ram_mb, Some(3808));
     assert!(c.docker_installed);
     assert_eq!(c.stacks_dir.as_deref(), Some("/vol1/docker/stacks"));
@@ -410,7 +431,7 @@ async fn catalogue_cards_detail_and_images() {
     ));
     assert!(card("arcane").manager);
     assert!(vw.featured && !card("arcane").featured);
-    assert!(card("nginx-proxy-manager").reverse_proxy && !vw.reverse_proxy);
+    assert!(!vw.reverse_proxy);
 
     let (s, b) = call(&e, "GET", "/v1/apps/catalog/paperless-ngx", None).await;
     let d: AppDetail = json_of(s, &b);
@@ -1034,7 +1055,11 @@ async fn move_behind_the_proxy() {
 #[tokio::test]
 async fn user_photos_are_chosen_by_an_administrator() {
     use std::os::unix::fs::MetadataExt;
+    // PiGallery2 left the catalogue (2026-12-04): its photos code still serves the stacks
+    // installed before
+    UNRETIRED.set(Some("pigallery2"));
     let e = env();
+    UNRETIRED.set(None);
     let root = e.root();
     for d in ["etc", "home/ann/Photos/2026/11", "home/bob"] {
         std::fs::create_dir_all(root.join(d)).unwrap();

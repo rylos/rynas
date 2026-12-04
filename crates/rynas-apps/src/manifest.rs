@@ -91,6 +91,11 @@ pub struct AppManifest {
     /// Listed in the catalogue's Featured section (a curated pick of the catalogue).
     #[serde(default)]
     pub featured: bool,
+    /// Taken out of the curated catalogue (2026-12-04): no new installs and hidden from the
+    /// catalogue, while stacks already installed keep their updates, web access and share
+    /// sets. The entry stays in `apps/` for them.
+    #[serde(default)]
+    pub retired: bool,
     pub resources: Resources,
     #[serde(default)]
     pub ports: Vec<Port>,

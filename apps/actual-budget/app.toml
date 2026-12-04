@@ -16,6 +16,7 @@ arch = ["amd64", "arm64"]
 # the web app needs a secure context (SharedArrayBuffer) everywhere except localhost
 antifeatures = ["requires-https"]
 main_service = "actual"
+retired = true
 
 [resources]
 ram_min_mb = 256

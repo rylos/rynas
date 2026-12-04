@@ -411,7 +411,9 @@ pub(super) fn antifeature_chips(list: &[AppAntifeature]) -> AnyView {
 
 /// Why this entry cannot be installed now (an i18n key), `None` when it can.
 pub(super) fn install_block(c: &AppCard, cat: &AppCatalog) -> Option<&'static str> {
-    if !cat.docker_installed {
+    if c.retired {
+        Some("apps.block.retired")
+    } else if !cat.docker_installed {
         Some("apps.block.docker")
     } else if cat.stacks_dir.is_none() {
         Some("apps.block.volume")

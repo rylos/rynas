@@ -14,6 +14,7 @@ categories = ["photos", "media"]
 min_rynas = "0.9.21"
 arch = ["amd64", "arm64"]
 main_service = "pigallery2"
+retired = true
 
 [resources]
 ram_min_mb = 512

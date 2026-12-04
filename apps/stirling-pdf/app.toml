@@ -17,6 +17,7 @@ min_rynas = "0.9.21"
 arch = ["amd64", "arm64"]
 antifeatures = ["non-free", "high-resources"]
 main_service = "stirling-pdf"
+retired = true
 
 [resources]
 ram_min_mb = 1024
