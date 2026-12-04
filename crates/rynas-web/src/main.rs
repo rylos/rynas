@@ -66,6 +66,11 @@ struct Args {
     /// Directory for the TOTP secrets of --users-file users [default: kept in memory].
     #[arg(long)]
     auth_state_dir: Option<PathBuf>,
+    /// Sessions are written here on a clean stop and read back (once) at the next start of
+    /// the same boot, so a restart or an update does not log anybody out. The unit's
+    /// runtime directory (kept across restarts, gone at reboot); missing directory: off.
+    #[arg(long, default_value = "/run/rynas-web/sessions.json")]
+    session_state: PathBuf,
     /// Always mark the session cookie Secure (behind an HTTPS reverse proxy).
     #[arg(long)]
     secure_cookies: bool,
@@ -281,6 +286,12 @@ fn main() -> std::io::Result<()> {
         // no reaper: expired sessions are dropped when used and on every new session (the
         // store is capped), so an idle NAS is not woken to purge them
         let auth = auth_service(&args, rynasd.clone())?;
+        let boot = rynas_auth::session::boot_id();
+        let back = auth.sessions().load(&args.session_state, &boot);
+        if back > 0 {
+            tracing::info!("{back} sessions kept from before the restart");
+        }
+        let sessions = auth.clone();
         let tls = args.tls_listen.0.map(|_| {
             let r = rynas_web::tls::CertReloader::new(args.tls_cert.clone(), args.tls_key.clone());
             if let Err(e) = r.reload() {
@@ -369,6 +380,13 @@ fn main() -> std::io::Result<()> {
             args.rynasd_socket.display()
         );
         serve.await;
+        // a clean stop (an update, a restart): the sessions wait for the next start
+        if !boot.is_empty() && args.session_state.parent().is_some_and(|d| d.is_dir()) {
+            match sessions.sessions().save(&args.session_state, &boot) {
+                Ok(n) => tracing::info!("{n} sessions kept for the next start"),
+                Err(e) => tracing::warn!("sessions not kept: {e}"),
+            }
+        }
         Ok(())
     })
 }

@@ -4,9 +4,17 @@
 //! dump or a timing side channel on the map lookup does not reveal usable tokens. Each session
 //! has its own CSRF token, an idle timeout (renewed by activity) and an absolute lifetime,
 //! both measured on [`Clock::mono_ms`] (a step of the wall clock changes neither).
-//! Sessions do not survive a restart of `rynas-web`: users log in again.
+//! A restart of `rynas-web` (an update) keeps them: on a clean stop it writes them to a file
+//! in its runtime directory (`/run/rynas-web`, 0700, kept across restarts of the service but
+//! not across a reboot) and the next start reads it back once and deletes it ([`save`],
+//! [`load`]). The file holds the token hashes, never the tokens; a reboot, which also restarts
+//! the clock of the timeouts, still ends every session.
+//!
+//! [`save`]: SessionStore::save
+//! [`load`]: SessionStore::load
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,7 +49,7 @@ impl Default for SessionConfig {
 }
 
 /// The paired device behind a device session (bearer access token).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceRef {
     pub id: String,
     pub name: String,
@@ -54,7 +62,7 @@ pub fn session_id(token: &str) -> SessionId {
     Sha256::digest(token.as_bytes()).into()
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionData {
     pub id: SessionId,
     pub user: UserInfo,
@@ -325,6 +333,60 @@ impl SessionStore {
             sections: None,
         }
     }
+
+    /// Writes the live sessions to `path` (0600, replaced atomically) for the next start of
+    /// the same boot `boot` (`/proc/sys/kernel/random/boot_id`); returns how many.
+    pub fn save(&self, path: &Path, boot: &str) -> std::io::Result<usize> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mono = self.clock.mono_ms();
+        let sessions: Vec<SessionData> =
+            self.lock().values().filter(|s| !self.expired(s, mono)).cloned().collect();
+        let n = sessions.len();
+        let body = serde_json::to_vec(&Saved { boot: boot.to_string(), sessions })
+            .map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(n)
+    }
+
+    /// Reads back what [`save`](Self::save) wrote, once (the file is deleted): only in the
+    /// same boot, only sessions still alive, within the caps. Returns how many came back.
+    pub fn load(&self, path: &Path, boot: &str) -> usize {
+        let Ok(body) = std::fs::read(path) else { return 0 };
+        let _ = std::fs::remove_file(path);
+        let Ok(saved) = serde_json::from_slice::<Saved>(&body) else { return 0 };
+        if saved.boot.is_empty() || saved.boot != boot {
+            return 0;
+        }
+        let mono = self.clock.mono_ms();
+        let mut map = self.lock();
+        let mut n = 0;
+        for s in saved.sessions {
+            if self.expired(&s, mono) || map.len() >= self.cfg.max_total {
+                continue;
+            }
+            map.insert(s.id, s);
+            n += 1;
+        }
+        n
+    }
+}
+
+/// The file of [`SessionStore::save`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    boot: String,
+    sessions: Vec<SessionData>,
+}
+
+/// This boot's id (empty when unknown: then sessions are never saved for later).
+pub fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 /// Remove the least recently used of `candidates` until at most `keep` remain.
@@ -414,6 +476,43 @@ mod tests {
         assert!(st.get_bearer(&t4).is_none() && st.get_bearer(&t5).is_some());
         assert_eq!(st.remove_device("d_3"), 1);
         assert!(st.get_bearer(&t5).is_none());
+    }
+
+    #[test]
+    fn sessions_outlive_a_restart_of_the_same_boot() {
+        let dir = std::env::temp_dir().join(format!("rynas-sessions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        let clock = Arc::new(ManualClock::new(0));
+        let old = store(clock.clone());
+        let (web, s) = old.create(user("a"), false);
+        let (dev_t, _) = old.create_device(user("a"), dev("d_1"));
+        clock.advance_ms(1000);
+        assert_eq!(old.save(&path, "boot-1").unwrap(), 2);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(!body.contains(&web) && !body.contains(&dev_t), "never the tokens");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // the next start of the same boot: the same cookie still works, the file is gone
+        let new = store(clock.clone());
+        assert_eq!(new.load(&path, "boot-1"), 2);
+        assert!(!path.exists());
+        let back = new.get(&web, false).unwrap();
+        assert_eq!((back.csrf_token, back.created_mono_ms), (s.csrf_token, s.created_mono_ms));
+        assert!(new.get_bearer(&dev_t).is_some());
+        // after a reboot nothing comes back; nor what expired meanwhile
+        old.save(&path, "boot-1").unwrap();
+        assert_eq!(store(clock.clone()).load(&path, "boot-2"), 0);
+        old.save(&path, "boot-1").unwrap();
+        clock.advance_ms(61_000);
+        let late = store(clock.clone());
+        assert_eq!(late.load(&path, "boot-1"), 1, "the idle web session ended, the device's did not");
+        assert!(late.get(&web, false).is_none());
+        // no file, or garbage: nothing, no panic
+        assert_eq!(late.load(&path, "boot-1"), 0);
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(late.load(&path, "boot-1"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

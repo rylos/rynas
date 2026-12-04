@@ -165,8 +165,9 @@ if [ -n "${FAKE_PHOTOS:-}" ]; then
     --map-dir "$R/state/dry-root/var/cache/rynas/maps" --faces-dir "$R/state/dry-root/var/cache/rynas/faces" > "$R/photos.log" 2>&1 &
   echo $! >> "$R/pids"; sleep 1
 fi
+mkdir -p "$R/web"
 target/release/rynas-web --listen "127.0.0.1:$PORT" --rynasd-socket "$R/rynasd.sock" --users-file "$USERS" \
-  --auth-state-dir "$R/web" --ui-dir "${UI_DIR:-crates/rynas-ui/dist}" --hw-root "$H" "${PLUGIN_ARGS[@]}" "${UPSD_ARG[@]}" ${TLS_LISTEN:+--tls-listen "$TLS_LISTEN"} > "$R/web.log" 2>&1 &
+  --auth-state-dir "$R/web" --session-state "$R/web/sessions.json" --ui-dir "${UI_DIR:-crates/rynas-ui/dist}" --hw-root "$H" "${PLUGIN_ARGS[@]}" "${UPSD_ARG[@]}" ${TLS_LISTEN:+--tls-listen "$TLS_LISTEN"} > "$R/web.log" 2>&1 &
 echo $! >> "$R/pids"
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && { echo "up on http://127.0.0.1:$PORT"; exit 0; }; sleep 0.1; done
 echo down; tail -n 5 "$R/rynasd.log" "$R/web.log"; exit 1

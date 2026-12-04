@@ -21,6 +21,11 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
 UMask=0077
+# sessions of a clean stop wait here for the next start (an update does not log users
+# out); kept across restarts, gone at reboot
+RuntimeDirectory=rynas-web
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 
 # Memory and tasks (docs/quality/guidelines.md §4.1, M5, M7): idle < 12 MB, busy < 20 MB.
 # The metrics ring is bounded (~1.5 MB after an hour). TasksMax: the event loop, 4 blocking

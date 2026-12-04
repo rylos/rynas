@@ -161,7 +161,9 @@ Rules:
 - **Session**: cookie `rynas_session`, `HttpOnly; SameSite=Strict; Path=/` (+ `Secure` over HTTPS:
   the HTTPS port (W0), `X-Forwarded-Proto: https` or `--secure-cookies`); 256-bit random token, only its SHA-256 is kept in
   memory. Idle timeout 30 min (`--session-idle-timeout`), absolute 12 h (`--session-max-age`).
-  Sessions do not survive a restart of `rynas-web`.
+  A restart of `rynas-web` (an update) keeps them: a clean stop writes them, token hashes only,
+  to `/run/rynas-web/sessions.json` (0600, `--session-state`), read back once at the next start
+  of the same boot; a reboot ends them all.
 - **Idle timeout = user inactivity** (DSM model): only user-initiated requests renew it. Event
   streams (`/events`, `*/stream`) and requests with `X-Rynas-Background: 1`
   (`rynas_api_types::BACKGROUND_HEADER`) are checked but do not renew it; the UI sets the header
