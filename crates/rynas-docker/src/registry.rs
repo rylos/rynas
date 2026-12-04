@@ -213,6 +213,23 @@ pub fn sort_tags(tags: Vec<String>, keep_order: bool) -> Vec<String> {
     tags
 }
 
+/// The `rel="next"` address of a `Link` header, resolved against `url`; only on the same
+/// host (a registry pages within itself).
+fn next_link(url: &str, link: &str) -> Option<String> {
+    let part = link.split(',').find(|p| p.contains("rel=\"next\"") || p.contains("rel=next"))?;
+    let target = part.split('<').nth(1)?.split('>').next()?.trim();
+    let origin_end = url.find("://").map(|i| i + 3)?;
+    let host_end = url[origin_end..].find('/').map(|i| origin_end + i).unwrap_or(url.len());
+    let origin = &url[..host_end];
+    if target.starts_with('/') {
+        Some(format!("{origin}{target}"))
+    } else if target.starts_with(&format!("{origin}/")) {
+        Some(target.to_string())
+    } else {
+        None
+    }
+}
+
 /// A small HTTPS client for manifest HEAD requests (a HEAD answer has no body to read).
 #[derive(Clone)]
 pub struct Registry {
@@ -288,6 +305,11 @@ impl Registry {
 
     /// A JSON GET with the anonymous token flow (one token per call chain, in `token`).
     async fn get_json(&self, url: &str, accept: &str, token: &mut Option<String>) -> Result<serde_json::Value, RegistryError> {
+        Ok(self.get_json_page(url, accept, token).await?.0)
+    }
+
+    /// [`Self::get_json`] and the next page the registry names (`Link: <…>; rel="next"`).
+    async fn get_json_page(&self, url: &str, accept: &str, token: &mut Option<String>) -> Result<(serde_json::Value, Option<String>), RegistryError> {
         for _ in 0..2 {
             let mut rq = self.http.get(url).header("Accept", accept);
             if let Some(t) = token.as_deref() {
@@ -303,8 +325,10 @@ impl Registry {
                     *token = Some(self.token(&h).await?);
                 }
                 200 => {
+                    let next = r.headers().get("link").and_then(|v| v.to_str().ok()).and_then(|l| next_link(url, l));
                     let body = read_capped(r, BODY_MAX).await?;
-                    return serde_json::from_slice(&body).map_err(|e| RegistryError::Failed(format!("registry answer: {e}")));
+                    let v = serde_json::from_slice(&body).map_err(|e| RegistryError::Failed(format!("registry answer: {e}")))?;
+                    return Ok((v, next));
                 }
                 429 => {
                     return Err(RegistryError::RateLimited(retry_after(
@@ -340,9 +364,16 @@ impl Registry {
                 .collect();
             return Ok(sort_tags(names, true));
         }
-        let url = format!("https://{host}/v2/{path}/tags/list?n=1000");
-        let v = self.get_json(&url, "application/json", &mut token).await?;
-        Ok(sort_tags(strings(v.get("tags")), false))
+        // the list is alphabetical and paged (ghcr.io: 100 a page): every page, up to 20
+        let mut url = Some(format!("https://{host}/v2/{path}/tags/list?n=1000"));
+        let mut all = Vec::new();
+        for _ in 0..20 {
+            let Some(u) = url.take() else { break };
+            let (v, next) = self.get_json_page(&u, "application/json", &mut token).await?;
+            all.extend(strings(v.get("tags")));
+            url = next;
+        }
+        Ok(sort_tags(all, false))
     }
 
     /// The configuration of `image` (a tag) for this machine's platform: index, manifest,
@@ -485,6 +516,13 @@ mod tests {
         assert_eq!(c.env, t(&["PUID=1000", "TZ=Etc/UTC"]));
         assert!(is_digest(&format!("sha256:{}", "a".repeat(64))));
         assert!(!is_digest("sha256:../x"));
+        let u = "https://ghcr.io/v2/a/b/tags/list?n=1000";
+        assert_eq!(
+            next_link(u, r#"</v2/a/b/tags/list?last=1.0&n=1000>; rel="next""#).as_deref(),
+            Some("https://ghcr.io/v2/a/b/tags/list?last=1.0&n=1000")
+        );
+        assert_eq!(next_link(u, r#"<https://evil.example/x>; rel="next""#), None);
+        assert_eq!(next_link(u, r#"</x>; rel="prev""#), None);
     }
 
     #[tokio::test]
