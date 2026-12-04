@@ -313,7 +313,7 @@ pub fn plan_subvolumes(l: &Layout, conf: &[ConfSubvolume], all: &[Mount], exclud
         .filter(|e| !e.is_empty())
         .filter(|e| !l.subvolumes.iter().any(|c| names_mount(e, &c.mount)))
         .filter(|e| !e.starts_with('/') || out.iter().any(|s| inside(e.trim_end_matches('/'), &s.mount)))
-        .map(|e| format!("the exclusion {e} is not applied: the btrfs method sends whole subvolumes (only a subvolume's mount point can be left out)"))
+        .map(|e| format!("the exclusion {e} is not applied: the btrfs method sends whole subvolumes (only a mount point or a subvolume can be left out: make the folder a subvolume of its own, btrfs subvolume create while it is empty)"))
         .chain(nested_notes)
         .collect();
     (out, problems, notices)

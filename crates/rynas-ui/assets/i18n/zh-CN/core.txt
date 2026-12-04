@@ -6422,8 +6422,8 @@ pcb.agent.code_waiting	此电脑的配对码在 {until} 前有效，只在生成
 pcb.agent.revoke_help	撤销后，此电脑无法继续发送备份。备份文件夹和已有快照会保留。
 pcb.f.not_sent	不备份的子卷
 pcb.f.not_sent_help	电脑将停止发送这些子卷，NAS 也不再将它们纳入检查。已有快照会保留。
-pcb.f.other_mounts	不备份的其他挂载点
-pcb.f.other_mounts_help	每行填写一个挂载点。缓存、日志和容器数据始终排除。
+pcb.f.other_mounts	不备份的其他挂载点和子卷
+pcb.f.other_mounts_help	每行填写一个。缓存、日志和容器数据始终排除。普通文件夹无法排除，因为快照包含整个子卷：请将其设为独立子卷（在文件夹为空时运行 btrfs subvolume create，例如编译的 target 文件夹），再填写在这里。
 pcb.f.pc_no_btrfs	{pc} · 根文件系统未使用 Btrfs
 pcb.bm.no_manifest_btrbk	最新快照缺少磁盘布局清单（/.rynas/manifest.json）。请完成下方「手动配置 btrbk」的最后一步，以便每次备份前生成清单。
 pcb.age.h1	{n} 小时
