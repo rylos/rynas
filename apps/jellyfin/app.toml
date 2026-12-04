@@ -1,9 +1,9 @@
 schema = 1
 id = "jellyfin"
 name = "Jellyfin"
-version = "1.0.1"
+version = "1.0.2"
 app_version = "12.4"
-update_policy = "patch"
+update_policy = "minor"
 description = "Free media server for movies, shows, music and live TV, with hardware transcoding."
 homepage = "https://jellyfin.org"
 source = "https://github.com/jellyfin/jellyfin"
