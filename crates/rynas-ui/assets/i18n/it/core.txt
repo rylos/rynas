@@ -4566,6 +4566,24 @@ dk.val.ok	Il file è valido. Servizi: {services}. Porte pubblicate: {ports}.
 dk.val.ports	Porte già usate da altri container: {ports}
 dk.val.outside	{path} ({service}) è fuori dal volume: non è negli snapshot dello stack e la cartella non viene creata per te.
 dk.val.create	Cartelle create prima dell'avvio, di proprietà di docker-apps: {paths}
+dk.risk.privileged	{service} gira in modalità privilegiata: ha pieno accesso root al NAS.
+dk.risk.docker_socket	{service} riceve il socket di Docker ({detail}): può avviare qualsiasi container, cioè ha accesso root al NAS.
+dk.risk.host_network	{service} usa direttamente la rete del NAS: nessun isolamento, può ascoltare su qualsiasi porta.
+dk.risk.host_pid	{service} vede tutti i processi del NAS e può inviare loro segnali.
+dk.risk.capabilities	{service} aggiunge capacità del kernel: {detail}.
+dk.risk.devices	{service} riceve dispositivi del NAS: {detail}.
+dk.risk.unconfined	{service} disattiva un confinamento: {detail}.
+dk.risk.system_folder	{service} monta una cartella di sistema del NAS: {detail}.
+dk.risk.floating_tag	{service} usa {detail} senza versione: ogni aggiornamento può cambiare l'app, senza un numero di versione che dica cosa è cambiato.
+dk.risk.title	Impostazioni con poteri sul NAS
+dk.risk.text	Questo stack chiede più di quanto serve a un container per funzionare. Salvalo solo se viene da una fonte affidabile e la sua documentazione richiede queste impostazioni.
+dk.risk.create	Crea comunque
+dk.risk.save	Salva comunque
+dk.run.open	Importa un comando docker run
+dk.run.text	Incolla il comando docker run dalla documentazione dell'app: diventa il file compose dello stack. Ora non viene eseguito nulla; controlla il file prima di creare lo stack.
+dk.run.command	Comando docker run
+dk.run.convert	Converti
+dk.run.ignored	Opzioni non convertite, da aggiungere a mano se servono: {options}
 dk.i.title	Immagini
 dk.i.total	{n} · {size}
 dk.i.none	Nessuna immagine

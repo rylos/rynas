@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rynas_api_types::docker::{
-    BindCheck, StackFile, StackFiles, StackValidation, valid_stack_name,
+    BindCheck, StackFile, StackFiles, StackRisk, StackRiskKind, StackValidation, valid_stack_name,
 };
 use rynas_tasks::Cmd;
 use serde_json::Value;
@@ -292,6 +292,76 @@ pub struct Service {
     pub image: Option<String>,
     pub ports: Vec<Published>,
     pub binds: Vec<Bind>,
+    /// Risky settings ([`risks_of`]).
+    pub risks: Vec<(StackRiskKind, Option<String>)>,
+}
+
+/// Host folders a bind of which gives a container the system (besides the Docker socket).
+const SYSTEM_FOLDERS: &[&str] = &[
+    "/", "/etc", "/root", "/boot", "/usr", "/bin", "/sbin", "/lib", "/var", "/var/lib",
+    "/var/lib/docker", "/proc", "/sys", "/dev", "/run",
+];
+
+/// The risky settings of one service of `docker compose config --format json`.
+pub fn risks_of(s: &Value, binds: &[Bind]) -> Vec<(StackRiskKind, Option<String>)> {
+    let mut out = Vec::new();
+    let str_of = |k: &str| s.get(k).and_then(Value::as_str);
+    let list_of = |k: &str| -> Vec<String> {
+        s.get(k)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string).or_else(|| v.get("source").and_then(Value::as_str).map(str::to_string)))
+            .collect()
+    };
+    if s.get("privileged").and_then(Value::as_bool) == Some(true) {
+        out.push((StackRiskKind::Privileged, None));
+    }
+    for b in binds {
+        let src = b.source.trim_end_matches('/');
+        if src.ends_with("/docker.sock") {
+            out.push((StackRiskKind::DockerSocket, Some(b.source.clone())));
+        } else if SYSTEM_FOLDERS.contains(&if src.is_empty() { "/" } else { src }) {
+            out.push((StackRiskKind::SystemFolder, Some(b.source.clone())));
+        }
+    }
+    if str_of("network_mode") == Some("host") {
+        out.push((StackRiskKind::HostNetwork, None));
+    }
+    if str_of("pid") == Some("host") {
+        out.push((StackRiskKind::HostPid, None));
+    }
+    let caps = list_of("cap_add");
+    if !caps.is_empty() {
+        out.push((StackRiskKind::Capabilities, Some(caps.join(", "))));
+    }
+    // `devices` in the long form are objects: {source, target, permissions}
+    let devices = list_of("devices");
+    if !devices.is_empty() {
+        out.push((StackRiskKind::Devices, Some(devices.join(", "))));
+    }
+    let unconfined: Vec<String> = list_of("security_opt").into_iter().filter(|o| o.contains("unconfined")).collect();
+    if !unconfined.is_empty() {
+        out.push((StackRiskKind::Unconfined, Some(unconfined.join(", "))));
+    }
+    if let Some(img) = str_of("image")
+        && floating(img)
+    {
+        out.push((StackRiskKind::FloatingTag, Some(img.to_string())));
+    }
+    out
+}
+
+/// No tag, or `latest`, and no digest pinning it.
+fn floating(image: &str) -> bool {
+    if image.contains('@') {
+        return false;
+    }
+    let last = image.rsplit('/').next().unwrap_or(image);
+    match last.split_once(':') {
+        None => true,
+        Some((_, tag)) => tag == "latest",
+    }
 }
 
 /// The parts of `docker compose config --format json` rynas reads.
@@ -357,6 +427,7 @@ pub fn parse_config(json: &str) -> Result<Vec<Service>, String> {
                 create,
             });
         }
+        svc.risks = risks_of(s, &svc.binds);
         out.push(svc);
     }
     Ok(out)
@@ -413,6 +484,16 @@ pub fn validation(
         ports: ports.into_iter().collect(),
         port_conflicts,
         binds,
+        risks: services
+            .iter()
+            .flat_map(|s| {
+                s.risks.iter().map(|(kind, detail)| StackRisk {
+                    service: s.name.clone(),
+                    kind: *kind,
+                    detail: detail.clone(),
+                })
+            })
+            .collect(),
     }
 }
 
@@ -1087,6 +1168,37 @@ mod tests {
             check_project_name("web", "name: \"other\"\nservices: {}\n"),
             Err(StackError::Invalid("compose", _))
         ));
+    }
+
+    /// What gives a service power over the NAS is listed, a plain service has nothing.
+    #[test]
+    fn risky_settings_are_listed() {
+        let json = r#"{"services":{
+            "a":{"image":"ghcr.io/x/a","privileged":true,"network_mode":"host","pid":"host",
+                 "cap_add":["NET_ADMIN","SYS_ADMIN"],"security_opt":["apparmor:unconfined"],
+                 "devices":[{"source":"/dev/dri","target":"/dev/dri","permissions":"rwm"}],
+                 "volumes":[{"type":"bind","source":"/var/run/docker.sock","target":"/var/run/docker.sock"},
+                            {"type":"bind","source":"/etc","target":"/host/etc"},
+                            {"type":"bind","source":"/volume1/docker/stacks/a/data","target":"/data"}]},
+            "b":{"image":"nginx:1.27","volumes":[{"type":"bind","source":"/volume1/web","target":"/usr/share/nginx/html"}]},
+            "c":{"image":"nginx:latest"},
+            "d":{"image":"nginx@sha256:00"}}}"#;
+        let s = parse_config(json).unwrap();
+        let kinds = |n: &str| -> Vec<StackRiskKind> { s.iter().find(|x| x.name == n).unwrap().risks.iter().map(|r| r.0).collect() };
+        use StackRiskKind::*;
+        assert_eq!(
+            kinds("a"),
+            vec![Privileged, DockerSocket, SystemFolder, HostNetwork, HostPid, Capabilities, Devices, Unconfined, FloatingTag]
+        );
+        assert!(kinds("b").is_empty());
+        assert_eq!(kinds("c"), vec![FloatingTag]);
+        assert!(kinds("d").is_empty());
+        let a = &s.iter().find(|x| x.name == "a").unwrap().risks;
+        assert_eq!(a[5].1.as_deref(), Some("NET_ADMIN, SYS_ADMIN"));
+        assert_eq!(a[6].1.as_deref(), Some("/dev/dri"));
+        let v = validation(&s, "/volume1", &BTreeSet::new(), &|_| true);
+        assert_eq!(v.risks.len(), 10);
+        assert_eq!(v.risks[0].service, "a");
     }
 
     #[test]

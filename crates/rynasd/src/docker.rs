@@ -2604,6 +2604,27 @@ async fn stack_validate(
     ))
 }
 
+/// `POST /v1/docker/convert-run`: a `docker run` command line as a compose file (text only:
+/// nothing runs).
+async fn convert_run(
+    State(st): State<DkState>,
+    hd: HeaderMap,
+    body: Result<Json<rynas_api_types::docker::ConvertRunRequest>, JsonRejection>,
+) -> Res<Json<rynas_api_types::docker::ConvertRunResult>> {
+    let (s, who) = (dsvc(&st)?, user(&hd)?);
+    s.ops.admins.require_admin(&who, "Docker stacks")?;
+    let Json(req) = body?;
+    if req.command.len() > 64 * 1024 {
+        return Err(Error::invalid("command", "the command line is too long"));
+    }
+    let c = rynas_docker::run::convert(&req.command).map_err(|e| Error::invalid("command", e))?;
+    Ok(Json(rynas_api_types::docker::ConvertRunResult {
+        compose: c.compose,
+        name: c.name,
+        ignored: c.ignored,
+    }))
+}
+
 async fn stack_get(
     State(st): State<DkState>,
     UrlPath(name): UrlPath<String>,
@@ -4055,6 +4076,7 @@ fn docker_routes(st: DkState) -> Router {
         )
         .route("/v1/docker/stacks", get(stacks).post(stack_create))
         .route("/v1/docker/stacks/validate", post(stack_validate))
+        .route("/v1/docker/convert-run", post(convert_run))
         .route(
             "/v1/docker/stacks/import/preview",
             post(crate::docker_adopt::import_preview),

@@ -4636,6 +4636,24 @@ dk.val.ok	Файл корректен. Службы: {services}. Опублик�
 dk.val.ports	Порты уже заняты другими контейнерами: {ports}
 dk.val.outside	{path} ({service}) находится вне тома: путь не попадает в снимки стека, и папка не будет создана автоматически.
 dk.val.create	Папки, создаваемые перед запуском (владелец docker-apps): {paths}
+dk.risk.privileged	{service} работает в привилегированном режиме: полный root-доступ к NAS.
+dk.risk.docker_socket	{service} получает сокет Docker ({detail}): может запускать любые контейнеры, то есть имеет root-доступ к NAS.
+dk.risk.host_network	{service} использует сеть NAS напрямую: без изоляции, может слушать любой порт.
+dk.risk.host_pid	{service} видит все процессы NAS и может отправлять им сигналы.
+dk.risk.capabilities	{service} добавляет возможности ядра: {detail}.
+dk.risk.devices	{service} получает устройства NAS: {detail}.
+dk.risk.unconfined	{service} отключает ограничение: {detail}.
+dk.risk.system_folder	{service} монтирует системную папку NAS: {detail}.
+dk.risk.floating_tag	{service} использует {detail} без версии: каждое обновление может изменить приложение, и по номеру версии не понять, что изменилось.
+dk.risk.title	Параметры с властью над NAS
+dk.risk.text	Этот стек требует больше, чем нужно контейнеру для работы. Сохраняйте его, только если он из надёжного источника и его документация требует этих параметров.
+dk.risk.create	Всё равно создать
+dk.risk.save	Всё равно сохранить
+dk.run.open	Импортировать команду docker run
+dk.run.text	Вставьте команду docker run из документации приложения: она станет файлом compose стека. Сейчас ничего не запускается; проверьте файл перед созданием стека.
+dk.run.command	Команда docker run
+dk.run.convert	Преобразовать
+dk.run.ignored	Непреобразованные параметры, добавьте вручную, если они нужны: {options}
 dk.i.title	Образы
 dk.i.total	{n} · {size}
 dk.i.none	Нет образов

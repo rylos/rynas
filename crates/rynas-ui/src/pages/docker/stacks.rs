@@ -13,6 +13,7 @@ use leptos::task::spawn_local;
 use rynas_api_types::docker::{
     AutoOutcome, CreateStackRequest, DockerSettingsState, HoldReason, RemoveStackRequest, RollbackRequest, StackAutoUpdate, StackCreated, StackDetail, StackFiles, StackManager, StackSnapshot,
     StackState, StackSummary, StackUpdate, StackValidation, UpdatePolicy, UpdateStackRequest, UpdateVerdict, ValidateStackRequest, valid_stack_name,
+    ConvertRunRequest, ConvertRunResult, StackRisk, StackRiskKind,
 };
 
 use super::{Busy, act, action_url, container_pill, done_toast, empty, image_ref, manager_key, page, remote, row_btn, update_chip, updatable};
@@ -676,7 +677,63 @@ fn validation_view(v: StackValidation) -> AnyView {
     if !create.is_empty() {
         out.push(ui::note(Tone::Info, icons::FOLDER_PLUS, ui::text(tf("dk.val.create", &[("paths", &create.join(", "))]))));
     }
+    for r in &v.risks {
+        out.push(ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(risk_text(r))));
+    }
     out.into_any()
+}
+
+/// One risky setting of a service, in words.
+fn risk_text(r: &StackRisk) -> String {
+    let key = match r.kind {
+        StackRiskKind::Privileged => "dk.risk.privileged",
+        StackRiskKind::DockerSocket => "dk.risk.docker_socket",
+        StackRiskKind::HostNetwork => "dk.risk.host_network",
+        StackRiskKind::HostPid => "dk.risk.host_pid",
+        StackRiskKind::Capabilities => "dk.risk.capabilities",
+        StackRiskKind::Devices => "dk.risk.devices",
+        StackRiskKind::Unconfined => "dk.risk.unconfined",
+        StackRiskKind::SystemFolder => "dk.risk.system_folder",
+        StackRiskKind::FloatingTag => "dk.risk.floating_tag",
+    };
+    tf(key, &[("service", &r.service), ("detail", r.detail.as_deref().unwrap_or(""))])
+}
+
+/// "Import a docker run command": the command line pasted, converted by rynasd into a compose
+/// file (`ok` gets it; nothing runs).
+fn run_import(ok: Callback<ConvertRunResult>, close: Callback<()>) -> AnyView {
+    let text = RwSignal::new(String::new());
+    let err = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let go = move |_| {
+        busy.set(true);
+        err.set(None);
+        let body = ConvertRunRequest { command: text.get_untracked() };
+        spawn_local(async move {
+            let r = api::post::<_, ConvertRunResult>("/api/v1/docker/convert-run", Some(&body)).await;
+            let _ = busy.try_set(false);
+            match r {
+                Ok(c) => {
+                    ok.run(c);
+                    close.run(());
+                }
+                Err(e) => {
+                    let _ = err.try_set(Some(e.text()));
+                }
+            }
+        });
+    };
+    let body = view! {
+        <p class="dialog-text">{tr("dk.run.text")}</p>
+        {code_field("dk.run.command", text.into(), Callback::new(move |v| text.set(v)), err.into(), 8, None)}
+    }
+    .into_any();
+    let foot = view! {
+        <button type="button" class="btn ghost" disabled=move || busy.get() on:click=move |_| close.run(())>{tr("cancel")}</button>
+        <button type="button" class="btn primary" disabled=move || busy.get() || text.with(|t| t.trim().is_empty()) on:click=go>{spinner(busy)}{tr("dk.run.convert")}</button>
+    }
+    .into_any();
+    ui::dialog(ui::DlgKind::Wide, Signal::stored(t("dk.run.open").to_string()), close, body, Some(foot))
 }
 
 /// Create (`None`) or edit (`Some(name)`) a rynas stack.
@@ -741,7 +798,21 @@ fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Ca
             }
         });
     };
-    let save = Callback::new(move |_| {
+    let importing = RwSignal::new(false);
+    let ignored = RwSignal::new(Vec::<String>::new());
+    let imported = Callback::new(move |c: ConvertRunResult| {
+        compose.set(c.compose);
+        if n.with_untracked(|v| v.is_empty()) {
+            n.set(c.name);
+        }
+        ignored.set(c.ignored);
+        validation.set(None);
+    });
+    // the risky settings of the files being saved, waiting for a confirmation
+    let risks_ask = RwSignal::new(None::<Vec<StackRisk>>);
+    // the files whose risks were confirmed (a change asks again)
+    let confirmed = StoredValue::new(None::<(String, String)>);
+    let do_save = Callback::new(move |_| {
         busy.set(true);
         error.set(None);
         compose_err.set(None);
@@ -776,6 +847,49 @@ fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Ca
             }
         });
     });
+    // a stack with risky settings is saved after a confirmation that lists them; a check that
+    // fails here is left to the save, which reports it
+    let save = Callback::new(move |_| {
+        let files = (compose.get_untracked(), env.get_untracked());
+        if confirmed.get_value().as_ref() == Some(&files) {
+            do_save.run(());
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let body = ValidateStackRequest { name: Some(n.get_untracked()).filter(|v| !v.is_empty()), compose: files.0.clone(), env: files.1.clone() };
+        spawn_local(async move {
+            let r = api::post::<_, StackValidation>("/api/v1/docker/stacks/validate", Some(&body)).await;
+            let _ = busy.try_set(false);
+            match r {
+                Ok(v) if v.ok && !v.risks.is_empty() => {
+                    let _ = validation.try_set(Some(v.clone()));
+                    let _ = risks_ask.try_set(Some(v.risks));
+                }
+                _ => do_save.run(()),
+            }
+        });
+    });
+    let risk_dialog = move || {
+        risks_ask.get().map(|risks| {
+            let extra = view! { <ul class="nocow-costs">{risks.iter().map(|r| view! { <li>{risk_text(r)}</li> }).collect_view()}</ul> }.into_any();
+            ui::confirm(Confirm {
+                extra: Some(extra),
+                ..Confirm::new(
+                    t("dk.risk.title").to_string(),
+                    t("dk.risk.text").to_string(),
+                    if creating { "dk.risk.create" } else { "dk.risk.save" },
+                    true,
+                    Callback::new(move |_| {
+                        confirmed.set_value(Some((compose.get_untracked(), env.get_untracked())));
+                        risks_ask.set(None);
+                        do_save.run(());
+                    }),
+                    Callback::new(move |_| risks_ask.set(None)),
+                )
+            })
+        })
+    };
     let body = move || {
         if !loaded.get() {
             return ui::loading(load_err.into(), Callback::new(move |_| load()), 8);
@@ -790,6 +904,12 @@ fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Ca
                 })}
                 {move || read_only.get().then(|| ui::note(Tone::Info, icons::LOCK, ui::text(t("dk.ad.ed_ro").to_string())))}
                 {move || other_files.with(|o| (!o.is_empty()).then(|| ui::note(Tone::Info, icons::FILE, ui::text(tf("dk.ad.ed_others", &[("files", &o.join(", "))])))))}
+                {creating.then(|| view! {
+                    <div class="btn-row">
+                        <button type="button" class="btn ghost" on:click=move |_| importing.set(true)><Icon icon=icons::IMPORT size=16 />{tr("dk.run.open")}</button>
+                    </div>
+                })}
+                {move || ignored.with(|i| (!i.is_empty()).then(|| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(tf("dk.run.ignored", &[("options", &i.join(", "))])))))}
                 {code_field("dk.ed.compose", compose.into(), Callback::new(move |v| { compose.set(v); validation.set(None); }), compose_err.into(), 16, (!read_only.get_untracked()).then_some(".yaml,.yml,text/yaml,application/yaml"))}
                 {code_field("dk.ed.env", env.into(), Callback::new(move |v| { env.set(v); validation.set(None); }), Signal::stored(None), 5, (!read_only.get_untracked()).then_some(".env,text/plain"))}
                 <p class="field-help">{tr("dk.ed.env_help")}</p>
@@ -813,5 +933,6 @@ fn editor(name: Option<String>, settings: Remote<DockerSettingsState>, close: Ca
         Some(n) => tf("edit_named", &[("name", n)]),
         None => t("dk.s.create").to_string(),
     };
-    ui::drawer(Signal::stored(title), close, view! { {body} }.into_any(), foot)
+    let import_dialog = move || importing.get().then(|| run_import(imported, Callback::new(move |_| importing.set(false))));
+    ui::drawer(Signal::stored(title), close, view! { {body}{import_dialog}{risk_dialog} }.into_any(), foot)
 }

@@ -802,6 +802,63 @@ pub struct StackValidation {
     /// Published host ports another container already uses.
     pub port_conflicts: Vec<String>,
     pub binds: Vec<BindCheck>,
+    /// What gives a service power over the NAS (root-level access, the host's network, a
+    /// moving image tag): the editor asks for a confirmation before saving such a stack.
+    #[serde(default)]
+    pub risks: Vec<StackRisk>,
+}
+
+/// One risky setting of a stack's service ([`StackValidation::risks`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StackRisk {
+    pub service: String,
+    pub kind: StackRiskKind,
+    /// The value behind it (the capabilities, the devices, the image), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StackRiskKind {
+    /// `privileged: true`: root on the NAS.
+    #[default]
+    Privileged,
+    /// The Docker socket mounted: root on the NAS.
+    DockerSocket,
+    /// `network_mode: host`: every port of the NAS, no isolation.
+    HostNetwork,
+    /// `pid: host`: sees and signals every process of the NAS.
+    HostPid,
+    /// `cap_add`: kernel powers beyond the default set.
+    Capabilities,
+    /// `devices`: hardware of the NAS passed in.
+    Devices,
+    /// `security_opt` turning a confinement off (`seccomp`/`apparmor` `unconfined`).
+    Unconfined,
+    /// A bind of `/` or a system folder (`/etc`, `/root`, `/var/lib/docker`…).
+    SystemFolder,
+    /// No tag or `latest`: an update changes the app without a version to tell.
+    FloatingTag,
+}
+
+/// Body of `POST /api/v1/docker/convert-run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ConvertRunRequest {
+    /// A `docker run …` command line (as copied from a README; line continuations allowed).
+    pub command: String,
+}
+
+/// Answer of `POST /api/v1/docker/convert-run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConvertRunResult {
+    /// `compose.yaml` with one service.
+    pub compose: String,
+    /// A stack name suggestion (`--name` or the image's name).
+    pub name: String,
+    /// Options not converted, as written: to be added by hand if they matter.
+    pub ignored: Vec<String>,
 }
 
 /// Body of `POST /api/v1/docker/stacks/{name}/update` (and `pull`).

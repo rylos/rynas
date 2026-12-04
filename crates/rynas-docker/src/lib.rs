@@ -32,6 +32,7 @@ pub mod install;
 pub mod model;
 pub mod policy;
 pub mod registry;
+pub mod run;
 pub mod safefs;
 pub mod snapshots;
 pub mod stacks;

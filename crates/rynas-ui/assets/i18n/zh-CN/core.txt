@@ -5108,6 +5108,24 @@ dk.val.ok	文件有效。服务：{services}。已发布端口：{ports}。
 dk.val.ports	这些端口已被其他容器占用：{ports}
 dk.val.outside	{path}（{service}）位于存储卷之外，该目录需要手动创建，应用栈快照也不会包含它。
 dk.val.create	启动前将创建以下目录，所有者为 docker-apps：{paths}
+dk.risk.privileged	{service} 以特权模式运行：拥有 NAS 的完全 root 权限。
+dk.risk.docker_socket	{service} 获得 Docker 套接字（{detail}）：可以运行任何容器，即拥有 NAS 的 root 权限。
+dk.risk.host_network	{service} 直接使用 NAS 的网络：没有隔离，可以监听任何端口。
+dk.risk.host_pid	{service} 可以看到 NAS 的所有进程并向其发送信号。
+dk.risk.capabilities	{service} 添加了内核能力：{detail}。
+dk.risk.devices	{service} 获得 NAS 的设备：{detail}。
+dk.risk.unconfined	{service} 关闭了一项限制：{detail}。
+dk.risk.system_folder	{service} 挂载了 NAS 的系统目录：{detail}。
+dk.risk.floating_tag	{service} 使用不带版本的 {detail}：每次更新都可能改变应用，且没有版本号说明改了什么。
+dk.risk.title	对 NAS 有控制权的设置
+dk.risk.text	此堆栈要求的权限超出容器运行所需。仅当它来自可信来源且其文档要求这些设置时才保存。
+dk.risk.create	仍然创建
+dk.risk.save	仍然保存
+dk.run.open	导入 docker run 命令
+dk.run.text	粘贴应用文档中的 docker run 命令：它将成为堆栈的 compose 文件。现在不会运行任何内容；创建堆栈前请检查该文件。
+dk.run.command	docker run 命令
+dk.run.convert	转换
+dk.run.ignored	未转换的选项，如有需要请手动添加：{options}
 dk.i.title	镜像
 dk.i.total	{n} · {size}
 dk.i.none	无镜像
