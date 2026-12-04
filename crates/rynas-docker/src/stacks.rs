@@ -601,18 +601,16 @@ fn human_bytes(b: u64) -> String {
 /// root already, get it mounted.
 /// - the folder: `0770 root:docker-apps`;
 /// - `compose.yaml`: `0660 root:docker-apps`;
-/// - `.env` (generated secrets): `0640 root:docker-apps`.
+/// - `.env` (generated secrets; managers edit it too): `0660 root:docker-apps`.
+///
+/// Every write sets these modes again, whatever the file had (a manager writes 0644).
 ///
 /// Extra files of a new stack and bind folders belong to `docker-apps` (the apps' data).
 pub const STACK_DIR_MODE: u32 = 0o770;
 pub const COMPOSE_MODE: u32 = 0o660;
-pub const ENV_MODE: u32 = 0o640;
+pub const ENV_MODE: u32 = 0o660;
 /// The stacks folder itself: `0775 root:docker-apps`.
 pub const STACKS_MODE: u32 = 0o775;
-/// Modes rynas gave before 2026-12-04 (`compose.yaml`, `.env`): a file still at one of them
-/// gets the new mode on the next write instead of counting as a stricter choice.
-const OLD_COMPOSE_MODE: u32 = 0o640;
-const OLD_ENV_MODE: u32 = 0o600;
 
 /// Stack folders below `root` (`/` in production, the dry root under `--dry-system`).
 pub struct StackFs<'a> {
@@ -795,15 +793,10 @@ impl StackFs<'_> {
         let file = find_compose(&self.real(&layout.stack(name)))
             .ok_or_else(|| StackError::NotFound(format!("stack {name} has no compose file")))?;
         let dir = self.open_stack(layout, name).map_err(StackError::Failed)?;
-        // modes no looser than rynas's (a stricter one the administrator chose stays; the
-        // one rynas itself gave before goes to the current one)
-        let mode = |f: &str, max: u32, old: u32| {
-            safefs::mode_at(&dir, f).map_or(max, |m| if m & 0o777 == old { max } else { m & max })
-        };
-        let cmode = mode(file, COMPOSE_MODE, OLD_COMPOSE_MODE);
-        let emode = mode(ENV_FILE, ENV_MODE, OLD_ENV_MODE);
-        self.write_file(&dir, file, compose, cmode, self.root_group())
-            .and_then(|_| self.write_file(&dir, ENV_FILE, env, emode, self.root_group()))
+        // always the shared modes: a file a manager made (0644) or one rynas made before
+        // 2026-12-04 would otherwise lock the manager out after this write
+        self.write_file(&dir, file, compose, COMPOSE_MODE, self.root_group())
+            .and_then(|_| self.write_file(&dir, ENV_FILE, env, ENV_MODE, self.root_group()))
             .map_err(StackError::Failed)
     }
 
@@ -1250,8 +1243,8 @@ mod tests {
             (f.compose_file.as_str(), f.env.as_str()),
             ("compose.yaml", "PUID=1000\n")
         );
-        // a stack made before 2026-12-04 (`.env` 0600, compose 0640) gets the group modes on
-        // the next write; a stricter mode the administrator chose stays
+        // a stack made before 2026-12-04 (`.env` 0600, compose 0640) or by a manager (0644)
+        // gets the group modes on the next write
         let chmod = |f: &str, m: u32| {
             std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(m)).unwrap()
         };
@@ -1260,9 +1253,9 @@ mod tests {
         s.write_files(&l, "app", "services: {}\n", "A=2\n").unwrap();
         assert_eq!(s.read_files(&l, "app").unwrap().env, "A=2\n");
         assert_eq!((mode(".env"), mode("compose.yaml")), (ENV_MODE, COMPOSE_MODE));
-        chmod("compose.yaml", 0o600);
+        chmod("compose.yaml", 0o644);
         s.write_files(&l, "app", "services: {}\n", "A=3\n").unwrap();
-        assert_eq!(mode("compose.yaml"), 0o600);
+        assert_eq!(mode("compose.yaml"), COMPOSE_MODE);
         let stacks = d.path().join("vol1/docker/stacks");
         assert_eq!(std::fs::metadata(stacks).unwrap().permissions().mode() & 0o777, 0o755);
         assert!(matches!(
