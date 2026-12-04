@@ -18,7 +18,7 @@ const STATE: &str = "/api/v1/photos/faces";
 #[component]
 pub fn PeopleView(nav: Callback<String>) -> impl IntoView {
     view! {
-        <div class="ph-folders">
+        <div class="ph-folders ph-people-page">
             <div class="ph-page-head"><h2 class="ph-page-title">{t("nav.people")}</h2></div>
             <DataGate path=STATE prefix="faces" default_mb="39" ready=Callback::new(move |(_, update): (DataState, AnyView)| {
                 view! { <PeopleList nav=nav /><p class="ph-hint ph-credit">{t("faces.credit")}" "{update}</p> }.into_any()

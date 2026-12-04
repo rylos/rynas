@@ -224,7 +224,7 @@ fn trial_banner(pg: Page) -> Option<AnyView> {
         view! {
             <section class="card net-trial" aria-labelledby="ssh-trial-h">
                 <div class="net-trial-head">
-                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=22 /></span>
+                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=18 /></span>
                     <div class="net-trial-text">
                         <h2 id="ssh-trial-h">{tr("ssh.trial_title")}</h2>
                         <p>{if mine { t("ssh.trial_text").to_string() } else { tf("ssh.trial_other", &[("user", &trial.owner)]) }}</p>
@@ -242,11 +242,11 @@ fn trial_banner(pg: Page) -> Option<AnyView> {
                 {crate::form::form_error(error)}
                 <div class="net-trial-actions">
                     {mine.then(|| view! {
-                        <button class="btn primary lg" disabled=move || busy.get() on:click=keep.clone()>
+                        <button class="btn primary" disabled=move || busy.get() on:click=keep.clone()>
                             {crate::form::spinner(busy)}<Icon icon=icons::CHECK size=18 />{tr("ssh.keep")}
                         </button>
                     })}
-                    <button class="btn ghost lg" disabled=move || busy.get() on:click=undo>
+                    <button class="btn ghost" disabled=move || busy.get() on:click=undo>
                         <Icon icon=icons::ROTATE_CCW size=18 />{tr("rollback_now")}
                     </button>
                 </div>
@@ -316,7 +316,11 @@ fn settings_form(pg: Page, init: SshSettings) -> AnyView {
             let r = api::put::<_, SshApplied>(URL, &body).await;
             match r {
                 Ok(a) => match a.trial {
-                    Some(t) => pg.local_deadline.set(Some(started + f64::from(t.timeout_s) * 1000.0)),
+                    Some(t) => {
+                        // the clock only ticks while a change waits: start it from now
+                        pg.now.set(js_sys::Date::now());
+                        pg.local_deadline.set(Some(started + f64::from(t.timeout_s) * 1000.0));
+                    }
                     None => toast(Tone::Ok, t("ssh.saved").to_string()),
                 },
                 Err(e) => error.set(Some(e.text())),

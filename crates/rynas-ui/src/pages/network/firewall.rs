@@ -172,11 +172,24 @@ fn row_name(r: &FwRule) -> String {
 #[component]
 pub fn Firewall() -> impl IntoView {
     let pg = Page { st: Remote::<FwState>::new(URL), local_deadline: RwSignal::new(None), now: RwSignal::new(js_sys::Date::now()), skew: RwSignal::new(0.0) };
+    // a trial this browser just started brings its banner into view (Save sits at the bottom)
+    let shown_trial = StoredValue::new(false);
     Effect::new(move || {
         let Some(no_trial) = pg.st.data.with(|s| s.as_ref().map(|s| s.trial.is_none())) else { return };
         if no_trial && pg.local_deadline.get_untracked().is_some() {
             pg.local_deadline.set(None);
         }
+        let started_here = !no_trial && pg.local_deadline.get_untracked().is_some();
+        if started_here && !shown_trial.get_value() {
+            request_animation_frame(|| {
+                if let Some(el) = document().query_selector(".net-trial").ok().flatten() {
+                    let o = web_sys::ScrollIntoViewOptions::new();
+                    o.set_block(web_sys::ScrollLogicalPosition::Center);
+                    el.scroll_into_view_with_scroll_into_view_options(&o);
+                }
+            });
+        }
+        shown_trial.set_value(started_here);
         if let Some(d) = api::last_server_date() {
             pg.skew.set(d - js_sys::Date::now());
         }
@@ -296,7 +309,7 @@ fn trial_banner(pg: Page) -> Option<AnyView> {
         view! {
             <section class="card net-trial" aria-labelledby="fw-trial-h">
                 <div class="net-trial-head">
-                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=22 /></span>
+                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=18 /></span>
                     <div class="net-trial-text">
                         <h2 id="fw-trial-h">{tr("fw.trial_title")}</h2>
                         <p>{if mine { t("fw.trial_text").to_string() } else { tf("fw.trial_other", &[("user", &trial.owner)]) }}</p>
@@ -308,11 +321,11 @@ fn trial_banner(pg: Page) -> Option<AnyView> {
                 {form_error(error)}
                 <div class="net-trial-actions">
                     {mine.then(|| view! {
-                        <button class="btn primary lg" disabled=move || busy.get() on:click=keep.clone()>
+                        <button class="btn primary" disabled=move || busy.get() on:click=keep.clone()>
                             {spinner(busy)}<Icon icon=icons::CHECK size=18 />{tr("fw.keep")}
                         </button>
                     })}
-                    <button class="btn ghost lg" disabled=move || busy.get() on:click=undo>
+                    <button class="btn ghost" disabled=move || busy.get() on:click=undo>
                         <Icon icon=icons::ROTATE_CCW size=18 />{tr("rollback_now")}
                     </button>
                 </div>
@@ -352,7 +365,11 @@ fn editor(pg: Page, init: FwSettings) -> AnyView {
             let started = js_sys::Date::now();
             match api::put::<_, FwApplied>(URL, &body).await {
                 Ok(a) => match a.trial {
-                    Some(tr) => pg.local_deadline.set(Some(started + f64::from(tr.timeout_s) * 1000.0)),
+                    Some(tr) => {
+                        // the clock only ticks while a change waits: start it from now
+                        pg.now.set(js_sys::Date::now());
+                        pg.local_deadline.set(Some(started + f64::from(tr.timeout_s) * 1000.0));
+                    }
                     None => toast(Tone::Ok, t("fw.saved").to_string()),
                 },
                 Err(e) => error.set(Some(e.text())),

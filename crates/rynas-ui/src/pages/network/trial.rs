@@ -421,7 +421,7 @@ pub fn banner(net: Net) -> AnyView {
         view! {
             <section class="card net-trial calm" aria-labelledby="net-trial-h">
                 <div class="net-trial-head">
-                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=22 /></span>
+                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=18 /></span>
                     <div class="net-trial-text">
                         <h2 id="net-trial-h">{tr("net.booted_title")}</h2>
                         <p>{text}</p>
@@ -432,10 +432,10 @@ pub fn banner(net: Net) -> AnyView {
                 </div>
                 {crate::form::form_error(tl.error)}
                 <div class="net-trial-actions">
-                    <button class="btn primary lg" disabled=move || tl.busy.get() on:click=move |_| tl.keep_boot(net)>
+                    <button class="btn primary" disabled=move || tl.busy.get() on:click=move |_| tl.keep_boot(net)>
                         {crate::form::spinner(tl.busy)}<Icon icon=icons::CHECK size=18 />{tr("net.booted_keep")}
                     </button>
-                    <button class="btn ghost lg" disabled=move || tl.busy.get() on:click=move |_| tl.rollback(net)>
+                    <button class="btn ghost" disabled=move || tl.busy.get() on:click=move |_| tl.rollback(net)>
                         <Icon icon=icons::ROTATE_CCW size=18 />{tr("net.booted_back")}
                     </button>
                 </div>
@@ -448,7 +448,7 @@ pub fn banner(net: Net) -> AnyView {
         view! {
             <section class="card net-trial calm" aria-labelledby="net-trial-h">
                 <div class="net-trial-head">
-                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=22 /></span>
+                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=18 /></span>
                     <div class="net-trial-text">
                         <h2 id="net-trial-h">{tr("net.boot_title")}</h2>
                         <p>{tf("net.boot_text", &[("ifaces", &ifaces)])}</p>
@@ -469,7 +469,7 @@ pub fn banner(net: Net) -> AnyView {
         view! {
             <section class="card net-trial" tabindex="-1" aria-labelledby="net-trial-h">
                 <div class="net-trial-head">
-                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=22 /></span>
+                    <span class="net-trial-icon"><Icon icon=icons::TIMER size=18 /></span>
                     <div class="net-trial-text">
                         <h2 id="net-trial-h">{title}</h2>
                         <p>{text}</p>
@@ -485,14 +485,14 @@ pub fn banner(net: Net) -> AnyView {
                 <div class="net-trial-actions" hidden=skip>
                     {move || if has_token() {
                         view! {
-                            <button class="btn primary lg" disabled=move || tl.busy.get() || trial.with(Option::is_none) on:click=move |_| tl.confirm(net)>
+                            <button class="btn primary" disabled=move || tl.busy.get() || trial.with(Option::is_none) on:click=move |_| tl.confirm(net)>
                                 {crate::form::spinner(tl.busy)}<Icon icon=icons::CHECK size=18 />{tr("net.confirm")}
                             </button>
                         }.into_any()
                     } else {
                         view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("net.no_token")}</p> }.into_any()
                     }}
-                    <button class="btn ghost lg" disabled=move || tl.busy.get() || trial.with(Option::is_none) on:click=move |_| tl.rollback(net)>
+                    <button class="btn ghost" disabled=move || tl.busy.get() || trial.with(Option::is_none) on:click=move |_| tl.rollback(net)>
                         <Icon icon=icons::ROTATE_CCW size=18 />{tr("rollback_now")}
                     </button>
                 </div>
