@@ -185,6 +185,8 @@ fn is_digest(d: &str) -> bool {
 
 /// The tags worth offering, newest version first: releases, then the moving names
 /// (`latest`, `stable`), then the rest; signatures and attestations (`sha256-….sig`) left out.
+/// A name that starts with a word (`version-12.4`: an alias that moves with every build)
+/// comes after the builds that start with their number (`12.4ubu2604-ls62`).
 pub fn sort_tags(tags: Vec<String>, keep_order: bool) -> Vec<String> {
     use crate::policy::{TagVersion, parse_tag};
     let mut tags: Vec<String> = tags
@@ -193,18 +195,24 @@ pub fn sort_tags(tags: Vec<String>, keep_order: bool) -> Vec<String> {
         // per-architecture tags (`arm64v8-1.2`): the plain tag picks the platform itself
         .filter(|t| !["amd64-", "arm64v8-", "arm32v7-", "arm32v6-", "i386-", "ppc64le-", "s390x-", "riscv64-"].iter().any(|p| t.starts_with(p)))
         .collect();
+    // a build whose number the parser does not read (`12.4ubu2604-ls62`): ahead of the
+    // names that start with a word (`version-12.4ubu2604`, an alias moving with each build)
+    let numbered = |t: &str| t.strip_prefix('v').unwrap_or(t).starts_with(|c: char| c.is_ascii_digit());
     if keep_order {
-        // the registry's order (Docker Hub: updated last first), releases ahead of the rest
-        let (mut rel, rest): (Vec<String>, Vec<String>) =
-            tags.into_iter().partition(|t| matches!(parse_tag(t), TagVersion::Version { pre: false, .. }));
-        rel.extend(rest);
-        return rel;
+        // the registry's order (Docker Hub: updated last first) inside each group
+        tags.sort_by_key(|t| match parse_tag(t) {
+            TagVersion::Version { pre: false, .. } => 0,
+            TagVersion::Unknown if numbered(t) => 1,
+            _ => 2,
+        });
+        return tags;
     }
     let rank = |t: &str| match parse_tag(t) {
         TagVersion::Version { pre: false, nums, build, .. } => (0, nums, build),
-        TagVersion::Floating => (1, Vec::new(), Vec::new()),
-        TagVersion::Version { nums, build, .. } => (2, nums, build),
-        TagVersion::Unknown => (3, Vec::new(), Vec::new()),
+        TagVersion::Unknown if numbered(t) => (1, Vec::new(), Vec::new()),
+        TagVersion::Floating => (2, Vec::new(), Vec::new()),
+        TagVersion::Version { nums, build, .. } => (3, nums, build),
+        TagVersion::Unknown => (4, Vec::new(), Vec::new()),
     };
     tags.sort_by(|a, b| {
         let (ra, rb) = (rank(a), rank(b));
@@ -506,6 +514,15 @@ mod tests {
         assert_eq!(
             sort_tags(t(&["latest", "nightly-2026", "10.11.1", "arm64v8-10.11.1", "10.11.0", "10.11-rc1"]), true),
             t(&["10.11.1", "10.11.0", "latest", "nightly-2026", "10.11-rc1"])
+        );
+        // linuxserver: the moving `version-` alias behind the build it points at
+        assert_eq!(
+            sort_tags(t(&["version-12.4ubu2604", "12.4ubu2604-ls62", "latest", "v1.2.3"]), true),
+            t(&["v1.2.3", "12.4ubu2604-ls62", "version-12.4ubu2604", "latest"])
+        );
+        assert_eq!(
+            sort_tags(t(&["version-12.4ubu2604", "12.4ubu2604-ls62", "latest", "version-1.2"]), false),
+            t(&["12.4ubu2604-ls62", "latest", "version-1.2", "version-12.4ubu2604"])
         );
         let c = parse_image_config(&serde_json::json!({"config": {
             "ExposedPorts": {"8096/tcp": {}, "1900/udp": {}},
