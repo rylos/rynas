@@ -10,7 +10,7 @@ license.workspace = true
 default = []
 # signed online catalogue updates (`online` module, rynasd only): minisign verification,
 # the .tar.zst archive and its checks
-online = ["dep:minisign-verify", "dep:zstd", "dep:tar", "dep:sha2", "dep:jiff"]
+online = ["dep:minisign-verify", "dep:zstd", "dep:tar", "dep:jiff"]
 # signs test indexes with a key made inside the tests (never a real key); for tests only
 test-signing = ["online", "dep:ed25519-dalek", "dep:blake2"]
 
@@ -30,7 +30,8 @@ regex-lite = "0.1.9"
 minisign-verify = { version = "0.3.0", optional = true }
 zstd = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
+# digest of the rendered compose (`x-rynas.digest`: hand edits found before an update)
+sha2.workspace = true
 jiff = { workspace = true, optional = true }
 ed25519-dalek = { version = "2.2.0", optional = true, default-features = false, features = ["std"] }
 blake2 = { version = "0.11.0", optional = true }

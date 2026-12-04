@@ -130,6 +130,11 @@ fn check_rendered(app: &CatalogApp, rendered: &render::RenderedStack) {
     let meta = render::installed_meta(&text).unwrap().expect("x-rynas");
     assert_eq!(meta.app, *id);
     assert_eq!(meta.version, app.manifest.version);
+    // the digest matches the file as written, and a change to a service is found
+    assert!(meta.digest.is_some(), "{id}: no digest");
+    assert!(!render::hand_edited(&text).unwrap(), "{id}: digest does not round-trip");
+    let edited = text.replacen("services:", "services:\n  extra:\n    image: x:1", 1);
+    assert!(render::hand_edited(&edited).unwrap(), "{id}: edit not found");
 
     // only ${VAR} kept, each defined in .env
     let env = render::parse_env(&String::from_utf8(env_file.contents.clone()).unwrap());
@@ -288,7 +293,13 @@ fn update_plan_lists_image_changes_and_migrations() {
     let old_digest = "sha256:".to_owned() + &"0".repeat(64);
     let compose_text = String::from_utf8(installed.file("compose.yaml").unwrap().contents.clone()).unwrap();
     let new_digest = installed.images[0].1.digest.clone().unwrap();
-    let compose_text = compose_text.replace(&new_digest, &old_digest);
+    // an image digest changed in the file is a hand edit
+    let edited = compose_text.replace(&new_digest, &old_digest);
+    let env_text0 = String::from_utf8(installed.file(".env").unwrap().contents.clone()).unwrap();
+    let r = plan::prepare_update(&new, "rynas", &Provided::example("uptime-kuma"), "uptime-kuma", &edited, &env_text0, &BTreeMap::new());
+    assert_eq!(r.unwrap_err(), RenderError::HandEdited("uptime-kuma".into()));
+    // the same file rendered before 2026-12-04 (no x-rynas digest) updates
+    let compose_text: String = edited.lines().filter(|l| !l.trim_start().starts_with("digest:")).map(|l| format!("{l}\n")).collect();
     let env_text = String::from_utf8(installed.file(".env").unwrap().contents.clone()).unwrap();
 
     let plan = plan::update_plan(&new, &compose_text, &env_text).unwrap();

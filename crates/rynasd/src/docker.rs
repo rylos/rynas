@@ -751,6 +751,24 @@ impl DockerSvc {
         if let Some(l) = self.layout() {
             let dir = rynas_docker::under(&self.root, &l.stack(name));
             if rynas_docker::stacks::find_compose(&dir).is_some() {
+                // a project of another tool with the same name: `-p <name>` would act on its
+                // containers too
+                let foreign = self.containers().await.is_ok_and(|cs| {
+                    cs.iter().any(|s| {
+                        s.c.stack.as_deref() == Some(name)
+                            && rynas_docker::model::rynas_stack(s, Some(&l)).is_none()
+                    })
+                });
+                if foreign {
+                    return Err(Error::new(
+                        StatusCode::CONFLICT,
+                        error_codes::STACK_NOT_MANAGED,
+                        format!(
+                            "another compose project named {name} runs from a different folder: \
+                             rename one of the two before acting on the stack"
+                        ),
+                    ));
+                }
                 return Ok(l);
             }
         }
@@ -2834,7 +2852,13 @@ fn stack_cmd_of(
     match (rynas_docker::stacks::find_compose(&native), s.adopted_get(name)) {
         (Some(file), _) => {
             let (dir_s, n) = (native.to_string_lossy().into_owned(), name.to_string());
-            Ok((Box::new(move |a| compose_cmd(&n, &dir_s, file, None, a)), true))
+            Ok((
+                Box::new(move |a| {
+                    rynas_docker::stacks::native_cmd(&n, &native, a)
+                        .unwrap_or_else(|| compose_cmd(&n, &dir_s, file, None, a))
+                }),
+                true,
+            ))
         }
         (None, Some(ad)) => {
             if ad.read_only {

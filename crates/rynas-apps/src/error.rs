@@ -71,6 +71,9 @@ pub enum RenderError {
     InvalidStackName(String),
     /// The installed stack is not this app, or its `x-rynas` block is unreadable.
     NotInstalledApp(String),
+    /// The installed compose file was changed after rynas wrote it (by hand or by another
+    /// manager): an update would drop the change.
+    HandEdited(String),
     /// A migration could not be applied.
     Migration(String),
     /// The entry's compose or overlay is broken (should have been caught by lint).
@@ -90,6 +93,7 @@ impl RenderError {
             Self::UndefinedVariable(_) => "apps.undefined_variable",
             Self::InvalidStackName(_) => "apps.invalid_stack_name",
             Self::NotInstalledApp(_) => "apps.not_installed_app",
+            Self::HandEdited(_) => "apps.hand_edited",
             Self::Migration(_) => "apps.migration",
             Self::Compose(_) => "apps.compose",
             Self::Random(_) => "apps.random",
@@ -107,6 +111,12 @@ impl fmt::Display for RenderError {
             Self::UndefinedVariable(v) => write!(f, "compose references undefined variable {v}"),
             Self::InvalidStackName(v) => write!(f, "invalid stack name `{v}`"),
             Self::NotInstalledApp(m) => write!(f, "not an installed catalogue app: {m}"),
+            Self::HandEdited(stack) => write!(
+                f,
+                "the compose file of {stack} was changed outside the app page: an update would \
+                 drop the change. Move it to compose.override.yaml next to it (kept across \
+                 updates), or convert the app to a custom stack"
+            ),
             Self::Migration(m) => write!(f, "migration failed: {m}"),
             Self::Compose(m) => write!(f, "compose: {m}"),
             Self::Random(m) => write!(f, "secret generation: {m}"),

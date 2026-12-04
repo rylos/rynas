@@ -1138,6 +1138,7 @@ pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> R
         if d.meta.version != m.version {
             return Err(format!("{stack} is {} {} and the catalog has {}: update it first", m.name, d.meta.version, m.version));
         }
+        crate::apps::refuse_hand_edited(stack, &d.compose).map_err(|e| e.2)?;
         let ids = a.stack_ids(&env).map_err(|e| e.2)?;
         let bind = env.get("RYNAS_BIND").cloned().unwrap_or_else(|| "127.0.0.1".into());
         let provided = a.provided(&l, stack, &bind, ids);

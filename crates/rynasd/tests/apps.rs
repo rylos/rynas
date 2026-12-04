@@ -651,7 +651,7 @@ async fn install_update_convert_and_uninstall_as_dry_runs() {
             .permissions()
             .mode()
             & 0o777,
-        0o600
+        rynas_docker::stacks::ENV_MODE
     );
     assert!(dir.join("data").is_dir());
     // the folder exists now: a second install is refused
@@ -705,8 +705,10 @@ async fn install_update_convert_and_uninstall_as_dry_runs() {
     } else {
         "0"
     };
-    let old = format!("{}{flip}{}", &compose[..at], &compose[at + 1..])
-        .replace("version: 1.0.0", "version: 0.9.0");
+    let old = without_digest(
+        &format!("{}{flip}{}", &compose[..at], &compose[at + 1..])
+            .replace("version: 1.0.0", "version: 0.9.0"),
+    );
     std::fs::write(dir.join("compose.yaml"), &old).unwrap();
     let (s, b) = call(&e, "GET", "/v1/apps/installed/vaultwarden/update", None).await;
     let u: AppUpdatePlan = json_of(s, &b);
@@ -821,8 +823,6 @@ fn app_stacks(r: &rynas_api_types::docker::UpdateReport) -> Vec<String> {
     r.stacks.iter().filter(|u| u.app.is_some()).map(|u| u.stack.clone()).collect()
 }
 
-/// Makes the installed `stack` older than the catalogue's `version`: another image digest and
-/// an older version in its compose file.
 fn make_older(e: &Env, stack: &str, version: &str) {
     let path = e.stack(stack).join("compose.yaml");
     let compose = std::fs::read_to_string(&path).unwrap();
@@ -830,7 +830,17 @@ fn make_older(e: &Env, stack: &str, version: &str) {
     let flip = if &compose[at..at + 1] == "0" { "1" } else { "0" };
     let old = format!("{}{flip}{}", &compose[..at], &compose[at + 1..])
         .replace(&format!("version: {version}"), "version: 0.0.1");
-    std::fs::write(&path, old).unwrap();
+    std::fs::write(&path, without_digest(&old)).unwrap();
+}
+
+/// A compose file as rendered before 2026-12-04: no `x-rynas.digest`, so a faked older
+/// install does not count as a hand edit.
+fn without_digest(compose: &str) -> String {
+    compose
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("digest:"))
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 /// An app updated by hand, alone or with "Update selected", leaves the automatic update's

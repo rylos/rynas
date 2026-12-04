@@ -97,6 +97,34 @@ pub fn find_compose(dir: &Path) -> Option<&'static str> {
         .find(|f| std::fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file()))
 }
 
+/// The compose files of a stack folder, in `-f` order: the compose file and, when it is a
+/// regular file next to it, its override (`compose.override.yaml` for `compose.yaml`, as
+/// plain `docker compose up` reads it: a container manager on the same folder sees both).
+/// Changes kept in the override survive an app update, which rewrites only the compose file.
+pub fn stack_files(dir: &Path) -> Vec<String> {
+    let Some(main) = find_compose(dir) else {
+        return Vec::new();
+    };
+    let stem = main.rsplit_once('.').map_or(main, |(s, _)| s);
+    let over = ["yaml", "yml"]
+        .iter()
+        .map(|ext| format!("{stem}.override.{ext}"))
+        .find(|f| std::fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file()));
+    let abs = |f: &str| dir.join(f).to_string_lossy().into_owned();
+    std::iter::once(abs(main)).chain(over.as_deref().map(abs)).collect()
+}
+
+/// The compose command of a stack in its own folder: [`stack_files`] as `-f`, compose reads
+/// `<dir>/.env` itself. `None` when the folder has no compose file.
+pub fn native_cmd(project: &str, dir: &Path, action: ComposeAction) -> Option<Cmd> {
+    let files = stack_files(dir);
+    if files.is_empty() {
+        return None;
+    }
+    let d = dir.to_string_lossy();
+    Some(compose_cmd_files(project, &d, &files, &[], &[], action))
+}
+
 /// Is `path` on btrfs?
 pub fn is_btrfs(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -563,17 +591,28 @@ fn human_bytes(b: u64) -> String {
 
 // ------------------------------------------------------------------ the folders
 
-/// Mode and owner of the stack folder and its two files (review 2026-11-07, H1): root owns
-/// them, so that no container uid can plant a symlink where rynasd writes as root. Compose
-/// runs as root and reads them; containers never need to.
-/// - the folder: `0750 root:docker-apps`;
-/// - `compose.yaml`: `0640 root:docker-apps`;
-/// - `.env` (generated secrets): `0600 root:root`.
+/// Mode and owner of the stack folder and its two files. Root owns them and the apps' group
+/// may write them (2026-12-04): a container manager from the catalogue runs as `docker-apps`
+/// and creates or edits stacks in the same folder (review 2026-11-07, H1, had them root
+/// only, which locked such a manager out). A planted symlink is still harmless: every root
+/// write and read here is descriptor-based without following links, and a compose file that
+/// is a link does not count ([`find_compose`]). Write access to the stacks folder is worth
+/// root (a compose file can mount `/`): only containers given the Docker socket, which is
+/// root already, get it mounted.
+/// - the folder: `0770 root:docker-apps`;
+/// - `compose.yaml`: `0660 root:docker-apps`;
+/// - `.env` (generated secrets): `0640 root:docker-apps`.
 ///
 /// Extra files of a new stack and bind folders belong to `docker-apps` (the apps' data).
-pub const STACK_DIR_MODE: u32 = 0o750;
-pub const COMPOSE_MODE: u32 = 0o640;
-pub const ENV_MODE: u32 = 0o600;
+pub const STACK_DIR_MODE: u32 = 0o770;
+pub const COMPOSE_MODE: u32 = 0o660;
+pub const ENV_MODE: u32 = 0o640;
+/// The stacks folder itself: `0775 root:docker-apps`.
+pub const STACKS_MODE: u32 = 0o775;
+/// Modes rynas gave before 2026-12-04 (`compose.yaml`, `.env`): a file still at one of them
+/// gets the new mode on the next write instead of counting as a stricter choice.
+const OLD_COMPOSE_MODE: u32 = 0o640;
+const OLD_ENV_MODE: u32 = 0o600;
 
 /// Stack folders below `root` (`/` in production, the dry root under `--dry-system`).
 pub struct StackFs<'a> {
@@ -592,18 +631,14 @@ impl StackFs<'_> {
         under(self.root, abs)
     }
 
-    /// `root:docker-apps` (folder, compose file).
+    /// `root:docker-apps` (folder, compose file, `.env`).
     fn root_group(&self) -> safefs::Owner {
         self.owner.map(|(_, g)| (0, g))
     }
 
-    /// `root:root` (`.env`).
-    fn root_only(&self) -> safefs::Owner {
-        self.owner.map(|_| (0, 0))
-    }
-
     /// Opens a stack folder as a descriptor (no symlink anywhere below the root) and gives
-    /// it the root owner and mode (stacks made before 2026-11-07 belonged to docker-apps).
+    /// it the root owner and mode (stacks made before 2026-11-07 belonged to docker-apps,
+    /// those made before 2026-12-04 had no group write).
     fn open_stack(&self, layout: &Layout, name: &str) -> Result<std::fs::File, String> {
         let abs = layout.stack(name);
         let d = safefs::open_dir(self.root, &abs).map_err(|e| format!("{abs}: {e}"))?;
@@ -652,10 +687,13 @@ impl StackFs<'_> {
             return Err(format!("volume {} is not mounted", layout.volume));
         }
         self.make_subvolume(&layout.docker(), log)?;
-        if self.make_subvolume(&layout.stacks(), log)? {
-            let p = self.real(&layout.stacks());
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
-        }
+        self.make_subvolume(&layout.stacks(), log)?;
+        // `0775 root:docker-apps` also on a folder made before 2026-12-04 (`0755 root`), so a
+        // container manager running as docker-apps can add stacks next to rynas's
+        let stacks = layout.stacks();
+        let d = safefs::open_dir(self.root, &stacks).map_err(|e| format!("{stacks}: {e}"))?;
+        let mode = if self.owner.is_some() { STACKS_MODE } else { 0o755 };
+        safefs::set_owner_mode(&d, mode, self.root_group()).map_err(|e| format!("{stacks}: {e}"))?;
         let snaps = self.real(&layout.snapshots());
         if !snaps.exists() {
             std::fs::create_dir(&snaps).map_err(|e| format!("mkdir {}: {e}", snaps.display()))?;
@@ -693,6 +731,7 @@ impl StackFs<'_> {
     ) -> Result<String, StackError> {
         check_name(name)?;
         check_sizes(compose, env)?;
+        check_project_name(name, compose)?;
         if files.len() > MAX_EXTRA_FILES {
             return Err(StackError::Invalid(
                 "files",
@@ -728,7 +767,7 @@ impl StackFs<'_> {
             safefs::set_owner_mode(&dir, STACK_DIR_MODE, self.root_group())
                 .map_err(|e| format!("{abs}: {e}"))?;
             self.write_file(&dir, COMPOSE_FILE, compose, COMPOSE_MODE, self.root_group())?;
-            self.write_file(&dir, ENV_FILE, env, ENV_MODE, self.root_only())?;
+            self.write_file(&dir, ENV_FILE, env, ENV_MODE, self.root_group())?;
             for f in files {
                 self.write_file(&dir, &f.path, &f.content, f.mode.unwrap_or(0o644), self.owner)?;
             }
@@ -752,15 +791,19 @@ impl StackFs<'_> {
         env: &str,
     ) -> Result<(), StackError> {
         check_sizes(compose, env)?;
+        check_project_name(name, compose)?;
         let file = find_compose(&self.real(&layout.stack(name)))
             .ok_or_else(|| StackError::NotFound(format!("stack {name} has no compose file")))?;
         let dir = self.open_stack(layout, name).map_err(StackError::Failed)?;
-        // modes no looser than rynas's (a stricter one the administrator chose stays)
-        let mode = |f: &str, max: u32| safefs::mode_at(&dir, f).map_or(max, |m| m & max);
-        self.write_file(&dir, file, compose, mode(file, COMPOSE_MODE), self.root_group())
-            .and_then(|_| {
-                self.write_file(&dir, ENV_FILE, env, mode(ENV_FILE, ENV_MODE), self.root_only())
-            })
+        // modes no looser than rynas's (a stricter one the administrator chose stays; the
+        // one rynas itself gave before goes to the current one)
+        let mode = |f: &str, max: u32, old: u32| {
+            safefs::mode_at(&dir, f).map_or(max, |m| if m & 0o777 == old { max } else { m & max })
+        };
+        let cmode = mode(file, COMPOSE_MODE, OLD_COMPOSE_MODE);
+        let emode = mode(ENV_FILE, ENV_MODE, OLD_ENV_MODE);
+        self.write_file(&dir, file, compose, cmode, self.root_group())
+            .and_then(|_| self.write_file(&dir, ENV_FILE, env, emode, self.root_group()))
             .map_err(StackError::Failed)
     }
 
@@ -921,6 +964,22 @@ fn check_sizes(compose: &str, env: &str) -> Result<(), StackError> {
     Ok(())
 }
 
+/// A top-level `name:` must be the folder's name: rynas runs the stack with `-p <folder>`,
+/// but a container manager working on the same folder runs plain `docker compose up`, which
+/// takes `name:`, and the same services would start a second time as another project.
+fn check_project_name(name: &str, compose: &str) -> Result<(), StackError> {
+    match crate::adopt::scan_texts(&[compose.to_string()]).name {
+        Some(n) if n != name && !n.contains('$') => Err(StackError::Invalid(
+            "compose",
+            format!(
+                "the compose file names the project \"{n}\": write name: {name} (the folder's \
+                 name) or remove the line"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Published host ports in use by other projects (`tcp/8080`), from containers' ports.
 pub fn used_ports<'a>(
     ports: impl IntoIterator<Item = (&'a Option<String>, &'a rynas_api_types::docker::PortMapping)>,
@@ -1005,6 +1064,36 @@ mod tests {
         );
         assert_eq!(ComposeAction::parse("pull"), Some(ComposeAction::Pull));
         assert_eq!(ComposeAction::parse("exec"), None);
+    }
+
+    /// The override next to the compose file joins the `-f` list; a link does not count.
+    #[test]
+    fn override_files_join_the_command() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(native_cmd("x", d.path(), ComposeAction::Up).is_none());
+        std::fs::write(d.path().join("compose.yaml"), "services: {}\n").unwrap();
+        assert_eq!(stack_files(d.path()).len(), 1);
+        std::os::unix::fs::symlink("/etc/passwd", d.path().join("compose.override.yaml")).unwrap();
+        assert_eq!(stack_files(d.path()).len(), 1);
+        std::fs::remove_file(d.path().join("compose.override.yaml")).unwrap();
+        std::fs::write(d.path().join("compose.override.yml"), "services: {}\n").unwrap();
+        let files = stack_files(d.path());
+        assert!(files[1].ends_with("/compose.override.yml"), "{files:?}");
+        let c = native_cmd("x", d.path(), ComposeAction::Up).unwrap().display();
+        assert!(c.contains("compose.yaml -f ") && c.contains("compose.override.yml"), "{c}");
+    }
+
+    /// A top-level `name:` other than the folder's is refused (another manager would start
+    /// the services again as that project).
+    #[test]
+    fn project_name_must_be_the_folder() {
+        assert!(check_project_name("web", "name: web\nservices: {}\n").is_ok());
+        assert!(check_project_name("web", "services: {}\n").is_ok());
+        assert!(check_project_name("web", "name: ${P}\nservices: {}\n").is_ok());
+        assert!(matches!(
+            check_project_name("web", "name: \"other\"\nservices: {}\n"),
+            Err(StackError::Invalid("compose", _))
+        ));
     }
 
     #[test]
@@ -1146,7 +1235,8 @@ mod tests {
         assert_eq!(p, "/vol1/docker/stacks/app");
         let dir = d.path().join("vol1/docker/stacks/app");
         let mode = |f: &str| std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(".env"), 0o600);
+        assert_eq!(mode(".env"), ENV_MODE);
+        assert_eq!(mode("compose.yaml"), COMPOSE_MODE);
         assert_eq!(mode("config/app.ini"), 0o600);
         assert!(d.path().join("vol1/docker/.snapshots").is_dir());
         assert_eq!(
@@ -1160,9 +1250,21 @@ mod tests {
             (f.compose_file.as_str(), f.env.as_str()),
             ("compose.yaml", "PUID=1000\n")
         );
+        // a stack made before 2026-12-04 (`.env` 0600, compose 0640) gets the group modes on
+        // the next write; a stricter mode the administrator chose stays
+        let chmod = |f: &str, m: u32| {
+            std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        chmod(".env", 0o600);
+        chmod("compose.yaml", 0o640);
         s.write_files(&l, "app", "services: {}\n", "A=2\n").unwrap();
         assert_eq!(s.read_files(&l, "app").unwrap().env, "A=2\n");
-        assert_eq!(mode(".env"), 0o600);
+        assert_eq!((mode(".env"), mode("compose.yaml")), (ENV_MODE, COMPOSE_MODE));
+        chmod("compose.yaml", 0o600);
+        s.write_files(&l, "app", "services: {}\n", "A=3\n").unwrap();
+        assert_eq!(mode("compose.yaml"), 0o600);
+        let stacks = d.path().join("vol1/docker/stacks");
+        assert_eq!(std::fs::metadata(stacks).unwrap().permissions().mode() & 0o777, 0o755);
         assert!(matches!(
             s.create_stack(&l, "Bad", "x", "", &[], &|_| {}),
             Err(StackError::Invalid("name", _))

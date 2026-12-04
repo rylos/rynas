@@ -190,6 +190,9 @@ pub fn prepare_update(
     if meta.app != app.manifest.id {
         return Err(RenderError::NotInstalledApp(format!("stack is `{}`, not `{}`", meta.app, app.manifest.id)));
     }
+    if render::hand_edited(installed_compose)? {
+        return Err(RenderError::HandEdited(stack.to_owned()));
+    }
     let mut values = render::parse_env(installed_env);
     migrate(app, meta.version, &mut values);
     let mut req: InstallRequest = render::request_from_env(app, stack, &values);

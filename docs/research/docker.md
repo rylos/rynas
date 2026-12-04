@@ -174,7 +174,7 @@ Recommendation:
   .env.global (optional, included via env_file)
 ```
 - Managers must be mounted at the same path: `-v /<vol>/docker/stacks:/<vol>/docker/stacks`.
-- Folder ownership: `docker-apps` user/group (PUID/PGID), never root, to avoid the Dockhand issue described above.
+- Folder ownership: `docker-apps` user/group (PUID/PGID), never root, to avoid the Dockhand issue described above. **Update 2026-12-04:** the review H1 of 2026-11-07 made the stack folders root only, which locked out managers running as PUID; since then they are `root:docker-apps` with group write (docs/phase2/docker-apps.md §3 rule 7).
 
 **Baseline daemon.json**
 ```json

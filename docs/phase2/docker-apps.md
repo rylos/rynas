@@ -64,7 +64,7 @@ D-APPCAT, adopted after D-DOCKER, moves the catalogue into **phase 2**. That sup
    - Only whitelisted operations, admin role only, recorded in the audit log.
    - Never a generic Docker API proxy, and never the socket handed to the browser.
    - A manager that receives the socket comes with the warning "has root privileges and its own login".
-7. **Folders.** Bind folders are created before `up`, owned by the `docker-apps` user and group (PUID/PGID), never root. A bind outside `/<vol>/` gets a warning. The stack folder and its two files belong to **root** (folder `0750 root:docker-apps`, `compose.yaml` `0640 root:docker-apps`, `.env` `0600 root:root`): compose runs as root and reads them, containers never need to, and no container uid can plant a symlink where rynasd writes as root. Every root write below a volume is descriptor-based: paths are walked with `O_NOFOLLOW` (a symlink anywhere refuses the operation), new folders and files get owner and mode through `fchown`/`fchmod` on the open descriptor, and files are written to a fresh `O_EXCL|O_NOFOLLOW` temporary name, then renamed (`rynas_docker::safefs`). Reads of a stack's files never follow a symlink either.
+7. **Folders.** Bind folders are created before `up`, owned by the `docker-apps` user and group (PUID/PGID), never root. A bind outside `/<vol>/` gets a warning. The stack folder and its two files belong to **root** with the apps' group allowed to write (folder `0770 root:docker-apps`, `compose.yaml` `0660 root:docker-apps`, `.env` `0640 root:docker-apps`, the stacks folder `0775 root:docker-apps`; 2026-12-04, before it was root only): a container manager from the catalogue runs as `docker-apps` and must create and edit stacks in the same folder. Write access there is worth root (a compose file can mount `/`), so only containers holding the Docker socket, root already, get the stacks folder mounted; a symlink planted there is still never followed by rynasd. Every root write below a volume is descriptor-based: paths are walked with `O_NOFOLLOW` (a symlink anywhere refuses the operation), new folders and files get owner and mode through `fchown`/`fchmod` on the open descriptor, and files are written to a fresh `O_EXCL|O_NOFOLLOW` temporary name, then renamed (`rynas_docker::safefs`). Reads of a stack's files never follow a symlink either.
 8. **Catalogue.**
    - Images are pinned by tag + digest. The compose file has no templating logic.
    - Secrets are generated automatically.
@@ -278,9 +278,11 @@ Ranges (400 `invalid_value` with the field):
   - `name`: 1-63 characters of `a-z 0-9 - _`, starting with a letter or a digit;
   - a btrfs subvolume where the volume is btrfs, a plain folder elsewhere (no snapshots
     then);
-  - folder `0750 root:docker-apps`, `compose.yaml` `0640 root:docker-apps`, `.env`
-    `0600 root:root` (§3 rule 7; a write repairs the owner of folders made before
-    2026-11-07, and a stricter mode the administrator chose stays); extra files, owned by
+  - folder `0770 root:docker-apps`, `compose.yaml` `0660 root:docker-apps`, `.env`
+    `0640 root:docker-apps`, the stacks folder `0775 root:docker-apps` (§3 rule 7, group
+    write since 2026-12-04; a write repairs the owner of folders made before 2026-11-07 and
+    the modes rynas gave before 2026-12-04, and a stricter mode the administrator chose
+    stays); extra files, owned by
     `docker-apps`, at
     relative paths (no `..`, no absolute paths, mode 0644 by default).
 - Snapshots live in `/<vol>/docker/.snapshots/<name>/<YYYYMMDDTHHMMSS>` (plus a `.json`),

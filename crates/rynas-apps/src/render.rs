@@ -321,6 +321,36 @@ pub struct XRynas {
     pub version: Version,
     pub app_version: String,
     pub catalog: String,
+    /// SHA-256 of the compose document as rendered, without this block, in rynas's own
+    /// serialisation ([`body_digest`]): an update finds a change made by hand or by another
+    /// manager. Missing in stacks rendered before 2026-12-04.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// The digest of a compose document without its `x-rynas` block: comments, quoting and
+/// layout do not count (a manager that rewrites the file keeps the same digest).
+pub fn body_digest(doc: &Value) -> Result<String, RenderError> {
+    use sha2::Digest as _;
+    let mut doc = doc.clone();
+    if let Value::Mapping(m) = &mut doc {
+        m.remove(X_RYNAS);
+    }
+    let text = yaml_serde::to_string(&doc).map_err(|e| RenderError::Compose(e.to_string()))?;
+    Ok(sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Whether an installed compose file differs from what rynas rendered (`false` when it
+/// carries no digest: rendered before 2026-12-04, or a custom stack).
+pub fn hand_edited(compose_text: &str) -> Result<bool, RenderError> {
+    let doc: Value = yaml_serde::from_str(compose_text).map_err(|e| RenderError::NotInstalledApp(e.to_string()))?;
+    let Some(meta) = installed_meta(compose_text)? else {
+        return Ok(false);
+    };
+    match meta.digest {
+        Some(d) => Ok(body_digest(&doc)? != d),
+        None => Ok(false),
+    }
 }
 
 /// A rendered stack, ready for "create stack from files".
@@ -576,7 +606,6 @@ pub fn render(app: &CatalogApp, catalog: &str, provided: &Provided, req: &Instal
         images.push((svc, ImageRef::parse(&img).map_err(RenderError::Compose)?));
     }
 
-    let meta = XRynas { app: m.id.clone(), version: m.version, app_version: m.app_version.clone(), catalog: catalog.to_owned() };
     let mut out = Mapping::new();
     out.insert("name".into(), Value::String(req.stack.clone()));
     if let Value::Mapping(body) = doc {
@@ -584,6 +613,13 @@ pub fn render(app: &CatalogApp, catalog: &str, provided: &Provided, req: &Instal
             out.insert(k, v);
         }
     }
+    let meta = XRynas {
+        app: m.id.clone(),
+        version: m.version,
+        app_version: m.app_version.clone(),
+        catalog: catalog.to_owned(),
+        digest: Some(body_digest(&Value::Mapping(out.clone()))?),
+    };
     out.insert(X_RYNAS.into(), yaml_serde::to_value(&meta).map_err(|e| RenderError::Compose(e.to_string()))?);
     let yaml = yaml_serde::to_string(&Value::Mapping(out)).map_err(|e| RenderError::Compose(e.to_string()))?;
     let compose_text = format!(

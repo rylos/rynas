@@ -504,10 +504,20 @@ pub(crate) fn render_err(e: RenderError) -> Error {
     let f = field_error(&e);
     match e {
         RenderError::NotInstalledApp(m) => conflict(m),
+        e @ RenderError::HandEdited(_) => conflict(e.to_string()),
         RenderError::Compose(_) | RenderError::Random(_) | RenderError::Migration(_) => {
             Error::internal(e)
         }
         _ => Error::invalid(f.field, f.message),
+    }
+}
+
+/// 409 when an installed app's compose file was changed outside its page (a re-render would
+/// drop the change: updates, share sets, the photos staging bind).
+pub(crate) fn refuse_hand_edited(stack: &str, compose: &str) -> Res<()> {
+    match rynas_apps::render::hand_edited(compose) {
+        Ok(true) => Err(render_err(RenderError::HandEdited(stack.to_owned()))),
+        _ => Ok(()),
     }
 }
 
@@ -1665,9 +1675,9 @@ pub(crate) async fn compose_run(
     let dir = rynas_docker::under(&s.root, &l.stack(stack));
     let dir_s = dir.to_string_lossy().into_owned();
     let file = rynas_docker::stacks::find_compose(&dir).unwrap_or(COMPOSE_FILE);
-    let out = s
-        .run(ctx, &compose_cmd(stack, &dir_s, file, None, a))
-        .await?;
+    let cmd = rynas_docker::stacks::native_cmd(stack, &dir, a)
+        .unwrap_or_else(|| compose_cmd(stack, &dir_s, file, None, a));
+    let out = s.run(ctx, &cmd).await?;
     if !out.success() {
         return Err(format!(
             "docker compose {} failed: {}",
@@ -3272,6 +3282,7 @@ impl AppsSvc {
             )));
         }
         rynas_apps::render::check_share_set(&ss.env, &items).map_err(render_err)?;
+        refuse_hand_edited(stack, &d.compose)?;
         let env = rynas_apps::render::parse_env(&d.env);
         let ids = self.stack_ids(&env)?;
         let bind = env.get("RYNAS_BIND").cloned().unwrap_or_else(|| "127.0.0.1".into());
