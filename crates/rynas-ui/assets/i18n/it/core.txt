@@ -5717,7 +5717,7 @@ pcb.agent.revoke_help	Revoca: il PC non può più inviare. La cartella e i suoi 
 pcb.f.not_sent	Sottovolumi non inviati
 pcb.f.not_sent_help	Il PC smette di mandarli e il NAS non li aspetta più. I loro snapshot restano.
 pcb.f.other_mounts	Altri punti di montaggio e subvolumi non inviati
-pcb.f.other_mounts_help	Uno per riga. Cache, log e dati dei container restano fuori comunque. Una cartella normale non si può escludere, perché gli snapshot contengono subvolumi interi: rendila un subvolume a sé (btrfs subvolume create, quando è vuota, per esempio la cartella target di una compilazione) e scrivila qui.
+pcb.f.other_mounts_help	Uno per riga. Cache (anche una ~/.cache resa subvolume a sé), log e dati dei container restano fuori comunque. Una cartella normale non si può escludere, perché gli snapshot contengono subvolumi interi: rendila un subvolume a sé (btrfs subvolume create, quando è vuota, per esempio la cartella target di una compilazione) e scrivila qui.
 pcb.f.pc_no_btrfs	{pc} — root non su btrfs
 pcb.bm.no_manifest_btrbk	Gli snapshot più recenti non contengono il manifest della struttura (/.rynas/manifest.json). Aggiungi l'ultimo passo di «Configura btrbk a mano» qui sotto: scrive il manifest prima di ogni esecuzione di btrbk.
 pcb.age.h1	{n} ora

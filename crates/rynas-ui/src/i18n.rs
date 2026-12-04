@@ -7240,7 +7240,7 @@ dict! { BLOB, LENS;
     "pcb.f.not_sent" => "Subvolumes not sent";
     "pcb.f.not_sent_help" => "The PC stops sending them and the NAS no longer expects them. Their snapshots stay.";
     "pcb.f.other_mounts" => "Other mount points and subvolumes not sent";
-    "pcb.f.other_mounts_help" => "One per line. Caches, logs and container data stay out anyway. A plain folder cannot be left out, as snapshots hold whole subvolumes: make it a subvolume of its own (btrfs subvolume create, while it is empty, such as a build's target folder) and write it here.";
+    "pcb.f.other_mounts_help" => "One per line. Caches (a ~/.cache made a subvolume of its own too), logs and container data stay out anyway. A plain folder cannot be left out, as snapshots hold whole subvolumes: make it a subvolume of its own (btrfs subvolume create, while it is empty, such as a build's target folder) and write it here.";
     "pcb.f.pc_no_btrfs" => "{pc} — root not on btrfs";
     "pcb.bm.no_manifest_btrbk" => "The newest snapshots carry no layout manifest (/.rynas/manifest.json). Add the last step of “Set up btrbk by hand” below: it writes the manifest before every btrbk run.";
     "pcb.age.h1" => "{n} hour";

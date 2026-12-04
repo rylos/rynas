@@ -46,6 +46,18 @@ pub fn container_storage(rel: &str) -> bool {
         || has_components(rel, &["lxd", "storage-pools"])
 }
 
+/// A user's cache folder (`/home/<user>/.cache`, `/root/.cache`) or what lies inside it, as a
+/// place on the PC: made a subvolume of its own (mounted or nested), the btrfs method leaves it
+/// out like `/var/cache` (the XDG cache: rebuildable, build folders moved there included).
+pub fn user_cache(place: &str) -> bool {
+    let c: Vec<&str> = place.trim_matches('/').split('/').collect();
+    match c.as_slice() {
+        ["root", ".cache", ..] => true,
+        ["home", user, ".cache", ..] => !user.is_empty() && *user != "." && *user != "..",
+        _ => false,
+    }
+}
+
 /// Subvolumes (a path from a top level or below a mount) never backed up: snapshot folders
 /// (snapper, btrbk, Timeshift, the agent's own) and container storage.
 pub fn excluded_subvolume(rel: &str) -> bool {
@@ -68,7 +80,7 @@ pub fn excluded_subvolume(rel: &str) -> bool {
 pub fn not_sent_reason(mount: &str, subvol: &str) -> Option<&'static str> {
     let subvol = subvol.trim_matches('/');
     let under = |p: &str| mount == p || mount.starts_with(&format!("{p}/"));
-    if NOT_SENT_MOUNTS.iter().any(|p| under(p)) {
+    if NOT_SENT_MOUNTS.iter().any(|p| under(p)) || user_cache(mount) {
         Some("cache, logs or rebuildable data")
     } else if mount.rsplit('/').next() == Some(".snapshots") || excluded_subvolume(subvol) {
         Some("snapshot folder")
@@ -2760,6 +2772,10 @@ mod tests {
     #[test]
     fn not_sent_reasons() {
         assert_eq!(not_sent_reason("/home", "@home"), None);
+        // a user's cache made a subvolume of its own
+        assert_eq!(not_sent_reason("/home/me/.cache", "@home/me/.cache"), Some("cache, logs or rebuildable data"));
+        assert_eq!(not_sent_reason("/root/.cache", "@root-cache"), Some("cache, logs or rebuildable data"));
+        assert!(user_cache("/home/me/.cache/cargo-build") && !user_cache("/home/me/.cachex") && !user_cache("/home/.cache") && !user_cache("/srv/me/.cache"));
         assert_eq!(not_sent_reason("/var/log", "@log"), Some("cache, logs or rebuildable data"));
         assert_eq!(not_sent_reason("/var/lib/docker/x", "@x"), Some("cache, logs or rebuildable data"));
         assert_eq!(not_sent_reason("/.snapshots", "@snapshots"), Some("snapshot folder"));

@@ -188,9 +188,12 @@ fn place_in(mount: &str, rel: &str) -> String {
 
 /// Nested subvolumes never sent and never looked into: the rules of
 /// [`btrfs::excluded_subvolume`] (by the path below the mount or by the place) and cache and
-/// log places ([`btrbk::NOT_SENT`]).
+/// log places ([`btrbk::NOT_SENT`], a user's `~/.cache`).
 fn not_looked_into(rel: &str, place: &str) -> bool {
-    btrfs::excluded_subvolume(rel) || btrfs::excluded_subvolume(place.trim_start_matches('/')) || btrbk::NOT_SENT.iter().any(|p| crate::mounts::under(p, place))
+    btrfs::excluded_subvolume(rel)
+        || btrfs::excluded_subvolume(place.trim_start_matches('/'))
+        || btrbk::NOT_SENT.iter().any(|p| crate::mounts::under(p, place))
+        || rynas_api_types::pcagent::user_cache(place)
 }
 
 /// A mount point strictly inside the parent's mount `mount`, at `place` or above it: the
@@ -1078,7 +1081,8 @@ mod tests {
                     f("frozen/inner"),
                     f("bad name"),
                 ]),
-                "/home" => Ok(vec![f("games"), f("games/deep"), f("skipme"), f("skipme/below"), Found { empty: true, ..f("build") }]),
+                // a user's ~/.cache made a subvolume: left out quietly, like /var/cache
+                "/home" => Ok(vec![f("games"), f("games/deep"), f("skipme"), f("skipme/below"), Found { empty: true, ..f("build") }, f("me/.cache"), f("me/.cache/inner")]),
                 "/srv/a" => Err("permission denied".into()),
                 _ => Ok(Vec::new()),
             }
