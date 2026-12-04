@@ -35,6 +35,14 @@ fn what_listens_is_grouped_by_service() {
     assert_eq!(get("web_access").ports.len(), 3);
 }
 
+#[test]
+fn a_card_without_cable_is_not_connected() {
+    let c = cards(super::fake::IP, &[]);
+    let up = |n: &str| c.iter().find(|x| x.name == n).unwrap().up;
+    // switched on without a cable (NO-CARRIER) is down; a tunnel has no carrier flag
+    assert!(up("eth0") && up("tailscale0") && !up("eth1"));
+}
+
 fn settings(enabled: bool) -> FwSettings {
     let mut s = suggestion(&inventory(SS, (32768, 60999), &NFS_PORTS), &[FwContainer {
         name: "jellyfin".into(),

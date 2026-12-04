@@ -335,7 +335,9 @@ pub fn cards(ip_json: &str, chosen: &[FwIface]) -> Vec<FwIfaceInfo> {
             zone: chosen.iter().find(|c| c.name == l.ifname).map(|c| c.zone).unwrap_or_default(),
             auto_vpn: vpn_name(&l.ifname),
             addresses: l.addr_info.iter().filter(|a| !a.local.is_empty()).map(|a| format!("{}/{}", a.local, a.prefixlen)).collect(),
-            up: l.flags.iter().any(|f| f == "UP"),
+            // switched on with a cable in (a card switched on without a cable says NO-CARRIER;
+            // tunnels have no carrier flag at all)
+            up: l.flags.iter().any(|f| f == "UP") && !l.flags.iter().any(|f| f == "NO-CARRIER"),
             name: l.ifname,
         })
         .collect()

@@ -32,7 +32,7 @@ tcp LISTEN 0 4096 0.0.0.0:8096 0.0.0.0:* users:(("docker-proxy",pid=1600,fd=4))
 
 pub const IP: &str = r#"[{"ifname":"lo","flags":["LOOPBACK","UP"],"addr_info":[{"local":"127.0.0.1","prefixlen":8}]},
 {"ifname":"eth0","flags":["BROADCAST","UP","LOWER_UP"],"addr_info":[{"local":"192.168.1.20","prefixlen":24},{"local":"fe80::2","prefixlen":64}]},
-{"ifname":"eth1","flags":["BROADCAST"],"addr_info":[]},
+{"ifname":"eth1","flags":["NO-CARRIER","BROADCAST","MULTICAST","UP"],"addr_info":[]},
 {"ifname":"tailscale0","flags":["UP"],"addr_info":[{"local":"100.101.102.103","prefixlen":32}]},
 {"ifname":"docker0","flags":["UP"],"addr_info":[{"local":"172.17.0.1","prefixlen":16}]}]"#;
 
