@@ -200,6 +200,11 @@ pub struct CatalogMeta {
 /// The file name of [`CatalogMeta`].
 pub const CATALOG_META: &str = "catalog.toml";
 
+/// The first rynas that reads `retired` in app.toml: a retired entry asks for it, so an older
+/// rynas given it by the online catalogue skips it quietly (an entry it cannot run) and keeps
+/// its own copy instead of listing a load error.
+pub const RETIRED_MIN_RYNAS: Version = Version::new(0, 9, 64);
+
 /// The serial in `<dir>/catalog.toml`: `Ok(None)` when the file is missing (an old package or
 /// a checkout without it), an error when it cannot be read or parsed.
 pub fn read_serial(dir: &Path) -> Result<Option<u64>, String> {
@@ -389,6 +394,13 @@ impl CatalogApp {
         manifest.check(id, &mut issues);
         for (code, t) in &translations {
             t.check(id, code, &manifest, &form, &description, &mut issues);
+        }
+        if manifest.retired && manifest.min_rynas < RETIRED_MIN_RYNAS {
+            issues.push(
+                id,
+                "app.toml",
+                format!("min_rynas must be at least {RETIRED_MIN_RYNAS} with retired: older rynas cannot load the entry"),
+            );
         }
         if dir.join(crate::i18n::DIR).exists() && manifest.min_rynas < crate::i18n::I18N_MIN_RYNAS {
             issues.push(

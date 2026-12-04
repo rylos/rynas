@@ -466,8 +466,8 @@ title = "管理员"
 #[test]
 fn translations_follow_the_english_they_were_made_from() {
     let tmp = tempfile::tempdir().unwrap();
-    let dst = tmp.path().join("frigate");
-    copy_dir(&apps_dir().join("frigate"), &dst);
+    let dst = tmp.path().join("immich");
+    copy_dir(&apps_dir().join("immich"), &dst);
     let edit = |file: &str, from: &str, to: &str| {
         let p = dst.join(file);
         let text = fs::read_to_string(&p).unwrap();
@@ -503,7 +503,7 @@ fn translations_follow_the_english_they_were_made_from() {
     // `i18n` must be a folder
     fs::remove_dir_all(dst.join("i18n")).unwrap();
     fs::write(dst.join("i18n"), "x").unwrap();
-    assert!(CatalogApp::load(&dst).unwrap_err().to_string().contains("frigate/i18n: must be a folder"));
+    assert!(CatalogApp::load(&dst).unwrap_err().to_string().contains("immich/i18n: must be a folder"));
 }
 
 #[test]

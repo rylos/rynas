@@ -215,7 +215,11 @@ fn env_full(web: Option<bool>, auto: rynasd::docker_auto::AutoState) -> Env {
             let c = dir.path().join("catalogue");
             copy_dir(&catalogue(), &c);
             let t = c.join(id).join("app.toml");
-            let text = std::fs::read_to_string(&t).unwrap().replace("\nretired = true\n", "\n");
+            // (and the minimum that only a retired entry needs, newer than this build)
+            let text = std::fs::read_to_string(&t)
+                .unwrap()
+                .replace("\nretired = true\n", "\n")
+                .replace("min_rynas = \"0.9.64\"", "min_rynas = \"0.9.21\"");
             std::fs::write(&t, text).unwrap();
             c
         }
