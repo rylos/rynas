@@ -393,6 +393,9 @@ pub fn routes() -> Router<AppState> {
         // signed online catalogue: its state and "Check now"
         .route("/apps/catalog-source", get(forward))
         .route("/apps/catalog-source/check", post(forward))
+        .route("/apps/repos", get(forward).post(forward))
+        .route("/apps/repos/{id}", delete(forward))
+        .route("/apps/repos/{id}/check", post(forward))
         .route("/apps/installed", get(forward))
         .route("/apps/update-many", post(forward))
         .route("/apps/installed/{stack}", get(forward))

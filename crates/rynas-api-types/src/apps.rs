@@ -169,6 +169,14 @@ pub struct AppCard {
     /// is translated into it ([`AppTexts`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texts: Option<AppTexts>,
+    /// The repository the entry comes from (its id, `x-rynas.catalog`); `None` for the
+    /// official catalogue. Such an entry is not checked by rynas: installing it needs
+    /// [`AppInstallRequest::third_party_ok`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The repository's name as the administrator gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_name: Option<String>,
 }
 
 /// An entry the catalogue could not load (shown to administrators, never installable).
@@ -249,6 +257,61 @@ pub struct CatalogSourceState {
     pub last_error_code: Option<String>,
     /// A check runs now.
     pub checking: bool,
+}
+
+// ------------------------------------------------------------------ repositories
+
+/// An app repository an administrator added (`docs/phase2/docker-apps.md` § 6.14): a
+/// catalogue in the official format (`index.json`, its minisign signature and the archive),
+/// signed with its publisher's own key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AppRepo {
+    /// 1-16 of `a-z 0-9`, never `rynas`: its entries are named `<id>--<entry>`.
+    pub id: String,
+    /// Shown on the cards of its entries (1-60 characters).
+    pub name: String,
+    /// Base URL, `https://…/` (`index.json` below it).
+    pub url: String,
+    /// The publisher's minisign public key (the base64 line of the `.pub` file; the whole
+    /// file is accepted). Pinned: a catalogue signed with another key is refused.
+    pub key: String,
+}
+
+/// One repository and the state of its downloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AppRepoState {
+    pub repo: AppRepo,
+    /// The key id (16 hex characters, as `minisign -V` prints it).
+    pub key_id: String,
+    /// Serial of the catalogue in use; `None` before the first good check.
+    #[serde(default)]
+    pub serial: Option<u64>,
+    /// Entries of the repository in the catalogue.
+    pub apps: u32,
+    #[serde(default)]
+    pub published: Option<String>,
+    #[serde(default)]
+    pub expires: Option<String>,
+    pub expired: bool,
+    #[serde(default)]
+    pub last_check: Option<i64>,
+    #[serde(default)]
+    pub last_success: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    pub checking: bool,
+}
+
+/// `GET /api/v1/apps/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AppReposState {
+    pub repos: Vec<AppRepoState>,
+    /// Most repositories this NAS keeps.
+    pub max: u32,
+    /// The daily check runs (the online catalogue is on): otherwise only "Check now".
+    pub daily: bool,
 }
 
 // ------------------------------------------------------------------ entry detail
@@ -695,6 +758,10 @@ pub struct AppDetail {
     pub notes: Vec<AppNote>,
     /// Relative URLs of the screenshots (`/api/v1/apps/catalog/<id>/screenshots/<file>`).
     pub screenshots: Vec<String>,
+    /// What the entry declares that gives a service power over the NAS (`app.toml`
+    /// `[security]`; the catalogue lint refuses any of it that is not declared).
+    #[serde(default)]
+    pub security: AppSecurity,
     /// Every translated text of the entry in the language asked for, when the entry is
     /// translated into it ([`AppTexts`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -702,6 +769,17 @@ pub struct AppDetail {
 }
 
 // ------------------------------------------------------------------ install
+
+/// `app.toml` `[security]`: services by what they are allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppSecurity {
+    pub privileged: Vec<String>,
+    pub docker_socket: Vec<String>,
+    /// Capabilities (`NET_ADMIN`, ...).
+    pub cap_add: Vec<String>,
+    pub devices: Vec<String>,
+}
 
 /// `POST /api/v1/apps/catalog/{id}/plan` and `/install`: the wizard's answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -734,6 +812,10 @@ pub struct AppInstallRequest {
     /// cannot change after install.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_as: Option<String>,
+    /// The administrator confirmed installing an entry of a repository ([`AppCard::repo`]),
+    /// which rynas does not check: the install is refused without it.
+    #[serde(skip_serializing_if = "not")]
+    pub third_party_ok: bool,
 }
 
 impl Default for AppInstallRequest {
@@ -748,6 +830,7 @@ impl Default for AppInstallRequest {
             start: true,
             share_set: Vec::new(),
             run_as: None,
+            third_party_ok: false,
         }
     }
 }
@@ -969,6 +1052,12 @@ pub struct InstalledApp {
     pub app_version: String,
     /// `x-rynas.catalog`.
     pub catalog: String,
+    /// The name of the repository of `catalog` (not the official catalogue).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_name: Option<String>,
+    /// `catalog` names a repository that was removed: the app runs on, without updates.
+    #[serde(default, skip_serializing_if = "not")]
+    pub repo_missing: bool,
     /// The catalogue still has this entry, and its version.
     pub in_catalog: bool,
     pub catalog_version: Option<String>,

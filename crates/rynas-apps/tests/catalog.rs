@@ -35,6 +35,36 @@ fn catalogue_validates_and_has_the_wave_a1_entries() {
 }
 
 #[test]
+fn a_repository_s_entries_are_named_after_it_and_follow_only_it() {
+    use rynas_apps::catalog::{OFFICIAL_SOURCE, is_repo_id, repo_app_id};
+    let mut c = catalog();
+    let mut repo = catalog();
+    repo.apps.retain(|id, _| id == "jellyfin" || id == "arcane");
+    for a in repo.apps.values_mut() {
+        a.manifest.featured = true;
+    }
+    c.add_repo("demo", repo);
+    let ext = c.get("demo--jellyfin").expect("namespaced entry");
+    assert_eq!(ext.manifest.id, repo_app_id("demo", "jellyfin"));
+    assert_eq!(ext.source, "demo");
+    assert!(!ext.manifest.featured && !ext.manifest.retired);
+    // the official entry stays as it is, and each install follows its own catalogue
+    assert_eq!(c.get("jellyfin").unwrap().source, OFFICIAL_SOURCE);
+    assert!(c.entry("jellyfin", OFFICIAL_SOURCE).is_some());
+    assert!(c.entry("jellyfin", "demo").is_none());
+    assert!(c.entry("demo--jellyfin", "demo").is_some());
+    assert!(c.entry("demo--jellyfin", OFFICIAL_SOURCE).is_none());
+    // no official id can look like a repository's entry
+    assert!(c.apps.values().filter(|a| a.source == OFFICIAL_SOURCE).all(|a| !a.manifest.id.contains("--")));
+    for ok in ["demo", "a", "linuxserver1", "abcdefghijklmnop"] {
+        assert!(is_repo_id(ok), "{ok}");
+    }
+    for bad in ["", "rynas", "Demo", "de-mo", "de_mo", "abcdefghijklmnopq", "dé"] {
+        assert!(!is_repo_id(bad), "{bad}");
+    }
+}
+
+#[test]
 fn catalogue_has_the_wave_a3_entries_and_a_featured_pick() {
     let c = catalog();
     for id in [

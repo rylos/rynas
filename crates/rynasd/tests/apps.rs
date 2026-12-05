@@ -835,6 +835,7 @@ fn candidate(stack: &str, from: &str, to: &str) -> rynasd::apps::AppCandidate {
             to_version: to.into(),
             ..Default::default()
         },
+        third_party: false,
     }
 }
 

@@ -277,6 +277,25 @@ pub fn verify_index(index: &[u8], signature: &str, keys: &[&str]) -> Result<Inde
     Ok(idx)
 }
 
+/// A publisher's minisign public key as pasted: the base64 line, or the whole `.pub` file
+/// (its `untrusted comment:` line skipped). Gives the base64 key and its key id as
+/// `minisign -V` prints it (16 uppercase hex characters).
+pub fn parse_public_key(text: &str) -> Result<(String, String), String> {
+    use base64::Engine;
+    if text.len() > 1024 {
+        return Err("longer than 1024 characters".into());
+    }
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))
+        .ok_or("no key")?;
+    minisign_verify::PublicKey::from_base64(line).map_err(|e| format!("not a minisign public key: {e}"))?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(line).map_err(|e| format!("not a minisign public key: {e}"))?;
+    let id: [u8; 8] = raw.get(2..10).and_then(|b| b.try_into().ok()).ok_or("not a minisign public key")?;
+    Ok((line.to_owned(), format!("{:016X}", u64::from_le_bytes(id))))
+}
+
 /// What a verified index means for this NAS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fresh {

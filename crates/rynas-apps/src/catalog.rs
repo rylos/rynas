@@ -134,6 +134,28 @@ pub struct CatalogApp {
     pub screenshots: Vec<PathBuf>,
     /// The translations of `i18n/`, by language code.
     pub translations: BTreeMap<String, crate::i18n::Translation>,
+    /// The catalogue the entry comes from, written into `x-rynas.catalog`:
+    /// [`OFFICIAL_SOURCE`], or the id of a repository an administrator added
+    /// ([`Catalog::add_repo`]).
+    pub source: String,
+}
+
+/// Source id of the official catalogue (`x-rynas.catalog`).
+pub const OFFICIAL_SOURCE: &str = "rynas";
+
+/// Most repositories a NAS keeps.
+pub const MAX_REPOS: usize = 16;
+
+/// A repository id: 1-16 of `a-z 0-9`, never [`OFFICIAL_SOURCE`]. Its entries are named
+/// `<repo>--<entry>` ([`repo_app_id`]), and no official entry has `--` in its id, so a
+/// repository can never stand in for an official app.
+pub fn is_repo_id(s: &str) -> bool {
+    (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && s != OFFICIAL_SOURCE
+}
+
+/// The id of a repository's entry in the merged catalogue.
+pub fn repo_app_id(repo: &str, id: &str) -> String {
+    format!("{repo}--{id}")
 }
 
 /// A loaded catalogue.
@@ -186,6 +208,28 @@ impl Catalog {
 
     pub fn get(&self, id: &str) -> Option<&CatalogApp> {
         self.apps.get(id)
+    }
+
+    /// The entry an installed stack follows: its `x-rynas.app` in the catalogue its
+    /// `x-rynas.catalog` names. An app installed from a repository gets updates only from
+    /// that repository, an official one only from the official catalogue.
+    pub fn entry(&self, app: &str, catalog: &str) -> Option<&CatalogApp> {
+        self.apps.get(app).filter(|a| a.source == catalog)
+    }
+
+    /// Adds the entries of a repository's catalogue, each renamed `<repo>--<id>`
+    /// ([`repo_app_id`]) and marked with the repository as its source. What only the curated
+    /// catalogue decides is dropped: a repository's entry is never featured, and `retired`
+    /// does not apply to it.
+    pub fn add_repo(&mut self, repo: &str, other: Catalog) {
+        for (id, mut app) in other.apps {
+            let id = repo_app_id(repo, &id);
+            app.manifest.id = id.clone();
+            app.manifest.featured = false;
+            app.manifest.retired = false;
+            app.source = repo.to_owned();
+            self.apps.insert(id, app);
+        }
     }
 }
 
@@ -275,6 +319,9 @@ impl CatalogApp {
         let id = folder.as_str();
         if !is_app_id(id) {
             issues.push(id, ".", "folder name must match [a-z0-9][a-z0-9-]*");
+        }
+        if id.contains("--") {
+            issues.push(id, ".", "folder name must not contain `--` (the names of repositories' entries use it)");
         }
         for p in list(dir) {
             let n = file_name(&p);
@@ -479,6 +526,7 @@ impl CatalogApp {
             icon,
             screenshots,
             translations,
+            source: OFFICIAL_SOURCE.to_owned(),
         };
         if issues.is_empty() {
             // the test values must render

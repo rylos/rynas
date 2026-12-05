@@ -1557,6 +1557,10 @@ fn main() -> std::io::Result<()> {
                 args.state_dir.join("catalog"),
                 rynas_apps::online::TRUSTED_KEYS,
             ));
+            // app repositories an administrator added: checked with the online catalogue
+            let _ = apps
+                .repos
+                .set(rynasd::apps::repos::Repos::new(args.state_dir.join("catalog-repos")));
             apps.log_catalog_key();
             // the catalogue is parsed on the first apps request and dropped 10 minutes after
             // its last use (a one-shot sleep armed by the load, nothing while none is held)

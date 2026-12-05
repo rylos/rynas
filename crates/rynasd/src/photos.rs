@@ -795,7 +795,7 @@ async fn restore(a: &Arc<AppsSvc>, event: bool) {
     let Ok(users) = checked_users(a).await else { return };
     let gid = a.apps_ids().map(|i| i.1);
     for d in a.on_disk() {
-        let Some(app) = cat.get(&d.meta.app) else { continue };
+        let Some(app) = cat.entry(&d.meta.app, &d.meta.catalog) else { continue };
         if app.manifest.user_photos.is_none() {
             continue;
         }
@@ -904,7 +904,7 @@ pub fn uploaded(user: &str, dir: &str) {
 async fn rescan(a: &Arc<AppsSvc>, user: &str) {
     let (cat, _) = a.catalog().await;
     for d in a.on_disk() {
-        let Some(app) = cat.get(&d.meta.app) else { continue };
+        let Some(app) = cat.entry(&d.meta.app, &d.meta.catalog) else { continue };
         let Some(up) = &app.manifest.user_photos else { continue };
         let path = store_path(&a.docker, &d.stack);
         let store = match blocking(move || Ok(load_store(&path)?)).await {
@@ -942,7 +942,7 @@ async fn rescan(a: &Arc<AppsSvc>, user: &str) {
 async fn photo_app(a: &AppsSvc, stack: &str) -> Res<(Arc<rynas_apps::Catalog>, Layout, OnDisk)> {
     let (cat, _) = a.catalog().await;
     let (l, d) = a.one_on_disk(stack)?;
-    let app = cat.get(&d.meta.app).ok_or_else(|| Error::not_found(format!("the app {} of stack {stack} is no longer in the catalog", d.meta.app)))?;
+    let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or_else(|| Error::not_found(format!("the app {} of stack {stack} is no longer in the catalog", d.meta.app)))?;
     if app.manifest.user_photos.is_none() {
         return Err(conflict(format!("{} does not read the users' Photos folders", app.manifest.name)));
     }
@@ -991,7 +991,7 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
     let a = asvc(&st)?;
     admin(&a, &hd)?;
     let (cat, _, d) = photo_app(&a, &stack).await?;
-    let app = cat.get(&d.meta.app).ok_or_else(|| Error::not_found("no such app"))?;
+    let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or_else(|| Error::not_found("no such app"))?;
     let up = app.manifest.user_photos.clone().ok_or_else(|| Error::internal("no user_photos"))?;
     let env = rynas_apps::render::parse_env(&d.env);
     // the choices, the mount table and every home resolved off the runtime thread (a home may
@@ -1090,7 +1090,7 @@ async fn user_post(
     // busy first: the choices are read and written under it, and the sync runs under it
     let guard = mark_busy(&a.docker, &stack)?;
     let (cat, l, d) = photo_app(&a, &stack).await?;
-    let app = cat.get(&d.meta.app).ok_or_else(|| Error::not_found("no such app"))?;
+    let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or_else(|| Error::not_found("no such app"))?;
     let api = app.manifest.user_photos.as_ref().is_some_and(|u| u.key_env.is_some());
     if !nas_users(&passwd(&a)).iter().any(|u| u.name == user) {
         return Err(Error::invalid("user", format!("{user} is not a NAS user with a home")));
@@ -1127,7 +1127,7 @@ async fn user_post(
 /// the missing libraries of confirmed accounts and scans them.
 pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> Result<(), String> {
     let (cat, l, d) = photo_app(a, stack).await.map_err(|e| e.2)?;
-    let app = cat.get(&d.meta.app).ok_or("the app left the catalog")?;
+    let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or("the app left the catalog")?;
     let m = &app.manifest;
     let up = m.user_photos.clone().ok_or("no user_photos")?;
     let root = staging_root(&a.docker, stack);
@@ -1144,7 +1144,7 @@ pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> R
         let provided = a.provided(&l, stack, &bind, ids);
         let mut req = rynas_apps::render::request_from_env(app, stack, &env);
         req.user_photos = Some(root_s.clone());
-        let r = rynas_apps::render::render(app, &cat.source, &provided, &req).map_err(|e| render_err(e).2)?;
+        let r = rynas_apps::render::render(app, &app.source, &provided, &req).map_err(|e| render_err(e).2)?;
         let (old, new) = ((d.compose.clone(), d.env.clone()), (file_text(&r, COMPOSE_FILE), file_text(&r, ".env")));
         ctx.log(&format!("{stack}: binding the staging folder {root_s} (the app restarts)"));
         let r = async {
@@ -1262,7 +1262,7 @@ async fn key_post(
     // busy first, then the files as they are now (no write over a change made meanwhile)
     let _guard = mark_busy(&a.docker, &stack)?;
     let (cat, l, d) = photo_app(&a, &stack).await?;
-    let app = cat.get(&d.meta.app).ok_or_else(|| Error::not_found("no such app"))?;
+    let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or_else(|| Error::not_found("no such app"))?;
     let Some(key_env) = app.manifest.user_photos.as_ref().and_then(|u| u.key_env.clone()) else {
         return Err(conflict(format!("{} takes no API key", app.manifest.name)));
     };

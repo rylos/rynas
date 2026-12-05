@@ -213,6 +213,42 @@ async fn no_key_never_downloads() {
     assert!(o.active().is_none());
 }
 
+/// A repository: its own key is pinned (the official key, or any other, is refused), its
+/// catalogue lands in its own folder and its entries are named `<repo>--<id>`.
+#[tokio::test]
+async fn a_repository_downloads_with_its_own_key_only() {
+    use rynas_api_types::apps::AppRepo;
+    use rynasd::apps::repos::Repos;
+    let (base, files) = serve().await;
+    let work = tempfile::tempdir().unwrap();
+    let (mine, other) = (TestKey::new(21), TestKey::new(22));
+    let repos = Repos::new_for_tests(work.path().join("repos"));
+    let r = repos
+        .add(&AppRepo { id: "demo".into(), name: "Demo".into(), url: base.clone(), key: mine.public() })
+        .unwrap();
+    let o = repos.online(&r.id).unwrap();
+    // signed by another key: refused, nothing in use
+    publish(&files, work.path(), 3, &other, false, false);
+    assert!(matches!(o.check(&r.url, RUNNING, &|_| {}).await, Err(OnlineError::UnknownKey)));
+    assert!(repos.actives().is_empty());
+    // signed by the repository's key: in use, in the repository's folder
+    publish(&files, work.path(), 4, &mine, false, false);
+    assert!(matches!(o.check(&r.url, RUNNING, &|_| {}).await, Ok(Outcome::Updated { serial: 4, .. })));
+    let act = repos.actives();
+    assert_eq!(act.len(), 1);
+    assert!(act[0].1.dir.starts_with(work.path().join("repos/demo")));
+    let mut cat = rynas_apps::Catalog::load(&act[0].1.dir, "demo").unwrap();
+    let mut merged = rynas_apps::Catalog { source: "rynas".into(), apps: Default::default() };
+    merged.add_repo("demo", std::mem::replace(&mut cat, rynas_apps::Catalog { source: "demo".into(), apps: Default::default() }));
+    assert!(merged.entry("demo--uptime-kuma", "demo").is_some());
+    // an older serial is refused afterwards, as for the official catalogue
+    publish(&files, work.path(), 2, &mine, false, false);
+    assert!(o.check(&r.url, RUNNING, &|_| {}).await.is_err());
+    // removed: the downloads go with it
+    assert!(repos.remove("demo").unwrap());
+    assert!(!work.path().join("repos/demo").exists());
+}
+
 #[tokio::test]
 async fn a_damaged_current_catalogue_is_downloaded_again() {
     let (base, files) = serve().await;

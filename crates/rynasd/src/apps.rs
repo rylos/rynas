@@ -23,6 +23,7 @@
 //!   each entry wins.
 
 pub mod online;
+pub mod repos;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -92,6 +93,9 @@ pub struct AppsSvc {
     pub web: std::sync::OnceLock<Arc<WebAccessSvc>>,
     /// Signed online catalogue updates (`<state>/catalog`), when this rynasd runs them.
     pub online: std::sync::OnceLock<Arc<online::Online>>,
+    /// App repositories an administrator added (`<state>/catalog-repos`), when this rynasd
+    /// runs them.
+    pub repos: std::sync::OnceLock<Arc<repos::Repos>>,
 }
 
 pub type AppsState = Option<Arc<AppsSvc>>;
@@ -209,42 +213,65 @@ fn running_version() -> Version {
         .unwrap_or(Version::new(0, 0, 0))
 }
 
-/// [`stamp_of`] the shipped catalogue plus the downloaded catalogue in use.
-fn sources_stamp(dir: &Path, online: Option<&online::Active>) -> u64 {
+fn sources_stamp(dir: &Path, online: Option<&online::Active>, repos: &[(String, online::Active)]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     stamp_of(dir).hash(&mut h);
     online.map(|a| (a.serial, &a.dir)).hash(&mut h);
+    for (id, a) in repos {
+        (id, a.serial, &a.dir).hash(&mut h);
+    }
     h.finish()
 }
 
 /// The shipped catalogue merged with the downloaded one ([`rynas_apps::catalog::merge`]).
 /// A download whose serial is not above the shipped `catalog.toml` is ignored; its entries
 /// that need a newer rynas (and may not load in this one) are left out without an issue;
-/// a broken shipped entry that the download replaces is no issue either.
-fn load_sources(dir: &Path, online: Option<&online::Active>) -> (Catalog, Vec<CatalogIssue>) {
+/// a broken shipped entry that the download replaces is no issue either. Then the entries of
+/// each repository, named `<repo>--<id>` ([`rynas_apps::Catalog::add_repo`]); their issues
+/// carry those names.
+fn load_sources(
+    dir: &Path,
+    online: Option<&online::Active>,
+    repos: &[(String, online::Active)],
+) -> (Catalog, Vec<CatalogIssue>) {
     let (shipped, mut issues) = load(dir);
     let shipped_serial = rynas_apps::catalog::read_serial(dir).ok().flatten();
-    let cat = match online.filter(|a| shipped_serial.is_none_or(|s| a.serial > s)) {
+    let running = running_version();
+    let newer_of = |a: &online::Active| -> BTreeSet<String> {
+        a.index
+            .apps
+            .iter()
+            .filter(|x| x.min_rynas > running)
+            .map(|x| x.id.clone())
+            .collect()
+    };
+    let mut cat = match online.filter(|a| shipped_serial.is_none_or(|s| a.serial > s)) {
         None => shipped,
         Some(a) => {
-            let running = running_version();
             let (dl, dl_issues) = load(&a.dir);
-            let newer: BTreeSet<&str> = a
-                .index
-                .apps
-                .iter()
-                .filter(|x| x.min_rynas > running)
-                .map(|x| x.id.as_str())
-                .collect();
+            let newer = newer_of(a);
             issues.retain(|i| !dl.apps.contains_key(&i.app));
-            issues.extend(
-                dl_issues
-                    .into_iter()
-                    .filter(|i| !newer.contains(i.app.as_str())),
-            );
+            issues.extend(dl_issues.into_iter().filter(|i| !newer.contains(&i.app)));
             rynas_apps::catalog::merge(shipped, dl, running).0
         }
     };
+    for (repo, a) in repos {
+        let (dl, dl_issues) = load(&a.dir);
+        let newer = newer_of(a);
+        // an entry this rynas cannot run yet is left out, as in the official catalogue
+        let mut dl = dl;
+        dl.apps.retain(|_, x| x.manifest.min_rynas <= running);
+        issues.extend(
+            dl_issues
+                .into_iter()
+                .filter(|i| !newer.contains(&i.app))
+                .map(|mut i| {
+                    i.app = rynas_apps::catalog::repo_app_id(repo, &i.app);
+                    i
+                }),
+        );
+        cat.add_repo(repo, dl);
+    }
     for i in &issues {
         tracing::warn!("apps: catalog entry {}/{}: {}", i.app, i.file, i.message);
     }
@@ -648,6 +675,7 @@ impl AppsSvc {
             loaded: tokio::sync::Notify::new(),
             web: std::sync::OnceLock::new(),
             online: std::sync::OnceLock::new(),
+            repos: std::sync::OnceLock::new(),
         })
     }
 
@@ -701,14 +729,16 @@ impl AppsSvc {
         }
         let dir = self.dir.clone();
         let online = self.online_use().online;
+        let repos = self.repos.get().cloned();
         let old = self.cache.lock().unwrap().as_ref().map(|l| l.stamp);
         let (stamp, loaded) = tokio::task::spawn_blocking(move || {
             let active = online.as_ref().and_then(|o| o.active());
-            let stamp = sources_stamp(&dir, active.as_ref());
+            let repos = repos.map(|r| r.actives()).unwrap_or_default();
+            let stamp = sources_stamp(&dir, active.as_ref(), &repos);
             if old == Some(stamp) {
                 return (stamp, None);
             }
-            (stamp, Some(load_sources(&dir, active.as_ref())))
+            (stamp, Some(load_sources(&dir, active.as_ref(), &repos)))
         })
         .await
         .unwrap_or((0, None));
@@ -724,7 +754,8 @@ impl AppsSvc {
                     // the cache was dropped meanwhile (idle trim): read again, with the
                     // downloaded catalogue the stamp stands for
                     let active = self.online_use().online.and_then(|o| o.active());
-                    load_sources(&self.dir, active.as_ref())
+                    let repos = self.repos.get().map(|r| r.actives()).unwrap_or_default();
+                    load_sources(&self.dir, active.as_ref(), &repos)
                 });
                 let l = Loaded {
                     stamp,
@@ -777,7 +808,7 @@ impl AppsSvc {
     }
 
     fn update_available(cat: &Catalog, d: &OnDisk) -> bool {
-        cat.get(&d.meta.app)
+        cat.entry(&d.meta.app, &d.meta.catalog)
             .and_then(|a| rynas_apps::plan::update_plan(a, &d.compose, &d.env).ok())
             .is_some_and(|p| !p.up_to_date && !p.downgrade)
     }
@@ -810,7 +841,17 @@ impl AppsSvc {
             installed: installed.iter().map(|d| d.stack.clone()).collect(),
             update_available: installed.iter().any(|d| Self::update_available(cat, d)),
             texts: lang.and_then(|l| app.card_texts(l)),
+            repo: (app.source != CATALOG_SOURCE).then(|| app.source.clone()),
+            repo_name: (app.source != CATALOG_SOURCE).then(|| self.repo_name(&app.source)),
         }
+    }
+
+    /// The name an administrator gave a repository (its id when it was removed).
+    fn repo_name(&self, id: &str) -> String {
+        self.repos
+            .get()
+            .and_then(|r| r.get(id))
+            .map_or_else(|| id.to_owned(), |r| r.name)
     }
 
     /// `GET /v1/apps/catalog`; `lang`: the language asked for (`?lang=`), for the cards'
@@ -827,7 +868,7 @@ impl AppsSvc {
             .filter_map(|a| {
                 let mine: Vec<&OnDisk> = disk
                     .iter()
-                    .filter(|d| d.meta.app == a.manifest.id)
+                    .filter(|d| d.meta.app == a.manifest.id && d.meta.catalog == a.source)
                     .collect();
                 // a retired entry only where it is installed
                 (!a.manifest.retired || !mine.is_empty())
@@ -854,7 +895,10 @@ impl AppsSvc {
             .get(id)
             .ok_or_else(|| Error::not_found(format!("no app {id} in the catalog")))?;
         let disk = self.on_disk_off().await;
-        let mine: Vec<&OnDisk> = disk.iter().filter(|d| d.meta.app == id).collect();
+        let mine: Vec<&OnDisk> = disk
+            .iter()
+            .filter(|d| d.meta.app == id && d.meta.catalog == app.source)
+            .collect();
         let m = &app.manifest;
         Ok(AppDetail {
             card: self.card(app, &mine, &cat, lang, self.mem_mb()),
@@ -882,6 +926,12 @@ impl AppsSvc {
                 .map(|f| format!("/api/v1/apps/catalog/{id}/screenshots/{f}"))
                 .collect(),
             texts: lang.and_then(|l| app.texts(l)),
+            security: AppSecurity {
+                privileged: m.security.privileged.clone(),
+                docker_socket: m.security.docker_socket.clone(),
+                cap_add: m.security.cap_add.clone(),
+                devices: m.security.devices.clone(),
+            },
         })
     }
 
@@ -1272,7 +1322,7 @@ impl AppsSvc {
         {
             let ids = run_as_ids.or_else(|| self.apps_ids()).unwrap_or((PLACEHOLDER_ID, PLACEHOLDER_ID));
             let provided = self.provided(l, &stack, &bind, ids);
-            match rynas_apps::render::render(app, &cat.source, &provided, &request) {
+            match rynas_apps::render::render(app, &app.source, &provided, &request) {
                 Ok(r) => {
                     let ssd = self
                         .docker
@@ -1392,7 +1442,7 @@ impl AppsSvc {
         l: Option<&Layout>,
         urls: Option<&BTreeMap<String, String>>,
     ) -> InstalledApp {
-        let entry = cat.get(&d.meta.app);
+        let entry = cat.entry(&d.meta.app, &d.meta.catalog);
         let env = rynas_apps::render::parse_env(&d.env);
         let (state, containers, running) = match cs {
             Some(cs) => {
@@ -1426,6 +1476,9 @@ impl AppsSvc {
             version: d.meta.version.to_string(),
             app_version: d.meta.app_version.clone(),
             catalog: d.meta.catalog.clone(),
+            repo_name: (d.meta.catalog != CATALOG_SOURCE).then(|| self.repo_name(&d.meta.catalog)),
+            repo_missing: d.meta.catalog != CATALOG_SOURCE
+                && self.repos.get().is_none_or(|r| r.get(&d.meta.catalog).is_none()),
             in_catalog: entry.is_some(),
             catalog_version: entry.map(|a| a.manifest.version.to_string()),
             update_available: Self::update_available(cat, d),
@@ -1479,7 +1532,7 @@ impl AppsSvc {
 /// The update plan of an installed app stack read from disk (`d`) against the catalogue;
 /// `snapshot`: its folder is a subvolume.
 fn update_plan_of(cat: &Catalog, stack: &str, d: &OnDisk, snapshot: bool) -> Res<AppUpdatePlan> {
-    let app = cat.get(&d.meta.app).ok_or_else(|| {
+    let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or_else(|| {
         Error::not_found(format!(
             "the app {} of stack {stack} is no longer in the catalog",
             d.meta.app
@@ -1768,7 +1821,7 @@ pub(crate) async fn install_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, j: InstallJob)
         request.user_photos = Some(crate::photos::prepare_staging(s, app, &j.stack)?);
         ctx.log("Photos folders: none yet (choose the users on the app's page)");
     }
-    let r = rynas_apps::render::render(app, &cat.source, &provided, &request)
+    let r = rynas_apps::render::render(app, &app.source, &provided, &request)
         .map_err(|e| e.to_string())?;
     ctx.progress(10);
     let (compose, env) = (file_text(&r, COMPOSE_FILE), file_text(&r, ".env"));
@@ -2417,6 +2470,12 @@ async fn install_post(
     let a = asvc(&st)?;
     let who = admin(&a, &hd)?;
     let req = install_request(&body)?;
+    {
+        let (cat, _) = a.catalog().await;
+        if let Some(app) = cat.get(&id) {
+            third_party_gate(app, &req)?;
+        }
+    }
     let (job, mut started) = install_job(&a, &id, &req, &who).await?;
     let stack = job.stack.clone();
     let guard: OwnedBusy = mark_busy(&a.docker, &stack)?;
@@ -2431,6 +2490,21 @@ async fn install_post(
             install_task(&a2, &ctx, job).await
         })?;
     Ok((StatusCode::ACCEPTED, Json(started)).into_response())
+}
+
+/// An entry of a repository is installed only after the administrator confirmed it
+/// ([`AppInstallRequest::third_party_ok`]): rynas does not check what such a catalogue offers.
+fn third_party_gate(app: &CatalogApp, req: &AppInstallRequest) -> Res<()> {
+    if app.source != CATALOG_SOURCE && !req.third_party_ok {
+        return Err(Error::invalid(
+            "third_party_ok",
+            format!(
+                "{} comes from the repository `{}`, which rynas does not check: confirm the install (third_party_ok)",
+                app.manifest.id, app.source
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// An install checked and rendered, with the plan's refusals as API errors: the job of the
@@ -2840,7 +2914,7 @@ impl AppsSvc {
             ));
         }
         let app = cat
-            .get(&d.meta.app)
+            .entry(&d.meta.app, &d.meta.catalog)
             .ok_or_else(|| Error::not_found("no such app"))?;
         let env = rynas_apps::render::parse_env(&d.env);
         let ids = self.stack_ids(&env)?;
@@ -2851,7 +2925,7 @@ impl AppsSvc {
         let provided = self.provided(&l, stack, &bind, ids);
         let r = rynas_apps::plan::prepare_update(
             app,
-            &cat.source,
+            &app.source,
             &provided,
             stack,
             &d.compose,
@@ -2895,7 +2969,7 @@ impl AppsSvc {
         .unwrap_or_default();
         let mut out = Vec::new();
         for (d, snapshot) in disk {
-            let Some(app) = cat.get(&d.meta.app) else {
+            let Some(app) = cat.entry(&d.meta.app, &d.meta.catalog) else {
                 continue;
             };
             let (policy, main_service) = (app.manifest.update_policy, app.manifest.main_service.clone());
@@ -2910,6 +2984,7 @@ impl AppsSvc {
                 policy,
                 main_service,
                 plan: p,
+                third_party: app.source != CATALOG_SOURCE,
             });
         }
         out
@@ -2923,6 +2998,9 @@ pub struct AppCandidate {
     pub policy: Option<rynas_api_types::docker::UpdatePolicy>,
     pub main_service: String,
     pub plan: AppUpdatePlan,
+    /// The app comes from a repository: never updated by itself, whatever the policy.
+    #[serde(default)]
+    pub third_party: bool,
 }
 
 async fn rollback_post(
@@ -3190,7 +3268,7 @@ async fn proxy_post(
     };
     let (cat, _) = a.catalog().await;
     let (l, d) = a.one_on_disk(&stack)?;
-    let app = cat.get(&d.meta.app).ok_or_else(|| {
+    let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or_else(|| {
         Error::not_found(format!(
             "the app {} of stack {stack} is no longer in the catalog",
             d.meta.app
@@ -3256,7 +3334,7 @@ impl AppsSvc {
     pub(crate) async fn installed_share_set(&self, stack: &str) -> Res<Vec<rynas_apps::render::ShareSetItem>> {
         let (cat, _) = self.catalog().await;
         let (_, d) = self.one_on_disk(stack)?;
-        let Some(ss) = cat.get(&d.meta.app).and_then(|app| app.manifest.share_set.as_ref()) else {
+        let Some(ss) = cat.entry(&d.meta.app, &d.meta.catalog).and_then(|app| app.manifest.share_set.as_ref()) else {
             return Ok(Vec::new());
         };
         match rynas_apps::render::parse_env(&d.env).get(&ss.env).map(String::as_str).unwrap_or("") {
@@ -3278,7 +3356,7 @@ impl AppsSvc {
     pub(crate) async fn prepare_share_set(&self, stack: &str, items: Vec<rynas_apps::render::ShareSetItem>) -> Res<ShareSetJob> {
         let (cat, _) = self.catalog().await;
         let (l, d) = self.one_on_disk(stack)?;
-        let app = cat.get(&d.meta.app).ok_or_else(|| {
+        let app = cat.entry(&d.meta.app, &d.meta.catalog).ok_or_else(|| {
             Error::not_found(format!("the app {} of stack {stack} is no longer in the catalog", d.meta.app))
         })?;
         let m = &app.manifest;
@@ -3299,7 +3377,7 @@ impl AppsSvc {
         let provided = self.provided(&l, stack, &bind, ids);
         let mut req = rynas_apps::render::request_from_env(app, stack, &env);
         req.share_set = items.clone();
-        let r = rynas_apps::render::render(app, &cat.source, &provided, &req).map_err(render_err)?;
+        let r = rynas_apps::render::render(app, &app.source, &provided, &req).map_err(render_err)?;
         let subject = GrantSubject::of(req.run_as.as_deref());
         let grants = share_set_grants(&self.applied_shares(), m, &items, &subject);
         let removed = env
@@ -3456,6 +3534,9 @@ pub fn router(st: AppsState) -> Router {
         .route("/v1/apps/catalog", get(catalog_get))
         .route("/v1/apps/catalog-source", get(catalog_source_get))
         .route("/v1/apps/catalog-source/check", post(catalog_check_post))
+        .route("/v1/apps/repos", get(repos::repos_get).post(repos::repos_post))
+        .route("/v1/apps/repos/{id}", axum::routing::delete(repos::repo_delete))
+        .route("/v1/apps/repos/{id}/check", post(repos::repo_check_post))
         .route("/v1/apps/catalog/{id}", get(detail_get))
         .route("/v1/apps/catalog/{id}/icon", get(icon_get))
         .route(
@@ -3491,6 +3572,19 @@ mod tests {
         assert!(kept.contains("/api/v1/apps/installed/st/uninstall"));
         // an adoption removes its new stack again: no advice about a stack that is gone
         assert_eq!(install_failure("up failed".into(), "/vol1/docker/stacks/st", "st", true), "up failed");
+    }
+
+    #[test]
+    fn an_app_of_a_repository_needs_the_confirmation() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/uptime-kuma");
+        let mut app = CatalogApp::load(&dir).unwrap();
+        let mut req = AppInstallRequest::default();
+        assert!(third_party_gate(&app, &req).is_ok());
+        app.source = "demo".into();
+        let e = third_party_gate(&app, &req).unwrap_err();
+        assert!(e.2.contains("third_party_ok"), "{}", e.2);
+        req.third_party_ok = true;
+        assert!(third_party_gate(&app, &req).is_ok());
     }
 
     #[test]

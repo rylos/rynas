@@ -550,7 +550,7 @@ impl Online {
     }
 
     /// The state for the API (without what [`AppsSvc`] adds).
-    fn status(&self) -> CatalogSourceState {
+    pub(super) fn status(&self) -> CatalogSourceState {
         let st = self.state.lock().unwrap().clone();
         let active = self.active();
         let expired = active.as_ref().is_some_and(|a| {
@@ -594,6 +594,15 @@ pub fn spawn_refresh(p: &crate::protection::Protection, who: &str) -> Result<Str
                 ctx.log("dry system: the online catalog is not downloaded");
                 return Ok(());
             }
+            let log = |l: &str| ctx.log(l);
+            // the repositories an administrator added, each with its own notifications
+            let repos = apps.repos.get().map(|r| r.list()).unwrap_or_default();
+            for r in &repos {
+                match apps.check_repo(&r.id, &log).await {
+                    Ok(o) => ctx.log(&format!("repository {}: {o:?}", r.id)),
+                    Err(e) => ctx.log(&format!("repository {}: {e}", r.id)),
+                }
+            }
             let u = apps.online_use();
             if u.online.is_none() {
                 ctx.log(&format!(
@@ -602,7 +611,6 @@ pub fn spawn_refresh(p: &crate::protection::Protection, who: &str) -> Result<Str
                 ));
                 return Ok(());
             }
-            let log = |l: &str| ctx.log(l);
             match apps.check_catalog(&log).await {
                 Ok(r) => {
                     ctx.log(&format!("online catalog check: {r:?}"));
@@ -710,7 +718,7 @@ impl AppsSvc {
                         .await
                         .iter()
                         .filter_map(|d| {
-                            let a = cat.get(&d.meta.app)?;
+                            let a = cat.entry(&d.meta.app, &d.meta.catalog)?;
                             let p = rynas_apps::plan::update_plan(a, &d.compose, &d.env).ok()?;
                             (!p.up_to_date && !p.downgrade)
                                 .then(|| (d.stack.clone(), format!("{} {}", p.to_version, p.to_app_version)))
@@ -868,17 +876,17 @@ mod tests {
         let dl = catalogue(&t.path().join("dl"), 5, "1.1.0");
         let version = |c: &rynas_apps::Catalog| c.get("uptime-kuma").unwrap().manifest.version;
         // same serial as the package: the package wins, even with an older entry
-        let (c, issues) = super::super::load_sources(&shipped, Some(&active(&dl, 5)));
+        let (c, issues) = super::super::load_sources(&shipped, Some(&active(&dl, 5)), &[]);
         assert!(issues.is_empty());
         assert_eq!(version(&c), Version::new(1, 0, 0));
         // a newer download: its newer entry wins
-        let (c, _) = super::super::load_sources(&shipped, Some(&active(&dl, 6)));
+        let (c, _) = super::super::load_sources(&shipped, Some(&active(&dl, 6)), &[]);
         assert_eq!(version(&c), Version::new(1, 1, 0));
         assert!(c.get("uptime-kuma").unwrap().dir.starts_with(&dl));
         // the stamp follows the download in use
         assert_ne!(
-            super::super::sources_stamp(&shipped, None),
-            super::super::sources_stamp(&shipped, Some(&active(&dl, 6)))
+            super::super::sources_stamp(&shipped, None, &[]),
+            super::super::sources_stamp(&shipped, Some(&active(&dl, 6)), &[])
         );
     }
 }

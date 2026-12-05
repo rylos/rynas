@@ -179,6 +179,10 @@ pub fn judge_app(c: &AppCandidate, own: Option<UpdatePolicy>) -> (Verdict, Optio
     if let Some(UpdatePolicy::Notify) = own.or(c.policy) {
         v = Verdict::Hold(HoldReason::Policy);
     }
+    // an app of a repository is updated only by hand: rynas does not check that catalogue
+    if c.third_party {
+        v = Verdict::Hold(HoldReason::Policy);
+    }
     (v, change)
 }
 
@@ -1106,7 +1110,9 @@ async fn run_app_update(
         let entry = auto.apps.iter().find(|a| a.stack == u.stack);
         (entry.and_then(|a| a.policy), entry.map(|a| a.main_service.clone()).unwrap_or_default())
     };
-    let cand = AppCandidate { stack: u.stack.clone(), policy, main_service, plan };
+    // an entry of a repository is named `<repo>--<id>`; no official id has `--`
+    let third_party = job.app.contains("--");
+    let cand = AppCandidate { stack: u.stack.clone(), policy, main_service, plan, third_party };
     let (v, _) = judge_app(&cand, s.settings().auto_update.of(&u.stack).policy);
     if let Verdict::Hold(r) = v {
         return (AutoOutcome::Held, Some(format!("the catalog update is outside the policy ({r:?})")));
@@ -1253,7 +1259,17 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            third_party: false,
         }
+    }
+
+    #[test]
+    fn an_app_of_a_repository_never_updates_by_itself() {
+        let mut c = app("ha", Some(UpdatePolicy::Minor), "2026.11.1", "2026.11.2");
+        assert_eq!(judge_app(&c, None).0, Verdict::Auto);
+        c.third_party = true;
+        assert_eq!(judge_app(&c, None).0, Verdict::Hold(HoldReason::Policy));
+        assert_eq!(judge_app(&c, Some(UpdatePolicy::Minor)).0, Verdict::Hold(HoldReason::Policy));
     }
 
     #[test]
