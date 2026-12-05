@@ -100,6 +100,9 @@ struct W {
     /// Web access is active / its state has been read ([`super::Apps`]).
     proxy: RwSignal<bool>,
     proxy_known: RwSignal<bool>,
+    /// An app of a repository: its confirmation is open / was given.
+    third_ask: RwSignal<bool>,
+    third_ok: RwSignal<bool>,
 }
 
 impl W {
@@ -145,6 +148,17 @@ impl W {
             start: true,
             share_set: self.share_set.get_untracked().into_iter().map(|share| ShareSetChoice { share, ..Default::default() }).collect(),
             run_as: self.run_as_value(),
+            third_party_ok: self.third_ok.get_untracked(),
+        }
+    }
+
+    /// Install, after the confirmation an app of a repository needs.
+    fn install_asked(self) {
+        let third = self.detail.data.with_untracked(|d| d.as_ref().is_some_and(|d| d.card.repo.is_some()));
+        if third && !self.third_ok.get_untracked() {
+            self.third_ask.set(true);
+        } else {
+            self.install();
         }
     }
 
@@ -293,6 +307,8 @@ pub fn wizard(id: String) -> AnyView {
         ask_close: RwSignal::new(false),
         proxy: a.proxy,
         proxy_known: a.proxy_known,
+        third_ask: RwSignal::new(false),
+        third_ok: RwSignal::new(false),
     };
     texts::follow_lang(w.detail, detail_path);
     // the form's defaults once the entry arrived
@@ -315,6 +331,22 @@ pub fn wizard(id: String) -> AnyView {
         }
     });
     let body = move || wizard_body(w);
+    let ask = move || {
+        view! {
+            {w.third_ask.get().then(|| {
+                w.detail.data.get_untracked().map(|d| {
+                    super::repos::third_party_confirm(
+                        &d,
+                        Callback::new(move |_| {
+                            w.third_ok.set(true);
+                            w.install();
+                        }),
+                        Callback::new(move |_| w.third_ask.set(false)),
+                    )
+                })
+            })}
+        }
+    };
     // first/last step apart: the footer is drawn again only when they change (not on every
     // plan), so the focused button stays
     let pos = Memo::new(move |_| {
@@ -322,7 +354,7 @@ pub fn wizard(id: String) -> AnyView {
         (i == 0, i + 1 == w.steps().len())
     });
     let foot = move || wizard_foot(w, a, close, pos);
-    ui::dialog(DlgKind::Wide, title, close, view! { {body} }.into_any(), Some(view! { {foot} }.into_any()))
+    ui::dialog(DlgKind::Wide, title, close, view! { {body}{ask} }.into_any(), Some(view! { {foot} }.into_any()))
 }
 
 /// The wizard's steps and the current one (a function of its own: smaller wasm than a
@@ -386,7 +418,7 @@ fn wizard_foot(w: W, a: super::Apps, close: Callback<()>, pos: Memo<(bool, bool)
         </button>
         {if last {
             view! {
-                <button type="button" class="btn primary" disabled=move || w.planning.get() || !ok() || !a.can_install() on:click=move |_| w.install()>
+                <button type="button" class="btn primary" disabled=move || w.planning.get() || !ok() || !a.can_install() on:click=move |_| w.install_asked()>
                     {spinner(w.planning)}<Icon icon=icons::DOWNLOAD size=16 />{tr("apps.install")}
                 </button>
             }

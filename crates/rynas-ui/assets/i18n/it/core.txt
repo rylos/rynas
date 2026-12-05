@@ -5508,6 +5508,39 @@ apps.src.no_key	Gli aggiornamenti online del catalogo non sono ancora disponibil
 apps.src.off	Gli aggiornamenti online del catalogo sono disattivati nelle impostazioni di Docker.
 apps.src.expired	Il catalogo online non è stato rinnovato in tempo: rynas continua a usarlo, ma non è arrivato un catalogo più recente.
 apps.src.error	L'ultimo controllo non è riuscito. Il catalogo attuale resta in uso.
+apps.repo.title	Repository di app
+apps.repo.text	Cataloghi pubblicati da altri nel formato del catalogo rynas, firmati con la chiave di chi li pubblica. rynas non controlla le loro app: aggiungi solo repository di cui ti fidi.
+apps.repo.add	Aggiungi un repository
+apps.repo.none	Nessun repository aggiunto. Le app qui sopra vengono solo dal catalogo rynas.
+apps.repo.manual	Gli aggiornamenti online del catalogo sono spenti, quindi i repository non vengono controllati ogni giorno: usa Controlla ora.
+apps.repo.waiting	Non ancora controllato
+apps.repo.serial	Catalogo {serial} ({n} app)
+apps.repo.expired	Il catalogo di questo repository non è stato rinnovato in tempo: le sue app restano come erano.
+apps.repo.error	L'ultimo controllo di questo repository non è riuscito. Le sue app restano come erano.
+apps.repo.url	Indirizzo del repository
+apps.repo.key_id	ID della chiave dell'autore
+apps.repo.remove	Rimuovi repository
+apps.repo.remove_title	Rimuovere il repository {name}?
+apps.repo.remove_text	Il suo catalogo viene cancellato da questo NAS. Le app già installate da lì continuano a funzionare, ma non ricevono più aggiornamenti.
+apps.repo.removed	Repository rimosso
+apps.repo.checked	Repository controllato
+apps.repo.added	Repository aggiunto: controllo del catalogo in corso
+apps.repo.warning	Le app di un repository possono fare tutto ciò che chiede il loro file compose. rynas controlla la firma e il formato del catalogo, non quello che fanno le app: aggiungi un repository solo se ti fidi di chi lo pubblica.
+apps.repo.name	Nome del repository
+apps.repo.id	ID del repository
+apps.repo.id_help	Da 1 a 16 lettere minuscole e cifre. Le sue app prendono il suo nome (id--app).
+apps.repo.url_help	L'indirizzo https della cartella che contiene index.json.
+apps.repo.key	Chiave pubblica dell'autore
+apps.repo.key_help	La chiave pubblica minisign data dall'autore: la riga dopo il commento, oppure tutto il file .pub. I cataloghi firmati con un'altra chiave vengono rifiutati.
+apps.repo.confirm_title	Installare un'app da un repository?
+apps.repo.confirm_text	{app} viene da {name}, un repository che rynas non controlla. Installala solo se ti fidi di chi la pubblica. Non si aggiorna mai da sola: la aggiorni tu a mano.
+apps.repo.confirm_power	Chiede:
+apps.repo.confirm_none	Non chiede accessi speciali al NAS.
+apps.repo.confirm_ok	Installa comunque
+apps.repo.chip	Da {name}
+apps.repo.detail_note	Questa app viene dal repository {name}. rynas non controlla le app dei repository.
+apps.repo.missing	Repository rimosso: niente aggiornamenti
+apps.repo.missing_text	Il repository di questa app è stato rimosso. L'app continua a funzionare; riceve di nuovo aggiornamenti se il repository viene riaggiunto con lo stesso ID.
 apps.upd.pick	Seleziona
 apps.upd.selected	Aggiorna le selezionate
 apps.upd.selected_title	Aggiornare le app selezionate?

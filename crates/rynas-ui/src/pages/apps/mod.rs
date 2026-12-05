@@ -14,6 +14,7 @@
 mod catalog;
 pub(crate) mod texts;
 mod installed;
+mod repos;
 pub(crate) mod store;
 pub(crate) mod wizard;
 
@@ -89,6 +90,9 @@ pub(super) struct AppDetail {
     /// The entry's texts in the UI language ([`texts`]).
     #[serde(default)]
     pub texts: Option<rynas_api_types::apps::AppTexts>,
+    /// The entry's declared `[security]` (the confirmation of an app of a repository).
+    #[serde(default)]
+    pub security: rynas_api_types::apps::AppSecurity,
 }
 
 /// What the sections share: the catalogue, the installed apps, web access, and which drawer
@@ -256,6 +260,7 @@ fn updates_tab() -> AnyView {
     view! {
         {installed::updates()}
         {catalog::source_panel()}
+        {repos::repos_panel()}
     }
     .into_any()
 }

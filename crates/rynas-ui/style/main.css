@@ -1866,6 +1866,12 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 .pick-main .strong { overflow-wrap: anywhere; }
 .img-search { display: flex; align-items: flex-end; gap: var(--s-2); }
 .img-search .field { flex: 1; min-width: 0; }
+/* app repositories (Updates tab): one block per repository, its actions on the right of the name */
+.repo-list { display: flex; flex-direction: column; gap: var(--s-3); margin-top: var(--s-2); }
+.repo-row { border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--s-3); min-width: 0; }
+.repo-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); flex-wrap: wrap; }
+.repo-title { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.repo-actions { display: flex; align-items: center; gap: var(--s-2); }
 
 /* wizard */
 .stepper { display: flex; gap: var(--s-2); counter-reset: none; overflow-x: auto; }

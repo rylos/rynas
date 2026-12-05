@@ -6215,6 +6215,39 @@ apps.src.no_key	当前版本仅通过更新 rynas 获取新版应用目录。
 apps.src.off	Docker 设置中已关闭在线目录更新。
 apps.src.expired	在线目录未能及时续期，rynas 将继续使用当前目录。
 apps.src.error	上次检查失败，将继续使用当前目录。
+apps.repo.title	应用仓库
+apps.repo.text	由他人按 rynas 目录格式发布、并用发布者密钥签名的目录。rynas 不检查其中的应用：只添加你信任的仓库。
+apps.repo.add	添加仓库
+apps.repo.none	未添加仓库。上面的应用只来自 rynas 目录。
+apps.repo.manual	在线目录更新已关闭，因此不会每天检查仓库：请使用“立即检查”。
+apps.repo.waiting	尚未检查
+apps.repo.serial	目录 {serial}（{n} 个应用）
+apps.repo.expired	此仓库的目录未按时更新：其应用保持原样。
+apps.repo.error	上次检查此仓库失败。其应用保持原样。
+apps.repo.url	仓库地址
+apps.repo.key_id	发布者密钥 ID
+apps.repo.remove	移除仓库
+apps.repo.remove_title	移除仓库 {name}？
+apps.repo.remove_text	其目录将从此 NAS 删除。已从中安装的应用会继续运行，但不再获得更新。
+apps.repo.removed	仓库已移除
+apps.repo.checked	仓库已检查
+apps.repo.added	仓库已添加：正在检查其目录
+apps.repo.warning	仓库中的应用可以执行其 compose 文件要求的任何操作。rynas 只检查目录的签名和格式，不检查应用的行为：只有信任发布者时才添加仓库。
+apps.repo.name	仓库名称
+apps.repo.id	仓库 ID
+apps.repo.id_help	1 到 16 个小写字母和数字。其应用以它命名（id--app）。
+apps.repo.url_help	存放 index.json 的文件夹的 https 地址。
+apps.repo.key	发布者公钥
+apps.repo.key_help	发布者提供的 minisign 公钥：注释后的那一行，或整个 .pub 文件。用其他密钥签名的目录会被拒绝。
+apps.repo.confirm_title	从仓库安装应用？
+apps.repo.confirm_text	{app} 来自 {name}，这是 rynas 不检查的仓库。只有信任其发布者时才安装。它不会自动更新：需要你手动更新。
+apps.repo.confirm_power	它要求：
+apps.repo.confirm_none	它不要求对 NAS 的特殊访问。
+apps.repo.confirm_ok	仍然安装
+apps.repo.chip	来自 {name}
+apps.repo.detail_note	此应用来自仓库 {name}。rynas 不检查仓库中的应用。
+apps.repo.missing	仓库已移除：无更新
+apps.repo.missing_text	此应用的仓库已被移除。应用继续运行；如果用相同 ID 重新添加该仓库，它会再次获得更新。
 apps.upd.pick	选择
 apps.upd.selected	更新所选应用
 apps.upd.selected_title	更新所选应用？

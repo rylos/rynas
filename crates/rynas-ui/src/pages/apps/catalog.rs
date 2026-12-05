@@ -201,6 +201,7 @@ fn card(c: AppCard, hidden: Signal<bool>) -> AnyView {
             </header>
             <p class="app-sum">{texts.span(|t| t.summary.as_ref(), &c.summary)}</p>
             <div class="chips">
+                {c.repo_name.as_deref().map(super::repos::source_chip)}
                 {(!c.installed.is_empty()).then(|| ui::status(Tone::Ok, t("apps.installed").to_string()))}
                 {c.update_available.then(|| view! { <span class="chip accent"><Icon icon=icons::DOWNLOAD size=12 />{tr("dk.upd.available")}</span> })}
                 {ram_pill(c.ram)}
@@ -417,6 +418,7 @@ fn detail_head(d: &AppDetail) -> AnyView {
             </div>
         </header>
         <div class="chips">
+            {c.repo_name.as_deref().map(super::repos::source_chip)}
             <span class="chip mono" title=tr("apps.license")>{c.license.clone()}</span>
             {c.categories.iter().map(|k| view! { <span class="chip">{tr(category_key(*k))}</span> }).collect_view()}
             {ram_pill(c.ram)}
@@ -451,6 +453,10 @@ fn detail_body(d: AppDetail) -> AnyView {
     view! {
         <div class="app-detail">
             {detail_head(&d)}
+            {c.repo.as_ref().map(|r| {
+                let name = c.repo_name.clone().unwrap_or_else(|| r.clone());
+                ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(tf("apps.repo.detail_note", &[("name", &name)])))
+            })}
             {texts.markdown(&d.description)}
             {(!shots.is_empty()).then(|| view! {
                 <div class="app-shots">{shots.into_iter().map(|s| view! { <a href=s.clone() target="_blank" rel="noopener"><img src=s.clone() alt=tr("apps.screenshot") loading="lazy" /></a> }).collect_view()}</div>

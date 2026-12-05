@@ -86,7 +86,11 @@ pub fn panel() -> AnyView {
                         <div class="cell-main">
                             <span class="tnum">{x.app_version.clone()}</span>
                             {x.update_available.then(|| view! { <span class="chip accent"><Icon icon=icons::DOWNLOAD size=12 />{tr("dk.upd.available")}</span> })}
-                            {(!x.in_catalog).then(|| view! { <span class="cell-sub">{tr("apps.inst.left")}</span> })}
+                            {if x.repo_missing {
+                                Some(view! { <span class="cell-sub">{tr("apps.repo.missing")}</span> }.into_any())
+                            } else {
+                                (!x.in_catalog).then(|| view! { <span class="cell-sub">{tr("apps.inst.left")}</span> }.into_any())
+                            }}
                         </div>
                     }.into_any()),
                     ui::cell("apps.col.access", "", view! { <div class="chips">{open_link(&x)}{bind_chip(&x)}</div> }.into_any()),
@@ -414,12 +418,17 @@ pub fn drawer(stack: String) -> AnyView {
                 <div class="cell-main"><strong>{x.name.clone()}</strong><span class="cell-sub">{tf("apps.version_pkg", &[("v", &x.app_version), ("pkg", &x.version)])}</span></div>
             </div>
             <div class="chips">
+                {x.repo_name.as_deref().map(super::repos::source_chip)}
                 {state_view(&x)}
                 {bind_chip(&x)}
                 {x.update_available.then(|| view! { <span class="chip accent"><Icon icon=icons::DOWNLOAD size=12 />{tr("dk.upd.available")}</span> })}
                 {open_link(&x)}
             </div>
-            {(!x.in_catalog).then(|| ui::note(Tone::Info, icons::INFO, ui::text(t("apps.inst.left_text").to_string())))}
+            {if x.repo_missing {
+                Some(ui::note(Tone::Info, icons::INFO, ui::text(t("apps.repo.missing_text").to_string())))
+            } else {
+                (!x.in_catalog).then(|| ui::note(Tone::Info, icons::INFO, ui::text(t("apps.inst.left_text").to_string())))
+            }}
             {(lan && a.proxy.get() && x.web_port.is_some()).then(|| ui::note(Tone::Info, icons::SHIELD_CHECK, ui::text(t("apps.inst.on_lan").to_string())))}
             <dl class="kvs">
                 {ui::kv_row("dk.ed.name", Signal::stored(x.stack.clone()), "mono")}
