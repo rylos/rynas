@@ -690,6 +690,12 @@ impl AppsSvc {
         false
     }
 
+    /// Drops the parsed catalogue after a download changed its sources: the next request
+    /// loads it again instead of a copy read just before (within [`RECHECK`]).
+    pub fn forget_catalog(&self) {
+        *self.cache.lock().unwrap() = None;
+    }
+
     /// Runs [`Self::trim_idle`] for good: asleep until a catalogue is parsed, then a one-shot
     /// sleep until its last use + `idle`, armed again while requests keep using it. Nothing
     /// wakes while no catalogue is held (no interval timer).

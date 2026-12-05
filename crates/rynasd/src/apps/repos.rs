@@ -250,7 +250,7 @@ impl AppsSvc {
                             NotifyCategory::Update,
                             "apps",
                             &key,
-                            &format!("App repository {} verified again", repo.name),
+                            format!("App repository {} verified again", repo.name),
                         ),
                         "repo",
                         id,
@@ -258,6 +258,7 @@ impl AppsSvc {
                     "apps.repo_ok",
                 ));
                 if let Outcome::Updated { serial, .. } = outcome {
+                    self.forget_catalog();
                     let (cat, _) = self.catalog().await;
                     let pending: BTreeMap<String, String> = self
                         .on_disk_off()
@@ -297,7 +298,7 @@ impl AppsSvc {
                     NotifySeverity::Warning,
                     "apps",
                     &key,
-                    &format!("App repository {} refused", repo.name),
+                    format!("App repository {} refused", repo.name),
                 );
                 ev.body = format!("rynas keeps the catalog it has from this repository. The downloaded catalog failed verification: {e}");
                 self.docker.notifier.emit(field(
@@ -380,6 +381,7 @@ pub(super) async fn repo_delete(
         return Err(Error::not_found(format!("no repository {id}")));
     }
     audit(&who, "repo-remove", &id);
+    a.forget_catalog();
     Ok(Json(a.repos_state().await))
 }
 

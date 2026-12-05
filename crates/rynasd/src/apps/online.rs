@@ -711,6 +711,7 @@ impl AppsSvc {
                     "apps.catalog_ok",
                 ));
                 if let Outcome::Updated { serial, .. } = outcome {
+                    self.forget_catalog();
                     let (cat, _) = self.catalog().await;
                     // every stack's files: read on the blocking pool, off the event loop
                     let pending: BTreeMap<String, String> = self

@@ -622,8 +622,13 @@ pub fn render(app: &CatalogApp, catalog: &str, provided: &Provided, req: &Instal
     };
     out.insert(X_RYNAS.into(), yaml_serde::to_value(&meta).map_err(|e| RenderError::Compose(e.to_string()))?);
     let yaml = yaml_serde::to_string(&Value::Mapping(out)).map_err(|e| RenderError::Compose(e.to_string()))?;
+    let origin = if catalog == crate::catalog::OFFICIAL_SOURCE {
+        format!("the rynas app catalogue ({catalog})")
+    } else {
+        format!("the app repository {catalog}, not the rynas catalogue")
+    };
     let compose_text = format!(
-        "# {} {} from the rynas app catalogue ({catalog}).\n\
+        "# {} {} from {origin}.\n\
          # An ordinary compose stack: any manager may edit it. Values live in .env.\n\
          # Removing the x-rynas block turns it into a custom stack.\n{yaml}",
         m.name, m.version
