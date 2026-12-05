@@ -188,31 +188,69 @@ fn is_digest(d: &str) -> bool {
 /// A name that starts with a word (`version-12.4`: an alias that moves with every build)
 /// comes after the builds that start with their number (`12.4ubu2604-ls62`).
 pub fn sort_tags(tags: Vec<String>, keep_order: bool) -> Vec<String> {
-    use crate::policy::{TagVersion, parse_tag};
+    use crate::policy::{TagVersion, is_pre_word, parse_tag};
+    const ARCHES: [&str; 14] =
+        ["amd64", "arm64", "arm64v8", "arm32v7", "arm32v6", "armv7", "armhf", "arm", "aarch64", "x86_64", "i386", "ppc64le", "s390x", "riscv64"];
     let mut tags: Vec<String> = tags
         .into_iter()
         .filter(|t| !t.starts_with("sha256-") && !t.ends_with(".sig") && !t.ends_with(".att") && !t.ends_with(".sbom"))
-        // per-architecture tags (`arm64v8-1.2`): the plain tag picks the platform itself
-        .filter(|t| !["amd64-", "arm64v8-", "arm32v7-", "arm32v6-", "i386-", "ppc64le-", "s390x-", "riscv64-"].iter().any(|p| t.starts_with(p)))
+        // per-architecture tags (`arm64v8-1.2`, `2026113016-arm64`): the plain tag picks the
+        // platform itself
+        .filter(|t| {
+            !ARCHES.iter().any(|a| {
+                t.starts_with(&format!("{a}-")) || t.ends_with(&format!("-{a}")) || t.contains(&format!("-{a}-")) || t.contains(&format!("-{a}."))
+            })
+        })
+        // Windows images: never runnable here
+        .filter(|t| !["nanoserver", "windowsservercore", "ltsc20"].iter().any(|w| t.contains(w)))
         .collect();
-    // a build whose number the parser does not read (`12.4ubu2604-ls62`): ahead of the
-    // names that start with a word (`version-12.4ubu2604`, an alias moving with each build)
-    let numbered = |t: &str| t.strip_prefix('v').unwrap_or(t).starts_with(|c: char| c.is_ascii_digit());
+    // the number a tag starts with when it is a dotted version (`2024.10.22-7ca5933` →
+    // 2024.10.22, `12.4ubu2604-ls62` → 12.4); a bare number (`2026113016`, a dated build)
+    // is none
+    let lead = |t: &str| -> Option<Vec<u64>> {
+        let t = t.strip_prefix('v').unwrap_or(t);
+        let end = t.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(t.len());
+        let parts: Vec<&str> = t[..end].trim_end_matches('.').split('.').collect();
+        (parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.len() <= 9))
+            .then(|| parts.iter().filter_map(|p| p.parse().ok()).collect())
+    };
+    // a pre-release: a word of one right after the number (`2026.12.0b7`, `2.0-rc1`) or
+    // later (`2027.1.0.dev202612050216`); later words need two letters, since `a1`/`b2`
+    // also occur inside a commit hash (`7b1234`)
+    let pre_words = |t: &str| {
+        let s = t.strip_prefix('v').unwrap_or(t);
+        let rest = s.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let right_after = rest.starts_with(|c: char| c.is_ascii_alphabetic())
+            && is_pre_word(rest.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or(""));
+        right_after
+            || t.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+                let letters = w.trim_start_matches(|c: char| c.is_ascii_digit());
+                letters.chars().take_while(char::is_ascii_alphabetic).count() >= 2 && is_pre_word(letters)
+            })
+    };
+    // releases and builds that start with a version are one group: whether the parser reads
+    // a tag depends on details such as the first character of a commit hash
+    // (`2024.5.13-a0bc346` reads, `2024.10.22-7ca5933` does not)
+    let first = |t: &str| match parse_tag(t) {
+        TagVersion::Version { pre: false, nums, .. } => Some(nums),
+        TagVersion::Unknown if !pre_words(t) => lead(t),
+        _ => None,
+    };
     if keep_order {
-        // the registry's order (Docker Hub: updated last first) inside each group
-        tags.sort_by_key(|t| match parse_tag(t) {
-            TagVersion::Version { pre: false, .. } => 0,
-            TagVersion::Unknown if numbered(t) => 1,
-            _ => 2,
+        // newest version first, and the registry's order (Docker Hub: updated last first)
+        // between tags of one version; then the rest in the registry's order
+        tags.sort_by_cached_key(|t| match first(t) {
+            Some(v) => (0, std::cmp::Reverse(v)),
+            None => (1, std::cmp::Reverse(Vec::new())),
         });
         return tags;
     }
-    let rank = |t: &str| match parse_tag(t) {
-        TagVersion::Version { pre: false, nums, build, .. } => (0, nums, build),
-        TagVersion::Unknown if numbered(t) => (1, Vec::new(), Vec::new()),
-        TagVersion::Floating => (2, Vec::new(), Vec::new()),
-        TagVersion::Version { nums, build, .. } => (3, nums, build),
-        TagVersion::Unknown => (4, Vec::new(), Vec::new()),
+    let rank = |t: &str| match (first(t), parse_tag(t)) {
+        (Some(v), TagVersion::Version { build, .. }) => (0, v, build),
+        (Some(v), _) => (0, v, Vec::new()),
+        (None, TagVersion::Floating) => (1, Vec::new(), Vec::new()),
+        (None, TagVersion::Version { nums, build, .. }) => (2, nums, build),
+        (None, _) => (3, Vec::new(), Vec::new()),
     };
     tags.sort_by(|a, b| {
         let (ra, rb) = (rank(a), rank(b));
@@ -515,10 +553,21 @@ mod tests {
             sort_tags(t(&["latest", "nightly-2026", "10.11.1", "arm64v8-10.11.1", "10.11.0", "10.11-rc1"]), true),
             t(&["10.11.1", "10.11.0", "latest", "nightly-2026", "10.11-rc1"])
         );
+        // Docker Hub's order is the last update, not the version: a re-pushed old tag
+        // (it-tools) must not come before the newest release
+        assert_eq!(
+            sort_tags(t(&["2024.5.13-a0bc346", "2023.11.1-e164afb", "2024.10.22-7ca5933", "latest", "12.4ubu2604-ls61", "12.4ubu2604-ls62"]), true),
+            t(&["2024.10.22-7ca5933", "2024.5.13-a0bc346", "2023.11.1-e164afb", "12.4ubu2604-ls61", "12.4ubu2604-ls62", "latest"])
+        );
+        // dev builds after the release, dated builds and per-architecture suffixes not first
+        assert_eq!(
+            sort_tags(t(&["2027.1.0.dev202612050216", "2026113016", "2026113016-arm64", "2026.12.1b2", "2026.12.1", "17", "latest", "2026.12.0", "3.8.0-nanoserver-ltsc2025", "2.45.4-linux-amd64-alpine", "2.45.4-linux-arm", "12.4-arm64.2026"]), true),
+            t(&["2026.12.1", "2026.12.0", "17", "2027.1.0.dev202612050216", "2026113016", "2026.12.1b2", "latest"])
+        );
         // linuxserver: the moving `version-` alias behind the build it points at
         assert_eq!(
             sort_tags(t(&["version-12.4ubu2604", "12.4ubu2604-ls62", "latest", "v1.2.3"]), true),
-            t(&["v1.2.3", "12.4ubu2604-ls62", "version-12.4ubu2604", "latest"])
+            t(&["12.4ubu2604-ls62", "v1.2.3", "version-12.4ubu2604", "latest"])
         );
         assert_eq!(
             sort_tags(t(&["version-12.4ubu2604", "12.4ubu2604-ls62", "latest", "version-1.2"]), false),

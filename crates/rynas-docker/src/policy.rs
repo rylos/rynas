@@ -48,7 +48,7 @@ const PRE_WORDS: &[&str] = &[
 ];
 
 /// `true` when a suffix part (`rc1`, `beta.2`, `pre`) is a pre-release word.
-fn is_pre_word(w: &str) -> bool {
+pub(crate) fn is_pre_word(w: &str) -> bool {
     let letters: String = w.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
     let rest = &w[letters.len()..];
     let lower = letters.to_ascii_lowercase();
