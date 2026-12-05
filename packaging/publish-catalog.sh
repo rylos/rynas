@@ -2,12 +2,14 @@
 # Builds a signed online app catalogue from apps/ (D-APPCAT, docs/phase2/docker-apps.md § 6.12)
 # and lists the files to upload. It uploads nothing and never prints or stores a secret.
 #
-#   packaging/publish-catalog.sh [--offline] [--days N] [--out DIR] [--base-url URL]
+#   packaging/publish-catalog.sh [--offline] [--days N] [--out DIR] [--base-url URL] [--apps DIR]
 #
-#   --offline      do not read the published index: serial = apps/catalog.toml + 1
+#   --offline      do not read the published index: serial = <apps>/catalog.toml + 1
 #   --days N       validity of the index (default 30; NAS refuse it afterwards)
 #   --out DIR      output folder (default target/catalog-publish)
 #   --base-url U   where the catalogue is published (default the official site)
+#   --apps DIR     the catalogue folder (default apps/): a repository's publisher points it
+#                  at their own folder of entries and signs with their own key (§ 6.15)
 #   --serial-from F  the published index.json as a local file (CI: from the clone of the
 #                  catalogue repository, not through the CDN, which lags); must be readable
 #
@@ -32,6 +34,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+CALLER=$PWD
 cd "$ROOT"
 
 BASE_URL=https://rylos.github.io/rynas-catalog/v1/
@@ -39,6 +42,7 @@ DAYS=30
 OUT=$ROOT/target/catalog-publish
 OFFLINE=0
 SERIAL_FROM=
+APPS=
 while [ $# -gt 0 ]; do
     case "$1" in
         --offline) OFFLINE=1 ;;
@@ -46,7 +50,8 @@ while [ $# -gt 0 ]; do
         --out) OUT=$2; shift ;;
         --base-url) BASE_URL=$2; shift ;;
         --serial-from) SERIAL_FROM=$2; shift ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        --apps) APPS=$2; shift ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -54,6 +59,13 @@ done
 case "$DAYS" in ''|*[!0-9]*) echo "--days must be a number" >&2; exit 2 ;; esac
 if [ "$DAYS" -lt 1 ] || [ "$DAYS" -gt 365 ]; then echo "--days must be 1-365" >&2; exit 2; fi
 BASE_URL=${BASE_URL%/}/
+# a folder given on the command line is relative to where the script was called from
+case "$APPS" in
+    "") APPS=$ROOT/apps ;;
+    /*) ;;
+    *) APPS=$CALLER/$APPS ;;
+esac
+[ -f "$APPS/catalog.toml" ] || { echo "$APPS/catalog.toml is missing (serial = 0 for a new catalogue)" >&2; exit 1; }
 
 for tool in minisign zstd tar sha256sum cargo; do
     command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
@@ -64,8 +76,8 @@ if [ -z "${RYNAS_CATALOG_KEY:-}" ] && [ -z "${RYNAS_CATALOG_KEY_CMD:-}" ]; then
 fi
 
 serial_of() { sed -n 's/^serial *= *\([0-9][0-9]*\).*/\1/p' "$1" | head -n1; }
-local_serial=$(serial_of apps/catalog.toml)
-[ -n "$local_serial" ] || { echo "apps/catalog.toml has no serial" >&2; exit 1; }
+local_serial=$(serial_of "$APPS/catalog.toml")
+[ -n "$local_serial" ] || { echo "$APPS/catalog.toml has no serial" >&2; exit 1; }
 remote_serial=0
 read_serial() { printf '%s' "$1" | sed -n 's/.*"serial" *: *\([0-9][0-9]*\).*/\1/p' | head -n1; }
 if [ -n "$SERIAL_FROM" ]; then
@@ -94,24 +106,24 @@ name=apps-$serial.tar.zst
 echo "catalogue serial $serial (local $local_serial, published $remote_serial), expires $expires"
 
 # the new serial goes into the repository first: the archive and the next package carry it
-sed -i "s/^serial *= *[0-9][0-9]*/serial = $serial/" apps/catalog.toml
-[ "$(serial_of apps/catalog.toml)" = "$serial" ] || { echo "could not write apps/catalog.toml" >&2; exit 1; }
+sed -i "s/^serial *= *[0-9][0-9]*/serial = $serial/" "$APPS/catalog.toml"
+[ "$(serial_of "$APPS/catalog.toml")" = "$serial" ] || { echo "could not write $APPS/catalog.toml" >&2; exit 1; }
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
 ids=()
-for d in apps/*/; do ids+=("$(basename "$d")"); done
+for d in "$APPS"/*/; do ids+=("$(basename "$d")"); done
 # reproducible: sorted names, fixed owners, modes and times
 tar --format=gnu --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
-    --mode='u=rwX,go=rX' -C apps -cf - catalog.toml "${ids[@]}" \
+    --mode='u=rwX,go=rX' -C "$APPS" -cf - catalog.toml "${ids[@]}" \
     | zstd -19 -q -o "$OUT/$name"
 
 if [ -n "${CATALOG_INDEX_BIN:-}" ]; then
-    "$CATALOG_INDEX_BIN" apps "$serial" "$published" "$expires" "$name" "$OUT/$name" > "$OUT/index.json"
+    "$CATALOG_INDEX_BIN" "$APPS" "$serial" "$published" "$expires" "$name" "$OUT/$name" > "$OUT/index.json"
 else
     export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
     cargo run -q -p rynas-apps --features online --example catalog-index -- \
-        apps "$serial" "$published" "$expires" "$name" "$OUT/$name" > "$OUT/index.json"
+        "$APPS" "$serial" "$published" "$expires" "$name" "$OUT/$name" > "$OUT/index.json"
 fi
 
 sign() {
@@ -141,4 +153,4 @@ echo "Upload to ${BASE_URL}:"
 for f in index.json index.json.minisig "$name"; do
     printf '  %s  (%s bytes, sha256 %s)\n' "$OUT/$f" "$(stat -c %s "$OUT/$f")" "$(sha256sum "$OUT/$f" | cut -d' ' -f1)"
 done
-echo "Then commit apps/catalog.toml (serial $serial). Publish again before $expires."
+echo "Then commit $APPS/catalog.toml (serial $serial). Publish again before $expires."

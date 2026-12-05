@@ -426,7 +426,11 @@ Paths are relative to `/api/v1`.
 | GET | `/apps/catalog/{id}/icon` | — | the SVG: `image/svg+xml`, at most 64 KiB, `nosniff`, a sandboxing CSP (only `data:` images and inline styles); `ETag`, and 304 on `If-None-Match` |
 | GET | `/apps/catalog/{id}/screenshots/{file}` | — | a PNG or WebP of the entry, at most 1 MiB. Only file names the loader listed are served; nothing from the request reaches the filesystem |
 | POST | `/apps/catalog/{id}/plan` | `AppInstallRequest` (optional) | `AppInstallPlan`. No side effects. Works without Docker (warning `docker_not_installed`) |
-| POST | `/apps/catalog/{id}/install` | `AppInstallRequest` | 202 `AppInstallStarted` {task_id, stack, stack_dir, secrets [`ShownSecret` {env, description, value}]} (task `apps.install`). Refusals, checked in this order: `docker_not_installed`, `invalid_value` on `volume`, the first plan error, a port conflict, the RAM, the architecture, `min_rynas` |
+| POST | `/apps/catalog/{id}/install` | `AppInstallRequest` | 202 `AppInstallStarted` {task_id, stack, stack_dir, secrets [`ShownSecret` {env, description, value}]} (task `apps.install`). Refusals, checked in this order: `docker_not_installed`, `invalid_value` on `volume`, the first plan error, a port conflict, the RAM, the architecture, `min_rynas`. An entry of a repository (`AppCard.repo`) also needs `third_party_ok: true` (400 `invalid_value` on `third_party_ok`, checked first) |
+| GET | `/apps/repos` | — | `AppReposState` {repos [`AppRepoState` {repo `AppRepo` {id, name, url, key}, key_id, serial?, apps, published?, expires?, expired, last_check?, last_success?, last_error?, last_error_code?, checking}], max, daily}: the app repositories (§ 6.15). Admins |
+| POST | `/apps/repos` | `AppRepo` {id, name, url, key} | 202 `TaskStarted` (`apps.repo-check`, its first check). 400 `invalid_value` on `id` (not 1-16 of `a-z 0-9`, `rynas`, taken, 16 repositories already), `name` (1-60 characters), `url` (not `https://`, already added) or `key` (not a minisign public key). Audit line with the key |
+| DELETE | `/apps/repos/{id}` | — | `AppReposState`: the repository and its downloads removed; its installed apps stay (`InstalledApp.repo_missing`), without updates. 404 |
+| POST | `/apps/repos/{id}/check` | — | 202 `TaskStarted` (`apps.repo-check`). 404 |
 | GET | `/apps/installed` | — | `Vec<InstalledApp>`, sorted by stack |
 | GET | `/apps/installed/{stack}` | — | `InstalledAppDetail` {app `InstalledApp`, snapshots [`StackSnapshot`]} |
 | GET | `/apps/installed/{stack}/update` | — | `AppUpdatePlan`. 404 when the entry left the catalogue |
@@ -2636,6 +2640,65 @@ says it needs a newer rynas (§ 6.12). So an entry with `i18n/` must have
 the publication refuse it otherwise; the index takes `min_rynas` from `app.toml`). Every
 translated entry has it: NAS on older versions skip those entries in a download and keep
 their shipped ones.
+
+### 6.15 App repositories (2026-12-05)
+
+Catalogues published by others, added by an administrator, next to the official one. The
+research of 2026-12-05 (Umbrel, CasaOS/ZimaOS, Runtipi, Cosmos, TrueNAS, Unraid, Portainer,
+YunoHost, Synology): none of them signs third-party catalogues; Umbrel clones a git URL every
+5 minutes and runs the store's hooks on the host; YunoHost and Synology warn the clearest;
+TrueNAS dropped third-party catalogues altogether. rynas takes the official format and its
+rules instead of a git URL (unsigned commits, rewritable branches, no anti-rollback, constant
+polling, which keeps disks and network awake).
+
+**A repository** is {id, name, base URL, public key} (`AppRepo`), kept in
+`<state>/catalog-repos/repos.json` (none by default; 16 at most):
+
+- id: 1-16 of `a-z 0-9`, never `rynas`;
+- URL: `https://…/` with `index.json`, `index.json.minisig` and the archive below it, exactly as
+  § 6.12 (a dry system, the UI test instance, also takes `http://`);
+- key: the publisher's minisign public key (the base64 line, or the whole `.pub` file); it is
+  **pinned**: a catalogue signed with any other key, the official one included, is refused.
+  Another key means removing the repository and adding it again.
+
+**Downloads**: the same code and limits as the official online catalogue
+(`rynasd::apps::online::Online`, one folder per repository, `<state>/catalog-repos/<id>/`): sizes,
+SHA-256, safe extraction, serial only up, expiry, every entry loaded with the catalogue lint
+(pinned digests, declared `[security]`, compose rules) before an atomic switch. Checked in the
+daily task `apps.catalog-update`, before the official catalogue (with the online catalogue turned
+off that task does not run: then only "Check now"), and on "Check now" / after adding (task
+`apps.repo-check`). Notifications per repository: `apps.repo_refused` / `apps.repo_ok` (key
+`apps:repo:<id>:refused`, field `repo`), `apps.repo_updates` (key `apps:repo:<id>:<serial>`).
+
+**Names**: an entry `<x>` of repository `<id>` is `<id>--<x>` in the merged catalogue
+(`Catalog::add_repo`); no official entry may have `--` in its id (catalogue lint), so a
+repository can never stand in for an official app. `featured` and `retired` of a repository's
+entries are ignored. `x-rynas.catalog` of an install is the repository id, and an installed
+app follows only the catalogue its `x-rynas.catalog` names (`Catalog::entry`): an official app
+never takes an update from a repository, nor the other way round.
+
+**Install and updates**: the cards and the detail say where the entry comes from (`repo`,
+`repo_name`, a chip and a note); installing needs `third_party_ok: true`, which the wizard sends
+after a confirmation that names the repository, says rynas does not check it and lists what
+the entry declares (privileged, Docker socket, host network, capabilities, devices). An app of
+a repository is **never updated by itself**, whatever `update_policy` or the stack's own policy
+says (the automatic update holds it as `policy`); updates are offered and done by hand like any
+other. Removing a repository deletes its downloads; its installed apps run on, marked "repository
+removed: no updates", and get updates again when the same id is added back.
+
+**Publishing a repository**: a folder of entries in the official layout (§ 6) with a
+`catalog.toml` (`serial = 0` to start), a minisign key pair of the publisher's own
+(`minisign -G`), then from a rynas checkout:
+
+```sh
+RYNAS_CATALOG_KEY=~/ram/demo.key packaging/publish-catalog.sh \
+  --apps ~/my-catalog --base-url https://example.org/apps/ --offline
+```
+
+(`--offline` takes the serial from `catalog.toml`; `--serial-from <published index.json>` reads
+it from the copy being replaced.) Upload the three files it lists to the base URL and give users
+the URL and the `.pub` file. The index expires after `--days` (30 by default): publish again in
+time, or NAS show the repository as not renewed.
 
 ## 7. Open points between waves
 
