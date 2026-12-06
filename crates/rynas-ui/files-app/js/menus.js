@@ -107,7 +107,7 @@ export const menuMethods = {
       !share && !bin && !ro && !fixed && pane.recycle && { label: t("files.common.delete_permanently"), icon: "trash", key: "Shift+Del", danger: true, action: () => this.remove(pane, true) },
       !many && entry.full !== undefined && !ro && !remote && { label: t("files.common.empty_recycle_bin"), icon: "trash", danger: true, action: () => this.emptyBin(entry.path) },
       "-",
-      { label: t("files.menus.properties"), icon: "info", key: "Ctrl+I", action: () => !prefs.info && this.toggleInfo() },
+      { label: t("files.menus.properties"), icon: "info", key: "Ctrl+I", action: () => (prefs.info ? this.infoRoom() : this.toggleInfo()) },
       !many && shareObj && !shareObj.home && shareObj.volume && !this.removableShare(entry.path) && "-",
       !many && shareObj && !shareObj.home && shareObj.volume && !this.removableShare(entry.path) && { label: t("files.common.permissions_menu"), icon: "shield", action: () => sharePermissions(shareObj) },
       !many && share && this.removableShare(entry.path) && "-",
@@ -165,7 +165,30 @@ export const menuMethods = {
     const r = anchor.getBoundingClientRect();
     const fav = (prefs.favorites || []).some((f) => f.path === pane.path);
     const undoing = undoLabel();
+    // the toolbar's buttons a narrow pane has no room for come first, so none is lost
+    const tb = anchor.closest(".toolbar");
+    const gone = (sel) => {
+      const b = tb.querySelector(sel);
+      return b && !b.offsetWidth ? b : null;
+    };
+    const tool = (sel, key, shortcut, icon, on) => {
+      const b = gone(sel);
+      return b && { label: (on ? "✓ " : "") + t(key), icon, key: shortcut, disabled: b.disabled, action: () => b.click() };
+    };
+    const tools = [
+      tool(".b-fwd", "files.pane.forward", "Alt+→", "forward"),
+      tool(".b-refresh", "files.common.refresh", "F5", "refresh"),
+      tool(".views [data-v=list]", "files.common.list", "Ctrl+1", "list", pane.view === "list"),
+      tool(".views [data-v=grid]", "files.pane.grid", "Ctrl+2", "grid", pane.view === "grid"),
+      tool(".views [data-v=columns]", "files.common.columns", "Ctrl+3", "columns", pane.view === "columns"),
+      tool(".b-flat", "files.menus.flat_view", null, "layers", pane.flat),
+      tool(".b-hidden", "files.pane.hidden_files", "Ctrl+H", "eye", prefs.showHidden),
+      tool(".b-split", "files.common.dual_pane", "F3", "split", this.isSplit()),
+      tool(".b-info", "files.common.info_panel", "Ctrl+I", "info", prefs.info),
+    ];
     openMenu(r.right - 240, r.bottom + 4, [
+      ...tools,
+      "-",
       { label: undoing ? t("files.undo.undo_s", { s: undoing }) : t("files.undo.nothing_to_undo"), icon: "undo", key: "Ctrl+Z", disabled: !undoing, action: () => undo() },
       "-",
       { label: t("files.common.select_all"), key: "Ctrl+A", action: () => pane.selectAll() },

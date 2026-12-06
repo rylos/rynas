@@ -146,6 +146,8 @@ export default {
   "files.common.parent_folder": "Parent folder",
   "files.common.refresh": "Refresh",
   "files.pane.click_empty_space_type_path": "Click the empty space to type a path",
+  "files.pane.parent_folders": "Parent folders",
+  "files.pane.info_no_room": "Not enough room for the info panel here: widen the window or use one pane",
   "files.pane.filter": "Filter",
   "files.pane.subfolders": "subfolders",
   "files.pane.search_every_subfolder_words_in": "Search every subfolder: words in the name, or *.mkv",

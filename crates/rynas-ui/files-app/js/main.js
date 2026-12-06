@@ -226,6 +226,16 @@ class App {
 
   toggleInfo() {
     save({ info: !prefs.info });
+    this.infoRoom();
+  }
+
+  /** The info panel on in a pane too narrow to show it: said, instead of nothing happening. */
+  infoRoom() {
+    // once drawn with the new setting
+    requestAnimationFrame(() => {
+      const pane = this.pane;
+      if (prefs.info && pane?.infoEl && !pane.infoEl.offsetWidth) toast(t("files.pane.info_no_room"));
+    });
   }
 
   allPanes() {

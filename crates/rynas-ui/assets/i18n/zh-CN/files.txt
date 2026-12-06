@@ -132,6 +132,8 @@ files.pane.forward	前进
 files.common.parent_folder	上级文件夹
 files.common.refresh	刷新
 files.pane.click_empty_space_type_path	点击路径栏的空白处即可输入路径
+files.pane.parent_folders	上级文件夹
+files.pane.info_no_room	此处空间不足，无法显示信息面板：请加宽窗口或使用单窗格
 files.pane.filter	筛选
 files.pane.subfolders	子文件夹
 files.pane.search_every_subfolder_words_in	搜索所有子文件夹，可输入文件名关键词或通配式（如 *.mkv）

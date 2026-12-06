@@ -156,6 +156,8 @@ files.pane.forward	Вперёд
 files.common.parent_folder	Родительская папка
 files.common.refresh	Обновить
 files.pane.click_empty_space_type_path	Щёлкните по пустому месту, чтобы ввести путь
+files.pane.parent_folders	Родительские папки
+files.pane.info_no_room	Здесь не хватает места для панели сведений: расширьте окно или оставьте одну панель
 files.pane.filter	Фильтр
 files.pane.subfolders	вложенные папки
 files.pane.search_every_subfolder_words_in	Поиск во всех вложенных папках: слова из имени или *.mkv

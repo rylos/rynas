@@ -140,6 +140,8 @@ files.pane.forward	Avanti
 files.common.parent_folder	Cartella superiore
 files.common.refresh	Aggiorna
 files.pane.click_empty_space_type_path	Clic sullo spazio vuoto per scrivere un percorso
+files.pane.parent_folders	Cartelle superiori
+files.pane.info_no_room	Qui non c'è spazio per il pannello informazioni: allarga la finestra o usa un solo pannello
 files.pane.filter	Filtra
 files.pane.subfolders	sottocartelle
 files.pane.search_every_subfolder_words_in	Cerca in tutte le sottocartelle: parole contenute nel nome, oppure *.mkv
