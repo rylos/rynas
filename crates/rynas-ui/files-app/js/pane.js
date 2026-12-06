@@ -1028,7 +1028,7 @@ export class Pane {
         // the crumbs are drawn again and the one clicked goes with them: the keys go to the list
         this.focus();
       };
-      this.app.makeDropTarget(b, () => b.dataset.path);
+      this.app.makeDropTarget(b, () => b.dataset.path, null, { here: () => this.path, open: (d) => this.go(d) });
     });
     // keep the end in sight when the path is long, and only then: a strip that fits starts at
     // its beginning; one that does not starts at a crumb, the first one from which the rest
@@ -1709,7 +1709,7 @@ export class Pane {
     this.app.makeDropTarget(col, (ev) => {
       const row = ev?.target.closest(".mrow.dir");
       return row ? row.dataset.p : path === "/" ? null : path;
-    }, (ev) => ev.target.closest(".mrow.dir") || col);
+    }, (ev) => ev.target.closest(".mrow.dir") || col, { here: () => path, open: (d) => this.go(d) });
     const on = $(".mrow.on", col);
     if (on) col.scrollTop = on.offsetTop - col.clientHeight / 2 + on.offsetHeight / 2;
   }
@@ -1890,6 +1890,7 @@ export class Pane {
       addEventListener("mousemove", move);
       addEventListener("mouseup", up);
     });
+    s.addEventListener("dragend", () => (this.app.dragPaths = null));
     s.addEventListener("dragstart", (ev) => {
       const i = this.indexAt(ev.target);
       if (i < 0) return ev.preventDefault();
@@ -1899,6 +1900,8 @@ export class Pane {
       // out of a snapshot nothing moves: a drop copies
       const fixed = this.writable === false || list.some((e) => e.readonly || isProtectedFolder(e));
       ev.dataTransfer.setData("application/x-rynas-files", JSON.stringify({ paths, from: this.path }));
+      // read by the spring-loaded folders (the drag's data is hidden until the drop)
+      this.app.dragPaths = paths;
       if (fixed) ev.dataTransfer.setData("application/x-rynas-files-fixed", "1");
       ev.dataTransfer.setData("text/plain", paths.join("\n"));
       ev.dataTransfer.effectAllowed = fixed ? "copy" : "copyMove";
@@ -1936,7 +1939,7 @@ export class Pane {
       const i = this.indexAt(ev.target);
       const e = i >= 0 ? this.visible[i] : null;
       return e && isDirLike(e) ? ev.target.closest(".row, .tile") : null;
-    });
+    }, { here: () => this.path, open: (d) => this.go(d) });
   }
 
   // ---------- inline rename ----------

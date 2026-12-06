@@ -614,7 +614,7 @@ export const sidebarMethods = {
         if (b.dataset.device !== undefined) return this.deviceMenu(this.devices().find((c) => c.id === b.dataset.device), e.clientX, e.clientY);
         this.sideMenu(b.dataset.path, e.clientX, e.clientY, b.dataset.fav === undefined ? null : +b.dataset.fav);
       };
-      this.makeDropTarget(b, () => b.dataset.path);
+      this.makeDropTarget(b, () => b.dataset.path, null, { here: () => this.pane.path, open: (d) => this.pane.go(d) });
     });
     this.bindFavoriteDrag(el);
     this.bindVolumeDrag(el);

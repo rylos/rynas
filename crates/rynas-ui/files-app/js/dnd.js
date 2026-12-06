@@ -10,7 +10,11 @@ import { connected } from "./host.js";
 import { changed as appChanged } from "./appdata.js";
 import { atBackups, backupsToast } from "./backups.js";
 
-const shareOf = (path) => path.split("/").filter(Boolean)[0] || "";
+/** How long a drag rests on a folder before it opens, and each step of its blink. */
+const SPRING_MS = 700;
+const SPRING_BLINK_MS = 75;
+
+const shareOf =(path) => path.split("/").filter(Boolean)[0] || "";
 
 export const dndMethods = {
   /**
@@ -18,12 +22,51 @@ export const dndMethods = {
    * from the computer (upload). `dest(ev)` gives the folder, `hot(ev)` the
    * element to light up.
    */
-  makeDropTarget(el, dest, hot) {
+  makeDropTarget(el, dest, hot, spring) {
     let lit = null;
     const light = (on, ev) => {
       lit?.classList.remove("drop");
       lit = on ? (hot ? hot(ev) : el) : null;
       lit?.classList.add("drop");
+    };
+    // spring-loaded folders: held over a folder for a moment while dragging, the folder
+    // blinks and opens, so the drop can go deeper
+    let springFor = null;
+    let springTimer = 0;
+    let blinking = false;
+    const unspring = () => {
+      clearTimeout(springTimer);
+      springFor = null;
+      blinking = false;
+    };
+    const springs = (d) => {
+      if (!spring || d === spring.here()) return false;
+      if (d.split("/").includes("#recycle") || archiveOf(d)) return false;
+      const dragged = this.dragPaths || [];
+      // not onto the items dragged, nor back into the folder they come from
+      return !dragged.some((p) => p === d || d.startsWith(p + "/") || p.slice(0, p.lastIndexOf("/")) === d);
+    };
+    const armSpring = (d) => {
+      if (d === springFor) return;
+      unspring();
+      springFor = d;
+      if (!springs(d)) return;
+      springTimer = setTimeout(() => {
+        const node = lit;
+        blinking = true;
+        let n = 0;
+        const blink = () => {
+          node?.classList.toggle("drop", n % 2 === 1);
+          if (++n <= 4) springTimer = setTimeout(blink, SPRING_BLINK_MS);
+          else {
+            blinking = false;
+            light(false);
+            springFor = null;
+            spring.open(d);
+          }
+        };
+        blink();
+      }, SPRING_MS);
     };
     el.addEventListener("dragover", (ev) => {
       const types = ev.dataTransfer.types;
@@ -36,12 +79,17 @@ export const dndMethods = {
       ev.preventDefault();
       ev.stopPropagation();
       ev.dataTransfer.dropEffect = files ? "copy" : this.dropOp(ev, d) === "copy" ? "copy" : "move";
-      light(true, ev);
+      if (!blinking) light(true, ev);
+      armSpring(d);
     });
     el.addEventListener("dragleave", (ev) => {
-      if (!el.contains(ev.relatedTarget)) light(false);
+      if (!el.contains(ev.relatedTarget)) {
+        light(false);
+        unspring();
+      }
     });
     el.addEventListener("drop", async (ev) => {
+      unspring();
       light(false);
       const d = dest(ev);
       if (!d) return;
