@@ -72,7 +72,7 @@ Status (2026-11-18, release 0.8.21):
 | 6 | done |
 | 7 | done (browsing, transfers, recycle bin, quick look in the File Manager page) |
 | 8 | done (networking with timed confirmation, notifications by mail/ntfy/Telegram, apt updates) |
-| 9 | partial: `.deb` built by the release workflow and published as GitHub release assets, installed on synodeb and on plain Debian; the signed apt repository (aptly) is not started |
+| 9 | done: `.deb` built by the release workflow and published as GitHub release assets; from 0.9.70 a signed flat apt repository (packaging/apt: the index is the release `apt`, the packages stay in their releases; no Pages, no branch), added by the package itself, so rynas updates from System > Updates |
 
 ### Phase 2 — services and protection
 docker, backup, nut, firewall, full networking, log center + metrics history, webdav/ftp,

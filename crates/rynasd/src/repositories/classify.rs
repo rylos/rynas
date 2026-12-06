@@ -14,12 +14,17 @@ use super::sources::{Entry, Scan, SourceFile};
 pub const LISTS_DIR: &str = "/var/lib/apt/lists";
 /// rynas's backports file (the Debian section manages it).
 pub const BACKPORTS_FILE: &str = "rynas-backports.sources";
+/// The apt repository of rynas's own releases, a conffile of its package (packaging/apt).
+pub const OWN_FILE: &str = "rynas.sources";
+const OWN_PATH: &str = "/etc/apt/sources.list.d/rynas.sources";
 /// Debian's releases in order: older ones are "old", the one after this is the next.
 pub const CODENAMES: &[&str] = &["jessie", "stretch", "buster", "bullseye", "bookworm", "trixie", "forky", "duke"];
 
 /// The files rynas writes for other pages: (file name, page that manages it).
 pub const RYNAS_FILES: &[(&str, &str)] = &[
     (BACKPORTS_FILE, "/system/repositories#debian"),
+    // rynas's own releases, shipped by its package (packaging/apt): new versions in Updates
+    (OWN_FILE, "/system/updates"),
     ("docker.sources", "/docker"),
     ("tailscale.sources", "/network/remote-access"),
 ];
@@ -214,7 +219,7 @@ pub fn rynas_file(f: &SourceFile) -> Option<&'static str> {
     let name = f.name();
     RYNAS_FILES
         .iter()
-        .find(|(n, _)| *n == name && (name == BACKPORTS_FILE || f.text.contains("by rynas")))
+        .find(|(n, _)| *n == name && (name == BACKPORTS_FILE || (name == OWN_FILE && f.path == OWN_PATH) || f.text.contains("by rynas")))
         .map(|(_, url)| *url)
 }
 

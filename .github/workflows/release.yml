@@ -158,3 +158,46 @@ jobs:
           cat SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "rynas $VERSION" --generate-notes -- *
+
+  # The signed apt repository (packaging/apt, in rynas.sources): the index of the last
+  # releases, signed, as the assets of the fixed release "apt"; the packages stay in their own
+  # releases. No GitHub Pages and no branch: five small files replaced at each release.
+  apt:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: apt-repository
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build and upload the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEY" ] || { echo "::error::secret APT_SIGNING_KEY is not set"; exit 1; }
+          command -v apt-ftparchive >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends apt-utils; }
+          # the signing key only for build-repo.sh
+          export GNUPGHOME=$RUNNER_TEMP/gnupg
+          trap 'rc=$?; gpgconf --kill all 2>/dev/null; rm -rf "$GNUPGHOME"; exit $rc' EXIT
+          mkdir -m 700 "$GNUPGHOME"
+          printf '%s\n' "$KEY" | gpg --batch -q --import
+          unset KEY
+          packaging/apt/build-repo.sh "$RUNNER_TEMP/apt"
+          gpgconf --kill all
+          rm -rf "$GNUPGHOME"
+          # never the "latest" release: the agent commands download from releases/latest
+          gh release view apt --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create apt --repo "$GITHUB_REPOSITORY" --latest=false --target "$GITHUB_SHA" \
+              --title "apt repository" \
+              --notes "The signed index of the apt repository of rynas (packaging/apt/rynas.sources), replaced at each release. The packages are in the releases vX.Y.Z."
+          cd "$RUNNER_TEMP/apt"
+          # the index before the files that sign it, InRelease last
+          gh release upload apt --repo "$GITHUB_REPOSITORY" --clobber Packages Packages.gz Packages.xz
+          gh release upload apt --repo "$GITHUB_REPOSITORY" --clobber Release Release.gpg
+          gh release upload apt --repo "$GITHUB_REPOSITORY" --clobber InRelease

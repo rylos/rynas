@@ -1,0 +1,7 @@
+# rynas: its new versions in System > Updates (and with apt full-upgrade). Set "Enabled: no"
+# to update by hand from https://github.com/rylos/rynas/releases instead: the change is kept.
+# A flat repository: its signed index is the release "apt", the packages are the releases'.
+Types: deb
+URIs: https://github.com/rylos/rynas/releases/download/
+Suites: apt/
+Signed-By: /usr/share/keyrings/rynas-archive-keyring.asc

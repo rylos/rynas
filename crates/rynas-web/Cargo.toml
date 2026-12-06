@@ -108,6 +108,9 @@ assets = [
     ["../../packaging/deb/lintian-overrides", "usr/share/lintian/overrides/rynas", "644"],
     ["../../packaging/deb/default/rynas-web", "etc/default/rynas-web", "644"],
     ["../../packaging/pam.d/rynas", "etc/pam.d/rynas", "644"],
+    # the signed apt repository of the releases (packaging/apt): new versions in System > Updates
+    ["../../packaging/apt/rynas.sources", "etc/apt/sources.list.d/rynas.sources", "644"],
+    ["../../packaging/apt/rynas-archive-keyring.asc", "usr/share/keyrings/rynas-archive-keyring.asc", "644"],
     # Debian's nightly btrbk.service: skipped while it has no configuration of its own
     ["../../packaging/systemd/btrbk.service.d/rynas.conf", "usr/lib/systemd/system/btrbk.service.d/rynas.conf", "644"],
     # one connected port is enough for network-online.target (ports without a cable never hold the boot)

@@ -75,6 +75,24 @@ fn classification() {
 }
 
 #[test]
+fn rynas_own_repository() {
+    const OWN: &str = "# rynas: its new versions in System > Updates\nTypes: deb\nURIs: https://github.com/rylos/rynas/releases/download/\nSuites: apt/\nSigned-By: /usr/share/keyrings/rynas-archive-keyring.asc\n";
+    let d = root(&[
+        ("/etc/apt/sources.list", MAIN_LIST),
+        ("/etc/apt/sources.list.d/rynas.sources", OWN),
+        ("/var/lib/dpkg/info/rynas.conffiles", "/etc/default/rynas-web\n/etc/apt/sources.list.d/rynas.sources\n"),
+        ("/usr/share/keyrings/rynas-archive-keyring.asc", "key"),
+    ]);
+    let s = st(&d, false);
+    let f = s.files.iter().find(|f| f.path.ends_with("rynas.sources")).unwrap();
+    assert_eq!(f.entries[0].kind, RepoKind::Rynas);
+    assert_eq!(f.entries[0].manage_url.as_deref(), Some("/system/updates"));
+    assert_eq!(f.package.as_deref(), Some("rynas"));
+    assert!(!f.removable);
+    assert!(s.unsupported.is_empty(), "{:?}", s.unsupported);
+}
+
+#[test]
 fn origin_from_the_cached_release() {
     let d = root(&[
         ("/etc/apt/sources.list.d/m.list", "deb http://mirror.example.net/debian trixie main\ndeb https://repo.example.com/apt ./\n"),

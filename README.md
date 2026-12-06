@@ -119,6 +119,12 @@ sudo apt install ./rynas_<version>-1_amd64.deb
 Then open `https://<your-server>.local/` (or `http://<your-server>:8080/`) and sign in with an
 administrator account of the server. The PC backup agent ships in the same release.
 
+From 0.9.70 the package also adds rynas's signed apt repository
+(`/etc/apt/sources.list.d/rynas.sources`): new versions show up in **System > Updates** and
+come with `apt full-upgrade`, like the rest of Debian. Its index is the release
+[`apt`](https://github.com/rylos/rynas/releases/tag/apt), the packages are the releases'
+own. Set `Enabled: no` in that file to keep updating by hand.
+
 ## Synology and QNAP hardware
 
 On Synology hardware, use [**synodeb**](https://github.com/rylos/synodeb): it installs Debian 13
