@@ -270,6 +270,9 @@ files.menus.keyboard_shortcuts	Сочетания клавиш
 files.common.settings	Настройки
 files.ui.copied_clipboard	Скопировано в буфер обмена
 files.ui.no_subfolders	Нет вложенных папок
+files.ui.folder_path	Путь к папке
+files.ui.type_path_tab	Введите путь, Tab дополняет его
+files.ui.recent	Недавние
 files.common.loading	Загрузка…
 files.transfers.op.copy	Копирование
 files.transfers.copying	Копирование

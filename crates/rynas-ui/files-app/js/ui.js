@@ -6,6 +6,7 @@ import { svg, FOLDER_GLYPH, shareGlyph, connGlyph } from "./icons.js";
 import { t, keyText } from "./i18n.js";
 import { api } from "./api.js";
 import { host, mount, realTarget, place, bounds } from "./host.js";
+import { userKey } from "./prefs.js";
 
 // lookups start at the app inside the shadow root (document.querySelector cannot see it)
 export const $ = (sel, root = host.box) => root.querySelector(sel);
@@ -186,33 +187,88 @@ export function promptBox({ title, label, value = "", ok = t("files.ui.ok"), sel
   });
 }
 
+/** Most folders the picker lists under Recent. */
+const RECENT_MAX = 5;
+const RECENT_KEY = "rynas.files.picker.recent";
+const LAST_KEY = "rynas.files.picker.last";
+
+function stored(name, fallback) {
+  try {
+    const key = userKey(name);
+    return (key && JSON.parse(localStorage.getItem(key) || "null")) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function store(name, value) {
+  try {
+    const key = userKey(name);
+    if (key) localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+/** The longest start every name shares (case folded, the first name's own letters). */
+function commonStart(names) {
+  let n = names[0].length;
+  for (const x of names.slice(1)) {
+    let i = 0;
+    while (i < n && i < x.length && x[i].toLowerCase() === names[0][i].toLowerCase()) i++;
+    n = i;
+  }
+  return names[0].slice(0, n);
+}
+
 /**
  * Lets the user choose a folder on the NAS: resolves its path or null. A
  * click picks a folder of the list, a double click opens it; OK takes the
- * one picked, else the folder shown. `label`: a path as people read it (the
- * app's displayPath: a phone or a server by its name, never "/:<id>").
+ * one picked, else the folder shown. A path can be typed (Tab completes a
+ * folder's name, Enter opens it); the folders chosen last are under Recent.
+ * `purpose`: the folder chosen last for it is where the picker opens next
+ * (`start` when there is none, or it is gone). `label`: a path as people read
+ * it (the app's displayPath: a phone or a server by its name, never "/:<id>").
  */
-export function pickFolder({ title, start, ok, label = (p) => p }) {
+export function pickFolder({ title, start, ok, label = (p) => p, purpose = null }) {
   return new Promise((resolve) => {
     const dlg = dialog(`
       <div class="dlg-head"><div class="dlg-icon">${svg("move")}</div><h2>${esc(title)}</h2></div>
       <div class="dlg-body">
-        <div class="picker"><div class="picker-path"></div><div class="picker-list"></div></div>
+        <div class="picker-recent" hidden></div>
+        <div class="picker"><div class="picker-path">${svg("drive")}<input class="picker-input" spellcheck="false" autocomplete="off" aria-label="${esc(t("files.ui.folder_path"))}" placeholder="${esc(t("files.ui.type_path_tab"))}"></div><div class="picker-list"></div></div>
       </div>
       <div class="dlg-foot"><div class="left"><button class="btn small mk">${svg("folderPlus")} ${t("files.common.new_folder")}</button></div><button class="btn cancel">${t("files.common.cancel")}</button><button class="btn primary ok">${esc(ok)}</button></div>`, { cls: "picker-dlg" });
-    let current = start && start !== "/" ? start : "/";
+    const fallback = start && start !== "/" ? start : "/";
+    const last = purpose ? stored(LAST_KEY, {})[purpose] : null;
+    let current = last || fallback;
     let picked = null;
     let result = null;
     let seq = 0;
-    const pathEl = dlg.querySelector(".picker-path");
+    const input = dlg.querySelector(".picker-input");
     const list = dlg.querySelector(".picker-list");
     const okBtn = dlg.querySelector(".ok");
+    // a phone or a server is shown by its name, which cannot be typed back: only the
+    // folders of the NAS are paths to edit
+    const typed = (p) => !p.startsWith("/:");
+    const shown = (p) => (p === "/" ? "" : typed(p) ? p : label(p));
     const showPath = () => {
       const p = picked || current;
       okBtn.disabled = p === "/";
-      pathEl.innerHTML = `${svg("drive")} ${esc(p === "/" ? t("files.common.shared_folders") : label(p))}`;
+      input.value = shown(p);
+      input.readOnly = !typed(p);
+      input.title = p === "/" ? t("files.common.shared_folders") : label(p);
     };
-    async function go(path) {
+    const recent = dlg.querySelector(".picker-recent");
+    const recents = stored(RECENT_KEY, []).filter((p) => typeof p === "string" && p !== "/");
+    if (recents.length) {
+      recent.hidden = false;
+      recent.innerHTML = `<span class="picker-recent-title">${t("files.ui.recent")}</span>`;
+      for (const p of recents) {
+        const b = h(`<button class="chip-btn" title="${esc(label(p))}"><i class="gi ez-dir">${FOLDER_GLYPH}</i><span>${esc((typed(p) ? p : label(p)).split("/").pop())}</span></button>`);
+        b.onclick = () => go(p);
+        recent.append(b);
+      }
+    }
+    async function go(path, { first = false } = {}) {
       const mine = ++seq;
       current = path;
       picked = null;
@@ -256,9 +312,46 @@ export function pickFolder({ title, start, ok, label = (p) => p }) {
         }
         if (!rows.length) list.innerHTML = `<div class="hint" style="padding:8px">${t("files.ui.no_subfolders")}</div>`;
       } catch (e) {
-        if (mine === seq) list.innerHTML = `<div class="hint" style="padding:8px;color:var(--crit)">${esc(e.message)}</div>`;
+        if (mine !== seq) return;
+        // the folder chosen last is gone (or out of reach now): where the picker would open
+        if (first && path !== fallback) return go(fallback);
+        list.innerHTML = `<div class="hint" style="padding:8px;color:var(--crit)">${esc(e.message)}</div>`;
       }
     }
+    /** "/Share/sub/pa" → the names in "/Share/sub" that start with "pa" (folders only). */
+    async function complete() {
+      const v = input.value.trim();
+      const cut = v.lastIndexOf("/");
+      if (input.readOnly || cut < 0) return;
+      const parent = v.slice(0, cut) || "/";
+      const part = v.slice(cut + 1).toLowerCase();
+      let names;
+      if (parent === "/") names = (await api.shares()).shares.map((s) => s.name);
+      else names = (await api.list(parent)).entries.filter(isDirLike).map((e) => e.name);
+      names = names.filter((n) => n.toLowerCase().startsWith(part)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      if (!names.length || input.value.trim() !== v) return;
+      const base = parent === "/" ? "" : parent;
+      if (names.length === 1) {
+        input.value = `${base}/${names[0]}/`;
+        go(`${base}/${names[0]}`).then(() => (input.value = `${base}/${names[0]}/`));
+      } else input.value = `${base}/${commonStart(names)}`;
+    }
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Tab" && !e.shiftKey && input.value.trim()) {
+        e.preventDefault();
+        complete().catch(() => {});
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        const v = input.value.trim().replace(/\/+$/, "");
+        if (!input.readOnly) go(v.startsWith("/") ? v : v ? "/" + v : "/");
+      } else if (e.key === "Escape" && input.value !== shown(picked || current)) {
+        // first Escape puts back the folder shown, the next one closes
+        e.preventDefault();
+        e.stopPropagation();
+        showPath();
+      }
+    });
     dlg.querySelector(".mk").onclick = async () => {
       const name = await promptBox({ title: t("files.common.new_folder"), label: t("files.common.name"), value: t("files.common.new_folder"), icon: "folderPlus" });
       if (!name) return;
@@ -272,10 +365,12 @@ export function pickFolder({ title, start, ok, label = (p) => p }) {
     dlg.querySelector(".cancel").onclick = () => dlg.close();
     okBtn.onclick = () => {
       result = picked || current;
+      if (purpose) store(LAST_KEY, { ...stored(LAST_KEY, {}), [purpose]: result });
+      store(RECENT_KEY, [result, ...recents.filter((p) => p !== result)].slice(0, RECENT_MAX));
       dlg.close();
     };
     dlg.addEventListener("close", () => resolve(result));
-    go(current);
+    go(current, { first: true });
   });
 }
 

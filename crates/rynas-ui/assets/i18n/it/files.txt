@@ -254,6 +254,9 @@ files.menus.keyboard_shortcuts	Scorciatoie da tastiera
 files.common.settings	Impostazioni
 files.ui.copied_clipboard	Copiato negli appunti
 files.ui.no_subfolders	Nessuna sottocartella
+files.ui.folder_path	Percorso della cartella
+files.ui.type_path_tab	Scrivi un percorso, Tab lo completa
+files.ui.recent	Recenti
 files.common.loading	Caricamento…
 files.transfers.op.copy	Copia
 files.transfers.copying	Copia in corso

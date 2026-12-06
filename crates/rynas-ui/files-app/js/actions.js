@@ -172,7 +172,7 @@ export const actionMethods = {
   async extract(pane, entry, mode) {
     let dest = parentOf(entry.path);
     if (mode === "pick") {
-      dest = await pickFolder({ title: t("files.actions.extract_x", { x: entry.name }), start: this.other()?.path || dest, ok: t("files.common.extract_here"), label: (p) => this.displayPath(p) });
+      dest = await pickFolder({ title: t("files.actions.extract_x", { x: entry.name }), start: this.other()?.path || dest, ok: t("files.common.extract_here"), label: (p) => this.displayPath(p), purpose: "extract" });
       if (!dest) return;
     }
     transfers.start({ op: "extract", sources: [entry.path], dest, into_folder: mode !== "here", conflict: mode === "here" ? (prefs.conflict === "ask" ? "rename" : prefs.conflict) : "rename" });
@@ -272,6 +272,7 @@ export const actionMethods = {
       start: other ? other.path : pane.path,
       ok: t(op === "move" ? "files.common.move_here" : "files.common.copy_here"),
       label: (p) => this.displayPath(p),
+      purpose: "transfer",
     });
     if (dest) this.transfer(op, list.map((e) => e.path), dest, verify);
   },

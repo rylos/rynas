@@ -246,6 +246,9 @@ files.menus.keyboard_shortcuts	键盘快捷键
 files.common.settings	设置
 files.ui.copied_clipboard	已复制到剪贴板
 files.ui.no_subfolders	无子文件夹
+files.ui.folder_path	文件夹路径
+files.ui.type_path_tab	输入路径，按 Tab 补全
+files.ui.recent	最近
 files.common.loading	正在加载…
 files.transfers.op.copy	复制
 files.transfers.copying	正在复制
