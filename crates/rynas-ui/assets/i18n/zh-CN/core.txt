@@ -4053,9 +4053,9 @@ net.h_loss	丢包率
 net.h_avg	平均延迟（毫秒）
 net.h_best	最低延迟（毫秒）
 net.h_worst	最高延迟（毫秒）
-ts.title	远程访问
-ts.subtitle	通过 Tailscale 远程访问 NAS，无需开放端口
-ts.open_text	安装 Tailscale，将 NAS 加入私有网络（tailnet），然后选择允许访问的资源。
+ts.title	Tailscale
+ts.subtitle	从任何地方远程访问此 NAS，无需开放端口
+ts.open_text	无需开放端口的远程访问：安装后将 NAS 加入你的 tailnet，再选择它共享的内容。
 ts.install_title	Tailscale
 ts.install_text	Tailscale 将 NAS 接入你的私有网络（tailnet）。你的设备可在任意位置通过 NAS 的 Tailscale 地址访问，无需端口转发。rynas 会从 Tailscale 官方软件源安装。
 ts.install	安装 Tailscale

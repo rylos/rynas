@@ -3938,9 +3938,9 @@ net.h_loss	Потери
 net.h_avg	Сред., мс
 net.h_best	Лучш., мс
 net.h_worst	Худш., мс
-ts.title	Удалённый доступ
-ts.subtitle	Доступ к этому NAS откуда угодно через Tailscale, без открытия портов
-ts.open_text	Tailscale: установите его, подключите NAS к своему tailnet и выберите, что он предоставляет.
+ts.title	Tailscale
+ts.subtitle	Удалённый доступ к этому NAS откуда угодно, без открытия портов
+ts.open_text	Удалённый доступ без открытия портов: установите его, подключите NAS к своему tailnet и выберите, что он предоставляет.
 ts.install_title	Tailscale
 ts.install_text	Tailscale добавляет этот NAS в вашу частную сеть (tailnet): ваши устройства подключаются к нему откуда угодно по его собственному адресу, без проброса портов. rynas устанавливает его из официального репозитория пакетов Tailscale.
 ts.install	Установить Tailscale

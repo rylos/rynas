@@ -3872,9 +3872,9 @@ net.h_loss	Perdita
 net.h_avg	Media ms
 net.h_best	Min ms
 net.h_worst	Max ms
-ts.title	Accesso remoto
-ts.subtitle	Raggiungi questo NAS da ovunque con Tailscale, senza aprire porte
-ts.open_text	Tailscale: installalo, collega il NAS alla tua tailnet e scegli cosa condivide.
+ts.title	Tailscale
+ts.subtitle	Accesso remoto a questo NAS da ovunque, senza aprire porte
+ts.open_text	Accesso remoto senza aprire porte: installalo, collega il NAS alla tua tailnet e scegli cosa condivide.
 ts.install_title	Tailscale
 ts.install_text	Tailscale mette questo NAS nella tua rete privata (tailnet): i tuoi dispositivi lo raggiungono da ovunque al suo indirizzo, senza inoltro di porte. rynas lo installa dal repository ufficiale dei pacchetti di Tailscale.
 ts.install	Installa Tailscale

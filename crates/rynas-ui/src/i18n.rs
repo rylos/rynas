@@ -4801,9 +4801,9 @@ dict! { BLOB, LENS;
     "net.h_best" => "Best ms";
     "net.h_worst" => "Worst ms";
     // Tailscale (Network › Remote access, ts.*) and its task names
-    "ts.title" => "Remote access";
-    "ts.subtitle" => "Reach this NAS from anywhere through Tailscale, without opening ports";
-    "ts.open_text" => "Tailscale: install it, log the NAS in to your tailnet and choose what it shares.";
+    "ts.title" => "Tailscale";
+    "ts.subtitle" => "Remote access to this NAS from anywhere, without opening ports";
+    "ts.open_text" => "Remote access without opening ports: install it, log the NAS in to your tailnet and choose what it shares.";
     "ts.install_title" => "Tailscale";
     "ts.install_text" => "Tailscale puts this NAS on your private network (tailnet): your devices reach it from anywhere at its own address, with no port forwarding. rynas installs it from Tailscale's official package repository.";
     "ts.install" => "Install Tailscale";

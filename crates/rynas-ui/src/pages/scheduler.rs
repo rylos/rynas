@@ -323,9 +323,27 @@ pub fn owner_class(o: OverviewOwner) -> &'static str {
     }
 }
 
-/// The owner of a task as its coloured tag (the owner column, or under the task's name).
+/// The icon of the page an owner's tasks come from (the side menu's), drawn in grey: a
+/// colour here would read as a status. The timeline keeps the colours, to tell its bars apart.
+fn owner_icon(o: OverviewOwner) -> &'static str {
+    match o {
+        OverviewOwner::User => icons::CALENDAR_CLOCK,
+        OverviewOwner::Snapshots => icons::CAMERA,
+        OverviewOwner::Replication => icons::COPY,
+        OverviewOwner::Backup => icons::ARCHIVE_RESTORE,
+        OverviewOwner::Power => icons::POWER,
+        OverviewOwner::Dedup => icons::HARD_DRIVE,
+        OverviewOwner::Updates => icons::DOWNLOAD,
+        OverviewOwner::Docker => icons::CONTAINER,
+        OverviewOwner::Apps => icons::PUZZLE,
+        OverviewOwner::PcBackup => icons::MONITOR,
+        OverviewOwner::System => icons::SETTINGS,
+    }
+}
+
+/// The owner of a task with its page's icon (the owner column, or under the task's name).
 fn owner_tag(o: OverviewOwner) -> AnyView {
-    view! { <span class=format!("owner-tag own-{}", owner_class(o))>{owner_text(o)}</span> }.into_any()
+    view! { <span class="owner-tag owner-icon"><Icon icon=owner_icon(o) size=14 />{owner_text(o)}</span> }.into_any()
 }
 
 /// Where a task managed by another page is changed (`None`: edited here).

@@ -2502,6 +2502,9 @@ body:has(.sysp-overlay), body:has(.sysp-overlay) .main { overflow: hidden; }
 .own-system { --own: var(--text-subtle); }
 .owner-tag { display: inline-flex; align-items: center; gap: var(--s-2); font-size: var(--fs-13); color: var(--text-muted); overflow-wrap: anywhere; min-width: 0; }
 .owner-tag::before { content: ""; flex: none; width: 10px; height: 10px; border-radius: var(--r-xs); background: var(--own, var(--border-strong)); }
+/* the task list: the page's icon in grey, never a colour that reads as a status */
+.owner-tag.owner-icon::before { content: none; }
+.owner-tag.owner-icon svg { flex: none; color: var(--text-subtle); }
 .sv-mw-on { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); }
 .sv-mw-on p { margin: 0; overflow-wrap: anywhere; min-width: 0; }
 .sv-filters { align-items: flex-end; }
