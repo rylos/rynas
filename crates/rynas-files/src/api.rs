@@ -465,6 +465,9 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
         }
         sources.push(r.real);
     }
+    // a folder and items inside it (search results): the folder alone, or the job would
+    // act twice on the items (copied again beside the folder, a move's second removal fails)
+    let sources = outermost(sources);
     let mut dest_in_app = false;
     let dest = match (&body.dest, body.op) {
         (_, Op::Delete) => None,
@@ -551,6 +554,25 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
         keep,
         cleanup_of: None,
     })
+}
+
+/// The sources without repeats and without those inside another source, in their order. A
+/// path is inside when one of its parents is a source that is not a symbolic link (a link is
+/// copied or deleted as a link: what was reached through it is not part of it).
+fn outermost(sources: Vec<PathBuf>) -> Vec<PathBuf> {
+    let all: std::collections::HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let mut seen = std::collections::HashSet::new();
+    let keep: Vec<bool> = sources
+        .iter()
+        .map(|p| {
+            let inside = p
+                .ancestors()
+                .skip(1)
+                .any(|a| all.contains(a) && !std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()));
+            !inside && seen.insert(p.as_path())
+        })
+        .collect();
+    sources.into_iter().zip(keep).filter_map(|(p, k)| k.then_some(p)).collect()
 }
 
 /// The checks of a job ([`Spec::expect`], [`Spec::expect_dest`], [`Spec::keep`]) as real
@@ -1056,6 +1078,26 @@ mod tests {
         assert_eq!(e.code, rynas_api_types::error_codes::SHARE_ROOT);
         // and deletions there are for good: no bin
         assert!(job_spec(&shares, &[], &job("delete", &["/@apps/immich/x"], None)).unwrap().recycle.is_empty());
+    }
+
+    #[test]
+    fn a_folder_and_items_inside_it_make_one_source() {
+        let shares = with_apps();
+        let srcs = |op, sources: &[&str], dest| job_spec(&shares, &[], &job(op, sources, dest)).unwrap().sources;
+        let p = |s: &str| PathBuf::from(format!("/srv/vol1/Photos/{s}"));
+        // search results: the child before and after its folder, a repeat, a sibling with
+        // the same prefix
+        let got = srcs("copy", &["/Photos/a/f.jpg", "/Photos/a", "/Photos/a/b/g.jpg", "/Photos/ab", "/Photos/a"], Some("/Photos/out"));
+        assert_eq!(got, vec![p("a"), p("ab")]);
+        assert_eq!(srcs("delete", &["/Photos/a", "/Photos/a/f.jpg"], None), vec![p("a")]);
+        // a child reached through a symbolic link is not inside the link
+        let dir = std::env::temp_dir().join(format!("rynas-outermost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        assert_eq!(outermost(vec![dir.join("link"), dir.join("link/f")]), vec![dir.join("link"), dir.join("link/f")]);
+        assert_eq!(outermost(vec![dir.join("real/f"), dir.join("real")]), vec![dir.join("real")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
