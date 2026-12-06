@@ -13,6 +13,8 @@ import { atBackups, backupsToast } from "./backups.js";
 /** How long a drag rests on a folder before it opens, and each step of its blink. */
 const SPRING_MS = 700;
 const SPRING_BLINK_MS = 75;
+// the spring armed now (one at a time): a drag that ends anywhere stops it
+let disarmSpring = null;
 
 const shareOf =(path) => path.split("/").filter(Boolean)[0] || "";
 
@@ -49,6 +51,8 @@ export const dndMethods = {
     const armSpring = (d) => {
       if (d === springFor) return;
       unspring();
+      if (disarmSpring !== unspring) disarmSpring?.();
+      disarmSpring = unspring;
       springFor = d;
       if (!springs(d)) return;
       springTimer = setTimeout(() => {
@@ -163,7 +167,13 @@ export const dndMethods = {
     });
     // only while the Files page shows the app: elsewhere in the shell a drop does nothing
     addEventListener("dragover", (e) => connected() && e.dataTransfer.types.includes("Files") && e.preventDefault());
+    // a drag ended (dropped or given up with Escape): no folder opens after it
+    addEventListener("dragend", () => {
+      this.dragPaths = null;
+      disarmSpring?.();
+    });
     addEventListener("drop", (e) => {
+      disarmSpring?.();
       depth = 0;
       overlay.hidden = true;
       // files that missed every target are not opened by the browser; anything else (text

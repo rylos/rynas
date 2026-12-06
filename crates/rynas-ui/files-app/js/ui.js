@@ -270,6 +270,7 @@ export function pickFolder({ title, start, ok, label = (p) => p, purpose = null 
     }
     async function go(path, { first = false } = {}) {
       const mine = ++seq;
+      const before = current;
       current = path;
       picked = null;
       dlg.querySelector(".mk").disabled = path === "/";
@@ -311,13 +312,28 @@ export function pickFolder({ title, start, ok, label = (p) => p, purpose = null 
           list.append(b);
         }
         if (!rows.length) list.innerHTML = `<div class="hint" style="padding:8px">${t("files.ui.no_subfolders")}</div>`;
+        return true;
       } catch (e) {
-        if (mine !== seq) return;
+        if (mine !== seq) return false;
         // the folder chosen last is gone (or out of reach now): where the picker would open
         if (first && path !== fallback) return go(fallback);
+        // a typed path that is not a folder there: said, and back to the folder shown
+        if (!first && before !== path) {
+          errorToast(e);
+          go(before);
+          return false;
+        }
         list.innerHTML = `<div class="hint" style="padding:8px;color:var(--crit)">${esc(e.message)}</div>`;
+        return false;
       }
     }
+    /** The path typed in the box, when it is not the folder shown (null otherwise). */
+    const typedPath = () => {
+      if (input.readOnly) return null;
+      const v = input.value.trim().replace(/\/+$/, "");
+      const p = v.startsWith("/") ? v : v ? "/" + v : "/";
+      return p === (picked || current) ? null : p;
+    };
     /** "/Share/sub/pa" → the names in "/Share/sub" that start with "pa" (folders only). */
     async function complete() {
       const v = input.value.trim();
@@ -343,8 +359,8 @@ export function pickFolder({ title, start, ok, label = (p) => p, purpose = null 
       } else if (e.key === "Enter") {
         e.preventDefault();
         e.stopPropagation();
-        const v = input.value.trim().replace(/\/+$/, "");
-        if (!input.readOnly) go(v.startsWith("/") ? v : v ? "/" + v : "/");
+        const p = typedPath();
+        if (p) go(p);
       } else if (e.key === "Escape" && input.value !== shown(picked || current)) {
         // first Escape puts back the folder shown, the next one closes
         e.preventDefault();
@@ -363,7 +379,11 @@ export function pickFolder({ title, start, ok, label = (p) => p, purpose = null 
       }
     };
     dlg.querySelector(".cancel").onclick = () => dlg.close();
-    okBtn.onclick = () => {
+    okBtn.onclick = async () => {
+      // a path typed and not opened yet: opened first, taken only if it is a folder there
+      const p = typedPath();
+      if (p && !(await go(p))) return;
+      if (p === "/" || (picked || current) === "/") return;
       result = picked || current;
       if (purpose) store(LAST_KEY, { ...stored(LAST_KEY, {}), [purpose]: result });
       store(RECENT_KEY, [result, ...recents.filter((p) => p !== result)].slice(0, RECENT_MAX));
