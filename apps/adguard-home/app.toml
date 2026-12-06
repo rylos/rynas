@@ -1,8 +1,8 @@
 schema = 1
 id = "adguard-home"
 name = "AdGuard Home"
-version = "1.0.1"
-app_version = "v1.0.0"
+version = "1.0.2"
+app_version = "v1.0.1"
 update_policy = "patch"
 description = "Network-wide DNS server that blocks ads and trackers for every device in the house."
 homepage = "https://adguard.com/adguard-home/overview.html"
