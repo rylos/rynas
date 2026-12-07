@@ -80,12 +80,13 @@ fn run(args: Args) -> Result<(), String> {
     rynas_photos::video::set_hardware(args.video_hardware == "on");
     let _ = rynas_photos::server::MAP_DIR.set(args.map_dir.clone());
     let _ = rynas_photos::people::DIR.set(args.faces_dir.clone());
-    let conn = db::open(&index)?;
+    db::warm(&index);
+    let conn = Arc::new(std::sync::Mutex::new(db::open(&index)?));
     let activity: Arc<server::Activity> = Arc::default();
     // the index work: its own threads, never the async runtime's
-    let work = work::start(index, args.libraries_file, args.cache_dir.clone(), activity.clone())?;
+    let work = work::start(index.clone(), args.libraries_file, args.cache_dir.clone(), activity.clone())?;
     let ctx = server::Ctx {
-        db: Arc::new(std::sync::Mutex::new(conn)),
+        db: conn.clone(),
         version: env!("CARGO_PKG_VERSION"),
         activity,
         work,
@@ -105,5 +106,9 @@ fn run(args: Args) -> Result<(), String> {
         };
         tracing::info!("rynas-photosd {} serving", env!("CARGO_PKG_VERSION"));
         server::serve(listener, ctx, Duration::from_secs(args.idle_exit.max(1))).await.map_err(|e| e.to_string())
-    })
+    })?;
+    if let Ok(c) = conn.lock() {
+        db::tidy(&c, &index);
+    }
+    Ok(())
 }

@@ -169,34 +169,10 @@ fn now() -> i64 {
 }
 
 /// Starts the coordinator on the index at `db_path`, keeping renditions in `cache_dir`; it
-/// syncs the libraries at once.
+/// looks after what changed since the last run, then syncs the libraries. All of that on its
+/// own thread: the first request, which started the daemon, does not wait for it.
 pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, activity: Arc<Activity>) -> Result<Handle, String> {
     let c = crate::db::open(&db_path)?;
-    thumb::clean_tmp(&cache_dir);
-    // a new places file: every photo with coordinates is looked up again
-    if let Err(e) = crate::geo::refresh(&c) {
-        tracing::warn!("places: {e}");
-    }
-    // renditions of an older recipe are made again (and their files swept once idle)
-    let stale = c
-        .execute(
-            "INSERT INTO job (kind, asset_id)
-                SELECT 'thumb', id FROM asset WHERE hash_b3 IS NOT NULL AND thumb_rev IS NOT NULL AND thumb_rev != ?1
-                ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0",
-            params![thumb::RECIPE],
-        )
-        .map_err(|e| e.to_string())?;
-    // a helper program installed since: the items it was missing for are tried again
-    for (prog, missing) in [(child::HEIF_DEC, thumb::HEIF_MISSING), (child::FFMPEG, thumb::FFMPEG_MISSING)] {
-        if child::installed(prog) {
-            c.execute(
-                "UPDATE job SET state = 'queued', attempts = 0, not_before = 0
-                 WHERE kind = 'thumb' AND state = 'failed' AND asset_id IN (SELECT id FROM asset WHERE thumb_error = ?1)",
-                params![missing],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    }
     let pool = Pool::new(pool_size())?;
     let (tx, rx) = mpsc::channel();
     let handle = Handle { tx: tx.clone() };
@@ -213,7 +189,7 @@ pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, acti
         thumb_in_flight: 0,
         thumb_slots: thumb::slots(),
         cache: Arc::new(cache_dir),
-        sweep_due: stale > 0,
+        sweep_due: false,
         sweeping: false,
         roots: HashMap::new(),
         stop: Arc::new(AtomicBool::new(false)),
@@ -222,15 +198,20 @@ pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, acti
         faces_new: 1,
         faces_broken: false,
     };
-    // jobs a stopped daemon left running run again; that counts as an attempt, so a file that
-    // brings the daemon down (panic = abort) is left failed instead of crashing every start
-    co.c.execute(
-        "UPDATE job SET attempts = attempts + 1, state = CASE WHEN attempts + 1 >= ?1 THEN 'failed' ELSE 'queued' END
-         WHERE state = 'running'",
-        params![MAX_ATTEMPTS],
-    )
-    .map_err(|e| e.to_string())?;
-    std::thread::Builder::new().name("photos-index".into()).spawn(move || co.run(rx)).map_err(|e| e.to_string())?;
+    // the idle exit waits for the upkeep too
+    co.activity.begin();
+    std::thread::Builder::new()
+        .name("photos-index".into())
+        .spawn(move || {
+            let r = co.upkeep();
+            co.activity.end();
+            match r {
+                Ok(()) => co.run(rx),
+                // without it a file that brings the daemon down would do so at every start
+                Err(e) => tracing::error!("index: {e}: no indexing until the next start"),
+            }
+        })
+        .map_err(|e| e.to_string())?;
     handle.sync();
     Ok(handle)
 }
@@ -267,6 +248,49 @@ struct Coordinator {
 }
 
 impl Coordinator {
+/// What a start looks after before any job runs: leftovers of the last run, and what an
+    /// update of the plugin or of its helper programs asks to do again.
+    fn upkeep(&mut self) -> Result<(), String> {
+        thumb::clean_tmp(&self.cache);
+        // jobs a stopped daemon left running run again; that counts as an attempt, so a file that
+        // brings the daemon down (panic = abort) is left failed instead of crashing every start
+        self.c
+            .execute(
+                "UPDATE job SET attempts = attempts + 1, state = CASE WHEN attempts + 1 >= ?1 THEN 'failed' ELSE 'queued' END
+                 WHERE state = 'running'",
+                params![MAX_ATTEMPTS],
+            )
+            .map_err(|e| e.to_string())?;
+        // a new places file: every photo with coordinates is looked up again
+        if let Err(e) = crate::geo::refresh(&self.c) {
+            tracing::warn!("places: {e}");
+        }
+        // renditions of an older recipe are made again (and their files swept once idle)
+        let stale = self
+            .c
+            .execute(
+                "INSERT INTO job (kind, asset_id)
+                    SELECT 'thumb', id FROM asset WHERE hash_b3 IS NOT NULL AND thumb_rev IS NOT NULL AND thumb_rev != ?1
+                    ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0",
+                params![thumb::RECIPE],
+            )
+            .map_err(|e| e.to_string())?;
+        self.sweep_due = stale > 0;
+        // a helper program installed since: the items it was missing for are tried again
+        for (prog, missing) in [(child::HEIF_DEC, thumb::HEIF_MISSING), (child::FFMPEG, thumb::FFMPEG_MISSING)] {
+            if child::installed(prog) {
+                self.c
+                    .execute(
+                        "UPDATE job SET state = 'queued', attempts = 0, not_before = 0
+                         WHERE kind = 'thumb' AND state = 'failed' AND asset_id IN (SELECT id FROM asset WHERE thumb_error = ?1)",
+                        params![missing],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     fn run(&mut self, rx: Receiver<Msg>) {
         loop {
             if let Err(e) = self.fill() {

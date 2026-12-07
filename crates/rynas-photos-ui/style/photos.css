@@ -74,7 +74,23 @@ rynas-photos {
 }
 .ph-chip.active { background: var(--accent, #4c8dff); border-color: transparent; color: var(--on-accent, #fff); }
 .ph-note { opacity: 0.8; padding: 24px 0; max-width: 60ch; }
-.ph-loading { height: 40vh; }
+/* waiting for the server: the first visit starts the Photos daemon, seconds on a hard disk. The
+   ring comes after a moment, so a quick answer does not flash it */
+.ph-loading { height: 40vh; display: grid; place-items: center; }
+.ph-loading::after {
+  content: "";
+  width: 32px;
+  height: 32px;
+  box-sizing: border-box;
+  border: 3px solid var(--border, rgba(127, 127, 127, 0.35));
+  border-top-color: var(--accent, #4c8dff);
+  border-radius: 50%;
+  opacity: 0;
+  animation: ph-spin 0.9s linear infinite, ph-appear 0.2s 0.3s forwards;
+}
+@keyframes ph-spin { to { transform: rotate(360deg); } }
+@keyframes ph-appear { to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .ph-loading::after { animation: ph-appear 0.2s 0.3s forwards; } }
 .ph-tl { position: relative; flex: 1 1 auto; min-height: 0; }
 /* the scrolling area: the browser's own bar hidden, the scrubber takes its place */
 .ph-scroll { position: absolute; inset: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: none; overflow-anchor: none; }

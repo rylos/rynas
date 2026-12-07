@@ -22,6 +22,9 @@ rynas (core .deb)                         rynas-photos (.deb, optional)
   of proxy and file-event hook, inert without the socket (cost: bytes, not RAM).
 - **Installed, idle**: no resident process. systemd starts `rynas-photosd` on the first API
   call or file event; it exits after `idle_exit` (default 120 s) with an empty queue.
+  Leaving, it puts the journal into the index and joins the index's pieces on btrfs, so the
+  next start reads it from a hard disk in one go; the start's upkeep runs on the index thread
+  and the first request does not wait for it.
   The face and search models are loaded lazily by the worker that needs them and dropped
   with it.
 - **Installed, working**: a hard memory ceiling from systemd (`MemoryHigh=`/`MemoryMax=`,

@@ -380,6 +380,63 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     Ok(c)
 }
 
+/// The most [`warm`] asks for: the indexes of very large libraries are read as they are needed.
+const WARM_MAX: i64 = 64 << 20;
+
+/// Asks the kernel for the whole index at once, before it is opened: the timeline reads every
+/// row, and page by page from a hard disk that took seconds. Call it before any connection to
+/// `path` is open in this process (closing the file drops SQLite's locks on it).
+pub fn warm(path: &Path) {
+    use std::os::fd::AsRawFd;
+    if let Ok(f) = std::fs::File::open(path) {
+        // SAFETY: a valid descriptor; the call only gives advice
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, WARM_MAX, libc::POSIX_FADV_WILLNEED) };
+    }
+}
+
+/// Leaves the index quick to read at the next start, as the daemon leaves: the journal goes
+/// into it, and on btrfs its pieces are joined (every page written goes to a new place: an
+/// index of 15 MB in 2700 pieces took 6 s to read from a hard disk). Best effort.
+pub fn tidy(c: &Connection, path: &Path) {
+    let _ = c.busy_timeout(std::time::Duration::from_secs(1));
+    if let Err(e) = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        tracing::warn!("index: checkpoint: {e}");
+    }
+    if let Err(e) = defragment(path) {
+        // not btrfs: nothing to join
+        if e.raw_os_error() != Some(libc::ENOTTY) && e.raw_os_error() != Some(libc::EOPNOTSUPP) {
+            tracing::warn!("index: defragmentation: {e}");
+        }
+    }
+}
+
+/// `BTRFS_IOC_DEFRAG_RANGE` on the whole file: only pieces below 1 MiB are written again.
+fn defragment(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    /// `struct btrfs_ioctl_defrag_range_args`
+    #[repr(C)]
+    struct Range {
+        start: u64,
+        len: u64,
+        flags: u64,
+        extent_thresh: u32,
+        compress_type: u32,
+        unused: [u32; 4],
+    }
+    // _IOW(0x94, 16, struct btrfs_ioctl_defrag_range_args)
+    const DEFRAG_RANGE: u32 = 0x4030_9410;
+    let f = std::fs::File::options().read(true).write(true).open(path)?;
+    let r = Range { start: 0, len: u64::MAX, flags: 0, extent_thresh: 1 << 20, compress_type: 0, unused: [0; 4] };
+    // SAFETY: a valid descriptor and a struct of the size the request names, only read
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), DEFRAG_RANGE as _, &r) };
+    let e = std::io::Error::last_os_error();
+    // left open: closing it would drop the locks SQLite holds on the file in this process,
+    // which is about to end
+    std::mem::forget(f);
+    // a positive value is not an error
+    if rc < 0 { Err(e) } else { Ok(()) }
+}
+
 fn setup(c: &Connection) -> Result<(), String> {
     c.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
