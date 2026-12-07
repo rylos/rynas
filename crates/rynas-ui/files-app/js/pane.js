@@ -60,8 +60,22 @@ function fullDateWidth(pane) {
 // a share's volume badge beside its name: only when the Name column has this many px, so a
 // phone (Name about 120 px) or a narrow pane keeps the room for the name itself
 const NAME_ROOM_FOR_BADGE = 240;
-/** A column's default width in px (before a saved one). */
-const colDefault = (key, pane) => (key === "mtime" && prefs.fullDates ? fullDateWidth(pane) : parseInt(COLS[key].width, 10));
+// a column's title with the sort arrow, in px: measured once for each text
+const titleWidths = new Map();
+function titleWidth(key, pane) {
+  const text = t(COLS[key].label);
+  if (titleWidths.has(text)) return titleWidths.get(text);
+  const probe = h(`<div style="position:absolute;visibility:hidden;width:max-content"><span class="lbl">${esc(text)}</span><span class="arrow">▼</span></div>`);
+  pane.headEl.append(probe);
+  const w = Math.ceil(probe.getBoundingClientRect().width);
+  probe.remove();
+  // not laid out yet, or the font still to come: measured again next time
+  if (w && document.fonts.status === "loaded") titleWidths.set(text, w);
+  return w;
+}
+/** A column's default width in px (before a saved one): never less than its title with the sort arrow. */
+const colDefault = (key, pane) =>
+  Math.max(key === "mtime" && prefs.fullDates ? fullDateWidth(pane) : parseInt(COLS[key].width, 10), titleWidth(key, pane));
 
 const isHidden = (e) => e.name.startsWith(".");
 const isToday = (sec) => sec > 0 && new Date(sec * 1000).toDateString() === new Date().toDateString();
