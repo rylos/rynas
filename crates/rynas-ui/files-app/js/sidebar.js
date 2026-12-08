@@ -104,7 +104,10 @@ export const sidebarMethods = {
     const gone = new Set(before.filter((c) => isDevice(c) && !this.conns.some((n) => n.id === c.id)).map((c) => c.id));
     if (gone.size) for (const p of this.allPanes()) if (gone.has(connId(p.path))) p.go("/");
     this.renderSidebar();
-    this.allPanes().forEach((p) => isRemote(p.path) && p.renderChrome());
+    const remote = this.allPanes().filter((p) => isRemote(p.path));
+    remote.forEach((p) => p.renderChrome());
+    // the tabs carry the connections' names and icons
+    if (remote.length) this.renderTabs();
   },
 
   /** The connections the user saved (the phones on USB come and go on their own). */

@@ -4,7 +4,8 @@
 import { prefs, save } from "./prefs.js";
 import { t } from "./i18n.js";
 import { esc } from "./format.js";
-import { svg, glyph, shareGlyph, folderGlyphHTML } from "./icons.js";
+import { svg, glyph, shareGlyph, folderGlyphHTML, connGlyph } from "./icons.js";
+import { isRemote } from "./conns.js";
 import { $, h } from "./ui.js";
 import { Pane } from "./pane.js";
 
@@ -142,10 +143,15 @@ export const tabMethods = {
     for (const tab of this.tabs) {
       const p = tab.pane;
       const name = this.pathName(p.path) || t("files.common.shared_folders");
-      const label = tab.split ? `${name} | ${this.pathName(tab.panes[1 - tab.active].path) || t("files.common.nas")}` : name;
-      const b = h(`<div class="tab ${tab === this.current ? "active" : ""}" role="tab" title="${esc(p.path)}" draggable="true">
-        <span class="tab-icon">${p.path === "/" ? shareGlyph("homes") : folderGlyphHTML(p.path, name, glyph({ kind: "d", name }))}</span>
-        <span class="tab-label">${esc(label)}</span>
+      // a folder on a server or a phone: its icon in place of the folder's, its name after the
+      // folder's (at its root the title is that name already)
+      const on = (path) => (isRemote(path) && path.split("/").filter(Boolean).length > 1 ? `<span class="tab-conn"> · ${esc(this.connName(path))}</span>` : "");
+      const other = tab.split ? tab.panes[1 - tab.active].path : null;
+      const label = `<span class="tab-name">${esc(name)}</span>${on(p.path)}` + (other === null ? "" : `<span class="tab-name"> | ${esc(this.pathName(other) || t("files.common.nas"))}</span>${on(other)}`);
+      const icon = p.path === "/" ? shareGlyph("homes") : isRemote(p.path) ? connGlyph(this.connOf(p.path)) : folderGlyphHTML(p.path, name, glyph({ kind: "d", name }));
+      const b = h(`<div class="tab ${tab === this.current ? "active" : ""}" role="tab" title="${esc(isRemote(p.path) ? this.displayPath(p.path) : p.path)}" draggable="true">
+        <span class="tab-icon">${icon}</span>
+        <span class="tab-label">${label}</span>
         <button class="tab-close" title="${t("files.common.close_tab")} (Ctrl+W)">${svg("close")}</button></div>`);
       b.onclick = (e) => {
         if (!e.target.closest(".tab-close")) this.switchTab(tab);
