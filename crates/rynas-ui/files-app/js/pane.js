@@ -60,6 +60,8 @@ function fullDateWidth(pane) {
 // a share's volume badge beside its name: only when the Name column has this many px, so a
 // phone (Name about 120 px) or a narrow pane keeps the room for the name itself
 const NAME_ROOM_FOR_BADGE = 240;
+// folders opened in place: never indented more than this many levels, deep trees ellipsize their names instead
+const MAX_INDENT = 6;
 // a column's title with the sort arrow, in px: measured once for each text
 const titleWidths = new Map();
 function titleWidth(key, pane) {
@@ -1305,14 +1307,14 @@ export class Pane {
       const e = list[i];
       const cls = ["row", isHidden(e) ? "hidden-file" : "", this.sel.has(e.path) ? "sel" : "", i === this.cursor ? "cursor" : "", cut.has(e.path) ? "cut" : ""].join(" ");
       html += `<div class="${cls}" data-i="${i}" draggable="true" style="top:${i * rh}px;grid-template-columns:${this.template}">`;
-      for (const c of cols) html += this.cell(e, c);
+      for (const c of cols) html += this.cell(e, c, i);
       html += `</div>`;
     }
     this.rowsEl.innerHTML = html;
     this.askKids(list, first, last);
   }
 
-  cell(e, c) {
+  cell(e, c, i) {
     switch (c.key) {
       case "name": {
         const link = e.kind === "l" ? `<span class="link-target">→</span>` : "";
@@ -1324,7 +1326,7 @@ export class Pane {
         // a PC's snapshot: its subvolume, then its short date (the real name in the tooltip)
         const parts = !m && entryParts(e);
         if (parts) return `<div class="cell name-cell" title="${esc(e.name)}">${iconHTML(e)}<span class="nm ${colorClass(e)}"><strong>${esc(parts.what)}</strong> <span class="nm-when">${esc(parts.when)}</span></span></div>`;
-        return `<div class="cell name-cell">${this.twisty(e)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(e.name)}</span>${link}${share}</div>`;
+        return `<div class="cell name-cell">${this.twisty(e, i)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(e.name)}</span>${link}${share}</div>`;
       }
       case "dir":
         return `<div class="cell" style="color:var(--muted)" title="${esc(e.dir)}">${esc(e.dir)}</div>`;
@@ -1349,16 +1351,52 @@ export class Pane {
     return "";
   }
 
-  /** The arrow that opens a folder in place, indented by its level (details view). */
-  twisty(e) {
+  /**
+   * For each row, the levels whose line goes on below it, one bit each (the levels past the
+   * indent share the last): worked out from the bottom, once for each list.
+   */
+  branches() {
+    const list = this.visible;
+    if (this.branchList === list) return this.branchBits;
+    const bits = new Uint8Array(list.length);
+    let below = 0;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const own = 1 << Math.min(this.depthOf(list[i]), MAX_INDENT);
+      // what is further in below this row belongs to it, or to a row after it
+      bits[i] = below & (own | (own - 1));
+      below = bits[i] | own;
+    }
+    this.branchList = list;
+    this.branchBits = bits;
+    return bits;
+  }
+
+  /** The lines that join row `i` to its folder and to the items beside it, with a gap around its arrow. */
+  branchHTML(e, i, arrow) {
+    const own = Math.min(this.depthOf(e), MAX_INDENT);
+    const below = this.branches()[i];
+    const rh = this.rowHeight();
+    const mid = Math.floor(rh / 2) + 0.5;
+    const x = (level) => level * 16 + 8.5;
+    let d = "";
+    for (let level = 0; level < own; level++) if (below & (1 << level)) d += `M${x(level)} 0V${rh}`;
+    if (i > 0) d += `M${x(own)} 0V${mid - (arrow ? 6 : 0)}`;
+    if (below & (1 << own)) d += `M${x(own)} ${mid + (arrow ? 6 : 0)}V${rh}`;
+    d += `M${x(own) + (arrow ? 3 : 0)} ${mid}H${x(own) + 8}`;
+    return `<svg class="branch" width="${own * 16 + 20}" height="${rh}" aria-hidden="true"><path d="${d}"/></svg>`;
+  }
+
+  /** The lines of the tree and the arrow that opens a folder in place, indented by its level (details view). */
+  twisty(e, i) {
     if (!this.treeOn()) return "";
-    // indented by level, never more than 6 levels: deep trees ellipsize their names instead
-    const pad = Math.min(this.depthOf(e), 6) * 16;
+    const pad = Math.min(this.depthOf(e), MAX_INDENT) * 16;
     const style = pad ? ` style="margin-left:${pad}px"` : "";
-    if (!this.canOpen(e) || this.holdsNothing(e)) return `<span class="twisty leaf"${style}></span>`;
+    const arrow = this.canOpen(e) && !this.holdsNothing(e);
+    const lines = this.branchHTML(e, i, arrow);
+    if (!arrow) return `${lines}<span class="twisty leaf"${style}></span>`;
     const state = this.tree.has(e.path) ? (this.tree.get(e.path) ? "open" : "open wait") : "";
     const label = esc(t(this.tree.has(e.path) ? "files.pane.collapse_folder" : "files.pane.expand_folder"));
-    return `<span class="twisty ${state}" data-twisty role="button" aria-expanded="${this.tree.has(e.path)}" aria-label="${label}" title="${label}"${style}>${svg("chev")}</span>`;
+    return `${lines}<span class="twisty ${state}" data-twisty role="button" aria-expanded="${this.tree.has(e.path)}" aria-label="${label}" title="${label}"${style}>${svg("chev")}</span>`;
   }
 
   modeHTML(e) {
