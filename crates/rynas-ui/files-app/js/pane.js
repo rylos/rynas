@@ -1159,7 +1159,12 @@ export class Pane {
   /** The list's room for its columns: the view (the info panel is beside it) less the rows' padding and the scrollbar; 0 before it is laid out. */
   listWidth() {
     const w = this.viewEl.clientWidth;
-    return w ? w - 34 - (this.scroller.offsetWidth - this.scroller.clientWidth) : 0;
+    return w ? w - 2 * (this.strip() + 13) - (this.scroller.offsetWidth - this.scroller.clientWidth) : 0;
+  }
+
+  /** The empty space on each side of the rows, in px (--strip in app.css). */
+  strip() {
+    return parseFloat(getComputedStyle(this.viewEl).getPropertyValue("--strip")) || 0;
   }
 
   /**
@@ -1285,7 +1290,7 @@ export class Pane {
     const bar = s.offsetWidth - s.clientWidth;
     if (bar !== this.barWidth) {
       this.barWidth = bar;
-      this.headEl.style.paddingRight = `${17 + bar}px`;
+      this.headEl.style.paddingRight = `calc(var(--strip) + ${13 + bar}px)`;
     }
     const rh = this.rowHeight();
     this.rowsEl.className = "rows";
@@ -1928,6 +1933,7 @@ export class Pane {
         this.paint();
       }
       let band = null;
+      const strip = this.strip();
       const move = (m) => {
         const x1 = m.clientX - box.left + s.scrollLeft;
         const y1 = m.clientY - box.top + s.scrollTop;
@@ -1954,7 +1960,8 @@ export class Pane {
           const rh = this.rowHeight();
           const a = Math.max(0, Math.floor(tp / rh));
           const z = Math.min(this.visible.length - 1, Math.floor(b / rh));
-          for (let i = a; i <= z; i++) hit.add(this.visible[i].path);
+          // a band still inside the strip beside the rows touches none of them
+          if (r > strip && l < s.clientWidth - strip) for (let i = a; i <= z; i++) hit.add(this.visible[i].path);
         }
         this.sel = hit;
         this.paint();
