@@ -2,9 +2,9 @@
 // from the computer uploaded. Methods of App (main.js).
 
 import { t } from "./i18n.js";
-import { baseName } from "./format.js";
 import { archiveOf, readOnlyToast } from "./archive.js";
-import { $, openMenu, errorToast } from "./ui.js";
+import { $, h, openMenu, errorToast } from "./ui.js";
+import { transferPlan } from "./actions.js";
 import { upload, fromDataTransfer } from "./uploads.js";
 import { connected } from "./host.js";
 import { changed as appChanged } from "./appdata.js";
@@ -16,7 +16,11 @@ const SPRING_BLINK_MS = 75;
 // the spring armed now (one at a time): a drag that ends anywhere stops it
 let disarmSpring = null;
 
-const shareOf =(path) => path.split("/").filter(Boolean)[0] || "";
+// what letting go would do, at the bottom of the pane under the pointer (one at a time)
+let hint = null;
+const HINTS = { copy: "files.dnd.copy_to_x", move: "files.dnd.move_to_x", extract: "files.menus.extract_x", ask: "files.dnd.choose_for_x" };
+
+const shareOf = (path) => path.split("/").filter(Boolean)[0] || "";
 
 export const dndMethods = {
   /**
@@ -79,10 +83,21 @@ export const dndMethods = {
       const files = types.includes("Files");
       if (!internal && !files) return;
       const d = dest(ev);
-      if (!d) return;
+      if (!d) {
+        light(false);
+        unspring();
+        return this.dropSays(null);
+      }
       ev.preventDefault();
       ev.stopPropagation();
-      ev.dataTransfer.dropEffect = files ? "copy" : this.dropOp(ev, d) === "copy" ? "copy" : "move";
+      if (internal) {
+        const { op, effect } = this.dropPlan(ev, d);
+        ev.dataTransfer.dropEffect = effect;
+        this.dropSays(op, d, el);
+      } else {
+        ev.dataTransfer.dropEffect = "copy";
+        this.dropSays(archiveOf(d) || atBackups(d) ? null : "upload", d);
+      }
       if (!blinking) light(true, ev);
       armSpring(d);
     });
@@ -90,16 +105,18 @@ export const dndMethods = {
       if (!el.contains(ev.relatedTarget)) {
         light(false);
         unspring();
+        this.dropSays(null);
       }
     });
     el.addEventListener("drop", async (ev) => {
       unspring();
       light(false);
+      this.dropSays(null);
+      this.dragPaths = null;
       const d = dest(ev);
       if (!d) return;
       ev.preventDefault();
       ev.stopPropagation();
-      $("#drop-overlay").hidden = true;
       const raw = ev.dataTransfer.getData("application/x-rynas-files");
       if (raw) {
         const { paths } = JSON.parse(raw);
@@ -134,11 +151,41 @@ export const dndMethods = {
     return from && from !== shareOf(dest) ? "copy" : "move";
   },
 
+  /**
+   * What letting go over `dest` would do now: `op` for the words ("ask" opens the menu, null
+   * says nothing), `effect` for the pointer. A drop that is refused keeps its pointer, or the
+   * browser would not deliver it and nobody would tell why.
+   */
+  dropPlan(ev, dest) {
+    const paths = this.dragPaths;
+    const op = this.dropOp(ev, dest, paths);
+    // dragged from another window: what it holds is hidden until the drop
+    if (!paths) return { op: null, effect: op === "copy" ? "copy" : "move" };
+    const plan = transferPlan(op === "ask" ? "copy" : op, paths, dest);
+    if (!plan.op) return { op: null, effect: !plan.why ? "none" : op === "copy" ? "copy" : "move" };
+    if (op === "ask") return { op, effect: "move" };
+    return { op: plan.op, effect: plan.op === "move" ? "move" : "copy" };
+  },
+
+  /** Says what a drop on `dest` would do (dropPlan's `op`, or "upload"), in the pane of `el`, else in the active one; null takes it away. */
+  dropSays(op, dest, el) {
+    const overlay = $("#drop-overlay");
+    overlay.hidden = op !== "upload";
+    // as people read it: a phone or a server by its name, never "/:<id>"
+    if (op === "upload") $("#drop-target").textContent = this.displayPath(dest);
+    if (!HINTS[op]) return hint?.remove();
+    hint ||= h(`<div class="drop-hint"></div>`);
+    const text = t(HINTS[op], { x: this.pathName(dest) });
+    if (hint.textContent !== text) hint.textContent = text;
+    const pane = el.closest(".pane") || this.pane.el;
+    if (hint.parentNode !== pane) pane.append(hint);
+  },
+
   dropMenu(ev, paths, dest) {
     // out of a backup (or into one, refused anyway by transfer) nothing moves: it is copied
     const fixed = atBackups(dest) || paths.some(atBackups);
     openMenu(ev.clientX, ev.clientY, [
-      { title: baseName(dest) },
+      { title: this.pathName(dest) },
       { label: t("files.common.copy_here"), icon: "copy", action: () => this.transfer("copy", paths, dest) },
       !fixed && { label: t("files.common.move_here"), icon: "move", action: () => this.transfer("move", paths, dest) },
       { label: t("files.dnd.copy_here_verification"), icon: "shield", action: () => this.transfer("copy", paths, dest, true) },
@@ -149,33 +196,17 @@ export const dndMethods = {
   },
 
   bindGlobalDrop() {
-    let depth = 0;
-    const overlay = $("#drop-overlay");
-    addEventListener("dragenter", (e) => {
-      if (!connected() || !e.dataTransfer.types.includes("Files")) return;
-      depth++;
-      if (this.pane.path !== "/") {
-        // as people read it: a phone or a server by its name, never "/:<id>"
-        $("#drop-target").textContent = this.displayPath(this.pane.path);
-        overlay.hidden = false;
-      }
-    });
-    addEventListener("dragleave", (e) => {
-      if (!connected() || !e.dataTransfer.types.includes("Files")) return;
-      depth = Math.max(0, depth - 1);
-      if (!depth) overlay.hidden = true;
-    });
     // only while the Files page shows the app: elsewhere in the shell a drop does nothing
     addEventListener("dragover", (e) => connected() && e.dataTransfer.types.includes("Files") && e.preventDefault());
     // a drag ended (dropped or given up with Escape): no folder opens after it
     addEventListener("dragend", () => {
       this.dragPaths = null;
       disarmSpring?.();
+      this.dropSays(null);
     });
     addEventListener("drop", (e) => {
       disarmSpring?.();
-      depth = 0;
-      overlay.hidden = true;
+      this.dropSays(null);
       // files that missed every target are not opened by the browser; anything else (text
       // dragged into a field, a drop on another page of the shell) is left to its target
       if (connected() && e.dataTransfer?.types.includes("Files")) e.preventDefault();

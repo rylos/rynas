@@ -200,6 +200,9 @@ files.menus.paste_verification_move_n	粘贴并校验（移动 {n} 项）
 files.menus.paste_verification_n	粘贴并校验（{n} 项）
 files.dnd.copy_here_verification	复制到此处并校验
 files.dnd.move_here_verification	移动到此处并校验
+files.dnd.copy_to_x	复制到「{x}」
+files.dnd.move_to_x	移动到「{x}」
+files.dnd.choose_for_x	选择在「{x}」中执行的操作
 files.transfers.copy_complete_verified	复制完成，校验已通过
 files.transfers.move_complete_verified	移动完成，校验已通过
 files.settings.copy_move_verification	复制和移动时校验

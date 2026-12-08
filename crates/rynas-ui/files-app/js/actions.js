@@ -23,16 +23,20 @@ import { batchRename } from "./rename.js";
 
 /** Items from different folders (opened in place) with one name would land on each other. */
 function sameNames(paths) {
+  const n = nameTwice(paths);
+  if (n !== null) toast(t("files.actions.two_items_named_n", { n }), { kind: "error" });
+  return n !== null;
+}
+
+/** The first name two of `paths` share, or null. */
+function nameTwice(paths) {
   const seen = new Set();
   for (const p of paths) {
     const n = baseName(p);
-    if (seen.has(n)) {
-      toast(t("files.actions.two_items_named_n", { n }), { kind: "error" });
-      return true;
-    }
+    if (seen.has(n)) return n;
     seen.add(n);
   }
-  return false;
+  return null;
 }
 
 /** The archive an item is inside, or null: the archive file itself (once opened, its path is a root) is an ordinary file. */
@@ -40,6 +44,26 @@ const insideArchive = (path) => {
   const a = archiveOf(path);
   return a && a.inner ? a : null;
 };
+
+/**
+ * What copying or moving `paths` into `dest` comes to: `op` is "copy", "move" or "extract"
+ * (out of an archive), null when nothing starts; `why` then tells the reason, if there is one to
+ * tell. The same answer for the transfer and for what a drag says before the drop.
+ */
+export function transferPlan(op, paths, dest) {
+  const no = (why) => ({ op: null, why });
+  if (!paths.length || !dest || dest === "/") return no();
+  if (archiveOf(dest)) return no(readOnlyToast);
+  // a backup takes nothing in and gives nothing away: its files are copied out
+  if (atBackups(dest) || (op === "move" && paths.some(atBackups))) return no(backupsToast);
+  const from = insideArchive(paths[0]);
+  // out of an archive: those items are extracted, never moved
+  if (from) return paths.some((p) => insideArchive(p)?.root !== from.root) ? no() : { op: "extract" };
+  if (paths.some((p) => dest === p || dest.startsWith(p + "/"))) return no(() => toast(t("files.actions.folder_cannot_go_inside_itself"), { kind: "error" }));
+  if (op === "move" && paths.every((p) => parentOf(p) === dest)) return no();
+  if (nameTwice(paths) !== null) return no(() => sameNames(paths));
+  return { op };
+}
 
 // what cutPaths answers with nothing cut: only ever read
 const NOTHING_CUT = new Set();
@@ -235,19 +259,14 @@ export const actionMethods = {
    * after that. True when the job started; a refusal says why (a toast) and is false.
    */
   async transfer(op, paths, dest, verify = false) {
-    if (!paths.length || !dest || dest === "/") return false;
-    if (archiveOf(dest)) return void readOnlyToast();
-    // a backup takes nothing in and gives nothing away: its files are copied out
-    if (atBackups(dest) || (op === "move" && paths.some(atBackups))) return void backupsToast();
-    const from = insideArchive(paths[0]);
-    if (from) {
-      // out of an archive: those items are extracted, never moved
-      if (paths.some((p) => insideArchive(p)?.root !== from.root)) return false;
-      return !!(await transfers.start({ op: "extract", sources: [from.root], members: paths.map((p) => insideArchive(p).inner), dest, conflict: prefs.conflict === "ask" ? "rename" : prefs.conflict }));
+    const plan = transferPlan(op, paths, dest);
+    if (!plan.op) {
+      plan.why?.();
+      return false;
     }
-    if (paths.some((p) => dest === p || dest.startsWith(p + "/"))) return void toast(t("files.actions.folder_cannot_go_inside_itself"), { kind: "error" });
-    if (op === "move" && paths.every((p) => parentOf(p) === dest)) return false;
-    if (sameNames(paths)) return false;
+    if (plan.op === "extract") {
+      return !!(await transfers.start({ op: "extract", sources: [insideArchive(paths[0]).root], members: paths.map((p) => insideArchive(p).inner), dest, conflict: prefs.conflict === "ask" ? "rename" : prefs.conflict }));
+    }
     // for Ctrl+Z: only the names the destination did not hold yet are undone
     let fresh = null;
     try {

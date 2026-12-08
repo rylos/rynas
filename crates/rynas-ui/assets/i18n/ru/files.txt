@@ -224,6 +224,9 @@ files.menus.paste_verification_move_n	Вставить с проверкой (п
 files.menus.paste_verification_n	Вставить с проверкой ({n})
 files.dnd.copy_here_verification	Копировать сюда с проверкой
 files.dnd.move_here_verification	Переместить сюда с проверкой
+files.dnd.copy_to_x	Копировать в «{x}»
+files.dnd.move_to_x	Переместить в «{x}»
+files.dnd.choose_for_x	Выбрать действие в «{x}»
 files.transfers.copy_complete_verified	Копирование завершено и проверено
 files.transfers.move_complete_verified	Перемещение завершено и проверено
 files.settings.copy_move_verification	Копирование / перемещение с проверкой

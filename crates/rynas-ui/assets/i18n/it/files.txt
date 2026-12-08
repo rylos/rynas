@@ -208,6 +208,9 @@ files.menus.paste_verification_move_n	Incolla con verifica (sposta {n})
 files.menus.paste_verification_n	Incolla con verifica ({n})
 files.dnd.copy_here_verification	Copia qui con verifica
 files.dnd.move_here_verification	Sposta qui con verifica
+files.dnd.copy_to_x	Copia in «{x}»
+files.dnd.move_to_x	Sposta in «{x}»
+files.dnd.choose_for_x	Scegli cosa fare in «{x}»
 files.transfers.copy_complete_verified	Copia completata e verificata
 files.transfers.move_complete_verified	Spostamento completato e verificato
 files.settings.copy_move_verification	Copia / sposta con verifica
