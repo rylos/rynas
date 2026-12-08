@@ -176,6 +176,65 @@ fn a_connection_lost_in_mid_window_is_the_connections() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
+/// A stream whose writes stop leaving once `stuck` is set: the library's writing task then
+/// outlives its reading one, and goes on taking requests nobody will answer.
+struct StuckWrites<S> {
+    inner: S,
+    stuck: Arc<AtomicBool>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for StuckWrites<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StuckWrites<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if self.stuck.load(Ordering::Relaxed) { Poll::Pending } else { Pin::new(&mut self.inner).poll_write(cx, buf) }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[test]
+fn a_request_sent_as_the_connection_ends_does_not_wait() {
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let rt = runtime().unwrap();
+    let serving = rt.spawn(serve(server, Script::default(), Seen::default()));
+    let stuck = Arc::new(AtomicBool::new(false));
+    let stream = StuckWrites { inner: client, stuck: Arc::clone(&stuck) };
+    let (link, features) = rt.block_on(start_session(stream, Duration::from_secs(60))).unwrap();
+    let sftp = Sftp { rt, sftp: Arc::new(link), features, _session: None, host_key: String::new(), home: "/".into() };
+    let w = sftp.writer(&path(), None).unwrap();
+    stuck.store(true, Ordering::Relaxed);
+    // this one keeps the writing task busy; the server goes away while it waits
+    let link = Arc::clone(&sftp.sftp);
+    let first = sftp.rt.spawn(async move { link.watched(link.raw.stat("/a")).await.is_err() });
+    std::thread::sleep(Duration::from_millis(200));
+    serving.abort();
+    let soon = |what| sftp.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), what).await });
+    assert!(soon(first).expect("the waiting request ends").unwrap());
+
+    // sent after the reading task ended: nobody is left to answer it
+    let link = Arc::clone(&sftp.sftp);
+    let late = sftp.rt.spawn(async move { link.watched(link.raw.stat("/b")).await.map(|_| ()).map_err(map) });
+    let e = sftp.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), late).await }).expect("a late request ends").unwrap().unwrap_err();
+    assert!(super::super::retryable(&e), "{e}");
+
+    // and the final fsync, which the watchdog does not cover
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(w.finish()));
+    let e = rx.recv_timeout(Duration::from_secs(5)).expect("a late fsync ends").unwrap_err();
+    assert!(super::super::retryable(&e), "{e}");
+}
+
 #[test]
 fn a_source_that_changed_shows_in_the_ident() {
     let a = connected(Script { data: file(1000), mtime: 10, ..Default::default() }, Seen::default());

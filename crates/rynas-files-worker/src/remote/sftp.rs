@@ -28,7 +28,7 @@ use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::{Conn, Entry, Fs, Ident, Reader, Writer, errno};
 
@@ -121,11 +121,36 @@ struct Watch {
     waiting: AtomicUsize,
     /// bytes that left for the server, every packet counted
     written: AtomicU64,
+    /// the stream ended: no answer comes any more
+    ended: AtomicBool,
+    ending: Notify,
 }
 
 impl Watch {
     fn new(limit: Duration) -> Self {
-        Self { limit, born: Instant::now(), last_ms: AtomicU64::new(0), waiting: AtomicUsize::new(0), written: AtomicU64::new(0) }
+        Self {
+            limit,
+            born: Instant::now(),
+            last_ms: AtomicU64::new(0),
+            waiting: AtomicUsize::new(0),
+            written: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
+            ending: Notify::new(),
+        }
+    }
+
+    fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+        self.ending.notify_waiters();
+    }
+
+    /// Ends when the stream has ended.
+    async fn gone(&self) {
+        // made before the look at the flag: an end in between wakes it
+        let ending = self.ending.notified();
+        if !self.ended.load(Ordering::Acquire) {
+            ending.await;
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -165,19 +190,30 @@ impl Drop for Waiting<'_> {
 }
 
 /// The stream of a session with the [`Watch`] on it: every byte that arrives counts as
-/// progress, however large the reply it belongs to.
+/// progress, however large the reply it belongs to, and its end is the session's.
 struct Watched<S> {
     inner: S,
     watch: Arc<Watch>,
 }
 
+/// The library let go of the stream: both its tasks are over, whatever ended them.
+impl<S> Drop for Watched<S> {
+    fn drop(&mut self) {
+        self.watch.end();
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let before = buf.filled().len();
+        let (before, room) = (buf.filled().len(), buf.remaining());
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            this.watch.mark();
+        match &result {
+            Poll::Ready(Ok(())) if buf.filled().len() > before => this.watch.mark(),
+            // nothing read where there was room: the end of the stream
+            Poll::Ready(Ok(())) if room > 0 => this.watch.end(),
+            Poll::Ready(Err(_)) => this.watch.end(),
+            _ => {}
         }
         result
     }
@@ -215,8 +251,19 @@ impl Link {
         let _waiting = self.watch.enter();
         tokio::select! {
             biased;
-            result = request => result,
+            result = self.alive(request) => result,
             () = self.watch.stalled() => Err(SftpError::Timeout),
+        }
+    }
+
+    /// One request, ending at once when the stream does. The library fails those waiting then,
+    /// but still takes new ones for a moment (its writing task ends after the reading one),
+    /// and nobody answers them. A reply that is already there wins here too.
+    async fn alive<T>(&self, request: impl Future<Output = Result<T, SftpError>>) -> Result<T, SftpError> {
+        tokio::select! {
+            biased;
+            result = request => result,
+            () = self.watch.gone() => Err(SftpError::UnexpectedBehavior("connection lost".into())),
         }
     }
 }
@@ -1077,7 +1124,7 @@ impl Writer for SftpWriter {
             if fsync {
                 // not under the watchdog: nothing arrives while the server flushes, and a
                 // large file on a busy server can take minutes (the library's limit stands)
-                session.raw.fsync(handle.as_str()).await.map_err(|e| match e {
+                session.alive(session.raw.fsync(handle.as_str())).await.map_err(|e| match e {
                     SftpError::Timeout => super::stalled(FSYNC_LIMIT),
                     e => map(e),
                 })?;
