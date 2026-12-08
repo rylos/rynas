@@ -239,7 +239,11 @@ fn arrays_of(stats: &[StatArray], array_state: &dyn Fn(&str) -> Option<String>) 
 /// md arrays (the tiers of a flexible RAID as one entry), then the btrfs filesystems with a
 /// RAID profile of their own.
 pub fn arrays(host: &dyn Host) -> Vec<RaidArray> {
-    let stats = parse_mdstat(&host.read("/proc/mdstat").unwrap_or_default());
+    let mut stats = parse_mdstat(&host.read("/proc/mdstat").unwrap_or_default());
+    for a in stats.iter_mut().filter(|a| a.sync.is_some()) {
+        let action = host.read(&format!("/sys/block/{}/md/sync_action", a.name));
+        a.sync = crate::md::named_sync(a.sync.as_ref(), action.as_deref());
+    }
     let v = arrays_of(&stats, &|md| read_sysfs(host, md).array_state);
     let links = md_links(host);
     let mut v = group_flexible(&stats, v, &|md| lvm_holder(host, md), &|md| {
@@ -306,7 +310,7 @@ pub fn status_of(state: &str) -> ArrayStatus {
         // "broken": a RAID0 or linear array that lost a member (no `_` in its map, no
         // faulty flag: the kernel's array_state is the only sign)
         ArrayStatus::Failed
-    } else if ["resync", "recover", "check", "repair", "reshape"].iter().any(|w| has(w)) {
+    } else if ["resync", "recover", "check", "repair", "reshap"].iter().any(|w| has(w)) {
         ArrayStatus::Syncing
     } else if has("clean") || has("active") || matches!(state, "read-auto" | "write-pending" | "readonly" | "read-only") {
         // read-only (mdadm --readonly): every member there, writes refused
@@ -806,6 +810,32 @@ mod tests {
     fn mdstat_delayed() {
         let s = "md5 : active raid1 sdb2[1] sda2[0]\n      1048512 blocks [2/2] [UU]\n        resync=DELAYED\n";
         assert_eq!(arrays_from(s, &|_| None)[0].state, "resync-delayed");
+    }
+
+    /// The operation shown is the one that runs: a repair is "resync" in mdstat, `sync_action`
+    /// says which of the two it is.
+    #[test]
+    fn the_running_operation_has_its_name() {
+        for (word, sysfs, state, action) in [
+            ("resync", "resync", "resyncing", "resync"),
+            ("resync", "repair", "repairing", "repair"),
+            ("check", "check", "checking", "check"),
+            ("recovery", "recover", "recovering", "recovery"),
+            ("reshape", "reshape", "reshaping", "reshape"),
+        ] {
+            let mut h = FakeHost::default();
+            h.file(
+                "/proc/mdstat",
+                &format!("md2 : active raid6 sdd1[3] sdc1[2] sdb1[1] sda1[0]\n      7813772288 blocks super 1.2 level 6, 512k chunk, algorithm 2 [4/4] [UUUU]\n      [>....................]  {word} =  2.1% (82051200/3906886144) finish=388.5min speed=164082K/sec\n"),
+            );
+            h.file("/sys/block/md2/md/sync_action", &format!("{sysfs}\n"));
+            let v = arrays(&h);
+            assert_eq!((v[0].state.as_str(), v[0].sync_action(), v[0].sync_pct), (state, Some(action), Some(2.1)));
+        }
+        let waiting = "md5 : active raid1 sdb2[1] sda2[0]\n      1048512 blocks [2/2] [UU]\n        recovery=DELAYED\n";
+        assert_eq!(arrays_from(waiting, &|_| None)[0].sync_action(), Some("recovery"));
+        let quiet = "md5 : active raid1 sdb2[1] sda2[0]\n      1048512 blocks [2/2] [UU]\n";
+        assert_eq!(arrays_from(quiet, &|_| None)[0].sync_action(), None);
     }
 
     /// A check or a resync on a degraded array (a scheduled scrub, the monthly check) keeps it

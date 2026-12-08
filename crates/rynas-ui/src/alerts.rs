@@ -56,7 +56,16 @@ pub fn array_status(a: &RaidArray) -> (Tone, &'static str) {
     match a.status {
         ArrayStatus::Degraded => (Tone::Warn, "health.degraded"),
         ArrayStatus::Failed => (Tone::Err, "health.failed"),
-        ArrayStatus::Syncing => (Tone::Info, "health.syncing"),
+        ArrayStatus::Syncing => (
+            Tone::Info,
+            match a.sync_action() {
+                Some("recovery") => "sto.sync.recovery",
+                Some("check") => "sto.sync.check",
+                Some("repair") => "sto.sync.repair",
+                Some("reshape") => "sto.sync.reshape",
+                _ => "health.syncing",
+            },
+        ),
         ArrayStatus::Healthy => (Tone::Ok, "health.healthy"),
         ArrayStatus::Unknown => (Tone::Unknown, "health.unknown"),
     }
@@ -85,7 +94,7 @@ pub fn storage_health(st: &StorageOverview) -> (Tone, &'static str) {
     } else if arrays.contains(&Tone::Warn) || st.filesystems.iter().filter(|f| is_nas_volume(f)).any(|f| usage_tone(fs_pct(f.used, f.size)) == Tone::Err) {
         (Tone::Warn, "h.warn")
     } else if arrays.contains(&Tone::Info) {
-        (Tone::Info, "h.syncing")
+        (Tone::Info, "notif.array_sync")
     } else {
         (Tone::Ok, "h.ok")
     }
@@ -166,7 +175,7 @@ pub fn derive(
                     "sync",
                     "notif.array_sync",
                     "notif.array_sync_text",
-                    vec![("pct", a.sync_pct.map(|p| format!("{}%", crate::i18n::num(p as f64, 1))).unwrap_or_else(|| crate::ui::DASH.into()))],
+                    vec![("action", crate::i18n::t(array_status(a).1).to_string()), ("pct", a.sync_pct.map(|p| format!("{}%", crate::i18n::num(p as f64, 1))).unwrap_or_else(|| crate::ui::DASH.into()))],
                 ),
                 _ => continue,
             };
@@ -302,6 +311,17 @@ mod tests {
         let keys: Vec<&str> = a.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(keys, ["fan:Fan 1", "temp:bay2:crit", "fs:/srv:err", "array:md2:degraded", "array:md3:sync"]);
         assert_eq!(storage_health(&st), (Tone::Warn, "h.warn"));
+        // named by what runs
+        for (state, key) in [
+            ("resyncing", "health.syncing"),
+            ("checking", "sto.sync.check"),
+            ("repairing", "sto.sync.repair"),
+            ("recovering", "sto.sync.recovery"),
+            ("reshape-delayed", "sto.sync.reshape"),
+        ] {
+            let a = RaidArray { state: state.into(), status: ArrayStatus::Syncing, ..Default::default() };
+            assert_eq!(array_status(&a), (Tone::Info, key));
+        }
     }
 
     #[test]

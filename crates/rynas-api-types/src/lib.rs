@@ -239,6 +239,18 @@ pub enum ArrayStatus {
 }
 
 impl RaidArray {
+    /// The operation that runs or waits while [`ArrayStatus::Syncing`], as
+    /// [`storage::SyncProgress::action`] names it, from the server's state ("checking",
+    /// "recovery-delayed").
+    pub fn sync_action(&self) -> Option<&'static str> {
+        if self.status != ArrayStatus::Syncing {
+            return None;
+        }
+        [("resync", "resync"), ("recover", "recovery"), ("check", "check"), ("repair", "repair"), ("reshap", "reshape")]
+            .into_iter()
+            .find_map(|(word, action)| self.state.contains(word).then_some(action))
+    }
+
     /// A btrfs filesystem with its own RAID profile, not an md array (no md page for it).
     pub fn is_btrfs(&self) -> bool {
         self.level.starts_with("btrfs")

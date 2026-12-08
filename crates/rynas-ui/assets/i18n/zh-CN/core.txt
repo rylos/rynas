@@ -50,7 +50,7 @@ notif.array_degraded_text	{name}（{level}）的冗余保护已降低。请尽�
 notif.array_failed	RAID 阵列故障
 notif.array_failed_text	{name}（{level}）已停止运行或发生故障。
 notif.array_sync	RAID 阵列维护中
-notif.array_sync_text	{name}（{level}）的进度为 {pct}。
+notif.array_sync_text	{name}（{level}）：{action}，进度为 {pct}。
 notif.volume_full	存储卷空间即将用尽
 notif.volume_full_text	{mount} 已使用 {pct}，可用 {free}。
 nt.src.storage	存储监控
@@ -841,7 +841,6 @@ h.arrays.other	阵列
 h.volumes.other	存储卷
 h.asleep.other	待机 {n} 块
 h.ok	存储状态正常
-h.syncing	RAID 阵列维护中
 h.warn	存储需要关注
 h.err	存储故障
 h.fullest	使用率最高的存储卷

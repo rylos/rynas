@@ -49,8 +49,8 @@ notif.array_degraded	Array RAID degradato
 notif.array_degraded_text	{name} ({level}) è senza ridondanza. Sostituisci il disco guasto il prima possibile.
 notif.array_failed	Array RAID guasto
 notif.array_failed_text	{name} ({level}) è inattivo o guasto.
-notif.array_sync	Sincronizzazione RAID in corso
-notif.array_sync_text	{name} ({level}): {pct} completato.
+notif.array_sync	Operazione RAID in corso
+notif.array_sync_text	{name} ({level}): {action}, {pct} completato.
 notif.volume_full	Volume quasi pieno
 notif.volume_full_text	{mount} è pieno al {pct}, {free} liberi.
 nt.src.storage	Monitoraggio storage
@@ -777,7 +777,6 @@ h.volumes.other	Volumi
 h.asleep.one	{n} in standby
 h.asleep.other	{n} in standby
 h.ok	Tutto lo storage è integro
-h.syncing	Un array RAID è in sincronizzazione
 h.warn	Richiede attenzione
 h.err	Guasto dello storage
 h.fullest	Volume più pieno

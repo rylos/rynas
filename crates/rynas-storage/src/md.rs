@@ -380,6 +380,16 @@ fn raid10_failed(sys: &SysMd, detail: Option<&Detail>) -> bool {
         || mdadm.is_some_and(|s| s.split(',').any(|w| matches!(w.trim(), "FAILED" | "broken")))
 }
 
+/// The operation of an array with its real name: `/proc/mdstat` calls a repair "resync" too,
+/// only sysfs `sync_action` tells them apart.
+pub fn named_sync(sync: Option<&SyncProgress>, sync_action: Option<&str>) -> Option<SyncProgress> {
+    let mut s = sync?.clone();
+    if s.action == "resync" && sync_action.map(str::trim) == Some("repair") {
+        s.action = "repair".into();
+    }
+    Some(s)
+}
+
 /// Combine everything known about one array. `detail` and `export` are the last answers of
 /// mdadm (possibly old: then `stale`).
 pub fn build(
@@ -509,7 +519,7 @@ pub fn build(
         state,
         health,
         degraded,
-        sync: st.sync.clone(),
+        sync: named_sync(st.sync.as_ref(), sys.sync_action.as_deref()),
         bitmap,
         events: detail.and_then(|d| d.events),
         mismatch_cnt: sys.mismatch_cnt,

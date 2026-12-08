@@ -49,8 +49,8 @@ notif.array_degraded	RAID-массив деградирован
 notif.array_degraded_text	{name} ({level}) работает без избыточности. Как можно скорее замените неисправный диск.
 notif.array_failed	Отказ RAID-массива
 notif.array_failed_text	{name} ({level}): массив неактивен или отказал.
-notif.array_sync	Выполняется ресинхронизация RAID
-notif.array_sync_text	{name} ({level}): выполнено {pct}.
+notif.array_sync	Выполняется операция RAID
+notif.array_sync_text	{name} ({level}): {action}, выполнено {pct}.
 notif.volume_full	Том почти заполнен
 notif.volume_full_text	{mount}: занято {pct}, свободно {free}.
 nt.src.storage	Монитор хранилища
@@ -809,7 +809,6 @@ h.asleep.few	{n} спят
 h.asleep.many	{n} спят
 h.asleep.other	{n} спят
 h.ok	Хранилище исправно
-h.syncing	Идёт ресинхронизация RAID-массива
 h.warn	Требуется внимание
 h.err	Отказ хранилища
 h.fullest	Самый заполненный том
