@@ -5,7 +5,7 @@ import { esc, isDirLike } from "./format.js";
 import { svg, FOLDER_GLYPH, shareGlyph, connGlyph } from "./icons.js";
 import { t, keyText } from "./i18n.js";
 import { api } from "./api.js";
-import { host, mount, realTarget, place, bounds } from "./host.js";
+import { host, mount, activeElement, realTarget, place, bounds } from "./host.js";
 import { userKey } from "./prefs.js";
 
 // lookups start at the app inside the shadow root (document.querySelector cannot see it)
@@ -398,12 +398,16 @@ export async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
+    // plain http: a field selected and copied. With a modal dialog open only what is inside it
+    // takes the focus: the field goes there, or nothing is copied
+    const back = activeElement();
     const ta = h(`<textarea style="position:fixed;opacity:0"></textarea>`);
     ta.value = text;
-    mount(ta);
+    ($$("dialog[open]").pop() || host.box).append(ta);
     ta.select();
     document.execCommand("copy");
     ta.remove();
+    back?.focus({ preventScroll: true });
   }
   toast(t("files.ui.copied_clipboard"), { kind: "ok", timeout: 1800 });
 }
