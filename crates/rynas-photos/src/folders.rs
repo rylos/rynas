@@ -53,7 +53,7 @@ pub fn folder(c: &Connection, user: &str, library: Option<u64>, path: &str) -> R
     let range = if prefix.is_empty() { "" } else { "AND a.rel_path >= ?3 AND a.rel_path < ?4" };
     let sql = format!(
         "SELECT a.id, a.rel_path, COALESCE(a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, a.mtime), {SHAPE},
-                CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0)
+                CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0), a.turn
          FROM asset a
          LEFT JOIN mark k ON k.user = ?2 AND k.asset_id = COALESCE(a.stack_id, a.id)
          WHERE a.library_id = ?1 {range}"
@@ -87,7 +87,8 @@ pub fn folder(c: &Connection, user: &str, library: Option<u64>, path: &str) -> R
             continue;
         }
         let hash: Option<Vec<u8>> = r.get(11).ok().flatten();
-        let tv = version(hash.as_deref(), r.get(10).ok().flatten());
+        let turn: i64 = r.get(14).unwrap_or(0);
+        let tv = version(hash.as_deref(), r.get(10).ok().flatten(), turn);
         let rest = &rel[prefix.len().min(rel.len())..];
         if let Some((sub, _)) = rest.split_once('/') {
             let e = subs.entry(sub.to_string()).or_default();
@@ -105,6 +106,7 @@ pub fn folder(c: &Connection, user: &str, library: Option<u64>, path: &str) -> R
         let kind: String = r.get(6).unwrap_or_default();
         let sk: Option<String> = r.get(7).ok().flatten();
         let th: Option<Vec<u8>> = r.get(9).ok().flatten();
+        let th = if turn != 0 { th.map(|b| crate::thumb::turn_thumbhash(&b, turn).unwrap_or(b)) } else { th };
         own.push(Row {
             id,
             t,
@@ -145,22 +147,24 @@ fn top(c: &Connection, user: &str) -> Result<FolderList, String> {
         .map_err(|e| e.to_string())?;
     let mut newest = c
         .prepare_cached(
-            "SELECT id, hash_b3, thumb_rev FROM asset WHERE library_id = ?1 AND (stack_id IS NULL OR stack_id = id) AND thumb_rev = ?2
+            "SELECT id, hash_b3, thumb_rev, turn FROM asset WHERE library_id = ?1 AND (stack_id IS NULL OR stack_id = id) AND thumb_rev = ?2
              ORDER BY COALESCE(taken_at_utc, mtime) DESC, id DESC LIMIT 1",
         )
         .map_err(|e| e.to_string())?;
     let mut folders = Vec::new();
     for (id, kind, name) in libs {
         let items: i64 = count.query_row(params![id], |r| r.get(0)).map_err(|e| e.to_string())?;
-        let cover: Option<(i64, Option<Vec<u8>>, Option<i64>)> =
-            newest.query_row(params![id, crate::thumb::RECIPE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(|e| e.to_string())?;
+        // id, hash, recipe, turn
+        type Cover = (i64, Option<Vec<u8>>, Option<i64>, i64);
+        let cover: Option<Cover> =
+            newest.query_row(params![id, crate::thumb::RECIPE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().map_err(|e| e.to_string())?;
         folders.push(FolderEntry {
             name,
             library: Some(id as u64),
             kind: Some(kind_of(&kind)),
             items: items.clamp(0, i64::from(u32::MAX)) as u32,
             cover: cover.as_ref().map(|c| c.0),
-            cover_v: cover.map(|c| version(c.1.as_deref(), c.2)).unwrap_or_default(),
+            cover_v: cover.map(|c| version(c.1.as_deref(), c.2, c.3)).unwrap_or_default(),
         });
     }
     Ok(FolderList { folders, ..Default::default() })

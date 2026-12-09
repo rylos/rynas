@@ -743,6 +743,10 @@ pub struct AssetEdit {
     pub shift_minutes: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<PlaceEdit>,
+    /// Turns the photos by this many quarter turns, clockwise (-1 counterclockwise): shown so
+    /// everywhere (thumbnails, preview, faces), the files never touched. Videos stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<i8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
 }
@@ -774,6 +778,7 @@ pub struct Month {
     /// Items in its stack (1 when alone).
     pub sk: Vec<u32>,
     /// Version of the thumbnail and preview, for their URLs (`?v=`); "" until they are made.
+    /// Hex digits and the recipe, then `t` and the quarter turns of a photo turned in Photos.
     pub tv: Vec<String>,
 }
 
@@ -839,6 +844,10 @@ pub struct AssetInfo {
     /// The place its coordinates are at (offline, GeoNames).
     #[serde(default)]
     pub place: Option<PlaceName>,
+    /// Quarter turns clockwise it is shown with ([`AssetEdit::turn`]): the thumbnail, the
+    /// preview, the size and the faces come turned; the original and its clip do not.
+    #[serde(default)]
+    pub turn: u8,
 }
 
 /// A place found for coordinates: the town, its region, the country (ISO 3166-1 alpha-2; the

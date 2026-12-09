@@ -170,7 +170,8 @@ fn keep(c: &Connection, id: i64) -> Result<Value, String> {
         )
         .optional()
         .map_err(e)?;
-    Ok(json!({ "marks": marks, "albums": albums, "edit": edit }))
+    let turn: i64 = c.query_row("SELECT turn FROM asset WHERE id = ?1", params![id], |r| r.get(0)).optional().map_err(e)?.unwrap_or(0);
+    Ok(json!({ "marks": marks, "albums": albums, "edit": edit, "turn": turn }))
 }
 
 /// `GET trash`: the deleted photos of the libraries the user reads.
@@ -297,6 +298,10 @@ pub fn reattach(c: &Connection) -> Result<usize, String> {
         for a in k["albums"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
             tx.execute("INSERT OR IGNORE INTO album_asset (album_id, asset_id, added) SELECT id, ?2, ?3 FROM album WHERE id = ?1", params![a, asset, now()])
                 .map_err(e)?;
+        }
+        if let Some(t) = k["turn"].as_i64().filter(|t| *t != 0) {
+            // the members of its stack come back on their own: the top only, as it was
+            tx.execute("UPDATE asset SET turn = ?2 WHERE id = ?1 AND kind != 'video'", params![asset, i64::from(crate::thumb::quarter(t))]).map_err(e)?;
         }
         if let Some(ed) = k.get("edit").filter(|v| v.is_object()) {
             tx.execute(

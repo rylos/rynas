@@ -3,7 +3,9 @@
 //! stack is one photo: its rating and description sit on its top, its date and place on every
 //! member (so it stays together). The files are never touched here; the edited date and place
 //! survive a new reading of the metadata (a trigger of schema 13 puts them back), and Reset
-//! drops the edits and reads the files again.
+//! drops the edits and reads the files again. A turn (quarter turns clockwise) is kept on the
+//! asset itself (`asset.turn`, every picture of a stack): the renditions, sizes and faces are
+//! served turned; Reset puts it back upright.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use rynas_api_types::photos::{AssetEdit, AssetInfo, DESCRIPTION_MAX, EditResult, MAX_IDS};
@@ -96,6 +98,10 @@ pub fn edit(c: &Connection, user: &str, req: &AssetEdit) -> Result<Result<EditRe
         let mut touch = tx.prepare_cached("UPDATE asset_edit SET by_user = ?2, updated = ?3 WHERE asset_id = ?1").map_err(e)?;
         let mut members = tx.prepare_cached("SELECT id, taken_at_utc FROM asset WHERE id = ?1 OR stack_id = ?1").map_err(e)?;
         let mut drop_edits = tx.prepare_cached("DELETE FROM asset_edit WHERE asset_id = ?1").map_err(e)?;
+        let mut unturn = tx.prepare_cached("UPDATE asset SET turn = 0 WHERE id = ?1 AND turn != 0").map_err(e)?;
+        let mut turn = tx
+            .prepare_cached("UPDATE asset SET turn = (turn + ?2) % 4 WHERE (id = ?1 OR stack_id = ?1) AND kind != 'video'")
+            .map_err(e)?;
         let mut reread = tx
             .prepare_cached(
                 "INSERT INTO job (kind, asset_id) VALUES ('meta', ?1)
@@ -108,8 +114,13 @@ pub fn edit(c: &Connection, user: &str, req: &AssetEdit) -> Result<Result<EditRe
                 for (m, _) in &ms {
                     drop_edits.execute(params![m]).map_err(e)?;
                     reread.execute(params![m]).map_err(e)?;
+                    unturn.execute(params![m]).map_err(e)?;
                 }
                 continue;
+            }
+            // every picture of the stack, as they show the same scene; videos are not turned
+            if let Some(q) = req.turn.map(|d| crate::thumb::quarter(i64::from(d))).filter(|q| *q != 0) {
+                turn.execute(params![t, q]).map_err(e)?;
             }
             if req.rating.is_some() || req.description.is_some() {
                 ensure.execute(params![t, user, at]).map_err(e)?;
@@ -243,7 +254,8 @@ pub fn fill(c: &Connection, user: &str, id: i64, stack: Option<i64>, info: &mut 
     info.description = description.filter(|d| !d.is_empty());
     info.edited = c
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM asset_edit WHERE asset_id = ?1 OR asset_id IN (SELECT id FROM asset WHERE stack_id = ?1))",
+            "SELECT EXISTS (SELECT 1 FROM asset_edit WHERE asset_id = ?1 OR asset_id IN (SELECT id FROM asset WHERE stack_id = ?1))
+                 OR EXISTS (SELECT 1 FROM asset WHERE (id = ?1 OR stack_id = ?1) AND turn != 0)",
             params![top],
             |r| r.get(0),
         )
@@ -347,6 +359,33 @@ mod tests {
         // removing the place
         edit(&c, "ann", &AssetEdit { place: Some(PlaceEdit::default()), ..req(&[10]) }).unwrap().unwrap();
         assert_eq!(row(10).3, None);
+    }
+
+    #[test]
+    fn turns_add_up_on_the_whole_stack_and_reset_undoes_them() {
+        let c = index();
+        c.execute("UPDATE asset SET width = 4000, height = 3000, orientation = 1 WHERE id IN (11, 12)", []).unwrap();
+        let turn = |id: i64| c.query_row("SELECT turn FROM asset WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+        let r = edit(&c, "ann", &AssetEdit { turn: Some(1), ..req(&[12]) }).unwrap().unwrap();
+        assert_eq!(r.edited, 1);
+        assert_eq!((turn(11), turn(12)), (1, 1));
+        let i = info(&c, "ann", 11);
+        // shown a quarter turned: portrait
+        assert_eq!((i.turn, i.width, i.height, i.edited), (1, Some(3000), Some(4000), true));
+        // counterclockwise twice from there: three quarters
+        edit(&c, "ann", &AssetEdit { turn: Some(-1), ..req(&[11]) }).unwrap().unwrap();
+        edit(&c, "ann", &AssetEdit { turn: Some(-1), ..req(&[11]) }).unwrap().unwrap();
+        assert_eq!(turn(11), 3);
+        // the timeline's shape and version follow
+        let m = crate::timeline::month(&c, "ann", rynas_api_types::photos::Space::All, crate::timeline::Scope::Rows("1".into()), "2024-06").unwrap().unwrap();
+        let k = m.id.iter().position(|&x| x == 11).unwrap();
+        assert_eq!(m.r[k], 750);
+        // a reader may not turn
+        assert_eq!(edit(&c, "bob", &AssetEdit { turn: Some(1), ..req(&[10]) }).unwrap().unwrap().edited, 0);
+        assert_eq!(turn(10), 0);
+        edit(&c, "ann", &AssetEdit { reset: true, ..req(&[11]) }).unwrap().unwrap();
+        assert_eq!((turn(11), turn(12)), (0, 0));
+        assert!(!info(&c, "ann", 11).edited);
     }
 
     #[test]

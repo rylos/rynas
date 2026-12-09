@@ -34,6 +34,7 @@ a milestone shows it needs changing. Research behind each row: `../research/phot
 | ID | Topic | Options | Recommendation | Status |
 |---|---|---|---|---|
 | D-PH-META | Metadata edits | DB only · XMP sidecar · DB + optional async XMP | DB + optional XMP write-back per library (`IMG.jpg.xmp`, merged), with a visible error on read-only folders | **taken** 2026-11-30 (review with the maintainer) |
+| D-PH-TURN | Turning a photo | Rewrite the file (lossless JPEG) · EXIF/XMP orientation · index only | Index only (`asset.turn`, quarter turns over the file's orientation, every picture of a stack, videos never): renditions turned once from the cached upright ones and kept beside them, sizes, thumbhash and face boxes turned on output, the original (zoom) and a live photo's clip turned in the browser; Reset undoes it; downloads stay the original file | **taken** 2026-12-09 |
 | D-PH-TRASH | Delete | own trash in the DB · rynas recycle bin | rynas recycle bin of the share/home (`#recycle`), shown in Photos as "Trash" with restore; 30 days default | **taken** 2026-11-30 (review with the maintainer) |
 | D-PH-STACK | Stacks | none · RAW+JPEG + live only · + bursts/sequences | RAW+JPEG, live/motion photos and bursts (same base name / content ID / sequence) automatic; manual stack/unstack | **taken** 2026-11-30 (review with the maintainer) |
 | D-PH-DUP | Duplicates | exact (hash) · + similar (perceptual / embedding) | exact by BLAKE3 in M1; similar later with the search embedding | **taken** 2026-11-30 (review with the maintainer) |

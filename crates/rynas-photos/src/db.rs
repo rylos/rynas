@@ -368,6 +368,9 @@ const MIGRATIONS: &[&str] = &[
         restoring INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX trash_library ON trash (library_id, deleted);",
+    // 19: a photo turned in Photos (crate::edits, AssetEdit::turn): quarter turns clockwise
+    // over what its file says; the renditions are served turned (crate::thumb::turned)
+    "ALTER TABLE asset ADD COLUMN turn INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build writes.

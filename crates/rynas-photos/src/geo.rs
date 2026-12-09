@@ -288,7 +288,7 @@ pub fn list(c: &Connection, user: &str) -> Result<rynas_api_types::photos::Place
     // SQLite gives the other columns of the row MAX() picked
     let mut st = c
         .prepare_cached(&format!(
-            "SELECT a.place_city, a.place_admin, a.place_cc, a.place_country, COUNT(*), MAX(a.taken_at_utc), a.id, a.hash_b3, a.thumb_rev, a.place_local
+            "SELECT a.place_city, a.place_admin, a.place_cc, a.place_country, COUNT(*), MAX(a.taken_at_utc), a.id, a.hash_b3, a.thumb_rev, a.place_local, a.turn
              FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?1
              LEFT JOIN mark k ON k.user = ?1 AND k.asset_id = COALESCE(a.stack_id, a.id)
@@ -311,7 +311,7 @@ pub fn list(c: &Connection, user: &str) -> Result<rynas_api_types::photos::Place
                 },
                 items: r.get::<_, i64>(4)?.clamp(0, i64::from(u32::MAX)) as u32,
                 cover: Some(r.get(6)?),
-                cover_v: crate::timeline::version(hash.as_deref(), r.get(8)?),
+                cover_v: crate::timeline::version(hash.as_deref(), r.get(8)?, r.get(10)?),
             })
         })
         .and_then(|it| it.collect::<Result<Vec<_>, _>>())

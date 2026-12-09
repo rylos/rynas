@@ -11,6 +11,9 @@
 //!   fetched on the first zoom when the browser can draw it (JPEG, PNG, WebP, GIF, AVIF) and
 //!   shown once loaded, else the preview stays;
 //! - swipe or arrows for the neighbours, `Esc` or the close button to go back to the grid;
+//! - who may change the photo turns it (↻ `r`, ↺ `Shift+R`): saved on the NAS for everyone,
+//!   the file untouched; the renditions come turned, the original (zoom) and a live photo's
+//!   clip are turned here;
 //! - the info panel (`i`): date with its zone, file, size, camera and exposure, place, stack.
 
 use leptos::prelude::*;
@@ -43,6 +46,60 @@ fn preload(e: &Entry) {
     }
     if let Ok(img) = web_sys::HtmlImageElement::new() {
         img.set_src(&api::preview(e.id, &e.v));
+    }
+}
+
+/// Forgets the original shown, freeing a turned copy's memory.
+fn drop_hi_res(hi_res: RwSignal<Option<(i64, String)>>) {
+    if let Some(Some((_, url))) = hi_res.try_get_untracked()
+        && url.starts_with("blob:")
+    {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    }
+    hi_res.try_set(None);
+}
+
+/// Largest canvas drawn for a turned original: what every browser draws (Safari's limit).
+const MAX_CANVAS_PIXELS: f64 = 16_000_000.0;
+
+/// A copy of the loaded original `img` turned by `turn` quarter turns clockwise, as a JPEG
+/// in memory: `done` gets its address (`blob:`), not called when it cannot be made.
+fn turned_copy(img: &web_sys::HtmlImageElement, turn: u8, done: impl FnOnce(String) + 'static) {
+    let (w, h) = (f64::from(img.natural_width()), f64::from(img.natural_height()));
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let k = (MAX_CANVAS_PIXELS / (w * h)).sqrt().min(1.0);
+    let (w, h) = ((w * k).floor().max(1.0), (h * k).floor().max(1.0));
+    let (cw, ch) = if turn % 2 == 1 { (h, w) } else { (w, h) };
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Some(canvas) = doc.create_element("canvas").ok().and_then(|c| c.dyn_into::<web_sys::HtmlCanvasElement>().ok()) else { return };
+    canvas.set_width(cw as u32);
+    canvas.set_height(ch as u32);
+    let Some(ctx) = canvas.get_context("2d").ok().flatten().and_then(|c| c.dyn_into::<web_sys::CanvasRenderingContext2d>().ok()) else { return };
+    let _ = ctx.translate(cw / 2.0, ch / 2.0);
+    let _ = ctx.rotate(f64::from(turn % 4) * std::f64::consts::FRAC_PI_2);
+    if ctx.draw_image_with_html_image_element_and_dw_and_dh(img, -w / 2.0, -h / 2.0, w, h).is_err() {
+        return;
+    }
+    let cb = wasm_bindgen::closure::Closure::once_into_js(move |blob: Option<web_sys::Blob>| {
+        if let Some(url) = blob.and_then(|b| web_sys::Url::create_object_url_with_blob(&b).ok()) {
+            done(url);
+        }
+    });
+    let _ = canvas.to_blob_with_type_and_encoder_options(cb.unchecked_ref(), "image/jpeg", &wasm_bindgen::JsValue::from_f64(0.95));
+}
+
+/// The style of a live photo's clip over a photo turned by `turn` quarter turns: turned the
+/// same way (a quarter: its box swapped, the stage's height wide and its width high).
+fn motion_style(turn: u8) -> String {
+    match turn % 4 {
+        1 | 3 => format!(
+            "inset:auto;top:50%;left:50%;width:100cqh;height:100cqw;transform:translate(-50%,-50%) rotate({}deg)",
+            if turn % 4 == 1 { 90 } else { 270 }
+        ),
+        2 => "transform:rotate(180deg)".to_string(),
+        _ => String::new(),
     }
 }
 
@@ -178,6 +235,10 @@ pub fn Viewer(
     on_close: Callback<()>,
     /// The photo became a favorite (`true`) or stopped being one.
     on_favorite: Callback<(i64, bool)>,
+    /// The photo's renditions changed (turned, or the turn undone): its new version and its
+    /// width / height × 1000 as shown, for the grid.
+    #[prop(optional)]
+    on_version: Option<Callback<(i64, String, Option<u32>)>>,
 ) -> impl IntoView {
     let info_open = RwSignal::new(false);
     let zoom = RwSignal::new(Zoom::FIT);
@@ -188,7 +249,8 @@ pub fn Viewer(
     let pointers: StoredValue<Vec<(i32, f64, f64)>> = StoredValue::new(Vec::new());
     let gesture: StoredValue<Option<Gesture>> = StoredValue::new(None);
     // the photo whose original is loaded (shown from then on), and the one being fetched
-    let hi_res: RwSignal<Option<i64>> = RwSignal::new(None);
+    // (its id, its address: the original, or a copy turned as the photo shows)
+    let hi_res: RwSignal<Option<(i64, String)>> = RwSignal::new(None);
     let fetching: StoredValue<Option<i64>> = StoredValue::new(None);
     let stage_ref = NodeRef::<leptos::html::Div>::new();
     let img_ref = NodeRef::<leptos::html::Img>::new();
@@ -224,7 +286,7 @@ pub fn Viewer(
     Effect::new(move || {
         current.track();
         zoom.set(Zoom::FIT);
-        hi_res.set(None);
+        drop_hi_res(hi_res);
         preview_ready.set(false);
         if let Some((p, n)) = neighbours.get() {
             n.iter().chain(p.iter()).for_each(preload);
@@ -274,17 +336,36 @@ pub fn Viewer(
     // the original, when the browser draws it: fetched on the first zoom, shown once loaded
     let load_original = move || {
         let Some(id) = current.get_untracked() else { return };
-        if hi_res.get_untracked() == Some(id)
+        if hi_res.with_untracked(|h| h.as_ref().is_some_and(|h| h.0 == id))
             || fetching.get_value() == Some(id)
             || !details.get_untracked().is_some_and(|d| d.id == id && drawable(d.mime.as_deref()))
         {
             return;
         }
+        let turn = details.get_untracked().map_or(0, |d| d.turn % 4);
         fetching.set_value(Some(id));
         if let Ok(img) = web_sys::HtmlImageElement::new() {
+            let loaded = img.clone();
+            // still this photo, turned as it was asked (not turned again meanwhile)
+            let still = move || current.try_get_untracked().flatten() == Some(id) && details.try_get_untracked().flatten().is_some_and(|d| d.id == id && d.turn % 4 == turn);
             let done = wasm_bindgen::closure::Closure::once_into_js(move || {
-                if current.try_get_untracked().flatten() == Some(id) {
-                    hi_res.try_set(Some(id));
+                if !still() {
+                    fetching.try_set_value(None);
+                    return;
+                }
+                if turn == 0 {
+                    hi_res.try_set(Some((id, api::original(id, false))));
+                } else {
+                    // the browser turns the original as its file says; the turn made in
+                    // Photos is drawn here (the NAS turns only the renditions)
+                    turned_copy(&loaded, turn, move |url| {
+                        if still() {
+                            drop_hi_res(hi_res);
+                            hi_res.try_set(Some((id, url)));
+                        } else {
+                            let _ = web_sys::Url::revoke_object_url(&url);
+                        }
+                    });
                 }
             });
             img.set_onload(Some(done.unchecked_ref()));
@@ -375,6 +456,45 @@ pub fn Viewer(
             }
         });
     };
+    // turning (who may change the photo; not a video): saved on the NAS for everyone, the
+    // file never touched; the details come again with the new version
+    let can_turn = move || can_mark && details.get().is_some_and(|d| d.editable && !d.video && Some(d.id) == current.get());
+    let turning = StoredValue::new(false);
+    let turn_photo = move |quarters: i8| {
+        if !can_turn() || turning.get_value() {
+            return;
+        }
+        let Some(id) = current.get_untracked() else { return };
+        turning.set_value(true);
+        leptos::task::spawn_local(async move {
+            let req = AssetEdit { ids: vec![id], turn: Some(quarters), ..Default::default() };
+            let r = api::post::<_, EditResult>("/assets/edit", &req).await;
+            turning.try_set_value(false);
+            if matches!(r, Ok(ref r) if r.edited > 0) && current.try_get_untracked().flatten() == Some(id) {
+                zoom.try_set(Zoom::FIT);
+                // the original is turned again on the next zoom
+                drop_hi_res(hi_res);
+                fetching.try_set_value(None);
+                info.refetch();
+            }
+        });
+    };
+    // details whose version differs from the grid's (turned here, or the turn undone in the
+    // panel): the grid takes it
+    Effect::new(move || {
+        let Some(d) = details.get() else { return };
+        let Some(e) = entry.get_untracked() else { return };
+        if d.id != e.id || d.v.is_empty() || d.v == e.v {
+            return;
+        }
+        let r = match (d.preview_w, d.preview_h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some(((u64::from(w) * 1000 / u64::from(h)) as u32).clamp(50, 20_000)),
+            _ => None,
+        };
+        if let Some(cb) = on_version {
+            cb.run((d.id, d.v.clone(), r));
+        }
+    });
     // the bar and the arrows go after a moment without the pointer or a key moving, and come
     // back with them (the bar stays while the pointer is over it: CSS)
     let idle = RwSignal::new(false);
@@ -415,6 +535,8 @@ pub fn Viewer(
             "0" => zoom.set(Zoom::FIT),
             "d" => download(),
             "f" => toggle_favorite(),
+            "r" => turn_photo(1),
+            "R" => turn_photo(-1),
             "l" => {
                 if motion() {
                     playing.update(|p| *p = !*p);
@@ -430,9 +552,15 @@ pub fn Viewer(
     let src = move || {
         let e = entry.get()?;
         let d = details.get();
-        let v = if e.v.is_empty() { d.as_ref().map(|d| d.v.clone()).unwrap_or_default() } else { e.v.clone() };
-        if hi_res.get() == Some(e.id) {
-            return Some(api::original(e.id, false));
+        // the details' version once they are this photo's (turned here: newer than the grid's)
+        let v = match d.as_ref().filter(|d| d.id == e.id && !d.v.is_empty()) {
+            Some(d) => d.v.clone(),
+            None => e.v.clone(),
+        };
+        if let Some((i, url)) = hi_res.get()
+            && i == e.id
+        {
+            return Some(url);
         }
         (!v.is_empty()).then(|| api::preview(e.id, &v))
     };
@@ -575,6 +703,7 @@ pub fn Viewer(
                             <Show when=move || playing.get() && !zoom.get().zoomed()>
                                 <video
                                     class="ph-motion"
+                                    style=move || motion_style(details.get().map_or(0, |d| d.turn))
                                     src=move || current.get().map(api::motion).unwrap_or_default()
                                     autoplay
                                     muted
@@ -611,6 +740,22 @@ pub fn Viewer(
                             title=move || format!("{} (L)", t("live"))
                             aria-label=move || t("live")
                         >"LIVE"</button>
+                    </Show>
+                    <Show when=can_turn>
+                        <button
+                            type="button"
+                            class="ph-icon-btn ph-turn-left"
+                            on:click=move |_| turn_photo(-1)
+                            title=move || format!("{} (Shift+R)", t("turn_left"))
+                            aria-label=move || t("turn_left")
+                        >"↺"</button>
+                        <button
+                            type="button"
+                            class="ph-icon-btn ph-turn-right"
+                            on:click=move |_| turn_photo(1)
+                            title=move || format!("{} (R)", t("turn_right"))
+                            aria-label=move || t("turn_right")
+                        >"↻"</button>
                     </Show>
                     <Show when=move || !video()>
                         <button

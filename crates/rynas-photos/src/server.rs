@@ -167,15 +167,17 @@ async fn rendition_as(ctx: Ctx, headers: axum::http::HeaderMap, id: i64, which: 
     let found = with_db(&ctx, move |c| {
         use rusqlite::OptionalExtension;
         c.prepare_cached(
-            "SELECT a.hash_b3, a.thumb_rev FROM asset a
+            "SELECT a.hash_b3, a.thumb_rev, a.turn FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
              WHERE a.id = ?1",
         )
-        .and_then(|mut st| st.query_row(rusqlite::params![id, reader], |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<i64>>(1)?))).optional())
+        .and_then(|mut st| {
+            st.query_row(rusqlite::params![id, reader], |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?))).optional()
+        })
         .map_err(|e| e.to_string())
     })
     .await?;
-    let Some((hash, rev)) = found else {
+    let Some((hash, rev, turn)) = found else {
         return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()));
     };
     let not_yet = || Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "not generated yet".into());
@@ -183,12 +185,27 @@ async fn rendition_as(ctx: Ctx, headers: axum::http::HeaderMap, id: i64, which: 
         Some(Ok(h)) if rev == Some(crate::thumb::RECIPE) => h,
         _ => return Err(not_yet()),
     };
-    let etag = crate::thumb::etag(&hash, which);
+    let turn = crate::thumb::quarter(turn);
+    let etag = crate::thumb::etag(&hash, which, turn);
     let cache_control = "private, max-age=31536000, immutable";
     if etag_matches(headers.get(header::IF_NONE_MATCH), &etag) {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, cache_control.to_string())]).into_response());
     }
-    let path = crate::thumb::cache_path(&ctx.cache, which, &hash);
+    let path = if turn == 0 {
+        crate::thumb::cache_path(&ctx.cache, which, &hash)
+    } else {
+        // turned on the first request, outside the index lock
+        let cache = ctx.cache.clone();
+        tokio::task::spawn_blocking(move || crate::thumb::turned(&cache, which, &hash, turn))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+            .map_err(|e| {
+                tracing::warn!("asset {id}: turning its rendition: {e}");
+                Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, "the rendition could not be turned".into())
+            })?
+            .ok_or_else(not_yet)?
+    };
     let file = tokio::fs::File::open(&path).await.map_err(|_| not_yet())?;
     let len = file.metadata().await.map_err(|_| not_yet())?.len();
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
@@ -1562,7 +1579,7 @@ mod tests {
         let base = "/v1/plugins/photos/asset";
         let (s, h, n) = fetch(&sock, &format!("{base}/1/thumb"), "alice", None).await;
         assert_eq!((s, n), (StatusCode::OK, 1234));
-        let tag = etag(&hash, Which::Thumb);
+        let tag = etag(&hash, Which::Thumb, 0);
         assert_eq!(h.get("etag").and_then(|v| v.to_str().ok()), Some(tag.as_str()));
         assert_eq!(h.get("content-type").and_then(|v| v.to_str().ok()), Some("image/jpeg"));
         assert_eq!(h.get("cache-control").and_then(|v| v.to_str().ok()), Some("private, max-age=31536000, immutable"));

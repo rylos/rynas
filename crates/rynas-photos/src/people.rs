@@ -389,16 +389,16 @@ pub fn merge(c: &Connection, user: &str, into: i64, from: &[i64]) -> Result<bool
 
 /// `GET asset/{id}/faces`: `None` when the user does not read the photo.
 pub fn asset_faces(c: &Connection, user: &str, asset: i64) -> Result<Option<AssetFaces>, String> {
-    let hash: Option<Vec<u8>> = c
+    let hash: Option<(Vec<u8>, i64)> = c
         .query_row(
-            "SELECT a.hash_b3 FROM asset a JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 WHERE a.id = ?1",
+            "SELECT a.hash_b3, a.turn FROM asset a JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 WHERE a.id = ?1",
             params![asset, user],
-            |r| r.get(0),
+            |r| Ok(r.get::<_, Option<Vec<u8>>>(0)?.map(|h| (h, r.get::<_, i64>(1).unwrap_or(0)))),
         )
         .optional()
         .map_err(|e| e.to_string())?
         .flatten();
-    let Some(hash) = hash else {
+    let Some((hash, turn)) = hash else {
         // a photo without its hash yet has no faces; one the user does not read is not there
         let reads: bool = c
             .query_row(
@@ -418,12 +418,24 @@ pub fn asset_faces(c: &Connection, user: &str, asset: i64) -> Result<Option<Asse
         .map_err(|e| e.to_string())?;
     let faces = st
         .query_map(params![hash, user], |r| {
-            Ok(FaceEntry { id: r.get(0)?, x: r.get(1)?, y: r.get(2)?, w: r.get(3)?, h: r.get(4)?, person: r.get(5)?, name: r.get(6)? })
+            let [x, y, w, h] = turn_box([r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?], turn);
+            Ok(FaceEntry { id: r.get(0)?, x, y, w, h, person: r.get(5)?, name: r.get(6)? })
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     Ok(Some(AssetFaces { faces }))
+}
+
+/// A box (x, y, w, h as fractions of the upright picture) on the picture turned by `turn`
+/// quarter turns clockwise: the faces are found on the upright preview.
+pub fn turn_box(b: [f64; 4], turn: i64) -> [f64; 4] {
+    let mut b = b;
+    for _ in 0..crate::thumb::quarter(turn) {
+        let [x, y, w, h] = b;
+        b = [1.0 - y - h, x, h, w];
+    }
+    b
 }
 
 /// The mean and the count of a person again from their faces.
@@ -524,21 +536,24 @@ pub fn name_from(c: &Connection, user: &str, people: &[(String, Vec<i64>)]) -> R
 /// `GET face/{id}/thumb`, under the index lock: where the face is; `None` when the user reads
 /// no photo with it. The picture is cut by [`face_thumb`].
 pub fn face_box(c: &Connection, user: &str, id: i64) -> Result<Option<FaceBox>, String> {
-    let row: Option<(Vec<u8>, f64, f64, f64, f64)> = c
+    // the turn of a photo of it the user reads (the same picture is seldom turned two ways)
+    let row: Option<(Vec<u8>, f64, f64, f64, f64, i64)> = c
         .query_row(
-            "SELECT f.hash, f.x, f.y, f.w, f.h FROM face f
+            "SELECT f.hash, f.x, f.y, f.w, f.h,
+                    (SELECT MAX(a.turn) FROM asset a JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 WHERE a.hash_b3 = f.hash)
+             FROM face f
              WHERE f.id = ?1 AND EXISTS (SELECT 1 FROM asset a JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 WHERE a.hash_b3 = f.hash)",
             params![id, user],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Option<i64>>(5)?.unwrap_or(0))),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((hash, x, y, w, h)) = row else { return Ok(None) };
+    let Some((hash, x, y, w, h, turn)) = row else { return Ok(None) };
     let hash: [u8; 32] = hash.as_slice().try_into().map_err(|_| "bad hash".to_string())?;
-    Ok(Some(FaceBox { hash, x, y, w, h }))
+    Ok(Some(FaceBox { hash, x, y, w, h, turn: crate::thumb::quarter(turn) }))
 }
 
-/// Where a face is: its picture and its box as fractions of it.
+/// Where a face is: its picture and its box as fractions of it, and how the photo is turned.
 #[derive(Clone, Copy)]
 pub struct FaceBox {
     hash: [u8; 32],
@@ -546,11 +561,13 @@ pub struct FaceBox {
     y: f64,
     w: f64,
     h: f64,
+    turn: u8,
 }
 
-/// A face's square picture, cut from its picture's preview (outside the index lock).
+/// A face's square picture, cut from its picture's preview (outside the index lock), turned
+/// as the photo shows.
 pub fn face_thumb(cache: &Path, b: &FaceBox) -> Result<Vec<u8>, String> {
-    let FaceBox { hash, x, y, w, h } = *b;
+    let FaceBox { hash, x, y, w, h, turn } = *b;
     let (rgb, pw, ph) = preview(cache, &hash)?;
     let (pwf, phf) = (pw as f64, ph as f64);
     let side = (w * pwf).max(h * phf) * 1.6;
@@ -564,6 +581,7 @@ pub fn face_thumb(cache: &Path, b: &FaceBox) -> Result<Vec<u8>, String> {
         crop.extend_from_slice(&rgb[(row * pw + x0) * 3..(row * pw + x0 + s) * 3]);
     }
     let small = faces::resize(&crop, s, s, THUMB, THUMB);
+    let (small, _, _) = crate::thumb::orient(small, THUMB as u32, THUMB as u32, crate::thumb::turn_orientation(turn));
     let mut out = Vec::new();
     jpeg_encoder::Encoder::new(&mut out, 85).encode(&small, THUMB as u16, THUMB as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| e.to_string())?;
     Ok(out)
@@ -611,6 +629,17 @@ mod tests {
         let mut v = vec![0f32; faces::DIM];
         v[..3].copy_from_slice(&e);
         Face { score: 0.95, bbox: [10.0, 10.0, 50.0, 50.0], landmarks: [[0.0; 2]; 5], embedding: normalized(&v) }
+    }
+
+    #[test]
+    fn boxes_turn_with_the_photo() {
+        // a face at the top left: a quarter clockwise puts it at the top right
+        let b = [0.1, 0.2, 0.3, 0.4];
+        let near = |a: [f64; 4], e: [f64; 4]| a.iter().zip(e).all(|(x, y)| (x - y).abs() < 1e-9);
+        assert!(near(turn_box(b, 1), [0.4, 0.1, 0.4, 0.3]));
+        assert!(near(turn_box(b, 2), [0.6, 0.4, 0.3, 0.4]));
+        assert!(near(turn_box(b, -1), turn_box(b, 3)));
+        assert!(near(turn_box(b, 4), b));
     }
 
     #[test]

@@ -473,6 +473,21 @@ pub fn Grid(
             }
         });
     });
+    // a photo turned in the viewer: its new thumbnail and shape (its placeholder would show
+    // the old way: dropped)
+    let m9 = months.clone();
+    let on_version = Callback::new(move |(id, v, r): (i64, String, Option<u32>)| {
+        crate::select::change_months(&m9, |m| {
+            let k = m.id.iter().position(|&x| x == id)?;
+            let mut m = m.clone();
+            m.tv[k] = v.clone();
+            if let Some(r) = r {
+                m.r[k] = r;
+            }
+            m.th[k] = String::new();
+            Some(m)
+        });
+    });
     // in Favorites, what stopped being one while the viewer was open leaves once it closes
     let m8 = months.clone();
     Effect::new(move || {
@@ -547,7 +562,7 @@ pub fn Grid(
         </div>
         // outside the scrolling area: it stays put while the photos move
         <Scrubber buckets=buckets offsets=offsets total=total top=top vh=vh scroller=scroller scrolling=scrolling current=date_now />
-        <Viewer current=current order=order on_close=close on_favorite=on_favorite />
+        <Viewer current=current order=order on_close=close on_favorite=on_favorite on_version=on_version />
         </div>
     }
 }
@@ -618,7 +633,9 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
             if mo.id.get(idx) != Some(&id) {
                 return ().into_any();
             }
-            let src = (!mo.tv[idx].is_empty()).then(|| api::thumb(id, &mo.tv[idx]));
+            // the thumbnail's version follows the month (a photo turned in the viewer changes it
+            // in place: same place, same key)
+            let tv = Memo::new(move |_| month.with(|m| m.as_ref().and_then(|m| m.id.iter().position(|x| *x == id).map(|k| m.tv[k].clone())).unwrap_or_default()));
             let video = mo.f[idx] & flag::VIDEO != 0;
             let live = mo.f[idx] & flag::LIVE != 0;
             let (dur, stack) = (mo.dur[idx], mo.sk[idx]);
@@ -627,7 +644,9 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
             // the blurred colours at once, the thumbnail over them when it comes
             let blur = crate::placeholder::url(id, &mo.th[idx]).map(|u| format!("url({u})"));
             // a video plays a few silent seconds while the mouse rests on it, a live photo its clip
-            let clip = if video { Some(api::hover(id, &mo.tv[idx])) } else if live { Some(api::motion(id)) } else { None };
+            // (not the clip of a photo turned in Photos: the clip is not turned; the viewer turns it)
+            let turned = mo.tv[idx].contains('t');
+            let clip = if video { Some(api::hover(id, &mo.tv[idx])) } else if live && !turned { Some(api::motion(id)) } else { None };
             let has_clip = clip.is_some();
             let hovering = RwSignal::new(false);
             let timer: StoredValue<Option<leptos::leptos_dom::helpers::TimeoutHandle>> = StoredValue::new(None);
@@ -697,7 +716,10 @@ fn item_view(it: Item, month: RwSignal<Option<Arc<Month>>>, open: Callback<i64>,
                         }
                     }
                     style:transform=format!("translate({x}px,{y}px)") style:width=format!("{w}px") style:height=format!("{h}px")>
-                    {src.map(|s| view! { <img src=s alt="" decoding="async" draggable="false" /> })}
+                    {move || {
+                        let v = tv.get();
+                        (!v.is_empty()).then(|| view! { <img src=api::thumb(id, &v) alt="" decoding="async" draggable="false" /> })
+                    }}
                     {clip.map(|url| view! { <Show when=move || hovering.get()><HoverClip url=url.clone() /></Show> })}
                     // the duration once known, a play mark until then
                     {video.then(|| view! { <span class="ph-badge">{if dur > 0 { duration(dur) } else { "▶".to_string() }}</span> })}

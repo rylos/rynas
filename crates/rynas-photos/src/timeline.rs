@@ -64,13 +64,14 @@ pub fn month_range(m: &str) -> Option<(i64, i64)> {
     Some((days(y, mo, 1) * 86_400, days(ny, nm, 1) * 86_400))
 }
 
-/// Width / height × 1000, upright; 1000 when the size is unknown.
 /// Width, height and orientation of a row: the file's own, or else those of its thumbnail
 /// (made upright, so orientation 1); a file whose metadata has no size (most pictures saved
-/// by messaging apps) is not shown as a square.
+/// by messaging apps) is not shown as a square. The orientation is 6 when the picture shows
+/// with width and height swapped (its file's orientation and its turn in Photos together),
+/// else 1: all [`ratio`] needs.
 pub(crate) const SHAPE: &str = "CASE WHEN a.width > 0 AND a.height > 0 THEN a.width ELSE a.thumb_w END,
                 CASE WHEN a.width > 0 AND a.height > 0 THEN a.height ELSE a.thumb_h END,
-                CASE WHEN a.width > 0 AND a.height > 0 THEN a.orientation ELSE 1 END";
+                CASE WHEN COALESCE(a.width > 0 AND a.height > 0 AND COALESCE(a.orientation, 1) BETWEEN 5 AND 8, 0) <> a.turn % 2 THEN 6 ELSE 1 END";
 
 pub(crate) fn ratio(w: Option<i64>, h: Option<i64>, o: Option<i64>) -> u32 {
     match (w, h) {
@@ -82,10 +83,18 @@ pub(crate) fn ratio(w: Option<i64>, h: Option<i64>, o: Option<i64>) -> u32 {
     }
 }
 
-/// The renditions' version: "" until made with the current recipe.
-pub(crate) fn version(hash: Option<&[u8]>, rev: Option<i64>) -> String {
+/// The renditions' version: "" until made with the current recipe; a turned photo's has its
+/// quarter turns after a `t` (its URLs change with it).
+pub(crate) fn version(hash: Option<&[u8]>, rev: Option<i64>, turn: i64) -> String {
     match hash {
-        Some(h) if h.len() >= 6 && rev == Some(crate::thumb::RECIPE) => format!("{}{}", crate::thumb::hex(&h[..6]), crate::thumb::RECIPE),
+        Some(h) if h.len() >= 6 && rev == Some(crate::thumb::RECIPE) => {
+            let t = crate::thumb::quarter(turn);
+            let mut v = format!("{}{}", crate::thumb::hex(&h[..6]), crate::thumb::RECIPE);
+            if t != 0 {
+                v.push_str(&format!("t{t}"));
+            }
+            v
+        }
         _ => String::new(),
     }
 }
@@ -170,7 +179,7 @@ pub fn timeline(c: &Connection, user: &str, space: Space, scope: impl Into<Scope
     let mut months: BTreeMap<(i32, u32), Acc> = BTreeMap::new();
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, {SHAPE},
-                a.stack_id, CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime, COALESCE(k.favorite, 0)
+                a.stack_id, CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.thumb_rev, substr(a.hash_b3, 1, 8), a.size, a.mtime, COALESCE(k.favorite, 0), a.turn
          {ROWS} WHERE a.taken_at_utc IS NOT NULL AND ({})",
         scope.cond()
     );
@@ -193,6 +202,8 @@ pub fn timeline(c: &Connection, user: &str, space: Space, scope: impl Into<Scope
         hv ^= mix(stack.unwrap_or(0) as u64).rotate_left(19) ^ mix(rev.unwrap_or(-1) as u64).rotate_left(23);
         hv ^= mix(size as u64 ^ (mtime as u64).rotate_left(32)).rotate_left(29) ^ mix(kind.len() as u64 + u64::from(kind.as_bytes().first().copied().unwrap_or(0))).rotate_left(37);
         hv ^= mix(fav as u64 + 0x5f).rotate_left(47);
+        let turn: i64 = r.get(12).unwrap_or(0);
+        hv ^= mix(turn as u64 + 0x3d).rotate_left(53);
         if let Some(hb) = hash.as_deref() {
             let mut b = [0u8; 8];
             b[..hb.len().min(8)].copy_from_slice(&hb[..hb.len().min(8)]);
@@ -226,7 +237,7 @@ pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, 
     let Some((start, end)) = month_range(m) else { return Ok(None) };
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60 AS lt, {SHAPE},
-                CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0)
+                CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0), a.turn
          {ROWS}
          WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4 AND ({})",
         scope.cond()
@@ -259,6 +270,8 @@ pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, 
         let sk: Option<String> = r.get(6).ok().flatten();
         let th: Option<Vec<u8>> = r.get(8).ok().flatten();
         let hash: Option<Vec<u8>> = r.get(10).ok().flatten();
+        let turn: i64 = r.get(13).unwrap_or(0);
+        let th = if turn != 0 { th.map(|b| crate::thumb::turn_thumbhash(&b, turn).unwrap_or(b)) } else { th };
         out.push(Row {
             id,
             t,
@@ -266,7 +279,7 @@ pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, 
             f: flags(&kind, sk.as_deref()) | if r.get::<_, i64>(12).unwrap_or(0) != 0 { flag::FAVORITE } else { 0 },
             dur: r.get::<_, Option<i64>>(7).ok().flatten().unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
             th: th.map(|b| b64.encode(b)).unwrap_or_default(),
-            tv: version(hash.as_deref(), r.get(9).ok().flatten()),
+            tv: version(hash.as_deref(), r.get(9).ok().flatten(), turn),
         });
     }
     out.sort_by(|a, b| b.t.cmp(&a.t).then(b.id.cmp(&a.id)));
@@ -294,7 +307,7 @@ pub fn memories(c: &Connection, user: &str, day: &str, this_year: i32) -> Result
     }
     let sql = format!(
         "SELECT strftime('%Y', a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, 'unixepoch') AS y, COUNT(*),
-                MAX(a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60), a.id, a.hash_b3, a.thumb_rev
+                MAX(a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60), a.id, a.hash_b3, a.thumb_rev, a.turn
          {ROWS}
          WHERE r.user IS NOT NULL AND a.taken_at_utc IS NOT NULL AND (a.stack_id IS NULL OR a.stack_id = a.id) AND COALESCE(k.archived, 0) = 0
            AND strftime('%m-%d', a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, 'unixepoch') = ?3
@@ -309,7 +322,7 @@ pub fn memories(c: &Connection, user: &str, day: &str, this_year: i32) -> Result
                 year: r.get::<_, String>(0)?.parse().unwrap_or(0),
                 count: r.get::<_, i64>(1)?.clamp(0, i64::from(u32::MAX)) as u32,
                 cover: r.get(3)?,
-                cover_v: version(hash.as_deref(), r.get(5)?),
+                cover_v: version(hash.as_deref(), r.get(5)?, r.get(6)?),
             })
         })
         .and_then(|it| it.collect::<Result<Vec<_>, _>>())
@@ -320,7 +333,7 @@ pub fn memories(c: &Connection, user: &str, day: &str, this_year: i32) -> Result
 /// `GET map/points`: the photos with a location the user reads, newest first.
 pub fn map_points(c: &Connection, user: &str) -> Result<rynas_api_types::photos::MapPoints, String> {
     let sql = format!(
-        "SELECT a.id, a.hash_b3, a.thumb_rev, a.lat, a.lon
+        "SELECT a.id, a.hash_b3, a.thumb_rev, a.lat, a.lon, a.turn
          {ROWS}
          WHERE r.user IS NOT NULL AND a.lat IS NOT NULL AND a.lon IS NOT NULL AND (a.lat != 0 OR a.lon != 0)
            AND (a.stack_id IS NULL OR a.stack_id = a.id) AND COALESCE(k.archived, 0) = 0
@@ -337,7 +350,7 @@ pub fn map_points(c: &Connection, user: &str) -> Result<rynas_api_types::photos:
             continue;
         }
         out.ids.push(r.get(0).map_err(|e| e.to_string())?);
-        out.v.push(version(hash.as_deref(), r.get(2).map_err(|e| e.to_string())?));
+        out.v.push(version(hash.as_deref(), r.get(2).map_err(|e| e.to_string())?, r.get(5).map_err(|e| e.to_string())?));
         out.lat.push(round(lat));
         out.lon.push(round(lon));
     }
@@ -352,7 +365,7 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
                     a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60, a.taken_tz, a.taken_src, a.duration_ms,
                     a.camera_make, a.camera_model, a.lens, a.iso, a.fnum, a.exposure, a.focal, a.lat, a.lon,
                     a.preview_w, a.preview_h, a.hash_b3, a.thumb_rev, a.stack_id,
-                    COALESCE(k.favorite, 0), COALESCE(k.archived, 0), COALESCE(a.motion_length, 0)
+                    COALESCE(k.favorite, 0), COALESCE(k.archived, 0), COALESCE(a.motion_length, 0), a.turn
              FROM asset a
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2
              JOIN library l ON l.id = a.library_id
@@ -362,8 +375,18 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
         .and_then(|mut st| {
             st.query_row(params![id, user], |r| {
                 let (w, h, o): (Option<i64>, Option<i64>, Option<i64>) = (r.get(6)?, r.get(7)?, r.get(8)?);
+                let turn = crate::thumb::quarter(r.get(30)?);
+                // the size as shown: the file's orientation, then the turn
+                let shown = |w: u32, h: u32| if turn % 2 == 1 { (h, w) } else { (w, h) };
                 let up = match (w, h) {
-                    (Some(w), Some(h)) if w > 0 && h > 0 => Some(crate::thumb::upright(w as u32, h as u32, o.unwrap_or(1) as u8)),
+                    (Some(w), Some(h)) if w > 0 && h > 0 => {
+                        let (w, h) = crate::thumb::upright(w as u32, h as u32, o.unwrap_or(1) as u8);
+                        Some(shown(w, h))
+                    }
+                    _ => None,
+                };
+                let preview = match (r.get::<_, Option<i64>>(22)?, r.get::<_, Option<i64>>(23)?) {
+                    (Some(w), Some(h)) => Some(shown(w as u32, h as u32)),
                     _ => None,
                 };
                 let kind: String = r.get(5)?;
@@ -393,9 +416,10 @@ pub fn asset(c: &Connection, user: &str, id: i64) -> Result<Option<AssetInfo>, S
                     lat: r.get(20)?,
                     lon: r.get(21)?,
                     stack: Vec::new(),
-                    preview_w: r.get::<_, Option<i64>>(22)?.map(|v| v as u32),
-                    preview_h: r.get::<_, Option<i64>>(23)?.map(|v| v as u32),
-                    v: version(hash.as_deref(), r.get(25)?),
+                    preview_w: preview.map(|p| p.0),
+                    preview_h: preview.map(|p| p.1),
+                    v: version(hash.as_deref(), r.get(25)?, i64::from(turn)),
+                    turn,
                     favorite: r.get::<_, i64>(27)? != 0,
                     archived: r.get::<_, i64>(28)? != 0,
                     motion: r.get::<_, i64>(29)? > 0 || kind == "live",

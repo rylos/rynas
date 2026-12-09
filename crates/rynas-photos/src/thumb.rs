@@ -110,9 +110,73 @@ pub fn cache_path(cache: &Path, which: Which, hash: &[u8; 32]) -> PathBuf {
     cache.join(which.dir()).join(&h[..2]).join(format!("{h}-r{RECIPE}.jpg"))
 }
 
-/// The entity tag of a rendition: the content never changes for a hash and a recipe.
-pub fn etag(hash: &[u8; 32], which: Which) -> String {
-    format!("\"{}-r{RECIPE}-{}\"", hex(hash), which.letter())
+/// The entity tag of a rendition: the content never changes for a hash, a recipe and a turn.
+pub fn etag(hash: &[u8; 32], which: Which, turn: u8) -> String {
+    match turn {
+        0 => format!("\"{}-r{RECIPE}-{}\"", hex(hash), which.letter()),
+        t => format!("\"{}-r{RECIPE}-{}-t{t}\"", hex(hash), which.letter()),
+    }
+}
+
+/// Quarter turns clockwise, 0 to 3, of any count (negative: counterclockwise).
+pub fn quarter(turn: i64) -> u8 {
+    turn.rem_euclid(4) as u8
+}
+
+/// The EXIF orientation that turns a picture by `turn` quarter turns clockwise.
+pub fn turn_orientation(turn: u8) -> u8 {
+    match turn % 4 {
+        1 => 6,
+        2 => 3,
+        3 => 8,
+        _ => 1,
+    }
+}
+
+/// Where a rendition turned by `turn` is kept: next to the upright one, `-t<turn>` added.
+pub fn turned_path(cache: &Path, which: Which, hash: &[u8; 32], turn: u8) -> PathBuf {
+    let p = cache_path(cache, which, hash);
+    match turn % 4 {
+        0 => p,
+        t => {
+            let name = p.file_name().map(|n| n.to_string_lossy().replace(".jpg", &format!("-t{t}.jpg"))).unwrap_or_default();
+            p.with_file_name(name)
+        }
+    }
+}
+
+/// The rendition of `hash` turned by `turn` quarter turns: the upright one turned and encoded
+/// again on the first request, then kept (swept with it). `None` while the upright one is not
+/// made; `Err` when it cannot be read.
+pub fn turned(cache: &Path, which: Which, hash: &[u8; 32], turn: u8) -> Result<Option<PathBuf>, String> {
+    let out = turned_path(cache, which, hash, turn);
+    if turn.is_multiple_of(4) || out.is_file() {
+        return Ok(out.is_file().then_some(out));
+    }
+    let data = match std::fs::read(cache_path(cache, which, hash)) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let src = decode_jpeg(&data, 1).map_err(|(Error::Retry(e) | Error::Fail(e))| e)?;
+    let Px::Rgb8(rgb) = src.px else { return Err("JPEG: not 8 bits".into()) };
+    let (rgb, w, h) = orient(rgb, src.w, src.h, turn_orientation(turn));
+    let jpeg = encode(&rgb, w, h, src.icc.as_deref()).map_err(|(Error::Retry(e) | Error::Fail(e))| e)?;
+    store(&out, &jpeg).map_err(|e| e.to_string())?;
+    Ok(Some(out))
+}
+
+/// A thumbhash turned by `turn` quarter turns clockwise; `None` when it cannot be read.
+pub fn turn_thumbhash(hash: &[u8], turn: i64) -> Option<Vec<u8>> {
+    let o = turn_orientation(quarter(turn));
+    if o == 1 {
+        return Some(hash.to_vec());
+    }
+    let (w, h, rgba) = thumbhash::thumb_hash_to_rgba(hash).ok()?;
+    let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let (rgb, w, h) = orient(rgb, w as u32, h as u32, o);
+    let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+    Some(thumbhash::rgba_to_thumb_hash(w as usize, h as usize, &rgba))
 }
 
 /// The private temporary folder of the helper programs' output.
@@ -750,8 +814,10 @@ pub fn sweep(cache: &Path, keep: &HashSet<[u8; 32]>, started: SystemTime, budget
                 if modified >= young {
                     continue;
                 }
+                // a turned rendition goes with its upright one
                 let wanted = name
                     .strip_suffix(".jpg")
+                    .map(|s| s.strip_suffix("-t1").or_else(|| s.strip_suffix("-t2")).or_else(|| s.strip_suffix("-t3")).unwrap_or(s))
                     .and_then(|s| s.split_once("-r"))
                     .and_then(|(h, r)| Some((unhex(h)?, r.parse::<i64>().ok()?)))
                     .is_some_and(|(h, r)| r == RECIPE && keep.contains(&h));
@@ -865,8 +931,42 @@ pub(crate) mod tests {
         let p = cache_path(Path::new("/c"), Which::Thumb, &h);
         assert_eq!(p, PathBuf::from(format!("/c/t/ab/{}-r{RECIPE}.jpg", "ab".repeat(32))));
         assert!(cache_path(Path::new("/c"), Which::Preview, &h).starts_with("/c/p/ab"));
-        assert_eq!(etag(&h, Which::Preview), format!("\"{}-r{RECIPE}-p\"", "ab".repeat(32)));
+        assert_eq!(etag(&h, Which::Preview, 0), format!("\"{}-r{RECIPE}-p\"", "ab".repeat(32)));
+        assert_eq!(etag(&h, Which::Preview, 3), format!("\"{}-r{RECIPE}-p-t3\"", "ab".repeat(32)));
+        assert_eq!(turned_path(Path::new("/c"), Which::Thumb, &h, 1), PathBuf::from(format!("/c/t/ab/{}-r{RECIPE}-t1.jpg", "ab".repeat(32))));
+        assert_eq!(turned_path(Path::new("/c"), Which::Thumb, &h, 0), p);
         assert_eq!(unhex(&hex(&h)), Some(h));
+        assert_eq!((quarter(-1), quarter(5), quarter(0)), (3, 1, 0));
+        assert_eq!((turn_orientation(1), turn_orientation(2), turn_orientation(3), turn_orientation(0)), (6, 3, 8, 1));
+    }
+
+    #[test]
+    fn turned_renditions_are_made_once_and_swept_with_theirs() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path();
+        let h = [7u8; 32];
+        assert_eq!(turned(cache, Which::Thumb, &h, 1).unwrap(), None, "the upright one is not made yet");
+        // 40x20: the left half red, the right half blue
+        store(&cache_path(cache, Which::Thumb, &h), &halves_jpeg(40, 20)).unwrap();
+        let p = turned(cache, Which::Thumb, &h, 1).unwrap().unwrap();
+        assert_eq!(p, turned_path(cache, Which::Thumb, &h, 1));
+        let src = decode_jpeg(&std::fs::read(&p).unwrap(), 1).unwrap();
+        // a quarter clockwise: 20x40, red on top
+        assert_eq!((src.w, src.h), (20, 40));
+        assert!(near(&rgb8(&src)[..3], [255, 0, 0]));
+        let last = (src.w * src.h * 3) as usize;
+        assert!(near(&rgb8(&src)[last - 3..], [0, 0, 255]));
+        // the thumbhash turns too: its picture swaps width and height
+        let th = thumbhash_of(&[0u8; 40 * 20 * 3], 40, 20).unwrap();
+        let (w0, h0, _) = thumbhash::thumb_hash_to_rgba(&th).unwrap();
+        let (w1, h1, _) = thumbhash::thumb_hash_to_rgba(&turn_thumbhash(&th, 1).unwrap()).unwrap();
+        assert!(w0 > h0 && w1 < h1, "{w0}x{h0} then {w1}x{h1}");
+        // swept with its upright one, kept while that is wanted
+        let old = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(sweep(cache, &HashSet::from([h]), old, 100), 0);
+        assert!(p.is_file());
+        assert_eq!(sweep(cache, &HashSet::new(), old, 100), 2);
+        assert!(!p.is_file());
     }
 
     #[test]

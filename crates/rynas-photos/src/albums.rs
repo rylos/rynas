@@ -188,7 +188,7 @@ struct Summary {
 }
 
 /// An item's id, hash and rendition recipe.
-type Pick = Option<(i64, Option<Vec<u8>>, Option<i64>)>;
+type Pick = Option<(i64, Option<Vec<u8>>, Option<i64>, i64)>;
 
 fn summary(c: &Connection, user: &str, cond: &str, cover: Option<i64>) -> Result<Summary, String> {
     let rows = "FROM asset a
@@ -205,9 +205,9 @@ fn summary(c: &Connection, user: &str, cond: &str, cover: Option<i64>) -> Result
     // the chosen cover while it still shows, else the newest top
     let pick = |extra: &str, order: &str| -> Result<Pick, String> {
         c.query_row(
-            &format!("SELECT a.id, a.hash_b3, a.thumb_rev {rows} WHERE (a.stack_id IS NULL OR a.stack_id = a.id) AND a.taken_at_utc IS NOT NULL AND ({cond}) AND {extra} {order} LIMIT 1"),
+            &format!("SELECT a.id, a.hash_b3, a.thumb_rev, a.turn {rows} WHERE (a.stack_id IS NULL OR a.stack_id = a.id) AND a.taken_at_utc IS NOT NULL AND ({cond}) AND {extra} {order} LIMIT 1"),
             params![user],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|e| e.to_string())
@@ -220,7 +220,7 @@ fn summary(c: &Connection, user: &str, cond: &str, cover: Option<i64>) -> Result
         found = pick("1", &format!("ORDER BY {lt} DESC, a.id DESC"))?;
     }
     let (cover, v) = match found {
-        Some((id, hash, rev)) => (Some(id), crate::timeline::version(hash.as_deref(), rev)),
+        Some((id, hash, rev, turn)) => (Some(id), crate::timeline::version(hash.as_deref(), rev, turn)),
         None => (None, String::new()),
     };
     Ok(Summary { items: n.clamp(0, i64::from(u32::MAX)) as u32, first, last, cover, cover_v: v })

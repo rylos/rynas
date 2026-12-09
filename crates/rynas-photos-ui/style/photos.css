@@ -410,7 +410,8 @@ video.ph-media { width: 100%; height: 100%; }
 .ph-hidden { display: none !important; }
 
 /* live and motion photos: the clip plays over the picture, then the picture again */
-.ph-stage { position: relative; }
+/* a sized container: a turned clip takes its height as width (cqh, cqw) */
+.ph-stage { position: relative; container-type: size; }
 video.ph-motion { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: transparent; pointer-events: none; }
 .ph-live-btn { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; width: auto; padding: 0 12px; border-radius: 999px; }
 
