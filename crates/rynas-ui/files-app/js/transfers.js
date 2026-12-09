@@ -217,6 +217,21 @@ export function stats(job) {
   return { pct, now, avg, peak, eta, elapsed, byBytes, verify, verified, totalWork, doneWork };
 }
 
+/**
+ * What the job window and the drawer's card write about a job: worked out again when a new
+ * sample comes, or the state changes, and at least every second while none comes (a stalled
+ * copy), so the two always show the same bytes, speed and time left.
+ */
+function shownTexts(job) {
+  const last = job.samples[job.samples.length - 1];
+  const p = job.progress;
+  const key = `${last ? last[0] : ""}/${job.state}/${!!job.cancelling}/${job.stalled_s || 0}/${!!p.scanning}/${p.phase || ""}`;
+  const wall = performance.now();
+  const was = job._texts;
+  if (was && was.key === key && wall - was.at < 1000) return was;
+  return (job._texts = { key, at: wall, st: stats(job), p: { ...p } });
+}
+
 function merge(update) {
   const old = jobs.get(update.id);
   if (old) {
@@ -226,6 +241,8 @@ function merge(update) {
     update.samples = old.samples.concat((update.samples || []).filter((x) => x[0] > end));
   }
   update.samples = thin(update.samples || []);
+  // what the window and the drawer show stays until the next sample
+  if (old?._texts) update._texts = old._texts;
   update._polledAt = Date.now();
   jobs.set(update.id, update);
   return update;
@@ -545,7 +562,8 @@ function renderDrawer() {
   const focused = [...el.children].indexOf(activeElement());
   el.innerHTML = "";
   for (const job of list) {
-    const st = stats(job);
+    // the numbers the job window shows at the same moment
+    const { st, p } = shownTexts(job);
     const r = route(job);
     const op = OP[job.op] || OP.copy;
     const state = shownState(job);
@@ -554,7 +572,7 @@ function renderDrawer() {
     const ended = [job.finished ? clock(job.finished) : "", duration(job.active_ms)].filter(Boolean).join(" · ");
     const meta = active(job)
       ? job.state === "running"
-        ? `<span>${st.byBytes ? of(size(job.progress.bytes_done), size(job.progress.bytes_total)) : of(int(job.progress.files_done), int(job.progress.files_total))}</span><span>${job.cancelling ? t("files.transfers.canceling") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : [st.byBytes ? speed(st.now) : "", st.eta != null ? duration(st.eta) : ""].filter(Boolean).join(" · ")}</span>`
+        ? `<span>${st.byBytes ? of(size(p.bytes_done), size(p.bytes_total)) : of(int(p.files_done), int(p.files_total))}</span><span>${job.cancelling ? t("files.transfers.canceling") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : [st.byBytes ? speed(st.now) : "", st.eta != null ? duration(st.eta) : ""].filter(Boolean).join(" · ")}</span>`
         : `<span>${t(STATE[job.state])}</span><span>${pctText(st.pct, finished(job))}%</span>`
       : `<span>${ended}</span><span>${job.progress.errors ? count(job.progress.errors, "files.transfers.count.errors", int) : esc(jobMsg(job))}</span>`;
     const card = h(`<div class="jcard" tabindex="0" role="button">
@@ -882,20 +900,18 @@ class JobDialog {
       this.dlg.close();
       return;
     }
-    // worked out once per update, for the bars, the numbers and the chart alike
-    const st = stats(job);
-    this.st = st;
-    this.glideBars(job, st);
-    // the chart takes every poll, the numbers change at a pace that can be read
-    const shown = `${job.state}/${!!job.cancelling}/${!!job.stalled_s}`;
-    const wall = performance.now();
-    if (shown === this.shownKey && wall - this.shownAt < 600) {
+    // the bars and the chart take every poll
+    const live = stats(job);
+    this.st = live;
+    this.glideBars(job, live);
+    // the numbers are the ones the drawer shows at the same moment
+    const texts = shownTexts(job);
+    if (texts === this.texts) {
       this.draw();
       return;
     }
-    this.shownKey = shown;
-    this.shownAt = wall;
-    const p = job.progress;
+    this.texts = texts;
+    const { st, p } = texts;
     const d = this.dlg;
     const op = OP[job.op] || OP.copy;
     const r = route(job);
