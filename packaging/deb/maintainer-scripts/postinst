@@ -54,4 +54,27 @@ fi
 
 #DEBHELPER#
 
+# rynasd after an upgrade: restarted, except under an apt run of rynasd itself (System >
+# Updates and its other apt runs set RYNAS_DEFER_RESTART). There the restart stopped the task
+# following apt and broke the pipe apt wrote its output to (apt then failed with code 100): the
+# mark below makes rynasd restart by itself once the run is over (crates/rynasd/src/updates.rs,
+# spawn_deferred_restart; issue #92).
+if [ "$1" = "configure" ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    if [ -n "${RYNAS_DEFER_RESTART:-}" ] && systemctl is-active --quiet rynasd.service; then
+        mkdir -p /run/rynas
+        : > /run/rynas/restart-pending
+    elif grep -q '/rynas-apt-' /proc/self/cgroup 2>/dev/null \
+        && systemd-run --no-block --quiet --collect --unit=rynas-restart-after-apt \
+            --description="rynas: restart rynasd after its upgrade" \
+            sh -c 'while systemctl list-units --no-legend --plain --state=active,activating,deactivating "rynas-apt-*" | grep -q .; do sleep 2; done; sleep 5; systemctl restart rynasd.service' \
+            >/dev/null 2>&1; then
+        # an apt run of an older rynasd (0.9.74 and before: no RYNAS_DEFER_RESTART, no restart
+        # of its own): a unit of its own restarts rynasd a few seconds after that run is over,
+        # once the task has its result
+        :
+    else
+        deb-systemd-invoke restart rynasd.service >/dev/null || true
+    fi
+fi
+
 exit 0

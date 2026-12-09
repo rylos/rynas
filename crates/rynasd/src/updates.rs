@@ -176,6 +176,7 @@ pub(crate) fn apt(args: &[&str], timeout: Duration) -> Cmd {
             "NEEDRESTART_MODE=l",
             "APT_LISTCHANGES_FRONTEND=none",
             "LC_ALL=C",
+            DEFER_RESTART_ENV,
         ])
         .properties(&["Nice=5"])
         .cmd(
@@ -200,6 +201,88 @@ fn apt_sim(args: &[&str]) -> Cmd {
         .args(args)
         .env_clear()
         .timeout(SIM_TIMEOUT)
+}
+
+/// In the environment of every apt run of rynasd ([`apt`]). rynas's postinst then does not
+/// restart rynasd in the middle of the run: that stopped the task following apt ("interrupted:
+/// rynasd stopped while it was running"), and the end of the `--pipe` it read apt's output
+/// from made apt fail with code 100 after the packages were in (issue #92). The postinst
+/// writes [`RESTART_PENDING`] instead, and rynasd restarts once the run has ended
+/// ([`spawn_deferred_restart`]). Unattended upgrades and apt on the console restart it at once,
+/// as before.
+pub const DEFER_RESTART_ENV: &str = "RYNAS_DEFER_RESTART=1";
+
+/// Written by rynas's postinst when an apt run of rynasd upgraded it (see [`DEFER_RESTART_ENV`]).
+pub const RESTART_PENDING: &str = "/run/rynas/restart-pending";
+
+/// An apt run of rynasd ([`apt`], units `rynas-apt-*`) is still going.
+fn apt_running(sys: &dyn rynas_config::System) -> bool {
+    let list = Cmd::new("systemctl").args([
+        "list-units",
+        "--no-legend",
+        "--plain",
+        "--state=active,activating,deactivating",
+        "--",
+        "rynas-apt-*",
+    ]);
+    // not known: as if it still ran (the next check, a little later, decides)
+    sys.output(&list).map(|o| !o.stdout.trim().is_empty()).unwrap_or(true)
+}
+
+/// Restarts rynasd when an apt run upgraded it ([`RESTART_PENDING`]) and no apt run of rynasd
+/// is going on any more. True once the restart is asked of systemd.
+fn restart_if_pending(sys: &dyn rynas_config::System, pending: &Path) -> bool {
+    if !pending.exists() || apt_running(sys) {
+        return false;
+    }
+    let _ = std::fs::remove_file(pending);
+    tracing::info!("rynas was upgraded by an apt run of rynasd, now over: restarting rynasd");
+    // --no-block: systemd stops this rynasd after the answer, the way any stop goes
+    match sys.run(&Cmd::new("systemctl").args(["restart", "--no-block", "rynasd.service"])) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!("restart of rynasd after the upgrade: {e}");
+            false
+        }
+    }
+}
+
+/// The restart of rynasd that rynas's postinst left for after an apt run of rynasd (see
+/// [`DEFER_RESTART_ENV`]): looked at when a task ends (its result is saved by then) and, while a
+/// restart is pending, every 30 seconds. Nothing on a dry system.
+pub fn spawn_deferred_restart(ops: Arc<Ops>, dry: bool) {
+    if dry {
+        return;
+    }
+    // this rynasd is the one any pending restart was for
+    let _ = std::fs::remove_file(RESTART_PENDING);
+    let mut rx = ops.tasks.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let pending = Path::new(RESTART_PENDING).exists();
+            let ended = async {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) if ev.kind == rynas_api_types::TaskEventKind::Finished => return true,
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return true,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                    }
+                }
+            };
+            tokio::select! {
+                more = ended => if !more { return },
+                _ = tokio::time::sleep(Duration::from_secs(30)), if pending => {}
+            }
+            let o = ops.clone();
+            let done = tokio::task::spawn_blocking(move || restart_if_pending(o.config.system(), Path::new(RESTART_PENDING)))
+                .await
+                .unwrap_or(false);
+            if done {
+                return;
+            }
+        }
+    });
 }
 
 impl Updates {
@@ -975,12 +1058,33 @@ mod tests {
         // an upgrade is never cut short by systemd: dpkg runs to its end
         assert!(!c.contains("RuntimeMaxSec"), "{c}");
         assert!(c.contains("--property=Nice=5"), "{c}");
+        // rynas's postinst leaves the restart of rynasd for after the run
+        assert!(c.contains("--setenv=RYNAS_DEFER_RESTART=1"), "{c}");
         assert!(
             c.contains("-- /usr/bin/apt-get -q -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade"),
             "{c}"
         );
         // simulations stay in rynasd
         assert!(apt_sim(&["autoremove"]).display().starts_with("/usr/bin/apt-get -s"));
+    }
+
+    /// An upgrade of rynas by an apt run of rynasd restarts rynasd once, after the run.
+    #[test]
+    fn a_restart_left_by_the_postinst_happens_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join("restart-pending");
+        let sys = rynas_config::MemorySystem::new("nas");
+        // nothing pending: nothing asked of systemd
+        assert!(!restart_if_pending(&sys, &pending));
+        assert!(sys.state().calls.is_empty());
+        std::fs::write(&pending, "").unwrap();
+        assert!(restart_if_pending(&sys, &pending));
+        let calls = sys.state().calls.clone();
+        assert!(calls[0].starts_with("run systemctl list-units"), "{calls:?}");
+        assert_eq!(calls[1], "run systemctl restart --no-block rynasd.service");
+        assert!(!pending.exists());
+        assert!(!restart_if_pending(&sys, &pending));
+        assert_eq!(sys.state().calls.len(), 2);
     }
 
     /// The scheduled check sees an upgrade that runs (the check itself is not "another update

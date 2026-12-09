@@ -1338,6 +1338,8 @@ fn main() -> std::io::Result<()> {
         );
         // the daily check is the scheduler task updates-check
         let _ = rynasd::updates::SVC.set(updates.clone());
+        // an upgrade of rynas by one of its own apt runs restarts rynasd after the run
+        rynasd::updates::spawn_deferred_restart(ops.clone(), args.dry_system);
         // the kernel holds of the policy (its default needs no apply)
         rynasd::kernel_updates::ensure_holds(updates.clone());
         state.updates = Some(updates.clone());

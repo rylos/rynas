@@ -128,7 +128,9 @@ assets = [
     ["../../packaging/fail2ban/jail.d/rynas-devices.conf", "usr/share/doc/rynas/examples/fail2ban/jail.d/", "644"],
 ]
 systemd-units = [
-    { unit-scripts = "../../packaging/systemd", unit-name = "rynasd", enable = true, start = true },
+    # restarted on upgrade by the postinst, not here: under an apt run of rynasd itself the
+    # restart waits for the end of the run (packaging/deb/maintainer-scripts/postinst, #92)
+    { unit-scripts = "../../packaging/systemd", unit-name = "rynasd", enable = true, start = true, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-scripts = "../../packaging/systemd", unit-name = "rynas-web", enable = true, start = true },
     # network safety net (D-NET): boot guard before networkd, watchdog 5 minutes after boot;
     # neither runs at install time
