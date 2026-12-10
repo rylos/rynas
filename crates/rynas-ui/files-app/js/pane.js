@@ -355,6 +355,7 @@ export class Pane {
     this.colKey = null;
     const keep = new Set(this.sel);
     const cursorPath = this.visible[this.cursor]?.path;
+    const anchorPath = this.visible[this.anchor]?.path;
     const path = this.path;
     const seq = this.loadSeq + 1;
     await this.load();
@@ -367,6 +368,9 @@ export class Pane {
     this.sel = new Set([...keep].filter((p) => shown.has(p)));
     const i = this.visible.findIndex((e) => e.path === cursorPath);
     if (i >= 0) this.cursor = i;
+    // Shift+click and Shift+arrows extend from the same item, not from its old row number
+    const a = this.visible.findIndex((e) => e.path === anchorPath);
+    this.anchor = a >= 0 ? a : this.cursor;
     this.render();
   }
 
@@ -632,9 +636,12 @@ export class Pane {
   /** Redraws after the tree changed, the cursor staying on its item (or on `at`). */
   retree(at) {
     const cur = at || this.visible[this.cursor]?.path;
+    const anchorPath = this.visible[this.anchor]?.path;
     this.refilter();
     const i = this.visible.findIndex((e) => e.path === cur);
     if (i >= 0) this.cursor = i;
+    const a = this.visible.findIndex((e) => e.path === anchorPath);
+    this.anchor = a >= 0 ? a : this.cursor;
     if (this.sel.size) {
       const shown = new Set(this.visible.map((e) => e.path));
       this.sel = new Set([...this.sel].filter((p) => shown.has(p)));
