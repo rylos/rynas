@@ -1,8 +1,8 @@
 schema = 1
 id = "jdownloader"
 name = "JDownloader 2"
-version = "1.0.2"
-app_version = "v26.11.2"
+version = "1.0.3"
+app_version = "v26.12.1"
 update_policy = "minor"
 description = "Download manager for file hosts and links, with its desktop interface in the browser."
 homepage = "https://jdownloader.org"
