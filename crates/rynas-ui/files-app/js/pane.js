@@ -198,7 +198,7 @@ export class Pane {
         <button class="icon-btn b-up">${svg("up")}</button>
         <button class="icon-btn b-refresh">${svg("refresh")}</button>
         <div class="crumbs"></div>
-        <label class="filter-box">${svg("filter")}<input type="text" spellcheck="false"><span class="mode"></span></label>
+        <label class="filter-box">${svg("filter")}<input type="text" spellcheck="false"><span class="mode" role="button" aria-pressed="false">${svg("subdirs")}</span></label>
         <div class="seg views">
           <button data-v="list">${svg("list")}</button>
           <button data-v="grid">${svg("grid")}</button>
@@ -976,12 +976,14 @@ export class Pane {
     const flat = $(".b-flat", this.el);
     flat.setAttribute("aria-label", t("files.menus.flat_view"));
     this.renderFlatTitle(flat);
-    $(".filter-box .mode", this.el).textContent = t("files.pane.subfolders");
+    $(".filter-box .mode", this.el).setAttribute("aria-label", t("files.pane.subfolders"));
     this.renderFilterMode();
   }
 
   renderFilterMode() {
-    $(".filter-box .mode", this.el).classList.toggle("on", this.searchMode);
+    const mode = $(".filter-box .mode", this.el);
+    mode.classList.toggle("on", this.searchMode);
+    mode.setAttribute("aria-pressed", String(this.searchMode));
     this.filterInput.placeholder = this.searchMode
       ? t("files.pane.search_in_p", { p: baseName(this.path) || t("files.pane.all_folders") })
       : t("files.pane.filter");
