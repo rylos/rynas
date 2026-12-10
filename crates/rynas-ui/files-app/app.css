@@ -458,7 +458,9 @@ dialog.dlg { max-height: 94vh; overflow: hidden auto;
   background: var(--surface); color: var(--text); box-shadow: var(--shadow);
   max-width: min(92vw, 560px); width: 100%;
 }
-dialog.dlg::backdrop { background: rgba(5, 7, 10, .55); backdrop-filter: blur(2px); }
+/* no blur behind: anything moving in a dialog (a transfer's bar, its chart, a video) made the
+   browser blur the whole page again at every frame, a CPU core's worth with software drawing */
+dialog.dlg::backdrop { background: rgba(5, 7, 10, .55); }
 dialog.dlg.wide { max-width: min(94vw, 760px); }
 .dlg-head { display: flex; align-items: center; gap: 10px; padding: 16px 18px 8px; }
 .dlg-head h2 { margin: 0; font-size: 1.12em; flex: 1; }
@@ -599,7 +601,7 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 1px 5px; border-radius
 dialog.quick {
   border: 0; padding: 0; background: transparent; width: 100vw; height: 100vh; max-width: 100vw; max-height: 100vh;
 }
-dialog.quick::backdrop { background: rgba(4, 5, 8, .82); backdrop-filter: blur(4px); }
+dialog.quick::backdrop { background: rgba(4, 5, 8, .82); }
 .ql { position: absolute; inset: 0; display: flex; flex-direction: column; }
 .ql-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; color: #e4e7ec; }
 .ql-head .t { flex: 1; min-width: 0; }
@@ -672,12 +674,14 @@ img[data-heic]:not([src]) { display: none; }
   position: absolute; inset: 0 auto 0 0; width: var(--p); border-radius: inherit;
   background: linear-gradient(90deg, var(--accent) 0%, var(--accent-2) 100%);
   box-shadow: 0 0 12px color-mix(in oklch, var(--accent) 45%, transparent);
-  transition: width .45s cubic-bezier(.22, .9, .32, 1);
+  transition: width .45s cubic-bezier(.22, .9, .32, 1); overflow: hidden;
 }
+/* the sheen slides as a transform (the compositor moves it, nothing is painted again each frame:
+   a moving background-position repainted the bar at the screen's rate for the whole copy) */
 .pbar > .fill::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit;
   background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,.28) 45%, transparent 70%);
-  background-size: 220% 100%; animation: sheen 1.8s linear infinite;
+  animation: sheen 1.8s linear infinite; will-change: transform;
 }
 .pbar > .verify {
   position: absolute; inset: 0 auto 0 0; width: 0; border-radius: inherit;
@@ -693,7 +697,7 @@ img[data-heic]:not([src]) { display: none; }
 .pbar.failed > .fill { background: var(--crit); }
 /* moved with transform (no layout per frame); the bar is 30% wide: -100% to 333% crosses it all */
 .pbar.indeterminate > .fill { width: 30% !important; animation: indet 1.3s ease-in-out infinite; transition: none; will-change: transform; }
-@keyframes sheen { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+@keyframes sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
 @keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(333%); } }
 @media (prefers-reduced-motion: reduce) {
   .pbar > .fill, .pbar > .verify { transition: none; }
