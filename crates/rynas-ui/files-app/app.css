@@ -248,7 +248,7 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .filter-box:focus-within { border-color: var(--accent); color: var(--text); }
 .filter-box input { border: 0; outline: 0; background: transparent; width: 100%; min-width: 0; }
 /* search every subfolder: a small toggle icon at the field's end, the text keeps the room */
-.filter-box .mode { display: grid; place-items: center; flex: none; width: 22px; height: 22px; margin-right: -4px; border-radius: 5px; color: var(--faint); cursor: pointer; }
+.filter-box .mode { display: grid; place-items: center; flex: none; margin-left: auto; width: 22px; height: 22px; margin-right: -4px; border-radius: 5px; color: var(--faint); cursor: pointer; }
 .filter-box .mode svg { width: 15px; height: 15px; }
 .filter-box .mode:hover { color: var(--text); background: var(--surface-3); }
 .filter-box .mode.on { color: var(--accent); background: var(--accent-soft); }
@@ -853,11 +853,12 @@ dialog.xfer { max-width: min(96vw, 520px); }
 /* medium widths: the filter is its icon until used, so the path keeps the room and no tool
    leaves the toolbar */
 @container sf (761px <= width <= 1100px) {
-  .filter-box { width: 34px; flex: none; }
+  /* closed, the subfolders icon is clipped (out of the box, not hidden: a wider box in two panes
+     or a narrow pane shows it); it stays open while typed in, holding text, or searching */
+  .filter-box { width: 34px; flex: none; overflow: hidden; }
   .filter-box input { width: 0; }
-  .filter-box:not(:focus-within):not(:has(input:not(:placeholder-shown))) .mode { display: none; }
-  .filter-box:focus-within, .filter-box:has(input:not(:placeholder-shown)) { width: 170px; }
-  .filter-box:focus-within input, .filter-box:has(input:not(:placeholder-shown)) input { width: 100%; }
+  .filter-box:focus-within, .filter-box:has(input:not(:placeholder-shown)), .filter-box:has(.mode.on) { width: 170px; }
+  .filter-box:focus-within input, .filter-box:has(input:not(:placeholder-shown)) input, .filter-box:has(.mode.on) input { width: 100%; }
 }
 
 @container sf (max-width: 760px) {
@@ -875,6 +876,7 @@ dialog.xfer { max-width: min(96vw, 520px); }
   .toolbar { flex-wrap: wrap; row-gap: 6px; }
   .crumbs, .path-input { order: -1; flex-basis: 100%; }
   .filter-box { width: auto; flex: 1; min-width: 60px; }
+  .filter-box input { width: 100%; }
   .toolbar .b-fwd, .toolbar .b-split, .toolbar .b-info, .toolbar .sep { display: none; }
   .xf-stats { grid-template-columns: repeat(2, 1fr); }
   .xfer-drawer { width: calc(100% - 20px); }
@@ -891,6 +893,7 @@ dialog:focus-visible, .scroller:focus-visible { outline: none; }
 
 /* two panes: narrower toolbars, the path keeps the room */
 .workspace.split .filter-box { width: 110px; }
+.workspace.split .filter-box input { width: 100%; }
 .toolbar .seg, .toolbar .icon-btn { flex: none; }
 .workspace.split .toolbar .seg button { padding: 4px 6px; }
 .workspace.split .toolbar .sep { display: none; }
@@ -1141,6 +1144,7 @@ dialog.dlg.space { max-width: min(96vw, 940px); }
   .toolbar { flex-wrap: wrap; row-gap: 6px; }
   .crumbs, .path-input { order: -1; flex-basis: 100%; min-width: 0; }
   .filter-box, .workspace.split .filter-box { width: auto; flex: 1; min-width: 60px; }
+  .filter-box input { width: 100%; } /* a wide box: never closed to its icon */
 }
 /* fewer tools: the ones gone are listed first in the More menu */
 @container pane (max-width: 520px) {

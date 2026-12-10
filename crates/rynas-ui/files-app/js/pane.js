@@ -246,6 +246,8 @@ export class Pane {
     $(".b-more", this.el).onclick = (e) => this.app.moreMenu(this, e.currentTarget);
     this.el.querySelectorAll(".views button[data-v]").forEach((b) => (b.onclick = () => this.setView(b.dataset.v)));
     $(".b-flat", this.el).onclick = () => this.setFlat(!this.flat);
+    // pressing the icon keeps the field focused: a closed field would close under the pointer
+    $(".filter-box .mode", this.el).onmousedown = (e) => e.preventDefault();
     $(".filter-box .mode", this.el).onclick = (e) => {
       e.preventDefault();
       this.setSearchMode(!this.searchMode);
