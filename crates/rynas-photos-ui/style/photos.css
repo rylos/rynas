@@ -47,6 +47,8 @@ rynas-photos {
 }
 .ph-rail-item:hover { background: var(--surface-hover, rgba(127, 127, 127, 0.12)); opacity: 1; }
 .ph-rail-item.active { background: var(--row-sel, rgba(80, 140, 255, 0.18)); opacity: 1; font-weight: 600; }
+/* "Android app" at the foot of the rail: a button that looks like the items */
+.ph-rail-app { margin-top: auto; font: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
 .ph-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; padding: 0 0 0 16px; }
 .ph-top {
   flex: none;
@@ -309,6 +311,7 @@ video.ph-media { width: 100%; height: 100%; }
     padding: 6px 8px;
   }
   .ph-back { padding: 6px 10px; margin-bottom: 0; }
+  .ph-rail-app { margin-top: 0; }
   .ph-main { padding: 0 0 0 8px; }
   .ph-app { overflow: hidden; }
   .ph-main { min-height: 0; }

@@ -1238,6 +1238,8 @@ kbd {
 .apk-body { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-2); flex: 1 1 200px; min-width: 0; }
 .apk-body > .fold { align-self: stretch; }
 .apk-fp { display: block; color: var(--text-muted); overflow-wrap: anywhere; user-select: all; }
+.apk-head { margin: var(--s-6) 0 var(--s-3); font-size: 1rem; font-weight: 600; }
+.apk-head:first-child { margin-top: 0; }
 .code-form { display: flex; flex-direction: column; gap: var(--s-3); max-width: 320px; }
 .codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2) var(--s-4); padding: var(--s-3) var(--s-4); border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--border); font-size: var(--fs-14); user-select: all; }
 .codes li { white-space: nowrap; }

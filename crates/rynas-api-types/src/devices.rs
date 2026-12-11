@@ -361,6 +361,8 @@ pub const ANDROID_APK_URL: &str = "https://github.com/rylos/rynas/releases/downl
 /// The metadata of [`ANDROID_APK_URL`] (`android.json`), read by the NAS, not the browser
 /// (GitHub's downloads have no CORS headers).
 pub const ANDROID_METADATA_URL: &str = "https://github.com/rylos/rynas/releases/download/android/android.json";
+/// The newest RyNAS Photos app, always at this address (release tag `android-photos`).
+pub const ANDROID_PHOTOS_APK_URL: &str = "https://github.com/rylos/rynas/releases/download/android-photos/rynas-photos-android.apk";
 /// The metadata of the RyNAS Photos app (`GET /v1/devices/android-app?app=photos`), the same
 /// shape at its own fixed release `android-photos`.
 pub const ANDROID_PHOTOS_METADATA_URL: &str = "https://github.com/rylos/rynas/releases/download/android-photos/android-photos.json";

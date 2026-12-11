@@ -3,7 +3,8 @@
 //! `/plugin-ui/photos/`), which defines `<rynas-photos>`; this page adds that module once and
 //! shows the element. `/photos…` is a page of its own, without the shell's bars (the address
 //! given to family members); the session stays the shell's: the element tells it with the
-//! window event `rynas-photos:unauth` when it is over.
+//! window event `rynas-photos:unauth` when it is over. Its rail's "Android app" asks with
+//! `rynas-photos:android-app` for the shell's dialog with the RyNAS Photos app.
 
 use std::cell::Cell;
 
@@ -92,6 +93,10 @@ fn load(state: RwSignal<Load>) {
 pub fn Photos() -> impl IntoView {
     let state = load_state();
     load(state);
+    // Photos asks for the Android app dialog (its rail's "Android app") with this event
+    let app_open = RwSignal::new(false);
+    let listener = window_event_listener_untyped("rynas-photos:android-app", move |_| app_open.set(true));
+    on_cleanup(move || listener.remove());
     view! {
         <div class="photos-page">
             <Show when=move || matches!(state.get(), Load::Idle | Load::Loading)>
@@ -109,6 +114,9 @@ pub fn Photos() -> impl IntoView {
                 </div>
             </Show>
             <rynas-photos class=move || if state.get() == Load::Ready { "photos-app" } else { "photos-app photos-hidden" } aria-label=move || t("nav.photos")></rynas-photos>
+            <Show when=move || app_open.get()>
+                <crate::android_app::AndroidAppDialog photos_only=true on_close=Callback::new(move |_| app_open.set(false)) />
+            </Show>
         </div>
     }
 }

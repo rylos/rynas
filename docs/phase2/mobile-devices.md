@@ -286,6 +286,14 @@ by rynas-web): HTTPS only, 8 s timeout, at most 16 KiB, checked (version of lett
 in memory 6 hours, a failure 10 minutes, one fetch at a time. A failure, or rynasd not
 answering, is `{"state":"unavailable"}`.
 
+**RyNAS Photos app.** The photo app has its own fixed release, tag `android-photos`
+(`rynas-photos-android.apk` and `android-photos.json`, same shape and checks, read with
+`GET /v1/devices/android-app?app=photos`). For a user with Photos its box is a second card
+"RyNAS Photos for Android" on the Devices page and the second box of the user menu's dialog
+(each box then under its app's name). Photos' own rail ends with "Android app": the element
+sends the window event `rynas-photos:android-app` and the shell opens the same dialog with
+only the RyNAS Photos box. The pairing dialog keeps only the management app.
+
 ## 7. Phases
 
 | Phase | Content |

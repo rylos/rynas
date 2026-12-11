@@ -70,6 +70,13 @@ pub fn unauth() {
     }
 }
 
+/// Asks the shell for its dialog with the RyNAS Photos app for Android.
+pub fn android_app() {
+    if let Ok(e) = web_sys::Event::new("rynas-photos:android-app") {
+        let _ = window().dispatch_event(&e);
+    }
+}
+
 /// `GET <BASE><path>` as JSON.
 pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Fail> {
     send("GET", &format!("{}{path}", base()), None).await

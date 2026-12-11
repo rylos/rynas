@@ -6926,6 +6926,9 @@ dev.app_scan	Inquadra con il telefono
 dev.app_download	Scarica l'APK
 dev.app_signer	SHA-256 del certificato di firma
 dev.app_qr	Codice QR con il link per scaricare l'app Android
+dev.photos_app	RyNAS Photos per Android
+dev.photos_app_qr	Codice QR con il link per scaricare l'app RyNAS Photos per Android
+dev.manage_app	RyNAS per Android
 dev.app_first	Non hai ancora l'app? Prima scaricala
 dev.app_unreachable	Il NAS non raggiunge GitHub per controllare la versione pubblicata; il link per scaricare funziona comunque.
 dev.app_invalid	Le informazioni dell'app pubblicata non sono valide, quindi la versione non si può controllare; il NAS riprova fra qualche minuto. Il link per scaricare funziona comunque.

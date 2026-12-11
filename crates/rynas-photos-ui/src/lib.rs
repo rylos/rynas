@@ -215,6 +215,10 @@ fn Root() -> impl IntoView {
                         }
                     })
                     .collect_view()}
+                // where to get RyNAS Photos for the phone: the shell shows its dialog
+                <button type="button" class="ph-rail-item ph-rail-app" on:click=move |_| api::android_app()>
+                    {t("android_app")}
+                </button>
             </nav>
             <div class="ph-main">
                 <header class="ph-top" class:selecting=move || sel.active()>
