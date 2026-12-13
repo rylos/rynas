@@ -4,7 +4,7 @@
 
 use std::io::Write;
 
-use crate::error::{Result, invalid};
+use crate::error::{Error, Result, invalid};
 use crate::fragment::{FragmentHeader, Sample, TrackRun, fragment_header, write_all_vectored};
 use crate::init::VIDEO_TIMESCALE;
 
@@ -184,10 +184,11 @@ impl<D: AsRef<[u8]>> Fragmenter<D> {
                     keyframe || max_duration.is_some_and(|m| time - first_time >= u64::from(m))
                 }
             };
-            self.last_delta = delta;
             if close {
+                // on error the pending frames stay and this frame is not added
                 ready = Some(self.emit(time)?);
             }
+            self.last_delta = delta;
         }
         self.frames.push(Frame {
             data,
@@ -229,27 +230,30 @@ impl<D: AsRef<[u8]>> Fragmenter<D> {
         };
         let end = match end_time {
             Some(e) if e > last.time => e,
-            _ => last.time + u64::from(fallback),
+            _ => last.time.saturating_add(u64::from(fallback)),
         };
         self.emit(end).map(Some)
     }
 
-    /// Emits every pending video frame, the last one ending at `end`.
+    /// Emits every pending video frame, the last one ending at `end`. On error nothing is
+    /// consumed: the pending video and audio frames and the sequence number stay as they were.
     fn emit(&mut self, end: u64) -> Result<ReadyFragment<D>> {
-        let frames = std::mem::take(&mut self.frames);
-        let start_time = frames[0].time;
-        let keyframe = frames[0].keyframe;
-        let mut durations = Vec::with_capacity(frames.len());
-        for (i, f) in frames.iter().enumerate() {
-            let next = frames.get(i + 1).map_or(end, |n| n.time);
-            durations.push(
-                u32::try_from(next - f.time).or_else(|_| invalid("frame duration too large"))?,
-            );
+        let start_time = self.frames[0].time;
+        let keyframe = self.frames[0].keyframe;
+        let mut durations = Vec::with_capacity(self.frames.len());
+        for (i, f) in self.frames.iter().enumerate() {
+            let next = self.frames.get(i + 1).map_or(end, |n| n.time);
+            let d = next
+                .checked_sub(f.time)
+                .and_then(|d| u32::try_from(d).ok())
+                .ok_or_else(|| Error::Invalid("frame duration too large".into()))?;
+            durations.push(d);
         }
         let mut runs = vec![TrackRun {
             track_id: self.video_track,
             base_decode_time: start_time,
-            samples: frames
+            samples: self
+                .frames
                 .iter()
                 .zip(&durations)
                 .map(|(f, &duration)| Sample {
@@ -261,21 +265,21 @@ impl<D: AsRef<[u8]>> Fragmenter<D> {
                 .collect(),
         }];
         // audio frames that start before the end of this fragment
-        let mut audio_taken = Vec::new();
+        let mut audio_n = 0;
         if let Some((track_id, timescale)) = self.audio {
             let end_audio =
                 (u128::from(end) * u128::from(timescale) / u128::from(VIDEO_TIMESCALE)) as u64;
-            let n = self
+            audio_n = self
                 .audio_frames
                 .iter()
                 .take_while(|a| a.time < end_audio)
                 .count();
-            audio_taken = self.audio_frames.drain(..n).collect::<Vec<_>>();
-            if let Some(first) = audio_taken.first() {
+            let audio = &self.audio_frames[..audio_n];
+            if let Some(first) = audio.first() {
                 runs.push(TrackRun {
                     track_id,
                     base_decode_time: first.time,
-                    samples: audio_taken
+                    samples: audio
                         .iter()
                         .map(|a| Sample {
                             data: a.data.as_ref(),
@@ -289,6 +293,9 @@ impl<D: AsRef<[u8]>> Fragmenter<D> {
         }
         let header = fragment_header(self.sequence, &runs)?;
         drop(runs);
+        // everything fallible is done: consume the frames
+        let frames = std::mem::take(&mut self.frames);
+        let audio: Vec<D> = self.audio_frames.drain(..audio_n).map(|a| a.data).collect();
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1).max(1);
         Ok(ReadyFragment {
@@ -299,7 +306,7 @@ impl<D: AsRef<[u8]>> Fragmenter<D> {
             keyframe,
             video_frames: frames.len(),
             video: frames.into_iter().map(|f| f.data).collect(),
-            audio: audio_taken.into_iter().map(|a| a.data).collect(),
+            audio,
         })
     }
 }
@@ -417,5 +424,24 @@ mod tests {
         assert!(f.push_audio(vec![], 0, 1024).is_err(), "time went back");
         let mut no_audio = Fragmenter::<Vec<u8>>::new(1, FragmentMode::PerFrame);
         assert!(no_audio.push_audio(vec![], 0, 1).is_err());
+    }
+
+    #[test]
+    fn failed_emit_keeps_pending_frames() {
+        let mut f =
+            Fragmenter::new(1, FragmentMode::PerGop { max_duration: None }).with_audio(2, 8000);
+        f.push_video(frame(0), 0, true).unwrap();
+        f.push_video(frame(1), 3000, false).unwrap();
+        f.push_audio(frame(9), 0, 160).unwrap();
+        // the last frame would last more than u32::MAX ticks
+        let too_far = 3000 + (1u64 << 32) + 1;
+        assert!(f.finish(Some(too_far)).is_err());
+        // nothing was lost: a valid finish emits both frames, the audio and sequence 1
+        let r = f.finish(Some(6000)).unwrap().unwrap();
+        assert_eq!(r.sequence, 1);
+        assert_eq!(r.video_frames, 2);
+        assert_eq!(r.duration, 6000);
+        assert_eq!(r.audio.len(), 1);
+        assert!(f.finish(None).unwrap().is_none());
     }
 }

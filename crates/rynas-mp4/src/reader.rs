@@ -301,6 +301,7 @@ pub fn parse_moof(data: &[u8], moof_offset: u64, init: &InitInfo) -> Result<Moof
         sequence: 0,
         trafs: Vec::new(),
     };
+    let mut implicit_base = moof_offset;
     for b in iter_boxes(body) {
         let (t, b) = b?;
         match &t {
@@ -309,14 +310,29 @@ pub fn parse_moof(data: &[u8], moof_offset: u64, init: &InitInfo) -> Result<Moof
                 f.full()?;
                 moof.sequence = f.u32()?;
             }
-            b"traf" => moof.trafs.push(parse_traf(b, moof_offset, init)?),
+            b"traf" => {
+                // without base-data-offset-present or default-base-is-moof, the first
+                // traf's base is the moof start and each later one starts where the
+                // previous traf's data ended (ISO/IEC 14496-12, 8.8.7.1)
+                let (traf, data_end) = parse_traf(b, moof_offset, implicit_base, init)?;
+                implicit_base = data_end;
+                moof.trafs.push(traf);
+            }
             _ => {}
         }
     }
     Ok(moof)
 }
 
-fn parse_traf(traf: &[u8], moof_offset: u64, init: &InitInfo) -> Result<TrackFragment> {
+/// Parses one `traf`; `implicit_base` is the base data offset used when tfhd sets neither
+/// base-data-offset-present nor default-base-is-moof. Returns the fragment and the end of
+/// its data (the implicit base of the next traf).
+fn parse_traf(
+    traf: &[u8],
+    moof_offset: u64,
+    implicit_base: u64,
+    init: &InitInfo,
+) -> Result<(TrackFragment, u64)> {
     let tfhd =
         find_box(traf, b"tfhd")?.ok_or_else(|| Error::Invalid("traf without tfhd".into()))?;
     let mut f = Fields::new(tfhd);
@@ -326,7 +342,11 @@ fn parse_traf(traf: &[u8], moof_offset: u64, init: &InitInfo) -> Result<TrackFra
         .track(track_id)
         .ok_or_else(|| Error::Invalid(format!("fragment for unknown track {track_id}")))?;
     let (mut def_dur, mut def_size, mut def_flags) = track.trex_defaults;
-    let mut base_offset = moof_offset;
+    let mut base_offset = if flags & 0x02_0000 != 0 {
+        moof_offset // default-base-is-moof
+    } else {
+        implicit_base
+    };
     if flags & 0x01 != 0 {
         base_offset = f.u64()?;
     }
@@ -413,16 +433,21 @@ fn parse_traf(traf: &[u8], moof_offset: u64, init: &InitInfo) -> Result<TrackFra
                 keyframe: sflags & SAMPLE_IS_NON_SYNC == 0,
                 composition_offset: cts,
             });
-            offset += u64::from(size);
-            decode_time += u64::from(duration);
+            offset = offset
+                .checked_add(u64::from(size))
+                .ok_or_else(|| Error::Invalid("sample offset overflows".into()))?;
+            decode_time = decode_time.saturating_add(u64::from(duration));
         }
         next_offset = offset;
     }
-    Ok(TrackFragment {
-        track_id,
-        base_decode_time,
-        samples,
-    })
+    Ok((
+        TrackFragment {
+            track_id,
+            base_decode_time,
+            samples,
+        },
+        next_offset,
+    ))
 }
 
 /// Summary of one track inside a fragment.
@@ -514,7 +539,9 @@ const MAX_HEADER_BOX: u64 = 16 << 20;
 /// Scans a file: parses the init segment and every complete fragment, and finds where valid
 /// data ends. A fragment whose `moof` or `mdat` is cut short, or whose samples point outside
 /// its `mdat`, ends the scan there (`valid_len`); the caller may truncate the file to it
-/// (`File::set_len`). Boxes other than `moof`/`mdat` between fragments are skipped.
+/// (`File::set_len`). Boxes other than `moof`/`mdat` between fragments are skipped. A box
+/// header that cannot be valid (size below the header, a 64-bit size past the end of the
+/// file) after the init segment is treated like a torn tail too.
 pub fn scan<R: Read + Seek>(r: &mut R) -> Result<FileIndex> {
     let file_len = r.seek(SeekFrom::End(0))?;
     // init: every box up to and including moov
@@ -523,10 +550,12 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> Result<FileIndex> {
         let Some(h) = header_at(r, pos, file_len)? else {
             return invalid("file ends before the init segment");
         };
+        // size 0: to the end of the file; header_at guarantees at least 8 bytes there, and
+        // any explicit size is at least the header, so pos always moves forward
         let size = h.size.unwrap_or(file_len - pos);
-        if pos + size > file_len {
+        let Some(end) = pos.checked_add(size).filter(|&e| e <= file_len) else {
             return invalid("file ends inside the init segment");
-        }
+        };
         if &h.typ == b"moov" {
             if size > MAX_HEADER_BOX {
                 return invalid("moov too large");
@@ -534,27 +563,34 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> Result<FileIndex> {
             // moov alone: its len is then counted from the file start
             let moov = read_exact_at(r, pos, size as usize)?;
             let mut info = parse_init(&moov)?;
-            info.len = pos + size;
+            info.len = end;
             break info;
         }
         if &h.typ == b"moof" {
             return invalid("moof before moov");
         }
-        pos += size;
+        pos = end;
     };
     pos = init.len;
     let mut fragments = Vec::new();
     let mut valid_len = pos;
+    // a header that is missing, cut short or impossible ends the scan; I/O errors do not
+    let header = |r: &mut R, pos: u64| match header_at(r, pos, file_len) {
+        Ok(h) => Ok(h),
+        Err(Error::Invalid(_)) => Ok(None),
+        Err(e) => Err(e),
+    };
     while pos < file_len {
-        let Some(h) = header_at(r, pos, file_len)? else {
+        let Some(h) = header(r, pos)? else {
             break;
         };
         let Some(size) = h.size else { break }; // size 0: still being written
-        if pos + size > file_len {
+        // size >= 8 (BoxHeader rejects less), so `end` is always past `pos`
+        let Some(end) = pos.checked_add(size).filter(|&e| e <= file_len && e > pos) else {
             break;
-        }
+        };
         if &h.typ != b"moof" {
-            pos += size;
+            pos = end;
             if &h.typ != b"mdat" {
                 valid_len = pos; // free/skip/sidx/... between fragments
             }
@@ -567,24 +603,24 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> Result<FileIndex> {
         let Ok(moof) = parse_moof(&moof_bytes, pos, &init) else {
             break;
         };
-        let mdat_pos = pos + size;
-        let Some(mh) = header_at(r, mdat_pos, file_len)? else {
+        let mdat_pos = end;
+        let Some(mh) = header(r, mdat_pos)? else {
             break;
         };
         if &mh.typ != b"mdat" {
             break;
         }
         let Some(mdat_size) = mh.size else { break };
-        let mdat_end = mdat_pos + mdat_size;
-        if mdat_end > file_len {
+        let Some(mdat_end) = mdat_pos.checked_add(mdat_size).filter(|&e| e <= file_len) else {
             break;
-        }
+        };
         let data_start = mdat_pos + u64::from(mh.header_len);
-        let inside = moof
-            .trafs
-            .iter()
-            .flat_map(|t| &t.samples)
-            .all(|s| s.offset >= data_start && s.offset + u64::from(s.size) <= mdat_end);
+        let inside = moof.trafs.iter().flat_map(|t| &t.samples).all(|s| {
+            s.offset >= data_start
+                && s.offset
+                    .checked_add(u64::from(s.size))
+                    .is_some_and(|e| e <= mdat_end)
+        });
         if !inside {
             break;
         }
@@ -863,6 +899,99 @@ mod tests {
             }
         );
         assert_eq!((s[1].offset, s[1].decode_time), (1106, 3077));
+    }
+
+    #[test]
+    fn scan_terminates_on_huge_largesize() {
+        let mut data = file(1);
+        let good = data.len() as u64;
+        // a box whose 64-bit size wraps pos + size around: must end the scan, not loop
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"free");
+        data.extend_from_slice(&0xFFFF_FFFF_FFFF_FFF0u64.to_be_bytes());
+        data.extend_from_slice(&[0; 32]);
+        let idx = scan(&mut Cursor::new(&data)).unwrap();
+        assert_eq!(idx.fragments.len(), 1);
+        assert_eq!(idx.valid_len, good);
+        // the same as a moof (the mdat end check)
+        let mut data = file(1);
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"moof");
+        data.extend_from_slice(&0xFFFF_FFFF_FFFF_FFF0u64.to_be_bytes());
+        let idx = scan(&mut Cursor::new(&data)).unwrap();
+        assert_eq!(idx.valid_len, good);
+    }
+
+    #[test]
+    fn scan_terminates_on_zero_and_short_sizes() {
+        for header in [[0u8, 0, 0, 0], [0, 0, 0, 4], [0, 0, 0, 7]] {
+            for typ in [b"moof", b"free"] {
+                let mut data = file(2);
+                let good = data.len() as u64;
+                data.extend_from_slice(&header);
+                data.extend_from_slice(typ);
+                data.extend_from_slice(&[0; 24]);
+                let idx = scan(&mut Cursor::new(&data)).unwrap();
+                assert_eq!(idx.fragments.len(), 2, "{header:?} {typ:?}");
+                assert_eq!(idx.valid_len, good, "{header:?} {typ:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn later_trafs_start_after_the_previous_traf_data() {
+        let info = parse_init(&init_segment(&tracks()).unwrap()).unwrap();
+        // two trafs, tfhd without base-data-offset-present or default-base-is-moof
+        let mut b = crate::boxes::BoxBuf::new();
+        let moof = b.start(b"moof");
+        // video: data offset 100 from the moof start, samples of 6 and 7 bytes
+        let traf = b.start(b"traf");
+        let p = b.start_full(b"tfhd", 0, 0);
+        b.u32(1);
+        b.end(p);
+        let p = b.start_full(b"trun", 0, 0x001 | 0x200);
+        b.u32(2);
+        b.i32(100);
+        b.u32(6);
+        b.u32(7);
+        b.end(p);
+        b.end(traf);
+        // audio: data offset 4 from the end of the video data, one 9-byte sample
+        let traf = b.start(b"traf");
+        let p = b.start_full(b"tfhd", 0, 0);
+        b.u32(2);
+        b.end(p);
+        let p = b.start_full(b"trun", 0, 0x001 | 0x200);
+        b.u32(1);
+        b.i32(4);
+        b.u32(9);
+        b.end(p);
+        // a second trun without data offset continues after the first
+        let p = b.start_full(b"trun", 0, 0x200);
+        b.u32(1);
+        b.u32(5);
+        b.end(p);
+        b.end(traf);
+        b.end(moof);
+        let m = parse_moof(&b.buf, 1000, &info).unwrap();
+        let offsets: Vec<Vec<u64>> = m
+            .trafs
+            .iter()
+            .map(|t| t.samples.iter().map(|s| s.offset).collect())
+            .collect();
+        assert_eq!(offsets, vec![vec![1100, 1106], vec![1117, 1126]]);
+        // with default-base-is-moof the audio offset counts from the moof again
+        let mut b2 = b.buf.clone();
+        let tfhd2 = b2
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| w == b"tfhd")
+            .nth(1)
+            .unwrap()
+            .0;
+        b2[tfhd2 + 5] = 0x02; // flags 0x020000
+        let m = parse_moof(&b2, 1000, &info).unwrap();
+        assert_eq!(m.trafs[1].samples[0].offset, 1004);
     }
 
     #[test]
