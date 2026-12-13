@@ -383,7 +383,7 @@ async fn downloaded_catalogue_is_merged() {
     let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
     let c: AppCatalog = json_of(s, &b);
     assert!(c.issues.is_empty(), "{:?}", c.issues);
-    assert_eq!(c.apps.len(), 14);
+    assert_eq!(c.apps.len(), 15);
     let uk = c.apps.iter().find(|a| a.id == "uptime-kuma").unwrap();
     assert_eq!(uk.version, "99.0.0");
     let (s, b) = call(&e, "GET", "/v1/apps/catalog-source", None).await;
@@ -407,8 +407,10 @@ async fn catalogue_cards_detail_and_images() {
     let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
     let c: AppCatalog = json_of(s, &b);
     assert!(c.issues.is_empty(), "{:?}", c.issues);
-    // the curated 14: retired entries are listed only where installed, never installed again
-    assert_eq!(c.apps.len(), 14);
+    // the curated 15 (14 of 2026-12-04, Frigate back on 2026-12-13): retired entries are
+    // listed only where installed, never installed again
+    assert_eq!(c.apps.len(), 15);
+    assert!(c.apps.iter().any(|a| a.id == "frigate"));
     assert!(!c.apps.iter().any(|a| a.retired || a.id == "portainer-ce"));
     let (s, b) = call(&e, "POST", "/v1/apps/catalog/portainer-ce/plan", Some(json!({}))).await;
     assert_eq!(s, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));

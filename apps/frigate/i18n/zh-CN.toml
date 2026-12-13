@@ -18,7 +18,7 @@ hw-accel.description = "将 /dev/dri 映射到容器，并在初始配置中启�
 
 [form]
 HW_ACCEL.title = "Intel GPU 加速"
-HW_ACCEL.description = "将核显交给 Frigate，用于视频解码（VA-API）和目标检测（OpenVINO）。建议启用，单靠 CPU 检测通常只能处理一两台摄像头。"
+HW_ACCEL.description = "将核显交给 Frigate，用于视频解码（VA-API）和目标检测（OpenVINO，需要 Intel 第 6 代（Skylake）或更新平台）。建议启用，单靠 CPU 检测通常只能处理一两台摄像头。"
 LIBVA_DRIVER.title = "VA-API 驱动"
 LIBVA_DRIVER.description = "Intel Broadwell（第 5 代）及更新平台用 iHD，Gemini Lake Celeron（J4105、J4125）及更旧平台用 i965。"
 LIBVA_DRIVER.enum_labels = ["iHD（较新的 Intel 平台）", "i965（Gemini Lake 及更旧平台）"]
@@ -51,7 +51,7 @@ title = "硬件"
 "notes[1].text" = "d898629e"
 "notes[2].text" = "95710e8c"
 "form.HW_ACCEL.title" = "dde0f945"
-"form.HW_ACCEL.description" = "78b2917c"
+"form.HW_ACCEL.description" = "73e8e51e"
 "form.LIBVA_DRIVER.title" = "7cf12854"
 "form.LIBVA_DRIVER.description" = "f823ddf1"
 "form.LIBVA_DRIVER.enum_labels" = "35326c11"

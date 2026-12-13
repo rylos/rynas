@@ -4,7 +4,7 @@
     "HW_ACCEL": {
       "type": "boolean",
       "title": "Intel GPU acceleration",
-      "description": "Gives Frigate the iGPU for video decoding (VA-API) and object detection (OpenVINO). Strongly advised: CPU detection only copes with one or two cameras.",
+      "description": "Gives Frigate the iGPU for video decoding (VA-API) and object detection (OpenVINO, which needs Intel 6th generation (Skylake) or newer). Strongly advised: CPU detection only copes with one or two cameras.",
       "default": true,
       "x-ui": { "widget": "switch" }
     },

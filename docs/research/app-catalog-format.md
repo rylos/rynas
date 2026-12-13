@@ -236,7 +236,10 @@ Full digests are in each `apps/<id>/compose.yaml`.
   catalogue of 14: actual-budget, cloudflared, dockge, dockhand, forgejo, frigate,
   jdownloader, mealie, nginx-proxy-manager, pigallery2, pocket-id, portainer-ce,
   stirling-pdf (Arcane is the one container manager kept: free licence, active; anything
-  else installs from its image as a stack).
+  else installs from its image as a stack). Frigate came back on 2026-12-13 (catalogue of 15):
+  offered again for new installs, like Immich. Taking `retired` away needs nothing else; its
+  `min_rynas` stays at 0.9.64 (the entry's `nocow` folder already needed a rynas newer than
+  0.9.21).
 - **`security.devices`**: services allowed to map host devices that are not a GPU (a USB
   Zigbee coordinator). Before, any `devices:` needed `hardware.gpu`, which would have forced a
   false GPU claim on Zigbee2MQTT.
