@@ -1,0 +1,69 @@
+# Surveillance plugin — Phase 0 decisions
+
+Status: **taken** = chosen by the maintainer; **proposed** = technical choice from the
+research, taken unless the maintainer objects; **open** = needs the maintainer (last section).
+Research behind each row: `research/`.
+
+## Taken (maintainer, 2026-12-13)
+
+| ID | Topic | Decision |
+|---|---|---|
+| D-SV-WHY | Own module or catalogue app | native Rust plugin, "ultra fast" like Photos; **Frigate stays** available as a catalogue Docker app |
+| D-SV-PKG | Footprint | own `.deb` `rynas-surveillance`, daemon behind rynas-web through the plugin proxy, SQLite, rynasd grants paths/ACLs; not installed = zero RAM; installed without enabled cameras = no process (socket activation); resident only while cameras are enabled |
+| D-SV-REC | Default recording | **event-only**, events detected **by the cameras** (as Home Assistant does today); continuous only as a per-camera option |
+| D-SV-AI | Recognition | object/person recognition optional and the **last** milestone (V8), together with NAS-side motion |
+| D-SV-CAMS | First cameras | Foscam FI9831W (Foscam A), Foscam FI9805W (Foscam B), ABUS TVIP11561 (ABUS) must work first (`research/cameras-and-events.md`) |
+| D-SV-SECRET | Camera passwords | entered by the maintainer into the plugin, sealed like other rynas secrets; the developer never handles them |
+| D-SV-TEST | Test access | the home cameras reached through temporary SSH tunnels via the home NAS; each milestone ends testable: headless browser with real clicks, then DS920+ / QNAP |
+| D-SV-HW | Targets | QNAP J1800 2 GB (must be supported), DS920+ J4125, DS923+ R1600 (no iGPU) |
+| D-SV-IDLE | Rest | idle low power: no periodic disk work, disks can spin down (event-only + RAM prebuffer) |
+| D-SV-STORE | Recording storage | own btrfs subvolume (or share) without snapshots, NOCOW; index in SQLite on the system volume |
+| D-SV-LIVE | Live paths | MSE over WebSocket first (rynas-web gets WebSocket pass-through in the plugin proxy), WebRTC later, HLS for Android |
+| D-SV-APP | Phone app | **RyNAS Surveillance**, a new Gradle module `:surveillance` in `rynas-apk` on `:common`, like `:photos` |
+| D-SV-GENERIC | Platform | generic Debian, nothing Synology-specific |
+| D-SV-NAMES | Neutral product | no commercial product names in UI texts, code or commits (research docs may) |
+| D-SV-LIC | Licences | permissive only in the binary; GPL programs only as subprocesses (ffmpeg) |
+| D-SV-PAR | Process | milestones V0–V8, up to ~10 agents in parallel per milestone |
+
+## Proposed (technical)
+
+| ID | Topic | Recommendation |
+|---|---|---|
+| D-SV-FORMAT | Container | fMP4 files ≤ 60 s (one fragment per GOP) + per-fragment index in SQLite; `view.mp4`, HLS VOD and MSE built from byte ranges, no second copy; files readable without the DB, DB rebuildable from files |
+| D-SV-MP4 | MP4 writer | own crate `rynas-mp4` (few boxes, zero-copy, `hvc1`), tested against ffprobe, Chrome MSE, Media3 (muxide as test oracle) |
+| D-SV-RTSP | RTSP client | `retina` (MIT/Apache), one session per camera stream fanned out internally; behind a trait |
+| D-SV-ONVIF | ONVIF | `oxvif` (MIT) behind our own trait, own quick-xml SOAP fallback for the ~15 calls needed |
+| D-SV-EVSRC | Event sources | priority: vendor stream (ISAPI alertStream) → ONVIF PullPoint → push (optional) → polling (Foscam `getDevState` 1 s) → NAS motion (V8); auto-selected, user override; one subscription per camera |
+| D-SV-PREBUF | Pre-roll | GOP-aligned ring of compressed frames in RAM per recorded stream, also the live first frame; never a disk ring buffer |
+| D-SV-CLOCK | Time | NAS receive time for events and recordings; camera time only for debug; ONVIF auth with the measured clock offset |
+| D-SV-SECFLOW | Secret flow | UI → rynasd route → sealed with rynasd's age key (`SecretBox`) in rynasd's state → delivered unsealed to the plugin over its socket, kept in RAM only; never returned, never logged (Foscam query-string redaction) |
+| D-SV-DIR | rynasd ↔ plugin | rynasd → plugin only (as Photos); plugin events reach rynasd on a feed rynasd keeps open |
+| D-SV-NOTIFY | Alerts | rynas-notify events, new opt-in category `surveillance`; device push only to users with the `alerts` right on that camera; app fetches the snapshot with its bearer |
+| D-SV-PERM | Permissions | per camera (or all) on users and groups: live, playback, export, ptz, alerts, manage; administrators all |
+| D-SV-CAMHOST | Addresses | host and port typed by the user are kept; camera-returned URLs give only path and query (NAT, VPN, tunnels) |
+| D-SV-SNAP | Thumbnails | camera snapshot URI at event start; else ffmpeg on one prebuffer key frame; stored on the system volume |
+| D-SV-RETAINRUN | Retention runs | at file close and when disks are awake (`when_awake`), never a timer that spins disks up; disk-full guard always |
+
+## Answered by the maintainer (2026-12-13)
+
+The recommendations below are the defaults. **D-SV-FLEX**: every setting is flexible as in the best
+systems: a global default, overridable per camera (and per schedule or mode where it applies:
+recording mode, event sources, pre/post-roll, retention by days and/or size, streams, audio,
+storage location, alerts, permissions), with nothing hard-coded that a user could reasonably want
+to change.
+
+| ID | Question | Options | Default (flexible) |
+|---|---|---|---|
+| D-SV-NAME | Name of the module in the web UI | "Surveillance" · "Cameras" | **Surveillance** (Italian: "Videosorveglianza") (matches the app "RyNAS Surveillance") |
+| D-SV-RETAIN | Default retention per camera | 3 · 7 · 14 · 30 days; or a quota only | **30 days** (the maintainer's current recorder setting) + disk-full guard, changeable per camera; the camera page notes that offices in Italy/EU are usually expected to keep footage only 24 h to about a week |
+| D-SV-PRE | Pre- and post-roll defaults | pre 3 / 5 / 10 s; post 5 / 10 / 30 s | **pre 5 s, post 5 s** (the maintainer's current recorder settings; max pre 30 s); ~3.5 MB RAM per 4 Mbit/s camera; polling (1 s) and Wi-Fi delays fit inside 5 s; post-roll is extended by new events anyway |
+| D-SV-PUSH | Allow cameras to push events to the NAS (ONVIF Basic Notification, Hikvision HTTP host) | never · optional, off by default · on when the camera supports it | **optional, off by default (V5)**: needs an inbound port, a firewall row and a change on the camera; ISAPI stream / PullPoint / polling cover the home cameras |
+| D-SV-CAMWRITE | May the plugin change camera settings (enable motion, tick "notify center", fix NTP/time zone, set the I-frame interval)? | read-only always · read-only + "Fix on the camera" button with confirmation · automatic | **read-only checks + an explicit fix button** per finding; the Foscam time zone is fixed by hand by the maintainer first |
+| D-SV-STOREDEF | Default recording location | largest data volume · the system volume · always ask at first camera | **ask once at the first camera, preselecting the largest data volume** (never the system volume) |
+| D-SV-SHARE | Make recordings visible as a share | hidden subvolume only · read-only share "Surveillance" for administrators · read/write share | **hidden by default + a toggle for a read-only administrators' share** (MP4s copyable over SMB/File; deletes only through the plugin, so the index stays right) |
+| D-SV-AUDIO | Record camera audio | on by default · off by default, per camera | **off by default** (audio recording is more sensitive legally; ABUS indoors); on per camera |
+| D-SV-H265 | H.265 cameras | transcode to H.264 · store as is and show the H.264 sub-stream when the browser cannot decode · VAAPI transcode where possible | **store as is + sub-stream fallback with a notice**; optional on-demand VAAPI transcode on J4125-class hardware later, off by default (R1600 has no GPU) |
+| D-SV-MQTT | MQTT / Home Assistant | none (webhooks only) · MQTT client to an existing broker with HA discovery · bundle a broker | **MQTT client to the existing broker** (Home Assistant's), optional, in V5; restream for HA (to stop it opening its own camera sessions) later |
+| D-SV-USERS | Family members and colleagues | administrators only · any user with rights on a camera (web and app) | **any user with a camera right**; needs non-administrator sign-in to the web interface and pairing of the Surveillance app for those users (today pairing is open to administrators only, `../phase2/mobile-devices.md` §2), ideally with a per-app scope limited to the plugin |
+| D-SV-IMPORT | Imports in V7 | Frigate YAML only · + the previous NAS recorder's camera configuration | **both** (read-only; the home NAS's recorder holds the three cameras with working ports and paths) |
+| D-SV-CONT | Continuous recording option | not offered · offered per camera (main) · offered + "sub stream 24/7, main on events" | **offered per camera, off by default**, with a warning that the disks will not sleep; the mixed mode later |
