@@ -135,6 +135,57 @@ question D-SV-PRE): pre 5 s, post 5 s (the maintainer's current recorder setting
 group. The recorder sees only "window open/closed"; modes and schedules (V7) gate whether a
 window records and whether it notifies.
 
+### 4.4 V1 API
+
+Types in `rynas_api_types::surveillance` (rynasd ↔ plugin contracts in its `internal` module);
+owners per file in `v1-work-packages.md`. Plugin routes are below
+`/api/v1/plugins/surveillance/` (rynas-web adds the session user as `x-rynas-user`; the plugin
+checks the rights from rynasd's `access.json` + its own `perm` table; a camera the user has no
+right on answers 404). rynasd routes are below `/api/v1/surveillance/` (rynas-web forwards them
+one by one, `proxy.rs`). Routes not written yet answer 501 `not_available`.
+
+**Plugin** (`rynas-surveillanced`):
+
+| Method | Path | Body → answer | Who |
+|---|---|---|---|
+| GET | `cameras` | → `CameraList` (each with the asking user's `rights` and the health `level`) | any user (cameras with any right) |
+| POST | `cameras` | `CameraInput` → `CameraCreated` | administrators |
+| GET | `cameras/{id}` | → `Camera` (overrides + effective settings; never a secret, `credentials_set` only) | any right on the camera |
+| PUT | `cameras/{id}` | `CameraInput` → `Camera` | `manage` |
+| DELETE | `cameras/{id}` | → 204 | administrators |
+| GET | `cameras/{id}/status` | → `CameraHealth` | any right |
+| GET | `status/cameras` | → `HealthList` | any user (cameras with any right) |
+| POST | `cameras/{id}/probe` | → `ProbeResult` (stored credentials) | `manage` |
+| GET | `cameras/{id}/checks` | → `SetupChecks` (read-only findings) | `manage` |
+| GET | `cameras/{id}/snapshot.jpg` | → `image/jpeg` | `live` |
+| POST | `cameras/{id}/walk-test` | `WalkTestStart` → `WalkTest` | `manage` |
+| GET | `cameras/{id}/walk-test` | → `WalkTest` (last raw events, kinds seen) | `manage` |
+| DELETE | `cameras/{id}/walk-test` | → `WalkTest` (stopped) | `manage` |
+| GET | `settings` | → `Settings` (global defaults, D-SV-FLEX) | administrators, users with `manage` on a camera |
+| PUT | `settings` | `Settings` → `Settings` | administrators |
+| GET | `permissions` | → `Permissions` | administrators |
+| PUT | `permissions` | `Permissions` → `Permissions` (whole table) | administrators |
+| POST | `internal/sync` | → 202 (read `access.json` again) | root (rynasd) |
+| POST | `internal/secrets` | `SecretsDelivery` → `SecretsAck` | root (rynasd) |
+| POST | `internal/probe` | `internal::ProbeRequest` (credentials in the body, used once) → `ProbeResult` | root (rynasd) |
+| POST | `internal/discover` | `DiscoverRequest` (with the UDP port rynasd opened) → `DiscoveryResult` | root (rynasd) |
+
+**rynasd** (`surveillance_plugin.rs`; 409 `plugin_not_installed` without the plugin):
+
+| Method | Path | Body → answer | Who |
+|---|---|---|---|
+| GET | `surveillance/cameras/{id}/secret` | → `CameraSecretState` (set, user name; never the password) | administrators |
+| PUT | `surveillance/cameras/{id}/secret` | `CameraSecretInput` → `CameraSecretState` (sealed with rynasd's age key, delivered to the plugin) | administrators |
+| DELETE | `surveillance/cameras/{id}/secret` | → `CameraSecretState` | administrators |
+| POST | `surveillance/cameras/test` | `CameraTestRequest` → `ProbeResult` (test before save, nothing stored) | administrators |
+| POST | `surveillance/discovery` | `DiscoveryRequest` → `DiscoveryResult` (firewall reply hole while it runs) | administrators |
+| POST | `surveillance/sync` | → 204 (access list rewritten, full credentials delivery) | administrators |
+
+Add-camera flow: discovery (or a typed address) → `cameras/test` with the password → `POST
+cameras` (no secret) → `PUT cameras/{id}/secret` → rynasd delivers → the plugin probes, picks the
+event source (`auto` = vendor stream → ONVIF PullPoint → polling; push only when chosen) and
+starts it; the camera page shows the health indicator, the setup findings and the walk test.
+
 ## 5. RTSP ingest and prebuffer
 
 - `retina` session per recorded stream, TCP interleaved, Digest; frames carry 90 kHz

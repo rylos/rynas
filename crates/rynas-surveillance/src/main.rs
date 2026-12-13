@@ -1,7 +1,6 @@
 //! rynas-surveillanced: the daemon of the Surveillance plugin (see the crate documentation).
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -60,10 +59,9 @@ fn run(args: Args) -> Result<(), String> {
     let _ = &args.cache_dir;
     let conn = db::open(&args.state_dir.join(db::FILE))?;
     let (cameras, enabled) = db::camera_counts(&conn)?;
-    let conn = Arc::new(std::sync::Mutex::new(conn));
-    let activity: Arc<server::Activity> = Arc::default();
-    activity.set_enabled(enabled);
-    let ctx = server::Ctx { db: conn.clone(), version: env!("CARGO_PKG_VERSION"), activity };
+    let ctx = server::Ctx::new(conn, env!("CARGO_PKG_VERSION"))?;
+    ctx.activity.set_enabled(enabled);
+    let conn = ctx.db.clone();
     // I/O only on the runtime: two workers (RTSP sessions and live viewers from V2/V3); disk
     // and SQLite work goes to blocking threads, few of them (the unit's TasksMax)
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -1,6 +1,9 @@
 //! The Surveillance plugin's API (`rynas-surveillanced`, reached at
 //! `/api/v1/plugins/surveillance/…`; `docs/surveillance/01-architecture.md`). V0: the daemon's
-//! status and the camera summary the later milestones fill.
+//! status and the camera summary. V1 (§"V1 API" there): cameras, global settings with
+//! per-camera overrides (D-SV-FLEX), health, walk test, setup checks, discovery, probes,
+//! per-camera permissions, rynasd's credential routes and the rynasd ↔ plugin contracts
+//! ([`internal`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -77,12 +80,898 @@ pub struct CameraSummary {
     pub state: CameraState,
     #[serde(default)]
     pub events: EventDriver,
+    /// The health indicator's colour (V1).
+    #[serde(default)]
+    pub level: HealthLevel,
+    /// What the asking user may do with it (V1; all for administrators).
+    #[serde(default)]
+    pub rights: CameraRights,
 }
 
 /// `GET cameras`: the cameras the asking user may see.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CameraList {
     pub cameras: Vec<CameraSummary>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// V1: cameras (docs/surveillance/01-architecture.md §4 and "V1 API")
+// ---------------------------------------------------------------------------------------------
+
+/// Which protocol reads and controls a camera (capabilities, streams, snapshot; `driver_ctl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraDriver {
+    /// ONVIF device and media services.
+    Onvif,
+    /// The vendor HTTP API of the ISAPI family (`/ISAPI/...`).
+    Isapi,
+    /// The Foscam CGI (`/cgi-bin/CGIProxy.fcgi`).
+    Foscam,
+    /// Nothing read: streams typed by hand.
+    #[default]
+    None,
+}
+
+/// The event source a user picks (D-SV-EVSRC, in priority order); `Auto` takes the best one the
+/// camera offers at setup. The driver that really runs is an [`EventDriver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EventSourceChoice {
+    /// The best offered: vendor stream, then ONVIF PullPoint, then polling (push only when the
+    /// user chose it: D-SV-PUSH).
+    #[default]
+    Auto,
+    /// The vendor's own event stream ([`EventDriver::Isapi`] today).
+    VendorStream,
+    /// ONVIF PullPoint ([`EventDriver::OnvifPull`]).
+    OnvifPullpoint,
+    /// The camera pushes to the NAS ([`EventDriver::OnvifPush`], [`EventDriver::HttpPush`]; V5).
+    Push,
+    /// A state query polled every second ([`EventDriver::FoscamPoll`]).
+    Polling,
+    /// Motion found by the NAS (V8).
+    NasMotion,
+    /// No events: continuous or manual recording only.
+    None,
+}
+
+impl EventDriver {
+    /// The choice this concrete driver belongs to (`Auto` for [`EventDriver::Auto`]).
+    pub fn choice(self) -> EventSourceChoice {
+        match self {
+            EventDriver::Auto => EventSourceChoice::Auto,
+            EventDriver::Isapi => EventSourceChoice::VendorStream,
+            EventDriver::OnvifPull => EventSourceChoice::OnvifPullpoint,
+            EventDriver::OnvifPush | EventDriver::HttpPush => EventSourceChoice::Push,
+            EventDriver::FoscamPoll => EventSourceChoice::Polling,
+            EventDriver::NasMotion => EventSourceChoice::NasMotion,
+            EventDriver::None => EventSourceChoice::None,
+        }
+    }
+}
+
+/// How the camera is reached: **host and ports as the user typed them are the truth**
+/// (D-SV-CAMHOST); URLs the camera returns give only path and query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CameraAddress {
+    /// Host name or IP address, as typed (no scheme, no port).
+    pub host: String,
+    /// HTTP port of the camera's web API.
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
+    /// HTTPS port when the camera offers it (then used, certificate pinned on first use).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_port: Option<u16>,
+    /// ONVIF port when it is not the HTTP port (the home Foscams: 888).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onvif_port: Option<u16>,
+    /// Path of the ONVIF device service (`/onvif/device_service` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onvif_path: Option<String>,
+    /// RTSP port (554 when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtsp_port: Option<u16>,
+}
+
+fn default_http_port() -> u16 {
+    80
+}
+
+/// Main (recorded by default) or sub stream (grid tiles, phones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamRole {
+    #[default]
+    Main,
+    Sub,
+}
+
+/// Video codec of a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    H264,
+    H265,
+    Mjpeg,
+    /// Not known yet, or one rynas does not record.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// One stream of a camera: what the camera says and what was measured on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StreamInfo {
+    pub role: StreamRole,
+    /// RTSP path and query only (`/videoMain`, `/Streaming/Channels/101`): host and port stay
+    /// the camera's (D-SV-CAMHOST).
+    pub url_path: String,
+    #[serde(default)]
+    pub codec: VideoCodec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Frames per second (configured, or measured once the stream ran).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f32>,
+    /// Bit/s (configured, or measured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u32>,
+    /// Key-frame interval **measured** on the stream, milliseconds (warning when it is longer
+    /// than the pre-roll).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gop_ms: Option<u32>,
+    /// Audio codec name when the stream carries audio (`aac`, `pcmu`, `pcma`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+}
+
+/// When a camera records (D-SV-REC, D-SV-CONT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordMode {
+    /// On events only (default).
+    #[default]
+    Events,
+    /// All the time (the disks never sleep).
+    Continuous,
+    /// Never (live only).
+    Off,
+}
+
+/// The global settings (D-SV-FLEX): every value a default that a camera overrides through
+/// [`SettingsOverride`]. `GET`/`PUT settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub record_mode: RecordMode,
+    pub record_stream: StreamRole,
+    /// Pre-roll, seconds (0–[`MAX_PRE_S`]).
+    pub pre_s: u32,
+    /// Post-roll, seconds.
+    pub post_s: u32,
+    /// An event without `inactive` ends after this many seconds without pulses.
+    pub quiet_timeout_s: u32,
+    /// Windows closer than this merge.
+    pub merge_gap_s: u32,
+    /// Longest file group of one window, seconds (recording goes on in a new file).
+    pub max_clip_s: u32,
+    /// Retention by age, days; 0: no age limit.
+    pub keep_days: u32,
+    /// Retention by size, bytes per camera; 0: no quota.
+    pub quota_bytes: u64,
+    /// Record the camera's audio (D-SV-AUDIO: off by default).
+    pub audio: bool,
+    /// Event source (`auto` by default).
+    pub event_source: EventSourceChoice,
+    /// "Quiet too long" warning after this many hours without events; 0: learned from the
+    /// camera's own pattern.
+    pub quiet_warn_h: u32,
+}
+
+/// Largest pre-roll (the RAM prebuffer).
+pub const MAX_PRE_S: u32 = 30;
+
+impl Default for Settings {
+    /// The maintainer's answers of 2026-12-13: events only, main stream, pre and post 5 s,
+    /// 30 days, no audio.
+    fn default() -> Self {
+        Self {
+            record_mode: RecordMode::Events,
+            record_stream: StreamRole::Main,
+            pre_s: 5,
+            post_s: 5,
+            quiet_timeout_s: 10,
+            merge_gap_s: 10,
+            max_clip_s: 600,
+            keep_days: 30,
+            quota_bytes: 0,
+            audio: false,
+            event_source: EventSourceChoice::Auto,
+            quiet_warn_h: 0,
+        }
+    }
+}
+
+/// A camera's own values; `None`: the global default ([`Settings`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SettingsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_mode: Option<RecordMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_stream: Option<StreamRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_timeout_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_gap_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clip_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_source: Option<EventSourceChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_warn_h: Option<u32>,
+}
+
+impl Settings {
+    /// The values a camera uses: its overrides over these defaults.
+    pub fn with(&self, o: &SettingsOverride) -> Settings {
+        Settings {
+            record_mode: o.record_mode.unwrap_or(self.record_mode),
+            record_stream: o.record_stream.unwrap_or(self.record_stream),
+            pre_s: o.pre_s.unwrap_or(self.pre_s),
+            post_s: o.post_s.unwrap_or(self.post_s),
+            quiet_timeout_s: o.quiet_timeout_s.unwrap_or(self.quiet_timeout_s),
+            merge_gap_s: o.merge_gap_s.unwrap_or(self.merge_gap_s),
+            max_clip_s: o.max_clip_s.unwrap_or(self.max_clip_s),
+            keep_days: o.keep_days.unwrap_or(self.keep_days),
+            quota_bytes: o.quota_bytes.unwrap_or(self.quota_bytes),
+            audio: o.audio.unwrap_or(self.audio),
+            event_source: o.event_source.unwrap_or(self.event_source),
+            quiet_warn_h: o.quiet_warn_h.unwrap_or(self.quiet_warn_h),
+        }
+    }
+}
+
+/// A camera as stored (`GET cameras/{id}`). Never holds a secret: credentials live in rynasd
+/// (D-SV-SECFLOW); [`Camera::credentials_set`] only says whether some were delivered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Camera {
+    pub id: u64,
+    pub name: String,
+    pub enabled: bool,
+    pub address: CameraAddress,
+    /// Read from the camera at setup (and on a new probe); empty when unknown.
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub firmware: String,
+    #[serde(default)]
+    pub control: CameraDriver,
+    /// The source the user picked (or `auto`): the camera's override of
+    /// [`Settings::event_source`] lives here, not in `overrides`.
+    #[serde(default)]
+    pub events: EventSourceChoice,
+    /// The driver that runs now (resolved from `events` and the camera's offer).
+    #[serde(default)]
+    pub event_driver: EventDriver,
+    #[serde(default)]
+    pub streams: Vec<StreamInfo>,
+    /// The camera's own settings (D-SV-FLEX); `effective` = the global ones with these over.
+    #[serde(default)]
+    pub overrides: SettingsOverride,
+    #[serde(default)]
+    pub effective: Settings,
+    /// SHA-256 of the camera's certificate (hex), pinned on first use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_pin: Option<String>,
+    /// Camera clock minus NAS clock, ms (debug view, WS-UsernameToken).
+    #[serde(default)]
+    pub clock_offset_ms: i64,
+    /// rynasd has delivered credentials for this camera.
+    #[serde(default)]
+    pub credentials_set: bool,
+}
+
+/// `POST cameras` and `PUT cameras/{id}`: what a user sets. Vendor, model, firmware, pin and
+/// measured values come from probes, never from here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CameraInput {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    pub address: CameraAddress,
+    #[serde(default)]
+    pub control: CameraDriver,
+    #[serde(default)]
+    pub events: EventSourceChoice,
+    /// Role and path of each stream (from the probe or typed); codec and sizes are measured.
+    #[serde(default)]
+    pub streams: Vec<StreamInfo>,
+    #[serde(default)]
+    pub overrides: SettingsOverride,
+    /// From the probe of the add wizard (kept so the camera page shows them before the next
+    /// probe); ignored on `PUT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed: Option<ProbedIdentity>,
+}
+
+/// Vendor, model and firmware read by a probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProbedIdentity {
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub firmware: String,
+}
+
+/// Answer of `POST cameras`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CameraCreated {
+    pub id: u64,
+}
+
+// --- events -----------------------------------------------------------------------------------
+
+/// Kind of a normalized camera event (§4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// Video motion detection.
+    #[default]
+    Motion,
+    /// Passive infrared sensor.
+    Pir,
+    /// Line crossing.
+    Line,
+    /// Intrusion / field detection.
+    Field,
+    /// Tampering, defocus, scene change.
+    Tamper,
+    /// Digital input.
+    Io,
+    /// Video loss (also the heartbeat of some event streams).
+    VideoLoss,
+    /// Anything else (the topic or type is in the raw payload).
+    #[serde(other)]
+    Other,
+}
+
+/// One event as the walk test and the debug view show it: normalized, with the raw payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RawEvent {
+    pub kind: EventKind,
+    /// Start / still active (`true`) or end (`false`); a pulse without end is `true`.
+    pub active: bool,
+    /// NAS receive time, Unix ms (D-SV-CLOCK): the only time used for recording.
+    pub received_ms: u64,
+    /// The camera's own time stamp as sent (debug only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_time: Option<String>,
+    pub source: EventDriver,
+    /// Vendor event type or ONVIF topic (`VMD`, `PIR`, `RuleEngine/CellMotionDetector/Motion`).
+    #[serde(default)]
+    pub topic: String,
+    /// The payload as received, credentials removed, cut at [`RAW_MAX`] bytes.
+    #[serde(default)]
+    pub raw: String,
+}
+
+/// Longest raw payload kept for the walk test and the debug view.
+pub const RAW_MAX: usize = 4096;
+
+/// `POST cameras/{id}/walk-test`: listen for this long (default 120 s, at most 600 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WalkTestStart {
+    #[serde(default)]
+    pub seconds: u32,
+}
+
+/// `GET cameras/{id}/walk-test`: the events seen while the walk test runs (and after it, until
+/// the next one or the daemon's exit; kept in RAM only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WalkTest {
+    pub camera_id: u64,
+    pub running: bool,
+    #[serde(default)]
+    pub started_ms: u64,
+    #[serde(default)]
+    pub until_ms: u64,
+    /// Newest first, at most 50.
+    #[serde(default)]
+    pub events: Vec<RawEvent>,
+    /// Kinds seen at least once (the "ticks" of the walk test).
+    #[serde(default)]
+    pub kinds_seen: Vec<EventKind>,
+}
+
+// --- status and health ------------------------------------------------------------------------
+
+/// The colour of a camera's health indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthLevel {
+    /// Disabled: grey.
+    #[default]
+    Off,
+    /// Connected, events arriving as usual.
+    Ok,
+    /// Works but something needs a look (quiet too long, a setup finding, events lost).
+    Warning,
+    /// Not reachable, wrong password, no event source.
+    Error,
+}
+
+/// Why a camera or a probe failed. The message is English, redacted (never a password or a
+/// URL with credentials).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraErrorCode {
+    /// No answer (host down, wrong port, routing).
+    Unreachable,
+    /// Timed out after connecting.
+    Timeout,
+    /// The camera refused the user name or password.
+    BadCredentials,
+    /// Login attempts stopped after repeated refusals (§4.1 back-off), or the camera locked the
+    /// account.
+    LockedOut,
+    /// The HTTPS certificate is not the pinned one.
+    CertificateChanged,
+    /// No credentials delivered yet.
+    NoCredentials,
+    /// The camera does not offer what was asked (driver, event source, stream).
+    Unsupported,
+    /// An answer rynas could not read.
+    #[default]
+    Protocol,
+}
+
+/// A failure with its time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CameraError {
+    pub code: CameraErrorCode,
+    pub message: String,
+    /// Unix ms, NAS clock.
+    pub at_ms: u64,
+}
+
+/// Live values of one stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StreamHealth {
+    pub role: StreamRole,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gop_ms: Option<u32>,
+}
+
+/// `GET cameras/{id}/status`: the health indicator (§4.2 "must"). Kept in RAM; nothing written
+/// to disk while idle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CameraHealth {
+    pub camera_id: u64,
+    pub level: HealthLevel,
+    pub state: CameraState,
+    /// The camera answers (its API, and the event source when one runs).
+    pub connected: bool,
+    pub event_driver: EventDriver,
+    /// The event source is subscribed and alive (its heartbeat or poll answers arrive).
+    pub events_arriving: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recording_ms: Option<u64>,
+    /// Longer than usual without events (or than [`Settings::quiet_warn_h`]).
+    #[serde(default)]
+    pub quiet_too_long: bool,
+    /// The usual longest gap between events, learned, seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usual_gap_s: Option<u64>,
+    /// The event source was down from this time on (events may be lost); `None` when whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_lost_since_ms: Option<u64>,
+    #[serde(default)]
+    pub streams: Vec<StreamHealth>,
+    #[serde(default)]
+    pub clock_offset_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<CameraError>,
+    /// Setup findings of the last check.
+    #[serde(default)]
+    pub findings: Vec<SetupFinding>,
+}
+
+/// `GET status/cameras`: the health of every camera the user may see.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct HealthList {
+    pub cameras: Vec<CameraHealth>,
+}
+
+// --- setup checks -----------------------------------------------------------------------------
+
+/// A read-only check of the camera's own configuration (§4.2; D-SV-CAMWRITE: fixed only by an
+/// explicit button, later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    /// The camera's motion detection is off.
+    MotionOff,
+    /// The detection schedule (arming time) is empty.
+    EmptySchedule,
+    /// "Notify surveillance center" is not ticked: the event stream stays silent.
+    NotifyCenterOff,
+    /// The key-frame interval is longer than the pre-roll ([`SetupFinding::value_ms`] = GOP,
+    /// [`SetupFinding::limit_ms`] = pre-roll).
+    LongGop,
+    /// The camera clock is off ([`SetupFinding::value_ms`] = offset).
+    ClockOffset,
+    /// No event source offered: continuous or manual recording only.
+    NoEventSource,
+    /// No sub stream: live tiles use the main stream.
+    NoSubStream,
+}
+
+/// How much a finding matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingLevel {
+    #[default]
+    Info,
+    Warning,
+    /// Recording on events cannot work until fixed.
+    Error,
+}
+
+/// One finding; the UI writes the text from `kind` and the values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupFinding {
+    pub kind: FindingKind,
+    pub level: FindingLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_ms: Option<i64>,
+    /// A "Fix on the camera" action exists for it (not offered in V1).
+    #[serde(default)]
+    pub fixable: bool,
+}
+
+/// `GET cameras/{id}/checks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SetupChecks {
+    pub camera_id: u64,
+    pub checked_ms: u64,
+    pub findings: Vec<SetupFinding>,
+}
+
+// --- discovery and probe ----------------------------------------------------------------------
+
+/// `POST /api/v1/surveillance/discovery` (rynasd, administrators): WS-Discovery. rynasd opens
+/// the firewall's reply hole for the probe's port, the plugin probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiscoveryRequest {
+    /// Also a unicast probe to this host (works across firewalls that drop multicast replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Multicast on this interface only; `None`: every LAN interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// How long to listen, ms (default 3000, at most 10000).
+    #[serde(default)]
+    pub timeout_ms: u32,
+}
+
+/// How a camera answered the discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryVia {
+    #[default]
+    Multicast,
+    Unicast,
+}
+
+/// One device that answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiscoveredCamera {
+    /// The address the answer came from (what the wizard puts in [`CameraAddress::host`]).
+    pub host: String,
+    /// ONVIF port and path from the first XAddr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onvif_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onvif_path: Option<String>,
+    /// All XAddrs as sent (a NAT'd camera may name another host: shown, not used).
+    #[serde(default)]
+    pub xaddrs: Vec<String>,
+    /// From the scopes (`onvif://www.onvif.org/name/…`, `/hardware/…`).
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub hardware: String,
+    /// WS-Addressing endpoint reference (`urn:uuid:…`): the device's identity.
+    #[serde(default)]
+    pub endpoint: String,
+    pub via: DiscoveryVia,
+    /// Already configured as this camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<u64>,
+}
+
+/// Answer of the discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiscoveryResult {
+    pub cameras: Vec<DiscoveredCamera>,
+    /// Interfaces the multicast probe went out on.
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    /// What failed (English), without failing the whole scan.
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+/// What a camera offers as an event source, with the kinds it can report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EventSourceOffer {
+    pub driver: EventDriver,
+    #[serde(default)]
+    pub kinds: Vec<EventKind>,
+}
+
+/// Result of a capability probe (`POST cameras/{id}/probe`, or rynasd's test before save).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProbeResult {
+    /// Something answered on the address.
+    pub reachable: bool,
+    /// The credentials were accepted (`false` also when none were given and the camera wants
+    /// some).
+    pub auth_ok: bool,
+    #[serde(default)]
+    pub identity: ProbedIdentity,
+    /// Protocols that answered, best first.
+    #[serde(default)]
+    pub drivers: Vec<CameraDriver>,
+    /// Event sources offered, in D-SV-EVSRC priority order.
+    #[serde(default)]
+    pub event_sources: Vec<EventSourceOffer>,
+    /// What `auto` picks.
+    #[serde(default)]
+    pub recommended: EventDriver,
+    #[serde(default)]
+    pub streams: Vec<StreamInfo>,
+    /// The camera has a snapshot URI.
+    #[serde(default)]
+    pub snapshot: bool,
+    /// Camera clock minus NAS clock, ms (ONVIF `GetSystemDateAndTime`, HTTP `Date`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<i64>,
+    /// SHA-256 (hex) of the HTTPS certificate seen (the wizard pins it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_pin: Option<String>,
+    #[serde(default)]
+    pub findings: Vec<SetupFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<CameraError>,
+}
+
+// --- permissions (D-SV-PERM) ------------------------------------------------------------------
+
+/// The rights on a camera. Administrators have all of them on every camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct CameraRights {
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub playback: bool,
+    #[serde(default)]
+    pub export: bool,
+    #[serde(default)]
+    pub ptz: bool,
+    /// Receives this camera's alerts (device push routing).
+    #[serde(default)]
+    pub alerts: bool,
+    /// Edits this camera, runs probes, checks and walk tests.
+    #[serde(default)]
+    pub manage: bool,
+}
+
+impl CameraRights {
+    pub const ALL: CameraRights = CameraRights { live: true, playback: true, export: true, ptz: true, alerts: true, manage: true };
+
+    /// Any right at all: the camera is listed.
+    pub fn any(self) -> bool {
+        self.live || self.playback || self.export || self.ptz || self.alerts || self.manage
+    }
+
+    /// The union of two grants (a user's own and those of the groups).
+    pub fn union(self, o: CameraRights) -> CameraRights {
+        CameraRights {
+            live: self.live || o.live,
+            playback: self.playback || o.playback,
+            export: self.export || o.export,
+            ptz: self.ptz || o.ptz,
+            alerts: self.alerts || o.alerts,
+            manage: self.manage || o.manage,
+        }
+    }
+}
+
+/// One grant: a user or a group, on one camera or on all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PermissionEntry {
+    /// `None`: every camera, present and future.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<u64>,
+    pub kind: crate::PrincipalKind,
+    pub name: String,
+    pub rights: CameraRights,
+}
+
+/// `GET`/`PUT permissions` (administrators): the whole table, replaced as a whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Permissions {
+    pub entries: Vec<PermissionEntry>,
+}
+
+// --- rynasd's routes (credentials) ------------------------------------------------------------
+
+/// `PUT /api/v1/surveillance/cameras/{id}/secret` (rynasd, administrators): sealed with
+/// rynasd's key, never returned, delivered to the plugin over its socket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CameraSecretInput {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for CameraSecretInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CameraSecretInput").field("username", &self.username).field("password", &"***").finish()
+    }
+}
+
+/// `GET /api/v1/surveillance/cameras/{id}/secret`: whether credentials are stored; the user name
+/// only (it is not secret), never the password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CameraSecretState {
+    pub camera_id: u64,
+    pub set: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+/// `POST /api/v1/surveillance/cameras/test` (rynasd, administrators): a probe with credentials
+/// used once and never stored (the add wizard, before saving). Without `credentials` and with a
+/// `camera_id` the stored ones are used (changing the address of a camera).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CameraTestRequest {
+    pub address: CameraAddress,
+    /// Only this protocol; `None`: try them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<CameraDriver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<CameraSecretInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<u64>,
+}
+
+/// Contracts between rynasd and the plugin (root only on the plugin socket).
+pub mod internal {
+    use serde::{Deserialize, Serialize};
+
+    /// Written by rynasd (root, 0644, replaced atomically), read by the plugin: who exists,
+    /// their groups and who is an administrator. The per-camera rights are the plugin's
+    /// (its `perm` table); the plugin joins the two on every request.
+    pub const ACCESS_FILE: &str = "/run/rynas/surveillance/access.json";
+    /// rynasd's sealed credentials, below its state folder (`<state>/surveillance/`).
+    pub const SECRETS_FILE: &str = "secrets.json";
+    /// `POST`: read [`ACCESS_FILE`] again.
+    pub const INTERNAL_SYNC: &str = "/v1/plugins/surveillance/internal/sync";
+    /// `POST` [`SecretsDelivery`]: the credentials, unsealed, kept in RAM only. Answers
+    /// [`SecretsAck`].
+    pub const INTERNAL_SECRETS: &str = "/v1/plugins/surveillance/internal/secrets";
+    /// `POST` [`ProbeRequest`]: a probe with credentials in the body, used once. Answers
+    /// [`super::ProbeResult`].
+    pub const INTERNAL_PROBE: &str = "/v1/plugins/surveillance/internal/probe";
+    /// `POST` [`DiscoverRequest`]: WS-Discovery from the port rynasd opened. Answers
+    /// [`super::DiscoveryResult`].
+    pub const INTERNAL_DISCOVER: &str = "/v1/plugins/surveillance/internal/discover";
+
+    /// One user of [`ACCESS_FILE`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct AccessUser {
+        pub name: String,
+        #[serde(default)]
+        pub groups: Vec<String>,
+        #[serde(default)]
+        pub admin: bool,
+    }
+
+    /// [`ACCESS_FILE`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct AccessFile {
+        /// Grows at every write: the plugin skips a file it already applied.
+        pub revision: u64,
+        pub users: Vec<AccessUser>,
+    }
+
+    /// One camera's credentials, unsealed (only on the plugin socket).
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct CameraSecret {
+        pub camera_id: u64,
+        pub username: String,
+        pub password: String,
+    }
+
+    impl std::fmt::Debug for CameraSecret {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CameraSecret").field("camera_id", &self.camera_id).field("username", &self.username).field("password", &"***").finish()
+        }
+    }
+
+    /// Body of [`INTERNAL_SECRETS`]. `full`: these are all of them (the plugin forgets the
+    /// others; at the plugin's start and after a sync); otherwise only the changed ones, and
+    /// `removed` the cameras whose credentials were deleted.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct SecretsDelivery {
+        pub full: bool,
+        #[serde(default)]
+        pub secrets: Vec<CameraSecret>,
+        #[serde(default)]
+        pub removed: Vec<u64>,
+    }
+
+    /// Answer of [`INTERNAL_SECRETS`]: camera ids the plugin does not know (deleted cameras):
+    /// rynasd drops their sealed entries. The plugin never calls rynasd, so this is how a
+    /// deleted camera's credentials leave rynasd's state.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct SecretsAck {
+        #[serde(default)]
+        pub unknown: Vec<u64>,
+    }
+
+    /// Body of [`INTERNAL_PROBE`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct ProbeRequest {
+        pub address: super::CameraAddress,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub control: Option<super::CameraDriver>,
+        /// From the test request, or rynasd's stored ones for `camera_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub credentials: Option<CameraSecret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub camera_id: Option<u64>,
+    }
+
+    /// Body of [`INTERNAL_DISCOVER`]: the request plus the UDP port rynasd opened replies to.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct DiscoverRequest {
+        #[serde(flatten)]
+        pub request: super::DiscoveryRequest,
+        /// The local UDP port the probe must be sent from.
+        pub port: u16,
+    }
 }
 
 #[cfg(test)]
@@ -106,5 +995,69 @@ mod tests {
         assert_eq!(serde_json::to_string(&CameraState::Online).unwrap(), r#""online""#);
         let c: CameraSummary = serde_json::from_str(r#"{"id":1,"name":"Door","enabled":true,"state":"connecting"}"#).unwrap();
         assert_eq!((c.state, c.events), (CameraState::Connecting, EventDriver::Auto));
+        assert_eq!((c.level, c.rights), (HealthLevel::Off, CameraRights::default()));
+    }
+
+    #[test]
+    fn overrides_win_over_the_defaults() {
+        let g = Settings::default();
+        assert_eq!((g.pre_s, g.post_s, g.keep_days, g.audio, g.record_mode), (5, 5, 30, false, RecordMode::Events));
+        let o = SettingsOverride { pre_s: Some(10), keep_days: Some(0), event_source: Some(EventSourceChoice::Polling), ..Default::default() };
+        let e = g.with(&o);
+        assert_eq!((e.pre_s, e.post_s, e.keep_days, e.event_source), (10, 5, 0, EventSourceChoice::Polling));
+        // an empty override is the defaults, and serializes to nothing
+        assert_eq!(g.with(&SettingsOverride::default()), g);
+        assert_eq!(serde_json::to_string(&SettingsOverride::default()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn drivers_map_to_choices() {
+        assert_eq!(EventDriver::Isapi.choice(), EventSourceChoice::VendorStream);
+        assert_eq!(EventDriver::FoscamPoll.choice(), EventSourceChoice::Polling);
+        assert_eq!(EventDriver::HttpPush.choice(), EventSourceChoice::Push);
+        assert_eq!(serde_json::to_string(&EventSourceChoice::OnvifPullpoint).unwrap(), r#""onvif_pullpoint""#);
+    }
+
+    #[test]
+    fn camera_input_reads_minimal_and_refuses_unknown_fields() {
+        let i: CameraInput = serde_json::from_str(r#"{"name":"Door","address":{"host":"192.0.2.10"}}"#).unwrap();
+        assert_eq!((i.address.http_port, i.control, i.events), (80, CameraDriver::None, EventSourceChoice::Auto));
+        // a password never travels in a camera body
+        assert!(serde_json::from_str::<CameraInput>(r#"{"name":"D","address":{"host":"h"},"password":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn unknown_codecs_and_kinds_read_as_other() {
+        assert_eq!(serde_json::from_str::<VideoCodec>(r#""av1""#).unwrap(), VideoCodec::Unknown);
+        assert_eq!(serde_json::from_str::<EventKind>(r#""face""#).unwrap(), EventKind::Other);
+        assert_eq!(serde_json::to_string(&EventKind::VideoLoss).unwrap(), r#""video_loss""#);
+    }
+
+    #[test]
+    fn secrets_never_print() {
+        let s = CameraSecretInput { username: "admin".into(), password: "hunter22".into() };
+        assert!(!format!("{s:?}").contains("hunter22"));
+        let s = internal::CameraSecret { camera_id: 1, username: "admin".into(), password: "hunter22".into() };
+        assert!(!format!("{s:?}").contains("hunter22"));
+    }
+
+    #[test]
+    fn rights_union_and_any() {
+        let live = CameraRights { live: true, ..Default::default() };
+        let alerts = CameraRights { alerts: true, ..Default::default() };
+        let u = live.union(alerts);
+        assert!(u.live && u.alerts && !u.manage && u.any());
+        assert!(!CameraRights::default().any());
+        assert!(CameraRights::ALL.union(CameraRights::default()).manage);
+        let e: PermissionEntry = serde_json::from_str(r#"{"kind":"group","name":"family","rights":{"live":true}}"#).unwrap();
+        assert_eq!((e.camera_id, e.kind, e.rights), (None, crate::PrincipalKind::Group, live));
+    }
+
+    #[test]
+    fn discover_request_flattens() {
+        let d = internal::DiscoverRequest { request: DiscoveryRequest { host: Some("192.0.2.9".into()), ..Default::default() }, port: 40000 };
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["host"], "192.0.2.9");
+        assert_eq!(v["port"], 40000);
     }
 }

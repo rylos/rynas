@@ -292,6 +292,9 @@ fn admin_read(path: &str) -> bool {
             // the Photos plugin's libraries: folders and who may read them
             "/api/v1/photos/",
             "/photos/",
+            // the Surveillance plugin's camera credentials (user names) and discovery
+            "/api/v1/surveillance/",
+            "/surveillance/",
         ]
         .iter()
         .any(|p| path.starts_with(p))

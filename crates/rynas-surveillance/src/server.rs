@@ -34,6 +34,32 @@ pub struct Ctx {
     pub db: Arc<std::sync::Mutex<Connection>>,
     pub version: &'static str,
     pub activity: Arc<Activity>,
+    /// The cameras and their live state (V1, `crate::camera`).
+    pub registry: Arc<crate::camera::Registry>,
+    /// The event sources running (V1).
+    pub supervisor: Arc<crate::camera::supervisor::Supervisor>,
+    /// Credentials delivered by rynasd, RAM only (V1).
+    pub secrets: Arc<crate::secrets::SecretStore>,
+    /// rynasd's access list (V1).
+    pub access: Arc<crate::access::AccessList>,
+    /// The HTTP client the camera drivers share (V1).
+    pub http: crate::drivers::http::HttpClient,
+}
+
+impl Ctx {
+    /// A context around an open index, with empty V1 state (the daemon's start and tests).
+    pub fn new(db: Connection, version: &'static str) -> Result<Self, String> {
+        Ok(Self {
+            db: Arc::new(std::sync::Mutex::new(db)),
+            version,
+            activity: Arc::default(),
+            registry: Arc::default(),
+            supervisor: Arc::default(),
+            secrets: Arc::default(),
+            access: Arc::default(),
+            http: crate::drivers::http::HttpClient::new().map_err(|e| e.to_string())?,
+        })
+    }
 }
 
 /// When the last request ended, how many are running (an open WebSocket counts until it
@@ -106,7 +132,8 @@ async fn track(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
     r
 }
 
-struct Fail(StatusCode, &'static str, String);
+/// An error answer: status, `error_codes` code, English message.
+pub(crate) struct Fail(pub(crate) StatusCode, pub(crate) &'static str, pub(crate) String);
 
 impl IntoResponse for Fail {
     fn into_response(self) -> Response {
@@ -115,14 +142,14 @@ impl IntoResponse for Fail {
 }
 
 /// The user rynas-web forwards: a Linux user name, never empty.
-fn user_of(req: &axum::http::HeaderMap) -> Result<String, Fail> {
+pub(crate) fn user_of(req: &axum::http::HeaderMap) -> Result<String, Fail> {
     let u = req.get(USER_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
     let ok = !u.is_empty() && u.len() <= 64 && !u.starts_with('-') && u.chars().all(|c| c.is_ascii_alphanumeric() || "._-@$".contains(c));
     if ok { Ok(u.to_string()) } else { Err(Fail(StatusCode::UNAUTHORIZED, error_codes::UNAUTHENTICATED, "no user given".into())) }
 }
 
 /// Runs `f` on the index off the async threads.
-async fn with_db<T: Send + 'static>(ctx: &Ctx, f: impl FnOnce(&Connection) -> Result<T, String> + Send + 'static) -> Result<T, Fail> {
+pub(crate) async fn with_db<T: Send + 'static>(ctx: &Ctx, f: impl FnOnce(&Connection) -> Result<T, String> + Send + 'static) -> Result<T, Fail> {
     let db = ctx.db.clone();
     tokio::task::spawn_blocking(move || f(&db.lock().unwrap_or_else(|e| e.into_inner())))
         .await
@@ -181,6 +208,7 @@ pub fn router(ctx: Ctx) -> Router {
     Router::new()
         .route(&format!("{base}/status"), get(status))
         .route(&format!("{base}/{WS_ECHO}"), get(ws_echo))
+        .merge(crate::api::routes())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(ctx.clone(), track))
         .with_state(ctx)
@@ -278,7 +306,7 @@ mod tests {
 
     fn ctx(dir: &std::path::Path) -> Ctx {
         let c = crate::db::open(&dir.join(crate::db::FILE)).unwrap();
-        Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity: Arc::default() }
+        Ctx::new(c, "9.9.9").unwrap()
     }
 
     fn listen(sock: &std::path::Path) -> PeerChecked {
@@ -304,6 +332,43 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(5), server).await.expect("left when idle").unwrap().unwrap();
         assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    async fn call(sock: &std::path::Path, method: &str, path: &str, user: Option<&str>, body: &str) -> (StatusCode, serde_json::Value) {
+        let s = UnixStream::connect(sock).await.unwrap();
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.unwrap();
+        tokio::spawn(conn);
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("host", "surveillance").header("content-type", "application/json");
+        if let Some(u) = user {
+            req = req.header(USER_HEADER, u);
+        }
+        let r = tx.send_request(req.body(http_body_util::Full::new(axum::body::Bytes::from(body.to_string()))).unwrap()).await.unwrap();
+        let status = r.status();
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// The V1 routes exist (501 until their package lands) and the internal ones refuse anyone
+    /// but root (the tests do not run as root).
+    #[tokio::test]
+    async fn v1_routes_are_there_and_internal_ones_need_root() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("surveillance.sock");
+        let server = tokio::spawn(serve(listen(&sock), ctx(d.path()), Duration::from_millis(300)));
+        let base = "/v1/plugins/surveillance";
+        for (m, p) in [("GET", "cameras"), ("GET", "cameras/1"), ("GET", "cameras/1/status"), ("GET", "status/cameras"), ("GET", "settings"), ("GET", "permissions"), ("GET", "cameras/1/walk-test")] {
+            let (s, v) = call(&sock, m, &format!("{base}/{p}"), Some("alice"), "").await;
+            assert_eq!((s, v["code"].as_str()), (StatusCode::NOT_IMPLEMENTED, Some(error_codes::NOT_AVAILABLE)), "{m} {p}");
+        }
+        let (s, _) = call(&sock, "GET", &format!("{base}/cameras"), None, "").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        if nix::unistd::getuid().as_raw() != 0 {
+            for p in ["internal/sync", "internal/secrets", "internal/probe", "internal/discover"] {
+                let (s, v) = call(&sock, "POST", &format!("{base}/{p}"), None, "{}").await;
+                assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some(error_codes::FORBIDDEN)), "{p}");
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("left when idle").unwrap().unwrap();
     }
 
     #[tokio::test]

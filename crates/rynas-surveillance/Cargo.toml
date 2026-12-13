@@ -22,6 +22,20 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rusqlite.workspace = true
 nix.workspace = true
+# camera HTTP (ONVIF SOAP, ISAPI, Foscam CGI) shared by every driver: the reqwest rynasd and
+# rynas-docker already use (same tree, native TLS; self-signed camera certificates are pinned
+# on first use through the response's TLS info)
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls-no-alpn"] }
+# SOAP, ISAPI and CGI answers, WS-Discovery (MIT)
+quick-xml = "0.42.0"
+# HTTP Digest (MD5, SHA-256) and the ONVIF WS-UsernameToken digest (SHA-1)
+md-5 = "0.11.0"
+sha1 = "0.11.0"
+sha2.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+# camera credentials held in RAM only, wiped on drop
+zeroize = "1.9.1"
 
 [dev-dependencies]
 tempfile.workspace = true
