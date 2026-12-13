@@ -7148,6 +7148,10 @@ nav.photos	照片
 photos.loading	正在打开照片…
 photos.missing	照片插件未安装或未运行。
 photos.back	rynas
+nav.surveillance	视频监控
+surveillance.loading	正在打开视频监控…
+surveillance.missing	视频监控插件未安装或未运行。
+surveillance.back	rynas
 fw.title	防火墙
 fw.subtitle	谁可以访问此 NAS 及其容器
 fw.open_text	防火墙：每项服务可以从哪里访问（局域网、VPN、互联网）。

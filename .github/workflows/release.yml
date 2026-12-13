@@ -92,6 +92,7 @@ jobs:
           path: |
             target/debian/rynas_*_amd64.deb
             target/debian/rynas-photos_*_amd64.deb
+            target/debian/rynas-surveillance_*_amd64.deb
           if-no-files-found: error
 
   agent:

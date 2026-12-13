@@ -1,0 +1,17 @@
+# Socket of the Surveillance plugin: it exists from boot, owned by root (only root places sockets
+# in /run/rynas/plugins) and reachable by rynas-web (group rynas); the daemon starts on the first
+# connection (docs/surveillance/01-architecture.md §1).
+[Unit]
+Description=rynas Surveillance plugin socket
+Documentation=https://github.com/rylos/rynas
+
+[Socket]
+ListenStream=/run/rynas/plugins/surveillance.sock
+SocketUser=root
+SocketGroup=rynas
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -46,6 +46,7 @@ pub mod photos_data;
 pub mod photos_mount;
 pub mod photos_plugin;
 pub mod photos_watch;
+pub mod surveillance_plugin;
 pub mod pc_agent;
 pub mod pc_backup;
 pub mod places;

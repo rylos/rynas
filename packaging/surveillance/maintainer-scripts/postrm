@@ -1,0 +1,13 @@
+#!/bin/sh
+# rynas-surveillance postrm: purge removes the index (settings, events, permissions) and the
+# cache. Recordings live on a data volume and are not touched here: rynas asks before deleting
+# them. The system user stays (Debian policy: user ids are not recycled).
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "purge" ]; then
+    rm -rf /var/lib/rynas-surveillance /var/cache/rynas-surveillance
+fi
+
+exit 0

@@ -32,8 +32,8 @@ mkdir -p "$OUT"
 DL=$(mktemp -d)
 trap 'rm -rf "$DL"' EXIT
 for tag in "${TAGS[@]}"; do
-    gh release download "$tag" --repo "$REPO" -D "$DL/$tag" -p SHA256SUMS -p 'rynas_*_amd64.deb' -p 'rynas-photos_*_amd64.deb' -p 'rynas-agent_*.deb'
-    (cd "$DL/$tag" && grep -E '  (rynas|rynas-photos|rynas-agent)_[^ ]+\.deb$' SHA256SUMS | sha256sum -c --quiet - && rm SHA256SUMS)
+    gh release download "$tag" --repo "$REPO" -D "$DL/$tag" -p SHA256SUMS -p 'rynas_*_amd64.deb' -p 'rynas-photos_*_amd64.deb' -p 'rynas-surveillance_*_amd64.deb' -p 'rynas-agent_*.deb'
+    (cd "$DL/$tag" && grep -E '  (rynas|rynas-photos|rynas-surveillance|rynas-agent)_[^ ]+\.deb$' SHA256SUMS | sha256sum -c --quiet - && rm SHA256SUMS)
     echo "added $tag: $(cd "$DL/$tag" && echo *.deb)"
 done
 

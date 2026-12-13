@@ -1,0 +1,67 @@
+# rynas-surveillanced: the Surveillance plugin's daemon. Started by rynas-surveillanced.socket
+# on the first request. With no camera enabled it leaves by itself after two idle minutes
+# (installed and unused, no process); with one it stays, and a crash restarts it
+# (docs/surveillance/01-architecture.md §1, §2). Own system user, no capabilities; the
+# network is open (cameras may be anywhere on the LAN or a VPN).
+[Unit]
+Description=rynas Surveillance plugin
+Documentation=https://github.com/rylos/rynas
+Requires=rynas-surveillanced.socket
+After=rynas-surveillanced.socket local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rynas-surveillance
+Group=rynas-surveillance
+ExecStart=/usr/libexec/rynas/rynas-surveillanced --state-dir /var/lib/rynas-surveillance --cache-dir /var/cache/rynas-surveillance --idle-exit 120
+# the idle exit is a clean stop (exit 0): only failures restart
+Restart=on-failure
+RestartSec=5
+StateDirectory=rynas-surveillance
+StateDirectoryMode=0700
+CacheDirectory=rynas-surveillance
+CacheDirectoryMode=0700
+UMask=0077
+
+# Recording must not starve, but Samba and the interface win; limits for a 2 GB NAS (§15,
+# measured from V2 on).
+Nice=5
+CPUWeight=50
+IOWeight=50
+MemoryHigh=256M
+MemoryMax=512M
+TasksMax=64
+OOMPolicy=stop
+LimitCORE=0
+Environment=GLIBC_TUNABLES=glibc.malloc.arena_max=2
+
+# Sandbox (§2, §14). ReadWritePaths for the recordings' subvolume come with V2 (rynasd
+# creates it and grants the ACL); PrivateDevices until V8 asks for the DRM nodes. Snapshots
+# and exports use ffmpeg as a child (software decode, no JIT).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=

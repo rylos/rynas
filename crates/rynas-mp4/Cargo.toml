@@ -1,0 +1,9 @@
+[package]
+name = "rynas-mp4"
+description = "rynas: small zero-copy fragmented MP4 writer and fragment reader for the surveillance plugin (H.264, H.265, AAC, G.711)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]

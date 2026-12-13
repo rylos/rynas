@@ -6,6 +6,10 @@
 //! - `/api/v1/plugins/<id>/…`: forwarded to that socket as `/v1/plugins/<id>/…` with the
 //!   session user (`x-rynas-user`), streaming both ways like the file manager
 //!   ([`crate::files`]); 404 [`error_codes::PLUGIN_NOT_INSTALLED`] without the socket.
+//! - WebSocket handshakes on the same paths ([`forward_upgrade`], `docs/surveillance/01-architecture.md`
+//!   §10): a browser session must come from the interface's own origin ([`same_origin`]), at
+//!   most [`MAX_UPGRADES_PER_USER`] per user; on the plugin's `101` the two upgraded
+//!   connections are joined until either side closes or the session ends.
 //!
 //! Open to every signed-in user: the plugin decides what each one may see, from the user it
 //! is given. Session and CSRF checks have already run ([`crate::auth::require_session`]),
@@ -16,11 +20,22 @@
 //! is root's, so only root can put a socket there. Not installed costs nothing: no process,
 //! one `stat` per request.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Request, State};
-use axum::http::{HeaderName, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
+use hyper_util::rt::TokioIo;
+use rynas_api_types::UserInfo;
+use rynas_auth::AuthService;
+use rynas_auth::session::{SessionData, SessionId};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Extension, Json, Router};
@@ -36,11 +51,14 @@ use crate::rynasd_client::{RynasdClient, UpstreamError};
 /// Largest request body forwarded to a plugin: an upload chunk, as for the file manager.
 pub const MAX_BODY: usize = crate::files::MAX_UPLOAD;
 
-/// Where the plugins' sockets and manifests are.
+/// Where the plugins' sockets and manifests are, and the upgraded connections open through
+/// them.
 #[derive(Debug, Clone)]
 pub struct Plugins {
     run_dir: PathBuf,
     share_dir: PathBuf,
+    /// Upgraded (WebSocket) connections open now, per user (realm, name).
+    upgrades: Arc<Mutex<HashMap<(String, String), usize>>>,
 }
 
 impl Default for Plugins {
@@ -51,7 +69,20 @@ impl Default for Plugins {
 
 impl Plugins {
     pub fn new(run_dir: impl Into<PathBuf>, share_dir: impl Into<PathBuf>) -> Self {
-        Self { run_dir: run_dir.into(), share_dir: share_dir.into() }
+        Self { run_dir: run_dir.into(), share_dir: share_dir.into(), upgrades: Default::default() }
+    }
+
+    /// A place for one more upgraded connection of `user`, or `None` at
+    /// [`MAX_UPGRADES_PER_USER`]. The place is given back when the slot is dropped.
+    fn take_upgrade(&self, user: &UserInfo) -> Option<UpgradeSlot> {
+        let key = (user.realm.clone(), user.username.clone());
+        let mut table = self.upgrades.lock().unwrap_or_else(|e| e.into_inner());
+        let n = table.entry(key.clone()).or_insert(0);
+        if *n >= MAX_UPGRADES_PER_USER {
+            return None;
+        }
+        *n += 1;
+        Some(UpgradeSlot { table: self.upgrades.clone(), key })
     }
 
     /// The socket of plugin `id` (a valid id).
@@ -180,16 +211,15 @@ async fn forward(
     if !socket.exists() {
         return not_installed(&id);
     }
+    if wants_websocket(&req) {
+        return forward_upgrade(&st, session, &id, socket, req).await;
+    }
     let (parts, body) = req.into_parts();
     let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > MAX_BODY as u64) {
         return Error::new(StatusCode::PAYLOAD_TOO_LARGE, error_codes::PAYLOAD_TOO_LARGE, format!("request body over {MAX_BODY} bytes")).into_response();
     }
-    // inside the /api/v1 nest the path is relative: /plugins/photos/status -> /v1/plugins/photos/status
-    let target = match parts.uri.query() {
-        Some(q) => format!("/v1{}?{q}", parts.uri.path()),
-        None => format!("/v1{}", parts.uri.path()),
-    };
+    let target = plugin_target(&parts.uri);
     let headers: Vec<_> = REQUEST_HEADERS.iter().filter_map(|n| parts.headers.get(n).map(|v| (n.clone(), v.clone()))).collect();
     let body = Body::new(Limited::new(body, MAX_BODY).map_err(axum::Error::new));
     let client = RynasdClient::new(socket);
@@ -201,6 +231,21 @@ async fn forward(
         }
         Err(e) => return Error::from(e).into_response(),
     };
+    plugin_answer(resp)
+}
+
+/// The plugin's path for a request inside the `/api/v1` nest, where the path is relative:
+/// `/plugins/photos/status` → `/v1/plugins/photos/status`.
+fn plugin_target(uri: &axum::http::Uri) -> String {
+    match uri.query() {
+        Some(q) => format!("/v1{}?{q}", uri.path()),
+        None => format!("/v1{}", uri.path()),
+    }
+}
+
+/// A plugin's answer as it reaches the client: status, the body streaming, the headers of
+/// [`answer_headers`].
+fn plugin_answer(resp: hyper::Response<hyper::body::Incoming>) -> Response {
     let (rparts, incoming) = resp.into_parts();
     let mut out = Response::new(Body::new(incoming));
     *out.status_mut() = rparts.status;
@@ -210,6 +255,242 @@ async fn forward(
         }
     }
     out
+}
+
+/// Upgraded (WebSocket) connections one user may hold through the plugin proxy at once (a
+/// live grid of 16 cameras open in two tabs); one more is refused with 429.
+pub const MAX_UPGRADES_PER_USER: usize = 32;
+/// How often an upgraded connection checks that its session still exists: logout, the idle
+/// or absolute timeout of a browser session, an expired or revoked device token end it, as
+/// they end the event streams.
+pub const UPGRADE_SESSION_CHECK: Duration = Duration::from_secs(30);
+/// An upgraded connection with no byte in either direction for this long is closed (a
+/// half-open TCP connection would otherwise hold its place for ever; WebSocket peers ping
+/// well within it, and a live stream never idles).
+pub const UPGRADE_IDLE: Duration = Duration::from_secs(300);
+/// `Retry-After` of the answer over [`MAX_UPGRADES_PER_USER`].
+const UPGRADE_RETRY_AFTER_S: u64 = 5;
+
+/// Handshake headers of the client that reach the plugin (`Connection` and `Upgrade` are
+/// set by the proxy itself: they are hop-by-hop).
+const UPGRADE_REQUEST_HEADERS: [HeaderName; 4] = [
+    header::SEC_WEBSOCKET_KEY,
+    header::SEC_WEBSOCKET_VERSION,
+    header::SEC_WEBSOCKET_PROTOCOL,
+    header::SEC_WEBSOCKET_EXTENSIONS,
+];
+/// Handshake headers of the plugin's `101` that reach the client.
+const UPGRADE_ANSWER_HEADERS: [HeaderName; 3] = [header::SEC_WEBSOCKET_ACCEPT, header::SEC_WEBSOCKET_PROTOCOL, header::SEC_WEBSOCKET_EXTENSIONS];
+
+/// Whether `name` lists `token` (comma-separated, any case), as `Connection: keep-alive, Upgrade`.
+fn has_token(headers: &HeaderMap, name: &HeaderName, token: &str) -> bool {
+    headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case(token))
+}
+
+/// A WebSocket handshake (RFC 6455 §4.1): `GET` over HTTP/1.1 with `Connection: Upgrade` and
+/// `Upgrade: websocket`. HTTP/2 has no `Upgrade` (and the HTTPS port does not offer RFC 8441's
+/// extended CONNECT, so browsers open WebSockets over a separate HTTP/1.1 connection).
+fn wants_websocket(req: &Request) -> bool {
+    req.method() == Method::GET
+        && req.version() == Version::HTTP_11
+        && has_token(req.headers(), &header::CONNECTION, "upgrade")
+        && has_token(req.headers(), &header::UPGRADE, "websocket")
+}
+
+/// Whether the browser's `Origin` is the interface itself (scheme `http`/`https`, same host
+/// and port as `Host`; the default port of the scheme may be left out on either side). A
+/// browser WebSocket carries the session cookie but cannot send the CSRF header, and the
+/// WebSocket API is not bound by the same-origin policy: without this any page could open
+/// one with the user's cookie (cross-site WebSocket hijacking). No `Origin`, `null` or
+/// anything else is refused. Behind rynas-caddy the `Host` is the one the browser asked for.
+pub fn same_origin(headers: &HeaderMap) -> bool {
+    let (Some(origin), Some(host)) = (
+        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+    ) else {
+        return false;
+    };
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        ":80"
+    } else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains(['/', '@', '?', '#']) {
+        return false;
+    }
+    let norm = |a: &str| {
+        let a = a.trim().to_ascii_lowercase();
+        match a.strip_suffix(default_port) {
+            Some(bare) => bare.to_string(),
+            None => a,
+        }
+    };
+    norm(authority) == norm(host)
+}
+
+/// Gives a user's place for an upgraded connection back when dropped.
+#[derive(Debug)]
+struct UpgradeSlot {
+    table: Arc<Mutex<HashMap<(String, String), usize>>>,
+    key: (String, String),
+}
+
+impl Drop for UpgradeSlot {
+    fn drop(&mut self) {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = table.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                table.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A WebSocket handshake to a plugin: the session (cookie or device bearer) has been checked
+/// by [`crate::auth::require_session`]; a browser session must also come from the interface's
+/// own origin ([`same_origin`]; a bearer is not ambient, so a device needs no `Origin`). The
+/// handshake goes to the plugin with the same `x-rynas-user`; a `101` answer joins the two
+/// upgraded connections ([`splice`]), anything else is passed on as a normal answer.
+async fn forward_upgrade(st: &AppState, session: SessionData, id: &str, socket: PathBuf, mut req: Request) -> Response {
+    if session.device.is_none() && !same_origin(req.headers()) {
+        return Error::new(StatusCode::FORBIDDEN, error_codes::CSRF, "WebSocket from another origin".to_string()).into_response();
+    }
+    let Some(slot) = st.plugins.take_upgrade(&session.user) else {
+        let mut r = Error::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            error_codes::RATE_LIMITED,
+            format!("at most {MAX_UPGRADES_PER_USER} WebSocket connections per user"),
+        )
+        .into_response();
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(UPGRADE_RETRY_AFTER_S));
+        return r;
+    };
+    let target = plugin_target(req.uri());
+    let mut headers = vec![
+        (header::CONNECTION, HeaderValue::from_static("Upgrade")),
+        (header::UPGRADE, HeaderValue::from_static("websocket")),
+    ];
+    headers.extend(UPGRADE_REQUEST_HEADERS.iter().filter_map(|n| req.headers().get(n).map(|v| (n.clone(), v.clone()))));
+    let client_side = hyper::upgrade::on(&mut req);
+    let resp = match RynasdClient::new(socket).send_upgrade(&target, &session.user.username, &headers).await {
+        Ok(r) => r,
+        Err(UpstreamError::Unavailable(m)) => {
+            tracing::warn!("plugin {id}: {m}");
+            return Error::new(StatusCode::SERVICE_UNAVAILABLE, error_codes::BACKEND_UNAVAILABLE, format!("the {id} plugin does not answer")).into_response();
+        }
+        Err(e) => return Error::from(e).into_response(),
+    };
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return plugin_answer(resp);
+    }
+    let mut out = Response::new(Body::empty());
+    *out.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    out.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    out.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    for name in UPGRADE_ANSWER_HEADERS {
+        if let Some(v) = resp.headers().get(&name) {
+            out.headers_mut().insert(name, v.clone());
+        }
+    }
+    let plugin_side = hyper::upgrade::on(resp);
+    tokio::spawn(splice(client_side, plugin_side, st.auth.clone(), session.id, slot, id.to_string()));
+    out
+}
+
+/// Copies bytes both ways between the client's and the plugin's upgraded connections until
+/// either side closes, the session ends (checked every [`UPGRADE_SESSION_CHECK`]) or nothing
+/// moves for [`UPGRADE_IDLE`]. No request deadline applies: a live stream lasts as long as it
+/// is watched. The user's place ([`UpgradeSlot`]) is given back at the end.
+async fn splice(
+    client: hyper::upgrade::OnUpgrade,
+    plugin: hyper::upgrade::OnUpgrade,
+    auth: Arc<AuthService>,
+    session: SessionId,
+    slot: UpgradeSlot,
+    id: String,
+) {
+    let _slot = slot;
+    let (client, plugin) = match tokio::try_join!(client, plugin) {
+        Ok(both) => both,
+        Err(e) => {
+            tracing::debug!("plugin {id}: upgrade: {e}");
+            return;
+        }
+    };
+    let start = Instant::now();
+    let last = Arc::new(AtomicU64::new(0));
+    let mut client = Activity { inner: TokioIo::new(client), last: last.clone(), start };
+    let mut plugin = TokioIo::new(plugin);
+    let mut check = tokio::time::interval_at(tokio::time::Instant::now() + UPGRADE_SESSION_CHECK, UPGRADE_SESSION_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let copy = tokio::io::copy_bidirectional(&mut client, &mut plugin);
+    let mut copy = std::pin::pin!(copy);
+    loop {
+        tokio::select! {
+            r = copy.as_mut() => {
+                if let Err(e) = r {
+                    tracing::debug!("plugin {id}: upgraded connection: {e}");
+                }
+                break;
+            }
+            _ = check.tick() => {
+                if !auth.sessions().is_valid(&session) {
+                    break;
+                }
+                let idle_ms = (start.elapsed().as_millis() as u64).saturating_sub(last.load(Ordering::Relaxed));
+                if idle_ms >= UPGRADE_IDLE.as_millis() as u64 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The client's upgraded connection, noting when a byte last moved either way (milliseconds
+/// since `start`).
+struct Activity<T> {
+    inner: T,
+    last: Arc<AtomicU64>,
+    start: Instant,
+}
+
+impl<T> Activity<T> {
+    fn touch(&self) {
+        self.last.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Activity<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, data);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        r
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// The Photos plugin's public links (D-PH-LINK), outside the session: the page `/s/<key>` and
@@ -359,6 +640,30 @@ mod tests {
     fn manifest(dir: &Path, folder: &str, text: &str) {
         std::fs::create_dir_all(dir.join(folder)).unwrap();
         std::fs::write(dir.join(folder).join("manifest.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn same_origin_compares_host_and_port() {
+        let h = |origin: Option<&str>, host: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            if let Some(o) = origin {
+                m.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+            }
+            same_origin(&m)
+        };
+        assert!(h(Some("https://nas.example.lan"), "nas.example.lan"));
+        assert!(h(Some("https://nas.example.lan:8443"), "nas.example.lan:8443"));
+        assert!(h(Some("https://NAS.example.lan:443"), "nas.example.lan"));
+        assert!(h(Some("http://192.0.2.10:8080"), "192.0.2.10:8080"));
+        assert!(h(Some("http://[2001:db8::1]:8080"), "[2001:db8::1]:8080"));
+        assert!(!h(Some("https://nas.example.lan:8443"), "nas.example.lan"));
+        assert!(!h(Some("https://evil.example"), "nas.example.lan"));
+        assert!(!h(Some("https://nas.example.lan.evil.example"), "nas.example.lan"));
+        assert!(!h(Some("null"), "nas.example.lan"));
+        assert!(!h(Some("ftp://nas.example.lan"), "nas.example.lan"));
+        assert!(!h(Some("https://user@nas.example.lan"), "nas.example.lan"));
+        assert!(!h(None, "nas.example.lan"));
     }
 
     #[test]

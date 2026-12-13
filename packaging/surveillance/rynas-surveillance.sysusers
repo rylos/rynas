@@ -1,0 +1,3 @@
+# the user of rynas-surveillanced (Surveillance plugin): talks to the cameras and writes the
+# recordings where rynasd grants it an ACL (docs/surveillance/01-architecture.md §11)
+u rynas-surveillance - "rynas Surveillance plugin" /var/lib/rynas-surveillance /usr/sbin/nologin

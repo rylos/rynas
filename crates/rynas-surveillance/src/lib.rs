@@ -1,0 +1,15 @@
+//! rynas-surveillance: the optional Surveillance plugin of rynas (`docs/surveillance/`).
+//!
+//! `rynas-surveillanced` is socket-activated on `/run/rynas/plugins/surveillance.sock`, runs as
+//! the system user `rynas-surveillance` and keeps its index in
+//! `/var/lib/rynas-surveillance/surv.db`. With no camera enabled it leaves after two idle
+//! minutes (installed and unused, it takes no memory); with one it stays resident (D-SV-PKG).
+//! rynas-web forwards `/api/v1/plugins/surveillance/…` to it with the session user
+//! (`rynas_web::plugins`), WebSocket upgrades included.
+//!
+//! V0 (`docs/surveillance/02-roadmap.md`): the package, the index schema, the status route and
+//! a WebSocket echo for the proxy's pass-through; no camera logic yet.
+
+pub mod activation;
+pub mod db;
+pub mod server;

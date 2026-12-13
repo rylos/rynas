@@ -40,6 +40,13 @@
 # below the instance folder, its interface (crates/rynas-photos-ui/dist) and manifest in a plugins
 # folder rynas-web is pointed at, and a shared library "Foto" of generated pictures
 # (photos_fixture.py) read by every login; no ACLs, no rynasd: the libraries file is written here.
+# FAKE_SURVEILLANCE=1: the Surveillance plugin as installed: the real rynas-surveillanced (built if
+# missing) on a socket below the instance folder, its interface (crates/rynas-surveillance-ui/dist)
+# and manifest in the same plugins folder; an empty index (no cameras yet, V0).
+# FAKE_CAMS=1 (or a list like foscam,abus): fake IP cameras (fakecam.py: Foscam CGI, ABUS/Hikvision
+# ISAPI alertStream, ONVIF PullPoint; HTTP on PORT+200.., login bench / bench-pass, control API
+# /_ctl/<cam>/motion?on=1) and, when ffmpeg is installed, their RTSP streams (fakecam-rtsp.sh on
+# PORT+254: /main /sub and the cameras' own paths). Nothing is configured in rynas: add them by hand.
 # GENERIC=1: a plain PC instead of the DS920+ (no Synology platform, no synohwd status), to check
 # that no Synology screen, tab or hint shows up on generic hardware (G8d).
 set -e
@@ -141,6 +148,15 @@ if [ -n "${FAKE_TAILSCALE:-}" ]; then
 else
   rm -f "$R/state/dry-root/usr/bin/tailscale"
 fi
+if [ -n "${FAKE_CAMS:-}" ]; then
+  CAM_KINDS=$FAKE_CAMS; [ "$CAM_KINDS" = 1 ] && CAM_KINDS=foscam,abus,onvif
+  python3 -I "$HERE/fakecam.py" --port $((PORT + 200)) --rtsp-port $((PORT + 254)) --cameras "$CAM_KINDS" > "$R/fakecam.log" 2>&1 &
+  echo $! >> "$R/pids"
+  if command -v ffmpeg > /dev/null; then
+    FAKECAM_RTSP_DIR=$R/fakecam-rtsp "$HERE/fakecam-rtsp.sh" $((PORT + 254)) > "$R/fakecam-rtsp.log" 2>&1 &
+    echo $! >> "$R/pids"
+  fi
+fi
 # any docker CLI rynasd might run reads the fake engine, never the host's
 DOCKER_HOST=unix://$R/docker.sock target/release/rynasd --socket "$R/rynasd.sock" --state-dir "$R/state" --dry-system --hw-root "$H" \
   --notify-socket "" --storage-check-interval 0 --apps-dir "$REPO/apps" --caddy-admin "$CADDY_SOCK" "${RYNASD_UPS[@]}" "${DOCKER_ARGS[@]}" "${TS_ARGS[@]}" ${FAKE_USB:+--removable-demo} > "$R/rynasd.log" 2>&1 &
@@ -163,6 +179,18 @@ if [ -n "${FAKE_PHOTOS:-}" ]; then
   target/release/rynas-photosd --socket "$R/plugins/run/photos.sock" --state-dir "$R/photos/state" --cache-dir "$R/photos/cache" \
     --libraries-file "$R/photos/libraries.json" --places-file "$R/photos/places.bin" --idle-exit 86400 \
     --map-dir "$R/state/dry-root/var/cache/rynas/maps" --faces-dir "$R/state/dry-root/var/cache/rynas/faces" > "$R/photos.log" 2>&1 &
+  echo $! >> "$R/pids"; sleep 1
+fi
+if [ -n "${FAKE_SURVEILLANCE:-}" ]; then
+  [ -x target/release/rynas-surveillanced ] || cargo build --release -p rynas-surveillance
+  [ -f crates/rynas-surveillance-ui/dist/entry.txt ] || (cd crates/rynas-surveillance-ui && trunk build --release)
+  SS=$R/plugins/share/surveillance
+  rm -rf "$SS/ui"; mkdir -p "$R/plugins/run" "$SS/ui" "$R/surveillance/state" "$R/surveillance/cache"
+  (cd crates/rynas-surveillance-ui/dist && cp -- *.js *.wasm *.css "$SS/ui/")
+  { cat packaging/surveillance/manifest.toml; echo 'version = "0.0.0"'; echo "ui = \"$(cat crates/rynas-surveillance-ui/dist/entry.txt)\""; } > "$SS/manifest.toml"
+  rm -f "$R/plugins/run/surveillance.sock"
+  target/release/rynas-surveillanced --socket "$R/plugins/run/surveillance.sock" --state-dir "$R/surveillance/state" \
+    --cache-dir "$R/surveillance/cache" --idle-exit 86400 > "$R/surveillance.log" 2>&1 &
   echo $! >> "$R/pids"; sleep 1
 fi
 mkdir -p "$R/web"

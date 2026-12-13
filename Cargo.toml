@@ -38,6 +38,9 @@ members = [
     "crates/rynas-schedule",
     "crates/rynas-photos",
     "crates/rynas-photos-ui",
+    "crates/rynas-surveillance",
+    "crates/rynas-surveillance-ui",
+    "crates/rynas-mp4",
 ]
 
 [workspace.package]
@@ -168,6 +171,12 @@ opt-level = "z"
 # the Photos interface (crates/rynas-photos-ui): outside the shell's size budget, built for
 # speed (layout of large libraries on weak laptops)
 [profile.wasm-photos]
+inherits = "release"
+opt-level = 3
+
+# the Surveillance interface (crates/rynas-surveillance-ui): outside the shell's size budget,
+# like Photos
+[profile.wasm-surveillance]
 inherits = "release"
 opt-level = 3
 

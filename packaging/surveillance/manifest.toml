@@ -1,0 +1,5 @@
+# The Surveillance plugin, as rynas-web lists it (GET /api/v1/plugins; rynas_api_types::plugins::Manifest).
+id = "surveillance"
+name = "Surveillance"
+api = 1
+# version and ui: added by packaging/build-deb.sh

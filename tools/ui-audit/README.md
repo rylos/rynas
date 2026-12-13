@@ -80,3 +80,37 @@ quality reviews (docs/quality/). Nothing here touches the host system or a runni
   for the transfer dialog's speed chart (`/files?xfer=last` opens it).
 - `files_menus.py`: right click at a known point, the menu's top-left corner at the pointer (also
   sidebar collapsed, scrolled, `?window`), icon picker, transfers drawer. Same mock in front.
+
+## Fake cameras (surveillance test bench)
+
+`fakecam.py` emulates IP cameras for the surveillance plugin (stdlib python, 127.0.0.1 only,
+test login `bench` / `bench-pass`, never a real one); `fakecam-rtsp.sh` serves their video.
+
+    python3 -I tools/ui-audit/fakecam.py --port 18780 --cameras foscam,abus,onvif [--wsd [3702]]
+    tools/ui-audit/fakecam-rtsp.sh 18554          # needs ffmpeg; FAKECAM_H265=1 adds an H.265 stream
+    python3 -I tools/ui-audit/fakecam.py --selftest   # every endpoint, the faults and the relay (~8 s)
+    FAKE_CAMS=1 tools/ui-audit/start.sh           # both, next to the instance: HTTP PORT+200.., RTSP PORT+254
+
+- One HTTP port per camera. `foscam`: `CGIProxy.fcgi` (getDevState, getDevInfo,
+  getProductModelName, getPortInfo, getMotionDetectConfig, snapPicture2; credentials in the
+  query string, result codes -1/-2/-3) and ONVIF without events. `abus`: ISAPI with Digest
+  (deviceInfo, Streaming/channels, picture, Event/triggers, alertStream: multipart/mixed, VMD and
+  PIR pulses every second, `inactive`, `videoloss inactive` heartbeat every 5 s) and ONVIF with
+  events. `onvif`: device, media, events (PullPoint long poll on
+  `RuleEngine/CellMotionDetector/Motion`, Renew, Unsubscribe, 10 pull points at most).
+  ONVIF needs a WS-UsernameToken whose Created matches the camera clock (or HTTP Digest);
+  GetSystemDateAndTime is open, so a client can measure the offset first.
+- Control API (no login, any camera port): `POST /_ctl` (state), `/_ctl/<cam>/motion?on=1`
+  (`kind=pir`, `secs=5`), `/drop` (reset open streams and pending pulls), `/reboot` (also forgets
+  pull points), `/flood?n=20`, `/fault?mode=wrongpass|slow|reset|none&delay=5`,
+  `/clock?offset=1740` (the Foscams' 29 minutes), `/quirk?set=noinactive,stall,xmixed,ns10,`
+  `nocenter,motionoff,motionalarm,wronghost`, `/heartbeat?secs=5`. Same at start-up with
+  `--fault`, `--clock-offset`, `--quirk`. The full list is in the script's docstring.
+- Video: ffmpeg `testsrc2` with a burned-in label (stream, wall clock of the frame, stream time to
+  the millisecond, frame number), H.264 main 1280x720 2 Mb/s and sub 640x360 512 kb/s, 25 fps,
+  GOP 2 s, no B-frames. ffmpeg cannot serve RTSP PLAY by itself (its `listen` mode only receives)
+  and mediamtx is neither packaged in Debian nor installed, so ffmpeg sends RTP to local UDP ports
+  and `fakecam.py --rtsp-relay` serves it: Digest, RTP over TCP interleaved only (UDP gets 461),
+  fan-out to any number of clients, each starting at the last key frame. Every camera path is an
+  alias (`/videoMain`, `/Streaming/Channels/101`, `/main`; `/videoSub`, `.../102`, `/sub`;
+  `/h265/main`). CPU on pc-work: about 0.4 core for main, 0.15 for sub, 1 core for H.265.

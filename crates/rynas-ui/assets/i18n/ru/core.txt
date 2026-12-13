@@ -7344,6 +7344,10 @@ nav.photos	Фото
 photos.loading	Открытие «Фото»…
 photos.missing	Плагин «Фото» не установлен или не запущен.
 photos.back	rynas
+nav.surveillance	Видеонаблюдение
+surveillance.loading	Открытие «Видеонаблюдения»…
+surveillance.missing	Плагин «Видеонаблюдение» не установлен или не запущен.
+surveillance.back	rynas
 fw.title	Межсетевой экран
 fw.subtitle	Кто может подключаться к этому NAS и его контейнерам
 fw.open_text	Межсетевой экран: откуда доступна каждая служба (локальная сеть, VPN, интернет).

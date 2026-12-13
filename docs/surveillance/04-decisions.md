@@ -24,6 +24,7 @@ Research behind each row: `research/`.
 | D-SV-NAMES | Neutral product | no commercial product names in UI texts, code or commits (research docs may) |
 | D-SV-LIC | Licences | permissive only in the binary; GPL programs only as subprocesses (ffmpeg) |
 | D-SV-PAR | Process | milestones V0–V8, up to ~10 agents in parallel per milestone |
+| D-SV-MANUAL | Manual recording | from the Android app (and the web UI) a user with the right starts, in two taps, a **continuous** recording on a camera for a chosen time (a smart list: the durations this user used most on this camera first, then 30 min, 1 h, 2 h, 4 h, 8 h, "until <time>" (e.g. until 07:00 tomorrow), any custom duration, "until I stop"; the last choice is one tap): from that moment the camera records without interruption, whatever the events; the event-based programme stays active underneath (events in that window are still detected, marked on the timeline and notified) and takes over again when the time ends. It runs on the NAS (not tied to the phone), includes the pre-roll, shows the remaining time, can be extended or stopped; it is logged as a `manual` recording with who started it, kept like other recordings (lockable) |
 
 ## Proposed (technical)
 

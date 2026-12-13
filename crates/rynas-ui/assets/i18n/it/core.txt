@@ -7216,6 +7216,10 @@ nav.photos	Foto
 photos.loading	Apertura di Foto…
 photos.missing	Il plugin Foto non è installato o non è in funzione.
 photos.back	rynas
+nav.surveillance	Videosorveglianza
+surveillance.loading	Apertura di Videosorveglianza…
+surveillance.missing	Il plugin Videosorveglianza non è installato o non è in funzione.
+surveillance.back	rynas
 fw.title	Firewall
 fw.subtitle	Chi può raggiungere questo NAS e i suoi container
 fw.open_text	Firewall: da dove si può raggiungere ogni servizio (rete locale, VPN, internet).

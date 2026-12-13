@@ -34,6 +34,7 @@ pub mod space;
 pub mod ssh;
 pub mod syncthing;
 pub mod storage;
+pub mod surveillance;
 pub mod synology;
 pub mod tailscale;
 pub mod tls;
@@ -742,6 +743,9 @@ pub mod sections {
     /// Photos: while the Photos plugin with its interface is installed and running (added by
     /// rynas-web, which knows the plugins).
     pub const PHOTOS: &str = "photos";
+    /// Surveillance: while the Surveillance plugin with its interface is installed and
+    /// running (added by rynas-web, which knows the plugins).
+    pub const SURVEILLANCE: &str = "surveillance";
     /// The sections that come and go with Docker.
     pub const WITH_DOCKER: &[&str] = &[DOCKER, SYNCTHING];
 

@@ -471,11 +471,14 @@ async fn session_answer(st: &AppState, s: &SessionData) -> Session {
     a.sections = st.rynasd.ui_sections(&s.user.username).await;
     // the plugins with an interface are known here, not in rynasd
     let plugins = st.plugins.clone();
-    let photos = tokio::task::spawn_blocking(move || plugins.list())
-        .await
-        .is_ok_and(|l| l.plugins.iter().any(|p| p.id == rynas_api_types::photos::PLUGIN_ID && p.ui.is_some()));
-    if photos && let Some(s) = a.sections.as_mut() {
-        s.push(rynas_api_types::sections::PHOTOS.to_string());
+    let list = tokio::task::spawn_blocking(move || plugins.list()).await.ok();
+    let with_ui = |id: &str| list.as_ref().is_some_and(|l| l.plugins.iter().any(|p| p.id == id && p.ui.is_some()));
+    let present = [
+        (rynas_api_types::photos::PLUGIN_ID, rynas_api_types::sections::PHOTOS),
+        (rynas_api_types::surveillance::PLUGIN_ID, rynas_api_types::sections::SURVEILLANCE),
+    ];
+    if let Some(s) = a.sections.as_mut() {
+        s.extend(present.iter().filter(|(id, _)| with_ui(id)).map(|(_, section)| section.to_string()));
     }
     a
 }

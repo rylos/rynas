@@ -251,6 +251,23 @@ meta(key, value)
   side closes. Device sessions: the stream ends when the device session ends (as SSE does).
   Browsers over HTTP/2 open a separate HTTP/1.1 connection for WebSocket unless the server
   enables extended CONNECT (RFC 8441); not needed in V3.
+  **Done (2026-12-13)**, generic for every plugin (`plugins.rs` `forward_upgrade`/`splice`,
+  `RynasdClient::send_upgrade`): a `GET` over HTTP/1.1 with `Connection: Upgrade` +
+  `Upgrade: websocket` passes the usual session middleware (cookie or device bearer; no CSRF
+  header for a GET); a cookie session must also send an `Origin` equal to `Host` (scheme
+  http/https, default port optional, otherwise 403 `csrf`), a bearer needs none. The
+  handshake goes to the plugin with `x-rynas-user`, `Connection`/`Upgrade` set by the proxy
+  and the client's `Sec-WebSocket-Key/Version/Protocol/Extensions`; a `101` returns
+  `Sec-WebSocket-Accept/Protocol/Extensions` and the two upgraded streams are copied both
+  ways; any other answer passes through like a normal plugin answer. The plugin deadline
+  covers only connection + answer head; the spliced stream ends when either side closes,
+  when the session is no longer valid (checked every 30 s: logout, browser idle/absolute
+  timeout, device token expired or revoked — as SSE) or after 5 min without a byte either way
+  (`UPGRADE_IDLE`: the plugin pings). At most `MAX_UPGRADES_PER_USER` = 32 upgraded
+  connections per user (browser sessions and paired devices together), 429 `rate_limited`
+  with `Retry-After` beyond. HTTPS `:8443` keeps h2 + http/1.1 ALPN without extended CONNECT,
+  so browsers use HTTP/1.1 for WebSocket; the plain port is HTTP/1.1 only; rynas-caddy proxies
+  WebSocket to the plain port as HTTP/1.1. Tests: `crates/rynas-web/tests/plugin_ws.rs`.
 - Long-lived HTTP responses (alertStream-like SSE `events/stream`, HLS blocking reloads):
   no proxy timeout on streaming bodies (already the case for SSE).
 - Bearer accepted on all plugin routes (already), including WS and HLS (Media3 sends the header).
@@ -331,11 +348,21 @@ rynasd keeps open.
 
 ## 16. Test bench
 
-- **Fake cameras** (`examples/fakecam.rs`, never packaged): HTTP endpoints for an ISAPI
-  multipart alertStream (scripted VMD/PIR, missing `inactive`, heartbeats, stalls, 401), an
-  ONVIF PullPoint (renew, termination, faults, leaked subscriptions), Foscam `getDevState`;
-  RTSP from `mediamtx` (test bench only) publishing ffmpeg `testsrc` with a known GOP and a
-  burned-in clock, so pre/post-roll boundaries are checked frame-exactly.
+- **Fake cameras** (`tools/ui-audit/fakecam.py`, stdlib python, never packaged; usage in
+  `tools/ui-audit/README.md`): one process, one HTTP port per camera: Foscam CGI
+  (`getDevState` and the setup reads), ABUS/Hikvision ISAPI with Digest and a multipart
+  alertStream (VMD/PIR pulses, `inactive`, heartbeats), ONVIF device/media/events (WS-UsernameToken
+  checked against the camera clock, PullPoint with renew, termination, 10 pull points), unicast
+  WS-Discovery. A control API scripts motion, floods, drops and reboots and switches faults (wrong
+  password, slow, reset, clock offset) and quirks (missing `inactive`, stalled stream, other
+  multipart type and namespace, "notify center" off, other ONVIF topic, NAT host in XAddrs).
+  `--selftest` covers every endpoint. `FAKE_CAMS=1 tools/ui-audit/start.sh` starts it next to the
+  test instance.
+- **Test video** (`tools/ui-audit/fakecam-rtsp.sh`): ffmpeg `testsrc2`, H.264 720p main and 360p
+  sub (H.265 optional), 25 fps, GOP 2 s, label with the frame's wall clock, stream time and frame
+  number, so pre/post-roll boundaries are checked frame-exactly. ffmpeg cannot serve RTSP PLAY and
+  `mediamtx` is not packaged in Debian, so ffmpeg sends RTP to local UDP ports and a small relay
+  in `fakecam.py` serves it (Digest, TCP interleaved, fan-out, start at the last key frame).
 - **Fixtures**: raw payloads captured by the plugin's debug view from the real cameras,
   scrubbed (no MAC, serial, IP, credentials), in `crates/rynas-surveillance/tests/fixtures/`.
 - **Real cameras**: the maintainer's three, reached from the DS920+/QNAP through temporary

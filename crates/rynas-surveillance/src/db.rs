@@ -1,0 +1,313 @@
+//! The index (`surv.db`, SQLite in WAL mode on the system volume;
+//! `docs/surveillance/01-architecture.md` §4.1 and §7): cameras, their streams and settings,
+//! recordings with their fragment index, events, locks and permissions. The schema grows by
+//! [`MIGRATIONS`], one transaction each, tracked in `PRAGMA user_version`; an index written by a
+//! newer plugin is refused rather than read wrong. Secrets are never here (rynasd seals them).
+//!
+//! Every setting has a global default (the one row of `setting_default`) that a camera
+//! overrides where its `camera_setting` column is not NULL (D-SV-FLEX).
+
+use std::path::Path;
+
+use rusqlite::Connection;
+
+/// The schema, step by step. Never edit a step that shipped: add one.
+const MIGRATIONS: &[&str] = &[
+    // 1: the base of docs/surveillance/01-architecture.md §4.1 and §7 (modes, schedules and
+    // rules come with V5/V7 as their own steps)
+    "CREATE TABLE camera (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        vendor TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        firmware TEXT NOT NULL DEFAULT '',
+        -- host and ports as the user typed them: the truth (§4.1)
+        host TEXT NOT NULL,
+        http_port INTEGER NOT NULL DEFAULT 80,
+        https_port INTEGER,
+        onvif_url TEXT,
+        rtsp_port INTEGER,
+        driver_events TEXT NOT NULL DEFAULT 'auto' CHECK (driver_events IN
+            ('auto', 'isapi', 'onvif_pull', 'onvif_push', 'http_push', 'foscam_poll', 'nas_motion', 'none')),
+        driver_ctl TEXT NOT NULL DEFAULT 'none' CHECK (driver_ctl IN ('onvif', 'isapi', 'foscam', 'none')),
+        -- the camera's certificate pinned on first use (SHA-256, hex)
+        tls_pin TEXT,
+        clock_offset_ms INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'disabled' CHECK (state IN ('disabled', 'connecting', 'online', 'offline')),
+        last_error TEXT
+    );
+    CREATE TABLE stream (
+        id INTEGER PRIMARY KEY,
+        camera_id INTEGER NOT NULL REFERENCES camera(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('main', 'sub')),
+        -- path and query only: the host and port stay the camera's (D-SV-CAMHOST)
+        url_path TEXT NOT NULL,
+        codec TEXT,
+        width INTEGER,
+        height INTEGER,
+        fps REAL,
+        gop_ms INTEGER,
+        bitrate INTEGER,
+        audio_codec TEXT,
+        UNIQUE (camera_id, role)
+    );
+    -- the global defaults (one row, id 1): D-SV-PRE, D-SV-RETAIN, D-SV-AUDIO, D-SV-REC
+    CREATE TABLE setting_default (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        record_mode TEXT NOT NULL DEFAULT 'events' CHECK (record_mode IN ('events', 'continuous', 'off')),
+        record_stream TEXT NOT NULL DEFAULT 'main' CHECK (record_stream IN ('main', 'sub')),
+        pre_s INTEGER NOT NULL DEFAULT 5 CHECK (pre_s BETWEEN 0 AND 30),
+        post_s INTEGER NOT NULL DEFAULT 5,
+        quiet_timeout_s INTEGER NOT NULL DEFAULT 10,
+        merge_gap_s INTEGER NOT NULL DEFAULT 10,
+        max_clip_s INTEGER NOT NULL DEFAULT 600,
+        keep_days INTEGER DEFAULT 30,
+        quota_bytes INTEGER,
+        audio INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO setting_default (id) VALUES (1);
+    -- a camera's own values; NULL: the global default
+    CREATE TABLE camera_setting (
+        camera_id INTEGER PRIMARY KEY REFERENCES camera(id) ON DELETE CASCADE,
+        record_mode TEXT CHECK (record_mode IN ('events', 'continuous', 'off')),
+        record_stream TEXT CHECK (record_stream IN ('main', 'sub')),
+        pre_s INTEGER CHECK (pre_s BETWEEN 0 AND 30),
+        post_s INTEGER,
+        quiet_timeout_s INTEGER,
+        merge_gap_s INTEGER,
+        max_clip_s INTEGER,
+        keep_days INTEGER,
+        quota_bytes INTEGER,
+        audio INTEGER
+    );
+    CREATE TABLE sample_entry (
+        id INTEGER PRIMARY KEY,
+        codec TEXT NOT NULL,
+        -- the decoder configuration record (avcC or hvcC)
+        avcc_hvcc BLOB NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL
+    );
+    CREATE TABLE event (
+        id INTEGER PRIMARY KEY,
+        camera_id INTEGER NOT NULL REFERENCES camera(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        -- NAS receive time (D-SV-CLOCK)
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER,
+        peak_state TEXT,
+        snapshot TEXT,
+        notified INTEGER NOT NULL DEFAULT 0,
+        data_json TEXT
+    );
+    CREATE INDEX event_camera_start ON event (camera_id, start_ms);
+    CREATE TABLE recording (
+        id INTEGER PRIMARY KEY,
+        camera_id INTEGER NOT NULL REFERENCES camera(id) ON DELETE CASCADE,
+        stream_id INTEGER REFERENCES stream(id) ON DELETE SET NULL,
+        -- relative to the recordings' subvolume
+        file TEXT NOT NULL UNIQUE,
+        -- Unix epoch in 90 kHz units, NAS clock
+        start_90k INTEGER NOT NULL,
+        end_90k INTEGER NOT NULL,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        sample_entry_id INTEGER REFERENCES sample_entry(id),
+        -- per fragment: byte offset, start, duration, key flag (varints)
+        frag_index BLOB NOT NULL DEFAULT x'',
+        event_id INTEGER REFERENCES event(id) ON DELETE SET NULL,
+        locked INTEGER NOT NULL DEFAULT 0,
+        gap_before INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX recording_camera_start ON recording (camera_id, start_90k);
+    -- per-day totals for the calendar (day: YYYY-MM-DD in the NAS's time zone)
+    CREATE TABLE recording_day (
+        camera_id INTEGER NOT NULL REFERENCES camera(id) ON DELETE CASCADE,
+        day TEXT NOT NULL,
+        recorded_s INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        events INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (camera_id, day)
+    ) WITHOUT ROWID;
+    CREATE TABLE event_review (
+        event_id INTEGER NOT NULL REFERENCES event(id) ON DELETE CASCADE,
+        user TEXT NOT NULL,
+        reviewed_ms INTEGER NOT NULL,
+        PRIMARY KEY (event_id, user)
+    ) WITHOUT ROWID;
+    -- protected ranges: retention never deletes inside them
+    CREATE TABLE lock (
+        id INTEGER PRIMARY KEY,
+        -- JSON array of camera ids, empty: every camera
+        camera_ids TEXT NOT NULL DEFAULT '[]',
+        from_ms INTEGER NOT NULL,
+        to_ms INTEGER NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        by_user TEXT NOT NULL,
+        expires_ms INTEGER
+    );
+    -- per-camera rights (D-SV-PERM); camera_id NULL: every camera
+    CREATE TABLE perm (
+        id INTEGER PRIMARY KEY,
+        camera_id INTEGER REFERENCES camera(id) ON DELETE CASCADE,
+        principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
+        principal TEXT NOT NULL,
+        live INTEGER NOT NULL DEFAULT 0,
+        playback INTEGER NOT NULL DEFAULT 0,
+        export INTEGER NOT NULL DEFAULT 0,
+        ptz INTEGER NOT NULL DEFAULT 0,
+        alerts INTEGER NOT NULL DEFAULT 0,
+        manage INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX perm_one ON perm (ifnull(camera_id, 0), principal_kind, principal);
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
+];
+
+/// The schema version this build writes.
+pub const SCHEMA: u32 = MIGRATIONS.len() as u32;
+
+/// The index's file name in the state folder.
+pub const FILE: &str = "surv.db";
+
+/// Opens (creating it if needed) and migrates the index at `path`.
+pub fn open(path: &Path) -> Result<Connection, String> {
+    let c = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    setup(&c).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(c)
+}
+
+fn setup(c: &Connection) -> Result<(), String> {
+    c.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
+        .map_err(|e| e.to_string())?;
+    migrate(c)
+}
+
+fn migrate(c: &Connection) -> Result<(), String> {
+    let at = schema(c)?;
+    if at > SCHEMA {
+        return Err(format!("index schema {at} is newer than this rynas-surveillance ({SCHEMA}): update the plugin"));
+    }
+    if at == SCHEMA {
+        return Ok(());
+    }
+    // foreign keys off while tables are rebuilt (a dropped table would take its rows'
+    // children with it), checked before each commit; the pragma is a no-op inside a transaction
+    c.execute_batch("PRAGMA foreign_keys = OFF").map_err(|e| e.to_string())?;
+    let r = (|| {
+        for (i, step) in MIGRATIONS.iter().enumerate().skip(at as usize) {
+            let v = i + 1;
+            let step = step.trim_end().trim_end_matches(';');
+            let fail = |e: String| {
+                let _ = c.execute_batch("ROLLBACK");
+                format!("migration {v}: {e}")
+            };
+            c.execute_batch(&format!("BEGIN; {step};")).map_err(|e| fail(e.to_string()))?;
+            let broken: i64 =
+                c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).map_err(|e| fail(e.to_string()))?;
+            if broken > 0 {
+                return Err(fail(format!("{broken} broken references")));
+            }
+            c.execute_batch(&format!("PRAGMA user_version = {v}; COMMIT;")).map_err(|e| fail(e.to_string()))?;
+            tracing::info!("index schema {v}");
+        }
+        Ok(())
+    })();
+    c.execute_batch("PRAGMA foreign_keys = ON").map_err(|e| e.to_string())?;
+    r
+}
+
+/// The schema version of an open index.
+pub fn schema(c: &Connection) -> Result<u32, String> {
+    c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())
+}
+
+/// Cameras configured and cameras enabled.
+pub fn camera_counts(c: &Connection) -> Result<(u32, u32), String> {
+    c.query_row("SELECT COUNT(*), COALESCE(SUM(enabled != 0), 0) FROM camera", [], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)))
+        .map_err(|e| e.to_string())
+}
+
+/// Leaves the index whole as the daemon leaves: the journal goes into the main file (best
+/// effort; nothing to do when nothing was written).
+pub fn tidy(c: &Connection) {
+    let _ = c.busy_timeout(std::time::Duration::from_secs(1));
+    if let Err(e) = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        tracing::warn!("index: checkpoint: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn creates_migrates_and_refuses_newer() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(FILE);
+        let c = open(&p).unwrap();
+        assert_eq!(schema(&c).unwrap(), SCHEMA);
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(camera_counts(&c).unwrap(), (0, 0));
+        c.execute("INSERT INTO camera (name, host, enabled) VALUES ('Door', '192.0.2.10', 1), ('Yard', '192.0.2.11', 0)", []).unwrap();
+        drop(c);
+        // opened again: nothing migrated twice, data kept
+        let c = open(&p).unwrap();
+        assert_eq!(camera_counts(&c).unwrap(), (2, 1));
+        c.execute_batch(&format!("PRAGMA user_version = {}", SCHEMA + 1)).unwrap();
+        drop(c);
+        let e = open(&p).unwrap_err();
+        assert!(e.contains("newer"), "{e}");
+    }
+
+    #[test]
+    fn has_the_tables_of_the_architecture() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(&d.path().join(FILE)).unwrap();
+        for t in ["camera", "stream", "setting_default", "camera_setting", "sample_entry", "recording", "recording_day", "event", "event_review", "lock", "perm", "meta"] {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", params![t], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "table {t}");
+        }
+        // the defaults of the maintainer's answers: events only, pre and post 5 s, 30 days, no audio
+        let row: (String, i64, i64, Option<i64>, i64) = c
+            .query_row("SELECT record_mode, pre_s, post_s, keep_days, audio FROM setting_default", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap();
+        assert_eq!(row, ("events".into(), 5, 5, Some(30), 0));
+        // one row only
+        assert!(c.execute("INSERT INTO setting_default (id) VALUES (2)", []).is_err());
+    }
+
+    #[test]
+    fn a_camera_takes_its_rows_with_it() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(&d.path().join(FILE)).unwrap();
+        c.execute("INSERT INTO camera (id, name, host) VALUES (1, 'Door', 'cam.example.lan')", []).unwrap();
+        c.execute("INSERT INTO stream (id, camera_id, role, url_path) VALUES (1, 1, 'main', '/Streaming/Channels/101')", []).unwrap();
+        c.execute("INSERT INTO camera_setting (camera_id, pre_s) VALUES (1, 10)", []).unwrap();
+        c.execute("INSERT INTO event (id, camera_id, kind, source, start_ms) VALUES (1, 1, 'motion', 'isapi', 1000)", []).unwrap();
+        c.execute(
+            "INSERT INTO recording (camera_id, stream_id, file, start_90k, end_90k, event_id) VALUES (1, 1, '1/main/2026/12/13/000000-1.mp4', 0, 90000, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO event_review (event_id, user, reviewed_ms) VALUES (1, 'alice', 2000)", []).unwrap();
+        c.execute("INSERT INTO perm (camera_id, principal_kind, principal, live) VALUES (1, 'user', 'alice', 1), (NULL, 'group', 'family', 1)", []).unwrap();
+        // the same principal twice on the same camera (or on all) is one row
+        assert!(c.execute("INSERT INTO perm (camera_id, principal_kind, principal) VALUES (NULL, 'group', 'family')", []).is_err());
+        // a pre-roll above 30 s is refused
+        assert!(c.execute("UPDATE camera_setting SET pre_s = 31", []).is_err());
+        // an unknown event driver is refused
+        assert!(c.execute("UPDATE camera SET driver_events = 'x'", []).is_err());
+        c.execute("DELETE FROM camera WHERE id = 1", []).unwrap();
+        for t in ["stream", "camera_setting", "event", "recording", "event_review"] {
+            let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{t}");
+        }
+        // the rights on every camera stay
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM perm", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+}

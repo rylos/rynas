@@ -42,6 +42,7 @@ pub fn nav_shown(path: &str) -> bool {
         "/syncthing" => section(SYNCTHING) && is_admin(),
         // the Photos plugin with its interface: never guessed from Docker
         "/photos" => crate::sections::has(rynas_api_types::sections::PHOTOS).unwrap_or(false),
+        "/surveillance" => crate::sections::has(rynas_api_types::sections::SURVEILLANCE).unwrap_or(false),
         _ => true,
     }
 }
@@ -51,11 +52,12 @@ pub fn is_admin() -> bool {
     crate::auth::auth().session.with(|s| s.as_ref().is_some_and(|s| s.user.role == rynas_api_types::Role::Admin))
 }
 
-pub const NAV: [NavItem; 17] = [
+pub const NAV: [NavItem; 18] = [
     NavItem { id: "dashboard", path: "/", key: "nav.dashboard", icon: icons::LAYOUT_DASHBOARD },
     NavItem { id: "storage", path: "/storage", key: "nav.storage", icon: icons::HARD_DRIVE },
     NavItem { id: "files", path: "/files", key: "nav.files", icon: icons::FOLDER },
     NavItem { id: "photos", path: "/photos", key: "nav.photos", icon: icons::IMAGES },
+    NavItem { id: "surveillance", path: "/surveillance", key: "nav.surveillance", icon: icons::CCTV },
     NavItem { id: "shares", path: "/shares", key: "nav.shares", icon: icons::SHARE_2 },
     NavItem { id: "snapshots", path: "/snapshots", key: "nav.snapshots", icon: icons::CAMERA },
     NavItem { id: "backup", path: "/backup", key: "nav.backup", icon: icons::ARCHIVE_RESTORE },
@@ -220,9 +222,9 @@ fn Shell() -> impl IntoView {
         }
     });
     // the file manager in a window of its own (`/files…?window`) and Photos (always a page of
-    // its own: the address given to family members): no bars around them
+    // its own: the address given to family members; Surveillance likewise): no bars around them
     let bare = move || {
-        location.pathname.with(|p| p == "/photos" || p.starts_with("/photos/"))
+        location.pathname.with(|p| p == "/photos" || p.starts_with("/photos/") || p == "/surveillance" || p.starts_with("/surveillance/"))
             || (location.pathname.with(|p| p == "/files" || p.starts_with("/files/")) && query.with(|q| q.get("window").is_some()))
     };
     let nav = nav_layout();
@@ -288,6 +290,8 @@ fn Shell() -> impl IntoView {
                     // one route for /photos and /photos/asset/<id>: opening or closing a photo
                     // must not rebuild the page (the grid would lose its place)
                     <Route path=path!("/photos/*path") view=pages::photos::Photos />
+                    // one route for every section of Surveillance (its own rail switches them)
+                    <Route path=path!("/surveillance/*path") view=pages::surveillance::Surveillance />
                     <Route path=path!("/shares") view=pages::shares::Shares />
                     <Route path=path!("/users") view=pages::users::Users />
                     <Route path=path!("/services") view=pages::services::FileServices />

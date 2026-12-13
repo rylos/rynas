@@ -1,0 +1,62 @@
+[package]
+name = "rynas-surveillance"
+description = "Surveillance plugin of the rynas NAS manager: cameras, event recording and the recordings' index (rynas-surveillanced)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rynas-surveillanced"
+path = "src/main.rs"
+
+[dependencies]
+rynas-api-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# ws: the live view (MSE over WebSocket, V3) and, in V0, the echo route that tests the proxy
+axum = { workspace = true, features = ["ws"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync", "signal", "macros"] }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rusqlite.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+# Debian package `rynas-surveillance`, the optional Surveillance plugin (D-SV-PKG). Built by
+# packaging/build-deb.sh after the rynas package, with the same version.
+[package.metadata.deb]
+name = "rynas-surveillance"
+maintainer = "Marco Ziliani <508111+rylos@users.noreply.github.com>"
+copyright = "2026 Marco Ziliani"
+section = "admin"
+priority = "optional"
+# `rynas (= <same version>)` is set by packaging/build-deb.sh (cargo-deb has no variable for it)
+depends = "$auto, rynas, systemd"
+extended-description = """\
+The Surveillance plugin of rynas: IP cameras recorded on events the cameras detect, with \
+live view, timeline and alerts. Its daemon, rynas-surveillanced, runs as its own system \
+user; without an enabled camera it starts on the first request and stops when idle: \
+installed and unused, it takes no memory."""
+changelog = "../../packaging/deb/changelog"
+maintainer-scripts = "../../packaging/surveillance/maintainer-scripts"
+assets = [
+    ["target/release/rynas-surveillanced", "usr/libexec/rynas/", "755"],
+    ["../../target/deb-stage/surveillance-manifest.toml", "usr/share/rynas/plugins/surveillance/manifest.toml", "644"],
+    # the interface (crates/rynas-surveillance-ui, staged by packaging/build-deb.sh)
+    ["../../target/deb-stage/surveillance-ui/*", "usr/share/rynas/plugins/surveillance/ui/", "644"],
+    ["../../packaging/surveillance/rynas-surveillance.sysusers", "usr/lib/sysusers.d/rynas-surveillance.conf", "644"],
+    ["../../target/deb-stage/copyright", "usr/share/doc/rynas-surveillance/copyright", "644"],
+]
+systemd-units = [
+    # enabled socket; started by the postinst (the socket only: the service starts on the
+    # first connection and leaves when idle while no camera is enabled)
+    { unit-scripts = "../../packaging/surveillance", unit-name = "rynas-surveillanced", enable = true, start = false },
+]

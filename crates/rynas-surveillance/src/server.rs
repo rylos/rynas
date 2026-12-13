@@ -1,0 +1,398 @@
+//! The API on the plugin socket: only rynas-web (or root) may connect, the user comes from
+//! `x-rynas-user`. With no camera enabled the daemon leaves after `idle` without requests
+//! (systemd keeps the socket and starts it again on the next one); with one it stays
+//! (D-SV-PKG, `docs/surveillance/01-architecture.md` §1).
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::extract::connect_info::Connected;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::serve::IncomingStream;
+use axum::{Json, Router};
+use rusqlite::Connection;
+use rynas_api_types::surveillance::{PLUGIN_ID, SurveillanceStatus, WS_ECHO};
+use rynas_api_types::{ApiError, error_codes};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
+
+/// The header rynas-web puts the session user in.
+pub const USER_HEADER: &str = "x-rynas-user";
+/// Largest message the echo takes (the live view's fragments come the other way).
+const ECHO_MAX: usize = 1 << 20;
+
+/// Shared by the handlers.
+#[derive(Clone)]
+pub struct Ctx {
+    pub db: Arc<std::sync::Mutex<Connection>>,
+    pub version: &'static str,
+    pub activity: Arc<Activity>,
+}
+
+/// When the last request ended, how many are running (an open WebSocket counts until it
+/// closes) and how many cameras are enabled: the idle exit waits for all three.
+pub struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+    running: AtomicUsize,
+    enabled: AtomicU32,
+    changed: Notify,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self { start: Instant::now(), last_ms: AtomicU64::new(0), running: AtomicUsize::new(0), enabled: AtomicU32::new(0), changed: Notify::new() }
+    }
+}
+
+impl Activity {
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    /// A request starts: the idle exit waits.
+    pub fn begin(&self) {
+        self.running.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// It ended: the idle time counts from now.
+    pub fn end(&self) {
+        self.last_ms.store(self.now_ms(), Ordering::SeqCst);
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        self.changed.notify_one();
+    }
+
+    /// The number of enabled cameras: with one or more the daemon stays resident.
+    pub fn set_enabled(&self, n: u32) {
+        if self.enabled.swap(n, Ordering::SeqCst) != n {
+            // the idle time counts from the last camera turned off
+            self.last_ms.store(self.now_ms(), Ordering::SeqCst);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Returns once no camera is enabled and nothing ran for `idle`: one timer for the
+    /// remaining time, no polling.
+    pub async fn idle(&self, idle: Duration) {
+        loop {
+            if self.enabled.load(Ordering::SeqCst) > 0 {
+                // resident: only a change wakes it
+                self.changed.notified().await;
+                continue;
+            }
+            let quiet = Duration::from_millis(self.now_ms().saturating_sub(self.last_ms.load(Ordering::SeqCst)));
+            if self.running.load(Ordering::SeqCst) == 0 && quiet >= idle {
+                return;
+            }
+            let wait = if self.running.load(Ordering::SeqCst) > 0 { idle } else { idle - quiet };
+            // a request ending wakes it early, to measure again from that end
+            let _ = tokio::time::timeout(wait, self.changed.notified()).await;
+        }
+    }
+}
+
+/// Counts a request from its start to the end of its answer's head.
+async fn track(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
+    ctx.activity.begin();
+    let r = next.run(req).await;
+    ctx.activity.end();
+    r
+}
+
+struct Fail(StatusCode, &'static str, String);
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (self.0, Json(ApiError::new(self.1, self.2))).into_response()
+    }
+}
+
+/// The user rynas-web forwards: a Linux user name, never empty.
+fn user_of(req: &axum::http::HeaderMap) -> Result<String, Fail> {
+    let u = req.get(USER_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ok = !u.is_empty() && u.len() <= 64 && !u.starts_with('-') && u.chars().all(|c| c.is_ascii_alphanumeric() || "._-@$".contains(c));
+    if ok { Ok(u.to_string()) } else { Err(Fail(StatusCode::UNAUTHORIZED, error_codes::UNAUTHENTICATED, "no user given".into())) }
+}
+
+/// Runs `f` on the index off the async threads.
+async fn with_db<T: Send + 'static>(ctx: &Ctx, f: impl FnOnce(&Connection) -> Result<T, String> + Send + 'static) -> Result<T, Fail> {
+    let db = ctx.db.clone();
+    tokio::task::spawn_blocking(move || f(&db.lock().unwrap_or_else(|e| e.into_inner())))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map_err(|e| {
+            tracing::error!("index: {e}");
+            Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, "the surveillance index could not be read".into())
+        })
+}
+
+async fn status(State(ctx): State<Ctx>, headers: axum::http::HeaderMap) -> Result<Json<SurveillanceStatus>, Fail> {
+    user_of(&headers)?;
+    let version = ctx.version;
+    let s = with_db(&ctx, move |c| {
+        let (cameras, enabled) = crate::db::camera_counts(c)?;
+        Ok(SurveillanceStatus { version: version.to_string(), schema: crate::db::schema(c)?, cameras, enabled })
+    })
+    .await?;
+    Ok(Json(s))
+}
+
+/// `GET ws/echo`: a WebSocket that sends back every text and binary message (the test of
+/// rynas-web's WebSocket pass-through, V0).
+async fn ws_echo(State(ctx): State<Ctx>, headers: axum::http::HeaderMap, ws: WebSocketUpgrade) -> Result<Response, Fail> {
+    user_of(&headers)?;
+    let activity = ctx.activity.clone();
+    Ok(ws.max_message_size(ECHO_MAX).on_upgrade(move |socket| async move {
+        // an open socket keeps the daemon up, as a request does
+        activity.begin();
+        echo(socket).await;
+        activity.end();
+    }))
+}
+
+async fn echo(mut socket: WebSocket) {
+    while let Some(Ok(m)) = socket.recv().await {
+        let back = match m {
+            Message::Text(_) | Message::Binary(_) => m,
+            // pings are answered by the library, and a close too: reading on sends that answer,
+            // then the stream ends
+            Message::Ping(_) | Message::Pong(_) | Message::Close(_) => continue,
+        };
+        if socket.send(back).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn not_found() -> Response {
+    Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such route".into()).into_response()
+}
+
+pub fn router(ctx: Ctx) -> Router {
+    let base = format!("/v1/plugins/{PLUGIN_ID}");
+    Router::new()
+        .route(&format!("{base}/status"), get(status))
+        .route(&format!("{base}/{WS_ECHO}"), get(ws_echo))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(ctx.clone(), track))
+        .with_state(ctx)
+}
+
+/// The uids allowed to connect: root, this process (tests, a manual run) and the user rynas-web
+/// runs as (`rynas`, when it exists).
+pub fn allowed_uids() -> HashSet<u32> {
+    let mut s = HashSet::from([0, nix::unistd::getuid().as_raw()]);
+    if let Ok(Some(u)) = nix::unistd::User::from_name("rynas") {
+        s.insert(u.uid.as_raw());
+    }
+    s
+}
+
+/// The plugin socket, accepting only peers in `allowed`.
+pub struct PeerChecked {
+    pub listener: UnixListener,
+    pub allowed: HashSet<u32>,
+}
+
+/// Who is at the other end of a connection (`SO_PEERCRED`), for the handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    pub uid: u32,
+}
+
+impl Connected<IncomingStream<'_, PeerChecked>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, PeerChecked>) -> Self {
+        *stream.remote_addr()
+    }
+}
+
+impl axum::serve::Listener for PeerChecked {
+    type Io = UnixStream;
+    type Addr = Peer;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.listener.accept().await {
+                Ok((s, _)) => match s.peer_cred() {
+                    Ok(p) if self.allowed.contains(&p.uid()) => return (s, Peer { uid: p.uid() }),
+                    Ok(p) => tracing::warn!("refused a connection from uid {}", p.uid()),
+                    Err(e) => tracing::warn!("refused a connection: {e}"),
+                },
+                // out of descriptors and the like: wait a little rather than spin
+                Err(e) => {
+                    tracing::warn!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    /// This process, as the listening end.
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr().map(|_| Peer { uid: nix::unistd::getuid().as_raw() })
+    }
+}
+
+/// Serves until no camera is enabled and `idle` passes without requests, or SIGTERM/SIGINT;
+/// running requests end first.
+pub async fn serve(listener: PeerChecked, ctx: Ctx, idle: Duration) -> std::io::Result<()> {
+    let activity = ctx.activity.clone();
+    let stop = async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = activity.idle(idle) => tracing::info!("idle for {} s without an enabled camera: leaving", idle.as_secs()),
+            _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => tracing::info!("stopping"),
+            _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
+        }
+    };
+    axum::serve(listener, router(ctx).into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn get(sock: &std::path::Path, path: &str, user: Option<&str>) -> (StatusCode, serde_json::Value) {
+        let s = UnixStream::connect(sock).await.unwrap();
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.unwrap();
+        tokio::spawn(conn);
+        let mut req = axum::http::Request::builder().method("GET").uri(path).header("host", "surveillance");
+        if let Some(u) = user {
+            req = req.header(USER_HEADER, u);
+        }
+        let r = tx.send_request(req.body(http_body_util::Empty::<axum::body::Bytes>::new()).unwrap()).await.unwrap();
+        let status = r.status();
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn ctx(dir: &std::path::Path) -> Ctx {
+        let c = crate::db::open(&dir.join(crate::db::FILE)).unwrap();
+        Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity: Arc::default() }
+    }
+
+    fn listen(sock: &std::path::Path) -> PeerChecked {
+        PeerChecked { listener: UnixListener::bind(sock).unwrap(), allowed: allowed_uids() }
+    }
+
+    #[tokio::test]
+    async fn answers_then_leaves_when_idle() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("surveillance.sock");
+        let started = Instant::now();
+        let server = tokio::spawn(serve(listen(&sock), ctx(d.path()), Duration::from_millis(600)));
+
+        let (s, v) = get(&sock, "/v1/plugins/surveillance/status", Some("alice")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!((v["version"].as_str(), v["schema"].as_u64(), v["cameras"].as_u64()), (Some("9.9.9"), Some(crate::db::SCHEMA as u64), Some(0)));
+        let (s, v) = get(&sock, "/v1/plugins/surveillance/status", None).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::UNAUTHORIZED, Some(error_codes::UNAUTHENTICATED)));
+        let (s, _) = get(&sock, "/v1/plugins/surveillance/status", Some("../x")).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, v) = get(&sock, "/v1/plugins/surveillance/nope", Some("alice")).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::NOT_FOUND, Some(error_codes::NOT_FOUND)));
+
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("left when idle").unwrap().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    #[tokio::test]
+    async fn stays_while_a_camera_is_enabled() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("surveillance.sock");
+        let ctx = ctx(d.path());
+        let activity = ctx.activity.clone();
+        activity.set_enabled(1);
+        let server = tokio::spawn(serve(listen(&sock), ctx, Duration::from_millis(200)));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!server.is_finished(), "resident with a camera enabled");
+        // the last camera turned off: idle counts from then
+        let off = Instant::now();
+        activity.set_enabled(0);
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("left when idle").unwrap().unwrap();
+        assert!(off.elapsed() >= Duration::from_millis(200));
+    }
+
+    /// One client frame (masked, as clients must send them).
+    fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 126);
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut f = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+        f.extend_from_slice(&mask);
+        f.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        f
+    }
+
+    /// One server frame (unmasked, short): opcode and payload.
+    async fn read_frame(s: &mut UnixStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 2];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[1] & 0x80, 0, "server frames are not masked");
+        let len = (head[1] & 0x7f) as usize;
+        assert!(len < 126);
+        let mut p = vec![0u8; len];
+        s.read_exact(&mut p).await.unwrap();
+        (head[0] & 0x0f, p)
+    }
+
+    async fn upgrade(sock: &std::path::Path, user: Option<&str>) -> (UnixStream, String) {
+        let mut s = UnixStream::connect(sock).await.unwrap();
+        let user = user.map(|u| format!("{USER_HEADER}: {u}\r\n")).unwrap_or_default();
+        let req = format!(
+            "GET /v1/plugins/surveillance/ws/echo HTTP/1.1\r\nHost: surveillance\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{user}\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        (s, String::from_utf8(head).unwrap())
+    }
+
+    #[tokio::test]
+    async fn echoes_text_and_binary_over_a_websocket() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("surveillance.sock");
+        let ctx = ctx(d.path());
+        let activity = ctx.activity.clone();
+        let server = tokio::spawn(serve(listen(&sock), ctx, Duration::from_millis(300)));
+
+        // without a user: refused before the upgrade
+        let (_, head) = upgrade(&sock, None).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+
+        let (mut s, head) = upgrade(&sock, Some("alice")).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        // RFC 6455's example key and its answer
+        assert!(head.to_ascii_lowercase().contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="), "{head}");
+        s.write_all(&frame(0x1, b"hello")).await.unwrap();
+        assert_eq!(read_frame(&mut s).await, (0x1, b"hello".to_vec()));
+        s.write_all(&frame(0x2, &[0, 1, 2, 255])).await.unwrap();
+        assert_eq!(read_frame(&mut s).await, (0x2, vec![0, 1, 2, 255]));
+        // a ping gets its pong
+        s.write_all(&frame(0x9, b"p")).await.unwrap();
+        assert_eq!(read_frame(&mut s).await, (0xA, b"p".to_vec()));
+        // the open socket keeps the daemon up past its idle time
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!server.is_finished(), "an open WebSocket keeps it up");
+        // close: answered, then the idle time runs
+        s.write_all(&frame(0x8, &[0x03, 0xe8])).await.unwrap();
+        assert_eq!(read_frame(&mut s).await.0, 0x8);
+        drop(s);
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("left when idle").unwrap().unwrap();
+        assert_eq!(activity.running.load(Ordering::SeqCst), 0);
+    }
+}

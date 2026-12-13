@@ -383,6 +383,59 @@ impl RynasdClient {
             .unwrap_or(Err(UpstreamError::Timeout))
     }
 
+    /// An HTTP/1.1 upgrade request (a WebSocket handshake through the plugin proxy) as
+    /// `user`, with no body. The connection is served with upgrades, so on a `101` answer
+    /// `hyper::upgrade::on` gives the raw stream to the server. The deadline covers the
+    /// connection and the answer's head only, never the upgraded stream.
+    pub async fn send_upgrade(
+        &self,
+        path_and_query: &str,
+        user: &str,
+        headers: &[(header::HeaderName, HeaderValue)],
+    ) -> Result<hyper::Response<Incoming>, UpstreamError> {
+        let limit = self.deadline(path_and_query);
+        let what = call_name(&Method::GET, path_and_query);
+        let fut = async {
+            let stream = UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))?;
+            let peer = stream
+                .peer_cred()
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))?;
+            if peer.uid() != 0 && peer.uid() != current_uid() {
+                return Err(UpstreamError::Unavailable(format!(
+                    "{what}: socket owned by uid {}, refusing",
+                    peer.uid()
+                )));
+            }
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
+                    .await
+                    .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(path_and_query)
+                .header(header::HOST, "rynasd")
+                .header(USER_HEADER, user);
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let req = req
+                .body(Full::new(Bytes::new()))
+                .map_err(|e| UpstreamError::BadGateway(e.to_string()))?;
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| UpstreamError::Unavailable(format!("{what}: {e}")))
+        };
+        tokio::time::timeout(limit, fut)
+            .await
+            .unwrap_or(Err(UpstreamError::Timeout))
+    }
+
     /// A typed call: JSON body (if any) in, JSON answer out, read with a cap of
     /// [`MAX_ANSWER`] and within the route's deadline. An empty 2xx answer decodes as `null`
     /// (so `T = ()` fits 204).
