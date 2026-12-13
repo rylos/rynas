@@ -27,14 +27,16 @@ synodeb hardware screens, the app catalogue, Docker stacks next to other manager
 | D | Receive btrbk from PCs | keep existing incremental chains (btrfs receive) | done: Backup › PCs (`pc_backup`, `rynas-btrbk-filter`), adopt an existing folder of received snapshots |
 | D | Local snapshot replication | send/receive between volumes (NVMe → HDD) with retention | done: Snapshots › Replication, targets on another volume or over SSH, retention, browse/restore/promote |
 | E | Encrypted folder | done 2026-11-08 (D-CRYPT E1, `encrypted-folders.md`): gocryptfs folder per share, recovery key, lock/unlock, password change, optional automatic unlock; volume LUKS exists | done |
-| E | Synology Photos album import into Immich | one-time import from the `synofoto` database dump | not started |
-| — | Firewall (nftables) | lower priority when the router filters | not started (fail2ban for the login and systemd IP filters for upsd only) |
+| E | Synology Photos album import into Immich | one-time import from the `synofoto` database dump | done another way: the Photos plugin imports albums, favorites (0.9.55) and people's names (0.9.60) from Synology Photos (`tools/import/synology-photos-export.sh`); no import into Immich |
+| — | Firewall (nftables) | lower priority when the router filters | done in 0.9.62 (`firewall.md`) |
 | — | Degraded btrfs boot | document booting with a dead mirror member (`-o degraded`) | done after 0.8.21 (`btrfs-degraded.md`): md arrays since 0.8.11; a btrfs volume of several devices left unmounted by a missing device is listed and mounted degraded after boot when every chunk has a copy (per-volume setting, on by default; split-brain guard), replace / remove missing / restore redundancy as tasks; a root filesystem gets the `rootflags=degraded` guidance |
 
 Phase A comes first because a certificate renewal date drives the migration.
 
 Status on 2026-11-18 (release 0.8.21): phases A to D and the encrypted folder are done; still
 open are the photo album import and the firewall; the degraded btrfs boot is done after 0.8.21.
+Status on 2026-12-13 (0.9.79): every item of this list is done (the album import through the
+Photos plugin, the firewall in 0.9.62).
 
 ## Round 2: what still makes DSM feel better (2026-11-24)
 
@@ -57,6 +59,19 @@ Chosen items, each to start with its own research note as usual:
 | S6 | Single sign-on for apps | forward auth in Caddy per route, with an OIDC gateway (oauth2-proxy or tinyauth) in front of pocket-id (pocket-id is an OIDC provider only), group checks per route | M |
 | S7 | Torrent client | qBittorrent in the catalogue (WebUI, download folder on a share) | S |
 | S8 | Frigate page | after a test with the real cameras: storage and retention on a NOCOW share, detector choice (OpenVINO on the R1600 CPU, a Hailo or Coral when there are more cameras), events from MQTT into notifications | M |
+
+Status (2026-12-13, 0.9.79):
+
+| Id | Status |
+|---|---|
+| S1 | done (0.9.2 onwards, `syncthing.md`) |
+| S2 | not started |
+| S3 | not started in the File manager (public links exist only for Photos albums, 0.9.54) |
+| S4 | partial: a week of snapshot growth far above the usual suspends the automatic snapshot cleanup of the volume (`space`), so older snapshots are kept; no per-share file comparison, entropy check or warning of its own |
+| S5 | not started |
+| S6 | not started: the route field for a rynas login in front of an app (`SsoRule`: groups, bypass paths; wave W3) exists in the types and is refused by rynasd; identity headers sent by clients are already stripped |
+| S7 | not started (qBittorrent is not in the catalogue) |
+| S8 | not started (Frigate is in the catalogue, no page of its own) |
 
 Not chosen for now: Photos album import, contacts and calendar, office, cloud sync, a log page,
 search, a storage report, event scripts, static sites, mobile apps, a Windows agent.

@@ -7,7 +7,7 @@ Source: `research/01-features.md` (DSM/TrueNAS/OMV/Unraid matrix, ideas, mistake
 Core = always installed. Builtin = first-party plugin compiled into the core (same API as plugins).
 Package = separate `rynas-plugin-<id>.deb`.
 
-| Module | Type | Content | Inspiration | Status (2026-11-18, 0.8.21) |
+| Module | Type | Content | Inspiration | Status (2026-12-13, 0.9.79) |
 |---|---|---|---|---|
 | core | core | login, sessions, 2FA, ACL, dashboard, tasks, notifications, pending/apply, metrics, apt updates, logs | TrueNAS (API, jobs), OMV (apply), PBS (tasks) | done, built into rynasd/rynas-web (`rynas-auth`, `rynas-config`, `rynas-tasks`, `rynas-notify`, `rynas-updates`); partial: metrics history is the last hour in memory, no log center (audit lines go to the journal) |
 | storage | builtin | disks, SMART, mdadm, hidden LVM, btrfs (volumes, subvolumes, snapshots, scrub, quotas), visual chassis | DSM Storage Manager, DSM scrub | done (`rynas-storage`, `rynas-btrfs`, Storage pages, md+LVM+btrfs flexible RAID, chassis view) |
@@ -20,12 +20,14 @@ Package = separate `rynas-plugin-<id>.deb`.
 | nut | package | UPS (network client and server), Safe Mode | DSM | done in the core: local UPS setup, Safe Mode, network UPS server (`ups_netserver`); the NAS as a client of another UPS server is not in the UI |
 | docker | package | compose stacks, catalog from git (schema → form), stack backup | TrueNAS apps, omv-compose, Unraid CA | done in the core (`rynas-docker`, `rynas-apps`, Docker and Apps pages, catalog from git, adopt/import stacks); missing: per-stack backup export |
 | backup | package | rsync, restic/rustic, rclone cloud, btrfs send/receive | Hyper Backup, TrueNAS Cloud Sync | done (`rynas-backup` + `rynas-backup-worker` on rustic_core: local, rest-server, SFTP, object storage, rclone; btrfs send/receive as snapshot replication; PC backup); no plain rsync job |
-| firewall | package | per-service nftables, auto-block | DSM | not started (only fail2ban for the login, systemd IP filters for upsd, fixed NFSv3 ports) |
+| firewall | package | per-service nftables, auto-block | DSM | done in the core from 0.9.62 (D-FIREWALL, `firewall.md`: one `inet rynas` table, rows per service, container and port range, places local/VPN/internet, Docker's published ports, timed confirmation and `rynasctl firewall rollback`); missing: blocked-connection log, automatic block after failed logins (only fail2ban for the rynas login), GeoIP, public block lists |
 | webdav/ftp | package | | | not started (SFTP exists through the SSH page) |
 | zfs | package | ZFS (DKMS, separate CDDL license) | TrueNAS | not started |
 | directory | package | AD join, LDAP client, OIDC | DSM, Unraid 7.2 | not started (local accounts only; group lookups go through NSS) |
 | vm | package | libvirt, LXC | Unraid | not started |
 | remote | package | Tailscale/WireGuard | Unraid Connect | partial: Tailscale done (`rynas-tailscale`, Network › Remote access); WireGuard subnets only feed the access rules, no WireGuard management |
+| syncthing | core | Syncthing as a catalogue app adopted and managed from its own page | DSM Drive (sync) | done from 0.9.2 (S1: adoption of a running container, folders, devices, conflicts, pause while an encrypted share is locked) |
+| photos | package | photo library: timeline, albums, search, map, faces, sharing, video copies, Android app | Synology Photos, Immich | `rynas-photos` .deb (`docs/photos/`): M0-M5 and M7 done in substance, M6 (RyNAS Photos app) published, M8 import from Synology Photos done; left: smooth-scroll measurement on 53 k, per-library limits and upload through links, Immich import, M9 |
 | business: multi-NAS, audit, advanced replication, advanced AD | business | see `04-license.md` | | not started |
 
 ## File manager: porting SynoFile
@@ -60,13 +62,13 @@ Research, architecture, UI, license, decisions. Output: these documents + the de
 8. Basic networking (IP/DNS with test changes), notifications (mail, ntfy, Telegram), apt updates.
 9. `.deb` packages, signed community apt repo (aptly), install on synodeb and on a generic Debian VM.
 
-Status (2026-11-18, release 0.8.21):
+Status (2026-12-13, release 0.9.79):
 
 | # | Status |
 |---|---|
 | 1 | done (`rynas-web`, `rynasd`, `rynas-auth`: PAM + TOTP, roles, tasks, SSE) |
 | 2 | done (`rynas-ui`: shell, light/dark theme, dashboard, command palette, task panel) |
-| 3 | partial: the synology hardware is done read-write as a built-in module (`rynas-module`, `rynas-hw-synology`); `SchemaForm` renders the app catalogue forms; the plugin protocol v1 (out-of-tree plugins, manifest, `api_version` check) is not started |
+| 3 | partial: the synology hardware is done read-write as a built-in module (`rynas-module`, `rynas-hw-synology`, and a QNAP module); `SchemaForm` renders the app catalogue forms; first-party system plugins exist since 0.9.28 (Photos: own `.deb`, manifest, socket behind rynas-web, `api_version` check, listed in Apps & Plugins from 0.9.33); missing: a documented protocol and installation for third-party plugins |
 | 4 | done (`rynas-config`: pending/apply, revisions, drift, `.rynasbak` export) |
 | 5 | done (Storage pages, scheduled snapshots and scrub) |
 | 6 | done |
@@ -78,20 +80,21 @@ Status (2026-11-18, release 0.8.21):
 docker, backup, nut, firewall, full networking, log center + metrics history, webdav/ftp,
 generic power schedule (rtcwake), synohwd in Rust, third-party plugins, business repo.
 
-Status (2026-11-18): done: docker (with app catalogue and adoption of existing stacks), backup
-(restic-format repositories, snapshot replication local and over SSH, PC backup), nut (local and
-network server), generic power schedule (`rynas-power`, rtcwake), Tailscale, web access (Caddy,
-own domains, imported certificates), dedup, encrypted folders. Partial: full networking (VLAN and
-bridge creation missing); log center and metrics history (only the last hour of metrics in
-memory, audit lines in the journal, SSH login list; no log page). Not started: firewall
-(nftables), webdav/ftp, synohwd in Rust (rynas drives synodeb's synohwd), third-party plugins,
+Status (2026-12-13, 0.9.79): done: docker (with app catalogue and adoption of existing stacks),
+backup (restic-format repositories, snapshot replication local and over SSH, PC backup), nut
+(local and network server), generic power schedule (`rynas-power`, rtcwake), Tailscale, web
+access (Caddy, own domains, imported certificates), dedup, encrypted folders, firewall
+(nftables, from 0.9.62), Syncthing, the Photos plugin. Partial: full networking (VLAN and bridge
+creation missing); log center and metrics history (only the last hour of metrics in memory, audit
+lines in the journal, SSH login list; no log page); third-party plugins (first-party system
+plugins only). Not started: webdav/ftp, synohwd in Rust (rynas drives synodeb's synohwd),
 business repo.
 
 ### Phase 3 — pro level
 zfs, iSCSI/NVMe-oF, directory (AD/LDAP/OIDC/passkey), vm, remote, multi-NAS,
 first-boot wizard, migration from DSM (import shares and users), installation ISO.
 
-Status (2026-11-18): remote is partial (Tailscale done, WireGuard management not started).
+Status (2026-12-13): remote is partial (Tailscale done, WireGuard management not started).
 Not started: zfs, iSCSI/NVMe-oF, directory (AD/LDAP/OIDC/passkey), vm (libvirt/LXC), multi-NAS,
 first-boot wizard, migration import from DSM (building blocks exist: adopting existing users with
 their UIDs, existing compose stacks and existing btrbk folders), installation ISO.
