@@ -32,7 +32,13 @@ from memory of their UIs (November 2026).
 5. **Reboot needed banner** (Cockpit) from `/var/run/reboot-required(.pkgs)`, with the packages
    that asked for it. No "reboot now" button in this version.
 6. **Changelog on demand only** (Proxmox): `apt-get changelog` goes to the network, so it is a
-   button per row that runs a short task and shows its log.
+   button per row that runs a short task and shows its log. `apt-get changelog` alone fails
+   (exit 100) for most updates: Debian's changelog server has no entry for debian-security
+   uploads, third-party repositories publish no `Changelogs:` URI. The task (issue #112) reads,
+   in order: rynas' GitHub release notes for its own packages, `apt-get changelog`, then the
+   changelog inside the candidate `.deb` (`apt-get download`, as apt-listchanges does), and
+   shows only the entries newer than the installed version; nothing available is a message,
+   not a failed task.
 7. **Automatic updates card** (Cockpit/DSM): off / security only / all, a start time and a
    window, automatic reboot off or at a time. Implemented with unattended-upgrades (Debian's
    tool, already configured by synodeb), staged and applied like every rynas setting.

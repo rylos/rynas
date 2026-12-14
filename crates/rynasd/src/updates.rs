@@ -15,6 +15,9 @@
 //!   are kept), needrestart only lists (`NEEDRESTART_MODE=l`). Removals are confirmed by name,
 //!   checked at once against the cached simulation and again by the task against a fresh one.
 //!   autoremove never runs by itself.
+//! - A changelog ([`changelog`]) comes from rynas' GitHub release notes, the origin's
+//!   changelog server or the candidate `.deb`, only the entries newer than the installed
+//!   version; none available ends the task well with a message (issue #112).
 //! - The kernel card reads `uname -r`, `/boot/vmlinuz-*` and, where a hardware module has a
 //!   boot layer (`rynas_module::BootLayer`), its boot device (may mount it): cached 6 hours
 //!   or until `/boot` changes (a kernel installed or removed by any apt run), a manual refresh
@@ -53,6 +56,8 @@ use rynas_updates::{AUTO_KEY, fixtures, kernels};
 
 use crate::ops::{Error, Ops, Res, user};
 use crate::services::{docs, stage};
+
+mod changelog;
 
 const APT_GET: &str = "/usr/bin/apt-get";
 const SIM_TIMEOUT: Duration = Duration::from_secs(90);
@@ -940,16 +945,8 @@ async fn changelog(
             ctx.log(&format!("{name} (1.0-2) trixie; urgency=medium\n\n  * Dry system: no changelog downloaded.\n"));
             return Ok(());
         }
-        // network: the Debian changelog server
-        u.run(
-            &ctx,
-            Cmd::new(APT_GET)
-                .args(["changelog", "-q", "--", &name])
-                .env_clear()
-                .timeout(Duration::from_secs(120)),
-        )
-        .await?;
-        Ok(())
+        // network: GitHub (rynas' own packages), the origin's changelog server, the archive
+        changelog::read(&ctx, &name).await
     })
 }
 
