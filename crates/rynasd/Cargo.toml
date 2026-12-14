@@ -63,6 +63,8 @@ sha1 = { version = "0.11.0", default-features = false }
 # Syncthing's config.xml in the adoption (byte ranges for minimal edits); small, MIT/Apache
 roxmltree = "0.21.2"
 tempfile.workspace = true
+# the changelog inside a candidate .deb (System > Updates), read from dpkg-deb --fsys-tarfile
+tar.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 # local app names published through Avahi over the system bus (web_access/avahi.rs)

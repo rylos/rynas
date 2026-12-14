@@ -74,6 +74,7 @@ pub mod sysevents;
 pub mod system_tasks;
 pub mod tailscale;
 pub mod tls;
+pub mod trusted_browsers;
 pub mod ui_prefs;
 pub mod updates;
 pub mod ups;

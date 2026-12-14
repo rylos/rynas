@@ -21,6 +21,7 @@ fn login_req(user: &str, pw: &str, totp: Option<&str>) -> LoginRequest {
         username: user.into(),
         password: pw.into(),
         totp: totp.map(Into::into),
+        remember: false,
     }
 }
 

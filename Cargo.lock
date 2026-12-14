@@ -4654,6 +4654,7 @@ name = "rynas-surveillance-ui"
 version = "0.9.80"
 dependencies = [
  "console_error_panic_hook",
+ "js-sys",
  "leptos",
  "rynas-api-types",
  "serde",
@@ -4846,6 +4847,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.1",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",

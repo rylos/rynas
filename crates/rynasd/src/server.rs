@@ -233,6 +233,9 @@ pub fn router(state: DaemonState) -> Router {
         .route("/v1/storage/plan/complete", post(plan_complete))
         .route("/v1/storage/plan/scrub", post(plan_scrub))
         .with_state(state.clone())
+        // remembered browsers: rynas-web's internal calls and the setting
+        .merge(crate::trusted_browsers::internal_router(state.totp.clone()))
+        .merge(crate::trusted_browsers::settings_router(state.ops.clone()))
         .merge(crate::ops::router(state.ops))
         .merge(crate::services::router(state.services))
         .merge(crate::storage_ops::router(state.storage_ops))

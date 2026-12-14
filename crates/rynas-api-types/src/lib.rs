@@ -683,6 +683,96 @@ pub struct LoginRequest {
     /// 6-digit TOTP code or a recovery code; required when the account has TOTP enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp: Option<String>,
+    /// With `totp`: remember this browser, so that its next sign-ins ask for the password only
+    /// ([`TRUST_COOKIE`]), for [`TrustSettings::remember_days`]. Ignored when that is 0.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember: bool,
+}
+
+/// Cookie of a trusted browser: `<id>.<secret>` (256 random bits; the NAS keeps only a hash of
+/// the secret). `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth`, `Secure` like the session
+/// cookie. It skips only the TOTP step of a sign-in, never the password, and only for the
+/// user it was issued to; re-authentication (`POST /api/v1/auth/reauth`) always asks for the
+/// code.
+pub const TRUST_COOKIE: &str = "rynas_trust";
+
+/// Config key of [`TrustSettings`].
+pub const TRUST_KEY: &str = "auth.trust";
+
+/// Days a browser is remembered when nothing is configured.
+pub const DEFAULT_REMEMBER_DAYS: u32 = 30;
+
+/// Longest setting of [`TrustSettings::remember_days`].
+pub const MAX_REMEMBER_DAYS: u32 = 365;
+
+/// `GET|PUT /api/v1/auth/trust-settings` (config key [`TRUST_KEY`]; reading: every signed-in
+/// user, changing: administrators).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustSettings {
+    /// How long a sign-in may remember a browser (from the sign-in, not sliding), 0 = never
+    /// (the box is not offered and remembered browsers are no longer accepted). Lowering it
+    /// shortens the browsers remembered before too.
+    pub remember_days: u32,
+}
+
+impl Default for TrustSettings {
+    fn default() -> Self {
+        Self {
+            remember_days: DEFAULT_REMEMBER_DAYS,
+        }
+    }
+}
+
+/// The 401 `totp_required` answer of `POST /api/v1/auth/login`: an [`ApiError`] and how long
+/// the NAS may remember this browser (0: the box is not offered).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TotpRequiredError {
+    #[serde(flatten)]
+    pub error: ApiError,
+    #[serde(default)]
+    pub remember_days: u32,
+}
+
+/// A remembered browser of a user (`GET /api/v1/auth/trusted-browsers`, administrators:
+/// `GET /api/v1/users/{name}/trusted-browsers`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrustedBrowser {
+    /// Opaque id (revocation).
+    pub id: String,
+    /// Browser and version from its user agent ("Firefox 146"), empty when unknown.
+    #[serde(default)]
+    pub browser: String,
+    /// Operating system from its user agent ("Windows", "Android"), empty when unknown.
+    #[serde(default)]
+    pub os: String,
+    pub created_ms: u64,
+    pub last_used_ms: u64,
+    /// After this it asks for the code again (the earlier of its own end and the current
+    /// setting).
+    pub expires_ms: u64,
+    /// Client address of the sign-in that remembered it, and of the last one it skipped TOTP.
+    #[serde(default)]
+    pub first_ip: String,
+    #[serde(default)]
+    pub last_ip: String,
+    /// The browser of this request.
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// `GET /api/v1/auth/trusted-browsers` and `GET /api/v1/users/{name}/trusted-browsers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrustedBrowsers {
+    /// The setting now ([`TrustSettings::remember_days`]).
+    pub remember_days: u32,
+    /// Newest use first.
+    pub browsers: Vec<TrustedBrowser>,
+}
+
+/// Answer of the revocations (`DELETE …/trusted-browsers/{id}`, `POST …/trusted-browsers/revoke-all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrustRevoked {
+    pub revoked: u32,
 }
 
 /// `POST /api/v1/auth/reauth`: the signed-in user's password again (and TOTP code when the

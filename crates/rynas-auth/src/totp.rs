@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use totp_rs::{Builder, Secret, Totp};
 
 use crate::backend::{BoxFuture, TotpBackend, TotpError, TotpStatus};
+use crate::trusted::{MemoryTrusted, TrustClient, TrustGranted, TrustedBrowsers, TrustedRecord, TrustedStorage};
 use crate::{Clock, random_bytes, valid_username};
 
 pub const DIGITS: u32 = 6;
@@ -78,6 +79,31 @@ impl TotpStorage for MemoryStorage {
     }
 }
 
+/// `body` as `path` (0600) in `dir`: written to a temporary file, synced, renamed over, and
+/// the directory synced.
+pub(crate) fn write_private(dir: &Path, path: &Path, body: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(body)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    fs::File::open(dir)?.sync_all()
+}
+
+/// `dir` created 0700, or tightened to 0700 when it exists.
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    // an existing directory keeps its mode: tighten it
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
 /// One JSON file per user in `dir` (created 0700); files are 0600.
 pub struct FileStorage {
     dir: PathBuf,
@@ -86,12 +112,7 @@ pub struct FileStorage {
 impl FileStorage {
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        // an existing directory keeps its mode: tighten it
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        private_dir(&dir)?;
         Ok(Self { dir })
     }
 
@@ -122,21 +143,8 @@ impl TotpStorage for FileStorage {
     }
 
     fn save(&self, user: &str, rec: &TotpRecord) -> io::Result<()> {
-        let path = self.path(user)?;
-        let tmp = path.with_extension("json.tmp");
         let body = serde_json::to_vec_pretty(rec).map_err(io::Error::other)?;
-        {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&body)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &path)?;
-        fs::File::open(&self.dir)?.sync_all()
+        write_private(&self.dir, &self.path(user)?, &body)
     }
 
     fn delete(&self, user: &str) -> io::Result<()> {
@@ -212,9 +220,12 @@ pub struct TotpManager {
     issuer: String,
     /// Serializes read-modify-write cycles.
     lock: Mutex<()>,
+    /// The users' remembered browsers: forgotten when TOTP is turned off or set up again.
+    trusted: TrustedBrowsers,
 }
 
 impl TotpManager {
+    /// Remembered browsers are kept in memory: [`Self::with_trusted`] for a lasting store.
     pub fn new(
         storage: impl TotpStorage,
         clock: Arc<dyn Clock>,
@@ -222,9 +233,34 @@ impl TotpManager {
     ) -> Self {
         Self {
             storage: Box::new(storage),
+            trusted: TrustedBrowsers::new(MemoryTrusted::default(), clock.clone()),
             clock,
             issuer: issuer.into(),
             lock: Mutex::new(()),
+        }
+    }
+
+    /// The store of the remembered browsers.
+    pub fn with_trusted(mut self, storage: impl TrustedStorage) -> Self {
+        self.trusted = TrustedBrowsers::new(storage, self.clock.clone());
+        self
+    }
+
+    /// The users' remembered browsers.
+    pub fn trusted(&self) -> &TrustedBrowsers {
+        &self.trusted
+    }
+
+    /// Forgets every remembered browser of `user` (TOTP off or set up again): a failure is
+    /// logged, the TOTP change stands.
+    fn forget_browsers(&self, user: &str, why: &str) {
+        match self.trusted.revoke(user, None) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                target: "rynas::audit",
+                "trusted browsers: {n} of {user} forgotten ({why})"
+            ),
+            Err(e) => tracing::error!("trusted browsers of {user} not forgotten ({why}): {e}"),
         }
     }
 
@@ -337,6 +373,7 @@ impl TotpManager {
         rec.secret = Some(pending);
         rec.pending = None;
         self.save(user, &rec)?;
+        self.forget_browsers(user, "TOTP set up");
         Ok(codes)
     }
 
@@ -359,7 +396,9 @@ impl TotpManager {
         if !(self.check_totp(&secret, code, &mut rec)? || Self::check_recovery(code, &mut rec)) {
             return Err(TotpError::InvalidCode);
         }
-        self.save(user, &TotpRecord::default())
+        self.save(user, &TotpRecord::default())?;
+        self.forget_browsers(user, "TOTP turned off");
+        Ok(())
     }
 }
 
@@ -386,6 +425,38 @@ impl TotpBackend for TotpManager {
     }
     fn verify<'a>(&'a self, user: &'a str, code: &'a str) -> BoxFuture<'a, Result<(), TotpError>> {
         Box::pin(async move { self.verify_sync(user, code) })
+    }
+    fn trust<'a>(
+        &'a self,
+        user: &'a str,
+        client: &'a TrustClient,
+        days: u32,
+        replace: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<TrustGranted>, TotpError>> {
+        Box::pin(async move { self.trusted.trust(user, client, days, replace) })
+    }
+    fn check_trusted<'a>(
+        &'a self,
+        user: &'a str,
+        token: &'a str,
+        client: &'a TrustClient,
+        days: u32,
+    ) -> BoxFuture<'a, Result<Option<String>, TotpError>> {
+        Box::pin(async move { self.trusted.check(user, token, client, days) })
+    }
+    fn trusted_browsers<'a>(
+        &'a self,
+        user: &'a str,
+        days: u32,
+    ) -> BoxFuture<'a, Result<Vec<TrustedRecord>, TotpError>> {
+        Box::pin(async move { self.trusted.list(user, days) })
+    }
+    fn revoke_trusted<'a>(
+        &'a self,
+        user: &'a str,
+        id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<usize, TotpError>> {
+        Box::pin(async move { self.trusted.revoke(user, id) })
     }
 }
 
@@ -431,7 +502,10 @@ mod tests {
         assert_eq!(m.confirm_sync("bob", "12345"), Err(TotpError::InvalidCode));
 
         let now = |c: &ManualClock| code_at(&e.secret, c.now_ms() / 1000).unwrap();
+        // browsers remembered under an earlier enrollment do not survive a new one
+        m.trusted().trust("bob", &TrustClient::default(), 30, None).unwrap().unwrap();
         let codes = m.confirm_sync("bob", &now(&clock)).unwrap();
+        assert!(m.trusted().list("bob", 30).unwrap().is_empty());
         assert_eq!(codes.len(), RECOVERY_CODES);
         assert_eq!(codes[0].len(), 19);
         assert!(m.status_sync("bob").unwrap().enabled);
@@ -458,8 +532,13 @@ mod tests {
         assert!(m.verify_sync("bob", &rc).is_ok());
         assert_eq!(m.verify_sync("bob", &codes[3]), Err(TotpError::InvalidCode));
 
+        // a remembered browser is forgotten when TOTP goes off (and a failed attempt keeps it)
+        let c = TrustClient::default();
+        m.trusted().trust("bob", &c, 30, None).unwrap().unwrap();
         assert_eq!(m.disable_sync("bob", "999999"), Err(TotpError::InvalidCode));
+        assert_eq!(m.trusted().list("bob", 30).unwrap().len(), 1);
         assert!(m.disable_sync("bob", &codes[0]).is_ok());
+        assert!(m.trusted().list("bob", 30).unwrap().is_empty());
         assert_eq!(m.status_sync("bob").unwrap(), TotpStatus::default());
         assert_eq!(m.verify_sync("../x", "1"), Err(TotpError::InvalidUser));
     }

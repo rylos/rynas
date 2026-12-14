@@ -5,6 +5,8 @@
 //! - [`ratelimit`]: failed-login throttling per client IP and per user name with exponential
 //!   backoff, logged in a fail2ban-friendly format;
 //! - [`totp`]: RFC 6238 TOTP with replay protection and hashed recovery codes;
+//! - [`trusted`]: browsers remembered at a sign-in with TOTP, which then skip the code (never
+//!   the password);
 //! - [`realm`]: the internal "rynas" realm (users file with argon2 hashes);
 //! - [`backend`]: the [`backend::Authenticator`] and [`backend::TotpBackend`] traits, so that
 //!   PAM (in the root daemon `rynasd`) can be swapped for a fake in tests;
@@ -21,13 +23,16 @@ pub mod realm;
 pub mod service;
 pub mod session;
 pub mod totp;
+pub mod trusted;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 
-pub use backend::{AuthError, Authenticator, Identity, RolePolicy, TotpBackend, TotpStatus};
+pub use backend::{
+    AuthError, Authenticator, FixedTrustPolicy, Identity, RolePolicy, TotpBackend, TotpStatus, TrustPolicy,
+};
 pub use service::{AuthConfig, AuthService, Backend, LoginError};
 
 /// Source of time in milliseconds (injectable for tests).

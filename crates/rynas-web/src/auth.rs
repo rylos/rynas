@@ -20,11 +20,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use rynas_api_types::{
-    BACKGROUND_HEADER, CSRF_HEADER, LoginRequest, Role, SESSION_COOKIE, Session, TotpCode,
-    TotpConfirmed, TotpEnrollment, error_codes,
+    ApiError, BACKGROUND_HEADER, CSRF_HEADER, LoginRequest, Role, SESSION_COOKIE, Session, TRUST_COOKIE,
+    TotpCode, TotpConfirmed, TotpEnrollment, TotpRequiredError, TrustRevoked, TrustedBrowser, TrustedBrowsers,
+    error_codes,
 };
 use rynas_auth::backend::TotpError;
-use rynas_auth::service::TotpOpError;
+use rynas_auth::service::{BrowserTrust, TotpOpError};
 use rynas_auth::session::SessionData;
 use rynas_auth::LoginError;
 
@@ -41,15 +42,25 @@ pub struct CurrentSession(pub SessionData);
 
 /// The session token from the `Cookie` header(s).
 pub fn session_token(headers: &HeaderMap) -> Option<&str> {
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+/// The value of the cookie `name` from the `Cookie` header(s).
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == SESSION_COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.trim_matches('"'))
         .filter(|v| !v.is_empty())
+}
+
+/// The remembered-browser token from the `Cookie` header(s) ([`TRUST_COOKIE`]).
+pub fn trust_token(headers: &HeaderMap) -> Option<&str> {
+    cookie_value(headers, TRUST_COOKIE)
 }
 
 /// The client's address for the rate limit, the failure log (fail2ban) and notifications:
@@ -78,6 +89,15 @@ fn cookie(value: &str, max_age_s: u64, secure: bool) -> HeaderValue {
     let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_s}{secure}"
+    ))
+    .expect("cookie made of token characters")
+}
+
+/// The remembered-browser cookie: only the sign-in routes see it.
+fn trust_cookie(value: &str, max_age_s: u64, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{TRUST_COOKIE}={value}; Path=/api/v1/auth; HttpOnly; SameSite=Strict; Max-Age={max_age_s}{secure}"
     ))
     .expect("cookie made of token characters")
 }
@@ -274,6 +294,8 @@ pub fn is_admin(role: Role) -> bool {
 /// engine is root; Tailscale's tailnet names and addresses).
 fn admin_read(path: &str) -> bool {
     path.ends_with("/luks-header")
+        // another user's remembered browsers
+        || (path.contains("/users/") && path.ends_with("/trusted-browsers"))
         || [
             "/api/v1/docker/",
             "/docker/",
@@ -361,6 +383,7 @@ pub async fn reauth(
                 username: s.user.username.clone(),
                 password: String::new(),
                 totp: None,
+                remember: false,
             };
             login_failed(&st, &login, ip, e)
         }
@@ -379,21 +402,42 @@ pub async fn login(
         Err(e) => return bad_json(e).into_response(),
     };
     let ip = client_ip(client);
-    match st.auth.login(ip, &req).await {
-        Ok((token, s)) => {
+    let browser = BrowserTrust {
+        token: trust_token(&headers).map(str::to_string),
+        user_agent: headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string(),
+    };
+    match st.auth.login_browser(ip, &req, &browser).await {
+        Ok(ok) => {
             // a session cookie from before is replaced: drop that session too
             if let Some(old) = session_token(&headers) {
                 st.auth
                     .sessions()
                     .remove(&rynas_auth::session::session_id(old));
             }
+            let secure = is_https(&st, &headers, tls.is_some());
             let max_age = st.auth.sessions().config().absolute_timeout.as_secs();
-            let mut r = Json(session_answer(&st, &s).await).into_response();
-            r.headers_mut().insert(
-                header::SET_COOKIE,
-                cookie(&token, max_age, is_https(&st, &headers, tls.is_some())),
-            );
+            let mut r = Json(session_answer(&st, &ok.session).await).into_response();
+            r.headers_mut()
+                .append(header::SET_COOKIE, cookie(&ok.token, max_age, secure));
+            if let Some(g) = &ok.granted {
+                let now = st.auth.pairings().now_ms();
+                let left = g.expires_ms.saturating_sub(now) / 1000;
+                r.headers_mut()
+                    .append(header::SET_COOKIE, trust_cookie(&g.token, left, secure));
+            }
             r
+        }
+        // with how long this browser may be remembered, for the box next to the code
+        Err(LoginError::TotpRequired) => {
+            let body = TotpRequiredError {
+                error: ApiError::new(error_codes::TOTP_REQUIRED, "a TOTP code is required"),
+                remember_days: st.auth.remember_days().await,
+            };
+            (StatusCode::UNAUTHORIZED, Json(body)).into_response()
         }
         Err(e) => login_failed(&st, &req, ip, e),
     }
@@ -574,6 +618,151 @@ pub async fn totp_disable(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => totp_error(e),
     }
+}
+
+fn browser_views(days: u32, list: &[rynas_auth::trusted::TrustedRecord], current: Option<&str>) -> Vec<TrustedBrowser> {
+    let current = current.and_then(rynas_auth::trusted::token_id);
+    list.iter().map(|r| r.view(days, current == Some(r.id.as_str()))).collect()
+}
+
+/// `id` of a remembered browser as it appears in a path: the shape of a token id.
+fn browser_id(id: &str) -> Result<&str, Error> {
+    let ok = id.len() == 16 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok { Ok(id) } else { Err(Error::not_found("no such trusted browser")) }
+}
+
+/// `GET /api/v1/auth/trusted-browsers`: the signed-in user's remembered browsers, this one
+/// marked.
+pub async fn trusted_browsers(
+    State(st): State<AppState>,
+    Extension(CurrentSession(s)): Extension<CurrentSession>,
+    headers: HeaderMap,
+) -> Response {
+    match st.auth.trusted_browsers(&s.user.realm, &s.user.username).await {
+        Ok((days, list)) => Json(TrustedBrowsers {
+            remember_days: days,
+            browsers: browser_views(days, &list, trust_token(&headers)),
+        })
+        .into_response(),
+        Err(e) => totp_error(e),
+    }
+}
+
+fn audit_revoked(by: &SessionData, user: &str, what: &str, n: usize) {
+    tracing::info!(
+        target: "rynas::audit",
+        "trusted browsers: {} revoked {what} of {} ({n} forgotten)",
+        log_name(&by.user.username),
+        log_name(user)
+    );
+}
+
+/// `DELETE /api/v1/auth/trusted-browsers/{id}`: forget one of the user's own browsers.
+pub async fn trusted_browser_revoke(
+    State(st): State<AppState>,
+    Extension(CurrentSession(s)): Extension<CurrentSession>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let id = match browser_id(&id) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    match st.auth.revoke_trusted(&s.user.realm, &s.user.username, Some(id)).await {
+        Ok(0) => Error::not_found("no such trusted browser").into_response(),
+        Ok(n) => {
+            audit_revoked(&s, &s.user.username, &format!("browser {id}"), n);
+            Json(TrustRevoked { revoked: n as u32 }).into_response()
+        }
+        Err(e) => totp_error(e),
+    }
+}
+
+/// `POST /api/v1/auth/trusted-browsers/revoke-all`: forget all of the user's own browsers.
+pub async fn trusted_browsers_revoke_all(
+    State(st): State<AppState>,
+    Extension(CurrentSession(s)): Extension<CurrentSession>,
+) -> Response {
+    match st.auth.revoke_trusted(&s.user.realm, &s.user.username, None).await {
+        Ok(n) => {
+            audit_revoked(&s, &s.user.username, "all browsers", n);
+            Json(TrustRevoked { revoked: n as u32 }).into_response()
+        }
+        Err(e) => totp_error(e),
+    }
+}
+
+/// The user name of an administrator's request, checked.
+fn named_user(name: &str) -> Result<&str, Error> {
+    if rynas_auth::valid_username(name) { Ok(name) } else { Err(Error::not_found("no such user")) }
+}
+
+/// `GET /api/v1/users/{name}/trusted-browsers` (administrators): the browsers that user
+/// remembered, in every realm of that name.
+pub async fn user_trusted_browsers(
+    State(st): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    let user = match named_user(&name) {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let mut out = TrustedBrowsers::default();
+    for realm in st.auth.realms() {
+        match st.auth.trusted_browsers(&realm, user).await {
+            Ok((days, list)) => {
+                out.remember_days = days;
+                out.browsers.extend(browser_views(days, &list, None));
+            }
+            Err(e) => return totp_error(e),
+        }
+    }
+    out.browsers.sort_by_key(|b| std::cmp::Reverse(b.last_used_ms));
+    Json(out).into_response()
+}
+
+/// `DELETE /api/v1/users/{name}/trusted-browsers/{id}` (administrators).
+pub async fn user_trusted_browser_revoke(
+    State(st): State<AppState>,
+    Extension(CurrentSession(s)): Extension<CurrentSession>,
+    axum::extract::Path((name, id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let (user, id) = match (named_user(&name), browser_id(&id)) {
+        (Ok(u), Ok(i)) => (u, i),
+        (Err(e), _) | (_, Err(e)) => return e.into_response(),
+    };
+    let mut n = 0;
+    for realm in st.auth.realms() {
+        match st.auth.revoke_trusted(&realm, user, Some(id)).await {
+            Ok(k) => n += k,
+            Err(e) => return totp_error(e),
+        }
+    }
+    if n == 0 {
+        return Error::not_found("no such trusted browser").into_response();
+    }
+    audit_revoked(&s, user, &format!("browser {id}"), n);
+    Json(TrustRevoked { revoked: n as u32 }).into_response()
+}
+
+/// `POST /api/v1/users/{name}/trusted-browsers/revoke-all` (administrators).
+pub async fn user_trusted_browsers_revoke_all(
+    State(st): State<AppState>,
+    Extension(CurrentSession(s)): Extension<CurrentSession>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    let user = match named_user(&name) {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let mut n = 0;
+    for realm in st.auth.realms() {
+        match st.auth.revoke_trusted(&realm, user, None).await {
+            Ok(k) => n += k,
+            Err(e) => return totp_error(e),
+        }
+    }
+    audit_revoked(&s, user, "all browsers", n);
+    Json(TrustRevoked { revoked: n as u32 }).into_response()
 }
 
 #[cfg(test)]

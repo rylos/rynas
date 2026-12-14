@@ -243,7 +243,7 @@ pub async fn follow_or_lost(id: &str, lost_ms: Option<u32>) -> Result<TaskInfo, 
         let a = auth();
         let renewing = a.reason.get_untracked() == crate::auth::Reason::Renew && a.session.with_untracked(Option::is_some);
         if !a.is_ready() && !renewing {
-            return Err(ApiErr::Http { status: 401, code: rynas_api_types::error_codes::UNAUTHENTICATED.into(), retry_after: None, message: String::new(), field: None });
+            return Err(ApiErr::Http { status: 401, code: rynas_api_types::error_codes::UNAUTHENTICATED.into(), retry_after: None, message: String::new(), field: None, remember_days: None });
         }
         let live = s.stream_live.get_untracked();
         if live {

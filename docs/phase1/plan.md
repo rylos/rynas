@@ -150,12 +150,19 @@ Since step 4 every endpoint above requires a session (401 `unauthenticated` with
 ## API v1: authentication (step 4)
 | Method | Path | Body | Response |
 |---|---|---|---|
-| POST | `/api/v1/auth/login` | `LoginRequest` {username, password, totp?} | `Session` + `rynas_session` cookie |
+| POST | `/api/v1/auth/login` | `LoginRequest` {username, password, totp?, remember?} | `Session` + `rynas_session` cookie (+ `rynas_trust` with `remember`); 401 `totp_required` is a `TotpRequiredError` {code, message, remember_days} |
 | GET | `/api/v1/auth/session` | — | `Session` (401 `unauthenticated` when there is none) |
 | POST | `/api/v1/auth/logout` | — | 204, cookie cleared |
 | POST | `/api/v1/auth/totp/enroll` | — | `TotpEnrollment` {secret, otpauth_uri, …}; the UI draws the QR code |
 | POST | `/api/v1/auth/totp/confirm` | `TotpCode` {code} | `TotpConfirmed` {recovery_codes}, shown once |
 | POST | `/api/v1/auth/totp/disable` | `TotpCode` {code} (TOTP or recovery code) | 204 |
+| GET | `/api/v1/auth/trusted-browsers` | — | `TrustedBrowsers` {remember_days, browsers[]} (the user's own; `current` marks the browser of the request) |
+| DELETE | `/api/v1/auth/trusted-browsers/{id}` | — | `TrustRevoked` {revoked}; 404 when it is not one |
+| POST | `/api/v1/auth/trusted-browsers/revoke-all` | — | `TrustRevoked` |
+| GET | `/api/v1/users/{name}/trusted-browsers` | — | `TrustedBrowsers` of that user, every realm (administrators) |
+| DELETE | `/api/v1/users/{name}/trusted-browsers/{id}` | — | `TrustRevoked` (administrators) |
+| POST | `/api/v1/users/{name}/trusted-browsers/revoke-all` | — | `TrustRevoked` (administrators) |
+| GET / PUT | `/api/v1/auth/trust-settings` | `TrustSettings` {remember_days} | `TrustSettings`; config key `auth.trust`, applied at once; PUT administrators (forwarded to rynasd) |
 
 Rules:
 - **Session**: cookie `rynas_session`, `HttpOnly; SameSite=Strict; Path=/` (+ `Secure` over HTTPS:
@@ -208,10 +215,33 @@ Rules:
   `authentication failure for USER from IP` for fail2ban (`packaging/fail2ban/`).
 - **TOTP**: RFC 6238 (SHA1, 6 digits, 30 s, ±1 step), each code accepted once, 10 recovery codes
   (80 bits, stored as SHA-256). Enabling it ends the user's other sessions.
+- **Trusted browsers** ("Remember this browser for N days", issue #103; `rynas_auth::trusted`):
+  a sign-in with a TOTP or recovery code and `remember: true` gets a second cookie `rynas_trust`
+  = `<id>.<secret>` (96 + 256 random bits), `HttpOnly; SameSite=Strict; Path=/api/v1/auth`
+  (+ `Secure` as the session cookie), `Max-Age` = its lifetime. Only the SHA-256 of the secret is
+  stored, per user, with the user agent (browser and OS shown from it), first and last client
+  address, first and last use: `/var/lib/rynas/auth/trusted/<user>.json` for system accounts
+  (rynasd; apart from the TOTP secrets, so configuration backups never carry them), `<auth-state-dir>/trusted/`
+  for the internal realm; 30 per user, the one used longest ago goes. A later sign-in of **the
+  same user** from that browser with the right password and no code skips the TOTP step (logged
+  `login of USER (realm) from IP with trusted browser ID`); it never skips the password, another
+  user's sign-in ignores it, and re-authentication (`/auth/reauth`) and the restore TUI's
+  administrator login always want the code. The rate limit and the lockout run first, as for
+  every sign-in. Lifetime: `auth.trust` `remember_days` (default 30, 0 = off, at most 365; read
+  from rynasd at each sign-in that needs it, 0 when rynasd does not answer), counted from the
+  sign-in that remembered it, not extended by use; the earlier of its own end and the current
+  setting counts, so lowering the setting shortens what was remembered before, and turning it off
+  refuses every remembered browser and forgets those of the system accounts. Forgotten too: all of
+  a user's when TOTP is turned off or set up again, when the password is changed through rynas
+  (`POST /users/{name}/password`), when the account is removed or locked (the users' apply);
+  one or all from the user's Security page or by an administrator in the user editor. A password
+  changed outside rynas (`passwd`) does not forget them: revoke them by hand. Audit log
+  (`rynas::audit`): remembered, revoked (by whom), forgotten (why), the setting changed. Logout
+  keeps them, as everywhere else (DSM, Bitwarden).
 
 Processes: `rynasd` (root) listens on `/run/rynas/rynasd.sock` (0660, group `rynas`, `SO_PEERCRED`
 allow-list): PAM (service `rynas`, `packaging/pam.d/rynas`, fallback `login`), groups, TOTP secrets in
-`/var/lib/rynas/auth/totp/` (0600). Internal protocol in `crates/rynas-auth/src/ipc.rs`; systemd units
+`/var/lib/rynas/auth/totp/` (0600), trusted browsers in `/var/lib/rynas/auth/trusted/` (0600). Internal protocol in `crates/rynas-auth/src/ipc.rs`; systemd units
 in `packaging/systemd/`.
 
 Development without root:
@@ -731,7 +761,7 @@ applied it), next to the system state. Session, CSRF and error rules are those o
 | POST | `/api/v1/users` | `LocalUser` (uid 0: one past the highest id in use in 1000–59999 (as useradd), the lowest free one only when the top is taken; retired ids (`retired_ids`: an account's id before an id change, a deleted account's id) count as in use; `home_volume`: empty = the default volume while user homes are on, else `/home`; `system` = `/home/<name>`; a mount point = that volume, service on) | 201 `UserView`; 409 `already_exists`; 400 `invalid_value` on `home_volume` (service off, not a volume that can hold homes) |
 | GET/PUT | `/api/v1/users/{name}` | `LocalUser` (name, uid, home and home_volume cannot change: 400 `invalid_value` on `home`/`home_volume`; your own account: 409 `self_lockout` with `field` `disabled`, `expires` (today or earlier) or `admin` (off while no other admin group makes you an administrator)) | `UserView` |
 | DELETE | `/api/v1/users/{name}?remove_home=true&confirm={name}` | — | `StagedChanges` (the user leaves the share matrices in the same changeset; its uid is retired, `new_id` 0, so no new account gets it while its files still carry it; the same for a deleted group's gid); 400 `confirmation_required` without `confirm`; 409 `conflict` while a home move of the user waits for confirmation |
-| POST | `/api/v1/users/{name}/password` | `PasswordRequest` {password} | 202 `TaskStarted` (task `user.password`); 409 `not_applied` while the user is only staged |
+| POST | `/api/v1/users/{name}/password` | `PasswordRequest` {password} | 202 `TaskStarted` (task `user.password`; once done the user's trusted browsers are forgotten); 409 `not_applied` while the user is only staged |
 | POST | `/api/v1/users/adopt`, `/api/v1/groups/adopt` | `AdoptRequest` {names; empty = all} | 200 `StagedChanges`: accounts of the system (1000–59999) not in the configuration staged as they are; 400 for a name that is not one. `PUT` of such an account adopts it too |
 | POST | `/api/v1/ids/plan` | `IdRemapRequest` {kind, name, new_id \| from_id, paths, acls} | 200 `IdRemapPlan` {from, to, change, roots, paths, allowed, blockers, scan: `RemapCounts`}: guards and a dry run of at most 5 s (`scan.partial`) |
 | POST | `/api/v1/ids/remap` | `IdRemapRequest` (+ `expected` for progress) | 202 `TaskStarted` (task `ids.remap`: `new_id` changes the account first, then the files follow; `from_id` only files); 409 when blocked |

@@ -202,6 +202,7 @@ async fn login_lockout_is_notified_once() {
         username: "admin".into(),
         password: "wrong".into(),
         totp: None,
+        remember: false,
     };
     let mut limited = 0;
     for _ in 0..6 {

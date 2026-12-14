@@ -74,6 +74,7 @@ async fn restore_admin_login(
         username: req.username,
         password: req.password,
         totp: Some(req.totp),
+        remember: false,
     };
     match st.auth.verify_admin_totp(ip, &login).await {
         Ok(user) => {

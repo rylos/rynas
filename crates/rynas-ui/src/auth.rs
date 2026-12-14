@@ -298,6 +298,9 @@ pub fn LoginScreen() -> impl IntoView {
     let code = RwSignal::new(String::new());
     let step = RwSignal::new(Step::Password);
     let recovery = RwSignal::new(false);
+    // "remember this browser": offered when the NAS allows it (days from the code step)
+    let remember_days = RwSignal::new(0u32);
+    let remember = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let caps = RwSignal::new(false);
@@ -322,7 +325,8 @@ pub fn LoginScreen() -> impl IntoView {
             focus(code_ref);
             return;
         }
-        let req = LoginRequest { username: user.get_untracked().trim().to_string(), password: pass.get_untracked(), totp };
+        let remember = totp.is_some() && remember.get_untracked() && remember_days.get_untracked() > 0;
+        let req = LoginRequest { username: user.get_untracked().trim().to_string(), password: pass.get_untracked(), totp, remember };
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -336,6 +340,7 @@ pub fn LoginScreen() -> impl IntoView {
                 }
                 Err(e) => match e.code() {
                     error_codes::TOTP_REQUIRED => {
+                        remember_days.set(e.remember_days().unwrap_or(0));
                         step.set(Step::Totp);
                         focus(code_ref);
                     }
@@ -467,6 +472,13 @@ pub fn LoginScreen() -> impl IntoView {
                         <h1 class="login-title">{tr("sec.totp")}</h1>
                         <p class="muted">{move || if recovery.get() { t("login.recovery_text") } else { t("login.totp_text") }}</p>
                     </div>
+                    // before the code: a full code signs in at once
+                    {move || (remember_days.get() > 0).then(|| view! {
+                        <label class="check login-remember">
+                            <input type="checkbox" name="remember" prop:checked=move || remember.get() on:change=move |ev| remember.set(event_target_checked(&ev)) />
+                            <span>{move || i18n::tn("login.remember", u64::from(remember_days.get()), &[])}</span>
+                        </label>
+                    })}
                     {move || {
                         // re-created when switching to a recovery code (label and keyboard change)
                         let rec = recovery.get();

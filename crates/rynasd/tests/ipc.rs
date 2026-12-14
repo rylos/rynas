@@ -414,3 +414,62 @@ async fn storage_endpoints() {
     let e: rynas_api_types::ApiError = serde_json::from_slice(&b).unwrap();
     assert_eq!(e.field.as_deref(), Some("level"));
 }
+
+#[tokio::test]
+async fn trusted_browser_endpoints() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let st = state(clock.clone());
+    let totp = st.totp.clone();
+    let app = router(st);
+    let client = json!({"ip": "192.0.2.4", "user_agent": "Firefox/146.0"});
+    // the setting answers without a user (rynas-web reads it at each sign-in)
+    let (s, b) = call(&app, "GET", "/v1/auth/trust-settings", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<rynas_api_types::TrustSettings>(&b).unwrap().remember_days, 30);
+
+    let (s, b) = call(&app, "POST", "/v1/totp/alice/trust", Some(json!({"client": client, "days": 30}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let g: rynas_auth::trusted::TrustGranted = serde_json::from_slice(&b).unwrap();
+    // nothing remembered with 0 days
+    let (_, b) = call(&app, "POST", "/v1/totp/alice/trust", Some(json!({"client": client, "days": 0}))).await;
+    assert_eq!(b, b"null");
+
+    let check = |token: &str, days: u32| json!({"token": token, "client": client, "days": days});
+    let (_, b) = call(&app, "POST", "/v1/totp/alice/trusted/check", Some(check(&g.token, 30))).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["id"], json!(g.id));
+    let (_, b) = call(&app, "POST", "/v1/totp/bob/trusted/check", Some(check(&g.token, 30))).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["id"], Value::Null);
+    let (_, b) = call(&app, "GET", "/v1/totp/alice/trusted?days=30", None).await;
+    let list: Vec<rynas_auth::trusted::TrustedRecord> = serde_json::from_slice(&b).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!String::from_utf8_lossy(&b).contains(g.token.split_once('.').unwrap().1), "only a hash is kept");
+
+    // a password changed through rynas forgets them (the hook of the users' routes)
+    use rynasd::devices::Account;
+    rynasd::trusted_browsers::set_running(&totp, |u| match u {
+        "carol" => Account::Gone,
+        "dave" => Account::Disabled,
+        "erin" => Account::Unknown,
+        _ => Account::Ok,
+    });
+    rynasd::trusted_browsers::password_changed("alice");
+    let (_, b) = call(&app, "POST", "/v1/totp/alice/trusted/check", Some(check(&g.token, 30))).await;
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["id"], Value::Null);
+
+    // the users' configuration applied: removed and locked accounts lose theirs
+    for u in ["carol", "dave", "erin", "frank"] {
+        totp.trusted().trust(u, &Default::default(), 30, None).unwrap().unwrap();
+    }
+    tokio::task::spawn_blocking(rynasd::trusted_browsers::users_changed).await.unwrap();
+    let mut left = totp.trusted().users().unwrap();
+    left.sort();
+    assert_eq!(left, vec!["erin".to_string(), "frank".to_string()]);
+
+    let (_, b) = call(&app, "POST", "/v1/totp/alice/trust", Some(json!({"client": client, "days": 30}))).await;
+    let g: rynas_auth::trusted::TrustGranted = serde_json::from_slice(&b).unwrap();
+    let (_, b) = call(&app, "POST", "/v1/totp/alice/trusted/revoke", Some(json!({"id": g.id}))).await;
+    assert_eq!(serde_json::from_slice::<rynas_api_types::TrustRevoked>(&b).unwrap().revoked, 1);
+    let (_, b) = call(&app, "POST", "/v1/totp/alice/trusted/revoke", Some(json!({}))).await;
+    assert_eq!(serde_json::from_slice::<rynas_api_types::TrustRevoked>(&b).unwrap().revoked, 0);
+    assert_eq!(call(&app, "POST", "/v1/totp/..x/trusted/revoke", Some(json!({}))).await.0, StatusCode::BAD_REQUEST);
+}

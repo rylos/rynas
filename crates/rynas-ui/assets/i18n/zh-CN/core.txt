@@ -2549,6 +2549,31 @@ sec.enable	设置
 sec.step_scan	扫描二维码
 sec.step_scan_text	打开身份验证器应用，扫描二维码以添加账号。
 sec.qr_label	包含双重验证密钥的二维码
+login.remember.other	记住此浏览器 {n} 天
+trust.title	受信任的浏览器
+trust.text	登录时勾选了“记住此浏览器”的浏览器只需输入密码，无需验证码，直到到期或被你撤销为止。更改密码或关闭双重验证会忘记所有受信任的浏览器。
+trust.needs_totp	开启双重验证后可用：登录时可以记住浏览器，之后只需输入密码。
+trust.off	记住浏览器功能已关闭：每次登录都需要验证码。
+trust.none	没有受信任的浏览器
+trust.none_text	登录时输入验证码的同时勾选“记住此浏览器”。
+trust.none_user_text	此用户在登录时勾选“记住此浏览器”后，浏览器会显示在这里。
+trust.col.browser	浏览器
+trust.col.last	上次使用
+trust.col.created	记住于
+trust.col.until	有效期至
+trust.this_one	当前浏览器
+trust.unknown	未知浏览器
+trust.revoke_title	撤销 {name}？
+trust.revoke_text	下次登录时将再次要求输入验证码。
+trust.revoke_all	全部撤销
+trust.revoke_all_title	撤销所有受信任的浏览器？
+trust.revoke_all_text	所有浏览器（包括当前浏览器）下次登录时都需要输入验证码。
+trust.revoke_all_user_text	此用户的所有浏览器下次登录时都需要输入验证码。
+trust.setting_title	所有用户的设置
+trust.setting	记住浏览器的时长
+trust.setting_help	适用于所有用户，从登录时起算。关闭：不再提供该选项，之前记住的浏览器将再次要求输入验证码。
+trust.days.other	{n} 天
+trust.saved	设置已保存
 dev.subtitle	管理与本 NAS 配对的手机，可重命名、撤销授权或配对新设备
 dev.pair	配对设备
 dev.list	已配对的设备

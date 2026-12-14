@@ -11,6 +11,8 @@ use std::pin::Pin;
 use rynas_api_types::{Role, TotpEnrollment};
 use serde::{Deserialize, Serialize};
 
+use crate::trusted::{TrustClient, TrustGranted, TrustedRecord};
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A successfully authenticated user.
@@ -87,6 +89,64 @@ pub trait TotpBackend: Send + Sync + 'static {
     fn disable<'a>(&'a self, user: &'a str, code: &'a str) -> BoxFuture<'a, Result<(), TotpError>>;
     /// Check a login code (TOTP or recovery code, which is then consumed).
     fn verify<'a>(&'a self, user: &'a str, code: &'a str) -> BoxFuture<'a, Result<(), TotpError>>;
+
+    /// Remember a browser of `user` for `days` after a sign-in with a code
+    /// ([`crate::trusted`]); `None` when `days` is 0. `replace`: the browser's previous token,
+    /// dropped when it is one of this user's. The defaults are a backend that remembers
+    /// nothing.
+    fn trust<'a>(
+        &'a self,
+        _user: &'a str,
+        _client: &'a TrustClient,
+        _days: u32,
+        _replace: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<TrustGranted>, TotpError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// The id of the remembered browser `token` of `user`, when it is still within `days`
+    /// (its last use is noted).
+    fn check_trusted<'a>(
+        &'a self,
+        _user: &'a str,
+        _token: &'a str,
+        _client: &'a TrustClient,
+        _days: u32,
+    ) -> BoxFuture<'a, Result<Option<String>, TotpError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// The remembered browsers of `user` still within `days`, newest use first.
+    fn trusted_browsers<'a>(
+        &'a self,
+        _user: &'a str,
+        _days: u32,
+    ) -> BoxFuture<'a, Result<Vec<TrustedRecord>, TotpError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Forget one remembered browser of `user` (`Some(id)`) or all: how many went.
+    fn revoke_trusted<'a>(
+        &'a self,
+        _user: &'a str,
+        _id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<usize, TotpError>> {
+        Box::pin(async { Ok(0) })
+    }
+}
+
+/// How long a sign-in may remember a browser now ([`rynas_api_types::TrustSettings`]): the
+/// setting lives in rynasd's configuration; tests use a fixed number.
+pub trait TrustPolicy: Send + Sync + 'static {
+    /// Days; 0 (also when the setting cannot be read: fail closed) turns it off.
+    fn remember_days(&self) -> BoxFuture<'_, u32>;
+}
+
+/// A fixed [`TrustPolicy`].
+pub struct FixedTrustPolicy(pub u32);
+
+impl TrustPolicy for FixedTrustPolicy {
+    fn remember_days(&self) -> BoxFuture<'_, u32> {
+        let d = self.0;
+        Box::pin(async move { d })
+    }
 }
 
 /// Maps groups to a rynas role.

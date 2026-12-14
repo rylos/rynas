@@ -561,11 +561,12 @@ async fn device_routes_have_their_own_limiter_and_count_only_guesses() {
                 username: format!("nobody{i}"),
                 password: "x".into(),
                 totp: None,
+                remember: false,
             })
             .await;
         assert_ne!(r.status, StatusCode::OK);
     }
-    let r = app.try_login(&rynas_api_types::LoginRequest { username: "admin".into(), password: "admin-pw".into(), totp: None }).await;
+    let r = app.try_login(&rynas_api_types::LoginRequest { username: "admin".into(), password: "admin-pw".into(), totp: None, remember: false }).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "the sign-in is locked");
     let r = public(app, REFRESH, phone.refresh(&sid, &ok.device_id, &token, ts + 11)).await;
     assert_eq!(r.status, StatusCode::OK, "the device routes are not");

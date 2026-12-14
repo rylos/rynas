@@ -382,6 +382,7 @@ fn open_config(
         }),
         Arc::new(rynas_updates::AutoDomain),
         Arc::new(rynasd::space::domain::SpaceDomain),
+        Arc::new(rynasd::trusted_browsers::TrustDomain),
         Arc::new(rynas_updates::KernelDomain {
             module_kernels: modules.kernel_channel().is_some(),
         }),
@@ -455,6 +456,7 @@ fn open_config(
     removable_tx.send_replace(rynasd::removable::initial_settings(&config));
     docker_tx.send_replace(rynasd::docker::initial_settings(&config));
     wol_tx.send_replace(rynasd::wol::initial_settings(&config));
+    rynasd::trusted_browsers::init(&config);
     // homes of the first layout (/srv/rynas/homes one link to <volume>/homes): one link per
     // home, so that each home can be on its own volume (the apply of `homes` does it too)
     if let Err(e) = homes.migrate(&|l| tracing::info!("homes: {l}")) {
@@ -957,11 +959,14 @@ fn main() -> std::io::Result<()> {
         std_listener.set_nonblocking(true)?;
         let listener = tokio::net::UnixListener::from_std(std_listener)?;
         let clock = Arc::new(SystemClock);
-        let totp = Arc::new(TotpManager::new(
-            storage,
-            clock.clone(),
-            args.totp_issuer.clone(),
-        ));
+        let totp = Arc::new(
+            TotpManager::new(storage, clock.clone(), args.totp_issuer.clone())
+                .with_trusted(rynas_auth::trusted::FileTrusted::new(args.state_dir.join("auth").join("trusted"))?),
+        );
+        {
+            let service = service.clone();
+            rynasd::trusted_browsers::set_running(&totp, move |u: &str| rynasd::pam::account_state(&service, u));
+        }
         let mut state = DaemonState::new(
             Arc::new(PamAuthenticator::new(service.clone())),
             totp,
@@ -1034,12 +1039,16 @@ fn main() -> std::io::Result<()> {
             {
                 st.set_records(r);
             }
-            // accounts removed, locked or made again: their paired devices go now
+            // accounts removed, locked or made again: their paired devices go now, and the
+            // browsers they remembered
             if keys.iter().any(|k| k == rynas_services::USERS_KEY) {
                 rynasd::devices::users_changed();
+                rynasd::trusted_browsers::users_changed();
             }
             // the photo libraries' readers, writers and folders follow users and shares
             rynasd::photos_plugin::config_changed(keys);
+            // the Surveillance plugin's access list follows users and groups
+            rynasd::surveillance_plugin::config_changed(keys);
         }));
         let ops = Arc::new(ops);
         state.services = Some(Arc::new(Services {
@@ -1588,6 +1597,9 @@ fn main() -> std::io::Result<()> {
             // the Photos plugin's libraries (nothing at all while it is not installed): synced
             // once now, then on the administrators' routes and after uploads
             rynasd::photos_plugin::spawn(apps.clone(), args.state_dir.join("photos"));
+            // the Surveillance plugin (nothing while it is not installed): its access list and
+            // the cameras' sealed credentials, now and every time its process starts
+            rynasd::surveillance_plugin::spawn(&docker.root, &args.state_dir, docker.ops.admins.clone(), args.dry_system);
             state.apps = Some(apps);
             state.docker = Some(docker);
         }
@@ -1600,6 +1612,13 @@ fn main() -> std::io::Result<()> {
             } else {
                 Arc::new(rynas_services::firewall::HostRunner)
             };
+            // the Surveillance plugin's camera discovery: a reply hole in the firewall while a
+            // scan runs
+            rynasd::surveillance_plugin::init_discovery(rynasd::surveillance_plugin::Discovery {
+                admins: ops.admins.clone(),
+                root: config_root(&args),
+                firewall: Some(runner.clone()),
+            });
             let svc = Arc::new(rynasd::firewall::FwSvc {
                 fw: Arc::new(rynas_services::firewall::Firewall::new(&args.state_dir, runner)),
                 docker: state.docker.clone(),

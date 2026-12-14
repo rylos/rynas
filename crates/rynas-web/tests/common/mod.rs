@@ -143,14 +143,17 @@ pub fn build_with_rynasd(
         host: "testnas".into(),
         ..Default::default()
     };
-    let auth = Arc::new(AuthService::with_clock(
-        vec![Backend {
-            authenticator,
-            totp,
-        }],
-        cfg,
-        clock.clone(),
-    ));
+    let auth = Arc::new(
+        AuthService::with_clock(
+            vec![Backend {
+                authenticator,
+                totp,
+            }],
+            cfg,
+            clock.clone(),
+        )
+        .with_trust_policy(Arc::new(rynas_auth::FixedTrustPolicy(30))),
+    );
     let plugins = Arc::new(rynas_web::plugins::Plugins::new(plugins_dir(&socket).join("run"), plugins_dir(&socket).join("share")));
     let state = AppState {
         store: store.clone(),
@@ -256,6 +259,7 @@ impl TestApp {
                 username: username.into(),
                 password: password.into(),
                 totp: totp.map(Into::into),
+                remember: false,
             })
             .await;
         assert_eq!(

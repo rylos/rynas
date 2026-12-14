@@ -566,6 +566,7 @@ fn user_editor(e: UserEdit, all_groups: Vec<String>, homes: Option<HomesState>, 
         view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("pw.not_applied")}</p> }.into_any()
     };
 
+    let trust_base = format!("/api/v1/users/{}/trusted-browsers", api::encode(&e.user.name));
     let body = view! {
         <form class="form" on:submit=move |ev| { ev.prevent_default(); save.run(()); }>
             <h3 class="form-section">{tr("users.sec_info")}</h3>
@@ -592,6 +593,11 @@ fn user_editor(e: UserEdit, all_groups: Vec<String>, homes: Option<HomesState>, 
         </form>
         <h3 class="form-section">{tr("users.sec_password")}</h3>
         {password}
+        // the browsers this user remembered at a sign-in with the code
+        {(!is_new && on_system).then(|| view! {
+            <h3 class="form-section">{tr("trust.title")}</h3>
+            <crate::pages::trusted::TrustedBrowsersList base=trust_base.clone() own=false />
+        })}
     }
     .into_any();
     let foot = save_bar(busy, Signal::derive(|| true), if is_new { "create" } else if unmanaged { "users.adopt" } else { "save" }, close, save, error);

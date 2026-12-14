@@ -1162,8 +1162,13 @@ kbd {
   background: radial-gradient(circle at 30% 20%, color-mix(in oklch, var(--accent-2) 22%, var(--surface)), color-mix(in oklch, var(--accent) 12%, var(--surface)));
   border: 1px solid color-mix(in oklch, var(--accent) 22%, var(--border));
 }
-.login-links > :last-child { margin-left: auto; }
+.login-links > .link-btn { margin-left: 0; }
+.login-links > :first-child { margin-left: calc(var(--s-2) * -1); }
+.login-links > :last-child { margin-left: auto; margin-right: calc(var(--s-2) * -1); }
 .login-links { display: flex; gap: var(--s-3); flex-wrap: wrap; margin-top: calc(var(--s-2) * -1); }
+/* "remember this browser": above the code (a full code signs in at once) */
+.login-remember { align-items: flex-start; line-height: 1.35; }
+.login-remember input { flex: none; margin-top: 1px; }
 .form-errors:empty { display: none; }
 .login-submit, .login-cancel { width: 100%; height: 40px; font-size: var(--fs-14); }
 .login-cancel { margin-top: calc(var(--s-2) * -1); }
@@ -1245,6 +1250,15 @@ kbd {
 .codes li { white-space: nowrap; }
 .check { display: inline-flex; align-items: center; gap: var(--s-2); font-size: var(--fs-13); font-weight: 500; cursor: pointer; }
 .check input { width: 16px; height: 16px; accent-color: var(--accent); }
+/* trusted browsers (Security, user editor) */
+.trust-name { display: inline-flex; align-items: center; gap: var(--s-2); font-weight: 500; overflow-wrap: anywhere; }
+.trust-name svg { flex: none; color: var(--text-subtle); }
+.trust-who { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: var(--s-1) var(--s-2); min-width: 0; }
+.trust-list .chip { white-space: nowrap; font-size: var(--fs-12); min-height: 18px; }
+@media (max-width: 767px) { .trust-who { justify-content: flex-end; } }
+.trust-list .sec-actions { margin-top: var(--s-3); }
+#trusted .form-section { margin-top: var(--s-4); padding-top: var(--s-4); border-top: 1px solid var(--border); }
+.trust-setting { display: grid; gap: var(--s-3); max-width: 420px; }
 /* share set of the install wizard: one share per line, long paths wrap */
 .app-share-set { display: flex; flex-direction: column; gap: var(--s-2); min-width: 0; }
 .app-share-set .check { display: flex; align-items: flex-start; min-width: 0; }
@@ -1667,7 +1681,7 @@ kbd {
   .table td { display: flex; justify-content: space-between; align-items: center; gap: var(--s-3); height: auto; min-height: var(--ctl-sm); padding: var(--s-1) 0; border: 0; white-space: normal; text-align: right; }
   .table td:first-child, .table td:last-child { padding-inline: 0; } /* every line of a card starts at the same edge */
   /* the label keeps its words whole (a .wrap cell's overflow-wrap broke "Nota" into "Not/a") */
-  .table td::before { content: attr(data-label); flex: 0 0 auto; max-width: 45%; overflow-wrap: normal; word-break: normal; color: var(--text-subtle); font-size: var(--fs-12); text-align: left; }
+  .table td::before { content: attr(data-label); font-family: var(--font); flex: 0 0 auto; max-width: 45%; overflow-wrap: normal; word-break: normal; color: var(--text-subtle); font-size: var(--fs-12); text-align: left; }
   .usage-cell { width: 60%; }
   .share-size { width: 60%; min-width: 0; align-items: flex-end; text-align: right; }
   .share-size .usage-cell { width: 100%; }

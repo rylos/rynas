@@ -159,11 +159,10 @@ fn auth_service(args: &Args, rynasd: Arc<RynasdClient>) -> std::io::Result<Arc<A
             path.display()
         );
         let totp: Arc<dyn TotpBackend> = match &args.auth_state_dir {
-            Some(dir) => Arc::new(TotpManager::new(
-                FileStorage::new(dir.join("totp"))?,
-                clock.clone(),
-                "rynas",
-            )),
+            Some(dir) => Arc::new(
+                TotpManager::new(FileStorage::new(dir.join("totp"))?, clock.clone(), "rynas")
+                    .with_trusted(rynas_auth::trusted::FileTrusted::new(dir.join("trusted"))?),
+            ),
             None => {
                 tracing::warn!("no --auth-state-dir: TOTP of internal users is lost on restart");
                 Arc::new(TotpManager::new(
@@ -180,7 +179,7 @@ fn auth_service(args: &Args, rynasd: Arc<RynasdClient>) -> std::io::Result<Arc<A
     }
     backends.push(Backend {
         authenticator: rynasd.clone(),
-        totp: rynasd,
+        totp: rynasd.clone(),
     });
     let cfg = AuthConfig {
         session: SessionConfig {
@@ -194,7 +193,8 @@ fn auth_service(args: &Args, rynasd: Arc<RynasdClient>) -> std::io::Result<Arc<A
         host: rynas_web::system::system_info().hostname,
         ..Default::default()
     };
-    Ok(Arc::new(AuthService::with_clock(backends, cfg, clock)))
+    // the setting of remembered browsers is rynasd's (config key auth.trust), for every realm
+    Ok(Arc::new(AuthService::with_clock(backends, cfg, clock).with_trust_policy(rynasd)))
 }
 
 fn default_ui_dir() -> PathBuf {

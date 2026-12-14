@@ -28,7 +28,9 @@ pub enum ApiErr {
     Timeout,
     /// The server answered with an error status. `message` is English, for details only
     /// (never parsed); `field` names the invalid form field when the server says which.
-    Http { status: u16, code: String, retry_after: Option<u32>, message: String, field: Option<String> },
+    /// `remember_days`: with `totp_required` at the sign-in, how long the browser may be
+    /// remembered (`TotpRequiredError`).
+    Http { status: u16, code: String, retry_after: Option<u32>, message: String, field: Option<String>, remember_days: Option<u32> },
     /// The answer was not what we expected.
     Decode,
 }
@@ -73,6 +75,14 @@ impl ApiErr {
         }
     }
 
+    /// Days the sign-in may remember this browser (with `totp_required`; 0 or `None`: off).
+    pub fn remember_days(&self) -> Option<u32> {
+        match self {
+            ApiErr::Http { remember_days, .. } => *remember_days,
+            _ => None,
+        }
+    }
+
     /// The one error text of the UI (guidelines A10): the translated code (`err.<code>`) and,
     /// when the server sent one, its English message as a secondary detail after
     /// [`DETAIL_SEP`]. [`crate::ui::err_view`] (form errors, toasts, notices, field errors)
@@ -106,6 +116,8 @@ struct WireError {
     message: String,
     #[serde(default)]
     field: Option<String>,
+    #[serde(default)]
+    remember_days: Option<u32>,
 }
 
 thread_local! {
@@ -262,7 +274,7 @@ async fn send_within(method: &str, url: &str, body: Option<String>, whole: bool)
     if status == 401 && !login_answer && !url.ends_with("/auth/login") {
         crate::auth::session_lost();
     }
-    Err(ApiErr::Http { status, code: err.code, retry_after, message: err.message, field: err.field })
+    Err(ApiErr::Http { status, code: err.code, retry_after, message: err.message, field: err.field, remember_days: err.remember_days })
 }
 
 /// A JSON text that does not read as the expected type (the reason is not needed).

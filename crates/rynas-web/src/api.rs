@@ -46,6 +46,10 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/totp/confirm", post(auth::totp_confirm))
         .route("/auth/totp/disable", post(auth::totp_disable))
         .route("/auth/reauth", post(auth::reauth))
+        // the user's own remembered browsers
+        .route("/auth/trusted-browsers", get(auth::trusted_browsers))
+        .route("/auth/trusted-browsers/{id}", axum::routing::delete(auth::trusted_browser_revoke))
+        .route("/auth/trusted-browsers/revoke-all", post(auth::trusted_browsers_revoke_all))
         // the user's paired mobile devices and pairings (rynasd lets administrators manage
         // everyone's)
         .merge(crate::devices::routes())

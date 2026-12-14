@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use rynas_api_types::{LoginRequest, TotpEnrollment, UserInfo};
 
-use crate::backend::{AuthError, Authenticator, RolePolicy, TotpBackend, TotpError};
+use crate::backend::{AuthError, Authenticator, FixedTrustPolicy, RolePolicy, TotpBackend, TotpError, TrustPolicy};
 use crate::ratelimit::{LoginLimiter, RateLimitConfig};
 use crate::session::{SessionConfig, SessionData, SessionId, SessionStore};
+use crate::trusted::{TrustClient, TrustGranted, TrustedRecord};
 use crate::{Clock, SystemClock, log_safe, random_bytes, valid_username};
 
 /// A password backend and the TOTP store of its users.
@@ -67,8 +68,39 @@ impl From<TotpError> for TotpOpError {
     }
 }
 
+/// The browser of a web sign-in, for its remembered-browser cookie ([`crate::trusted`]).
+#[derive(Debug, Clone, Default)]
+pub struct BrowserTrust {
+    /// The value of its [`rynas_api_types::TRUST_COOKIE`], if it sent one.
+    pub token: Option<String>,
+    pub user_agent: String,
+}
+
+/// A web sign-in that succeeded.
+#[derive(Debug, Clone)]
+pub struct LoginOk {
+    /// The session cookie's value.
+    pub token: String,
+    pub session: SessionData,
+    /// The browser was remembered just now: its cookie.
+    pub granted: Option<TrustGranted>,
+    /// The remembered browser that skipped the TOTP step.
+    pub trusted: Option<String>,
+}
+
+/// What [`AuthService::verify`] found.
+struct Verified {
+    info: UserInfo,
+    totp: bool,
+    granted: Option<TrustGranted>,
+    trusted: Option<String>,
+}
+
 pub struct AuthService {
     backends: Vec<Backend>,
+    /// How long a sign-in may remember a browser (off unless set with
+    /// [`Self::with_trust_policy`]).
+    trust_policy: Arc<dyn TrustPolicy>,
     sessions: SessionStore,
     pairings: crate::device::Pairings,
     limiter: LoginLimiter,
@@ -88,6 +120,7 @@ impl AuthService {
     pub fn with_clock(backends: Vec<Backend>, cfg: AuthConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             backends,
+            trust_policy: Arc::new(FixedTrustPolicy(0)),
             sessions: SessionStore::new(cfg.session, clock.clone()),
             pairings: crate::device::Pairings::new(clock.clone()),
             device_limiter: LoginLimiter::with_log(
@@ -102,8 +135,38 @@ impl AuthService {
         }
     }
 
+    /// Where the setting of remembered browsers comes from (rynasd's configuration).
+    pub fn with_trust_policy(mut self, policy: Arc<dyn TrustPolicy>) -> Self {
+        self.trust_policy = policy;
+        self
+    }
+
     pub fn sessions(&self) -> &SessionStore {
         &self.sessions
+    }
+
+    /// Days a sign-in may remember a browser now (0: off).
+    pub async fn remember_days(&self) -> u32 {
+        self.trust_policy.remember_days().await
+    }
+
+    /// The remembered browsers of `user` in `realm` (the realm's backend), with the current
+    /// setting.
+    pub async fn trusted_browsers(&self, realm: &str, user: &str) -> Result<(u32, Vec<TrustedRecord>), TotpOpError> {
+        let b = self.backend(realm).ok_or(TotpOpError::NoBackend)?;
+        let days = self.remember_days().await;
+        Ok((days, b.totp.trusted_browsers(user, days).await?))
+    }
+
+    /// Forgets one remembered browser of `user` in `realm` (`Some(id)`) or all of them.
+    pub async fn revoke_trusted(&self, realm: &str, user: &str, id: Option<&str>) -> Result<usize, TotpOpError> {
+        let b = self.backend(realm).ok_or(TotpOpError::NoBackend)?;
+        Ok(b.totp.revoke_trusted(user, id).await?)
+    }
+
+    /// The realms of the backends, in order.
+    pub fn realms(&self) -> Vec<String> {
+        self.backends.iter().map(|b| b.authenticator.realm().to_string()).collect()
     }
 
     /// The role of a user from their groups (a mobile device's refresh), `None` when the
@@ -150,8 +213,10 @@ impl AuthService {
             username: s.user.username.clone(),
             password: password.to_string(),
             totp: totp.map(str::to_string),
+            remember: false,
         };
-        let (info, _) = self.verify(ip, &req, false).await?;
+        // never a remembered browser: the code itself, whatever this browser is
+        let info = self.verify(ip, &req, false, None).await?.info;
         if info.realm != s.user.realm {
             return Err(LoginError::InvalidCredentials);
         }
@@ -185,31 +250,51 @@ impl AuthService {
         e
     }
 
-    /// Returns the cookie token and the new session.
+    /// Returns the cookie token and the new session (no remembered browser).
     pub async fn login(
         &self,
         ip: IpAddr,
         req: &LoginRequest,
     ) -> Result<(String, SessionData), LoginError> {
-        let (info, totp) = self.verify(ip, req, false).await?;
-        Ok(self.sessions.create(info, totp))
+        let v = self.verify(ip, req, false, None).await?;
+        Ok(self.sessions.create(v.info, v.totp))
+    }
+
+    /// A web sign-in: a remembered `browser` of the user skips the TOTP step, and a sign-in
+    /// with a code and `req.remember` remembers it.
+    pub async fn login_browser(
+        &self,
+        ip: IpAddr,
+        req: &LoginRequest,
+        browser: &BrowserTrust,
+    ) -> Result<LoginOk, LoginError> {
+        let v = self.verify(ip, req, false, Some(browser)).await?;
+        let (token, session) = self.sessions.create(v.info, v.totp);
+        Ok(LoginOk {
+            token,
+            session,
+            granted: v.granted,
+            trusted: v.trusted,
+        })
     }
 
     /// Checks an administrator's password and TOTP code without opening a session: the PC
     /// restore TUI's second login (D-PCBACKUP). An account without TOTP is refused even with
     /// the right password, so a password alone never opens a PC's backups from a live system.
     pub async fn verify_admin_totp(&self, ip: IpAddr, req: &LoginRequest) -> Result<UserInfo, LoginError> {
-        self.verify(ip, req, true).await.map(|(info, _)| info)
+        self.verify(ip, req, true, None).await.map(|v| v.info)
     }
 
     /// The checks of a login: user, password, group, then TOTP (required by the account, or by
-    /// `need_totp`). Returns the user and whether TOTP was checked.
+    /// `need_totp`), which a remembered `browser` of the user skips. Returns the user, whether
+    /// TOTP was checked (or skipped by a remembered browser), and the browser remembered now.
     async fn verify(
         &self,
         ip: IpAddr,
         req: &LoginRequest,
         need_totp: bool,
-    ) -> Result<(UserInfo, bool), LoginError> {
+        browser: Option<&BrowserTrust>,
+    ) -> Result<Verified, LoginError> {
         let started = Instant::now();
         let user = req.username.as_str();
         // counted in until this returns: logins sent at the same time cannot all pass the
@@ -277,11 +362,29 @@ impl AuthService {
         if need_totp && !status.enabled {
             return Err(self.fail(started, ip, user, LoginError::TotpNotEnabled).await);
         }
+        let (mut granted, mut trusted) = (None, None);
         if status.enabled {
+            let client = |b: &BrowserTrust| TrustClient {
+                ip: ip.to_string(),
+                user_agent: b.user_agent.clone(),
+            };
             match req.totp.as_deref().filter(|c| !c.trim().is_empty()) {
-                None => return Err(LoginError::TotpRequired),
+                None => {
+                    if let Some(b) = browser
+                        && let Some(token) = b.token.as_deref()
+                    {
+                        trusted = self.check_browser(backend, &identity.username, token, &client(b)).await;
+                    }
+                    if trusted.is_none() {
+                        return Err(LoginError::TotpRequired);
+                    }
+                }
                 Some(code) => match backend.totp.verify(&identity.username, code).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(b) = browser.filter(|_| req.remember) {
+                            granted = self.remember(backend, &identity.username, b, &client(b)).await;
+                        }
+                    }
                     Err(TotpError::InvalidCode | TotpError::NotEnrolled) => {
                         return Err(self.fail(started, ip, user, LoginError::InvalidTotp).await);
                     }
@@ -291,17 +394,69 @@ impl AuthService {
         }
 
         self.limiter.record_success(ip, user);
-        tracing::info!(
-            target: "rynas_auth",
-            "login of {} ({realm}) from {ip}",
-            log_safe(&identity.username)
-        );
+        match &trusted {
+            Some(id) => tracing::info!(
+                target: "rynas_auth",
+                "login of {} ({realm}) from {ip} with trusted browser {id}",
+                log_safe(&identity.username)
+            ),
+            None => tracing::info!(
+                target: "rynas_auth",
+                "login of {} ({realm}) from {ip}",
+                log_safe(&identity.username)
+            ),
+        }
+        if let Some(g) = &granted {
+            tracing::info!(
+                target: "rynas::audit",
+                "trusted browser {} remembered for {} ({realm}) from {ip}",
+                g.id,
+                log_safe(&identity.username)
+            );
+        }
         let info = UserInfo {
             username: identity.username,
             realm,
             role,
         };
-        Ok((info, status.enabled))
+        Ok(Verified {
+            info,
+            totp: status.enabled,
+            granted,
+            trusted,
+        })
+    }
+
+    /// The remembered browser `token` of `user`, if it is one and the setting is on. A failing
+    /// store asks for the code (logged).
+    async fn check_browser(&self, backend: &Backend, user: &str, token: &str, client: &TrustClient) -> Option<String> {
+        let days = self.remember_days().await;
+        if days == 0 {
+            return None;
+        }
+        match backend.totp.check_trusted(user, token, client, days).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!("trusted browsers of {}: {e}: the code is asked", log_safe(user));
+                None
+            }
+        }
+    }
+
+    /// Remembers the browser after a sign-in with a code, if the setting is on. A failing store
+    /// does not fail the sign-in (logged).
+    async fn remember(&self, backend: &Backend, user: &str, b: &BrowserTrust, client: &TrustClient) -> Option<TrustGranted> {
+        let days = self.remember_days().await;
+        if days == 0 {
+            return None;
+        }
+        match backend.totp.trust(user, client, days, b.token.as_deref()).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!("trusted browsers of {}: {e}: this browser is not remembered", log_safe(user));
+                None
+            }
+        }
     }
 
     pub fn logout(&self, id: &SessionId) {
@@ -438,6 +593,186 @@ mod tests {
         fn verify<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<(), TotpError>> {
             self.wrong()
         }
+    }
+
+    /// Users `bob` and `alice`, password `pw`, administrators.
+    struct TwoUsers;
+
+    impl Authenticator for TwoUsers {
+        fn realm(&self) -> &str {
+            "pam"
+        }
+        fn authenticate<'a>(&'a self, user: &'a str, pw: &'a str) -> BoxFuture<'a, Result<Identity, AuthError>> {
+            Box::pin(async move {
+                if matches!(user, "bob" | "alice") && pw == "pw" {
+                    Ok(Identity {
+                        username: user.into(),
+                        groups: vec!["rynas-admin".into()],
+                    })
+                } else {
+                    Err(AuthError::InvalidCredentials)
+                }
+            })
+        }
+    }
+
+    /// A policy the test can change.
+    struct Days(std::sync::atomic::AtomicU32);
+
+    impl TrustPolicy for Days {
+        fn remember_days(&self) -> BoxFuture<'_, u32> {
+            let d = self.0.load(Ordering::SeqCst);
+            Box::pin(async move { d })
+        }
+    }
+
+    const T0: u64 = 1_800_000_000_000;
+
+    struct Bench {
+        svc: AuthService,
+        totp: Arc<crate::totp::TotpManager>,
+        clock: Arc<ManualClock>,
+        days: Arc<Days>,
+        secret: String,
+    }
+
+    /// bob with TOTP on, alice too; remembering 30 days.
+    fn bench() -> Bench {
+        let clock = Arc::new(ManualClock::new(T0));
+        let totp = Arc::new(crate::totp::TotpManager::new(
+            crate::totp::MemoryStorage::default(),
+            clock.clone(),
+            "rynas",
+        ));
+        let mut secret = String::new();
+        for u in ["bob", "alice"] {
+            let e = totp.enroll_sync(u, u).unwrap();
+            let code = crate::totp::code_at(&e.secret, T0 / 1000).unwrap();
+            totp.confirm_sync(u, &code).unwrap();
+            if u == "bob" {
+                secret = e.secret;
+            }
+        }
+        let days = Arc::new(Days(std::sync::atomic::AtomicU32::new(30)));
+        let svc = AuthService::with_clock(
+            vec![Backend {
+                authenticator: Arc::new(TwoUsers),
+                totp: totp.clone(),
+            }],
+            AuthConfig {
+                rate: RateLimitConfig {
+                    log_failures: false,
+                    ..Default::default()
+                },
+                failure_floor: Duration::ZERO,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .with_trust_policy(days.clone());
+        Bench { svc, totp, clock, days, secret }
+    }
+
+    impl Bench {
+        /// bob's code now (the clock moves a step first: a code is accepted once).
+        fn code(&self) -> String {
+            self.clock.advance_ms(30_000);
+            crate::totp::code_at(&self.secret, self.clock.now_ms() / 1000).unwrap()
+        }
+
+        async fn login(&self, user: &str, pw: &str, code: Option<String>, remember: bool, cookie: Option<&str>) -> Result<LoginOk, LoginError> {
+            let req = LoginRequest {
+                username: user.into(),
+                password: pw.into(),
+                totp: code,
+                remember,
+            };
+            let b = BrowserTrust {
+                token: cookie.map(str::to_string),
+                user_agent: "Firefox/146.0".into(),
+            };
+            self.svc.login_browser("192.0.2.7".parse().unwrap(), &req, &b).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remembered_browser_skips_only_the_code_of_its_own_user() {
+        let b = bench();
+        assert_eq!(b.login("bob", "pw", None, true, None).await.unwrap_err(), LoginError::TotpRequired);
+        // a code without "remember": nothing remembered
+        let ok = b.login("bob", "pw", Some(b.code()), false, None).await.unwrap();
+        assert!(ok.granted.is_none() && ok.session.totp_enabled);
+        let ok = b.login("bob", "pw", Some(b.code()), true, None).await.unwrap();
+        let g = ok.granted.unwrap();
+        assert_eq!(g.expires_ms, b.clock.now_ms() + 30 * crate::trusted::DAY_MS);
+
+        // the next sign-in from that browser: the password alone
+        let ok = b.login("bob", "pw", None, false, Some(&g.token)).await.unwrap();
+        assert_eq!(ok.trusted.as_deref(), Some(g.id.as_str()));
+        assert!(ok.session.totp_enabled && ok.granted.is_none());
+        // never without the password
+        assert_eq!(b.login("bob", "nope", None, false, Some(&g.token)).await.unwrap_err(), LoginError::InvalidCredentials);
+        // another user of the same browser is asked for their code
+        assert_eq!(b.login("alice", "pw", None, false, Some(&g.token)).await.unwrap_err(), LoginError::TotpRequired);
+        // re-authentication and the restore login always want the code
+        let (_, s) = b.svc.sessions().create(ok.session.user.clone(), true);
+        assert_eq!(b.svc.reauth("192.0.2.7".parse().unwrap(), &s, "pw", None).await, Err(LoginError::TotpRequired));
+
+        let (days, list) = b.svc.trusted_browsers("pam", "bob").await.unwrap();
+        assert_eq!((days, list.len()), (30, 1));
+        assert_eq!(list[0].last_ip, "192.0.2.7");
+    }
+
+    #[tokio::test]
+    async fn the_setting_revocation_and_totp_off_end_a_remembered_browser() {
+        let b = bench();
+        let g = b.login("bob", "pw", Some(b.code()), true, None).await.unwrap().granted.unwrap();
+
+        // turned off: refused, and nothing new is remembered
+        b.days.0.store(0, Ordering::SeqCst);
+        assert_eq!(b.login("bob", "pw", None, false, Some(&g.token)).await.unwrap_err(), LoginError::TotpRequired);
+        assert!(b.login("bob", "pw", Some(b.code()), true, None).await.unwrap().granted.is_none());
+        b.days.0.store(30, Ordering::SeqCst);
+        assert!(b.login("bob", "pw", None, false, Some(&g.token)).await.is_ok());
+
+        // the lifetime counts from the sign-in, use does not extend it
+        b.clock.advance_ms(29 * crate::trusted::DAY_MS);
+        assert!(b.login("bob", "pw", None, false, Some(&g.token)).await.is_ok());
+        b.clock.advance_ms(crate::trusted::DAY_MS);
+        assert_eq!(b.login("bob", "pw", None, false, Some(&g.token)).await.unwrap_err(), LoginError::TotpRequired);
+
+        // revoked one by one, or all at once
+        let g1 = b.login("bob", "pw", Some(b.code()), true, None).await.unwrap().granted.unwrap();
+        let g2 = b.login("bob", "pw", Some(b.code()), true, None).await.unwrap().granted.unwrap();
+        assert_eq!(b.svc.revoke_trusted("pam", "bob", Some(&g1.id)).await.unwrap(), 1);
+        assert_eq!(b.login("bob", "pw", None, false, Some(&g1.token)).await.unwrap_err(), LoginError::TotpRequired);
+        assert!(b.login("bob", "pw", None, false, Some(&g2.token)).await.is_ok());
+        assert_eq!(b.svc.revoke_trusted("pam", "bob", None).await.unwrap(), 1);
+        assert_eq!(b.login("bob", "pw", None, false, Some(&g2.token)).await.unwrap_err(), LoginError::TotpRequired);
+
+        // TOTP turned off and on again: what was remembered before is gone
+        let g3 = b.login("bob", "pw", Some(b.code()), true, None).await.unwrap().granted.unwrap();
+        b.totp.disable_sync("bob", &b.code()).unwrap();
+        assert!(b.totp.trusted().list("bob", 30).unwrap().is_empty());
+        let e = b.totp.enroll_sync("bob", "bob").unwrap();
+        b.clock.advance_ms(30_000);
+        b.totp
+            .confirm_sync("bob", &crate::totp::code_at(&e.secret, b.clock.now_ms() / 1000).unwrap())
+            .unwrap();
+        assert_eq!(b.login("bob", "pw", None, false, Some(&g3.token)).await.unwrap_err(), LoginError::TotpRequired);
+    }
+
+    #[tokio::test]
+    async fn a_locked_account_stays_locked_with_a_remembered_browser() {
+        let b = bench();
+        let g = b.login("bob", "pw", Some(b.code()), true, None).await.unwrap().granted.unwrap();
+        for _ in 0..6 {
+            let _ = b.login("bob", "wrong", None, false, Some(&g.token)).await;
+        }
+        assert!(matches!(
+            b.login("bob", "pw", None, false, Some(&g.token)).await,
+            Err(LoginError::RateLimited(_))
+        ));
     }
 
     #[tokio::test]

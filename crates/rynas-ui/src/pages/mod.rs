@@ -21,6 +21,7 @@ pub mod wake;
 pub mod replication;
 pub mod repositories;
 pub mod security;
+pub mod trusted;
 pub mod services;
 pub mod share_crypt;
 pub mod share_folders;

@@ -2408,6 +2408,33 @@ sec.enable	Configura
 sec.step_scan	Scansiona il codice QR
 sec.step_scan_text	Apri l'app di autenticazione e aggiungi un account scansionando questo codice.
 sec.qr_label	Codice QR con il segreto della verifica in due passaggi
+login.remember.one	Ricorda questo browser per {n} giorno
+login.remember.other	Ricorda questo browser per {n} giorni
+trust.title	Browser attendibili
+trust.text	Un browser in cui all'accesso hai spuntato “Ricorda questo browser” chiede solo la password, non il codice, fino alla sua data o finché non lo revochi. Cambiare la password o disattivare la verifica in due passaggi li dimentica tutti.
+trust.needs_totp	Disponibile quando la verifica in due passaggi è attiva: all'accesso un browser potrà essere ricordato e chiedere solo la password.
+trust.off	Ricordare i browser è disattivato: ogni accesso chiede il codice.
+trust.none	Nessun browser attendibile
+trust.none_text	Spunta “Ricorda questo browser” quando inserisci il codice all'accesso.
+trust.none_user_text	I browser compaiono qui quando questo utente spunta “Ricorda questo browser” all'accesso.
+trust.col.browser	Browser
+trust.col.last	Ultimo uso
+trust.col.created	Ricordato il
+trust.col.until	Fino al
+trust.this_one	questo browser
+trust.unknown	Browser sconosciuto
+trust.revoke_title	Revocare {name}?
+trust.revoke_text	Al prossimo accesso chiederà di nuovo il codice.
+trust.revoke_all	Revoca tutti
+trust.revoke_all_title	Revocare tutti i browser attendibili?
+trust.revoke_all_text	Ogni browser chiederà il codice al prossimo accesso, compreso questo.
+trust.revoke_all_user_text	Ogni browser di questo utente chiederà il codice al prossimo accesso.
+trust.setting_title	Impostazione per tutti gli utenti
+trust.setting	Ricorda i browser per
+trust.setting_help	Per tutti gli utenti, a partire dall'accesso. Disattivato: la casella non compare e i browser ricordati prima chiedono di nuovo il codice.
+trust.days.one	{n} giorno
+trust.days.other	{n} giorni
+trust.saved	Impostazione salvata
 sec.manual	Non riesci a scansionarlo? Inserisci questa chiave:
 sec.copy_secret	Copia chiave
 sec.step_code	Inserisci il codice mostrato dall'app

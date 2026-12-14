@@ -1,5 +1,7 @@
 //! Security: the signed-in account, its session and two-factor authentication (TOTP):
 //! enroll (QR + secret) → confirm with a code → recovery codes shown once; disable with a code.
+//! Then the trusted browsers (remembered at a sign-in with the code) and, for administrators,
+//! how long a browser is remembered.
 
 use leptos::html;
 use leptos::prelude::*;
@@ -11,6 +13,7 @@ use crate::auth::{Phase, auth, countdown, mmss, role_key};
 use crate::form::{form_error, spinner};
 use crate::i18n::{self, t, tf, tr};
 use crate::icons::{self, Icon};
+use crate::pages::trusted::{TrustSettingsForm, TrustedBrowsersList};
 use crate::qr::QrSvg;
 use crate::ui::{self, Field, PageHeader, Status, Tone, WidgetHead, copy_button, kv_row};
 
@@ -36,6 +39,7 @@ pub fn Security() -> impl IntoView {
     let demo = move || a.phase.get() == Phase::Demo;
     let session = a.session;
     let totp_on = move || session.with(|s| s.as_ref().is_some_and(|s| s.totp_enabled));
+    let admin = crate::shell::is_admin;
     let flow = RwSignal::new(Flow::Idle);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -311,7 +315,27 @@ pub fn Security() -> impl IntoView {
                         {form_error(error)}
                     </div>
                 </section>
-                <section class="card widget w-12" style="--i:2">
+                <section class="card widget w-12" style="--i:2" id="trusted">
+                    <WidgetHead icon=icons::MONITOR title="trust.title" />
+                    <div class="sec-body">
+                        {move || if demo() {
+                            view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("sec.demo")}</p> }.into_any()
+                        } else if totp_on() {
+                            view! {
+                                <p class="muted">{tr("trust.text")}</p>
+                                <TrustedBrowsersList base="/api/v1/auth/trusted-browsers".to_string() own=true />
+                            }
+                            .into_any()
+                        } else {
+                            view! { <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("trust.needs_totp")}</p> }.into_any()
+                        }}
+                        {move || (!demo() && admin()).then(|| view! {
+                            <h3 class="form-section">{tr("trust.setting_title")}</h3>
+                            <TrustSettingsForm />
+                        })}
+                    </div>
+                </section>
+                <section class="card widget w-12" style="--i:3">
                     <WidgetHead icon=icons::SMARTPHONE title="nav.devices" />
                     <div class="sec-body">
                         <p class="muted">{tr("dev.sec_text")}</p>

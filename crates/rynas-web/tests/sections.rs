@@ -50,6 +50,7 @@ async fn sections_come_with_the_session() {
             username: "admin".into(),
             password: "admin-pw".into(),
             totp: None,
+            remember: false,
         })
         .await;
     assert_eq!(r.status, StatusCode::OK);

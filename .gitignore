@@ -7,6 +7,9 @@
 /.serena/
 /CLAUDE.md
 /AGENTS.md
+/rust-analyzer.toml
+# research notes that name other products: kept local, never published
+/research-local/
 # build artifacts
 *.deb
 *.wasm

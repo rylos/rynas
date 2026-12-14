@@ -342,6 +342,7 @@ Before adding a text, check the glossary; a new concept gets a row here first.
 | permissions | permissions | permessi (never "autorizzazioni") |
 | encryption at rest (LUKS, encrypted folders) | encrypted / encryption | cifrato / cifratura (crittografia only for SMB and TLS) |
 | web UI session | sign in / sign out | accedi / esci |
+| a browser that skips the TOTP code (never the password) | trusted browser; the box: "Remember this browser for N days"; forget it: revoke | browser attendibile; "Ricorda questo browser per N giorni"; revoca |
 | hardware source (synohwd, a module) | hardware source | sorgente hardware (never "provider") |
 | beeper | beeper | cicalino |
 | a page as an entry of its own in the sidebar | pin / unpin, pinned page | fissa / stacca, pagina fissata |

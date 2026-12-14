@@ -596,6 +596,8 @@ async fn user_password(
                 if r.is_ok() {
                     // paired phones keep access: say so, with their names
                     crate::devices::password_changed(&name);
+                    // remembered browsers do not: the next sign-in asks for the code again
+                    crate::trusted_browsers::password_changed(&name);
                 }
                 r
             })

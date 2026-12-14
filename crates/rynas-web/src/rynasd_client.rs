@@ -25,8 +25,9 @@ use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use rynas_api_types::{ApiError, TotpCode, TotpConfirmed, TotpEnrollment, error_codes};
 use rynas_auth::TotpStatus;
-use rynas_auth::backend::{AuthError, Authenticator, BoxFuture, Identity, TotpBackend, TotpError};
-use rynas_auth::ipc::{AuthenticateRequest, EnrollRequest, USER_HEADER};
+use rynas_auth::backend::{AuthError, Authenticator, BoxFuture, Identity, TotpBackend, TotpError, TrustPolicy};
+use rynas_auth::ipc::{AuthenticateRequest, EnrollRequest, TrustCheck, TrustChecked, TrustRequest, TrustRevoke, USER_HEADER};
+use rynas_auth::trusted::{TrustClient, TrustGranted, TrustedRecord};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
@@ -78,7 +79,7 @@ pub const MAX_ANSWER: usize = 8 << 20;
 /// Deadline of a call to `path` (rynasd's `/v1/...`): until the whole answer for typed calls,
 /// until the response head for pass-through ones (a task log or an SSE stream may last).
 pub fn deadline(path: &str) -> Duration {
-    if path.starts_with("/v1/authenticate") || path.starts_with("/v1/totp/") {
+    if path.starts_with("/v1/authenticate") || path.starts_with("/v1/totp/") || path.starts_with("/v1/auth/") {
         AUTH_DEADLINE
     } else if path == "/v1/ui/sections" {
         SECTIONS_DEADLINE
@@ -646,6 +647,90 @@ impl TotpBackend for RynasdClient {
             )
             .await
             .map_err(totp_err)
+        })
+    }
+
+    fn trust<'a>(
+        &'a self,
+        user: &'a str,
+        client: &'a TrustClient,
+        days: u32,
+        replace: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<TrustGranted>, TotpError>> {
+        Box::pin(async move {
+            let body = TrustRequest {
+                client: client.clone(),
+                days,
+                replace: replace.map(str::to_string),
+            };
+            self.call(Method::POST, &user_path(user, "/trust")?, Some(user), Some(&body))
+                .await
+                .map_err(totp_err)
+        })
+    }
+
+    fn check_trusted<'a>(
+        &'a self,
+        user: &'a str,
+        token: &'a str,
+        client: &'a TrustClient,
+        days: u32,
+    ) -> BoxFuture<'a, Result<Option<String>, TotpError>> {
+        Box::pin(async move {
+            let body = TrustCheck {
+                token: token.into(),
+                client: client.clone(),
+                days,
+            };
+            self.call::<TrustChecked>(Method::POST, &user_path(user, "/trusted/check")?, Some(user), Some(&body))
+                .await
+                .map(|c| c.id)
+                .map_err(totp_err)
+        })
+    }
+
+    fn trusted_browsers<'a>(
+        &'a self,
+        user: &'a str,
+        days: u32,
+    ) -> BoxFuture<'a, Result<Vec<TrustedRecord>, TotpError>> {
+        Box::pin(async move {
+            self.call(Method::GET, &user_path(user, &format!("/trusted?days={days}"))?, Some(user), NONE)
+                .await
+                .map_err(totp_err)
+        })
+    }
+
+    fn revoke_trusted<'a>(
+        &'a self,
+        user: &'a str,
+        id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<usize, TotpError>> {
+        Box::pin(async move {
+            let body = TrustRevoke { id: id.map(str::to_string) };
+            self.call::<rynas_api_types::TrustRevoked>(Method::POST, &user_path(user, "/trusted/revoke")?, Some(user), Some(&body))
+                .await
+                .map(|r| r.revoked as usize)
+                .map_err(totp_err)
+        })
+    }
+}
+
+/// The setting of remembered browsers, read from rynasd at each sign-in that needs it; 0 when
+/// rynasd does not answer (a browser is then not remembered and the code is asked).
+impl TrustPolicy for RynasdClient {
+    fn remember_days(&self) -> BoxFuture<'_, u32> {
+        Box::pin(async move {
+            match self
+                .call::<rynas_api_types::TrustSettings>(Method::GET, "/v1/auth/trust-settings", None, NONE)
+                .await
+            {
+                Ok(s) => s.remember_days.min(rynas_api_types::MAX_REMEMBER_DAYS),
+                Err(e) => {
+                    tracing::warn!("the setting of remembered browsers could not be read: {e:?}: off");
+                    0
+                }
+            }
         })
     }
 }

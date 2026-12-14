@@ -14,6 +14,11 @@
 //! | POST | `/v1/totp/{user}/confirm` | `TotpCode` | `TotpConfirmed` |
 //! | POST | `/v1/totp/{user}/disable` | `TotpCode` | 204 |
 //! | POST | `/v1/totp/{user}/verify` | `TotpCode` | 204 |
+//! | POST | `/v1/totp/{user}/trust` | [`TrustRequest`] | `Option<crate::trusted::TrustGranted>` |
+//! | POST | `/v1/totp/{user}/trusted/check` | [`TrustCheck`] | [`TrustChecked`] |
+//! | GET  | `/v1/totp/{user}/trusted?days=N` | | `Vec<crate::trusted::TrustedRecord>` |
+//! | POST | `/v1/totp/{user}/trusted/revoke` | [`TrustRevoke`] | `rynas_api_types::TrustRevoked` |
+//! | GET  | `/v1/auth/trust-settings` | | `rynas_api_types::TrustSettings` (also public, `PUT` too) |
 //!
 //! Configuration and tasks: the same paths as the public API (`/api/v1/...` becomes
 //! `/v1/...`, see `docs/phase1/plan.md`), proxied by `rynas-web` with the session user in
@@ -82,4 +87,35 @@ pub struct EnrollRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Health {
     pub version: String,
+}
+
+/// Remember a browser of the user (`/v1/totp/{user}/trust`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustRequest {
+    pub client: crate::trusted::TrustClient,
+    pub days: u32,
+    /// The browser's previous token, dropped when it is one of this user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
+}
+
+/// Whether a token is a remembered browser of the user (`/v1/totp/{user}/trusted/check`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustCheck {
+    pub token: String,
+    pub client: crate::trusted::TrustClient,
+    pub days: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustChecked {
+    /// The browser's id when the token is good.
+    pub id: Option<String>,
+}
+
+/// Forget one remembered browser (`Some(id)`) or all (`/v1/totp/{user}/trusted/revoke`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrustRevoke {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
