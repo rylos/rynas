@@ -79,11 +79,11 @@ pub fn docker_seen(present: bool) {
     set(sections::with_docker(&cur, present));
 }
 
-/// The Photos plugin installed or removed from the interface: its page follows at once.
-pub fn photos_seen(present: bool) {
-    let mut v: Vec<String> = known().get_untracked().unwrap_or_default().into_iter().filter(|s| s != sections::PHOTOS).collect();
+/// A plugin installed or removed from the interface: its section (and page) follows at once.
+pub fn plugin_seen(section: &str, present: bool) {
+    let mut v: Vec<String> = known().get_untracked().unwrap_or_default().into_iter().filter(|s| s != section).collect();
     if present {
-        v.push(sections::PHOTOS.to_string());
+        v.push(section.to_string());
     }
     set(v);
 }

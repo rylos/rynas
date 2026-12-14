@@ -4907,6 +4907,15 @@ plg.photos.open	Apri Foto
 plg.photos.remove	Rimuovi
 plg.photos.remove_q	Rimuovere Foto?
 plg.photos.remove_text	La pagina Foto sparisce per tutti. Le foto non vengono toccate; indice e miniature restano per una futura installazione.
+plg.surv.title	Videosorveglianza
+plg.surv.text	Telecamere IP sul NAS: trovale in rete o aggiungile con l'indirizzo, ricevi i loro eventi di movimento e di allarme, controlla che ognuna sia collegata e scegli chi vede quale telecamera. Si apre su /surveillance.
+plg.surv.p1	Scarica il pacchetto Videosorveglianza di questa versione di rynas e lo installa.
+plg.surv.p2	Il suo servizio parte solo quando serve: senza telecamere non occupa memoria.
+plg.surv.p3	Se poi lo rimuovi, telecamere e impostazioni restano.
+plg.surv.open	Apri Videosorveglianza
+plg.surv.remove	Rimuovi
+plg.surv.remove_q	Rimuovere Videosorveglianza?
+plg.surv.remove_text	La pagina Videosorveglianza sparisce per tutti. Telecamere e impostazioni restano per una futura installazione.
 plg.tip.new	Novità
 plg.tip.text	Installa il plugin Foto: ogni familiare avrà la linea del tempo delle sue foto, direttamente sul NAS.
 plg.tip.go	Scopri

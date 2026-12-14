@@ -43,7 +43,10 @@ pub struct Known {
 }
 
 /// rynas's optional plugins.
-pub const KNOWN: &[Known] = &[Known { id: "photos", package: "rynas-photos" }];
+pub const KNOWN: &[Known] = &[
+    Known { id: "photos", package: "rynas-photos" },
+    Known { id: "surveillance", package: "rynas-surveillance" },
+];
 
 /// Debian's name of this machine's architecture, when rynas builds packages for it.
 pub fn deb_arch(rust_arch: &str) -> Option<&'static str> {

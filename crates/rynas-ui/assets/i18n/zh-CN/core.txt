@@ -5622,6 +5622,15 @@ plg.photos.open	打开照片
 plg.photos.remove	移除
 plg.photos.remove_q	移除“照片”？
 plg.photos.remove_text	“照片”页面将对所有人消失。照片本身不受影响；索引和缩略图会保留，供以后重新安装使用。
+plg.surv.title	视频监控
+plg.surv.text	NAS 上的 IP 摄像头：在网络中查找或按地址添加，接收它们的移动和报警事件，检查每台是否已连接，并选择谁能看到哪台摄像头。在 /surveillance 打开。
+plg.surv.p1	下载此 rynas 版本的视频监控软件包并安装。
+plg.surv.p2	其服务只在需要时启动：没有摄像头时不占用内存。
+plg.surv.p3	以后移除它时，摄像头和设置会保留。
+plg.surv.open	打开视频监控
+plg.surv.remove	移除
+plg.surv.remove_q	移除视频监控？
+plg.surv.remove_text	视频监控页面将对所有人消失。摄像头和设置会保留，供以后安装使用。
 plg.tip.new	新功能
 plg.tip.text	安装“照片”插件：每位家庭成员都能直接在 NAS 上按时间线浏览自己的照片。
 plg.tip.go	了解
