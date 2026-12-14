@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rynas_api_types::{
-    Access, CryptState, Permission, PrincipalKind, Share, ShareWarning, ShareWarningArgs, ShareWarningCode,
+    Access, CryptState, Permission, PrincipalKind, RsyncSettings, Share, ShareWarning, ShareWarningArgs, ShareWarningCode,
     SharesConfig, SmbPreset, SmbSettings, StateDrift, StateDriftArgs, StateDriftCode, StateDriftKind,
 };
 use rynas_config::files::HEADER_PREFIX;
@@ -45,7 +45,7 @@ use crate::host::{PathInfo, ShareHost, SubvolumeCreator};
 use crate::perm::{AclPlan, acl_plan};
 use crate::removed::RemovedShares;
 use crate::validate::{self, account_name, one_line, share_name, share_path};
-use crate::{folders, nfs, smb, snapview};
+use crate::{folders, nfs, rsync, smb, snapview};
 
 pub const SHARES_KEY: &str = "shares";
 
@@ -53,6 +53,7 @@ pub const SMBD: &str = "smbd.service";
 pub const NMBD: &str = "nmbd.service";
 pub const WSDD2: &str = "wsdd2.service";
 pub const NFS_SERVER: &str = "nfs-server.service";
+const SSHD: &str = crate::ssh::SERVICE;
 
 pub fn parse(v: Option<&Value>) -> Result<SharesConfig, String> {
     match v {
@@ -76,6 +77,9 @@ pub struct SharesDomain {
     share_sizes: Arc<crate::folders::ShareSizeMeter>,
     /// Encrypted folders (D-CRYPT E1); in memory and empty unless set.
     crypt: Arc<dyn CryptHost>,
+    /// The firewall (read only): its local networks are the rsync daemon's `hosts allow`
+    /// when the settings list none; the private ranges without it.
+    firewall: Option<Arc<crate::firewall::Firewall>>,
 }
 
 /// Snapshot folders of a document: mount unit → (share, share path, snapshot directory).
@@ -206,6 +210,7 @@ pub fn warning_text(w: &ShareWarning) -> String {
         ShareWarningCode::CryptLocked => format!(
             "{path} is encrypted and locked: SMB and NFS clients cannot connect; apps and containers started while it is locked see an empty folder and must be restarted after it is unlocked"
         ),
+        ShareWarningCode::RsyncServiceOff => "rsync is disabled in the rsync service settings".into(),
         ShareWarningCode::Other => String::new(),
     }
 }
@@ -283,6 +288,139 @@ impl SharesDomain {
             sizes: Arc::default(),
             share_sizes: Arc::default(),
             crypt: Arc::new(crate::crypt::MemoryCrypt::default()),
+            firewall: None,
+        }
+    }
+
+    /// The firewall whose local networks the rsync daemon allows by default.
+    pub fn with_firewall(mut self, f: Arc<crate::firewall::Firewall>) -> Self {
+        self.firewall = Some(f);
+        self
+    }
+
+    /// The rsync daemon's allowed networks when the settings list none: the firewall's local
+    /// networks (the private ranges without a firewall).
+    pub fn local_networks(&self) -> Vec<String> {
+        self.firewall.as_ref().map_or_else(crate::firewall::private_networks, |f| f.local_networks())
+    }
+
+    /// Whether the internet may reach the rsync daemon through the firewall (no firewall:
+    /// unknown, `false`).
+    pub fn rsync_open_to_internet(&self) -> bool {
+        self.firewall.as_ref().is_some_and(|f| f.open_to_internet("rsync"))
+    }
+
+    /// The shares with rsync on that the rsync service may serve now: the folder is there,
+    /// not reached through a link, not a locked encrypted folder. `skip` hears the others.
+    pub fn rsync_modules<'a>(&self, c: &'a SharesConfig, skip: &dyn Fn(&Share, &str)) -> Vec<&'a Share> {
+        c.shares
+            .iter()
+            .filter(|s| s.rsync.enabled)
+            .filter(|s| {
+                // rsync reads `%VAR%` in a module's path
+                let why = if s.path.contains('%') {
+                    Some("the folder's path has a '%'")
+                } else if self.crypt_closed(s) {
+                    Some("the encrypted folder is locked")
+                } else if !self.host.probe(&s.path).exists {
+                    Some("the folder is missing")
+                } else if self.host.through_link(&s.path) {
+                    Some("the folder is reached through a symbolic link")
+                } else {
+                    None
+                };
+                if let Some(w) = why {
+                    skip(s, w);
+                }
+                why.is_none()
+            })
+            .collect()
+    }
+
+    /// The rsync files of `c` (see [`crate::rsync`]).
+    fn rsync_files(&self, c: &SharesConfig, ctx: &ApplyCtx) -> Vec<ManagedFile> {
+        let log = |s: &Share, why: &str| (ctx.log)(&format!("share {}: {why}: not an rsync module", s.name));
+        let modules = self.rsync_modules(c, &log);
+        let hosts = rsync::hosts_allow(&c.rsync, &self.local_networks());
+        let mut files = vec![
+            ManagedFile::whole(rsync::CONF, rsync::render_conf(&c.rsync, &modules, &hosts), true),
+            ManagedFile::whole(rsync::SOCKET_DROPIN, rsync::socket_dropin(&c.rsync), true),
+        ];
+        // the gate serves the modules over SSH only while this file is there
+        files.push(if c.rsync.ssh {
+            ManagedFile::whole(rsync::SSH_CONF, rsync::render_ssh_conf(&c.rsync, &modules), true)
+        } else {
+            ManagedFile::absent(rsync::SSH_CONF)
+        });
+        files.push(match rsync::service_dropin(&c.rsync) {
+            Some(t) => ManagedFile::whole(rsync::SERVICE_DROPIN, t, true),
+            None => ManagedFile::absent(rsync::SERVICE_DROPIN),
+        });
+        // only where sshd is installed (its drop-in folder exists); on or off, so a member of
+        // rynas-rsync without a shell never gets more than the gate over SSH
+        let sshd_dir = Path::new(rsync::SSHD_DROPIN).parent().unwrap_or(Path::new("/"));
+        if ctx.path(sshd_dir).is_dir() {
+            files.push(ManagedFile::whole(rsync::SSHD_DROPIN, rsync::sshd_dropin(c.rsync.ssh), false));
+        } else {
+            files.push(ManagedFile::absent(rsync::SSHD_DROPIN));
+        }
+        files
+    }
+
+    /// The rsync daemon's socket and the SSH service after the rsync files changed.
+    fn reconcile_rsync(&self, from: &SharesConfig, to: &SharesConfig, ctx: &ApplyCtx) -> Result<(), String> {
+        let units_changed = ctx.replaced(Path::new(rsync::SOCKET_DROPIN)) || ctx.replaced(Path::new(rsync::SERVICE_DROPIN));
+        if units_changed {
+            ctx.system.daemon_reload()?;
+        }
+        if to.rsync.enabled {
+            if !self.host.unit_installed(rsync::SOCKET) {
+                (ctx.log)(&format!("{} is not installed: skipped", rsync::SOCKET));
+            } else {
+                let was_on = from.rsync.enabled && ctx.system.unit_active(rsync::SOCKET).unwrap_or(false);
+                // Debian's own daemon on the same port makes the socket fail: say so
+                self.manage_unit(ctx, rsync::SOCKET, true).map_err(|e| {
+                    if ctx.system.unit_active(rsync::DEBIAN_UNIT).unwrap_or(false) {
+                        format!(
+                            "{e}: {} (Debian's rsync daemon) is running and may hold the port: stop and disable it (systemctl disable --now {})",
+                            rsync::DEBIAN_UNIT,
+                            rsync::DEBIAN_UNIT
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+                if was_on && ctx.replaced(Path::new(rsync::SOCKET_DROPIN)) {
+                    // open transfers keep running in their own instances
+                    (ctx.log)(&format!("restarting {} (port or limits changed)", rsync::SOCKET));
+                    ctx.system.restart_unit(rsync::SOCKET)?;
+                }
+                if !ctx.rolling_back() {
+                    self.rsync_self_test(&to.rsync, ctx)?;
+                }
+            }
+        } else if from.rsync.enabled {
+            self.manage_unit(ctx, rsync::SOCKET, false)?;
+        }
+        if ctx.replaced(Path::new(rsync::SSHD_DROPIN)) && ctx.system.unit_active(SSHD).unwrap_or(false) {
+            (ctx.log)("reloading sshd (rsync over SSH changed)");
+            ctx.system.reload_or_restart_unit(SSHD)?;
+        }
+        Ok(())
+    }
+
+    /// The daemon answers on the NAS itself: `rsync rsync://127.0.0.1:<port>/` (lists the
+    /// modules, or nothing when they are not listed). Skipped when rsync is not installed.
+    fn rsync_self_test(&self, s: &RsyncSettings, ctx: &ApplyCtx) -> Result<(), String> {
+        let url = format!("rsync://127.0.0.1:{}/", s.port);
+        (ctx.log)(&format!("rsync {url}"));
+        match ctx.system.run(&Cmd::new(rsync::RSYNC_BIN).args(["--contimeout=10", "--timeout=20", &url]).timeout(std::time::Duration::from_secs(30))) {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("cannot start") => {
+                (ctx.log)("rsync is not installed: check skipped");
+                Ok(())
+            }
+            Err(e) => Err(format!("the rsync daemon does not answer on port {}: {e}", s.port)),
         }
     }
 
@@ -779,6 +917,15 @@ impl SharesDomain {
                 ));
             }
         }
+        // rsync: the global settings, module limits
+        rsync::validate_settings(&mut c.rsync, &crate::firewall::normal_net)
+            .map_err(|(f, m)| Invalid::at(format!("rsync.{f}"), m))?;
+        if let Some(s) = c.shares.iter().find(|s| s.rsync.max_connections > rsync::MAX_CONNECTIONS) {
+            return Err(Invalid::at(
+                "rsync.max_connections",
+                format!("share {}: connections at once must be 0-{}", s.name, rsync::MAX_CONNECTIONS),
+            ));
+        }
         Ok(c)
     }
 
@@ -855,6 +1002,9 @@ impl SharesDomain {
         }
         if s.smb.enabled && !c.smb.enabled {
             w.push(warn(ShareWarningCode::SmbServiceOff));
+        }
+        if s.rsync.enabled && !c.rsync.enabled && !c.rsync.ssh {
+            w.push(warn(ShareWarningCode::RsyncServiceOff));
         }
         if s.smb.preset == SmbPreset::Timemachine && s.smb.timemachine_max_size.is_empty() {
             w.push(warn(ShareWarningCode::TimemachineNoLimit));
@@ -1077,6 +1227,20 @@ impl Applier for SharesDomain {
         Ok(())
     }
 
+    /// The rsync daemon's port is set here: once the change is committed (a rolled back one
+    /// keeps the old port, and so does the firewall), the firewall's rsync row follows it.
+    fn committed(&self, _old: Option<&Value>, new: Option<&Value>) {
+        let (Some(fw), Some(c)) = (&self.firewall, new.and_then(|v| parse(Some(v)).ok())) else {
+            return;
+        };
+        let port = rynas_api_types::firewall::FwPorts::one(rynas_api_types::firewall::FwProto::Tcp, c.rsync.port);
+        match fw.follow_service_ports("rsync", &[port]) {
+            Ok(true) => tracing::info!("firewall: the rsync row follows port {}", c.rsync.port),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("firewall: the rsync row cannot follow port {}: {e}", c.rsync.port),
+        }
+    }
+
     fn templates(&self) -> Vec<(String, String)> {
         vec![
             (smb::TEMPLATE_SMB.into(), smb::SMB_CONF_TEMPLATE.into()),
@@ -1194,6 +1358,7 @@ impl Applier for SharesDomain {
             ctx.render(nfs::TEMPLATE_NFS_CONF, &to_value(&nfs::conf_ctx(&c.nfs)))?,
             true,
         ));
+        files.extend(self.rsync_files(&c, ctx));
         // snapshot folders: one mount unit each, the target, and our units that went away
         let wanted = views(&c);
         for (unit, (name, path, dir)) in &wanted {
@@ -1411,7 +1576,10 @@ impl Applier for SharesDomain {
             (ctx.log)(&format!("{NFS_SERVER} is not installed: skipped"));
         }
 
-        // 4. shares that went away, once no service uses their folder any more
+        // 4. rsync (the daemon reads its files at every connection: nothing to reload)
+        self.reconcile_rsync(&from, &to, ctx)?;
+
+        // 5. shares that went away, once no service uses their folder any more
         self.reconcile_removed(&from, &to, ctx)
     }
 
@@ -1427,6 +1595,9 @@ impl Applier for SharesDomain {
         {
             // the kernel server may be unavailable (containers): not a reason to roll back SMB
             (ctx.log)(&format!("warning: {NFS_SERVER} is not active"));
+        }
+        if c.rsync.enabled && self.host.unit_installed(rsync::SOCKET) && !ctx.system.unit_active(rsync::SOCKET)? {
+            return Err(format!("{} is not listening after the apply", rsync::SOCKET));
         }
         Ok(())
     }

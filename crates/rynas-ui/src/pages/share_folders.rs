@@ -39,6 +39,7 @@ fn warning_text(w: &ShareWarning, english: Option<&String>) -> String {
         ShareWarningCode::SnapshotFolderNfs => "shares.w.snapfolder_nfs",
         ShareWarningCode::CryptLocked => "shares.w.crypt_locked",
         ShareWarningCode::PcBackupFolder => "shares.w.pc_backup_folder",
+        ShareWarningCode::RsyncServiceOff => "shares.w.rsync_off",
         ShareWarningCode::Other => return english.cloned().unwrap_or_default(),
     };
     tf(

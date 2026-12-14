@@ -7,7 +7,8 @@
 //!   Samba accounts, reconciled with `useradd`/`usermod`/`gpasswd`/`pdbedit`...;
 //!   passwords through [`users::set_password`] only (never stored);
 //! - [`shares::SharesDomain`] (`shares`, order 20): `smb.conf` (validated by `testparm`),
-//!   Avahi service file, exports and `nfs.conf`, ACLs on the share roots, services.
+//!   Avahi service file, exports and `nfs.conf`, ACLs on the share roots, services, and
+//!   the rsync service's daemon configuration, socket and SSH gate ([`rsync`]).
 //!
 //! System access goes through [`accounts::Accounts`] and [`host::ShareHost`], with
 //! in-memory implementations for tests and `rynasd --dry-system`.
@@ -23,6 +24,7 @@ pub mod nocow;
 pub mod perm;
 pub mod recycle;
 pub mod removed;
+pub mod rsync;
 pub mod shares;
 pub mod smb;
 pub mod snapview;

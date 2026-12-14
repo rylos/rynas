@@ -1235,6 +1235,9 @@ fn with_folder<'a>(d: &'a Dev, folder: Option<&crate::pc_backup::AgentFolder>) -
         weekly: f.retention.weekly,
         monthly: f.retention.monthly,
         yearly: f.retention.yearly,
+        mode: Default::default(),
+        max_versions: 0,
+        min_versions: 0,
     };
     x.settings.min_age_days = f.min_age_days;
     std::borrow::Cow::Owned(x)

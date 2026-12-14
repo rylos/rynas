@@ -131,6 +131,10 @@ pub fn routes() -> Router<AppState> {
         .route("/services/smb", get(forward).put(forward))
         .route("/services/smb/recycle-cleanup", post(forward))
         .route("/services/nfs", get(forward).put(forward))
+        // rsync service: settings, modules, accounts; rsync passwords (immediate, audited)
+        .route("/services/rsync", get(forward).put(forward))
+        .route("/services/rsync/password/{user}", post(forward))
+        .route("/services/rsync/password/{user}/remove", post(forward))
         // SSH service: settings with a confirmed trial, keys, logins of the last day
         .route("/services/ssh", get(forward).put(forward))
         .route("/services/ssh/confirm", post(forward))
@@ -471,7 +475,14 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/jobs/{name}/browse", get(forward))
         .route("/backup/restic/jobs/{name}/restore", post(forward))
         .route("/backup/restic/jobs/{name}/download", get(forward))
-        .route("/backup/restic/jobs/{name}/preview-retention", get(forward))
+        // B1: retention plan, protected / labelled versions, restore-only, runs, change
+        // lists, global defaults
+        .route("/backup/restic/plan/retention", post(forward))
+        .route("/backup/restic/jobs/{name}/snapshots/{id}/tags", post(forward))
+        .route("/backup/restic/jobs/{name}/acknowledge", post(forward))
+        .route("/backup/restic/jobs/{name}/runs", get(forward))
+        .route("/backup/restic/jobs/{name}/diff", get(forward))
+        .route("/backup/restic/defaults", get(forward).put(forward))
         // PC backup, file method (D-PCBACKUP): groups, PCs, pairing codes, versions,
         // browse, streamed downloads and zips, recovery kits, restore codes; the agents'
         // own routes are in crate::pc_agent

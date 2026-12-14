@@ -1,0 +1,27 @@
+# One rsync daemon connection of rynas-rsyncd.socket: rsync in inetd mode reads
+# /etc/rynas/rsyncd.conf at every connection, so a module or password change needs no reload.
+# The transfer runs as the authenticated user (uid = %RSYNC_USER_NAME%), in a chroot.
+[Unit]
+Description=rynas rsync daemon connection
+Documentation=https://github.com/rylos/rynas/blob/main/docs/phase2/rsync.md
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=-/usr/bin/rsync --daemon --config=/etc/rynas/rsyncd.conf
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+ProtectSystem=full
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_DAC_READ_SEARCH
+RuntimeDirectory=rynas-rsyncd
+RuntimeDirectoryPreserve=yes
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

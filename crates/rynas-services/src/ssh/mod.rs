@@ -240,7 +240,8 @@ fn valid_group(g: &str) -> bool {
 
 fn shell_level(a: &Account) -> SshLevel {
     let s = a.shell.rsplit('/').next().unwrap_or("");
-    if s.is_empty() || s == "nologin" || s == "false" {
+    // the rsync gate is no shell: it runs rsync and SFTP only
+    if s.is_empty() || s == "nologin" || s == "false" || a.shell == crate::rsync::HELPER {
         // ForceCommand internal-sftp needs no shell
         if a.groups.iter().any(|g| g == SSH_SFTP_GROUP) { SshLevel::Sftp } else { SshLevel::None }
     } else if a.groups.iter().any(|g| g == SSH_SFTP_GROUP) {

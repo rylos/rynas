@@ -36,6 +36,32 @@ fn what_listens_is_grouped_by_service() {
 }
 
 #[test]
+fn a_socket_held_by_systemd_on_the_rsync_port_is_rsync() {
+    let ss = "tcp   LISTEN 0      4096         0.0.0.0:873        0.0.0.0:*    users:((\"systemd\",pid=1,fd=60))\n\
+              tcp   LISTEN 0      4096            [::]:8873          [::]:*    users:((\"systemd\",pid=1,fd=61))\n";
+    let s = inventory(ss, (32768, 60999), &NFS_PORTS);
+    assert_eq!(ids(&s), ["proc:systemd", "rsync"]);
+    assert_eq!(s[1].ports, [FwPorts::one(FwProto::Tcp, 873)]);
+    // on a port of its own: that port is rsync's, 873 then is someone else's socket
+    let s = inventory_with(ss, (32768, 60999), &NFS_PORTS, 8873);
+    assert_eq!(ids(&s), ["proc:systemd", "rsync"]);
+    assert_eq!(s[1].ports, [FwPorts::one(FwProto::Tcp, 8873)]);
+    // the rsync program itself (Debian's daemon) stays rsync on the default port
+    let s = inventory("tcp LISTEN 0 5 0.0.0.0:873 0.0.0.0:* users:((\"rsync\",pid=9,fd=4))\n", (32768, 60999), &NFS_PORTS);
+    assert_eq!(s[0].ports, [FwPorts::one(FwProto::Tcp, 873)]);
+}
+
+#[test]
+fn rsync_port_from_the_socket_dropin() {
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(rsync_port(d.path()), 873);
+    let p = d.path().join(crate::rsync::SOCKET_DROPIN.trim_start_matches('/'));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, crate::rsync::socket_dropin(&rynas_api_types::RsyncSettings { port: 8873, ..Default::default() })).unwrap();
+    assert_eq!(rsync_port(d.path()), 8873);
+}
+
+#[test]
 fn a_card_without_cable_is_not_connected() {
     let c = cards(super::fake::IP, &[]);
     let up = |n: &str| c.iter().find(|x| x.name == n).unwrap().up;
@@ -261,6 +287,44 @@ fn rows_notice_new_ports() {
     let mut services = inventory(SS, (32768, 60999), &NFS_PORTS);
     services.iter_mut().find(|x| x.id == "ssh").unwrap().ports = vec![FwPorts::one(FwProto::Tcp, 2222)];
     assert_eq!(ports_changed(&s, &services, &[]), ["svc:ssh"]);
+}
+
+#[test]
+fn the_rsync_row_follows_the_daemons_port() {
+    let (_d, run, fw) = engine();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.rules.insert(0, FwRule {
+        id: "svc:rsync".into(),
+        kind: FwRuleKind::Service,
+        label: String::new(),
+        ports: vec![FwPorts::one(FwProto::Tcp, 873)],
+        allow: FwAllow { zones: vec![FwZone::Lan], addresses: vec![] },
+    });
+    s.enabled = true;
+    let t = fw.apply(s, None, "marco", None).unwrap().unwrap();
+    fw.confirm(&t.token).unwrap();
+    assert!(run.loaded().unwrap().contains("tcp dport { 873 }"));
+    let new = [FwPorts::one(FwProto::Tcp, 8873)];
+    assert!(fw.follow_service_ports("rsync", &new).unwrap());
+    let row = |s: &FwSettings| s.rules.iter().find(|r| r.id == "svc:rsync").unwrap().ports.clone();
+    assert_eq!(row(&fw.saved().unwrap()), new);
+    // the loaded table and the boot rules let in the new port, not the old one
+    let loaded = run.loaded().unwrap();
+    assert!(loaded.contains("tcp dport { 8873 }") && !loaded.contains("tcp dport { 873 }"), "{loaded}");
+    assert!(std::fs::read_to_string(fw.boot_rules()).unwrap().contains("tcp dport { 8873 }"));
+    // nothing more to do, nor for a service without a row
+    assert!(!fw.follow_service_ports("rsync", &new).unwrap());
+    assert!(!fw.follow_service_ports("nosuch", &new).unwrap());
+    // a change under test follows on both sides
+    let mut s = fw.saved().unwrap();
+    s.rules.retain(|r| r.id != "svc:ssh");
+    fw.apply(s, None, "marco", None).unwrap().unwrap();
+    let back = [FwPorts::one(FwProto::Tcp, 9873)];
+    assert!(fw.follow_service_ports("rsync", &back).unwrap());
+    let t = fw.read_trial().unwrap();
+    assert_eq!(row(&t.settings), back);
+    assert_eq!(row(t.previous.as_ref().unwrap()), back);
+    assert!(run.loaded().unwrap().contains("tcp dport { 9873 }"));
 }
 
 #[test]

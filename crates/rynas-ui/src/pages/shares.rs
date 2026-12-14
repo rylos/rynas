@@ -243,7 +243,7 @@ pub fn Shares() -> impl IntoView {
     let asked = StoredValue::new(false);
     Effect::new(move || {
         let Some(name) = query.with(|q| q.get("edit")) else { return };
-        let tab = query.with(|q| q.get("tab")).and_then(|t| t.parse::<usize>().ok()).filter(|t| *t <= 3).unwrap_or(0);
+        let tab = query.with(|q| q.get("tab")).and_then(|t| t.parse::<usize>().ok()).filter(|t| *t <= 4).unwrap_or(0);
         let found = shares.data.with(|d| d.iter().flatten().find(|v| v.share.name == name).cloned());
         if let Some(v) = found
             && !asked.get_value()
@@ -399,8 +399,9 @@ fn share_row(v: ShareView, size: Option<ShareSize>, size_failed: Option<String>,
             <div class="chips">
                 {s.smb.enabled.then(|| view! { <span class="chip accent">"SMB"</span> })}
                 {s.nfs.enabled.then(|| view! { <span class="chip accent">"NFS"</span> })}
+                {s.rsync.enabled.then(|| view! { <span class="chip accent">"rsync"</span> })}
                 {(s.smb.enabled && s.smb.preset == SmbPreset::Timemachine).then(|| view! { <span class="chip">"Time Machine"</span> })}
-                {(!s.smb.enabled && !s.nfs.enabled).then(|| view! { <span class="muted small">{tr("shares.no_protocol")}</span> })}
+                {(!s.smb.enabled && !s.nfs.enabled && !s.rsync.enabled).then(|| view! { <span class="muted small">{tr("shares.no_protocol")}</span> })}
             </div>
         }
         .into_any()),
@@ -543,6 +544,8 @@ fn share_editor(e: ShareEdit, users: Remote<Vec<UserView>>, groups: Remote<Vec<G
                 Some(0)
             } else if s.nfs.enabled && s.nfs.rules.iter().any(|r| !valid_client(&r.client)) {
                 Some(2)
+            } else if s.rsync.max_connections > 1000 {
+                Some(4)
             } else {
                 None
             }
@@ -649,7 +652,7 @@ fn share_editor(e: ShareEdit, users: Remote<Vec<UserView>>, groups: Remote<Vec<G
     let saved_perms = saved.as_ref().map(|s| s.permissions.clone());
     let share_name = saved.as_ref().map(|s| s.name.clone());
     let body = view! {
-        {tabs("sh", &["shares.tab_general", "shares.tab_smb", "shares.tab_nfs", "shares.permissions"], tab, "shares.editor")}
+        {tabs("sh", &["shares.tab_general", "shares.tab_smb", "shares.tab_nfs", "shares.permissions", "shares.tab_rsync"], tab, "shares.editor")}
         <form class="form tab-panels" on:submit=move |ev| { ev.prevent_default(); save.run(()); }>
             <div role="tabpanel" id="sh-p0" aria-labelledby="sh-t0" class="form" hidden=move || tab.get() != 0>{general}</div>
             <div role="tabpanel" id="sh-p1" aria-labelledby="sh-t1" class="form" hidden=move || tab.get() != 1>{smb_fields(d)}</div>
@@ -662,6 +665,7 @@ fn share_editor(e: ShareEdit, users: Remote<Vec<UserView>>, groups: Remote<Vec<G
                 </div>
                 {effective_view(d, share_name, saved_perms, users, groups)}
             </div>
+            <div role="tabpanel" id="sh-p4" aria-labelledby="sh-t4" class="form" hidden=move || tab.get() != 4>{rsync_fields(d)}</div>
             <button type="submit" hidden=true></button>
         </form>
     }
@@ -934,6 +938,31 @@ fn nfs_fields(d: RwSignal<Share>, show: RwSignal<bool>) -> AnyView {
             </fieldset>
             {move || (!fsid().is_empty()).then(|| view! { <p class="field-help">"fsid: "<span class="mono">{fsid()}</span></p> })}
         </div>
+    }
+    .into_any()
+}
+
+/// The share as a module of the rsync service: who may use it comes from the permissions.
+fn rsync_fields(d: RwSignal<Share>) -> AnyView {
+    let (enabled, set_enabled) = lens_bool(d, |s| s.rsync.enabled, |s, v| s.rsync.enabled = v);
+    let (ro, set_ro) = lens_bool(d, |s| s.rsync.read_only, |s, v| s.rsync.read_only = v);
+    let (owners, set_owners) = lens_bool(d, |s| s.rsync.keep_owners, |s, v| s.rsync.keep_owners = v);
+    let (del, set_del) = lens_bool(d, |s| s.rsync.allow_delete, |s, v| s.rsync.allow_delete = v);
+    let (maxc, set_maxc) = lens(d, |s| s.rsync.max_connections.to_string(), |s, v| s.rsync.max_connections = v.trim().parse().unwrap_or(0));
+    let maxc_err = Signal::derive(move || d.with(|s| s.rsync.max_connections > 1000).then(|| t("v.rsync_connections").to_string()));
+    let module = move || d.with(|s| if s.name.is_empty() { "<share>".to_string() } else { s.name.clone() });
+    view! {
+        {switch("shares.rsync_on", Some("shares.rsync_on_help"), enabled, set_enabled)}
+        <div class="form" hidden=move || !enabled.get()>
+            {switch("shares.rsync_ro", Some("shares.rsync_ro_help"), ro, set_ro)}
+            {switch("shares.rsync_owners", Some("shares.rsync_owners_help"), owners, set_owners)}
+            {switch("shares.rsync_delete", Some("shares.rsync_delete_help"), del, set_del)}
+            {text_field("rsync.max_connections", maxc, set_maxc, maxc_err, In { kind: "number", maxlength: 4, help: Some("shares.rsync_max_help"), ..In::default() })}
+            <p class="field-help">{tr("shares.rsync_module")}" "<span class="mono">{module}</span></p>
+        </div>
+        <p class="field-help">
+            {tr("shares.rsync_service_help")}" "<a class="link-strong" href="/services">{tr("svc.title")}</a>
+        </p>
     }
     .into_any()
 }

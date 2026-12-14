@@ -91,7 +91,7 @@ scheduler and notifications, behind a PAM login with optional TOTP. It is made o
 processes: rynasd, a small root daemon reachable only over a Unix socket, and \
 rynas-web, the unprivileged web server and API, on HTTPS port 8443 with a certificate \
 from its own local CA (and plain HTTP on 8080, redirected to HTTPS)."""
-changelog = "../../packaging/deb/changelog"
+changelog = "../../target/deb-stage/changelog"
 maintainer-scripts = "../../packaging/deb/maintainer-scripts"
 assets = [
     ["target/release/rynasd", "usr/libexec/rynas/", "755"],
@@ -100,6 +100,11 @@ assets = [
     ["target/release/rynas-btrbk-filter", "usr/libexec/rynas/", "755"],
     ["target/release/rynas-files-worker", "usr/libexec/rynas/", "755"],
     ["target/release/rynas-backup-worker", "usr/libexec/rynas/", "755"],
+    # the rsync service (File services > rsync): the rsync-only SSH gate and the per-connection
+    # daemon units, enabled by rynasd only when the rsync daemon is turned on
+    ["target/release/rynas-rsync-helper", "usr/libexec/rynas/", "755"],
+    ["../../packaging/systemd/rynas-rsyncd.socket", "usr/lib/systemd/system/", "644"],
+    ["../../packaging/systemd/rynas-rsyncd@.service", "usr/lib/systemd/system/", "644"],
     ["../../target/deb-stage/ui/**/*", "usr/share/rynas/ui/", "644"],
     # the curated app catalogue (D-APPCAT; a separate rynas-apps-catalog package later)
     ["../../apps/**/*", "usr/share/rynas/apps/", "644"],

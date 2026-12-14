@@ -10,10 +10,15 @@ use serde::{Deserialize, Serialize};
 
 /// Groups always allowed when only listed accounts may log in: the two SSH levels of the
 /// user page and the system accounts of rynas features that receive over SSH (PC backup,
-/// the certificate drop folder).
+/// the certificate drop folder). Not the users with rsync access ([`SSH_RSYNC_GROUP`]): the
+/// rsync service's sshd drop-in allows them, inside their own `Match`, only while rsync over
+/// SSH is on.
 pub const SSH_BASE_GROUPS: [&str; 4] = ["rynas-ssh", "rynas-sftp", "rynas-pcbackup", "rynas-cert-drop"];
 /// Members get SFTP only (sshd `ForceCommand internal-sftp`, no forwarding, no terminal).
 pub const SSH_SFTP_GROUP: &str = "rynas-sftp";
+/// Users with rsync access (`LocalUser::rsync`): over SSH they get only rsync (and SFTP when
+/// they are in [`SSH_SFTP_GROUP`] too) through rynas's rsync gate.
+pub const SSH_RSYNC_GROUP: &str = "rynas-rsync";
 
 /// Confirmation window of a trial, in seconds.
 pub const SSH_TIMEOUT_DEFAULT_S: u32 = 120;

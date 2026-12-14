@@ -184,6 +184,17 @@ nev.backup.job_ok.title	Job di backup {name} riuscito
 nev.backup.job_ok.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
 nev.backup.job_finished.title	Job di backup {name} completato
 nev.backup.job_finished.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
+nev.backup.growth.title	Il job di backup {name} ha aggiunto {added}
+nev.backup.growth.body	L'esecuzione ha aggiunto {added} al repository, più della soglia di avviso di {threshold}.
+nev.backup.file_changes.title	Job di backup {name}: molti file modificati
+nev.backup.file_changes.body	File aggiunti, modificati o rimossi: {changes}, su {previous} nella versione precedente (l'avviso scatta oltre il {pct}%).
+nev.backup.change_spike.title	Job di backup {name}: molte più modifiche del solito
+nev.backup.change_spike.body	L'esecuzione ha aggiunto {added}; di solito aggiunge circa {usual} e l'avviso scatta oltre {threshold}. Così tante modifiche insieme possono indicare file cifrati da un ransomware o un disco sbagliato montato al posto di un'origine: controlla l'elenco delle modifiche della versione più recente prima che le versioni più vecchie vengano rimosse.
+nev.backup.change_spike.body_2	File aggiunti, modificati o rimossi: {changes}; di solito circa {usual_files} e l'avviso scatta oltre {threshold_files}. Così tante modifiche insieme possono indicare file cifrati da un ransomware o un disco sbagliato montato al posto di un'origine: controlla l'elenco delle modifiche della versione più recente prima che le versioni più vecchie vengano rimosse.
+nev.backup.restore_only.title	Il job di backup {name} può solo ripristinare
+nev.backup.restore_only.body	La {cause} ha trovato errori nel repository: nessun backup viene eseguito finché un amministratore non li conferma in Backup. Ripristino e navigazione funzionano ancora.
+nev.backup.restore_only.cause.check	verifica del repository
+nev.backup.restore_only.cause.verify	verifica dei dati
 nev.sched.task_failed.title	Attività {name} non riuscita
 nev.sched.task_failed.body	Esito: {result}. L'output è nella cronologia dell'attività.
 nev.sched.task_ok.title	Attività {name} riuscita
@@ -1738,6 +1749,7 @@ err.snapshot_share_missing	Cartella condivisa non trovata. Scegli un'altra carte
 err.snapshot_directory_invalid	Inserisci un percorso assoluto valido per la cartella degli snapshot.
 err.snapshot_source_invalid	Inserisci un percorso assoluto valido per il sottovolume di origine.
 err.plugin_not_installed	Questo plugin non è installato sul NAS.
+err.backup_restore_only	L'ultimo controllo di questo backup ha trovato errori: finché non li confermi sono possibili solo i ripristini.
 err.photos_choices_damaged	Il file con gli utenti scelti per le foto di questa app è danneggiato. Le loro cartelle restano montate come sono. Rimuovi il file sul NAS (indicato sotto), poi scegli di nuovo gli utenti.
 pca.description_example	Portatile dell'ufficio
 err.generic	Qualcosa è andato storto. Riprova.
@@ -3567,6 +3579,11 @@ bk.v.name	Dai un nome al job: lettere minuscole, cifre e -.
 bk.v.folder	Le altre cartelle devono essere percorsi assoluti.
 bk.v.sources	Scegli almeno una cosa da salvare.
 bk.v.retention	Conserva almeno un tipo di versione.
+bk.vf.traffic	Dati riletti dalla destinazione: circa {check} per verifica, {month} al mese.
+bk.vf.traffic_most	Dati riletti dalla destinazione: al massimo {check} per verifica, {month} al mese (il limite di tempo la ferma prima).
+bk.vf.traffic_label	Dati riletti
+bk.v.window_check	Una finestra di verifica richiede verifiche pianificate: imposta ogni quanto gira la verifica.
+bk.v.thin_cap	Lo sfoltimento richiede un massimo: senza, nessuna versione viene mai rimossa.
 bk.v.password	La password del repository richiede almeno 8 caratteri.
 bk.v.restore_folder	Inserisci il percorso assoluto di una cartella.
 bk.no_versions	Ancora nessuna versione
@@ -3591,6 +3608,219 @@ bk.restore.done	Ripristino completato
 task.backup.run	Backup
 task.backup.check	Verifica integrità del backup
 task.backup.restore	Ripristino da backup
+bk.ret.mode	Come si sfoltiscono le versioni
+bk.ret.mode.rules	Regole di calendario
+bk.ret.mode.thinning	Sfoltimento
+bk.ret.mode.all	Tieni tutte
+bk.ret.help.thinning	Tiene l'ultima versione di ogni ora per 24 ore, di ogni giorno per 28 giorni e di ogni settimana dopo. Finché le versioni restano entro il massimo non si rimuove nulla; oltre, vanno prima le versioni fuori da questi passi, poi le più vecchie.
+bk.ret.help.all	Si tengono tutte le versioni; solo il massimo ne rimuove, a partire dalle più vecchie.
+bk.ret.max	Massimo di versioni tenute (0: nessun massimo)
+bk.ret.max_help	Le versioni protette e la più recente non contano.
+bk.ret.min	Tieni sempre almeno (versioni)
+bk.ret.min_help	Le versioni più recenti, qualunque cosa dicano le regole.
+bk.ret.say.last.one	Tieni l'ultima versione
+bk.ret.say.last.other	Tieni le ultime {n} versioni
+bk.ret.say.hourly.one	Tieni l'ultima di ogni ora per {n} ora
+bk.ret.say.hourly.other	Tieni l'ultima di ogni ora per {n} ore
+bk.ret.say.daily.one	Tieni l'ultima di ogni giorno per {n} giorno
+bk.ret.say.daily.other	Tieni l'ultima di ogni giorno per {n} giorni
+bk.ret.say.weekly.one	Tieni l'ultima di ogni settimana per {n} settimana
+bk.ret.say.weekly.other	Tieni l'ultima di ogni settimana per {n} settimane
+bk.ret.say.monthly.one	Tieni l'ultima di ogni mese per {n} mese
+bk.ret.say.monthly.other	Tieni l'ultima di ogni mese per {n} mesi
+bk.ret.say.yearly.one	Tieni l'ultima di ogni anno per {n} anno
+bk.ret.say.yearly.other	Tieni l'ultima di ogni anno per {n} anni
+bk.ret.say.max.one	Tieni al massimo {n} versione
+bk.ret.say.max.other	Tieni al massimo {n} versioni
+bk.ret.say.min.one	Tieni sempre almeno {n} versione
+bk.ret.say.min.other	Tieni sempre almeno {n} versioni
+bk.ret.say.thinning	Tieni l'ultima di ogni ora per 24 ore, di ogni giorno per 28 giorni e di ogni settimana dopo
+bk.ret.say.all	Tieni ogni versione
+bk.ret.say.floor	La versione più recente e quelle protette non si rimuovono mai
+bk.ret.cap_short.one	al massimo {n}
+bk.ret.cap_short.other	al massimo {n}
+bk.ret.preview	Cosa tengono queste regole
+bk.ret.updating	Aggiornamento…
+bk.ret.source	Versioni mostrate
+bk.ret.real	Versioni di questo job
+bk.ret.sim	Storia simulata
+bk.ret.step	Una versione ogni
+bk.ret.step.hour	Ora
+bk.ret.step.6h	6 ore
+bk.ret.step.day	Giorno
+bk.ret.step.week	Settimana
+bk.ret.days	Durata della storia (giorni)
+bk.ret.days_help	Fino a dieci anni.
+bk.ret.no_preview	Questo NAS non può ancora mostrare l'anteprima.
+bk.ret.no_versions	Ancora nessuna versione da pianificare.
+bk.ret.counts	{kept} tenute · {removed} rimosse
+bk.ret.oldest	punto di ripristino più vecchio {when}
+bk.ret.now	ora
+bk.ret.kept	Tenuta
+bk.ret.removed	Rimossa
+bk.ret.simulated	Versioni simulate
+bk.ret.every.one	Ogni versione ({n})
+bk.ret.every.other	Ogni versione ({n})
+bk.ret.r.last	ultime
+bk.ret.r.hourly	orarie
+bk.ret.r.daily	giornaliere
+bk.ret.r.weekly	settimanali
+bk.ret.r.monthly	mensili
+bk.ret.r.yearly	annuali
+bk.ret.r.thin_hourly	sfoltimento orario
+bk.ret.r.thin_daily	sfoltimento giornaliero
+bk.ret.r.thin_weekly	sfoltimento settimanale
+bk.ret.r.max	massimo
+bk.ret.r.min	minimo
+bk.ret.w.shorter	La regola «{rule}» non tiene nulla in più: il job viene eseguito meno spesso del suo periodo.
+bk.ret.w.no_effect	La regola «{rule}» non tiene nessuna versione che le altre regole non tengano già.
+bk.ret.w.cap_below_floor	Il massimo di versioni è sotto il minimo: vale il minimo.
+bk.ret.why.last	Tra le ultime
+bk.ret.why.hourly	L'ultima della sua ora
+bk.ret.why.daily	L'ultima del suo giorno
+bk.ret.why.weekly	L'ultima della sua settimana
+bk.ret.why.monthly	L'ultima del suo mese
+bk.ret.why.yearly	L'ultima del suo anno
+bk.ret.why.thin_hourly	Sfoltimento: l'ultima della sua ora
+bk.ret.why.thin_daily	Sfoltimento: l'ultima del suo giorno
+bk.ret.why.thin_weekly	Sfoltimento: l'ultima della sua settimana
+bk.ret.why.under_cap	Entro il massimo
+bk.ret.why.min	Tenuta dal minimo
+bk.ret.why.protected	Protetta
+bk.ret.why.newest	Versione più recente
+bk.ret.why.future	Datata nel futuro
+bk.ret.why.no_rule	Nessuna regola la tiene
+bk.ret.why.over_cap	Oltre il massimo
+bk.more	Mostra altri
+bk.shown_of	{shown} di {total} mostrati
+bk.ver.protected	Protetta
+bk.ver.protect	Proteggi
+bk.ver.unprotect	Togli la protezione
+bk.ver.label	Etichetta
+bk.ver.label_title	Etichetta questa versione
+bk.ver.label_help	Fino a 64 caratteri, senza virgole, ad es. «prima dell'aggiornamento». Vuota rimuove l'etichetta.
+bk.ver.label_bad	Usa da 1 a 64 caratteri senza virgole.
+bk.ver.saved	Versione salvata
+bk.ver.help	Le versioni protette non vengono mai rimosse dalla conservazione. Proteggere o etichettare una versione le dà un nuovo id.
+bk.versions_count.one	{n} versione
+bk.versions_count.other	{n} versioni
+bk.gone	Questo job non esiste più.
+bk.run.title	Storico delle esecuzioni
+bk.run.none	Ancora nessuna esecuzione registrata.
+bk.run.older	Mostra esecuzioni precedenti
+bk.run.col.when	Avvio
+bk.run.col.result	Esito
+bk.run.col.files	File
+bk.run.col.added	Dati aggiunti
+bk.run.files	{new} nuovi · {changed} modificati · {removed} rimossi
+bk.run.of_files.one	su {n} file
+bk.run.of_files.other	su {n} file
+bk.run.attempt	Tentativo {n}
+bk.run.total	Nella versione
+bk.run.total_text	{files} file, {size}
+bk.run.added_text	{size} ({stored} salvati)
+bk.diff.open	Elenco delle modifiche
+bk.diff.title	Modifiche in {name}
+bk.diff.version	Versione
+bk.diff.from	Da {from} a {to}
+bk.diff.all	Tutte
+bk.diff.k.added	Aggiunto
+bk.diff.k.removed	Rimosso
+bk.diff.k.changed	Modificato
+bk.diff.k.metadata	Solo metadati
+bk.diff.k.type	Tipo cambiato
+bk.diff.kind	Mostra
+bk.diff.filter	Il percorso contiene
+bk.diff.col.path	Percorso
+bk.diff.col.change	Modifica
+bk.diff.col.size	Dimensione
+bk.diff.size_change	{before} → {after}
+bk.diff.n_added.one	{n} aggiunto
+bk.diff.n_added.other	{n} aggiunti
+bk.diff.n_removed.one	{n} rimosso
+bk.diff.n_removed.other	{n} rimossi
+bk.diff.n_changed.one	{n} modificato
+bk.diff.n_changed.other	{n} modificati
+bk.diff.n_metadata.one	{n} solo metadati
+bk.diff.n_metadata.other	{n} solo metadati
+bk.diff.bytes	{added} aggiunti, {removed} rimossi
+bk.diff.none	Nessuna modifica rispetto alla versione precedente.
+bk.diff.no_match	Nessuna modifica corrisponde al filtro.
+bk.diff.unavailable	Questo NAS non può ancora elencare le modifiche.
+bk.diff.csv	Scarica CSV
+bk.diff.first	La prima versione della sua sorgente: è tutto nuovo.
+bk.diff.busy	Sono già in corso due download di elenchi delle modifiche. Riprova quando uno è finito.
+bk.vf.title	Verifica
+bk.vf.months	Leggi tutti i dati ogni (mesi, 0 disattivato)
+bk.vf.months_help	Ogni verifica pianificata legge le porzioni successive, così tutti i dati vengono riletti una volta in questi mesi. Disattivato: ogni verifica legge a caso la quota di dati impostata nelle opzioni avanzate.
+bk.vf.limit	Limite di tempo per verifica (minuti, 0 nessuno)
+bk.vf.limit_help	La lettura si ferma al limite e la verifica successiva riprende da lì. La verifica della struttura è sempre completa.
+bk.vf.limit_short	Limite di tempo
+bk.vf.coverage.one	{pct} dei dati letti senza errori nell'ultimo mese
+bk.vf.coverage.other	{pct} dei dati letti senza errori negli ultimi {n} mesi
+bk.vf.oldest	Porzione letta meno di recente
+bk.vf.off	Nessuna verifica pianificata.
+bk.vf.random	Ogni verifica pianificata legge a caso il {pct} dei dati.
+bk.vf.last	Ultima verifica dei dati
+bk.vf.last_text	{slices} porzioni, {size} letti in {time}
+bk.vf.last_text_empty	{slices} porzioni in {time}, nessun dato in queste porzioni
+bk.vf.stopped	Fermata al limite di tempo; la verifica successiva prosegue.
+bk.vf.next	Prossima porzione
+bk.vf.slice	{n} di {total}
+bk.vf.full	Ultimo passaggio completo
+bk.vf.last_check	Ultima verifica
+bk.vf.no_errors	Nessun errore
+bk.vf.errors	La verifica ha trovato errori
+bk.check.rotate	Continua la verifica a rotazione
+bk.check.limit_help	La lettura si ferma al limite; 0 legge fino alla fine.
+bk.ro.title	Solo ripristino
+bk.ro.text	Dal {when} il repository ha errori, {cause}. Backup, pulizie e conservazione restano fermi finché non confermi; ripristini e verifiche funzionano ancora.
+bk.ro.cause.check	trovati da una verifica
+bk.ro.cause.verify	trovati dalla verifica dei dati
+bk.ro.ack	Conferma
+bk.ro.ask	Confermare gli errori di {name}?
+bk.ro.ask_text	I backup ripartono con la prossima esecuzione. Se non sei sicuro che il repository sia integro, esegui prima una verifica completa.
+bk.ro.acked	Errori di {name} confermati
+bk.al.title	Avvisi
+bk.al.title_retry	Avvisi e nuovo tentativo automatico
+bk.al.growth	Avvisa quando un'esecuzione aggiunge più di (MB, 0 disattivato)
+bk.al.growth_help	Dati nuovi dopo la deduplicazione: quello che l'esecuzione aggiunge davvero alla destinazione.
+bk.al.change	Avvisa quando i file cambiano oltre il (%, 0 disattivato)
+bk.al.change_help	File nuovi, modificati e rimossi rispetto ai file della versione precedente.
+bk.al.spike	Picco di modifiche: volte il solito (0 disattivato)
+bk.al.spike_help	Dati aggiunti o file modificati molto oltre il solito delle ultime esecuzioni riuscite: cifratura di massa o un montaggio sbagliato.
+bk.al.baseline	Esecuzioni prima di conoscere il solito
+bk.al.baseline_help	Esecuzioni riuscite necessarie prima di segnalare i picchi.
+bk.al.growth_hit	Dati aggiunti: {value}, oltre {limit}
+bk.al.files_hit	File modificati: {value}, oltre {limit}
+bk.al.spike_hit	Picco di modifiche: {value}, oltre {limit}
+bk.al.n_files.one	{n} file
+bk.al.n_files.other	{n} file
+bk.al.n_alerts.one	{n} avviso nell'ultima esecuzione
+bk.al.n_alerts.other	{n} avvisi nell'ultima esecuzione
+bk.al.off	Disattivato
+bk.al.times	{n} volte il solito
+bk.al.runs.one	{n} esecuzione
+bk.al.runs.other	{n} esecuzioni
+bk.rt.title	Nuovo tentativo automatico
+bk.rt.attempts	Nuovi tentativi dopo un errore
+bk.rt.attempts_help	L'errore viene notificato solo dopo l'ultimo.
+bk.rt.delay	Prima attesa (minuti)
+bk.rt.backoff	Raddoppia ogni attesa
+bk.rt.backoff_help	Fino all'attesa massima qui sotto.
+bk.rt.max_delay	Attesa massima (minuti)
+bk.rt.none	Nessun nuovo tentativo
+bk.rt.text.one	{n} nuovo tentativo, a {delay} di distanza
+bk.rt.text.other	{n} nuovi tentativi, a {delay} di distanza
+bk.rt.doubling	raddoppiando fino a {max}
+bk.def.title	Valori predefiniti dei backup
+bk.def.help	Ogni job usa questi valori, a meno che non abbia i propri (nell'editor del job, in «Avvisi e nuovo tentativo automatico»).
+bk.ovr.inherited	Ereditato
+bk.ovr.own	Personalizzato
+bk.ovr.override	Personalizza
+bk.ovr.use_default	Usa il predefinito
+bk.ovr.default_is	Predefinito globale: {value}
+task.backup.tag	Protezione o etichetta di una versione di backup
 nav.network	Rete
 net.title	Rete
 net.subtitle	Interfacce, indirizzi e accessi di emergenza. Ogni modifica viene provata e, se non la confermi, si torna alla versione precedente.
@@ -7320,3 +7550,88 @@ fw.svc.ntp	Server dell'ora (NTP)
 err.firewall_lockout	Con queste regole del firewall questo browser non raggiungerebbe più il NAS.
 fw.local_networks	Altre reti locali
 fw.local_networks_help	Gli indirizzi privati e le reti delle schede del NAS (anche il prefisso del provider, seguito quando cambia) sono già rete locale. Aggiungi qui solo le altre reti di casa dietro il suo router, separate da virgole.
+# rsync service
+svc.rsync	rsync
+rsync.listening	In ascolto
+rsync.ssh_only	Solo via SSH
+rsync.p.internet	Il firewall è spento o lascia raggiungere il demone rsync da internet. Invia password e dati non cifrati: limitalo alla rete locale o usa rsync via SSH.
+rsync.p.port_busy	{unit} (il demone rsync del sistema) è in esecuzione e occupa la porta: fermalo e disattivalo.
+rsync.p.ssh_off	rsync via SSH è attivo ma il servizio SSH è spento.
+rsync.p.no_password	Ancora senza password rsync: {users}. Possono usare solo rsync via SSH.
+rsync.p.not_installed	rsync non è installato: installa il pacchetto rsync.
+v.rsync_net	{value} non è un indirizzo né una rete.
+v.rsync_connections	Da 1 a 1000.
+v.rsync_per_source	Da 1 al numero di connessioni contemporanee.
+v.rsync_timeout	Da 30 a 86400 secondi.
+rsync.enabled	Attiva il demone rsync
+rsync.enabled_help	rsync:// per computer e altri NAS della rete locale, con una password rsync per utente. Non gira nulla finché un client non si collega.
+rsync.port	Porta
+rsync.port_help	873 come predefinito.
+rsync.allow_from	Indirizzi ammessi
+rsync.allow_from_help	Indirizzi o reti, separati da virgole. Vuoto: le reti locali e le VPN.
+rsync.local_now	Reti locali e VPN ora:
+rsync.list	Elenca i moduli ai client
+rsync.list_help	Serve alle app di backup che scelgono il modulo da un elenco. Solo gli indirizzi ammessi ricevono l'elenco.
+rsync.ssh	Attiva rsync via SSH
+rsync.ssh_help	Gli stessi moduli, cifrati, con la password dell'account o le chiavi SSH. Serve il servizio SSH.
+rsync.send_limit	Limite di invio (KiB/s)
+rsync.send_limit_help	0 = nessun limite. Si possono limitare solo i dati che il NAS invia, non i caricamenti.
+rsync.max_connections	Connessioni contemporanee
+rsync.max_per_source	Connessioni per indirizzo
+rsync.timeout	Timeout di inattività (secondi)
+rsync.timeout_help	Una connessione che non invia nulla per questo tempo viene chiusa.
+rsync.log_files	Registra ogni file
+rsync.log_files_help	Una riga di registro per ogni file trasferito; spento: una riga per connessione.
+rsync.how	Come collegarsi
+rsync.how_daemon	Demone rsync (password in un file leggibile solo da te):
+rsync.how_ssh	rsync via SSH:
+rsync.how_off	Attiva il demone rsync o rsync via SSH per collegarti.
+rsync.how_other_nas	App di backup di altri NAS: scegli un server compatibile rsync, l'indirizzo di questo NAS, la porta qui sopra, l'utente con la sua password rsync e un modulo. Con la cifratura del trasferimento usano rsync via SSH e la password dell'account.
+rsync.how_versions	Le copie di file semplici si sfogliano in File; attiva gli snapshot della cartella condivisa per tenere le versioni precedenti. I backup nel formato multiversione di un altro produttore vengono conservati, ma si leggono solo con gli strumenti di quel produttore.
+rsync.copy	Copia
+rsync.pw_change	Cambia password
+rsync.pw_generate	Genera
+rsync.pw_remove	Rimuovi password
+rsync.pw_remove_q	Rimuovere la password rsync di {user}?
+rsync.pw_remove_text	{user} non potrà più usare il demone rsync finché non si imposta una nuova password. rsync via SSH continua a funzionare.
+rsync.pw_removed	Password rsync rimossa
+rsync.pw_rule	Da 8 a 128 caratteri.
+rsync.pw_chars	Lettere, cifre e simboli senza accenti, senza spazi all'inizio o alla fine.
+rsync.pw_saved	Password rsync salvata
+rsync.pw_help	Usata solo dal demone rsync, separata dalla password dell'account. Il demone rsync deve leggerla in chiaro: è conservata solo in un file leggibile dal sistema, mai nelle impostazioni né nei loro backup.
+rsync.pw_new	Nuova password rsync
+rsync.pw_again	Conferma password rsync
+rsync.pw_title	Password rsync di {user}
+rsync.pw_once	Copiala ora: non viene più mostrata.
+rsync.pw_is_set	Impostata
+rsync.pw_not_set	Nessuna password
+rsync.pw_user_help	Solo per il demone rsync; rsync via SSH usa la password di questo account o le chiavi SSH.
+rsync.pw_apply_first	Applica prima le modifiche in sospeso: poi si può impostare la password rsync.
+rsync.accounts	Account rsync
+rsync.no_accounts	Nessun utente ha l'accesso rsync.
+rsync.accounts_help	L'accesso rsync si attiva per utente, nelle impostazioni dell'utente.
+rsync.password	Password rsync
+rsync.modules	Moduli rsync
+rsync.no_modules	Nessuna cartella condivisa è un modulo rsync.
+rsync.modules_help	Ogni cartella condivisa con rsync attivo è un modulo con il suo nome; i suoi permessi decidono chi può usarlo (scheda rsync della cartella condivisa). Una cartella che nessuno può usare non viene offerta.
+rsync.users	Utenti
+rsync.caps	Limiti
+rsync.nobody	Nessun utente rsync
+rsync.cap_owners	Mantiene i proprietari
+rsync.cap_no_delete	Niente eliminazioni
+rsync.cap_max	Max {n} connessioni
+users.rsync	rsync
+users.rsync_help	Il demone rsync con una password rsync separata; rsync via SSH con la password di questo account o le chiavi SSH, e nient'altro via SSH se la shell non è consentita.
+shares.tab_rsync	rsync
+shares.rsync_on	Attiva rsync
+shares.rsync_on_help	Un modulo del servizio rsync, per gli utenti con accesso rsync e permessi su questa cartella.
+shares.rsync_ro	Sola lettura per tutti
+shares.rsync_ro_help	Anche gli utenti con lettura e scrittura nei permessi possono solo leggere via rsync.
+shares.rsync_owners	Mantieni i proprietari del mittente
+shares.rsync_owners_help	Per una destinazione di backup alimentata da un altro NAS: proprietari, gruppi, modi e ACL del mittente vengono conservati negli attributi estesi; i file appartengono all'utente che li scrive.
+shares.rsync_delete	Consenti le eliminazioni
+shares.rsync_delete_help	Spento: i client non possono eliminare file (un client che replica le eliminazioni non può svuotare una destinazione di backup).
+shares.rsync_max_help	0 = solo i limiti del servizio rsync.
+shares.rsync_module	Nome del modulo:
+shares.rsync_service_help	Il demone rsync, rsync via SSH e le password rsync si impostano in
+shares.w.rsync_off	rsync è spento nelle impostazioni del servizio rsync.

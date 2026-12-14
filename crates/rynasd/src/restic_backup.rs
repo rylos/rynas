@@ -56,6 +56,17 @@ use crate::protection::{Protection, blocking, conflict, invalid, not_found};
 use crate::scheduler::check_task;
 use crate::services::{docs, from_value, pending_op, stage};
 
+// B1 "versions you can trust": one submodule per package (docs/backup/b1-work-packages.md);
+// this file keeps the run sequence and calls into them.
+/// Package D: global defaults, alerts, automatic retry.
+mod alerts;
+/// Package A: retention (cap, thinning, floors), plan and simulator, protected versions.
+mod retention;
+/// Package C: per-run statistics, runs list, change lists.
+mod stats;
+/// Package B: rotating verification, time limit, restore-only.
+mod verify;
+
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
 /// A download is first written whole below rynasd's state (on the system disk) by the
@@ -196,9 +207,18 @@ pub fn router(st: RsState) -> Router {
         .route("/v1/backup/restic/jobs/{name}/browse", get(browse))
         .route("/v1/backup/restic/jobs/{name}/restore", post(restore))
         .route("/v1/backup/restic/jobs/{name}/download", get(download))
+        // B1 (docs/backup/plan.md "B1 API")
+        .route("/v1/backup/restic/plan/retention", post(retention::plan_retention))
         .route(
-            "/v1/backup/restic/jobs/{name}/preview-retention",
-            get(preview_retention),
+            "/v1/backup/restic/jobs/{name}/snapshots/{id}/tags",
+            post(retention::tag_snapshot),
+        )
+        .route("/v1/backup/restic/jobs/{name}/acknowledge", post(verify::acknowledge))
+        .route("/v1/backup/restic/jobs/{name}/runs", get(stats::runs))
+        .route("/v1/backup/restic/jobs/{name}/diff", get(stats::diff))
+        .route(
+            "/v1/backup/restic/defaults",
+            get(alerts::defaults_get).put(alerts::defaults_put),
         )
         .with_state(st)
 }
@@ -394,6 +414,14 @@ fn sweep(s: &ResticSvc) {
     let dir = status::dir(&s.prot.state_dir);
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
+        // B1 run history (`<job>.runs.json`)
+        if let Some(job) = n.strip_suffix(".runs.json")
+            && rynas_backup::valid_job_name(job)
+            && !live.contains(job)
+        {
+            rynas_backup::history::remove(&s.prot.state_dir, job);
+            continue;
+        }
         let Some((job, ext)) = n.rsplit_once('.') else { continue };
         if matches!(ext, "json" | "secrets") && rynas_backup::valid_job_name(job) && !live.contains(job) {
             if ext == "json" {
@@ -531,7 +559,10 @@ fn job_views(
             .as_ref()
             .is_some_and(|a| a.tasks.iter().any(|t| t.id == tid));
         let sec = unseal(s, j).unwrap_or_default();
+        let status = status::read(&p.state_dir, &j.name);
         BackupJobView {
+            effective: eff.defaults.with(&j.overrides),
+            coverage: rynas_backup::verify::coverage(&j.maintenance, &status, rynas_tasks::now_ms()),
             schedule: task.map(|t| t.trigger.clone()),
             enabled: task.is_some_and(|t| t.enabled),
             notify: task.map(|t| t.notify),
@@ -546,7 +577,7 @@ fn job_views(
             },
             last_run: latest.get(&tid).cloned(),
             running_task: s.running_task(&j.name).filter(|t| !t.is_empty()),
-            status: status::read(&p.state_dir, &j.name),
+            status,
             task_id: tid,
             pending,
             has_destination_secret: !sec.password.is_empty(),
@@ -637,7 +668,8 @@ fn job_task(
             notify,
             notify_output: false,
             owner: Default::default(),
-            policy: Default::default(),
+            // B1: the job's automatic retry (package D)
+            policy: alerts::task_policy(job),
         },
         None,
     )
@@ -837,6 +869,7 @@ async fn test(
             bandwidth_kib: 0,
             sealed: Some("-".into()),
             ssh_public_key: String::new(),
+            overrides: Default::default(),
         };
         let dest = normalize_job(shape).map_err(invalid)?.destination;
         let mut sec = JobSecrets::default();
@@ -1391,10 +1424,14 @@ pub fn spawn_run(who: &str, job: &str) -> Res<String> {
         .cloned()
         .ok_or_else(|| Error::internal("backups are not enabled in this rynasd"))?;
     let (j, sec) = applied_job(&s, job)?;
+    // B1: a job whose check found errors only restores (package B)
+    verify::refuse_if_restore_only(&s.prot.state_dir, job)?;
     let s2 = s.clone();
     spawn_locked(&s, "backup.run", who, &j.clone(), move |ctx| async move {
         let mut warnings = Vec::new();
-        let res = run_job(&s2, &j, &sec, &ctx, &mut warnings).await;
+        let started_ms = rynas_tasks::now_ms();
+        let mut written = Vec::new();
+        let res = run_job(&s2, &j, &sec, &ctx, &mut warnings, &mut written).await;
         // the run's own fields were set as it went
         let mut cur = status::read(&s2.prot.state_dir, &j.name);
         cur.last_end_ms = Some(rynas_tasks::now_ms());
@@ -1415,6 +1452,14 @@ pub fn spawn_run(who: &str, job: &str) -> Res<String> {
             }
         }
         let _ = status::write(&s2.prot.state_dir, &j.name, &cur);
+        // B1: the run's statistics (package C), then its alerts (package D); a cancel is
+        // not a run
+        if !ctx.is_cancelled() {
+            let shown = res.as_ref().map(|_| ()).map_err(|e| rynas_api_types::backup::redact_secrets(e, &sec.values()));
+            if let Some(run) = stats::record(&s2, &j.name, started_ms, &written, &shown) {
+                alerts::after_run(&s2, &j, &run, &ctx).await;
+            }
+        }
         res.map_err(|e| rynas_api_types::backup::redact_secrets(&e, &sec.values()))
     })
 }
@@ -1584,6 +1629,8 @@ async fn run_job(
     sec: &JobSecrets,
     ctx: &TaskCtx,
     warnings: &mut Vec<String>,
+    // B1: the versions this run wrote, for its statistics
+    written: &mut Vec<SnapshotEntry>,
 ) -> Result<(), String> {
     let spec = repo_spec(&job.destination, sec, job.bandwidth_kib);
     ctx.log(&format!(
@@ -1800,6 +1847,7 @@ async fn run_job(
                         }
                         read_b += snapshot.bytes.unwrap_or(0);
                         added_b += snapshot.added_bytes.unwrap_or(0);
+                        written.push(snapshot.clone());
                     }
                     WorkerEvent::SecretChanged { name, content } => changed.push((name.clone(), content.clone())),
                     _ => {}
@@ -1914,25 +1962,8 @@ fn child_subvolumes(root: &FsPath, limit: usize) -> (Vec<PathBuf>, bool) {
 async fn maintenance(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, ctx: &TaskCtx) -> Result<(), String> {
     let state_dir = &s.prot.state_dir;
     let now = rynas_tasks::now_ms();
-    if let WorkerEvent::Forgot { keep, remove } = op(
-        s,
-        job,
-        spec,
-        WorkerOp::Forget {
-            scope: scope_of(s, &job.name).await,
-            retention: job.retention,
-            dry_run: false,
-            min_age_days: 0,
-        },
-        ctx,
-    )
-    .await?
-    {
-        ctx.log(&format!("retention: {} kept, {} removed", keep.len(), remove.len()));
-        let mut st = status::read(state_dir, &job.name);
-        st.snapshots = keep.len() as u32;
-        let _ = status::write(state_dir, &job.name, &st);
-    }
+    // B1 retention: the rules, the thinning preset, the cap and the floors (package A)
+    retention::apply(s, job, spec, ctx).await?;
     let st = status::read(state_dir, &job.name);
     if status::due(st.last_prune_ms, job.maintenance.prune_every_days, now) {
         if let WorkerEvent::Pruned { removed_packs, freed_bytes } = op(s, job, spec, WorkerOp::Prune, ctx).await? {
@@ -1942,10 +1973,8 @@ async fn maintenance(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, ctx: &Task
         st.last_prune_ms = Some(now);
         let _ = status::write(state_dir, &job.name, &st);
     }
-    let st = status::read(state_dir, &job.name);
-    if status::due(st.last_check_ms, job.maintenance.check_every_days, now) {
-        check_into_status(s, job, spec, job.maintenance.check_read_percent, ctx).await?;
-    }
+    // B1 verification: rotating slices, time limit, restore-only (package B)
+    verify::scheduled(s, job, spec, ctx).await?;
     if let Ok(WorkerEvent::Stats { bytes: b, .. }) = op(s, job, spec, WorkerOp::Stats, ctx).await {
         let mut st = status::read(state_dir, &job.name);
         st.repository_bytes = Some(b);
@@ -1953,39 +1982,6 @@ async fn maintenance(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, ctx: &Task
         ctx.log(&format!("repository size {}", bytes(b)));
     }
     Ok(())
-}
-
-async fn check_into_status(
-    s: &ResticSvc,
-    job: &BackupJob,
-    spec: &RepoSpec,
-    read_percent: u8,
-    ctx: &TaskCtx,
-) -> Result<(), String> {
-    let r = op(s, job, spec, WorkerOp::Check { read_percent, slice: None }, ctx).await?;
-    let state_dir = &s.prot.state_dir;
-    let mut st = status::read(state_dir, &job.name);
-    st.last_check_ms = Some(rynas_tasks::now_ms());
-    let res = match r {
-        WorkerEvent::Checked { errors, warnings } => {
-            for w in &warnings {
-                ctx.log(&format!("check warning: {w}"));
-            }
-            st.last_check_ok = Some(errors.is_empty());
-            if errors.is_empty() {
-                ctx.log(&format!("check: no errors ({read_percent} % of the data read)"));
-                Ok(())
-            } else {
-                for e in &errors {
-                    ctx.log(&format!("check error: {e}"));
-                }
-                Err(format!("the repository check found {} errors", errors.len()))
-            }
-        }
-        _ => Err("unexpected answer to the check".into()),
-    };
-    let _ = status::write(state_dir, &job.name, &st);
-    res
 }
 
 fn started(id: String) -> Response {
@@ -2016,7 +2012,7 @@ async fn check_now(
     let s2 = s.clone();
     let id = spawn_locked(&s, "backup.check", &owner, &job.clone(), move |ctx| async move {
         let spec = repo_spec(&job.destination, &sec, job.bandwidth_kib);
-        check_into_status(&s2, &job, &spec, req.read_percent, &ctx).await
+        verify::manual(&s2, &job, &spec, req, &ctx).await
     })?;
     audit(&owner, &format!("check of {name} started"));
     Ok(started(id))
@@ -2711,33 +2707,6 @@ fn content_disposition(name: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{enc}")
 }
 
-async fn preview_retention(
-    State(st): State<RsState>,
-    Path(name): Path<String>,
-) -> Res<Json<RetentionPreview>> {
-    let s = svc(&st)?;
-    check_name(&name)?;
-    let (job, _) = {
-        let (s2, n) = (s.clone(), name.clone());
-        blocking(&s.prot, move |_| applied_job(&s2, &n)).await?
-    };
-    match read_op(
-        &s,
-        &name,
-        WorkerOp::Forget {
-            scope: scope_of(&s, &name).await,
-            retention: job.retention,
-            dry_run: true,
-            min_age_days: 0,
-        },
-    )
-    .await?
-    {
-        WorkerEvent::Forgot { keep, remove } => Ok(Json(RetentionPreview { keep, remove })),
-        _ => Err(Error::internal("unexpected answer")),
-    }
-}
-
 // ---- recovery at rynasd's start (review H2) ----
 
 /// What recovery does to the system (a fake in the tests).
@@ -2911,6 +2880,29 @@ mod tests {
         assert_eq!(req_public_key(&r), Some("ssh-ed25519 AAAA x"));
     }
 
+    /// One retention preview: the job's real versions are previewed by
+    /// `POST …/plan/retention` (the run's own engine, `WorkerOp::Retain` dry run); the old
+    /// `GET …/preview-retention` (plain forget, blind to thinning and protection) is gone.
+    #[tokio::test]
+    async fn the_retention_preview_has_one_path() {
+        use tower::ServiceExt;
+        let call = |method: &str, uri: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap()
+        };
+        let old = router(None)
+            .oneshot(call("GET", "/v1/backup/restic/jobs/j/preview-retention"))
+            .await
+            .unwrap();
+        assert_eq!(old.status(), StatusCode::NOT_FOUND);
+        let plan = router(None).oneshot(call("POST", "/v1/backup/restic/plan/retention")).await.unwrap();
+        assert_eq!(plan.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[test]
     fn the_snapshot_identity_is_recorded_at_start_and_survives_a_rename() {
         // a new install: its own name, its machine tag, no claim on untagged snapshots
@@ -2969,6 +2961,8 @@ mod tests {
             files: None,
             bytes: None,
             added_bytes: None,
+            summary: None,
+            delete_protected: false,
         };
         // renamed outside rynas before the upgrade: its snapshots carry the old name
         assert_eq!(adopted_host(&[snap("old", &["rynas"]), snap("old", &[])], "nas"), Some("old".into()));
@@ -3241,6 +3235,7 @@ mod tests {
             bandwidth_kib: 0,
             sealed: Some("x".into()),
             ssh_public_key: pk.into(),
+            overrides: Default::default(),
         };
         let sec = JobSecrets {
             repository_password: "repo".into(),

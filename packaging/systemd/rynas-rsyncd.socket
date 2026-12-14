@@ -1,0 +1,16 @@
+# rynas's rsync daemon (File services > rsync): systemd holds the port, one short-lived
+# rsync per connection (rynas-rsyncd@.service); nothing runs while nobody is connected.
+# Enabled and disabled by rynas; port and limits in rynas-rsyncd.socket.d/rynas.conf.
+[Unit]
+Description=rynas rsync daemon socket
+Documentation=https://github.com/rylos/rynas/blob/main/docs/phase2/rsync.md
+Conflicts=rsync.service
+
+[Socket]
+ListenStream=873
+Accept=yes
+MaxConnections=16
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target

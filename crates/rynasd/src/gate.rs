@@ -1300,7 +1300,7 @@ fn queue_or_run(
         _ if queued_ms > 0 => format!("rynas: its turn in the queue came after {} s: starting", queued_ms / 1000),
         RunTrigger::Retry => format!(
             "rynas: retry {attempt} of {} after a failed run",
-            task.effective_policy().retry.attempts
+            backup_retry(p, task).unwrap_or(task.effective_policy().retry).attempts
         ),
         RunTrigger::Queued => {
             "rynas: its time came while the previous run was going: starting now (overlap policy queue)".into()
@@ -1353,7 +1353,17 @@ pub fn after_run(p: &Protection, task: &ScheduledTask, run: &NewRun) -> bool {
         _ if run.trigger == Some(RunTrigger::Retry) => run.attempt,
         _ => 0,
     };
-    let policy = task.effective_policy();
+    // a backup's failure no retry can fix (a wrong repository password, a job that only
+    // restores): notified now, the chain ends (B1)
+    if !backup_retry_may_help(p, task, run) {
+        tracing::info!("scheduler: task {} failed in a way a retry cannot fix: not retried", task.id);
+        let _ = p.history.clear_retry(&task.id);
+        return true;
+    }
+    let mut policy = task.effective_policy();
+    if let Some(r) = backup_retry(p, task) {
+        policy.retry = r;
+    }
     match next_retry(&policy.retry, done, run.end_ms) {
         Some(retry) => {
             tracing::info!(
@@ -1381,6 +1391,33 @@ pub fn after_run(p: &Protection, task: &ScheduledTask, run: &NewRun) -> bool {
             let _ = p.history.clear_retry(&task.id);
             true
         }
+    }
+}
+
+/// The retry of a backup task: its job's current effective retry (the applied backup
+/// defaults with the job's overrides, B1), not the copy in the task saved with the job.
+fn backup_retry(p: &Protection, task: &ScheduledTask) -> Option<rynas_api_types::scheduler::Retry> {
+    let TaskAction::Backup { job } = &task.action else {
+        return None;
+    };
+    let config: rynas_api_types::backup::BackupConfig = p
+        .ops
+        .config
+        .applied(rynas_api_types::backup::BACKUP_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    rynas_backup::alerts::effective_retry(&config, job)
+}
+
+/// Whether retrying a failed run of `task` may help: always, except for a backup whose job
+/// is in restore-only or whose repository refused its password (B1).
+fn backup_retry_may_help(p: &Protection, task: &ScheduledTask, run: &NewRun) -> bool {
+    match &task.action {
+        TaskAction::Backup { job } => {
+            rynas_backup::alerts::retry_may_help(&rynas_backup::status::read(&p.state_dir, job), run.start_ms)
+        }
+        _ => true,
     }
 }
 

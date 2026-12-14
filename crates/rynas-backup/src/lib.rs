@@ -7,13 +7,20 @@
 //!   memory limit and the idle priorities, or as a plain child), feeds it the request,
 //!   streams its events and cancels it.
 //! - [`status`]: what each job's last run left (`<state>/backup/<job>.json`).
+//! - B1 ("versions you can trust", one module per package of
+//!   `docs/backup/b1-work-packages.md`): [`retention`] (A), [`verify`] (B), [`history`]
+//!   (C), [`alerts`] (D).
 //!
 //! [`RepoSpec`]: rynas_api_types::backup::RepoSpec
 
+pub mod alerts;
 pub mod domain;
+pub mod history;
 pub mod repo;
+pub mod retention;
 pub mod runner;
 pub mod status;
+pub mod verify;
 
 pub use domain::{BackupDomain, normalize_job, valid_job_name};
 pub use repo::{JobSecrets, repo_key, repo_spec};

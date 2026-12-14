@@ -64,6 +64,12 @@ impl crate::SubvolumeCreator for TestCreator {
 }
 
 fn env() -> Env {
+    env_with(None)
+}
+
+/// [`env`] with the firewall the shares domain reads (the rsync daemon's local networks, its
+/// port's row).
+fn env_with(fw: Option<Arc<crate::firewall::Firewall>>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
     std::fs::create_dir_all(root.join("etc/samba")).unwrap();
@@ -101,12 +107,16 @@ fn env() -> Env {
         vec![
             Arc::new(rynas_config::HostnameDomain::new()),
             Arc::new(UsersDomain::new(acc.clone())),
-            Arc::new(
-                SharesDomain::new(host.clone(), acc.clone())
+            Arc::new({
+                let d = SharesDomain::new(host.clone(), acc.clone())
                     .with_subvolumes(creator.clone())
                     .with_removed(removed.clone())
-                    .with_crypt(crypt.clone()),
-            ),
+                    .with_crypt(crypt.clone());
+                match fw {
+                    Some(f) => d.with_firewall(f),
+                    None => d,
+                }
+            }),
         ],
     )
     .unwrap();
@@ -247,6 +257,7 @@ fn shares_doc() -> SharesConfig {
                 show_snapshots: false,
                 encrypted: false,
                 dedup: None,
+                rsync: rynas_api_types::ShareRsync { enabled: true, ..Default::default() },
             },
             Share {
                 name: "media".into(),
@@ -407,6 +418,133 @@ fn users_and_shares_render_golden_files_and_acls() {
             .count(),
         3
     );
+}
+
+#[test]
+fn rsync_service_renders_modules_socket_and_the_gate() {
+    let e = env();
+    std::fs::create_dir_all(e.root.join("etc/ssh/sshd_config.d")).unwrap();
+    let mut users = users_doc();
+    users.users[1].rsync = true; // bob: no shell
+    users.users[2].rsync = true; // carol: SFTP
+    stage(&e, USERS_KEY, &users).unwrap();
+    let mut d = shares_doc();
+    d.rsync = rynas_api_types::RsyncSettings {
+        enabled: true,
+        ssh: true,
+        port: 8873,
+        allow_from: vec!["192.0.2.0/24".into()],
+        send_limit_kib: 2048,
+        ..Default::default()
+    };
+    stage(&e, SHARES_KEY, &d).unwrap();
+    apply(&e).unwrap();
+
+    let conf = read(&e.root, crate::rsync::CONF);
+    assert!(conf.contains("hosts allow = 127.0.0.0/8 ::1 192.0.2.0/24\n"), "{conf}");
+    assert!(conf.contains("\n[docs]\npath = /srv/vol1/docs\n"), "{conf}");
+    assert!(conf.contains("auth users = @interns:deny, @office:rw, carol:ro\n"), "{conf}");
+    assert!(!conf.contains("[media]"), "rsync off for media: {conf}");
+    assert!(read(&e.root, crate::rsync::SSH_CONF).contains("[docs]"));
+    assert!(read(&e.root, crate::rsync::SOCKET_DROPIN).contains("ListenStream=8873"));
+    assert!(read(&e.root, crate::rsync::SERVICE_DROPIN).contains("--bwlimit=2048"));
+    let sshd = read(&e.root, crate::rsync::SSHD_DROPIN);
+    assert!(sshd.contains("Match Group rynas-rsync,!rynas-ssh") && sshd.contains("    AllowGroups rynas-rsync\n"), "{sshd}");
+    assert!(!sshd.contains("DenyGroups"), "{sshd}");
+    let calls = e.sys.state().calls.clone();
+    for c in ["run systemctl daemon-reload", "run systemctl enable --now rynas-rsyncd.socket", "run /usr/bin/rsync --contimeout=10 --timeout=20 rsync://127.0.0.1:8873/"] {
+        assert!(calls.iter().any(|x| x.starts_with(c)), "{c} not in {calls:#?}");
+    }
+    // users with rsync access: the group, the gate as login shell when they have no shell
+    let log = e.acc.state().log.clone();
+    assert!(log.contains(&"gpasswd: add bob to rynas-rsync".to_string()), "{log:#?}");
+    let shell = |n: &str| e.acc.state().users.iter().find(|u| u.name == n).unwrap().shell.clone();
+    assert_eq!(shell("bob"), crate::users::RSYNC_SHELL);
+    assert_eq!(shell("carol"), crate::users::RSYNC_SHELL);
+    assert_eq!(shell("alice"), crate::users::LOGIN_SHELL);
+    // the users read back from the system keep their rsync access and shell level
+    let back = {
+        let st = e.acc.state();
+        crate::users::import_from(&st.users, &st.groups, None)
+    };
+    let bob = back.users.iter().find(|u| u.name == "bob").unwrap();
+    assert!(bob.rsync && bob.shell == ShellAccess::None);
+
+    // no drift after the apply
+    assert!(e.cfg.drift().unwrap().entries.is_empty());
+
+    // a password, then bob loses rsync access: his line goes
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("bob".to_string(), "bob-password-1".to_string());
+    m.insert("carol".to_string(), "carol-password".to_string());
+    crate::rsync::write_secrets(&e.root, &m).unwrap();
+    users.users[1].rsync = false;
+    stage(&e, USERS_KEY, &users).unwrap();
+    apply(&e).unwrap();
+    assert_eq!(crate::rsync::read_secrets(&e.root).keys().collect::<Vec<_>>(), ["carol"]);
+    assert_eq!(shell("bob"), crate::users::NOLOGIN);
+
+    // off: the socket goes, the SSH files go
+    e.sys.state().calls.clear();
+    d.rsync.enabled = false;
+    d.rsync.ssh = false;
+    stage(&e, SHARES_KEY, &d).unwrap();
+    apply(&e).unwrap();
+    assert!(!e.root.join(crate::rsync::SSH_CONF.trim_start_matches('/')).exists());
+    // the sshd restrictions stay with rsync over SSH off: the gate only, no forwarding, and
+    // members without SFTP refused (no longer allowed by AllowGroups)
+    let sshd = read(&e.root, crate::rsync::SSHD_DROPIN);
+    assert!(sshd.contains("Match Group rynas-rsync,!rynas-ssh\n    ForceCommand ") && sshd.contains("    DisableForwarding yes\n"), "{sshd}");
+    assert!(!sshd.contains("AllowGroups") && sshd.contains("    DenyGroups rynas-rsync\n"), "{sshd}");
+    let calls = e.sys.state().calls.clone();
+    assert!(calls.iter().any(|x| x.starts_with("run systemctl disable --now rynas-rsyncd.socket")), "{calls:#?}");
+}
+
+/// The rsync daemon's default `hosts allow` (the firewall's local networks) is written again
+/// when the firewall's networks change, and the firewall's rsync row follows the daemon's port.
+#[test]
+fn rsync_follows_the_firewall_networks_and_the_port_row_follows_rsync() {
+    use rynas_api_types::firewall::{FwAllow, FwPorts, FwProto, FwRule, FwRuleKind, FwZone};
+    let d = tempfile::tempdir().unwrap();
+    let run = Arc::new(crate::firewall::fake::FakeRunner::new(d.path().join("fake")));
+    let fw = Arc::new(crate::firewall::Firewall::new(d.path().join("state"), run));
+    let e = env_with(Some(fw.clone()));
+    stage(&e, USERS_KEY, &users_doc()).unwrap();
+    let mut doc = shares_doc();
+    doc.rsync = rynas_api_types::RsyncSettings { enabled: true, ..Default::default() };
+    stage(&e, SHARES_KEY, &doc).unwrap();
+    apply(&e).unwrap();
+    let net = "198.51.100.0/24";
+    assert!(!read(&e.root, crate::rsync::CONF).contains(net));
+    // nothing changed: nothing written
+    assert!(!e.cfg.rerender(SHARES_KEY, &|_| {}).unwrap());
+
+    // a local network added in the firewall (and a row for the rsync service)
+    let mut s = fw.state(None, vec![], &[]).settings;
+    s.local_networks.push(net.into());
+    s.rules.insert(0, FwRule {
+        id: "svc:rsync".into(),
+        kind: FwRuleKind::Service,
+        label: String::new(),
+        ports: vec![FwPorts::one(FwProto::Tcp, 873)],
+        allow: FwAllow { zones: vec![FwZone::Lan], addresses: vec![] },
+    });
+    s.enabled = false;
+    fw.apply(s, None, "admin", None).unwrap();
+    assert!(e.cfg.rerender(SHARES_KEY, &|_| {}).unwrap());
+    let conf = read(&e.root, crate::rsync::CONF);
+    let hosts = conf.lines().find(|l| l.starts_with("hosts allow =")).unwrap();
+    assert!(hosts.contains(net), "{conf}");
+    assert!(!e.cfg.rerender(SHARES_KEY, &|_| {}).unwrap());
+    assert!(e.cfg.drift().unwrap().entries.is_empty());
+
+    // the daemon's port changes: the row follows once the apply is committed
+    doc.rsync.port = 8873;
+    stage(&e, SHARES_KEY, &doc).unwrap();
+    apply(&e).unwrap();
+    let saved = fw.saved().unwrap();
+    let row = saved.rules.iter().find(|r| r.id == "svc:rsync").unwrap();
+    assert_eq!(row.ports, [FwPorts::one(FwProto::Tcp, 8873)]);
 }
 
 #[test]

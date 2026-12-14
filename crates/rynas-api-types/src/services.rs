@@ -80,6 +80,12 @@ pub struct LocalUser {
     /// home move updates it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub home_volume: String,
+    /// May use the rsync service (group `rynas-rsync`): the daemon's modules with the
+    /// user's own rsync password (set apart from this account, `POST
+    /// /api/v1/services/rsync/password/{user}`), the modules over SSH with this account's
+    /// password or keys.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rsync: bool,
 }
 
 impl Default for LocalUser {
@@ -98,6 +104,7 @@ impl Default for LocalUser {
             smb: true,
             home: String::new(),
             home_volume: String::new(),
+            rsync: false,
         }
     }
 }
@@ -669,6 +676,44 @@ pub struct Share {
     /// copy-on-write folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedup: Option<crate::dedup::ShareDedup>,
+    /// The share as a module of the rsync service (`[<name>]`).
+    #[serde(default, skip_serializing_if = "ShareRsync::is_off")]
+    pub rsync: ShareRsync,
+}
+
+/// rsync settings of one share: the module `[<share name>]` of the rsync daemon and of
+/// rsync over SSH. Who may use it comes from the share's permissions (deny > read/write >
+/// read only), among the users with rsync access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRsync {
+    pub enabled: bool,
+    /// Read only for everybody, even users with read/write in the permissions.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Keep the sender's owners, groups, modes and ACLs in extended attributes (rsync's
+    /// `fake super`): for a backup target fed by another NAS. The files themselves belong
+    /// to the user who writes them.
+    #[serde(default)]
+    pub keep_owners: bool,
+    /// Clients may delete files (`--delete`); off protects a backup target from a client
+    /// that mirrors deletions.
+    #[serde(default = "default_true")]
+    pub allow_delete: bool,
+    /// Connections at once to this module; 0 = only the service's limits.
+    #[serde(default)]
+    pub max_connections: u32,
+}
+
+impl Default for ShareRsync {
+    fn default() -> Self {
+        Self { enabled: false, read_only: false, keep_owners: false, allow_delete: true, max_connections: 0 }
+    }
+}
+
+impl ShareRsync {
+    pub fn is_off(&self) -> bool {
+        *self == ShareRsync::default()
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -798,6 +843,84 @@ impl Default for NfsSettings {
     }
 }
 
+pub const RSYNC_PORT_DEFAULT: u16 = 873;
+
+fn default_rsync_port() -> u16 {
+    RSYNC_PORT_DEFAULT
+}
+fn default_rsync_max() -> u32 {
+    16
+}
+fn default_rsync_per_source() -> u32 {
+    4
+}
+fn default_rsync_timeout() -> u32 {
+    600
+}
+
+/// Global settings of the rsync service: the rsync daemon (`rsync://`, rendered to
+/// `/etc/rynas/rsyncd.conf`, started per connection by `rynas-rsyncd.socket`) and rsync over
+/// SSH (the same modules through the SSH service, for users with rsync access).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsyncSettings {
+    /// The rsync daemon on TCP `port`. Off by default. It sends passwords and data
+    /// unencrypted: for the local network only.
+    pub enabled: bool,
+    #[serde(default = "default_rsync_port")]
+    pub port: u16,
+    /// The modules over SSH (`rsync -e ssh user@nas::module`) for users with rsync access;
+    /// needs the SSH service on. Independent of `enabled`.
+    #[serde(default)]
+    pub ssh: bool,
+    /// Who may reach the daemon (rsync's `hosts allow`): empty = the local networks of the
+    /// firewall (private ranges, the home cards' own networks, the networks added by hand
+    /// there) and VPN ranges; otherwise these addresses or networks only. The NAS itself
+    /// is always allowed.
+    #[serde(default)]
+    pub allow_from: Vec<String>,
+    /// Modules listed to clients that ask (backup apps that pick the module from a list
+    /// need it). Only allowed hosts get the list.
+    #[serde(default = "default_true")]
+    pub list_modules: bool,
+    /// Cap of the data the NAS sends, KiB/s; 0 = none. Uploads to the NAS cannot be capped.
+    #[serde(default)]
+    pub send_limit_kib: u32,
+    /// Connections at once over every module, and per client address.
+    #[serde(default = "default_rsync_max")]
+    pub max_connections: u32,
+    #[serde(default = "default_rsync_per_source")]
+    pub max_per_source: u32,
+    /// A connection that sends nothing for this long is closed, seconds.
+    #[serde(default = "default_rsync_timeout")]
+    pub timeout_s: u32,
+    /// One journal line per file transferred; off: one line per connection.
+    #[serde(default)]
+    pub log_files: bool,
+}
+
+impl Default for RsyncSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: RSYNC_PORT_DEFAULT,
+            ssh: false,
+            allow_from: Vec::new(),
+            list_modules: true,
+            send_limit_kib: 0,
+            max_connections: default_rsync_max(),
+            max_per_source: default_rsync_per_source(),
+            timeout_s: default_rsync_timeout(),
+            log_files: false,
+        }
+    }
+}
+
+impl RsyncSettings {
+    pub fn is_default(&self) -> bool {
+        *self == RsyncSettings::default()
+    }
+}
+
 /// Document of the `shares` configuration key: one key, because `smb.conf` and the
 /// exports are rendered from the global settings and all the shares together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -806,6 +929,8 @@ pub struct SharesConfig {
     pub smb: SmbSettings,
     #[serde(default)]
     pub nfs: NfsSettings,
+    #[serde(default, skip_serializing_if = "RsyncSettings::is_default")]
+    pub rsync: RsyncSettings,
     #[serde(default)]
     pub shares: Vec<Share>,
     /// Shares deleted by this change whose folder goes too, with its snapshots and recycle
@@ -1084,6 +1209,8 @@ pub enum ShareWarningCode {
     /// `path` (made before rynas refused it): the share is read-only in the file manager for
     /// administrators until the PC's backups move to a folder of their own.
     PcBackupFolder,
+    /// rsync is on for the share but the rsync service (daemon and SSH) is off.
+    RsyncServiceOff,
     #[serde(other)]
     Other,
 }
@@ -1258,6 +1385,110 @@ pub struct NfsState {
     pub pending: bool,
     /// `nfs-server.service` is running.
     pub running: bool,
+}
+
+/// `GET/PUT /api/v1/services/rsync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RsyncState {
+    pub settings: RsyncSettings,
+    pub pending: bool,
+    /// `rynas-rsyncd.socket` listens (the daemon itself runs only while a client is
+    /// connected).
+    pub listening: bool,
+    /// rsync is installed (`/usr/bin/rsync`).
+    pub installed: bool,
+    /// The modules of the applied configuration (shares with rsync on).
+    #[serde(default)]
+    pub modules: Vec<RsyncModuleView>,
+    /// Users with rsync access in the applied configuration.
+    #[serde(default)]
+    pub accounts: Vec<RsyncAccount>,
+    #[serde(default)]
+    pub problems: Vec<RsyncProblem>,
+    /// The daemon's allowed networks when `allow_from` is empty (the firewall's local
+    /// networks and VPN ranges).
+    #[serde(default)]
+    pub local_networks: Vec<String>,
+}
+
+/// A module of the rsync service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RsyncModuleView {
+    pub share: String,
+    pub path: String,
+    pub rsync: ShareRsync,
+    /// Effective access of each user with rsync access (users with none left out).
+    #[serde(default)]
+    pub users: Vec<RsyncModuleUser>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RsyncModuleUser {
+    pub user: String,
+    pub access: EffectiveAccess,
+}
+
+/// A user with rsync access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RsyncAccount {
+    pub user: String,
+    /// Has an rsync password for the daemon (never shown).
+    pub password_set: bool,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RsyncProblemCode {
+    /// The daemon is on and the firewall is off or lets the internet reach it: passwords
+    /// and data travel unencrypted.
+    Internet,
+    /// Debian's own `rsync.service` is enabled or running: it would fight for the port.
+    PortBusy,
+    /// rsync over SSH is on but the SSH service is off.
+    SshOff,
+    /// Users with rsync access but no rsync password (`subject`: their names): they can use
+    /// rsync over SSH only.
+    NoPassword,
+    /// rsync is not installed.
+    NotInstalled,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsyncProblem {
+    pub code: RsyncProblemCode,
+    #[serde(default)]
+    pub subject: Option<String>,
+}
+
+/// `POST /api/v1/services/rsync/password/{user}`: sets the user's rsync password, or
+/// generates one when `password` is `None`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RsyncPasswordSet {
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for RsyncPasswordSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RsyncPasswordSet").field("password", &self.password.as_ref().map(|_| "<redacted>")).finish()
+    }
+}
+
+/// The answer: the generated password (shown once), `None` when it was given.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RsyncPasswordResult {
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for RsyncPasswordResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RsyncPasswordResult").field("password", &self.password.as_ref().map(|_| "<redacted>")).finish()
+    }
 }
 
 /// Effective access of a principal to a share.

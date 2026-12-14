@@ -1173,7 +1173,7 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
             Some(ctx),
         )
         .await?;
-        if let WorkerEvent::Checked { errors, warnings } = ev {
+        if let WorkerEvent::Checked { errors, warnings, .. } = ev {
             for w in &warnings {
                 ctx.log(&format!("check warning: {w}"));
             }

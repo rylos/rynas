@@ -44,8 +44,14 @@ pub const ADMIN_GROUP: &str = rynas_api_types::ADMIN_GROUP;
 pub const SSH_GROUP: &str = "rynas-ssh";
 /// Members may use SFTP only (chrooted, phase 2 plugin).
 pub const SFTP_GROUP: &str = "rynas-sftp";
+/// Members may use the rsync service (daemon modules with their rsync password, the
+/// modules over SSH through the gate).
+pub const RSYNC_GROUP: &str = crate::rsync::GROUP;
 /// Groups that grant a role or a kind of access rather than files.
-const SPECIAL_GROUPS: [&str; 3] = [ADMIN_GROUP, SSH_GROUP, SFTP_GROUP];
+const SPECIAL_GROUPS: [&str; 4] = [ADMIN_GROUP, SSH_GROUP, SFTP_GROUP, RSYNC_GROUP];
+/// Login shell of users with rsync access and no shell: the rsync gate, which runs rsync
+/// (and SFTP for SFTP users) and nothing else, also when sshd's `Match` is not there.
+pub const RSYNC_SHELL: &str = crate::rsync::HELPER;
 /// Primary group of the users created by rynas.
 pub const PRIMARY_GROUP: &str = "users";
 pub const NOLOGIN: &str = "/usr/sbin/nologin";
@@ -55,9 +61,9 @@ fn in_range(id: u32) -> bool {
     (LOCAL_ID_MIN..=LOCAL_ID_MAX).contains(&id)
 }
 
-/// A shell that lets the user in (not `nologin`/`false`).
+/// A shell that lets the user in (not `nologin`/`false`, nor the rsync gate).
 pub fn is_login_shell(s: &str) -> bool {
-    !(s.is_empty() || s.ends_with("/nologin") || s.ends_with("/false"))
+    !(s.is_empty() || s.ends_with("/nologin") || s.ends_with("/false") || s == RSYNC_SHELL)
 }
 
 pub fn parse(v: Option<&Value>) -> Result<UsersConfig, String> {
@@ -80,6 +86,8 @@ fn expire_of(u: &LocalUser) -> Expire {
 fn shell_of(u: &LocalUser) -> &'static str {
     if u.shell == ShellAccess::Shell {
         LOGIN_SHELL
+    } else if u.rsync {
+        RSYNC_SHELL
     } else {
         NOLOGIN
     }
@@ -99,6 +107,9 @@ fn wanted_groups(u: &LocalUser) -> BTreeSet<String> {
             g.insert(SFTP_GROUP.into());
         }
         ShellAccess::None => {}
+    }
+    if u.rsync {
+        g.insert(RSYNC_GROUP.into());
     }
     g
 }
@@ -572,6 +583,7 @@ pub fn import_from(
             home: u.home.clone(),
             // only read when the user is created
             home_volume: String::new(),
+            rsync: member(RSYNC_GROUP, &u.name),
         });
     }
     c.users.sort_by(|a, b| a.name.cmp(&b.name));
@@ -583,8 +595,11 @@ pub fn import_from(
 fn user_mod(u: &LocalUser, s: &SysUser) -> Option<AccountOp> {
     let full_name = (u.full_name != s.full_name).then(|| u.full_name.clone());
     let want_login = u.shell == ShellAccess::Shell;
-    // a user with shell access keeps the login shell it has (zsh...)
-    let shell = (want_login != is_login_shell(&s.shell)).then(|| shell_of(u).to_string());
+    // a user with shell access keeps the login shell it has (zsh...); one without gets the
+    // rsync gate with rsync access, else nologin
+    let gate = !want_login && u.rsync;
+    let shell = (want_login != is_login_shell(&s.shell) || gate != (s.shell == RSYNC_SHELL))
+        .then(|| shell_of(u).to_string());
     let e = expire_of(u);
     let expire = (e.days() != s.expire_days).then_some(e);
     if full_name.is_none() && shell.is_none() && expire.is_none() {
@@ -639,12 +654,8 @@ impl Applier for UsersDomain {
         let mut special: BTreeSet<&str> = BTreeSet::new();
         for u in &to.users {
             for g in wanted_groups(u) {
-                if [ADMIN_GROUP, SSH_GROUP, SFTP_GROUP].contains(&g.as_str()) {
-                    special.insert(match g.as_str() {
-                        ADMIN_GROUP => ADMIN_GROUP,
-                        SSH_GROUP => SSH_GROUP,
-                        _ => SFTP_GROUP,
-                    });
+                if let Some(s) = SPECIAL_GROUPS.iter().find(|s| **s == g.as_str()) {
+                    special.insert(*s);
                 }
             }
         }
@@ -950,6 +961,16 @@ impl Applier for UsersDomain {
                     ctx,
                 )?;
             }
+        }
+        // rsync passwords of users that are gone or lost rsync access (a rollback does not
+        // bring them back: they are set again). A disabled or expired user keeps the line:
+        // the daemon's pre-transfer check refuses the account at every connection
+        // (`rsync::account_check`), with no file to rewrite on the day it expires
+        let rsync_users: BTreeSet<&str> = to.users.iter().filter(|u| u.rsync).map(|u| u.name.as_str()).collect();
+        match crate::rsync::retain_secrets(ctx.root, &|u| rsync_users.contains(u)) {
+            Ok(true) => (ctx.log)("rsync passwords of users without rsync access removed"),
+            Ok(false) => {}
+            Err(e) => (ctx.log)(&format!("warning: rsync passwords: {e}")),
         }
         Ok(())
     }

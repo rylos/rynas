@@ -228,6 +228,10 @@ pub fn normalize_job(mut j: BackupJob) -> Result<BackupJob, String> {
     if j.sealed.as_deref().is_none_or(str::is_empty) {
         return Err(format!("job {n}: no stored repository password"));
     }
+    // B1 (each check owned by its package, docs/backup/b1-work-packages.md)
+    crate::retention::validate(&j.retention).map_err(|e| format!("job {n}: {e}"))?;
+    crate::verify::validate(&j.maintenance).map_err(|e| format!("job {n}: {e}"))?;
+    crate::alerts::validate_overrides(&j.overrides).map_err(|e| format!("job {n}: {e}"))?;
     Ok(j)
 }
 
@@ -244,7 +248,8 @@ pub fn normalize(c: BackupConfig) -> Result<BackupConfig, String> {
     if jobs.len() > 64 {
         return Err("at most 64 backup jobs".into());
     }
-    Ok(BackupConfig { jobs })
+    crate::alerts::validate_defaults(&c.defaults)?;
+    Ok(BackupConfig { jobs, defaults: c.defaults })
 }
 
 /// The `backup` key.
@@ -293,6 +298,7 @@ mod tests {
             bandwidth_kib: 0,
             sealed: Some("c2VhbGVk".into()),
             ssh_public_key: String::new(),
+            overrides: Default::default(),
         }
     }
 
@@ -389,6 +395,7 @@ mod tests {
             weekly: 0,
             monthly: 0,
             yearly: 0,
+            ..Retention::SMART
         };
         assert!(normalize_job(j).is_err());
         let mut j = job("x", local());
@@ -405,10 +412,11 @@ mod tests {
         assert!(normalize_job(j).unwrap().ssh_public_key.is_empty());
         let c = BackupConfig {
             jobs: vec![job("a", local()), job("a", local())],
+            ..Default::default()
         };
         assert!(normalize(c).is_err());
         let v = BackupDomain
-            .validate(serde_json::to_value(BackupConfig { jobs: vec![job("a", local())] }).unwrap())
+            .validate(serde_json::to_value(BackupConfig { jobs: vec![job("a", local())], ..Default::default() }).unwrap())
             .unwrap();
         assert_eq!(v["jobs"][0]["name"], "a");
     }

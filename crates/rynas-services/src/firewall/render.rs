@@ -18,8 +18,8 @@ use rynas_api_types::firewall::*;
 
 use super::TABLE;
 
-const PRIVATE4: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
-const PRIVATE6: [&str; 2] = ["fc00::/7", "fe80::/10"];
+pub(crate) const PRIVATE4: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
+pub(crate) const PRIVATE6: [&str; 2] = ["fc00::/7", "fe80::/10"];
 const VPN_PREFIXES: [&str; 5] = ["tailscale", "wg", "tun", "zt", "tap"];
 const DOCKER_CARDS: [&str; 2] = ["docker0", "br-*"];
 

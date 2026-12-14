@@ -16,7 +16,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::PendingOp;
-use crate::scheduler::{NotifyPolicy, TaskRun, TaskTrigger};
+use crate::scheduler::{NotifyPolicy, Retry, TaskRun, TaskTrigger};
+
+/// The retention engine (B1): one pure function shared by the worker (forget), rynasd (the
+/// simulator) and the web interface, so that the preview is what forget removes.
+pub mod retention;
 
 /// Configuration key of the jobs.
 pub const BACKUP_KEY: &str = "backup";
@@ -74,6 +78,33 @@ fn default_ssh_port() -> u16 {
     22
 }
 
+/// Whether an S3 endpoint (`https://minio.lan:9000`, `10.0.0.5:9000`) is on the local
+/// network ([`Destination::paid_egress`]); empty (the public service) is not.
+fn endpoint_is_local(endpoint: &str) -> bool {
+    let e = endpoint.trim();
+    if e.is_empty() {
+        return false;
+    }
+    let rest = e.split_once("://").map_or(e, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    }
+    .to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    host == "localhost" || !host.contains('.') || host.ends_with(".local") || host.ends_with(".lan")
+}
+
 impl Destination {
     pub fn kind(&self) -> &'static str {
         match self {
@@ -83,6 +114,20 @@ impl Destination {
             Destination::S3 { .. } => "s3",
             Destination::B2 { .. } => "b2",
             Destination::Rclone { .. } => "rclone",
+        }
+    }
+
+    /// A destination that may charge for the data read back (B1, package B): object storage
+    /// on the internet (S3 without an endpoint or with a public one, B2). A check reading
+    /// data there costs traffic: the interface shows the estimate
+    /// ([`Maintenance::check_read_bytes`]) before a data verification is turned on. An S3
+    /// endpoint on the local network (a host without a dot, `.local`, `.lan`, `localhost`,
+    /// a private IPv4 address) costs nothing.
+    pub fn paid_egress(&self) -> bool {
+        match self {
+            Destination::B2 { .. } => true,
+            Destination::S3 { endpoint, .. } => !endpoint_is_local(endpoint),
+            _ => false,
         }
     }
 
@@ -149,6 +194,18 @@ pub struct Retention {
     pub monthly: u32,
     #[serde(default)]
     pub yearly: u32,
+    /// How the versions are thinned (B1): the calendar rules above, the thinning preset, or
+    /// everything. Older documents: the rules.
+    #[serde(default)]
+    pub mode: RetentionMode,
+    /// The most versions kept per source (0: no cap). Protected versions and the newest
+    /// version are not counted ([`retention`]).
+    #[serde(default)]
+    pub max_versions: u32,
+    /// Floor: at least this many versions per source are always kept, newest first (0: only
+    /// the floor of the newest version).
+    #[serde(default)]
+    pub min_versions: u32,
 }
 
 impl Retention {
@@ -160,10 +217,32 @@ impl Retention {
         weekly: 4,
         monthly: 12,
         yearly: 3,
+        mode: RetentionMode::Rules,
+        max_versions: 0,
+        min_versions: 0,
     };
 
+    /// The thinning preset with a cap (the maintainer's jobs: 26–33 versions).
+    pub const fn thinning(max_versions: u32) -> Retention {
+        Retention {
+            last: 0,
+            hourly: 0,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+            yearly: 0,
+            mode: RetentionMode::Thinning,
+            max_versions,
+            min_versions: 0,
+        }
+    }
+
+    /// No rule removes anything (an empty document of an older client): refused by the
+    /// domain, never sent to the worker.
     pub fn is_empty(&self) -> bool {
-        self.last == 0
+        self.mode == RetentionMode::Rules
+            && self.max_versions == 0
+            && self.last == 0
             && self.hourly == 0
             && self.daily == 0
             && self.weekly == 0
@@ -190,6 +269,15 @@ pub struct Maintenance {
     /// Share of the data read back and verified by each scheduled check (0–100 %).
     #[serde(default = "default_read_pct")]
     pub check_read_percent: u8,
+    /// Rotating data verification (B1): the whole repository is read once in this many
+    /// months, slice after slice ([`VERIFY_SLICES`], state in [`BackupStatus::verify`]).
+    /// 0: each check reads `check_read_percent` % at random (as before B1).
+    #[serde(default)]
+    pub verify_months: u32,
+    /// A check stops reading data after this long and the next one continues from the
+    /// slice it reached (0: no limit). The structure check always runs whole.
+    #[serde(default)]
+    pub check_time_limit_s: u32,
 }
 
 fn default_prune_days() -> u32 {
@@ -208,6 +296,63 @@ impl Default for Maintenance {
             prune_every_days: default_prune_days(),
             check_every_days: default_check_days(),
             check_read_percent: default_read_pct(),
+            verify_months: 0,
+            check_time_limit_s: 0,
+        }
+    }
+}
+
+/// Average month, days (for the verification window and the traffic estimate).
+pub const MONTH_DAYS: f64 = 30.436_875;
+
+/// Data a scheduled check reads back from the repository (B1, package B): the traffic a
+/// [`Destination::paid_egress`] destination may charge for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CheckReadEstimate {
+    /// Each scheduled check.
+    pub per_check_bytes: u64,
+    /// A month of scheduled checks (0: no scheduled check).
+    pub per_month_bytes: u64,
+    /// `true`: a time limit with no window, the figures are the most a check could read
+    /// (the whole repository), not what it will read.
+    #[serde(default)]
+    pub upper_bound: bool,
+}
+
+impl Maintenance {
+    /// Slices each scheduled check reads so that the whole repository is read once in
+    /// `verify_months` (`check_every_days` apart), at least one; every slice when there is
+    /// no window or no schedule (a time limit then stops the check).
+    pub fn verify_slices_per_check(&self) -> u32 {
+        if self.verify_months == 0 || self.check_every_days == 0 {
+            return VERIFY_SLICES;
+        }
+        let checks = (f64::from(self.verify_months) * MONTH_DAYS / f64::from(self.check_every_days)).floor();
+        if checks <= 1.0 {
+            return VERIFY_SLICES;
+        }
+        ((f64::from(VERIFY_SLICES) / checks).ceil() as u32).clamp(1, VERIFY_SLICES)
+    }
+
+    /// What the scheduled checks read of a repository of `repository_bytes`, for the
+    /// interface to show before a data verification is turned on (the current settings,
+    /// also while they are being edited).
+    pub fn check_read_bytes(&self, repository_bytes: u64) -> CheckReadEstimate {
+        let rotating = self.verify_months > 0 || self.check_time_limit_s > 0;
+        let per_check = if rotating {
+            (u128::from(repository_bytes) * u128::from(self.verify_slices_per_check()) / u128::from(VERIFY_SLICES)) as u64
+        } else {
+            (u128::from(repository_bytes) * u128::from(self.check_read_percent.min(100)) / 100) as u64
+        };
+        let per_month = if self.check_every_days == 0 {
+            0
+        } else {
+            (per_check as f64 * MONTH_DAYS / f64::from(self.check_every_days)) as u64
+        };
+        CheckReadEstimate {
+            per_check_bytes: per_check,
+            per_month_bytes: per_month,
+            upper_bound: self.verify_months == 0 && self.check_time_limit_s > 0,
         }
     }
 }
@@ -244,6 +389,10 @@ pub struct BackupJob {
     /// The SFTP public key (OpenSSH line), shown to put in `authorized_keys`.
     #[serde(default)]
     pub ssh_public_key: String,
+    /// The job's own alert thresholds and retry ([`BackupDefaults::with`]); empty: the
+    /// global defaults.
+    #[serde(default, skip_serializing_if = "JobOverrides::is_empty")]
+    pub overrides: JobOverrides,
 }
 
 fn yes() -> bool {
@@ -259,6 +408,9 @@ fn two() -> u8 {
 pub struct BackupConfig {
     #[serde(default)]
     pub jobs: Vec<BackupJob>,
+    /// Global defaults every job inherits (B1: alerts, retry).
+    #[serde(default)]
+    pub defaults: BackupDefaults,
 }
 
 /// `POST /api/v1/backup/restic/jobs` and `PUT …/jobs/{name}`.
@@ -330,6 +482,15 @@ pub struct BackupStatus {
     /// rynasd puts back at its next start when it stopped in the middle of a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunState>,
+    /// The rotating data verification (B1).
+    #[serde(default)]
+    pub verify: VerifyState,
+    /// Set by a check that found errors: only restores until acknowledged (B1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_only: Option<RestoreOnly>,
+    /// The last run's statistics and alerts (B1; the history is `<job>.runs.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_stats: Option<RunStats>,
 }
 
 /// The system changes of a run in progress ([`BackupStatus::run`]).
@@ -375,6 +536,13 @@ pub struct BackupJobView {
     pub has_destination_secret: bool,
     #[serde(default)]
     pub has_rclone_config: bool,
+    /// The values the job uses: the global defaults with its overrides (B1), so the editor
+    /// shows inherited / overridden.
+    #[serde(default)]
+    pub effective: BackupDefaults,
+    /// Coverage of the rotating data verification (`None`: not rotating).
+    #[serde(default)]
+    pub coverage: Option<VerifyCoverage>,
 }
 
 /// `POST /api/v1/backup/restic/test`: can rynas reach the destination with these settings?
@@ -440,6 +608,13 @@ pub struct SnapshotEntry {
     pub bytes: Option<u64>,
     #[serde(default)]
     pub added_bytes: Option<u64>,
+    /// rustic's summary of the backup that wrote it (B1 run statistics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SnapshotSummary>,
+    /// The snapshot file itself forbids deleting it now (rustic's delete protection: never,
+    /// or not before a time still in the future). Retention keeps it as protected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_protected: bool,
 }
 
 /// One entry of a snapshot folder.
@@ -481,13 +656,555 @@ pub struct CheckRequest {
     /// Share of the data read back (0: structure only, 100: everything).
     #[serde(default)]
     pub read_percent: u8,
+    /// Continue the job's rotating verification instead (B1): the next slices, as the
+    /// scheduled check does; `read_percent` is then ignored.
+    #[serde(default)]
+    pub rotate: bool,
+    /// Stop reading data after this long: `None` (absent) the job's own limit, `Some(0)` no
+    /// limit (read until done). Bounds the rotating verification and a `read_percent` read
+    /// alike (the latter then reports the slices it covered before the limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_s: Option<u32>,
 }
 
-/// `POST /api/v1/backup/restic/jobs/{name}/preview-retention`: what forget would remove now.
+// ---- B1: versions you can trust (docs/backup/plan.md "B1 API") ----
+//
+// Ownership (docs/backup/b1-work-packages.md): the types below are the contract of every B1
+// package; a package adds fields only as `#[serde(default)]` and tells the others.
+
+/// How a job's versions are thinned ([`Retention::mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionMode {
+    /// The calendar rules (`last`, `hourly` … `yearly`): the latest version of each period
+    /// is kept for that many periods, in the NAS' local time (restic's `forget`).
+    #[default]
+    Rules,
+    /// The thinning preset: the latest version of each hour for 24 hours, of each day up to
+    /// 28 days, of each week after that. Nothing is removed while the versions are at most
+    /// [`Retention::max_versions`]; above it the versions outside the preset go first, then
+    /// the oldest.
+    Thinning,
+    /// Every version is kept; only the cap removes, oldest first.
+    All,
+}
+
+/// The tag of a protected version: retention never removes it (restic: `forget --keep-tag
+/// rynas-protected` keeps it too). A tag, not rustic's delete protection, so that restic
+/// keeps and honours it ([`SnapshotEntry::is_protected`]).
+pub const PROTECTED_TAG: &str = "rynas-protected";
+/// Prefix of the tag holding a version's label (`rynas-label:before upgrade`).
+pub const LABEL_TAG_PREFIX: &str = "rynas-label:";
+/// Longest label, in characters (no comma: restic's tag lists are comma-separated).
+pub const LABEL_MAX: usize = 64;
+
+impl SnapshotEntry {
+    /// Retention never removes it ([`PROTECTED_TAG`]).
+    pub fn is_protected(&self) -> bool {
+        self.tags.iter().any(|t| t == PROTECTED_TAG)
+    }
+
+    /// Retention must keep it: protected by rynas ([`Self::is_protected`]) or by the
+    /// snapshot file's own delete protection ([`Self::delete_protected`]).
+    pub fn is_held(&self) -> bool {
+        self.is_protected() || self.delete_protected
+    }
+
+    /// The version's label, when it has one ([`LABEL_TAG_PREFIX`]).
+    pub fn label(&self) -> Option<&str> {
+        self.tags
+            .iter()
+            .find_map(|t| t.strip_prefix(LABEL_TAG_PREFIX))
+            .filter(|l| !l.is_empty())
+    }
+}
+
+/// Whether a label can be stored as a tag: 1..=[`LABEL_MAX`] characters, no comma, no
+/// control character, not only spaces.
+pub fn valid_label(label: &str) -> bool {
+    let n = label.chars().count();
+    (1..=LABEL_MAX).contains(&n)
+        && !label.trim().is_empty()
+        && !label.chars().any(|c| c == ',' || c.is_control())
+}
+
+/// What happened to a source's files in one backup: rustic's snapshot summary
+/// (restic's `summary`), as the worker reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SnapshotSummary {
+    #[serde(default)]
+    pub files_new: u64,
+    #[serde(default)]
+    pub files_changed: u64,
+    #[serde(default)]
+    pub files_unmodified: u64,
+    #[serde(default)]
+    pub dirs_new: u64,
+    #[serde(default)]
+    pub dirs_changed: u64,
+    #[serde(default)]
+    pub dirs_unmodified: u64,
+    /// New data (after dedup, before compression).
+    #[serde(default)]
+    pub data_added_bytes: u64,
+    /// New data as stored (compressed).
+    #[serde(default)]
+    pub data_added_packed_bytes: u64,
+    #[serde(default)]
+    pub total_files: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub backup_start_ms: u64,
+    #[serde(default)]
+    pub backup_end_ms: u64,
+}
+
+/// A rule of a [`Retention`], to say which one keeps a version or which one does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionRule {
+    Last,
+    Hourly,
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+    /// The thinning preset's hourly tier (24 hours).
+    ThinHourly,
+    /// The thinning preset's daily tier (up to 28 days).
+    ThinDaily,
+    /// The thinning preset's weekly tier (after 28 days).
+    ThinWeekly,
+    MaxVersions,
+    MinVersions,
+}
+
+/// Why a version stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "rule", rename_all = "snake_case")]
+pub enum KeepReason {
+    /// A rule keeps it.
+    Rule(RetentionRule),
+    /// Protected ([`PROTECTED_TAG`]): never removed, not counted by the cap.
+    Protected,
+    /// The newest version of its source: never removed (floor).
+    Newest,
+    /// Kept by [`Retention::min_versions`] (floor).
+    MinVersions,
+    /// Dated in the future (a clock that was wrong): never removed.
+    Future,
+    /// [`RetentionMode::All`], or the thinning preset under its cap.
+    UnderCap,
+}
+
+/// Why a version goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveReason {
+    /// No rule keeps it.
+    NoRule,
+    /// Above [`Retention::max_versions`].
+    OverCap,
+}
+
+/// One version in a retention plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct RetentionPreview {
-    pub keep: Vec<SnapshotEntry>,
-    pub remove: Vec<SnapshotEntry>,
+pub struct VersionDecision {
+    /// A real version, or a simulated one (`id` empty, `time_ms` set).
+    pub snapshot: SnapshotEntry,
+    pub keep: bool,
+    /// Every reason that keeps it (empty when removed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<KeepReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_by: Option<RemoveReason>,
+}
+
+/// A rule that the plan shows as doing nothing or as fighting another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleWarningKind {
+    /// Its period is shorter than the time between two runs: it keeps nothing more than
+    /// the next longer rule (an hourly rule with a daily schedule).
+    ShorterThanSchedule,
+    /// It keeps no version that another rule does not keep already.
+    NoEffect,
+    /// The cap is below the floor ([`Retention::min_versions`]): the floor wins.
+    CapBelowFloor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleWarning {
+    pub rule: RetentionRule,
+    pub kind: RuleWarningKind,
+}
+
+/// A retention plan: real versions (preview of the next forget) or simulated ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RetentionTimeline {
+    /// Newest first; every source of the job (`snapshot.paths` tells them apart).
+    pub versions: Vec<VersionDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RuleWarning>,
+    #[serde(default)]
+    pub kept: u32,
+    #[serde(default)]
+    pub removed: u32,
+    /// The oldest version kept (the oldest restore point).
+    #[serde(default)]
+    pub oldest_kept_ms: Option<u64>,
+    /// The moment the plan was made for.
+    #[serde(default)]
+    pub now_ms: u64,
+    /// The versions are made up by the simulator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simulated: bool,
+}
+
+/// The simulator's made-up history: one version every `interval_s` for `days` days up to
+/// now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionSimulation {
+    pub interval_s: u64,
+    /// 1..=[`SIMULATION_MAX_DAYS`].
+    pub days: u32,
+}
+
+/// Longest simulated history.
+pub const SIMULATION_MAX_DAYS: u32 = 3660;
+
+/// `POST /api/v1/backup/restic/plan/retention` (no side effects): what these rules keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPlanRequest {
+    /// The rules being edited (not saved yet).
+    pub retention: Retention,
+    /// A saved job: its real versions are planned (this NAS' snapshots of the job).
+    #[serde(default)]
+    pub job: Option<String>,
+    /// Simulated versions instead of (or without) a job.
+    #[serde(default)]
+    pub simulate: Option<RetentionSimulation>,
+    /// Time between two runs of the schedule (the editor derives it), to flag rules that do
+    /// nothing ([`RuleWarningKind::ShorterThanSchedule`]).
+    #[serde(default)]
+    pub schedule_interval_s: Option<u64>,
+}
+
+/// `POST /api/v1/backup/restic/jobs/{name}/snapshots/{id}/tags`: protect / label a version
+/// (a task: the repository is written; the version's id changes, restic rewrites the
+/// snapshot file). `None`: unchanged; `label: Some("")` removes the label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SnapshotTagsRequest {
+    #[serde(default)]
+    pub protected: Option<bool>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Slices of the rotating data verification: the pack id space cut in this many parts
+/// (restic's `--read-data-subset n/m` with m = 256).
+pub const VERIFY_SLICES: u32 = 256;
+
+/// The persisted state of the rotating data verification ([`BackupStatus::verify`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VerifyState {
+    /// The next slice to read (0-based, below [`VERIFY_SLICES`]).
+    #[serde(default)]
+    pub next_slice: u32,
+    /// When each slice was last read without error (index = slice; 0: never). Empty until
+    /// the first rotating verification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slice_read_ms: Vec<u64>,
+    /// When the last full pass over every slice ended.
+    #[serde(default)]
+    pub last_full_pass_ms: Option<u64>,
+    /// The last verification: slices read, data read, how long, whether the time limit
+    /// stopped it.
+    #[serde(default)]
+    pub last_slices: u32,
+    #[serde(default)]
+    pub last_read_bytes: u64,
+    #[serde(default)]
+    pub last_duration_s: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_stopped_at_limit: bool,
+}
+
+/// Coverage of the data verification for the view: "100 % read in the last N months".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VerifyCoverage {
+    /// The window ([`Maintenance::verify_months`]).
+    pub window_months: u32,
+    /// Slices read without error inside the window, of `total_slices`.
+    pub slices_read: u32,
+    pub total_slices: u32,
+    /// When the least recently read of the slices read so far was read (`None`: no slice
+    /// read yet). Whether every slice was read: `slices_read == total_slices`.
+    #[serde(default)]
+    pub oldest_read_ms: Option<u64>,
+    /// What the scheduled checks read back with the saved settings (`None` before the
+    /// repository size is known); the interface shows it for a destination that may charge
+    /// for it ([`Destination::paid_egress`]), and while editing computes it again with
+    /// [`Maintenance::check_read_bytes`]. Added by package B.
+    #[serde(default)]
+    pub read_estimate: Option<CheckReadEstimate>,
+}
+
+/// What put a job in restore-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreOnlyCause {
+    /// A scheduled or manual check found errors.
+    Check,
+    /// The rotating data verification found errors.
+    Verify,
+}
+
+/// A job whose repository check found errors: no backup, prune or forget runs until an
+/// administrator acknowledges (`POST …/jobs/{name}/acknowledge`); restores, browsing and
+/// checks still work ([`BackupStatus::restore_only`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreOnly {
+    pub since_ms: u64,
+    pub cause: RestoreOnlyCause,
+    /// The errors found (at most 50, English, redacted).
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+/// An alert raised by a run ([`RunStats::alerts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    /// The run added more than [`AlertSettings::growth_bytes`].
+    Growth,
+    /// New + changed + removed files above [`AlertSettings::change_pct`] of the previous
+    /// version's files.
+    FileChanges,
+    /// The run added far more than usual ([`AlertSettings::spike_factor`] × the learned
+    /// baseline): mass encryption, a wrong mount.
+    ChangeSpike,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupAlert {
+    pub kind: AlertKind,
+    /// What was measured (bytes, or files) and the threshold it passed.
+    pub value: u64,
+    pub threshold: u64,
+    /// `value` and `threshold` count files (file changes, a change spike by files), not
+    /// bytes (B1, package D).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
+}
+
+/// One run of a job (`<state>/backup/<job>.runs.json`, newest first, at most
+/// [`RUN_HISTORY_MAX`]): the per-run statistics and the alerts' learned baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RunStats {
+    pub started_ms: u64,
+    #[serde(default)]
+    pub ended_ms: u64,
+    pub ok: bool,
+    /// The attempt of the scheduler run (1: first; more after automatic retries).
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub files_new: u64,
+    #[serde(default)]
+    pub files_changed: u64,
+    /// The previous version's files that are gone (its total − changed − unmodified).
+    #[serde(default)]
+    pub files_removed: u64,
+    #[serde(default)]
+    pub files_total: u64,
+    #[serde(default)]
+    pub bytes_added: u64,
+    #[serde(default)]
+    pub bytes_added_packed: u64,
+    #[serde(default)]
+    pub bytes_total: u64,
+    /// The versions this run wrote (one per source).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<BackupAlert>,
+    /// Redacted English error of a failed run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Runs kept in a job's history.
+pub const RUN_HISTORY_MAX: usize = 200;
+
+/// How a file or folder differs between two versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    /// Other contents.
+    Changed,
+    /// Same contents, other metadata (mode, owner, times).
+    Metadata,
+    /// A file became a folder or the other way round.
+    TypeChanged,
+}
+
+/// One line of a change list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffEntry {
+    /// Path inside the snapshot (`/volume1/docs/a.txt`).
+    pub path: String,
+    pub kind: ChangeKind,
+    #[serde(default)]
+    pub dir: bool,
+    #[serde(default)]
+    pub size_before: Option<u64>,
+    #[serde(default)]
+    pub size_after: Option<u64>,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiffSummary {
+    #[serde(default)]
+    pub added: u64,
+    #[serde(default)]
+    pub removed: u64,
+    #[serde(default)]
+    pub changed: u64,
+    #[serde(default)]
+    pub metadata: u64,
+    #[serde(default)]
+    pub bytes_added: u64,
+    #[serde(default)]
+    pub bytes_removed: u64,
+}
+
+/// `GET /api/v1/backup/restic/jobs/{name}/diff?to=&from=&limit=`: the change list between
+/// two versions (`from` omitted: the previous version of the same source).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SnapshotDiff {
+    pub from: String,
+    pub to: String,
+    /// Sorted by path folder by folder (a folder before its contents); at most `limit`
+    /// (the CSV has every line). `truncated`: more follow, the next page starts `after` the
+    /// last path.
+    pub entries: Vec<DiffEntry>,
+    pub summary: DiffSummary,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Default and largest `limit` of a JSON change list.
+pub const DIFF_LIMIT_DEFAULT: u32 = 1000;
+pub const DIFF_LIMIT_MAX: u32 = 10_000;
+
+/// Alert thresholds: global defaults ([`BackupDefaults::alerts`]), each overridable per job
+/// ([`JobOverrides`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertSettings {
+    /// A run adding more than this (0: off). Default 500 MB.
+    #[serde(default = "default_growth_bytes")]
+    pub growth_bytes: u64,
+    /// New + changed + removed files above this share of the previous version's files, in
+    /// whole percent (0: off). Default 50.
+    #[serde(default = "default_change_pct")]
+    pub change_pct: u32,
+    /// A run adding more than this many times the learned baseline (the median of the last
+    /// successful runs) (0: off). Default 10.
+    #[serde(default = "default_spike_factor")]
+    pub spike_factor: u32,
+    /// Successful runs needed before the baseline is trusted. Default 5.
+    #[serde(default = "default_baseline_runs")]
+    pub baseline_runs: u32,
+}
+
+fn default_growth_bytes() -> u64 {
+    500_000_000
+}
+fn default_change_pct() -> u32 {
+    50
+}
+fn default_spike_factor() -> u32 {
+    10
+}
+fn default_baseline_runs() -> u32 {
+    5
+}
+
+impl Default for AlertSettings {
+    fn default() -> Self {
+        AlertSettings {
+            growth_bytes: default_growth_bytes(),
+            change_pct: default_change_pct(),
+            spike_factor: default_spike_factor(),
+            baseline_runs: default_baseline_runs(),
+        }
+    }
+}
+
+/// Global defaults of every job (`backup` key, [`BackupConfig::defaults`];
+/// `GET`/`PUT /api/v1/backup/restic/defaults`). B7 adds the other defaults here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupDefaults {
+    #[serde(default)]
+    pub alerts: AlertSettings,
+    /// Automatic retry of a failed run (the scheduler's gate): attempts are the cap.
+    #[serde(default = "default_retry")]
+    pub retry: Retry,
+}
+
+fn default_retry() -> Retry {
+    Retry::TRANSFER
+}
+
+impl Default for BackupDefaults {
+    fn default() -> Self {
+        BackupDefaults {
+            alerts: AlertSettings::default(),
+            retry: default_retry(),
+        }
+    }
+}
+
+/// A job's own values; `None`: the global default ([`BackupDefaults`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct JobOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spike_factor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Retry>,
+}
+
+impl JobOverrides {
+    pub fn is_empty(&self) -> bool {
+        *self == JobOverrides::default()
+    }
+}
+
+impl BackupDefaults {
+    /// The values a job uses: its overrides over these defaults.
+    pub fn with(&self, o: &JobOverrides) -> BackupDefaults {
+        BackupDefaults {
+            alerts: AlertSettings {
+                growth_bytes: o.growth_bytes.unwrap_or(self.alerts.growth_bytes),
+                change_pct: o.change_pct.unwrap_or(self.alerts.change_pct),
+                spike_factor: o.spike_factor.unwrap_or(self.alerts.spike_factor),
+                baseline_runs: o.baseline_runs.unwrap_or(self.alerts.baseline_runs),
+            },
+            retry: o.retry.unwrap_or(self.retry),
+        }
+    }
 }
 
 // ---- the worker protocol ----
@@ -718,6 +1435,64 @@ pub enum WorkerOp {
         #[serde(default)]
         scope: Option<SnapshotScope>,
     },
+    /// B1 retention: plans the versions in `scope` with [`retention::plan`] (the cap, the
+    /// thinning preset, the floors, protected versions) and, unless `dry_run`, removes the
+    /// ones it does not keep ([`WorkerEvent::Retained`]).
+    Retain {
+        scope: SnapshotScope,
+        retention: Retention,
+        dry_run: bool,
+        #[serde(default)]
+        min_age_days: u32,
+        #[serde(default)]
+        schedule_interval_s: Option<u64>,
+    },
+    /// B1: protects / labels one version ([`PROTECTED_TAG`], [`LABEL_TAG_PREFIX`]); the
+    /// snapshot file is rewritten, so the version gets a new id ([`WorkerEvent::Tagged`]).
+    Tag {
+        snapshot: String,
+        #[serde(default)]
+        protected: Option<bool>,
+        /// `Some("")`: remove the label.
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        scope: Option<SnapshotScope>,
+    },
+    /// B1 rotating verification: the structure check, then the data of slices `from`,
+    /// `from + 1` … (mod `total`), at most `max` of them, stopping after `time_limit_s`
+    /// (0: no limit) at a slice boundary ([`WorkerEvent::Verified`]).
+    Verify {
+        total: u32,
+        from: u32,
+        max: u32,
+        #[serde(default)]
+        time_limit_s: u32,
+    },
+    /// B1 change list between two versions (`from` `None`: the previous version of the same
+    /// source in `scope`). `csv`: every line as CSV on the standard output (events on the
+    /// standard error, as [`WorkerOp::Stream`]); else at most `limit` entries in the event.
+    Diff {
+        to: String,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        csv: bool,
+        #[serde(default)]
+        scope: Option<SnapshotScope>,
+        /// The next page: only lines after this path in the list's order (paths compared
+        /// folder by folder, a folder before its contents). Not for `csv`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        /// Only paths containing this text (ignoring case); the summary counts these only.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        filter: String,
+        /// Only these kinds (empty: every kind); the summary counts these only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kinds: Vec<ChangeKind>,
+    },
 }
 
 /// Standard input of the worker.
@@ -771,6 +1546,9 @@ pub enum WorkerEvent {
     Checked {
         errors: Vec<String>,
         warnings: Vec<String>,
+        /// Size of the data packs read back (B1, package B; 0 from an older worker).
+        #[serde(default)]
+        read_bytes: u64,
     },
     Snapshots { list: Vec<SnapshotEntry> },
     Entries { list: Vec<NodeEntry> },
@@ -790,6 +1568,23 @@ pub enum WorkerEvent {
     /// A single file's stream: its size, sent before its first byte (rynasd answers it as
     /// `Content-Length`, so a download that breaks off shows as broken).
     StreamSize { bytes: u64 },
+    /// Answer of [`WorkerOp::Retain`].
+    Retained { timeline: RetentionTimeline },
+    /// Answer of [`WorkerOp::Tag`]: the version under its new id.
+    Tagged { snapshot: SnapshotEntry },
+    /// Answer of [`WorkerOp::Verify`].
+    Verified {
+        /// The slices read without error, in order.
+        slices: Vec<u32>,
+        /// Where the next verification starts.
+        next: u32,
+        read_bytes: u64,
+        stopped_at_limit: bool,
+        errors: Vec<String>,
+        warnings: Vec<String>,
+    },
+    /// Answer of [`WorkerOp::Diff`] (with `csv`, `diff.entries` is empty).
+    Diffed { diff: SnapshotDiff },
     /// The operation failed (the last line).
     Error { message: String },
 }
@@ -832,5 +1627,56 @@ mod scope_tests {
         let op: WorkerOp =
             serde_json::from_str(r#"{"op":"backup","sources":[],"tags":[],"host":"h","excludes":[]}"#).unwrap();
         assert!(matches!(op, WorkerOp::Backup { scope: None, .. }));
+    }
+}
+
+#[cfg(test)]
+mod b1_tests {
+    use super::*;
+
+    #[test]
+    fn documents_from_before_b1_still_read() {
+        let r: Retention = serde_json::from_str(r#"{"last":3,"daily":7}"#).unwrap();
+        assert_eq!(r.mode, RetentionMode::Rules);
+        assert_eq!((r.max_versions, r.min_versions), (0, 0));
+        assert!(!Retention::thinning(30).is_empty());
+        assert!(Retention { last: 0, daily: 0, ..Retention::SMART }.hourly > 0);
+        let m: Maintenance = serde_json::from_str(r#"{"prune_every_days":7}"#).unwrap();
+        assert_eq!((m.verify_months, m.check_time_limit_s), (0, 0));
+        let c: BackupConfig = serde_json::from_str(r#"{"jobs":[]}"#).unwrap();
+        assert_eq!(c.defaults, BackupDefaults::default());
+        let s: BackupStatus = serde_json::from_str(r#"{"snapshots":2}"#).unwrap();
+        assert!(s.restore_only.is_none() && s.verify.slice_read_ms.is_empty());
+        let e: SnapshotEntry =
+            serde_json::from_str(r#"{"id":"a","time_ms":1,"hostname":"h","paths":[],"tags":[]}"#).unwrap();
+        assert!(e.summary.is_none());
+    }
+
+    #[test]
+    fn overrides_win_over_the_defaults() {
+        let g = BackupDefaults::default();
+        assert_eq!(g.with(&JobOverrides::default()), g);
+        assert_eq!(serde_json::to_string(&JobOverrides::default()).unwrap(), "{}");
+        let o = JobOverrides { growth_bytes: Some(0), retry: Some(Retry { attempts: 5, ..Retry::TRANSFER }), ..Default::default() };
+        let e = g.with(&o);
+        assert_eq!(e.alerts.growth_bytes, 0);
+        assert_eq!(e.alerts.spike_factor, g.alerts.spike_factor);
+        assert_eq!(e.retry.attempts, 5);
+    }
+
+    #[test]
+    fn protection_and_labels_are_tags() {
+        let e = SnapshotEntry {
+            tags: vec!["rynas".into(), PROTECTED_TAG.into(), format!("{LABEL_TAG_PREFIX}before upgrade")],
+            ..Default::default()
+        };
+        assert!(e.is_protected());
+        assert_eq!(e.label(), Some("before upgrade"));
+        assert!(valid_label("before upgrade"));
+        assert!(!valid_label("a,b") && !valid_label("  ") && !valid_label(&"x".repeat(LABEL_MAX + 1)));
+        let op: WorkerOp = serde_json::from_str(r#"{"op":"tag","snapshot":"latest","protected":true}"#).unwrap();
+        assert!(matches!(op, WorkerOp::Tag { protected: Some(true), label: None, .. }));
+        let r: KeepReason = serde_json::from_str(r#"{"kind":"rule","rule":"thin_daily"}"#).unwrap();
+        assert_eq!(r, KeepReason::Rule(RetentionRule::ThinDaily));
     }
 }

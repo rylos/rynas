@@ -311,6 +311,8 @@ Before adding a text, check the glossary; a new concept gets a row here first.
 | the File app | Files | File (never "file manager", "gestore file", "app File") |
 | shared folder (the object) | shared folder | cartella condivisa |
 | network export of it | share (SMB/NFS share) | condivisione |
+| a shared folder offered by the rsync service | rsync module (named after the shared folder) | modulo rsync |
+| the rsync daemon's own password of a user | rsync password (never "rsync account password") | password rsync |
 | physical device | drive | disco |
 | removable device | removable drive | unità rimovibile |
 | disk of the OS | system disk | disco di sistema |

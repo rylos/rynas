@@ -41,6 +41,7 @@ use crate::ops::{Error, Ops, Res, user};
 pub mod crypt;
 mod homes;
 mod ids;
+mod rsync;
 
 /// What these endpoints work on: the store and tasks of [`Ops`] plus typed access to the
 /// domains registered in it, and the record of the home moves waiting for confirmation.
@@ -119,6 +120,9 @@ pub fn router(st: SvcState) -> Router {
         .route("/v1/services/smb", get(smb_get).put(smb_put))
         .route("/v1/services/smb/recycle-cleanup", post(recycle_cleanup))
         .route("/v1/services/nfs", get(nfs_get).put(nfs_put))
+        .route("/v1/services/rsync", get(rsync::rsync_get).put(rsync::rsync_put))
+        .route("/v1/services/rsync/password/{user}", post(rsync::rsync_password_set))
+        .route("/v1/services/rsync/password/{user}/remove", post(rsync::rsync_password_remove))
         .route(
             "/v1/services/homes",
             get(homes::homes_get).put(homes::homes_put),

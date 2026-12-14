@@ -46,10 +46,17 @@ use rustic_core::{
 };
 use rustic_core::repofile::SnapshotFile;
 mod zipstream;
+// B1 (docs/backup/b1-work-packages.md): one module per package
+/// Package C: change list between two versions (CSV too).
+mod diff;
+/// Package A: retention with the shared engine, protected / labelled versions.
+mod retention;
+/// Package B: rotating data verification with a time limit.
+mod verify;
 
 use rynas_api_types::backup::{
-    NodeEntry, RepoSpec, Retention, SnapshotEntry, SnapshotScope, TestOutcome, WorkerEvent,
-    WorkerOp, WorkerRequest, WorkerSource, redact_secrets,
+    NodeEntry, RepoSpec, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
+    WorkerEvent, WorkerOp, WorkerRequest, WorkerSource, redact_secrets,
 };
 
 type Res<T> = Result<T, String>;
@@ -77,7 +84,8 @@ fn scrub(ev: &WorkerEvent) -> WorkerEvent {
         WorkerEvent::Error { message } => WorkerEvent::Error {
             message: redact(message),
         },
-        WorkerEvent::Checked { errors, warnings } => WorkerEvent::Checked {
+        WorkerEvent::Checked { errors, warnings, read_bytes } => WorkerEvent::Checked {
+            read_bytes: *read_bytes,
             errors: errors.iter().map(|e| redact(e)).collect(),
             warnings: warnings.iter().map(|e| redact(e)).collect(),
         },
@@ -458,6 +466,23 @@ fn entry(s: &rustic_core::repofile::SnapshotFile) -> SnapshotEntry {
         files: s.summary.as_ref().map(|x| x.total_files_processed),
         bytes: s.summary.as_ref().map(|x| x.total_bytes_processed),
         added_bytes: s.summary.as_ref().map(|x| x.data_added),
+        // B1 run statistics (package C reads them)
+        summary: s.summary.as_ref().map(|x| SnapshotSummary {
+            files_new: x.files_new,
+            files_changed: x.files_changed,
+            files_unmodified: x.files_unmodified,
+            dirs_new: x.dirs_new,
+            dirs_changed: x.dirs_changed,
+            dirs_unmodified: x.dirs_unmodified,
+            data_added_bytes: x.data_added,
+            data_added_packed_bytes: x.data_added_packed,
+            total_files: x.total_files_processed,
+            total_bytes: x.total_bytes_processed,
+            backup_start_ms: ms(&x.backup_start),
+            backup_end_ms: ms(&x.backup_end),
+        }),
+        // rustic's delete protection (delete-never, or delete-after still in the future)
+        delete_protected: s.must_keep(&rustic_core::jiff::Zoned::now()),
     }
 }
 
@@ -662,7 +687,6 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             read_percent,
             slice,
         } => {
-            let repo = open(&cx)?;
             let mut opts = CheckOptions::default();
             if let Some((n, m)) = slice.filter(|(n, m)| *m > 0 && *n >= 1 && n <= m) {
                 opts = opts
@@ -676,7 +700,7 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 };
                 opts = opts.read_data(true).read_data_subset(subset);
             }
-            let res = repo.check(opts).map_err(err)?;
+            let (res, read_bytes) = verify::check_counting(&cx, opts)?;
             let (mut errors, mut warnings) = (Vec::new(), Vec::new());
             for (level, e) in &res.0 {
                 if format!("{level:?}") == "Error" {
@@ -685,7 +709,7 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                     warnings.push(e.to_string());
                 }
             }
-            Ok(WorkerEvent::Checked { errors, warnings })
+            Ok(WorkerEvent::Checked { errors, warnings, read_bytes })
         }
         WorkerOp::Snapshots { scope } => {
             let repo = open(&cx)?;
@@ -897,6 +921,27 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             let (files, bytes) = z.finish()?;
             Ok(WorkerEvent::Streamed { bytes, files })
         }
+        // B1
+        WorkerOp::Retain {
+            scope,
+            retention,
+            dry_run,
+            min_age_days,
+            schedule_interval_s,
+        } => retention::retain(&cx, &scope, &retention, dry_run, min_age_days, schedule_interval_s),
+        WorkerOp::Tag {
+            snapshot,
+            protected,
+            label,
+            scope,
+        } => retention::tag(&cx, &snapshot, protected, label.as_deref(), scope.as_ref()),
+        WorkerOp::Verify {
+            total,
+            from,
+            max,
+            time_limit_s,
+        } => verify::verify(&cx, total, from, max, time_limit_s),
+        op @ WorkerOp::Diff { .. } => diff::diff(&cx, op),
         WorkerOp::Stats => {
             let repo = open(&cx)?;
             let infos = repo.infos_files().map_err(err)?;
@@ -986,7 +1031,7 @@ fn main() {
         }
     };
     let _ = SECRETS.set(req.repo.secret_values());
-    if matches!(req.op, WorkerOp::Stream { .. }) {
+    if matches!(req.op, WorkerOp::Stream { .. } | WorkerOp::Diff { csv: true, .. }) {
         RAW_STDOUT.store(true, Ordering::Relaxed);
     }
     install_signal_handlers();

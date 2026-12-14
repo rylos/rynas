@@ -100,7 +100,7 @@ cargo build --release --locked --manifest-path crates/rynas-files-worker/Cargo.t
 # (crates/rynas-backup-worker, D-BACKUP; needs Rust 1.91)
 cargo build --release --locked --manifest-path crates/rynas-backup-worker/Cargo.toml
 # the release profile strips symbols; drop the compiler version notes too (lintian)
-for b in rynasd rynasctl rynas-btrbk-filter rynas-web rynas-files-worker rynas-backup-worker rynas-photosd rynas-surveillanced; do
+for b in rynasd rynasctl rynas-btrbk-filter rynas-rsync-helper rynas-web rynas-files-worker rynas-backup-worker rynas-photosd rynas-surveillanced; do
     objcopy --remove-section=.comment "$CARGO_TARGET_DIR/release/$b"
 done
 
@@ -166,6 +166,16 @@ fmt_license() { sed -e 's/[[:space:]]*$//' -e 's/^$/./' -e 's/^/ /' "$1"; }
 } > "$STAGE/copyright"
 rm -f "$STAGE/ofl.txt"
 
+# the Debian changelog: an entry for this version (its notes are the GitHub release's) on top
+# of the hand-written history, so apt and the Updates page show the version being installed
+CHANGELOG_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+{
+    printf 'rynas (%s-1) trixie; urgency=medium\n\n' "$CHANGELOG_VERSION"
+    printf '  * Version %s: see the release notes at\n' "$CHANGELOG_VERSION"
+    printf '    https://github.com/rylos/rynas/releases/tag/v%s\n\n' "$CHANGELOG_VERSION"
+    printf ' -- Marco Ziliani <508111+rylos@users.noreply.github.com>  %s\n\n' "$(date -u -R -d "@$SOURCE_DATE_EPOCH")"
+    cat packaging/deb/changelog
+} > "$STAGE/changelog"
 # binaries are already stripped by the release profile
 mkdir -p "$ROOT/target/debian"
 cargo deb -p rynas-web --no-build --no-strip -o "$ROOT/target/debian/"

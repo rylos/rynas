@@ -59,7 +59,7 @@ The Surveillance plugin of rynas: IP cameras recorded on events the cameras dete
 live view, timeline and alerts. Its daemon, rynas-surveillanced, runs as its own system \
 user; without an enabled camera it starts on the first request and stops when idle: \
 installed and unused, it takes no memory."""
-changelog = "../../packaging/deb/changelog"
+changelog = "../../target/deb-stage/changelog"
 maintainer-scripts = "../../packaging/surveillance/maintainer-scripts"
 assets = [
     ["target/release/rynas-surveillanced", "usr/libexec/rynas/", "755"],

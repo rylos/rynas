@@ -322,8 +322,16 @@ fn open_config(
         Some(m) => Arc::new(rynas_services::crypt::MemoryCrypt::new(true).with_shares(m.clone())),
         None => Arc::new(rynas_services::crypt::HostCrypt::new(Some(subvolumes.clone()), &args.state_dir)),
     };
+    // the firewall, read only: the rsync daemon allows its local networks by default
+    let fw_runner: Arc<dyn rynas_services::firewall::FwRunner> = if args.dry_system {
+        Arc::new(rynas_services::firewall::fake::FakeRunner::new(args.state_dir.join("firewall-dry")))
+    } else {
+        Arc::new(rynas_services::firewall::HostRunner)
+    };
+    let fw_view = Arc::new(rynas_services::firewall::Firewall::new(&args.state_dir, fw_runner));
     let shares = Arc::new(
         SharesDomain::new(host, accounts)
+            .with_firewall(fw_view)
             .with_subvolumes(subvolumes)
             .with_removed(Arc::new(rynas_services::removed::RemovedShares::in_dir(
                 &args.state_dir,
@@ -1624,6 +1632,20 @@ fn main() -> std::io::Result<()> {
                 docker: state.docker.clone(),
                 admins: ops.admins.clone(),
             });
+            // the rsync daemon's default `hosts allow` is the firewall's local networks: the
+            // shares key is written again when they changed (nothing when they did not)
+            {
+                let cfg = ops.config.clone();
+                let rt = tokio::runtime::Handle::current();
+                rynasd::firewall::on_networks_changed(move || {
+                    let cfg = cfg.clone();
+                    rt.spawn_blocking(move || match cfg.rerender(rynas_services::SHARES_KEY, &|l| tracing::info!("rsync hosts: {l}")) {
+                        Ok(true) => tracing::info!("rsync: hosts allow follows the firewall's local networks"),
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("rsync: hosts allow not written again: {e}"),
+                    });
+                });
+            }
             rynasd::firewall::spawn(svc.clone());
             state.firewall = Some(svc);
         }

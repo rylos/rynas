@@ -11,6 +11,10 @@ mod agent;
 pub mod pcs;
 pub mod restore_requests;
 mod restic;
+mod restic_defaults;
+mod restic_retention;
+mod restic_runs;
+mod restic_verify;
 
 use leptos::prelude::*;
 
@@ -25,6 +29,8 @@ const TABS: &[&str] = &["bk.tab.restic", "bk.tab.pcs", "bk.tab.agent"];
 pub fn BackupPage() -> impl IntoView {
     let tab = crate::ui::tab_signal(TABS.len(), 0);
     let edit = RwSignal::new(None::<Option<rynas_api_types::backup::BackupJobView>>);
+    // the backup defaults drawer (alerts, retry), opened from the first tab's header
+    let defaults = RwSignal::new(false);
     let add_pc = RwSignal::new(None::<bool>);
     let agent_header = RwSignal::new(None::<bool>);
     // `GET /pcbackup`: both PC tabs show the agents, one value for the two (each reads it again
@@ -41,7 +47,7 @@ pub fn BackupPage() -> impl IntoView {
             // each tab's actions live in the page header (one pattern for every tab)
             <PageHeader icon=icons::ARCHIVE_RESTORE title="bk.title" subtitle="bk.subtitle">
                 {move || match tab.get() {
-                    0 => restic::create_button(edit),
+                    0 => restic::create_button(edit, defaults),
                     1 => pcs::header_buttons(add_pc),
                     _ => agent::header_buttons(agent_header),
                 }}
@@ -51,7 +57,7 @@ pub fn BackupPage() -> impl IntoView {
             {crate::shell::is_admin().then(|| restore_requests::restore_requests(None, "card widget w-12"))}
             <section class="card widget w-12">
                 {tabs("bkp", TABS, tab, "bk.title")}
-                <div role="tabpanel" id="bkp-p0" aria-labelledby="bkp-t0" hidden=move || !active0.get()>{move || seen0.get().then(|| restic::panel(edit))}</div>
+                <div role="tabpanel" id="bkp-p0" aria-labelledby="bkp-t0" hidden=move || !active0.get()>{move || seen0.get().then(|| restic::panel(edit, defaults))}</div>
                 <div role="tabpanel" id="bkp-p1" aria-labelledby="bkp-t1" hidden=move || !active1.get()>{move || seen1.get().then(|| pcs::panel(add_pc, overview, active1))}</div>
                 <div role="tabpanel" id="bkp-p2" aria-labelledby="bkp-t2" hidden=move || !active2.get()>{move || seen2.get().then(|| agent::panel(agent_header, Callback::new(move |_| tab.set(1)), overview, active2))}</div>
             </section>

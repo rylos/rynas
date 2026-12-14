@@ -9,20 +9,30 @@
 //! - A generated repository password is shown once, with the warning that without it the
 //!   backup cannot be read; the dialog closes only after "I have saved it".
 //! - Versions: the snapshots of the repository, their folders, restore of files and folders
-//!   to the original place or to another folder, download of one file.
+//!   to the original place or to another folder, download of one file; protect (pin) and
+//!   label a version, its change list.
+//! - The job drawer (the job's name): state, restore-only banner, the last run's statistics,
+//!   the run history, verification, retention and the alert / retry values it uses (B1).
+//! - B1 parts live in their own modules: [`super::restic_retention`] (retention editor and
+//!   timeline), [`super::restic_runs`] (runs, change lists), [`super::restic_verify`]
+//!   (verification, restore-only), [`super::restic_defaults`] (global defaults, overrides).
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::backup::{
     BackupJob, BackupJobCreated, BackupJobRequest, BackupJobView, BackupSource, CheckRequest, Destination, DestinationSecrets, Maintenance,
-    NodeEntry, RestoreRequest, RestoreTarget, Retention, SnapshotEntry, SshKeyCreated, TestOutcome, TestRequest, TestResult,
+    NodeEntry, RestoreRequest, RestoreTarget, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome, TestRequest, TestResult, valid_label,
 };
+
+use super::restic_defaults::{self, OverrideDraft};
+use super::restic_retention::{self, RetentionDraft};
+use super::{restic_runs, restic_verify};
 use rynas_api_types::scheduler::TaskTrigger;
 use rynas_api_types::{ShareView, TaskStatus};
 
 use crate::api;
 use crate::form::{In, SaveBar, area_field, number_field, save_bar, save_bar_with, segmented, select_field, switch, text_field};
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::schedule::ScheduleEditor;
 use crate::pages::scheduler::{run_status, trigger_text};
@@ -53,16 +63,6 @@ fn kind_key(d: &Destination) -> &'static str {
     }
 }
 
-/// "7 d · 4 w · 12 m".
-fn retention_text(r: &Retention) -> String {
-    let parts: Vec<String> = [(r.last, "bk.u.last"), (r.hourly, "bk.u.h"), (r.daily, "bk.u.d"), (r.weekly, "bk.u.w"), (r.monthly, "bk.u.m"), (r.yearly, "bk.u.y")]
-        .into_iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, k)| format!("{n}\u{a0}{}", t(k)))
-        .collect();
-    parts.join(" · ")
-}
-
 fn source_text(s: &BackupSource) -> String {
     match s {
         BackupSource::Share { name } => name.clone(),
@@ -71,8 +71,9 @@ fn source_text(s: &BackupSource) -> String {
     }
 }
 
-pub fn create_button(edit: RwSignal<Option<Option<BackupJobView>>>) -> AnyView {
+pub fn create_button(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<bool>) -> AnyView {
     view! {
+        {restic_defaults::defaults_button(defaults)}
         <button class="btn primary" on:click=move |_| edit.set(Some(None))>
             <Icon icon=icons::PLUS size=16 /><span class="btn-label">{tr("bk.create")}</span>
         </button>
@@ -81,12 +82,16 @@ pub fn create_button(edit: RwSignal<Option<Option<BackupJobView>>>) -> AnyView {
 }
 
 /// The tab: the job list and its dialogs.
-pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>) -> AnyView {
+pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<bool>) -> AnyView {
     let jobs = Remote::<Vec<BackupJobView>>::with_config(JOBS);
     let del = RwSignal::new(None::<String>);
     let versions = RwSignal::new(None::<String>);
-    let check = RwSignal::new(None::<String>);
+    let check = RwSignal::new(None::<BackupJobView>);
+    let detail = RwSignal::new(None::<String>);
+    // the change list open: the job and the versions of a run (one per source)
+    let diff = RwSignal::new(None::<(String, Vec<String>)>);
     let shown_password = RwSignal::new(None::<String>);
+    let ctx = Ctx { jobs, edit, del, versions, check, detail, diff };
     let table = move || {
         if let Some(v) = jobs.gate(4) {
             return v;
@@ -102,7 +107,7 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>) -> AnyView {
         let offsite = rows.iter().any(|v| v.job.destination.offsite());
         view! {
             {(!offsite).then(|| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { <span>{tr("bk.no_offsite")}</span> }.into_any()))}
-            {ui::table("", &["bk.col.job", "bk.col.where", "sch.col.schedule", "sch.col.last", "bk.col.size", ""], rows.into_iter().map(|v| job_row(v, jobs, edit, del, versions, check)).collect::<Vec<_>>())}
+            {ui::table("", &["bk.col.job", "bk.col.where", "sch.col.schedule", "sch.col.last", "bk.col.size", ""], rows.into_iter().map(|v| job_row(v, ctx)).collect::<Vec<_>>())}
         }
         .into_any()
     };
@@ -133,6 +138,7 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>) -> AnyView {
                             Ok(()) => {
                                 saved_pending();
                                 crate::config::changed();
+                                detail.set(None);
                                 close.try_run(());
                             }
                             Err(e) => error.set(Some(e.text())),
@@ -146,55 +152,59 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>) -> AnyView {
     view! {
         <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("bk.help")}</p>
         {table}
+        {move || detail.get().map(|n| job_drawer(n, ctx))}
         {deleter}
         {move || edit.get().map(|v| job_editor(v, shown_password, Callback::new(move |_| edit.set(None))))}
-        {move || versions.get().map(|n| versions_drawer(n, Callback::new(move |_| versions.set(None))))}
-        {move || check.get().map(|n| check_dialog(n, jobs, Callback::new(move |_| check.set(None))))}
+        {move || versions.get().map(|n| versions_drawer(n, diff, Callback::new(move |_| versions.set(None))))}
+        {move || check.get().map(|v| check_dialog(v, jobs, Callback::new(move |_| check.set(None))))}
+        {move || diff.get().map(|(n, list)| restic_runs::diff_dialog(n, list, Callback::new(move |_| diff.set(None))))}
+        {move || defaults.get().then(|| restic_defaults::defaults_drawer(Callback::new(move |_| defaults.set(false))))}
         {move || shown_password.get().map(|pw| password_dialog(pw, Callback::new(move |_| shown_password.set(None))))}
     }
     .into_any()
 }
 
-fn job_row(
-    v: BackupJobView,
+/// The tab's shared state: the list and which dialog is open.
+#[derive(Clone, Copy)]
+struct Ctx {
     jobs: Remote<Vec<BackupJobView>>,
     edit: RwSignal<Option<Option<BackupJobView>>>,
     del: RwSignal<Option<String>>,
     versions: RwSignal<Option<String>>,
-    check: RwSignal<Option<String>>,
-) -> AnyView {
-    let name = v.job.name.clone();
-    let deleting = v.pending == Some(rynas_api_types::PendingOp::Delete);
-    let not_applied = v.pending == Some(rynas_api_types::PendingOp::Add);
-    let running = RwSignal::new(v.running_task.is_some());
-    let n2 = name.clone();
-    let run = move |_| {
-        running.set(true);
-        let n = n2.clone();
-        spawn_local(async move {
-            let r = api::start_task(&job_url(&n, "/run"), None).await;
-            match r {
-                Ok(id) => {
-                    toast(Tone::Info, tf("bk.run.started", &[("name", &n)]));
-                    let done = tasks::follow(&id).await;
-                    running.try_set(false);
-                    match done {
-                        Ok(task) if task.status == TaskStatus::Ok => toast(Tone::Ok, tf("bk.run.ok", &[("name", &n)])),
-                        Ok(task) => toast(Tone::Err, tf("bk.run.failed", &[("name", &n), ("why", &tasks::task_error(&task))])),
-                        Err(_) => {}
-                    }
-                    jobs.reload();
+    check: RwSignal<Option<BackupJobView>>,
+    detail: RwSignal<Option<String>>,
+    diff: RwSignal<Option<(String, Vec<String>)>>,
+}
+
+/// Starts a run of `name` and follows it (toasts), `running` while it lasts.
+fn run_job(name: String, running: RwSignal<bool>, jobs: Remote<Vec<BackupJobView>>) {
+    running.set(true);
+    spawn_local(async move {
+        let r = api::start_task(&job_url(&name, "/run"), None).await;
+        match r {
+            Ok(id) => {
+                toast(Tone::Info, tf("bk.run.started", &[("name", &name)]));
+                let done = tasks::follow(&id).await;
+                running.try_set(false);
+                match done {
+                    Ok(task) if task.status == TaskStatus::Ok => toast(Tone::Ok, tf("bk.run.ok", &[("name", &name)])),
+                    Ok(task) => toast(Tone::Err, tf("bk.run.failed", &[("name", &name), ("why", &tasks::task_error(&task))])),
+                    Err(_) => {}
                 }
-                Err(e) => {
-                    running.set(false);
-                    toast(Tone::Err, e.text());
-                }
+                jobs.reload();
             }
-        });
-    };
-    let st = v.status.clone();
-    let warnings = st.last_warnings.clone();
-    let last = match (&v.last_run, &st.last_error) {
+            Err(e) => {
+                running.set(false);
+                toast(Tone::Err, e.text());
+            }
+        }
+    });
+}
+
+/// The last result of a job: a status pill and a line under it.
+fn last_view(v: &BackupJobView) -> AnyView {
+    let st = &v.status;
+    match (&v.last_run, &st.last_error) {
         // rynasd stopped in the middle of a run and put the system back at its next start (the
         // flag says so; the server's English sentence is only the tooltip)
         (_, Some(err)) if st.interrupted => {
@@ -213,20 +223,134 @@ fn job_row(
             Some(ms) => view! { <div class="cell-main">{ui::status(Tone::Ok, t("sch.run.ok").to_string())}<span class="cell-sub tnum">{i18n::short_when(ms)}</span></div> }.into_any(),
             None => view! { <span class="muted">{tr("bk.never")}</span> }.into_any(),
         },
+    }
+}
+
+/// The job drawer: the state with Run now and Versions, the restore-only banner, the last
+/// run's statistics, the run history, verification, retention and the alert / retry values.
+/// Built from the live list, so a run, a check or an acknowledge shows at once.
+fn job_drawer(name: String, ctx: Ctx) -> AnyView {
+    let close = Callback::new(move |_| ctx.detail.set(None));
+    let running = RwSignal::new(false);
+    let n0 = name.clone();
+    let current = Memo::new(move |_| ctx.jobs.data.with(|l| l.as_ref().and_then(|l| l.iter().find(|v| v.job.name == n0).cloned())));
+    Effect::new(move |_| {
+        if current.with(|v| v.as_ref().is_some_and(|v| v.running_task.is_some())) {
+            running.set(true);
+        }
+    });
+    let folds = ui::Folds::new();
+    let body = move || {
+        let Some(v) = current.get() else {
+            return ctx.jobs.gate(6).unwrap_or_else(|| ui::empty_line("bk.gone"));
+        };
+        let name = v.job.name.clone();
+        let st = v.status.clone();
+        let not_applied = v.pending == Some(rynas_api_types::PendingOp::Add);
+        let deleting = v.pending == Some(rynas_api_types::PendingOp::Delete);
+        let restore_only = st.restore_only.is_some();
+        let (n1, n2) = (name.clone(), name.clone());
+        let meta = [
+            st.repository_bytes.map(i18n::bytes),
+            Some(tn("bk.versions_count", u64::from(st.snapshots), &[])),
+            v.next_run_ms.filter(|_| v.enabled).map(|m| tf("sch.next", &[("when", &i18n::short_when(m))])),
+        ];
+        let status = view! {
+            <section class="status-card">
+                <div class="status-card-head">
+                    {last_view(&v)}
+                    {restore_only.then(|| ui::status(Tone::Err, t("bk.ro.title").to_string()))}
+                    {ui::pending_status(v.pending)}
+                </div>
+                <p class="status-meta small">{meta.into_iter().flatten().map(|m| view! { <span>{m}</span> }).collect_view()}</p>
+                <div class="btn-row">
+                    <button type="button" class="btn ghost sm" disabled=move || running.get() || not_applied || deleting || restore_only
+                        on:click=move |_| run_job(n1.clone(), running, ctx.jobs)>
+                        {crate::form::spinner_icon(running.into(), icons::PLAY)}{tr("run_now")}
+                    </button>
+                    <button type="button" class="btn ghost sm" disabled=not_applied on:click=move |_| ctx.versions.set(Some(n2.clone()))>
+                        <Icon icon=icons::HISTORY size=14 />{tr("bk.versions")}
+                    </button>
+                </div>
+            </section>
+        };
+        let banner = st.restore_only.clone().map(|ro| restic_verify::restore_only_banner(name.clone(), ro, Callback::new(move |_| ctx.jobs.reload())));
+        let last = st.last_run_stats.clone().map(|r| {
+            let versions = r.snapshots.clone();
+            let n3 = name.clone();
+            view! {
+                <div class="sec-head">
+                    <h3 class="mini-title">{tr("sch.col.last")}</h3>
+                    {(!versions.is_empty()).then(|| view! {
+                        <div class="sec-head-actions">
+                            <button type="button" class="btn ghost sm" on:click=move |_| ctx.diff.set(Some((n3.clone(), versions.clone())))>
+                                <Icon icon=icons::FILE_DIFF size=14 />{tr("bk.diff.open")}
+                            </button>
+                        </div>
+                    })}
+                </div>
+                {restic_runs::alerts_view(&r.alerts)}
+                {restic_runs::stats_kvs(&r)}
+            }
+        });
+        let v_check = v.clone();
+        let check = Callback::new(move |_| ctx.check.set(Some(v_check.clone())));
+        let n4 = name.clone();
+        let runs = ui::fold(Some(folds), "bk.run.title", false, None, restic_runs::runs_section(name.clone(), Callback::new(move |list| ctx.diff.set(Some((n4.clone(), list))))));
+        let sentences = restic_retention::sentences(&v.job.retention);
+        view! {
+            {status}
+            {banner}
+            {last}
+            <div class="folds">{runs}</div>
+            {restic_verify::section(&v, check, Signal::derive(move || running.get() || not_applied))}
+            <div class="sec-head"><h3 class="mini-title">{tr("bk.sec.versions")}</h3></div>
+            <ul class="bkr-say">{sentences.into_iter().map(|s| view! { <li>{s}</li> }).collect_view()}<li>{tr("bk.ret.say.floor")}</li></ul>
+            {restic_defaults::effective_section(&v)}
+        }
+        .into_any()
     };
+    let n5 = name.clone();
+    let edit = move || {
+        current.get().map(|v| {
+            let deleting = v.pending == Some(rynas_api_types::PendingOp::Delete);
+            view! {
+                <button type="button" class="btn ghost" disabled=deleting on:click=move |_| { ctx.detail.set(None); ctx.edit.set(Some(Some(v.clone()))); }>
+                    <Icon icon=icons::PENCIL size=16 />{tr("edit")}
+                </button>
+            }
+        })
+    };
+    let danger = ui::Danger::new("delete", Callback::new(move |_| ctx.del.set(Some(n5.clone()))));
+    ui::detail_drawer(Signal::derive(move || name.clone()), close, true, body.into_any(), Some(danger), Some(edit.into_any()))
+}
+
+fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
+    let name = v.job.name.clone();
+    let deleting = v.pending == Some(rynas_api_types::PendingOp::Delete);
+    let not_applied = v.pending == Some(rynas_api_types::PendingOp::Add);
+    let restore_only = v.status.restore_only.is_some();
+    let running = RwSignal::new(v.running_task.is_some());
+    let n2 = name.clone();
+    let run = move |_| run_job(n2.clone(), running, ctx.jobs);
+    let st = v.status.clone();
+    let warnings = st.last_warnings.clone();
+    let last = last_view(&v);
     let check_line = st.last_check_ms.map(|ms| {
         let ok = st.last_check_ok.unwrap_or(false);
         tf(if ok { "wa.test.at" } else { "bk.check.bad_at" }, &[("when", &i18n::short_when(ms))])
     });
+    let alerts = st.last_run_stats.as_ref().map(|r| r.alerts.len()).unwrap_or(0);
     let sources = v.job.sources.iter().map(source_text).collect::<Vec<_>>().join(", ");
     let size = st.repository_bytes.map(i18n::bytes).unwrap_or_else(|| ui::DASH.into());
     let v_edit = v.clone();
-    let (n3, n4, n5, n6, n7) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
+    let v_check = v.clone();
+    let (n3, n4, n5, n6, n7, n8) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
     ui::row_class(
         vec![
             ui::cell("bk.col.job", "", view! {
                 <div class="cell-main">
-                    <button class="link-strong mono" disabled=deleting on:click={ let v = v.clone(); move |_| edit.set(Some(Some(v.clone()))) }>{name.clone()}</button>
+                    <button class="link-strong mono" on:click=move |_| ctx.detail.set(Some(n8.clone()))>{name.clone()}</button>
                     <span class="cell-sub bk-wrap">{sources}</span>
                 </div>
             }
@@ -247,7 +371,8 @@ fn job_row(
             .into_any()),
             ui::cell("sch.col.last", "", view! {
                 <div class="cell-main">
-                    <div class="chips">{last}{ui::pending_status(v.pending)}</div>
+                    <div class="chips">{last}{restore_only.then(|| ui::status(Tone::Err, t("bk.ro.title").to_string()))}{ui::pending_status(v.pending)}</div>
+                    {(alerts > 0).then(|| view! { <span class="cell-sub warn-text bk-wrap">{tn("bk.al.n_alerts", alerts as u64, &[])}</span> })}
                     {(!warnings.is_empty()).then(|| view! {
                         <span class="cell-sub warn-text bk-wrap">{tf("bk.warnings_n", &[("n", &warnings.len().to_string())])}</span>
                         <span class="cell-sub bk-wrap">{ui::tech_detail(warnings.join("; "))}</span>
@@ -259,28 +384,28 @@ fn job_row(
                 <div class="cell-main">
                     <span class="tnum">{size}</span>
                     <span class="cell-sub tnum">{tf("bk.versions_n", &[("n", &st.snapshots.to_string())])}</span>
-                    <span class="cell-sub tnum">{retention_text(&v.job.retention)}</span>
+                    <span class="cell-sub tnum">{restic_retention::short_text(&v.job.retention)}</span>
                     {check_line.map(|c| view! { <span class="cell-sub">{c}</span> })}
                 </div>
             }
             .into_any()),
             ui::actions(view! {
                 <button class="icon-btn sm" title=tr("run_now") aria-label=ui::verb_name("run_now", &n3)
-                    disabled=move || running.get() || not_applied || deleting on:click=run>
+                    disabled=move || running.get() || not_applied || deleting || restore_only on:click=run>
                     {crate::form::spinner_icon(running.into(), icons::PLAY)}
                 </button>
                 <button class="icon-btn sm" title=tr("bk.versions") aria-label=ui::verb_name("bk.versions", &n4) disabled=not_applied
-                    on:click=move |_| versions.set(Some(n4.clone()))>
+                    on:click=move |_| ctx.versions.set(Some(n4.clone()))>
                     <Icon icon=icons::HISTORY size=16 />
                 </button>
                 <button class="icon-btn sm" title=tr("bk.check") aria-label=ui::verb_name("bk.check", &n5) disabled=move || not_applied || running.get()
-                    on:click=move |_| check.set(Some(n5.clone()))>
+                    on:click=move |_| ctx.check.set(Some(v_check.clone()))>
                     <Icon icon=icons::SHIELD_CHECK size=16 />
                 </button>
-                <button class="icon-btn sm" title=tr("edit") aria-label=format!("{} {}", t("edit"), n6) disabled=deleting on:click=move |_| edit.set(Some(Some(v_edit.clone())))>
+                <button class="icon-btn sm" title=tr("edit") aria-label=ui::verb_name("edit", &n6) disabled=deleting on:click=move |_| ctx.edit.set(Some(Some(v_edit.clone())))>
                     <Icon icon=icons::PENCIL size=16 />
                 </button>
-                <button class="icon-btn sm danger" title=tr("delete") aria-label=format!("{} {}", t("delete"), n7) disabled=deleting on:click=move |_| del.set(Some(name.clone()))>
+                <button class="icon-btn sm danger" title=tr("delete") aria-label=ui::verb_name("delete", &n7) disabled=deleting on:click=move |_| ctx.del.set(Some(n7.clone()))>
                     <Icon icon=icons::TRASH_2 size=16 />
                 </button>
             }
@@ -329,7 +454,13 @@ struct Form {
     public_key: RwSignal<String>,
     pw_mode: RwSignal<String>,
     password: RwSignal<String>,
-    keep: [RwSignal<String>; 6],
+    retention: RetentionDraft,
+    verify_months: RwSignal<String>,
+    limit_min: RwSignal<String>,
+    overrides: OverrideDraft,
+    /// The job as loaded: what the editor does not show (B1 fields of a newer client) is
+    /// kept from it.
+    base: StoredValue<Option<BackupJob>>,
     use_snapshot: RwSignal<bool>,
     stop_stacks: RwSignal<String>,
     excludes: RwSignal<String>,
@@ -377,7 +508,11 @@ impl Form {
             public_key: s(j.as_ref().map(|j| j.ssh_public_key.clone()).unwrap_or_default()),
             pw_mode: s("generate"),
             password: s(""),
-            keep: [r.last, r.hourly, r.daily, r.weekly, r.monthly, r.yearly].map(|n| s(n.to_string())),
+            retention: RetentionDraft::new(&r),
+            verify_months: s(m.verify_months.to_string()),
+            limit_min: s((m.check_time_limit_s / 60).to_string()),
+            overrides: OverrideDraft::new(&j.as_ref().map(|j| j.overrides).unwrap_or_default(), &v.map(|v| v.effective).unwrap_or_default()),
+            base: StoredValue::new(j.clone()),
             use_snapshot: RwSignal::new(j.as_ref().is_none_or(|j| j.use_snapshot)),
             stop_stacks: s(j.as_ref().map(|j| j.stop_stacks.join(", ")).unwrap_or_default()),
             excludes: s(j.as_ref().map(|j| j.excludes.join("\n")).unwrap_or_default()),
@@ -461,30 +596,60 @@ impl Form {
             return Err("bk.v.sources");
         }
         let n = |s: RwSignal<String>| s.get_untracked().trim().parse::<u32>().unwrap_or(0);
-        let k = self.keep;
-        let retention = Retention { last: n(k[0]), hourly: n(k[1]), daily: n(k[2]), weekly: n(k[3]), monthly: n(k[4]), yearly: n(k[5]) };
+        let retention = self.retention.value();
         if retention.is_empty() {
             return Err("bk.v.retention");
         }
+        if untrack(|| self.retention.needs_cap()) {
+            return Err("bk.v.thin_cap");
+        }
+        // a rotation window is read by the scheduled checks
+        if n(self.verify_months) > 0 && n(self.check_days) == 0 {
+            return Err("bk.v.window_check");
+        }
         let list = |s: RwSignal<String>, sep: char| s.get_untracked().split(sep).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
-        Ok(BackupJob {
-            name,
-            description: self.description.get_untracked().trim().to_string(),
-            sources,
-            destination: self.destination(),
+        let base = self.base.get_value();
+        // fields this editor does not show are kept from the job
+        #[allow(clippy::needless_update)]
+        let maintenance = Maintenance {
+            prune_every_days: n(self.prune_days).max(1),
+            check_every_days: n(self.check_days),
+            check_read_percent: n(self.read_pct).min(100) as u8,
+            verify_months: n(self.verify_months),
+            check_time_limit_s: n(self.limit_min).saturating_mul(60),
+            ..base.as_ref().map(|j| j.maintenance).unwrap_or_default()
+        };
+        // the loaded job with the shown fields written over it: fields this editor does not
+        // know stay as they are
+        let mut job = base.unwrap_or_else(|| BackupJob {
+            name: String::new(),
+            description: String::new(),
+            sources: Vec::new(),
+            destination: Destination::Local { path: String::new() },
             retention,
-            maintenance: Maintenance {
-                prune_every_days: n(self.prune_days).max(1),
-                check_every_days: n(self.check_days),
-                check_read_percent: n(self.read_pct).min(100) as u8,
-            },
-            excludes: list(self.excludes, '\n'),
-            use_snapshot: self.use_snapshot.get_untracked(),
-            stop_stacks: list(self.stop_stacks, ','),
-            bandwidth_kib: n(self.bandwidth),
+            maintenance,
+            excludes: Vec::new(),
+            use_snapshot: true,
+            stop_stacks: Vec::new(),
+            bandwidth_kib: 0,
             sealed: None,
-            ssh_public_key: self.public_key.get_untracked().trim().to_string(),
-        })
+            ssh_public_key: String::new(),
+            overrides: Default::default(),
+        });
+        job.name = name;
+        job.description = self.description.get_untracked().trim().to_string();
+        job.sources = sources;
+        job.destination = self.destination();
+        job.retention = retention;
+        job.maintenance = maintenance;
+        job.excludes = list(self.excludes, '\n');
+        job.use_snapshot = self.use_snapshot.get_untracked();
+        job.stop_stacks = list(self.stop_stacks, ',');
+        job.bandwidth_kib = n(self.bandwidth);
+        job.sealed = None;
+        job.ssh_public_key = self.public_key.get_untracked().trim().to_string();
+        job.overrides = self.overrides.value();
+        Ok(job)
     }
 }
 
@@ -791,14 +956,32 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
         let n = f.name.get_untracked();
         Signal::derive(move || if is_new { t("bk.create").to_string() } else { tf("edit_named", &[("name", &n)]) })
     };
-    let k = f.keep;
     let num = |label: &'static str, sig: RwSignal<String>, max: i64| number_field(label, None, sig.into(), Callback::new(move |v| sig.set(v)), 0, max);
-    let smart = move |_| {
-        let r = Retention::SMART;
-        for (s, v) in k.iter().zip([r.last, r.hourly, r.daily, r.weekly, r.monthly, r.yearly]) {
-            s.set(v.to_string());
+    // the real versions of a saved, applied job can be planned; the schedule's interval flags
+    // rules that do nothing
+    let plan_job = init.as_ref().filter(|v| v.pending != Some(rynas_api_types::PendingOp::Add)).map(|v| v.job.name.clone());
+    // what the scheduled checks would read back, for a destination that may charge for it
+    let repo = init.as_ref().and_then(|v| v.status.repository_bytes);
+    #[allow(clippy::needless_update)]
+    let estimate = Signal::derive(move || {
+        let repo = repo?;
+        f.kind.track();
+        f.endpoint.track();
+        if !untrack(|| f.destination()).paid_egress() {
+            return None;
         }
-    };
+        let n = |s: RwSignal<String>| s.with(|v| v.trim().parse::<u32>().unwrap_or(0));
+        let base = f.base.with_value(|b| b.as_ref().map(|j| j.maintenance)).unwrap_or_default();
+        let m = Maintenance {
+            check_every_days: n(f.check_days),
+            check_read_percent: n(f.read_pct).min(100) as u8,
+            verify_months: n(f.verify_months),
+            check_time_limit_s: n(f.limit_min).saturating_mul(60),
+            ..base
+        };
+        restic_verify::estimate_text(m.check_read_bytes(repo))
+    });
+    let interval = Signal::derive(move || trig.expression_now().as_deref().and_then(restic_retention::calendar_interval_s));
     let body = view! {
         <form class="form" on:submit=move |ev| { ev.prevent_default(); save.run(()); }>
             <h3 class="form-section">{tr("bk.sec.what")}</h3>
@@ -840,16 +1023,12 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
             {trig.view(true)}
 
             <h3 class="form-section">{tr("bk.sec.versions")}</h3>
-            <p class="field-help">{tr("bk.f.keep_help")}</p>
-            <div class="form-row three">
-                {num("bk.f.keep_last", k[0], 10000)}
-                {num("bk.f.keep_hourly", k[1], 10000)}
-                {num("bk.f.keep_daily", k[2], 10000)}
-                {num("bk.f.keep_weekly", k[3], 10000)}
-                {num("bk.f.keep_monthly", k[4], 10000)}
-                {num("bk.f.keep_yearly", k[5], 10000)}
-            </div>
-            <div><button type="button" class="btn ghost sm" on:click=smart>{tr("bk.f.smart")}</button></div>
+            {restic_retention::editor(f.retention, plan_job, interval)}
+
+            <h3 class="form-section">{tr("bk.vf.title")}</h3>
+            {restic_verify::settings_fields(f.verify_months, f.limit_min, estimate)}
+
+            {ui::fold(None, "bk.al.title_retry", false, None, restic_defaults::overrides_editor(f.overrides))}
 
             {ui::fold(None, "advanced", false, None, view! { 
                 {switch("bk.f.use_snapshot", Some("bk.f.use_snapshot_help"), f.use_snapshot.into(), Callback::new(move |v| f.use_snapshot.set(v)))}
@@ -906,19 +1085,36 @@ fn password_dialog(pw: String, close: Callback<()>) -> AnyView {
 // ------------------------------------------------------------------ check
 
 const READS: &[(&str, &str)] = &[("0", "bk.check.structure"), ("5", "bk.check.five"), ("100", "bk.check.all")];
+const READS_ROTATING: &[(&str, &str)] = &[("rotate", "bk.check.rotate"), ("0", "bk.check.structure"), ("100", "bk.check.all")];
 
-fn check_dialog(name: String, jobs: Remote<Vec<BackupJobView>>, close: Callback<()>) -> AnyView {
-    let read = RwSignal::new("0".to_string());
+/// The check dialog's time limit (minutes, prefilled with the job's own) as the request
+/// sends it: 0 reads until done in every mode, an empty field leaves the job's own limit.
+fn check_limit_s(minutes: &str) -> Option<u32> {
+    minutes.trim().parse::<u32>().ok().map(|m| m.saturating_mul(60))
+}
+
+fn check_dialog(v: BackupJobView, jobs: Remote<Vec<BackupJobView>>, close: Callback<()>) -> AnyView {
+    let name = v.job.name.clone();
+    // a job with the rotating verification continues it by default (B1)
+    let rotating = v.job.maintenance.verify_months > 0;
+    let read = RwSignal::new(if rotating { "rotate" } else { "0" }.to_string());
+    let limit_min = RwSignal::new((v.job.maintenance.check_time_limit_s / 60).to_string());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let n = name.clone();
     let go = move |_| {
-        let pct: u8 = read.get_untracked().parse().unwrap_or(0);
+        let choice = read.get_untracked();
+        let rotate = choice == "rotate";
+        let req = CheckRequest {
+            read_percent: if rotate { 0 } else { choice.parse().unwrap_or(0) },
+            rotate,
+            time_limit_s: limit_min.with_untracked(|m| check_limit_s(m)),
+        };
         let n = n.clone();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            let body = serde_json::to_string(&CheckRequest { read_percent: pct }).ok();
+            let body = serde_json::to_string(&req).ok();
             match api::start_task(&job_url(&n, "/check"), body).await {
                 Ok(id) => {
                     toast(Tone::Info, tf("bk.check.started", &[("name", &n)]));
@@ -940,7 +1136,8 @@ fn check_dialog(name: String, jobs: Remote<Vec<BackupJobView>>, close: Callback<
     };
     let body = view! {
         <p class="dialog-text">{tr("bk.check.text")}</p>
-        {segmented("bk.check.read", READS, read.into(), Callback::new(move |v| read.set(v)))}
+        {segmented("bk.check.read", if rotating { READS_ROTATING } else { READS }, read.into(), Callback::new(move |v| read.set(v)))}
+        {move || (read.get() != "0").then(|| number_field("bk.vf.limit", Some("bk.check.limit_help"), limit_min.into(), Callback::new(move |v| limit_min.set(v)), 0, 10_080))}
         {crate::form::form_error(error)}
     }
     .into_any();
@@ -950,18 +1147,24 @@ fn check_dialog(name: String, jobs: Remote<Vec<BackupJobView>>, close: Callback<
 
 // ------------------------------------------------------------------ versions and restore
 
-fn versions_drawer(name: String, close: Callback<()>) -> AnyView {
+fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, close: Callback<()>) -> AnyView {
     // only this NAS' versions unless asked (?all_hosts=true: a repository shared with
     // another NAS)
     let all_hosts = RwSignal::new(false);
     let open = RwSignal::new(None::<SnapshotEntry>);
     let picked = RwSignal::new(Vec::<String>::new());
     let restore = RwSignal::new(false);
+    // the version being protected / labelled (its id), and the one whose label is edited
+    let tagging = RwSignal::new(None::<String>);
+    let labelling = RwSignal::new(None::<SnapshotEntry>);
+    let again = RwSignal::new(0u32);
     let n0 = name.clone();
     let list = move || {
+        again.track();
         let all = all_hosts.get();
         let url = format!("{}{}", job_url(&n0, "/snapshots"), if all { "?all_hosts=true" } else { "" });
         let snaps = Remote::<Vec<SnapshotEntry>>::new(url);
+        let n1 = n0.clone();
         let rows = move || {
             if let Some(v) = snaps.gate(5) {
                 return v;
@@ -981,16 +1184,44 @@ fn versions_drawer(name: String, close: Callback<()>) -> AnyView {
                         if all {
                             sub = format!("{} · {sub}", s.hostname);
                         }
+                        let when = i18n::short_when(s.time_ms);
+                        let pinned = s.is_protected();
+                        let label = s.label().map(str::to_string);
+                        let busy = { let id = s.id.clone(); Signal::derive(move || tagging.with(|t| t.as_ref() == Some(&id))) };
+                        let (id_pin, id_diff, n_pin, n_diff) = (s.id.clone(), s.id.clone(), n1.clone(), n1.clone());
+                        let s_label = s.clone();
+                        let pin = ui::icon_btn(
+                            if pinned { icons::PIN_OFF } else { icons::PIN },
+                            ui::verb_name(if pinned { "bk.ver.unprotect" } else { "bk.ver.protect" }, &when),
+                            false,
+                            Signal::derive(move || tagging.with(Option::is_some)),
+                            Callback::new(move |_| {
+                                let req = SnapshotTagsRequest { protected: Some(!pinned), label: None };
+                                tag_version(n_pin.clone(), id_pin.clone(), req, tagging, snaps);
+                            }),
+                        );
+                        let label_btn = ui::icon_btn(icons::PENCIL, ui::verb_name("bk.ver.label", &when), false, Signal::derive(move || tagging.with(Option::is_some)), Callback::new(move |_| labelling.set(Some(s_label.clone()))));
+                        let changes = ui::icon_btn(icons::FILE_DIFF, ui::verb_name("bk.diff.open", &when), false, Signal::stored(false), Callback::new(move |_| diff.set(Some((n_diff.clone(), vec![id_diff.clone()])))));
                         view! {
-                            <li>
+                            <li class="bk-ver">
                                 <button class="bk-item" on:click=move |_| { picked.set(Vec::new()); open.set(Some(s2.clone())); }>
                                     <Icon icon=icons::HISTORY size=16 />
                                     <span class="cell-main">
-                                        <span class="tnum">{i18n::short_when(s.time_ms)}<span class="muted mono small">{format!(" · {}", s.id.get(..8).unwrap_or(&s.id))}</span></span>
+                                        <span class="tnum">{when.clone()}<span class="muted mono small">{format!(" · {}", s.id.get(..8).unwrap_or(&s.id))}</span></span>
+                                        {(pinned || label.is_some()).then(|| view! {
+                                            <span class="chips">
+                                                {pinned.then(|| ui::chip(Tone::Info, view! { <Icon icon=icons::PIN size=12 />{tr("bk.ver.protected")} }.into_any()))}
+                                                {label.clone().map(|l| ui::chip(Tone::Info, ui::text(l)))}
+                                            </span>
+                                        })}
                                         <span class="cell-sub bk-wrap">{sub}</span>
                                     </span>
                                     <Icon icon=icons::CHEVRON_RIGHT size=16 />
                                 </button>
+                                <span class="bk-ver-acts">
+                                    {crate::form::spinner_when(busy)}
+                                    {pin}{label_btn}{changes}
+                                </span>
                             </li>
                         }
                     }).collect_view()}
@@ -1000,6 +1231,7 @@ fn versions_drawer(name: String, close: Callback<()>) -> AnyView {
         };
         view! {
             {switch("bk.all_hosts", Some("bk.all_hosts_help"), all_hosts.into(), Callback::new(move |v| all_hosts.set(v)))}
+            <p class="small muted">{tr("bk.ver.help")}</p>
             {rows}
         }
         .into_any()
@@ -1013,6 +1245,7 @@ fn versions_drawer(name: String, close: Callback<()>) -> AnyView {
     }
     .into_any();
     let n2 = name.clone();
+    let n3 = name.clone();
     let foot = view! {
         <button type="button" class="btn ghost" on:click=move |_| close.run(())>{tr("close")}</button>
         {move || open.get().is_some().then(|| view! {
@@ -1025,9 +1258,85 @@ fn versions_drawer(name: String, close: Callback<()>) -> AnyView {
             let id = open.with_untracked(|s| s.as_ref().map(|s| s.id.clone()).unwrap_or_default());
             restore_dialog(n2.clone(), id, picked.get_untracked(), Callback::new(move |_| restore.set(false)))
         })}
+        {move || labelling.get().map(|s| label_dialog(n3.clone(), s, tagging, Callback::new(move |_| labelling.set(None)), Callback::new(move |_| again.update(|n| *n += 1))))}
     }
     .into_any();
     drawer(Signal::derive(move || tf("bk.versions_of", &[("name", &name)])), close, body, foot)
+}
+
+/// Protects / labels a version (task `backup.tag`) and reads the list again: the version gets
+/// a new id (restic rewrites its snapshot file).
+fn tag_version(name: String, id: String, req: SnapshotTagsRequest, tagging: RwSignal<Option<String>>, snaps: Remote<Vec<SnapshotEntry>>) {
+    tagging.set(Some(id.clone()));
+    spawn_local(async move {
+        let url = job_url(&name, &format!("/snapshots/{}/tags", api::encode(&id)));
+        match api::start_task(&url, serde_json::to_string(&req).ok()).await {
+            Ok(task) => match tasks::follow(&task).await {
+                Ok(t2) if t2.status == TaskStatus::Ok => toast(Tone::Ok, t("bk.ver.saved").to_string()),
+                Ok(t2) => toast(Tone::Err, tasks::task_error(&t2)),
+                Err(_) => {}
+            },
+            Err(e) => toast(Tone::Err, e.text()),
+        }
+        let _ = tagging.try_set(None);
+        snaps.reload();
+    });
+}
+
+/// The label of a version: a short text ("before upgrade"), empty removes it.
+fn label_dialog(name: String, s: SnapshotEntry, tagging: RwSignal<Option<String>>, close: Callback<()>, done: Callback<()>) -> AnyView {
+    let text = RwSignal::new(s.label().unwrap_or_default().to_string());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let field_err = Signal::derive(move || text.with(|l| (!l.is_empty() && !valid_label(l)).then(|| t("bk.ver.label_bad").to_string())));
+    let id = s.id.clone();
+    let save = Callback::new(move |_| {
+        let l = text.get_untracked().trim().to_string();
+        if !l.is_empty() && !valid_label(&l) {
+            error.set(Some(t("bk.ver.label_bad").to_string()));
+            return;
+        }
+        let (name, id) = (name.clone(), id.clone());
+        busy.set(true);
+        error.set(None);
+        tagging.set(Some(id.clone()));
+        spawn_local(async move {
+            let url = job_url(&name, &format!("/snapshots/{}/tags", api::encode(&id)));
+            let req = SnapshotTagsRequest { protected: None, label: Some(l) };
+            match api::start_task(&url, serde_json::to_string(&req).ok()).await {
+                Ok(task) => {
+                    let r = tasks::follow(&task).await;
+                    let _ = tagging.try_set(None);
+                    match r {
+                        Ok(t2) if t2.status == TaskStatus::Ok => {
+                            toast(Tone::Ok, t("bk.ver.saved").to_string());
+                            close.try_run(());
+                            done.try_run(());
+                        }
+                        Ok(t2) => {
+                            let _ = error.try_set(Some(tasks::task_error(&t2)));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(e) => {
+                    let _ = tagging.try_set(None);
+                    let _ = error.try_set(Some(e.text()));
+                }
+            }
+            let _ = busy.try_set(false);
+        });
+    });
+    let body = view! {
+        <form class="form" on:submit=move |ev| { ev.prevent_default(); save.run(()); }>
+            <p class="dialog-text tnum">{i18n::datetime(s.time_ms)}</p>
+            {text_field("bk.ver.label", text.into(), Callback::new(move |v| text.set(v)), field_err, In { maxlength: 64, help: Some("bk.ver.label_help"), placeholder: "", ..In::default() })}
+            <button type="submit" hidden=true></button>
+        </form>
+    }
+    .into_any();
+    let foot = save_bar(busy, Signal::derive(move || field_err.with(Option::is_none)), "save", close, save, error);
+    dialog(DlgKind::Normal, Signal::derive(|| t("bk.ver.label_title").to_string()), close, body, Some(foot))
 }
 
 /// One snapshot: its folders, a selection (`picked`, restored from the drawer's footer) and
@@ -1187,4 +1496,18 @@ fn restore_dialog(name: String, snapshot: String, paths: Vec<String>, close: Cal
         ..SaveBar::new(busy, "bk.restore", close, Callback::new(go))
     });
     dialog(DlgKind::Normal, Signal::derive(|| t("bk.restore").to_string()), close, body, Some(foot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_check_limit_zero_means_until_done() {
+        assert_eq!(check_limit_s("0"), Some(0));
+        assert_eq!(check_limit_s(" 30 "), Some(1800));
+        assert_eq!(check_limit_s(""), None);
+        let req = CheckRequest { read_percent: 100, rotate: false, time_limit_s: check_limit_s("0") };
+        assert!(serde_json::to_string(&req).unwrap().contains("\"time_limit_s\":0"));
+    }
 }

@@ -19,7 +19,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +27,21 @@ use rynas_api_types::firewall::*;
 use serde::{Deserialize, Serialize};
 
 pub use render::render;
+
+/// The private address ranges the table counts as local network.
+pub fn private_networks() -> Vec<String> {
+    render::PRIVATE4.iter().chain(render::PRIVATE6.iter()).map(|s| s.to_string()).collect()
+}
+
+/// The port of rynas's rsync daemon: the `ListenStream=` of its socket's drop-in below
+/// `root` (the default port without one).
+pub fn rsync_port(root: &Path) -> u16 {
+    let p = rynas_config::files::under_root(root, Path::new(crate::rsync::SOCKET_DROPIN));
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|t| t.lines().filter_map(|l| l.strip_prefix("ListenStream=")).filter_map(|v| v.trim().parse::<u16>().ok()).next_back())
+        .unwrap_or(rynas_api_types::RSYNC_PORT_DEFAULT)
+}
 
 pub const TABLE: &str = "rynas";
 pub const ROLLBACK_UNIT: &str = "rynas-firewall-rollback";
@@ -251,23 +266,30 @@ fn service_of(program: &str) -> Option<&'static str> {
 }
 
 /// Fixed ports of a known service (whatever else it listens on, such as Avahi's random reply
-/// ports).
-fn canonical(id: &str) -> Option<Vec<FwPorts>> {
+/// ports); the rsync daemon's is the configured one.
+fn canonical(id: &str, rsync_port: u16) -> Option<Vec<FwPorts>> {
     use FwProto::*;
     let p = FwPorts::one;
     Some(match id {
         "smb" => vec![p(Tcp, 139), p(Tcp, 445), p(Udp, 137), p(Udp, 138)],
         "mdns" => vec![p(Udp, 5353)],
         "ups" => vec![p(Tcp, 3493)],
-        "rsync" => vec![p(Tcp, 873)],
+        "rsync" => vec![p(Tcp, rsync_port)],
         _ => return None,
     })
 }
 
 /// What listens, grouped by service. `nfs`: `nfs_ports` (the NFS settings' fixed ports, 2049
 /// included) when port 2049 listens. UDP ports in the ephemeral range of programs that are not
-/// known are left out (replies of clients, not services).
+/// known are left out (replies of clients, not services). The rsync daemon on the default
+/// port ([`inventory_with`]).
 pub fn inventory(ss: &str, ephemeral: (u16, u16), nfs_ports: &[FwPorts]) -> Vec<FwService> {
+    inventory_with(ss, ephemeral, nfs_ports, rynas_api_types::RSYNC_PORT_DEFAULT)
+}
+
+/// [`inventory`] with the rsync daemon's port: a socket held by systemd alone on it is
+/// rynas's socket-activated rsync daemon (`rynas-rsyncd.socket`).
+pub fn inventory_with(ss: &str, ephemeral: (u16, u16), nfs_ports: &[FwPorts], rsync_port: u16) -> Vec<FwService> {
     let mut by: BTreeMap<String, (BTreeSet<String>, BTreeSet<FwPorts>)> = BTreeMap::new();
     for l in listeners(ss) {
         if l.programs.iter().any(|p| p == "docker-proxy") {
@@ -281,6 +303,7 @@ pub fn inventory(ss: &str, ephemeral: (u16, u16), nfs_ports: &[FwPorts]) -> Vec<
         let id = match (known, l.programs.first()) {
             (Some(k), _) => k.to_string(),
             (None, _) if l.port == 2049 => "nfs".into(),
+            (None, Some(p)) if p == "systemd" && l.proto == FwProto::Tcp && l.port == rsync_port => "rsync".into(),
             (None, Some(p)) => format!("proc:{p}"),
             (None, None) => format!("port:{}/{}", if l.proto == FwProto::Tcp { "tcp" } else { "udp" }, l.port),
         };
@@ -301,7 +324,7 @@ pub fn inventory(ss: &str, ephemeral: (u16, u16), nfs_ports: &[FwPorts]) -> Vec<
     }
     by.into_iter()
         .map(|(id, (programs, ports))| {
-            let ports = canonical(&id).unwrap_or_else(|| ports.into_iter().collect());
+            let ports = canonical(&id, rsync_port).unwrap_or_else(|| ports.into_iter().collect());
             FwService { id, programs: programs.into_iter().collect(), ports }
         })
         .collect()
@@ -625,7 +648,40 @@ impl Firewall {
 
     pub fn services(&self, nfs_ports: &[FwPorts]) -> Vec<FwService> {
         let o = self.run(&["ss", "-H", "-lntup"]);
-        inventory(&o.stdout, self.run.ephemeral(), nfs_ports)
+        inventory_with(&o.stdout, self.run.ephemeral(), nfs_ports, rsync_port(Path::new("/")))
+    }
+
+    /// The local networks of the table (private ranges, the home cards' own networks, the
+    /// networks added by hand), whether the firewall is on or not: the rsync daemon's
+    /// default `hosts allow`.
+    pub fn local_networks(&self) -> Vec<String> {
+        let s = match (self.read_trial(), self.saved()) {
+            (Some(t), _) => t.settings,
+            (None, Some(s)) => s,
+            (None, None) => FwSettings::default(),
+        };
+        let local = render::local_nets(&s, &self.cards(&s.interfaces));
+        let mut v = private_networks();
+        for n in local.v4.into_iter().chain(local.v6) {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        v
+    }
+
+    /// Whether the internet may reach the service `id` (`svc:<id>`): the table is not
+    /// loaded, or the service's row (or "everything else" without one) allows the internet
+    /// place.
+    pub fn open_to_internet(&self, id: &str) -> bool {
+        let Some(s) = self.read_trial().map(|t| t.settings).or_else(|| self.saved()) else {
+            return true;
+        };
+        if !s.enabled || !self.active() {
+            return true;
+        }
+        let rule = s.rules.iter().find(|r| r.id == format!("svc:{id}")).or_else(|| s.rules.iter().find(|r| r.kind == FwRuleKind::Other));
+        rule.is_some_and(|r| r.allow.zones.contains(&FwZone::Internet))
     }
 
     pub fn cards(&self, chosen: &[FwIface]) -> Vec<FwIfaceInfo> {
@@ -755,6 +811,52 @@ impl Firewall {
         }
         self.load(&render::set_update(&local))?;
         self.write_file("local.json", Some(&serde_json::to_vec(&(&local.v4, &local.v6)).expect("serializable")))?;
+        Ok(true)
+    }
+
+    /// A service whose port is set in its own settings (the rsync daemon) moved: its row
+    /// (`svc:<id>`) takes `ports` in the confirmed settings and in a change under test (both
+    /// what it tests and what it would go back to), and a loaded table is brought up to date,
+    /// so the firewall keeps letting in what the row allowed. `false`: no such row, or it is
+    /// on `ports` already (nothing written, nothing loaded).
+    pub fn follow_service_ports(&self, id: &str, ports: &[FwPorts]) -> Result<bool> {
+        let _lock = self.lock()?;
+        let rid = format!("svc:{id}");
+        let mut want = ports.to_vec();
+        want.sort_unstable();
+        let fix = |s: &mut FwSettings| {
+            let mut changed = false;
+            for r in s.rules.iter_mut().filter(|r| r.kind == FwRuleKind::Service && r.id == rid) {
+                if r.ports != want {
+                    r.ports = want.clone();
+                    changed = true;
+                }
+            }
+            changed
+        };
+        let mut trial = self.read_trial();
+        let mut saved = self.saved();
+        let trial_changed = trial.as_mut().is_some_and(|t| {
+            let a = fix(&mut t.settings);
+            let b = t.previous.as_mut().is_some_and(fix);
+            a || b
+        });
+        let saved_changed = saved.as_mut().is_some_and(fix);
+        if !trial_changed && !saved_changed {
+            return Ok(false);
+        }
+        if let Some(s) = saved.as_ref().filter(|_| saved_changed) {
+            self.keep(s)?;
+        }
+        if trial_changed {
+            self.write_trial(trial.as_ref())?;
+        }
+        if let Some(s) = trial.map(|t| t.settings).or(saved)
+            && s.enabled
+            && self.active()
+        {
+            self.put(&s)?;
+        }
         Ok(true)
     }
 

@@ -63,6 +63,7 @@ pub const RESERVED_ACCOUNT_NAMES: &[&str] = &[
     "rynas-admin",
     "rynas-ssh",
     "rynas-sftp",
+    "rynas-rsync",
     "sudo",
     "adm",
     "staff",

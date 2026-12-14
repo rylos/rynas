@@ -178,6 +178,17 @@ nev.backup.job_ok.title	备份任务「{name}」已成功
 nev.backup.job_ok.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.backup.job_finished.title	备份任务「{name}」已完成
 nev.backup.job_finished.body	运行结果为 {result}。可在任务历史中查看详细输出。
+nev.backup.growth.title	备份任务「{name}」新增了 {added}
+nev.backup.growth.body	本次运行向存储库新增了 {added}，超过了告警阈值 {threshold}。
+nev.backup.file_changes.title	备份任务「{name}」：大量文件发生变化
+nev.backup.file_changes.body	新增、修改或删除的文件：{changes} 个，上一版本共 {previous} 个（告警阈值为 {pct}%）。
+nev.backup.change_spike.title	备份任务「{name}」：变化远超平常
+nev.backup.change_spike.body	本次运行新增了 {added}；平常约为 {usual}，告警阈值为 {threshold}。短时间内如此多的变化可能意味着文件被勒索软件加密，或源位置挂载了错误的磁盘：请在旧版本被删除之前查看最新版本的变更列表。
+nev.backup.change_spike.body_2	新增、修改或删除的文件：{changes} 个；平常约 {usual_files} 个，告警阈值为 {threshold_files}。短时间内如此多的变化可能意味着文件被勒索软件加密，或源位置挂载了错误的磁盘：请在旧版本被删除之前查看最新版本的变更列表。
+nev.backup.restore_only.title	备份任务「{name}」仅可恢复
+nev.backup.restore_only.body	{cause}在存储库中发现错误：在管理员于“备份”中确认之前不会运行任何备份。恢复和浏览仍可使用。
+nev.backup.restore_only.cause.check	存储库检查
+nev.backup.restore_only.cause.verify	数据校验
 nev.sched.task_failed.title	计划任务「{name}」失败
 nev.sched.task_failed.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.sched.task_ok.title	计划任务「{name}」已成功
@@ -1881,6 +1892,7 @@ err.snapshot_share_missing	找不到该共享文件夹，请为此快照任务�
 err.snapshot_directory_invalid	请输入有效的快照目录绝对路径。
 err.snapshot_source_invalid	请输入有效的源子卷绝对路径。
 err.plugin_not_installed	此插件未安装在 NAS 上。
+err.backup_restore_only	此备份的上次检查发现错误：在您确认之前只能进行恢复。
 err.photos_choices_damaged	保存此应用照片所选用户的文件已损坏。这些用户的文件夹保持原样挂载。请在 NAS 上删除该文件（见下方），然后重新选择用户。
 pca.description_example	办公笔记本
 err.generic	操作失败，请重试。
@@ -3749,6 +3761,11 @@ bk.v.name	请输入任务名称，可使用小写英文字母、数字和连字�
 bk.v.folder	其他文件夹必须是绝对路径。
 bk.v.sources	请至少选择一项备份内容。
 bk.v.retention	请至少设置一项版本保留规则。
+bk.vf.traffic	从目标读回的数据：每次校验约 {check}，每月 {month}。
+bk.vf.traffic_most	从目标读回的数据：每次校验最多 {check}，每月 {month}（时间限制会提前停止）。
+bk.vf.traffic_label	读回数据
+bk.v.window_check	校验周期需要计划校验：请设置校验运行的频率。
+bk.v.thin_cap	逐步精简需要设置上限：否则永远不会删除任何版本。
 bk.v.password	存储库密码至少需要 8 个字符。
 bk.v.restore_folder	请输入文件夹的绝对路径。
 bk.no_versions	暂无备份版本
@@ -3773,6 +3790,198 @@ bk.restore.done	恢复完成
 task.backup.run	执行备份
 task.backup.check	检查备份完整性
 task.backup.restore	从备份恢复
+bk.ret.mode	版本精简方式
+bk.ret.mode.rules	日历规则
+bk.ret.mode.thinning	逐步精简
+bk.ret.mode.all	全部保留
+bk.ret.help.thinning	保留 24 小时内每小时的最新版本、28 天内每天的最新版本，以及更早时间每周的最新版本。版本数不超过上限时不删除任何版本；超过上限时，先删除不属于这些档位的版本，再删除最旧的版本。
+bk.ret.help.all	保留所有版本；只有达到上限时才删除版本，从最旧的开始。
+bk.ret.max	最多保留版本数（0：不限）
+bk.ret.max_help	受保护的版本和最新版本不计入。
+bk.ret.min	始终至少保留（版本数）
+bk.ret.min_help	无论规则如何，都保留最新的这些版本。
+bk.ret.say.last.other	保留最新的 {n} 个版本
+bk.ret.say.hourly.other	在 {n} 小时内保留每小时的最新版本
+bk.ret.say.daily.other	在 {n} 天内保留每天的最新版本
+bk.ret.say.weekly.other	在 {n} 周内保留每周的最新版本
+bk.ret.say.monthly.other	在 {n} 个月内保留每月的最新版本
+bk.ret.say.yearly.other	在 {n} 年内保留每年的最新版本
+bk.ret.say.max.other	最多保留 {n} 个版本
+bk.ret.say.min.other	始终至少保留 {n} 个版本
+bk.ret.say.thinning	保留 24 小时内每小时、28 天内每天以及更早每周的最新版本
+bk.ret.say.all	保留每个版本
+bk.ret.say.floor	最新版本和受保护的版本永远不会被删除
+bk.ret.cap_short.other	最多 {n} 个
+bk.ret.preview	这些规则保留的内容
+bk.ret.updating	正在更新…
+bk.ret.source	显示的版本
+bk.ret.real	此任务的版本
+bk.ret.sim	模拟历史
+bk.ret.step	每隔多久一个版本
+bk.ret.step.hour	1 小时
+bk.ret.step.6h	6 小时
+bk.ret.step.day	1 天
+bk.ret.step.week	1 周
+bk.ret.days	历史长度（天）
+bk.ret.days_help	最长十年。
+bk.ret.no_preview	此 NAS 暂时无法显示预览。
+bk.ret.no_versions	暂无可规划的版本。
+bk.ret.counts	保留 {kept} 个 · 删除 {removed} 个
+bk.ret.oldest	最早的恢复点 {when}
+bk.ret.now	现在
+bk.ret.kept	保留
+bk.ret.removed	删除
+bk.ret.simulated	模拟版本
+bk.ret.every.other	所有版本（{n} 个）
+bk.ret.r.last	最新
+bk.ret.r.hourly	每小时
+bk.ret.r.daily	每天
+bk.ret.r.weekly	每周
+bk.ret.r.monthly	每月
+bk.ret.r.yearly	每年
+bk.ret.r.thin_hourly	按小时精简
+bk.ret.r.thin_daily	按天精简
+bk.ret.r.thin_weekly	按周精简
+bk.ret.r.max	上限
+bk.ret.r.min	下限
+bk.ret.w.shorter	“{rule}”规则不会多保留任何版本：任务的运行间隔长于该规则的周期。
+bk.ret.w.no_effect	“{rule}”规则保留的版本都已被其他规则保留。
+bk.ret.w.cap_below_floor	最多保留版本数低于下限：以下限为准。
+bk.ret.why.last	属于最新版本
+bk.ret.why.hourly	该小时的最新版本
+bk.ret.why.daily	当天的最新版本
+bk.ret.why.weekly	该周的最新版本
+bk.ret.why.monthly	该月的最新版本
+bk.ret.why.yearly	该年的最新版本
+bk.ret.why.thin_hourly	精简：该小时的最新版本
+bk.ret.why.thin_daily	精简：当天的最新版本
+bk.ret.why.thin_weekly	精简：该周的最新版本
+bk.ret.why.under_cap	未超过上限
+bk.ret.why.min	因下限而保留
+bk.ret.why.protected	受保护
+bk.ret.why.newest	最新版本
+bk.ret.why.future	日期在未来
+bk.ret.why.no_rule	没有规则保留它
+bk.ret.why.over_cap	超过上限
+bk.more	显示更多
+bk.shown_of	已显示 {shown} / {total}
+bk.ver.protected	受保护
+bk.ver.protect	保护
+bk.ver.unprotect	取消保护
+bk.ver.label	标签
+bk.ver.label_title	为此版本添加标签
+bk.ver.label_help	最多 64 个字符，不含逗号，例如“升级前”。留空则删除标签。
+bk.ver.label_bad	请使用 1 到 64 个字符，不含逗号。
+bk.ver.saved	版本已保存
+bk.ver.help	保留策略永远不会删除受保护的版本。保护版本或为其添加标签会使其获得新的 ID。
+bk.versions_count.other	{n} 个版本
+bk.gone	此任务已不存在。
+bk.run.title	运行历史
+bk.run.none	暂无运行记录。
+bk.run.older	显示更早的运行
+bk.run.col.when	开始时间
+bk.run.col.result	结果
+bk.run.col.files	文件
+bk.run.col.added	新增数据
+bk.run.files	新增 {new} · 修改 {changed} · 删除 {removed}
+bk.run.of_files.other	共 {n} 个文件
+bk.run.attempt	第 {n} 次尝试
+bk.run.total	版本中
+bk.run.total_text	{files} 个文件，{size}
+bk.run.added_text	{size}（实际存储 {stored}）
+bk.diff.open	变更列表
+bk.diff.title	{name} 的变更
+bk.diff.version	版本
+bk.diff.from	从 {from} 到 {to}
+bk.diff.all	全部
+bk.diff.k.added	新增
+bk.diff.k.removed	删除
+bk.diff.k.changed	修改
+bk.diff.k.metadata	仅元数据
+bk.diff.k.type	类型已变
+bk.diff.kind	显示
+bk.diff.filter	路径包含
+bk.diff.col.path	路径
+bk.diff.col.change	变更
+bk.diff.col.size	大小
+bk.diff.size_change	{before} → {after}
+bk.diff.n_added.other	新增 {n} 个
+bk.diff.n_removed.other	删除 {n} 个
+bk.diff.n_changed.other	修改 {n} 个
+bk.diff.n_metadata.other	{n} 个仅元数据
+bk.diff.bytes	新增 {added}，删除 {removed}
+bk.diff.none	与上一版本相比没有变更。
+bk.diff.no_match	没有符合筛选条件的变更。
+bk.diff.unavailable	此 NAS 暂时无法列出变更。
+bk.diff.csv	下载 CSV
+bk.diff.first	这是该来源的第一个版本：所有内容都是新的。
+bk.diff.busy	已有两个变更列表正在下载。请等其中一个完成后再试。
+bk.vf.title	校验
+bk.vf.months	每隔多久读取全部数据（月，0 关闭）
+bk.vf.months_help	每次计划校验都会读取后续分片，确保在设定的月数内把全部数据读回一次。关闭时，每次校验随机读取高级选项中设置的数据比例。
+bk.vf.limit	每次校验时限（分钟，0 不限）
+bk.vf.limit_help	达到时限后停止读取，下一次校验从停止处继续。结构检查始终完整执行。
+bk.vf.limit_short	时限
+bk.vf.coverage.other	最近 {n} 个月内已无错误读取 {pct} 的数据
+bk.vf.oldest	最早读取的分片
+bk.vf.off	没有计划校验。
+bk.vf.random	每次计划校验随机读取 {pct} 的数据。
+bk.vf.last	上次数据校验
+bk.vf.last_text	{slices} 个分片，{time} 内读取 {size}
+bk.vf.last_text_empty	{slices} 个分片，用时 {time}，这些分片中没有数据
+bk.vf.stopped	因达到时限而停止；下一次校验将继续。
+bk.vf.next	下一个分片
+bk.vf.slice	第 {n} / {total} 个
+bk.vf.full	上次完整读取
+bk.vf.last_check	上次校验
+bk.vf.no_errors	无错误
+bk.vf.errors	校验发现错误
+bk.check.rotate	继续轮换校验
+bk.check.limit_help	达到时限后停止读取；0 表示读完为止。
+bk.ro.title	仅可恢复
+bk.ro.text	自 {when} 起存储库存在错误（{cause}）。在你确认之前，备份、清理和保留策略都会暂停；恢复和校验仍可使用。
+bk.ro.cause.check	由校验发现
+bk.ro.cause.verify	由数据校验发现
+bk.ro.ack	确认
+bk.ro.ask	确认 {name} 的错误？
+bk.ro.ask_text	下次运行时将恢复备份。如果不确定存储库是否完好，请先执行完整校验。
+bk.ro.acked	已确认 {name} 的错误
+bk.al.title	警报
+bk.al.title_retry	警报和自动重试
+bk.al.growth	单次运行新增超过此值时警报（MB，0 关闭）
+bk.al.growth_help	去重后的新数据：本次运行实际写入目标的数据量。
+bk.al.change	文件变更超过此比例时警报（%，0 关闭）
+bk.al.change_help	新增、修改和删除的文件数占上一版本文件数的比例。
+bk.al.spike	变更激增：为平时的多少倍（0 关闭）
+bk.al.spike_help	新增数据或变更文件远高于最近成功运行的平时水平：可能是大规模加密或挂载错误。
+bk.al.baseline	确定平时水平所需的运行次数
+bk.al.baseline_help	标记变更激增前所需的成功运行次数。
+bk.al.growth_hit	新增数据：{value}，超过 {limit}
+bk.al.files_hit	变更文件：{value}，超过 {limit}
+bk.al.spike_hit	变更激增：{value}，超过 {limit}
+bk.al.n_files.other	{n} 个文件
+bk.al.n_alerts.other	上次运行有 {n} 个警报
+bk.al.off	关闭
+bk.al.times	平时的 {n} 倍
+bk.al.runs.other	{n} 次运行
+bk.rt.title	自动重试
+bk.rt.attempts	失败后的重试次数
+bk.rt.attempts_help	仅在最后一次重试失败后通知。
+bk.rt.delay	首次等待（分钟）
+bk.rt.backoff	每次等待时间加倍
+bk.rt.backoff_help	最多到下方的最长等待时间。
+bk.rt.max_delay	最长等待（分钟）
+bk.rt.none	不重试
+bk.rt.text.other	重试 {n} 次，间隔 {delay}
+bk.rt.doubling	逐次加倍，最长 {max}
+bk.def.title	备份默认设置
+bk.def.help	每个任务都使用这些值，除非它有自己的设置（在任务编辑器的“警报和自动重试”中）。
+bk.ovr.inherited	继承
+bk.ovr.own	已覆盖
+bk.ovr.override	覆盖
+bk.ovr.use_default	使用默认值
+bk.ovr.default_is	全局默认值：{value}
+task.backup.tag	保护备份版本或为其添加标签
 nav.network	网络
 net.title	网络
 net.subtitle	管理网络接口、地址和应急访问。启用限时测试时，超时未确认会恢复原设置。
@@ -7250,3 +7459,88 @@ fw.svc.ntp	时间服务器（NTP）
 err.firewall_lockout	使用这些防火墙规则后，此浏览器将无法再访问 NAS。
 fw.local_networks	其他局域网
 fw.local_networks_help	私有地址和 NAS 自身网卡所在的网络（包括运营商分配的前缀，变化时会自动跟随）已视为局域网。这里只需添加家用路由器后面的其他家庭网络，用逗号分隔。
+# rsync service
+svc.rsync	rsync
+rsync.listening	正在监听
+rsync.ssh_only	仅通过 SSH
+rsync.p.internet	防火墙已关闭，或允许来自互联网的连接访问 rsync 守护进程。它以未加密方式发送密码和数据：请仅限局域网使用，或改用通过 SSH 的 rsync。
+rsync.p.port_busy	{unit}（系统自带的 rsync 守护进程）正在运行并占用该端口：请停止并禁用它。
+rsync.p.ssh_off	已启用通过 SSH 的 rsync，但 SSH 服务已关闭。
+rsync.p.no_password	尚未设置 rsync 密码：{users}。他们只能使用通过 SSH 的 rsync。
+rsync.p.not_installed	未安装 rsync：请安装 rsync 软件包。
+v.rsync_net	{value} 不是地址或网络。
+v.rsync_connections	1 到 1000。
+v.rsync_per_source	1 到同时连接数。
+v.rsync_timeout	30 到 86400 秒。
+rsync.enabled	启用 rsync 守护进程
+rsync.enabled_help	供局域网中的电脑和其他 NAS 使用 rsync://，每个用户有单独的 rsync 密码。在客户端连接之前不会运行任何进程。
+rsync.port	端口
+rsync.port_help	默认为 873。
+rsync.allow_from	允许的地址
+rsync.allow_from_help	地址或网络，用逗号分隔。留空：局域网和 VPN。
+rsync.local_now	当前的局域网和 VPN：
+rsync.list	向客户端列出模块
+rsync.list_help	从列表中选择模块的备份应用需要此项。只有允许的地址才能获得列表。
+rsync.ssh	启用通过 SSH 的 rsync
+rsync.ssh_help	相同的模块，经过加密，使用账户密码或 SSH 密钥。需要 SSH 服务。
+rsync.send_limit	发送限速（KiB/s）
+rsync.send_limit_help	0 = 不限速。只能限制 NAS 发送的数据，无法限制上传。
+rsync.max_connections	同时连接数
+rsync.max_per_source	每个地址的连接数
+rsync.timeout	空闲超时（秒）
+rsync.timeout_help	在此时间内未发送任何数据的连接将被关闭。
+rsync.log_files	记录每个文件
+rsync.log_files_help	每传输一个文件记录一行日志；关闭时：每个连接记录一行。
+rsync.how	如何连接
+rsync.how_daemon	rsync 守护进程（密码保存在仅你可读的文件中）：
+rsync.how_ssh	通过 SSH 的 rsync：
+rsync.how_off	启用 rsync 守护进程或通过 SSH 的 rsync 以进行连接。
+rsync.how_other_nas	其他 NAS 的备份应用：选择兼容 rsync 的服务器，填入本 NAS 的地址、上面的端口、用户及其 rsync 密码和一个模块。启用传输加密时，它们使用通过 SSH 的 rsync 和账户密码。
+rsync.how_versions	普通文件的副本可在“文件”中浏览；为共享文件夹启用快照以保留早期版本。其他厂商多版本格式的备份会被保存，但只能用该厂商的工具读取。
+rsync.copy	复制
+rsync.pw_change	更改密码
+rsync.pw_generate	生成
+rsync.pw_remove	移除密码
+rsync.pw_remove_q	要移除 {user} 的 rsync 密码吗？
+rsync.pw_remove_text	在设置新密码之前，{user} 将无法使用 rsync 守护进程。通过 SSH 的 rsync 仍可使用。
+rsync.pw_removed	已移除 rsync 密码
+rsync.pw_rule	8 到 128 个字符。
+rsync.pw_chars	仅限不带重音的字母、数字和符号，首尾不能有空格。
+rsync.pw_saved	已保存 rsync 密码
+rsync.pw_help	仅供 rsync 守护进程使用，与账户密码分开。rsync 守护进程需要以明文读取它：它只保存在仅系统可读的文件中，绝不会出现在设置或其备份中。
+rsync.pw_new	新的 rsync 密码
+rsync.pw_again	确认 rsync 密码
+rsync.pw_title	{user} 的 rsync 密码
+rsync.pw_once	请立即复制：它不会再次显示。
+rsync.pw_is_set	已设置
+rsync.pw_not_set	无密码
+rsync.pw_user_help	仅用于 rsync 守护进程；通过 SSH 的 rsync 使用此账户的密码或 SSH 密钥。
+rsync.pw_apply_first	请先应用待处理的更改，然后才能设置 rsync 密码。
+rsync.accounts	rsync 账户
+rsync.no_accounts	没有用户拥有 rsync 访问权限。
+rsync.accounts_help	rsync 访问权限按用户在用户设置中开启。
+rsync.password	rsync 密码
+rsync.modules	rsync 模块
+rsync.no_modules	没有共享文件夹作为 rsync 模块。
+rsync.modules_help	每个启用了 rsync 的共享文件夹都是一个以其名称命名的模块；其权限决定谁可以使用它（共享文件夹的 rsync 选项卡）。无人可用的文件夹不会提供。
+rsync.users	用户
+rsync.caps	限制
+rsync.nobody	没有 rsync 用户
+rsync.cap_owners	保留所有者
+rsync.cap_no_delete	禁止删除
+rsync.cap_max	最多 {n} 个连接
+users.rsync	rsync
+users.rsync_help	使用单独 rsync 密码的 rsync 守护进程；通过 SSH 的 rsync 使用此账户的密码或 SSH 密钥，如未允许 shell，则 SSH 上不能做其他任何事。
+shares.tab_rsync	rsync
+shares.rsync_on	启用 rsync
+shares.rsync_on_help	rsync 服务的一个模块，供拥有 rsync 访问权限并对此文件夹有权限的用户使用。
+shares.rsync_ro	对所有人只读
+shares.rsync_ro_help	即使权限中有读写的用户，通过 rsync 也只能读取。
+shares.rsync_owners	保留发送方的所有者
+shares.rsync_owners_help	用于由另一台 NAS 写入的备份目标：发送方的所有者、组、权限模式和 ACL 保存在扩展属性中；文件本身属于写入它们的用户。
+shares.rsync_delete	允许删除
+shares.rsync_delete_help	关闭时：客户端无法删除文件（同步删除的客户端无法清空备份目标）。
+shares.rsync_max_help	0 = 仅使用 rsync 服务的限制。
+shares.rsync_module	模块名称：
+shares.rsync_service_help	rsync 守护进程、通过 SSH 的 rsync 和 rsync 密码在以下位置设置：
+shares.w.rsync_off	rsync 已在 rsync 服务设置中关闭。

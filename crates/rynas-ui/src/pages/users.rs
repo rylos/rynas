@@ -276,6 +276,7 @@ fn user_row(v: UserView, edit: RwSignal<Option<UserEdit>>, del: RwSignal<Option<
             <div class="chips">
                 {u.admin.then(|| view! { <span class="chip accent">{tr("users.admin_chip")}</span> })}
                 {u.smb.then(|| view! { <span class="chip">"SMB"</span> })}
+                {u.rsync.then(|| view! { <span class="chip">"rsync"</span> })}
                 {(u.shell != ShellAccess::None).then(|| view! { <span class="chip">{tr(shell_key(u.shell))}</span> })}
             </div>
         }
@@ -399,6 +400,7 @@ fn user_editor(e: UserEdit, all_groups: Vec<String>, homes: Option<HomesState>, 
     );
     let (admin, set_admin) = lens_bool(d, |u| u.admin, |u, v| u.admin = v);
     let (smb, set_smb) = lens_bool(d, |u| u.smb, |u, v| u.smb = v);
+    let (rsync_on, set_rsync) = lens_bool(d, |u| u.rsync, |u, v| u.rsync = v);
     let (disabled, set_disabled) = lens_bool(d, |u| u.disabled, |u, v| u.disabled = v);
     // a typed value that is not a number keeps the field invalid (u32::MAX is out of range)
     let (uid, set_uid) = lens(d, |u| id_text(u.uid), |u, v| u.uid = if v.trim().is_empty() { 0 } else { v.trim().parse().unwrap_or(u32::MAX) });
@@ -587,12 +589,18 @@ fn user_editor(e: UserEdit, all_groups: Vec<String>, homes: Option<HomesState>, 
             {switch_lockable("users.admin", Some(if lock_admin { "users.own_account_help" } else { "users.admin_help" }), admin, set_admin, lock_admin)}
             {switch("users.smb", Some("users.smb_help"), smb, set_smb)}
             {select_field("users.shell", Some("users.shell_help"), SHELL_OPTS, shell, set_shell)}
+            {switch("users.rsync", Some("users.rsync_help"), rsync_on, set_rsync)}
             {switch_lockable("users.disabled", Some(if own { "users.own_account_help" } else { "users.disabled_help" }), disabled, set_disabled, own)}
             {text_field("users.expires", expires, set_expires, exp_err, In { kind: "date", help: Some("users.expires_help"), ..In::default() })}
             <button type="submit" hidden=true></button>
         </form>
         <h3 class="form-section">{tr("users.sec_password")}</h3>
         {password}
+        // the rsync daemon's own password of this user (never shown back)
+        {(!is_new && on_system && e.user.rsync).then(|| view! {
+            <h3 class="form-section">{tr("rsync.password")}</h3>
+            {crate::pages::rsync::user_password(e.user.name.clone())}
+        })}
         // the browsers this user remembered at a sign-in with the code
         {(!is_new && on_system).then(|| view! {
             <h3 class="form-section">{tr("trust.title")}</h3>

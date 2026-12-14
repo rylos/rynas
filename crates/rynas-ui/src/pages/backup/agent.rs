@@ -1495,7 +1495,7 @@ fn device_settings(p: PcDevice, saved: Callback<()>, close: Callback<()>) -> Any
             description: description.get_untracked().trim().to_string(),
             plan,
             // hourly has no field here: kept as it is set
-            retention: Retention { last: n(last), hourly: r.hourly, daily: n(daily), weekly: n(weekly), monthly: n(monthly), yearly: n(yearly) },
+            retention: Retention { last: n(last), hourly: r.hourly, daily: n(daily), weekly: n(weekly), monthly: n(monthly), yearly: n(yearly), ..r },
             min_age_days: n(min_age),
             alert_hours: alert_h,
             critical_hours: critical_h,

@@ -806,6 +806,11 @@ kbd {
 .kv:has(> dd > .cell-main) dt { white-space: normal; }
 .kv dd:has(> .cell-main) { flex-shrink: 0; max-width: 60%; }
 .kv dd > .cell-main { align-items: flex-end; }
+/* a value with chips (a backup job's alert values, "inherited"): the long label wraps, the
+   value keeps its width (the label took the whole row at 390 px) */
+.kv:has(> dd > .chips) dt { white-space: normal; }
+.kv dd:has(> .chips) { flex-shrink: 0; max-width: 60%; }
+.kv dd > .chips { justify-content: flex-end; }
 .sys-hero { padding: var(--s-1) 0 var(--s-2); }
 .sys-model { font-size: var(--fs-20); font-weight: 600; letter-spacing: -.01em; }
 .sys-host { color: var(--text-subtle); margin-top: var(--s-1); }
@@ -2005,6 +2010,11 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 /* a notification body that is command output (body_format log) */
 .pre-text.log-text { font-size: var(--fs-12); font-family: var(--mono); --lh: 1.55; padding: var(--s-2) var(--s-3); background: var(--bg-sunken); border-radius: var(--r-md); }
 .secret-row { display: flex; align-items: flex-end; gap: var(--s-2); }
+/* rsync: a client command or a generated password, wrapped (never a sideways scroll) */
+.rsync-cmd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); min-width: 0; }
+.rsync-cmd > .field-label { flex-basis: 100%; }
+.rsync-cmd > code { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+.rsync-local { overflow-wrap: anywhere; }
 .secret-row > .input { flex: 0 1 180px; min-width: 0; }
 .secret-row > .input.grow { flex: 1; }
 .secret-row .check { min-height: var(--input-h); }
@@ -2643,3 +2653,34 @@ body:has(.sysp-overlay), body:has(.sysp-overlay) .main { overflow: hidden; }
 .fw-card-zone { flex: 0 1 280px; display: flex; flex-direction: column; gap: var(--s-1); min-width: 0; }
 .fw-add { padding-top: var(--s-3); }
 .fw-local { padding-top: var(--s-3); }
+/* Backup B1 (package E): retention timeline, versions, verification, overrides */
+.bkr-say { margin: 0; padding-left: var(--s-6); display: flex; flex-direction: column; gap: var(--s-1); font-size: var(--fs-13); color: var(--text-muted); }
+.bkr-timeline { display: flex; flex-direction: column; gap: var(--s-2); min-width: 0; }
+.bkr-svg { display: block; width: 100%; height: 4rem; background: var(--bg-sunken); border-radius: var(--r-sm); }
+.bkr-kept { fill: var(--success); }
+.bkr-removed { fill: var(--danger); }
+.bkr-pin { fill: var(--accent); }
+.bkr-hit { fill: transparent; }
+.bkr-hit:hover { fill: var(--surface-hover); fill-opacity: .35; }
+.bkr-axis { position: relative; height: 1.25rem; overflow: hidden; font-size: var(--fs-12); color: var(--text-muted); }
+.bkr-tick { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.bkr-tick.start { transform: none; }
+.bkr-tick.end { transform: translateX(-100%); }
+.bkr-legend { display: flex; flex-wrap: wrap; gap: var(--s-4); align-items: center; }
+.bkr-legend > span { display: inline-flex; align-items: center; gap: var(--s-1); }
+.bkr-key { display: inline-block; width: .75rem; height: .75rem; border-radius: var(--r-xs); }
+.bkr-key.kept { background: var(--success); }
+.bkr-key.removed { background: var(--danger); }
+.bkr-key.pin { background: var(--accent); }
+.bkr-ver { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); padding: var(--s-2) 0; min-width: 0; }
+.bkr-why { flex: 1 1 12rem; }
+.bkr-cov { display: flex; flex-direction: column; gap: var(--s-1); margin-bottom: var(--s-2); }
+.bkr-ro { margin: var(--s-2) 0; }
+.bkr-ro .btn-row { margin-top: var(--s-2); }
+.bkr-ovr { display: flex; flex-direction: column; gap: var(--s-1); padding: var(--s-2) 0; border-top: 1px solid var(--border); min-width: 0; }
+.bkr-ovr:first-child { border-top: 0; }
+.bkr-ovr-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.bkr-ovr-head .btn { margin-left: auto; }
+.bk-ver { display: flex; align-items: center; gap: var(--s-1); min-width: 0; }
+.bk-ver > .bk-item { flex: 1; min-width: 0; }
+.bk-ver-acts { display: inline-flex; align-items: center; gap: var(--s-1); flex: none; }

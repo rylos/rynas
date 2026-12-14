@@ -1536,6 +1536,30 @@ impl Config {
         self.drift_overwrite_locked(key, log)
     }
 
+    /// Writes the applied configuration of `key` again when it renders differently now from
+    /// the files recorded for it: for a domain whose files also carry something outside the
+    /// configuration store that just changed (the firewall's local networks in the rsync
+    /// daemon's `hosts allow`). Same rewrite as [`Config::drift_overwrite`] (checks, reload,
+    /// health, rollback on failure, no new revision). `false`: never applied, nothing
+    /// different, or one of its files was changed by hand (left alone: the drift report shows
+    /// it and the user decides). Blocking: waits for a running apply.
+    pub fn rerender(&self, key: &str, log: &dyn Fn(&str)) -> Result<bool> {
+        let _apply = self.apply_lock.lock().unwrap();
+        let applier = self.applier(key)?.clone();
+        let Some(value) = self.applied(key)? else {
+            return Ok(false);
+        };
+        match self.renders_differently(key, applier.as_ref(), &value)? {
+            Rendered::Same => Ok(false),
+            Rendered::HandEdited => {
+                log(&format!("{key}: changed by hand, not written again (see the drift report)"));
+                Ok(false)
+            }
+            Rendered::Failed(e) => Err(ConfigError::Invalid(e.into())),
+            Rendered::Changed => self.drift_overwrite_locked(key, log).map(|()| true),
+        }
+    }
+
     /// [`Config::drift_overwrite`] with `apply_lock` already held by the caller.
     fn drift_overwrite_locked(&self, key: &str, log: &dyn Fn(&str)) -> Result<()> {
         let applier = self.applier(key)?.clone();

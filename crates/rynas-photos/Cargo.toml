@@ -63,7 +63,7 @@ The Photos plugin of rynas: a timeline of the photos and videos in each user's P
 folder and in the shared folders an administrator marks as photo libraries. Its daemon, \
 rynas-photosd, runs as its own system user, starts on the first request and stops when \
 idle: installed and unused, it takes no memory."""
-changelog = "../../packaging/deb/changelog"
+changelog = "../../target/deb-stage/changelog"
 maintainer-scripts = "../../packaging/photos/maintainer-scripts"
 assets = [
     ["target/release/rynas-photosd", "usr/libexec/rynas/", "755"],

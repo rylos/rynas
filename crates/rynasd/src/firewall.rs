@@ -13,7 +13,9 @@
 //! The engine is [`rynas_services::firewall::Firewall`]. Besides `rynas-firewall-rollback.timer`,
 //! rynasd undoes an expired trial itself (at start and at the deadline), loads the confirmed
 //! rules at start when the boot unit did not, and follows the cards' addresses (a netlink
-//! socket, no polling) so the home networks of the table stay right.
+//! socket, no polling) so the home networks of the table stay right. After each of these
+//! (and at start) what follows the local networks runs ([`on_networks_changed`]: the rsync
+//! daemon's `hosts allow`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -39,6 +41,23 @@ pub struct FwSvc {
 }
 
 pub type FwHandle = Option<Arc<FwSvc>>;
+
+/// What follows the firewall's local networks (the rsync daemon's default `hosts allow`),
+/// set once by `main`; it must not block (it hands the work to a blocking task).
+static NETWORKS_CHANGED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Sets what runs after the firewall's local networks may have changed: a saved or undone
+/// firewall change, a burst of address changes of the cards, rynasd's start (the rollback
+/// timer may have undone a change while rynasd was down).
+pub fn on_networks_changed(f: impl Fn() + Send + Sync + 'static) {
+    let _ = NETWORKS_CHANGED.set(Box::new(f));
+}
+
+fn networks_changed() {
+    if let Some(f) = NETWORKS_CHANGED.get() {
+        f();
+    }
+}
 
 fn svc(st: &FwHandle) -> Res<Arc<FwSvc>> {
     st.clone().ok_or_else(|| {
@@ -161,6 +180,7 @@ async fn apply_put(State(st): State<FwHandle>, hd: HeaderMap, body: Result<Json<
     if let Some(t) = &trial {
         watch_deadline(s.fw.clone(), t.timeout_s);
     }
+    networks_changed();
     Ok(Json(FwApplied { trial }))
 }
 
@@ -181,6 +201,7 @@ async fn rollback_post(State(st): State<FwHandle>, hd: HeaderMap) -> Res<StatusC
         return Err(Error::new(StatusCode::CONFLICT, error_codes::CONFLICT, "no firewall change waits for a confirmation".into()));
     }
     tracing::info!(target: "rynas::audit", "firewall change undone by {who}");
+    networks_changed();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -195,7 +216,10 @@ fn watch_deadline(fw: Arc<Firewall>, timeout_s: u32) {
 
 async fn expire(fw: Arc<Firewall>) {
     match tokio::task::spawn_blocking(move || fw.expire(rynas_tasks::now_ms())).await {
-        Ok(Ok(true)) => tracing::warn!("firewall: an unconfirmed change was undone"),
+        Ok(Ok(true)) => {
+            tracing::warn!("firewall: an unconfirmed change was undone");
+            networks_changed();
+        }
         Ok(Err(e)) => tracing::error!("firewall: undoing an unconfirmed change: {e}"),
         _ => {}
     }
@@ -231,6 +255,8 @@ async fn refresh(fw: Arc<Firewall>) {
         Ok(Err(e)) => tracing::warn!("firewall: home networks: {e}"),
         _ => {}
     }
+    // the local networks follow the cards' addresses even with the firewall off
+    networks_changed();
 }
 
 /// Sleeps on a netlink socket of address changes (IPv4 and IPv6); after each burst (2 s of

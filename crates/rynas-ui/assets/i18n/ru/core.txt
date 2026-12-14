@@ -196,6 +196,17 @@ nev.backup.job_ok.title	Задание резервного копировани
 nev.backup.job_ok.body	Результат: {result}. Вывод можно посмотреть в журнале задач.
 nev.backup.job_finished.title	Задание резервного копирования «{name}» завершено
 nev.backup.job_finished.body	Результат: {result}. Вывод можно посмотреть в журнале задач.
+nev.backup.growth.title	Задание резервного копирования «{name}» добавило {added}
+nev.backup.growth.body	Запуск добавил в репозиторий {added} — больше порога оповещения {threshold}.
+nev.backup.file_changes.title	Задание резервного копирования «{name}»: изменено много файлов
+nev.backup.file_changes.body	Добавлено, изменено или удалено файлов: {changes} из {previous} в предыдущей версии (порог оповещения — {pct}%).
+nev.backup.change_spike.title	Задание резервного копирования «{name}»: изменений намного больше обычного
+nev.backup.change_spike.body	Запуск добавил {added}; обычно добавляется около {usual}, порог оповещения — {threshold}. Столько изменений сразу может означать, что файлы зашифрованы программой-вымогателем или вместо источника подключён не тот диск: проверьте список изменений последней версии, пока старые версии не удалены.
+nev.backup.change_spike.body_2	Добавлено, изменено или удалено файлов: {changes}; обычно около {usual_files}, порог оповещения — {threshold_files}. Столько изменений сразу может означать, что файлы зашифрованы программой-вымогателем или вместо источника подключён не тот диск: проверьте список изменений последней версии, пока старые версии не удалены.
+nev.backup.restore_only.title	Задание резервного копирования «{name}» доступно только для восстановления
+nev.backup.restore_only.body	При проверке ({cause}) в репозитории найдены ошибки: резервное копирование не запускается, пока администратор не подтвердит их в разделе «Резервное копирование». Восстановление и просмотр по-прежнему работают.
+nev.backup.restore_only.cause.check	проверка репозитория
+nev.backup.restore_only.cause.verify	проверка данных
 nev.sched.task_failed.title	Ошибка задачи «{name}»
 nev.sched.task_failed.body	Результат: {result}. Вывод — в истории задачи.
 nev.sched.task_ok.title	Задача «{name}» выполнена
@@ -1790,6 +1801,7 @@ err.snapshot_share_missing	Общая папка не найдена. Выбер
 err.snapshot_directory_invalid	Введите допустимый абсолютный путь к папке снимков.
 err.snapshot_source_invalid	Введите допустимый абсолютный путь к исходному подтому.
 err.plugin_not_installed	Этот плагин не установлен на NAS.
+err.backup_restore_only	Последняя проверка этой резервной копии нашла ошибки: пока вы их не подтвердите, возможно только восстановление.
 err.photos_choices_damaged	Файл с пользователями, выбранными для фотографий этого приложения, повреждён. Их папки остаются подключёнными как есть. Удалите этот файл на NAS (указан ниже), затем снова выберите пользователей.
 pca.description_example	Рабочий ноутбук
 err.generic	Что-то пошло не так. Повторите попытку.
@@ -3637,6 +3649,11 @@ bk.v.name	Задайте имя задания: строчные буквы, ц�
 bk.v.folder	Другие папки должны быть абсолютными путями.
 bk.v.sources	Выберите хотя бы один объект для резервного копирования.
 bk.v.retention	Храните хотя бы один тип версий.
+bk.vf.traffic	Данные, читаемые из места назначения: около {check} за проверку, {month} в месяц.
+bk.vf.traffic_most	Данные, читаемые из места назначения: не более {check} за проверку, {month} в месяц (ограничение времени остановит раньше).
+bk.vf.traffic_label	Читается обратно
+bk.v.window_check	Окну проверки нужны плановые проверки: укажите, как часто запускать проверку.
+bk.v.thin_cap	Для прореживания нужен максимум: без него ни одна версия не удаляется.
 bk.v.password	Пароль репозитория должен содержать не менее 8 символов.
 bk.v.restore_folder	Введите абсолютный путь к папке.
 bk.no_versions	Версий пока нет
@@ -3661,6 +3678,261 @@ bk.restore.done	Восстановление завершено
 task.backup.run	Резервное копирование
 task.backup.check	Проверка целостности резервной копии
 task.backup.restore	Восстановление из резервной копии
+bk.ret.mode	Как прореживаются версии
+bk.ret.mode.rules	Правила календаря
+bk.ret.mode.thinning	Прореживание
+bk.ret.mode.all	Хранить все
+bk.ret.help.thinning	Хранит последнюю версию каждого часа за 24 часа, каждого дня за 28 дней и каждой недели после этого. Пока версий не больше максимума, ничего не удаляется; сверх него сначала удаляются версии вне этих шагов, затем самые старые.
+bk.ret.help.all	Хранятся все версии; удаляет только максимум, начиная с самых старых.
+bk.ret.max	Наибольшее число версий (0: без ограничения)
+bk.ret.max_help	Защищённые версии и самая новая версия не учитываются.
+bk.ret.min	Всегда хранить не меньше (версий)
+bk.ret.min_help	Самые новые версии, что бы ни говорили правила.
+bk.ret.say.last.one	Хранить последнюю {n} версию
+bk.ret.say.last.few	Хранить последние {n} версии
+bk.ret.say.last.many	Хранить последние {n} версий
+bk.ret.say.last.other	Хранить последние {n} версии
+bk.ret.say.hourly.one	Хранить последнюю версию каждого часа в течение {n} часа
+bk.ret.say.hourly.few	Хранить последнюю версию каждого часа в течение {n} часов
+bk.ret.say.hourly.many	Хранить последнюю версию каждого часа в течение {n} часов
+bk.ret.say.hourly.other	Хранить последнюю версию каждого часа в течение {n} часов
+bk.ret.say.daily.one	Хранить последнюю версию каждого дня в течение {n} дня
+bk.ret.say.daily.few	Хранить последнюю версию каждого дня в течение {n} дней
+bk.ret.say.daily.many	Хранить последнюю версию каждого дня в течение {n} дней
+bk.ret.say.daily.other	Хранить последнюю версию каждого дня в течение {n} дней
+bk.ret.say.weekly.one	Хранить последнюю версию каждой недели в течение {n} недели
+bk.ret.say.weekly.few	Хранить последнюю версию каждой недели в течение {n} недель
+bk.ret.say.weekly.many	Хранить последнюю версию каждой недели в течение {n} недель
+bk.ret.say.weekly.other	Хранить последнюю версию каждой недели в течение {n} недель
+bk.ret.say.monthly.one	Хранить последнюю версию каждого месяца в течение {n} месяца
+bk.ret.say.monthly.few	Хранить последнюю версию каждого месяца в течение {n} месяцев
+bk.ret.say.monthly.many	Хранить последнюю версию каждого месяца в течение {n} месяцев
+bk.ret.say.monthly.other	Хранить последнюю версию каждого месяца в течение {n} месяцев
+bk.ret.say.yearly.one	Хранить последнюю версию каждого года в течение {n} года
+bk.ret.say.yearly.few	Хранить последнюю версию каждого года в течение {n} лет
+bk.ret.say.yearly.many	Хранить последнюю версию каждого года в течение {n} лет
+bk.ret.say.yearly.other	Хранить последнюю версию каждого года в течение {n} лет
+bk.ret.say.max.one	Хранить не более {n} версии
+bk.ret.say.max.few	Хранить не более {n} версий
+bk.ret.say.max.many	Хранить не более {n} версий
+bk.ret.say.max.other	Хранить не более {n} версий
+bk.ret.say.min.one	Всегда хранить не меньше {n} версии
+bk.ret.say.min.few	Всегда хранить не меньше {n} версий
+bk.ret.say.min.many	Всегда хранить не меньше {n} версий
+bk.ret.say.min.other	Всегда хранить не меньше {n} версий
+bk.ret.say.thinning	Хранить последнюю версию каждого часа за 24 часа, каждого дня за 28 дней и каждой недели после этого
+bk.ret.say.all	Хранить каждую версию
+bk.ret.say.floor	Самая новая версия и защищённые версии никогда не удаляются
+bk.ret.cap_short.one	не более {n}
+bk.ret.cap_short.few	не более {n}
+bk.ret.cap_short.many	не более {n}
+bk.ret.cap_short.other	не более {n}
+bk.ret.preview	Что сохраняют эти правила
+bk.ret.updating	Обновление…
+bk.ret.source	Показанные версии
+bk.ret.real	Версии этого задания
+bk.ret.sim	Смоделированная история
+bk.ret.step	Одна версия каждые
+bk.ret.step.hour	Час
+bk.ret.step.6h	6 часов
+bk.ret.step.day	День
+bk.ret.step.week	Неделя
+bk.ret.days	Длина истории (дни)
+bk.ret.days_help	До десяти лет.
+bk.ret.no_preview	Этот NAS пока не может показать предпросмотр.
+bk.ret.no_versions	Пока нет версий для планирования.
+bk.ret.counts	Сохраняется: {kept} · удаляется: {removed}
+bk.ret.oldest	самая старая точка восстановления {when}
+bk.ret.now	сейчас
+bk.ret.kept	Сохраняется
+bk.ret.removed	Удаляется
+bk.ret.simulated	Смоделированные версии
+bk.ret.every.one	Все версии ({n})
+bk.ret.every.few	Все версии ({n})
+bk.ret.every.many	Все версии ({n})
+bk.ret.every.other	Все версии ({n})
+bk.ret.r.last	последних
+bk.ret.r.hourly	почасовое
+bk.ret.r.daily	ежедневное
+bk.ret.r.weekly	еженедельное
+bk.ret.r.monthly	ежемесячное
+bk.ret.r.yearly	ежегодное
+bk.ret.r.thin_hourly	прореживание по часам
+bk.ret.r.thin_daily	прореживание по дням
+bk.ret.r.thin_weekly	прореживание по неделям
+bk.ret.r.max	максимум
+bk.ret.r.min	минимум
+bk.ret.w.shorter	Правило «{rule}» ничего не добавляет: задание выполняется реже его периода.
+bk.ret.w.no_effect	Правило «{rule}» не сохраняет ни одной версии сверх других правил.
+bk.ret.w.cap_below_floor	Максимум версий меньше минимума: действует минимум.
+bk.ret.why.last	Среди последних
+bk.ret.why.hourly	Последняя за свой час
+bk.ret.why.daily	Последняя за свой день
+bk.ret.why.weekly	Последняя за свою неделю
+bk.ret.why.monthly	Последняя за свой месяц
+bk.ret.why.yearly	Последняя за свой год
+bk.ret.why.thin_hourly	Прореживание: последняя за свой час
+bk.ret.why.thin_daily	Прореживание: последняя за свой день
+bk.ret.why.thin_weekly	Прореживание: последняя за свою неделю
+bk.ret.why.under_cap	В пределах максимума
+bk.ret.why.min	Сохраняется минимумом
+bk.ret.why.protected	Защищена
+bk.ret.why.newest	Самая новая версия
+bk.ret.why.future	Дата в будущем
+bk.ret.why.no_rule	Ни одно правило её не сохраняет
+bk.ret.why.over_cap	Сверх максимума
+bk.more	Показать ещё
+bk.shown_of	Показано {shown} из {total}
+bk.ver.protected	Защищена
+bk.ver.protect	Защитить
+bk.ver.unprotect	Снять защиту
+bk.ver.label	Метка
+bk.ver.label_title	Метка этой версии
+bk.ver.label_help	До 64 символов, без запятых, например «перед обновлением». Пустая метка удаляется.
+bk.ver.label_bad	Используйте от 1 до 64 символов без запятых.
+bk.ver.saved	Версия сохранена
+bk.ver.help	Защищённые версии никогда не удаляются при хранении. Защита или метка даёт версии новый идентификатор.
+bk.versions_count.one	{n} версия
+bk.versions_count.few	{n} версии
+bk.versions_count.many	{n} версий
+bk.versions_count.other	{n} версии
+bk.gone	Этого задания больше нет.
+bk.run.title	История запусков
+bk.run.none	Запусков пока не записано.
+bk.run.older	Показать более ранние запуски
+bk.run.col.when	Начало
+bk.run.col.result	Результат
+bk.run.col.files	Файлы
+bk.run.col.added	Добавлено данных
+bk.run.files	новых: {new} · изменённых: {changed} · удалённых: {removed}
+bk.run.of_files.one	из {n} файла
+bk.run.of_files.few	из {n} файлов
+bk.run.of_files.many	из {n} файлов
+bk.run.of_files.other	из {n} файлов
+bk.run.attempt	Попытка {n}
+bk.run.total	В версии
+bk.run.total_text	файлов: {files}, {size}
+bk.run.added_text	{size} (сохранено {stored})
+bk.diff.open	Список изменений
+bk.diff.title	Изменения в {name}
+bk.diff.version	Версия
+bk.diff.from	С {from} по {to}
+bk.diff.all	Все
+bk.diff.k.added	Добавлен
+bk.diff.k.removed	Удалён
+bk.diff.k.changed	Изменён
+bk.diff.k.metadata	Только метаданные
+bk.diff.k.type	Тип изменён
+bk.diff.kind	Показать
+bk.diff.filter	Путь содержит
+bk.diff.col.path	Путь
+bk.diff.col.change	Изменение
+bk.diff.col.size	Размер
+bk.diff.size_change	{before} → {after}
+bk.diff.n_added.one	добавлен {n}
+bk.diff.n_added.few	добавлено {n}
+bk.diff.n_added.many	добавлено {n}
+bk.diff.n_added.other	добавлено {n}
+bk.diff.n_removed.one	удалён {n}
+bk.diff.n_removed.few	удалено {n}
+bk.diff.n_removed.many	удалено {n}
+bk.diff.n_removed.other	удалено {n}
+bk.diff.n_changed.one	изменён {n}
+bk.diff.n_changed.few	изменено {n}
+bk.diff.n_changed.many	изменено {n}
+bk.diff.n_changed.other	изменено {n}
+bk.diff.n_metadata.one	{n} только метаданные
+bk.diff.n_metadata.few	{n} только метаданные
+bk.diff.n_metadata.many	{n} только метаданные
+bk.diff.n_metadata.other	{n} только метаданные
+bk.diff.bytes	добавлено {added}, удалено {removed}
+bk.diff.none	Нет изменений по сравнению с предыдущей версией.
+bk.diff.no_match	Ни одно изменение не подходит под фильтр.
+bk.diff.unavailable	Этот NAS пока не может показать изменения.
+bk.diff.csv	Скачать CSV
+bk.diff.first	Первая версия своего источника: всё новое.
+bk.diff.busy	Уже скачиваются два списка изменений. Повторите, когда один завершится.
+bk.vf.title	Проверка
+bk.vf.months	Читать все данные каждые (месяцев, 0 — выкл.)
+bk.vf.months_help	Каждая плановая проверка читает следующие части, так что все данные перечитываются раз за указанное число месяцев. Выкл.: каждая проверка читает случайную долю данных из дополнительных параметров.
+bk.vf.limit	Ограничение времени проверки (минут, 0 — нет)
+bk.vf.limit_help	Чтение останавливается на пределе, следующая проверка продолжит с этого места. Проверка структуры всегда выполняется целиком.
+bk.vf.limit_short	Ограничение времени
+bk.vf.coverage.one	{pct} данных прочитано без ошибок за последний {n} месяц
+bk.vf.coverage.few	{pct} данных прочитано без ошибок за последние {n} месяца
+bk.vf.coverage.many	{pct} данных прочитано без ошибок за последние {n} месяцев
+bk.vf.coverage.other	{pct} данных прочитано без ошибок за последние {n} месяца
+bk.vf.oldest	Самая давно прочитанная часть
+bk.vf.off	Плановых проверок нет.
+bk.vf.random	Каждая плановая проверка читает случайные {pct} данных.
+bk.vf.last	Последняя проверка данных
+bk.vf.last_text	частей: {slices}, прочитано {size} за {time}
+bk.vf.last_text_empty	частей: {slices} за {time}, в этих частях нет данных
+bk.vf.stopped	Остановлена по времени; следующая проверка продолжит.
+bk.vf.next	Следующая часть
+bk.vf.slice	{n} из {total}
+bk.vf.full	Последний полный проход
+bk.vf.last_check	Последняя проверка
+bk.vf.no_errors	Без ошибок
+bk.vf.errors	Проверка нашла ошибки
+bk.check.rotate	Продолжить поэтапную проверку
+bk.check.limit_help	Чтение остановится на пределе; 0 — читать до конца.
+bk.ro.title	Только восстановление
+bk.ro.text	С {when} в репозитории есть ошибки, {cause}. Резервное копирование, очистка и хранение остановлены до подтверждения; восстановление и проверки работают.
+bk.ro.cause.check	найденные проверкой
+bk.ro.cause.verify	найденные проверкой данных
+bk.ro.ack	Подтвердить
+bk.ro.ask	Подтвердить ошибки {name}?
+bk.ro.ask_text	Резервное копирование возобновится со следующего запуска. Если не уверены в целостности репозитория, сначала выполните полную проверку.
+bk.ro.acked	Ошибки {name} подтверждены
+bk.al.title	Оповещения
+bk.al.title_retry	Оповещения и автоповтор
+bk.al.growth	Оповещать, если запуск добавляет больше (МБ, 0 — выкл.)
+bk.al.growth_help	Новые данные после дедупликации: то, что запуск действительно добавляет в место назначения.
+bk.al.change	Оповещать при изменении файлов более (%, 0 — выкл.)
+bk.al.change_help	Новые, изменённые и удалённые файлы как доля файлов предыдущей версии.
+bk.al.spike	Всплеск изменений: во сколько раз больше обычного (0 — выкл.)
+bk.al.spike_help	Добавленные данные или изменённые файлы намного выше обычного для последних успешных запусков: массовое шифрование или неверное монтирование.
+bk.al.baseline	Запусков до определения обычного
+bk.al.baseline_help	Успешных запусков до того, как отмечаются всплески.
+bk.al.growth_hit	Добавлено данных: {value}, больше {limit}
+bk.al.files_hit	Изменено файлов: {value}, больше {limit}
+bk.al.spike_hit	Всплеск изменений: {value}, больше {limit}
+bk.al.n_files.one	{n} файл
+bk.al.n_files.few	{n} файла
+bk.al.n_files.many	{n} файлов
+bk.al.n_files.other	{n} файла
+bk.al.n_alerts.one	{n} оповещение в последнем запуске
+bk.al.n_alerts.few	{n} оповещения в последнем запуске
+bk.al.n_alerts.many	{n} оповещений в последнем запуске
+bk.al.n_alerts.other	{n} оповещения в последнем запуске
+bk.al.off	Выкл.
+bk.al.times	в {n} раз больше обычного
+bk.al.runs.one	{n} запуск
+bk.al.runs.few	{n} запуска
+bk.al.runs.many	{n} запусков
+bk.al.runs.other	{n} запуска
+bk.rt.title	Автоматический повтор
+bk.rt.attempts	Повторов после сбоя
+bk.rt.attempts_help	О сбое сообщается только после последнего.
+bk.rt.delay	Первое ожидание (минут)
+bk.rt.backoff	Удваивать каждое ожидание
+bk.rt.backoff_help	До наибольшего ожидания ниже.
+bk.rt.max_delay	Наибольшее ожидание (минут)
+bk.rt.none	Без повтора
+bk.rt.text.one	{n} повтор с интервалом {delay}
+bk.rt.text.few	{n} повтора с интервалом {delay}
+bk.rt.text.many	{n} повторов с интервалом {delay}
+bk.rt.text.other	{n} повтора с интервалом {delay}
+bk.rt.doubling	с удвоением до {max}
+bk.def.title	Значения по умолчанию для резервного копирования
+bk.def.help	Каждое задание использует эти значения, если у него нет своих (в редакторе задания, в разделе «Оповещения и автоповтор»).
+bk.ovr.inherited	Унаследовано
+bk.ovr.own	Переопределено
+bk.ovr.override	Переопределить
+bk.ovr.use_default	Использовать значение по умолчанию
+bk.ovr.default_is	Общее значение по умолчанию: {value}
+task.backup.tag	Защита или метка версии резервной копии
 nav.network	Сеть
 net.title	Сеть
 net.subtitle	Интерфейсы, адреса и резервные пути доступа. Каждое изменение проверяется и откатывается, если вы его не подтвердите.
@@ -7452,3 +7724,88 @@ fw.svc.ntp	Сервер времени (NTP)
 err.firewall_lockout	С этими правилами межсетевого экрана этот браузер больше не сможет подключиться к NAS.
 fw.local_networks	Другие локальные сети
 fw.local_networks_help	Частные адреса и сети карт самого NAS (включая префикс провайдера, который отслеживается при изменении) уже считаются локальной сетью. Добавьте здесь только другие домашние сети за роутером, через запятую.
+# rsync service
+svc.rsync	rsync
+rsync.listening	Ожидает подключений
+rsync.ssh_only	Только через SSH
+rsync.p.internet	Межсетевой экран выключен или пропускает к демону rsync подключения из интернета. Он передаёт пароли и данные без шифрования: ограничьте его локальной сетью или используйте rsync через SSH.
+rsync.p.port_busy	{unit} (собственный демон rsync системы) запущен и занимает порт: остановите и отключите его.
+rsync.p.ssh_off	rsync через SSH включён, но служба SSH выключена.
+rsync.p.no_password	Ещё нет пароля rsync: {users}. Они могут использовать только rsync через SSH.
+rsync.p.not_installed	rsync не установлен: установите пакет rsync.
+v.rsync_net	{value} — не адрес и не сеть.
+v.rsync_connections	От 1 до 1000.
+v.rsync_per_source	От 1 до числа одновременных подключений.
+v.rsync_timeout	От 30 до 86400 секунд.
+rsync.enabled	Включить демон rsync
+rsync.enabled_help	rsync:// для компьютеров и других NAS в локальной сети, с отдельным паролем rsync для каждого пользователя. Пока клиент не подключится, ничего не запущено.
+rsync.port	Порт
+rsync.port_help	По умолчанию 873.
+rsync.allow_from	Разрешённые адреса
+rsync.allow_from_help	Адреса или сети через запятую. Пусто: локальные сети и VPN.
+rsync.local_now	Локальные сети и VPN сейчас:
+rsync.list	Показывать клиентам список модулей
+rsync.list_help	Нужно приложениям резервного копирования, которые выбирают модуль из списка. Список получают только разрешённые адреса.
+rsync.ssh	Включить rsync через SSH
+rsync.ssh_help	Те же модули, с шифрованием, по паролю учётной записи или ключам SSH. Нужна служба SSH.
+rsync.send_limit	Ограничение отправки (КиБ/с)
+rsync.send_limit_help	0 = без ограничения. Ограничить можно только данные, которые отправляет NAS, но не загрузки на него.
+rsync.max_connections	Одновременных подключений
+rsync.max_per_source	Подключений с одного адреса
+rsync.timeout	Тайм-аут бездействия (секунды)
+rsync.timeout_help	Подключение, которое ничего не передаёт в течение этого времени, закрывается.
+rsync.log_files	Записывать каждый файл в журнал
+rsync.log_files_help	Одна строка журнала на каждый переданный файл; выключено: одна строка на подключение.
+rsync.how	Как подключиться
+rsync.how_daemon	Демон rsync (пароль в файле, доступном для чтения только вам):
+rsync.how_ssh	rsync через SSH:
+rsync.how_off	Включите демон rsync или rsync через SSH, чтобы подключиться.
+rsync.how_other_nas	Приложения резервного копирования других NAS: выберите сервер, совместимый с rsync, адрес этого NAS, порт выше, пользователя с его паролем rsync и модуль. С шифрованием передачи они используют rsync через SSH и пароль учётной записи.
+rsync.how_versions	Копии обычных файлов можно просматривать в «Файлах»; включите снимки общей папки, чтобы хранить прежние версии. Резервные копии в многоверсионном формате другого производителя сохраняются, но читаются только его средствами.
+rsync.copy	Копировать
+rsync.pw_change	Сменить пароль
+rsync.pw_generate	Сгенерировать
+rsync.pw_remove	Удалить пароль
+rsync.pw_remove_q	Удалить пароль rsync пользователя {user}?
+rsync.pw_remove_text	{user} не сможет использовать демон rsync, пока не будет задан новый пароль. rsync через SSH продолжит работать.
+rsync.pw_removed	Пароль rsync удалён
+rsync.pw_rule	От 8 до 128 символов.
+rsync.pw_chars	Латинские буквы, цифры и символы, без пробелов в начале и в конце.
+rsync.pw_saved	Пароль rsync сохранён
+rsync.pw_help	Используется только демоном rsync, отдельно от пароля учётной записи. Демон rsync должен читать его в открытом виде: он хранится только в файле, доступном лишь системе, и никогда — в настройках или их резервных копиях.
+rsync.pw_new	Новый пароль rsync
+rsync.pw_again	Подтвердите пароль rsync
+rsync.pw_title	Пароль rsync пользователя {user}
+rsync.pw_once	Скопируйте его сейчас: больше он показан не будет.
+rsync.pw_is_set	Задан
+rsync.pw_not_set	Нет пароля
+rsync.pw_user_help	Только для демона rsync; rsync через SSH использует пароль этой учётной записи или ключи SSH.
+rsync.pw_apply_first	Сначала примените ожидающие изменения: после этого можно задать пароль rsync.
+rsync.accounts	Учётные записи rsync
+rsync.no_accounts	Ни у одного пользователя нет доступа к rsync.
+rsync.accounts_help	Доступ к rsync включается для каждого пользователя в его настройках.
+rsync.password	Пароль rsync
+rsync.modules	Модули rsync
+rsync.no_modules	Ни одна общая папка не является модулем rsync.
+rsync.modules_help	Каждая общая папка с включённым rsync — это модуль с её именем; кто может им пользоваться, определяют её разрешения (вкладка rsync общей папки). Папка, которой никто не может пользоваться, не предлагается.
+rsync.users	Пользователи
+rsync.caps	Ограничения
+rsync.nobody	Нет пользователей rsync
+rsync.cap_owners	Сохраняет владельцев
+rsync.cap_no_delete	Без удаления
+rsync.cap_max	Не более {n} подключений
+users.rsync	rsync
+users.rsync_help	Демон rsync с отдельным паролем rsync; rsync через SSH по паролю этой учётной записи или ключам SSH, и больше ничего через SSH, если оболочка не разрешена.
+shares.tab_rsync	rsync
+shares.rsync_on	Включить rsync
+shares.rsync_on_help	Модуль службы rsync для пользователей с доступом к rsync и разрешениями на эту папку.
+shares.rsync_ro	Только чтение для всех
+shares.rsync_ro_help	Даже пользователи с правами на чтение и запись могут через rsync только читать.
+shares.rsync_owners	Сохранять владельцев отправителя
+shares.rsync_owners_help	Для места резервного копирования, которое заполняет другой NAS: владельцы, группы, режимы и ACL отправителя сохраняются в расширенных атрибутах; сами файлы принадлежат пользователю, который их записывает.
+shares.rsync_delete	Разрешить удаление
+shares.rsync_delete_help	Выключено: клиенты не могут удалять файлы (клиент, повторяющий удаления, не сможет опустошить место резервного копирования).
+shares.rsync_max_help	0 = только ограничения службы rsync.
+shares.rsync_module	Имя модуля:
+shares.rsync_service_help	Демон rsync, rsync через SSH и пароли rsync настраиваются в разделе
+shares.w.rsync_off	rsync выключен в настройках службы rsync.

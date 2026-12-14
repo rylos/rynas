@@ -562,6 +562,9 @@ pub mod error_codes {
     /// A plugin's route while that plugin is not installed (no socket in
     /// [`crate::plugins::RUN_DIR`]) (404).
     pub const PLUGIN_NOT_INSTALLED: &str = "plugin_not_installed";
+    /// A backup job whose repository check found errors runs no backup, prune or forget
+    /// until an administrator acknowledges the errors (409, B1).
+    pub const BACKUP_RESTORE_ONLY: &str = "backup_restore_only";
 
     /// The code of a status when nothing more precise applies: used to turn framework
     /// rejections (bad query string, 405, 413...) into an `ApiError`.
@@ -663,6 +666,7 @@ pub mod error_codes {
         SNAPSHOT_SOURCE_INVALID,
         PHOTOS_CHOICES_DAMAGED,
         PLUGIN_NOT_INSTALLED,
+        BACKUP_RESTORE_ONLY,
     ];
 }
 

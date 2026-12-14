@@ -1,15 +1,16 @@
-//! File services (DSM Control Panel › File Services, TrueNAS Services › SMB/NFS, OMV Services):
-//! global SMB settings with the recycle bin cleanup, global NFS settings and the list of NFS
-//! exports (edited per shared folder). Saving stages a pending change.
+//! File services: global SMB settings with the recycle bin cleanup, global NFS settings and
+//! the list of NFS exports (edited per shared folder), the rsync service ([`rsync`]).
+//! Saving stages a pending change.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use rynas_api_types::{NfsSettings, NfsSquash, NfsState, ShareView, SmbSettings, SmbState};
+use rynas_api_types::{NfsSettings, NfsSquash, NfsState, RsyncState, ShareView, SmbSettings, SmbState};
 
 use crate::api;
 use crate::form::{Draft, In, area_field, lens, lens_bool, select_field, stale_notice, switch, text_field};
 use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
+use crate::pages::rsync;
 use crate::pages::shares::share_path;
 use crate::config::keys;
 use crate::toast::{saved_applied, toast};
@@ -35,6 +36,7 @@ pub fn FileServices() -> impl IntoView {
     let smb = Remote::<SmbState>::with_config("/api/v1/services/smb");
     let nfs = Remote::<NfsState>::with_config("/api/v1/services/nfs");
     let shares = Remote::<Vec<ShareView>>::with_config("/api/v1/shares");
+    let rsync = Remote::<RsyncState>::with_config("/api/v1/services/rsync");
     // only for the SSH card's state (running, stopped, off)
     let ssh = Remote::<rynas_api_types::ssh::SshState>::new("/api/v1/services/ssh");
     view! {
@@ -73,6 +75,24 @@ pub fn FileServices() -> impl IntoView {
                     <WidgetHead icon=icons::LIST_CHECKS title="svc.exports" />
                     {move || shares.gate(3).unwrap_or_else(|| exports(shares))}
                 </section>
+                <section class="card widget w-6" id="rsync">
+                    <WidgetHead icon=icons::REFRESH_CW title="svc.rsync">
+                        {move || rsync.data.with(|s| s.as_ref().map(rsync::pill))}
+                    </WidgetHead>
+                    {rsync::problems(rsync)}
+                    {move || rsync.gate(6).unwrap_or_else(|| {
+                        let s = rsync.data.get_untracked().unwrap_or_default();
+                        rsync::form(s.settings, Signal::derive(move || rsync.data.with(|s| s.as_ref().map(|s| s.settings.clone()))), rsync)
+                    })}
+                </section>
+                <section class="card widget w-6">
+                    <WidgetHead icon=icons::KEY title="rsync.accounts" />
+                    {move || rsync.gate(3).unwrap_or_else(|| rsync::accounts(rsync))}
+                </section>
+                <section class="card widget w-12">
+                    <WidgetHead icon=icons::LIST_CHECKS title="rsync.modules" />
+                    {move || rsync.gate(3).unwrap_or_else(|| rsync::modules(rsync))}
+                </section>
                 <section class="card widget w-12 link-card">
                     <span class="w-icon"><Icon icon=icons::COMMAND size=18 /></span>
                     <div class="link-card-text">
@@ -89,7 +109,7 @@ pub fn FileServices() -> impl IntoView {
 
 /// Save button of a settings card: enabled when the draft differs from the server's value;
 /// above it the "changed elsewhere" notice of a stale draft.
-fn save_row(busy: RwSignal<bool>, dirty: Signal<bool>, stale: RwSignal<bool>, error: RwSignal<Option<String>>, reset: Callback<()>) -> AnyView {
+pub(crate) fn save_row(busy: RwSignal<bool>, dirty: Signal<bool>, stale: RwSignal<bool>, error: RwSignal<Option<String>>, reset: Callback<()>) -> AnyView {
     view! {
         {stale_notice(stale, reset)}
         {crate::form::form_error(error)}
