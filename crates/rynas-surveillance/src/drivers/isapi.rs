@@ -286,7 +286,9 @@ fn identity(doc: &XmlNode) -> ProbedIdentity {
         (Some(v), None) => v.to_string(),
         (None, _) => String::new(),
     };
-    ProbedIdentity { vendor, model, firmware }
+    // `deviceName`: "IP CAMERA" (cameras) or "Embedded Net DVR" (recorders) from the factory
+    let name = doc.text_of("deviceName").map(str::trim).filter(|n| !rynas_api_types::surveillance::is_factory_name(n, &vendor, &model)).unwrap_or_default().to_string();
+    ProbedIdentity { vendor, model, firmware, name }
 }
 
 /// ISAPI cameras without a `manufacturer` field: OEM by model prefix, else Hikvision.
@@ -965,7 +967,8 @@ mod tests {
     #[test]
     fn documents_are_read_by_local_name() {
         let info = XmlNode::parse(&fixture("deviceinfo.xml")).unwrap();
-        assert_eq!(identity(&info), ProbedIdentity { vendor: "ABUS".into(), model: "TVIP11561".into(), firmware: "V5.5.82 build 190220".into() });
+        // the factory "IP CAMERA" is no name
+        assert_eq!(identity(&info), ProbedIdentity { vendor: "ABUS".into(), model: "TVIP11561".into(), firmware: "V5.5.82 build 190220".into(), name: String::new() });
         let ch = channels(&XmlNode::parse(&fixture("channels.xml")).unwrap());
         assert_eq!(ch.len(), 2);
         assert_eq!((ch[0].stream.role, ch[0].stream.url_path.as_str(), ch[0].stream.codec), (StreamRole::Main, "/Streaming/Channels/101", VideoCodec::H264));
@@ -1006,7 +1009,7 @@ mod tests {
         let http = HttpClient::new().unwrap();
         let t = cam.target(Some(PASSWORD));
         let c = IsapiProbe.probe(&http, &t).await.unwrap();
-        assert_eq!(c.identity, ProbedIdentity { vendor: "ABUS".into(), model: "TVIP11561".into(), firmware: "V5.5.82 build 190220".into() });
+        assert_eq!(c.identity, ProbedIdentity { vendor: "ABUS".into(), model: "TVIP11561".into(), firmware: "V5.5.82 build 190220".into(), name: "Garden".into() });
         assert_eq!(c.streams.iter().map(|s| (s.role, s.url_path.as_str())).collect::<Vec<_>>(), [(StreamRole::Main, "/Streaming/Channels/101"), (StreamRole::Sub, "/Streaming/Channels/102")]);
         assert_eq!(c.event_sources, [EventSourceOffer { driver: EventDriver::Isapi, kinds: vec![EventKind::Motion, EventKind::Pir] }]);
         assert_eq!(c.snapshot_path.as_deref(), Some(SNAPSHOT));

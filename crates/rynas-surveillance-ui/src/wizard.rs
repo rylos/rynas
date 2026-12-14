@@ -9,7 +9,7 @@
 use leptos::prelude::*;
 use rynas_api_types::surveillance::{
     CameraAddress, CameraCreated, CameraDriver, CameraInput, CameraSecretInput, CameraSecretState, CameraTestRequest, DiscoveredCamera,
-    DiscoveryRequest, DiscoveryResult, EventDriver, EventSourceChoice, ProbeResult, StreamInfo, StreamRole, VideoCodec,
+    DiscoveryRequest, DiscoveryResult, EventDriver, EventSourceChoice, ProbeResult, ProbedIdentity, StreamInfo, StreamRole, VideoCodec, is_factory_name,
 };
 
 use crate::api;
@@ -42,6 +42,15 @@ pub fn clean_host(s: &str) -> String {
 
 /// Longest camera name (Frigate's wizard has the same limit: `cameraWizard.step1.errors.nameLength`).
 pub const NAME_MAX: usize = 64;
+
+/// The name the wizard proposes: the one set on the camera (as discovery found it, else as the
+/// probe read it), then its model, then the address. Factory names ("IPCam", "IP CAMERA", the
+/// vendor or model itself) are skipped ([`is_factory_name`]); a name too long is cut.
+pub fn proposed_name(discovered: &str, id: &ProbedIdentity, host: &str) -> String {
+    let named = [discovered, id.name.as_str()].into_iter().map(str::trim).find(|n| !is_factory_name(n, &id.vendor, &id.model));
+    let n = named.or_else(|| Some(id.model.trim()).filter(|m| !m.is_empty())).unwrap_or(host.trim());
+    n.chars().take(NAME_MAX).collect()
+}
 
 /// A camera name: not empty, at most [`NAME_MAX`] characters, not one of `taken` (case ignored).
 pub fn check_name(name: &str, taken: &[String]) -> Result<(), &'static str> {
@@ -174,7 +183,8 @@ pub fn AddWizard() -> impl IntoView {
         host.set(d.host.clone());
         onvif_port.set(d.onvif_port.map(|p| p.to_string()).unwrap_or_default());
         onvif_path.set(d.onvif_path.clone().unwrap_or_default());
-        picked_name.set(if d.name.is_empty() { d.hardware.clone() } else { d.name.clone() });
+        // the name set on the camera; its model only comes after the probe's name (`proposed_name`)
+        picked_name.set(d.name.clone());
         changed();
         if let Some(e) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("sv-wiz-user")) {
             use wasm_bindgen::JsCast;
@@ -207,8 +217,7 @@ pub fn AddWizard() -> impl IntoView {
                 sub_ix.set(p.streams.iter().position(|s| s.role == StreamRole::Sub).filter(|i| *i != main));
                 events.set(EventSourceChoice::Auto);
                 if name.get_untracked().trim().is_empty() {
-                    let n = [picked_name.get_untracked(), p.identity.model.clone(), clean_host(&host.get_untracked())].into_iter().find(|s| !s.trim().is_empty()).unwrap_or_default();
-                    name.set(n);
+                    name.set(proposed_name(&picked_name.get_untracked(), &p.identity, &clean_host(&host.get_untracked())));
                 }
             }
             probe.set(Some(r));
@@ -523,5 +532,18 @@ mod tests {
         assert_eq!(check_name("door ", &taken), Err("wiz.err.name_taken"));
         assert_eq!(check_name(&"x".repeat(65), &taken), Err("wiz.err.name_long"));
         assert_eq!(check_name("Garden", &taken), Ok(()));
+    }
+
+    #[test]
+    fn the_proposed_name_is_the_cameras_own() {
+        let id = |name: &str, model: &str| ProbedIdentity { vendor: "Foscam".into(), model: model.into(), firmware: String::new(), name: name.into() };
+        assert_eq!(proposed_name("", &id("Front door", "FI9831W"), "192.0.2.10"), "Front door");
+        assert_eq!(proposed_name(" Gate ", &id("Front door", "FI9831W"), "192.0.2.10"), "Gate", "discovery's name first");
+        // factory names (discovery's are not filtered by the plugin) fall through to the model
+        assert_eq!(proposed_name("IPCAM", &id("", "FI9831W"), "192.0.2.10"), "FI9831W");
+        assert_eq!(proposed_name("IP CAMERA", &id("", "TVIP11561"), "192.0.2.10"), "TVIP11561");
+        assert_eq!(proposed_name("FI9831W", &id("", "FI9831W"), "h"), "FI9831W");
+        assert_eq!(proposed_name("", &id("", ""), " cam.lan "), "cam.lan");
+        assert_eq!(proposed_name(&"x".repeat(80), &id("", ""), "h").chars().count(), NAME_MAX);
     }
 }

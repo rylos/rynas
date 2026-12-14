@@ -314,6 +314,17 @@ pub const V1: &[(&str, [&str; 4])] = &[
     ("cams.events.last", ["last event {time}", "ultimo evento {time}", "последнее событие {time}", "最近事件 {time}"]),
     ("cams.events.none_yet", ["no event yet", "ancora nessun evento", "событий пока нет", "尚无事件"]),
     ("cams.events.join", ["{a} · {b}", "{a} · {b}", "{a} · {b}", "{a} · {b}"]),
+    // live (stills until the video of V3)
+    ("live.note", ["Stills refresh every few seconds; live video is coming in a future version.", "Fermo immagine aggiornato ogni pochi secondi: il video dal vivo arriva con una prossima versione.", "Кадры обновляются каждые несколько секунд, а живое видео появится в одной из следующих версий.", "画面每隔几秒刷新一次，实时视频将在后续版本中推出。"]),
+    ("live.unavailable", ["Still not available", "Fermo immagine non disponibile", "Кадр недоступен", "画面暂不可用"]),
+    ("live.empty.admin", ["No cameras", "Nessuna telecamera", "Камер нет", "没有摄像头"]),
+    ("live.empty.admin.text", ["Add a camera to see a still from it here.", "Aggiungi una telecamera per vederne qui il fermo immagine.", "Добавьте камеру, чтобы видеть здесь её кадр.", "添加摄像头后，这里会显示它的画面。"]),
+    ("live.empty.user", ["No cameras visible to you", "Nessuna telecamera visibile per te", "Нет камер, доступных вам", "没有您可查看的摄像头"]),
+    // timeline and events (with the next version)
+    ("soon.timeline.title", ["Recordings are coming in the next version", "Le registrazioni arrivano con la prossima versione", "Записи появятся в следующей версии", "录像将在下一版本中推出"]),
+    ("soon.timeline.text", ["This version does not record yet. Each camera's recordings on a timeline come next; for now, Live shows a still from every camera.", "Questa versione non registra ancora. La cronologia delle registrazioni di ogni telecamera arriva con la prossima; per ora Dal vivo mostra un fermo immagine di ogni telecamera.", "Эта версия ещё не ведёт запись. Хронология записей каждой камеры появится в следующей, а пока в разделе «Онлайн» виден кадр с каждой камеры.", "此版本尚不录像。每个摄像头的录像时间线将在下一版本中推出；目前可在“实时”中查看每个摄像头的画面。"]),
+    ("soon.events.title", ["The event history is coming in the next version", "Lo storico degli eventi arriva con la prossima versione", "История событий появится в следующей версии", "事件历史将在下一版本中推出"]),
+    ("soon.events.text", ["Events are not kept yet. To check that a camera's events arrive, open its page under Cameras.", "Gli eventi non vengono ancora conservati. Per controllare che arrivino gli eventi di una telecamera, apri la sua pagina in Telecamere.", "События пока не сохраняются. Чтобы проверить, приходят ли события камеры, откройте её страницу в разделе «Камеры».", "事件尚未保存。要检查摄像头的事件是否到达，请在“摄像头”中打开它的页面。"]),
     // the add wizard
     ("wiz.title", ["Add a camera", "Aggiungi una telecamera", "Добавление камеры", "添加新摄像头"]),
     ("wiz.find", ["Find the camera", "Trova la telecamera", "Найдите камеру", "查找摄像头"]),
@@ -389,6 +400,8 @@ pub const V1: &[(&str, [&str; 4])] = &[
     ("cam.none_yet", ["None yet", "Ancora nessuno", "Пока нет", "暂无"]),
     ("cam.last_recording", ["Last recording", "Ultima registrazione", "Последняя запись", "最近录像"]),
     ("cam.clock", ["Camera clock", "Orologio della telecamera", "Часы камеры", "摄像头时钟"]),
+    ("cam.clock.ahead", ["{v} ahead", "{v} avanti", "спешат на {v}", "快 {v}"]),
+    ("cam.clock.behind", ["{v} behind", "{v} indietro", "отстают на {v}", "慢 {v}"]),
     ("cam.quiet", ["No events for longer than usual: check the camera's motion detection.", "Nessun evento da più tempo del solito: controlla il rilevamento del movimento della telecamera.", "Событий нет дольше обычного: проверьте детектор движения камеры.", "无事件的时间比平常更长：请检查摄像头的移动侦测。"]),
     ("cam.quiet.usual", ["No events for longer than usual (usually at most {gap}): check the camera's motion detection.", "Nessun evento da più tempo del solito (di solito al massimo {gap}): controlla il rilevamento del movimento della telecamera.", "Событий нет дольше обычного (обычно не более {gap}): проверьте детектор движения камеры.", "无事件的时间比平常更长（通常最多 {gap}）：请检查摄像头的移动侦测。"]),
     ("cam.lost", ["Events may have been lost since {time}: the event source was down.", "Possibili eventi persi da {time}: l'origine degli eventi non era attiva.", "С {time} события могли быть потеряны: источник событий не работал.", "自 {time} 起可能丢失了事件：事件来源中断。"]),
@@ -400,6 +413,8 @@ pub const V1: &[(&str, [&str; 4])] = &[
     ("cam.check", ["Check again", "Verifica di nuovo", "Проверить снова", "重新检查"]),
     ("cam.checking", ["Checking…", "Verifica…", "Проверка…", "正在检查…"]),
     ("cam.checked", ["Checked {time}", "Verificata il {time}", "Проверено {time}", "检查于 {time}"]),
+    ("cam.findings.never", ["Not checked yet.", "Non ancora verificata.", "Ещё не проверялась.", "尚未检查。"]),
+    ("cam.check.first", ["Check", "Verifica", "Проверить", "检查"]),
     ("cam.settings", ["Settings of this camera", "Impostazioni di questa telecamera", "Настройки этой камеры", "此摄像头的设置"]),
     ("cam.settings.text", ["Each value follows the global settings until you set one here.", "Ogni valore segue le impostazioni generali finché non ne imposti uno qui.", "Каждое значение берётся из общих настроек, пока вы не зададите его здесь.", "每个值都沿用全局设置，除非您在此处设置。"]),
     ("cam.globals_failed", ["The global settings could not be read: the defaults shown are the built-in ones.", "Impossibile leggere le impostazioni generali: i valori predefiniti mostrati sono quelli di fabbrica.", "Не удалось прочитать общие настройки: показаны встроенные значения по умолчанию.", "无法读取全局设置：显示的是内置默认值。"]),
@@ -564,7 +579,7 @@ mod tests {
     #[test]
     fn v1_keys_are_listed_once_with_the_same_placeholders() {
         let known = |k: &str| KEYS.contains(&k) || V1.iter().any(|(x, _)| *x == k);
-        for src in [include_str!("cameras.rs"), include_str!("wizard.rs"), include_str!("camera_page.rs"), include_str!("api.rs")] {
+        for src in [include_str!("cameras.rs"), include_str!("wizard.rs"), include_str!("camera_page.rs"), include_str!("api.rs"), include_str!("live.rs")] {
             for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
                 for (i, _) in src.match_indices(pat) {
                     let key = &src[i + pat.len()..];

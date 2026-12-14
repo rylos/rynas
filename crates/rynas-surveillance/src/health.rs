@@ -161,9 +161,10 @@ impl Tracker {
         self.watching_since_ms = None;
     }
 
-    /// The findings of the last probe or check.
-    pub fn set_findings(&mut self, f: Vec<SetupFinding>) {
+    /// The findings of a probe or check that read the camera at `at_ms`.
+    pub fn set_findings(&mut self, f: Vec<SetupFinding>, at_ms: u64) {
         self.health.findings = f;
+        self.health.findings_checked_ms = Some(at_ms);
     }
 
     /// The usual longest gap between events, once there is a history.

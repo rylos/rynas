@@ -1,5 +1,5 @@
 //! ONVIF: device service (`GetSystemDateAndTime` pre-auth for the clock offset,
-//! `GetDeviceInformation`, `GetServices`/`GetCapabilities`), media (`GetProfiles`,
+//! `GetDeviceInformation`, `GetScopes` for the camera's name, `GetServices`/`GetCapabilities`), media (`GetProfiles`,
 //! `GetStreamUri`, `GetSnapshotUri`), snapshot, and events through a PullPoint subscription
 //! (`CreatePullPointSubscription`, long-poll `PullMessages` PT60S, `Renew` at half the
 //! termination, `Unsubscribe` on stop). Own SOAP over quick-xml (`soap`, D-SV-ONVIF: `oxvif`
@@ -292,11 +292,20 @@ impl<'a> Session<'a> {
     async fn identity(&mut self) -> Result<ProbedIdentity, OnvifError> {
         let dev = self.device_url();
         let r = self.call(&dev, "", "<tds:GetDeviceInformation/>", self.auth(), None).await?;
-        Ok(ProbedIdentity {
+        let mut id = ProbedIdentity {
             vendor: r.text_at(&["Manufacturer"]).unwrap_or("").to_string(),
             model: r.text_at(&["Model"]).unwrap_or("").to_string(),
             firmware: r.text_at(&["FirmwareVersion"]).unwrap_or("").to_string(),
-        })
+            name: String::new(),
+        };
+        // the name scope (`GetScopes`, the same scopes WS-Discovery announces); a camera that
+        // refuses or lacks it just has no name
+        if let Ok(r) = self.call(&dev, "", "<tds:GetScopes/>", self.auth(), None).await {
+            let mut items = Vec::new();
+            r.find_all("ScopeItem", &mut items);
+            id.name = crate::discovery::name_scope(items.iter().map(|n| n.text.as_str()), &id.vendor, &id.model);
+        }
+        Ok(id)
     }
 
     /// `GetServices`, else `GetCapabilities` (older firmware).

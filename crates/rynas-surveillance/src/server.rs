@@ -44,6 +44,8 @@ pub struct Ctx {
     pub access: Arc<crate::access::AccessList>,
     /// The HTTP client the camera drivers share (V1).
     pub http: crate::drivers::http::HttpClient,
+    /// The add wizard's last test probes, for the camera saved after them (V1).
+    pub recent_probes: Arc<crate::probe::RecentProbes>,
 }
 
 impl Ctx {
@@ -58,6 +60,7 @@ impl Ctx {
             secrets: Arc::default(),
             access: Arc::default(),
             http: crate::drivers::http::HttpClient::new().map_err(|e| e.to_string())?,
+            recent_probes: Arc::default(),
         })
     }
 }
@@ -269,10 +272,19 @@ impl axum::serve::Listener for PeerChecked {
     }
 }
 
-/// Serves until no camera is enabled and `idle` passes without requests, or SIGTERM/SIGINT;
-/// running requests end first.
+/// How long running requests may take to end once the daemon stops (an open WebSocket would
+/// otherwise keep it up until systemd kills it).
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// Serves until no camera is enabled and `idle` passes without requests, or SIGTERM/SIGINT.
+/// On the way out the camera sources stop first (they unsubscribe and close their camera
+/// connections, [`crate::camera::supervisor::Supervisor::shutdown`]), then running requests
+/// get [`DRAIN`] to end.
 pub async fn serve(listener: PeerChecked, ctx: Ctx, idle: Duration) -> std::io::Result<()> {
     let activity = ctx.activity.clone();
+    let supervisor = ctx.supervisor.clone();
+    let stopped = Arc::new(tokio::sync::Notify::new());
+    let stopped_tx = stopped.clone();
     let stop = async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
@@ -280,8 +292,17 @@ pub async fn serve(listener: PeerChecked, ctx: Ctx, idle: Duration) -> std::io::
             _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => tracing::info!("stopping"),
             _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
         }
+        supervisor.shutdown(crate::camera::supervisor::SHUTDOWN_WAIT).await;
+        stopped_tx.notify_one();
     };
-    axum::serve(listener, router(ctx).into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).await
+    let serving = axum::serve(listener, router(ctx).into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).into_future();
+    tokio::select! {
+        r = serving => r,
+        _ = async { stopped.notified().await; tokio::time::sleep(DRAIN).await } => {
+            tracing::info!("requests still open after {} s: leaving anyway", DRAIN.as_secs());
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

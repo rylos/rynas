@@ -146,6 +146,7 @@ async fn probe_reads_a_generic_onvif_camera() {
     let http = http();
     let caps = OnvifProbe.probe(&http, &cam.target(Some(PASSWORD))).await.unwrap();
     assert_eq!((caps.identity.vendor.as_str(), caps.identity.model.as_str(), caps.identity.firmware.as_str()), ("BenchCam", "ONVIF-S", "1.0.0"));
+    assert_eq!(caps.identity.name, "Driveway", "the name scope from GetScopes");
     let roles: Vec<(StreamRole, &str, Option<u32>)> = caps.streams.iter().map(|s| (s.role, s.url_path.as_str(), s.width)).collect();
     assert_eq!(roles, [(StreamRole::Main, "/main", Some(1280)), (StreamRole::Sub, "/sub", Some(640))]);
     assert_eq!(caps.snapshot_path.as_deref(), Some("/onvif/snapshot?token=Profile_1"));

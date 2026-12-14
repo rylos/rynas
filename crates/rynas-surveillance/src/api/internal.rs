@@ -135,8 +135,12 @@ async fn probe(State(ctx): State<Ctx>, body: Result<Json<ProbeRequest>, JsonReje
     // a saved camera's own settings (its pre-roll against the GOP), else the global ones
     let settings = camera_id.and_then(|id| ctx.registry.get(id)).map_or_else(|| ctx.registry.defaults(), |e| e.camera.effective);
     let target = CameraTarget { camera_id, address, credentials, clock_offset_ms: 0, tls_pin: None };
-    let result = crate::probe::probe(&ctx.http, &target, control, &settings).await;
-    Ok(Json(scrub(result, target.credentials.as_ref())))
+    let result = scrub(crate::probe::probe(&ctx.http, &target, control, &settings).await, target.credentials.as_ref());
+    // the add wizard's test: kept for the camera it saves next (probe::RecentProbes)
+    if camera_id.is_none() {
+        ctx.recent_probes.keep(&target.address, &result, crate::drivers::now_ms());
+    }
+    Ok(Json(result))
 }
 
 pub(crate) fn routes() -> Router<Ctx> {

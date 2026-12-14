@@ -6,7 +6,9 @@
 //! `getSubVideoStreamParam` (streams: RTSP `/videoMain`, `/videoSub`, frame and bit rate when
 //! readable), `snapPicture2` (snapshot), `getMotionDetectConfig` (setup checks: motion off,
 //! empty schedule) and motion by polling `getDevState` every second (`motionDetectAlarm`,
-//! `IOAlarm`, `soundAlarm`: 0 disabled, 1 no alarm, 2 alarm) over one keep-alive connection.
+//! `IOAlarm`, `soundAlarm`: 0 disabled, 1 no alarm, 2 alarm), a fresh connection per poll
+//! closed after the answer ([`HttpClient::per_request`]: these firmwares stall on a connection
+//! kept alive across polls; Home Assistant's library and openHAB's binding do the same).
 //! Camera clocks are often wrong (the home Foscams ~29 min): the clock offset comes from the
 //! HTTP `Date` header, events carry only the NAS receive time.
 //!
@@ -305,14 +307,19 @@ async fn optional(http: &HttpClient, target: &CameraTarget, cmd: &str) -> Result
 
 // --- identity, ports, streams, findings --------------------------------------------------------
 
-/// Vendor, model (`getProductModelName`, else `getDevInfo`'s `productName`) and firmware.
+/// Vendor, model (`getProductModelName`, else `getDevInfo`'s `productName`), firmware and the
+/// name set on the camera (`getDevInfo`'s `devName`, URL-decoded by [`parse_cgi`]; a factory
+/// name is left out, [`rynas_api_types::surveillance::is_factory_name`]).
 pub fn identity(info: Option<&CgiResult>, model: Option<&CgiResult>) -> ProbedIdentity {
-    let pick = |r: Option<&CgiResult>, k: &str| r.and_then(|r| r.get(k)).filter(|v| !v.is_empty()).map(str::to_string);
-    ProbedIdentity {
+    let pick = |r: Option<&CgiResult>, k: &str| r.and_then(|r| r.get(k)).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let mut id = ProbedIdentity {
         vendor: "Foscam".into(),
         model: pick(model, "modelName").or_else(|| pick(info, "productName")).unwrap_or_default(),
         firmware: pick(info, "firmwareVer").unwrap_or_default(),
-    }
+        name: String::new(),
+    };
+    id.name = pick(info, "devName").filter(|n| !rynas_api_types::surveillance::is_factory_name(n, &id.vendor, &id.model)).unwrap_or_default();
+    id
 }
 
 /// `getPortInfo`.
@@ -721,7 +728,8 @@ async fn poll_loop(target: &CameraTarget, sink: &EventSink, mut stop: watch::Rec
         Ok(c) => c,
         Err(e) => return poller.failure(e, sink, &timing).map(|_| ()),
     };
-    let http = HttpClient::new()?;
+    // a fresh connection per poll, closed after the answer (HttpClient::per_request)
+    let http = HttpClient::per_request()?;
     loop {
         if *stop.borrow() {
             break;
@@ -812,8 +820,13 @@ mod tests {
     #[test]
     fn identity_streams_and_ports_from_answers() {
         let (info, model) = (cgi(fixture!("getDevInfo.xml")), cgi(fixture!("getProductModelName.xml")));
-        assert_eq!(identity(Some(&info), Some(&model)), ProbedIdentity { vendor: "Foscam".into(), model: "FI9821W V2".into(), firmware: "2.14.1.118".into() });
+        assert_eq!(identity(Some(&info), Some(&model)), ProbedIdentity { vendor: "Foscam".into(), model: "FI9821W V2".into(), firmware: "2.14.1.118".into(), name: "Bench & Garden".into() });
         assert_eq!(identity(Some(&info), None).model, "FI9805W");
+        // factory names and the model itself are no name
+        for factory in ["IPCam", "ipcam", "Anonymous", "FI9805W", "%20"] {
+            let i = cgi(&format!("<CGI_Result><result>0</result><productName>FI9805W</productName><devName>{factory}</devName></CGI_Result>"));
+            assert_eq!(identity(Some(&i), None).name, "", "{factory}");
+        }
 
         let (kind, params) = (cgi(fixture!("getMainVideoStreamType.xml")), cgi(fixture!("getVideoStreamParam.xml")));
         let main = main_stream(Some(&kind), Some(&params));
@@ -1002,7 +1015,7 @@ mod tests {
         let t = cam.target(Some(testbench::PASSWORD));
 
         let caps = FoscamProbe.probe(&http, &t).await.expect("probe");
-        assert_eq!(caps.identity, ProbedIdentity { vendor: "Foscam".into(), model: "FI9831W".into(), firmware: "2.11.1.120_p5".into() });
+        assert_eq!(caps.identity, ProbedIdentity { vendor: "Foscam".into(), model: "FI9831W".into(), firmware: "2.11.1.120_p5".into(), name: "Front door".into() });
         let paths: Vec<_> = caps.streams.iter().map(|s| (s.role, s.url_path.as_str())).collect();
         assert_eq!(paths, [(StreamRole::Main, "/videoMain"), (StreamRole::Sub, "/videoSub")]);
         assert_eq!((caps.event_sources, caps.snapshot_path.as_deref()), (vec![offer()], Some(SNAPSHOT_PATH)));

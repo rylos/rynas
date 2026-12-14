@@ -11,7 +11,7 @@ use std::time::Duration;
 use leptos::prelude::*;
 use rynas_api_types::PrincipalKind;
 use rynas_api_types::surveillance::{
-    Camera, CameraDriver, CameraHealth, CameraInput, CameraList, CameraRights, CameraSecretInput, CameraSecretState, EventSourceChoice, FindingKind,
+    Camera, CameraDriver, CameraHealth, CameraInput, CameraState, CameraList, CameraRights, CameraSecretInput, CameraSecretState, EventSourceChoice, FindingKind,
     FindingLevel, PermissionEntry, Permissions, SetupChecks, SetupFinding, Settings, SettingsOverride, StreamRole, WalkTest, WalkTestStart,
 };
 use serde_json::{Map, Value};
@@ -50,6 +50,11 @@ fn finding_keys(k: FindingKind) -> (&'static str, &'static str) {
         FindingKind::NoEventSource => ("find.no_event_source", "find.no_event_source.text"),
         FindingKind::NoSubStream => ("find.no_sub_stream", "find.no_sub_stream.text"),
     }
+}
+
+/// "30 min ahead" / "30 min behind": the camera clock against the NAS (`ms` = camera − NAS).
+fn clock_offset_text(ms: i64) -> String {
+    tf(if ms >= 0 { "cam.clock.ahead" } else { "cam.clock.behind" }, &[("v", &dur(ms.unsigned_abs() as f64 / 1000.0))])
 }
 
 fn secs_text(ms: Option<i64>) -> String {
@@ -472,7 +477,7 @@ pub fn CameraPage(id: u64) -> impl IntoView {
                         <WalkTestCard id=id/>
                     </Show>
                     <Show when=move || manage.get()>
-                        <CameraSettingsCard cam=for_settings.clone() globals=globals on_saved=Callback::new(move |c: Camera| cam.set(Some(Ok(c))))/>
+                        <CameraSettingsCard cam=for_settings.clone() health=health globals=globals on_saved=Callback::new(move |c: Camera| cam.set(Some(Ok(c))))/>
                     </Show>
                     // the address carries the credentials with it: administrators only
                     <Show when=move || admin.get()>
@@ -523,7 +528,7 @@ fn HealthCard(health: RwSignal<Option<Result<CameraHealth, api::Err>>>, enabled:
                             <dt>{t("cam.last_event")}</dt>
                             <dd>{match last { Some((a, w)) => view! { <span title=w>{a}</span> }.into_any(), None => t("cam.none_yet").into_any() }}</dd>
                             {rec.map(|r| view! { <dt>{t("cam.last_recording")}</dt><dd>{r}</dd> })}
-                            {(h.clock_offset_ms.abs() >= 1000).then(|| view! { <dt>{t("cam.clock")}</dt><dd>{dur(h.clock_offset_ms as f64 / 1000.0)}</dd> })}
+                            {(h.clock_offset_ms.abs() >= 1000).then(|| view! { <dt>{t("cam.clock")}</dt><dd>{clock_offset_text(h.clock_offset_ms)}</dd> })}
                         </dl>
                         {quiet.map(|q| view! { <p class="sv-warn-text" role="note"><span aria-hidden="true">"▲ "</span>{q}</p> })}
                         {lost.map(|l| view! { <p class="sv-warn-text" role="note"><span aria-hidden="true">"▲ "</span>{l}</p> })}
@@ -556,19 +561,32 @@ fn HealthCard(health: RwSignal<Option<Result<CameraHealth, api::Err>>>, enabled:
 fn FindingsCard(id: u64, health: RwSignal<Option<Result<CameraHealth, api::Err>>>) -> impl IntoView {
     let checked: RwSignal<Option<Result<SetupChecks, api::Err>>> = RwSignal::new(None);
     let busy = RwSignal::new(false);
-    let check = move |_| {
+    let run = move || {
         busy.set(true);
         leptos::task::spawn_local(async move {
             checked.set(Some(api::sv_get::<SetupChecks>(&format!("/cameras/{id}/checks")).await));
             busy.set(false);
         });
     };
+    // never read since the plugin started (its findings say nothing yet): the read-only check
+    // runs once by itself as soon as the camera is connected, after the page has shown
+    let auto_tried = StoredValue::new(false);
+    Effect::new(move |_| {
+        let due = health.with(|h| {
+            matches!(h, Some(Ok(h)) if h.findings_checked_ms.is_none() && h.connected && h.state != CameraState::Disabled)
+        });
+        if due && !auto_tried.get_value() && !busy.get_untracked() {
+            auto_tried.set_value(true);
+            run();
+        }
+    });
+    let read_once = move || checked.with(|c| c.is_some()) || health.with(|h| matches!(h, Some(Ok(h)) if h.findings_checked_ms.is_some()));
     view! {
         <section class="sv-card" aria-labelledby="sv-find-h">
             <div class="sv-sec-head">
                 <h3 class="sv-h3" id="sv-find-h">{t("cam.findings")}</h3>
-                <button type="button" class="sv-button sv-ghost" on:click=check disabled=move || busy.get()>
-                    {move || if busy.get() { t("cam.checking") } else { t("cam.check") }}
+                <button type="button" class="sv-button sv-ghost" on:click=move |_| run() disabled=move || busy.get()>
+                    {move || if busy.get() { t("cam.checking") } else if read_once() { t("cam.check") } else { t("cam.check.first") }}
                 </button>
             </div>
             <p class="sv-help">{t("cam.findings.text")}</p>
@@ -578,9 +596,15 @@ fn FindingsCard(id: u64, health: RwSignal<Option<Result<CameraHealth, api::Err>>
                     <p class="sv-detail">{tf("cam.checked", &[("time", &when(c.checked_ms))])}</p>
                 }.into_any(),
                 (Some(Err(e)), _) => err_note(&e, None),
-                // an unreachable camera has not been read: "no problems" would claim too much
-                (None, Some(Ok(h))) if !h.connected && h.findings.is_empty() => view! { <p class="sv-detail">{t("cam.findings.unread")}</p> }.into_any(),
-                (None, Some(Ok(h))) => findings_view(&h.findings, true),
+                // read by the probe or by a check since the plugin started
+                (None, Some(Ok(h))) if h.findings_checked_ms.is_some() => view! {
+                    {findings_view(&h.findings, true)}
+                    <p class="sv-detail">{tf("cam.checked", &[("time", &when(h.findings_checked_ms.unwrap_or_default()))])}</p>
+                }.into_any(),
+                (None, Some(Ok(_))) if busy.get() => view! { <p class="sv-detail" role="status">{t("cam.checking")}</p> }.into_any(),
+                // not read yet: "no problems" would claim too much
+                (None, Some(Ok(h))) if !h.connected => view! { <p class="sv-detail">{t("cam.findings.unread")}</p> }.into_any(),
+                (None, Some(Ok(_))) => view! { <p class="sv-detail">{t("cam.findings.never")}</p> }.into_any(),
                 (None, _) => ().into_any(),
             }}
         </section>
@@ -750,7 +774,7 @@ fn WalkTestCard(id: u64) -> impl IntoView {
 }
 
 #[component]
-fn CameraSettingsCard(cam: Camera, globals: RwSignal<Option<Result<Settings, api::Err>>>, on_saved: Callback<Camera>) -> impl IntoView {
+fn CameraSettingsCard(cam: Camera, health: RwSignal<Option<Result<CameraHealth, api::Err>>>, globals: RwSignal<Option<Result<Settings, api::Err>>>, on_saved: Callback<Camera>) -> impl IntoView {
     let cam = StoredValue::new(cam);
     let name = RwSignal::new(cam.with_value(|c| c.name.clone()));
     let enabled = RwSignal::new(cam.with_value(|c| c.enabled));
@@ -836,7 +860,10 @@ fn CameraSettingsCard(cam: Camera, globals: RwSignal<Option<Result<Settings, api
             v.iter().any(|(f, s)| f.name == "record_mode" && (s.get() == "continuous" || (s.get().is_empty() && defaults.with(|d| d.get("record_mode") == Some(&Value::from("continuous"))))))
         })
     });
-    let driver_now = cam.with_value(|c| c.event_driver);
+    // the source in use, live (the health card's): the camera as loaded has none yet right
+    // after it is added, before the supervisor picks one
+    let saved_driver = cam.with_value(|c| c.event_driver);
+    let driver_now = move || health.with(|h| h.as_ref().and_then(|h| h.as_ref().ok()).map(|h| h.event_driver)).unwrap_or(saved_driver);
     view! {
         <section class="sv-card" aria-labelledby="sv-camset-h">
             <h3 class="sv-h3" id="sv-camset-h">{t("cam.settings")}</h3>
@@ -859,7 +886,7 @@ fn CameraSettingsCard(cam: Camera, globals: RwSignal<Option<Result<Settings, api
                                 view! { <option value=*v selected=move || events.get() == c>{t(k)}</option> }
                             }).collect_view()}
                         </select>
-                        <p class="sv-help" id="sv-cam-src-help">{tf("cam.src.now", &[("src", t(driver_key(driver_now)))])}</p>
+                        <p class="sv-help" id="sv-cam-src-help">{move || tf("cam.src.now", &[("src", t(driver_key(driver_now())))])}</p>
                     </div>
                 </div>
                 <label class="sv-check">

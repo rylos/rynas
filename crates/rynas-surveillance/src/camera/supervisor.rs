@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rusqlite::Connection;
-use rynas_api_types::surveillance::{Camera, EventDriver, EventSourceChoice, EventSourceOffer, ProbeResult};
+use rynas_api_types::surveillance::{Camera, CameraDriver, EventDriver, EventSourceChoice, EventSourceOffer, ProbeResult};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -51,6 +51,9 @@ const EVENT_QUEUE: usize = 256;
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// How long a restart waits for the old source to unsubscribe.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long the daemon's stop waits for every source to unsubscribe and close its connections
+/// ([`Supervisor::shutdown`]).
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// What the camera tasks need (from the daemon's context).
 #[derive(Clone)]
@@ -104,6 +107,8 @@ pub fn target_of(c: &Camera, credentials: Option<Credentials>) -> CameraTarget {
 pub struct Supervisor {
     deps: OnceLock<Deps>,
     running: Mutex<HashMap<u64, Running>>,
+    /// The daemon is stopping ([`Supervisor::shutdown`]): nothing starts any more.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -145,6 +150,11 @@ impl Supervisor {
             return;
         };
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        // under the lock [`Supervisor::shutdown`] sets it in: a start racing the stop either
+        // runs before its drain (and is stopped by it) or sees it closed
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let prev = running.remove(&id);
         if let Some(p) = &prev {
             let _ = p.stop.send(true);
@@ -197,6 +207,34 @@ impl Supervisor {
         }
     }
 
+    /// The daemon's stop (SIGTERM, idle exit): every source is told to stop, unsubscribes and
+    /// drops its connections while the process still runs, waiting at most `wait`; nothing
+    /// starts afterwards. Cameras with few HTTP connection slots (old Foscam firmware) then
+    /// find them free when the next process starts, instead of held by a process still
+    /// draining its own requests.
+    pub async fn shutdown(&self, wait: Duration) {
+        let tasks: Vec<(u64, JoinHandle<()>)> = {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            // set under the lock [`Supervisor::start`] checks it under: no start slips in
+            // between the flag and the drain
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            running
+                .drain()
+                .map(|(id, r)| {
+                    let _ = r.stop.send(true);
+                    (id, r.task)
+                })
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        for (id, mut task) in tasks {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                tracing::warn!("camera {id}: its event source did not stop in {} s", wait.as_secs());
+                task.abort();
+            }
+        }
+    }
+
     /// Starts every wanted camera (the daemon's start).
     pub fn start_all(&self) {
         let Some(d) = self.deps.get() else { return };
@@ -227,7 +265,7 @@ async fn keep_probe(d: &Deps, id: u64, r: &ProbeResult) {
     match blocking(d, move |c| if store::set_probed(c, id, &rr)? { store::one(c, id) } else { Ok(None) }).await {
         Ok(Some(cam)) => {
             d.registry.upsert(cam, Some(r.event_sources.clone()));
-            d.registry.update(id, |e| e.tracker.set_findings(r.findings.clone()));
+            d.registry.update(id, |e| e.tracker.set_findings(r.findings.clone(), now_ms()));
         }
         Ok(None) => {}
         Err(e) => tracing::error!("camera {id}: keeping the probe: {e}"),
@@ -270,12 +308,14 @@ async fn run_camera(d: Deps, id: u64, mut stop: watch::Receiver<bool>) {
             let probes = (d.probes)();
             let settings = e.camera.effective.clone();
             let r = tokio::select! {
-                r = crate::probe::probe_with(&probes, &d.http, &target, None, &settings) => r,
+                r = crate::probe::probe_with(&probes, &d.http, &target, None, &settings, e.camera.control) => r,
                 _ = stop.changed() => break,
             };
             if r.drivers.is_empty() {
+                // the control protocol's own error when it is known (probe::probe_with)
                 let err = r.error.unwrap_or_else(|| DriverError::Unsupported("no protocol answered".into()).to_api());
-                tracing::info!("camera {id}: probe: {} (again in {} s)", err.message, backoff.as_secs());
+                let over = if e.camera.control == CameraDriver::None { String::new() } else { format!(" over {:?}", e.camera.control) };
+                tracing::info!("camera {id}: probe{over}: {} (again in {} s)", err.message, backoff.as_secs());
                 d.registry.update(id, |e| e.tracker.stopped(Some(err), now_ms()));
                 if !pause(&mut stop, backoff).await {
                     break;
@@ -433,6 +473,42 @@ mod tests {
         assert_eq!(r.health(a, now_ms()).unwrap().state, CameraState::Disabled);
         assert!(!ctx.supervisor.is_running(a));
     }
+
+    /// A start that reached the supervisor before its stop but got the lock only after the
+    /// stop's flag leaves nothing running: it checks the flag under the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_racing_the_shutdown_leaves_nothing_running() {
+        use rynas_api_types::surveillance::{CameraAddress, CameraInput};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(crate::db::open(&dir.path().join(crate::db::FILE)).unwrap(), "t").unwrap();
+        let a = {
+            let c = ctx.db.lock().unwrap();
+            let i = CameraInput { name: "A".into(), enabled: true, address: CameraAddress { host: "192.0.2.10".into(), http_port: 80, ..Default::default() }, ..Default::default() };
+            store::insert(&c, &i).unwrap()
+        };
+        let (sources, probes, _stats) = fake::drivers(vec![EventDriver::Isapi]);
+        ctx.supervisor.attach_with(&ctx, sources, probes);
+        crate::camera::init(&ctx).unwrap();
+        ctx.supervisor.shutdown(Duration::from_secs(2)).await;
+        ctx.supervisor.closed.store(false, std::sync::atomic::Ordering::SeqCst);
+        // the start waits on the lock the test holds while the stop's flag goes up
+        let guard = ctx.supervisor.running.lock().unwrap();
+        let (sup, rt) = (ctx.supervisor.clone(), tokio::runtime::Handle::current());
+        let starter = std::thread::spawn(move || {
+            let _rt = rt.enter();
+            sup.start(a);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        ctx.supervisor.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
+        starter.join().unwrap();
+        assert!(ctx.supervisor.running.lock().unwrap().is_empty(), "a source started after the stop");
+        assert!(!ctx.supervisor.is_running(a));
+        // and after a stop nothing starts at all
+        ctx.supervisor.start(a);
+        ctx.supervisor.start_all();
+        assert!(ctx.supervisor.running.lock().unwrap().is_empty());
+    }
 }
 
 /// Fake drivers for the tests: a probe offering the given drivers, and sources that report
@@ -514,7 +590,7 @@ pub(crate) mod fake {
                     return Err(DriverError::NoCredentials);
                 }
                 Ok(Capabilities {
-                    identity: ProbedIdentity { vendor: "Bench".into(), model: "FakeCam".into(), firmware: "1.0".into() },
+                    identity: ProbedIdentity { vendor: "Bench".into(), model: "FakeCam".into(), firmware: "1.0".into(), ..Default::default() },
                     event_sources: self.offers.iter().map(|d| EventSourceOffer { driver: *d, kinds: vec![EventKind::Motion] }).collect(),
                     streams: vec![
                         StreamInfo { role: StreamRole::Main, url_path: "/videoMain".into(), ..Default::default() },

@@ -27,4 +27,5 @@ features = [
   "Window", "Document", "Element", "HtmlElement", "Location", "History",
   "Request", "RequestInit", "RequestCredentials", "Response", "Event", "EventTarget", "MouseEvent", "PopStateEvent",
   "Headers", "HtmlDialogElement", "HtmlInputElement", "Storage", "VisibilityState",
+  "Blob", "Url", "HtmlImageElement",
 ]

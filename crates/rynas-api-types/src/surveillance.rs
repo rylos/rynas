@@ -409,7 +409,7 @@ pub struct CameraInput {
     pub probed: Option<ProbedIdentity>,
 }
 
-/// Vendor, model and firmware read by a probe.
+/// Vendor, model, firmware and the camera's own name read by a probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProbedIdentity {
     #[serde(default)]
@@ -418,6 +418,48 @@ pub struct ProbedIdentity {
     pub model: String,
     #[serde(default)]
     pub firmware: String,
+    /// The name set on the camera itself (Foscam `getDevInfo` `devName`, ISAPI `deviceInfo`
+    /// `deviceName`, the ONVIF scope `onvif://www.onvif.org/name/…`); empty when the camera
+    /// has none or only a factory name ([`is_factory_name`]). The add wizard proposes it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// Whether `name` is a factory default rather than a name someone gave the camera: empty, a
+/// generic word the firmwares ship ("IPCam", "IP CAMERA", "Embedded Net DVR", …), or the
+/// camera's own vendor or model (`vendor`, `model`; many firmwares put either in the ONVIF
+/// name scope). Case, spaces, `-` and `_` are ignored.
+pub fn is_factory_name(name: &str, vendor: &str, model: &str) -> bool {
+    fn norm(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace() && *c != '-' && *c != '_').flat_map(char::to_lowercase).collect()
+    }
+    // seen as shipped names: Hikvision and its OEMs ("IP CAMERA", NVRs "Embedded Net DVR",
+    // `deviceDescription` "IPCamera"), Foscam's web client and CGI ("IPCam", the MJPEG
+    // series "Anonymous"), ONVIF name scopes ("IPC", "IPC-model", "NetworkCamera",
+    // "IPNC"), Dahua ("IPC", "DVR", "NVR")
+    const GENERIC: &[&str] = &[
+        "ipcam",
+        "ipcamera",
+        "ipc",
+        "ipcmodel",
+        "ipnc",
+        "camera",
+        "cam",
+        "networkcamera",
+        "netcam",
+        "webcam",
+        "anonymous",
+        "embeddednetdvr",
+        "embeddednetnvr",
+        "dvr",
+        "nvr",
+        "networkvideorecorder",
+        "device",
+        "default",
+        "name",
+    ];
+    let n = norm(name);
+    n.is_empty() || GENERIC.contains(&n.as_str()) || (!vendor.trim().is_empty() && n == norm(vendor)) || (!model.trim().is_empty() && n == norm(model))
 }
 
 /// Answer of `POST cameras`.
@@ -598,6 +640,10 @@ pub struct CameraHealth {
     /// Setup findings of the last check.
     #[serde(default)]
     pub findings: Vec<SetupFinding>,
+    /// When [`CameraHealth::findings`] were read from the camera (a probe or `checks`) since
+    /// the plugin started; `None`: not read yet, the findings say nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_checked_ms: Option<u64>,
 }
 
 /// `GET status/cameras`: the health of every camera the user may see.

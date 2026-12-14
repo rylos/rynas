@@ -528,7 +528,7 @@ mod tests {
             events: EventSourceChoice::Polling,
             streams: vec![StreamInfo { role: StreamRole::Main, url_path: "/videoMain".into(), ..Default::default() }],
             overrides: SettingsOverride { pre_s: Some(10), keep_days: Some(0), ..Default::default() },
-            probed: Some(ProbedIdentity { vendor: "Foscam".into(), model: "FI9900P".into(), firmware: "2.x".into() }),
+            probed: Some(ProbedIdentity { vendor: "Foscam".into(), model: "FI9900P".into(), firmware: "2.x".into(), name: "Front door".into() }),
         }
     }
 
@@ -543,6 +543,7 @@ mod tests {
         assert_eq!((cam.effective.pre_s, cam.effective.post_s, cam.effective.keep_days), (10, 5, 0));
         assert_eq!(cam.streams.len(), 1);
         assert_eq!(cam.event_driver, EventDriver::Auto);
+        assert!(offers_of(&c, id).unwrap().is_empty());
 
         // measured values stay while the path does; a new address drops pin and offers
         c.execute("UPDATE stream SET gop_ms = 2000", []).unwrap();

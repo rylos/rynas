@@ -3,12 +3,14 @@
 //! shows it at `/surveillance` as a page of its own and handles the session; this bundle lives
 //! in the plugin's package, so the shell's wasm carries none of it.
 //!
-//! V0: the rail with its sections and the empty state; the sections fill from V1 on.
+//! The rail with its sections: Live (stills until the video of V3), Timeline and Events (with
+//! the next version), Cameras and Settings.
 
 pub mod api;
 pub mod camera_page;
 pub mod cameras;
 pub mod i18n;
+pub mod live;
 pub mod wizard;
 
 use leptos::prelude::*;
@@ -198,14 +200,10 @@ fn Root() -> impl IntoView {
                     .into_any(),
                     Status::Ready(_) if section.get() == Section::Cameras => view! { <cameras::CamerasSection/> }.into_any(),
                     Status::Ready(_) if section.get() == Section::Settings => view! { <camera_page::SettingsSection/> }.into_any(),
-                    // live, timeline and events come with V2 and later
-                    Status::Ready(_) => view! {
-                        <div class="sv-empty">
-                            <p class="sv-empty-title">{t("empty.title")}</p>
-                            <p class="sv-empty-text">{t("empty.text")}</p>
-                        </div>
-                    }
-                    .into_any(),
+                    // stills until the live video of V3
+                    Status::Ready(_) if section.get() == Section::Live => view! { <live::LiveSection/> }.into_any(),
+                    // recordings and the event history come with the next version
+                    Status::Ready(_) => live::soon(section.get()),
                 }}
             </main>
         </div>

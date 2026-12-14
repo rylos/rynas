@@ -148,13 +148,24 @@ async fn create(State(ctx): State<Ctx>, h: HeaderMap, Json(mut input): Json<Came
     }
     input.name = input.name.trim().to_string();
     check_input(&input).map_err(invalid)?;
+    // the wizard's test has just probed this address: kept as the first probe (offers, clock,
+    // pin, findings), so the first source starts without probing the camera again
+    let probed = ctx.recent_probes.take(&input.address, now_ms());
+    let kept = probed.clone();
     let cam = with_db(&ctx, move |c| {
         let id = store::insert(c, &input)?;
+        if let Some(r) = &kept {
+            store::set_probed(c, id, r)?;
+        }
         store::one(c, id)?.ok_or_else(|| format!("camera {id} not found after its insert"))
     })
     .await?;
     let id = cam.id;
-    ctx.registry.upsert(cam, Some(Vec::new()));
+    ctx.registry.upsert(cam, Some(probed.as_ref().map(|r| r.event_sources.clone()).unwrap_or_default()));
+    if let Some(r) = probed {
+        let at = now_ms();
+        ctx.registry.update(id, |x| x.tracker.set_findings(r.findings, at));
+    }
     ctx.activity.set_enabled(ctx.registry.enabled());
     ctx.supervisor.start(id);
     tracing::info!("camera {id} added by {user}");
@@ -276,14 +287,14 @@ async fn probe(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Res
     let e = managed(&ctx, &user, id, "probing this camera")?;
     let target = target_of(&e.camera, ctx.secrets.get(id));
     let probes = ctx.supervisor.probes();
-    let r = crate::probe::probe_with(&probes, &ctx.http, &target, None, &e.camera.effective).await;
+    let r = crate::probe::probe_with(&probes, &ctx.http, &target, None, &e.camera.effective, e.camera.control).await;
     if !r.drivers.is_empty() {
         let kept = r.clone();
         let saved = with_db(&ctx, move |c| if store::set_probed(c, id, &kept)? { store::one(c, id) } else { Ok(None) }).await?;
         if let Some(cam) = saved {
             let changed = e.offers != r.event_sources;
             ctx.registry.upsert(cam, Some(r.event_sources.clone()));
-            ctx.registry.update(id, |x| x.tracker.set_findings(r.findings.clone()));
+            ctx.registry.update(id, |x| x.tracker.set_findings(r.findings.clone(), now_ms()));
             if changed {
                 ctx.supervisor.start(id);
             }
@@ -304,11 +315,15 @@ async fn checks(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Re
     {
         let target = target_of(&e.camera, ctx.secrets.get(id));
         findings = p.checks(&ctx.http, &target, &settings).await.map_err(|err| camera_failed(&err))?;
+        // the clock is the camera's stored one (ONVIF's when it has ONVIF): the control
+        // protocol's own clock check may read a `Date` header in local time labelled GMT
+        findings.retain(|f| f.kind != rynas_api_types::surveillance::FindingKind::ClockOffset);
     }
     let offers = (!e.offers.is_empty()).then_some(&e.offers[..]);
     let findings = crate::probe::merge_findings(findings, crate::probe::generic_findings(&e.camera.streams, offers, Some(e.camera.clock_offset_ms), &settings));
-    ctx.registry.update(id, |x| x.tracker.set_findings(findings.clone()));
-    Ok(Json(SetupChecks { camera_id: id, checked_ms: now_ms(), findings }))
+    let checked_ms = now_ms();
+    ctx.registry.update(id, |x| x.tracker.set_findings(findings.clone(), checked_ms));
+    Ok(Json(SetupChecks { camera_id: id, checked_ms, findings }))
 }
 
 /// `GET cameras/{id}/snapshot.jpg` (`live`): the camera's snapshot, `image/jpeg`, not cached.
@@ -563,5 +578,64 @@ mod tests {
         assert!(ctx.secrets.has(id));
         // the same address again (a manager's edit) keeps them
         assert!(ok(put("bob", input("198.51.100.8")).await).credentials_set);
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..150 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// The add wizard's test probe (rynasd's `internal/probe`) is kept for the camera saved at
+    /// that address: offers, clock and pin go in with it, and once the credentials arrive its
+    /// source starts at once, without a probe of the supervisor's own. Another address gets
+    /// nothing. On the daemon's stop every source stops and nothing starts again.
+    #[tokio::test]
+    async fn a_new_camera_starts_from_the_wizards_probe_and_stops_with_the_daemon() {
+        use rynas_api_types::surveillance::{CameraDriver, EventDriver, EventKind, EventSourceOffer, ProbeResult};
+        use std::sync::atomic::Ordering::SeqCst;
+        let (_d, ctx) = bench();
+        let (sources, probes, stats) = crate::camera::supervisor::fake::drivers(vec![EventDriver::OnvifPull]);
+        ctx.supervisor.attach_with(&ctx, sources, probes);
+        let mut i = input("192.0.2.10");
+        i.enabled = true;
+        i.control = CameraDriver::Isapi;
+        let tested = ProbeResult {
+            reachable: true,
+            auth_ok: true,
+            drivers: vec![CameraDriver::Isapi],
+            event_sources: vec![EventSourceOffer { driver: EventDriver::Isapi, kinds: vec![EventKind::Motion] }],
+            clock_offset_ms: Some(1_740_000),
+            tls_pin: Some("ab".into()),
+            ..Default::default()
+        };
+        ctx.recent_probes.keep(&i.address, &tested, now_ms());
+        ctx.recent_probes.keep(&input("192.0.2.99").address, &tested, now_ms());
+        let id = ok(create(State(ctx.clone()), as_user("admin"), Json(i)).await).0.id;
+        let cam = ctx.registry.get(id).unwrap().camera;
+        assert_eq!((cam.clock_offset_ms, cam.tls_pin.as_deref()), (1_740_000, Some("ab")));
+        assert!(ctx.registry.health(id, now_ms()).unwrap().findings_checked_ms.is_some(), "the test's findings count as read");
+        assert!(ctx.recent_probes.take(&input("192.0.2.10").address, now_ms()).is_none(), "used once");
+        deliver(&ctx, false, id, "pass").await;
+        until("the source runs", || stats.runs.load(SeqCst) == 1).await;
+        assert_eq!(stats.probes.load(SeqCst), 0, "probed again although the wizard's test was there");
+        assert_eq!(ctx.registry.get(id).unwrap().camera.event_driver, EventDriver::Isapi);
+        // a camera at an address never tested is probed by the supervisor as before
+        let mut other = input("192.0.2.11");
+        other.name = "Yard".into();
+        other.enabled = true;
+        let id2 = ok(create(State(ctx.clone()), as_user("admin"), Json(other)).await).0.id;
+        deliver(&ctx, false, id2, "pass").await;
+        until("the second source runs", || stats.runs.load(SeqCst) == 2).await;
+        assert_eq!(stats.probes.load(SeqCst), 1);
+
+        ctx.supervisor.shutdown(std::time::Duration::from_secs(2)).await;
+        assert_eq!(stats.stops.load(SeqCst), 2, "the sources stopped before the daemon left");
+        ctx.supervisor.start(id);
+        assert!(!ctx.supervisor.is_running(id));
     }
 }

@@ -13,9 +13,11 @@
 //! Merge rules: protocols that answered are listed vendor first (ISAPI, Foscam, then ONVIF:
 //! the vendor API reads more, e.g. "notify center"); identity fields, streams (per role),
 //! snapshot and pin come from the first protocol that has them, the clock offset preferably
-//! from ONVIF; event offers are joined per driver (kinds merged) in D-SV-EVSRC order. A
-//! driver's failure becomes the result's error only when no driver answered (the most telling
-//! one: certificate, lock-out, password before protocol, unsupported, unreachable).
+//! from ONVIF; event offers are joined per driver (kinds merged) in D-SV-EVSRC order; the
+//! camera's own name from the first protocol that read one. A driver's failure becomes the
+//! result's error only when no driver answered: the control protocol's own when the camera
+//! has one (a Foscam's timeout, not the 404 of an ONVIF port it does not serve), else the most
+//! telling one (certificate, lock-out, password before protocol, unsupported, unreachable).
 //!
 //! The Foscam probe (its CGI carries the password in the query string) is skipped once ISAPI
 //! answered or ONVIF named another manufacturer, and checks the CGI without credentials before
@@ -26,7 +28,7 @@
 //! **Owner: work package F.**
 
 use rynas_api_types::surveillance::{
-    CameraDriver, EventDriver, EventSourceChoice, EventSourceOffer, FindingKind, FindingLevel, ProbeResult, ProbedIdentity, SetupFinding, Settings, StreamInfo,
+    CameraAddress, CameraDriver, EventDriver, EventSourceChoice, EventSourceOffer, FindingKind, FindingLevel, ProbeResult, ProbedIdentity, SetupFinding, Settings, StreamInfo,
     StreamRole,
 };
 
@@ -43,11 +45,12 @@ const EVENT_ORDER: [EventDriver; 6] =
 
 /// Probes `target` with every driver (or only `only`).
 pub async fn probe(http: &HttpClient, target: &CameraTarget, only: Option<CameraDriver>, settings: &Settings) -> ProbeResult {
-    probe_with(&crate::drivers::probes(), http, target, only, settings).await
+    probe_with(&crate::drivers::probes(), http, target, only, settings, CameraDriver::None).await
 }
 
-/// [`probe`] with these probes (the supervisor's, fakes in tests).
-pub async fn probe_with(probes: &[Box<dyn CameraProbe>], http: &HttpClient, target: &CameraTarget, only: Option<CameraDriver>, settings: &Settings) -> ProbeResult {
+/// [`probe`] with these probes (the supervisor's, fakes in tests); `control`: the camera's
+/// control protocol when known (its error is the one reported when nothing answers).
+pub async fn probe_with(probes: &[Box<dyn CameraProbe>], http: &HttpClient, target: &CameraTarget, only: Option<CameraDriver>, settings: &Settings, control: CameraDriver) -> ProbeResult {
     let mut ok: Vec<(CameraDriver, Capabilities)> = Vec::new();
     let mut errs = Vec::new();
     // one refused login per protocol counts once for the whole probe (drivers::http::in_probe)
@@ -61,7 +64,7 @@ pub async fn probe_with(probes: &[Box<dyn CameraProbe>], http: &HttpClient, targ
                 Ok(c) => ok.push((p.driver(), c)),
                 Err(e) => {
                     tracing::debug!("probe {:?} of camera {:?}: {e}", p.driver(), target.camera_id);
-                    errs.push(e);
+                    errs.push((p.driver(), e));
                 }
             }
         }
@@ -69,10 +72,12 @@ pub async fn probe_with(probes: &[Box<dyn CameraProbe>], http: &HttpClient, targ
     .await;
     if ok.is_empty() {
         if errs.is_empty() {
-            errs.push(DriverError::Unsupported(format!("no probe for {only:?}")));
+            errs.push((CameraDriver::None, DriverError::Unsupported(format!("no probe for {only:?}"))));
         }
-        let reachable = errs.iter().any(|e| !matches!(e, DriverError::Unreachable(_) | DriverError::Timeout | DriverError::NotImplemented(_)));
-        return ProbeResult { reachable, error: worst(&errs).map(DriverError::to_api), ..Default::default() };
+        let reachable = errs.iter().any(|(_, e)| !matches!(e, DriverError::Unreachable(_) | DriverError::Timeout | DriverError::NotImplemented(_)));
+        let own = errs.iter().find(|(d, _)| control != CameraDriver::None && *d == control).map(|(_, e)| e.to_api());
+        let errs: Vec<DriverError> = errs.into_iter().map(|(_, e)| e).collect();
+        return ProbeResult { reachable, error: own.or_else(|| worst(&errs).map(DriverError::to_api)), ..Default::default() };
     }
     let mut r = merge(ok);
     if r.clock_offset_ms.is_none() {
@@ -81,6 +86,42 @@ pub async fn probe_with(probes: &[Box<dyn CameraProbe>], http: &HttpClient, targ
     let generic = generic_findings(&r.streams, Some(&r.event_sources), r.clock_offset_ms, settings);
     r.findings = merge_findings(std::mem::take(&mut r.findings), generic);
     r
+}
+
+/// How long the add wizard's test probe stays usable for the camera saved right after it.
+pub const RECENT_FOR_MS: u64 = 15 * 60 * 1000;
+/// Test probes remembered at most (one per address).
+const RECENT_MAX: usize = 16;
+
+/// The add wizard's last test probes (rynasd's `internal/probe` before save), per address, RAM
+/// only. `POST cameras` takes the one of the new camera's address and keeps it as the
+/// supervisor's first probe would (offers, clock, certificate pin, findings): the first event
+/// source then starts at once instead of probing the camera a second time (an old Foscam,
+/// asked again within seconds, may not answer while the test's connections are still open).
+/// Nothing from the browser is trusted for it: the probe is the plugin's own.
+#[derive(Debug, Default)]
+pub struct RecentProbes(std::sync::Mutex<Vec<(CameraAddress, u64, ProbeResult)>>);
+
+impl RecentProbes {
+    /// Remembers a probe that reached the camera (some protocol answered).
+    pub fn keep(&self, address: &CameraAddress, r: &ProbeResult, now_ms: u64) {
+        if r.drivers.is_empty() {
+            return;
+        }
+        let mut v = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|(a, at, _)| a != address && now_ms.saturating_sub(*at) <= RECENT_FOR_MS);
+        if v.len() >= RECENT_MAX {
+            v.remove(0);
+        }
+        v.push((address.clone(), now_ms, r.clone()));
+    }
+
+    /// Takes the fresh probe of `address`, if any.
+    pub fn take(&self, address: &CameraAddress, now_ms: u64) -> Option<ProbeResult> {
+        let mut v = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let i = v.iter().position(|(a, at, _)| a == address && now_ms.saturating_sub(*at) <= RECENT_FOR_MS)?;
+        Some(v.remove(i).2)
+    }
 }
 
 fn driver_rank(d: CameraDriver) -> u8 {
@@ -108,7 +149,7 @@ fn another_brand(ok: &[(CameraDriver, Capabilities)]) -> bool {
 pub fn merge(mut ok: Vec<(CameraDriver, Capabilities)>) -> ProbeResult {
     ok.sort_by_key(|(d, _)| driver_rank(*d));
     let first = |f: &dyn Fn(&ProbedIdentity) -> &String| ok.iter().map(|(_, c)| f(&c.identity)).find(|s| !s.is_empty()).cloned().unwrap_or_default();
-    let identity = ProbedIdentity { vendor: first(&|i| &i.vendor), model: first(&|i| &i.model), firmware: first(&|i| &i.firmware) };
+    let identity = ProbedIdentity { vendor: first(&|i| &i.vendor), model: first(&|i| &i.model), firmware: first(&|i| &i.firmware), name: first(&|i| &i.name) };
 
     let mut offers: Vec<EventSourceOffer> = Vec::new();
     for o in ok.iter().flat_map(|(_, c)| &c.event_sources) {
@@ -132,7 +173,11 @@ pub fn merge(mut ok: Vec<(CameraDriver, Capabilities)>) -> ProbeResult {
     let onvif_clock = ok.iter().find(|(d, _)| *d == CameraDriver::Onvif).and_then(|(_, c)| c.clock_offset_ms);
     let mut findings = Vec::new();
     for (_, c) in &ok {
-        findings = merge_findings(findings, c.findings.clone());
+        // the clock finding is recomputed from the clock chosen below (ONVIF's first): a
+        // driver's own one may come from an HTTP `Date` header some firmwares write in local
+        // time labelled GMT (an ABUS camera: "60 min off" beside an ONVIF clock 0.7 s off)
+        let own: Vec<SetupFinding> = c.findings.iter().filter(|f| f.kind != FindingKind::ClockOffset).cloned().collect();
+        findings = merge_findings(findings, own);
     }
     ProbeResult {
         reachable: true,
@@ -251,24 +296,28 @@ mod tests {
     #[test]
     fn merges_vendor_first_and_recommends_the_best_source() {
         let onvif = Capabilities {
-            identity: ProbedIdentity { vendor: "ABUS".into(), model: "TVIP".into(), firmware: String::new() },
+            identity: ProbedIdentity { vendor: "ABUS".into(), model: "TVIP".into(), firmware: String::new(), name: "Porch".into() },
             event_sources: vec![offer(EventDriver::OnvifPull, &[EventKind::Motion])],
             streams: vec![stream(StreamRole::Main, "/onvif/main", None), stream(StreamRole::Sub, "/onvif/sub", None)],
             clock_offset_ms: Some(300),
             ..Default::default()
         };
         let isapi = Capabilities {
-            identity: ProbedIdentity { vendor: String::new(), model: "IPCS".into(), firmware: "5.5".into() },
+            identity: ProbedIdentity { vendor: String::new(), model: "IPCS".into(), firmware: "5.5".into(), name: String::new() },
             event_sources: vec![offer(EventDriver::Isapi, &[EventKind::Pir, EventKind::Motion]), offer(EventDriver::OnvifPull, &[EventKind::Tamper])],
             streams: vec![stream(StreamRole::Main, "/Streaming/Channels/101", Some(4000))],
             snapshot_path: Some("/ISAPI/Streaming/channels/101/picture".into()),
             clock_offset_ms: Some(900),
-            findings: vec![SetupFinding { kind: FindingKind::NotifyCenterOff, level: FindingLevel::Warning, stream: None, value_ms: None, limit_ms: None, fixable: false }],
+            findings: vec![
+                SetupFinding { kind: FindingKind::NotifyCenterOff, level: FindingLevel::Warning, stream: None, value_ms: None, limit_ms: None, fixable: false },
+                // from a `Date` header in local time labelled GMT: not ONVIF's clock, dropped
+                SetupFinding { kind: FindingKind::ClockOffset, level: FindingLevel::Info, stream: None, value_ms: Some(3_600_000), limit_ms: None, fixable: false },
+            ],
             ..Default::default()
         };
         let r = merge(vec![(CameraDriver::Onvif, onvif), (CameraDriver::Isapi, isapi)]);
         assert_eq!(r.drivers, [CameraDriver::Isapi, CameraDriver::Onvif]);
-        assert_eq!((r.identity.vendor.as_str(), r.identity.model.as_str(), r.identity.firmware.as_str()), ("ABUS", "IPCS", "5.5"));
+        assert_eq!((r.identity.vendor.as_str(), r.identity.model.as_str(), r.identity.firmware.as_str(), r.identity.name.as_str()), ("ABUS", "IPCS", "5.5", "Porch"));
         assert_eq!(r.event_sources.iter().map(|o| o.driver).collect::<Vec<_>>(), [EventDriver::Isapi, EventDriver::OnvifPull]);
         assert_eq!(r.event_sources[1].kinds, [EventKind::Tamper, EventKind::Motion]);
         assert_eq!(r.recommended, EventDriver::Isapi);
@@ -313,12 +362,18 @@ mod tests {
         let probes: Vec<Box<dyn CameraProbe>> =
             vec![Box::new(Failing(CameraDriver::Onvif, DriverError::Unreachable("x".into()))), Box::new(Failing(CameraDriver::Isapi, DriverError::BadCredentials))];
         let http = HttpClient::new().unwrap();
-        let r = probe_with(&probes, &http, &CameraTarget::default(), None, &Settings::default()).await;
+        let none = CameraDriver::None;
+        let r = probe_with(&probes, &http, &CameraTarget::default(), None, &Settings::default(), none).await;
         assert!(r.reachable && !r.auth_ok && r.drivers.is_empty());
         assert_eq!(r.error.map(|e| e.code), Some(rynas_api_types::surveillance::CameraErrorCode::BadCredentials));
-        let r = probe_with(&probes, &http, &CameraTarget::default(), Some(CameraDriver::Onvif), &Settings::default()).await;
+        // a known control protocol: its own error, not the worst of all
+        let r = probe_with(&probes, &http, &CameraTarget::default(), None, &Settings::default(), CameraDriver::Onvif).await;
+        assert_eq!(r.error.map(|e| e.code), Some(rynas_api_types::surveillance::CameraErrorCode::Unreachable));
+        let r = probe_with(&probes, &http, &CameraTarget::default(), None, &Settings::default(), CameraDriver::Foscam).await;
+        assert_eq!(r.error.map(|e| e.code), Some(rynas_api_types::surveillance::CameraErrorCode::BadCredentials), "no Foscam error: the worst");
+        let r = probe_with(&probes, &http, &CameraTarget::default(), Some(CameraDriver::Onvif), &Settings::default(), none).await;
         assert!(!r.reachable);
-        let r = probe_with(&probes, &http, &CameraTarget::default(), Some(CameraDriver::Foscam), &Settings::default()).await;
+        let r = probe_with(&probes, &http, &CameraTarget::default(), Some(CameraDriver::Foscam), &Settings::default(), none).await;
         assert_eq!(r.error.map(|e| e.code), Some(rynas_api_types::surveillance::CameraErrorCode::Unsupported));
     }
 

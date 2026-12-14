@@ -190,6 +190,27 @@ pub async fn sv_get<T: DeserializeOwned>(path: &str) -> Result<T, Err> {
     send::<(), T>("GET", &format!("{BASE}{path}"), None).await
 }
 
+/// `GET <BASE><path>` of an image, as an object URL of its bytes: shown without a second
+/// request; revoke it (`web_sys::Url::revoke_object_url`) once it is no longer shown.
+pub async fn sv_blob_url(path: &str) -> Result<String, Err> {
+    let w = web_sys::window().ok_or_else(Err::network)?;
+    let init = web_sys::RequestInit::new();
+    init.set_method("GET");
+    init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+    let r = JsFuture::from(w.fetch_with_str_and_init(&format!("{BASE}{path}"), &init)).await.map_err(|_| Err::network())?;
+    let r: web_sys::Response = r.dyn_into().map_err(|_| Err::network())?;
+    let status = r.status();
+    if !(200..300).contains(&status) {
+        if status == 401 {
+            unauth();
+        }
+        return Err(Err { status, code: String::new(), message: String::new() });
+    }
+    let blob = JsFuture::from(r.blob().map_err(|_| Err::network())?).await.map_err(|_| Err::network())?;
+    let blob: web_sys::Blob = blob.dyn_into().map_err(|_| Err::network())?;
+    web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| Err::network())
+}
+
 /// `GET` of another rynas API (`/api/v1/...`).
 pub async fn api_get<T: DeserializeOwned>(url: &str) -> Result<T, Err> {
     send::<(), T>("GET", url, None).await

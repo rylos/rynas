@@ -125,7 +125,8 @@ pub fn health_view(h: &CameraHealth, settle_until: f64) -> AnyView {
     if settling(h, settle_until) { connecting_badge() } else { health_badge(h.level).into_any() }
 }
 
-fn connecting_badge() -> AnyView {
+/// The neutral "Connecting…" badge of a camera with no first result yet.
+pub fn connecting_badge() -> AnyView {
     view! {
         <span class="sv-health sv-h-off">
             <span class="sv-health-mark" aria-hidden="true">"◌"</span>

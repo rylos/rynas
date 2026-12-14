@@ -507,6 +507,19 @@ pub fn split_xaddr(x: &str) -> Option<(String, u16, String)> {
     Some((host.to_string(), port, path.to_string()))
 }
 
+/// The camera's own name from ONVIF scopes (`onvif://www.onvif.org/name/…`, decoded): the
+/// first one that is not a factory name ([`rynas_api_types::surveillance::is_factory_name`],
+/// against the camera's `vendor` and `model`); empty when none.
+pub(crate) fn name_scope<'a>(scopes: impl Iterator<Item = &'a str>, vendor: &str, model: &str) -> String {
+    const PREFIX: &str = "onvif://www.onvif.org/name/";
+    scopes
+        .map(str::trim)
+        .filter_map(|s| s.get(..PREFIX.len()).filter(|p| p.eq_ignore_ascii_case(PREFIX)).map(|_| percent_decode(&s[PREFIX.len()..])))
+        .map(|n| n.trim().to_string())
+        .find(|n| !rynas_api_types::surveillance::is_factory_name(n, vendor, model))
+        .unwrap_or_default()
+}
+
 /// `%XX` and `+` decoded as go2rtc reads scope values (pkg/onvif/helpers.go `findScope`,
 /// Go's `url.QueryUnescape`): `name/IPC%20Camera`, `name/IPC+Camera`.
 fn percent_decode(s: &str) -> String {
@@ -765,6 +778,21 @@ mod tests {
         assert_eq!(percent_decode("A%20B+C%2"), "A B C%2");
     }
 
+    #[test]
+    fn the_name_scope_without_factory_names() {
+        let scopes = |s: &'static str| s.split_whitespace();
+        let named = "onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/name/Front%20door onvif://www.onvif.org/hardware/FI9831W";
+        assert_eq!(name_scope(scopes(named), "Foscam", "FI9831W"), "Front door");
+        assert_eq!(name_scope(scopes("ONVIF://www.onvif.org/name/Back+yard"), "", ""), "Back yard");
+        // factory names, the vendor and the model are no name; a later real one still counts
+        for factory in ["name/IPCAM", "name/IPC-model", "name/HIKVISION", "name/TVIP11561", "name/Embedded%20Net%20DVR", "name/"] {
+            let s = format!("onvif://www.onvif.org/{factory}");
+            assert_eq!(name_scope(std::iter::once(s.as_str()), "HIKVISION", "TVIP11561"), "", "{factory}");
+        }
+        assert_eq!(name_scope(scopes("onvif://www.onvif.org/name/IPCam onvif://www.onvif.org/name/Porch"), "", ""), "Porch");
+        assert_eq!(name_scope(scopes("onvif://www.onvif.org/hardware/X"), "", ""), "");
+    }
+
     fn cam(host: &str, port: u16, endpoint: &str) -> DiscoveredCamera {
         DiscoveredCamera {
             host: host.into(),
@@ -888,6 +916,15 @@ mod tests {
         std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
     }
 
+    /// The fake camera (`tools/ui-audit/fakecam.py`) that announces this hardware scope.
+    fn fake_kind(hardware: &str) -> &'static str {
+        match hardware {
+            "IPC-model" => "foscam",
+            "TVIP11561" => "abus",
+            _ => "onvif",
+        }
+    }
+
     #[tokio::test]
     async fn unicast_against_fakecam() {
         let wsd = free_udp_port();
@@ -902,15 +939,17 @@ mod tests {
         let r = discover_with(&req, &known, &opt).await;
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert!(r.interfaces.is_empty());
+        // the device names set on the fake cameras (name scope, percent-decoded); the Foscam,
+        // like the real ones, announces none
         let mut names: Vec<&str> = r.cameras.iter().map(|c| c.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["abus", "foscam", "onvif"], "{r:?}");
+        assert_eq!(names, ["", "Driveway", "Garden"], "{r:?}");
         for c in &r.cameras {
             assert_eq!((c.host.as_str(), c.via), ("127.0.0.1", DiscoveryVia::Unicast));
             assert_eq!(c.onvif_path.as_deref(), Some("/onvif/device_service"));
-            assert_eq!(c.onvif_port, Some(fc.port(&c.name)));
+            assert_eq!(c.onvif_port, Some(fc.port(fake_kind(&c.hardware))));
             assert!(c.endpoint.starts_with("urn:uuid:") && !c.hardware.is_empty());
-            assert_eq!(c.camera_id, (c.name == "abus").then_some(7));
+            assert_eq!(c.camera_id, (c.name == "Garden").then_some(7));
         }
         // the port is free again once the scan is over
         std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
@@ -935,7 +974,7 @@ mod tests {
         assert_eq!(r.cameras.len(), 3, "four sends, one device each: {r:?}");
         for c in &r.cameras {
             assert_eq!(c.via, DiscoveryVia::Multicast);
-            assert_eq!(c.onvif_port, Some(fc.port(&c.name)));
+            assert_eq!(c.onvif_port, Some(fc.port(fake_kind(&c.hardware))));
         }
     }
 }

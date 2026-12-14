@@ -1,4 +1,5 @@
-//! The HTTP client every camera driver shares: one `reqwest` client (keep-alive, native TLS),
+//! The HTTP client every camera driver shares: one `reqwest` client (keep-alive with at most
+//! one idle connection per camera, closed after [`POOL_IDLE`]; native TLS),
 //! HTTP Digest (MD5 and SHA-256, `qop=auth`, RFC 7616) preferred over Basic, certificate
 //! pinning on first use, the login back-off of §4.1, and the one place where URLs and texts
 //! lose their credentials ([`redact_url`], [`redact`]).
@@ -62,6 +63,8 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LOGIN_ATTEMPTS: u32 = 3;
 /// Once locked out, one login is tried per this interval (pyHik's `STREAM_AUTH_RETRY_INTERVAL`).
 pub const LOCKED_RETRY: Duration = Duration::from_secs(30 * 60);
+/// How long an idle keep-alive connection to a camera stays open (see [`builder`]).
+pub const POOL_IDLE: Duration = Duration::from_secs(4);
 /// Largest answer [`HttpClient::send`] reads (snapshots are well below).
 pub const BODY_MAX: usize = 16 * 1024 * 1024;
 
@@ -152,6 +155,21 @@ impl HttpClient {
     /// module doc), no redirects.
     pub fn new() -> Result<Self, DriverError> {
         let client = builder().build().map_err(|e| DriverError::Protocol(format!("HTTP client: {e}")))?;
+        Ok(Self { client, digest: Arc::new(Mutex::new(HashMap::new())), pinned: Arc::new(Mutex::new(HashMap::new())) })
+    }
+
+    /// A client that opens a connection per request and closes it after the answer
+    /// (`Connection: close`, nothing kept idle), for the Foscam poller: old Foscam firmware
+    /// (lighttpd 1.4.31 in front of the CGI, very few connection slots) stalls now and then on
+    /// a connection kept alive across 1 s polls. The mature integrations poll it this way:
+    /// Home Assistant's foscam library (`urlopen` per command, which sends
+    /// `Connection: close`) and openHAB's ipcamera binding (a new channel per `getDevState`,
+    /// closed after the answer). Requests with credentials to a pinned HTTPS camera still go
+    /// over its one checked connection ([`Pinned`]).
+    pub fn per_request() -> Result<Self, DriverError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::CONNECTION, HeaderValue::from_static("close"));
+        let client = builder().pool_max_idle_per_host(0).default_headers(headers).build().map_err(|e| DriverError::Protocol(format!("HTTP client: {e}")))?;
         Ok(Self { client, digest: Arc::new(Mutex::new(HashMap::new())), pinned: Arc::new(Mutex::new(HashMap::new())) })
     }
 
@@ -358,7 +376,13 @@ fn builder() -> reqwest::ClientBuilder {
         .tls_danger_accept_invalid_hostnames(true)
         .tls_info(true)
         .redirect(reqwest::redirect::Policy::none())
-        .pool_idle_timeout(Duration::from_secs(30))
+        // at most one idle connection per camera, closed soon: old Foscam firmware serves very
+        // few connections at once, and an idle one held by a snapshot or a check would leave
+        // its 1 s poller waiting (Home Assistant's foscam library opens a connection per
+        // request and closes it); below lighttpd's 5 s keep-alive idle default, so a reused
+        // connection is not one the camera is closing
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(POOL_IDLE)
         .user_agent(concat!("rynas-surveillance/", env!("CARGO_PKG_VERSION")))
 }
 
@@ -1202,6 +1226,57 @@ s.serve_forever()
         cam.ctl("fault?mode=slow&delay=3").await;
         let e = http.send_with_timeout(&t, HttpRequest::get(url.clone(), AuthMode::Challenge), Duration::from_millis(500)).await.unwrap_err();
         assert_eq!(e, DriverError::Timeout);
+    }
+
+    /// The per-request client (the Foscam poller's) asks the camera to close after each answer
+    /// and opens a new connection for the next one, even when the camera would keep it alive;
+    /// the shared client reuses its one.
+    #[tokio::test]
+    async fn the_per_request_client_never_keeps_a_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (accepted, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (a, c) = (accepted.clone(), closes.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                a.fetch_add(1, SeqCst);
+                let c = c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut got = Vec::new();
+                    // answers every request of the connection, keep-alive
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                        while let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                            if head.contains("connection: close") {
+                                c.fetch_add(1, SeqCst);
+                            }
+                            got.drain(..end + 4);
+                            let body = "<CGI_Result><result>0</result></CGI_Result>";
+                            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        let t = CameraTarget { address: rynas_api_types::surveillance::CameraAddress { host: "127.0.0.1".into(), http_port: port, ..Default::default() }, ..Default::default() };
+        let url = format!("http://127.0.0.1:{port}/cgi-bin/CGIProxy.fcgi?cmd=getDevState");
+        let fresh = HttpClient::per_request().unwrap();
+        for _ in 0..3 {
+            assert_eq!(fresh.send(&t, HttpRequest::get(url.clone(), AuthMode::None)).await.unwrap().status, 200);
+        }
+        assert_eq!((accepted.load(SeqCst), closes.load(SeqCst)), (3, 3));
+        let shared = HttpClient::new().unwrap();
+        for _ in 0..3 {
+            assert_eq!(shared.send(&t, HttpRequest::get(url.clone(), AuthMode::None)).await.unwrap().status, 200);
+        }
+        assert_eq!((accepted.load(SeqCst), closes.load(SeqCst)), (4, 3), "the shared client keeps its connection");
     }
 }
 
