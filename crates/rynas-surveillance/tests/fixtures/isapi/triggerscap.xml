@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<EventTriggersCap version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+<NicbrokenTriggerCap>
+</NicbrokenTriggerCap>
+<MotionDetectionTriggerCap>
+<isSupportCenter>true</isSupportCenter>
+</MotionDetectionTriggerCap>
+<PIRAlarmTriggerCap>
+<isSupportCenter>true</isSupportCenter>
+</PIRAlarmTriggerCap>
+<LineDetectionTriggerCap>
+<isSupportCenter>true</isSupportCenter>
+</LineDetectionTriggerCap>
+</EventTriggersCap>

@@ -1,0 +1,17 @@
+<CGI_Result>
+    <result>0</result>
+    <IOAlarm>0</IOAlarm>
+    <motionDetectAlarm>1</motionDetectAlarm>
+    <soundAlarm>0</soundAlarm>
+    <record>0</record>
+    <sdState>0</sdState>
+    <sdFreeSpace>0k</sdFreeSpace>
+    <sdTotalSpace>0k</sdTotalSpace>
+    <ntpState>1</ntpState>
+    <ddnsState>0</ddnsState>
+    <url></url>
+    <upnpState>0</upnpState>
+    <isWifiConnected>1</isWifiConnected>
+    <wifiConnectedAP>bench-ap</wifiConnectedAP>
+    <infraLedState>0</infraLedState>
+</CGI_Result>

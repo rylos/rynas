@@ -18,6 +18,7 @@ serde_json.workspace = true
 leptos.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
 console_error_panic_hook.workspace = true
 
 [dependencies.web-sys]
@@ -25,4 +26,5 @@ workspace = true
 features = [
   "Window", "Document", "Element", "HtmlElement", "Location", "History",
   "Request", "RequestInit", "RequestCredentials", "Response", "Event", "EventTarget", "MouseEvent", "PopStateEvent",
+  "Headers", "HtmlDialogElement", "HtmlInputElement", "Storage", "VisibilityState",
 ]

@@ -6,7 +6,10 @@
 //! V0: the rail with its sections and the empty state; the sections fill from V1 on.
 
 pub mod api;
+pub mod camera_page;
+pub mod cameras;
 pub mod i18n;
+pub mod wizard;
 
 use leptos::prelude::*;
 use rynas_api_types::surveillance::SurveillanceStatus;
@@ -83,9 +86,36 @@ fn go(href: &str, section: RwSignal<Section>) {
     if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
         let _ = h.push_state_with_url(&JsValue::NULL, "", Some(href));
     }
+    page_path().set(href.to_string());
     let to = Section::of_path(href);
     if section.get_untracked() != to {
         section.set(to);
+    }
+}
+
+thread_local! {
+    // reference-counted, not owned by whichever view read it first (that owner goes away)
+    static PAGE_PATH: ArcRwSignal<String> = ArcRwSignal::new(pathname());
+}
+
+/// The page address inside Surveillance (`/surveillance/cameras/3`), following the rail, the
+/// sections' own links and the back and forward buttons.
+pub fn page_path() -> ArcRwSignal<String> {
+    PAGE_PATH.with(|p| p.clone())
+}
+
+/// Goes to `href` inside Surveillance from a section's own view (a camera, the add wizard):
+/// a history entry, then the same path as the back button.
+pub fn navigate(href: &str) {
+    let Some(w) = web_sys::window() else { return };
+    if let Ok(h) = w.history() {
+        let _ = h.push_state_with_url(&JsValue::NULL, "", Some(href));
+    }
+    if let Ok(e) = web_sys::PopStateEvent::new("popstate") {
+        let _ = w.dispatch_event(&e);
+    }
+    if let Some(m) = w.document().and_then(|d| d.query_selector(".sv-main").ok().flatten()) {
+        m.set_scroll_top(0);
     }
 }
 
@@ -102,6 +132,7 @@ fn Root() -> impl IntoView {
     let section = RwSignal::new(Section::of_path(&pathname()));
     // back and forward buttons
     let listener = window_event_listener(leptos::ev::popstate, move |_| {
+        page_path().set(pathname());
         let s = Section::of_path(&pathname());
         if section.get_untracked() != s {
             section.set(s);
@@ -149,7 +180,10 @@ fn Root() -> impl IntoView {
                     .collect_view()}
             </nav>
             <main class="sv-main">
-                <h1 class="sv-title">{move || t(section.get().key())}</h1>
+                // a camera's page and the add wizard carry their own title under the back link
+                <Show when=move || section.get() != Section::Cameras || cameras::Route::of_path(&page_path().get()) == cameras::Route::List>
+                    <h1 class="sv-title">{move || t(section.get().key())}</h1>
+                </Show>
                 {move || match status.get() {
                     Status::Loading => view! { <p class="sv-note sv-loading" role="status">{t("loading")}</p> }.into_any(),
                     Status::Failed(api::Fail::Missing) => view! { <p class="sv-note" role="alert">{t("missing")}</p> }.into_any(),
@@ -162,7 +196,9 @@ fn Root() -> impl IntoView {
                         </div>
                     }
                     .into_any(),
-                    // V0: no camera can be added yet, so every section is empty
+                    Status::Ready(_) if section.get() == Section::Cameras => view! { <cameras::CamerasSection/> }.into_any(),
+                    Status::Ready(_) if section.get() == Section::Settings => view! { <camera_page::SettingsSection/> }.into_any(),
+                    // live, timeline and events come with V2 and later
                     Status::Ready(_) => view! {
                         <div class="sv-empty">
                             <p class="sv-empty-title">{t("empty.title")}</p>

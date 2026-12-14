@@ -20,7 +20,13 @@ pub fn text(lang: &str, key: &str) -> &'static str {
         "zh" => zh(key),
         _ => None,
     };
-    found.or_else(|| en(key)).unwrap_or("")
+    let ix = match base {
+        "it" => 1,
+        "ru" => 2,
+        "zh" => 3,
+        _ => 0,
+    };
+    found.or_else(|| v1(ix, key)).or_else(|| en(key)).or_else(|| v1(0, key)).unwrap_or("")
 }
 
 /// The text of `key` in the page's language.
@@ -104,6 +110,418 @@ fn zh(key: &str) -> Option<&'static str> {
     })
 }
 
+// --- V1: texts with values, dates, numbers (work package G) ------------------------------------
+
+/// The text of `key` with its `{name}` placeholders filled.
+pub fn tf(key: &str, args: &[(&str, &str)]) -> String {
+    let mut s = t(key).to_string();
+    for (k, v) in args {
+        s = s.replace(&format!("{{{k}}}"), v);
+    }
+    s
+}
+
+fn locales() -> js_sys::Array {
+    js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(&lang()))
+}
+
+fn options(pairs: &[(&str, &str)]) -> js_sys::Object {
+    let o = js_sys::Object::new();
+    for (k, v) in pairs {
+        let _ = js_sys::Reflect::set(&o, &(*k).into(), &(*v).into());
+    }
+    o
+}
+
+/// The time format preference the shell published (`h23`, `h12`), `None`: the locale's.
+fn hour_cycle() -> Option<String> {
+    web_sys::window()?.document()?.document_element()?.get_attribute("data-hour-cycle").filter(|h| !h.is_empty())
+}
+
+fn date_of(ms: u64, pairs: &[(&str, &str)]) -> String {
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
+    let o = options(pairs);
+    if let Some(h) = hour_cycle() {
+        let _ = js_sys::Reflect::set(&o, &"hourCycle".into(), &h.into());
+    }
+    d.to_locale_string(&lang(), &o).as_string().unwrap_or_default()
+}
+
+/// Day and time (minutes) of a Unix time in milliseconds.
+pub fn when(ms: u64) -> String {
+    date_of(ms, &[("day", "numeric"), ("month", "short"), ("year", "numeric"), ("hour", "2-digit"), ("minute", "2-digit")])
+}
+
+/// Time of day with seconds (the walk test's events).
+pub fn clock(ms: u64) -> String {
+    date_of(ms, &[("hour", "2-digit"), ("minute", "2-digit"), ("second", "2-digit")])
+}
+
+fn now_ms() -> f64 {
+    js_sys::Date::now()
+}
+
+/// How long ago a Unix time in milliseconds was ("5 minutes ago", "now").
+pub fn ago(ms: u64) -> String {
+    let s = ((now_ms() - ms as f64) / 1000.0).max(0.0);
+    let (v, u) = if s < 45.0 {
+        (s.round(), "second")
+    } else if s < 2700.0 {
+        ((s / 60.0).round(), "minute")
+    } else if s < 79200.0 {
+        ((s / 3600.0).round(), "hour")
+    } else {
+        ((s / 86400.0).round(), "day")
+    };
+    let f = js_sys::Intl::RelativeTimeFormat::new(&locales(), &options(&[("numeric", "auto")]));
+    f.format(-v, u).as_string().unwrap_or_default()
+}
+
+/// Seconds left until a Unix time in milliseconds (0 when past).
+pub fn secs_until(ms: u64) -> u64 {
+    ((ms as f64 - now_ms()) / 1000.0).max(0.0).ceil() as u64
+}
+
+fn number_with(n: f64, pairs: &[(&str, &str)]) -> String {
+    let f = js_sys::Intl::NumberFormat::new(&locales(), &options(pairs));
+    f.format().call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from_f64(n)).ok().and_then(|v| v.as_string()).unwrap_or_else(|| n.to_string())
+}
+
+/// A number in the page's locale.
+pub fn num(n: f64) -> String {
+    number_with(n, &[("maximumFractionDigits", "1")])
+}
+
+/// A quantity with a unit word of `Intl` (`second`, `hour`, `day`, `gigabyte`, `millisecond`).
+pub fn unit(n: f64, unit: &str) -> String {
+    number_with(n, &[("style", "unit"), ("unit", unit), ("unitDisplay", "short"), ("maximumFractionDigits", "1")])
+}
+
+/// A span of time in the unit that reads best ("8 sec", "-1 hr", "10 hr", "3 days"), sign kept.
+pub fn dur(secs: f64) -> String {
+    let a = secs.abs();
+    if a < 90.0 {
+        unit(secs, "second")
+    } else if a < 5400.0 {
+        unit((secs / 60.0).round(), "minute")
+    } else if a < 129_600.0 {
+        unit((secs / 3600.0 * 10.0).round() / 10.0, "hour")
+    } else {
+        unit((secs / 86400.0 * 10.0).round() / 10.0, "day")
+    }
+}
+
+/// A bit rate ("4.1 Mb/s").
+pub fn bitrate(bps: u32) -> String {
+    if bps >= 1_000_000 {
+        unit(bps as f64 / 1e6, "megabit-per-second")
+    } else {
+        unit(bps as f64 / 1e3, "kilobit-per-second")
+    }
+}
+
+/// The text of a V1 key in language `ix` (0 en, 1 it, 2 ru, 3 zh-CN).
+fn v1(ix: usize, key: &str) -> Option<&'static str> {
+    V1.iter().find(|(k, _)| *k == key).map(|(_, l)| l[ix])
+}
+
+/// The texts of V1 (cameras, wizard, camera page, settings): key → [en, it, ru, zh-CN]. One row
+/// per key, so no language can miss one.
+pub const V1: &[(&str, [&str; 4])] = &[
+    ("yes", ["Yes", "Sì", "Да", "是"]),
+    ("no", ["No", "No", "Нет", "否"]),
+    ("on", ["On", "Attivo", "Вкл.", "开"]),
+    ("off", ["Off", "Disattivo", "Выкл.", "关"]),
+    ("cancel", ["Cancel", "Annulla", "Отмена", "取消"]),
+    ("save", ["Save", "Salva", "Сохранить", "保存"]),
+    ("saving", ["Saving…", "Salvataggio…", "Сохранение…", "正在保存…"]),
+    ("saved", ["Saved", "Salvato", "Сохранено", "已保存"]),
+    ("reset", ["Reset", "Reimposta", "Сбросить", "重置"]),
+    ("remove", ["Remove", "Rimuovi", "Убрать", "移除"]),
+    ("fps", ["{n} fps", "{n} fps", "{n} к/с", "{n} 帧/秒"]),
+    // health and states
+    ("health.off", ["Off", "Spenta", "Выключена", "已关闭"]),
+    ("health.ok", ["Healthy", "Regolare", "Исправна", "正常"]),
+    ("health.connecting", ["Connecting…", "Collegamento in corso…", "Подключение…", "正在连接…"]),
+    ("tech.details", ["Technical details", "Dettagli tecnici", "Технические подробности", "技术详情"]),
+    ("health.warning", ["Warning", "Avviso", "Предупреждение", "警告"]),
+    ("health.error", ["Error", "Errore", "Ошибка", "错误"]),
+    ("state.disabled", ["Disabled", "Disattivata", "Отключена", "已停用"]),
+    ("state.connecting", ["Connecting", "Connessione in corso", "Подключение", "正在连接"]),
+    ("state.online", ["Online", "In linea", "В сети", "在线"]),
+    ("state.offline", ["Offline", "Non raggiungibile", "Не в сети", "离线"]),
+    // request errors
+    ("err.network", ["No answer from the NAS. Check the connection and try again.", "Nessuna risposta dal NAS. Controlla la connessione e riprova.", "Нет ответа от NAS. Проверьте подключение и повторите попытку.", "NAS 没有响应。请检查连接后重试。"]),
+    ("err.not_yet", ["This part of Surveillance is not available yet in the installed version of the plugin.", "Questa parte di Videosorveglianza non è ancora disponibile nella versione installata del plugin.", "Эта часть «Видеонаблюдения» пока недоступна в установленной версии плагина.", "已安装的插件版本尚未提供视频监控的这一部分。"]),
+    ("err.forbidden", ["You do not have the permission for this.", "Non hai il permesso per farlo.", "У вас нет прав на это действие.", "您没有执行此操作的权限。"]),
+    ("err.not_found", ["This camera does not exist or you have no permission on it.", "Questa telecamera non esiste o non hai permessi su di essa.", "Эта камера не существует, или у вас нет прав на неё.", "此摄像头不存在，或您没有它的权限。"]),
+    ("err.bad_request", ["The NAS refused these values.", "Il NAS ha rifiutato questi valori.", "NAS отклонил эти значения.", "NAS 拒绝了这些值。"]),
+    ("err.conflict", ["Something changed meanwhile. Reload and try again.", "Nel frattempo qualcosa è cambiato. Ricarica e riprova.", "Тем временем что-то изменилось. Обновите страницу и повторите попытку.", "期间有内容发生了变化。请重新加载后重试。"]),
+    ("err.backend", ["The NAS service behind Surveillance is not answering.", "Il servizio del NAS su cui si basa Videosorveglianza non risponde.", "Служба NAS, на которой работает «Видеонаблюдение», не отвечает.", "视频监控所依赖的 NAS 服务没有响应。"]),
+    ("err.unauth", ["Your session is over. Sign in again.", "La sessione è scaduta. Accedi di nuovo.", "Сеанс завершён. Войдите снова.", "会话已结束。请重新登录。"]),
+    ("err.other", ["Something went wrong.", "Qualcosa è andato storto.", "Что-то пошло не так.", "出现了问题。"]),
+    // camera errors
+    ("camerr.unreachable", ["The camera does not answer at this address and port.", "La telecamera non risponde a questo indirizzo e porta.", "Камера не отвечает по этому адресу и порту.", "摄像头在此地址和端口上没有响应。"]),
+    ("camerr.timeout", ["The camera answered, then stopped responding.", "La telecamera ha risposto, poi ha smesso di rispondere.", "Камера ответила, а затем перестала отвечать.", "摄像头有响应，随后停止了响应。"]),
+    // the clock hint: Home Assistant's onvif strings.json (reauth_confirm) — some cameras refuse
+    // WS-UsernameToken sign-ins when their clock is off by more than about 5 s
+    ("camerr.bad_credentials", ["The camera refused the user name or password. If they are right, check the camera's clock: some cameras refuse sign-ins when it is off by more than a few seconds.", "La telecamera ha rifiutato il nome utente o la password. Se sono giusti, controlla l'orologio della telecamera: alcune rifiutano l'accesso se è sfasato di più di qualche secondo.", "Камера отклонила имя пользователя или пароль. Если они верны, проверьте часы камеры: некоторые камеры отклоняют вход, если часы расходятся больше чем на несколько секунд.", "摄像头拒绝了用户名或密码。如果它们正确，请检查摄像头的时钟：部分摄像头在时钟偏差超过几秒时会拒绝登录。"]),
+    ("camerr.locked_out", ["Sign-in attempts are paused after repeated refusals, or the camera locked the account.", "I tentativi di accesso sono sospesi dopo ripetuti rifiuti, oppure la telecamera ha bloccato l'account.", "Попытки входа приостановлены после повторных отказов, или камера заблокировала учётную запись.", "多次被拒后已暂停登录尝试，或摄像头锁定了该帐户。"]),
+    ("camerr.certificate_changed", ["The camera's HTTPS certificate is not the one seen before.", "Il certificato HTTPS della telecamera non è quello visto in precedenza.", "HTTPS-сертификат камеры отличается от полученного ранее.", "摄像头的 HTTPS 证书与之前的不同。"]),
+    ("camerr.no_credentials", ["No user name and password are stored for this camera.", "Per questa telecamera non sono memorizzati nome utente e password.", "Для этой камеры не сохранены имя пользователя и пароль.", "此摄像头没有保存用户名和密码。"]),
+    ("camerr.unsupported", ["The camera does not offer what was asked. If it should, check the ports (ONVIF often answers on its own port).", "La telecamera non offre ciò che è stato chiesto. Se dovrebbe, controlla le porte (ONVIF risponde spesso su una porta sua).", "Камера не поддерживает запрошенное. Если должна, проверьте порты (ONVIF часто отвечает на отдельном порту).", "摄像头不提供所请求的功能。如果应当支持，请检查端口（ONVIF 常使用单独的端口）。"]),
+    ("camerr.protocol", ["The camera sent an answer that could not be read.", "La telecamera ha inviato una risposta illeggibile.", "Камера прислала ответ, который не удалось прочитать.", "摄像头发送了无法读取的响应。"]),
+    // event drivers, sources, kinds, protocols, streams
+    ("drv.auto", ["Not chosen yet", "Non ancora scelta", "Ещё не выбран", "尚未选择"]),
+    ("drv.isapi", ["Camera event stream", "Flusso eventi della telecamera", "Поток событий камеры", "摄像头事件流"]),
+    ("drv.onvif_pull", ["ONVIF subscription", "Sottoscrizione ONVIF", "Подписка ONVIF", "ONVIF 订阅"]),
+    ("drv.onvif_push", ["ONVIF notifications to the NAS", "Notifiche ONVIF al NAS", "Уведомления ONVIF на NAS", "发送到 NAS 的 ONVIF 通知"]),
+    ("drv.http_push", ["HTTP notifications to the NAS", "Notifiche HTTP al NAS", "HTTP-уведомления на NAS", "发送到 NAS 的 HTTP 通知"]),
+    ("drv.foscam_poll", ["State read every second", "Stato letto ogni secondo", "Опрос состояния каждую секунду", "每秒读取状态"]),
+    ("drv.nas_motion", ["Motion found by the NAS", "Movimento rilevato dal NAS", "Движение, обнаруженное NAS", "由 NAS 检测运动"]),
+    ("drv.none", ["No events", "Nessun evento", "Без событий", "无事件"]),
+    ("src.auto", ["Automatic", "Automatica", "Автоматически", "自动"]),
+    ("src.vendor_stream", ["Camera event stream", "Flusso eventi della telecamera", "Поток событий камеры", "摄像头事件流"]),
+    ("src.onvif_pullpoint", ["ONVIF subscription", "Sottoscrizione ONVIF", "Подписка ONVIF", "ONVIF 订阅"]),
+    ("src.push", ["The camera pushes to the NAS", "La telecamera invia al NAS", "Камера отправляет на NAS", "摄像头推送到 NAS"]),
+    ("src.polling", ["Polling every second", "Interrogazione ogni secondo", "Опрос каждую секунду", "每秒轮询"]),
+    ("src.nas_motion", ["Motion found by the NAS", "Movimento rilevato dal NAS", "Движение, обнаруженное NAS", "由 NAS 检测运动"]),
+    ("src.none", ["None (continuous or manual recording only)", "Nessuna (solo registrazione continua o manuale)", "Нет (только непрерывная или ручная запись)", "无（仅连续或手动录像）"]),
+    ("kind.motion", ["Motion", "Movimento", "Движение", "移动侦测"]),
+    ("kind.pir", ["PIR sensor", "Sensore PIR", "ИК-датчик (PIR)", "PIR 传感器"]),
+    ("kind.line", ["Line crossing", "Attraversamento linea", "Пересечение линии", "越线"]),
+    ("kind.field", ["Intrusion", "Intrusione", "Вторжение", "区域入侵"]),
+    ("kind.tamper", ["Tampering", "Manomissione", "Саботаж", "遮挡破坏"]),
+    ("kind.io", ["Digital input", "Ingresso digitale", "Цифровой вход", "数字输入"]),
+    ("kind.video_loss", ["Video loss", "Perdita video", "Потеря видео", "视频丢失"]),
+    ("kind.other", ["Other", "Altro", "Другое", "其他"]),
+    ("ctl.onvif", ["ONVIF", "ONVIF", "ONVIF", "ONVIF"]),
+    ("ctl.isapi", ["Camera HTTP API (ISAPI)", "API HTTP della telecamera (ISAPI)", "HTTP API камеры (ISAPI)", "摄像头 HTTP API（ISAPI）"]),
+    ("ctl.foscam", ["Camera CGI", "CGI della telecamera", "CGI камеры", "摄像头 CGI"]),
+    ("ctl.none", ["Streams typed by hand", "Flussi inseriti a mano", "Потоки, заданные вручную", "手动输入的视频流"]),
+    ("role.main", ["Main stream", "Flusso principale", "Основной поток", "主码流"]),
+    ("role.sub", ["Sub stream", "Flusso secondario", "Дополнительный поток", "子码流"]),
+    // the list
+    ("cams.lead", ["Each camera with its health: whether it is connected and its events arrive.", "Ogni telecamera con il suo stato: se è collegata e se i suoi eventi arrivano.", "Каждая камера и её состояние: подключена ли она и приходят ли события.", "每个摄像头及其健康状态：是否已连接、事件是否到达。"]),
+    ("cams.add", ["Add camera", "Aggiungi telecamera", "Добавить камеру", "添加摄像头"]),
+    ("cams.empty.admin", ["Add the first one with “Add camera”: the NAS can search the network for it.", "Aggiungi la prima con «Aggiungi telecamera»: il NAS può cercarla in rete.", "Добавьте первую кнопкой «Добавить камеру»: NAS может найти её в сети.", "使用“添加摄像头”添加第一个：NAS 可以在网络中搜索它。"]),
+    ("cams.empty.user", ["An administrator adds cameras and gives you permissions on them.", "Un amministratore aggiunge le telecamere e ti assegna i permessi.", "Камеры добавляет администратор и выдаёт вам права на них.", "管理员添加摄像头并为您分配权限。"]),
+    ("cams.events.disabled", ["Disabled: the NAS does not contact it", "Disattivata: il NAS non la contatta", "Отключена: NAS к ней не обращается", "已停用：NAS 不与其通信"]),
+    ("cams.events.arriving", ["Events arriving", "Eventi in arrivo", "События приходят", "事件正常到达"]),
+    ("cams.events.not_arriving", ["Events not arriving", "Eventi non in arrivo", "События не приходят", "事件未到达"]),
+    ("cams.events.listening", ["Listening", "In ascolto", "Ожидание событий", "正在监听"]),
+    ("cams.events.connecting", ["Connecting…", "Collegamento in corso…", "Подключение…", "正在连接…"]),
+    ("cams.events.last", ["last event {time}", "ultimo evento {time}", "последнее событие {time}", "最近事件 {time}"]),
+    ("cams.events.none_yet", ["no event yet", "ancora nessun evento", "событий пока нет", "尚无事件"]),
+    ("cams.events.join", ["{a} · {b}", "{a} · {b}", "{a} · {b}", "{a} · {b}"]),
+    // the add wizard
+    ("wiz.title", ["Add a camera", "Aggiungi una telecamera", "Добавление камеры", "添加新摄像头"]),
+    ("wiz.find", ["Find the camera", "Trova la telecamera", "Найдите камеру", "查找摄像头"]),
+    ("wiz.find.text", ["Search the local network, or type the camera's address.", "Cerca nella rete locale oppure scrivi l'indirizzo della telecamera.", "Выполните поиск в локальной сети или введите адрес камеры.", "搜索本地网络，或输入摄像头的地址。"]),
+    ("wiz.scan", ["Search the network", "Cerca in rete", "Искать в сети", "搜索网络"]),
+    ("wiz.scanning", ["Searching…", "Ricerca…", "Поиск…", "正在搜索…"]),
+    ("wiz.found", ["Cameras found", "Telecamere trovate", "Найденные камеры", "找到的摄像头"]),
+    ("wiz.found.none", ["No camera answered. Cameras with ONVIF turned off do not answer: type the address below.", "Nessuna telecamera ha risposto. Quelle con ONVIF disattivato non rispondono: scrivi l'indirizzo qui sotto.", "Ни одна камера не ответила. Камеры с выключенным ONVIF не отвечают: введите адрес ниже.", "没有摄像头响应。关闭了 ONVIF 的摄像头不会响应：请在下方输入地址。"]),
+    ("wiz.found.added", ["Already added", "Già aggiunta", "Уже добавлена", "已添加"]),
+    ("wiz.found.use", ["Use {name}", "Usa {name}", "Использовать {name}", "使用 {name}"]),
+    ("wiz.via.unicast", ["direct answer", "risposta diretta", "прямой ответ", "直接响应"]),
+    ("wiz.host", ["Address", "Indirizzo", "Адрес", "地址"]),
+    ("wiz.host.help", ["IP address or host name, as the NAS reaches it.", "Indirizzo IP o nome host, come lo raggiunge il NAS.", "IP-адрес или имя хоста, по которому NAS обращается к камере.", "NAS 访问摄像头所用的 IP 地址或主机名。"]),
+    ("wiz.http_port", ["HTTP port", "Porta HTTP", "HTTP-порт", "HTTP 端口"]),
+    ("wiz.more_ports", ["Other ports", "Altre porte", "Другие порты", "其他端口"]),
+    ("wiz.onvif_port", ["ONVIF port", "Porta ONVIF", "Порт ONVIF", "ONVIF 端口"]),
+    ("wiz.onvif_port.help", ["Only when it is not the HTTP port; often 80, 888, 2020 or 8080.", "Solo se diversa dalla porta HTTP; spesso 80, 888, 2020 o 8080.", "Только если он отличается от HTTP-порта; часто 80, 888, 2020 или 8080.", "仅当与 HTTP 端口不同时填写；常见为 80、888、2020 或 8080。"]),
+    ("wiz.onvif_path", ["ONVIF service path", "Percorso del servizio ONVIF", "Путь службы ONVIF", "ONVIF 服务路径"]),
+    ("wiz.onvif_path.help", ["Empty: /onvif/device_service.", "Vuoto: /onvif/device_service.", "Пусто: /onvif/device_service.", "留空：/onvif/device_service。"]),
+    ("wiz.rtsp_port", ["RTSP port", "Porta RTSP", "RTSP-порт", "RTSP 端口"]),
+    ("wiz.rtsp_port.help", ["Empty: 554.", "Vuoto: 554.", "Пусто: 554.", "留空：554。"]),
+    ("wiz.https_port", ["HTTPS port", "Porta HTTPS", "HTTPS-порт", "HTTPS 端口"]),
+    ("wiz.https_port.help", ["When set, used instead of HTTP; the certificate is remembered at the first connection.", "Se indicata, si usa al posto di HTTP; il certificato viene memorizzato alla prima connessione.", "Если указан, используется вместо HTTP; сертификат запоминается при первом подключении.", "填写后将代替 HTTP 使用；首次连接时记住证书。"]),
+    ("wiz.signin", ["Sign in to the camera", "Accedi alla telecamera", "Вход в камеру", "登录摄像头"]),
+    ("wiz.signin.text", ["The camera's own user name and password. The password is kept encrypted by the NAS and never shown again.", "Nome utente e password della telecamera. La password viene custodita cifrata dal NAS e non viene più mostrata.", "Имя пользователя и пароль самой камеры. Пароль хранится на NAS в зашифрованном виде и больше не показывается.", "摄像头自身的用户名和密码。密码由 NAS 加密保存，之后不再显示。"]),
+    ("wiz.user", ["User name", "Nome utente", "Имя пользователя", "用户名"]),
+    ("wiz.pass", ["Password", "Password", "Пароль", "密码"]),
+    ("wiz.test", ["Test connection", "Prova la connessione", "Проверить подключение", "测试连接"]),
+    ("wiz.testing", ["Testing…", "Prova in corso…", "Проверка…", "正在测试…"]),
+    ("wiz.test_ok", ["The camera answered and accepted the sign-in.", "La telecamera ha risposto e ha accettato l'accesso.", "Камера ответила и приняла вход.", "摄像头已响应并接受登录。"]),
+    ("wiz.firmware", ["(firmware {v})", "(firmware {v})", "(прошивка {v})", "（固件 {v}）"]),
+    ("wiz.protocols", ["Protocols", "Protocolli", "Протоколы", "协议"]),
+    ("wiz.streams_found", ["Streams found", "Flussi trovati", "Найдено потоков", "找到的视频流"]),
+    ("wiz.snapshot", ["Still image", "Fermo immagine", "Снимок", "抓图"]),
+    ("wiz.clock", ["{v} from the NAS clock", "{v} rispetto all'orologio del NAS", "{v} относительно часов NAS", "与 NAS 时钟相差 {v}"]),
+    ("wiz.choose", ["Choose streams and events", "Scegli flussi ed eventi", "Выберите потоки и события", "选择视频流和事件"]),
+    ("wiz.name", ["Name", "Nome", "Название", "名称"]),
+    ("wiz.no_streams", ["The camera reported no video streams.", "La telecamera non ha indicato flussi video.", "Камера не сообщила о видеопотоках.", "摄像头未报告任何视频流。"]),
+    ("wiz.main", ["Recorded stream", "Flusso registrato", "Записываемый поток", "录制的视频流"]),
+    ("wiz.main.help", ["The full-quality stream, recorded on events.", "Il flusso a piena qualità, registrato sugli eventi.", "Поток в полном качестве, записывается по событиям.", "全画质视频流，在事件发生时录制。"]),
+    ("wiz.sub", ["Light stream", "Flusso leggero", "Облегчённый поток", "轻量视频流"]),
+    ("wiz.sub.help", ["Used for the live grid and phones.", "Usato per la griglia dal vivo e per i telefoni.", "Используется для сетки онлайн-просмотра и телефонов.", "用于实时画面网格和手机。"]),
+    ("wiz.sub.none", ["None", "Nessuno", "Нет", "无"]),
+    ("wiz.events", ["Event source", "Origine degli eventi", "Источник событий", "事件来源"]),
+    ("wiz.src.auto", ["Automatic (recommended: {src})", "Automatica (consigliata: {src})", "Автоматически (рекомендуется: {src})", "自动（推荐：{src}）"]),
+    ("wiz.src.kinds", ["{src}: {kinds}", "{src}: {kinds}", "{src}: {kinds}", "{src}：{kinds}"]),
+    ("wiz.no_events", ["The camera offers no event source: recording on events will not work, only continuous recording.", "La telecamera non offre un'origine degli eventi: la registrazione sugli eventi non funzionerà, solo quella continua.", "Камера не предоставляет источник событий: запись по событиям работать не будет, только непрерывная.", "摄像头不提供事件来源：事件录像无法工作，只能连续录像。"]),
+    ("wiz.enable", ["Use the camera now", "Usa subito la telecamera", "Сразу начать использовать камеру", "立即使用此摄像头"]),
+    ("wiz.after", ["After saving, the camera's page opens: run the walk test there to see its events arrive.", "Dopo il salvataggio si apre la pagina della telecamera: lì avvia la prova di passaggio per vedere arrivare gli eventi.", "После сохранения откроется страница камеры: запустите там тест прохода, чтобы увидеть поступающие события.", "保存后将打开摄像头页面：在那里运行走动测试，查看事件到达。"]),
+    ("wiz.save", ["Save camera", "Salva la telecamera", "Сохранить камеру", "保存摄像头"]),
+    ("wiz.half_saved", ["The camera was saved, but its user name and password were not stored.", "La telecamera è stata salvata, ma nome utente e password non sono stati memorizzati.", "Камера сохранена, но имя пользователя и пароль не сохранены.", "摄像头已保存，但用户名和密码未能保存。"]),
+    ("wiz.open_camera", ["Open the camera's page", "Apri la pagina della telecamera", "Открыть страницу камеры", "打开摄像头页面"]),
+    ("wiz.err.host", ["Type the camera's address.", "Scrivi l'indirizzo della telecamera.", "Введите адрес камеры.", "请输入摄像头地址。"]),
+    ("wiz.err.port", ["A port is a number from 1 to 65535.", "Una porta è un numero da 1 a 65535.", "Порт — это число от 1 до 65535.", "端口是 1 到 65535 之间的数字。"]),
+    ("wiz.err.name", ["Give the camera a name.", "Dai un nome alla telecamera.", "Задайте название камеры.", "请为摄像头命名。"]),
+    ("wiz.err.name_long", ["A name has at most 64 characters.", "Un nome ha al massimo 64 caratteri.", "Название — не более 64 символов.", "名称最多 64 个字符。"]),
+    ("wiz.err.name_taken", ["Another camera already has this name.", "Un'altra telecamera ha già questo nome.", "Другая камера уже носит это название.", "已有其他摄像头使用此名称。"]),
+    // Frigate's wizard: "Some cameras may require a dedicated ONVIF username/password instead of
+    // the standard admin user" (views/settings.json, cameraWizard.step1.useDigestAuthDescription)
+    ("wiz.user.help", ["Some cameras need a separate ONVIF user, created in their web page.", "Alcune telecamere richiedono un utente ONVIF separato, da creare nella loro pagina web.", "Некоторым камерам нужен отдельный пользователь ONVIF, созданный на их веб-странице.", "部分摄像头需要在其网页中单独创建 ONVIF 用户。"]),
+    // D-SV-H265 (Home Assistant's onvif aborts with `no_h264`; rynas records H.265 as is)
+    ("wiz.h265", ["This stream is H.265: it is recorded as it is; browsers that cannot play it show the light stream.", "Questo flusso è H.265: viene registrato così com'è; i browser che non lo riproducono mostrano il flusso leggero.", "Этот поток в формате H.265: он записывается как есть; браузеры, которые не могут его воспроизвести, показывают облегчённый поток.", "此视频流为 H.265：按原样录制；无法播放它的浏览器将显示轻量视频流。"]),
+    ("wiz.tip", ["Tip: cameras usually need ONVIF turned on (with its own user) in their web page before the NAS can find and read them.", "Suggerimento: di solito nella pagina web della telecamera va attivato ONVIF (con un utente apposito) perché il NAS possa trovarla e leggerla.", "Совет: обычно на веб-странице камеры нужно включить ONVIF (с отдельным пользователем), чтобы NAS мог найти и прочитать её.", "提示：通常需要先在摄像头网页中启用 ONVIF（并设置其用户），NAS 才能找到并读取它。"]),
+    // the camera's page
+    ("cam.added", ["Camera added. Run the walk test below to check that its events arrive.", "Telecamera aggiunta. Avvia la prova di passaggio qui sotto per controllare che gli eventi arrivino.", "Камера добавлена. Запустите тест прохода ниже, чтобы проверить поступление событий.", "摄像头已添加。运行下方的走动测试，检查事件是否到达。"]),
+    ("cam.health", ["Health", "Funzionamento", "Работа", "健康状态"]),
+    ("cam.state", ["State", "Stato", "Состояние", "状态"]),
+    ("cam.connection", ["Connection", "Connessione", "Соединение", "连接"]),
+    ("cam.connected", ["Connected", "Collegata", "Подключена", "已连接"]),
+    ("cam.not_connected", ["Not connected", "Non collegata", "Не подключена", "未连接"]),
+    ("cam.event_source", ["Event source in use", "Origine eventi in uso", "Используемый источник событий", "当前事件来源"]),
+    ("cam.last_event", ["Last event", "Ultimo evento", "Последнее событие", "最近事件"]),
+    ("cam.none_yet", ["None yet", "Ancora nessuno", "Пока нет", "暂无"]),
+    ("cam.last_recording", ["Last recording", "Ultima registrazione", "Последняя запись", "最近录像"]),
+    ("cam.clock", ["Camera clock", "Orologio della telecamera", "Часы камеры", "摄像头时钟"]),
+    ("cam.quiet", ["No events for longer than usual: check the camera's motion detection.", "Nessun evento da più tempo del solito: controlla il rilevamento del movimento della telecamera.", "Событий нет дольше обычного: проверьте детектор движения камеры.", "无事件的时间比平常更长：请检查摄像头的移动侦测。"]),
+    ("cam.quiet.usual", ["No events for longer than usual (usually at most {gap}): check the camera's motion detection.", "Nessun evento da più tempo del solito (di solito al massimo {gap}): controlla il rilevamento del movimento della telecamera.", "Событий нет дольше обычного (обычно не более {gap}): проверьте детектор движения камеры.", "无事件的时间比平常更长（通常最多 {gap}）：请检查摄像头的移动侦测。"]),
+    ("cam.lost", ["Events may have been lost since {time}: the event source was down.", "Possibili eventi persi da {time}: l'origine degli eventi non era attiva.", "С {time} события могли быть потеряны: источник событий не работал.", "自 {time} 起可能丢失了事件：事件来源中断。"]),
+    ("cam.gop", ["key frame every {v}", "fotogramma chiave ogni {v}", "ключевой кадр каждые {v}", "关键帧间隔 {v}"]),
+    ("cam.findings", ["Camera setup", "Configurazione della telecamera", "Настройка камеры", "摄像头设置检查"]),
+    ("cam.findings.text", ["What the NAS read from the camera's own settings. Nothing is changed on the camera.", "Ciò che il NAS ha letto dalle impostazioni della telecamera. Sulla telecamera non viene cambiato nulla.", "Что NAS прочитал в настройках самой камеры. На камере ничего не меняется.", "NAS 从摄像头自身设置中读取的内容。不会修改摄像头上的任何设置。"]),
+    ("cam.connecting.text", ["The NAS is reaching the camera for the first time; this takes a few seconds.", "Il NAS sta contattando la telecamera per la prima volta; ci vuole qualche secondo.", "NAS впервые связывается с камерой; это займёт несколько секунд.", "NAS 正在首次连接摄像头，需要几秒钟。"]),
+    ("cam.findings.unread", ["Not read yet: the camera is not connected.", "Impostazioni non ancora lette: la telecamera non è collegata.", "Ещё не прочитано: камера не подключена.", "尚未读取：摄像头未连接。"]),
+    ("cam.check", ["Check again", "Verifica di nuovo", "Проверить снова", "重新检查"]),
+    ("cam.checking", ["Checking…", "Verifica…", "Проверка…", "正在检查…"]),
+    ("cam.checked", ["Checked {time}", "Verificata il {time}", "Проверено {time}", "检查于 {time}"]),
+    ("cam.settings", ["Settings of this camera", "Impostazioni di questa telecamera", "Настройки этой камеры", "此摄像头的设置"]),
+    ("cam.settings.text", ["Each value follows the global settings until you set one here.", "Ogni valore segue le impostazioni generali finché non ne imposti uno qui.", "Каждое значение берётся из общих настроек, пока вы не зададите его здесь.", "每个值都沿用全局设置，除非您在此处设置。"]),
+    ("cam.globals_failed", ["The global settings could not be read: the defaults shown are the built-in ones.", "Impossibile leggere le impostazioni generali: i valori predefiniti mostrati sono quelli di fabbrica.", "Не удалось прочитать общие настройки: показаны встроенные значения по умолчанию.", "无法读取全局设置：显示的是内置默认值。"]),
+    ("cam.src.now", ["In use now: {src}", "In uso ora: {src}", "Сейчас используется: {src}", "当前使用：{src}"]),
+    ("cam.enabled", ["Camera enabled", "Telecamera attiva", "Камера включена", "摄像头已启用"]),
+    ("cam.details", ["Details", "Dettagli", "Сведения", "详细信息"]),
+    ("cam.model", ["Model", "Modello", "Модель", "型号"]),
+    ("cam.firmware", ["Firmware", "Firmware", "Прошивка", "固件"]),
+    ("cam.address", ["Address", "Indirizzo", "Адрес", "地址"]),
+    ("cam.control", ["Read through", "Letta tramite", "Чтение через", "读取方式"]),
+    ("cam.events_chosen", ["Event source chosen", "Origine eventi scelta", "Выбранный источник событий", "所选事件来源"]),
+    ("cam.credentials", ["Credentials stored", "Credenziali memorizzate", "Учётные данные сохранены", "已保存凭据"]),
+    ("cam.tls_pin", ["Certificate fingerprint", "Impronta del certificato", "Отпечаток сертификата", "证书指纹"]),
+    ("cam.remove", ["Remove camera", "Rimuovi la telecamera", "Убрать камеру", "移除摄像头"]),
+    ("cam.where", ["Address and streams", "Indirizzo e flussi", "Адрес и потоки", "地址和视频流"]),
+    ("cam.where.text", ["Change them here when the camera moves or its streams change; no need to add it again.", "Cambiali qui quando la telecamera cambia indirizzo o flussi; non serve aggiungerla di nuovo.", "Меняйте их здесь, если у камеры сменился адрес или потоки; добавлять её заново не нужно.", "当摄像头地址或视频流变化时在此修改，无需重新添加。"]),
+    ("cam.where.repass", ["A new address needs the password again: the NAS forgets the credentials of the old one.", "Con un nuovo indirizzo serve di nuovo la password: il NAS dimentica le credenziali di quello vecchio.", "Для нового адреса нужно снова ввести пароль: NAS забывает учётные данные старого.", "新地址需要重新输入密码：NAS 会忘记旧地址的凭据。"]),
+    ("cam.where.need_pass", ["Enter the camera's user name and password to save the new address.", "Inserisci nome utente e password della telecamera per salvare il nuovo indirizzo.", "Введите имя пользователя и пароль камеры, чтобы сохранить новый адрес.", "请输入摄像头的用户名和密码以保存新地址。"]),
+    ("cam.where.pass_failed", ["The address is saved, but the password was not: save again.", "L'indirizzo è salvato, la password no: salva di nuovo.", "Адрес сохранён, а пароль нет: сохраните ещё раз.", "地址已保存，但密码未保存：请再次保存。"]),
+    ("cam.reprobe", ["Read the camera again", "Rileggi la telecamera", "Прочитать камеру заново", "重新读取摄像头"]),
+    ("cam.snapshot", ["Still image from {name}", "Fermo immagine di {name}", "Снимок с камеры {name}", "{name} 的抓图"]),
+    ("cam.remove.title", ["Remove camera {name}?", "Rimuovere la telecamera {name}?", "Убрать камеру {name}?", "移除摄像头 {name}？"]),
+    ("cam.remove.text", ["Its settings, events and stored credentials go; recordings stay until retention removes them.", "Spariscono impostazioni, eventi e credenziali memorizzate; le registrazioni restano finché la conservazione non le elimina.", "Её настройки, события и сохранённые учётные данные удаляются; записи остаются, пока их не удалит политика хранения.", "其设置、事件和保存的凭据将被删除；录像会保留，直到按保留策略删除。"]),
+    ("cam.remove.do", ["Remove", "Rimuovi", "Убрать", "移除"]),
+    // walk test
+    ("walk.title", ["Walk test", "Prova di passaggio", "Тест прохода", "走动测试"]),
+    ("walk.text", ["Start the test, then walk in front of the camera: each event appears here as it arrives, with what the camera sent.", "Avvia la prova, poi passa davanti alla telecamera: ogni evento compare qui appena arriva, con ciò che la telecamera ha inviato.", "Запустите тест и пройдите перед камерой: каждое событие появится здесь сразу, вместе с тем, что прислала камера.", "开始测试，然后在摄像头前走动：每个事件到达时都会显示在这里，并附上摄像头发送的内容。"]),
+    ("walk.start", ["Start walk test", "Avvia la prova", "Начать тест", "开始测试"]),
+    ("walk.stop", ["Stop", "Ferma", "Остановить", "停止"]),
+    ("walk.listening", ["Listening: {time} left", "In ascolto: mancano {time}", "Ожидание событий: осталось {time}", "正在监听：剩余 {time}"]),
+    ("walk.ended", ["Test of {time}", "Prova del {time}", "Тест от {time}", "{time} 的测试"]),
+    ("walk.seen", ["Seen:", "Visti:", "Получено:", "已收到："]),
+    ("walk.waiting", ["No event yet: move in front of the camera.", "Ancora nessun evento: muoviti davanti alla telecamera.", "Событий пока нет: подвигайтесь перед камерой.", "尚无事件：请在摄像头前移动。"]),
+    ("walk.none", ["No event arrived during the test.", "Durante la prova non è arrivato nessun evento.", "Во время теста событий не было.", "测试期间没有事件到达。"]),
+    ("walk.events", ["Events received", "Eventi ricevuti", "Полученные события", "收到的事件"]),
+    ("walk.ev.start", ["{kind} started", "{kind}: inizio", "{kind}: начало", "{kind} 开始"]),
+    ("walk.ev.end", ["{kind} ended", "{kind}: fine", "{kind}: конец", "{kind} 结束"]),
+    ("walk.raw", ["What the camera sent", "Ciò che ha inviato la telecamera", "Что прислала камера", "摄像头发送的内容"]),
+    // setup findings
+    ("find.none", ["No problems found.", "Nessun problema trovato.", "Проблем не найдено.", "未发现问题。"]),
+    ("find.level.info", ["Notice", "Informazione", "Информация", "信息"]),
+    ("find.level.warning", ["Warning", "Avviso", "Предупреждение", "警告"]),
+    ("find.level.error", ["Error", "Errore", "Ошибка", "错误"]),
+    ("find.motion_off", ["Motion detection is off on the camera", "Il rilevamento del movimento è disattivato sulla telecamera", "На камере выключен детектор движения", "摄像头上的移动侦测已关闭"]),
+    ("find.motion_off.text", ["The camera sends no motion events, so nothing is recorded on events. Turn motion detection on in the camera's web page.", "La telecamera non invia eventi di movimento, quindi non si registra nulla sugli eventi. Attiva il rilevamento del movimento nella pagina web della telecamera.", "Камера не отправляет события движения, поэтому запись по событиям не ведётся. Включите детектор движения на веб-странице камеры.", "摄像头不会发送移动事件，因此不会进行事件录像。请在摄像头网页中开启移动侦测。"]),
+    ("find.empty_schedule", ["The detection schedule is empty", "La pianificazione del rilevamento è vuota", "Расписание детекции пустое", "侦测计划为空"]),
+    ("find.empty_schedule.text", ["Motion detection is on but armed at no time. Set its schedule (arming time) in the camera's web page.", "Il rilevamento è attivo ma non è armato in nessun orario. Imposta la pianificazione (orari di attivazione) nella pagina web della telecamera.", "Детектор включён, но не активен ни в какое время. Задайте расписание (время охраны) на веб-странице камеры.", "移动侦测已开启但没有布防时间。请在摄像头网页中设置布防时间。"]),
+    ("find.notify_center_off", ["“Notify surveillance center” is not ticked", "«Notifica al centro di sorveglianza» non è selezionato", "Не отмечено «Уведомлять центр наблюдения»", "未勾选“通知监控中心”"]),
+    ("find.notify_center_off.text", ["The camera detects motion but keeps its event stream silent. Tick it in the linkage actions of motion detection.", "La telecamera rileva il movimento ma non lo invia nel suo flusso di eventi. Selezionalo nelle azioni collegate del rilevamento del movimento.", "Камера обнаруживает движение, но не передаёт его в поток событий. Отметьте этот пункт в действиях детектора движения.", "摄像头检测到移动，但事件流中不会发送。请在移动侦测的联动方式中勾选该项。"]),
+    ("find.long_gop", ["Key frames are too far apart", "I fotogrammi chiave sono troppo distanti", "Ключевые кадры слишком редки", "关键帧间隔过长"]),
+    ("find.long_gop.text", ["{stream}: a key frame arrives every {value}, longer than the pre-roll of {limit}, so recordings may start late. Set an I-frame interval of 1–2 seconds on the camera.", "{stream}: un fotogramma chiave ogni {value}, più del pre-evento di {limit}, quindi le registrazioni possono partire in ritardo. Imposta sulla telecamera un intervallo I-frame di 1–2 secondi.", "{stream}: ключевой кадр каждые {value}, дольше предзаписи {limit}, поэтому запись может начинаться с опозданием. Установите на камере интервал I-кадров 1–2 секунды.", "{stream}：每 {value} 一个关键帧，长于 {limit} 的预录时间，录像可能开始得较晚。请在摄像头上将 I 帧间隔设为 1–2 秒。"]),
+    ("find.clock_offset", ["The camera clock is off", "L'orologio della telecamera non è preciso", "Часы камеры неточны", "摄像头时钟不准"]),
+    ("find.clock_offset.text", ["It differs from the NAS by {value}. Recordings use the NAS time, but some cameras refuse sign-ins with a wrong clock: turn on NTP on the camera.", "Differisce dal NAS di {value}. Le registrazioni usano l'ora del NAS, ma alcune telecamere rifiutano l'accesso con l'orologio sbagliato: attiva NTP sulla telecamera.", "Расхождение с NAS — {value}. Записи используют время NAS, но некоторые камеры отклоняют вход при неверных часах: включите NTP на камере.", "与 NAS 相差 {value}。录像使用 NAS 时间，但部分摄像头在时钟错误时会拒绝登录：请在摄像头上开启 NTP。"]),
+    ("find.no_event_source", ["No event source", "Nessuna origine degli eventi", "Нет источника событий", "没有事件来源"]),
+    ("find.no_event_source.text", ["The camera offers no way to send events: only continuous or manual recording works.", "La telecamera non offre modi per inviare eventi: funziona solo la registrazione continua o manuale.", "Камера не умеет отправлять события: работает только непрерывная или ручная запись.", "摄像头无法发送事件：只能使用连续或手动录像。"]),
+    ("find.no_sub_stream", ["No light stream", "Nessun flusso leggero", "Нет облегчённого потока", "没有轻量视频流"]),
+    ("find.no_sub_stream.text", ["Live tiles and phones use the main stream, which needs more bandwidth. Turn on a second stream on the camera if it has one.", "Le anteprime dal vivo e i telefoni usano il flusso principale, che richiede più banda. Attiva un secondo flusso sulla telecamera, se lo ha.", "Плитки онлайн-просмотра и телефоны используют основной поток, которому нужно больше трафика. Включите второй поток на камере, если он есть.", "实时画面和手机将使用主码流，需要更多带宽。如果摄像头支持，请开启第二路码流。"]),
+    // credentials
+    ("cred.title", ["User name and password", "Nome utente e password", "Имя пользователя и пароль", "用户名和密码"]),
+    ("cred.text", ["Kept encrypted by the NAS and given only to the Surveillance service; the password is never shown again.", "Custoditi cifrati dal NAS e passati solo al servizio di Videosorveglianza; la password non viene più mostrata.", "Хранятся на NAS в зашифрованном виде и передаются только службе «Видеонаблюдения»; пароль больше не показывается.", "由 NAS 加密保存，只提供给视频监控服务；密码不会再显示。"]),
+    ("cred.set", ["Stored for user {user}.", "Memorizzati per l'utente {user}.", "Сохранены для пользователя {user}.", "已为用户 {user} 保存。"]),
+    ("cred.not_set", ["Not stored: the NAS cannot sign in to the camera.", "Non memorizzati: il NAS non può accedere alla telecamera.", "Не сохранены: NAS не может войти в камеру.", "未保存：NAS 无法登录摄像头。"]),
+    ("cred.save", ["Save credentials", "Salva le credenziali", "Сохранить учётные данные", "保存凭据"]),
+    ("cred.saved", ["Credentials saved", "Credenziali salvate", "Учётные данные записаны", "凭据已保存"]),
+    ("cred.remove", ["Remove credentials", "Rimuovi le credenziali", "Убрать учётные данные", "移除凭据"]),
+    // permissions
+    ("perm.title", ["Permissions", "Permessi", "Права", "权限"]),
+    ("perm.text", ["Administrators have every right on every camera. Others see only the cameras they have a right on.", "Gli amministratori hanno tutti i permessi su ogni telecamera. Gli altri vedono solo le telecamere su cui hanno un permesso.", "Администраторы имеют все права на все камеры. Остальные видят только камеры, на которые у них есть права.", "管理员拥有所有摄像头的全部权限。其他人只能看到自己有权限的摄像头。"]),
+    ("perm.everywhere", ["On every camera:", "Su ogni telecamera:", "На всех камерах:", "适用于所有摄像头："]),
+    ("perm.none", ["Nobody but the administrators has rights on this camera.", "Nessuno oltre agli amministratori ha permessi su questa telecamera.", "Кроме администраторов, ни у кого нет прав на эту камеру.", "除管理员外，没有人拥有此摄像头的权限。"]),
+    ("perm.live", ["Live view", "Visione dal vivo", "Онлайн-просмотр", "实时查看"]),
+    ("perm.playback", ["Playback", "Riproduzione", "Воспроизведение", "回放"]),
+    ("perm.export", ["Export", "Esportazione", "Экспорт", "导出"]),
+    ("perm.ptz", ["PTZ control", "Controllo PTZ", "Управление PTZ", "云台控制"]),
+    ("perm.alerts", ["Alerts", "Avvisi", "Оповещения", "警报"]),
+    ("perm.manage", ["Manage", "Gestione", "Настройка", "管理"]),
+    ("perm.user", ["User", "Utente", "Пользователь", "用户"]),
+    ("perm.group", ["Group", "Gruppo", "Группа", "组"]),
+    ("perm.kind", ["User or group", "Utente o gruppo", "Пользователь или группа", "用户或组"]),
+    ("perm.name", ["Name", "Nome", "Имя", "名称"]),
+    ("perm.add", ["Add", "Aggiungi", "Добавить", "添加"]),
+    ("perm.remove", ["Remove {name}", "Rimuovi {name}", "Убрать {name}", "移除 {name}"]),
+    // settings
+    ("set.lead", ["The defaults of every camera. A camera's own page can set another value for each.", "I valori predefiniti di ogni telecamera. Nella pagina di una telecamera puoi impostare un valore diverso per ciascuno.", "Значения по умолчанию для всех камер. На странице камеры каждое из них можно изменить.", "所有摄像头的默认值。可在各摄像头的页面上为每项设置不同的值。"]),
+    ("set.admin_only", ["Only administrators can change these settings.", "Solo gli amministratori possono cambiare queste impostazioni.", "Изменять эти настройки могут только администраторы.", "只有管理员可以更改这些设置。"]),
+    ("set.advanced", ["Advanced", "Avanzate", "Дополнительно", "高级"]),
+    ("set.default", ["Default ({value})", "Predefinito ({value})", "По умолчанию ({value})", "默认（{value}）"]),
+    ("set.use_default", ["Use default", "Usa il predefinito", "Сбросить к умолчанию", "使用默认值"]),
+    ("set.err.choice", ["Pick one of the values.", "Scegli uno dei valori.", "Выберите одно из значений.", "请选择一个值。"]),
+    ("set.err.number", ["Type a number in the allowed range.", "Scrivi un numero nell'intervallo consentito.", "Введите число в допустимом диапазоне.", "请输入允许范围内的数字。"]),
+    ("set.record_mode", ["Recording", "Registrazione", "Запись", "录像"]),
+    ("set.record_mode.help", ["On events: only when the camera reports something, so the disks can sleep.", "Sugli eventi: solo quando la telecamera segnala qualcosa, così i dischi possono fermarsi.", "По событиям: только когда камера что-то сообщает, поэтому диски могут засыпать.", "按事件：仅在摄像头报告事件时录像，硬盘可以休眠。"]),
+    ("set.mode.events", ["On events", "Sugli eventi", "По событиям", "按事件"]),
+    ("set.mode.continuous", ["Continuous", "Continua", "Непрерывно", "连续"]),
+    ("set.mode.off", ["Off (live only)", "Disattivata (solo dal vivo)", "Выкл. (только онлайн)", "关闭（仅实时）"]),
+    ("set.continuous.warn", ["Continuous recording writes all the time: the disks will not sleep.", "La registrazione continua scrive sempre: i dischi non si fermeranno.", "Непрерывная запись идёт постоянно: диски не будут засыпать.", "连续录像会一直写入：硬盘将无法休眠。"]),
+    ("set.record_stream", ["Stream recorded", "Flusso da registrare", "Поток для записи", "录制哪路码流"]),
+    ("set.pre_s", ["Pre-roll", "Pre-evento", "Предзапись", "预录"]),
+    ("set.pre_s.help", ["Seconds kept in memory and saved before each event (at most 30).", "Secondi tenuti in memoria e salvati prima di ogni evento (al massimo 30).", "Секунды, которые хранятся в памяти и сохраняются перед каждым событием (не более 30).", "在内存中保留并于每个事件前保存的秒数（最多 30）。"]),
+    ("set.post_s", ["Post-roll", "Post-evento", "Послезапись", "延录"]),
+    ("set.post_s.help", ["Seconds recorded after the event ends; a new event extends it.", "Secondi registrati dopo la fine dell'evento; un nuovo evento li prolunga.", "Секунды записи после окончания события; новое событие продлевает её.", "事件结束后继续录制的秒数；新事件会延长录制。"]),
+    ("set.keep_days", ["Keep recordings for", "Conserva le registrazioni per", "Хранить записи", "录像保留时间"]),
+    ("set.keep_days.help", ["0: no age limit. Offices in Italy and the EU are usually expected to keep footage only from 24 hours to about a week.", "0: nessun limite di età. In Italia e nell'UE agli uffici di solito si chiede di conservare le riprese da 24 ore a circa una settimana.", "0 — без ограничения по сроку. В Италии и ЕС офисам обычно предписывается хранить записи от 24 часов до примерно недели.", "0：不限时间。在意大利和欧盟，办公场所通常只应保留录像 24 小时至约一周。"]),
+    ("set.no_limit", ["No limit", "Nessun limite", "Без ограничений", "不限"]),
+    ("set.quota", ["Space per camera", "Spazio per telecamera", "Место на камеру", "每个摄像头的空间"]),
+    ("set.quota.help", ["In GB; 0: no quota (the oldest recordings go when the volume is nearly full anyway).", "In GB; 0: nessuna quota (le registrazioni più vecchie vengono comunque eliminate quando il volume è quasi pieno).", "В ГБ; 0 — без квоты (самые старые записи всё равно удаляются, когда том почти заполнен).", "单位 GB；0：不设配额（卷快满时仍会删除最旧的录像）。"]),
+    ("set.no_quota", ["No quota", "Nessuna quota", "Без квоты", "无配额"]),
+    ("set.audio", ["Record audio", "Registra l'audio", "Записывать звук", "录制音频"]),
+    ("set.audio.help", ["Off by default: recording sound is more sensitive under privacy law.", "Disattivato di norma: registrare il suono è più delicato per le leggi sulla privacy.", "По умолчанию выключено: запись звука строже регулируется законами о конфиденциальности.", "默认关闭：录制声音在隐私法规上更为敏感。"]),
+    ("set.event_source", ["Event source", "Origine degli eventi", "Источник событий", "事件来源"]),
+    ("set.event_source.help", ["Automatic takes the best the camera offers: its own event stream, then an ONVIF subscription, then polling.", "Automatica sceglie la migliore offerta dalla telecamera: il suo flusso di eventi, poi la sottoscrizione ONVIF, poi l'interrogazione periodica.", "«Автоматически» выбирает лучшее, что предлагает камера: её поток событий, затем подписку ONVIF, затем опрос.", "“自动”会选择摄像头提供的最佳方式：其事件流，其次是 ONVIF 订阅，最后是轮询。"]),
+    ("set.quiet_warn_h", ["Warn after no events for", "Avvisa dopo nessun evento per", "Предупреждать, если нет событий", "无事件多久后警告"]),
+    ("set.quiet_warn_h.help", ["0: learned from the camera's own pattern.", "0: appreso dall'andamento della telecamera.", "0 — определяется по обычной активности камеры.", "0：根据摄像头自身的规律学习。"]),
+    ("set.learned", ["Learned", "Appreso", "Обучаемое", "自动学习"]),
+    ("set.quiet_timeout_s", ["End an event after", "Termina un evento dopo", "Завершать событие через", "事件结束等待"]),
+    ("set.quiet_timeout_s.help", ["For cameras that send pulses without an end: seconds without a new pulse.", "Per le telecamere che inviano impulsi senza fine: secondi senza un nuovo impulso.", "Для камер, которые шлют импульсы без окончания: секунды без нового импульса.", "适用于只发送脉冲而不发送结束的摄像头：无新脉冲的秒数。"]),
+    ("set.merge_gap_s", ["Merge events closer than", "Unisci eventi più vicini di", "Объединять события ближе чем", "合并间隔小于"]),
+    ("set.merge_gap_s.help", ["Two recordings this close become one.", "Due registrazioni così vicine diventano una sola.", "Две записи с таким промежутком объединяются в одну.", "间隔这么近的两段录像会合并为一段。"]),
+    ("set.max_clip_s", ["Longest recording", "Registrazione più lunga", "Максимальная длина записи", "单段录像最长"]),
+    ("set.max_clip_s.help", ["A longer event goes on in a new recording.", "Un evento più lungo continua in una nuova registrazione.", "Более длинное событие продолжается в новой записи.", "更长的事件会在新录像中继续。"]),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +557,43 @@ mod tests {
         for s in crate::Section::ALL {
             assert!(KEYS.contains(&s.key()));
         }
+    }
+
+    /// V1: every key the Cameras and Settings views use has a text, once, with the same
+    /// placeholders in every language.
+    #[test]
+    fn v1_keys_are_listed_once_with_the_same_placeholders() {
+        let known = |k: &str| KEYS.contains(&k) || V1.iter().any(|(x, _)| *x == k);
+        for src in [include_str!("cameras.rs"), include_str!("wizard.rs"), include_str!("camera_page.rs"), include_str!("api.rs")] {
+            for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
+                for (i, _) in src.match_indices(pat) {
+                    let key = &src[i + pat.len()..];
+                    let key = &key[..key.find('"').unwrap_or(0)];
+                    let looks_like_key = key.contains('.') && key.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_') && !key.starts_with('.');
+                    // `t("` of `port("")` is not a text
+                    let call = pat.starts_with('t') && !src[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    if call || looks_like_key {
+                        assert!(known(key), "{key}");
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (k, l) in V1 {
+            assert!(seen.insert(*k), "twice: {k}");
+            assert!(!KEYS.contains(k), "already in the V0 table: {k}");
+            let marks = |s: &str| {
+                let mut v: Vec<String> = s.match_indices('{').map(|(i, _)| s[i..].split('}').next().unwrap_or("").to_string()).collect();
+                v.sort();
+                v
+            };
+            for s in &l[1..] {
+                assert!(!s.is_empty(), "{k}");
+                assert_eq!(marks(s), marks(l[0]), "{k}");
+            }
+        }
+        assert_eq!(text("it", "cams.add"), "Aggiungi telecamera");
+        assert_eq!(text("zh-CN", "walk.title"), "走动测试");
+        assert_eq!(text("pl", "walk.title"), "Walk test");
     }
 }

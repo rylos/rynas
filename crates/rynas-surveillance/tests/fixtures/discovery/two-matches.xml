@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><s:Header><a:RelatesTo>urn:uuid:00000000-0000-4000-8000-000000000001</a:RelatesTo></s:Header><s:Body><d:ProbeMatches>
+<d:ProbeMatch><a:EndpointReference><a:Address>urn:uuid:00000000-0000-4000-8000-0000000000c1</a:Address></a:EndpointReference><d:Types>dn:NetworkVideoTransmitter</d:Types><d:Scopes>onvif://www.onvif.org/name/Gate&amp;Garden onvif://www.onvif.org/hardware/NVR-ch1</d:Scopes><d:XAddrs>http://203.0.113.9:8080/onvif/device_service?ch=1</d:XAddrs></d:ProbeMatch>
+<d:ProbeMatch><a:EndpointReference><a:Address>urn:uuid:00000000-0000-4000-8000-0000000000c2</a:Address></a:EndpointReference><d:Types>dn:NetworkVideoTransmitter</d:Types><d:Scopes>onvif://www.onvif.org/name/Drive onvif://www.onvif.org/hardware/NVR-ch2</d:Scopes><d:XAddrs><![CDATA[https://203.0.113.9/onvif/device_service]]></d:XAddrs></d:ProbeMatch>
+<d:ProbeMatch><d:Types>dn:NetworkVideoTransmitter</d:Types></d:ProbeMatch>
+</d:ProbeMatches></s:Body></s:Envelope>

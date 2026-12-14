@@ -53,6 +53,7 @@ Start-up equivalents: --fault abus=reset, --clock-offset foscam=1740, --quirk ab
 WS-Discovery (--wsd [port], default 3702): answers a unicast Probe on UDP with one ProbeMatches
 per ONVIF camera (types and scopes like the real ones: Foscam without a Profile scope, ABUS
 Profile/Streaming and Profile/G).
+--wsd-multicast PORT joins 239.255.255.250 and answers Probes sent to the group on PORT too.
 
 RTSP: `--rtsp-relay PORT --stream main=UDPPORT:SDPFILE ...` turns this script into the small
 RTSP server of fakecam-rtsp.sh (RTP over TCP interleaved, Digest, fan-out of the RTP that ffmpeg
@@ -914,6 +915,32 @@ def start_wsd(bind, port):
     return sock
 
 
+def start_wsd_multicast(host, port):
+    """WS-Discovery on the multicast group (discovery quirk for tests): joins 239.255.255.250
+    on the default card and answers Probes sent to the group on `port` like start_wsd (real
+    cameras listen on 3702; tests use another port so they never clash with a NAS's wsdd)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("", port))
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton("239.255.255.250") + socket.inet_aton("0.0.0.0"))
+
+    def loop():
+        while True:
+            data, peer = sock.recvfrom(65535)
+            try:
+                root = ET.fromstring(data)
+            except ET.ParseError:
+                continue
+            if find_local(root, "Probe") is None:
+                continue
+            relates = text_local(root, "MessageID")
+            for cam in CAMS.values():
+                sock.sendto(b(wsd_match(cam, relates, host)), peer)
+
+    threading.Thread(target=loop, daemon=True).start()
+    return sock
+
+
 # ---------------------------------------------------------------- RTSP relay
 
 ALIASES = {
@@ -1534,6 +1561,7 @@ def main():
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--rtsp-port", type=int, default=18554, help="RTSP port the cameras announce (fakecam-rtsp.sh)")
     ap.add_argument("--wsd", type=int, nargs="?", const=3702, help="answer WS-Discovery probes on this UDP port (default 3702)")
+    ap.add_argument("--wsd-multicast", type=int, metavar="PORT", help="also answer Probes sent to the WS-Discovery group on this UDP port")
     ap.add_argument("--clock-offset", action="append", default=[], metavar="CAM=SECS")
     ap.add_argument("--fault", action="append", default=[], metavar="CAM=MODE")
     ap.add_argument("--quirk", action="append", default=[], metavar="CAM=A,B")
@@ -1566,6 +1594,8 @@ def main():
     per_cam(a.quirk, lambda c, v: setattr(c, "quirks", {x for x in v.split(",") if x} & QUIRKS))
     if a.wsd is not None:
         start_wsd(a.bind, a.wsd)
+    if a.wsd_multicast is not None:
+        start_wsd_multicast(a.bind, a.wsd_multicast)
     for c in CAMS.values():
         print(f"fakecam {c.name} ({c.kind}) on http://{a.bind}:{c.port}/  rtsp :{c.rtsp_port}{c.streams[0][2]}", flush=True)
     if a.wsd is not None:

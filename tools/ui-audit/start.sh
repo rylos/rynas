@@ -42,7 +42,8 @@
 # (photos_fixture.py) read by every login; no ACLs, no rynasd: the libraries file is written here.
 # FAKE_SURVEILLANCE=1: the Surveillance plugin as installed: the real rynas-surveillanced (built if
 # missing) on a socket below the instance folder, its interface (crates/rynas-surveillance-ui/dist)
-# and manifest in the same plugins folder; an empty index (no cameras yet, V0).
+# and manifest in the same plugins folder (and in rynasd's dry root, with its socket linked there),
+# an access list where tester and this user are administrators; implies the ADMIN login.
 # FAKE_CAMS=1 (or a list like foscam,abus): fake IP cameras (fakecam.py: Foscam CGI, ABUS/Hikvision
 # ISAPI alertStream, ONVIF PullPoint; HTTP on PORT+200.., login bench / bench-pass, control API
 # /_ctl/<cam>/motion?on=1) and, when ffmpeg is installed, their RTSP streams (fakecam-rtsp.sh on
@@ -125,7 +126,7 @@ YAML
 fi
 # ADMIN=1 without FAKE_DOCKER: the same admin login, and no engine at all (the Apps & Plugins page
 # without Docker: the module card first, installs blocked)
-if [ -n "${ADMIN:-}" ] && [ -z "${FAKE_DOCKER:-}" ]; then
+if { [ -n "${ADMIN:-}" ] || [ -n "${FAKE_SURVEILLANCE:-}" ]; } && [ -z "${FAKE_DOCKER:-}" ]; then
   DOCKER_ARGS=(--docker-socket "" --admin-group "$(id -gn)")
   USERS=$R/users.toml
   { cat "$HERE/users.toml"; printf '\n[[user]]\nname = "%s"\n' "$(id -un)"; grep '^hash' "$HERE/users.toml"; grep '^groups' "$HERE/users.toml"; } > "$USERS"
@@ -157,6 +158,30 @@ if [ -n "${FAKE_CAMS:-}" ]; then
     echo $! >> "$R/pids"
   fi
 fi
+if [ -n "${FAKE_SURVEILLANCE:-}" ]; then
+  [ -x target/release/rynas-surveillanced ] || cargo build --release -p rynas-surveillance
+  [ -f crates/rynas-surveillance-ui/dist/entry.txt ] || (cd crates/rynas-surveillance-ui && trunk build --release)
+  SS=$R/plugins/share/surveillance
+  rm -rf "$SS/ui"; mkdir -p "$R/plugins/run" "$SS/ui" "$R/surveillance/state" "$R/surveillance/cache"
+  (cd crates/rynas-surveillance-ui/dist && cp -- *.js *.wasm *.css "$SS/ui/")
+  { cat packaging/surveillance/manifest.toml; echo 'version = "0.0.0"'; echo "ui = \"$(cat crates/rynas-surveillance-ui/dist/entry.txt)\""; } > "$SS/manifest.toml"
+  # rynasd (--dry-system, this user) finds the plugin below its dry root: the manifest, and the
+  # socket as a link to the one rynas-web uses; it trusts this uid as the plugin's user
+  DS=$R/state/dry-root
+  mkdir -p "$DS/usr/share/rynas/plugins/surveillance" "$DS/run/rynas/plugins"
+  cp "$SS/manifest.toml" "$DS/usr/share/rynas/plugins/surveillance/manifest.toml"
+  ln -sfn "$R/plugins/run/surveillance.sock" "$DS/run/rynas/plugins/surveillance.sock"
+  # the access list (rynasd's own goes to its dry root, from the dry passwd): the logins
+  # tester and this user are administrators, viewer is not
+  printf '{"revision": %s, "users": [{"name": "tester", "groups": ["rynas-admin"], "admin": true}, {"name": "%s", "groups": ["%s"], "admin": true}, {"name": "viewer", "groups": ["family"], "admin": false}]}\n' \
+    "$(date +%s)" "$(id -un)" "$(id -gn)" > "$R/surveillance/access.json"
+  rm -f "$R/plugins/run/surveillance.sock"
+  # started before rynasd: rynasd's start delivers the stored camera credentials to it
+  target/release/rynas-surveillanced --socket "$R/plugins/run/surveillance.sock" --state-dir "$R/surveillance/state" \
+    --cache-dir "$R/surveillance/cache" --idle-exit 86400 --access-file "$R/surveillance/access.json" --trust-uid "$(id -u)" > "$R/surveillance.log" 2>&1 &
+  echo $! >> "$R/pids"
+  for _ in $(seq 30); do [ -S "$R/plugins/run/surveillance.sock" ] && break; sleep 0.1; done
+fi
 # any docker CLI rynasd might run reads the fake engine, never the host's
 DOCKER_HOST=unix://$R/docker.sock target/release/rynasd --socket "$R/rynasd.sock" --state-dir "$R/state" --dry-system --hw-root "$H" \
   --notify-socket "" --storage-check-interval 0 --apps-dir "$REPO/apps" --caddy-admin "$CADDY_SOCK" "${RYNASD_UPS[@]}" "${DOCKER_ARGS[@]}" "${TS_ARGS[@]}" ${FAKE_USB:+--removable-demo} > "$R/rynasd.log" 2>&1 &
@@ -179,18 +204,6 @@ if [ -n "${FAKE_PHOTOS:-}" ]; then
   target/release/rynas-photosd --socket "$R/plugins/run/photos.sock" --state-dir "$R/photos/state" --cache-dir "$R/photos/cache" \
     --libraries-file "$R/photos/libraries.json" --places-file "$R/photos/places.bin" --idle-exit 86400 \
     --map-dir "$R/state/dry-root/var/cache/rynas/maps" --faces-dir "$R/state/dry-root/var/cache/rynas/faces" > "$R/photos.log" 2>&1 &
-  echo $! >> "$R/pids"; sleep 1
-fi
-if [ -n "${FAKE_SURVEILLANCE:-}" ]; then
-  [ -x target/release/rynas-surveillanced ] || cargo build --release -p rynas-surveillance
-  [ -f crates/rynas-surveillance-ui/dist/entry.txt ] || (cd crates/rynas-surveillance-ui && trunk build --release)
-  SS=$R/plugins/share/surveillance
-  rm -rf "$SS/ui"; mkdir -p "$R/plugins/run" "$SS/ui" "$R/surveillance/state" "$R/surveillance/cache"
-  (cd crates/rynas-surveillance-ui/dist && cp -- *.js *.wasm *.css "$SS/ui/")
-  { cat packaging/surveillance/manifest.toml; echo 'version = "0.0.0"'; echo "ui = \"$(cat crates/rynas-surveillance-ui/dist/entry.txt)\""; } > "$SS/manifest.toml"
-  rm -f "$R/plugins/run/surveillance.sock"
-  target/release/rynas-surveillanced --socket "$R/plugins/run/surveillance.sock" --state-dir "$R/surveillance/state" \
-    --cache-dir "$R/surveillance/cache" --idle-exit 86400 > "$R/surveillance.log" 2>&1 &
   echo $! >> "$R/pids"; sleep 1
 fi
 mkdir -p "$R/web"

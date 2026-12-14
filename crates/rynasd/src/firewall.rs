@@ -280,3 +280,54 @@ fn watch_addresses(fw: Arc<Firewall>, rt: tokio::runtime::Handle) {
     }
     unsafe { libc::close(fd) };
 }
+
+
+/// A temporary hole for UDP answers to `port` (`surveillance_plugin::discovery`: cameras answer
+/// a WS-Discovery multicast probe with unicast datagrams, which conntrack does not tie to the
+/// probe, so `inet rynas` would drop them). `open` inserts an accept at the top of the input
+/// chain, from the home networks (`@local4`) only, after removing any hole a scan cut short
+/// left; closing removes the hole of `port`. Never persisted: not in the settings nor in
+/// `rules.nft`, gone with the next load of the table or a reboot. `Ok(false)`: the rynas
+/// firewall is off (no nft, or the table is not loaded), nothing done.
+pub fn udp_reply_hole(run: &dyn rynas_services::firewall::FwRunner, port: u16, open: bool) -> Result<bool, String> {
+    reply_holes(run, if open { None } else { Some(port) }, open.then_some(port))
+}
+
+/// Removes every reply hole ([`udp_reply_hole`]) a scan cut short left (rynasd killed while a
+/// scan ran): at rynasd's start. `Ok(false)`: the rynas firewall is off.
+pub fn clear_reply_holes(run: &dyn rynas_services::firewall::FwRunner) -> Result<bool, String> {
+    reply_holes(run, None, None)
+}
+
+/// Removes the reply hole of `remove` (`None`: every one), then opens one for `open`.
+fn reply_holes(run: &dyn rynas_services::firewall::FwRunner, remove: Option<u16>, open: Option<u16>) -> Result<bool, String> {
+    use rynas_services::firewall::{NFT, TABLE};
+    const TAG: &str = "rynas-reply-hole";
+    if !run.has_nft() {
+        return Ok(false);
+    }
+    let listed = run.run(&[NFT, "-a", "list", "chain", "inet", TABLE, "input"])?;
+    if !listed.ok() {
+        return Ok(false);
+    }
+    // `… comment "rynas-reply-hole 40000" # handle 23`
+    for line in listed.stdout.lines() {
+        let Some(rest) = line.split(&format!("comment \"{TAG} ")).nth(1) else { continue };
+        let hole: Option<u16> = rest.split('"').next().and_then(|p| p.parse().ok());
+        let Some(handle) = line.rsplit("# handle ").next().filter(|h| h.trim().bytes().all(|b| b.is_ascii_digit()) && !h.trim().is_empty()) else { continue };
+        if remove.is_none() || hole == remove {
+            let o = run.run(&[NFT, "delete", "rule", "inet", TABLE, "input", "handle", handle.trim()])?;
+            if !o.ok() {
+                return Err(format!("removing the reply hole: {}", o.stderr.trim()));
+            }
+        }
+    }
+    if let Some(port) = open {
+        let (p, comment) = (port.to_string(), format!("\"{TAG} {port}\""));
+        let o = run.run(&[NFT, "insert", "rule", "inet", TABLE, "input", "ip", "saddr", "@local4", "udp", "dport", &p, "accept", "comment", &comment])?;
+        if !o.ok() {
+            return Err(format!("opening the reply hole: {}", o.stderr.trim()));
+        }
+    }
+    Ok(true)
+}

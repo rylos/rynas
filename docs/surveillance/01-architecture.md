@@ -291,6 +291,227 @@ meta(key, value)
   `snapPicture2`, ISAPI picture, ONVIF `GetSnapshotUri`), else ffmpeg on one key frame from
   the prebuffer. Taken at event start, stored in the cache (system volume).
 
+### 9.1 Playback navigation
+
+Goal: answer "what happened?" in a few seconds, with one screen and the same model on the web
+and the phone. Research notes kept locally; decision D-SV-PLAYNAV.
+UI texts below are illustrative (en), translated like the rest of the plugin.
+
+#### 9.1.1 One screen: player + timeline + events
+
+- **Timeline** in the rail opens one screen: the **player** on top, the **timeline** and the
+  **event list** below it as two views of the same data (tab and swipe on the phone, side by
+  side on the desktop). Live is one tap away (a "Live" button returns to now); the Live page's
+  tiles open this screen at "now" with that camera. No separate "Events" vs "Recordings" places:
+  the rail's Events entry opens the same screen in list view.
+- **Default range: the last 24 hours** across the cameras the user may play (not "pick a date").
+  The header shows the range, the camera filter and the type filter; a calendar button changes
+  the day.
+- **Deep links**: `/surveillance/timeline?cam=<id>&t=<ms>[&to=<ms>]` opens a camera at a time (a
+  range selects it for export); push notifications, event shares and "copy link at this time"
+  use it; the Android app registers the same path (App Links), so a link opens the app.
+
+#### 9.1.2 What appears on the timeline
+
+| Footage | Look | Notes |
+|---|---|---|
+| **Event clip** (event-only recording) | solid block in the colour of the strongest event kind inside (motion, PIR, line/field, tamper, I/O, external; V8 person/vehicle) | merged events are one block (§4.3); the block's height or saturation = **activity density** (number of event pulses per bucket) |
+| **Continuous segment** (per-camera continuous mode) | pale band | event blocks drawn on top; quiet continuous parts can be fast-forwarded (§9.1.4) |
+| **Manual recording** (D-SV-MANUAL) | outlined band with a hand icon; tooltip/card shows who started it, planned and actual end | events detected inside are still drawn on top; a running one grows live with a "recording, 42 min left" chip |
+| **Gap** (camera offline, disk full, events lost) | hatched strip with the reason | from `recording.gap_before` and the health log; never a silent hole |
+| **Lock** | small padlock over the range | locks with note and expiry (§7 `lock`) |
+| **Not reviewed** | bold card border and a dot | per user (§9.1.6) |
+
+- **Compressed quiet time** (default for event-only cameras): a gap without footage longer than
+  10 min is drawn as a thin break labelled "quiet 2 h 14 min", so a day of events fits on one
+  screen; a toggle ("Real time") switches to a linear scale. Continuous cameras use the linear
+  scale. In multi-camera view the breaks are computed on the union of the shown cameras, so
+  lanes stay aligned.
+- **Event cards** are anchored at their start time beside the bar: snapshot (D-SV-SNAP), kind
+  icon and colour, time, duration, camera name, a padlock or hand icon when locked/manual.
+- **Zoom** levels: day → 6 h → 1 h → 10 min → 1 min; key frame thumbnails appear along the bar
+  from the 1 h level (one per visible slot, like Sightline's ~1 frame per minute of history at
+  the day level, denser when zoomed).
+
+#### 9.1.3 Web (desktop and tablet in landscape)
+
+```
+┌ rail ┬───────────────────────────────────────────────┬─────────────────────┐
+│      │ [Last 24 h ▾] [cameras ▾] [kinds ▾] [cal] Live│ Events (12, 5 new)  │
+│      │                                               │ ┌─────────────────┐ │
+│      │              player (1 camera or 2×2 sync)    │ │snap│ 14:02 PIR  │ │
+│      │                                               │ │    │ ABUS · 38 s│ │
+│      │ |◀ ◀ ▶ ▶|  0.5× 1× 2× 4× 8×  14:02:31 dl lock │ └─────────────────┘ │
+│      ├───────────────────────────────────────────────┤ …                   │
+│      │ Foscam A ▕▁▁█▁│quiet 2 h│▁▅█▁▁▏                │                     │
+│      │ ABUS     ▕▁▃▁▁│         │▁▁▁▇▁▏ ← playhead     │                     │
+│      │ 00   06        12        18        24          │                     │
+└──────┴───────────────────────────────────────────────┴─────────────────────┘
+```
+
+- **Horizontal timeline** under the player, **one lane per camera** (all shown cameras, sorted
+  as on the Live page); clicking a lane makes that camera the main player **keeping the time**.
+- **Hover scrub**: moving the pointer over a lane shows a floating key frame thumbnail with the
+  time; dragging the playhead updates the player picture continuously (key frames while moving,
+  exact frame on release).
+- **Event list** on the right (below on narrow screens), newest first, grouped by hour, infinite
+  scroll by cursor; selecting a card seeks the player to `start − pre_s` and plays; the playing
+  card is highlighted and follows playback.
+- **Sync view**: select 2–4 cameras (checkboxes in the camera filter or Shift-click lanes) → 2×2
+  grid played on one clock; a click on a tile maximises it at the same time.
+- **Export**: press `I`/`O` or drag the two range handles that appear with "Select range";
+  the range covers the selected lanes; buttons: Download MP4 (`view.mp4`), Merge cameras (one
+  file per camera in a zip), Share link (rynas share link with expiry, needs `export`), Lock
+  with note. Long ranges become a task with progress (§9 export).
+- **Keyboard shortcuts** (shown by `?` and in a corner hint of the player; only when focus is
+  not in a text field):
+
+| Key | Action |
+|---|---|
+| `Space` / `K` | play / pause |
+| `J` / `L` | slower / faster (0.5×, 1×, 2×, 4×, 8×, 16×) |
+| `←` / `→` | −10 s / +10 s (`Shift`: −1 min / +1 min) |
+| `,` / `.` | one frame back / forward (paused) |
+| `N` / `P` (also `]` / `[`) | next / previous event (respects the filters, crosses midnight) |
+| `Shift+N` / `Shift+P` | next / previous **unreviewed** event |
+| `PageUp` / `PageDown` | previous / next day |
+| `Home` / `End` | first footage of the day / latest footage |
+| `+` / `-`, `0` | zoom the timeline in / out, fit the day |
+| `1`…`9` | make camera lane n the main player |
+| `G` | toggle grid (sync view) / single |
+| `I` / `O`, `E` | range start / end, export the range |
+| `R` | mark the selected or playing event reviewed (`Shift+R`: all shown) |
+| `M` | mute / unmute (when the recording has audio) |
+| `F` | full screen |
+| `V` | back to live |
+| `Esc` | clear selection, close dialogs, leave full screen |
+| `?` | shortcut sheet |
+
+#### 9.1.4 Playing: next event, skipping quiet time, speed
+
+- **Play through events**: when a clip ends, playback goes on with the next footage of the same
+  camera (or the next event of any shown camera in "All cameras" mode), skipping gaps without a
+  pause; a small "→ 16:40 Foscam B" toast says where it jumped. This is the default for
+  event-only cameras ("play the day").
+- **Next / previous event** buttons beside play; long-pressing them (or `Shift+N`) jumps to the
+  next unreviewed one. Across midnight they continue into the next/previous day.
+- **Smart speed** (toggle, on by default for continuous and manual recordings): parts with no
+  event play at 8× with a "fast" badge, event blocks at the chosen speed; turning it off plays
+  everything at the chosen speed.
+- Speeds 0.5×–4× play every frame; 8× and 16× play key frames only (the server sends only key
+  frame samples, as DS cam does at its top speed), so the network and the NAS cost stay
+  bounded.
+- Reverse playback: frame stepping back and −10 s only (no continuous reverse in phase 1).
+
+#### 9.1.5 Android (RyNAS Surveillance, portrait first)
+
+```
+┌──────────────────────────┐
+│ player 16:9      ◀◀ ▶ ▶▶ │  double-tap left/right: ∓10 s · long-press: 2× while held
+│ 14:02:31  1×  dl lock [] │  swipe down: back to live · swipe left/right: prev/next event
+├──────────────────────────┤
+│ Today ▾  [All cams ▾] [=]│  swipe the header left/right: previous/next day
+│ [Timeline] [Events 5]    │  swipe between the two views
+│ 14:10 ┃                  │
+│ 14:02 █ ┌──────────────┐ │  vertical timeline, now at the top, time runs down
+│       █ │snap PIR ABUS │ │  cards anchored at their time; tap = play
+│       ┃ └──────────────┘ │  drag the bar = scrub (player follows); pinch = zoom
+│ ┄ quiet 2 h 14 min ┄     │  double-tap the bar = zoom in/out
+│ 11:48 ▅ ┌──────────────┐ │  long-press a card = select (export, lock, reviewed)
+└──────────────────────────┘
+```
+
+- **Vertical timeline** under the player, now at the top, time running down; the playhead is a
+  fixed horizontal line in the middle and the bar scrolls under it (one-handed scrubbing with
+  the thumb; fling for long jumps, the player shows key frames while it flies and settles on
+  the exact frame when the scroll stops). Compressed quiet time as on the web.
+- **Gestures**: pinch on the bar = zoom (day ↔ 1 min); double-tap on the bar = zoom in one step
+  around the tap (double-tap again = back); double-tap left/right half of the player = ∓10 s;
+  long-press on the player = 2× while held (release returns); swipe left/right on the player =
+  previous/next event; swipe down on the player = back to live; swipe left/right on the date
+  header = previous/next day; dragging the bar past midnight continues into the previous day
+  (no hard stop).
+- **Events view**: the same cards in a list (newest first, grouped by hour), with filter chips
+  (cameras, kinds, manual, unreviewed); tapping a card plays it in the player above without
+  leaving the list.
+- **Landscape**: full-screen player with a horizontal mini scrubber showing event ticks and
+  the next/previous buttons; the vertical timeline returns in portrait. Picture-in-picture
+  keeps playing.
+- **Multi-camera**: "All cameras" shows lanes as thin parallel vertical bars (up to 4) with the
+  cards of all cameras; a 2×2 synced grid in landscape; tapping a tile makes it the main camera
+  at the same time.
+- **Download / share**: long-press a card or select a range on the bar (two handles) → Download
+  (saved to the phone's Movies/RyNAS Surveillance via MediaStore), Share (Android share sheet
+  with a rynas share link with expiry, needs `export`), Lock.
+- **Push → moment**: the notification opens this screen at `start − pre_s` with the event card
+  selected and playing (target ≤ 2 s on LAN, V6). The snapshot in the notification is hidden on
+  the lock screen unless the user enables it (privacy).
+- **Media3**: HLS VOD (§9) with ExoPlayer **scrubbing mode** (`setScrubbingModeEnabled`, Media3
+  1.8+) while the bar is dragged; key frame thumbnails decoded with `MediaCodec` from the
+  key-frame endpoint (§9.1.7); a small disk cache (thumbnails, day summaries, last viewed
+  segments) for slow links.
+
+#### 9.1.6 Calendar, filters, review state
+
+- **Calendar** (month grid, opened from the date header): each day shows a **density bar**
+  (24 hourly cells, shaded by event count of the filtered cameras and kinds), a **dot for
+  unreviewed events** (colour of the strongest kind), a hand icon when a manual recording exists;
+  days without footage are dimmed and not selectable; days beyond retention are struck out;
+  future days are disabled. The calendar follows the active filters. "Last 24 hours", "Today",
+  "Yesterday" are shortcuts above the grid. On the phone, swiping the grid changes the month.
+- **Filters**: cameras, kinds (each event kind, "Manual", "Continuous"), "Unreviewed only",
+  "Locked only"; remembered per user and device (web: local storage; app: preferences), with
+  "Clear" and "All"; a filter never changes the date or the playhead.
+- **Reviewed** (per user, as in V5's review items): an event becomes reviewed when its clip has
+  been played for ≥ 50 % or ≥ 5 s, or with `R` / "Mark reviewed" (one, selection, all shown);
+  counters "5 new" on the Events tab and in the rail. Reviewed state is a small write to SQLite
+  on the system volume, never to the recordings volume.
+
+#### 9.1.7 What the API must provide
+
+All below `/api/v1/plugins/surveillance/`, `playback` right on each camera (thumbnails and key
+frames included), 404 for cameras without it; times in ms since the epoch (UTC), days computed in
+the **NAS time zone** sent with every summary (DST days are 23 or 25 h long; the client renders
+local hours from the zone).
+
+| Method | Path | Answer | Notes |
+|---|---|---|---|
+| GET | `timeline/calendar?month=YYYY-MM&cameras=&kinds=` | per day: recorded seconds, event counts per kind, unreviewed count, `manual`, 24 hourly event counts, `beyond_retention` | from the per-day totals table (§7); < 20 ms |
+| GET | `timeline/day?from=&to=&cameras=&kinds=` | per camera: `spans` (start, end, footage `event`/`continuous`/`manual`, event kind, lock, gap reason), `density` (event pulses per 1 min bucket, run-length encoded), `quiet` breaks (≥ 10 min), events (id, kind, start, end, snapshot id, reviewed, manual user) | one request draws the whole screen; ETag; `?since=<rev>` returns only changes for a live-updating "today" |
+| GET | `events?from=&to=&cameras=&kinds=&reviewed=&cursor=&limit=` | event cards, newest first, cursor pagination | list view and search |
+| GET | `events/next?t=&dir=next\|prev&cameras=&kinds=&unreviewed=` | the next/previous event (any day) | used at day edges; inside the loaded day the client computes it |
+| POST | `events/review` | `{ids \| filter}` → counts | per user |
+| GET | `events/{id}/snapshot.jpg?w=` | JPEG, `Cache-Control: private, immutable` | 160/320/640 px variants cached on first request |
+| GET | `cameras/{id}/keyframes?from=&to=&step_ms=` | key frame index: time, recording id, byte offset, size (one per `step_ms` slot, nearest key frame) | from `recording.frag_index`, no disk read of the recordings |
+| GET | `cameras/{id}/keyframe?t=` | one key frame as a tiny fMP4 (init + one fragment with the IDR, parameter sets included), `immutable` | **client decodes** it (WebCodecs `VideoDecoder`, Android `MediaCodec`); a byte range of the stored file, no NAS CPU |
+| GET | `cameras/{id}/thumb.jpg?t=&w=` | JPEG of the nearest key frame | fallback when the client cannot decode (no WebCodecs, H.265 without a decoder); ffmpeg one-shot on the key frame, `nice 19`, cached in `/var/cache` (LRU, 256 MB default), generated only on request (the disk is awake because it is being read) |
+| GET (WS) | `cameras/{id}/{stream}/play` | MSE playback over WebSocket: JSON `seek {t}`, `rate {x}`, `keyframes_only`, `pause`; server answers init + fragments from the key frame ≤ t, **cancels the in-flight send on every seek** | web playback and scrubbing; same framing as live (§9) so the player code is shared |
+| GET | `cameras/{id}/vod.m3u8?from=&to=` | HLS VOD from byte ranges (§9), `EXT-X-PROGRAM-DATE-TIME` per segment, gaps as `EXT-X-GAP`/discontinuities | Android and Safari |
+| GET | `view.mp4?camera=&from=&to=` | progressive MP4 (§9) | download, share link target |
+| POST | `exports`, `locks` | range, cameras, note, expiry → task / lock | V4 export and locks |
+
+- The client keeps the loaded day in memory; next/previous event, compressed quiet time, density
+  rendering and filters on the loaded day are computed locally (no request per click).
+- Key frame bytes: 1080p H.264 IDR ≈ 50–150 KB; the client asks only for the slots visible at
+  the current zoom, at most 6 in flight, cancels the ones scrolled away, caches decoded
+  thumbnails (web: in memory + Cache API; app: disk LRU). Over slow links (measured by the
+  client) the slot density halves and event snapshots stand in for key frames.
+- Optional later (with D-SV-CONT's mixed mode): when the sub-stream is recorded too, key frames
+  and 8×/16× scanning use it (≈ 10× fewer bytes), which helps remote phones most.
+
+#### 9.1.8 Performance targets (measured in V4/V6 on the QNAP J1800 and the DS920+)
+
+| Step | Target (LAN) | Remote (web access, 20 Mbit/s, 50 ms RTT) |
+|---|---|---|
+| `timeline/day` for 3 cameras, 1 day | < 30 ms server, screen drawn < 300 ms after opening | < 600 ms |
+| `timeline/calendar` month | < 20 ms server | < 300 ms |
+| Scrub thumbnail visible while dragging (cached key frame / new key frame) | < 50 ms / < 150 ms | < 50 ms / < 400 ms |
+| First frame after a seek or a tap on an event card | < 200 ms (QNAP, web and app) | < 600 ms |
+| Next / previous event within the loaded day | < 200 ms to the first frame | < 600 ms |
+| Push tap → clip playing (app) | ≤ 2 s | ≤ 4 s |
+| Synced 2×2 playback | cameras within 100 ms of each other | within 250 ms |
+| Memory | web: ≤ 200 decoded thumbnails kept (≈ 10 MB); app: ≤ 32 MB thumbnail cache in RAM | — |
+
 ## 10. What rynas-web must add
 
 - **WebSocket / HTTP upgrade pass-through in the plugin proxy** (`crates/rynas-web/src/plugins.rs`

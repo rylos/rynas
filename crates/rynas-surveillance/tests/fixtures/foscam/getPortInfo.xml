@@ -1,0 +1,7 @@
+<CGI_Result>
+    <result>0</result>
+    <webPort>8889</webPort>
+    <mediaPort>8889</mediaPort>
+    <httpsPort>443</httpsPort>
+    <onvifPort>888</onvifPort>
+</CGI_Result>

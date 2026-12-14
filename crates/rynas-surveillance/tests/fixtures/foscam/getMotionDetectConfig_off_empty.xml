@@ -1,0 +1,25 @@
+<CGI_Result>
+    <result>0</result>
+    <isEnable>0</isEnable>
+    <linkage>0</linkage>
+    <snapInterval>1</snapInterval>
+    <sensitivity>1</sensitivity>
+    <triggerInterval>5</triggerInterval>
+    <schedule0>0</schedule0>
+    <schedule1>0</schedule1>
+    <schedule2>0</schedule2>
+    <schedule3>0</schedule3>
+    <schedule4>0</schedule4>
+    <schedule5>0</schedule5>
+    <schedule6>0</schedule6>
+    <area0>1023</area0>
+    <area1>1023</area1>
+    <area2>1023</area2>
+    <area3>1023</area3>
+    <area4>1023</area4>
+    <area5>1023</area5>
+    <area6>1023</area6>
+    <area7>1023</area7>
+    <area8>1023</area8>
+    <area9>1023</area9>
+</CGI_Result>

@@ -24,6 +24,7 @@ comment) compiles and is tested; each package fills its own files.
 - Test bench: `tools/ui-audit/fakecam.py` (`--selftest`; login `bench`/`bench-pass`;
   `FAKE_CAMS=1 tools/ui-audit/start.sh`). Fixtures in `crates/rynas-surveillance/tests/fixtures/<driver>/`.
 - Do not touch `crates/rynas-mp4` (another agent).
+- Certainty over guesses: for every protocol detail and camera quirk, read how mature projects do it in their sources (Frigate, go2rtc, Home Assistant's `onvif`, `hikvision`, `foscam` and `reolink` integrations and their libraries such as `onvif-zeep-async`, `pyhik`, `libpyfoscam`, Scrypted, Moonfire NVR) via `gh api`/raw GitHub files, and cite the file in a code comment where it shaped a decision. Reference only: no code copied from GPL projects.
 
 ## Packages
 

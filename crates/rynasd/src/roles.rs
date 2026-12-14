@@ -82,6 +82,11 @@ impl AdminPolicy {
         Self { groups, lookup, cache: Arc::default(), ttl: GROUPS_TTL }
     }
 
+    /// The administrators' groups (`--admin-group`).
+    pub fn admin_groups(&self) -> &[String] {
+        &self.groups
+    }
+
     /// The same policy keeping answers for `ttl` (tests).
     #[cfg(test)]
     fn with_ttl(mut self, ttl: Duration) -> Self {

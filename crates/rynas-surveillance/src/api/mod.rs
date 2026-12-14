@@ -9,7 +9,6 @@
 //! | [`discovery`] | A | `internal/discover` (root only) |
 //!
 //! This file (shared helpers, the merge) is the integrator's: packages do not edit it.
-//! Routes not written yet answer 501 `not_available` ([`not_yet`]).
 
 use axum::Router;
 use axum::extract::connect_info::ConnectInfo;
@@ -32,15 +31,11 @@ pub(crate) fn path(rest: &str) -> String {
     format!("/v1/plugins/{PLUGIN_ID}/{rest}")
 }
 
-/// 501 for a V1 route whose package has not landed yet.
-pub(crate) fn not_yet(what: &str) -> Fail {
-    Fail(StatusCode::NOT_IMPLEMENTED, error_codes::NOT_AVAILABLE, format!("{what} is not available yet"))
-}
 
 /// Refuses a route to anyone but root (rynas-web forwards users with its own uid, so a user can
 /// never reach the internal routes through it).
 async fn root_only(req: Request, next: Next) -> Response {
-    if req.extensions().get::<ConnectInfo<Peer>>().is_some_and(|p| p.0.uid == 0) {
+    if req.extensions().get::<ConnectInfo<Peer>>().is_some_and(|p| internal::trusted(p.0.uid)) {
         next.run(req).await
     } else {
         Fail(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, "internal route".into()).into_response()

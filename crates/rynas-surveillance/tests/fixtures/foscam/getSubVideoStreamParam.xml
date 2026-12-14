@@ -1,0 +1,23 @@
+<CGI_Result>
+    <result>0</result>
+    <resolution0>2</resolution0>
+    <resolution1>2</resolution1>
+    <resolution2>3</resolution2>
+    <resolution3>3</resolution3>
+    <bitRate0>524288</bitRate0>
+    <bitRate1>262144</bitRate1>
+    <bitRate2>131072</bitRate2>
+    <bitRate3>65536</bitRate3>
+    <frameRate0>15</frameRate0>
+    <frameRate1>10</frameRate1>
+    <frameRate2>10</frameRate2>
+    <frameRate3>5</frameRate3>
+    <GOP0>30</GOP0>
+    <GOP1>20</GOP1>
+    <GOP2>20</GOP2>
+    <GOP3>10</GOP3>
+    <isVBR0>0</isVBR0>
+    <isVBR1>0</isVBR1>
+    <isVBR2>0</isVBR2>
+    <isVBR3>0</isVBR3>
+</CGI_Result>

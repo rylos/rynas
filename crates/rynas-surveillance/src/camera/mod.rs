@@ -6,32 +6,52 @@
 //! **Owner: work package F** (with [`supervisor`], [`rights`], [`store`], `crate::health`,
 //! `crate::probe` and `crate::api::cameras`/`crate::api::settings`).
 //!
-//! Todo (F):
-//! - [`store`]: camera CRUD on `surv.db` (`camera`, `stream`, `camera_setting`,
-//!   `setting_default`, `perm`), a schema migration 2 for what V1 adds (`onvif_port`,
-//!   `onvif_path`, the global `event_source` and `quiet_warn_h`, the camera's chosen event
-//!   source next to the resolved driver) appended to `crate::db::MIGRATIONS`.
-//! - [`Registry::load`] from the store; [`crate::server::Activity::set_enabled`] after each
-//!   change of `enabled`.
-//! - The supervisor started for each enabled camera that has credentials.
+//! [`init`] (the daemon's start): the registry from the index, the supervisor attached, the
+//! enabled count into `Activity` (the daemon stays resident while a camera is enabled) and a
+//! source started for each enabled camera (those without credentials show
+//! `no_credentials` until rynasd delivers them; `api::internal` then calls
+//! [`supervisor::Supervisor::start`] for each camera whose credentials changed).
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use rynas_api_types::surveillance::{Camera, CameraHealth, Settings, WalkTest};
 use rusqlite::Connection;
+use rynas_api_types::surveillance::{Camera, CameraHealth, EventDriver, EventSourceOffer, PermissionEntry, Settings, WalkTest};
+use tokio::sync::Notify;
+
+use crate::drivers::{NormalizedEvent, now_ms};
+use crate::health::Tracker;
+use crate::server::Ctx;
 
 pub mod rights;
 pub mod store;
 pub mod supervisor;
 
+/// Most events a walk test keeps (newest first).
+pub const WALK_MAX: usize = 50;
+
 /// One camera and what is known about it now.
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
     pub camera: Camera,
-    pub health: CameraHealth,
+    /// The health indicator and what it learns (RAM only).
+    pub tracker: Tracker,
     /// The last walk test (RAM only).
     pub walk: Option<WalkTest>,
+    /// What the camera's last probe offered as event sources (empty: probe before picking).
+    pub offers: Vec<EventSourceOffer>,
+}
+
+impl Entry {
+    /// A walk test runs at `now_ms`.
+    pub fn walking(&self, now_ms: u64) -> bool {
+        self.walk.as_ref().is_some_and(|w| w.running && now_ms < w.until_ms)
+    }
+
+    /// The event source should run: the camera is enabled, or a walk test listens.
+    pub fn wanted(&self, now_ms: u64) -> bool {
+        self.camera.enabled || self.walking(now_ms)
+    }
 }
 
 /// Every camera, by id.
@@ -39,13 +59,51 @@ pub struct Entry {
 pub struct Registry {
     cameras: RwLock<BTreeMap<u64, Entry>>,
     defaults: RwLock<Settings>,
+    /// The `perm` table (D-SV-PERM), read on every request.
+    grants: RwLock<Vec<PermissionEntry>>,
+    /// Woken when a walk test changes (its long-poll readers wait on it).
+    walk_changed: Notify,
+}
+
+/// Loads the registry and starts the sources (the daemon's start; tests attach fake drivers
+/// with [`supervisor::Supervisor::attach_with`] first).
+pub fn init(ctx: &Ctx) -> Result<(), String> {
+    {
+        let c = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.registry.fill(&c)?;
+    }
+    ctx.supervisor.attach(ctx);
+    ctx.activity.set_enabled(ctx.registry.enabled());
+    ctx.supervisor.start_all();
+    Ok(())
 }
 
 impl Registry {
-    /// The registry from the index. Todo (F): read through [`store`]; empty until then.
+    /// The registry from the index.
     pub fn load(conn: &Connection) -> Result<Self, String> {
-        let _ = conn;
-        Ok(Self::default())
+        let r = Self::default();
+        r.fill(conn)?;
+        Ok(r)
+    }
+
+    /// Reads cameras, settings, offers and grants from the index again; the live state of the
+    /// cameras still there stays.
+    pub fn fill(&self, conn: &Connection) -> Result<(), String> {
+        let cameras = store::cameras(conn)?;
+        let mut offers = store::offers(conn)?;
+        let defaults = store::defaults(conn)?;
+        let grants = store::permissions(conn)?.entries;
+        let mut map = self.cameras.write().unwrap_or_else(|e| e.into_inner());
+        let mut old = std::mem::take(&mut *map);
+        for camera in cameras {
+            let mut e = old.remove(&camera.id).unwrap_or_default();
+            e.offers = offers.remove(&camera.id).unwrap_or_default();
+            e.camera = camera;
+            map.insert(e.camera.id, e);
+        }
+        *self.defaults.write().unwrap_or_else(|e| e.into_inner()) = defaults;
+        *self.grants.write().unwrap_or_else(|e| e.into_inner()) = grants;
+        Ok(())
     }
 
     /// One camera.
@@ -68,8 +126,25 @@ impl Registry {
         self.cameras.write().unwrap_or_else(|e| e.into_inner()).insert(entry.camera.id, entry);
     }
 
-    /// Removes a camera; returns it.
+    /// Adds or replaces a camera as the index has it, keeping its live state; `offers`
+    /// replaces the probe's offers when given.
+    pub fn upsert(&self, camera: Camera, offers: Option<Vec<EventSourceOffer>>) {
+        let mut map = self.cameras.write().unwrap_or_else(|e| e.into_inner());
+        let e = map.entry(camera.id).or_default();
+        e.camera = camera;
+        if let Some(o) = offers {
+            e.offers = o;
+        }
+    }
+
+    /// Changes camera `id` in place; `None` when it does not exist.
+    pub fn update<R>(&self, id: u64, f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
+        self.cameras.write().unwrap_or_else(|e| e.into_inner()).get_mut(&id).map(f)
+    }
+
+    /// Removes a camera; returns it. Its grants go too (the index cascades).
     pub fn remove(&self, id: u64) -> Option<Entry> {
+        self.grants.write().unwrap_or_else(|e| e.into_inner()).retain(|g| g.camera_id != Some(id));
         self.cameras.write().unwrap_or_else(|e| e.into_inner()).remove(&id)
     }
 
@@ -83,15 +158,90 @@ impl Registry {
         self.defaults.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Replaces the global settings (after the index has them).
+    /// Replaces the global settings (after the index has them); every camera's effective
+    /// settings follow.
     pub fn set_defaults(&self, s: Settings) {
+        let mut map = self.cameras.write().unwrap_or_else(|e| e.into_inner());
+        for e in map.values_mut() {
+            e.camera.effective = s.with(&e.camera.overrides);
+        }
         *self.defaults.write().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    /// The permission table.
+    pub fn grants(&self) -> Vec<PermissionEntry> {
+        self.grants.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces the permission table (after the index has it).
+    pub fn set_grants(&self, g: Vec<PermissionEntry>) {
+        *self.grants.write().unwrap_or_else(|e| e.into_inner()) = g;
+    }
+
+    /// The health of camera `id` at `now_ms` ("quiet too long" and the colour re-evaluated).
+    pub fn health(&self, id: u64, now_ms: u64) -> Option<CameraHealth> {
+        self.update(id, |e| {
+            if !e.wanted(now_ms) {
+                e.tracker.disabled();
+            }
+            e.tracker.refresh(now_ms, e.camera.effective.quiet_warn_h);
+            let mut h = e.tracker.health.clone();
+            h.camera_id = id;
+            h.clock_offset_ms = e.camera.clock_offset_ms;
+            if h.event_driver == EventDriver::Auto {
+                h.event_driver = e.camera.event_driver;
+            }
+            h
+        })
+    }
+
+    /// An event of camera `id` from its `driver`: into the health tracker and, while a walk
+    /// test runs, the walk test (its readers are woken).
+    pub fn on_event(&self, id: u64, driver: EventDriver, ev: &NormalizedEvent) {
+        let now = now_ms();
+        let walked = self.update(id, |e| {
+            e.tracker.event(ev);
+            if !e.walking(now) {
+                return false;
+            }
+            if let Some(w) = e.walk.as_mut() {
+                w.events.insert(0, ev.to_raw(driver));
+                w.events.truncate(WALK_MAX);
+                if !w.kinds_seen.contains(&ev.kind) {
+                    w.kinds_seen.push(ev.kind);
+                }
+            }
+            true
+        });
+        if walked == Some(true) {
+            self.walk_changed.notify_waiters();
+        }
+    }
+
+    /// Camera `id`'s walk test as readers see it (`running` false once its time is up); an
+    /// empty one when none ran.
+    pub fn walk(&self, id: u64, now_ms: u64) -> Option<WalkTest> {
+        self.update(id, |e| match e.walk.as_mut() {
+            Some(w) => {
+                if w.running && now_ms >= w.until_ms {
+                    w.running = false;
+                }
+                w.clone()
+            }
+            None => WalkTest { camera_id: id, ..Default::default() },
+        })
+    }
+
+    /// Woken when a walk test changes.
+    pub fn walk_changed(&self) -> &Notify {
+        &self.walk_changed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rynas_api_types::surveillance::{CameraAddress, CameraInput, CameraState, EventKind, SettingsOverride};
 
     #[test]
     fn keeps_cameras_by_id() {
@@ -107,5 +257,51 @@ mod tests {
         assert_eq!(r.enabled(), 1);
         assert!(r.contains(2) && r.remove(2).is_some() && !r.contains(2));
         assert_eq!(r.defaults(), Settings::default());
+    }
+
+    #[test]
+    fn loads_from_the_index_and_follows_the_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&d.path().join(crate::db::FILE)).unwrap();
+        let input = CameraInput {
+            name: "Door".into(),
+            enabled: true,
+            address: CameraAddress { host: "192.0.2.10".into(), http_port: 80, ..Default::default() },
+            overrides: SettingsOverride { pre_s: Some(10), ..Default::default() },
+            ..Default::default()
+        };
+        let id = store::insert(&c, &input).unwrap();
+        let r = Registry::load(&c).unwrap();
+        assert_eq!((r.enabled(), r.get(id).unwrap().camera.effective.pre_s), (1, 10));
+        r.set_defaults(Settings { pre_s: 3, post_s: 9, ..Default::default() });
+        let e = r.get(id).unwrap().camera.effective;
+        assert_eq!((e.pre_s, e.post_s), (10, 9), "the camera's own pre-roll stays, the post-roll follows");
+        // the live state survives a reload
+        r.update(id, |e| e.tracker.health.last_event_ms = Some(5));
+        r.fill(&c).unwrap();
+        assert_eq!(r.get(id).unwrap().tracker.health.last_event_ms, Some(5));
+    }
+
+    #[test]
+    fn a_walk_test_collects_events_while_it_runs() {
+        let r = Registry::default();
+        let mut e = Entry::default();
+        e.camera.id = 1;
+        r.put(e);
+        let now = now_ms();
+        let ev = |kind| NormalizedEvent { camera: 1, kind, active: true, topic: "t".into(), raw: "<x/>".into(), received_at_ms: now, camera_time: None };
+        r.on_event(1, EventDriver::Isapi, &ev(EventKind::Motion));
+        assert_eq!(r.walk(1, now).unwrap().events.len(), 0, "no test running");
+        r.update(1, |e| e.walk = Some(WalkTest { camera_id: 1, running: true, started_ms: now, until_ms: now + 60_000, ..Default::default() }));
+        assert!(r.get(1).unwrap().wanted(now), "a walk test wants the source even on a disabled camera");
+        for _ in 0..WALK_MAX + 5 {
+            r.on_event(1, EventDriver::Isapi, &ev(EventKind::Pir));
+        }
+        r.on_event(1, EventDriver::Isapi, &ev(EventKind::Motion));
+        let w = r.walk(1, now).unwrap();
+        assert_eq!((w.events.len(), w.events[0].kind, w.kinds_seen.clone()), (WALK_MAX, EventKind::Motion, vec![EventKind::Pir, EventKind::Motion]));
+        assert!(!r.walk(1, now + 60_000).unwrap().running, "time is up");
+        let h = r.health(1, now).unwrap();
+        assert_eq!((h.camera_id, h.state, h.last_event_ms), (1, CameraState::Disabled, Some(now)));
     }
 }

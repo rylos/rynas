@@ -22,6 +22,13 @@ struct Args {
     /// again on the next request); with a camera enabled it stays.
     #[arg(long, default_value_t = 120)]
     idle_exit: u64,
+    /// rynasd's access list (users, groups, administrators); another file only on a test bench.
+    #[arg(long, default_value = rynas_api_types::surveillance::internal::ACCESS_FILE)]
+    access_file: PathBuf,
+    /// Test bench only: a uid besides root allowed on the internal routes (a `--dry-system`
+    /// rynasd running as an ordinary user). Never set by the package's unit.
+    #[arg(long, hide = true)]
+    trust_uid: Option<u32>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -50,7 +57,28 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// The packaged system user (packaging/surveillance/rynas-surveillance.sysusers).
+const SYSTEM_USER: &str = "rynas-surveillance";
+
+/// Whether `--trust-uid` may be honoured by a process running as `uid`: it is a test-bench
+/// switch (an ordinary user's `--dry-system` rynasd), so never as root nor as the packaged
+/// user (`system_uid`), where it would open the credential routes to another uid.
+fn check_trust_uid(uid: u32, system_uid: Option<u32>) -> Result<(), String> {
+    if uid == 0 {
+        return Err("--trust-uid is for the test bench only: refused when running as root".into());
+    }
+    if system_uid == Some(uid) {
+        return Err(format!("--trust-uid is for the test bench only: refused when running as the {SYSTEM_USER} system user"));
+    }
+    Ok(())
+}
+
 fn run(args: Args) -> Result<(), String> {
+    if args.trust_uid.is_some() {
+        let system_uid = nix::unistd::User::from_name(SYSTEM_USER).ok().flatten().map(|u| u.uid.as_raw());
+        check_trust_uid(nix::unistd::getuid().as_raw(), system_uid)?;
+        check_trust_uid(nix::unistd::geteuid().as_raw(), system_uid)?;
+    }
     let listener = match activation::from_systemd()? {
         Some(l) => l,
         None => activation::bind(&args.socket)?,
@@ -75,6 +103,16 @@ fn run(args: Args) -> Result<(), String> {
             listener: tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?,
             allowed: server::allowed_uids(),
         };
+        // V1: rynasd's access list, then the cameras and their event sources (credentials
+        // arrive with rynasd's first delivery; until then the cameras show "no credentials")
+        ctx.access.set_path(args.access_file.clone());
+        if let Some(uid) = args.trust_uid {
+            rynas_surveillance::api::internal::trust_uid(uid);
+        }
+        if let Err(e) = ctx.access.reload_default() {
+            tracing::warn!("access list: {e}");
+        }
+        rynas_surveillance::camera::init(&ctx)?;
         tracing::info!("rynas-surveillanced {} serving ({cameras} cameras, {enabled} enabled)", env!("CARGO_PKG_VERSION"));
         server::serve(listener, ctx, Duration::from_secs(args.idle_exit.max(1))).await.map_err(|e| e.to_string())
     })?;
@@ -82,4 +120,19 @@ fn run(args: Args) -> Result<(), String> {
         db::tidy(&c);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_uid_only_on_a_bench() {
+        assert!(check_trust_uid(1000, Some(990)).is_ok());
+        assert!(check_trust_uid(1000, None).is_ok());
+        let root = check_trust_uid(0, Some(990)).unwrap_err();
+        assert!(root.contains("root"), "{root}");
+        let system = check_trust_uid(990, Some(990)).unwrap_err();
+        assert!(system.contains(SYSTEM_USER), "{system}");
+    }
 }

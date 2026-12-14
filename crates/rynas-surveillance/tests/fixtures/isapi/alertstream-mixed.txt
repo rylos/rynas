@@ -1,0 +1,90 @@
+--boundary
+Content-Type: application/xml; charset="UTF-8"
+Content-Length: 478
+
+<EventNotificationAlert version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+<ipAddress>0.0.0.0</ipAddress>
+<portNo>80</portNo>
+<protocol>HTTP</protocol>
+<macAddress>00:00:00:00:00:00</macAddress>
+<channelID>1</channelID>
+<dateTime>2026-12-13T10:00:00+01:00</dateTime>
+<activePostCount>0</activePostCount>
+<eventType>videoloss</eventType>
+<eventState>inactive</eventState>
+<eventDescription>videoloss alarm</eventDescription>
+</EventNotificationAlert>
+
+--boundary
+Content-Type: application/xml; charset="UTF-8"
+Content-Length: 470
+
+<?xml version="1.0" encoding="UTF-8"?>
+<EventNotificationAlert version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+<ipAddress>0.0.0.0</ipAddress>
+<portNo>80</portNo>
+<protocol>HTTP</protocol>
+<macAddress>00:00:00:00:00:00</macAddress>
+<channelID>1</channelID>
+<dateTime>2026-12-13T10:00:01+01:00</dateTime>
+<activePostCount>1</activePostCount>
+<eventType>VMD</eventType>
+<eventState>active</eventState>
+<eventDescription>Motion alarm</eventDescription>
+</EventNotificationAlert>
+
+--boundary
+Content-Type: application/xml
+
+<ns0:EventNotificationAlert version="2.0" xmlns:ns0="http://www.isapi.org/ver20/XMLSchema">
+<ns0:channelID>1</ns0:channelID>
+<ns0:dateTime>2026-12-13T10:00:02+01:00</ns0:dateTime>
+<ns0:activePostCount>2</ns0:activePostCount>
+<ns0:eventType>VMD</ns0:eventType>
+<ns0:eventState>active</ns0:eventState>
+<ns0:eventDescription>Motion alarm</ns0:eventDescription>
+</ns0:EventNotificationAlert >
+--boundary
+Content-Type: image/jpeg
+Content-Length: 24
+
+JFIF-placeholder-picture
+--boundary
+Content-Type: text/xml
+
+<EventNotificationAlert>
+<channelID>1</channelID>
+<dateTime>2026-12-13T10:00:02+01:00</dateTime>
+<activePostCount>1</activePostCount>
+<eventType>PIR</eventType>
+<eventState>active</eventState>
+<eventDescription>PIR alarm</eventDescription>
+</EventNotificationAlert>
+--MIME_boundary
+Content-Type: application/xml; charset="UTF-8"
+
+<EventNotificationAlert version="1.0" xmlns="http://www.hikvision.com/ver10/XMLSchema">
+<channelID>1</channelID>
+<dateTime>2026-12-13T10:00:05+01:00</dateTime>
+<activePostCount>0</activePostCount>
+<eventType>VMD</eventType>
+<eventState>inactive</eventState>
+<eventDescription>Motion alarm</eventDescription>
+</EventNotificationAlert>
+--boundary
+Content-Type: application/xml; charset="UTF-8"
+
+<EventNotificationAlert version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+<channelID>1</channelID>
+<dateTime>2026-12-13T10:00:06+01:00</dateTime>
+<activePostCount>1</activePostCount>
+<eventType>linedetection</eventType>
+<eventState>active</eventState>
+<eventDescription>linedetection alarm</eventDescription>
+<DetectionRegionList><DetectionRegionEntry><regionID>1</regionID></DetectionRegionEntry></DetectionRegionList>
+</EventNotificationAlert>
+--boundary
+Content-Type: application/xml; charset="UTF-8"
+
+<EventNotificationAlert version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema"><channelID>1</channelID><eventType>videoloss</eventType><eventState>inactive</eventState></EventNotificationAlert>
+--boundary--

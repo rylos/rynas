@@ -922,6 +922,11 @@ pub mod internal {
         pub camera_id: u64,
         pub username: String,
         pub password: String,
+        /// When rynasd stored these credentials, Unix ms (0: unknown). The plugin keeps a
+        /// full delivery's entry for a camera whose address changed only when it is newer
+        /// than the change (credentials set again while the plugin was not running).
+        #[serde(default)]
+        pub updated_ms: u64,
     }
 
     impl std::fmt::Debug for CameraSecret {
@@ -1037,7 +1042,7 @@ mod tests {
     fn secrets_never_print() {
         let s = CameraSecretInput { username: "admin".into(), password: "hunter22".into() };
         assert!(!format!("{s:?}").contains("hunter22"));
-        let s = internal::CameraSecret { camera_id: 1, username: "admin".into(), password: "hunter22".into() };
+        let s = internal::CameraSecret { camera_id: 1, username: "admin".into(), password: "hunter22".into(), updated_ms: 0 };
         assert!(!format!("{s:?}").contains("hunter22"));
     }
 

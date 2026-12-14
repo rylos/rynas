@@ -162,6 +162,30 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE UNIQUE INDEX perm_one ON perm (ifnull(camera_id, 0), principal_kind, principal);
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
+    // 2: V1 cameras (docs/surveillance/v1-work-packages.md, F): the ONVIF port and path as
+    // typed, the event source the camera chose (NULL: the global default) and what its last
+    // probe offered (JSON array of `EventSourceOffer`; `driver_events` stays the resolved
+    // driver), the global event source and "quiet too long" threshold, and that threshold per
+    // camera
+    "ALTER TABLE camera ADD COLUMN onvif_port INTEGER;
+    ALTER TABLE camera ADD COLUMN onvif_path TEXT;
+    ALTER TABLE camera ADD COLUMN event_choice TEXT CHECK (event_choice IN
+        ('auto', 'vendor_stream', 'onvif_pullpoint', 'push', 'polling', 'nas_motion', 'none'));
+    ALTER TABLE camera ADD COLUMN event_offers TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE setting_default ADD COLUMN event_source TEXT NOT NULL DEFAULT 'auto' CHECK (event_source IN
+        ('auto', 'vendor_stream', 'onvif_pullpoint', 'push', 'polling', 'nas_motion', 'none'));
+    ALTER TABLE setting_default ADD COLUMN quiet_warn_h INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE camera_setting ADD COLUMN quiet_warn_h INTEGER;",
+    // 3: camera ids are never reused (rynasd keeps sealed credentials by camera id: a new camera
+    // must not inherit a deleted one's): the highest id ever given, kept by a trigger, the next
+    // id taken above it (`camera::store::insert`); and `creds_revoked`, when (Unix ms, 0: never)
+    // a camera's address last changed: a full delivery's credentials sealed before then were
+    // given for the old address and are not kept (`api::internal`)
+    "INSERT INTO meta (key, value) VALUES ('camera_id_max', (SELECT ifnull(max(id), 0) FROM camera));
+    CREATE TRIGGER camera_id_max AFTER INSERT ON camera BEGIN
+        UPDATE meta SET value = max(CAST(value AS INTEGER), NEW.id) WHERE key = 'camera_id_max';
+    END;
+    ALTER TABLE camera ADD COLUMN creds_revoked INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build writes.
@@ -309,5 +333,48 @@ mod tests {
         // the rights on every camera stay
         let n: i64 = c.query_row("SELECT COUNT(*) FROM perm", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// Migration 2 (V1): a schema-1 index keeps its cameras and gains the new columns.
+    #[test]
+    fn migration_2_adds_the_v1_columns() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(FILE);
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(&format!("BEGIN; {}; PRAGMA user_version = 1; COMMIT;", MIGRATIONS[0].trim_end().trim_end_matches(';'))).unwrap();
+        c.execute("INSERT INTO camera (id, name, host) VALUES (1, 'Door', 'cam.example.lan')", []).unwrap();
+        drop(c);
+        let c = open(&p).unwrap();
+        assert_eq!(schema(&c).unwrap(), SCHEMA);
+        let row: (Option<i64>, Option<String>, Option<String>, String) =
+            c.query_row("SELECT onvif_port, onvif_path, event_choice, event_offers FROM camera WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        assert_eq!(row, (None, None, None, "[]".into()));
+        let g: (String, i64) = c.query_row("SELECT event_source, quiet_warn_h FROM setting_default", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(g, ("auto".into(), 0));
+        assert!(c.execute("UPDATE camera SET event_choice = 'x'", []).is_err());
+        c.execute("INSERT INTO camera_setting (camera_id, quiet_warn_h) VALUES (1, 48)", []).unwrap();
+    }
+
+    /// Migration 3: the highest camera id survives deletes (ids already used before the step
+    /// count too) and cameras gain `creds_revoked`.
+    #[test]
+    fn migration_3_remembers_the_highest_camera_id() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(FILE);
+        let c = Connection::open(&p).unwrap();
+        let two = format!("{}; {}", MIGRATIONS[0].trim_end().trim_end_matches(';'), MIGRATIONS[1].trim_end().trim_end_matches(';'));
+        c.execute_batch(&format!("BEGIN; {two}; PRAGMA user_version = 2; COMMIT;")).unwrap();
+        c.execute("INSERT INTO camera (id, name, host) VALUES (4, 'Door', 'cam.example.lan')", []).unwrap();
+        drop(c);
+        let c = open(&p).unwrap();
+        let max = |c: &Connection| c.query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'camera_id_max'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(max(&c), 4);
+        c.execute("INSERT INTO camera (id, name, host) VALUES (7, 'Yard', 'cam2.example.lan')", []).unwrap();
+        c.execute("DELETE FROM camera", []).unwrap();
+        assert_eq!(max(&c), 7, "a delete keeps the highest id");
+        c.execute("INSERT INTO camera (id, name, host) VALUES (2, 'Low', 'cam3.example.lan')", []).unwrap();
+        assert_eq!(max(&c), 7, "a lower id does not lower it");
+        let revoked: i64 = c.query_row("SELECT creds_revoked FROM camera WHERE id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(revoked, 0);
     }
 }

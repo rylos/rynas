@@ -356,9 +356,18 @@ mod tests {
         let sock = d.path().join("surveillance.sock");
         let server = tokio::spawn(serve(listen(&sock), ctx(d.path()), Duration::from_millis(300)));
         let base = "/v1/plugins/surveillance";
-        for (m, p) in [("GET", "cameras"), ("GET", "cameras/1"), ("GET", "cameras/1/status"), ("GET", "status/cameras"), ("GET", "settings"), ("GET", "permissions"), ("GET", "cameras/1/walk-test")] {
+        // a user missing from the access list sees no camera and may not read settings (F)
+        for (m, p, want) in [
+            ("GET", "cameras", StatusCode::OK),
+            ("GET", "cameras/1", StatusCode::NOT_FOUND),
+            ("GET", "cameras/1/status", StatusCode::NOT_FOUND),
+            ("GET", "status/cameras", StatusCode::OK),
+            ("GET", "settings", StatusCode::FORBIDDEN),
+            ("GET", "permissions", StatusCode::FORBIDDEN),
+            ("GET", "cameras/1/walk-test", StatusCode::NOT_FOUND),
+        ] {
             let (s, v) = call(&sock, m, &format!("{base}/{p}"), Some("alice"), "").await;
-            assert_eq!((s, v["code"].as_str()), (StatusCode::NOT_IMPLEMENTED, Some(error_codes::NOT_AVAILABLE)), "{m} {p}");
+            assert_eq!(s, want, "{m} {p}: {v}");
         }
         let (s, _) = call(&sock, "GET", &format!("{base}/cameras"), None, "").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -459,5 +468,160 @@ mod tests {
         drop(s);
         tokio::time::timeout(Duration::from_secs(5), server).await.expect("left when idle").unwrap().unwrap();
         assert_eq!(activity.running.load(Ordering::SeqCst), 0);
+    }
+
+    async fn wait_for(what: &str, mut ok: impl AsyncFnMut() -> bool) {
+        for _ in 0..150 {
+            if ok().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// V1 (F): camera CRUD with rights, settings and permissions round-trip, the supervisor
+    /// probing and running the picked source with the delivered credentials, health, the walk
+    /// test (long-poll), restart on change, the enabled count.
+    #[tokio::test]
+    async fn cameras_rights_health_and_walk_test() {
+        use rynas_api_types::surveillance::EventDriver;
+        use rynas_api_types::surveillance::internal::{AccessFile, AccessUser, CameraSecret, SecretsDelivery};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("surveillance.sock");
+        let ctx = ctx(d.path());
+        ctx.access.replace(AccessFile {
+            revision: 1,
+            users: vec![
+                AccessUser { name: "admin".into(), groups: vec![], admin: true },
+                AccessUser { name: "ann".into(), groups: vec!["family".into()], admin: false },
+                AccessUser { name: "bob".into(), groups: vec![], admin: false },
+            ],
+        });
+        let (sources, probes, stats) = crate::camera::supervisor::fake::drivers(vec![EventDriver::OnvifPull, EventDriver::Isapi]);
+        ctx.supervisor.attach_with(&ctx, sources, probes);
+        crate::camera::init(&ctx).unwrap();
+        let (activity, secrets, supervisor) = (ctx.activity.clone(), ctx.secrets.clone(), ctx.supervisor.clone());
+        let server = tokio::spawn(serve(listen(&sock), ctx, Duration::from_secs(30)));
+        let b = "/v1/plugins/surveillance";
+        let s = sock.as_path();
+
+        // create: administrators only, values checked
+        let cam = r#"{"name":"Door","enabled":true,"address":{"host":"192.0.2.10","http_port":8890},"overrides":{"pre_s":10}}"#;
+        assert_eq!(call(s, "POST", &format!("{b}/cameras"), Some("ann"), cam).await.0, StatusCode::FORBIDDEN);
+        for bad in [r#"{"name":"D","address":{"host":"http://x"}}"#, r#"{"name":"D","address":{"host":"x"},"overrides":{"pre_s":31}}"#] {
+            assert_eq!(call(s, "POST", &format!("{b}/cameras"), Some("admin"), bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (st, v) = call(s, "POST", &format!("{b}/cameras"), Some("admin"), cam).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let id = v["id"].as_u64().unwrap();
+        assert_eq!(activity.enabled.load(SeqCst), 1, "an enabled camera keeps the daemon up");
+
+        // no right: as if it did not exist
+        let (_, v) = call(s, "GET", &format!("{b}/cameras"), Some("ann"), "").await;
+        assert_eq!(v["cameras"].as_array().unwrap().len(), 0);
+        for (m, body) in [("GET", ""), ("PUT", cam), ("DELETE", "")] {
+            assert_eq!(call(s, m, &format!("{b}/cameras/{id}"), Some("ann"), body).await.0, StatusCode::NOT_FOUND, "{m}");
+        }
+
+        // permissions: administrators, names checked, round-trip
+        let bad = r#"{"entries":[{"kind":"user","name":"zed","rights":{"live":true}}]}"#;
+        assert_eq!(call(s, "PUT", &format!("{b}/permissions"), Some("admin"), bad).await.0, StatusCode::BAD_REQUEST);
+        let perms = format!(r#"{{"entries":[{{"camera_id":{id},"kind":"group","name":"family","rights":{{"live":true}}}},{{"kind":"user","name":"bob","rights":{{}}}}]}}"#);
+        assert_eq!(call(s, "PUT", &format!("{b}/permissions"), Some("ann"), &perms).await.0, StatusCode::FORBIDDEN);
+        let (st, v) = call(s, "PUT", &format!("{b}/permissions"), Some("admin"), &perms).await;
+        assert_eq!((st, v["entries"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{v}");
+        assert_eq!(call(s, "GET", &format!("{b}/permissions"), Some("admin"), "").await.1, v);
+
+        // live only: sees it, may not edit or delete it
+        let (_, v) = call(s, "GET", &format!("{b}/cameras"), Some("ann"), "").await;
+        assert_eq!((v["cameras"][0]["id"].as_u64(), v["cameras"][0]["rights"]["live"].as_bool(), v["cameras"][0]["rights"]["manage"].as_bool()), (Some(id), Some(true), Some(false)));
+        let (st, v) = call(s, "GET", &format!("{b}/cameras/{id}"), Some("ann"), "").await;
+        assert_eq!((st, v["effective"]["pre_s"].as_u64(), v["effective"]["post_s"].as_u64(), v["credentials_set"].as_bool()), (StatusCode::OK, Some(10), Some(5), Some(false)));
+        for (m, p, body) in [("PUT", "", cam), ("DELETE", "", ""), ("POST", "/walk-test", "{}"), ("POST", "/probe", "")] {
+            assert_eq!(call(s, m, &format!("{b}/cameras/{id}{p}"), Some("ann"), body).await.0, StatusCode::FORBIDDEN, "{m} {p}");
+        }
+        assert_eq!(call(s, "GET", &format!("{b}/cameras/{id}"), Some("bob"), "").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(s, "GET", &format!("{b}/settings"), Some("ann"), "").await.0, StatusCode::FORBIDDEN);
+
+        // global settings: the camera's own pre-roll stays, the post-roll follows
+        let (st, mut g) = call(s, "GET", &format!("{b}/settings"), Some("admin"), "").await;
+        assert_eq!(st, StatusCode::OK);
+        g["post_s"] = 7.into();
+        assert_eq!(call(s, "PUT", &format!("{b}/settings"), Some("ann"), &g.to_string()).await.0, StatusCode::FORBIDDEN);
+        let (st, v) = call(s, "PUT", &format!("{b}/settings"), Some("admin"), &g.to_string()).await;
+        assert_eq!((st, v), (StatusCode::OK, g.clone()));
+        let (_, v) = call(s, "GET", &format!("{b}/cameras/{id}"), Some("admin"), "").await;
+        assert_eq!((v["effective"]["pre_s"].as_u64(), v["effective"]["post_s"].as_u64()), (Some(10), Some(7)));
+
+        // no credentials yet: offline with the reason
+        let (_, v) = call(s, "GET", &format!("{b}/cameras/{id}/status"), Some("ann"), "").await;
+        assert_eq!((v["state"].as_str(), v["last_error"]["code"].as_str(), v["level"].as_str()), (Some("offline"), Some("no_credentials"), Some("error")), "{v}");
+
+        // rynasd delivers credentials (package E) and restarts the source: probe, pick, run
+        let delivery = SecretsDelivery { full: false, secrets: vec![CameraSecret { camera_id: id, username: "bench".into(), password: "bench-pass".into(), updated_ms: 0 }], removed: vec![] };
+        let (_, changed) = secrets.apply(delivery, &|c| c == id);
+        for c in changed {
+            supervisor.start(c);
+        }
+        wait_for("events arriving", async || {
+            let (_, v) = call(s, "GET", &format!("{b}/cameras/{id}/status"), Some("ann"), "").await;
+            v["events_arriving"].as_bool() == Some(true) && v["last_event_ms"].is_u64()
+        })
+        .await;
+        let (_, v) = call(s, "GET", &format!("{b}/cameras/{id}"), Some("admin"), "").await;
+        assert_eq!((v["vendor"].as_str(), v["event_driver"].as_str(), v["control"].as_str(), v["credentials_set"].as_bool()), (Some("Bench"), Some("isapi"), Some("onvif"), Some(true)));
+        assert_eq!(v["streams"].as_array().map(Vec::len), Some(2), "the probe's streams kept");
+        assert_eq!(stats.user.lock().unwrap().as_deref(), Some("bench"));
+        let (_, v) = call(s, "GET", &format!("{b}/status/cameras"), Some("ann"), "").await;
+        assert_eq!((v["cameras"][0]["connected"].as_bool(), v["cameras"][0]["level"].as_str()), (Some(true), Some("ok")), "{v}");
+        let (_, v) = call(s, "GET", &format!("{b}/cameras/{id}/checks"), Some("admin"), "").await;
+        assert!(v["findings"].as_array().is_some_and(|f| f.is_empty()), "{v}");
+
+        // walk test: raw events by long-poll, kinds ticked
+        let (st, w) = call(s, "POST", &format!("{b}/cameras/{id}/walk-test"), Some("admin"), r#"{"seconds":30}"#).await;
+        assert_eq!((st, w["running"].as_bool()), (StatusCode::OK, Some(true)));
+        let (_, w) = call(s, "GET", &format!("{b}/cameras/{id}/walk-test?after=0&wait=5"), Some("admin"), "").await;
+        let first = w["events"][0]["received_ms"].as_u64().expect("an event");
+        assert_eq!(w["events"][0]["source"].as_str(), Some("isapi"));
+        assert!(w["events"][0]["raw"].as_str().unwrap().starts_with("<event"));
+        let (_, w) = call(s, "GET", &format!("{b}/cameras/{id}/walk-test?after={first}&wait=5"), Some("admin"), "").await;
+        assert!(w["events"][0]["received_ms"].as_u64().unwrap() > first);
+        let kinds = w["kinds_seen"].as_array().unwrap();
+        assert!(kinds.contains(&"motion".into()) && kinds.contains(&"pir".into()), "{w}");
+        let (_, w) = call(s, "DELETE", &format!("{b}/cameras/{id}/walk-test"), Some("admin"), "").await;
+        assert_eq!(w["running"].as_bool(), Some(false));
+        assert_eq!(stats.runs.load(SeqCst), 1, "the walk test used the running subscription");
+
+        // a new address restarts the source (the old one stops first, the camera is probed again)
+        let moved = r#"{"name":"Door","enabled":true,"address":{"host":"192.0.2.11","http_port":8890},"overrides":{"pre_s":10}}"#;
+        let (st, v) = call(s, "PUT", &format!("{b}/cameras/{id}"), Some("admin"), moved).await;
+        assert_eq!((st, v["address"]["host"].as_str(), v["credentials_set"].as_bool()), (StatusCode::OK, Some("192.0.2.11"), Some(false)), "{v}");
+        // the credentials were given for the old address: dropped until rynasd delivers new ones
+        let delivery = SecretsDelivery { full: false, secrets: vec![CameraSecret { camera_id: id, username: "bench".into(), password: "bench-pass".into(), updated_ms: 0 }], removed: vec![] };
+        let (_, changed) = secrets.apply(delivery, &|c| c == id);
+        for c in changed {
+            supervisor.start(c);
+        }
+        wait_for("the restart", async || stats.runs.load(SeqCst) == 2).await;
+        assert_eq!((stats.stops.load(SeqCst), stats.probes.load(SeqCst)), (1, 2));
+
+        // disabled: the source stops, the daemon may leave
+        let off = moved.replace(r#""enabled":true"#, r#""enabled":false"#);
+        assert_eq!(call(s, "PUT", &format!("{b}/cameras/{id}"), Some("admin"), &off).await.0, StatusCode::OK);
+        wait_for("the stop", async || stats.stops.load(SeqCst) == 2).await;
+        let (_, v) = call(s, "GET", &format!("{b}/cameras/{id}/status"), Some("admin"), "").await;
+        assert_eq!((v["state"].as_str(), v["level"].as_str()), (Some("disabled"), Some("off")));
+        assert_eq!(activity.enabled.load(SeqCst), 0);
+
+        // delete: administrators only (403 for a user who sees it), then gone
+        assert_eq!(call(s, "DELETE", &format!("{b}/cameras/{id}"), Some("ann"), "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(s, "DELETE", &format!("{b}/cameras/{id}"), Some("admin"), "").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(s, "GET", &format!("{b}/cameras/{id}"), Some("admin"), "").await.0, StatusCode::NOT_FOUND);
+        let (_, v) = call(s, "GET", &format!("{b}/permissions"), Some("admin"), "").await;
+        assert_eq!(v["entries"].as_array().map(Vec::len), Some(0), "the camera's grants went with it");
+        server.abort();
     }
 }

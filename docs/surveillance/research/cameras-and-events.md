@@ -115,6 +115,11 @@ Newer Foscam models add `humanDetectAlarm` and use `getMotionDetectConfig1`/`set
 the FI98xx use the plain commands. The "2" state lasts for the camera's alarm window, then falls back
 to 1; there is no event history, so a poller only sees edges at its own polling granularity.
 
+Verified 2026-12-13 on a commercial NAS recorder (the maintainer's): it polls `getDevState` every
+1000 ms with one reused HTTP client, and its parser also reads `humanDetectAlarmState` and
+`carDetectAlarmState` (2 = alarm) besides `motionDetectAlarm`, `soundAlarm` and `IOAlarm`; the
+rynas Foscam driver does the same (human and car as motion events under their own topics).
+
 ### 2.3 Motion configuration (read for the UI, write only if the user asks)
 
 `getMotionDetectConfig` (visitor) / `setMotionDetectConfig` (admin):
