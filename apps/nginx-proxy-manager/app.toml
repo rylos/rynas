@@ -86,3 +86,9 @@ text = "Nginx Proxy Manager needs ports 80 and 443. Switch Web access to externa
 [[notes]]
 level = "info"
 text = "Forward proxy hosts to host.docker.internal and the app's port (or the NAS address). Sign in with the e-mail chosen here and the password shown after install."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "app"
+path = "/data/database.sqlite"

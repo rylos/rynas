@@ -22,6 +22,10 @@ use crate::scheduler::{NotifyPolicy, Retry, TaskRun, TaskTrigger};
 /// simulator) and the web interface, so that the preview is what forget removes.
 pub mod retention;
 
+/// The setting groups of a configuration archive (B2, package D): which configuration keys a
+/// selective restore stages together.
+pub mod settings;
+
 /// Configuration key of the jobs.
 pub const BACKUP_KEY: &str = "backup";
 
@@ -177,6 +181,9 @@ pub enum BackupSource {
     Folder { path: String },
     /// rynas' own configuration: a `.rynasbak` export encrypted with the repository password.
     Config,
+    /// A Docker compose stack with its folders, named volumes and database dumps, kept
+    /// consistent as [`AppBackup`] says (B2). Restorable on its own ("B2 API").
+    App(AppBackup),
 }
 
 /// Snapshots to keep (0: that rule is off). At least one rule must be on.
@@ -209,7 +216,7 @@ pub struct Retention {
 }
 
 impl Retention {
-    /// Smart recycle: a week of daily copies, a month of weeklies, a year of monthlies.
+    /// Thinning: a week of daily copies, a month of weeklies, a year of monthlies.
     pub const SMART: Retention = Retention {
         last: 3,
         hourly: 24,
@@ -507,6 +514,15 @@ pub struct RunState {
     /// Temporary read-only snapshots (`<parent>/.rynas-backup/<job>-<n>`).
     #[serde(default)]
     pub temp_snapshots: Vec<String>,
+    /// B2: the staging folders of the apps' manifests and database dumps
+    /// (`<volume>/.rynas-backup/apps-<job>/<stack>`), removed at the next start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_staging: Vec<String>,
+    /// B2: the apps whose `before_backup` hooks began, with only their `after_backup` hooks
+    /// with `always` (recorded before the first before-hook, cleared once the after-hooks
+    /// ran): a run cut short by a rynasd stop still owes them, run at the next start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed_hooks: Vec<AppBackup>,
 }
 
 /// A job as the session user sees it.
@@ -1207,6 +1223,599 @@ impl BackupDefaults {
     }
 }
 
+// ---- B2: apps and settings (docs/backup/plan.md "B2 API") ----
+
+// Ownership (docs/backup/b2-work-packages.md): the types below are the contract of every B2
+// package; a package adds fields only as `#[serde(default)]` and tells the others.
+
+/// Prefix of the path a run records an app's manifest and dumps under, in its own version
+/// of the run: `/rynas-apps/<stack>` holds [`APP_MANIFEST`] and `dumps/…`.
+pub const APP_ROOT: &str = "/rynas-apps";
+/// The manifest file of an app's version ([`AppManifest`]), below `/rynas-apps/<stack>/`.
+pub const APP_MANIFEST: &str = "app.json";
+/// Format of [`AppManifest`]; a restore refuses a newer one.
+pub const APP_FORMAT: u32 = 1;
+/// Tag every version of one run carries (`rynas-run:<started_ms>`): an app's versions of
+/// one run (its manifest, stack folder, outside folders, named volumes) are found by it.
+pub const RUN_TAG_PREFIX: &str = "rynas-run:";
+/// Default time limit of a hook, and the highest accepted.
+pub const HOOK_TIMEOUT_DEFAULT_S: u32 = 300;
+pub const HOOK_TIMEOUT_MAX_S: u32 = 3600;
+/// Most hooks and dumps of one app.
+pub const APP_HOOKS_MAX: usize = 16;
+pub const APP_DUMPS_MAX: usize = 16;
+/// Where a configuration source sits in its version: the `.rynasbak` of the run.
+pub const CONFIG_ARCHIVE_PATH: &str = "/rynas-config/rynas.rynasbak";
+/// Largest `.rynasbak` accepted by `POST /api/v1/backup/config/import`.
+pub const CONFIG_UPLOAD_MAX: u64 = 64 << 20;
+/// How long an uploaded `.rynasbak` waits for its import (then it is deleted).
+pub const CONFIG_UPLOAD_TTL_S: u64 = 3600;
+
+/// The run tag of a run started at `started_ms` ([`RUN_TAG_PREFIX`]).
+pub fn run_tag(started_ms: u64) -> String {
+    format!("{RUN_TAG_PREFIX}{started_ms}")
+}
+
+/// The path an app's manifest and dumps are recorded under (`/rynas-apps/<stack>`).
+pub fn app_path(stack: &str) -> String {
+    format!("{APP_ROOT}/{stack}")
+}
+
+/// How an app is kept consistent while its data is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMode {
+    /// The app keeps running; its folders are read from read-only btrfs snapshots taken at
+    /// the same moment (crash-consistent, as after a power cut). Dumps, when set, run first.
+    #[default]
+    KeepRunning,
+    /// The database dumps run first (consistent copies while the app runs), then the folders
+    /// as in `keep_running`; a restore can load the dumps instead of the database files.
+    DumpFirst,
+    /// The stack is stopped (dumps, when set, run before), its folders frozen in snapshots,
+    /// then it starts again at once (without snapshots: after the backup).
+    Stop,
+}
+
+/// A database engine a dump preset knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbEngine {
+    /// `pg_dump -Fc` per database (or `pg_dumpall`) inside the service's container, plus
+    /// `pg_dumpall --globals-only` (roles).
+    Postgres,
+    /// `mariadb-dump --single-transaction --routines --events` inside the container (the
+    /// `mysqldump` of older images when `mariadb-dump` is missing).
+    Mariadb,
+    /// The SQLite online backup of a database file in one of the service's folders, made by
+    /// rynasd on the host (the image needs no sqlite3), WAL included.
+    Sqlite,
+}
+
+/// A database dump preset of an app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbDump {
+    pub engine: DbEngine,
+    /// The compose service running the database; for SQLite the service whose folder holds
+    /// the file.
+    pub service: String,
+    /// Databases dumped; empty: all of them (one file each, plus the roles for PostgreSQL).
+    /// Ignored for SQLite.
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// The database user the dump runs as; empty: the image's own (`POSTGRES_USER`,
+    /// `root`).
+    #[serde(default)]
+    pub user: String,
+    /// The name of the container's environment variable holding that user's password
+    /// (`POSTGRES_PASSWORD`, `MARIADB_ROOT_PASSWORD`); never the password itself. Empty: none
+    /// (a local socket that trusts the user).
+    #[serde(default)]
+    pub password_env: String,
+    /// SQLite: the database file as the container sees it (`/config/app.db`), mapped to the
+    /// host through the service's folders.
+    #[serde(default)]
+    pub path: String,
+}
+
+/// When a hook runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookPoint {
+    /// Before the app's dumps and stop.
+    BeforeBackup,
+    /// After the backup of the run (its condition says whether only after a success); runs
+    /// only when the app's `before_backup` hooks ran.
+    AfterBackup,
+    /// After a restore of the app started it again.
+    AfterRestore,
+}
+
+/// What a hook's failure does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HookMode {
+    /// Must succeed: a failure (or its time limit) fails the run; the app is started again.
+    #[default]
+    Essential,
+    /// A failure is a warning of the run.
+    Optional,
+    /// Started and not waited for (its result is logged when it ends, within its time
+    /// limit).
+    Async,
+}
+
+/// Whether an `after_*` hook runs after a failed run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HookCondition {
+    /// Only after a successful run.
+    #[default]
+    SuccessOnly,
+    /// After every run that reached the hook's point, failed ones included.
+    Always,
+}
+
+/// A command run inside one of the app's containers (`docker exec`, no shell unless the
+/// command starts one). Environment: `RYNAS_HOOK` (the point), `RYNAS_JOB`, `RYNAS_STACK`,
+/// `RYNAS_RESULT` (`ok` | `failed`, after-hooks only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppHook {
+    pub point: HookPoint,
+    /// The compose service whose running container runs the command.
+    pub service: String,
+    /// The command and its arguments (1 to 64, each ≤ 1024 bytes).
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub mode: HookMode,
+    /// For `after_*` points; ignored before.
+    #[serde(default)]
+    pub condition: HookCondition,
+    /// 1 to [`HOOK_TIMEOUT_MAX_S`]; default [`HOOK_TIMEOUT_DEFAULT_S`].
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_s: u32,
+}
+
+fn default_hook_timeout() -> u32 {
+    HOOK_TIMEOUT_DEFAULT_S
+}
+
+/// One app of a job ([`BackupSource::App`]): what is read and how it is kept consistent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppBackup {
+    /// The compose project (stack) name: its folder `/<vol>/docker/stacks/<stack>`.
+    pub stack: String,
+    #[serde(default)]
+    pub mode: AppMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dumps: Vec<DbDump>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<AppHook>,
+    /// The stack's named Docker volumes too (default on).
+    #[serde(default = "yes")]
+    pub named_volumes: bool,
+    /// The stack's folders outside its stack folder (an SSD volume) too (default on). Shared
+    /// folders mapped into the app are never included: they are backed up as shares.
+    #[serde(default = "yes")]
+    pub outside_folders: bool,
+    /// Glob patterns left out of the app's folders (on top of the job's), e.g. caches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excludes: Vec<String>,
+}
+
+impl AppBackup {
+    /// An app with the defaults (keep running, named volumes and outside folders included).
+    pub fn new(stack: impl Into<String>) -> Self {
+        Self {
+            stack: stack.into(),
+            mode: AppMode::KeepRunning,
+            dumps: Vec::new(),
+            hooks: Vec::new(),
+            named_volumes: true,
+            outside_folders: true,
+            excludes: Vec::new(),
+        }
+    }
+}
+
+/// What one folder of an app is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AppFolderRole {
+    /// The stack folder (compose file, `.env`, the folders below it).
+    Stack,
+    /// A bind folder outside the stack folder: the services and the paths they mount it at.
+    Outside {
+        #[serde(default)]
+        mounts: Vec<AppMount>,
+    },
+    /// A named Docker volume (its `_data` folder in the engine's data root).
+    Volume { name: String },
+}
+
+/// Where a service mounts a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppMount {
+    pub service: String,
+    pub target: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// One folder an app's backup reads (each its own version of the run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppFolder {
+    /// The real path on the NAS (the version's path).
+    pub path: String,
+    pub role: AppFolderRole,
+}
+
+/// Why a folder of an app is not backed up with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// A shared folder of the NAS (back it up as a share).
+    Share,
+    /// A system path (`/etc/localtime`, the Docker socket, a device).
+    System,
+    /// Outside folders or named volumes are turned off for the app.
+    TurnedOff,
+    /// A catalogue folder marked as a cache.
+    Cache,
+}
+
+/// A folder left out of an app's backup, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedFolder {
+    pub path: String,
+    pub reason: SkipReason,
+    #[serde(default)]
+    pub mounts: Vec<AppMount>,
+}
+
+/// The catalogue entry an app was installed from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogRef {
+    pub app: String,
+    pub version: String,
+}
+
+/// One dump file of an app's version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpRecord {
+    pub engine: DbEngine,
+    pub service: String,
+    /// The database; `None`: every database of the server (or the SQLite file).
+    #[serde(default)]
+    pub database: Option<String>,
+    /// Relative to `/rynas-apps/<stack>/` (`dumps/db/immich.pgdump`, `dumps/db/globals.sql`).
+    pub file: String,
+    pub bytes: u64,
+    /// `pg_dump (PostgreSQL) 16.4`, `mariadb-dump … 11.4`, `SQLite 3.46`: a restore into an
+    /// older server may refuse the dump.
+    #[serde(default)]
+    pub tool_version: String,
+    /// The roles and other server-wide objects (PostgreSQL `--globals-only`), loaded first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub globals: bool,
+}
+
+/// `/rynas-apps/<stack>/app.json` in an app's version: everything a restore on a clean NAS
+/// needs to rebuild the stack (its folders are versions of the same run, [`RUN_TAG_PREFIX`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppManifest {
+    /// [`APP_FORMAT`].
+    pub format: u32,
+    pub stack: String,
+    pub created_ms: u64,
+    pub hostname: String,
+    pub rynas_version: String,
+    /// The run's tag (`rynas-run:<started_ms>`).
+    pub run_tag: String,
+    /// The stack folder (`/vol1/docker/stacks/immich`) and its compose file name in it.
+    pub stack_dir: String,
+    pub compose_file: String,
+    #[serde(default)]
+    pub catalog: Option<CatalogRef>,
+    /// The settings the app was backed up with.
+    pub backup: AppBackup,
+    pub folders: Vec<AppFolder>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedFolder>,
+    #[serde(default)]
+    pub dumps: Vec<DumpRecord>,
+    /// Image of each service at backup time (`postgres:16@sha256:…`): a restore pulls these.
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+    /// Services in the order compose starts them (dependencies first): the database
+    /// services start alone first when dumps are loaded.
+    #[serde(default)]
+    pub start_order: Vec<String>,
+    /// The named volumes of [`AppFolderRole::Volume`] by their engine name: how the compose
+    /// file declares them (a restore under another name gives each its own). Empty in
+    /// manifests of older rynas.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, AppVolume>,
+    /// Folders of [`AppManifest::folders`] that did not exist when the run read them: not
+    /// backed up (skipped with a warning), so they have no version of the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<String>,
+}
+
+/// How a stack's compose file declares one of its named volumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppVolume {
+    /// Its key under `volumes:` in the compose file.
+    pub key: String,
+    /// `external: true`: made and shared outside the stack.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+}
+
+/// `GET /api/v1/backup/apps`: a stack that can be added to a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppCandidate {
+    pub stack: String,
+    /// `None`: a stack without a folder rynas knows (made by hand outside the stacks
+    /// folder): its folders and volumes can be chosen as folders, not as an app.
+    #[serde(default)]
+    pub stack_dir: Option<String>,
+    #[serde(default)]
+    pub catalog: Option<CatalogRef>,
+    pub services: Vec<String>,
+    /// Any of its containers runs.
+    pub running: bool,
+    /// What a backup of it reads with [`AppCandidate::suggested`].
+    pub folders: Vec<AppFolder>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedFolder>,
+    /// The settings proposed for it: the catalogue's dump presets, or the databases found
+    /// in its images (PostgreSQL, MariaDB; mode `dump_first`).
+    pub suggested: AppBackup,
+    /// Jobs that already back it up.
+    #[serde(default)]
+    pub jobs: Vec<String>,
+}
+
+/// One app version of a job (`GET …/jobs/{name}/apps`): the manifest's version and the
+/// versions of the same run it needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppVersion {
+    pub stack: String,
+    /// The id of the manifest's version (`/rynas-apps/<stack>`): the restore's `snapshot`.
+    pub snapshot: String,
+    pub time_ms: u64,
+    pub run_tag: String,
+    /// Every folder of the manifest has its version of the same run (retention may have
+    /// removed one, or the folder was missing at backup time: then only the dumps and the
+    /// files still there can be restored).
+    pub complete: bool,
+    /// Folders whose version of the run was removed (by the versions to keep).
+    #[serde(default)]
+    pub missing: Vec<String>,
+    /// Folders that did not exist at backup time: never backed up ([`AppManifest::absent`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<String>,
+    #[serde(default)]
+    pub dumps: u32,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+}
+
+/// Where a restore takes an app's database from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DbRestore {
+    /// The database folders as they were read (the default; crash-consistent in
+    /// `keep_running`).
+    #[default]
+    Files,
+    /// The dumps: the database folders start empty, the database services start alone, the
+    /// dumps are loaded (roles first), then the rest of the stack starts.
+    Dumps,
+}
+
+/// `POST …/jobs/{name}/apps/{stack}/plan` and `…/restore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRestoreRequest {
+    /// The app version ([`AppVersion::snapshot`], a full id).
+    pub snapshot: String,
+    /// The volume (`vol1`) the stack and its folders go to when their original volume is
+    /// not on this NAS, or to move them; `None`: the original places.
+    #[serde(default)]
+    pub volume: Option<String>,
+    /// Restore under another stack name (next to the existing one); `None`: the same name.
+    #[serde(default)]
+    pub rename: Option<String>,
+    #[serde(default)]
+    pub database: DbRestore,
+    /// Replace a stack of that name that exists: stopped, its folders kept aside
+    /// (`.before-restore-<ms>`). Without it an existing stack answers 409
+    /// `backup_app_exists`.
+    #[serde(default)]
+    pub replace: bool,
+    /// Start the stack when restored (default on).
+    #[serde(default = "yes")]
+    pub start: bool,
+}
+
+/// One folder of an app restore: from its version to its new place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRestoreFolder {
+    pub from: String,
+    pub to: String,
+    pub role: AppFolderRole,
+    /// The version of the same run holding it; `None`: missing (not restored).
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// The folder exists there (kept aside with `replace`).
+    #[serde(default)]
+    pub exists: bool,
+    /// Missing at backup time, never backed up (no `snapshot`, not removed by retention).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub absent: bool,
+}
+
+/// What a restore of an app would do (`…/plan`, no side effects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRestorePlan {
+    pub stack: String,
+    pub stack_dir: String,
+    pub folders: Vec<AppRestoreFolder>,
+    #[serde(default)]
+    pub dumps: Vec<DumpRecord>,
+    /// A stack of that name exists on this NAS.
+    #[serde(default)]
+    pub exists: bool,
+    /// Docker is installed and its engine answers.
+    #[serde(default)]
+    pub docker_ready: bool,
+    /// What stops the restore or needs a choice.
+    #[serde(default)]
+    pub problems: Vec<AppRestoreProblem>,
+}
+
+/// Why an app restore cannot run as asked (`detail`: English, for the log; the interface
+/// shows its own text by `kind`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRestoreProblem {
+    pub kind: AppRestoreProblemKind,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppRestoreProblemKind {
+    /// The original volume is not here: choose `volume`.
+    VolumeMissing,
+    /// The stack exists: `replace` or `rename`.
+    Exists,
+    /// Docker is not installed or not running.
+    DockerMissing,
+    /// A folder's version was removed: those files cannot come back.
+    FolderMissing,
+    /// A folder was missing at backup time and was not backed up: nothing to restore.
+    FolderAbsent,
+    /// `database: dumps` without dumps in this version.
+    NoDumps,
+    /// The manifest is from a newer rynas.
+    NewerFormat,
+    /// Not enough free space on the target volume for the folders.
+    Space,
+    /// A named volume is not the stack's own (external, or used by another stack): the
+    /// restore would change another app's data.
+    VolumeShared,
+}
+
+/// A setting group's caution, shown before a selective restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupCaution {
+    /// Refers to disks and volumes: on another NAS they may not exist.
+    OtherDisks,
+    /// Holds secrets sealed with the NAS' own key: on another NAS they must be entered again.
+    SealedSecrets,
+    /// Network and access settings: a wrong value can cut the connection to this page.
+    MayDisconnect,
+}
+
+/// One setting group of an archive ([`settings::SettingGroup`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingGroupView {
+    pub group: settings::SettingGroup,
+    /// The configuration keys of the group in the archive.
+    pub keys: Vec<String>,
+    /// Keys whose archived value differs from the applied one (what a restore stages).
+    #[serde(default)]
+    pub differs: Vec<String>,
+    /// Keys no domain of this NAS knows (skipped by a restore).
+    #[serde(default)]
+    pub unknown: Vec<String>,
+    #[serde(default)]
+    pub caution: Option<GroupCaution>,
+}
+
+/// What a configuration archive holds, by setting group (`…/config/inspect`, an upload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigArchiveView {
+    pub hostname: String,
+    pub created_ms: u64,
+    pub rynas_version: String,
+    /// The archive has secrets (TOTP); readable only with its passphrase.
+    pub has_secrets: bool,
+    /// Extra state databases in it (`notify.db`: restored only from the command line).
+    #[serde(default)]
+    pub databases: Vec<String>,
+    pub groups: Vec<SettingGroupView>,
+}
+
+/// Which settings a selective restore stages. Nothing is applied: the keys become a pending
+/// changeset of the session user, applied with `/api/v1/config/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConfigSelection {
+    #[serde(default)]
+    pub groups: Vec<settings::SettingGroup>,
+    /// Single keys on top of the groups.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// Write the archived TOTP secrets of users who have none here (needs the passphrase).
+    #[serde(default)]
+    pub restore_secrets: bool,
+    /// The archive's passphrase (an upload with secrets; a job's archive uses the
+    /// repository password, which rynasd has).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passphrase: String,
+}
+
+/// `POST …/jobs/{name}/config/inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSnapshotRequest {
+    /// A version holding the configuration ([`CONFIG_ARCHIVE_PATH`]), full id or `latest`.
+    pub snapshot: String,
+}
+
+/// `POST …/jobs/{name}/config/restore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSnapshotRestore {
+    pub snapshot: String,
+    #[serde(flatten)]
+    pub selection: ConfigSelection,
+}
+
+/// What a selective restore staged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConfigRestoreResult {
+    /// Keys staged (now pending).
+    pub staged: Vec<String>,
+    /// Selected keys whose archived value is the applied one.
+    #[serde(default)]
+    pub unchanged: Vec<String>,
+    /// Selected keys no domain of this NAS knows.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    #[serde(default)]
+    pub totp_restored: u32,
+}
+
+/// `POST /api/v1/backup/config/export`: the `.rynasbak` download. With a passphrase the
+/// secrets go in too (and the session must have signed in recently: 403
+/// `reauth_required`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConfigExportRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passphrase: String,
+}
+
+/// Answer of `POST /api/v1/backup/config/import` (the file as the body): kept
+/// [`CONFIG_UPLOAD_TTL_S`] for `POST …/import/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigUpload {
+    pub id: String,
+    pub expires_ms: u64,
+    pub archive: ConfigArchiveView,
+}
+
 // ---- the worker protocol ----
 
 /// How the worker reaches a repository: a rustic backend string and its options, plus the
@@ -1504,6 +2113,12 @@ pub struct WorkerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
 }
+
+/// How a worker's error starts when the version asked for names none of the job's versions
+/// (an id not in the repository, another job's version, `latest` with no version yet),
+/// followed by the id asked for: rynasd answers it 404 `not_found`, never with the
+/// engine's own text.
+pub const WORKER_SNAPSHOT_MISSING: &str = "no such version: ";
 
 /// One line of the worker's standard output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

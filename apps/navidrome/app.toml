@@ -59,3 +59,9 @@ fallback = "music"
 [[notes]]
 level = "info"
 text = "The first visitor creates the administrator account: open Navidrome right after install. Usage statistics to upstream are switched off by this entry."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "navidrome"
+path = "/data/navidrome.db"

@@ -127,3 +127,86 @@ Decisions taken with the contracts:
 - **Automatic retry** (package D): the scheduler gate reads the job's effective retry at each
   failure (changed defaults count at once) and does not retry a wrong repository password or
   a job in restore-only (notified at once); bounds as every run policy (≤ 10 attempts).
+
+## B2 API
+
+Contracts of milestone B2 (types in `crates/rynas-api-types/src/backup.rs`, section "B2"; the
+setting groups in `crates/rynas-api-types/src/backup/settings.rs`). Every route is
+administrator-only, reads too (rynas-web `admin_read` prefix `/api/v1/backup/`), forwarded by
+rynas-web's proxy; rynasd paths drop `/api`. Packages and owned files:
+[`b2-work-packages.md`](b2-work-packages.md).
+
+| Method | Path | Body → answer | Package | Notes |
+|---|---|---|---|---|
+| GET | `/api/v1/backup/apps` | → `[AppCandidate]` | A | the stacks of this NAS: folders a backup reads, folders left out and why (shares, system paths, caches), the proposed `AppBackup` (catalogue presets, else the databases found in the images), the jobs that already have it; no Docker: `[]`. A run reads named volumes from a read-only snapshot of the subvolume holding them (the engine's data root), apps in mode `stop` while stopped, else live with a warning; the catalogue's presets are `[[backup.dump]]` in `app.toml` (`docs/phase2/docker-apps.md` § 6.2) |
+| POST | `/api/v1/backup/apps/{stack}/test` | `AppBackup` → 202 `TaskStarted` (task `backup.app_test`) | B | each dump run into a discarding sink (size, tool version), each hook's service checked running; writes nothing |
+| GET | `/api/v1/backup/restic/jobs/{name}/apps` | → `[AppVersion]` | C | newest first; `complete` = every folder of the manifest still has its version of the same run |
+| GET | `…/jobs/{name}/apps/{stack}/manifest?snapshot=` | → `AppManifest` | C | worker `Dump` of `/rynas-apps/<stack>/app.json` (≤ 1 MiB) |
+| POST | `…/jobs/{name}/apps/{stack}/plan` | `AppRestoreRequest` → `AppRestorePlan` | C | no side effects: folder mapping (original volume or `volume`), problems by kind |
+| POST | `…/jobs/{name}/apps/{stack}/restore` | `AppRestoreRequest` → 202 `TaskStarted` (task `backup.app_restore`) | C | 409 `backup_app_exists` (stack exists, no `replace`), 409 `backup_app_incomplete`, 409 `conflict` (problem `volume_shared`: under `rename` every named volume gets the copy's own name `<rename>_<key>`, written into the compose override; an `external` volume, one whose key the version does not record, or any volume another stack or container uses is refused, never moved aside); audited; holds the job's repository lock |
+| POST | `…/jobs/{name}/config/inspect` | `ConfigSnapshotRequest` → `ConfigArchiveView` | D | the version's `/rynas-config/rynas.rynasbak`, opened with the repository password, by setting group with the keys that differ from the applied ones; `latest` = the newest version holding the configuration |
+| POST | `…/jobs/{name}/config/restore` | `ConfigSnapshotRestore` → `ConfigRestoreResult` | D | stages **only** the selected keys as the session user's pending changeset; applied with `/api/v1/config/apply`; audited |
+| POST | `/api/v1/backup/config/export` | `ConfigExportRequest` → `.rynasbak` download | D | with a passphrase (secrets) only after a recent sign-in (rynas-web `forward_fresh`, 403 `reauth_required`), passphrase ≥ 8 characters (400 `invalid_value`, field `passphrase`); audited |
+| POST | `/api/v1/backup/config/import` | the file as the body (≤ 64 MiB, `CONFIG_UPLOAD_MAX`) → `ConfigUpload` | D | streamed by rynas-web (`forward_upload`), kept one hour in `<state>/backup/uploads/` (0600), at most 8 waiting (409 `conflict`); 400 `config_archive_invalid` |
+| POST, DELETE | `/api/v1/backup/config/import/{id}` | `ConfigSelection` → `ConfigRestoreResult` / → 204 | D | 404 `config_upload_expired`, 400 `config_passphrase_wrong` (`field` `passphrase`); the upload is removed after an import |
+
+Changed documents (all additive; documents written before B2 read the same):
+
+- `BackupSource` + `App(AppBackup)` (`{"kind":"app","stack":…}`): `mode` (`keep_running` |
+  `dump_first` | `stop`), `dumps: [DbDump]` (`postgres` | `mariadb` | `sqlite`, service,
+  databases (empty: all), user, `password_env` = the *name* of the container's variable,
+  SQLite `path` inside the container), `hooks: [AppHook]` (point `before_backup` |
+  `after_backup` | `after_restore`, service, argv `command`, mode `essential` | `optional` |
+  `async`, condition `success_only` | `always`, `timeout_s` 300, ≤ 3600), `named_volumes`,
+  `outside_folders` (default on), `excludes`. At most 16 dumps and 16 hooks per app, one entry
+  per stack per job.
+- `RunState` + `app_staging` (staging folders removed by `recover` at rynasd's start).
+- Every version a run writes carries `rynas-run:<started_ms>` (`run_tag`), all jobs.
+- An app's version of a run: `/rynas-apps/<stack>` (staging folder `<volume>/.rynas-backup/apps-<job>/<stack>`, already excluded from every backup) holding `app.json` (`AppManifest`, `APP_FORMAT` 1) and `dumps/<service>/<database|all>.<ext>`; its stack folder, outside folders and named volumes are versions of the same run at their real paths.
+- Worker protocol: **unchanged**. B2 uses `Backup` (extra tag), `Dump` (manifest, `.rynasbak`), `Restore`.
+- Error codes: `backup_app_exists`, `backup_app_incomplete`, `config_archive_invalid`, `config_passphrase_wrong`, `config_upload_expired` (with `err.*` in the four languages).
+- A version id that names none of the job's versions (not in the repository, another job's, `latest` with none yet) is 404 `not_found` on every route that reads a version, B2's and the older ones, and the PC backups' (the worker answers `WORKER_SNAPSHOT_MISSING` and the id; rynasd's `worker_error` never passes the engine's text on).
+
+Run sequence with apps (`run_job`, hooks already wired, `restic_backup/apps.rs`):
+plan the apps (stack folder, outside folders, named volumes) → their folders join the run's
+sources → per app: `before_backup` hooks, dumps into the staging folder, manifest → stop the
+job's `stop_stacks` and the apps in mode `stop` → read-only btrfs snapshots → start the stacks
+again → one version per source, plus `/rynas-apps/<stack>` → start the stacks (when not done
+early) → `after_backup` hooks (only for apps whose before-hooks began; `always` also after a
+failure; an essential one failing fails the run) → staging removed → retention, maintenance.
+An app's folders read its own `excludes` on top of the job's (named volumes and folders below
+a dry root alike); a SQLite dump below a dry root reads the file there and names it by its
+system path.
+
+Decisions taken with the contracts (to confirm with the maintainer):
+
+- **Dumps are staged on disk**, on the stack's volume, then read as a source; streaming them
+  into the snapshot (rustic_core's `stdin_command` / `ChildStdoutSource`) would need the
+  sandboxed worker to reach the Docker socket (root-equivalent), so it is left for later. A
+  free-space check comes first.
+- **Hooks run only inside the app's own containers** (`docker exec`, argv, no shell unless the
+  command starts one), never on the host as root. Kopia's three modes; borgmatic's explicit
+  `states` reduced to `success_only` | `always`; an after-hook needs its before-hooks to have
+  begun (Kopia's pairing): once the first before-hook of an app started (maintenance mode
+  switched on, say), its `always` after-hooks run even when a later before-hook fails; its
+  `success_only` ones do not (the run failed, there is no backup to act on).
+- **Database passwords never enter rynas**: the preset names the container's variable; a
+  fixed `sh -c` reads it inside the container.
+- **SQLite on the host** with the online backup API (rusqlite) through the service's bind
+  folder: no `sqlite3` needed in the image, WAL handled.
+- **An app restore defaults to the files** (crash-consistent snapshot or stopped copy); with
+  `database: dumps` the database folders start empty, only the database services start, the
+  roles then the dumps are loaded, then the rest starts (borgmatic's and the vzdump-style
+  order). Images are pulled by the recorded digest when the tag moved.
+- **One version per folder, grouped by the run tag**, rather than one multi-path snapshot:
+  parents, retention groups and restic compatibility stay as they are; an app version is
+  `complete` only when retention kept every folder of that run (the UI says what is missing).
+- **Selective restore = stage only the chosen keys** of the archive (`Config::stage_values`
+  on a filtered map) as a pending changeset; nothing is applied without the user, the root
+  task guard still applies to `scheduler`. Groups are fixed in `settings::group_of` (pure,
+  shared with the UI); cautions for storage (other disks), backup (sealed secrets need this
+  NAS' key: re-attach is B3) and network (may disconnect).
+- **The notification store is never replaced from the web** (rynasd must be stopped):
+  `rynasd import --restore-notifications` stays the way.
+- **Shares mapped into an app are not part of it** (back them up as shares); the manifest
+  lists them as skipped so a restore can warn.

@@ -565,6 +565,20 @@ pub mod error_codes {
     /// A backup job whose repository check found errors runs no backup, prune or forget
     /// until an administrator acknowledges the errors (409, B1).
     pub const BACKUP_RESTORE_ONLY: &str = "backup_restore_only";
+    /// B2: an app restore to a stack name that exists on this NAS, without `replace` (409).
+    pub const BACKUP_APP_EXISTS: &str = "backup_app_exists";
+    /// B2: an app version that cannot be restored: no manifest, a manifest of a newer
+    /// rynas, or (with `database: dumps`) no dumps in it (409).
+    pub const BACKUP_APP_INCOMPLETE: &str = "backup_app_incomplete";
+    /// B2: a file that is not a configuration archive (`.rynasbak`), is damaged, or comes
+    /// from a newer rynas (400).
+    pub const CONFIG_ARCHIVE_INVALID: &str = "config_archive_invalid";
+    /// B2: the passphrase does not open the secrets of a configuration archive (400, `field`
+    /// `passphrase`).
+    pub const CONFIG_PASSPHRASE_WRONG: &str = "config_passphrase_wrong";
+    /// B2: an uploaded configuration archive that is no longer kept (its hour passed, or it
+    /// was imported or removed): upload it again (404).
+    pub const CONFIG_UPLOAD_EXPIRED: &str = "config_upload_expired";
 
     /// The code of a status when nothing more precise applies: used to turn framework
     /// rejections (bad query string, 405, 413...) into an `ApiError`.
@@ -667,6 +681,11 @@ pub mod error_codes {
         PHOTOS_CHOICES_DAMAGED,
         PLUGIN_NOT_INSTALLED,
         BACKUP_RESTORE_ONLY,
+        BACKUP_APP_EXISTS,
+        BACKUP_APP_INCOMPLETE,
+        CONFIG_ARCHIVE_INVALID,
+        CONFIG_PASSPHRASE_WRONG,
+        CONFIG_UPLOAD_EXPIRED,
     ];
 }
 

@@ -20,13 +20,20 @@
 //! stopped: the engine keeps its key in memory), together with its key when the archive
 //! has it, and only both or neither (an archived store refused by its check leaves the key
 //! too); the replaced files are kept next to the new ones (`*.before-import-<ms>`).
+//!
+//! The web interface (B2, `crate::restic_backup::config_restore`) uses [`inspect`] (an
+//! archive by setting group, against the applied values) and [`import_selected`] (stages
+//! only the chosen groups and keys; never the notification store).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use rynas_config::Config;
-use rynas_config::archive::{Manifest, Secrets, read_archive, restore_database};
+use rynas_api_types::backup::settings::{self, SettingGroup};
+use rynas_api_types::backup::{ConfigArchiveView, ConfigRestoreResult, ConfigSelection, SettingGroupView};
+use rynas_config::archive::{Archive, Manifest, Secrets, read_archive, restore_database};
+use rynas_config::{Config, ConfigError};
 use rynas_scheduler::SCHEDULER_KEY;
 
 use crate::ops::root_task_guard;
@@ -159,27 +166,13 @@ pub fn import(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.2))?;
     }
     let staged = cfg.stage_values(&opts.owner, &a.values).map_err(io)?;
-    let totp: Vec<(&String, &Vec<u8>)> = a
-        .secrets
-        .iter()
-        .flatten()
-        .filter(|(n, _)| n.starts_with(TOTP_PREFIX))
-        .collect();
-    let mut totp_restored = 0;
-    if opts.restore_secrets && !totp.is_empty() {
-        let dir = totp_dir(state_dir);
-        std::fs::create_dir_all(&dir)?;
-        for (name, data) in &totp {
-            let file = &name[TOTP_PREFIX.len()..];
-            // names come from the archive: no path components
-            if file.is_empty() || file.contains('/') || file.starts_with('.') {
-                continue;
-            }
-            if write_new(&dir.join(file), data)? {
-                totp_restored += 1;
-            }
-        }
-    }
+    let totp = totp_of(&a);
+    let totp_in_archive = totp.len();
+    let totp_restored = if opts.restore_secrets && !totp.is_empty() {
+        restore_totp(state_dir, &totp)?
+    } else {
+        0
+    };
     let notifications = match a.databases.get(NOTIFY_DB) {
         None => NotifyRestore::NotInArchive,
         Some(_) if !opts.restore_notifications => NotifyRestore::Skipped,
@@ -191,10 +184,117 @@ pub fn import(
     Ok(ImportReport {
         manifest: a.manifest,
         staged,
-        totp_in_archive: totp.len(),
+        totp_in_archive,
         totp_restored,
         notifications,
     })
+}
+
+/// The TOTP secrets of an archive read with its passphrase.
+fn totp_of(a: &Archive) -> Vec<(&String, &Vec<u8>)> {
+    a.secrets
+        .iter()
+        .flatten()
+        .filter(|(n, _)| n.starts_with(TOTP_PREFIX))
+        .collect()
+}
+
+/// Writes the archived TOTP secrets of users who have none in `state_dir`; how many.
+fn restore_totp(state_dir: &Path, totp: &[(&String, &Vec<u8>)]) -> std::io::Result<usize> {
+    let dir = totp_dir(state_dir);
+    std::fs::create_dir_all(&dir)?;
+    let mut restored = 0;
+    for (name, data) in totp {
+        let file = &name[TOTP_PREFIX.len()..];
+        // names come from the archive: no path components
+        if file.is_empty() || file.contains('/') || file.starts_with('.') {
+            continue;
+        }
+        if write_new(&dir.join(file), data)? {
+            restored += 1;
+        }
+    }
+    Ok(restored)
+}
+
+/// What an archive holds by setting group ([`settings::group_of`]), against the applied
+/// configuration: the keys whose archived value differs from the applied one, and those no
+/// domain of this NAS knows (B2, `…/config/inspect` and an upload).
+pub fn inspect(cfg: &Config, a: &Archive) -> Result<ConfigArchiveView, ConfigError> {
+    let known: BTreeSet<String> = cfg.keys().into_iter().collect();
+    let mut groups: BTreeMap<SettingGroup, SettingGroupView> = BTreeMap::new();
+    for (key, value) in &a.values {
+        let group = settings::group_of(key);
+        let g = groups.entry(group).or_insert_with(|| SettingGroupView {
+            group,
+            keys: Vec::new(),
+            differs: Vec::new(),
+            unknown: Vec::new(),
+            caution: group.caution(),
+        });
+        g.keys.push(key.clone());
+        if !known.contains(key) {
+            g.unknown.push(key.clone());
+        } else if cfg.applied(key)?.as_ref() != Some(value) {
+            g.differs.push(key.clone());
+        }
+    }
+    Ok(ConfigArchiveView {
+        hostname: a.manifest.hostname.clone(),
+        created_ms: a.manifest.created_ms,
+        rynas_version: a.manifest.rynas_version.clone(),
+        has_secrets: a.manifest.secrets,
+        databases: a.manifest.databases.clone(),
+        // in the interface's order (`SettingGroup::ALL`, which is the enum's)
+        groups: groups.into_values().collect(),
+    })
+}
+
+/// Stages **only** the keys of `sel` (its groups and single keys, [`settings::select`]) from
+/// the archive as `opts.owner`'s pending changeset: every other key, staged or applied,
+/// stays as it is, and nothing is applied. A selected key whose archived value is the
+/// applied one takes back a change the owner had staged for it. The root-task guard of
+/// [`import`] holds when `scheduler` is selected; TOTP secrets are written only with
+/// `sel.restore_secrets` (the archive read with its passphrase) and only for users who have
+/// none; the notification store is never touched (`rynasd import --restore-notifications`).
+pub fn import_selected(
+    cfg: &Config,
+    state_dir: &Path,
+    a: &Archive,
+    sel: &ConfigSelection,
+    opts: &ImportOptions,
+) -> crate::ops::Res<ConfigRestoreResult> {
+    let known: BTreeSet<String> = cfg.keys().into_iter().collect();
+    let chosen = settings::select(a.values.keys().map(String::as_str), &sel.groups, &sel.keys);
+    let mut out = ConfigRestoreResult::default();
+    // checked before anything is staged or written
+    if chosen.iter().any(|k| k == SCHEDULER_KEY) && known.contains(SCHEDULER_KEY) {
+        let applied = cfg.applied(SCHEDULER_KEY)?;
+        root_task_guard(&opts.admins, &opts.owner, applied.as_ref(), a.values.get(SCHEDULER_KEY))?;
+    }
+    for key in chosen {
+        if !known.contains(&key) {
+            out.skipped.push(key);
+            continue;
+        }
+        let one = BTreeMap::from([(key.clone(), a.values[&key].clone())]);
+        if cfg.stage_values(&opts.owner, &one)? > 0 {
+            out.staged.push(key);
+            continue;
+        }
+        // the archived value is the applied one: a change staged meanwhile goes back
+        if cfg.pending_value(&opts.owner, &key)?.is_some()
+            && let Some(applied) = cfg.applied(&key)?
+        {
+            cfg.stage(&opts.owner, &key, Some(applied))?;
+        }
+        out.unchanged.push(key);
+    }
+    let totp = totp_of(a);
+    if sel.restore_secrets && !totp.is_empty() {
+        out.totp_restored = restore_totp(state_dir, &totp).map_err(crate::ops::Error::internal)? as u32;
+    }
+    Ok(out)
 }
 
 /// Replaces the notification store in `dir` with the archived `db` and, when the archive has
@@ -316,5 +416,113 @@ mod tests {
         assert_eq!(std::fs::read(&key).unwrap(), b"archived key");
         let row: String = rusqlite::Connection::open(dir.join(NOTIFY_DB)).unwrap().query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(row, "archived");
+    }
+
+    /// A domain that keeps its value as it is (no files).
+    struct Plain(&'static str);
+
+    impl rynas_config::Applier for Plain {
+        fn key(&self) -> &str {
+            self.0
+        }
+        fn validate(&self, v: serde_json::Value) -> Result<serde_json::Value, rynas_config::Invalid> {
+            Ok(v)
+        }
+        fn render(&self, _: &serde_json::Value, _: &rynas_config::ApplyCtx) -> Result<Vec<rynas_config::ManagedFile>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn engine(dir: &Path, keys: &[&'static str]) -> Config {
+        Config::open(
+            rynas_config::ConfigOptions::new(dir.join("state"), dir.join("root")),
+            std::sync::Arc::new(rynas_config::MemorySystem::new("nas")),
+            keys.iter().map(|k| std::sync::Arc::new(Plain(k)) as std::sync::Arc<dyn rynas_config::Applier>).collect(),
+        )
+        .unwrap()
+    }
+
+    fn apply_now(cfg: &Config, key: &str, v: serde_json::Value) {
+        cfg.stage("admin", key, Some(v)).unwrap();
+        cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+    }
+
+    /// B2's done-when: shares and network change after a backup; restoring the `shares`
+    /// group from it brings the shares back and leaves the network as it is now.
+    #[test]
+    fn a_single_setting_group_restores_without_touching_the_rest() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = engine(tmp.path(), &["shares", "homes", "network.rescue", "users"]);
+        let state = tmp.path().join("state");
+        apply_now(&cfg, "shares", json!({ "shares": ["photos", "music"] }));
+        apply_now(&cfg, "homes", json!({ "enabled": true }));
+        apply_now(&cfg, "network.rescue", json!({ "address": "10.0.0.2" }));
+        apply_now(&cfg, "users", json!({ "users": ["anna"] }));
+        let file = tmp.path().join("backup.rynasbak");
+        export(&cfg, &state, &file, "nas", None).unwrap();
+        // after the backup: shares and network change, users too
+        apply_now(&cfg, "shares", json!({ "shares": ["photos"] }));
+        apply_now(&cfg, "network.rescue", json!({ "address": "10.0.0.9" }));
+        apply_now(&cfg, "users", json!({ "users": ["anna", "bruno"] }));
+        // and the user has a change of their own waiting on another key
+        cfg.stage("admin", "users", Some(json!({ "users": ["carla"] }))).unwrap();
+
+        let a = read_archive(&file, None, &state).unwrap();
+        let view = inspect(&cfg, &a).unwrap();
+        let shares = view.groups.iter().find(|g| g.group == SettingGroup::Shares).unwrap();
+        assert_eq!(shares.keys, ["homes", "shares"]);
+        assert_eq!(shares.differs, ["shares"]);
+        let net = view.groups.iter().find(|g| g.group == SettingGroup::Network).unwrap();
+        assert_eq!(net.differs, ["network.rescue"]);
+        assert_eq!(net.caution, Some(rynas_api_types::backup::GroupCaution::MayDisconnect));
+
+        let sel = ConfigSelection { groups: vec![SettingGroup::Shares], ..Default::default() };
+        let opts = ImportOptions { owner: "admin".into(), ..Default::default() };
+        let r = import_selected(&cfg, &state, &a, &sel, &opts).unwrap();
+        assert_eq!(r.staged, ["shares"]);
+        assert_eq!(r.unchanged, ["homes"]);
+        assert!(r.skipped.is_empty());
+        // only the shares are pending besides the user's own change
+        let mut pending: Vec<String> = cfg.pending("admin").unwrap().changes.into_iter().map(|c| c.key).collect();
+        pending.sort();
+        assert_eq!(pending, ["shares", "users"]);
+        // the user drops their own change (staging the applied value takes it back)
+        cfg.stage("admin", "users", cfg.applied("users").unwrap()).unwrap();
+        cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+        assert_eq!(cfg.applied("shares").unwrap(), Some(json!({ "shares": ["photos", "music"] })));
+        assert_eq!(cfg.applied("network.rescue").unwrap(), Some(json!({ "address": "10.0.0.9" })));
+        assert_eq!(cfg.applied("users").unwrap(), Some(json!({ "users": ["anna", "bruno"] })));
+        assert_eq!(cfg.applied("homes").unwrap(), Some(json!({ "enabled": true })));
+    }
+
+    /// A selected key whose archived value is the applied one takes back what the user had
+    /// staged for it; keys no domain knows are skipped; single keys join the groups.
+    #[test]
+    fn a_selection_takes_back_staged_changes_and_skips_unknown_keys() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let file = tmp.path().join("backup.rynasbak");
+        {
+            let other = engine(&tmp.path().join("other"), &["shares", "qnap.hw"]);
+            apply_now(&other, "shares", json!({ "shares": ["a"] }));
+            apply_now(&other, "qnap.hw", json!({ "fan": "quiet" }));
+            export(&other, &tmp.path().join("other").join("state"), &file, "other", None).unwrap();
+        }
+        let cfg = engine(tmp.path(), &["shares", "scheduler.maintenance"]);
+        apply_now(&cfg, "shares", json!({ "shares": ["a"] }));
+        cfg.stage("admin", "shares", Some(json!({ "shares": ["b"] }))).unwrap();
+        let a = read_archive(&file, None, &state).unwrap();
+        let view = inspect(&cfg, &a).unwrap();
+        let hw = view.groups.iter().find(|g| g.group == SettingGroup::Hardware).unwrap();
+        assert_eq!(hw.unknown, ["qnap.hw"]);
+        let sel = ConfigSelection { groups: vec![SettingGroup::Shares], keys: vec!["qnap.hw".into()], ..Default::default() };
+        let opts = ImportOptions { owner: "admin".into(), ..Default::default() };
+        let r = import_selected(&cfg, &state, &a, &sel, &opts).unwrap();
+        assert!(r.staged.is_empty());
+        assert_eq!(r.unchanged, ["shares"]);
+        assert_eq!(r.skipped, ["qnap.hw"]);
+        assert!(cfg.pending("admin").unwrap().changes.is_empty());
     }
 }

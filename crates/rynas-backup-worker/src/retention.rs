@@ -10,7 +10,8 @@
 
 use rustic_core::repofile::StringList;
 use rynas_api_types::backup::{
-    LABEL_TAG_PREFIX, PROTECTED_TAG, Retention, SnapshotEntry, SnapshotScope, WorkerEvent, retention::plan,
+    LABEL_TAG_PREFIX, PROTECTED_TAG, Retention, SnapshotEntry, SnapshotScope, WORKER_SNAPSHOT_MISSING, WorkerEvent,
+    retention::plan,
     valid_label,
 };
 
@@ -85,7 +86,8 @@ pub(crate) fn tag(
     let repo = open(cx)?;
     let mut snap = pick(&repo, snapshot, Some(scope))?;
     if !host_ok(&snap, Some(scope)) {
-        return Err(format!("snapshot {snapshot} is not one of this NAS' versions"));
+        // another NAS' version: none of this one's
+        return Err(format!("{WORKER_SNAPSHOT_MISSING}{snapshot}"));
     }
     let before = snap.tags.clone();
     let list = |t: &str| t.parse::<StringList>().map_err(err);

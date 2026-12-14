@@ -513,6 +513,7 @@ impl CatalogApp {
                 issues.push(id, "app.toml", format!("named volume `{}` is not in compose volumes", v.name));
             }
         }
+        crate::backup::check(&manifest, &compose_doc).into_iter().for_each(|e| issues.push(id, "app.toml", e));
 
         let app = Self {
             dir: dir.to_owned(),

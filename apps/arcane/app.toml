@@ -57,3 +57,9 @@ description = "Encrypts stored registry and Git credentials"
 [[notes]]
 level = "warning"
 text = "Arcane receives the Docker socket: it has root privileges on this NAS and its own login. Keep it off the Internet."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "arcane"
+path = "/app/data/arcane.db"

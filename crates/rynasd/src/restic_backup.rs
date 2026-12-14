@@ -67,6 +67,16 @@ mod stats;
 /// Package B: rotating verification, time limit, restore-only.
 mod verify;
 
+// B2 "apps and settings": one submodule per package (docs/backup/b2-work-packages.md).
+/// B2 package A: the stacks a job can back up, each app's part of a run.
+mod apps;
+/// B2 package B: hooks and database dumps.
+mod hooks;
+/// B2 package C: app versions, restore plan, app restore.
+mod app_restore;
+/// B2 package D: settings restored by group, `.rynasbak` export and import.
+mod config_restore;
+
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
 /// A download is first written whole below rynasd's state (on the system disk) by the
@@ -219,6 +229,21 @@ pub fn router(st: RsState) -> Router {
         .route(
             "/v1/backup/restic/defaults",
             get(alerts::defaults_get).put(alerts::defaults_put),
+        )
+        // B2 (docs/backup/plan.md "B2 API")
+        .route("/v1/backup/apps", get(apps::candidates))
+        .route("/v1/backup/apps/{stack}/test", post(hooks::test_app))
+        .route("/v1/backup/restic/jobs/{name}/apps", get(app_restore::versions))
+        .route("/v1/backup/restic/jobs/{name}/apps/{stack}/manifest", get(app_restore::manifest))
+        .route("/v1/backup/restic/jobs/{name}/apps/{stack}/plan", post(app_restore::plan))
+        .route("/v1/backup/restic/jobs/{name}/apps/{stack}/restore", post(app_restore::restore))
+        .route("/v1/backup/restic/jobs/{name}/config/inspect", post(config_restore::inspect))
+        .route("/v1/backup/restic/jobs/{name}/config/restore", post(config_restore::restore))
+        .route("/v1/backup/config/export", post(config_restore::export))
+        .route("/v1/backup/config/import", post(config_restore::import_upload))
+        .route(
+            "/v1/backup/config/import/{id}",
+            post(config_restore::import_apply).delete(config_restore::import_delete),
         )
         .with_state(st)
 }
@@ -1473,12 +1498,15 @@ pub fn job_source_paths(job: &str) -> Vec<String> {
     let Ok((j, _)) = applied_job(&s, job) else {
         return Vec::new();
     };
-    source_paths(&s, &j)
+    let mut paths: Vec<String> = source_paths(&s, &j)
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, sp)| sp.is_none())
         .map(|(p, _)| p)
-        .collect()
+        .collect();
+    // B2: the folders of the job's apps
+    paths.extend(apps::claim_paths(&s, &j));
+    paths
 }
 
 /// A temporary snapshot to delete at the end.
@@ -1533,6 +1561,8 @@ fn source_paths(s: &ResticSvc, job: &BackupJob) -> Result<Vec<(String, Option<Ba
             }
             BackupSource::Folder { path } => out.push((backup_path(path, false)?, None)),
             BackupSource::Config => out.push((String::new(), Some(BackupSource::Config))),
+            // B2: an app's folders come from its plan (`apps::AppRun::paths`)
+            BackupSource::App(_) => {}
         }
     }
     Ok(out)
@@ -1669,7 +1699,11 @@ async fn run_job(
         ctx.log("repository created");
     }
     let state_dir = s.prot.state_dir.clone();
-    let paths = source_paths(s, job)?;
+    let started_ms = rynas_tasks::now_ms();
+    let mut paths = source_paths(s, job)?;
+    // B2: the job's apps (package A): their folders join the sources, read like any folder
+    let mut app_run = apps::AppRun::plan(s, job, started_ms).await?;
+    paths.extend(app_run.paths().into_iter().map(|p| (p, None)));
     // the backup reads the volumes of its sources: their deduplication gives way (D-DEDUP)
     let fs_paths: Vec<&str> = paths.iter().filter(|(_, sp)| sp.is_none()).map(|(p, _)| p.as_str()).collect();
     let _fs = crate::fslock::FsLocks::global().heavy_paths(&fs_paths, "backup.run").await;
@@ -1687,12 +1721,16 @@ async fn run_job(
     let mut stopped: Vec<String> = Vec::new();
     record_run(&state_dir, &job.name, |r| {
         *r = RunState {
-            started_ms: rynas_tasks::now_ms(),
+            started_ms,
             ..Default::default()
         }
     });
-    if !s.dry {
-        for st in &job.stop_stacks {
+    // B2: the apps' hooks, dumps and manifests, before anything stops (packages A, B); a
+    // failure skips the stop and fails the run
+    let before = app_run.before(s, job, ctx, warnings).await;
+    let app_stops = app_run.stop_stacks();
+    if !s.dry && before.is_ok() {
+        for st in job.stop_stacks.iter().chain(app_stops.iter()) {
             // `docker ps` lists the newest first: stopped in that order (dependents before
             // what they depend on), started again oldest first, as compose created them
             let ids = stack_containers(st).await;
@@ -1715,6 +1753,7 @@ async fn run_job(
     }
     let mut n = 0usize;
     let prepared: Result<(), String> = async {
+        before.clone()?;
         for (path, special) in &paths {
             if special.is_some() {
                 let _ = std::fs::remove_dir_all(&cfg_dir);
@@ -1740,11 +1779,14 @@ async fn run_job(
                 });
                 continue;
             }
+            // B2: an app's folder also leaves out the app's own patterns
+            let mut excludes = job.excludes.clone();
+            excludes.extend(app_run.excludes_of(path));
             if !(job.use_snapshot && !s.dry) {
                 sources.push(WorkerSource {
                     read: path.clone(),
                     as_path: path.clone(),
-                    excludes: job.excludes.clone(),
+                    excludes,
                 });
                 continue;
             }
@@ -1788,11 +1830,10 @@ async fn run_job(
                     Ok(Err(e)) => ctx.log(&format!("{sub}: no snapshot ({e}), read as it is")),
                     Err(e) => return Err(e.to_string()),
                 }
-                let excludes = anchored_to(&job.excludes, &sub, &read);
                 sources.push(WorkerSource {
+                    excludes: anchored_to(&excludes, &sub, &read),
                     read,
                     as_path: sub,
-                    excludes,
                 });
             }
         }
@@ -1809,6 +1850,8 @@ async fn run_job(
         stopped.clear();
         record_run(&state_dir, &job.name, |r| r.stopped_containers.clear());
     }
+    // B2: each app's manifest and dumps, recorded as `/rynas-apps/<stack>`
+    sources.extend(app_run.sources());
     let result: Result<(), String> = async {
         prepared?;
         // the host recorded for this NAS (not the running name: a renamed NAS keeps finding
@@ -1816,7 +1859,8 @@ async fn run_job(
         let scope = scope_of(s, &job.name).await;
         let backup = WorkerOp::Backup {
             sources: sources.clone(),
-            tags: vec!["rynas".into(), job_tag(&job.name), scope.machine.clone()],
+            // B2: the run tag groups the versions of one run (an app's folders)
+            tags: vec!["rynas".into(), job_tag(&job.name), scope.machine.clone(), run_tag(started_ms)],
             host: scope.host.clone(),
             excludes: vec![],
             scope: Some(scope),
@@ -1872,6 +1916,8 @@ async fn run_job(
         docker(&["start"], &stopped, ctx).await;
     }
     drop_snapshots(&snaps, ctx);
+    // B2: the apps' after-backup hooks (the stacks run again), their staging folders removed
+    let result = app_run.after(s, job, result, ctx, warnings).await;
     let _ = std::fs::remove_dir_all(&cfg_dir);
     clear_run(&state_dir, &job.name);
     result?;
@@ -2018,6 +2064,24 @@ async fn check_now(
     Ok(started(id))
 }
 
+/// A worker's failure as the answer of a route, for every caller of a worker (backup jobs,
+/// their B2 routes, the PC backups): a version that is not there
+/// ([`rynas_api_types::backup::WORKER_SNAPSHOT_MISSING`], or the engine's own words for it
+/// from an older worker) is 404 `not_found` in plain words, never the engine's text; any
+/// other failure is 502 `backend_unavailable`.
+pub(crate) fn worker_error(e: String) -> Error {
+    use rynas_api_types::backup::WORKER_SNAPSHOT_MISSING;
+    if let Some(id) = e.strip_prefix(WORKER_SNAPSHOT_MISSING) {
+        let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '~').take(64).collect();
+        return not_found(format!("version {id}"));
+    }
+    const ENGINE_MISSING: [&str; 3] = ["No suitable id found", "No snapshots found", "Invalid snapshot identifier"];
+    if ENGINE_MISSING.iter().any(|m| e.contains(m)) {
+        return not_found("the version".to_string());
+    }
+    Error::new(StatusCode::BAD_GATEWAY, error_codes::BACKEND_UNAVAILABLE, e)
+}
+
 async fn read_op(s: &Arc<ResticSvc>, name: &str, op: WorkerOp) -> Res<WorkerEvent> {
     let (job, sec) = {
         let (s2, n) = (s.clone(), name.to_string());
@@ -2040,7 +2104,7 @@ async fn read_op(s: &Arc<ResticSvc>, name: &str, op: WorkerOp) -> Res<WorkerEven
         if e.starts_with("the file is too large") {
             conflict(error_codes::CONFLICT, e)
         } else {
-            Error::new(StatusCode::BAD_GATEWAY, error_codes::BACKEND_UNAVAILABLE, e)
+            worker_error(e)
         }
     })
 }
@@ -2785,11 +2849,17 @@ fn is_temp_snapshot(path: &FsPath, job: &str) -> bool {
     path.is_absolute() && parent_ok && name_ok
 }
 
+/// The `always` after-backup hooks runs cut short by a rynasd stop owe: (job, apps with
+/// only those hooks), for [`recover`] to run once Docker answers.
+pub type OwedHooks = Vec<(String, Vec<rynas_api_types::backup::AppBackup>)>;
+
 /// Puts back what runs cut short by a rynasd stop left: worker units stopped, Docker
 /// containers started, temporary snapshots deleted, downloads in flight removed. The lines
-/// say what was done (for the log).
-pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> Vec<String> {
+/// say what was done (for the log); the hooks the runs still owe are answered, taken out of
+/// the state (run once, at this start).
+pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> (Vec<String>, OwedHooks) {
     let mut log = Vec::new();
+    let mut owed: OwedHooks = Vec::new();
     for u in host.stop_units(rynas_backup::runner::UNIT_PREFIX) {
         log.push(format!("leftover worker unit {u} stopped"));
     }
@@ -2824,6 +2894,13 @@ pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> Vec<String> {
             }
         }
         let _ = std::fs::remove_dir_all(dir.join(format!("config-{job}")));
+        // B2: the apps' manifests and dumps of the run
+        apps::recover(job, &run.app_staging, &mut log);
+        if !run.owed_hooks.is_empty() {
+            let names: Vec<&str> = run.owed_hooks.iter().map(|a| a.stack.as_str()).collect();
+            log.push(format!("{job}: after-backup hooks of {} owed, run once Docker answers", names.join(", ")));
+            owed.push((job.to_string(), run.owed_hooks.clone()));
+        }
         if st.last_end_ms.is_none_or(|t| t < run.started_ms) {
             st.last_end_ms = Some(rynas_tasks::now_ms());
             st.last_error = Some("interrupted: rynasd stopped during the run".into());
@@ -2833,24 +2910,72 @@ pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> Vec<String> {
             log.push(format!("{job}: status not written: {e}"));
         }
     }
-    log
+    (log, owed)
+}
+
+/// How long the hooks a stop left owed wait for Docker after rynasd's start.
+const OWED_DOCKER_WAIT: Duration = Duration::from_secs(600);
+
+/// The hooks runs cut short by a stop owe ([`recover_with`]), once Docker answers (up to
+/// [`OWED_DOCKER_WAIT`]); a hook that fails, or Docker that never answers, is a
+/// notification to the administrator (an app may be left in its backup state).
+async fn run_owed_hooks(s: Arc<ResticSvc>, owed: OwedHooks) {
+    let until = Instant::now() + OWED_DOCKER_WAIT;
+    let docker_up = loop {
+        let info = rynas_tasks::Cmd::new("docker")
+            .args(["info", "--format", "{{.ServerVersion}}"])
+            .timeout(Duration::from_secs(30))
+            .run(None, None)
+            .await;
+        if info.is_ok_and(|o| o.success()) {
+            break true;
+        }
+        if Instant::now() > until {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    for (job, apps) in owed {
+        let stacks: Vec<String> = apps.iter().map(|a| a.stack.clone()).collect();
+        let failures = if docker_up {
+            let j = job.clone();
+            let log: hooks::LogFn = Arc::new(move |l: &str| tracing::warn!(target: "rynas::audit", "backup {j}: owed hook: {l}"));
+            hooks::run_owed(&job, &apps, log).await
+        } else {
+            vec![format!("Docker did not answer within {} s of rynasd's start", OWED_DOCKER_WAIT.as_secs())]
+        };
+        if failures.is_empty() {
+            tracing::warn!(target: "rynas::audit", "backup {job}: owed after-backup hooks of {} ran", stacks.join(", "));
+        } else {
+            alerts::hooks_owed(&s, &job, &stacks, &failures);
+        }
+    }
 }
 
 /// At rynasd's start: [`recover_with`] on the real system (not in `--dry-system`, which
-/// never stops containers nor takes snapshots), then the files of removed jobs.
+/// never stops containers nor takes snapshots), then the files of removed jobs. The
+/// `always` after-backup hooks those runs owed run in the background once Docker answers.
 pub async fn recover(s: Arc<ResticSvc>) {
     let s2 = s.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let owed = tokio::task::spawn_blocking(move || {
+        let mut owed = Vec::new();
         if !s2.dry {
-            for l in recover_with(&s2.prot.state_dir, &HostRecover) {
+            let (log, o) = recover_with(&s2.prot.state_dir, &HostRecover);
+            for l in log {
                 tracing::warn!(target: "rynas::audit", "backup recovery: {l}");
             }
+            owed = o;
         } else {
             let _ = std::fs::remove_dir_all(dl_dir(&s2.prot.state_dir));
         }
         sweep(&s2);
+        owed
     })
-    .await;
+    .await
+    .unwrap_or_default();
+    if !owed.is_empty() {
+        tokio::spawn(run_owed_hooks(s.clone(), owed));
+    }
     // an upgraded NAS: the host each job's snapshots carry, before any job uses it
     settle_identity(&s).await;
 }
@@ -2901,6 +3026,22 @@ mod tests {
         assert_eq!(old.status(), StatusCode::NOT_FOUND);
         let plan = router(None).oneshot(call("POST", "/v1/backup/restic/plan/retention")).await.unwrap();
         assert_eq!(plan.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_version_that_is_not_there_is_not_found_in_plain_words() {
+        use rynas_api_types::backup::WORKER_SNAPSHOT_MISSING;
+        let e = worker_error(format!("{WORKER_SNAPSHOT_MISSING}0123abcd"));
+        assert_eq!((e.0, e.code()), (StatusCode::NOT_FOUND, error_codes::NOT_FOUND));
+        assert_eq!(e.2, "version 0123abcd not found");
+        // an older worker's engine text is not passed on
+        for raw in ["No suitable id found for `0123abcd`.", "No snapshots found. Please make sure there are snapshots in the repository."] {
+            let e = worker_error(raw.into());
+            assert_eq!(e.0, StatusCode::NOT_FOUND);
+            assert!(!e.2.contains("suitable") && !e.2.contains("Please"), "{}", e.2);
+        }
+        let e = worker_error("backend: connection refused".into());
+        assert_eq!((e.0, e.code()), (StatusCode::BAD_GATEWAY, error_codes::BACKEND_UNAVAILABLE));
     }
 
     #[test]
@@ -3050,6 +3191,8 @@ mod tests {
                     // never deleted: not a temporary snapshot of the job
                     foreign.display().to_string(),
                 ],
+                owed_hooks: vec![rynas_api_types::backup::AppBackup::new("wiki")],
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3057,7 +3200,11 @@ mod tests {
         status::write(&state, "idle", &BackupStatus::default()).unwrap();
         std::fs::create_dir_all(dl_dir(&state).join("dl-x")).unwrap();
         let host = FakeHost { calls: Mutex::new(Vec::new()) };
-        let log = recover_with(&state, &host);
+        let (log, owed) = recover_with(&state, &host);
+        // the hooks the run owed are answered, to run once Docker answers
+        assert_eq!(owed.len(), 1);
+        assert_eq!((owed[0].0.as_str(), owed[0].1[0].stack.as_str()), ("docs", "wiki"));
+        assert!(log.iter().any(|l| l.contains("after-backup hooks of wiki owed")), "{log:?}");
         let calls = host.calls.lock().unwrap().clone();
         assert_eq!(
             calls,
@@ -3077,8 +3224,9 @@ mod tests {
         assert!(after.interrupted);
         // nothing left to do the second time
         let host = FakeHost { calls: Mutex::new(Vec::new()) };
-        recover_with(&state, &host);
+        let (_, owed) = recover_with(&state, &host);
         assert_eq!(host.calls.lock().unwrap().len(), 1);
+        assert!(owed.is_empty(), "owed hooks run once, at one start");
         assert!(is_temp_snapshot(FsPath::new("/v/.rynas-backup/docs-12"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/.rynas-backup/docs-a"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/x/docs-1"), "docs"));

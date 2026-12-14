@@ -10,11 +10,15 @@
 //! - B1 ("versions you can trust", one module per package of
 //!   `docs/backup/b1-work-packages.md`): [`retention`] (A), [`verify`] (B), [`history`]
 //!   (C), [`alerts`] (D).
+//! - B2 ("apps and settings", `docs/backup/b2-work-packages.md`): [`apps`] (A), [`dumps`]
+//!   (B).
 //!
 //! [`RepoSpec`]: rynas_api_types::backup::RepoSpec
 
 pub mod alerts;
+pub mod apps;
 pub mod domain;
+pub mod dumps;
 pub mod history;
 pub mod repo;
 pub mod retention;

@@ -23,6 +23,7 @@
 //! - [`client`]: the bollard client over `/var/run/docker.sock` (whitelisted calls only).
 
 pub mod adopt;
+pub mod backup;
 pub mod client;
 pub mod detect;
 pub mod engine;

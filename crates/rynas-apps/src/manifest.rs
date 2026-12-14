@@ -129,6 +129,9 @@ pub struct AppManifest {
     pub named_volumes: Vec<NamedVolume>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// B2: the app's database dump presets (`[[backup.dump]]`, [`crate::backup`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<crate::backup::BackupSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

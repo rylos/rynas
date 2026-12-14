@@ -189,6 +189,8 @@ nev.backup.restore_only.title	备份任务「{name}」仅可恢复
 nev.backup.restore_only.body	{cause}在存储库中发现错误：在管理员于“备份”中确认之前不会运行任何备份。恢复和浏览仍可使用。
 nev.backup.restore_only.cause.check	存储库检查
 nev.backup.restore_only.cause.verify	数据校验
+nev.backup.hooks_owed.title	备份任务 {name}：备份后钩子未运行
+nev.backup.hooks_owed.body	rynasd 在任务运行期间、{apps} 的备份前钩子开始后停止；启动时标记为始终运行的备份后钩子未全部运行。请检查这些应用：它们可能仍处于备份状态。
 nev.sched.task_failed.title	计划任务「{name}」失败
 nev.sched.task_failed.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.sched.task_ok.title	计划任务「{name}」已成功
@@ -1893,6 +1895,11 @@ err.snapshot_directory_invalid	请输入有效的快照目录绝对路径。
 err.snapshot_source_invalid	请输入有效的源子卷绝对路径。
 err.plugin_not_installed	此插件未安装在 NAS 上。
 err.backup_restore_only	此备份的上次检查发现错误：在您确认之前只能进行恢复。
+err.backup_app_exists	NAS 上已有同名应用。请替换它，或用其他名称恢复。
+err.backup_app_incomplete	无法按要求恢复此应用版本：缺少其描述或描述来自更新的 rynas，或其中没有数据库转储。
+err.config_archive_invalid	此文件不是 rynas 设置文件、已损坏，或来自更新的 rynas。
+err.config_passphrase_wrong	此密码短语无法打开该设置文件中的机密。
+err.config_upload_expired	上传的设置文件已不在 NAS 上。请重新上传。
 err.photos_choices_damaged	保存此应用照片所选用户的文件已损坏。这些用户的文件夹保持原样挂载。请在 NAS 上删除该文件（见下方），然后重新选择用户。
 pca.description_example	办公笔记本
 err.generic	操作失败，请重试。
@@ -7553,3 +7560,196 @@ shares.rsync_max_help	0 = 仅使用 rsync 服务的限制。
 shares.rsync_module	模块名称：
 shares.rsync_service_help	rsync 守护进程、通过 SSH 的 rsync 和 rsync 密码在以下位置设置：
 shares.w.rsync_off	rsync 已在 rsync 服务设置中关闭。
+bk.app.title	应用
+bk.app.help	Docker 应用及其文件夹、命名卷和数据库，读取期间保持一致。应用使用的共享文件夹不属于应用：请将其作为共享文件夹备份。
+bk.app.none	此 NAS 上没有 Docker 应用。
+bk.app.col.app	应用
+bk.app.col.how	备份方式
+bk.app.include	备份
+bk.app.settings	应用备份设置
+bk.app.not_included	不备份
+bk.app.gone	不在此 NAS 上
+bk.app.gone_text	此应用已不在此 NAS 上：其设置会保留，在它回来或从任务中移除之前，备份运行会失败。
+bk.app.stopped	已停止
+bk.app.no_folder	rynas 不知道其堆栈文件夹：请在“其他文件夹”中选择其文件夹。
+bk.app.in_jobs	也在：{jobs}
+bk.app.n_dumps.other	{n} 个转储
+bk.app.n_hooks.other	{n} 个钩子命令
+bk.app.title_of	备份应用 {name}
+bk.app.mode	读取期间
+bk.app.mode.keep_running	保持运行
+bk.app.mode.dump_first	先转储数据库
+bk.app.mode.stop	停止
+bk.app.mode.keep_running_help	应用保持运行；其文件夹从同一时刻拍摄的快照读取，如同断电之后。大多数数据库能自行从中恢复。
+bk.app.mode.dump_first_help	在应用运行时转储数据库（一致的副本），然后像“保持运行”一样读取文件夹。恢复时可以加载转储而不是数据库文件。
+bk.app.mode.stop_help	应用被停止（如设置了转储，则在转储之后），其文件夹冻结在快照中，然后立即重新启动。没有快照时，它会保持停止直到文件夹读取完毕。
+bk.app.dump_first_none	此模式至少需要一个数据库转储：请在下方添加。
+bk.app.folders	读取的文件夹
+bk.app.left_out	不包括
+bk.app.role.stack	堆栈文件夹（compose 文件和设置）
+bk.app.role.outside	堆栈文件夹之外的文件夹
+bk.app.role.outside_at	堆栈文件夹之外的文件夹，挂载于 {mounts}
+bk.app.role.volume	命名卷 {name}
+bk.app.skip.share	共享文件夹：请作为共享文件夹备份
+bk.app.skip.system	系统路径
+bk.app.skip.turned_off	已在下方关闭
+bk.app.skip.cache	缓存文件夹
+bk.app.named_volumes	命名卷
+bk.app.named_volumes_help	应用的命名 Docker 卷，从引擎的数据文件夹读取。
+bk.app.outside_folders	堆栈文件夹之外的文件夹
+bk.app.outside_folders_help	应用从其他位置挂载的文件夹（例如 SSD 卷）。共享文件夹永远不包括在内。
+bk.app.excludes	从应用文件夹中排除
+bk.app.excludes_help	每行一个模式（缓存、缩略图），在任务自身的模式之外。
+bk.app.dumps	数据库转储
+bk.app.dumps_help	转储是在应用运行时制作的数据库一致副本。密码留在容器中：请填写其变量名，而不是密码本身。
+bk.app.add_dump	添加转储
+bk.app.no_dumps	没有数据库转储。
+bk.app.no_dumps_db	没有转储，尽管此应用有数据库：其文件仍会被读取。
+bk.app.dump_n	转储 {n}
+bk.app.engine	数据库
+bk.app.engine.postgres	PostgreSQL
+bk.app.engine.mariadb	MariaDB / MySQL
+bk.app.engine.sqlite	SQLite 文件
+bk.app.service	服务
+bk.app.databases	要转储的数据库
+bk.app.databases_help	以逗号分隔；留空：全部，每个一个文件。
+bk.app.db_user	数据库用户
+bk.app.db_user_help	留空：使用镜像自带的用户。
+bk.app.password_env	密码变量
+bk.app.password_env_help	容器中保存密码的变量名。留空：无。
+bk.app.sqlite_path	数据库文件
+bk.app.sqlite_path_help	容器内的路径；rynas 通过服务的文件夹找到它，并用 SQLite 在线备份复制。
+bk.app.hooks	应用内命令
+bk.app.hooks_help	在应用的某个容器内运行的命令，绝不在 NAS 本身运行（开关维护模式、刷新缓存）。
+bk.app.add_hook	添加命令
+bk.app.no_hooks	没有命令。
+bk.app.hook_n	命令 {n}
+bk.app.point	时机
+bk.app.point.before_backup	备份前
+bk.app.point.after_backup	备份后
+bk.app.point.after_restore	恢复后
+bk.app.command	命令
+bk.app.command_help	每行一个参数，不经 shell 运行（第一行是程序；如需 shell，请启动 sh -c）。
+bk.app.hmode	失败时
+bk.app.hmode.essential	运行失败
+bk.app.hmode.optional	仅警告
+bk.app.hmode.async	不等待
+bk.app.cond	在何种结果后
+bk.app.cond.success_only	仅成功的运行
+bk.app.cond.always	每次运行，包括失败的
+bk.app.timeout	时间限制（秒）
+bk.app.timeout_help	超过此时间即停止（最多一小时）。
+bk.app.test	测试
+bk.app.done	完成
+bk.app.v.too_many	每个应用最多 16 个转储和 16 个命令。
+bk.app.v.service	请为每个转储和命令选择服务。
+bk.app.v.sqlite_path	请以容器内的绝对路径输入数据库文件。
+bk.app.v.command	请为每一项输入命令。
+bk.app.v.timeout	时间限制为 1 到 3600 秒。
+bk.preset	起点
+bk.preset.custom	自行选择
+bk.preset.settings	仅设置
+bk.preset.custom_help	在下方选择共享文件夹、应用和文件夹。
+bk.preset.settings_help	仅 rynas 配置，每天一次：体积小，也是在新 NAS 上首先要恢复的内容。
+bk.preset.settings_desc	rynas 设置
+bk.ar.open	恢复应用
+bk.ar.title	恢复应用 {name}
+bk.ar.version	版本
+bk.ar.incomplete_at	{when}（不完整）
+bk.ar.incomplete	此版本的部分文件夹已被版本保留规则删除：只能恢复仍在的文件和转储。
+bk.ar.absent	创建此版本时 NAS 上缺少部分文件夹，因此未备份：恢复后为空。
+bk.ar.volume	恢复到
+bk.ar.volume_help	当原卷不在此 NAS 上，或要移动应用时，选择另一个卷。
+bk.ar.original	原位置
+bk.ar.rename	其他名称
+bk.ar.rename_help	留空：使用相同名称。使用其他名称则恢复到现有应用旁边。
+bk.ar.start	恢复后启动
+bk.ar.start_help	启动后会运行设定在恢复后执行的命令。
+bk.ar.replace	替换现有应用
+bk.ar.replace_help	它会被停止，其文件夹以带日期的名称保留在一旁；不会删除任何内容。
+bk.ar.replace_go	替换
+bk.ar.database	数据库来源
+bk.ar.db.files	其文件
+bk.ar.db.dumps	转储
+bk.ar.db.files_help	按读取时的状态恢复数据库文件夹：通常的选择。
+bk.ar.db.dumps_help	数据库文件夹从空开始，先单独启动数据库，加载转储，然后启动应用的其余部分。适用于无法从其文件恢复的数据库。
+bk.ar.folders	恢复位置
+bk.ar.from	来自 {path}
+bk.ar.chip_missing	缺失
+bk.ar.chip_absent	未备份
+bk.ar.chip_exists	将保留在旁
+bk.ar.globals	角色和服务器设置
+bk.ar.all_dbs	所有数据库
+bk.ar.p.volume_missing	原卷不在此 NAS 上：请选择恢复位置。
+bk.ar.p.exists	NAS 上已有同名应用：请替换它或换一个名称。
+bk.ar.p.docker_missing	此 NAS 上未安装或未运行 Docker。
+bk.ar.p.folder_missing	此版本的一个文件夹已被版本保留规则删除：其文件无法恢复。
+bk.ar.p.folder_absent	创建此版本时 NAS 上缺少一个文件夹：它未被备份，恢复后为空。
+bk.ar.p.no_dumps	此版本没有数据库转储：请从其文件恢复数据库。
+bk.ar.p.newer_format	此版本来自更新的 rynas：请先更新此 NAS。
+bk.ar.p.space	卷上没有足够的可用空间存放应用的文件夹。
+bk.ar.p.volume_shared	应用的某个命名卷不只属于它（外部卷，或被其他应用使用）：该卷保持不动，因此无法这样恢复应用。
+bk.ar.started	应用恢复已开始
+bk.ar.done	应用已恢复
+bk.ar.done_as	应用已恢复为 {name}
+bk.cfg.open	恢复设置
+bk.cfg.title	按组恢复设置
+bk.cfg.from	来自
+bk.cfg.made	创建时间
+bk.cfg.version	rynas 版本
+bk.cfg.intro	只有所选组会改变，且尚未应用任何内容：它们会成为待审阅并应用的更改。
+bk.cfg.groups	设置组
+bk.cfg.same.other	{n} 项设置，与当前相同
+bk.cfg.differs.other	{total} 项中有 {n} 项与当前不同
+bk.cfg.unknown.other	{n} 项设置在此 NAS 上未知（跳过）
+bk.cfg.caution.other_disks	这些设置涉及磁盘和卷：在另一台 NAS 上它们可能不存在。
+bk.cfg.caution.sealed_secrets	备份目标的密码用 NAS 自身的密钥封存：在另一台 NAS 上需要重新输入。
+bk.cfg.caution.may_disconnect	网络和访问设置：错误的值可能切断与此页面的连接。
+bk.cfg.secrets	登录验证码
+bk.cfg.secrets_help	为在此 NAS 上没有两步登录的用户恢复两步登录。
+bk.cfg.notify_cli	此文件中的通知历史和设置只能在停止 rynasd 后从命令行恢复（rynasd import --restore-notifications）。
+bk.cfg.keys	此文件中的所有设置
+bk.cfg.chip_differs	不同
+bk.cfg.chip_unknown	此处未知
+bk.cfg.nothing	无需更改：所选设置已与文件中相同。
+bk.cfg.staged.other	{n} 项设置现为待处理更改：请审阅并应用。
+bk.cfg.r.staged	现为待处理
+bk.cfg.r.unchanged	已与文件相同
+bk.cfg.r.skipped	此处未知，已跳过
+bk.cfg.r.totp	已恢复的登录验证码
+bk.cfg.review	审阅更改
+bk.sf.title	设置文件
+bk.sf.mode	操作
+bk.sf.export	导出
+bk.sf.import	导入
+bk.sf.export_text	将此 NAS 的配置下载为文件：共享文件夹、用户、网络、应用、备份任务及其他设置。可在此处或另一台 NAS 上按组导入。
+bk.sf.secrets	包含登录验证码
+bk.sf.secrets_help	用户两步登录的密钥，用密码短语加密。需要再次输入您的密码。
+bk.sf.passphrase	密码短语
+bk.sf.passphrase2	再次输入密码短语
+bk.sf.passphrase_help	至少 8 个字符。
+bk.sf.passphrase_warn	没有密码短语就无法读取文件中的登录验证码；其他设置仍可读取。
+bk.sf.v.short	密码短语至少需要 8 个字符。
+bk.sf.v.differ	两次输入的密码短语不一致。
+bk.sf.v.too_big	此文件大于 64 MiB：不是设置文件。
+bk.sf.download	下载文件
+bk.sf.exported	设置文件已下载
+bk.sf.reauth	登录验证码属于机密：请再次输入密码以导出。
+bk.sf.reauth_go	继续
+bk.sf.file	文件
+bk.sf.choose	选择文件
+bk.sf.file_help	从此 NAS 或另一台 NAS 导出的 .rynasbak 文件。它会在 NAS 上保留一小时。
+bk.sf.kept_until	在 NAS 上保留到 {when}。
+bk.sf.import_pass_help	导出时使用的密码短语，用于恢复登录验证码。留空：仅恢复其他设置。
+bk.sf.import_go	导入设置
+task.backup.app_test	测试应用备份
+task.backup.app_restore	恢复应用
+bk.group.system	系统
+bk.group.network	网络和访问
+bk.group.users	用户和登录
+bk.group.shares	共享文件夹和主文件夹
+bk.group.storage	存储
+bk.group.apps	Docker 和应用
+bk.group.backup	备份
+bk.group.hardware	硬件
+bk.group.other	其他设置

@@ -88,3 +88,10 @@ length = 50
 [[named_volumes]]
 name = "redisdata"
 description = "Task queue of the broker (rebuilt when lost)"
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "postgres"
+service = "db"
+user = "paperless"
+password_env = "POSTGRES_PASSWORD"

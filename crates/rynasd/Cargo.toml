@@ -74,6 +74,8 @@ zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 # PC backup, btrfs method: the agents' `btrfs send` streams arrive zstd-compressed (the
 # system libzstd, as rynas-config)
 zstd.workspace = true
+# B2 app backups: the SQLite online backup of an app's database (restic_backup/hooks.rs)
+rusqlite.workspace = true
 
 [dev-dependencies]
 # signs test catalogues with a key made in the test

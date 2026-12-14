@@ -15,6 +15,7 @@
 //! An entry's texts are English; its translations (`i18n/<lang>.toml` and `.md`, keyed by
 //! field) are checked with the entry and picked per request language in [`i18n`].
 
+pub mod backup;
 pub mod catalog;
 pub mod compose;
 pub mod error;

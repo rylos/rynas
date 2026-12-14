@@ -1103,7 +1103,7 @@ impl PcAgent {
             |_| {},
         )
         .await
-        .map_err(|e| Error::new(StatusCode::BAD_GATEWAY, error_codes::BACKEND_UNAVAILABLE, e))
+        .map_err(crate::restic_backup::worker_error)
     }
 
     pub fn device(&self, device: &str) -> Res<Dev> {

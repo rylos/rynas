@@ -111,3 +111,10 @@ text = "The first visitor creates the admin account: open Immich right after ins
 [[notes]]
 level = "info"
 text = "Phones back up with the RyNAS app into each user's Photos folder. Immich reads those folders read-only: give rynas an Immich API key on the app's page and confirm each user's Immich account there: that account gets the user's folder as an external library, scanned after each backup. Immich's own mobile upload keeps working as well."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "postgres"
+service = "database"
+user = "postgres"
+password_env = "POSTGRES_PASSWORD"

@@ -84,3 +84,9 @@ text = "Sign in with admin / admin and change the password right away: the galle
 [[notes]]
 level = "info"
 text = "To back up a phone, use the photo backup of the RyNAS app: it writes into the user's Photos folder. No user's folder is shown at first: choose the users on the app's page in rynas. Every gallery account sees every chosen folder until you give it a directory allow list in the gallery's settings (Users); the app's page lists the values to enter."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "pigallery2"
+path = "/app/data/db/sqlite.db"

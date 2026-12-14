@@ -56,7 +56,7 @@ mod verify;
 
 use rynas_api_types::backup::{
     NodeEntry, RepoSpec, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
-    WorkerEvent, WorkerOp, WorkerRequest, WorkerSource, redact_secrets,
+    WORKER_SNAPSHOT_MISSING, WorkerEvent, WorkerOp, WorkerRequest, WorkerSource, redact_secrets,
 };
 
 type Res<T> = Result<T, String>;
@@ -437,19 +437,41 @@ fn others_named_alike(all: &[SnapshotFile], scope: &SnapshotScope) -> usize {
         .count()
 }
 
-/// `latest` resolved within the scope; an explicit id must carry the job's tag.
+/// `latest` resolved within the scope; an explicit id must carry the job's tag. A version
+/// that is not there answers [`WORKER_SNAPSHOT_MISSING`] and the id, not the engine's text.
 fn pick<S: rustic_core::Open>(
     repo: &Repository<S>,
     snapshot: &str,
     scope: Option<&SnapshotScope>,
 ) -> Res<SnapshotFile> {
-    let snap = repo
-        .get_snapshot_from_str(snapshot, |s| tag_ok(s, scope) && host_ok(s, scope))
-        .map_err(err)?;
+    let missing = || format!("{WORKER_SNAPSHOT_MISSING}{snapshot}");
+    let snap = match repo.get_snapshot_from_str(snapshot, |s| tag_ok(s, scope) && host_ok(s, scope)) {
+        Ok(s) => s,
+        Err(e) if snapshot_absent(repo, snapshot, &e.to_string()) => return Err(missing()),
+        Err(e) => return Err(err(e)),
+    };
     if !tag_ok(&snap, scope) {
-        return Err(format!("snapshot {snapshot} is not one of this job's"));
+        // another job's version: none of this job's
+        return Err(missing());
     }
     Ok(snap)
+}
+
+/// The version `snapshot` is not in the repository (`e`: the engine's error looking it up):
+/// `latest` without a version, an id that is not hexadecimal, or one no version's id starts
+/// with. A repository that cannot be listed is not an answer (the error stays).
+fn snapshot_absent<S>(repo: &Repository<S>, snapshot: &str, e: &str) -> bool {
+    if snapshot.starts_with("latest") {
+        return e.contains("No snapshots found");
+    }
+    if snapshot.is_empty() || !snapshot.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    let want = snapshot.to_ascii_lowercase();
+    match repo.list::<rustic_core::repofile::SnapshotId>() {
+        Ok(mut ids) => !ids.any(|id| id.to_string().starts_with(&want)),
+        Err(_) => false,
+    }
 }
 
 fn ms(z: &rustic_core::jiff::Zoned) -> u64 {

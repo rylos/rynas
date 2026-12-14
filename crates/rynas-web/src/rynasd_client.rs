@@ -59,6 +59,11 @@ pub const PLUGINS_DEADLINE: Duration = Duration::from_secs(130);
 /// Backup reads (snapshot lists and folders of a cloud repository, connection tests;
 /// rynasd gives the worker 110 s).
 pub const BACKUP_DEADLINE: Duration = Duration::from_secs(120);
+/// A settings file upload (`POST /v1/backup/config/import`): the body (up to
+/// [`CONFIG_UPLOAD_MAX`](rynas_api_types::backup::CONFIG_UPLOAD_MAX), 64 MiB, four times a
+/// file manager chunk) travels before the answer starts, so the same pace as
+/// [`FILES_UPLOAD_DEADLINE`] for four chunks.
+pub const CONFIG_UPLOAD_DEADLINE: Duration = Duration::from_secs(2400);
 /// PC backup: an agent's upload of a repository file (up to 512 MiB on a home uplink).
 pub const PC_REPO_DEADLINE: Duration = Duration::from_secs(3600);
 /// PC backup, btrfs method: rynasd answers a receive when the whole stream is in (a first
@@ -91,6 +96,8 @@ pub fn deadline(path: &str) -> Duration {
         DIAGNOSTICS_DEADLINE
     } else if path.starts_with("/v1/updates") {
         UPDATES_DEADLINE
+    } else if path.split('?').next() == Some("/v1/backup/config/import") {
+        CONFIG_UPLOAD_DEADLINE
     } else if path.starts_with("/v1/backup/") {
         BACKUP_DEADLINE
     } else if path.starts_with("/v1/pcbackup/repo/") {
@@ -745,6 +752,12 @@ mod tests {
         assert_eq!(deadline("/v1/totp/alice/verify"), AUTH_DEADLINE);
         assert_eq!(deadline("/v1/storage/disks/sda"), STORAGE_DEADLINE);
         assert_eq!(deadline("/v1/tasks?limit=5"), DEFAULT_DEADLINE);
+        // a settings file upload gets an upload's time, its import and the other backup
+        // routes the backup reads' deadline
+        assert_eq!(deadline("/v1/backup/config/import"), CONFIG_UPLOAD_DEADLINE);
+        assert!(CONFIG_UPLOAD_DEADLINE >= FILES_UPLOAD_DEADLINE * 4 - Duration::from_secs(40));
+        assert_eq!(deadline("/v1/backup/config/import/abc"), BACKUP_DEADLINE);
+        assert_eq!(deadline("/v1/backup/restic/jobs"), BACKUP_DEADLINE);
     }
 
     #[test]

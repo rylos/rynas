@@ -9,8 +9,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use rynas_api_types::backup::{
-    RepoSpec, Retention, SnapshotScope, TestOutcome, WorkerEvent, WorkerOp, WorkerRequest,
-    WorkerSource,
+    RepoSpec, Retention, SnapshotScope, TestOutcome, WORKER_SNAPSHOT_MISSING, WorkerEvent, WorkerOp,
+    WorkerRequest, WorkerSource,
 };
 
 const PW: &str = "correct-horse-battery-staple";
@@ -150,10 +150,19 @@ fn backup_restore_forget_prune_check() {
     // an explicit id of another job is refused
     let r = run(&s, ls(&newest, "/volume1/docs", Some(scope("rynas-job:other", ""))));
     assert!(
-        !r.1 && matches!(last(&r), WorkerEvent::Error { message } if message.contains("not one of this job")),
+        !r.1 && matches!(last(&r), WorkerEvent::Error { message } if message.starts_with(WORKER_SNAPSHOT_MISSING)),
         "{}",
         r.2
     );
+    // an id no version has, a full one, one that is not an id: the same plain answer
+    for missing in ["0123abcd", &"f".repeat(64), "not-an-id"] {
+        let r = run(&s, ls(missing, "/volume1/docs", docs()));
+        assert!(
+            !r.1 && matches!(last(&r), WorkerEvent::Error { message } if *message == format!("{WORKER_SNAPSHOT_MISSING}{missing}")),
+            "{}",
+            r.2
+        );
+    }
 
     // restore everything elsewhere, keeping the path below the folder
     let dest = t.path().join("restore");
@@ -518,7 +527,7 @@ fn retain_removes_what_the_preview_shows() {
     let guarded = same;
     // out of scope: another job's tag, another NAS, `latest`
     let r = run(&s, WorkerOp::Tag { snapshot: guarded.id.clone(), protected: Some(false), label: None, scope: Some(scope("rynas-job:photo", "nas")) });
-    assert!(!r.1 && matches!(last(&r), WorkerEvent::Error { message } if message.contains("not one of this job")), "{}", r.2);
+    assert!(!r.1 && matches!(last(&r), WorkerEvent::Error { message } if message.starts_with(WORKER_SNAPSHOT_MISSING)), "{}", r.2);
     let r = run(&s, WorkerOp::Tag { snapshot: guarded.id.clone(), protected: Some(false), label: None, scope: Some(scope("rynas-job:docs", "nas2")) });
     assert!(!r.1, "{}", r.2);
     let r = run(&s, WorkerOp::Tag { snapshot: "latest".into(), protected: Some(true), label: None, scope: docs() });

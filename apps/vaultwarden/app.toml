@@ -58,3 +58,9 @@ text = "Bitwarden clients and the web vault only work over HTTPS: publish Vaultw
 [[notes]]
 level = "warning"
 text = "New-account signups are open by default so you can create your account; turn them off in the stack settings afterwards."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "vaultwarden"
+path = "/data/db.sqlite3"

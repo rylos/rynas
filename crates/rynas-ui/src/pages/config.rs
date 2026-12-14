@@ -63,10 +63,13 @@ pub fn Configuration() -> impl IntoView {
     // an apply adds a revision and settles drift: both read again on every configuration change
     let revisions = Remote::<Vec<RevisionSummary>>::with_config(format!("/api/v1/config/revisions?limit={REVISIONS}"));
     let drift = Remote::<DriftReport>::with_config("/api/v1/config/drift");
+    // the settings file (export / import by group, B2), as on the Backup page
+    let settings_file = RwSignal::new(false);
     view! {
         <div class="page">
             <PageHeader icon=icons::HISTORY title="cfg.title" subtitle="cfg.subtitle">
                 <a class="btn ghost" href="/system"><Icon icon=icons::ARROW_LEFT size=16 /><span class="btn-label">{tr("nav.system")}</span></a>
+                {crate::pages::backup::settings_file::button(settings_file)}
                 <button class="btn ghost" on:click=move |_| { revisions.reload(); drift.reload(); }>
                     <Icon icon=icons::REFRESH_CW size=16 /><span class="btn-label">{tr("cfg.refresh")}</span>
                 </button>
@@ -75,6 +78,7 @@ pub fn Configuration() -> impl IntoView {
                 <DriftCard drift=drift />
                 <RevisionsCard revisions=revisions />
             </div>
+            {move || settings_file.get().then(|| crate::pages::backup::settings_file::settings_file_dialog(Callback::new(move |_| settings_file.set(false))))}
         </div>
     }
 }

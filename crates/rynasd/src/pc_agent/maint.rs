@@ -1622,9 +1622,11 @@ pub async fn from_worker<H: Send + 'static>(
             }
             None => "the worker ended without an answer".into(),
         };
-        let status = if msg.contains("not found") || msg.contains("is not a file") { StatusCode::NOT_FOUND } else { StatusCode::BAD_GATEWAY };
-        let code = if status == StatusCode::NOT_FOUND { error_codes::NOT_FOUND } else { error_codes::BACKEND_UNAVAILABLE };
-        return Err(Error::new(status, code, msg));
+        // a path that is not in the version: the worker's own words
+        if msg.contains("not found") || msg.contains("is not a file") {
+            return Err(Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, msg));
+        }
+        return Err(crate::restic_backup::worker_error(msg));
     }
     first.truncate(n);
     // the size event was written (and flushed) before the first byte of data

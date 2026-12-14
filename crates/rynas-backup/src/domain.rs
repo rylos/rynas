@@ -163,8 +163,11 @@ pub fn normalize_job(mut j: BackupJob) -> Result<BackupJob, String> {
                 }
             }
             BackupSource::Config => {}
+            // B2 (package A; dumps and hooks: package B)
+            BackupSource::App(a) => crate::apps::validate(a).map_err(|e| format!("job {n}: {e}"))?,
         }
     }
+    crate::apps::validate_sources(&j.sources).map_err(|e| format!("job {n}: {e}"))?;
     let mut seen = Vec::new();
     for s in &j.sources {
         if seen.contains(&s) {

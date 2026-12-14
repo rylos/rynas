@@ -3,14 +3,17 @@
 //!
 //! - The job list: destination, schedule and next run, last result, repository size and
 //!   versions; Back up now, versions, integrity check, edit, delete.
-//! - The job editor (one drawer, in the order of the questions): what (shares, the rynas
-//!   configuration, other folders), where (destination type and its fields, a connection
+//! - The job editor (one drawer, in the order of the questions): a preset for a new job
+//!   (everything chosen by hand, or the settings only), what (shares, the rynas configuration,
+//!   apps with their databases and hooks ([`super::restic_apps`]), other folders), where (destination type and its fields, a connection
 //!   test), when, how many versions to keep, the encryption password, options.
 //! - A generated repository password is shown once, with the warning that without it the
 //!   backup cannot be read; the dialog closes only after "I have saved it".
 //! - Versions: the snapshots of the repository, their folders, restore of files and folders
 //!   to the original place or to another folder, download of one file; protect (pin) and
-//!   label a version, its change list.
+//!   label a version, its change list; an app's version restores the app
+//!   ([`super::app_restore`]), a version with the configuration restores settings by group
+//!   ([`super::config_restore`]).
 //! - The job drawer (the job's name): state, restore-only banner, the last run's statistics,
 //!   the run history, verification, retention and the alert / retry values it uses (B1).
 //! - B1 parts live in their own modules: [`super::restic_retention`] (retention editor and
@@ -20,7 +23,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::backup::{
-    BackupJob, BackupJobCreated, BackupJobRequest, BackupJobView, BackupSource, CheckRequest, Destination, DestinationSecrets, Maintenance,
+    APP_ROOT, AppBackup, BackupJob, BackupJobCreated, BackupJobRequest, CONFIG_ARCHIVE_PATH, BackupJobView, BackupSource, CheckRequest, Destination, DestinationSecrets, Maintenance,
     NodeEntry, RestoreRequest, RestoreTarget, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome, TestRequest, TestResult, valid_label,
 };
 
@@ -40,9 +43,9 @@ use crate::tasks;
 use crate::toast::{saved_applied, saved_pending, toast};
 use crate::ui::{self, Confirm, DlgKind, EmptyState, Remote, Tone, confirm, dialog, drawer};
 
-const JOBS: &str = "/api/v1/backup/restic/jobs";
+pub(super) const JOBS: &str = "/api/v1/backup/restic/jobs";
 
-fn job_url(name: &str, rest: &str) -> String {
+pub(super) fn job_url(name: &str, rest: &str) -> String {
     format!("{JOBS}/{}{rest}", api::encode(name))
 }
 
@@ -68,6 +71,7 @@ fn source_text(s: &BackupSource) -> String {
         BackupSource::Share { name } => name.clone(),
         BackupSource::Folder { path } => path.clone(),
         BackupSource::Config => t("bk.src.config").to_string(),
+        BackupSource::App(a) => a.stack.clone(),
     }
 }
 
@@ -426,6 +430,7 @@ const DESTS: &[(&str, &str)] = &[
     ("rclone", "bk.dest.rclone"),
 ];
 const PW_MODES: &[(&str, &str)] = &[("generate", "bk.pw.generate"), ("own", "bk.pw.own")];
+const PRESETS: &[(&str, &str)] = &[("custom", "bk.preset.custom"), ("settings", "bk.preset.settings")];
 
 /// The editor's fields, one signal each.
 #[derive(Clone, Copy)]
@@ -435,6 +440,8 @@ struct Form {
     shares: RwSignal<Vec<String>>,
     config: RwSignal<bool>,
     folders: RwSignal<String>,
+    /// B2: the chosen apps ([`super::restic_apps`]).
+    apps: RwSignal<Vec<AppBackup>>,
     kind: RwSignal<String>,
     path: RwSignal<String>,
     url: RwSignal<String>,
@@ -489,6 +496,7 @@ impl Form {
                 .as_ref()
                 .map(|j| j.sources.iter().filter_map(|s| if let BackupSource::Folder { path } = s { Some(path.clone()) } else { None }).collect::<Vec<_>>().join("\n"))
                 .unwrap_or_default()),
+            apps: RwSignal::new(j.as_ref().map(|j| j.sources.iter().filter_map(|s| if let BackupSource::App(a) = s { Some(a.clone()) } else { None }).collect()).unwrap_or_default()),
             kind: s("local"),
             path: s(""),
             url: s(""),
@@ -592,6 +600,8 @@ impl Form {
         if self.config.get_untracked() {
             sources.push(BackupSource::Config);
         }
+        // B2: the chosen apps, each with every field it was loaded with
+        sources.extend(self.apps.get_untracked().into_iter().map(BackupSource::App));
         if sources.is_empty() {
             return Err("bk.v.sources");
         }
@@ -691,6 +701,8 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
     let tested = RwSignal::new(None::<TestResult>);
     let keygen = RwSignal::new(false);
     let orig_name = init.as_ref().map(|v| v.job.name.clone());
+    // a new job starts from a preset ("Settings": the configuration only)
+    let preset = RwSignal::new("custom".to_string());
 
     let share_list = move || {
         // an encrypted share is backed up as its encrypted data: that folder is shown
@@ -985,11 +997,33 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
     let body = view! {
         <form class="form" on:submit=move |ev| { ev.prevent_default(); save.run(()); }>
             <h3 class="form-section">{tr("bk.sec.what")}</h3>
+            {is_new.then(|| view! {
+                {segmented("bk.preset", PRESETS, preset.into(), Callback::new(move |v: String| {
+                    // "Settings": the configuration only, daily (the schedule's default)
+                    if v == "settings" {
+                        f.shares.set(Vec::new());
+                        f.folders.set(String::new());
+                        f.apps.set(Vec::new());
+                        f.config.set(true);
+                        if f.name.with_untracked(String::is_empty) {
+                            f.name.set("settings".into());
+                        }
+                        if f.description.with_untracked(String::is_empty) {
+                            f.description.set(t("bk.preset.settings_desc").to_string());
+                        }
+                    }
+                    preset.set(v);
+                }))}
+                <p class="field-help">{move || t(if preset.get() == "settings" { "bk.preset.settings_help" } else { "bk.preset.custom_help" })}</p>
+            })}
             {is_new.then(|| field("snap.f.name", f.name, In { mono: true, help: Some("bk.f.name_help"), maxlength: 32, ..In::default() }))}
             {field("bk.f.description", f.description, In { maxlength: 200, ..In::default() })}
-            {share_list}
+            <Show when=move || preset.get() != "settings">{share_list}</Show>
             {switch("bk.src.config", Some("bk.src.config_help"), f.config.into(), Callback::new(move |v| f.config.set(v)))}
-            {area_field("bk.f.folders", f.folders.into(), Callback::new(move |v| f.folders.set(v)), Some("bk.f.folders_help"), "/volume1/docker")}
+            <Show when=move || preset.get() != "settings">
+                {super::restic_apps::apps_section(f.apps, orig_name.clone())}
+                {area_field("bk.f.folders", f.folders.into(), Callback::new(move |v| f.folders.set(v)), Some("bk.f.folders_help"), "/volume1/docker")}
+            </Show>
 
             <h3 class="form-section">{tr("bk.sec.where")}</h3>
             {select_field("bk.f.dest", None, DESTS, f.kind.into(), Callback::new(move |v| { f.kind.set(v); tested.set(None); }))}
@@ -1157,6 +1191,9 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
     // the version being protected / labelled (its id), and the one whose label is edited
     let tagging = RwSignal::new(None::<String>);
     let labelling = RwSignal::new(None::<SnapshotEntry>);
+    // B2: the app restore (stack, version) and the settings restore (version) open
+    let app_restore = RwSignal::new(None::<(String, String)>);
+    let cfg_restore = RwSignal::new(None::<String>);
     let again = RwSignal::new(0u32);
     let n0 = name.clone();
     let list = move || {
@@ -1202,6 +1239,20 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
                         );
                         let label_btn = ui::icon_btn(icons::PENCIL, ui::verb_name("bk.ver.label", &when), false, Signal::derive(move || tagging.with(Option::is_some)), Callback::new(move |_| labelling.set(Some(s_label.clone()))));
                         let changes = ui::icon_btn(icons::FILE_DIFF, ui::verb_name("bk.diff.open", &when), false, Signal::stored(false), Callback::new(move |_| diff.set(Some((n_diff.clone(), vec![id_diff.clone()])))));
+                        // B2: an app's version (`/rynas-apps/<stack>`) and the configuration's
+                        let app = match s.paths.as_slice() {
+                            [p] => p.strip_prefix(APP_ROOT).and_then(|r| r.strip_prefix('/')).filter(|st| !st.is_empty() && !st.contains('/')).map(str::to_string),
+                            _ => None,
+                        };
+                        let restore_app = app.map(|stack| {
+                            let id = s.id.clone();
+                            ui::icon_btn(icons::CONTAINER, ui::verb_name("bk.ar.open", &stack), false, Signal::stored(false), Callback::new(move |_| app_restore.set(Some((stack.clone(), id.clone())))))
+                        });
+                        let cfg_path = CONFIG_ARCHIVE_PATH.rsplit_once('/').map(|(d, _)| d).unwrap_or(CONFIG_ARCHIVE_PATH);
+                        let restore_cfg = s.paths.iter().any(|p| p == cfg_path).then(|| {
+                            let id = s.id.clone();
+                            ui::icon_btn(icons::SETTINGS, ui::verb_name("bk.cfg.open", &when), false, Signal::stored(false), Callback::new(move |_| cfg_restore.set(Some(id.clone()))))
+                        });
                         view! {
                             <li class="bk-ver">
                                 <button class="bk-item" on:click=move |_| { picked.set(Vec::new()); open.set(Some(s2.clone())); }>
@@ -1220,7 +1271,7 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
                                 </button>
                                 <span class="bk-ver-acts">
                                     {crate::form::spinner_when(busy)}
-                                    {pin}{label_btn}{changes}
+                                    {restore_app}{restore_cfg}{pin}{label_btn}{changes}
                                 </span>
                             </li>
                         }
@@ -1246,6 +1297,7 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
     .into_any();
     let n2 = name.clone();
     let n3 = name.clone();
+    let (n4, n5) = (name.clone(), name.clone());
     let foot = view! {
         <button type="button" class="btn ghost" on:click=move |_| close.run(())>{tr("close")}</button>
         {move || open.get().is_some().then(|| view! {
@@ -1259,6 +1311,8 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
             restore_dialog(n2.clone(), id, picked.get_untracked(), Callback::new(move |_| restore.set(false)))
         })}
         {move || labelling.get().map(|s| label_dialog(n3.clone(), s, tagging, Callback::new(move |_| labelling.set(None)), Callback::new(move |_| again.update(|n| *n += 1))))}
+        {move || app_restore.get().map(|(stack, id)| super::app_restore::app_restore_dialog(n4.clone(), stack, id, Callback::new(move |_| app_restore.set(None))))}
+        {move || cfg_restore.get().map(|id| super::config_restore::config_restore_dialog(n5.clone(), id, Callback::new(move |_| cfg_restore.set(None))))}
     }
     .into_any();
     drawer(Signal::derive(move || tf("bk.versions_of", &[("name", &name)])), close, body, foot)

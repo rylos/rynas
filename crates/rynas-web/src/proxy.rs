@@ -483,6 +483,21 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/jobs/{name}/runs", get(forward))
         .route("/backup/restic/jobs/{name}/diff", get(forward))
         .route("/backup/restic/defaults", get(forward).put(forward))
+        // B2 (docs/backup/plan.md "B2 API"): apps (candidates, preset test, versions,
+        // manifest, restore plan and restore), the configuration of a version restored by
+        // setting group, `.rynasbak` export (with secrets: a recent sign-in) and import (the
+        // file streamed up, then imported by setting group)
+        .route("/backup/apps", get(forward))
+        .route("/backup/apps/{stack}/test", post(forward))
+        .route("/backup/restic/jobs/{name}/apps", get(forward))
+        .route("/backup/restic/jobs/{name}/apps/{stack}/manifest", get(forward))
+        .route("/backup/restic/jobs/{name}/apps/{stack}/plan", post(forward))
+        .route("/backup/restic/jobs/{name}/apps/{stack}/restore", post(forward))
+        .route("/backup/restic/jobs/{name}/config/inspect", post(forward))
+        .route("/backup/restic/jobs/{name}/config/restore", post(forward))
+        .route("/backup/config/export", post(forward_fresh))
+        .route("/backup/config/import", post(forward_upload))
+        .route("/backup/config/import/{id}", post(forward).delete(forward))
         // PC backup, file method (D-PCBACKUP): groups, PCs, pairing codes, versions,
         // browse, streamed downloads and zips, recovery kits, restore codes; the agents'
         // own routes are in crate::pc_agent
@@ -607,6 +622,58 @@ async fn forward_fresh(
     let fresh = now.saturating_sub(session.auth_ms) <= rynas_api_types::devices::REAUTH_WINDOW_S * 1000;
     let extra = if fresh { vec![(AUTH_FRESH_HEADER, "1".to_string())] } else { Vec::new() };
     forward_with(st, session, req, extra).await
+}
+
+/// A `.rynasbak` upload (B2, `POST /backup/config/import`): the body streams on to rynasd
+/// as it arrives, up to [`CONFIG_UPLOAD_MAX`](rynas_api_types::backup::CONFIG_UPLOAD_MAX)
+/// instead of the 1 MiB of the other routes; a longer body ends the stream with an error.
+/// The call has an upload's deadline
+/// ([`CONFIG_UPLOAD_DEADLINE`](crate::rynasd_client::CONFIG_UPLOAD_DEADLINE)), not the
+/// backup reads' one.
+async fn forward_upload(
+    State(st): State<AppState>,
+    Extension(CurrentSession(session)): Extension<CurrentSession>,
+    req: Request,
+) -> Response {
+    use http_body_util::{BodyExt, Limited};
+    const MAX: u64 = rynas_api_types::backup::CONFIG_UPLOAD_MAX;
+    let (parts, body) = req.into_parts();
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX) {
+        return Error::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            error_codes::PAYLOAD_TOO_LARGE,
+            format!("request body over {MAX} bytes"),
+        )
+        .into_response();
+    }
+    let target = format!("/v1{}", parts.uri.path());
+    let headers: Vec<_> = [header::CONTENT_TYPE, header::CONTENT_LENGTH]
+        .into_iter()
+        .filter_map(|n| parts.headers.get(&n).cloned().map(|v| (n, v)))
+        .collect();
+    let body = Body::new(Limited::new(body, MAX as usize).map_err(axum::Error::new));
+    let resp = match st
+        .rynasd
+        .send_stream(parts.method, &target, &session.user.username, &headers, body)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Error::from(e).into_response(),
+    };
+    let (rparts, incoming) = resp.into_parts();
+    let mut out = Response::new(Body::new(incoming));
+    *out.status_mut() = rparts.status;
+    for name in passed_headers() {
+        if let Some(v) = rparts.headers.get(&name) {
+            out.headers_mut().insert(name, v.clone());
+        }
+    }
+    out
 }
 
 /// A certificate change: forwarded, then the published pair is loaded at once instead of at

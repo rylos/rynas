@@ -195,6 +195,8 @@ nev.backup.restore_only.title	Il job di backup {name} può solo ripristinare
 nev.backup.restore_only.body	La {cause} ha trovato errori nel repository: nessun backup viene eseguito finché un amministratore non li conferma in Backup. Ripristino e navigazione funzionano ancora.
 nev.backup.restore_only.cause.check	verifica del repository
 nev.backup.restore_only.cause.verify	verifica dei dati
+nev.backup.hooks_owed.title	Job di backup {name}: gli hook dopo il backup non sono stati eseguiti
+nev.backup.hooks_owed.body	rynasd si è fermato durante un'esecuzione del job dopo l'avvio degli hook prima del backup di {apps}; al riavvio gli hook dopo il backup marcati sempre non sono stati eseguiti tutti. Controlla queste app: potrebbero essere ancora nello stato di backup.
 nev.sched.task_failed.title	Attività {name} non riuscita
 nev.sched.task_failed.body	Esito: {result}. L'output è nella cronologia dell'attività.
 nev.sched.task_ok.title	Attività {name} riuscita
@@ -1750,6 +1752,11 @@ err.snapshot_directory_invalid	Inserisci un percorso assoluto valido per la cart
 err.snapshot_source_invalid	Inserisci un percorso assoluto valido per il sottovolume di origine.
 err.plugin_not_installed	Questo plugin non è installato sul NAS.
 err.backup_restore_only	L'ultimo controllo di questo backup ha trovato errori: finché non li confermi sono possibili solo i ripristini.
+err.backup_app_exists	Sul NAS c'è già un'app con questo nome. Sostituiscila oppure ripristinala con un altro nome.
+err.backup_app_incomplete	Questa versione dell'app non si può ripristinare come richiesto: manca la sua descrizione o è di un rynas più recente, oppure non ha dump del database.
+err.config_archive_invalid	Questo file non è un file di impostazioni di rynas, è danneggiato o viene da un rynas più recente.
+err.config_passphrase_wrong	La passphrase non apre i segreti di questo file di impostazioni.
+err.config_upload_expired	Il file di impostazioni caricato non è più sul NAS. Caricalo di nuovo.
 err.photos_choices_damaged	Il file con gli utenti scelti per le foto di questa app è danneggiato. Le loro cartelle restano montate come sono. Rimuovi il file sul NAS (indicato sotto), poi scegli di nuovo gli utenti.
 pca.description_example	Portatile dell'ufficio
 err.generic	Qualcosa è andato storto. Riprova.
@@ -7644,3 +7651,202 @@ shares.rsync_max_help	0 = solo i limiti del servizio rsync.
 shares.rsync_module	Nome del modulo:
 shares.rsync_service_help	Il demone rsync, rsync via SSH e le password rsync si impostano in
 shares.w.rsync_off	rsync è spento nelle impostazioni del servizio rsync.
+bk.app.title	App
+bk.app.help	App Docker con le loro cartelle, i volumi con nome e i database, mantenuti coerenti mentre vengono letti. Le cartelle condivise usate da un'app non ne fanno parte: salvale come cartelle condivise.
+bk.app.none	Nessuna app Docker su questo NAS.
+bk.app.col.app	App
+bk.app.col.how	Backup
+bk.app.include	Includi nel backup
+bk.app.settings	Impostazioni del backup dell'app
+bk.app.not_included	Non salvata
+bk.app.gone	Non è su questo NAS
+bk.app.gone_text	Questa app non è più su questo NAS: le sue impostazioni restano, e i backup falliscono finché non torna o non la togli dal backup.
+bk.app.stopped	Ferma
+bk.app.no_folder	Nessuna cartella dello stack nota a rynas: scegli le sue cartelle in Altre cartelle.
+bk.app.in_jobs	Anche in: {jobs}
+bk.app.n_dumps.one	{n} dump
+bk.app.n_dumps.other	{n} dump
+bk.app.n_hooks.one	{n} comando
+bk.app.n_hooks.other	{n} comandi
+bk.app.title_of	Backup dell'app {name}
+bk.app.mode	Mentre viene letta
+bk.app.mode.keep_running	Resta attiva
+bk.app.mode.dump_first	Prima i dump dei database
+bk.app.mode.stop	Fermala
+bk.app.mode.keep_running_help	L'app resta attiva; le sue cartelle vengono lette da snapshot presi nello stesso istante, come dopo un'interruzione di corrente. La maggior parte dei database si riprende da sola.
+bk.app.mode.dump_first_help	Dei database si fa il dump mentre l'app è attiva (copie coerenti), poi le cartelle vengono lette come con Resta attiva. Un ripristino può caricare i dump al posto dei file del database.
+bk.app.mode.stop_help	L'app viene fermata (dopo i suoi dump, se impostati), le sue cartelle vengono congelate in snapshot, poi riparte subito. Senza snapshot resta ferma finché le cartelle non sono state lette.
+bk.app.dump_first_none	Questa modalità richiede almeno un dump di database: aggiungilo qui sotto.
+bk.app.folders	Cartelle lette
+bk.app.left_out	Escluse
+bk.app.role.stack	Cartella dello stack (file compose e impostazioni)
+bk.app.role.outside	Cartella fuori dalla cartella dello stack
+bk.app.role.outside_at	Cartella fuori dalla cartella dello stack, montata in {mounts}
+bk.app.role.volume	Volume con nome {name}
+bk.app.skip.share	Una cartella condivisa: salvala come cartella condivisa
+bk.app.skip.system	Un percorso di sistema
+bk.app.skip.turned_off	Disattivata qui sotto
+bk.app.skip.cache	Una cartella di cache
+bk.app.named_volumes	Volumi con nome
+bk.app.named_volumes_help	I volumi Docker con nome dell'app, letti dalla cartella dati del motore.
+bk.app.outside_folders	Cartelle fuori dalla cartella dello stack
+bk.app.outside_folders_help	Cartelle che l'app monta da altre posizioni (per esempio un volume SSD). Le cartelle condivise non sono mai incluse.
+bk.app.excludes	Esclusi dalle cartelle dell'app
+bk.app.excludes_help	Un modello per riga (cache, miniature), in aggiunta a quelli del backup.
+bk.app.dumps	Dump dei database
+bk.app.dumps_help	Un dump è una copia coerente di un database fatta mentre l'app è attiva. La password resta nel container: indica il nome della sua variabile, mai la password.
+bk.app.add_dump	Aggiungi un dump
+bk.app.no_dumps	Nessun dump di database.
+bk.app.no_dumps_db	Nessun dump, anche se questa app ha un database: i suoi file vengono comunque letti.
+bk.app.dump_n	Dump {n}
+bk.app.engine	Database
+bk.app.engine.postgres	PostgreSQL
+bk.app.engine.mariadb	MariaDB / MySQL
+bk.app.engine.sqlite	File SQLite
+bk.app.service	Servizio
+bk.app.databases	Database da salvare
+bk.app.databases_help	Separati da virgole; vuoto: tutti, un file ciascuno.
+bk.app.db_user	Utente del database
+bk.app.db_user_help	Vuoto: l'utente dell'immagine.
+bk.app.password_env	Variabile della password
+bk.app.password_env_help	Il nome della variabile del container che contiene la password. Vuoto: nessuna.
+bk.app.sqlite_path	File del database
+bk.app.sqlite_path_help	Il percorso dentro il container; rynas lo trova tramite le cartelle del servizio e lo copia con il backup online di SQLite.
+bk.app.hooks	Comandi nell'app
+bk.app.hooks_help	Comandi eseguiti dentro uno dei container dell'app, mai sul NAS stesso (modalità manutenzione attiva e disattiva, uno svuotamento della cache).
+bk.app.add_hook	Aggiungi un comando
+bk.app.no_hooks	Nessun comando.
+bk.app.hook_n	Comando {n}
+bk.app.point	Quando
+bk.app.point.before_backup	Prima del backup
+bk.app.point.after_backup	Dopo il backup
+bk.app.point.after_restore	Dopo un ripristino
+bk.app.command	Comando
+bk.app.command_help	Un argomento per riga, eseguito senza shell (la prima riga è il programma; avvia sh -c per usarne una).
+bk.app.hmode	Se non riesce
+bk.app.hmode.essential	Il backup fallisce
+bk.app.hmode.optional	Un avviso
+bk.app.hmode.async	Senza attendere
+bk.app.cond	Dopo
+bk.app.cond.success_only	Solo un backup riuscito
+bk.app.cond.always	Ogni backup, anche quelli falliti
+bk.app.timeout	Limite di tempo (secondi)
+bk.app.timeout_help	Interrotto dopo questo tempo (al massimo un'ora).
+bk.app.test	Prova
+bk.app.done	Fatto
+bk.app.v.too_many	Al massimo 16 dump e 16 comandi per app.
+bk.app.v.service	Scegli il servizio di ogni dump e comando.
+bk.app.v.sqlite_path	Inserisci il file del database come percorso assoluto dentro il container.
+bk.app.v.command	Inserisci il comando di ogni voce.
+bk.app.v.timeout	Il limite di tempo va da 1 a 3600 secondi.
+bk.preset	Parti da
+bk.preset.custom	Scelta mia
+bk.preset.settings	Solo impostazioni
+bk.preset.custom_help	Scegli qui sotto cartelle condivise, app e cartelle.
+bk.preset.settings_help	Solo la configurazione di rynas, ogni giorno: piccola, ed è la prima cosa da ripristinare su un NAS nuovo.
+bk.preset.settings_desc	Impostazioni di rynas
+bk.ar.open	Ripristina l'app
+bk.ar.title	Ripristina l'app {name}
+bk.ar.version	Versione
+bk.ar.incomplete_at	{when} (incompleta)
+bk.ar.incomplete	Alcune cartelle di questa versione sono state rimosse dalle versioni da conservare: tornano solo i file ancora presenti e i dump.
+bk.ar.absent	Alcune cartelle mancavano sul NAS quando è stata fatta questa versione, quindi non sono state salvate: tornano vuote.
+bk.ar.volume	Ripristina in
+bk.ar.volume_help	Un altro volume quando quello originale non è su questo NAS, o per spostare l'app.
+bk.ar.original	Posizioni originali
+bk.ar.rename	Altro nome
+bk.ar.rename_help	Vuoto: lo stesso nome. Con un altro nome viene ripristinata accanto all'app esistente.
+bk.ar.start	Avviala dopo il ripristino
+bk.ar.start_help	I comandi impostati per dopo un ripristino vengono eseguiti quando è partita.
+bk.ar.replace	Sostituisci l'app esistente
+bk.ar.replace_help	Viene fermata e le sue cartelle vengono messe da parte con la data nel nome; non si cancella nulla.
+bk.ar.replace_go	Sostituisci
+bk.ar.database	Database da
+bk.ar.db.files	I suoi file
+bk.ar.db.dumps	I dump
+bk.ar.db.files_help	Le cartelle del database come sono state lette: la scelta abituale.
+bk.ar.db.dumps_help	Le cartelle del database partono vuote, il database parte da solo, i dump vengono caricati, poi parte il resto dell'app. Per un database che non si è ripreso dai suoi file.
+bk.ar.folders	Dove va
+bk.ar.from	Da {path}
+bk.ar.chip_missing	Mancante
+bk.ar.chip_absent	Non salvata
+bk.ar.chip_exists	Messa da parte
+bk.ar.globals	Ruoli e impostazioni del server
+bk.ar.all_dbs	Tutti i database
+bk.ar.p.volume_missing	Il volume originale non è su questo NAS: scegli dove ripristinarla.
+bk.ar.p.exists	Sul NAS c'è già un'app con questo nome: sostituiscila o indica un altro nome.
+bk.ar.p.docker_missing	Docker non è installato o non è in esecuzione su questo NAS.
+bk.ar.p.folder_missing	Una cartella di questa versione è stata rimossa dalle versioni da conservare: i suoi file non tornano.
+bk.ar.p.folder_absent	Una cartella mancava sul NAS quando è stata fatta questa versione: non è stata salvata, quindi torna vuota.
+bk.ar.p.no_dumps	Questa versione non ha dump del database: ripristina il database dai suoi file.
+bk.ar.p.newer_format	Questa versione viene da un rynas più recente: aggiorna prima questo NAS.
+bk.ar.p.space	Non c'è abbastanza spazio libero sul volume per le cartelle dell'app.
+bk.ar.p.volume_shared	Un volume con nome dell'app non è solo suo (esterno, o usato da un'altra app): resta com'è, quindi l'app non si può ripristinare così.
+bk.ar.started	Ripristino dell'app avviato
+bk.ar.done	App ripristinata
+bk.ar.done_as	App ripristinata come {name}
+bk.cfg.open	Ripristina impostazioni
+bk.cfg.title	Ripristina impostazioni per gruppo
+bk.cfg.from	Da
+bk.cfg.made	Creato
+bk.cfg.version	Versione di rynas
+bk.cfg.intro	Cambiano solo i gruppi scelti, e non viene ancora applicato nulla: diventano modifiche in sospeso da rivedere e applicare.
+bk.cfg.groups	Gruppi di impostazioni
+bk.cfg.same.one	{n} impostazione, uguale a ora
+bk.cfg.same.other	{n} impostazioni, uguali a ora
+bk.cfg.differs.one	{n} di {total} diversa da ora
+bk.cfg.differs.other	{n} di {total} diverse da ora
+bk.cfg.unknown.one	{n} impostazione sconosciuta su questo NAS (saltata)
+bk.cfg.unknown.other	{n} impostazioni sconosciute su questo NAS (saltate)
+bk.cfg.caution.other_disks	Queste impostazioni nominano dischi e volumi: su un altro NAS potrebbero non esistere.
+bk.cfg.caution.sealed_secrets	Le password delle destinazioni di backup sono sigillate con la chiave del NAS: su un altro NAS vanno inserite di nuovo.
+bk.cfg.caution.may_disconnect	Impostazioni di rete e di accesso: un valore sbagliato può interrompere la connessione a questa pagina.
+bk.cfg.secrets	Codici di accesso
+bk.cfg.secrets_help	L'accesso in due passaggi degli utenti che su questo NAS non ce l'hanno.
+bk.cfg.notify_cli	La cronologia e le impostazioni delle notifiche in questo file si ripristinano solo dalla riga di comando, con rynasd fermo (rynasd import --restore-notifications).
+bk.cfg.keys	Tutte le impostazioni del file
+bk.cfg.chip_differs	Diversa
+bk.cfg.chip_unknown	Sconosciuta qui
+bk.cfg.nothing	Niente da cambiare: le impostazioni scelte sono già come nel file.
+bk.cfg.staged.one	{n} impostazione è ora una modifica in sospeso: rivedila e applicala.
+bk.cfg.staged.other	{n} impostazioni sono ora modifiche in sospeso: rivedile e applicale.
+bk.cfg.r.staged	Ora in sospeso
+bk.cfg.r.unchanged	Già come nel file
+bk.cfg.r.skipped	Sconosciute qui, saltate
+bk.cfg.r.totp	Codici di accesso ripristinati
+bk.cfg.review	Rivedi le modifiche
+bk.sf.title	File di impostazioni
+bk.sf.mode	Cosa fare
+bk.sf.export	Esporta
+bk.sf.import	Importa
+bk.sf.export_text	Scarica la configurazione di questo NAS come file: cartelle condivise, utenti, rete, app, backup e le altre impostazioni. Si può importare qui o su un altro NAS, per gruppo.
+bk.sf.secrets	Con i codici di accesso
+bk.sf.secrets_help	I segreti dell'accesso in due passaggi degli utenti, cifrati con una passphrase. Chiede di nuovo la tua password.
+bk.sf.passphrase	Passphrase
+bk.sf.passphrase2	Ripeti la passphrase
+bk.sf.passphrase_help	Almeno 8 caratteri.
+bk.sf.passphrase_warn	Senza la passphrase i codici di accesso nel file non si possono leggere; le altre impostazioni sì.
+bk.sf.v.short	La passphrase deve avere almeno 8 caratteri.
+bk.sf.v.differ	Le due passphrase sono diverse.
+bk.sf.v.too_big	Questo file supera 64 MiB: non è un file di impostazioni.
+bk.sf.download	Scarica il file
+bk.sf.exported	File di impostazioni scaricato
+bk.sf.reauth	I codici di accesso sono segreti: inserisci di nuovo la tua password per esportarli.
+bk.sf.reauth_go	Continua
+bk.sf.file	File
+bk.sf.choose	Scegli un file
+bk.sf.file_help	Un file .rynasbak esportato da questo NAS o da un altro. Resta sul NAS per un'ora.
+bk.sf.kept_until	Resta sul NAS fino alle {when}.
+bk.sf.import_pass_help	La passphrase usata per esportarlo, per ripristinare i codici di accesso. Vuoto: solo le altre impostazioni.
+bk.sf.import_go	Importa le impostazioni
+task.backup.app_test	Prova del backup di un'app
+task.backup.app_restore	Ripristino di un'app
+bk.group.system	Sistema
+bk.group.network	Rete e accesso
+bk.group.users	Utenti e accesso
+bk.group.shares	Cartelle condivise e cartelle home
+bk.group.storage	Archiviazione
+bk.group.apps	Docker e app
+bk.group.backup	Backup
+bk.group.hardware	Hardware
+bk.group.other	Altre impostazioni

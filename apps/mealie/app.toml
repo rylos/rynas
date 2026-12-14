@@ -55,3 +55,9 @@ text = "Mealie starts with the default administrator changeme@example.com / MyPa
 [[notes]]
 level = "info"
 text = "AI recipe import (OpenAI or any compatible service, such as a local Ollama) is set up per group in the Mealie settings, not at install."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "mealie"
+path = "/app/data/mealie.db"

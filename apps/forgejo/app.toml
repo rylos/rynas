@@ -78,3 +78,9 @@ text = "The installation page is skipped: the first account registered becomes t
 [[notes]]
 level = "info"
 text = "Major Forgejo versions need a manual upgrade check; the entry follows the long-term support branch (15.x)."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "forgejo"
+path = "/var/lib/gitea/data/gitea.db"

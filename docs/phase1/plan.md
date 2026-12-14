@@ -89,10 +89,15 @@ only goes to the debug log (A13).
 | 403 | `csrf`, `forbidden` | missing CSRF header; no role |
 | 404 | `not_found` | no such object or endpoint |
 | 404 | `plugin_not_installed` | a route of an optional plugin (`/api/v1/plugins/<id>/…`) while that plugin is not installed |
+| 400 | `config_archive_invalid` | B2: an uploaded or backed-up file is not a `.rynasbak`, is damaged, or comes from a newer rynas |
+| 400 | `config_passphrase_wrong` | B2: the passphrase does not open a `.rynasbak`'s secrets (`field` `passphrase`) |
+| 404 | `config_upload_expired` | B2: an uploaded `.rynasbak` no longer kept (one hour, or already imported / removed) |
 | 405 | `method_not_allowed` | known path, wrong method (`Allow` header kept) |
 | 409 | `conflict`, `busy`, `nothing_pending`, `apply_group_split`, `task_finished`, `already_exists`, `not_applied`, `totp_already_enabled`, `totp_not_enrolled` | state conflicts |
 | 409 | `plugin_not_installed` | a change to an optional plugin's settings in rynasd (`PUT /api/v1/photos/libraries/shared`, `POST /api/v1/photos/sync`) while that plugin is not installed |
 | 409 | `backup_restore_only` | B1: a run of a backup job whose last check found errors, until acknowledged |
+| 409 | `backup_app_exists` | B2: an app restore to a stack name that exists, without `replace` |
+| 409 | `backup_app_incomplete` | B2: an app version without a readable manifest, from a newer rynas, or without dumps for `database: dumps` |
 | 413 | `payload_too_large` | body over the limit (1 MiB unless documented) |
 | 415 | `unsupported_media_type` | JSON endpoint without a JSON body |
 | 429 | `rate_limited` | with `Retry-After` |

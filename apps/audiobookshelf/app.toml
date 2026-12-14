@@ -77,3 +77,9 @@ fallback = "podcasts"
 [[notes]]
 level = "info"
 text = "The first visitor creates the root account: open Audiobookshelf right after install, then add libraries pointing at /audiobooks and /podcasts."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "audiobookshelf"
+path = "/config/absdatabase.sqlite"

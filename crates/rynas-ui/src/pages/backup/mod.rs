@@ -8,13 +8,17 @@
 //! the volumes, which may wake sleeping disks), and a hidden tab does not poll.
 
 mod agent;
+mod app_restore;
+mod config_restore;
 pub mod pcs;
 pub mod restore_requests;
 mod restic;
+mod restic_apps;
 mod restic_defaults;
 mod restic_retention;
 mod restic_runs;
 mod restic_verify;
+pub mod settings_file;
 
 use leptos::prelude::*;
 
@@ -31,6 +35,8 @@ pub fn BackupPage() -> impl IntoView {
     let edit = RwSignal::new(None::<Option<rynas_api_types::backup::BackupJobView>>);
     // the backup defaults drawer (alerts, retry), opened from the first tab's header
     let defaults = RwSignal::new(false);
+    // the settings file dialog (B2: export and import of the configuration)
+    let settings_file = RwSignal::new(false);
     let add_pc = RwSignal::new(None::<bool>);
     let agent_header = RwSignal::new(None::<bool>);
     // `GET /pcbackup`: both PC tabs show the agents, one value for the two (each reads it again
@@ -51,6 +57,7 @@ pub fn BackupPage() -> impl IntoView {
                     1 => pcs::header_buttons(add_pc),
                     _ => agent::header_buttons(agent_header),
                 }}
+                {crate::shell::is_admin().then(|| settings_file::button(settings_file))}
                 {crate::shell::is_admin().then(|| view! { <a class="btn ghost" href="/storage/space"><Icon icon=icons::LAYERS size=16 /><span class="btn-label">{tr("sp.open")}</span></a> })}
             </PageHeader>
             // restores waiting for an approval, whichever tab is open
@@ -61,6 +68,7 @@ pub fn BackupPage() -> impl IntoView {
                 <div role="tabpanel" id="bkp-p1" aria-labelledby="bkp-t1" hidden=move || !active1.get()>{move || seen1.get().then(|| pcs::panel(add_pc, overview, active1))}</div>
                 <div role="tabpanel" id="bkp-p2" aria-labelledby="bkp-t2" hidden=move || !active2.get()>{move || seen2.get().then(|| agent::panel(agent_header, Callback::new(move |_| tab.set(1)), overview, active2))}</div>
             </section>
+            {move || settings_file.get().then(|| settings_file::settings_file_dialog(Callback::new(move |_| settings_file.set(false))))}
         </div>
     }
 }

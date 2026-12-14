@@ -158,6 +158,32 @@ fn restore_only_event(job: &str, ro: &RestoreOnly) -> NewEvent {
     field(field(code(ev, "backup.restore_only"), "name", job), "cause", cause)
 }
 
+/// The `always` after-backup hooks of `stacks` a run of `job` cut short by a rynasd stop
+/// owed did not all run at the next start (`failures`): the apps may be left in their
+/// backup state (maintenance mode on, say).
+pub(super) fn hooks_owed(s: &ResticSvc, job: &str, stacks: &[String], failures: &[String]) {
+    tracing::warn!(target: "rynas::audit", "backup {job}: owed after-backup hooks failed: {}", failures.join("; "));
+    s.prot.notifier.emit(hooks_owed_event(job, stacks, failures));
+}
+
+fn hooks_owed_event(job: &str, stacks: &[String], failures: &[String]) -> NewEvent {
+    let apps = stacks.join(", ");
+    let mut ev = oneshot(
+        NotifyCategory::Backup,
+        NotifySeverity::Error,
+        "backup",
+        format!("backup:job:{job}:hooks_owed"),
+        format!("Backup job {job}: after-backup hooks did not run"),
+    );
+    ev.body = format!(
+        "rynasd stopped during a run of the job after the before-backup hooks of {apps} began; at its start the after-backup hooks marked always did not all run. Check those apps: they may still be in their backup state."
+    );
+    if let Some(first) = failures.first() {
+        ev.body.push_str(&format!("\nFirst error: {first}"));
+    }
+    field(field(code(ev, "backup.hooks_owed"), "name", job), "apps", apps)
+}
+
 /// The run policy of a job's scheduler task: the job's effective retry (the applied defaults
 /// with its overrides). The gate reads the current value again at each failure.
 pub(super) fn task_policy(job: &BackupJob) -> RunPolicy {

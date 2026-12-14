@@ -188,6 +188,22 @@ impl std::fmt::Display for CmdError {
 
 impl std::error::Error for CmdError {}
 
+/// Spawn, retrying briefly on `ETXTBSY`. That error is transient: an executable just
+/// written (an update unpacking a tool, a test writing a fake one) is "busy" while any other
+/// thread's fork still holds the write descriptor between its fork and exec.
+fn spawn_retrying<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 * tries));
+            }
+            r => return r,
+        }
+    }
+}
+
 impl Cmd {
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         Self {
@@ -350,9 +366,7 @@ impl Cmd {
         line: Option<&(dyn Fn(&str) + Sync)>,
     ) -> Result<CmdOutput, CmdError> {
         let started = Instant::now();
-        let mut child = tokio::process::Command::from(self.std_command())
-            .kill_on_drop(true)
-            .spawn()
+        let mut child = spawn_retrying(|| tokio::process::Command::from(self.std_command()).kill_on_drop(true).spawn())
             .map_err(CmdError::Spawn)?;
         let pgid = child.id().map(|p| Pid::from_raw(p as i32));
         if let (Some(data), Some(mut w)) = (self.stdin.clone(), child.stdin.take()) {
@@ -470,7 +484,7 @@ impl Cmd {
     pub fn output_blocking_in(&self, cancel: Option<&CancellationToken>) -> Result<CmdOutput, CmdError> {
         use std::io::Write;
         let started = Instant::now();
-        let mut child = self.std_command().spawn().map_err(CmdError::Spawn)?;
+        let mut child = spawn_retrying(|| self.std_command().spawn()).map_err(CmdError::Spawn)?;
         let pgid = Pid::from_raw(child.id() as i32);
         if let (Some(data), Some(mut w)) = (self.stdin.clone(), child.stdin.take()) {
             std::thread::spawn(move || {

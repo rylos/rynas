@@ -77,3 +77,10 @@ length = 32
 [[notes]]
 level = "info"
 text = "Background jobs run via AJAX by default; switch to Webcron or a cron container for larger installs."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "mariadb"
+service = "db"
+user = "root"
+password_env = "MYSQL_ROOT_PASSWORD"

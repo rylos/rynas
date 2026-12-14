@@ -58,3 +58,9 @@ description = "Encrypts the signing keys and secrets stored in the database"
 [[notes]]
 level = "info"
 text = "After install open <your Pocket ID address>/setup to create the administrator and register its passkey. Passkeys are bound to the public URL: choose it carefully, changing it later invalidates them."
+
+# B2 backup: database dump preset (docs/phase2/docker-apps.md § 6.2, rynas_apps::backup)
+[[backup.dump]]
+engine = "sqlite"
+service = "pocket-id"
+path = "/app/data/pocket-id.db"
