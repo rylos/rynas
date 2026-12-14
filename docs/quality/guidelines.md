@@ -294,8 +294,8 @@ first, reviewed, then used.
   `HealthReason.args`, `PlanWarning.args`); the UI translates `<area>.<kind>.<code>` and fills
   the values with the `i18n.rs` helpers, and shows the English text (`lang="en"`) only for a
   code it does not know. A test reads the server source and fails on a code without a key.
-- G8c MUST: no comparison with other products in user-visible text ("like DSM", "DSM's default",
-  "as in Windows Server"…): describe what rynas does. Reviewers grep the dictionary for product names.
+- G8c MUST: no comparison with other products in user-visible text ("like <another system>",
+  "<another system>'s default"…): describe what rynas does. Reviewers grep the dictionary for product names.
 - G8d MUST: hardware/platform-specific screens, tabs, hints and texts (Synology, synodeb, synohwd,
   synodeb-ups, synodeb-dom) appear only when that plugin/backend is present on the machine; a generic
   machine sees neither the screen nor a "not a Synology"/"needs synodeb" placeholder.

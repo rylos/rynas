@@ -62,8 +62,8 @@ Missing compared with restic: `repair packs`, `recover`, `restore --verify` and 
 
 | Product | Idea to take | Problem not to copy |
 |---|---|---|
-| **Hyper Backup** | Tasks with destination and versions. **Smart Recycle**: keeps the latest hourly, daily and weekly versions, or up to 7 custom duration/interval rules. Scheduled integrity check. **Hyper Backup Explorer** to restore without the NAS. App and configuration backup | Proprietary format |
-| **Active Backup for Business** | Central console, global dedup, agents on PCs | Proprietary. For PCs rynas already has btrbk-nas |
+| **The reference NAS backup suite** | Tasks with destination and versions. **Smart rotation**: keeps the latest hourly, daily and weekly versions, or up to 7 custom duration/interval rules. Scheduled integrity check. A desktop tool to restore without the NAS. App and configuration backup | Proprietary format |
+| **A commercial PC backup suite for NAS** | Central console, global dedup, agents on PCs | Proprietary. For PCs rynas already has btrbk-nas |
 | **Backrest** | see §4 | GPL-3, so no copied code. Repository password in clear text in `config.json` |
 | **Zerobyte** | Modern UI on top of restic, remote sources (NFS, SMB, SFTP) | Still 0.x (v0.44.0, 2026-10-31) with many breaking releases, AGPL |
 | **Kopia** | `before-snapshot-root` *actions* take a filesystem snapshot and the backup reads it. Quick/full maintenance with a **single owner** of the job | Format different from restic |
@@ -86,7 +86,7 @@ Backrest v1.14.1 (2026-07-12, 7.8k stars, GPL-3) bundles restic **0.19.1**.
 | Backrest | In rynas |
 |---|---|
 | Separate Repo, Plan and Policy (prune, check) | **Take** as Destination, Plan and Maintenance |
-| Retention with hourly, daily, weekly, monthly, yearly bucket counts | **Take**, with a "Smart Recycle" preset and a preview of what gets deleted (`forget --dry-run`) |
+| Retention with hourly, daily, weekly, monthly, yearly bucket counts | **Take**, with a "smart rotation" preset and a preview of what gets deleted (`forget --dry-run`) |
 | Hooks on `SNAPSHOT_START/END/ERROR/WARNING`, `PRUNE_*`, `CHECK_*`, `FORGET_*`, `ANY_ERROR` with `ON_ERROR_IGNORE/CANCEL/FATAL` | **Take** as typed events to D-NOTIFY (no per-plan webhooks) and command hooks with the same three error policies |
 | Templates with `Plan`, `Repo`, `SnapshotId`, `SnapshotStats`, `Duration`, `Error` | **Take** the event fields |
 | Operation history as a tree, log truncated at 32 KB with "View logs" | **Take**, but using the journal by invocation id (D-TASKS) and a typed summary |
@@ -122,7 +122,7 @@ Why not restic alone: rustic uses fewer resources, is written in Rust like rynas
 3. **Debian's restic as a safety net** (`Recommends: restic`):
    - a monthly `restic check`, always under rynas' lock;
    - a "Repair index (restic)" button;
-   - in the disaster recovery guide, the line *"your backup opens with restic or rustic on any PC"*: the free equivalent of Hyper Backup Explorer.
+   - in the disaster recovery guide, the line *"your backup opens with restic or rustic on any PC"*: the free equivalent of the reference suite's desktop restore tool.
 4. **Dependency pinned to an exact version**, updated by hand after the test suite. MSRV to move from 1.90 to 1.91.
 5. **Plan B:** if the rustic_core API changes too much, restic's CLI (`--json`) goes behind the same trait. Repositories, UI and plans stay the same.
 
@@ -139,7 +139,7 @@ Why not restic alone: rustic uses fewer resources, is written in Rust like rynas
   - excludes (cache presets, `#recycle`, `.snapshots`, `CACHEDIR.TAG`, `.nobackup`), time window, bandwidth limit, priority;
   - **several destinations**: backup to the first, then `copy` to the others.
 - **Retention:**
-  - Smart Recycle preset = `keep-hourly 24`, `keep-daily 30`, `keep-weekly 52`, `keep-monthly 24`, `keep-yearly 5`, or custom rules;
+  - smart rotation preset = `keep-hourly 24`, `keep-daily 30`, `keep-weekly 52`, `keep-monthly 24`, `keep-yearly 5`, or custom rules;
   - preview of what will be deleted;
   - "pinned" snapshots never deleted.
 - **Maintenance per repository:**
@@ -293,7 +293,7 @@ Notifications: the job's scheduler task notifies on failure by default (category
 
 ### UI
 
-Ideas taken: the wizard order of Duplicati (what, where with "Test now", when, versions, encryption — [docs](https://docs.duplicati.com/getting-started/set-up-a-backup-in-the-ui)), Backrest's snapshot browser with restore and download ([backrest](https://github.com/garethgeorge/backrest)), TrueNAS TrueCloud's "use snapshot" option ([TrueCloud tasks](https://www.truenas.com/docs/scale/25.10/scaletutorials/dataprotection/truecloudtasks/)) — with full GFS retention where TrueCloud has only "keep last" ([request not accepted](https://forums.truenas.com/t/not-accepted-truecloud-backup-allow-to-keep-more-snapshots-per-week-per-month-per-year/26678)) — and the scheduled integrity check with data read-back of Hyper Backup ([spec](https://www.synology.com/dsm/7.3/software_spec/hyper_backup)). Kopia's per-path policies ([getting started](https://kopia.io/docs/getting-started/)) were left out: one job, one policy.
+Ideas taken: the wizard order of Duplicati (what, where with "Test now", when, versions, encryption — [docs](https://docs.duplicati.com/getting-started/set-up-a-backup-in-the-ui)), Backrest's snapshot browser with restore and download ([backrest](https://github.com/garethgeorge/backrest)), TrueNAS TrueCloud's "use snapshot" option ([TrueCloud tasks](https://www.truenas.com/docs/scale/25.10/scaletutorials/dataprotection/truecloudtasks/)) — with full GFS retention where TrueCloud has only "keep last" ([request not accepted](https://forums.truenas.com/t/not-accepted-truecloud-backup-allow-to-keep-more-snapshots-per-week-per-month-per-year/26678)) — and the scheduled integrity check with data read-back of the reference NAS backup suite. Kopia's per-path policies ([getting started](https://kopia.io/docs/getting-started/)) were left out: one job, one policy.
 
 ### Open for the next waves
 
@@ -311,4 +311,4 @@ Ideas taken: the wizard order of Duplicati (what, where with "Test now", when, v
 - https://packages.debian.org/search?keywords=restic
 - https://github.com/garethgeorge/backrest (releases, `proto/v1/config.proto`, `docs/src/docs/{operations,multihost}.md`) · https://garethgeorge.github.io/backrest/docs/hooks · https://garethgeorge.github.io/backrest/introduction/getting-started
 - https://github.com/nicotsx/zerobyte · https://github.com/kopia/kopia · https://kopia.io/docs/advanced/actions/ · https://github.com/borgbackup/borg/releases
-- https://pbs.proxmox.com/docs/maintenance.html · https://www.synology.com/en-us/dsm/7.4/software_spec/hyper_backup
+- https://pbs.proxmox.com/docs/maintenance.html

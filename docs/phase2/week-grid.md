@@ -16,22 +16,20 @@ Users:
 
 | Where | What it does | Taken |
 |---|---|---|
-| Synology DSM, Control Panel › Hardware & Power, LED brightness ([KB][syn-led], [forum][nasforum]) | Brightness levels per hour of the week, set on a 7 × 24 grid; the schedule is stored as a string of 168 characters, Sunday first, one digit per hour | Value format (168 chars, Sunday first) so a schedule read from synohwd or migrated is stored unchanged; levels picked first, then painted |
-| DSM package schedules (Cloud Sync "suspend" window ([KB][syn-cloudsync]), Download Station, Surveillance recording schedule) | Same grid: pick a mode, drag a rectangle; click a day or hour heading to fill it | Rectangle drag, header fill |
+| Synology hardware, LED brightness in the vendor's OS ([KB][syn-led], [forum][nasforum]) | Brightness levels per hour of the week, set on a 7 × 24 grid; the schedule is stored as a string of 168 characters, Sunday first, one digit per hour | Value format (168 chars, Sunday first) so a schedule read from synohwd or migrated is stored unchanged; levels picked first, then painted |
+| The vendor OS's app schedules (a cloud sync "suspend" window, download and recording schedules) | Same grid: pick a mode, drag a rectangle; click a day or hour heading to fill it | Rectangle drag, header fill |
 | TrueNAS cloud sync ([docs][truenas-cs], [API][truenas-api]) | Bandwidth schedule as a list of change points (`08:00,512k 18:00,off`, rclone `--bwlimit` format); no grid | A grid value converts to change points easily (`summary` runs); the grid is easier to read for a week |
-| Genetec Security Center weekly schedules ([docs][genetec]) | Click and drag selects or clears a continuous block of a 7-day grid | Confirms the drag model |
+| A commercial video management system's weekly schedules | Click and drag selects or clears a continuous block of a 7-day grid | Confirms the drag model |
 | WAI-ARIA APG grid pattern ([APG][apg]) | `role=grid` / `row` / `gridcell`, one Tab stop with a roving `tabindex`, arrows move, Space/Enter act | Roving focus, arrows (visual direction in both orientations), Home/End, Space paints, Shift+Space fills the day, digits pick the level, each cell labelled "Monday 08:00–09:00: Reduced" |
 | Pointer Events for touch drag ([javascript.info][jsinfo], [MDN-style write-up][devto]) | `touch-action: none` on the surface or the browser takes the gesture; `setPointerCapture` keeps the stream; with capture the target stays the first element, so the cell under the finger comes from `elementFromPoint` | Mouse and pen: exactly that; `pointercancel` puts the value back. Touch: see below |
 | Touch drag-to-select inside a scrolling page (dnd-kit `TouchSensor` delay + tolerance activation, [use-gesture extras][usegesture], [non-passive listeners][passive]) | A surface with `touch-action: none` traps page scrolling on phones; the usual way out is to let the browser pan (`pan-x pan-y`) and start the drag only after a hold that did not move, then cancel `touchmove` from a non-passive listener | Tap paints one cell; a 350 ms hold (cell outline grows as the cue) that stays within 8 px starts the rectangle, then a non-passive `touchmove` on the grid blocks scrolling until the finger lifts; moving first is a scroll |
 
-Unraid and openmediavault have no weekly level grid (cron fields or start/stop times per job).
+openmediavault has no weekly level grid (cron fields or start/stop times per job).
 
 [syn-led]: https://kb.synology.com/en-my/DSM/tutorial/Which_Synology_DiskStation_supports_LED_brightness_adjustment
 [nasforum]: https://www.nas-forum.com/forum/topic/51287-gestionleds
-[syn-cloudsync]: https://kb.synology.com/en-my/DSM/tutorial/Cloud_Sync_affects_Synology_NAS_hibernation
 [truenas-cs]: https://www.truenas.com/docs/core/13.3/uireference/tasks/cloudsynctasks/
 [truenas-api]: https://api.truenas.com/v25.10.0/api_methods_cloudsync.update.html
-[genetec]: https://techdocs.genetec.com/r/en-US/Security-Center-Administrator-Guide-5.13/Defining-weekly-schedules
 [apg]: https://www.w3.org/WAI/ARIA/apg/patterns/grid/
 [jsinfo]: https://javascript.info/pointer-events
 [devto]: https://dev.to/nishinoshake/smooth-drag-interactions-with-pointer-events-5e2j

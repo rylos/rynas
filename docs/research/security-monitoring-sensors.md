@@ -10,15 +10,15 @@ Scope: proposals for (1) antivirus, malware and ransomware protection and (2) mo
 
 | Product | Engine | Modes | Quarantine | Notes |
 |---|---|---|---|---|
-| **DSM AntiVirus Essential** (free) | ClamAV | scheduled plans per target, weekly idle scan by default (Sat ~01:00), option to scan only new or modified files, manual scan | yes, with a log | needs ≥1 GB RAM; skips files >2,048 MB and read-only shares |
-| **DSM AntiVirus by McAfee** (paid) | McAfee | same UI, adds real-time scanning | yes | only on some models; still listed for DSM 7.2–7.4 |
-| **DSM 7.2 Immutable Snapshots / WriteOnce** | — | snapshots locked against a compromised admin; WORM shares | — | Synology presents these as its ransomware defence; some models only |
-| **QNAP** | Malware Remover with Ransomware Guard (QuTS hero h6) | detects behaviour: mass encryption, mass rename, unusual I/O | blocks the process | Security Center (QTS 5.2, beta) reacts to unusual file activity: switches to read-only, takes a snapshot, **pauses snapshot schedules** so bad snapshots cannot push good ones out |
+| **Reference NAS OS, free antivirus app** | ClamAV | scheduled plans per target, weekly idle scan by default (Sat ~01:00), option to scan only new or modified files, manual scan | yes, with a log | needs ≥1 GB RAM; skips files >2,048 MB and read-only shares |
+| **Reference NAS OS, paid antivirus app** | a commercial engine | same UI, adds real-time scanning | yes | only on some models |
+| **Reference NAS OS, immutable snapshots and WORM shares** | — | snapshots locked against a compromised admin; WORM shares | — | the vendor presents these as its ransomware defence; some models only |
+| **Another commercial NAS OS** | malware remover with a ransomware guard | detects behaviour: mass encryption, mass rename, unusual I/O | blocks the process | its security app (beta) reacts to unusual file activity: switches to read-only, takes a snapshot, **pauses snapshot schedules** so bad snapshots cannot push good ones out |
 | **TrueNAS** | none built in | ClamAV was only a community app with no UI | — | the vendor relies on immutable ZFS snapshots and replication |
 | **OMV** | `openmediavault-clamav` plugin | scheduled jobs per shared folder, with mail; on-access via clamonacc | quarantine option | a thin wrapper over Debian packages |
-| **Unraid** | ClamAV container (Community Applications) | manual or scheduled | — | community-maintained, not built in |
+| **A commercial NAS OS** | ClamAV container from its community app store | manual or scheduled | — | community-maintained, not built in |
 
-The shared pattern is ClamAV with scheduled scans and quarantine. Real-time scanning is paid (DSM) or best-effort (OMV). Vendors put their ransomware defence in **snapshots** and **behaviour detection**, not in signature scanning.
+The shared pattern is ClamAV with scheduled scans and quarantine. Real-time scanning is paid (reference NAS OS) or best-effort (OMV). Vendors put their ransomware defence in **snapshots** and **behaviour detection**, not in signature scanning.
 
 ### 1.2 ClamAV on Debian 13: facts that matter
 
@@ -51,7 +51,7 @@ The shared pattern is ClamAV with scheduled scans and quarantine. Real-time scan
 
 1. **Snapshots that a compromised client cannot delete** (the real defence).
    - btrfs read-only snapshots outside the share tree are already invisible to SMB clients (D-SNAP).
-   - To resist a compromised *admin*, as DSM's immutable snapshots do, add a **retention lock**: rynasd refuses to delete locked snapshots before the lock expires, even for an admin in the UI or API.
+   - To resist a compromised *admin*, as the reference NAS OS's immutable snapshots do, add a **retention lock**: rynasd refuses to delete locked snapshots before the lock expires, even for an admin in the UI or API.
    - Add **pull replication** to a second box, so the source has no credentials to delete remote copies.
 2. **Canary (honey) files.** Proven community approach (CanaryTek ransomware-samba-tools, ransom2ban, Univention with fail2ban):
    - rynas places decoy files at the top of each share; names must be customizable, because published defaults are easy to evade.
@@ -60,7 +60,7 @@ The shared pattern is ClamAV with scheduled scans and quarantine. Real-time scan
      - emit a critical event;
      - optionally cut that client's SMB session (`smbcontrol … close-share` / `kill-client-ip`) and block its IP in nftables for N minutes;
      - take an emergency read-only snapshot of the share;
-     - **pause snapshot pruning** for that volume (the QNAP idea).
+     - **pause snapshot pruning** for that volume (the idea of another commercial NAS OS).
 3. **Mass-rename and known-extension detection.** `vfs_full_audit` logging only `renameat`/`unlinkat`, plus a per-user rate threshold and a known-extension list. Off by default because of log volume (D-SYSTUNE already flags full_audit as opt-in).
 4. Entropy analysis of writes is too costly on a J4125. Skip it.
 
@@ -77,7 +77,7 @@ The shared pattern is ClamAV with scheduled scans and quarantine. Real-time scan
   - Each job starts a **transient clamd inside its own unit** (`MaxThreads=2`, `ConcurrentDatabaseReload no`), runs `clamdscan --fdpass --multiscan` over the targets, and stops clamd when done.
   - The database load costs about 20–60 s per job, which is irrelevant for a weekly job. The 1+ GB is used only while the job runs.
   - Fallback is single-threaded `clamscan` when RAM is very tight.
-- **Incremental scans** (the DSM "new or modified files" option, done the btrfs way):
+- **Incremental scans** (the reference NAS OS's "new or modified files" option, done the btrfs way):
   - keep the btrfs generation of the last completed scan per share;
   - list changes with `btrfs subvolume find-new <subvol> <gen>` (or from the scan's snapshot) and scan only those files;
   - full scan monthly or on demand.
@@ -88,7 +88,7 @@ The shared pattern is ClamAV with scheduled scans and quarantine. Real-time scan
   - UI actions: restore (to the original or another path), delete, "report false positive" (adds the hash to `.fp`). Auto-purge after 30 days.
   - The UI warns that the file **is still present in N snapshots**.
 - **Actions:** report only (default for the first scan), quarantine (default after that), delete (never the default).
-- **Limits.** Respect ClamAV's `MaxFileSize`/`MaxScanSize` (defaults 100/400 MB). Expose them with a warning, as DSM does at 2 GB. Default excludes: `#recycle`, `.snapshots`, VM images, docker data-root, the Frigate recordings volume.
+- **Limits.** Respect ClamAV's `MaxFileSize`/`MaxScanSize` (defaults 100/400 MB). Expose them with a warning, as the reference NAS OS does at 2 GB. Default excludes: `#recycle`, `.snapshots`, VM images, docker data-root, the Frigate recordings volume.
 - **freshclam:** Debian default frequency, plus a check before each job. Health is shown in the plugin header (database age, last update).
 - **Notifications** (D-NOTIFY) with typed, stateful events: `av.infected` (one key per file, grouped per job), `av.job_failed`, `av.db_stale` (more than 3 days).
 
@@ -121,11 +121,11 @@ The UI enforces a **RAM gate**: disabled below 6 GB, with a warning and a measur
 
 | Product | Live | History | Notable |
 |---|---|---|---|
-| **DSM Resource Monitor** | CPU, RAM, net, disk, volume, iSCSI, per process | toggle "Enable usage history", period comparison | performance alarms; connection list (users, services, accessed files) with **kick user**; per-service speed limits |
-| **DSM Storage Analyzer** | — | scheduled report profiles emailed with a link | volume usage, top folders, **200 largest files**, file types, owners, modified files, **duplicates** (max 5,000, optionally matched by name/mtime), trends from past reports |
+| **Reference NAS OS, resource monitor** | CPU, RAM, net, disk, volume, iSCSI, per process | toggle "Enable usage history", period comparison | performance alarms; connection list (users, services, accessed files) with **kick user**; per-service speed limits |
+| **Reference NAS OS, storage analyzer** | — | scheduled report profiles emailed with a link | volume usage, top folders, **200 largest files**, file types, owners, modified files, **duplicates** (max 5,000, optionally matched by name/mtime), trends from past reports |
 | **TrueNAS 25.04+** | — | Reporting: CPU, disk (incl. temperature), memory, network per interface, system, UPS, ZFS/ARC; persistent across upgrades; zoom 1 h to 6 months (v27 docs) | Netdata-based backend, but **the embedded Netdata UI was removed in 25.04 for security hardening** (Netdata is now a separate app); exporters push to Graphite |
 | **OMV** | — | collectd + rrdcached, RRDtool PNG graphs | old but light |
-| **Unraid** | dashboard tiles | little native history; community plugins | — |
+| **A commercial NAS OS** | dashboard tiles | little native history; community plugins | — |
 | **Proxmox VE/PBS** | — | RRD per node, VM and storage; hour/day/week/month/year, average/max | PVE 9 moved to a new RRD format aligned with PBS, added **PSI pressure** metrics and a "decade" range; external metric servers (InfluxDB/Graphite) |
 | **Netdata** | per second | dbengine tiers | rich but 100+ MB RAM and constant writes |
 | **Prometheus + Grafana** | — | TSDB | standard for people who already run it; too heavy to host on the NAS |
@@ -135,10 +135,10 @@ The UI enforces a **RAM gate**: disabled below 6 GB, with a warning and a measur
 
 Ideas to take:
 - From Proxmox: RRD tiers and range buttons, average/max, PSI.
-- From DSM: connections with kick, history toggle, Storage Analyzer reports.
+- From the reference NAS OS: connections with kick, history toggle, storage analyzer reports.
 - From TrueNAS: don't embed a third-party root dashboard; offer an exporter instead.
 - From Scrutiny: SMART trend thresholds.
-- From QNAP and DSM: alarms that feed notifications.
+- From the commercial NAS OSes: alarms that feed notifications.
 
 ### 2.2 Current state in rynas
 
@@ -191,7 +191,7 @@ Missing: persistence, tiers beyond one hour, volume, container and share series,
   - v3 shows only connected client IPs, from the socket table;
   - expire a v4 client through `…/ctl`.
 - rynas web, SSH and SFTP sessions in the same list.
-- Per-user bandwidth or IO: **not native** (Samba has no per-user counters). Show per-client-IP throughput only if conntrack accounting is enabled (opt-in, costs CPU). DSM-style speed limits are deferred: Samba cannot do them, so they would need `tc`.
+- Per-user bandwidth or IO: **not native** (Samba has no per-user counters). Show per-client-IP throughput only if conntrack accounting is enabled (opt-in, costs CPU). Per-user speed limits are deferred: Samba cannot do them, so they would need `tc`.
 
 **C. SMART, wear and temperature history** (rynasd, D-SYSTUNE).
 - Read every 30 min with `smartctl -n standby` (never wake a disk); store in SQLite only when values change.
@@ -221,10 +221,10 @@ Missing: persistence, tiers beyond one hour, volume, container and share series,
   - apparent vs allocated size (compression and reflinks).
 - **Duplicates:**
   - reuse the **oans hash DB** where dedup is configured (D-DEDUP);
-  - otherwise group by size, then a 64 KB partial hash, then a full BLAKE3 hash, with a cap like DSM's.
+  - otherwise group by size, then a 64 KB partial hash, then a full BLAKE3 hash, with a cap like the reference NAS OS's.
   - Link to "deduplicate with oans" instead of "delete".
 - Reports are stored as compressed JSON, last 12 kept; **growth per share** is the delta between reports plus the daily used-bytes series from A.
-- Email the summary with a link (DSM model). The file manager's space view reuses the same walker code.
+- Email the summary with a link (the reference NAS OS's model). The file manager's space view reuses the same walker code.
 
 **F. Optional exporter.**
 - `/metrics` (OpenMetrics) served from the same in-memory store, **off by default**, bearer token, LAN-only by firewall profile.
@@ -276,8 +276,7 @@ Duplicates: 1,284 files · 57 GB reclaimable   [Deduplicate with oans]
 
 ## Sources
 
-- Synology: [AntiVirus Essential spec](https://www.synology.com/en-us/dsm/7.2/software_spec/antivirus_essential), [AV Essential help](https://kb.synology.com/en-ro/DSM/help/AntiVirus/av_desc?version=7), [AntiVirus by McAfee](https://www.synology.com/en-us/dsm/7.4/software_spec/antivirus_mcafee), [DSM 7.2 immutable snapshots / WriteOnce](https://www.synology.com/en-uk/DSM72), [Resource Monitor](https://kb.synology.com/da-dk/DSM/help/DSM/ResourceMonitor/rsrcmonitor_desc?version=7), [System operations & monitoring 7.4](https://www.synology.com/en-global/dsm/7.4/software_spec/system_operations_monitoring), [Storage Analyzer spec](https://www.synology.com/en-us/dsm/7.4/software_spec/storage_analyzer), [Report profiles](https://kb.synology.com/da-dk/DSM/help/StorageAnalyzer/manage_profiles?version=7)
-- QNAP: [Security Center](https://www.qnap.com/en/software/security-center), [Ransomware Guard FAQ](https://www.qnap.com/en/how-to/faq/article/what-is-ransomware-guard)
+- Commercial NAS operating systems (vendor documentation): research notes kept locally.
 - TrueNAS: [Reporting screens 25.04](https://www.truenas.com/docs/scale/25.04/scaleuireference/reportingscreensscale/), [Reporting (v27)](https://www.truenas.com/docs/scale/27/reporting/reportingscreens/), [ClamAV community app thread](https://www.truenas.com/community/threads/question-about-clamav-usage.115104/)
 - ClamAV: [On-Access docs](https://docs.clamav.net/manual/OnAccess.html), [Docker docs (RAM, reload)](https://docs.clamav.net/manual/Installing/Docker.html), [1.5.1 release](https://blog.clamav.net/2025/10/), [Debian src:clamav](https://packages.debian.org/src:clamav), [mailcow OOM issue](https://github.com/mailcow/mailcow-dockerized/issues/3761), [ApisCP clamd RAM thread](https://forums.apiscp.com/t/clamd-consuming-1434-mb-of-ram-and-the-usage-increasing/495)
 - Samba: [vfs_virusfilter(8)](https://www.samba.org/samba/docs/current/man-html/vfs_virusfilter.8.html); ransomware on Samba: [Univention fail2ban](https://help.univention.com/t/cool-solution-ransomware-protection-with-fail2ban/21820), [CanaryTek tools](https://github.com/CanaryTek/ransomware-samba-tools)
@@ -310,9 +309,9 @@ This section extends the report above. It plugs into §2.3: RRD tiers, alert rul
 
 | | Sensors | Fan control |
 |---|---|---|
-| **DSM** | fixed per model | fan modes (quiet, cool, full) through the platform |
+| **Reference NAS OS** | fixed per model | fan modes (quiet, cool, full) through the platform |
 | **TrueNAS** | CPU and disk temperatures in Reporting; IPMI settings for the BMC network only | **none built in**. Community scripts: mrstux hybrid CPU/HD zone controller, nas_fan_control PID variant, `truefan`, all using Supermicro `ipmitool raw` and run as post-init scripts |
-| **Unraid** | Dynamix System Temp (lm-sensors), IPMI plugin | **Dynamix Auto Fan Control**: PWM driven by the hottest array disk, NVMe can be excluded; fork FanCtrl Plus 2 adds multi-group curves. Common forum failures: BIOS overrides PWM, headers without real PWM, disks reading 0 °C |
+| **A commercial NAS OS** | community temperature plugin (lm-sensors), IPMI plugin | **community auto fan control plugin**: PWM driven by the hottest array disk, NVMe can be excluded; a fork adds multi-group curves. Common forum failures: BIOS overrides PWM, headers without real PWM, disks reading 0 °C |
 | **Proxmox / OMV** | lm-sensors via third-party add-ons | none |
 | **CoolerControl** | hwmon, liquidctl, GPUs; v4.2 (April 2026) auto-detects devices | desktop-oriented daemon with its own UI; too much for a NAS core |
 | **fancontrol / pwmconfig** (Debian lm-sensors) | — | interactive setup; config tied to `hwmonN` paths and checked with DEVPATH/DEVNAME; fragile after kernel or module changes |
@@ -488,7 +487,6 @@ The IPMI log tab is a SEL table with severity, time and text, filters, "Clear SE
 - Kernel docs: [k10temp](https://docs.kernel.org/6.9/hwmon/k10temp.html) (offset table in [k10temp.c](https://tangled.org/tjh.dev/kernel/blob/master/drivers/hwmon/k10temp.c)), [drivetemp](https://docs.kernel.org/6.9/hwmon/drivetemp.html)
 - it87: [frankcrawford/it87](https://github.com/frankcrawford/it87), [Phoronix on the mainline driver](https://www.phoronix.com/news/IT87-Linux-Driver-Axing)
 - CoolerControl: [v3.0](https://www.gamingonlinux.com/2025/10/coolercontrol-v3-0-0-brings-new-advanced-features-for-managing-hardware-on-linux), [v4.2](https://www.gamingonlinux.com/2026/04/coolercontrol-4-2-adds-auto-detection-of-new-devices-stress-testing-and-more/)
-- Unraid: [Auto Fan Control issues](https://forums.unraid.net/topic/123968-fan-control-on-a-gigabyte-c246-wu/), [FanCtrl Plus 2](https://ca.unraid.net/apps/fanctrl-plus-2-08f0s880ywcl8k)
 - TrueNAS community fan scripts: [mrstux hybrid_fan_control](https://github.com/mrstux/hybrid_fan_control), [nas_fan_control PID](https://github.com/khorton/nas_fan_control/blob/npeak/PID_fan_control.pl), [truefan](https://pypi.org/project/truefan/1.1.0/)
 - Dell iDRAC fan control cutoff: [linux-poweredge](https://www.mail-archive.com/linux-poweredge@dell.com/msg05291.html), [guide](https://kovasky-github-io.pages.dev/blogs/fan_control)
 - NUT: [upslog(8) 2.8.4](https://sources.debian.org/src/nut/2.8.4%2Breally-2/docs/man/upslog.8), [variable names](https://sources.debian.org/src/nut/2.7.2-4/data/cmdvartab)

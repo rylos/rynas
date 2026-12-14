@@ -38,8 +38,8 @@ The goal: from the web interface an administrator installs Tailscale, logs the N
 
 **How other NAS systems present it.** These ideas shaped the design; the interface names no other product (G8c).
 - TrueNAS app: hostname, auth key, "auth once", accept DNS off, accept routes off, exit node, advertised routes, and extra flags passed to `tailscale set`. It states that forwarding is required.
-- Unraid plugin: login and reauthenticate buttons, tailnet name and address, the web interface's tailnet URLs, advertised routes with an "approve in the admin console" note, and a warning that certificate names are public ([Unraid](https://docs.unraid.net/unraid-os/system-administration/secure-your-server/tailscale/)).
-- Synology package: userspace networking by default (other apps cannot use the tailnet until `tailscale configure-host`), no accept-routes, no Tailscale SSH, daily self-update, and the advice not to upgrade the system over Tailscale ([Synology](https://tailscale.com/kb/1131/synology)).
+- A commercial NAS OS's plugin: login and reauthenticate buttons, tailnet name and address, the web interface's tailnet URLs, advertised routes with an "approve in the admin console" note, and a warning that certificate names are public.
+- The package for another commercial NAS OS: userspace networking by default (other apps cannot use the tailnet until `tailscale configure-host`), no accept-routes, no Tailscale SSH, daily self-update, and the advice not to upgrade the system over Tailscale ([Tailscale KB](https://tailscale.com/kb/1131/synology)).
 - OMV, Umbrel and CasaOS were not checked in this round.
 
 ## 2. Design

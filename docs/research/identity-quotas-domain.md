@@ -2,10 +2,10 @@
 
 ## Summary
 
-- **Phase 1.** Local users and groups are real Linux users, with the Samba password kept in sync in a single step inside `rynasd`. One DSM-style wizard, a share × users/groups matrix, an explained effective permission, shell login off by default.
+- **Phase 1.** Local users and groups are real Linux users, with the Samba password kept in sync in a single step inside `rynasd`. One step-by-step wizard, a share × users/groups matrix, an explained effective permission, shell login off by default.
 - **Phase 2.** Honest quotas: squota per **shared folder** and per **home** (one subvolume per user). Per-owner usage computed by a nightly scan, not enforced. Then CSV import, password policies, mandatory 2FA per group, account expiry.
 - **Phase 3 (business).** Active Directory join with **winbind + idmap rid** (no sssd), shares with Windows ACLs editable from Explorer, UI login with domain users and an AD group → rynas role mapping. LDAP client right after. A built-in LDAP server/DC is not needed.
-- **Reference case.** An office Synology (DS1019+, DSM 7.4.1) joined to `EXAMPLE.LOCAL`, with a few dozen shares in Windows ACL mode and permissions granted to AD groups such as `ENGINEERING`/`PURCHASING`, plus a few per-user denies. rynas must be able to do exactly this. Source: field experience administering an AD-joined Synology.
+- **Reference case.** An office Synology (DS1019+, vendor OS 7.4.1) joined to `EXAMPLE.LOCAL`, with a few dozen shares in Windows ACL mode and permissions granted to AD groups such as `ENGINEERING`/`PURCHASING`, plus a few per-user denies. rynas must be able to do exactly this. Source: field experience administering an AD-joined Synology.
 
 ---
 
@@ -13,17 +13,17 @@
 
 ### Comparison
 
-| | DSM 7.4 | TrueNAS 25.10 | OMV 7/8 | Unraid 7 |
-|---|---|---|---|---|
-| Creation | wizard: details → groups → share permissions → quotas → apps → speed limits → summary | a single form: UID, groups, home, shell, sudo, SSH keys, "SMB user", password-disabled login | simple form plus groups and shares tabs | user with per-share permissions only (SMB/NFS) |
-| Home | "user home" service → `homes` share | per-user home, dataset of choice | optional `homes` | no |
-| Password policy | strength, expiry 1–999 days, reminder | minimal | no | no |
-| 2FA | mandatory for admins, users or groups | per-user 2FA | no | no |
-| CSV import | yes (tab-separated TXT file) | no (via API) | yes (CSV) | no |
-| Expiry/suspension | expiry date, "disable" | lock user | disable | no |
-| Limits | 16,000 local users and 512 local groups; app permissions deny > allow; shares NA > RW > RO | n/a | n/a | n/a |
+| | Reference NAS OS | TrueNAS 25.10 | OMV 7/8 |
+|---|---|---|---|
+| Creation | wizard: details → groups → share permissions → quotas → apps → speed limits → summary | a single form: UID, groups, home, shell, sudo, SSH keys, "SMB user", password-disabled login | simple form plus groups and shares tabs |
+| Home | "user home" service → `homes` share | per-user home, dataset of choice | optional `homes` |
+| Password policy | strength, expiry 1–999 days, reminder | minimal | no |
+| 2FA | mandatory for admins, users or groups | per-user 2FA | no |
+| CSV import | yes (tab-separated TXT file) | no (via API) | yes (CSV) |
+| Expiry/suspension | expiry date, "disable" | lock user | disable |
+| Limits | 16,000 local users and 512 local groups; app permissions deny > allow; shares NA > RW > RO | n/a | n/a |
 
-Sources: [DSM 7.4 Account, Identity and Privileges](https://www.synology.com/en-us/dsm/7.4/software_spec/account_identity_privileges), [TrueNAS Directory Services](https://www.truenas.com/docs/scale/25.10/scaletutorials/credentials/directoryservices).
+Sources: the reference NAS OS specification sheet, [TrueNAS Directory Services](https://www.truenas.com/docs/scale/25.10/scaletutorials/credentials/directoryservices).
 
 ### Keeping the Samba password in sync
 
@@ -58,7 +58,7 @@ app_permission(principal, app, allow|deny)
 policy(password_*, 2fa_required_groups[], lockout_*)
 ```
 
-The **effective permission** is computed server-side with the DSM rules: deny beats everything, then RW, then RO. The explanation shows the chain of origin, for example "RO from `Domain Users`, RW from `ENGINEERING` → RW". DSM does not explain it and TrueNAS does not compute it: this is better than both.
+The **effective permission** is computed server-side with the usual NAS rules: deny beats everything, then RW, then RO. The explanation shows the chain of origin, for example "RO from `Domain Users`, RW from `ENGINEERING` → RW". The reference NAS OS does not explain it and TrueNAS does not compute it: this is better than both.
 
 ### Single wizard
 
@@ -101,11 +101,11 @@ With squota a snapshot or a reflink does not move the charge. If the original is
 
 Squota keeps a "quota enablement generation" to handle extents written before it was enabled. It should therefore be **enabled when the volume is created**, or tested in the lab on an already-full volume.
 
-### How DSM does it
+### How the reference NAS OS does it
 
 - Synology's btrfs kernel is patched and has a **`btrfs usrquota`** subcommand (enable, enable-v1, show, limit, rescan) and `syno-usage`, i.e. a per-UID quota inside the filesystem ([wener.me notes](https://wener.me/notes/os/linux/fs/btrfs), unofficial source).
-- Thanks to this, DSM offers on btrfs per-folder quotas, per-user quotas on a folder and per-user quotas on the volume. On ext4 only per-volume user quotas.
-- Priority order: share quota > user quota > group quota ([nas-forum](https://www.nas-forum.com/forum/topic/60596-tuto-comprendre-et-utiliser-le-quota-dans-dsm)).
+- Thanks to this, the reference NAS OS offers on btrfs per-folder quotas, per-user quotas on a folder and per-user quotas on the volume. On ext4 only per-volume user quotas.
+- Priority order: share quota > user quota > group quota (community forum).
 - **rynas cannot copy this**: it would need a patched kernel, which is out of the question on Debian.
 
 ### Other options
@@ -127,7 +127,7 @@ Squota keeps a "quota enablement generation" to handle extents written before it
 | 2 | Real user/group quotas on XFS/ext4 volumes | yes |
 | 3 | App quotas (Immich) synced with the home quota | yes |
 
-The UI must say: "Quotas apply to folders and homes. Per-user usage in shared folders is a report, updated at 03:00." Never promise a DSM-style "user quota on the volume".
+The UI must say: "Quotas apply to folders and homes. Per-user usage in shared folders is a report, updated at 03:00." Never promise a "user quota on the volume".
 
 ---
 
@@ -135,16 +135,16 @@ The UI must say: "Quotas apply to folders and homes. Per-user usage in shared fo
 
 ### Comparison
 
-| | DSM 7.4 | TrueNAS 25.10 | OMV | Unraid |
-|---|---|---|---|---|
-| Join | DNS, domain, domain admin; advanced options: NetBIOS, preferred DCs (IP/FQDN in priority order), scheduled user list refresh | hostname ≤ 15, domain, auto site, **computer account OU**, user credential or Kerberos principal | no native support (community/manual) | SMB → "Yes (Active Directory)" with the array stopped; initial owner/group; does not fix existing permissions |
-| idmap | proprietary, "UID/GID shifting" (LDAP) | AD, AUTORID, LDAP, NSS, RFC2307, **RID (default)**, TDB; configurable ranges | — | — |
-| Trusts | two-way; nested groups up to 16 levels | trusted domains, one idmap per domain | — | — |
-| Cache / status | offline cache | Enable Account Cache, Rebuild Cache, status, **Leave Domain** | — | join status (leave bug in 6.7) |
-| Admin | up to 10 domain groups as local administrators | roles | — | — |
-| Limits | no SID history, **no SSH for domain users**, security groups required | — | — | — |
+| | Reference NAS OS | TrueNAS 25.10 | OMV |
+|---|---|---|---|
+| Join | DNS, domain, domain admin; advanced options: NetBIOS, preferred DCs (IP/FQDN in priority order), scheduled user list refresh | hostname ≤ 15, domain, auto site, **computer account OU**, user credential or Kerberos principal | no native support (community/manual) |
+| idmap | proprietary, "UID/GID shifting" (LDAP) | AD, AUTORID, LDAP, NSS, RFC2307, **RID (default)**, TDB; configurable ranges | — |
+| Trusts | two-way; nested groups up to 16 levels | trusted domains, one idmap per domain | — |
+| Cache / status | offline cache | Enable Account Cache, Rebuild Cache, status, **Leave Domain** | — |
+| Admin | up to 10 domain groups as local administrators | roles | — |
+| Limits | no SID history, **no SSH for domain users**, security groups required | — | — |
 
-Sources: [DSM 7.4 spec](https://www.synology.com/en-us/dsm/7.4/software_spec/account_identity_privileges), [TrueNAS AD screen](https://www.truenas.com/docs/scale/25.10/scaleuireference/credentials/directoryservices/activedirectory/), [TrueNAS 26 configad](https://www.truenas.com/docs/scale/26/credentials/directoryservices/configad/), [Unraid forum](https://forums.unraid.net/topic/130684-active-directory-setup/).
+Sources: the reference NAS OS specification sheet, [TrueNAS AD screen](https://www.truenas.com/docs/scale/25.10/scaleuireference/credentials/directoryservices/activedirectory/), [TrueNAS 26 configad](https://www.truenas.com/docs/scale/26/credentials/directoryservices/configad/).
 
 ### Implementation on Debian 13 (Samba 4.22)
 
@@ -227,12 +227,12 @@ This also preserves the per-user denies (e.g. for bob and carol). rynas can offe
 - PAM `rynas` → `pam_winbind`, with `require_membership_of` = the mapped groups.
 - An `AD group (SID) → rynas role` table, for example `Domain Admins`→admin and `IT`→operator. The **SID** is stored, not the name, so renaming a group does not change its role.
 - rynas TOTP/passkey on top of PAM for domain users too.
-- Shell and SSH for domain users off by default (DSM does not allow them at all). They can be enabled per group.
+- Shell and SSH for domain users off by default (the reference NAS OS does not allow them at all). They can be enabled per group.
 
 ### LDAP and a built-in server
 
 - **LDAP client** (OpenLDAP/FreeIPA, RFC2307) with `idmap ldap` / `nss`: phase 3. FreeIPA is effectively AD-like via sssd, so client only.
-- **LDAP server / Samba DC** (the equivalent of "Synology Directory Server"): **no**. Anyone who needs a DC runs it in a VM or LXC (Incus, D-LXC) or uses Samba AD in a container. For the UI and apps alone, the phase 3 OIDC is enough.
+- **LDAP server / Samba DC** (the equivalent of the vendor's directory server package): **no**. Anyone who needs a DC runs it in a VM or LXC (Incus, D-LXC) or uses Samba AD in a container. For the UI and apps alone, the phase 3 OIDC is enough.
 
 ### Common mistakes
 
@@ -254,7 +254,7 @@ This also preserves the per-user denies (e.g. for bob and carol). rynas can offe
 
 Two real situations: a Debian install that already has accounts (the installer's first user,
 uid 1000, and users made by hand), and data migrated from another NAS with numeric owners
-(e.g. 1026, 1027…, the ids DSM gives its first users) that no local account has.
+(e.g. 1026, 1027…, the ids a Synology NAS gives its first users) that no local account has.
 
 ### What the tools do (research)
 
@@ -274,8 +274,8 @@ Other systems: TrueNAS treats UID/GID as fixed after creation; the feature reque
 "search for files with the old ID and reassign them" as an optional step
 ([NAS-112318](https://ixsystems.atlassian.net/browse/NAS-112318)); its forums answer with
 recreating the account. OMV and Rockstor have no id change in the GUI (shell only,
-[Rockstor forum](https://forum.rockstor.com/t/change-uid-of-admin-user/8732)). DSM picks the
-uid (1024+) and never lets it change. Migration guides DSM → Linux say: either give the Linux
+[Rockstor forum](https://forum.rockstor.com/t/change-uid-of-admin-user/8732)). A Synology NAS picks the
+uid (1024+) and never lets it change. Migration guides from a Synology NAS to Linux say: either give the Linux
 user uid 1026, or chown everything to the new uid by number
 ([akitaonrails](https://akitaonrails.com/en/2025/04/17/configuring-my-synology-nas-with-nfs-on-linux/),
 [mariushosting](https://mariushosting.com/synology-how-to-find-uid-userid-and-gid-groupid/)).
@@ -315,7 +315,7 @@ Best ideas taken: both of those, as guided operations with a dry run first.
   (`IdRemapPlan.retired`) and sets `target_retired` when the chosen `new_id` is one of them,
   so the dialog can warn. Choosing it explicitly stays possible.
 - **Take over files** (same endpoints with `from_id`): files owned by an id no account has
-  become the account's; the account does not change. The DSM case "data copied with owner
+  become the account's; the account does not change. The Synology case "data copied with owner
   1026, the user is uid 1000" is exactly this: *Take over files… → 1026*.
 - **Order and failure.** Account first, then files. A cancelled or failed walk leaves the
   account on its new id and some files on the old one; running *Take over files* from the old
@@ -393,7 +393,7 @@ The **Test** button runs in sequence: DNS SRV, clock, `net ads testjoin`, `wbinf
 - UI roles mapped to AD group SIDs.
 - No built-in DC or LDAP server.
 
-It is the same model as DSM for what the reference AD-joined Synology uses, built on standard Samba/Debian components, with the addition of the explained effective permission, the Test button, and an ACL migration made possible by domain SIDs.
+It is the same model the reference AD-joined Synology uses, built on standard Samba/Debian components, with the addition of the explained effective permission, the Test button, and an ACL migration made possible by domain SIDs.
 
 ### Sources
 
@@ -404,13 +404,10 @@ It is the same model as DSM for what the reference AD-joined Synology uses, buil
 - [btrfs-quota](https://btrfs.readthedocs.io/en/latest/btrfs-quota.html)
 - [LWN 944371](https://lwn.net/Articles/944371/)
 - [wener.me btrfs usrquota Synology](https://wener.me/notes/os/linux/fs/btrfs)
-- [nas-forum DSM quotas](https://www.nas-forum.com/forum/topic/60596-tuto-comprendre-et-utiliser-le-quota-dans-dsm)
-- [DSM 7.4 Account/Identity spec](https://www.synology.com/en-us/dsm/7.4/software_spec/account_identity_privileges)
 - [TrueNAS 25.10 AD screen](https://www.truenas.com/docs/scale/25.10/scaleuireference/credentials/directoryservices/activedirectory/)
 - [TrueNAS 26 configad](https://www.truenas.com/docs/scale/26/credentials/directoryservices/configad/)
 - [OMV Samba docs](https://openmediavault-docs.readthedocs.io/en/latest/administration/services/samba.html)
 - [pdbedit(8)](https://www.mankier.com/8/pdbedit)
-- [Unraid AD forum](https://forums.unraid.net/topic/130684-active-directory-setup/)
 - [Microsoft RC4 January 2026](https://techcommunity.microsoft.com/t5/core-infrastructure-and-security/what-changed-in-rc4-with-the-january-2026-windows-update-and-why/ba-p/4504732)
 - [Nerdio: enforcement 2026-04-01](https://nmmhelp.getnerdio.com/hc/en-us/articles/44796137710605)
 
@@ -418,6 +415,6 @@ It is the same model as DSM for what the reference AD-joined Synology uses, buil
 
 Still to be verified:
 
-- **Synology's `btrfs usrquota`.** It comes from an unofficial source: it should be confirmed in Synology's GPL source or from a shell on a DSM box.
+- **Synology's `btrfs usrquota`.** It comes from an unofficial source: it should be confirmed in Synology's GPL source or from a shell on a Synology box.
 - **Squota on an already-full volume** (what happens to extents written before enabling it). To be tested in the lab.
-- **DSM join options.** The Synology Knowledge Center page is not readable without JavaScript. The options are taken from the DSM spec sheet and from hands-on knowledge of the product.
+- **Reference NAS OS join options.** The vendor's knowledge base page is not readable without JavaScript. The options are taken from its spec sheet and from hands-on knowledge of the product.

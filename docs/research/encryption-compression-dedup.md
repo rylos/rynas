@@ -17,33 +17,33 @@
 
 | Product | Type | Granularity | Keys | Known issues |
 |---|---|---|---|---|
-| **DSM: shared folder** | eCryptfs (stacked on top of the filesystem) | folder | password, key file, Key Manager with key on USB, auto-mount | file names limited to **143 bytes**, slow writes, no reflink and therefore no dedup (encrypted shares on an older DSM file server had to be left out of oans) |
-| **DSM 7.2+: volume** | LUKS aes-xts-plain64 | volume | local Key Vault (auto-mount mandatory) or KMIP only against another Synology | without KMIP the key lives on the same disks; auto-mount uses a key stored in the NAS flash, **not a TPM**. It protects disks pulled out of the NAS, not a stolen NAS |
+| **Reference NAS OS: shared folder** | eCryptfs (stacked on top of the filesystem) | folder | password, key file, Key Manager with key on USB, auto-mount | file names limited to **143 bytes**, slow writes, no reflink and therefore no dedup (encrypted shares on an older file server running it had to be left out of oans) |
+| **Reference NAS OS: volume** | LUKS aes-xts-plain64 | volume | local key store (auto-mount mandatory) or KMIP only against another Synology | without KMIP the key lives on the same disks; auto-mount uses a key stored in the NAS flash, **not a TPM**. It protects disks pulled out of the NAS, not a stolen NAS |
 | **TrueNAS** | native ZFS encryption | dataset | generated key or passphrase; unlock from UI or API (`pool.dataset.unlock`), key export | recommends an unencrypted pool with individually encrypted datasets. With `zfs send -w` the replica stays encrypted and the target does not need the key |
 | **OMV** | `luksencryption` plugin (LUKS) | disk or device | passphrase, key file, `noauto,nofail` | the plugin edits fstab and the OMV database, and headless unlock is left to community scripts |
-| **Unraid** | LUKS on each array disk | disk | passphrase or key file at array start; auto-unlock plugin | the key is not stored and the array stays stopped until it is entered: a good model for "data locked until unlocked" |
+| **Another NAS OS** | LUKS on each array disk | disk | passphrase or key file at array start; auto-unlock plugin | the key is not stored and the array stays stopped until it is entered: a good model for "data locked until unlocked" |
 
 **Ideas worth taking:**
-- from Unraid and TrueNAS: the volume stays locked after reboot and is unlocked from the UI;
+- from TrueNAS and per-disk LUKS arrays: the volume stays locked after reboot and is unlocked from the UI;
 - from TrueNAS: key export and the reminder to save the keys;
-- from DSM: the key on USB and the recovery file downloaded during the wizard.
+- the key on USB and the recovery file downloaded during the wizard.
 
 **Mistakes to avoid:**
 - eCryptfs: it has been "orphan" in the kernel since 2023 and the maintainer wants to remove it;
-- keeping the key on the same disks as the data, as the DSM local Key Vault does;
+- keeping the key on the same disks as the data, as the reference NAS OS local key store does;
 - KMIP locked to a single vendor.
 
 ### Options on Linux
 
 - **LUKS2 on top of md** (md → dm-crypt → btrfs). This is the proposed choice: each write is encrypted once, whereas with RAID1 or RAID5 below the encryption every copy would be encrypted separately. `mdadm check` and resync also run while the volume is locked. The volume opens in a single operation and there is a single set of keys to manage.
-- **LUKS below md** (one encryption layer per disk): right for Unraid, which has one filesystem per disk. For rynas it multiplies the CPU work and the number of keys.
+- **LUKS below md** (one encryption layer per disk): right for systems with one filesystem per disk. For rynas it multiplies the CPU work and the number of keys.
 - **fscrypt on btrfs**: the "btrfs: add fscrypt support" series (43 patches, first by Josef Bacik, Omar Sandoval and Sweet Tea Dorminy, now by Daniel Vacek) is at **v7**. In June 2026 Sterba judged it too late for 7.2, and Eric Biggers is asking for more work. The ioctls sit behind `BTRFS_EXPERIMENTAL`. Only an fscrypt cleanup that paves the way landed in 7.3. Debian 13 ships kernel 6.12, so **nothing before Debian 14** (2027) or a backports kernel with the support marked stable.
 - **gocryptfs** (Debian 13: 2.5.1, backports 2.6.1): FUSE, per-file encryption, handles long names, so no 143-byte limit. The ciphertext is unique per file, so **dedup and compression become useless**. Samba goes through FUSE, restoring from snapshots requires decrypting names, and ACLs are limited. The real advantage: an encrypted folder can be replicated to an untrusted target, as with `zfs send -w`.
 - **CryFS**: also hides file sizes, but is slow. Not suitable for a NAS.
 
 ### Performance (R1600 and J4125, both with AES-NI)
 
-No published `cryptsetup benchmark` results exist for the R1600 or J4125. As a reference: techtest.org, with DSM 7.2 on a DS1821+ (V1500B, Zen like the R1600), SSDs and 10 Gb networking, measured volume encryption at zero cost for reads and **676 MB/s for writes**. With two or four HDDs and 1 or 2.5 Gb networking the disks remain the bottleneck. CPU only matters with SSDs and 10 GbE on the R1600 (2 cores).
+No published `cryptsetup benchmark` results exist for the R1600 or J4125. As a reference: techtest.org, with the vendor OS on a DS1821+ (V1500B, Zen like the R1600), SSDs and 10 Gb networking, measured volume encryption at zero cost for reads and **676 MB/s for writes**. With two or four HDDs and 1 or 2.5 Gb networking the disks remain the bottleneck. CPU only matters with SSDs and 10 GbE on the R1600 (2 cores).
 
 For rynas:
 - `cryptsetup benchmark` inside the wizard, with the result shown on screen;
@@ -59,7 +59,7 @@ For rynas:
 | **Recovery key** (always) | lost passphrase | an extra slot via `systemd-cryptenroll --recovery-key`; the wizard does not proceed until the key has been downloaded or printed | 1 |
 | LUKS header backup | damaged header | `cryptsetup luksHeaderBackup`, downloaded and kept off the NAS | 1 |
 | Key file on USB | disk removed (not if the stick is left plugged in) | crypttab entry with `keyfile-timeout`; if the stick is missing, fall back to manual unlock | 2 |
-| TPM2 | only a removed disk, like DSM auto-mount | `systemd-cryptenroll --tpm2-device=auto` (systemd 257 in Debian 13), offered only if `/dev/tpmrm0` exists. Synology units do not appear to use a TPM: to be checked per model | 2 |
+| TPM2 | only a removed disk, like a vendor NAS auto-mount | `systemd-cryptenroll --tpm2-device=auto` (systemd 257 in Debian 13), offered only if `/dev/tpmrm0` exists. Synology units do not appear to use a TPM: to be checked per model | 2 |
 | **Tang/Clevis** (network-bound) | whole NAS stolen: it will not unlock outside the LAN | `clevis luks bind -d … tang`, `clevis-systemd`; the Tang server can run on another host or in a container | 2 |
 | KMIP / Vault | enterprises | — | 3 (business edition) |
 
@@ -105,7 +105,7 @@ For rynas:
 - `Disk Usage` = physical space.
 - **Compression savings = Uncompressed − Disk Usage**; **dedup and reflink savings = Referenced − Uncompressed**.
 
-This is the correct breakdown that DSM lacks: the DSM "savings" figure also includes blocks shared with snapshots, as verified on a DSM NAS on 2026-10-05. `compsize` is slow on large trees, so it should run as a scheduled task after dedup, with results stored in SQLite. qgroups stay off, consistent with D-SNAP; simple quotas are enabled only on request.
+This is the correct breakdown that the reference NAS OS lacks: its "savings" figure also includes blocks shared with snapshots, as verified on a Synology NAS on 2026-10-05. `compsize` is slow on large trees, so it should run as a scheduled task after dedup, with results stored in SQLite. qgroups stay off, consistent with D-SNAP; simple quotas are enabled only on request.
 
 ---
 
@@ -116,7 +116,7 @@ This is the correct breakdown that DSM lacks: the DSM "savings" figure also incl
 | **oans** (martinus) | duperemove fork, batch, incremental (SQLite hashfile) | GPL-2.0; v1.14.1 of 2026-10-19. `.gitignore`-style excludes, stops on SIGINT and resumes, skips already-shared files. Metrics via `--json`, `--progress=json`, `--stats`, `--history` (read-only, even during a run), `oans@.timer` unit, also supports XFS. Field numbers: **250 GiB reclaimed** on a 2.7 TiB design share in 8 h 26 min on a J3455; on desktop PCs, scanning at about 2.9 GiB/s | project started 2026-07-14, single author. 1.12–1.14 fix wrong digests and a WAL that grew without bound. Bugs cause missed duplicates but **do not corrupt data**, because the kernel compares byte by byte (`FIDEDUPERANGE`). No .deb |
 | **bees** | continuous daemon, fixed-size hash table | block-level, covers the whole filesystem | always running, so no time windows and no disk standby. With many snapshots it grows metadata. A balance invalidates the hash table. Conflicts with `send` (needs `--workaround-btrfs-send`). No formal releases. Abandoned after field use |
 | **duperemove** | batch, hashfile | long-standing and reliable | Debian 13 ships **0.11.2**, from 2022 (0.15.2 is only in forky). On the design share the snapshot exclusion did not work: 29 TB analyzed instead of 2.9. Slower |
-| **DSM Storage Efficiency** | post-process, Synology kernel module | 168-cell weekly schedule grid, dry-run estimate, dedup+compression mode | proprietary. A manual run **ignores the time window**. The reported "savings" include snapshots |
+| **Reference NAS OS dedup** | post-process, vendor kernel module | 168-cell weekly schedule grid, dry-run estimate, dedup+compression mode | proprietary. A manual run **ignores the time window**. The reported "savings" include snapshots |
 | **ZFS fast dedup** (OpenZFS 2.3, TrueNAS) | inline | DDT log, prune, quota (above the quota writes revert to normal) | ZFS only. The advice remains: only where the ratio exceeds about 3:1, per dataset, after a `zdb -S` simulation |
 
 **Recommendation: oans.** Three reasons:
@@ -136,7 +136,7 @@ This is the correct breakdown that DSM lacks: the DSM "savings" figure also incl
    - `Nice=19`, `CPUWeight=20`, `IOSchedulingClass=idle`, `MemoryHigh=`;
    - **`RuntimeMaxSec=`** set to the end of the window, `KillSignal=SIGINT`, `TimeoutStopSec=15min`: oans saves and resumes on the next run, like the `timeout -s INT` approach of the existing dedup script.
    - Caveat: `IOWeight` only works with BFQ, and stock Debian uses mq-deadline. So either BFQ on HDDs via udev, or `IOReadBandwidthMax` (to be verified on md devices).
-2. **Time window** with the DSM 7×24 grid, but **"Run now" asks when to stop** (proposal: at the end of the window). This is the DSM mistake not to repeat.
+2. **Time window** with a 7×24 weekly grid, but **"Run now" asks when to stop** (proposal: at the end of the window). This is the reference NAS OS mistake not to repeat.
 3. **Replication and mutual exclusion (hard constraint):**
    - "*send* cannot start while a dedup is in progress on a file of the filesystem", per the official documentation. Since 2019 the kernel returns EAGAIN;
    - so the scheduler enforces **one lock per filesystem**: btrbk send, scrub, balance and dedup never run concurrently. If a replication starts, dedup receives SIGINT and resumes afterwards.
@@ -144,7 +144,7 @@ This is the correct breakdown that DSM lacks: the DSM "savings" figure also incl
    - the kernel can dedup inside a read-only subvolume too, but it is pointless, pollutes the hashfile and grows metadata;
    - the UI explains that **space is freed when the snapshots expire** and shows the estimated date based on retention, as on the design share (about 9–10 days).
 5. **After a large dedup:**
-   - the first incremental send must rebuild who shares each extent. On an older DSM file server (kernel 4.4) it never finished;
+   - the first incremental send must rebuild who shares each extent. On an older vendor-OS file server (kernel 4.4) it never finished;
    - above a certain number of references send gives up on cloning and sends the data (`SEND_MAX_EXTENT_REFS`: 64 in the original commit, 1024 in later sources), and the target copy no longer stays deduplicated;
    - so on the first dedup of a replicated folder rynas shows a warning, monitors the duration of the next replication, and offers a separate dedup on the target.
    - send is much improved on 6.12, but it must be tested before enabling this by default. Folders with hundreds of copies of the same file, such as a technical drawings share with 536 copies of the same SolidWorks spare-part file, get a "replication risk" warning.
@@ -153,7 +153,7 @@ This is the correct breakdown that DSM lacks: the DSM "savings" figure also incl
    - it is a cache: after a power loss it is deleted;
    - options are **always passed explicitly** (`-d`), because the hashfile remembers those of the first run.
 7. **Default options:** whole extents and files, `partial` off (too heavy on Celerons). Files are briefly locked during comparison, so work happens off-hours. Default excludes: `@eaDir`, recycle bin, already-deduplicated backup repositories, VM disks.
-8. **Dry-run estimate** (`oans -r` then `--stats`): the wizard shows "whole-file duplicates: X GiB (Y%)" before enabling dedup, like the DSM dry run and `zdb -S`.
+8. **Dry-run estimate** (`oans -r` then `--stats`): the wizard shows "whole-file duplicates: X GiB (Y%)" before enabling dedup, like a commercial dry run and `zdb -S`.
 9. **Reporting:**
    - logical figure: `reclaimed_total_bytes` from `oans --json`, run by run (history);
    - real figure: the `compsize` breakdown described above;
@@ -216,10 +216,10 @@ New shared folder ─ step 2/4: Data
 - bees: https://github.com/Zygo/bees/blob/master/docs/gotchas.md
 - Debian packages: https://packages.debian.org/search?keywords=duperemove · https://packages.debian.org/search?keywords=gocryptfs
 - eCryptfs orphan: https://lkml.iu.edu/hypermail/linux/kernel/2303.3/01229.html
-- DSM: https://blog.elcomsoft.com/2023/06/volume-encryption-in-synology-dsm-7-2-luks-with-questionable-key-management/ · https://techtest.org/synology-volumen-verschluesselung-performance-und-sicherheit/ · https://rossmanngroup.com/services/nas-data-recovery/synology/encrypted-volume · https://github.com/Difegue/LANraragi/issues/644 · https://kb.synology.com/en-us/DSM/help/DSM/StorageManager/volume_btrfs_dedup?version=7
+- Reference NAS OS: https://blog.elcomsoft.com/2023/06/volume-encryption-in-synology-dsm-7-2-luks-with-questionable-key-management/ · https://techtest.org/synology-volumen-verschluesselung-performance-und-sicherheit/ · https://rossmanngroup.com/services/nas-data-recovery/synology/encrypted-volume · https://github.com/Difegue/LANraragi/issues/644
 - TrueNAS: https://www.truenas.com/docs/scale/25.10/scaletutorials/datasets/encryptionscale/ · https://truenas.com/docs/references/zfsdeduplication · https://forum.proxmox.com/posts/863350/
-- OMV: https://forum.openmediavault.org/index.php/Thread/18158-LUKS-KeyFile-AutoMount-SOLVED/ · Unraid: https://forums.unraid.net/topic/195584-plugin-automatic-disk-unlock/ · https://forums.unraid.net/topic/193638-leave-encrypted-disks-unmounted-and-manually-mount-with-passphrase-from-windows-client/
-- Field notes from running oans, bees and DSM Storage Efficiency on several btrfs hosts
+- OMV: https://forum.openmediavault.org/index.php/Thread/18158-LUKS-KeyFile-AutoMount-SOLVED/
+- Field notes from running oans, bees and the reference NAS OS dedup on several btrfs hosts
 
 **To verify on real hardware:**
 - `cryptsetup benchmark` on the R1600 and J4125;

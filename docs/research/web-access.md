@@ -81,11 +81,11 @@ Unverified:
 
 | Platform | How an app gets a URL | Certificates | Access control | Remote access | What users love / hate |
 |---|---|---|---|---|---|
-| Synology DSM | Login Portal → Reverse Proxy, one rule per host or port | Let's Encrypt over HTTP-01 only; no DNS-01 for custom domains (users script acme.sh) | access-control profiles (IP lists) | QuickConnect (DSM apps only, relay is slow), DDNS | love: system panel + one certificate manager. Hate: WebSocket is a manual "custom header"; hand edits overwritten by updates; one nginx for everything; a failed DNS check at boot can break the config |
+| Reference NAS OS | a login portal → reverse proxy, one rule per host or port | Let's Encrypt over HTTP-01 only; no DNS-01 for custom domains (users script acme.sh) | access-control profiles (IP lists) | a vendor relay service (its own apps only, slow), DDNS | love: system panel + one certificate manager. Hate: WebSocket is a manual "custom header"; hand edits overwritten by updates; one nginx for everything; a failed DNS check at boot can break the config |
 | TrueNAS 25.x | none built in: IP:port; users install NPM/Caddy/Traefik from the catalog | ACME DNS-01 only for the UI certificate | — | Tailscale app | hate: no ingress at all; sharing the Tailscale socket with a proxy is fiddly |
-| Unraid 7 | IP:port; per-container "Use Tailscale" switch makes each container a tailnet node, Serve/Funnel as toggles | `myunraid.net` hashed names with valid certificates | Funnel/Serve add no auth | Unraid Connect, WireGuard, Tailscale | love: per-container Tailscale. Hate: Funnel flakiness; strict mode can lock you out locally |
+| A commercial NAS OS | IP:port; per-container "Use Tailscale" switch makes each container a tailnet node, Serve/Funnel as toggles | vendor-hosted hashed names with valid certificates | Funnel/Serve add no auth | vendor remote service, WireGuard, Tailscale | love: per-container Tailscale. Hate: Funnel flakiness; strict mode can lock you out locally |
 | Umbrel | per-app `app_proxy` that checks the umbrel session on every request and WebSocket | — | one login wall | Tailscale app, tunnel guides | hate: the login wall breaks third-party/mobile clients (`PROXY_AUTH_ADD=false` workaround) |
-| CasaOS / ZimaOS | IP:port | — | — | ZeroTier-based remote ID (unverified) | moving the UI off 80/443 to free them for a proxy broke the client until ZimaOS 1.5 |
+| CasaOS | IP:port | — | — | ZeroTier-based remote ID (unverified) | moving the UI off 80/443 to free them for a proxy broke the client in its commercial successor until a later release |
 | YunoHost | domain **or** path chosen at install; some apps need a whole domain | Let's Encrypt per domain + diagnosis | per-app permission: visitors (public) or groups; changeable later without reinstall; SSO portal with tiles | — | love: permissions as groups, change without reinstall, honest "needs full domain" |
 | Home Assistant ingress | add-on served under HA's URL and auth (`X-Ingress-Path`) | HA's | HA login | HA cloud | hate: apps must handle a path prefix; native clients cannot pass HA auth |
 | Cosmos | a URL per container, subdomains (docs advise against path prefixes) | built in | per-route OIDC SSO + "SmartShield" throttling | — | SmartShield banned the owner's own IP (anecdotal) |
@@ -95,9 +95,9 @@ Unverified:
 | Pangolin / NetBird | identity-aware proxy on a VPS + outbound connector (Newt) / NetBird reverse proxy (beta) warns when a service has no auth | built in | SSO, PIN, IP/geo rules | outbound tunnel | self-hosted Cloudflare Tunnel without its body cap; needs a VPS |
 
 **Lessons from incidents:**
-- **QNAP DeadBolt (2022)** hit internet-exposed NAS, and QNAP's advice was to turn off port forwarding and UPnP.
-- **eCh0raix** has targeted Synology and QNAP since 2021.
-- **Synology CVE-2024-10443 (RISK:STATION)** was a zero-click RCE in Photos. It was reachable through port forwarding **and QuickConnect**, with up to ~2M devices exposed.
+- **A 2022 ransomware wave** hit internet-exposed NAS, and the vendor's advice was to turn off port forwarding and UPnP.
+- **Another ransomware family** has targeted consumer NAS of several vendors since 2021.
+- **A 2024 zero-click RCE** in a commercial NAS photo app was reachable through port forwarding **and the vendor's relay service**, with up to ~2M devices exposed.
 
 Rule: public exposure is a per-app, informed and reversible choice, never a platform-wide relay that is on by default.
 
@@ -114,7 +114,7 @@ Rule: public exposure is a per-app, informed and reversible choice, never a plat
 
 **Conclusion: one hostname per app, never path prefixes.** The catalog keeps a `subpath` flag only for the rare app that needs it.
 
-Sources: https://www.synoforum.com/resources/synology-reverse-proxy-under-the-hood.135/updates · https://github.com/yegle/dsm-reverse-proxy-websocket · https://github.com/JessThrysoee/synology-letsencrypt · https://tailscale.com/kb/1131/synology · https://forums.truenas.com/t/new-app-catalogue-request-caddy-reverse-proxy/47490 · https://docs.unraid.net/go/tailscale-docker/ · https://docs.unraid.net/unraid-os/system-administration/secure-your-server/securing-your-connection · https://github.com/getumbrel/umbrel · https://community.umbrel.com/t/connecting-helmarr-or-any-third-party-client-to-transmission-on-umbrelos-no-way-past-the-auth-proxy/25120 · https://community.zimaspace.com/t/zima-app-windows-no-connection-after-changing-ports-on-zimaos/6510 · https://doc.yunohost.org/admin/apps/ · https://github.com/YunoHost/yunohost/pull/797 · https://cosmos-cloud.io/docs/urls · https://www.runtipi.io/docs/guides/expose-your-apps · https://forums.runtipi.io/t/local-expose-with-local-domain-fritz-box/70 · https://developers.cloudflare.com/workers/platform/limits/ · https://tailscale.com/kb/1223/funnel · https://tailscale.com/docs/features/tailscale-services · https://tailscale.com/blog/services-beta · https://tailscale.com/kb/1153/enabling-https/ · https://docs.netbird.io/manage/reverse-proxy · https://www.helpnetsecurity.com/2022/09/06/deadbolt-hitting-qnap-nas/ · https://www.helpnetsecurity.com/2024/11/04/cve-2024-10443/ · https://docs.immich.app/administration/reverse-proxy/ · https://github.com/home-assistant/architecture/issues/156 · https://jellyfin.org/docs/general/post-install/networking/ · https://github.com/nextcloud/server/issues/20338 · https://github.com/dani-garcia/vaultwarden/wiki/Using-an-alternate-base-dir
+Sources: https://github.com/JessThrysoee/synology-letsencrypt · https://tailscale.com/kb/1131/synology · https://forums.truenas.com/t/new-app-catalogue-request-caddy-reverse-proxy/47490 · https://github.com/getumbrel/umbrel · https://community.umbrel.com/t/connecting-helmarr-or-any-third-party-client-to-transmission-on-umbrelos-no-way-past-the-auth-proxy/25120 · https://doc.yunohost.org/admin/apps/ · https://github.com/YunoHost/yunohost/pull/797 · https://cosmos-cloud.io/docs/urls · https://www.runtipi.io/docs/guides/expose-your-apps · https://forums.runtipi.io/t/local-expose-with-local-domain-fritz-box/70 · https://developers.cloudflare.com/workers/platform/limits/ · https://tailscale.com/kb/1223/funnel · https://tailscale.com/docs/features/tailscale-services · https://tailscale.com/blog/services-beta · https://tailscale.com/kb/1153/enabling-https/ · https://docs.netbird.io/manage/reverse-proxy · https://www.helpnetsecurity.com/2022/09/06/deadbolt-hitting-qnap-nas/ · https://www.helpnetsecurity.com/2024/11/04/cve-2024-10443/ · https://docs.immich.app/administration/reverse-proxy/ · https://github.com/home-assistant/architecture/issues/156 · https://jellyfin.org/docs/general/post-install/networking/ · https://github.com/nextcloud/server/issues/20338 · https://github.com/dani-garcia/vaultwarden/wiki/Using-an-alternate-base-dir
 
 ---
 
@@ -150,7 +150,7 @@ Sources: https://www.synoforum.com/resources/synology-reverse-proxy-under-the-ho
 | **Tailscale** | `immich.tailnet-name.ts.net` | yes, issued by Tailscale | any device on the tailnet, at home or away | Tailscale plugin |
 | **Public** | `immich.nas.example.com` reachable from the internet | yes | everyone | domain + port forward 443 (or tunnel) + explicit confirmation |
 
-**Key finding: the own-domain-on-LAN mode is the best everyday experience, and almost nobody makes it easy.** DSM has no DNS-01 for custom domains. TrueNAS limits DNS-01 to its UI certificate. Runtipi users fight local DNS. rynas does the whole thing in one form. The user gives a domain (ideally a subzone such as `nas.example.com`) and a DNS provider token, and rynas then:
+**Key finding: the own-domain-on-LAN mode is the best everyday experience, and almost nobody makes it easy.** The reference NAS OS has no DNS-01 for custom domains. TrueNAS limits DNS-01 to its UI certificate. Runtipi users fight local DNS. rynas does the whole thing in one form. The user gives a domain (ideally a subzone such as `nas.example.com`) and a DNS provider token, and rynas then:
 1. obtains `*.nas.example.com` + `nas.example.com` via DNS-01;
 2. **creates the DNS record itself** through the same libdns provider: `*.nas.example.com A 192.0.2.10` (and AAAA if the LAN has stable IPv6). Every LAN device then resolves app names with no router change;
 3. keeps the record updated when the NAS address changes (rynas-net knows).
@@ -207,7 +207,7 @@ Sources: https://letsencrypt.org/2024/12/05/ending-ocsp/ · https://letsencrypt.
 - **`:8443` belongs to `rynas-web`** and never goes through Caddy:
   - it listens on all addresses, link-local included;
   - it is covered by the firewall anti-lockout;
-  - it is the DSM-5001 equivalent.
+  - it is the equivalent of the reference NAS OS's fixed HTTPS admin port.
   - The current `0.0.0.0:8080` plain-HTTP listener becomes `127.0.0.1:8080` (Caddy's upstream) once `:8443` with rustls lands. Done in W1b (2026-11-07, `../phase1/plan.md` "Behind the built-in reverse proxy (W1b)"): `--listen auto` moves it once rynasd says the proxy fronts the interface and `:8443` is up; rynas-web trusts `X-Forwarded-For` only from the loopback proxy on that port (right-most entry).
 - **External proxy mode.** A user who prefers NPM, Traefik or Zoraxy turns on "Use another reverse proxy" (Advanced). rynas-caddy stops and releases 80/443, and the port check stops blocking an app that publishes 443. The UI is then only on `:8443`. rynas still shows each app's loopback port so the user can point their proxy at it.
 
@@ -238,7 +238,7 @@ Sources: https://letsencrypt.org/2024/12/05/ending-ocsp/ · https://letsencrypt.
 | **Publish on `127.0.0.1:<port>`, Caddy on host proxies to it** | works for every stack and manager; stable across restarts (no reload); since Docker 28 loopback-published ports are not reachable from the LAN (direct-routing drop in raw PREROUTING); no Docker dependency for Caddy | the app sees the Docker gateway as the client (docker-proxy) and must trust `X-Forwarded-For` from Docker subnets; one host port per app | **default** |
 | Caddy reaches container IPs on a `rynas-proxy` bridge, no published ports | no host ports, real source IP | container IPs change → config reload on restarts (drops WebSockets) unless fixed `ipv4_address`, which means editing the compose | phase 3 option, catalog apps only |
 | Proxy in a container on a shared network | the Traefik/NPM way | the proxy would depend on Docker; the UI would vanish when Docker is down | rejected |
-| App ports open on the LAN | the DSM/TrueNAS default | published ports **bypass the host firewall** (DNAT before INPUT; `DOCKER-USER` needs `--ctorigdstport`) | only as the user's explicit "also open port on LAN" |
+| App ports open on the LAN | the TrueNAS default (and the reference NAS OS's) | published ports **bypass the host firewall** (DNAT before INPUT; `DOCKER-USER` needs `--ctorigdstport`) | only as the user's explicit "also open port on LAN" |
 
 **Rules:**
 - **Catalog apps bind to loopback.** Their compose uses `${RYNAS_BIND:-127.0.0.1}:${APP_PORT}:<container port>`. That is plain `${VAR}`, so D-APPCAT's no-templating rule holds. "Also open port on LAN" sets `RYNAS_BIND=0.0.0.0`.
@@ -344,7 +344,7 @@ The wizard's Access step shows this as a one-line summary with "Change". Nothing
 | Authentik 2025.10+ | min 2 GB | full IdP; Redis removed in 2025.10 | catalog app with high-resources antifeature |
 | tinyauth, oauth2-proxy | small | simple | not needed with the built-in option |
 
-**Built-in SSO design** (DSM Login Portal + YunoHost permissions):
+**Built-in SSO design** (a commercial NAS login portal + YunoHost permissions):
 - `rynas-web` gets `GET /api/v1/auth/verify` (forward_auth target) and a login page at `https://nas.example.com/sso/login?rd=…`.
 - **Separate cookie:** `rynas_sso`, `Domain=nas.example.com` (covering the app subdomains), `Secure; HttpOnly; SameSite=Lax`, with its own token and timeouts. It grants access to apps only, **never** the admin API. The admin session cookie stays host-only and `SameSite=Strict`.
   - Reason: every app behind the proxy receives that cookie, and a compromised app container could replay it.
@@ -463,7 +463,7 @@ Notifications through D-NOTIFY come on renewal failure, 7 days before expiry, an
 9. **App ports on 0.0.0.0 behind a proxy.** The ports bypass the firewall and the proxy's rules.
 10. **Reloading the proxy on container events.** It drops every WebSocket. Use fixed loopback upstreams.
 11. **Shipping Debian's Caddy 2.6** or self-updating binaries. Ship a pinned `rynas-caddy` with fast security rebuilds.
-12. **Hand-editable proxy files that the system overwrites** (DSM). Caddy has no files to edit. Custom needs go through a "custom route" with raw upstream options, or external proxy mode.
+12. **Hand-editable proxy files that the system overwrites** (the reference NAS OS). Caddy has no files to edit. Custom needs go through a "custom route" with raw upstream options, or external proxy mode.
 
 ---
 
@@ -511,7 +511,7 @@ The route model and renderer are engine-neutral (a `Renderer` trait). An Angie/n
 | **W1** (with A2) | `rynas-caddy` package and unit; `web_access` domain, renderer, `/load`, last-good, anti-drift; UI at `https://<host>.local` via local CA; app routes from the catalog `web` block with loopback binding; local names through Avahi's D-Bus API (not `/etc/avahi/hosts`, §3.2); access `lan`; Routes page + wizard Access step; route diagnostics; Trust this NAS |
 | **W2** | domains + credentials, DNS-01 wildcard, managed DNS records, rebind detection, certificate dashboard + notifications, `:8443` reuses the wildcard; custom routes (other LAN hosts); routes for foreign stacks |
 | **W3** (with the Tailscale plugin) | `lan_vpn` with anti-spoof, split-DNS guide, per-app Tailscale Services; built-in SSO (`/auth/verify`, `rynas_sso`, groups, bypass); public flow with checklist, DDNS, hairpin test, auto-block from access logs, headers presets; external proxy mode |
-| **Phase 3** | rynas OIDC provider; cloudflared/Newt integration writing tunnel ingress; CrowdSec/geo options; DNS-PERSIST-01; `rynas-proxy` network mode; L4 streams (caddy-l4); optional rynas-run DDNS/certificate name service (`myunraid.net` model) for the business channel |
+| **Phase 3** | rynas OIDC provider; cloudflared/Newt integration writing tunnel ingress; CrowdSec/geo options; DNS-PERSIST-01; `rynas-proxy` network mode; L4 streams (caddy-l4); optional rynas-run DDNS/certificate name service (a vendor DDNS name model) for the business channel |
 
 ### Risks
 
@@ -547,9 +547,9 @@ Checked before wave W2 (own domains, `../phase2/docker-apps.md` §5.4). **(unver
 
 | Product | Credentials | Wildcard / names | LAN records | What rynas takes |
 |---|---|---|---|---|
-| Synology DSM | Synology account only | wildcard only for `*.<x>.synology.me`; own domains get HTTP-01 (port 80 open) | none | nothing: rynas does DNS-01 for any domain |
+| Reference NAS OS | vendor account only | wildcard only under the vendor's DDNS domain; own domains get HTTP-01 (port 80 open) | none | nothing: rynas does DNS-01 for any domain |
 | TrueNAS 26 | "ACME DNS authenticators" (Cloudflare, Route 53, OVH, DigitalOcean, shell script), reused by certificates; the docs suggest the Cloudflare **global** key | per certificate | none | the reusable credential object; **not** the global key (scoped tokens only) |
-| Unraid (myunraid.net) | none for the user | `https://<lan-ip-dashed>.<hash>.myunraid.net`, a wildcard of their own | the name *encodes* the LAN address | the rebind warning: Unraid tells users to allow `myunraid.net` in rebind protection; rynas detects it instead of only warning |
+| A commercial NAS OS (vendor DDNS) | none for the user | `https://<lan-ip-dashed>.<hash>.<vendor-domain>`, a wildcard of their own | the name *encodes* the LAN address | the rebind warning: the vendor tells users to allow its domain in rebind protection; rynas detects it instead of only warning |
 | Nginx Proxy Manager 2.16 | certbot DNS plugins; a credentials snippet pasted in the UI and stored in a file **(unverified)** | per proxy host or wildcard | none | nothing (clear-text credentials file) |
 | Caddy | caddy-dns modules, `{env.*}`/`{file.*}` placeholders | managed (`automate`) or on-demand | none | managed wildcard + `{file.*}` placeholders, ARI by default, `profile` |
 | Traefik | lego environment variables per provider | `certResolvers` with `dnsChallenge` (`resolvers`, propagation options), `acme.profile` | none | the public `resolvers` for the propagation check |
@@ -591,4 +591,4 @@ Checked before wave W2 (own domains, `../phase2/docker-apps.md` §5.4). **(unver
 - **Credentials sealed** with the notification engine's age key, stored in the configuration key as an envelope: never in clear in `config.db`, its revisions or a `.rynasbak`.
 - **Propagation checked against public resolvers** (`1.1.1.1`, `9.9.9.9`): the LAN resolver may filter (rebind) or hold a split-horizon zone.
 
-Sources: https://synology.com/en-us/knowledgebase/tutorials/611 · https://www.truenas.com/docs/scale/26/credentials/certificates/acmednsauthscreens/ · https://docs.unraid.net/unraid-os/system-administration/secure-your-server/securing-your-connection/ · https://github.com/NginxProxyManager/nginx-proxy-manager · https://caddyserver.com/docs/caddyfile/directives/tls · https://caddyserver.com/docs/json/apps/tls/automation/policies/issuers/acme/ · https://doc.traefik.io/traefik/reference/install-configuration/tls/certificate-resolvers/acme/ · https://github.com/home-assistant/addons/blob/master/letsencrypt/DOCS.md · https://github.com/acmesh-official/acme.sh/wiki/dnsapi · https://go-acme.github.io/lego/dns/ · https://letsencrypt.org/2024/04/25/guide-to-integrating-ari-into-existing-acme-clients.html · https://letsencrypt.org/docs/profiles/ · https://letsencrypt.org/2025/12/02/from-90-to-45.html · https://letsencrypt.org/docs/rate-limits/ · https://github.com/caddyserver/caddy/releases/tag/v2.10.0 · https://github.com/joohoi/acme-dns · https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/create/ · https://desec.readthedocs.io/en/latest/dns/rrsets.html · https://desec.readthedocs.io/en/latest/auth/tokens.html · https://docs.hetzner.com/networking/dns/faq/beta · https://docs.rs/dns-update/0.5.3/src/dns_update/providers/hetzner.rs.html · https://porkbun.com/llms/dns · https://docs.ovhcloud.com/en/guides/manage-and-operate/api/first-steps · https://www.duckdns.org/spec.jsp · https://github.com/caddy-dns
+Sources: https://synology.com/en-us/knowledgebase/tutorials/611 · https://www.truenas.com/docs/scale/26/credentials/certificates/acmednsauthscreens/ · https://github.com/NginxProxyManager/nginx-proxy-manager · https://caddyserver.com/docs/caddyfile/directives/tls · https://caddyserver.com/docs/json/apps/tls/automation/policies/issuers/acme/ · https://doc.traefik.io/traefik/reference/install-configuration/tls/certificate-resolvers/acme/ · https://github.com/home-assistant/addons/blob/master/letsencrypt/DOCS.md · https://github.com/acmesh-official/acme.sh/wiki/dnsapi · https://go-acme.github.io/lego/dns/ · https://letsencrypt.org/2024/04/25/guide-to-integrating-ari-into-existing-acme-clients.html · https://letsencrypt.org/docs/profiles/ · https://letsencrypt.org/2025/12/02/from-90-to-45.html · https://letsencrypt.org/docs/rate-limits/ · https://github.com/caddyserver/caddy/releases/tag/v2.10.0 · https://github.com/joohoi/acme-dns · https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/create/ · https://desec.readthedocs.io/en/latest/dns/rrsets.html · https://desec.readthedocs.io/en/latest/auth/tokens.html · https://docs.hetzner.com/networking/dns/faq/beta · https://docs.rs/dns-update/0.5.3/src/dns_update/providers/hetzner.rs.html · https://porkbun.com/llms/dns · https://docs.ovhcloud.com/en/guides/manage-and-operate/api/first-steps · https://www.duckdns.org/spec.jsp · https://github.com/caddy-dns

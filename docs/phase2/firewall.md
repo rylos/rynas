@@ -10,8 +10,8 @@ on any Debian, without ever losing the way in. Code: `crates/rynas-services/src/
 
 | System | What it offers |
 |---|---|
-| Synology DSM (Security › Firewall) | named profiles, rules per interface or for all, built-in application list, source IP / subnet / country (GeoIP), allow or deny for whatever matches no rule; incoming traffic only |
-| QNAP QuFirewall | three ready profiles (basic, restricted, …), region rules (GeoLite2), Tor and bot block list refreshed daily, list of blocked addresses, alert after 30 blocked attempts |
+| A commercial NAS OS | named profiles, rules per interface or for all, built-in application list, source IP / subnet / country (GeoIP), allow or deny for whatever matches no rule; incoming traffic only |
+| Another commercial NAS OS (firewall app) | three ready profiles (basic, restricted, …), region rules (GeoLite2), Tor and bot block list refreshed daily, list of blocked addresses, alert after 30 blocked attempts |
 | Cockpit (firewalld) | zones and predefined services in the default zone; custom ports become custom services; its on/off switch stops firewalld altogether |
 | ufw | simple allow/deny by port and source; Docker's published ports bypass it (Docker docs: traffic to published ports is diverted before ufw's rules) |
 

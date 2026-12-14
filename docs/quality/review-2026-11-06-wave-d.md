@@ -18,7 +18,7 @@ Time box ~30 min (overran to ~55 min, mostly builds on a cold worktree target).
 | rynas-web RSS at rest | 6.4 MB |
 | `scroll_audit.py` G7, `/storage,/hardware,/shares,/notifications`, en/it × 1280/1024/390, 48 dialog views | **0** sideways scroll (page and inner elements) |
 | Raw i18n keys in it (probe on `/shares`, `/storage`, UPS tab, `/notifications`) | none |
-| `GENERIC=1 FAKE_UPS=ol`: Synology/DSM/synodeb wording on `/hardware` (all tabs), `/storage`, `/shares`, `/dashboard`, `/network` | none; no Synology tab (G8d ok) |
+| `GENERIC=1 FAKE_UPS=ol`: Synology/vendor-OS/synodeb wording on `/hardware` (all tabs), `/storage`, `/shares`, `/dashboard`, `/network` | none; no Synology tab (G8d ok) |
 
 `audit.py --quick` **could not run**: `tools/ui-audit/audit.js`, which `audit.py` loads at line 35,
 is not in the repository (not in any commit, not in the main checkout). Replaced by the probes above

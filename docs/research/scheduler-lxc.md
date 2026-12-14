@@ -12,10 +12,10 @@
 
 | Product | Engine | Triggers | User | Output/notifications | Run now / history | Notes |
 |---|---|---|---|---|---|---|
-| **Synology DSM** Task Scheduler | own (cron-like) | scheduled + **triggered** (boot/shutdown) | root or user | **mail with output (max 1 MB)**, "only on abnormal termination" option | Run; "View results" | UX reference model |
+| **Reference NAS OS** task scheduler | own (cron-like) | scheduled + **triggered** (boot/shutdown) | root or user | **mail with output (max 1 MB)**, "only on abnormal termination" option | Run; "View results" | UX reference model |
 | **TrueNAS** | cron (Cron Jobs) + Init/Shutdown Scripts | cron; PREINIT/POSTINIT/SHUTDOWN with timeout | chosen user | mail of stdout/stderr, can be suppressed | "Run now" | two separate screens (not unified) |
 | **OMV** Scheduled Jobs | cron, `/etc/cron.d/openmediavault-userdefined` | cron, @reboot | chosen user | mail to the user (or catch-all) via Postfix | Run | simple and transparent |
-| **Unraid** User Scripts | cron + `at` | presets/custom, array start/stop | root | log in `/tmp/user.scripts/.../log.txt` (grows without limit) | Run / Run in background | much loved for its simplicity. Recurring bugs: custom cron entries that never fire, "abort" that does not stop the script |
+| **A commercial NAS OS**, user scripts plugin | cron + `at` | presets/custom, array start/stop | root | log file that grows without limit | Run / Run in background | much loved for its simplicity. Recurring bugs: custom cron entries that never fire, "abort" that does not stop the script |
 | **Cockpit** | systemd | timers (Timers tab, "Create timer") | — | journal | start/stop service | transparent, little guidance |
 | **Webmin** | cron | cron, @reboot | any | cron mail | Run now | generic |
 | **Proxmox VE/PBS** | own scheduler (`pvescheduler`) with **systemd calendar-event syntax** | scheduled | — | UPID task log, notifications | Run now, task history | systemd syntax even without systemd |
@@ -39,18 +39,18 @@
 Debian 13 (systemd 257) also has `OnSuccess=` and `OnFailure=`. The `cron` package may not even be installed: with systemd, rynas does not depend on it.
 
 ### 1.3 Best ideas, with source
-- **Mail with output and an "only on error" option, 1 MB limit** (DSM).
-- **Boot and shutdown triggers on the same screen as schedules** (DSM; TrueNAS keeps them on two screens, which is worse).
-- **Script pasted into the UI**, without having to create a file by hand (Unraid, DSM).
+- **Mail with output and an "only on error" option, 1 MB limit** (reference NAS OS).
+- **Boot and shutdown triggers on the same screen as schedules** (reference NAS OS; TrueNAS keeps them on two screens, which is worse).
+- **Script pasted into the UI**, without having to create a file by hand (commercial NAS OSes).
 - **systemd calendar-event syntax** for internal tasks too (Proxmox/PBS).
 - **Generated files visible on disk** (OMV uses `/etc/cron.d`; for rynas: units in `/etc/systemd/system` with a "managed by rynas" header).
 - **View of system timers** (Cockpit): `apt-daily`, `fstrim`, `e2scrub_all`, `logrotate`, read-only.
 
 ### 1.4 Mistakes to avoid
-- **Script run as root but editable by a user**: the classic DSM problem with scripts stored on a share. It opens a privilege escalation.
-- **Unbounded logs** (Unraid, 179 MB): rotation and a per-run cap are needed.
-- **"Abort" that does not stop the process** (Unraid): with systemd, `systemctl stop` kills the whole cgroup.
-- **Custom cron entries that never get written** (Unraid): the expression must be validated and shown with its next runs.
+- **Script run as root but editable by a user**: a classic commercial NAS problem with scripts stored on a share. It opens a privilege escalation.
+- **Unbounded logs** (a commercial NAS OS, 179 MB): rotation and a per-run cap are needed.
+- **"Abort" that does not stop the process** (same): with systemd, `systemctl stop` kills the whole cgroup.
+- **Custom cron entries that never get written** (same): the expression must be validated and shown with its next runs.
 - **Mail that only arrives with a local MTA configured** (OMV, cron): rynas uses its own notification channel (mail, ntfy, Telegram, already in phase 1).
 
 ### 1.5 Recommendation: a single rynas "Task Scheduler"
@@ -95,7 +95,7 @@ WantedBy=timers.target
 **Execution and history:**
 - `rynasd` uses zbus on `org.freedesktop.systemd1` (already planned in the architecture): `StartUnit`, `StopUnit`, the timer's `NextElapseUSecRealtime` and `LastTriggerUSec` properties, the service's `Result` and `ExecMainStatus`.
 - The `task-finished` hook receives `$SERVICE_RESULT`, `$EXIT_CODE`, `$EXIT_STATUS` and `$INVOCATION_ID`. It writes a row to SQLite (id, invocation, start, end, result, code) and decides on notification: always, only on error, or never.
-- **Output**: read with `journalctl -o json _SYSTEMD_INVOCATION_ID=<id>`, or with sd-journal (`systemd`/libsystemd crate, streaming reads for the live log WebSocket). The last ~256 KB are copied into SQLite, because the journal rotates and history must not be lost. Mail attaches at most 1 MB (like DSM).
+- **Output**: read with `journalctl -o json _SYSTEMD_INVOCATION_ID=<id>`, or with sd-journal (`systemd`/libsystemd crate, streaming reads for the live log WebSocket). The last ~256 KB are copied into SQLite, because the journal rotates and history must not be lost. Mail attaches at most 1 MB (like the reference NAS OS).
 - **Visual editor**: presets (hourly / daily / weekly / monthly / every N minutes), an `OnCalendar` expression field and a preview of the next 5 runs via `systemd-analyze calendar`. Also accept **cron syntax** and convert it, because users know it.
 - Do not use `proxmox-time` (AGPL, incompatible with BSL): validate with `systemd-analyze`.
 - **Transient runs** (`systemd-run --unit=rynas-adhoc-…`) only for "run a command once" from the terminal or task panel, not for saved tasks.
@@ -149,8 +149,7 @@ the Task Scheduler API).
 | **Incus** | LXC + QEMU, REST API, daemon | Debian 13: **6.0.4 LTS** (main, Debian security updates, upstream until June 2029); **7.0.2 LTS** in trixie-backports (until June 2031; requires kernel 6.12, fine for trixie; adds OCI application containers) | mature API, images, profiles, btrfs driver, scheduled snapshots, VMs and containers through one API, Apache-2.0 | `incus-ui-canonical` **is not in Debian** (Zabbly repo only) |
 | **LXD** | same as Incus | Canonical, distributed as a snap, AGPLv3 + CLA since December 2023 | — | snap on Debian, license and governance less suitable |
 | **TrueNAS** | 25.04: VMs and LXC on Incus → **25.04.2/25.10: VMs back on libvirt**, LXC experimental → **26 (beta, June 2026): LXC "fully supported"**, HA, GPU passthrough | LXC backend in 26 not stated in the docs (forums suggest it is still Incus) | migration path from CORE jails | VM migration broken between releases: strong complaints |
-| **Unraid** | built-in libvirt VMs; LXC via community plugin | — | simple VMs with passthrough | LXC unofficial |
-| **Synology VMM** | proprietary QEMU | — | excellent UX (virtual switches, snapshots, HA) | closed |
+| **Commercial NAS OSes** | built-in VMs (libvirt or proprietary QEMU); LXC unofficial at best | — | simple VMs with passthrough; the best have excellent UX (virtual switches, snapshots, HA) | closed |
 | **Cockpit-machines** | libvirt | — | simple | VMs only, no LXC |
 | **libvirt/virt-manager** | QEMU (+ libvirt-lxc) | libvirt-lxc rarely used | standard for VMs | weak LXC, no images |
 | **systemd-nspawn** | machinectl/importctl | — | already on the system | no image ecosystem or UX |
@@ -158,9 +157,9 @@ the Task Scheduler API).
 ### 2.2 Best ideas
 - **Delegate to a mature API** (TrueNAS with Incus for LXC; Proxmox has its own stack). For rynas this means Incus via the `/var/lib/incus/unix.socket` socket.
 - **Ready-made templates and images** (Proxmox, `images.linuxcontainers.org` in Incus).
-- **Bind mounts of shares into the container with idmap** (Incus `disk` device with `shift=true`): the main NAS use case ("Plex/Jellyfin in LXC that sees /volume1/media").
+- **Bind mounts of shares into the container with idmap** (Incus `disk` device with `shift=true`): the main NAS use case ("Jellyfin in LXC that sees /volume1/media").
 - **Native scheduled snapshots** (Incus `snapshots.schedule`, `snapshots.expiry`) shown in the Task Scheduler as read-only internal tasks: this ties the two topics together.
-- **Virtual switch / LAN bridge** (VMM): `br0` bridge from the network module with test and rollback.
+- **Virtual switch / LAN bridge** (as in commercial NAS hypervisors): `br0` bridge from the network module with test and rollback.
 
 ### 2.3 Mistakes to avoid
 - **Switching backend between releases** (TrueNAS 25.04 → 25.10): VMs no longer started and a migration tool was missing. Pick once and keep a standard format (exportable qcow2/raw, `incus export`).
@@ -212,9 +211,7 @@ the Task Scheduler API).
 ---
 
 ## Cited URLs
-- Synology Task Scheduler: https://kb.synology.com/da-dk/DSM/help/DSM/AdminCenter/system_taskscheduler
 - OMV Scheduled Jobs: https://docs.openmediavault.org/en/7.x/administration/general/cron.html · notifications: https://openmediavault-docs.readthedocs.io/en/latest/administration/general/notifications.html
-- Unraid User Scripts (support thread): https://forums.unraid.net/topic/48286-plugin-ca-user-scripts/page/73
 - Cockpit timers: https://github.com/cockpit-project/cockpit/wiki/Feature:-Systemd-timers · https://docs.oracle.com/en/operating-systems/oracle-linux/cockpit/cockpit-services.html
 - TrueNAS 25.04 release notes: https://www.truenas.com/docs/scale/25.04/gettingstarted/scalereleasenotes
 - TrueNAS 25.10 containers: https://www.truenas.com/docs/scale/25.10/scaletutorials/containers/ · beta: https://www.truenas.com/blog/truenas-goldeye-25-10-beta · forum: https://forums.truenas.com/t/truenas-25-10-0-is-now-available/57343?page=3

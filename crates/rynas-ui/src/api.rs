@@ -7,7 +7,7 @@
 //! - Errors keep the server's `ApiError.code` and the `Retry-After` header for the UI.
 //! - Requests made while the user is away — no key, click or wheel for [`USER_ACTIVE_MS`]:
 //!   pollers, timers, reconnects — carry `X-Rynas-Background: 1`, so they do not renew the
-//!   session's idle timeout (DSM model: an unattended open tab is signed out). A request
+//!   session's idle timeout (an unattended open tab is signed out). A request
 //!   started by a user action is always within that window.
 
 use std::cell::Cell;

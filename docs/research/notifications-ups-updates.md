@@ -21,10 +21,10 @@ Context: synodeb components analyzed (`pkg/synodeb` in [synodeb](https://github.
 
 | Product | Channels | Routing | Severity | Dedup/rate | UI center | Templates |
 |---|---|---|---|---|---|---|
-| **DSM 7** | e-mail, SMS, push (DS app), custom webhooks | event × channel table | per event | minimal | yes (desktop) | fixed variables |
+| **Reference NAS OS** | e-mail, SMS, push (vendor app), custom webhooks | event × channel table | per event | minimal | yes (desktop) | fixed variables |
 | **TrueNAS** | AWS SNS, e-mail, InfluxDB, Mattermost, OpsGenie, PagerDuty, Slack, SNMP trap, Telegram, VictorOps | minimum level per service | Info…Emergency (7 syslog levels) | per alert class: immediately/hourly/daily/never (to be confirmed) | yes, with **dismiss**; the alert clears itself when the condition goes away | no |
 | **Proxmox VE 8.1+** | sendmail, SMTP, Gotify, **webhook** (GET/POST/PUT, headers and body with Handlebars, secrets) | **matchers**: `match-severity`, `match-field` (exact/regex on metadata), `match-calendar`, `mode all/any`, `invert-match`. Each target receives a given notification only once | info, notice, warning, error, unknown | none (no grouping) | no | Handlebars, overridable in `/etc/pve/notification-templates/` |
-| **Unraid** | agents: Discord, Pushover, Telegram, Slack, ntfy, Pushbullet… | per level | normal, warning, alert | — | yes (browser) | no |
+| **Another commercial NAS OS** | agents: Discord, Pushover, Telegram, Slack, ntfy, Pushbullet… | per level | normal, warning, alert | — | yes (browser) | no |
 | **OMV 7** | e-mail only (Postfix satellite) | per-category toggles | — | — | no | no |
 | **Uptime Kuma** | 90+ providers, including Apprise | per monitor | — | "only on state change" + "resend every N checks" | yes | partial |
 | **synodeb** | e-mail, Telegram, ntfy | global minimum priority | 4 levels | 30 min dedup | no | no |
@@ -41,7 +41,7 @@ Context: synodeb components analyzed (`pkg/synodeb` in [synodeb](https://github.
 1. **Targets + matchers** from Proxmox: the cleanest model; it separates "where" from "what" and allows adding channels without touching the rules.
 2. **Stateful alerts** from TrueNAS: the condition opens and closes on its own, with manual **dismiss**; type and level are defined by the emitter.
 3. **Only on state change, with reminders** from Uptime Kuma and from [btrbk-nas](https://github.com/rylos/btrbk-nas) (the daemon from the snapshot research): a reminder every 24 h while the condition stays open.
-4. **Event × channel table** from DSM: the "Advanced" view for users who do not want to write rules.
+4. **Event × channel table** from the reference NAS OS: the "Advanced" view for users who do not want to write rules.
 5. **Webhooks with Handlebars templates and secrets** from Proxmox: covers Discord, Slack, Teams and Home Assistant in one go.
 6. **Test send** for each channel (every product has it).
 
@@ -100,14 +100,14 @@ Channels [+ Add ▾ SMTP · ntfy · Gotify · Telegram · Webhook · Web push ·
 
 ### Comparison
 
-| | DSM | TrueNAS | OMV | Unraid | synodeb |
-|---|---|---|---|---|---|
-| Engine | built-in NUT | NUT | NUT (plugin) | apcupsd by default, NUT via plugin | NUT 2.8.1 (trixie) |
-| Connection | USB, SNMP, network server | USB, SNMP, network | same | USB, network | USB + network client |
-| Policy | Safe Mode after N minutes or on low battery | shutdown after N seconds or on low battery | shutdown | battery or runtime threshold | Safe Mode on LB/FSD/NOCOMM, "after N minutes" commented out |
-| Power-on again | yes, because the NAS stays on in Safe Mode | depends on BIOS | BIOS | BIOS | yes (Safe Mode + restart) |
-| Network server | yes, "permitted Synology devices" (IP) | yes | yes | yes | yes, `NETWORK_CLIENTS` + nftables |
-| Dashboard | minimal status | widget | minimal | widget | CLI `synodeb-ups status` |
+| | Reference NAS OS | TrueNAS | OMV | synodeb |
+|---|---|---|---|---|
+| Engine | built-in NUT | NUT | NUT (plugin) | NUT 2.8.1 (trixie) |
+| Connection | USB, SNMP, network server | USB, SNMP, network | same | USB + network client |
+| Policy | Safe Mode after N minutes or on low battery | shutdown after N seconds or on low battery | shutdown | Safe Mode on LB/FSD/NOCOMM, "after N minutes" commented out |
+| Power-on again | yes, because the NAS stays on in Safe Mode | depends on BIOS | BIOS | yes (Safe Mode + restart) |
+| Network server | yes, permitted devices (IP) | yes | yes | yes, `NETWORK_CLIENTS` + nftables |
+| Dashboard | minimal status | widget | minimal | CLI `synodeb-ups status` |
 
 **PeaNUT** (Brandawg93, v5.22, login enabled by default) is the best example of a NUT UI: charge, runtime, load, history chart and instant commands. It serves as the reference for the widget, not as a dependency.
 
@@ -115,7 +115,7 @@ Channels [+ Add ▾ SMTP · ntfy · Gotify · Telegram · Webhook · Web push ·
 
 ### Mistakes to avoid
 
-- **Shutting down a NAS that then does not power back on**: the classic TrueNAS, OMV and Unraid problem. Without "power on after AC loss" in the BIOS, the NAS stays off even if power returns before the battery runs out. The DSM and synodeb Safe Mode solves exactly this: it must be kept.
+- **Shutting down a NAS that then does not power back on**: the classic TrueNAS and OMV problem. Without "power on after AC loss" in the BIOS, the NAS stays off even if power returns before the battery runs out. The Safe Mode of synodeb (and of the reference NAS OS) solves exactly this: it must be kept.
 - Having two managers of `/etc/nut`. On synodeb rynas does **not** rewrite the NUT files: it calls `synodeb-ups setup`.
 - Leaving upsd open on the network without a firewall. synodeb ties it to nftables: good.
 - Scheduling the battery test without notifying the result, or during a backup.
@@ -127,7 +127,7 @@ Channels [+ Add ▾ SMTP · ntfy · Gotify · Telegram · Webhook · Web push ·
 
 The plugin reads `/etc/synodeb/ups.conf` and the status via `upsc`. For writes it goes through rynasd, which edits `ups.conf` (`NETWORK_CLIENTS`, `NOCOMM_SAFEMODE`, `SAFESHUTDOWN`, `DRYRUN`) and runs `synodeb-ups setup --keep-password` and `synodeb-ups passwd`. Three things need to be added to synodeb, and they remain synodeb's:
 
-1. `SAFEMODE_AFTER=<sec>` in `ups.conf`, replacing the commented-out upssched line (DSM's "Safe Mode after N minutes").
+1. `SAFEMODE_AFTER=<sec>` in `ups.conf`, replacing the commented-out upssched line ("Safe Mode after N minutes").
 2. A hook directory `/etc/synodeb/ups-pre-safemode.d/`, executed with a timeout before the `isolate`. rynas puts `rynas-graceful-stop` there: Incus/VMs with `stop --timeout`, then docker stacks in reverse priority order, then running tasks. Each step has its own timeout and the total is bounded by a runtime threshold.
 3. An `admin` NUT user with `instcmds = test.battery.start.quick, test.battery.start.deep` in `upsd.users`, for the scheduled test.
 
@@ -140,8 +140,8 @@ rynas writes `/etc/nut/*` (templates like synodeb's) and uses a classic shutdown
 - Automatic USB detection (udev rule, falling back to `nut-scanner -U`) and a 3-step wizard: detect, policy, network clients.
 - Dashboard widget: OL/OB/LB status, charge %, runtime, load %, input voltage, 24h/30d history (sampled every 30 s into the existing metrics store).
 - Policy: until low battery (default) or after N minutes; action Safe Mode (synodeb) or shutdown; shutdown order editable via drag & drop.
-- Network server: list of allowed IPs plus **currently connected clients** (`upsc -c`); UPS name `ups`, user `monuser`, compatible with DSM clients.
-- **Client** mode towards another NUT server (DSM, another rynas): `secondary`.
+- Network server: list of allowed IPs plus **currently connected clients** (`upsc -c`); UPS name `ups`, user `monuser`, compatible with Synology NAS clients.
+- **Client** mode towards another NUT server (another NAS, another rynas): `secondary`.
 - Battery test as an internal Task Scheduler task (D-TASKS), e.g. monthly, with the result read from `ups.test.result`.
 - Events to the notification engine (`category=ups`, key `ups:onbatt` firing/resolved). On synodeb they arrive via the `notify` forward, without duplicates.
 
@@ -165,11 +165,10 @@ UPS ── APC Back-UPS 950 (usb) ── ● Online ─────────�
 
 | | System | Automation | Rollback | Reboot | Notes |
 |---|---|---|---|---|---|
-| **DSM 7** | DSM block + packages | "notify" / "install important updates only" / "always install", with a check schedule (described from memory: KB page not readable) | no | automatic if needed | packages have separate auto-update |
+| **Reference NAS OS** | OS block + packages | "notify" / "install important updates only" / "always install", with a check schedule (described from memory: KB page not readable) | no | automatic if needed | packages have separate auto-update |
 | **TrueNAS 25.10+** | image | **profiles** (Developer, Early Adopter, General, Mission Critical) instead of trains; automatic download, manual install | **boot environment** | manual | the safety model is the image |
 | **Proxmox** | apt | **no auto**; `package-updates` notification (info) via matcher | no | manual | enterprise and no-subscription repos |
 | **OMV** | apt | `omv-upgrade`, notice in the UI | no | manual | — |
-| **Unraid** | OS image | manual; CA Auto Update for plugins and docker | previous OS | manual | — |
 | **Debian u-u** | apt | origins, `Package-Blacklist`, `Automatic-Reboot(-Time/-WithUsers)`, `MinimalSteps`; `apt-daily` and `apt-daily-upgrade` timers | no | optional | `needrestart -b` (machine-readable, with kernel status) and `apt-listchanges` for the changelog |
 | **Livepatch** | — | Debian has no official livepatch service; on a custom synodeb kernel it makes no sense | — | — | discarded |
 
@@ -179,7 +178,7 @@ UPS ── APC Back-UPS 950 (usb) ── ● Online ─────────�
 2. **Notify without auto-install** for risky things, from Proxmox.
 3. **Restore point before** (already decided in D-SNAP) + **health check after**: the rynas take on a "boot environment".
 4. **Kernel trial with fallback**, already done by synodeb: rynas orchestrates it and shows the result.
-5. **Maintenance window** from DSM, rebooting only when needed.
+5. **Maintenance window** from the reference NAS OS, rebooting only when needed.
 
 ### Mistakes to avoid
 
@@ -261,9 +260,7 @@ Updates ────────────────────────
 - TrueNAS 25.10 update profiles: https://www.truenas.com/blog/smarter-and-streamlined-updates-with-truenas-25-10
 - Apprise API: https://github.com/caronc/apprise-api · Apprise: https://github.com/caronc/apprise
 - OMV notifications: https://docs.openmediavault.org/en/7.x/administration/general/notifications.html · Mailrise (SMTP → Apprise bridge): https://pypi.org/project/mailrise/
-- Unraid agents (indirect source): https://ca.unraid.net/apps/u-manager-push-notifications-0eryqfx1olt49d · Apprise-go for Unraid: https://forums.unraid.net/topic/196880-introducing-apprise-go-universal-notifications-in-a-single-binary/
 - Uptime Kuma notification methods: https://github.com/louislam/uptime-kuma/wiki/Notification-Methods
-- DSM UPS: https://kb.synology.com/en-id/DSM/help/DSM/AdminCenter/system_hardware_ups?version=7 · DSM update: https://kb.synology.com/en-global/DSM/help/DSM/AdminCenter/system_update?version=7
 - NUT on trixie: https://packages.debian.org/trixie/nut-server · upsmon.conf: https://dyn.manpages.debian.org/trixie/nut-client/upsmon.conf.5.en.html · FSD/HOSTSYNC thread: https://alioth-lists.debian.net/pipermail/nut-upsuser/2023-October/013450.html
 - PeaNUT: https://github.com/Brandawg93/PeaNUT
 - Debian UnattendedUpgrades: https://wiki.debian.org/UnattendedUpgrades
@@ -272,5 +269,5 @@ Updates ────────────────────────
 **To verify before phase 2:**
 - `apprise` version in the trixie packages;
 - exact TrueNAS alert frequency values;
-- DSM 7.2 update options (the KB page did not load);
+- the reference NAS OS's update options (the help page did not load);
 - whether `upsc -c` works with synodeb's `monuser` or requires a different user.

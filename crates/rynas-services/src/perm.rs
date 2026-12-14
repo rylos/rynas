@@ -1,7 +1,7 @@
 //! The share × principal matrix: effective permission with provenance, POSIX ACLs and the
 //! smb.conf access lists.
 //!
-//! Rule (DSM): `deny` beats everything, then `rw`, then `ro`; a principal with no entry has
+//! Rule: `deny` beats everything, then `rw`, then `ro`; a principal with no entry has
 //! no access. POSIX ACLs check a named-user entry before the group entries, and the group
 //! entries grant the union of their permissions, so the rendering is:
 //! - every group with `rw`/`ro`/`deny` gets `g:<group>:rwx|r-x|---`;

@@ -34,9 +34,9 @@ link per user instead of one link for the whole folder):
 
 ## 1. What the main NAS systems do
 
-### 1.1 DSM (Synology), User Home service
+### 1.1 The reference NAS OS, user home service
 
-- Control Panel › User & Group › Advanced › **User Home**: a single "Enable user home service"
+- A settings page for users, **user home**: a single "Enable user home service"
   switch, a **location** (the volume), and "Enable Recycle Bin" for the homes.
 - It creates a shared folder **`homes`** on that volume, with **one folder per user**
   (`/volume1/homes/<user>`). Each user sees it as **`home`** (only their own folder); members of
@@ -51,13 +51,11 @@ link per user instead of one link for the whole folder):
 - Deleting a user deletes their home folder (the dialog warns).
 - Domain/LDAP users get homes under `homes/@DH-<DOMAIN>/…` when "Enable home service for
   domain users" is on (a separate switch).
-- The home is the root of per-user apps (Drive "My Drive", Photos personal space).
+- The home is the root of per-user apps (the personal space of the sync and photo apps).
 
-Sources: DSM Knowledge Center (User & Group › Advanced; "home" vs "homes" folders,
-[Drive: My Drive vs homes](https://kb.synology.com/en-my/DSM/tutorial/Drive_difference_between_homes_My_Drive_home_folders)),
-field experience administering DSM 7.x boxes (the `/var/services/homes` link, the
-`@DH-<DOMAIN>` layout and the location change are from that experience: the Knowledge Center
-pages render client-side and could not be quoted).
+Sources: the vendor's knowledge base and field experience administering Synology boxes (the
+`/var/services/homes` link, the `@DH-<DOMAIN>` layout and the location change are from that
+experience: the knowledge base pages render client-side and could not be quoted).
 
 ### 1.2 TrueNAS SCALE
 
@@ -84,24 +82,24 @@ Sources: [TrueNAS 25.04 API sharing.smb](https://api.truenas.com/v25.04/api_even
 
 Source: [OMV docs, Users](https://docs.openmediavault.org/en/latest/administration/users.html).
 
-### 1.4 Unraid, QNAP (for completeness)
+### 1.4 Other NAS systems (for completeness)
 
-- Unraid: no per-user homes for share users (only root's). QNAP QTS: "Home folder" service
-  like DSM (`homes` share, per-user `home`, volume choice, recycle bin).
+- Some have no per-user homes for share users (only root's); others offer the same home folder
+  service as §1.1 (`homes` share, per-user `home`, volume choice, recycle bin).
 
 ### 1.5 What we take
 
 | Idea | From | In rynas |
 |---|---|---|
-| One switch + a volume, a `homes` folder with one subfolder per user | DSM, QNAP, OMV | yes |
-| Stable path through a symbolic link, volume can change underneath | DSM (`/var/services/homes`) | yes: `/srv/rynas/homes` |
+| One switch + a volume, a `homes` folder with one subfolder per user | reference NAS OS, OMV | yes |
+| Stable path through a symbolic link, volume can change underneath | reference NAS OS (`/var/services/homes`) | yes: `/srv/rynas/homes` |
 | Per-user dataset | TrueNAS (optional) | yes, always on btrfs: one subvolume per home (squota in phase 2) |
-| `[homes]` with its own recycle bin | DSM, OMV | yes, off by default |
+| `[homes]` with its own recycle bin | reference NAS OS, OMV | yes, off by default |
 | Owner-only permissions, configurable | TrueNAS | owner only (0700); admin access through rynas, see §3 |
 | Never move data silently | (OMV's footgun is the counter-example) | explicit move task with plan, verify, keep, undo |
-| Disabling keeps data | DSM, OMV | yes |
-| Deleting a user deletes the home | DSM | only when asked (`remove_home`, typed confirmation), as today |
-| Moving homes to another volume | DSM | yes, per user or all, any direction (§6) |
+| Disabling keeps data | reference NAS OS, OMV | yes |
+| Deleting a user deletes the home | reference NAS OS | only when asked (`remove_home`, typed confirmation), as today |
+| Moving homes to another volume | reference NAS OS | yes, per user or all, any direction (§6) |
 
 ## 2. Debian specifics
 
@@ -123,7 +121,7 @@ Source: [OMV docs, Users](https://docs.openmediavault.org/en/latest/administrati
 - **Symbolic link vs bind mount** for the stable path. A bind mount (`/srv/rynas/homes` mounted
   from `<volume>/homes`) needs a mount unit ordered after the volume, and when the volume is
   missing the mount point is an empty directory **on the system disk** that logins and SMB
-  would happily fill. A symbolic link needs nothing at boot, is what DSM does, and when the
+  would happily fill. A symbolic link needs nothing at boot, is what the reference NAS OS does, and when the
   volume is missing it **dangles**: logins and connections fail cleanly instead of writing to
   the wrong disk. Every consumer resolves it: Samba canonicalises the share path (`wide links =
   no` checks paths below the share root, the root itself may be a link), OpenSSH `StrictModes`
@@ -162,7 +160,7 @@ Source: [OMV docs, Users](https://docs.openmediavault.org/en/latest/administrati
 - **Administrators do not get file access to other users' homes by default** (no ACL entry,
   no `homes` share for admins): they manage homes through rynas (location, move, delete, and
   the phase 2 quota and size report). An explicit "administrators can open all homes" option
-  (DSM's `homes` share for `administrators`) is phase 2, with a clear warning: it is a privacy
+  (a `homes` share for `administrators`) is phase 2, with a clear warning: it is a privacy
   decision, not a default.
 
 ## 4. Lifecycle
@@ -194,7 +192,7 @@ volume, and allow a home on the system disk (`/home/<user>`) while the service i
 
 What the main systems do:
 
-- **DSM**: one location for all homes (the `homes` shared folder of the chosen volume); no
+- **The reference NAS OS**: one location for all homes (the `homes` shared folder of the chosen volume); no
   per-user volume. Changing the location moves every home together.
 - **TrueNAS SCALE**: the home directory is a per-user path field (any dataset), so users can be
   on different pools; the admin account's path is read-only in recent versions. Changing a path
@@ -203,10 +201,9 @@ What the main systems do:
   ([forum](https://forums.truenas.com/t/why-cant-i-change-home-directory-on-truenas/31579)).
 - **openmediavault**: one shared folder as root of all homes; changing it rewrites every
   user's passwd home and does not move the content ([docs](https://docs.openmediavault.org/en/latest/administration/users.html)).
-- **Unraid**: no homes for share users.
 
 What we take: the per-user freedom of TrueNAS (any eligible volume, or the system disk), the
-default location of DSM/OMV for new users, and our own explicit move (plan, two rsync passes,
+default location of the reference NAS OS and OMV for new users, and our own explicit move (plan, two rsync passes,
 verification, keep, undo) for every direction.
 
 Stable path, per user. A single link `/srv/rynas/homes → <volume>/homes` cannot serve users on

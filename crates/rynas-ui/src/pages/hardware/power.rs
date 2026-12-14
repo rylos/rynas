@@ -1,4 +1,4 @@
-//! Hardware › Power schedule (DSM "Power Schedule"): weekly startup and shutdown rules
+//! Hardware › Power schedule: weekly startup and shutdown rules
 //! (`/api/v1/power/schedule`, staged like every configuration change) and the next times of
 //! the applied schedule with the RTC wake alarm and the last boot (`next` of the same answer).
 //!

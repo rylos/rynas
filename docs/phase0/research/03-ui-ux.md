@@ -1,6 +1,6 @@
 ## UI/UX proposal for rynas: a web interface for managing a professional NAS
 
-Lessons from earlier homemade DSM packages (web interface: cache, first paint and theme) apply here too, in particular the rules on first paint and server-saved theme (§2.8). I computed the WCAG contrast ratios myself with a script, using the WCAG 2.2 formula.
+Lessons from the maintainer's earlier homemade NAS packages (web interface: cache, first paint and theme) apply here too, in particular the rules on first paint and server-saved theme (§2.8). I computed the WCAG contrast ratios myself with a script, using the WCAG 2.2 formula.
 
 ---
 
@@ -8,16 +8,16 @@ Lessons from earlier homemade DSM packages (web interface: cache, first paint an
 
 | Product | Approach | Pros | Cons for a professional NAS |
 |---|---|---|---|
-| **Synology DSM 7** | Desktop with multiple windows, main menu, desktop widgets. Storage Manager with drawn bays | You can do more than one thing in parallel, it feels like an operating system, the physical disk view is excellent | Windows have no URL of their own (no deep links or history), does not work on mobile (there is a separate app), heavy, not dense |
+| **Commercial NAS OS, windowed desktop** | Desktop with multiple windows, main menu, desktop widgets. Storage manager with drawn bays | You can do more than one thing in parallel, it feels like an operating system, the physical disk view is excellent | Windows have no URL of their own (no deep links or history), does not work on mobile (there is a separate app), heavy, not dense |
 | **TrueNAS SCALE 25.x** | Fixed sidebar and configurable widget dashboard (Configure mode, drag and drop, groups with predefined layouts) | Readable, every page has its own URL, customizable dashboard | The widget layout system is rigid, pages are long, settings are scattered |
 | **OpenMediaVault 7** | Angular Material workbench with tree sidebar. Yellow "pending changes" bar with Apply (`dirtymodules.json`) | Configuration is prepared first and then applied, explicitly. Very dense | Dated graphics. The bar does not say which modules change |
-| **Unraid 7.2** | Top tabs and tile dashboard. Responsive only since 7.2 (1 column below 768px, 2 columns between 768 and 1599px) | Tiles can be dragged, rich plugin ecosystem | Space goes unused on wide screens (reported as a bug), plugins break when the markup changes |
+| **Commercial NAS OS, top tabs** | Top tabs and tile dashboard. Responsive only recently (1 column below 768px, 2 columns between 768 and 1599px) | Tiles can be dragged, rich plugin ecosystem | Space goes unused on wide screens (reported as a bug), plugins break when the markup changes |
 | **Proxmox VE** | Resource tree on the left, tabbed panel, task log at the bottom | Scales to many objects, task log always visible, high density | Aging ExtJS, steep learning curve, poor on mobile |
 | **Cockpit / PatternFly** | Sidebar with one page per service, PatternFly components, built-in terminal | Mature and accessible design system, page-based plugins | Poor dashboard, no overview |
-| **HexOS / ZimaOS** | Simplified "Command Deck", apps and status at the center | Simple, designed for mobile | Too simplified for advanced use (HexOS depended on the cloud in beta) |
+| **Simplified commercial NAS OSes** | Simplified command deck, apps and status at the center | Simple, designed for mobile | Too simplified for advanced use (one depended on the cloud in beta) |
 | **Grafana, Vercel (Geist), Linear, Tailscale, Cloudflare, Portainer, Dockhand** | Compact sidebar, header with actions, dense tables, Ctrl+K, toasts, polished empty states, environment/host selector | Fast to use with the keyboard, consistent, URLs describe state | Nothing "physical" (disks, bays) |
 
-**Summary.** What works best today is a sidebar with URLs, a widget dashboard and a command palette. From DSM it is worth taking only the physical storage view. From OMV the "pending changes" flow. From Proxmox the task log and object-based management.
+**Summary.** What works best today is a sidebar with URLs, a widget dashboard and a command palette. From the windowed-desktop style it is worth taking only the physical storage view. From OMV the "pending changes" flow. From Proxmox the task log and object-based management.
 
 ---
 
@@ -48,12 +48,12 @@ Lessons from earlier homemade DSM packages (web interface: cache, first paint an
 - **Pros:** every view has its own URL (deep links, back button, pages openable in multiple browser tabs). It is the best-known model and adapts well to mobile and to plugins (menu entry plus widget).
 - **Cons:** less original, and a multi-step job requires switching pages. Ctrl+K and the detail side sheet (side panel) make up for it.
 
-#### B. Windowed desktop, DSM style
+#### B. Windowed desktop
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
 │ ☰  ▣Storage  ▣Docker  ▣Log                       🔔  ⟳  12:04  admin │
 ├──────────────────────────────────────────────────────────────────────┤
-│  [Storage]  [Shares]  ┌─ Storage Manager ─────────────────── _ □ × ┐ │
+│  [Storage]  [Shares]  ┌─ Storage ─────────────────────────── _ □ × ┐ │
 │  [Users]    [Docker]  │ Pools │ ┌──┐┌──┐┌──┐┌──┐  tank RAIDZ2 ●     │ │
 │                       │ Disks │ │1 ││2 ││3 ││4 │  68% used          │ │
 │  ┌ CPU widget ┐       │ Cache │ └──┘└──┘└──┘└──┘                    │ │
@@ -62,7 +62,7 @@ Lessons from earlier homemade DSM packages (web interface: cache, first paint an
 │                           │ 12:03 smbd reload ok                │     │
 └───────────────────────────┴─────────────────────────────────────┴─────┘
 ```
-- **Pros:** several things can be worked on in parallel and Synology users feel at home immediately.
+- **Pros:** several things can be worked on in parallel and users of desktop-style NAS interfaces feel at home immediately.
 - **Cons:** a window manager has to be written (z-index, focus, resizing). Accessibility is hard (focus traps, screen readers), no URL per window, unusable on mobile, larger WASM bundle. On a professional NAS windows are of little use: you do one operation at a time.
 
 #### C. Resource tree and command palette, Proxmox style
@@ -161,20 +161,20 @@ Every state always has icon, label and color together, never color alone:
 - ◌ Unknown
 
 #### 2.8 Theme
-The theme is saved on the server per user, and the browser keeps a copy for the first paint. An inline script in `<head>` sets `data-theme` and the background before the CSS loads: this is the lesson from earlier DSM packages, and it avoids the white flash (it happens with Brave, which clears localStorage).
+The theme is saved on the server per user, and the browser keeps a copy for the first paint. An inline script in `<head>` sets `data-theme` and the background before the CSS loads: this is the lesson from the maintainer's earlier NAS packages, and it avoids the white flash (it happens with Brave, which clears localStorage).
 
 ---
 
 ### 3. Key patterns
 
-1. **Dashboard with reorderable widgets.** 12-column CSS grid with S/M/L/XL sizes. An explicit "Edit" mode (like TrueNAS) enables drag and drop plus a keyboard alternative (arrows plus space). The layout is saved per user with per-role presets. Plugin widgets can be added, with the constraint of not leaving empty columns (the Unraid 7.2 flaw).
+1. **Dashboard with reorderable widgets.** 12-column CSS grid with S/M/L/XL sizes. An explicit "Edit" mode (like TrueNAS) enables drag and drop plus a keyboard alternative (arrows plus space). The layout is saved per user with per-role presets. Plugin widgets can be added, with the constraint of not leaving empty columns (a known flaw of a tile dashboard).
 
-2. **Visual Storage Manager.** "Chassis" view with bays drawn from the hardware profile (profile file, or SES enclosure / `sg_ses`, or a generic grid). Each bay shows:
+2. **Visual storage manager.** "Chassis" view with bays drawn from the hardware profile (profile file, or SES enclosure / `sg_ses`, or a generic grid). Each bay shows:
    - a status LED with distinct color and shape;
    - model, size and temperature;
    - the pool it belongs to, with a per-pool colored border.
 
-   Clicking a bay opens a side sheet with SMART, history and an "Identify" button that blinks the LED. Next to it is the logical view: pool → vdev → disks, with the tree. For Synology users it is DSM's most appreciated feature.
+   Clicking a bay opens a side sheet with SMART, history and an "Identify" button that blinks the LED. Next to it is the logical view: pool → vdev → disks, with the tree. On commercial NAS systems it is the most appreciated feature.
 
 3. **Pool and share creation wizard.** A stepper with 4–5 steps:
    1. disk selection on the bay view;
@@ -281,12 +281,10 @@ Thresholds are 4.5:1 for normal text, 3:1 for large text and for UI components (
 
 ---
 
-**Sources:**
+**Sources** (commercial NAS OS sources: research notes kept locally):
 - TrueNAS: [Dashboard 25.10](https://www.truenas.com/docs/scale/25.10/scaleuireference/scaledashboard/) · [Customization](https://www.truenas.com/docs/scale/dashboard/customizingdashboard/)
-- Unraid: [7.2.0 release notes](https://docs.unraid.net/unraid-os/release-notes/7.2.0/) · [Responsive plugin migration guide](https://forums.unraid.net/topic/192172-responsive-webgui-plugin-migration-guide/) · [Two-column bug](https://forums.unraid.net/bug-reports/stable-releases/720-dashboard-does-not-utilize-full-available-screen-width-and-is-restricted-to-two-columns-r4137/)
 - OpenMediaVault: [How it works / dirtymodules](https://docs.openmediavault.org/en/7.x/development/howitworks.html) · [Workbench](https://docs.openmediavault.org/en/7.x/administration/general/workbench.html)
-- HexOS and ZimaOS: [HexOS beta review](https://nascompares.com/2024/12/02/hexos-nas-software-review-of-the-beta/) · [ZimaOS 1.5](https://shop.zimaspace.com/pages/zimaos-1-5-changes) · [ZimaOS vs DSM](https://shop.zimaspace.com/blogs/zima-campaign-hub/zimaos-dsm-nas-experience)
 - Dockhand: [README](https://cdn.jsdelivr.net/gh/finsys/dockhand@main/README.md)
-- Other references: [Proxmox VE GUI](https://pve.proxmox.com/pve-docs/chapter-pve-gui.html) · [Cockpit](https://cockpit-project.org/) · [PatternFly](https://www.patternfly.org/) · [Synology DSM](https://www.synology.com/en-global/dsm) · [Grafana dashboards](https://grafana.com/docs/grafana/latest/dashboards/) · [Vercel Geist](https://vercel.com/geist)
+- Other references: [Proxmox VE GUI](https://pve.proxmox.com/pve-docs/chapter-pve-gui.html) · [Cockpit](https://cockpit-project.org/) · [PatternFly](https://www.patternfly.org/) · [Grafana dashboards](https://grafana.com/docs/grafana/latest/dashboards/) · [Vercel Geist](https://vercel.com/geist)
 
-For DSM, Proxmox, Cockpit, Linear, Tailscale and Cloudflare the interface descriptions come from prior knowledge, not from pages read in this session. The contrast ratios, on the other hand, were computed.
+For the commercial NAS OSes, Proxmox, Cockpit, Linear, Tailscale and Cloudflare the interface descriptions come from prior knowledge, not from pages read in this session. The contrast ratios, on the other hand, were computed.

@@ -1,4 +1,4 @@
-//! Snapshots (D-SNAP; DSM Snapshot Replication, TrueNAS periodic snapshots, Proxmox): btrbk
+//! Snapshots (D-SNAP; TrueNAS periodic snapshots, Proxmox): btrbk
 //! snapshot jobs with GFS retention and a prune preview, the snapshot list per job or share
 //! with browse and file/folder restore, whole-subvolume rollback (typed confirmation), chain-safe
 //! delete, and the system restore points taken before apt runs. Job and system settings stage

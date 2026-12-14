@@ -55,7 +55,7 @@ browser ──HTTPS── rynas-web (user rynas) ──Unix socket── rynasd 
   (refused for uid 0), `PR_SET_NO_NEW_PRIVS`, the bounding set reduced, then every capability
   dropped. The kernel applies the user's permissions and POSIX ACLs — the same ones rynas renders
   for SMB and NFS from the share matrix.
-- **Administrators can do everything in the shares** (like DSM's File Station): for a member of
+- **Administrators can do everything in the shares**: for a member of
   the rynas admin groups (`--admin-group`, default `rynas-admin`, `sudo`; `AdminPolicy`) the worker
   keeps `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` (`caps::Powers::Admin`): it
   reads every file, and deletes, renames, moves and writes whatever the mode bits, ACLs and
@@ -903,7 +903,7 @@ What the UI expects from the backend beyond SynoFile's contract:
 
 | Need | Detail |
 |---|---|
-| `POST eject` `{share}` | unmount and power off the removable drive of a shared folder (SynoFile asked DSM's own API); 404 shows "cannot eject" |
+| `POST eject` `{share}` | unmount and power off the removable drive of a shared folder (SynoFile asked the vendor OS's own API); 404 shows "cannot eject" |
 | share fields | `removable: true` for shares on USB/eSATA drives (else the volume names `volumeUSB1`/`volumeSATA1` are recognised), optional `device` (shares of the same drive) and `device_name` (shown in the eject dialog) |
 | error `code`s | the ones in `i18n.js` `ERRORS`: `forbidden`, `permission_denied`, `not_found`, `exists`, `conflict` (editor), `invalid_name`, `read_only`, `no_space`, `quota_exceeded`, `payload_too_large`, `not_supported`, `remote_unreachable`, plus the generic rynas codes |
 | upload chunks | 16 MiB per request (`uploads.js` `CHUNK`): above rynas-web's 1 MiB default body cap, the route must document its own |
@@ -911,25 +911,25 @@ What the UI expects from the backend beyond SynoFile's contract:
 
 ### What changed from SynoFile
 
-- DSM loader (`synofile.js`, `tray.js`, `index.html`, `api.cgi`, `texts/`, `config`, icons) replaced
+- Vendor-OS loader (`synofile.js`, `tray.js`, `index.html`, `api.cgi`, `texts/`, `config`, icons) replaced
   by `rynas-files.js`; no SynoToken, `login.cgi`, `SYNO.SDS.*`, iframe/opener lookups,
-  `postMessage` open requests, stale-build reload or Login Portal paths.
-- Session: rynas login instead of DSM's; the DSM banners (package setup, Package Center, admins
+  `postMessage` open requests, stale-build reload or login portal paths.
+- Session: rynas login instead of the vendor OS's; its banners (package setup, package store, admins
   only) became neutral ones (no access, service not installed/not answering with Retry,
   transfer service down).
-- Theme toggle and theme preference removed (the shell's theme); the "DSM taskbar icon"
+- Theme toggle and theme preference removed (the shell's theme); the "taskbar icon"
   preference removed; the version/author credits removed from the settings dialog.
-- "Open in File Station" removed. "Description…" and "Permissions…" of a shared folder open the
+- "Open in the vendor's file manager" removed. "Description…" and "Permissions…" of a shared folder open the
   rynas share editor (`/shares?edit=<share>&tab=0|3`: General, or Permissions with the explained
-  effective permission) instead of DSM dialogs; SynoFile's own permission dialog (DSM ACL API) is
+  effective permission) instead of the vendor OS's dialogs; SynoFile's own permission dialog (the vendor's ACL API) is
   gone.
-- USB eject through the files API instead of DSM's External Devices API.
+- USB eject through the files API instead of the vendor OS's external-devices API.
 - A transfer that ends while another rynas page is shown becomes a rynas toast; browser
   notifications say "rynas". Other windows of the file manager are nudged through
   `localStorage` to poll at once.
 - `@eaDir` (thumbnails left by another system on migrated volumes) joins the protected, greyed
   system folders with `#recycle`, `#snapshot`, `@tmp`, `@sharebin`.
-- Texts reworded without DSM terms (Recycle Bin of the shared folder, the names given to the
+- Texts reworded without the vendor OS's terms (Recycle Bin of the shared folder, the names given to the
   volumes, …); localStorage keys `rynas.files.*`, drag types `application/x-rynas-files*`.
 - Lists, dialogs and panels scroll vertically only (G7); the columns view and the text preview
   are the two listed exceptions, wide by nature.

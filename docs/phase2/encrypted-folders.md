@@ -69,22 +69,19 @@ gocryptfs facts that shape the design (man page and source, v2.6):
 
 | System | What it does | Ideas kept / left |
 |---|---|---|
-| DSM shared folder | eCryptfs per share, password chosen at creation, a key file downloaded at once, Key Manager to mount several at once, auto-mount at boot with the key kept on the NAS ("machine key") or on a USB drive; 143-byte names; the share disappears while unmounted. Elcomsoft (2023): auto-mount keeps the key on the box, so it protects little against theft of the whole NAS. | Kept: password + recovery key at creation; optional automatic unlock with a clear warning; locked share disappears from clients. Left: the 143-byte limit (gocryptfs has none), plaintext key file on the NAS. |
-| QNAP QTS / QuTS | Encryption only at folder creation; unlock with password or uploaded key file; "save encryption key" for unlock at boot; locked folders shown with a lock in the list; File Station unlock. | Kept: encryption chosen at creation only; status and unlock in the folder list. |
+| A commercial NAS OS | eCryptfs per share, password chosen at creation, a key file downloaded at once, a key manager to mount several at once, auto-mount at boot with the key kept on the NAS ("machine key") or on a USB drive; 143-byte names; the share disappears while unmounted. A 2023 security analysis: auto-mount keeps the key on the box, so it protects little against theft of the whole NAS. | Kept: password + recovery key at creation; optional automatic unlock with a clear warning; locked share disappears from clients. Left: the 143-byte limit (gocryptfs has none), plaintext key file on the NAS. |
+| Another commercial NAS OS | Encryption only at folder creation; unlock with password or uploaded key file; "save encryption key" for unlock at boot; locked folders shown with a lock in the list; unlock from the file manager. | Kept: encryption chosen at creation only; status and unlock in the folder list. |
 | TrueNAS SCALE | ZFS native encryption per dataset; passphrase datasets lock/unlock from the Datasets screen; key datasets have "Export Key"; locked datasets' SMB shares disappear; unlock fails when the mount path exists and is not empty; check that the dataset is not in use before locking. | Kept: refuse to lock while busy, never mount over a non-empty folder, shares follow the lock state. |
 | openmediavault | LUKS per device (plugin); no per-folder encryption. | — |
-| Unraid | One LUKS key for all array disks; no per-share encryption. | — |
 
 Sources: btrfs fscrypt v7 review (lkml.iu.edu/2606.0/01908.html, lkml.iu.edu/2606.1/06607.html),
 Linux 7.3 fscrypt (phoronix.com/news/Linux-7.3-FSCRYPT); gocryptfs README/changelog and man page
 (github.com/rfjakob/gocryptfs, Documentation/MANPAGE.md), `internal/readpassword/read.go`,
 `masterkey.go`; Debian tracker (tracker.debian.org/gocryptfs, ftp-master
 gocryptfs_2.6.1-1~bpo13+1); exports(5) (man7.org); systemd.exec(5) credentials and
-systemd-run(1) `--expand-environment` (freedesktop.org); DSM Key Manager
-(kb.synology.com …/file_share_key_manager), Elcomsoft "Volume Encryption in Synology DSM 7.2"
-(blog.elcomsoft.com, 2023-06); QNAP QTS 5.1 "Encrypting a shared folder", "Locking or
-unlocking an encrypted shared folder" (docs.qnap.com); TrueNAS SCALE "Encrypting Datasets"
-(truenas.com/docs/scale/datasets/encryption); Unraid "Data encryption" (docs.unraid.net).
+systemd-run(1) `--expand-environment` (freedesktop.org); the vendors' public documentation of
+two commercial NAS OSes and a 2023 security analysis of one of them; TrueNAS SCALE "Encrypting Datasets"
+(truenas.com/docs/scale/datasets/encryption).
 
 ## 2. Model
 

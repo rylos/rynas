@@ -5,7 +5,7 @@ Synology module; other hardware modules will come; without a module everything w
 nothing points to non-standard things. Users without Synology hardware have no
 `synodeb-ups status --json`, no `/etc/synodeb`, no synohwd.
 
-Scope: every reference to Synology, synodeb, synohwd, Safe Mode or DSM outside the module
+Scope: every reference to Synology, synodeb, synohwd, Safe Mode or the vendor's OS outside the module
 (`crates/rynas-hw-synology`, `crates/rynas-ui/src/modules/synology`,
 `packaging/modules/synology`), at `main` 8cccbf9. Verdicts: **moved** (done in this change),
 **moved (follow-up)** (a "move later" item of the first pass, done in the follow-up change of
@@ -85,7 +85,7 @@ left as "move later".
 | `demo.rs`, `alerts.rs` | sample provider `synology` | **ok-as-is**: demo of a Synology |
 | `files_check.rs` | forbidden product names | **ok-as-is**: the check itself |
 | `style/main.css` | comments | **ok-as-is** |
-| page module comments naming another system ("DSM Control Panel › …") | code comments, not UI texts | **ok-as-is** (removed where touched) |
+| page module comments naming another system ("<vendor OS> Control Panel › …") | code comments, not UI texts | **ok-as-is** (removed where touched) |
 
 ## Pragmatic exceptions (kept, documented)
 

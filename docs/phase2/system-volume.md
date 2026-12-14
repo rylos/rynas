@@ -14,7 +14,7 @@ not put Docker, an app or a shared folder anywhere from the UI.
 | TrueNAS | The boot pool is never offered for data; the installer dedicates the boot device. | Configuration and the system dataset live there; a community report of a boot pool filled to 100 % by a failed mount (a copy that landed on the boot pool) left the machine unbootable, with no warning, and asked for alerts at 80/90/95 % and reserved space. |
 | openmediavault | Shared folders need a mounted data filesystem; the root filesystem is offered only with the `openmediavault-sharerootfs` plugin. | Opt-in: reinstalling the OS wipes that disk, the OS disk is often a USB stick, and a full root breaks the system. |
 | Proxmox VE | The installer creates the `local` storage, a directory on the root filesystem (`/var/lib/vz`) with ISO images, templates and backups, usable like any other storage. | Single-disk installs must work out of the box; data goes into one dedicated folder, not anywhere on `/`. |
-| Unraid | Docker's image and app data go on a pool (cache); putting them on the boot flash is discouraged (FAT, wear). | The boot device is a USB flash drive. |
+| A commercial NAS OS | Docker's image and app data go on a pool (cache); putting them on the boot flash is discouraged (FAT, wear). | The boot device is a USB flash drive. |
 
 Best ideas kept:
 
@@ -38,8 +38,8 @@ Best ideas kept:
 Sources: TrueNAS forum "TrueNAS fails catastrophically when boot-pool fills to 100 %"
 (forums.truenas.com/t/63649) and "Why can't I use the boot pool" (forums.truenas.com/t/27035);
 openmediavault shared folders (docs.openmediavault.org, 7.x/8.x "Shared Folders"); Proxmox VE
-storage (pve.proxmox.com/pve-docs/chapter-pvesm.html, wiki "Storage: Directory"); Unraid Docker
-overview (docs.unraid.net, "Run Docker containers").
+storage (pve.proxmox.com/pve-docs/chapter-pvesm.html, wiki "Storage: Directory"); the Docker
+overview of a commercial NAS OS's documentation.
 
 ## 2. Model
 

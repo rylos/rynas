@@ -12,7 +12,7 @@ stays in Syncthing's interface, which already does it well.
 
 ## 1. Research summary
 
-Other NAS systems (TrueNAS, Umbrel, Unraid, CasaOS, the old OpenMediaVault plugin) deploy the
+Other NAS systems (TrueNAS, Umbrel, CasaOS, a commercial NAS OS, the old OpenMediaVault plugin) deploy the
 container and link to Syncthing's interface; none shows folder or device state in its own UI and
 none reports conflicts. Syncthing 2.x facts used below (docs.syncthing.net, source on `main`,
 2026-11-24):
@@ -73,7 +73,7 @@ the devices again. Sources, found by `POST /v1/syncthing/adopt/preview` in this 
 | the rynas app with the older layout (one share at `/data`) | the installed catalogue app | from the app's compose file; the update moves each folder to `/shares/<share>` |
 | a container on this host (official image, linuxserver, any other) | `docker ps` / `inspect`: image or command `syncthing`; its home from the mounts (`/var/syncthing`, `/config`) | from the container's mounts, no typing |
 | a service on the host (`syncthing@<user>`, a user unit, a distribution package) | systemd units; home in `~/.local/state/syncthing` or `~/.config/syncthing` | none: folder paths are host paths already |
-| a folder copied from another machine (a DSM or QTS package, another NAS, a backup) | a path the user gives | typed in, or read from a compose file or `docker inspect` output found next to it |
+| a folder copied from another machine (a commercial NAS OS package, another NAS, a backup) | a path the user gives | typed in, or read from a compose file or `docker inspect` output found next to it |
 | nothing | — | fresh install with the shares chosen |
 
 Preview steps, the same for every source:
@@ -144,8 +144,8 @@ the result of its stop changed, and one a pass no longer finds is new when it co
 working directory (the rynas stack folder), never by the project name: another tool's project
 named like the stack is still a second instance.
 
-Test matrix: official image, linuxserver image, the old rynas layout, a host service, a copied
-DSM home, a 1.x database.
+Test matrix: official image, linuxserver image, the old rynas layout, a host service, a home copied
+from a commercial NAS OS package, a 1.x database.
 
 ## 4. Page and API
 

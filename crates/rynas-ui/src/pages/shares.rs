@@ -1,7 +1,7 @@
-//! Shared folders (DSM Control Panel › Shared Folder, TrueNAS Shares, OMV Shared folders): list
+//! Shared folders (TrueNAS Shares, OMV Shared folders): list
 //! with location, the folder's own size (measured in the background by rynasd, never
 //! waking sleeping disks) and protocols; editor with general settings (new subvolume on a
-//! volume or existing folder), SMB and NFS export settings, and the DSM-style permissions
+//! volume or existing folder), SMB and NFS export settings, and the permissions
 //! matrix users/groups × (not set / read only / read-write / no access) with the server's
 //! explained effective permission (`/shares/{name}/effective`).
 

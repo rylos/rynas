@@ -11,9 +11,8 @@ the Updates page said "Restart required. Asked by: linux-image-…" with no way 
   for the logged-in users; delayed actions go through systemd's schedule.
   [Oracle Linux: Restart or Power Off System](https://docs.oracle.com/en/operating-systems/oracle-linux/cockpit/reboot.html),
   [cockpit PR 23113 (ShutdownModal, delays)](https://github.com/cockpit-project/cockpit/pull/23113).
-- **DSM**: Restart and Shut down in the user menu at the top right, next to Sign out; shutting
+- **A commercial NAS OS**: Restart and Shut down in the user menu at the top right, next to Sign out; shutting
   down another way skips its own checks.
-  [Wundertech: How to shut down a Synology NAS](https://wundertech.net/?p=13695).
 - **TrueNAS**: power menu in the top toolbar (Log Out, Restart, Shut Down); each opens a dialog
   that asks for a reason (audit log) and a Confirm checkbox; older releases warned about a
   running scrub or resilver.

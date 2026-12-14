@@ -16,26 +16,26 @@ disagree. Product names below are for this document only, never for the UI.
 | TrueNAS SCALE | Scheduler / read-ahead / write cache | not managed (ZFS has its own I/O scheduler; kernel defaults) | code search in truenas/middleware: no scheduler or read-ahead handling |
 | OpenMediaVault | APM / AAM / spindown / write cache | per disk, all default **off/disabled** in the form; applied with `smartctl --set=apm,…,standby,…,wcache,…` at boot and after resume | [20hdparm.sls](https://github.com/openmediavault/openmediavault/blob/master/deb/openmediavault/srv/salt/omv/deploy/smartmontools/20hdparm.sls), [disk-form-page.component.ts](https://github.com/openmediavault/openmediavault/blob/master/deb/openmediavault/workbench/src/app/pages/storage/disks/disk-form-page.component.ts) |
 | OpenMediaVault | Write cache gotcha | saving the disk form with the default unchecked box **turns the write cache off** | same form (`writecache` default `false`) |
-| Unraid | Temperature | HDD warn 45 / crit 55 °C; SSD warn 60 / crit 70 °C; **NVMe = WCTEMP / CCTEMP** from `nvme id-ctrl`; per-disk override | [default.cfg](https://github.com/unraid/webgui/blob/master/emhttp/plugins/dynamix/default.cfg), [Wrappers.php `get_nvme_info`](https://github.com/unraid/webgui/blob/master/emhttp/plugins/dynamix/include/Wrappers.php) |
-| Unraid | Scheduler | "Auto" = leave as is (mq-deadline); mq-deadline/kyber/bfq/none selectable for all array disks | [DiskSettings.page](https://github.com/unraid/webgui/blob/master/emhttp/plugins/dynamix/DiskSettings.page), [helptext.txt](https://github.com/unraid/webgui/blob/master/emhttp/languages/en_US/helptext.txt) |
-| Unraid | Spin-down | global "Default spin down delay": Never, 15 min … 9 h; per-disk override | DiskSettings.page |
-| Unraid | md tunables | `md_num_stripes`, `md_queue_limit`, `md_sync_limit`, `md_write_method` (auto = read/modify/write), `nr_requests` "Auto" | DiskSettings.page; these belong to Unraid's own md driver, **not** Linux md: not transferable |
-| DSM (DS923+, DSM 7.2, kernel 4.4, observed 2026-11-05) | Scheduler | HDD `cfq` (old kernel), NVMe `none`, md/dm `none` | `/sys/block/*/queue/scheduler` on the home NAS |
-| DSM (same) | Read-ahead | members 192 KiB, md 192-256 KiB, one dm volume 2048 KiB | `/sys/block/*/queue/read_ahead_kb` |
-| DSM (same) | RAID5 `stripe_cache_size` | **4096** (kernel default 256) | `/sys/block/md3/md/stripe_cache_size` |
-| DSM (same) | Resync limits | 300000 / 600000 KB/s (kernel 1000 / 200000) | `/proc/sys/dev/raid/speed_limit_*` (may reflect the "resync faster" choice) |
-| DSM (same) | Write-intent bitmap | none on all arrays | `md/bitmap/location` |
-| DSM (same) | Write cache / APM | write cache **on**, APM **off**; spin-down is host-driven (`standby_force="yes"`) | `hdparm -W -B`, `/etc.defaults/synoinfo.conf` |
-| DSM (same) | Hibernation | default `standbytimer="20"` min (here changed to 60); USB disks `usb_standbytimer="10"` | `/etc.defaults/synoinfo.conf`, `/etc/synoinfo.conf` |
-| DSM (same) | Temperature | disk: fan steps at 41/46/50/53 °C (cool profile) or 46/52/55/58 °C, **shutdown at 61 °C**; M.2: fan full at 60-64 °C, **shutdown at 70 °C** | `/usr/syno/etc.defaults/scemd.xml` |
-| DSM (same) | dirty memory | `vm.dirty_background_ratio=5`, `vm.dirty_ratio=20` | `sysctl` |
-| QTS | Temperature alarm | separate HDD and SSD thresholds (defaults not documented); **TLER/ERC timer** for all disks | [QTS 5.0 disk global settings](https://docs.qnap.com/operating-system/qts/5.0.x/en-us/disk-device-global-settings-E1C221D2.html) |
+| Commercial NAS OS A | Temperature | HDD warn 45 / crit 55 °C; SSD warn 60 / crit 70 °C; **NVMe = WCTEMP / CCTEMP** from `nvme id-ctrl`; per-disk override | its public web UI source |
+| Commercial NAS OS A | Scheduler | "Auto" = leave as is (mq-deadline); mq-deadline/kyber/bfq/none selectable for all array disks | same |
+| Commercial NAS OS A | Spin-down | global default spin-down delay: Never, 15 min … 9 h; per-disk override | same |
+| Commercial NAS OS A | md tunables | stripe count, queue and sync limits, write method, `nr_requests` "Auto" | same; these belong to its own md driver, **not** Linux md: not transferable |
+| Reference NAS OS (DS923+, kernel 4.4, observed 2026-11-05) | Scheduler | HDD `cfq` (old kernel), NVMe `none`, md/dm `none` | `/sys/block/*/queue/scheduler` on the home NAS |
+| Reference NAS OS (same) | Read-ahead | members 192 KiB, md 192-256 KiB, one dm volume 2048 KiB | `/sys/block/*/queue/read_ahead_kb` |
+| Reference NAS OS (same) | RAID5 `stripe_cache_size` | **4096** (kernel default 256) | `/sys/block/md3/md/stripe_cache_size` |
+| Reference NAS OS (same) | Resync limits | 300000 / 600000 KB/s (kernel 1000 / 200000) | `/proc/sys/dev/raid/speed_limit_*` (may reflect the "resync faster" choice) |
+| Reference NAS OS (same) | Write-intent bitmap | none on all arrays | `md/bitmap/location` |
+| Reference NAS OS (same) | Write cache / APM | write cache **on**, APM **off**; spin-down is host-driven (`standby_force="yes"`) | `hdparm -W -B`, `/etc.defaults/synoinfo.conf` |
+| Reference NAS OS (same) | Hibernation | default `standbytimer="20"` min (here changed to 60); USB disks `usb_standbytimer="10"` | `/etc.defaults/synoinfo.conf`, `/etc/synoinfo.conf` |
+| Reference NAS OS (same) | Temperature | disk: fan steps at 41/46/50/53 °C (cool profile) or 46/52/55/58 °C, **shutdown at 61 °C**; M.2: fan full at 60-64 °C, **shutdown at 70 °C** | `/usr/syno/etc.defaults/scemd.xml` |
+| Reference NAS OS (same) | dirty memory | `vm.dirty_background_ratio=5`, `vm.dirty_ratio=20` | `sysctl` |
+| Commercial NAS OS B | Temperature alarm | separate HDD and SSD thresholds (defaults not documented); **TLER/ERC timer** for all disks | vendor documentation |
 | Proxmox VE, Rockstor, XigmaNAS | — | nothing beyond kernel defaults worth copying (Proxmox: no disk power UI; XigmaNAS is FreeBSD) | — |
 
-**Best ideas to take:** APM off by default and standby off by default (TrueNAS, OMV, Unraid
-"Never"); host-driven spin-down instead of trusting the drive timer (DSM); temperature limits
-read from the drive itself, with a per-type fallback (TrueNAS, Unraid for NVMe); a larger RAID5
-stripe cache (DSM: 4096); an ERC/TLER setting for array members (QTS). **Not to copy:** OMV's
+**Best ideas to take:** APM off by default and standby off by default (TrueNAS, OMV, and
+"Never" elsewhere); host-driven spin-down instead of trusting the drive timer; temperature limits
+read from the drive itself, with a per-type fallback (TrueNAS; NVMe limits from the drive); a larger RAID5
+stripe cache (4096); an ERC/TLER setting for array members. **Not to copy:** OMV's
 write cache defaulting to off once a disk form is saved.
 
 ## 2. Kernel and vendor evidence
@@ -140,7 +140,7 @@ write cache defaulting to off once a disk form is saved.
 ### md
 
 - `stripe_cache_size`: default 256, range 17-32768, RAM = entries × 4 KiB × members
-  ([md.rst](https://docs.kernel.org/admin-guide/md.html)); 4096 is what DSM ships.
+  ([md.rst](https://docs.kernel.org/admin-guide/md.html)); 4096 is what the reference NAS OS ships.
   `group_thread_cnt` (RAID5 worker threads, default 0) helps flash arrays only.
 - Resync limits: 1000 / 200000 KB/s system-wide (`dev.raid.speed_limit_min/max`), per array
   `md/sync_speed_min/max` ([md.c](https://github.com/torvalds/linux/blob/master/drivers/md/md.c)).
@@ -172,12 +172,12 @@ write cache defaulting to off once a disk form is saved.
 | Scheduler on md/dm device | n/a (bio-based) | only members schedule | — |
 | Read-ahead | kernel default; **n/a** under btrfs or md | btrfs uses its own 4 MiB bdi read-ahead; 6.17+ already sets ~2.5 MiB | disk-io.c, commit 459779d04ae8 |
 | Write cache | on | btrfs flushes make it safe; off costs a lot of write speed | btrfs docs |
-| APM | **254 or off (255), or unsupported** | no drive-initiated spin-down or aggressive head unloads; ≤127 only together with a chosen spin-down on drives that need it | TrueNAS, OMV, DSM |
-| Standby | **off** by default; opt-in ≥ 30 min (60 min suggested) for archive/backup disks | wear and wake-ups outweigh the watts on busy volumes | TrueNAS/Unraid defaults |
-| Spin-down method | host-driven (idle in `/proc/diskstats`, then STANDBY IMMEDIATE / START STOP UNIT, like hd-idle) | works when the drive ignores `-S` and through USB bridges | DSM `standby_force`, hd-idle |
+| APM | **254 or off (255), or unsupported** | no drive-initiated spin-down or aggressive head unloads; ≤127 only together with a chosen spin-down on drives that need it | TrueNAS, OMV, reference NAS OS |
+| Standby | **off** by default; opt-in ≥ 30 min (60 min suggested) for archive/backup disks | wear and wake-ups outweigh the watts on busy volumes | TrueNAS defaults |
+| Spin-down method | host-driven (idle in `/proc/diskstats`, then STANDBY IMMEDIATE / START STOP UNIT, like hd-idle) | works when the drive ignores `-S` and through USB bridges | reference NAS OS (`standby_force`), hd-idle |
 | EPC / idle3 | show EPC timers; warn if load-cycle rate > 10/h or count > 300k | head parking wears drives; 600k rated | IronWolf datasheet |
 | ERC | `scterc 7.0 s` for RAID members; if unsupported, kernel timeout 180 s | avoids md dropping a healthy disk | Linux RAID wiki |
-| Temperature | ok < 45, **warn ≥ 50, crit ≥ 60 °C** (lower if the drive's `temp1_max`/`temp1_crit` are lower) | DSM shuts down at 61, Seagate: not above 60 sustained; Unraid 45/55 | scemd.xml, datasheets |
+| Temperature | ok < 45, **warn ≥ 50, crit ≥ 60 °C** (lower if the drive's `temp1_max`/`temp1_crit` are lower) | the reference NAS OS shuts down at 61, Seagate: not above 60 sustained; another NAS OS uses 45/55 | scemd.xml, datasheets |
 
 ### SMR HDD (drive-managed)
 
@@ -197,7 +197,7 @@ mode does (single disk only).
 | TRIM | `discard=async` (btrfs default) and/or `fstrim.timer`: both = ok | fstrim is a no-op after async discard | RH 2182228 |
 | TRIM blocked by stack | parity RAID or LUKS without `allow-discards` → n/a, suggest over-provisioning | TRIM cannot reach the device | md.rst |
 | ERC | as HDD when the SSD reports SCT ERC | same failure mode, rarer | Linux RAID wiki |
-| Temperature | ok < 50, **warn ≥ 60, crit ≥ 70 °C** (or drive limits) | operating max is usually 70 | Unraid, datasheets |
+| Temperature | ok < 50, **warn ≥ 60, crit ≥ 70 °C** (or drive limits) | operating max is usually 70 | datasheets |
 
 ### NVMe
 
@@ -209,7 +209,7 @@ mode does (single disk only).
 | Write cache | on (or not reported = PLP) | flushes are honoured | — |
 | APST | enabled (`default_ps_max_latency_us` > 0) | kernel quirks bad models; disable per model only | core.c |
 | TRIM | as SATA SSD | — | — |
-| Temperature | **warn ≥ WCTEMP (`temp1_max`), crit ≥ CCTEMP (`temp1_crit`)**; fallback 70 / 80 °C; also report thermal-throttle counters (SMART "Warning/Critical Comp. Temperature Time") | the drive's own throttling point | hwmon.c, Unraid, DSM M.2 70 °C |
+| Temperature | **warn ≥ WCTEMP (`temp1_max`), crit ≥ CCTEMP (`temp1_crit`)**; fallback 70 / 80 °C; also report thermal-throttle counters (SMART "Warning/Critical Comp. Temperature Time") | the drive's own throttling point | hwmon.c, reference NAS OS M.2 70 °C |
 | dm-crypt | optional `no_read/write_workqueue` | latency gain on fast devices, mixed results | cryptsetup #862 |
 
 ### USB-attached disks
@@ -219,7 +219,7 @@ mode does (single disk only).
 | Driver | prefer `uas`; note `usb-storage` | queueing and TRIM need UAS |
 | Type detection | do not trust `queue/rotational` (bridges often report 1 for SSDs); use SMART rotation rate via `-d sat` | wrong type → wrong recommendations |
 | Scheduler | `mq-deadline` (single queue) | — |
-| APM / `-S` | often not passed by the bridge; use host-driven spin-down; many bridges spin down by themselves (DSM: 10 min for USB) | — |
+| APM / `-S` | often not passed by the bridge; use host-driven spin-down; many bridges spin down by themselves (the reference NAS OS: 10 min for USB) | — |
 | Write cache | on, but warn against USB disks as md members (bridges that drop FLUSH, resets) | btrfs corruption after power loss |
 | Temperature | per underlying type, often unreadable → Unknown, not an error | — |
 
@@ -227,7 +227,7 @@ mode does (single disk only).
 
 | Setting | Recommended | Why | Source |
 |---|---|---|---|
-| `stripe_cache_size` (RAID4/5/6) | 4096 on HDD arrays when RAM allows (current 2%-of-RAM proposal is fine) | much faster sequential writes; DSM uses 4096 | md.rst, DSM |
+| `stripe_cache_size` (RAID4/5/6) | 4096 on HDD arrays when RAM allows (current 2%-of-RAM proposal is fine) | much faster sequential writes; the reference NAS OS uses 4096 | md.rst, observed |
 | `group_thread_cnt` | 0 on HDD; 2-4 on SSD/NVMe RAID5/6 | parity work on several CPUs | md.rst |
 | `sync_speed_max` | default on HDD; raise (e.g. 2000000) on SSD/NVMe arrays | 200 MB/s caps flash rebuilds | md.c |
 | `sync_speed_min` | default 1000 | md backs off for user I/O | md.c |

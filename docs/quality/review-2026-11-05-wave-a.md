@@ -2,7 +2,7 @@
 
 Scope: `main` at `f01d909`, the UI commits merged since the first review — `3d261df` (login, TOTP,
 session, Security page), `343d278` (pending-changes bar, task panel, System → Configuration),
-`50f3e84` (erase_components), `e842497` (Storage Manager pages), `64869be` (Users & Groups, Shared
+`50f3e84` (erase_components), `e842497` (storage pages), `64869be` (Users & Groups, Shared
 Folders, File Services) — and the parts of `rynas-web`/`rynasd` they call. Rules `A*`, `G*`, `S*`,
 `M*` are in [`guidelines.md`](guidelines.md); the previous review is [`review-2026-11-05.md`](review-2026-11-05.md).
 Line numbers are those of this commit.

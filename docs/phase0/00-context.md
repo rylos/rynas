@@ -5,8 +5,8 @@ Date: 2026-11-04. Status: design draft, no code.
 ## Vision
 
 rynas is a NAS manager for Debian written in Rust: a web interface (WebAssembly) that
-loads modules/plugins. It takes the best ideas from Synology DSM, TrueNAS, OpenMediaVault and
-Unraid. It must be advanced, professional and very fast, and run on any Debian homelab
+loads modules/plugins. It takes the best ideas from the best NAS systems, commercial and open source (TrueNAS,
+OpenMediaVault…). It must be advanced, professional and very fast, and run on any Debian homelab
 server. It is built first for **synodeb** (Debian 13 on the Synology DS923+/DS920+).
 
 ## Constraints set by the maintainer
@@ -24,7 +24,7 @@ server. It is built first for **synodeb** (Debian 13 on the Synology DS923+/DS92
 | Business model | like Proxmox: free community repo + paid business repo |
 | Method | small, well-defined work units; symbol-level code navigation |
 | Feature design | every new feature starts with research of the best NAS systems and tools and merges their best ideas (no reinventing); the choice is written in `docs/research/` |
-| Neutral product | the UI never compares rynas with other systems ("like DSM", "as in TrueNAS"…) and never names another product as a reference |
+| Neutral product | the UI never compares rynas with other systems ("like <another system>", "as in TrueNAS"…) and never names another product as a reference |
 | Generic first | every feature works on plain Debian; hardware or platform plugins (Synology, synodeb) add backends and screens only where that hardware is present: no screen, tab, hint or text about it elsewhere |
 
 ## Starting material (the maintainer's projects)
@@ -32,17 +32,17 @@ server. It is built first for **synodeb** (Debian 13 on the Synology DS923+/DS92
 ### [synodeb](https://github.com/rylos/synodeb) (GPL-2.0)
 - Kernel with the `synology_nas` platform driver (sysfs in `/sys/devices/platform/synology-nas`:
   `bayN_present`, `bayN_power`, `usb_vbus`; hwmon `synology` with `fan1_input`, `fan1_alarm`, `pwm1`).
-- **synohwd** daemon (Python, 1081 lines): DSM-style fan curves, LEDs, beeper, buttons, bays,
+- **synohwd** daemon (Python, 1081 lines): vendor-style fan curves, LEDs, beeper, buttons, bays,
   power schedule (RTC), WoL, restore after power loss, disk standby, thermal shutdown.
   - Status: `/run/synohwd/status.json` (sensors, fans, bays; written every `fan_period`)
   - Commands: FIFO `/run/synohwd/cmd` (validated sequences of microcontroller commands)
   - Config: `/etc/synohwd.toml`
-- UPS with NUT and DSM-style Safe Mode; e-mail/Telegram/ntfy notifications.
+- UPS with NUT and a Safe Mode after power loss; e-mail/Telegram/ntfy notifications.
 - → The **rynas-synology** plugin starts by reading these files. In a later phase synohwd can
   be rewritten in Rust as part of the plugin (decision D-HW, see `05-decisions.md`).
 
 ### [SynoFile](https://github.com/rylos/synofile) (MIT)
-File manager for DSM, the model for the rynas file manager. To be ported:
+File manager for Synology NAS boxes (a package for the vendor's OS), the model for the rynas file manager. To be ported:
 - tabs, dual pane, `eza`-style list view, grid, columns; keyboard first (Vim keys)
 - transfer dialog: speed graph, ETA, pause, rate limit, conflicts, xxh3 verification;
   copies to `.part` + rename, **reflink** on btrfs, journal and "Retry" after a reboot
@@ -50,13 +50,13 @@ File manager for DSM, the model for the rynas file manager. To be ported:
   micro-style editor (CodeMirror 6); resumable chunked uploads; SMB/SFTP connections
 - security: every operation runs **as the user who requests it** (setresuid, minimal
   capabilities, `PR_SET_NO_NEW_PRIVS`), separate worker for transfers
-- what changes: no DSM (`authenticate.cgi`, `synorecycle`, DSM nginx) → rynas login,
+- what changes: no vendor OS services (`authenticate.cgi`, `synorecycle`, the vendor's nginx) → rynas login,
   own recycle bin (`#recycle` compatible), own HTTP server.
 - The SynoFile frontend is JS (ES modules + CodeMirror). To decide: rewrite it in Rust/WASM
   or keep it as a plugin with a JS UI (decision D-FM).
 
 ### Fusion (palette)
-Tokyo Night as used in Fusion (a MudBlazor app by the same author). Already used by SynoFile and DSM Dark.
+Tokyo Night as used in Fusion (a MudBlazor app by the same author). Already used by SynoFile and the maintainer's dark theme for Synology boxes.
 
 | Role | Light | Dark |
 |---|---|---|

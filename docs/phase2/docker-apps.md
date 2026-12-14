@@ -929,17 +929,17 @@ Patterns taken, and complaints avoided:
   #1753): one form, server state re-read after every save, drift shown as "running an older
   configuration" with Check and load again;
 - the certificate as its own panel with subject, names, validity and the services using it
-  (DSM Control Panel › Security › Certificate), plus the local CA download and per-system
+  (the reference NAS OS's certificate panel), plus the local CA download and per-system
   steps next to it (Proxmox and Cockpit leave this to the docs);
 - a per-route **Test** with a fix next to each failed step (Cloudflare Zero Trust's hostname
-  status; DSM gives no diagnostics at all);
-- access as a choice of who may connect, separate from the name (Unraid's per-container
+  status; the reference NAS OS gives no diagnostics at all);
+- access as a choice of who may connect, separate from the name (a commercial NAS OS's per-container
   Tailscale toggle, Cosmos' per-URL settings), with `public` visible but disabled until its
   own flow (research §9) instead of a toggle that opens the app to the internet;
 - an "Open Web UI" link wherever an app is listed (Home Assistant add-ons);
 - the timed confirmation of the interface's own address, the same model as the network
-  trial apply (D-NET), with the emergency `:8443` address always shown; the lockout DSM and
-  ZimaOS users hit after moving the UI ports does not happen silently.
+  trial apply (D-NET), with the emergency `:8443` address always shown; the lockout users of
+  commercial NAS OSes hit after moving the UI ports does not happen silently.
 
 Sources (2026-11-07): https://github.com/NginxProxyManager/nginx-proxy-manager/issues/150,
 https://github.com/NginxProxyManager/nginx-proxy-manager/issues/1753,
@@ -1267,13 +1267,12 @@ emergency door does not depend on a file another machine pushes.
 
 #### Research (2026-11-07)
 
-- **DSM** (Control Panel › Security › Certificate): a library of certificates, each imported
+- **Reference NAS OS** (its certificate panel): a library of certificates, each imported
   as key + certificate + intermediate; one is the default, and a Settings dialog assigns a
-  certificate per service (DSM, reverse proxy names, WebDAV, VPN…); deleting one hands its
+  certificate per service (the admin UI, reverse proxy names, WebDAV, VPN…); deleting one hands its
   services back to the default. Assignment is by hand
-  (https://www.synology.com/knowledgebase/DSM/help/DSM/AdminCenter/connection_certificate).
-  Users automate renewals from acme.sh with a DSM-specific deploy hook that logs into the DSM
-  API.
+  Users automate renewals from acme.sh with a vendor-specific deploy hook that logs into the
+  OS's API.
 - **TrueNAS** (Credentials › Certificates › Import): certificate + private key (+ optional
   passphrase), CAs imported separately; the UI certificate is chosen in General settings
   (https://www.truenas.com/docs/scale/25.10/scaleuireference/credentials/certificatesscreensscale/).
@@ -1313,7 +1312,7 @@ emergency door does not depend on a file another machine pushes.
   `DEPLOY_SSH_USE_SCP=yes` copies them with scp instead (SFTP with OpenSSH ≥ 9), which works
   with `ForceCommand internal-sftp` and a chroot.
 
-**What rynas takes:** the library with automatic, visible assignment (DSM's per-service
+**What rynas takes:** the library with automatic, visible assignment (the reference NAS OS's per-service
 dialog becomes "takes over these names", computed from the certificate's own names, so it
 cannot drift from what is served); validation before anything is stored (Proxmox's lock-out
 and NPM's silent failures avoided); a watched folder that any pushing tool can use without a
@@ -1631,10 +1630,10 @@ in the staged key `web_access` (PUT + `/config/apply`), the existing view and th
    are proxied, unchanged). WebSockets need no setting.
 
 Patterns taken, and complaints avoided (sources below):
-- **Source → destination** in one form (DSM's reverse proxy rule: source protocol, host name,
+- **Source → destination** in one form (the reference NAS OS's reverse proxy rule: source protocol, host name,
   port → destination protocol, host name, port); in rynas the source is the route's names
   plus optional ports, the destination one `http(s)://host:port` text field.
-- **No WebSocket checkbox** (DSM's custom header "WebSocket", NPM's "Websockets support"):
+- **No WebSocket checkbox** (the reference NAS OS's custom header "WebSocket", NPM's "Websockets support"):
   missing it is the most common forum complaint; Caddy's `reverse_proxy` passes upgrades
   (Zoraxy also sniffs `Upgrade`), so the UI only says it works.
 - **Insecure upstream TLS as an explicit, warned option** (Cosmos' "Allow insecure HTTPS
@@ -1654,8 +1653,7 @@ addresses must be unique; they cannot be repeated across all defined servers";
 automatic HTTPS is disabled", https://raw.githubusercontent.com/caddyserver/caddy/v2.11.9/modules/caddyhttp/server.go),
 https://caddyserver.com/docs/json/apps/http/servers/,
 https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#https;
-DSM: https://helpdesk.onlyoffice.com/hc/en-us/articles/27155526537500-ONLYOFFICE-DocSpace-Not-Accessible-Behind-Synology-NAS-Reverse-Proxy,
-https://community.home-assistant.io/t/synology-dsm-reverse-proxy/199502,
+Reference NAS OS: https://helpdesk.onlyoffice.com/hc/en-us/articles/27155526537500-ONLYOFFICE-DocSpace-Not-Accessible-Behind-Synology-NAS-Reverse-Proxy,
 https://vaultwarden.discourse.group/t/solved-websocket-setup-on-synology/116;
 NPM: https://docs.audiobookshelf.org/docs/documentation/install/reverse-proxy/nginx-proxy-manager,
 https://forum.jellyfin.org/t-nginx-proxy-manager-custom-locations-don-t-work?page=1;
@@ -1809,7 +1807,7 @@ they are**: nothing is moved or rewritten by default.
   ([docs](https://komo.do/docs/deploy/compose)).
 - **Arcane** scans its projects folder. Projects found only through container labels are
   "discovered" and unmanaged ([docs](https://getarcane.app/docs/features/projects)).
-- **Unraid Compose Manager** keeps an `indirect` file holding the path of an outside folder
+- **A compose plugin for a commercial NAS OS** keeps an `indirect` file holding the path of an outside folder
   ([compose_plugin#36](https://github.com/mstrhakr/compose_plugin/issues/36)).
 - **CasaOS** and **TrueNAS** ("Install via YAML") convert pasted compose files into their own
   app format; existing projects are not adopted
@@ -1826,7 +1824,7 @@ they are**: nothing is moved or rewritten by default.
   - profiles leave no label, and `external: true` networks must already exist.
 
 Ideas taken:
-- register the outside path without moving it (Dockhand, Komodo, Unraid);
+- register the outside path without moving it (Dockhand, Komodo, that compose plugin);
 - candidates from both the labels and a folder scan;
 - the project name fixed with `-p`;
 - always deploy with the original folder as project directory (the Dockhand bug);
@@ -2118,23 +2116,23 @@ How other NAS systems and tools let an administrator reach the files of their ap
   advice is host paths on datasets of one's own, with ACL entries for the app's run-as
   user. Editing a config file in an ixVolume means a shell (`sudoedit`). Lesson: hidden by
   default is right, but the administrator should not need a shell.
-- **Unraid**: `appdata` is an ordinary share. Its permission repair tool has a "Docker safe"
+- **A commercial NAS OS**: `appdata` is an ordinary share. Its permission repair tool has a "Docker safe"
   variant that skips appdata, because resetting owners there breaks containers. Lesson:
   never change the owner or mode of what is already there.
-- **Synology (Container Manager)**: the `docker` shared folder; files a container writes
-  are often root's or a uid File Station users cannot write, so the usual fix is `chown`
+- **The reference NAS OS's container app**: the `docker` shared folder; files a container writes
+  are often root's or a uid its file manager's users cannot write, so the usual fix is `chown`
   over SSH. Lesson: an administrator must be able to change files whatever their owner,
   and the files must stay the app's.
 - **Umbrel**: `app-data/<app>` is visible in its Files app but read-only (edits over SSH);
   edits can be lost on app updates and apps need their restart script afterwards.
-- **CasaOS / ZimaOS**: `/DATA/AppData/<app>` in the Files app; the community notes say a
+- **CasaOS**: `/DATA/AppData/<app>` in the Files app; the community notes say a
   saved file is ignored until the app restarts or reloads.
 - **openmediavault (compose plugin)**: an `appdata` shared folder holds one folder per
   stack (compose files beside the data), admin read/write, users none.
 
 Best ideas kept: hidden unless switched on (TrueNAS), one folder per app, the compose
-files next to the data (OMV, rynas rule 1), edits that keep owners (Unraid), writable
-whatever the owner for an administrator (what Synology and Umbrel users go to SSH for),
+files next to the data (OMV, rynas rule 1), edits that keep owners (a commercial NAS OS), writable
+whatever the owner for an administrator (what users of the reference NAS OS and Umbrel go to SSH for),
 and an offer to restart the app after a change (CasaOS, Umbrel).
 
 #### Behaviour
@@ -2240,7 +2238,7 @@ Any other file is an error. `<id>` is `[a-z0-9][a-z0-9-]*`, at most 40 character
 | `[[ports]]` | `name`, `env` (host-port variable), `service`, `container`, `default`, `protocol` (`tcp`/`udp`), `purpose`, `relocatable` (default true; false for discovery and protocol ports and with `host_network`), `proxied` (HTTP port fronted by the web access proxy) |
 | `[web]` | see 6.3 |
 | `[[folders]]` | app-owned bind folders: `env`, `path` (relative; default location `./<path>` in the stack folder, so the stack snapshot covers it), `intent` (`config`, `data`, `db`, `media`, `cache`), `ssd` (`no`, `ok`, `preferred`), `owner` (`uid:gid` when the image needs it, default PUID:PGID), `description`, `nocow` (true: the install creates the folder without copy-on-write when it lands on btrfs, for recordings and databases written in place; no checksums or compression for its files; an existing folder is left alone; D-NOCOW) |
-| `[[shares]]` | user shared folders: `env`, `label`, `description`, `access` (`ro`/`rw`, must match `:ro` in compose), `required`, `fallback` (stack folder used when an optional share is not chosen). The install lets the apps' account in (`AppInstallPlan.share_grants`, shown in the review step): a rynas share with a permission matrix gets the group `docker-apps` with the entry's access (added, or read raised to read and write; an explicit deny of the group or the user is respected and warned about) through an apply of `shares`; then every file and folder already there gets the group in its ACL (`idremap::grant`: only adds bits, the mask gains only the group's bits, a missing default ACL on a folder starts from its access ACL so new files inherit it; no links followed, one file system, read-only snapshots skipped). A plain folder, or a share whose matrix is empty (permissions left to the folder, where an entry would shut the others out), gets only the file ACLs. Like Synology's "apply to this folder, sub-folders and files" and TrueNAS's host-path ACL for its apps user |
+| `[[shares]]` | user shared folders: `env`, `label`, `description`, `access` (`ro`/`rw`, must match `:ro` in compose), `required`, `fallback` (stack folder used when an optional share is not chosen). The install lets the apps' account in (`AppInstallPlan.share_grants`, shown in the review step): a rynas share with a permission matrix gets the group `docker-apps` with the entry's access (added, or read raised to read and write; an explicit deny of the group or the user is respected and warned about) through an apply of `shares`; then every file and folder already there gets the group in its ACL (`idremap::grant`: only adds bits, the mask gains only the group's bits, a missing default ACL on a folder starts from its access ACL so new files inherit it; no links followed, one file system, read-only snapshots skipped). A plain folder, or a share whose matrix is empty (permissions left to the folder, where an entry would shut the others out), gets only the file ACLs. Like the reference NAS OS's "apply to this folder, sub-folders and files" and TrueNAS's host-path ACL for its apps user |
 | `run_as` | `"user"` (2026-11-24, Syncthing): the installer may choose a NAS user the app runs as instead of the `docker-apps` account, for apps whose files belong to a person. `AppInstallRequest.run_as` names the user (a regular account, uid 1000-59999: never root, a system account or `docker-apps`; the plan lists the choices in `run_as_choices`); the render takes `PUID`/`PGID` from that user's uid and primary gid, so the app's own folders are made for them, and keeps the name in `.env` as `RYNAS_RUN_AS` (updates and share set changes look the user up again). The share grants then name the user (a `User` entry in the share's matrix, an `ACL_USER` entry on the files) instead of the apps' group; `PlannedShareGrant.user` says so. Refused (`unknown_value` on `run_as`) for entries without it, and not allowed with the Docker socket. It cannot change after install (uninstall and install again) |
 | `[share_set]` | a variable list of shares under one container folder (Syncthing, 2026-11-24): `env` (the `.env` variable of the list, never referenced by compose), `service`, `target` (absolute container folder), `label`, `description`, `access`. The install request carries `share_set` [{share, follow?}] (share names; rynasd resolves the paths); the render appends to the service's `volumes` one long-syntax bind per item, `{type: bind, source: <path>, target: <target>/<name>}`, plus `read_only: true` for `ro` and `bind: {propagation: rslave}` when the item follows host mounts (encrypted shares, whose plaintext mount comes and goes while the container runs). `.env` keeps the list as `name=path` items joined by `;`, `!` after an item that follows (`photos=/vol1/photos;vault=/vol1/vault!`); names never contain `/ ; = ! $`, quotes or spaces, paths never contain `;` nor end with `!`, so the line splits back unambiguously. An item without a name (`/vol1/sync`, `./sync`: a single-share variable renamed by a migration) is named after its folder; `./<folder>` is a folder of the stack. Each item is planned like a fixed share (share grants, existence check); an empty list mounts nothing. The list changes with `PUT /apps/installed/{stack}/share-set`. Compose lint accepts long-syntax volumes with `type` bind or volume, `source`, `target`, `read_only` and `bind.propagation` `rslave`/`slave`/`rprivate`/`private` only (never a propagation that sends mounts back to the host) |
 | `[user_photos]` | the `Photos` folder of the NAS users an administrator chose (where the RyNAS app backs up phones), at `<target>/<user>` of `service`: the render binds one root-owned staging folder read-only with `bind.propagation: rslave`, and rynasd mounts each chosen user's folder in it from a descriptor opened without following links (never a path a user can change, never a whole home). `env` (the `.env` variable keeping the staging folder, never referenced by compose), `service`, `target`, `description`, `key_env` (optional `.env` variable keeping an API key the administrator gives rynas), `mountpoints` (folders kept there for other binds below `target`). Immich and PiGallery2 (2026-11-26); see `photos.md` |
@@ -2250,6 +2248,7 @@ Any other file is an error. `<id>` is `[a-z0-9][a-z0-9-]*`, at most 40 character
 | `[[overlays]]` | `file` (`overlays/<name>.yaml`), `when` (a boolean form field or `RYNAS_CPU_AVX2`, optionally `!`-negated), `description` |
 | `[[named_volumes]]` | `name`, `description`; only for disposable content (caches, models, queues): named volumes live in the data-root, outside snapshots and backups |
 | `[[notes]]` | `level` (`info`/`warning`), `text`: shown in the wizard before confirming |
+| `[[backup.dump]]` | optional database dump presets the backup job editor proposes for the app (B2, `docs/backup/plan.md` "B2 API", `rynas_apps::backup`): `engine` (`postgres`, `mariadb`, `sqlite`), `service` (the compose service running the database, or for SQLite the one whose folder holds the file), `user` (optional; the image's own when empty), `password_env` (the *name* of a variable the service sets, never a value), `databases` (optional; empty: every database, plus the roles for PostgreSQL), `path` (SQLite only: the file as the container sees it, inside one of the service's binds). Checked with the entry (service exists, variable set in it, file inside a bind; at most 16). Presets change nothing installed, so adding or changing them alone does not bump `version`. Entries with presets: Immich, Paperless-ngx (PostgreSQL), Nextcloud (MariaDB), Forgejo, Mealie, Nginx Proxy Manager, PiGallery2, Pocket ID, Vaultwarden, Navidrome, Audiobookshelf, Arcane (SQLite) |
 
 All `env` names are `[A-Z][A-Z0-9_]*`, unique across ports, folders, shares, secrets and form
 properties, and never one of the provided variables (6.5).
@@ -2644,9 +2643,9 @@ their shipped ones.
 ### 6.15 App repositories (2026-12-05)
 
 Catalogues published by others, added by an administrator, next to the official one. The
-research of 2026-12-05 (Umbrel, CasaOS/ZimaOS, Runtipi, Cosmos, TrueNAS, Unraid, Portainer,
-YunoHost, Synology): none of them signs third-party catalogues; Umbrel clones a git URL every
-5 minutes and runs the store's hooks on the host; YunoHost and Synology warn the clearest;
+research of 2026-12-05 (Umbrel, CasaOS, Runtipi, Cosmos, TrueNAS, Portainer, YunoHost and
+two commercial NAS OSes): none of them signs third-party catalogues; Umbrel clones a git URL every
+5 minutes and runs the store's hooks on the host; YunoHost and the reference NAS OS warn the clearest;
 TrueNAS dropped third-party catalogues altogether. rynas takes the official format and its
 rules instead of a git URL (unsigned commits, rewritable branches, no anti-rollback, constant
 polling, which keeps disks and network awake).

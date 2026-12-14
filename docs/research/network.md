@@ -13,11 +13,11 @@
 |---|---|---|
 | Debian 13, install without a desktop | **ifupdown** is still the default. NetworkManager only comes with a desktop, netplan only if selected ([debian-boot 06/2025](https://lists.debian.org/debian-boot/2025/06/msg00086.html), [debian-user 08/2025](https://lists.debian.org/debian-user/2025/08/msg00288.html)) | predictable (`enp6s0`…) |
 | synodeb, installed system ([`installer/files/preseed.cfg`](https://github.com/rylos/synodeb/blob/main/installer/files/preseed.cfg), `finish`) | d-i `netcfg` (DHCP, or static from the command line with `--network dsm`), hence `/etc/network/interfaces` with ifupdown. `finish` does not touch networking | `enp*`: the `synodeb` package does **not** install `.link` files |
-| synodeb, image ([`image/build-image.sh`](https://github.com/rylos/synodeb/blob/main/image/build-image.sh)) | **systemd-networkd** + resolved. `10-lan10g.network` static 192.0.2.1/24, `20-lan.network` DHCP on `lan1 lan2`, `99-fallback.network` DHCP on `en* eth*`. `wait-online` drop-in with `--any --timeout=60` | `.link` by PCI path: `lan1` 06:00.0, `lan2` 07:00.0, `lan10g` 01:00.0 (AQC113, `atlantic` driver). MAC set as in DSM |
+| synodeb, image ([`image/build-image.sh`](https://github.com/rylos/synodeb/blob/main/image/build-image.sh)) | **systemd-networkd** + resolved. `10-lan10g.network` static 192.0.2.1/24, `20-lan.network` DHCP on `lan1 lan2`, `99-fallback.network` DHCP on `en* eth*`. `wait-online` drop-in with `--any --timeout=60` | `.link` by PCI path: `lan1` 06:00.0, `lan2` 07:00.0, `lan10g` 01:00.0 (AQC113, `atlantic` driver). MAC set as in the stock firmware |
 | `synodeb` package | `systemd-networkd.{service,socket}.d/synodeb-ups.conf` drop-in with `IgnoreOnIsolate=yes`, to keep networking up in UPS Safe Mode | — |
 | `synohwd` | WoL via `ethtool -s lan* wol g/d` plus the `l`/`k` command to the microcontroller; reads NIC temperatures (`atlantic`, `r8169`); the reset button produces event `a` | — |
 
-**Worth knowing:** the microcontroller sends `a` **only once, after about 2 s of pressing**, and does not report how long the press lasted (synodeb's hardware notes). A DSM-style "hold for 4 s" gesture therefore cannot be detected: a double press is needed instead (see §3.5). Also, the **only console is serial and internal** ([`docs/serial.md`](https://github.com/rylos/synodeb/blob/main/docs/serial.md); not yet enabled on the DS920+).
+**Worth knowing:** the microcontroller sends `a` **only once, after about 2 s of pressing**, and does not report how long the press lasted (synodeb's hardware notes). A "hold for 4 s" gesture like the stock firmware's therefore cannot be detected: a double press is needed instead (see §3.5). Also, the **only console is serial and internal** ([`docs/serial.md`](https://github.com/rylos/synodeb/blob/main/docs/serial.md); not yet enabled on the DS920+).
 
 ## 2. How others make network changes safe
 
@@ -30,11 +30,11 @@
 | **pfSense/OPNsense** | **anti-lockout rule** on the LAN for the GUI port; "Set interface IP" console menu | Take the anti-lockout. Typical mistake: the port or IP changes and the rule does not follow ([Netgate](https://forum.netgate.com/topic/146909/cannot-log-in-to-web-gui-after-lan-ip-change)) |
 | **MikroTik Safe Mode** | rollback as soon as the session drops | Only undoes the last action and has no timer ([forum](https://forum.mikrotik.com/t/any-chance-of-a-test-mode-before-applying-the-configuration/124600/1)) |
 | **Junos `commit confirmed`** | timed rollback of the whole commit, which must be confirmed again | The right model: **the whole transaction**, not the single change ([Juniper](https://www.juniper.net/documentation/us/en/software/junos-space22.2/junos-space-workspaces/topics/concept/confirmed-commit-from-platform.html)) |
-| **DSM** | no rollback. Recovery via the **reset button, Mode 1 (4 s, beep)**: network on DHCP, ports 5000/5001, admin password ([Synology KB](https://www.synology.com/knowledgebase/DSM/tutorial/General_Setup/How_to_reset_my_Synology_NAS_7)). Discovery with Synology Assistant via broadcast | Take the physical gesture and the "factory network". Bonds and VLANs that lock you out are a classic: switch not set to LACP, or VLAN enabled on the NAS and the unit needing a reset ([WunderTech](https://wundertech.net/how-to-set-up-link-aggregation-on-a-synology-nas-lacp), [Cisco](https://community.cisco.com/t5/switching/problem-with-link-aggregation-sg350-and-synology-nas/m-p/4721463)) |
+| **Reference NAS OS** | no rollback. Recovery via the **reset button, a 4 s press with a beep**: network on DHCP, default admin ports, admin password. Discovery with a vendor desktop tool via broadcast | Take the physical gesture and the "factory network". Bonds and VLANs that lock you out are a classic: switch not set to LACP, or VLAN enabled on the NAS and the unit needing a reset ([WunderTech](https://wundertech.net/how-to-set-up-link-aggregation-on-a-synology-nas-lacp), [Cisco](https://community.cisco.com/t5/switching/problem-with-link-aggregation-sg350-and-synology-nas/m-p/4721463)) |
 
 **Other real-world cases to keep in mind:**
 - Debian **systemd 257.8-1~deb13u1**: networkd segfaulted and after reboot **there was no network** ([#1112535](https://lists.debian.org/debian-devel/2025/09/msg00133.html)). Proof that a boot guard is needed even when nobody touches the configuration.
-- DSM firewall: after an update the "deny all" rule also blocked the LAN, fixed only with a Mode 1 reset ([synoforum](https://www.synoforum.com/threads/dsm7-upgrade-gone-wrong.7909/)).
+- Reference NAS OS firewall: after an update the "deny all" rule also blocked the LAN, fixed only with a reset-button network reset (user forum report).
 - Tailscale with `--accept-routes` enabled on TrueNAS made the UI and shares unreachable ([forum](https://www.truenas.com/community/threads/ip-forwarding-between-nics-for-tailscale.109364)).
 
 ## 3. Safety proposal for rynas
@@ -102,7 +102,7 @@ This confirms what D-PROXY already decided: `rynas-web` keeps listening on its o
    - bonds, VLANs and bridges suspended;
    - firewall set to the "LAN, anti-lockout" profile;
    - `rynas-web` on the default port;
-   - optional: unlock a locked admin account (like DSM Mode 1).
+   - optional: unlock a locked admin account (like the reference NAS OS's reset-button mode).
 3. The previous configuration becomes a **restorable revision** in the UI ("Restore the network as it was before the reset").
 
 **A single press does nothing.** This avoids accidental resets. Today the `reset_button` option in `synohwd.toml` is set to `log`. When the plugin is installed, the gesture goes through that FIFO or socket.
@@ -114,11 +114,11 @@ networkd **does not modify** an existing netdev: VLAN id, bond mode. Removing a 
 
 ### 3.7 Bonds (D-BOND, 2026-11-10/11)
 
-Sources: systemd.netdev(5) and systemd.network(5) of v257 (trixie), the kernel's bonding documentation, and the bond screens of Proxmox VE, TrueNAS, DSM, QTS and OpenMediaVault.
+Sources: systemd.netdev(5) and systemd.network(5) of v257 (trixie), the kernel's bonding documentation, and the bond screens of Proxmox VE, TrueNAS, two commercial NAS OSes and OpenMediaVault.
 
 **Model.** A bond is an interface of rynas's model like a port: `InterfaceConfig` with `bond: BondConfig` {members, mode, hash_policy, lacp_rate (slow), primary, miimon_ms (100), mac, min_links, updelay_ms, downdelay_ms}. The bond carries the IPv4 settings, MTU and DNS; its members carry nothing. Names are `bond0`–`bond99`. `PUT /network/interfaces/bondN` with `bond` stages a new or changed bond, `DELETE` stages its deletion. The configuration in force is read back from the files, like a port's: `05-rynas-bondN.netdev` (Kind, MAC, `[Bond]`), `05-rynas-bondN.network` (addresses) and one `05-rynas-<member>.network` per member (`Bond=`, `PrimarySlave=`).
 
-**Modes offered.** As DSM and QTS do, the mode is chosen by what the switch can do:
+**Modes offered.** As the commercial NAS OSes do, the mode is chosen by what the switch can do:
 
 | Mode | UI name | Switch | Notes |
 |---|---|---|---|
@@ -222,16 +222,16 @@ Installing resolved during the migration was rejected as the default: it needs t
 
 | Feature | Details | Idea from |
 |---|---|---|
-| Interfaces | state, speed/duplex (`ethtool`), driver, MAC, NIC temperature (synohwd), counters and errors, RRD graph per port | DSM, Proxmox |
-| IPv4 | DHCP (with suggested reservation) or static; gateway with metric; multiple IPs per port | DSM |
+| Interfaces | state, speed/duplex (`ethtool`), driver, MAC, NIC temperature (synohwd), counters and errors, RRD graph per port | reference NAS OS, Proxmox |
+| IPv4 | DHCP (with suggested reservation) or static; gateway with metric; multiple IPs per port | reference NAS OS |
 | DNS | resolved: servers, search domains, optional DNS over TLS; hostname and `/etc/hosts` | — |
-| IPv6 | SLAAC (`IPv6AcceptRA`), DHCPv6, static, privacy extensions off on the NAS | DSM |
-| MTU / jumbo | 1500/9000/custom; **DF test** `ping -M do -s 8972 <gw/peer>` before confirming; bonds and VLANs inherit the MTU | DSM had MTU 9000 on `ovs_eth2` |
-| Bond | **active-backup** ("fault tolerance") and **balance-alb** (DSM's "Adaptive Load Balancing") work with unmanaged switches; **802.3ad** only with a configured switch, with a "configure the switch first" warning. With a bridge for VMs/LXC: 802.3ad or active-backup, as Proxmox recommends. balance-alb only balances outgoing traffic ([RHEL](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/networking_guide/overview-of-bonding-modes-and-the-required-settings-on-the-switch)). Implemented: §3.7 | DSM, Proxmox |
-| VLAN | VLAN `.netdev` on a port or bond; warning if it is on the management interface (Cisco/Synology case) | TrueNAS |
+| IPv6 | SLAAC (`IPv6AcceptRA`), DHCPv6, static, privacy extensions off on the NAS | reference NAS OS |
+| MTU / jumbo | 1500/9000/custom; **DF test** `ping -M do -s 8972 <gw/peer>` before confirming; bonds and VLANs inherit the MTU | the reference NAS OS had MTU 9000 on `ovs_eth2` |
+| Bond | **active-backup** ("fault tolerance") and **balance-alb** ("Adaptive Load Balancing") work with unmanaged switches; **802.3ad** only with a configured switch, with a "configure the switch first" warning. With a bridge for VMs/LXC: 802.3ad or active-backup, as Proxmox recommends. balance-alb only balances outgoing traffic ([RHEL](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/networking_guide/overview-of-bonding-modes-and-the-required-settings-on-the-switch)). Implemented: §3.7 | reference NAS OS, Proxmox |
+| VLAN | VLAN `.netdev` on a port or bond; warning if it is on the management interface (switch/NAS lockout case) | TrueNAS |
 | Bridge | `br0` for Incus (D-LXC) and VMs; recommended over macvlan, which does not let the host talk to the guest. "Port → bridge" conversion that moves the IP to the bridge in a single transaction | Proxmox, TrueNAS |
-| Wake-on-LAN | per-port toggle, written via `synohwd.toml` (`wol`) or `ethtool`; shows the MAC for the magic packet | DSM |
-| Diagnostics | ping, traceroute (mtr), DNS lookup, ARP test, **timed iperf3 server** (`iperf3 -s -1`, port open for only 10 min in the LAN profile), optional Internet speed test | DSM, OPNsense |
+| Wake-on-LAN | per-port toggle, written via `synohwd.toml` (`wol`) or `ethtool`; shows the MAC for the magic packet | reference NAS OS |
+| Diagnostics | ping, traceroute (mtr), DNS lookup, ARP test, **timed iperf3 server** (`iperf3 -s -1`, port open for only 10 min in the LAN profile), optional Internet speed test | reference NAS OS, OPNsense |
 | LLDP (optional) | `lldpd`: shows the switch and port each cable is plugged into, useful with bonds and VLANs | Proxmox/TrueNAS |
 
 **Mockup:**
@@ -256,14 +256,14 @@ Network ▸ Interfaces                   [⟲ 2 pending changes] [Diff] [Apply w
 
 | Option | Proposal |
 |---|---|
-| **Tailscale** (plugin, phase 2) | Official package from the `pkgs.tailscale.com` apt repository. Login: `tailscale up --qr`, with URL and QR shown in the UI; `--login-server` enables Headscale ([up](https://tailscale.com/docs/reference/tailscale-cli/up)). Status from `tailscale status --json` (stable CLI, not the LocalAPI). Toggles: subnet router (with `net.ipv4.ip_forward` and an "approve the routes in the admin console" warning), exit node, **`accept-routes` off by default** (TrueNAS case), Tailscale SSH. **`tailscale serve --bg https+insecure://127.0.0.1:8443`** publishes the UI at `https://nas.<tailnet>.ts.net` with a valid certificate ([serve](https://tailscale.com/docs/reference/tailscale-cli/serve)); `tailscale cert` for Caddy. Funnel off by default (D-EXPOSE), with explicit confirmation. "Tailscale" firewall profile on `tailscale0` / 100.64.0.0/10. Unraid 7 integrates Tailscale into individual containers, with serve and funnel per container ([Unraid](https://docs.unraid.net/unraid-os/system-administration/secure-your-server/tailscale)): in rynas this would be an optional per-stack sidecar in the docker plugin (phase 3) |
+| **Tailscale** (plugin, phase 2) | Official package from the `pkgs.tailscale.com` apt repository. Login: `tailscale up --qr`, with URL and QR shown in the UI; `--login-server` enables Headscale ([up](https://tailscale.com/docs/reference/tailscale-cli/up)). Status from `tailscale status --json` (stable CLI, not the LocalAPI). Toggles: subnet router (with `net.ipv4.ip_forward` and an "approve the routes in the admin console" warning), exit node, **`accept-routes` off by default** (TrueNAS case), Tailscale SSH. **`tailscale serve --bg https+insecure://127.0.0.1:8443`** publishes the UI at `https://nas.<tailnet>.ts.net` with a valid certificate ([serve](https://tailscale.com/docs/reference/tailscale-cli/serve)); `tailscale cert` for Caddy. Funnel off by default (D-EXPOSE), with explicit confirmation. "Tailscale" firewall profile on `tailscale0` / 100.64.0.0/10. A commercial NAS OS integrates Tailscale into individual containers, with serve and funnel per container: in rynas this would be an optional per-stack sidecar in the docker plugin (phase 3) |
 | **WireGuard** (plugin, phase 3; groundwork in phase 2) | Via networkd (`.netdev` `Kind=wireguard`, `PrivateKeyFile=` 0640 root:systemd-network), so same backend and same transaction. Keys generated in rynasd (x25519; the private key never leaves). **Road warrior** modelled on wg-easy ([v15](https://mintlify.com/wg-easy/wg-easy/features/qr-codes)): named clients, QR + `.conf`, split or full tunnel, enable/disable, last handshake and traffic. **Site-to-site**: peers with endpoint and AllowedIPs. Needs a UDP port forwarded on the router and a DDNS name: wizard with a D-EXPOSE warning |
 | Headscale / NetBird | not in core. **Headscale** as a catalog app (lightweight, 50–100 MB, third-party Headplane UI), which the Tailscale plugin uses via `--login-server`. NetBird is heavier (multiple services + OIDC) and at most an app ([comparison](https://www.bitdoze.com/netbird-vs-headscale-vs-tailscale/)) |
-| OpenVPN / L2TP / PPTP (DSM VPN Server) | **no**. PPTP is insecure. OpenVPN at most as a third-party app for clients that cannot do anything else |
+| OpenVPN / L2TP / PPTP (as in commercial NAS VPN servers) | **no**. PPTP is insecure. OpenVPN at most as a third-party app for clients that cannot do anything else |
 
 ## 7. Firewall (brief)
 - **nftables** with its own `inet rynas` table, separate from Docker's (iptables-nft). Ports published by containers are filtered in **`DOCKER-USER`** (see `docs/research/docker.md`).
-- **Per-service** rules, as in DSM: SMB, NFS, rynas-web, SSH, apps.
+- **Per-service** rules: SMB, NFS, rynas-web, SSH, apps.
 - **Profiles** LAN / LAN+Tailscale / public (D-EXPOSE), plus the anti-lockout from §3.2.
 - **Apply:** `nft -c -f` (check), then `nft -f` (atomic), with **the same timed confirmation** and the same guard as §3.1. The reset gesture also returns the firewall to the safe profile.
 - **Auto-block:** built into rynas-web for failed logins (nft set `@blocked` with timeout, allowlist for LAN and Tailscale). For SSH and other services, fail2ban managed by the plugin with an nftables action on the same set.
@@ -274,7 +274,7 @@ Network ▸ Interfaces                   [⟲ 2 pending changes] [Diff] [Apply w
 3. Timer too short: 60 s is not enough, 120 s configurable is better, with automatic reconnection.
 4. Trial not protected against a reboot: the boot guard is mandatory.
 5. 802.3ad bond or management VLAN with the switch not ready: warn, and always run the timed test.
-6. "Deny all" firewall without anti-lockout (DSM case).
+6. "Deny all" firewall without anti-lockout (reference NAS OS case).
 7. Tailscale `accept-routes` enabled on the NAS.
 8. Cold migration from ifupdown done remotely with no way back.
 9. Renaming interfaces live.
@@ -296,12 +296,11 @@ Network ▸ Interfaces                   [⟲ 2 pending changes] [Diff] [Apply w
 - Proxmox: https://lore.proxmox.com/all/20220602092251.1393709-1-a.lauterer@proxmox.com/t · https://forum.proxmox.com/threads/ifupdown2-networking-issues-apply-configuration-will-not-bring-up-interfaces.135033
 - pfSense: https://forum.netgate.com/topic/146909/cannot-log-in-to-web-gui-after-lan-ip-change
 - MikroTik / Junos: https://forum.mikrotik.com/t/any-chance-of-a-test-mode-before-applying-the-configuration/124600/1 · https://www.juniper.net/documentation/us/en/software/junos-space22.2/junos-space-workspaces/topics/concept/confirmed-commit-from-platform.html
-- DSM reset: https://www.synology.com/knowledgebase/DSM/tutorial/General_Setup/How_to_reset_my_Synology_NAS_7
-- Lockout with bonds and VLANs: https://wundertech.net/how-to-set-up-link-aggregation-on-a-synology-nas-lacp · https://community.cisco.com/t5/switching/problem-with-link-aggregation-sg350-and-synology-nas/m-p/4721463 · https://www.synoforum.com/threads/dsm7-upgrade-gone-wrong.7909/
+- Lockout with bonds and VLANs: https://wundertech.net/how-to-set-up-link-aggregation-on-a-synology-nas-lacp · https://community.cisco.com/t5/switching/problem-with-link-aggregation-sg350-and-synology-nas/m-p/4721463
 - Debian: https://lists.debian.org/debian-boot/2025/06/msg00086.html · https://lists.debian.org/debian-user/2025/08/msg00288.html · https://lists.debian.org/debian-devel/2025/09/msg00133.html
 - systemd: https://www.freedesktop.org/software/systemd/man/latest/networkctl.html · https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html · https://www.freedesktop.org/software/systemd/man/255/org.freedesktop.network1.html
 - Bonding: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/networking_guide/overview-of-bonding-modes-and-the-required-settings-on-the-switch · https://www.kernel.org/doc/html/latest/networking/bonding.html · https://www.freedesktop.org/software/systemd/man/257/systemd.netdev.html (`[Bond]`, `MACAddress=`) · https://www.freedesktop.org/software/systemd/man/257/systemd.network.html (`Bond=`, `PrimarySlave=`, `IAID=`)
-- Tailscale: https://tailscale.com/docs/reference/tailscale-cli/up · https://tailscale.com/docs/reference/tailscale-cli/serve · https://tailscale.com/kb/1131/synology · https://docs.unraid.net/unraid-os/system-administration/secure-your-server/tailscale
+- Tailscale: https://tailscale.com/docs/reference/tailscale-cli/up · https://tailscale.com/docs/reference/tailscale-cli/serve · https://tailscale.com/kb/1131/synology
 - WireGuard and mesh: https://mintlify.com/wg-easy/wg-easy/features/qr-codes · https://www.bitdoze.com/netbird-vs-headscale-vs-tailscale/
 - DNS with networkd (§4.1): https://www.freedesktop.org/software/systemd/man/latest/systemd-resolved.service.html · https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html (`UseDNS=`, `DNS=`) · https://docs.debops.org/en/master/ansible/roles/resolved/getting-started.html (resolved a separate package since Debian 12, symlink on install) · https://forum.armbian.com/topic/39088-armbian-build-pr-remove-debootstrapped-static-resolvconf/ · https://www.github.com/openmediavault/openmediavault/issues/1710 · https://dietpi.com/forum/t/no-internet-after-power-outage/23283?page=2 (OMV: netplan + resolved, stub link) · https://manpages.debian.org/NetworkManager.conf (`rc-manager`) · https://tailscale.com/docs/reference/linux-dns · https://tailscale.com/blog/sisyphean-dns-client-linux · https://github.com/tailscale/tailscale/issues/7655 · https://gist.github.com/IslamAlam/0c9e9dc42126d60cfed66f4779fd8047 (Docker and 127.0.0.53) · https://www.truenas.com/community/threads/truenas-scale-not-setting-dns-server-from-dhcp.99309/latest (TrueNAS writes resolv.conf itself, DHCP race)
 

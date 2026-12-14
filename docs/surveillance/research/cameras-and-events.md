@@ -249,14 +249,14 @@ in the camera, distinct from the web user.
 |---|---|---|
 | Hikvision | `RuleEngine/CellMotionDetector/Motion` (IsMotion); line/field via `RuleEngine/LineDetector/Crossed`, `RuleEngine/FieldDetector/ObjectsInside` | ONVIF user needed; ISAPI richer (PIR, smart events) |
 | Dahua / Amcrest | `VideoSource/MotionAlarm` (State), `RuleEngine/CellMotionDetector/Motion`; IVS rules under `RuleEngine/...` | native: `/cgi-bin/eventManager.cgi?action=attach&codes=[VideoMotion]` multipart stream |
-| Reolink | `RuleEngine/CellMotionDetector/Motion`; AI: `RuleEngine/MyRuleDetector/PeopleDetect`, `VehicleDetect`, `DogCatDetect`, `FaceDetect`, `Visitor` | HA's Reolink integration prefers ONVIF push, then ONVIF long polling, then fast polling of its HTTP API; Blue Iris users report missed PullPoint events |
+| Reolink | `RuleEngine/CellMotionDetector/Motion`; AI: `RuleEngine/MyRuleDetector/PeopleDetect`, `VehicleDetect`, `DogCatDetect`, `FaceDetect`, `Visitor` | HA's Reolink integration prefers ONVIF push, then ONVIF long polling, then fast polling of its HTTP API; users of a commercial VMS report missed PullPoint events |
 | TP-Link Tapo | `RuleEngine/CellMotionDetector/Motion` (IsMotion); newer firmware adds people/vehicle topics | PullPoint only; smart events often missing over ONVIF |
 | Axis | `VideoSource/MotionAlarm` (State); VMD4: `tnsaxis:CameraApplicationPlatform/VMD/...` | most standard-compliant; also native event streams |
 | Foscam HD (ours) | none (no event service) | poll `getDevState` |
 
 Topic namespaces (`tns1:` = `http://www.onvif.org/ver10/topics`) and prefixes differ per vendor:
 match on the topic path after stripping the prefix, and accept both `IsMotion` and `State`.
-Milestone's ONVIF driver uses exactly that list of motion topic/data pairs.
+A commercial VMS's ONVIF driver uses exactly that list of motion topic/data pairs.
 
 ### 4.3 How existing software consumes camera events
 
@@ -270,8 +270,8 @@ Milestone's ONVIF driver uses exactly that list of motion topic/data pairs.
   on top; it records 10 s segments into a cache and keeps those inside `pre_capture`/`post_capture`
   (default 5 s each, max 60 s pre). It does not use camera events for recording (ONVIF is used for
   PTZ/autotracking).
-* **Synology Surveillance Station** / **Blue Iris**: offer "detection by camera" using vendor APIs
-  or ONVIF events, with their own motion detection as alternative; Blue Iris users test with ONVIF
+* **Commercial NVR apps and video management systems**: offer "detection by camera" using vendor
+  APIs or ONVIF events, with their own motion detection as alternative; their users test with ONVIF
   Device Manager to see whether the camera sends events at all.
 
 ### 4.4 Reliability tips (collected)
@@ -403,14 +403,12 @@ Foscam A and Foscam B → `getDevState` polling (no ONVIF events on this firmwar
 * HA Hikvision integration: <https://www.home-assistant.io/integrations/hikvision>; hikvision_next:
   <https://github.com/maciej-or/hikvision_next>
 * HA ONVIF integration (webhook/PullPoint, event list): <https://www.home-assistant.io/integrations/onvif/>
-* Milestone ONVIF driver, events and motion topics: <https://doc.milestonesys.com/latest/en-US/onvifdriver/events.htm>
 * ONVIF Profile S v1.2 / v1.3: <https://www.onvif.org/wp-content/uploads/2018/08/ONVIF_Profile_-S_Specification_v1-2.pdf>,
   <https://www.onvif.org/wp-content/uploads/2019/12/ONVIF_Profile_-S_Specification_v1-3.pdf>;
   Event Handling test spec: <https://www.onvif.org/wp-content/uploads/2022/07/ONVIF_Event_Handling_Device_Test_Specification_21.12.pdf>
 * Tapo ONVIF motion threads: <https://community.tp-link.com/en/smart-home/forum/topic/662098>,
   <https://community.tp-link.com/en/home/forum/topic/839478>
-* Blue Iris ONVIF events / Reolink misses: <https://ipcamtalk.com/threads/onvif-alerts-w-blue-iris.82388/post-934843>,
-  <https://www.ipcamtalk.com/threads/bi-misses-onvif-events-from-reolink.74700>
+* ONVIF events missed from Reolink cameras (forum): <https://www.ipcamtalk.com/threads/bi-misses-onvif-events-from-reolink.74700>
 * Scrypted plugins: <https://npmjs.com/package/@scrypted/hikvision>, <https://npmjs.org/package/@scrypted/onvif>,
   <https://npmjs.com/package/@scrypted/opencv>
 * Frigate recording docs: <https://docs.frigate.video/configuration/record/>

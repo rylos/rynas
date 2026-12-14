@@ -12,9 +12,9 @@ calls it **Surveillance**; the phone app is **RyNAS Surveillance**. Decisions ar
   fit next to Samba and the rest on 2–4 GB machines with sleeping disks.
 - What a home or small office needs most is simpler and cheaper: **record when the camera
   says something happened**, find it fast, get a push that opens the exact moment, watch live
-  from the browser and the phone. The market went the same way: Synology removed its own
-  motion detection in Surveillance Station 9.2, UniFi takes only camera motion from
-  third-party cameras, QNAP caps NVR motion at 2 channels (`research/commercial.md` §8).
+  from the browser and the phone. The market went the same way: commercial systems dropped
+  their own motion detection, take only camera motion from third-party cameras or cap NVR
+  motion at 2 channels (`research/commercial.md` §1).
 - One identity and one permission model: rynas users and groups, paired devices, rynas
   notifications and push, no second account system, no licences.
 
@@ -46,7 +46,7 @@ calls it **Surveillance**; the phone app is **RyNAS Surveillance**. Decisions ar
 
 ## What the best systems do that we must match or beat
 
-Ranked by daily impact (`research/commercial.md` §9). "Beat" = where we aim above them.
+Ranked by daily impact (`research/commercial.md` §2). "Beat" = where we aim above them.
 
 1. **A timeline that answers "what happened?" in seconds**: event markers by type, thumbnails
    while scrubbing, next/previous event, skip quiet periods. *Beat*: thumbnails are camera

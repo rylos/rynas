@@ -45,10 +45,9 @@ The model is a **hybrid of Proxmox and open core**:
 | Product | License | Monetization | Lesson for rynas |
 |---|---|---|---|
 | TrueNAS CE / Enterprise | GPL + proprietary components | hardware appliances; HA, RDMA and iSER Enterprise-only ([forum 25.04](https://www.reddit.com/r/truenas/comments/1iomzcm/truenas_2504beta1_now_available/), [Wikipedia](https://en.wikipedia.org/wiki/TrueNAS)) | exclusive HA and enterprise features do not annoy homelab users |
-| Unraid (since 2024) | proprietary | Starter $49, Unleashed $109, Lifetime $249; after the first year $36/year for updates, but the system keeps working ([unraid.net/blog/new-pricing](https://unraid.net/blog/new-pricing)) | if the license expires the system keeps working: expiry only removes updates |
+| A commercial NAS OS (since 2024) | proprietary | tiered licenses from about $50 to $250 one-off; after the first year a yearly fee for updates, but the system keeps working | if the license expires the system keeps working: expiry only removes updates |
 | OpenMediaVault | GPLv3 | donations | large community, no revenue |
-| HexOS | proprietary, based on TrueNAS | lifetime $199 in early access, then $299 per server; cloud backup and support extra ([nascompares 2026](https://nascompares.com/2026/07/22/is-hexos-still-ok-checking-in-with-hexos-in-mid-2026/)) | usage-based services (cloud) stay outside the license |
-| Synology DSM | proprietary | sold with the hardware | not applicable |
+| A commercial NAS OS based on TrueNAS | proprietary | lifetime license per server (about $200–300); cloud backup and support extra | usage-based services (cloud) stay outside the license |
 | Portainer CE / BE | CE zlib; BE proprietary | BE free up to 3 nodes, one license per organization, annual renewal ([portainer.io/take-3](https://www.portainer.io/take-3)) | a free tier for small use generates many sales leads |
 | GitLab CE / EE | CE MIT; EE source-available | open core | exclusive plugins work if they address organizational needs, not base features |
 | Sentry | FSL (2023) | SaaS | the license was created to forbid competition, not internal use ([Sentry blog](https://blog.sentry.io/introducing-the-functional-source-license-freedom-without-free-riding/)) |
@@ -111,7 +110,7 @@ The model is a **hybrid of Proxmox and open core**:
 
 **Choice: a hybrid.**
 1. **Same core, different channel** (like Proxmox). `community` gets every release immediately. `business` gets the same release after 2-4 weeks without regressions, plus security backports on a **2-year LTS** line. Companies need stability, not more code.
-2. **Exclusive plugins** only for organizational, scale or compliance needs. **Everything a homelab needs stays free**: SMB/NFS, ZFS/Btrfs, snapshots, users, local backup, basic AD join, Docker/apps, notifications. This is the lesson from GitLab and TrueNAS. The opposite, removing base features, is what angered the Unraid and Netdata communities.
+2. **Exclusive plugins** only for organizational, scale or compliance needs. **Everything a homelab needs stays free**: SMB/NFS, ZFS/Btrfs, snapshots, users, local backup, basic AD join, Docker/apps, notifications. This is the lesson from GitLab and TrueNAS. The opposite, removing base features, is what angered the communities of a commercial NAS OS and of Netdata.
 
 **Proposed tiers (indicative prices, per server per year):**
 
@@ -129,14 +128,14 @@ A Portainer-style free tier, "1 business server free", is an option for generati
 - **Replication and data protection:** scheduled NAS-to-NAS replication with retention; immutable/WORM snapshots.
 - **Management and access:** **multi-NAS console**, the best "MSP" candidate; granular RBAC with delegation.
 - **Compliance:** signed, exportable audit log (syslog/SIEM); compliance reports (e.g. NIS2/GDPR backups).
-- **Encrypted cloud backup** (S3/B2) with policies and reports. If we ever offer our own cloud storage, it should be treated as a usage-based service, as HexOS does.
+- **Encrypted cloud backup** (S3/B2) with policies and reports. If we ever offer our own cloud storage, it should be treated as a usage-based service, as a commercial NAS OS does.
 - **Two-node HA/failover** (phase 2).
 - **White-label** for MSPs; support.
 
 **Key verification without hostile DRM.**
 - **Format:** **Ed25519**-signed license file: JSON with customer, tier, number of servers, expiry, key ID and signature. The binary contains the public key, crate `ed25519-dalek`. Verification happens **locally, offline**, without contacting any server.
 - **Machine binding:** optional and permissive. A hash of the `machine-id` declared in the file, with self-service reset from the customer portal. Never bind it to hardware.
-- **Expiry:** removes **only** access to the business repo and new business plugin updates (Unraid style). Installed business plugins **keep working** with a 30-day grace period and then a warning. Never block shares, storage or data.
+- **Expiry:** removes **only** access to the business repo and new business plugin updates (as a commercial NAS OS does). Installed business plugins **keep working** with a 30-day grace period and then a warning. Never block shares, storage or data.
 - **Warnings:** no popup for Community. A discreet dashboard warning appears only when a business plugin is active without a valid license.
 - **Enforcement:** mostly contractual (BSL license + EULA) and through repo authentication, not obfuscation. The code is readable: whoever wants to bypass the checks will manage anyway, and paying customers must not be penalized.
 - **Telemetry:** optional, with explicit consent (opt-in) and documented.

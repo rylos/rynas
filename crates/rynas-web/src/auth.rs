@@ -6,7 +6,7 @@
 //!   method other than GET/HEAD/OPTIONS also needs the session's CSRF token in `X-CSRF-Token`.
 //!   Login itself takes JSON only, which a cross-site form cannot send without a CORS
 //!   preflight.
-//! - Only user-initiated requests renew the idle timeout (like DSM and Proxmox VE: an open
+//! - Only user-initiated requests renew the idle timeout (like Proxmox VE: an open
 //!   tab alone does not keep a session alive). SSE streams (`/events`, `*/stream`) and
 //!   requests marked [`BACKGROUND_HEADER`]`: 1` — the UI's timers, polling and reconnects —
 //!   are checked but do not renew it; streams end when their session does.

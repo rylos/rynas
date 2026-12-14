@@ -21,10 +21,9 @@ Debian package versions come from sources.debian.org, checked on 2026-11-05.
 
 | System | Model | Implications for rynas |
 |---|---|---|
-| **DSM** | "Synology ACL": proprietary NFSv4/Windows-style ACLs, enforced by a patched kernel on btrfs/ext4 | Cannot be reproduced on Debian: no kernel patches |
+| **A commercial NAS OS** | proprietary NFSv4/Windows-style ACLs, enforced by a patched kernel on btrfs/ext4 | Cannot be reproduced on Debian: no kernel patches |
 | **TrueNAS** | ZFS with native NFSv4 ACLs, which map 1:1 to Windows ACLs. POSIX ACLs remain for "legacy"/multiprotocol shares. Share "Purposes" (presets): Default, Multi-Protocol, Time Machine, Final Cut Pro, Legacy | btrfs does **not** support NFSv4 ACLs. The preset idea, however, is worth taking |
 | **OMV** | Share privileges rendered as `valid users`/`read list`/`write list`, plus a POSIX ACL tab on the filesystem and "Extra options" | The closest model to rynas |
-| **Unraid** | Public/Secure/Private per share, Samba users | Too simplistic |
 
 **Proposal for rynas:**
 
@@ -58,7 +57,7 @@ fruit:nfs_aces = no                   # prevents Macs from rewriting permissions
 fruit:wipe_intentionally_left_blank_rfork = yes
 fruit:delete_empty_adfiles = yes
 fruit:model = MacSamba
-access based share enum = yes         # hides inaccessible shares (DSM style)
+access based share enum = yes         # hides inaccessible shares
 interfaces = <lan>; bind interfaces only = yes
 multicast dns register = no           # rynas generates the Avahi files (as OMV does)
 log level = 1 auth_audit:3
@@ -83,7 +82,7 @@ hide dot files = yes
 **Things to know:**
 
 - **VFS module order matters:** fruit goes before streams_xattr. If a share redefines `vfs objects`, it must repeat the global ones (a classic mistake among OMV and TrueNAS users).
-- **Recycle bin:** Samba never empties `#recycle`. rynas needs a task (D-TASKS), "empty after N days", like DSM's recycle bin schedule. Then two per-share options: "admins only" (`directory_mode 0700` and owned by root) or visible.
+- **Recycle bin:** Samba never empties `#recycle`. rynas needs a task (D-TASKS), "empty after N days". Then two per-share options: "admins only" (`directory_mode 0700` and owned by root) or visible.
 - **Previous versions:** `shadow_copy2`, as already decided. `vfs_btrfs` adds server-side copy as a clone (reflink).
 - **Time Machine, "Time Machine" preset:**
   - a dedicated subvolume, with `path = /vol1/timemachine/%U` for one backup per user;
@@ -107,7 +106,7 @@ hide dot files = yes
 - **Audit:**
   - `vfs_full_audit` with `full_audit:prefix = %u|%I|%S`;
   - logged operations: `success = connect disconnect openat renameat unlinkat mkdirat` and `failure = connect`;
-  - `facility = LOCAL5`, then journald, then the rynas Log Center ("File access log", like DSM's transfer log);
+  - `facility = LOCAL5`, then journald, then the rynas Log Center ("File access log", a transfer log);
   - off by default (very verbose), can be enabled per share.
 - **Extra options:** per-share and global text boxes, like OMV's "Extra options" and TrueNAS's "Additional parameters" (which TrueNAS has confined to "Legacy" shares).
   - The candidate file is validated with `testparm -s` before being applied.
@@ -124,7 +123,6 @@ hide dot files = yes
 - **What others do:**
   - **OMV:** when the password is set from the UI it calls `smbpasswd -a -s`/`pdbedit`. If you change it with `passwd` from a shell, the Samba password does not change, and this is documented.
   - **TrueNAS:** the middleware stores the NT hash in its own DB ("SMB user" flag) and regenerates `passdb.tdb`. Since 25.x the explicit SMB flag is required.
-  - **DSM:** `synouser` keeps both.
 - **rynas:** every password change goes through `rynasd`, which atomically runs `chpasswd` plus `pdbedit -a -t`.
   - The NT hash (equivalent to the password) goes into SQLite **encrypted**, so `passdb` can be rebuilt, and it is exported only encrypted in `.rynasbak` (D-CFGBAK).
   - Per user: an "SMB access" toggle. Users created outside rynas get an "SMB password needs reset" badge.
@@ -165,7 +163,7 @@ hide dot files = yes
 
 **SFTP:** OpenSSH with `Match Group rynas-sftp`, `ForceCommand internal-sftp`, `ChrootDirectory /run/rynas/sftp/%u`.
 
-- In that directory `rynasd` bind-mounts only the shares the user can access, as DSM does ("SFTP: shared folders").
+- In that directory `rynasd` bind-mounts only the shares the user can access ("SFTP: shared folders").
 - Admins keep their normal shell.
 
 **Verdict on SFTPGo:** not as the core's single plugin.
@@ -202,8 +200,8 @@ It fits instead as a **curated app**, for those who want virtual users, S3 backe
   - `path`, `auth users`, `secrets file = /etc/rsyncd.secrets` (mode 600);
   - module `uid`/`gid`, `use chroot = yes`, `read only`, `hosts allow = <LAN>`;
   - `fake super = yes`, so owners and permissions from the sender (another NAS) are kept in xattrs without needing root.
-- **rsync accounts separate** from rynas users, like DSM's "rsync accounts": the daemon password sits in plaintext in the secrets file.
-- **Hyper Backup compatibility**, "rsync-compatible server" destination: daemon mode, account and module with write access. There are two modes: "single-version copy" (readable files) or multi-version (`.hbk` format, readable only with Synology tools). The UI must say so.
+- **rsync accounts separate** from rynas users ("rsync accounts"): the daemon password sits in plaintext in the secrets file.
+- **Compatibility with commercial NAS backup suites**, "rsync-compatible server" destination: daemon mode, account and module with write access. There are two modes: "single-version copy" (readable files) or multi-version (a proprietary format, readable only with the vendor's tools). The UI must say so.
 - **rsync over SSH:** keys in `authorized_keys` with `command="rrsync -wo /vol1/backup/x",restrict` (`rrsync` already ships in the rsync package). This is the recommended way beyond the LAN: the daemon protocol is not encrypted.
 
 **S3 as a backup destination (app, not core):**
@@ -226,7 +224,7 @@ For restic and kopia there is also `rest-server --append-only` (already in the b
 - **Syncthing:** app (trixie 1.29.5; upstream is at v2 with a SQLite DB), with the shares mounted and the same `PUID`.
 - **Public links, in the `files` module, phase 2:**
   - random 128-bit token, expiry, password (argon2), download limit;
-  - write-only "file request", like DSM's File Request;
+  - write-only "file request";
   - Caddy route `share.<domain>/s/<token>` **without** forward_auth, with rate limiting and audit;
   - requires the public profile with explicit confirmation (D-EXPOSE); otherwise links work only on LAN/Tailscale.
 
@@ -236,8 +234,8 @@ For restic and kopia there is also `rest-server --append-only` (already in the b
 |---|---|---|---|---|
 | 1 | SMB: matrix → POSIX ACLs, presets (Standard / Multiprotocol / Time Machine / Huge folders), recycle bin with cleanup, shadow_copy2, wsdd2 + Avahi, password sync | builtin | 1 | it is 80% of real-world use |
 | 2 | NFS v4.2 (+ v3 on demand), explicit `fsid` | builtin | 1 | Linux, Proxmox, VMs |
-| 3 | File Services page + protocols section in the share wizard | core UI | 1 | as in DSM |
-| 4 | SFTP (OpenSSH chroot) + rsyncd/rrsync | `file-services` plugin | 2 | backups to and from other NASes (Hyper Backup) |
+| 3 | File Services page + protocols section in the share wizard | core UI | 1 | one place for every protocol |
+| 4 | SFTP (OpenSSH chroot) + rsyncd/rrsync | `file-services` plugin | 2 | backups to and from other NASes (commercial NAS backup suites too) |
 | 5 | WebDAV in the `files` worker + public links | `files` | 2 | needs Caddy and the Web access module |
 | 6 | FTP/FTPS (vsftpd) LAN only | `file-services` plugin | 2 | old scanners |
 | 7 | `full_audit` auditing → Log Center | shares-smb | 2 | needs the log center |
@@ -289,7 +287,6 @@ The share × users matrix stays on the Shares page. This page holds the share ×
 - MinIO archived: https://github.com/minio/minio ; https://blog.vonng.com/en/db/minio-resurrect/ ; https://pinggy.io/blog/minio_archived_self_hosted_s3_alternatives/
 - SFTPGo: https://github.com/drakkan/sftpgo/releases ; https://docs.sftpgo.com/latest/
 - Garage: https://github.com/deuxfleurs-org/garage
-- Hyper Backup, rsync destinations: https://kb.synology.com/sv-se/DSM/help/HyperBackup/data_backup_destination ; https://www.rsync.net/resources/howto/synology.html
 - shadow_copy2 (already in `snapshots-replication.md`): https://manpages.debian.org/vfs_shadow_copy2
 
 **To verify:**

@@ -70,26 +70,26 @@ Source: <https://learn.netdata.cloud/docs/collecting-metrics/processes-and-syste
   files: one read per group instead of one per process.
 
 ### Other NAS systems
-- DSM Resource Monitor › Task Manager: a **Services** view (packages and system services with
+- The reference NAS OS's resource monitor: a **Services** view (packages and system services with
   their CPU and memory, expandable to processes) and a Processes view. Stopping is done on the
   service or package, not on the PID.
-- QTS Resource Monitor › Processes: sortable list with **"Group by application"**, so the
-  processes of an app or system feature are counted together; QNAP's own advice for a hog is
-  to disable the app, not to kill the process.
-- TrueNAS and Unraid have no process manager in the web interface (a shell, `htop`, or a
+- Another commercial NAS OS: sortable process list with **"Group by application"**, so the
+  processes of an app or system feature are counted together; the vendor's own advice for a
+  hog is to disable the app, not to kill the process.
+- TrueNAS has no process manager in the web interface (a shell, `htop`, or a
   plugin); container usage is shown on the container pages.
 
 ## 2. What rynas takes
 
 | Idea | From | Why it fits rynas |
 |---|---|---|
-| Group by what the user knows: system service, container (named after the catalogue app when it is one), user session, user services, kernel | Task Manager, QTS, DSM, KDE, Netdata | the rest of rynas speaks of services, apps and containers; a PID means nothing to most NAS owners |
+| Group by what the user knows: system service, container (named after the catalogue app when it is one), user session, user services, kernel | Task Manager, commercial NAS OSes, KDE, Netdata | the rest of rynas speaks of services, apps and containers; a PID means nothing to most NAS owners |
 | Group totals (CPU, memory, disk I/O) and the group row first, processes below | Task Manager, Netdata | answers "which service" in one look |
 | Flat view sortable by CPU, memory, disk read, disk write, age, name | btop, htop | the expert answer, one click away |
 | Tree view (parent/child), kernel threads hidden by default | btop, htop, GNOME | shows who started what (smbd children, container init) |
 | Filter as you type on name, command line, user, group | btop, htop | finds `rsync` or a user's session quickly |
 | Detail panel with command line, user, state, threads, nice, I/O class, cgroup/unit, start time, listening ports, PSS, and a CPU/memory graph of that process | btop (graphs), Resource Monitor (ports), GNOME (properties) | everything needed to decide what to do, no shell |
-| Restart the service or container instead of killing a process it would restart | Task Manager (services), DSM/QTS advice | systemd restarts a killed service process anyway; restart is the real fix |
+| Restart the service or container instead of killing a process it would restart | Task Manager (services), commercial NAS vendors' advice | systemd restarts a killed service process anyway; restart is the real fix |
 | Terminate/kill with confirmation, priority with named levels | btop, GNOME | familiar and safe |
 | Protected processes: no kill buttons, and the server refuses | Task Manager | a click must never take rynas, SSH, PID 1 or the kernel down |
 | Disk I/O rates per process from `/proc/<pid>/io`, per group from the sum | htop, Resource Monitor, Netdata | on a NAS the disks are the scarce resource |

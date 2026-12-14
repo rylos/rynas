@@ -399,7 +399,7 @@ UI texts below are illustrative (en), translated like the rest of the plugin.
   event play at 8× with a "fast" badge, event blocks at the chosen speed; turning it off plays
   everything at the chosen speed.
 - Speeds 0.5×–4× play every frame; 8× and 16× play key frames only (the server sends only key
-  frame samples, as DS cam does at its top speed), so the network and the NAS cost stay
+  frame samples, as a commercial NVR app does at its top speed), so the network and the NAS cost stay
   bounded.
 - Reverse playback: frame stepping back and −10 s only (no continuous reverse in phase 1).
 

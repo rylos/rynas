@@ -1,4 +1,4 @@
-//! Network (DSM Control Panel › Network, Proxmox System › Network, Cockpit Networking): the
+//! Network (Proxmox System › Network, Cockpit Networking): the
 //! interfaces with their live state, staged IPv4 settings with a clear diff, and the timed
 //! transaction of D-NET — Apply starts a test that rolls back by itself unless it is confirmed
 //! from the new network within N seconds ([`trial`]). Revisions with restore, rescue paths

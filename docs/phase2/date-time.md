@@ -7,7 +7,7 @@ manual setting while sync is off, and notifications when the clock is not synchr
 ## 1. Research
 
 ### How mature systems do it
-- **Synology DSM** (Control Panel › Regional Options › Time): time zone drop-down; "Synchronize
+- **A commercial NAS OS**: time zone drop-down; "Synchronize
   with NTP server" with a server field and *Update now*; "Manually" with date/time fields and
   "Synchronize with computer"; a separate *NTP Service* tab turns the NAS into a time server for
   the LAN. A NAS left on "Manually" is the usual reason it misses daylight saving changes.
@@ -186,7 +186,7 @@ alarm stays open between 0.5 and 1 s.
 - Per-server options (prefer, poll limits, NTS): chrony only and rarely needed on a NAS.
 
 ## 6. Follow-ups
-- **Serve time to the LAN** (DSM's NTP Service): chrony only (`allow <subnet>` in
+- **Serve time to the LAN** (an NTP service for clients): chrony only (`allow <subnet>` in
   `/etc/chrony/conf.d/rynas-serve.conf`, restart), so with timesyncd it means replacing the
   daemon; UDP 123 and the LAN subnets belong with the firewall work. Not cheap enough for now.
 - Time zone in the configuration backup (`.rynasbak`) and in the first-run wizard.

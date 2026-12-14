@@ -1,4 +1,4 @@
-//! Users & Groups (DSM Control Panel › User & Group, TrueNAS Credentials › Local Users): local
+//! Users & Groups (TrueNAS Credentials › Local Users): local
 //! Linux accounts managed by rynasd. Tables with search, a side drawer to create or edit,
 //! password with strength meter, deletion with confirmation, group members editor. Every write
 //! stages a pending change (`/config/apply` applies it).

@@ -10,12 +10,12 @@ a decision. Product names appear here only (research), never in UI, code or comm
 |---|---|---|
 | Management | Immich: timeline, "recently added", archive, favorites, rating, 30-day trash, PIN locked folder, stacks, duplicate resolution, memories, nightly integrity check. PhotoPrism: forced RAW+JPEG and live stacks, optional stacking by sequence/time/ID; "private" flag. | timeline + folders, favorite, rating, archive flag, trash through the rynas recycle bin, RAW+JPEG/live/burst stacks, exact duplicates; later locked folder, similar duplicates, memories |
 | Metadata | Immich writes XMP sidecars (`IMG.jpg.xmp`), merges, **fails silently on read-only mounts**; album data of external libraries is lost when files move. | DB first, optional async XMP write-back per library with a visible error when it cannot write |
-| Albums | Immich: manual albums, viewer/editor, no smart albums (workflows instead). Synology: conditional albums; with shared-space sources they need full access and **are deleted when access shrinks**. | manual + smart albums (saved search) + "album from folder" view; a smart album over several libraries shows only what the viewer may read, never deleted on permission changes |
-| People | Immich: name, merge, hide, cover, birthday, min faces (3), per user; "cluster groups" (v3.2) needed a re-run that lost names; person sharing (v3.3). Synology: name, hide, merge, manual assign. | people **per library** (personal private, shared common), "not this person", min faces, hide, merge; later aliases per user, birthdays, pets |
+| Albums | Immich: manual albums, viewer/editor, no smart albums (workflows instead). A commercial NAS photo app: conditional albums; with shared-space sources they need full access and **are deleted when access shrinks**. | manual + smart albums (saved search) + "album from folder" view; a smart album over several libraries shows only what the viewer may read, never deleted on permission changes |
+| People | Immich: name, merge, hide, cover, birthday, min faces (3), per user; "cluster groups" (v3.2) needed a re-run that lost names; person sharing (v3.3). A commercial NAS photo app: name, hide, merge, manual assign. | people **per library** (personal private, shared common), "not this person", min faces, hide, merge; later aliases per user, birthdays, pets |
 | Places | Immich: offline GeoNames geocoding; MapLibre with vector tiles from its own service, custom style URL. OSM tile policy forbids offline/bulk use. PMTiles: one file, HTTP range reads, planet ≈ 120 GB, z0–6 ≈ 60 MB. | GeoNames cities500 + admin1/2 in SQLite; MapLibre + local low-zoom PMTiles by default, optional regional extract or external style URL; location stripped from public links by default |
-| Search | Immich: CLIP/SigLIP2, filters, OCR, AND/OR v2. PhotoPrism: `filter:value` syntax. Synology: quick filters on EXIF, "subjects". | filter chips + `filter:value` syntax on FTS5 now; OCR and semantic search later, optional |
-| Sharing | Immich: album roles, partner sharing (whole library), links with expiry/password/upload/slug. Synology: viewer/downloader/provider, "photo request" links. Ente: collaborator/viewer, device limit, allow uploads. | album roles viewer/contributor/editor; links with password, expiry, download, upload, location on/off (off), EXIF on/off; later filtered partner sharing and request links |
-| Spaces | Synology: Personal Space = `homes/<u>/Photos`; Shared Space = `/photo` share, Photos' own permissions (viewer/downloader/uploader/manager) separate from the share ACLs. Immich: one owner per library, **no shared space** (long-standing request; only a fork has it). Ente: no shared space. | personal = `~/Photos`, shared = shares marked as photo libraries, rights = the share's rights in rynas (one permission model, not two) |
+| Search | Immich: CLIP/SigLIP2, filters, OCR, AND/OR v2. PhotoPrism: `filter:value` syntax. A commercial NAS photo app: quick filters on EXIF, "subjects". | filter chips + `filter:value` syntax on FTS5 now; OCR and semantic search later, optional |
+| Sharing | Immich: album roles, partner sharing (whole library), links with expiry/password/upload/slug. A commercial NAS photo app: viewer/downloader/provider, "photo request" links. Ente: collaborator/viewer, device limit, allow uploads. | album roles viewer/contributor/editor; links with password, expiry, download, upload, location on/off (off), EXIF on/off; later filtered partner sharing and request links |
+| Spaces | A commercial NAS photo app: personal space = `homes/<u>/Photos`; shared space = `/photo` share, the app's own permissions (viewer/downloader/uploader/manager) separate from the share ACLs. Immich: one owner per library, **no shared space** (long-standing request; only a fork has it). Ente: no shared space. | personal = `~/Photos`, shared = shares marked as photo libraries, rights = the share's rights in rynas (one permission model, not two) |
 | Mobile API | Immich: `timeline/buckets` (month counts) + `timeline/bucket` columnar arrays (`id[]`, `ratio[]`, `thumbhash[]`, …), delta sync since v3.0. | same shape: month buckets + columnar detail with aspect ratio and thumbhash; cursor `(updated_at, id)` delta sync for an offline cache |
 
 Sources: Immich docs ([sharing](https://docs.immich.app/features/sharing),
@@ -24,13 +24,12 @@ Sources: Immich docs ([sharing](https://docs.immich.app/features/sharing),
 [locked folder](https://docs.immich.app/features/locked-folder),
 [geocoding](https://docs.immich.app/features/reverse-geocoding), [map styles](https://docs.immich.app/guides/custom-map-styles),
 [time bucket DTO](https://raw.githubusercontent.com/immich-app/immich/main/server/src/dtos/time-bucket.dto.ts)),
-Synology ([DSM 7.3 spec](https://www.synology.com/en-global/dsm/7.3/software_spec/synology_photos),
-[shared space permissions](https://kb.synology.com/en-me/DSM/tutorial/How_do_I_set_access_permissions_for_Synology_Photos_Shared_Space)),
+the vendor documentation of a commercial NAS photo app,
 PhotoPrism ([stacks](https://docs.photoprism.app/user-guide/organize/stacks/),
 [filters](https://docs.photoprism.app/user-guide/search/filters/)),
 Ente ([sharing](https://ente.com/help/photos/features/sharing-and-collaboration/share)),
 [OSM tile policy](https://operations.osmfoundation.org/policies/tiles/), [Protomaps](https://docs.protomaps.com/guide/getting-started).
-The Synology help pages render without text to a fetcher: the separation of Photos
+That vendor's help pages render without text to a fetcher: the separation of the app's
 permissions from share ACLs is *(unverified)*.
 
 ## 2. Faces
@@ -123,7 +122,7 @@ exiftool-vendored `Timezones.ts`; PhotoPrism `internal/meta/resolver.go`, `exif.
 `pkg/txt/datetime.go`, `pkg/fs/filepath.go`, `internal/photoprism/mediafile.go`; Ente
 `web/packages/gallery/services/upload/date.ts`, `upload-service.ts`; digiKam
 `metaengine_item.cpp`, `dimgloader.cpp`; Google's Motion Photo format 1.0; ExifTool's Apple and
-QuickTime tag tables; Synology's similar-photos post).
+QuickTime tag tables; a commercial NAS vendor's similar-photos post).
 
 | Topic | What others do | rynas (M1a) |
 |---|---|---|
@@ -131,7 +130,7 @@ QuickTime tag tables; Synology's similar-photos post).
 | Time zone | exiftool-vendored: offset tags (not plain OffsetTime) → GPS position → GPS time difference → videos as UTC; PhotoPrism puts GPS position first (wrong near borders) | offset tag → GPS time difference (15-minute steps) → unknown (wall clock kept). Zone from the GPS position: M3, from the offline GeoNames table (it has a zone per place) |
 | File-name quirks | Pixel `PXL_` names are UTC; WhatsApp names carry a date only | `PXL_` read as UTC; a date-only name takes the file's time when it falls on that day |
 | Live photos | Immich pairs by Apple ContentIdentifier only and hides the video; PhotoPrism by same name in the folder; Ente by base name, both ≤ 20 MiB, dates within a day. Samsung/Google motion photos: video embedded (XMP MotionPhoto/MicroVideo, Container directory), the flag alone is not proof | same base name in the folder and within a day; video hidden behind the photo. ContentIdentifier and embedded motion videos: with the maker notes / video milestone |
-| Stacks | PhotoPrism: same name always (RAW+JPEG, live); sequence, unique ID and place-and-time stacks optional and off by default. Immich: manual stacks only (burst ids stored, not used). Synology: perceptual "similar" grouping within ±12 h | RAW+JPEG, live, Apple edits (`IMG_E…`), Pixel variants, named bursts (`_BURST…`, `YYYYMMDD_HHMMSS_NNN`); no stack from sequence or time alone |
+| Stacks | PhotoPrism: same name always (RAW+JPEG, live); sequence, unique ID and place-and-time stacks optional and off by default. Immich: manual stacks only (burst ids stored, not used). A commercial NAS photo app: perceptual "similar" grouping within ±12 h | RAW+JPEG, live, Apple edits (`IMG_E…`), Pixel variants, named bursts (`_BURST…`, `YYYYMMDD_HHMMSS_NNN`); no stack from sequence or time alone |
 | Rescans and moves | Immich: mtime only, path identity, moved files become new assets, missing files offline then trash after 30 days. PhotoPrism: size + mtime; unknown path looked up by whole-file SHA-1 (rename if the old path is gone) | (dev, inode, size, mtime); a new path with the inode, size and time of a missing one is a rename (identity kept); missing files deleted after a complete walk (no user data yet: "offline with a grace period" when albums and favorites exist) |
 | Exclusions | Immich: `@eaDir`, `._*`, `#recycle`, `#snapshot`, `.stversions`, `.stfolder`, hidden; PhotoPrism: names starting with `.`, `@`, `_.`, `__`, `.ppignore` | hidden names, every `@…`, `#snapshot`, `#recycle`, `lost+found`; links never followed, one file system |
 | Hash | Immich and PhotoPrism: SHA-1 of the whole file (Immich external libraries: of the path); digiKam: partial MD5 (collisions on TIFF) | BLAKE3 of the whole file, after the metadata |

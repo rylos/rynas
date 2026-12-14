@@ -1,6 +1,6 @@
 # rynas: system reliability. Configuration backup, logs, flash, zram and tweaks
 
-**Summary.** Treat the system disk as expendable. What matters is the configuration: the user reinstalls Debian, restores a rynas archive and is back up. This is the TrueNAS and Unraid model.
+**Summary.** Treat the system disk as expendable. What matters is the configuration: the user reinstalls Debian, restores a rynas archive and is back up. This is the TrueNAS model, and that of other appliance NAS systems.
 
 Logs and flash need an automatic profile for the system disk, with settings applied as drop-ins, never by editing package files. Automatic changes are few and reversible; everything else is proposed with an explanation. Many of the network and Samba tweaks circulating online are myths.
 
@@ -14,10 +14,10 @@ On synodeb one detail changes the priorities. The 128 MB DOM is only used for bo
 
 | Product | Format | Automatic | History and diff | Secrets | Lesson for rynas |
 |---|---|---|---|---|---|
-| **DSM** | `.dss` | yes, to Synology Account after **every change** in Control Panel; removed after 180 days without uploads | no (effectively the latest copy per NAS) | included | backup triggered by changes, not by a schedule ([KB](https://www.synology.com/en-us/knowledgebase/tutorials/511)) |
+| **Reference NAS OS** | own settings file | yes, to the vendor account after **every change** in the settings; removed after 180 days without uploads | no (effectively the latest copy per NAS) | included | backup triggered by changes, not by a schedule |
 | **TrueNAS** | `.db` (+ `.tar` with the **secret seed**) | no; scheduling requires TrueCommand. Offers a save before every update | no | encrypted with the seed: without the seed, SMB passwords, ZFS keys and cloud/SSH credentials are lost | **the scenario not to repeat**: single archive, secrets encrypted with a passphrase ([doc](https://www.truenas.com/docs/scale/systemsettings/advanced/managesysconfig), [25.04](https://www.truenas.com/docs/scale/25.04/scaleuireference/systemsettings/updatescreensscale/)) |
 | **OMV** | no official export | `openmediavault-backup` plugin (fsarchiver, dd, borg, rsync of the root); community `omv-regen` | no | — | imaging the root is clumsy; nobody has a proper configuration export |
-| **Unraid** | `config/` folder on the USB stick | Connect Flash Backup to the cloud, configuration only, files under 10 MB | no | **excludes** passwords and WireGuard keys until encryption is available | separate configuration from binaries and logs ([doc](https://docs.unraid.net/unraid-connect/automated-flash-backup)) |
+| **A commercial NAS OS booting from USB** | `config/` folder on the USB stick | cloud flash backup, configuration only, files under 10 MB | no | **excludes** passwords and WireGuard keys until encryption is available | separate configuration from binaries and logs |
 | **OPNsense** | `config.xml` | yes, one revision per change, configurable count | **yes: unified diff between any two revisions**, download, restore | optional export encryption | **the model to copy** ([doc](https://docs.opnsense.org/manual/backups.html)) |
 | **Proxmox** | `/etc/pve` (pmxcfs `config.db`) | no official export; host backup with `proxmox-backup-client` | no | — | — |
 
@@ -78,11 +78,11 @@ Always through pending → diff → apply. DB schema migration runs forward with
 1. **Drop-in `/etc/systemd/journald.conf.d/50-rynas.conf`** generated from the profile:
    - normal disk: `SystemMaxUse=500M`, `MaxRetentionSec=3month`;
    - flash disk or HDD with spin-down: see §3.
-2. **rynas audit** (logins, applies, file actions, sudo from the UI) in an SQLite `audit` table, plus a copy in the journal with structured fields (`RYNAS_USER=`, `RYNAS_ACTION=`). This is the equivalent of what DSM shows in Log Center.
+2. **rynas audit** (logins, applies, file actions, sudo from the UI) in an SQLite `audit` table, plus a copy in the journal with structured fields (`RYNAS_USER=`, `RYNAS_ACTION=`). This is the equivalent of the log center of commercial NAS systems.
 3. **SMB audit**: `vfs_full_audit` per share, optional, only for modifying operations (`full_audit:success = mkdirat renameat unlinkat pwrite`, `facility = local5`), into the journal. On busy shares it produces a lot of logs: **disabled by default** and with a warning.
 4. **UI viewer** (already planned): journal via `sd-journal` or `journalctl -o json --follow` over WebSocket, with filters by unit, priority, time range and text, plus export to `.txt` or `.json`.
 5. **Remote forwarding (phase 2):**
-   - RFC 5424 syslog via `systemd-journal-upload` (journal format) or rsyslog `omfwd` TCP/TLS. DSM Log Center, Graylog and Loki (via promtail/alloy) can receive it;
+   - RFC 5424 syslog via `systemd-journal-upload` (journal format) or rsyslog `omfwd` TCP/TLS. Commercial NAS log centers, Graylog and Loki (via promtail/alloy) can receive it;
    - rynas **as a syslog server** for other devices: phase 3, with an rsyslog plugin (`imtcp`) writing to the data volume.
 6. **From errors to notifications:** rules on `MESSAGE`/`PRIORITY<=3` and failed units (synodeb already notifies about failed services), kernel I/O errors, md degraded, btrfs `csum error` events. With rate limiting and grouping.
 
@@ -198,9 +198,9 @@ synodeb already handles staggered spin-up.
 **SSD cache in front of HDDs.**
 
 - btrfs does no tiering; bcachefs has left mainline and depends on DKMS: avoid.
-- **lvmcache** (dm-cache, `writethrough`) for read caching, or `dm-writecache` for writes. This is the professional route and resembles DSM's SSD cache.
+- **lvmcache** (dm-cache, `writethrough`) for read caching, or `dm-writecache` for writes. This is the professional route and resembles the SSD cache of commercial NAS systems.
 - bcache works but is poorly maintained.
-- Writeback requires mirrored SSDs, just as DSM requires two SSDs for a read/write cache.
+- Writeback requires mirrored SSDs, just as commercial NAS systems require two SSDs for a read/write cache.
 - Phase 3, LVM only.
 
 **udev (`/usr/lib/udev/rules.d/60-rynas-disk.rules`, generated from the DB with per-disk overrides):**
@@ -264,7 +264,7 @@ Every toggle goes through pending, diff and apply, and ends up in the revisions.
 
 **Recommendation:**
 
-- copy OPNsense for history and diff, DSM for backups triggered by every change, Unraid for separating configuration and binaries;
+- copy OPNsense for history and diff, the reference NAS OS for backups triggered by every change, the USB-booted commercial NAS OS for separating configuration and binaries;
 - avoid TrueNAS's mistake of a passphrase-protected single archive;
 - for flash and logs adopt the log2ram/folder2ram model with periodic flush, not `volatile` alone;
 - make rynas itself a good citizen of the system disk;
@@ -272,12 +272,10 @@ Every toggle goes through pending, diff and apply, and ends up in the revisions.
 
 ### Sources
 
-- Synology, configuration backup: https://www.synology.com/en-us/knowledgebase/tutorials/511
 - TrueNAS, configuration management: https://www.truenas.com/docs/scale/systemsettings/advanced/managesysconfig
 - TrueNAS 25.04, update screens: https://www.truenas.com/docs/scale/25.04/scaleuireference/systemsettings/updatescreensscale/
 - TrueNAS 26, backup: https://www.truenas.com/docs/scale/26/gettingstarted/configure/setupbackupscale/
 - OPNsense, backups: https://docs.opnsense.org/manual/backups.html
-- Unraid, automated flash backup: https://docs.unraid.net/unraid-connect/automated-flash-backup
 - OMV on USB: https://openmediavault-docs.readthedocs.io/en/latest/installation/on_usb.html
 - folder2ram: https://github.com/semool/folder2ram
 - Debian 13 release notes: https://www.debian.org/releases/trixie/release-notes.en.txt

@@ -12,24 +12,24 @@
 
 ## 1. What btrbk-nas and the maintainer's other projects do
 
-**btrbk-nas** ([github.com/rylos/btrbk-nas](https://github.com/rylos/btrbk-nas), v0.5.0, MIT, Rust 2024, static musl binary, 4,300 lines; depends only on serde, chrono and libc) is a DSM 7 package that **does not take backups**: it displays the btrbk backups the NAS receives from PCs.
+**btrbk-nas** ([github.com/rylos/btrbk-nas](https://github.com/rylos/btrbk-nas), v0.5.0, MIT, Rust 2024, static musl binary, 4,300 lines; depends only on serde, chrono and libc) is a package for Synology NAS that **does not take backups**: it displays the btrbk backups the NAS receives from PCs.
 - One page per PC. For each subvolume: freshness (*late* after 26 h, *critical* after 72 h), number of snapshots, the oldest one, exclusive space (if qgroups are enabled).
 - Anomalies: interrupted receives (btrbk calls them *garbled*: no `received_uuid`, or still writable) and folders with snapshot-style names that are not subvolumes.
 - **Next incremental parent.** The PC writes `.btrbk-nas-source` (name, UUID and date of every local snapshot) with `btrbk-nas-push-uuids`, run as `ExecStopPost` of `btrbk.service`. Matching UUID ↔ `received_uuid` is exact. The NAS alone cannot rebuild the chain: the received `parent_uuid` points to no subvolume on the target.
 - Deletion that does not break the chain: only snapshots older than the common parent, with a 5 s cancellable queue and a re-check under lock.
 - Browsing and download (single file, or folder as `.tar`) inside read-only snapshots. Paths are opened by descriptor (`O_PATH|O_NOFOLLOW`, same device), so a file swap during the download cannot redirect it elsewhere.
-- Hourly check daemon: notifications only on state changes, with a reminder every 24 h, on the DSM desktop and via webhook (ntfy, Telegram).
+- Hourly check daemon: notifications only on state changes, with a reminder every 24 h, on the NAS desktop and via webhook (ntfy, Telegram).
 - Security: no root process, capabilities reduced to what each route needs.
-- `src/btrfs.rs` reads metadata with the `TREE_SEARCH`/`INO_LOOKUP` ioctls and decodes ROOT_ITEM and qgroup items, because DSM runs on kernel 4.4.
+- `src/btrfs.rs` reads metadata with the `TREE_SEARCH`/`INO_LOOKUP` ioctls and decodes ROOT_ITEM and qgroup items, because the NAS it targets runs kernel 4.4.
 
 **The maintainer's own PC restore tools** (MIT; Python and Rust): restore on the PC. The active subvolume is renamed `.BROKEN` with `rename(2)` (never `mv`) and the snapshot takes its place. They also do chain-aware cleanup and provide `post-change.d` hooks. **An iPXE-based bare-metal restore script** (shell) restores a PC from the NAS, booting via iPXE from the NAS.
 
 **What to reuse in rynas.** MIT licence and the maintainer's own code, so compatible with both the BSL core and the Apache plugins.
 - **To port** into a new `rynas-btrfs` crate: `btrfs.rs`, `snapshot.rs` (btrbk names, scanning, discovery), `report.rs` (freshness), `source.rs`, `browse.rs` (fd-walk and tar).
-- **To drop:** `auth.rs`, `cgi.rs`, `caps.rs`, DSM notifications. rynas already has sessions, a root rynasd over a socket, and a notification system.
+- **To drop:** `auth.rs`, `cgi.rs`, `caps.rs`, the host OS notifications. rynas already has sessions, a root rynasd over a socket, and a notification system.
 - On Debian (kernel ≥ 6.1) `BTRFS_IOC_GET_SUBVOL_INFO` can also be used, unprivileged.
 
-In rynas, btrbk-nas becomes the **"PC backups"** tab of the `backup` plugin (see §4). It also does something it could not do on DSM: **it prepares the NAS side**. It creates the restricted ssh user, manages `authorized_keys` with `ssh_filter_btrbk.sh`, and creates the destination subvolume for each PC.
+In rynas, btrbk-nas becomes the **"PC backups"** tab of the `backup` plugin (see §4). It also does something it could not do on its original host: **it prepares the NAS side**. It creates the restricted ssh user, manages `authorized_keys` with `ssh_filter_btrbk.sh`, and creates the destination subvolume for each PC.
 
 ## 2. Comparison
 
@@ -37,7 +37,7 @@ In rynas, btrbk-nas becomes the **"PC backups"** tab of the `backup` plugin (see
 
 | | Scheduling | Retention | Naming | Notes |
 |---|---|---|---|---|
-| **Synology Snapshot Replication** | per shared folder or LUN | count/age, or **Smart Retention GFS** (hourly, daily, weekly, monthly, yearly: "the first of each of the last N weeks") | `GMT+01-2026.11.05-12.00.00` | **immutable** snapshots with a protection period (some models only); the latest replicated snapshot cannot be deleted |
+| **Reference NAS OS** | per shared folder or LUN | count/age, or **Smart Retention GFS** (hourly, daily, weekly, monthly, yearly: "the first of each of the last N weeks") | `GMT+01-2026.11.05-12.00.00` | **immutable** snapshots with a protection period (some models only); the latest replicated snapshot cannot be deleted |
 | **TrueNAS 25.10** | Periodic Snapshot Task per dataset (recursive, exclusions) | lifetime (HOUR…YEAR, default WEEK); a snapshot created by several tasks lives until the longest expiry | strftime schema, default `auto-%Y-%m-%d_%H-%M`, %Y %m %d %H %M mandatory | incremental replication only sees snapshots matching **its own** naming schema (a known forum pitfall) |
 | **btrbk 0.32.7** | external (timer or cron); `snapshot_create always/onchange/ondemand` | `snapshot_preserve 14d 8w *m`, `*_preserve_min 2d`, `preserve_day_of_week`, `preserve_hour_of_day`; different retention for source and target | `<subvol>.20261105T1200` (`long`), `long-iso` with offset to avoid DST ambiguity, `_N` on collision | `lockfile`, `transaction_log`, machine-readable `--format=raw` |
 | **snapper** | timeline (hourly, daily, …) + pre/post | `TIMELINE_LIMIT_*`, `number` algorithm | `.snapshots/<N>/snapshot` + `info.xml` | the Debian package ships an apt hook (`80snapper`, to be verified on trixie: sources are from 2023); numeric names, so no direct shadow_copy2 (Samba has `vfs_snapper`) |
@@ -47,15 +47,15 @@ In rynas, btrbk-nas becomes the **"PC backups"** tab of the `backup` plugin (see
 
 | | Model | Strengths | Limits |
 |---|---|---|---|
-| **Synology SR** | block-level or snapshot replication to another Synology | **switchover** (planned reverse replication) and **failover** (promotion of the copy), replication on snapshot creation | Synology to Synology only |
-| **Hyper Backup** | versions, dedup, multiple destinations, cloud | integrity check, Hyper Backup Explorer | proprietary format |
-| **Active Backup for Business** | agents on PCs, global dedup, bare-metal restore | central console | proprietary |
+| **Reference NAS OS replication** | block-level or snapshot replication to another box of the same vendor | **switchover** (planned reverse replication) and **failover** (promotion of the copy), replication on snapshot creation | same vendor only |
+| **Reference backup suite** | versions, dedup, multiple destinations, cloud | integrity check, desktop browsing tool | proprietary format |
+| **Reference PC backup suite** | agents on PCs, global dedup, bare-metal restore | central console | proprietary |
 | **TrueNAS Replication** | zfs send **push or pull** over SSH, keys managed by the UI, *SSH+netcat* on the LAN | wizard, independent retention on the target, resumable transfers | ZFS only |
 | **btrbk** | incremental send/receive, ssh targets (also **pull**: btrbk runs on the target), `raw` target (compressed or gpg-encrypted file) | picks the parent itself, detects garbled receives, `stream_compress zstd`, `mbuffer`, `rate_limit`, `ssh_filter_btrbk.sh` | `raw` target still experimental; **0.32.7 (July 2026) fixes a security hole in `ssh_filter_btrbk.sh`** |
 | **restic / rustic / borg / kopia** | file-level backup with dedup and encryption to S3, B2, SFTP, rest-server | restic is mature and packaged by Debian; rest-server in `--append-only` against ransomware; kopia has a GUI | rustic 0.11.x is compatible with the restic format but packagers label it **beta**, not production-ready |
 | **Proxmox Backup Server** | dedup chunks, separate **verify job**, **prune** and **GC**, namespaces | separates logical retention (prune) from space reclamation (GC); scheduled verification | designed for VMs and containers |
 
-**Best ideas:** GFS using DSM's wording (hourly, daily, weekly, monthly, yearly) translated into btrbk's `*_preserve`. A preview of what will be deleted: TrueNAS shows it, btrbk provides it with `prune -n`. The most recent replicated snapshot protected from deletion (DSM). Verify, prune and GC as separate jobs (PBS). Pull from the backup NAS (TrueNAS, btrbk). Switchover and failover (DSM). Notifications only on state changes (btrbk-nas).
+**Best ideas:** GFS with the usual wording (hourly, daily, weekly, monthly, yearly) translated into btrbk's `*_preserve`. A preview of what will be deleted: TrueNAS shows it, btrbk provides it with `prune -n`. The most recent replicated snapshot protected from deletion. Verify, prune and GC as separate jobs (PBS). Pull from the backup NAS (TrueNAS, btrbk). Switchover and failover. Notifications only on state changes (btrbk-nas).
 
 ## 3. Key technical aspects
 
@@ -81,12 +81,12 @@ shadow:sort = desc
 ```
 `vfs_btrfs` adds server-side copy via cloning (instant copies from Windows) and snapshot creation via FSRVP. Classic mistake: a `shadow:format` that does not match the names leaves the Previous Versions tab empty. With the `long-iso` format, check that `%z` is parsed correctly. With `_N` the snapshot is not recognised (rare).
 
-**qgroups.** Classic qgroups keep reference accounting on every write and on snapshot deletion. With many snapshots performance collapses (benchmarks from Boris Burkov's squota series, LWN). **Squotas** (`btrfs quota enable --simple`, kernel ≥ 6.7; trixie has 6.12) cost almost nothing. They have two drawbacks: they change the on-disk format incompatibly (older kernels or DSM can no longer mount the volume), and they cannot tell how much space deleting a snapshot would free (exclusive = shared). Choices:
+**qgroups.** Classic qgroups keep reference accounting on every write and on snapshot deletion. With many snapshots performance collapses (benchmarks from Boris Burkov's squota series, LWN). **Squotas** (`btrfs quota enable --simple`, kernel ≥ 6.7; trixie has 6.12) cost almost nothing. They have two drawbacks: they change the on-disk format incompatibly (older kernels, such as those of vendor NAS systems, can no longer mount the volume), and they cannot tell how much space deleting a snapshot would free (exclusive = shared). Choices:
 - shared folder quotas with squota, enabled only on request;
 - "space held by snapshots" computed on request as a task (`btrfs filesystem du -s`, or enabling qgroups only for the duration of the computation);
 - **never classic qgroups enabled by default**.
 
-**Size of a shared folder (2026-11-10).** Mature NAS UIs show each share's own space, not the volume's: TrueNAS lists used/available per dataset (from ZFS, instant), DSM shows a shared folder's size on demand (File Station "Properties", Storage Analyzer) and its quota where Btrfs quotas are on, Unraid computes share sizes only when asked ("Compute") because a walk of a big array is slow. rynas does the same without a quota by default: the Shares page column "Size" shows the folder's bytes with a bar for its part of the volume, answered at once from a cache, measured in the background by rynasd (`folders::ShareSizeMeter`: one thread at idle IO class and nice 19, quota group of the subvolume when quotas are on, else a walk of at most 5 min shown as "at least" when cut; never on a volume with a disk in standby; walked sizes kept 1 h, quota sizes 1 min; an encrypted folder is measured on its ciphertext). A quota group reported as inconsistent is not used. Squotas would make the size exact and instant, but they start from zero: enabled on a volume that already holds data they do not account the existing extents (kernel and btrfs-progs 6.13), so they only help when enabled on an empty volume (at creation, `mkfs.btrfs -O squota`) or before the shares get data. Hence an explicit opt-in at volume creation, never automatic (see `../phase1/plan.md`, `GET /api/v1/share-sizes`).
+**Size of a shared folder (2026-11-10).** Mature NAS UIs show each share's own space, not the volume's: TrueNAS lists used/available per dataset (from ZFS, instant), others show a shared folder's size on demand (a file manager "Properties" dialog, a storage report) and its quota where Btrfs quotas are on, or compute share sizes only when asked because a walk of a big array is slow. rynas does the same without a quota by default: the Shares page column "Size" shows the folder's bytes with a bar for its part of the volume, answered at once from a cache, measured in the background by rynasd (`folders::ShareSizeMeter`: one thread at idle IO class and nice 19, quota group of the subvolume when quotas are on, else a walk of at most 5 min shown as "at least" when cut; never on a volume with a disk in standby; walked sizes kept 1 h, quota sizes 1 min; an encrypted folder is measured on its ciphertext). A quota group reported as inconsistent is not used. Squotas would make the size exact and instant, but they start from zero: enabled on a volume that already holds data they do not account the existing extents (kernel and btrfs-progs 6.13), so they only help when enabled on an empty volume (at creation, `mkfs.btrfs -O squota`) or before the shares get data. Hence an explicit opt-in at volume creation, never automatic (see `../phase1/plan.md`, `GET /api/v1/share-sizes`).
 
 ## 4. Proposal for rynas
 
@@ -176,7 +176,7 @@ File manager → right click → Previous versions
 
 ### 4.5 Mistakes to avoid
 - Different naming schemas for snapshots and replication: in TrueNAS the replication no longer finds its base. In rynas btrbk always decides the name.
-- Deleting the common parent: it breaks the incremental chain and the next transfer starts from scratch. It must be blocked, as DSM and btrbk-nas do.
+- Deleting the common parent: it breaks the incremental chain and the next transfer starts from scratch. It must be blocked, as btrbk-nas and the commercial NAS systems do.
 - Classic qgroups enabled by default.
 - A system rollback that changes `rootflags` or forgets the kernel on the DOM.
 - Believing snapshots are a backup: Timeshift and the shadow_copy2 man page say so too. The UI must push towards a copy **off the NAS**.
@@ -189,17 +189,17 @@ File manager → right click → Previous versions
 Added 2026-11-05 for three requests of the maintainer.
 
 **What others do.**
-- *Snapshot folder in the share.* DSM shows a `#snapshot` folder at the share root when "make
+- *Snapshot folder in the share.* The reference NAS OS shows a `#snapshot` folder at the share root when "make
   snapshots visible" is on (names `GMT+01-2026.11.05-12.00.00`, also visible over SMB); ZFS has the
-  virtual `.zfs/snapshot/<name>` (`snapdir=hidden|visible`, mounted on access); NetApp ONTAP has
-  `~snapshot`/`.snapshot`; QNAP `@Recently-Snapshot`; snapper puts `.snapshots/<n>/snapshot` inside
+  virtual `.zfs/snapshot/<name>` (`snapdir=hidden|visible`, mounted on access); enterprise storage systems have
+  `~snapshot`/`.snapshot`; another NAS OS uses `@Recently-Snapshot`; snapper puts `.snapshots/<n>/snapshot` inside
   the subvolume. Common traits: read-only, named after the snapshot, off or hidden by default,
   never part of the next snapshot.
-- *Deleting a share.* DSM deletes the shared folder with its data (and its snapshots) after a
+- *Deleting a share.* The reference NAS OS deletes the shared folder with its data (and its snapshots) after a
   warning; TrueNAS separates the share (deleting it keeps the dataset) from the dataset (deleting
   it asks to type its name and lists what depends on it: shares, snapshot and replication tasks).
   OMV asks whether to delete the content too.
-- *Folders without a share.* TrueNAS lists every dataset, shared or not; DSM has no such list
+- *Folders without a share.* TrueNAS lists every dataset, shared or not; the reference NAS OS has no such list
   (a folder left by a deleted share is invisible until shared again).
 
 **Choices for rynas.**
@@ -247,7 +247,7 @@ NAS (typical: system/apps on an NVMe RAID1 volume, copy on an HDD volume) or on 
 host over SSH, with its own retention. Decision D-REPL.
 
 **What others do.**
-- *DSM Snapshot Replication*: replication tasks per shared folder, schedule down to 5 minutes,
+- *The reference NAS OS*: replication tasks per shared folder, schedule down to 5 minutes,
   Smart Retention (GFS), the latest replicated snapshot cannot be deleted, recovery as
   switchover, failover, re-protect and *test failover* (a writable copy on the destination).
 - *TrueNAS replication tasks*: transport SSH, SSH+netcat or local; bound to periodic snapshot
@@ -269,7 +269,7 @@ host over SSH, with its own retention. Decision D-REPL.
   breaks later incremental receives, so a writable copy is a new snapshot of it, never the
   replica itself.
 - *OpenMediaVault* has per-folder btrfs snapshots without replication (scripts or btrsync
-  around it); no Unraid equivalent was found.
+  around it).
 
 **Choices for rynas.**
 - **A target belongs to its snapshot job** (`SnapshotJob.replicas`, key `snapshots`), not a
@@ -278,7 +278,7 @@ host over SSH, with its own retention. Decision D-REPL.
   incremental needs and keeps everything while a target is down (TrueNAS' "save pending
   snapshots" for free), and the names stay btrbk's on both sides (no naming-schema mismatch).
   Each target is a `target send-receive` section with `group replica-<id>`.
-- **When**: after each snapshot run of the job (default, DSM/TrueNAS "run automatically"), or on
+- **When**: after each snapshot run of the job (default, TrueNAS "run automatically"), or on
   its own schedule: scheduler task `replica-<job>-<id>`, action `replicate`, staged with the
   target. A job with targets runs `btrbk snapshot` (create + prune the source), then the targets
   that follow it; a transfer is `btrbk clean replica-<id>` (interrupted receives, btrbk-named
@@ -344,7 +344,7 @@ API: `GET/POST /api/v1/snapshots/replication`, `GET/PUT/DELETE …/{job}/{id}`,
 
 ## Sources
 - btrbk: [btrbk.conf(5)](https://digint.ch/btrbk/doc/btrbk.conf.5.html), [tags and release 0.32.7](https://github.com/digint/btrbk/tags)
-- Synology: [Snapshot Replication spec](https://www.synology.com/dsm/software_spec/snapshot_replication), [Data Protection White Paper](https://cndl.synology.cn/download/Document/Software/WhitePaper/Firmware/DSM/All/enu/Synology_Data_Protection_White_Paper.pdf)
+- Reference NAS OS: vendor specification and data protection white paper (links kept in the local research notes)
 - TrueNAS 25.10: [Periodic Snapshot Tasks](https://www.truenas.com/docs/scale/25.10/scaletutorials/dataprotection/periodicsnapshottasksscale/), [API pool.snapshottask.create](https://api.truenas.com/v25.10/api_methods_pool.snapshottask.create.html), [forum Snapshot/Replication Basics](https://forums.truenas.com/t/snapshot-replication-basics/68171)
 - qgroups and squota: [LWN 930797](https://lwn.net/Articles/930797), [LWN 944371](https://lwn.net/Articles/944371), [squota patch](https://patchwork.kernel.org/project/linux-btrfs/cover/cover.1690495785.git.boris@bur.io/)
 - Samba: [vfs_shadow_copy2](https://manpages.debian.org/wheezy-backports/samba-vfs-modules/vfs_shadow_copy2.8.en.html), [OMV guide](https://forum.openmediavault.org/index.php/Thread/7331-GUIDE-Windows-Previous-Versions-and-Samba-Btrfs-Atomic-COW-Volume-Shadow-Copy/)
@@ -352,11 +352,11 @@ API: `GET/POST /api/v1/snapshots/replication`, `GET/PUT/DELETE …/{job}/{id}`,
 - snapper and apt: [snap-apt](https://github.com/pavinjosdev/snap-apt), [Salsa MR](https://salsa.debian.org/debian/snapper/-/merge_requests/2)
 - Rust: [libbtrfsutil](https://docs.rs/crate/libbtrfsutil/0.1.0), [libbtrfsutil-sys](https://lib.rs/crates/libbtrfsutil-sys)
 - rustic: [AltLinux](https://packages.altlinux.org/en/sisyphus/srpms/rustic/3360151391433197853), [OpenBSD](https://www.openbsdhandbook.com/packages/release/sysutils/rustic/)
-- Snapshot folders and deletion: [btrfs "prevent deletion of mounted subvolumes" (LKML, 2015)](https://lore.kernel.org/lkml/20150401112242.GG6821@suse.cz/T/), [ZFS `snapdir` property](https://openzfs.github.io/openzfs-docs/man/master/7/zfsprops.7.html), [NetApp: snapshots hidden in ~snapshot](https://kb.netapp.com/on-prem/ontap/da/NAS/NAS-KBs/Snapshots_are_not_visible_inside_the_~snapshot_folder_because_they_are_marked_as_hidden), [QNAP @Recently-Snapshot](https://www.qnap.com/en/how-to/faq/con_show.php?cid=2343), [forum: DSM snapshot folder over SMB](https://www.synoforum.com/threads/hide-snapshot-folder.10074/)
-- Replication: [btrbk(1)](https://digint.ch/btrbk/doc/btrbk.1.html), [ssh_filter_btrbk(1)](https://digint.ch/btrbk/doc/ssh_filter_btrbk.1.html), [CVE-2026-62943 (Debian tracker)](https://security-tracker.debian.org/tracker/CVE-2026-62943), [Red Hat bug 2538186](https://bugzilla.redhat.com/show_bug.cgi?id=2538186), [TrueNAS 25.10 replication screens](https://www.truenas.com/docs/scale/25.10/scaleuireference/dataprotection/replicationscreensscale/), [Synology Snapshot Replication 7.0 spec](https://www.synology.com/en-us/dsm/7.0/software_spec/snapshot_replication), [btrfs: received info on ro→rw switch (lore)](https://lore.kernel.org/all/20210908183312.GU3379@twin.jikos.cz/T/), [OMV 6.3 btrfs snapshots](https://www.openmediavault.org/?p=3404)
+- Snapshot folders and deletion: [btrfs "prevent deletion of mounted subvolumes" (LKML, 2015)](https://lore.kernel.org/lkml/20150401112242.GG6821@suse.cz/T/), [ZFS `snapdir` property](https://openzfs.github.io/openzfs-docs/man/master/7/zfsprops.7.html)
+- Replication: [btrbk(1)](https://digint.ch/btrbk/doc/btrbk.1.html), [ssh_filter_btrbk(1)](https://digint.ch/btrbk/doc/ssh_filter_btrbk.1.html), [CVE-2026-62943 (Debian tracker)](https://security-tracker.debian.org/tracker/CVE-2026-62943), [Red Hat bug 2538186](https://bugzilla.redhat.com/show_bug.cgi?id=2538186), [TrueNAS 25.10 replication screens](https://www.truenas.com/docs/scale/25.10/scaleuireference/dataprotection/replicationscreensscale/), [btrfs: received info on ro→rw switch (lore)](https://lore.kernel.org/all/20210908183312.GU3379@twin.jikos.cz/T/), [OMV 6.3 btrfs snapshots](https://www.openmediavault.org/?p=3404)
 - Maintainer's projects: [btrbk-nas](https://github.com/rylos/btrbk-nas) (README, `src/btrfs.rs`), [synodeb](https://github.com/rylos/synodeb) (`pkg/synodeb/usr/sbin/synodeb-dom`)
 
 **To be verified:**
-- Synology and its product pages only state that immutable snapshots and GFS exist. How the two rules interact is not documented.
+- The reference NAS OS documentation only states that immutable snapshots and GFS exist. How the two rules interact is not documented.
 - snapper's apt hook on trixie has only been seen in 2023 sources.
 - Rollback by rename with the kernel on the DOM comes from an analysis of the synodeb code, not yet tested.

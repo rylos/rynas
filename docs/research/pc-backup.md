@@ -22,17 +22,17 @@ They store files well: dedup, encryption, versions, checks. A bare-metal restore
 2. **The disk layout.** GPT with its GUIDs, partition types, md/LUKS/LVM, filesystem UUIDs, labels and options, btrfs subvolumes and the default subvolume.
 3. **What is not a file.** The BIOS boot partition; an ESP that cannot be frozen (vfat refuses FIFREEZE, §3.1).
 4. **Boot repair after the restore.** Initramfs, boot loader, the NVRAM entry or the removable path, and the **kernel command line**. The test lost it: `kernel-install` in a chroot reads the *live system's* `/proc/cmdline` (§3.3).
-5. **Pairing, schedule, progress and "late" alerts.** Every PC needs these, and they are what makes it a product (ABB) rather than a cron job.
+5. **Pairing, schedule, progress and "late" alerts.** Every PC needs these, and they are what makes it a product rather than a cron job.
 6. **Ransomware resistance.** restic clients may delete their own snapshots by default. Kopia server and Backrest multihost have the same weakness. Here the server must refuse that, per PC.
 
-So: **restic/rustic as the storage engine, plus our own agent around it.** ReaR does this for Linux, but its restic support is "BACKUP=EXTERNAL, unsupported". ABB and Veeam do it with block images and kernel drivers.
+So: **restic/rustic as the storage engine, plus our own agent around it.** ReaR does this for Linux, but its restic support is "BACKUP=EXTERNAL, unsupported". Commercial PC backup products do it with block images and kernel drivers.
 
 ## 2. Comparison (checked 2026-11-07/11)
 
 | Product | What is stored | Bare metal | Agent model | Dedup / encryption | Licence |
 |---|---|---|---|---|---|
-| **Synology ABB** (PC / physical server) | disk images; incrementals via a snapshot/CBT driver on Linux, VSS on Windows | Windows: recovery media built **on the PC** from the local ADK/WinPE or `Winre.wim`. Linux: a prebuilt ISO | agent paired with the NAS; schedule, retention and templates in the console; file-restore portal; trial boot in VMM with a video | global dedup on btrfs; TLS in transit | proprietary, free with Synology |
-| **Veeam Agent** (Linux/Windows) | volume or file images; blksnap module on Linux (not in mainline, last series v7 in 2024-02) | Linux: ISO built on the machine (unsigned) or Veeam's ISO. Windows: media **based on the local WinRE**, drivers added | standalone or managed by VBR | dedup, AES | proprietary (free edition) |
+| **Reference NAS PC backup suite** (PC / physical server) | disk images; incrementals via a snapshot/CBT driver on Linux, VSS on Windows | Windows: recovery media built **on the PC** from the local ADK/WinPE or `Winre.wim`. Linux: a prebuilt ISO | agent paired with the NAS; schedule, retention and templates in the console; file-restore portal; trial boot in the NAS hypervisor with a video | global dedup on btrfs; TLS in transit | proprietary, free with the NAS |
+| **A commercial PC backup agent** (Linux/Windows) | volume or file images; blksnap module on Linux (not in mainline, last series v7 in 2024-02) | Linux: ISO built on the machine (unsigned) or the vendor's ISO. Windows: media **based on the local WinRE**, drivers added | standalone or managed by the vendor's server | dedup, AES | proprietary (free edition) |
 | **UrBackup** 2.5.38 | Windows NTFS images (VHD/raw), files for Windows/Linux/FreeBSD; Linux images through dattobd | restore CD, Debian trixie since 2.6.0 | client pulls from the server | file dedup, hardlinks/reflinks | AGPL-3.0+ (Windows CBT driver paid) |
 | **Proxmox Backup Client** 4.2 | `.pxar` file archives, `.img` block archives | none documented for hosts | CLI client to PBS | SHA-256 chunks, AES-GCM | AGPL-3.0 |
 | **ReaR** 2.9 | layout (`disklayout.conf`) + any file backup | builds its own rescue ISO; `diskrestore.sh` can be read; migration mode when disks differ | runs on the host | depends on the backup method (BORG native, restic only EXTERNAL) | GPL-3.0 |
@@ -41,9 +41,9 @@ So: **restic/rustic as the storage engine, plus our own agent around it.** ReaR 
 | **restic** 0.19.1 | files; Windows VSS with `--use-fs-snapshot` since 0.11 | none | CLI only, **not a library** (Go `internal/`) | CDC dedup, AES-256 + Poly1305, zstd (repo v2) | BSD-2 |
 | **rustic** 0.11.4 / **`rustic_core` 0.13** | files, restic format | none | CLI; `rustic_core` is a documented library | as restic; **lock-free**, never honours restic locks; no VSS (#1412 open) | Apache-2.0 OR MIT |
 | **rest-server** 0.14.0 | serves a restic REST v2 repository | n/a | HTTP + htpasswd | n/a. `--append-only` and `--max-size` apply to the **whole server**; `--private-repos` = first path part is the user | BSD-2 |
-| **abb-agent** 0.2.17 (Marco) | ABB disk images; btrfs and ext2/3/4, no kernel module | `abb-restore`: a static binary + TUI, **from any live Linux** | ABB agent | ABB's | GPL-3.0-or-later |
+| **abb-agent** 0.2.17 (Marco) | the reference suite's disk images; btrfs and ext2/3/4, no kernel module | `abb-restore`: a static binary + TUI, **from any live Linux** | compatible agent | the suite's | GPL-3.0-or-later |
 
-What we take: ABB's console, pairing, NAS-owned retention, portal file restore and "verified" state. ReaR's manifest and readable restore plan. Borg's per-client append-only. abb-agent's live-system restore (no ISO), TUI, freeze handling and GPT code. What we leave: kernel drivers, WinPE, our own image formats.
+What we take: the reference suite's console, pairing, NAS-owned retention, portal file restore and "verified" state. ReaR's manifest and readable restore plan. Borg's per-client append-only. abb-agent's live-system restore (no ISO), TUI, freeze handling and GPT code. What we leave: kernel drivers, WinPE, our own image formats.
 
 ## 3. Tests in VMs (2026-11-11)
 
@@ -140,7 +140,7 @@ Rule taken: **the manifest stores the kernel command line, and the restore write
   - size and quota, speed, live progress, last error, files changed during the backup;
   - the **"Bare-metal ready"** check: recent manifest, every volume covered, boot loader known, restore code and recovery kit available.
 
-  Templates as in ABB: schedule, retention, excludes. Notifications only when the state changes (`pcbackup.*`, as today).
+  Templates as in the reference suite: schedule, retention, excludes. Notifications only when the state changes (`pcbackup.*`, as today).
 
 ### 4.2 Pairing, auth, revocation
 
@@ -303,7 +303,7 @@ Built on the D-BACKUP restic browser, which already exists (browse, restore, dow
   - the **NAS, a key in every repository**: retention, prune, check, web browsing and restore codes need it;
   - the administrator, a **recovery kit** shown once per PC: the repository password and path, enough for stock `restic` on any machine (print it or put it in Bitwarden).
 
-  The UI states that whoever owns the NAS can read the backups, as with ABB. Zero-knowledge would move prune and browsing to the PC; it is decision 3.
+  The UI states that whoever owns the NAS can read the backups, as with the reference suite. Zero-knowledge would move prune and browsing to the PC; it is decision 3.
 - **Ransomware:**
   - a stolen or infected PC can add data, not delete or rewrite it (append-only per token);
   - it can fill the quota, which raises an alert;
@@ -336,13 +336,13 @@ The slope is about 198 bytes per blob for prune and 236 for check; the base is a
 | **1. MVP: Linux files + layout + BMR** | NAS: device registry, pairing, REST v2 handler (append-only, quota, prune gate), console, retention via the existing worker, web browse/zip/copy-out. Agent: pairing, scheduler, btrfs/LVM snapshots, ext/XFS freeze modes, manifest, progress, AUR + release. TUI bare-metal restore with GRUB and systemd-boot, GPT/ext4/btrfs/vfat, then LUKS/LVM/md | **L**: about 12–16k new lines (3–4k reused from abb-agent/abb-restore), plus a VM test matrix (Debian, Arch, Fedora; GRUB, systemd-boot, UKI; ext4, btrfs, LUKS) | ext4 without LVM consistency (§3.1); `rustic_core` restore fidelity (xattrs, ACLs, hard links, sparse) to measure against restic; the chroot fixups per distro; restores on real hardware |
 | **2. Windows file backup** | Windows service (windows-service), **VSS made by the agent**, files into the same kind of repository, MSI installer (WiX), signed binaries; web restore unchanged; restore to the PC through the agent | **M**: 5–7k lines + signing and CI | rustic on Windows (no VSS, open restore bugs #635/#1986) → decision 5; code signing and AV false positives; VSS edge cases (timeouts, writers) |
 | **3. Windows BMR** | at the same VSS moment, a **used-cluster image of each NTFS volume** (`FSCTL_GET_VOLUME_BITMAP`), stored as a file in the version, plus ESP/MSR/recovery partitions; restored **by the same agent from a Linux live system**: GPT with the same GUIDs (BCD keeps working), clusters written, `ntfsresize` for other sizes | **M–L**: 5–8k lines | different hardware (storage drivers: `storahci`/`stornvme` start type in the offline SYSTEM hive) **[U]**; BitLocker volumes come back decrypted; a cluster image doubles what the PC reads, though dedup limits what it sends **[U]**; no WinPE means no Windows-side repair tools |
-| later | TUI single-file restore; scheduled restore test in a VM (ABB's "verification"); fast incrementals from abb-agent's inode-table comparison instead of a stat walk; MBR disks; macOS **out of scope** (signed system volume, APFS snapshots, notarized .app, Full Disk Access) | | |
+| later | TUI single-file restore; scheduled restore test in a VM (the reference suite's "verification"); fast incrementals from abb-agent's inode-table comparison instead of a stat walk; MBR disks; macOS **out of scope** (signed system volume, APFS snapshots, notarized .app, Full Disk Access) | | |
 
-Why no WinPE: Microsoft gives no redistribution licence for WinPE images. Vendors build the media on the customer's PC from the installed ADK (ABB) or from the local `Winre.wim` (Veeam, ABB manual mode). The Linux live system plus our agent avoids that, and it also keeps one restore code path. If phase 3 shows that Windows needs Windows tools, the fallback is a "create recovery media" button in the Windows agent that builds from the PC's own WinRE, never media we ship.
+Why no WinPE: Microsoft gives no redistribution licence for WinPE images. Vendors build the media on the customer's PC from the installed ADK or from the local `Winre.wim`. The Linux live system plus our agent avoids that, and it also keeps one restore code path. If phase 3 shows that Windows needs Windows tools, the fallback is a "create recovery media" button in the Windows agent that builds from the PC's own WinRE, never media we ship.
 
 ## 6. Reuse from abb-agent
 
-abb-agent is **GPL-3.0-or-later**, workspace-wide. It has 133 commits: 132 are Marco's, and one external commit (#3, 4 lines in `abb-agent/src/stream.rs`) is in ABB-protocol code that is not reused. Marco can relicense his code to AGPL-3.0-or-later. Even without relicensing, GPL-3.0 §13 allows combining it with rynas' AGPL-3.0-or-later code.
+abb-agent is **GPL-3.0-or-later**, workspace-wide. It has 133 commits: 132 are Marco's, and one external commit (#3, 4 lines in `abb-agent/src/stream.rs`) is in protocol code that is not reused. Marco can relicense his code to AGPL-3.0-or-later. Even without relicensing, GPL-3.0 §13 allows combining it with rynas' AGPL-3.0-or-later code.
 
 | Piece | Reuse |
 |---|---|
@@ -373,7 +373,7 @@ It **stays as it is**, renamed "PC snapshots (btrbk)". It is implemented, harden
 4. **Serve REST v2 from rynas** (proposed) or run rest-server behind a rynas proxy. *Recommendation: rynas; rest-server's global append-only and quota do not fit.*
 5. **Windows file engine:** `rustic_core` + our own VSS (one engine everywhere) or a bundled `restic.exe` (BSD-2, mature VSS and Windows metadata) driven by the agent. *Recommendation: decide at the start of phase 2 with a restore-fidelity test; lean towards restic.exe until rustic closes #635/#1986.*
 6. **Licence of the reused abb-agent code:** relicense to AGPL-3.0-or-later (simplest, one licence in the repository) or keep those files GPL-3.0-or-later. *Recommendation: relicense; Marco is the author of all reused code.*
-7. **Repository per PC (proposed) or shared with cross-PC dedup** (as ABB's global dedup). A shared repository cannot be append-only per PC, has one master key for all, and needs the 25 GB RSS prune seen on 5.7 TiB. *Recommendation: per PC.*
+7. **Repository per PC (proposed) or shared with cross-PC dedup** (as the reference suite's global dedup). A shared repository cannot be append-only per PC, has one master key for all, and needs the 25 GB RSS prune seen on 5.7 TiB. *Recommendation: per PC.*
 8. **Agent distribution:** AUR + GitHub releases only (Marco's minimum), or also .deb/.rpm and an apt repository later. *Recommendation: AUR + releases in phase 1, .deb/.rpm files in the release (cheap); a repository when rynas has one (D-APPCAT).*
 9. **Code signing for Windows** (phase 2): a paid certificate, or Azure Trusted Signing. *Recommendation: decide before phase 2; unsigned installers trigger SmartScreen and AV.*
 
@@ -417,7 +417,7 @@ The first slice of phase 2: Linux PCs push btrbk snapshots to the NAS (`target s
   - `-C/--chroot` confines the receive process to the folder.
 - **Enrollment UX**:
   - UrBackup "Add client" gives one ready-made command with the client's key built in;
-  - Synology ABB shows the server's fingerprint on the client;
+  - the reference suite shows the server's fingerprint on the client;
   - TrueNAS has a "semi-automatic" SSH connection that swaps keys for you, and a manual mode for other systems.
 
   Taken here: one panel per PC with every command filled in (key, `btrbk.conf`, first connection, dry run) and the NAS-side line shown.
@@ -489,7 +489,7 @@ The first slice of phase 2: Linux PCs push btrbk snapshots to the NAS (`target s
 - Pull mode and the btrbk-nas console port, once planned as next steps, are dropped (§7, 2026-11-11).
 - Space per device through qgroups is not done: `du` on demand only.
 
-Sources (2026-11-08): https://github.com/digint/btrbk/blob/v0.32.7/ssh_filter_btrbk.sh · https://github.com/digint/btrbk/blob/master/doc/ssh_filter_btrbk.1.asciidoc · https://github.com/digint/btrbk#setting-up-ssh · https://github.com/digint/btrbk/blob/master/doc/btrbk.conf.5.asciidoc · https://security-tracker.debian.org/tracker/CVE-2026-62943 · https://btrfs.readthedocs.io/en/latest/btrfs-receive.html · https://forums.urbackup.org/t/ho-do-you-add-clients/12848/6 · https://kb.synology.com/en-ca/DSM/tutorial/How_back_up_PC_physical_server_with_ABB · https://truenas.com/docs/core/coretutorials/systemconfiguration/configuringsshconnections/
+Sources (2026-11-08): https://github.com/digint/btrbk/blob/v0.32.7/ssh_filter_btrbk.sh · https://github.com/digint/btrbk/blob/master/doc/ssh_filter_btrbk.1.asciidoc · https://github.com/digint/btrbk#setting-up-ssh · https://github.com/digint/btrbk/blob/master/doc/btrbk.conf.5.asciidoc · https://security-tracker.debian.org/tracker/CVE-2026-62943 · https://btrfs.readthedocs.io/en/latest/btrfs-receive.html · https://forums.urbackup.org/t/ho-do-you-add-clients/12848/6 · https://truenas.com/docs/core/coretutorials/systemconfiguration/configuringsshconnections/
 
 ## 11. btrbk PCs: stronger receive and bare-metal restore
 
@@ -525,7 +525,7 @@ It is two bash front ends with the same logic (`restore_btrfs_system.sh` CLI, `r
 ### 11.2 NAS side: what to add to Backup › PCs
 
 1. **Received snapshots per PC.** A table grouped by subvolume. Each row shows the btrbk timestamp, the NAS receive time (`otime`) and its size. Sizes come from the existing `du` task, run per snapshot: exclusive bytes (what deleting it frees) and referenced bytes (what a restore transfers). A **run view** groups by timestamp, so "everything from 2026-11-10 03:00" is one row. Incomplete receives get their own badge and a delete action.
-2. **NAS-side retention (optional per PC).** Today btrbk's `target_preserve` on the PC deletes through the filter, and the NAS only adds a floor (keep-last N, min-age). The plan adds a **"NAS owns retention"** mode with GFS presets (D-SNAP's preview code: what would go, and how much it frees). In this mode the PC's key gets no `--delete` and its `target_preserve` is `no`. A NAS task then deletes through `rynas-btrfs`'s chain-safe delete, which always keeps the newest complete snapshot of each subvolume, the parent of the next incremental. That gives ABB-like ransomware resistance: a PC's key can only add. **Recommended as the default for new PCs.**
+2. **NAS-side retention (optional per PC).** Today btrbk's `target_preserve` on the PC deletes through the filter, and the NAS only adds a floor (keep-last N, min-age). The plan adds a **"NAS owns retention"** mode with GFS presets (D-SNAP's preview code: what would go, and how much it frees). In this mode the PC's key gets no `--delete` and its `target_preserve` is `no`. A NAS task then deletes through `rynas-btrfs`'s chain-safe delete, which always keeps the newest complete snapshot of each subvolume, the parent of the next incremental. That gives commercial-suite-like ransomware resistance: a PC's key can only add. **Recommended as the default for new PCs.**
 3. **Health and alerts** (on top of `pcbackup.late`/`resumed`):
    - **missing subvolume**: a group that stops while the others go on, for example `@home` and not `@`;
    - **stuck interrupted receive** older than 1 day;
@@ -1130,8 +1130,6 @@ Checked 2026-11-11 unless noted.
 - restic: https://github.com/restic/restic/releases/tag/v0.19.1 · https://restic.readthedocs.io/en/stable/040_backup.html · https://restic.readthedocs.io/en/stable/REST_backend.html · https://pkg.go.dev/github.com/restic/restic
 - rest-server: https://github.com/restic/rest-server/releases/tag/v0.14.0 · https://github.com/restic/rest-server/blob/master/handlers.go · https://github.com/restic/rest-server/blob/master/repo/repo.go
 - rustic: https://docs.rs/rustic_core · https://rustic.cli.rs/docs/FAQ.html · https://rustic.cli.rs/docs/comparison-restic.html · https://github.com/rustic-rs/rustic/issues/1412
-- Synology ABB: https://www.synology.com/en-global/dsm/7.4/software_spec/abb · https://kb.synology.com/en-in/DSM/help/ActiveBackup/activebackup_business_physicalserver_tasklist?version=7 · https://global.download.synology.com/download/Document/Software/AdminGuide/Package/ActiveBackup/All/enu/ABB_Recovery_Media_Creation_Guide_enu.pdf
-- Veeam: https://helpcenter.veeam.com/docs/agentforlinux/userguide/system_requirements.html · https://helpcenter.veeam.com/docs/agentforlinux/userguide/val_first_steps_iso.html · https://helpcenter.veeam.com/docs/agentforwindows/userguide/recovery_media.html · https://github.com/veeam/blksnap
 - UrBackup: https://www.urbackup.org/download.html · https://wwwold.urbackup.org/restore_changelog.html · https://www.urbackup.org/features.html
 - PBS client: https://pbs.proxmox.com/docs/backup-client.html
 - ReaR: https://github.com/rear/rear/releases · https://relax-and-recover.org/rear-user-guide/scenarios/restic.html · https://github.com/rear/rear/blob/master/doc/user-guide/06-layout-configuration.md

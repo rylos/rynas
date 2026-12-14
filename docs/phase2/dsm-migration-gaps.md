@@ -1,8 +1,8 @@
-# Gaps found by a real DSM → Debian migration
+# Gaps found by a real migration to Debian
 
-A household NAS running DSM (Synology DS923+) is being moved to Debian with synodeb and rynas.
-Its inventory of DSM services showed what rynas still lacks. Every item is generic: it helps
-anyone leaving DSM, TrueNAS or a hand-made Debian setup. 2026-11-07.
+A household NAS running the vendor's own OS (Synology DS923+) is being moved to Debian with synodeb and rynas.
+Its inventory of the services in use showed what rynas still lacks. Every item is generic: it helps
+anyone leaving a commercial NAS OS, TrueNAS or a hand-made Debian setup. 2026-11-07.
 
 ## Already covered
 
@@ -27,7 +27,7 @@ synodeb hardware screens, the app catalogue, Docker stacks next to other manager
 | D | Receive btrbk from PCs | keep existing incremental chains (btrfs receive) | done: Backup › PCs (`pc_backup`, `rynas-btrbk-filter`), adopt an existing folder of received snapshots |
 | D | Local snapshot replication | send/receive between volumes (NVMe → HDD) with retention | done: Snapshots › Replication, targets on another volume or over SSH, retention, browse/restore/promote |
 | E | Encrypted folder | done 2026-11-08 (D-CRYPT E1, `encrypted-folders.md`): gocryptfs folder per share, recovery key, lock/unlock, password change, optional automatic unlock; volume LUKS exists | done |
-| E | Synology Photos album import into Immich | one-time import from the `synofoto` database dump | done another way: the Photos plugin imports albums, favorites (0.9.55) and people's names (0.9.60) from Synology Photos (`tools/import/synology-photos-export.sh`); no import into Immich |
+| E | Photo album import into Immich | one-time import from the `synofoto` database dump | done another way: the Photos plugin imports albums, favorites (0.9.55) and people's names (0.9.60) from the vendor's photo app (`tools/import/synology-photos-export.sh`); no import into Immich |
 | — | Firewall (nftables) | lower priority when the router filters | done in 0.9.62 (`firewall.md`) |
 | — | Degraded btrfs boot | document booting with a dead mirror member (`-o degraded`) | done after 0.8.21 (`btrfs-degraded.md`): md arrays since 0.8.11; a btrfs volume of several devices left unmounted by a missing device is listed and mounted degraded after boot when every chunk has a copy (per-volume setting, on by default; split-brain guard), replace / remove missing / restore redundancy as tasks; a root filesystem gets the `rootflags=degraded` guidance |
 
@@ -38,12 +38,12 @@ open are the photo album import and the firewall; the degraded btrfs boot is don
 Status on 2026-12-13 (0.9.79): every item of this list is done (the album import through the
 Photos plugin, the firewall in 0.9.62).
 
-## Round 2: what still makes DSM feel better (2026-11-24)
+## Round 2: what the old setup still did better (2026-11-24)
 
 The same household NAS (a DS923+: Ryzen R1600 with AVX2, no iGPU, 24 GB of RAM) was checked again
-area by area against the DSM services in use. Already covered: Hyper Backup and Snapshot
-Replication, UPS, notifications (Telegram, webhook, ntfy, Gotify, SMTP), SMB for media players,
-the Task Scheduler, Tailscale, ABB (rynas-agent, Linux), no VMs in use. Snapshots before
+area by area against the services in use. Already covered: NAS backup and snapshot
+replication, UPS, notifications (Telegram, webhook, ntfy, Gotify, SMTP), SMB for media players,
+the task scheduler, Tailscale, PC backup (rynas-agent, Linux), no VMs in use. Snapshots before
 updates with rollback already exist: apps and stacks (D1, `snapshot_before_update`, rollback on a
 failed health check) and the system (`DPkg::Pre-Invoke` restore point, system rollback).
 

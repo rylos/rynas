@@ -6,7 +6,7 @@ The proposal holds up almost entirely. It needs four corrections:
 
 1. **Engine and images.** With Docker 29, new installations store images and containers in `/var/lib/containerd`, not in the `data-root`. Moving both onto the NAS volume requires configuring two paths.
 2. **Firewall.** Docker only supports `iptables-nft` or `iptables-legacy`. Rules written directly with `nft` are not supported. The rynas firewall plugin must use the `DOCKER-USER` chain.
-3. **Startup order.** Docker must start only after the volume is mounted. This is a classic complaint on OMV and Unraid.
+3. **Startup order.** Docker must start only after the volume is mounted. This is a classic complaint on OMV and on a commercial NAS OS.
 4. **App catalog.** Not in phase 2. Phase 3 only needs a catalog of templates that generate ordinary compose folders. Never a proprietary format or a hidden dataset like TrueNAS's `ix-apps`.
 
 The core principle: **the truth lives on disk** (one folder per stack with `compose.yaml` and `.env`). rynas creates it, displays it, protects it with snapshots and backups, but does not own it. Dockhand, Dockge, Arcane and Komodo all work on the same files. Portainer is the exception, see below.
@@ -19,10 +19,10 @@ The core principle: **the truth lives on disk** (one folder per stack with `comp
 |---|---|---|---|---|
 | **TrueNAS 24.10+** | Docker Compose under the hood, "train" catalog, Custom App YAML | hidden dataset `ix-apps` (`/mnt/.ix-apps`), not to be touched | no; catalog apps can be converted to custom | many users work around it with Dockge or Portainer, but those apps then don't show up in the GUI |
 | **OMV + openmediavault-compose** | folder per stack inside a shared folder | YAML and `.env` per stack, `compose.yml`/`.env` symlinks for the CLI | yes, the files are ordinary | scheduled backups (including encrypted Borg), exclusions, option to not stop containers during backup, global `.env` |
-| **Unraid** | Docker tab with XML templates and Community Apps; compose via plugin | proprietary XML | compose plugin with display glitches | hard to merge upstream XML template updates; native compose expected with Unraid 8 |
-| **Synology Container Manager** | "Projects" = compose in a chosen folder | project folder | imports an uploaded compose | does not create bind mount folders, they must exist beforehand |
+| **A commercial NAS OS** | Docker tab with XML templates and a community app store; compose via plugin | proprietary XML | compose plugin with display glitches | hard to merge upstream XML template updates; native compose announced for a later major release |
+| **The reference NAS OS's container app** | "Projects" = compose in a chosen folder | project folder | imports an uploaded compose | does not create bind mount folders, they must exist beforehand |
 | **Cockpit** | cockpit-podman, Podman only | n/a | n/a | Docker support was dropped; only a young third-party cockpit-docker exists |
-| **CasaOS/ZimaOS, Umbrel** | app store on compose + metadata | `Apps/<App>/docker-compose.yml` + metadata | custom compose import | CasaOS moved from a proprietary JSON to compose: confirms compose is the way to go |
+| **CasaOS, Umbrel** | app store on compose + metadata | `Apps/<App>/docker-compose.yml` + metadata | custom compose import | CasaOS moved from a proprietary JSON to compose: confirms compose is the way to go |
 | **Portainer CE/BE** | full manager, stacks in its own database | `/data/compose/<id>` in its volume | **no**: stacks created outside are "external", with "limited" control | Docker 29 requires 2.33.5 LTS / 2.36.0 STS or later |
 | **Dockhand** (BSL 1.1) | compose, git, Hawser agents, Trivy/Grype, update checks | `DATA_DIR/stacks/...` or `STACKS_DIR` | **yes, in place** ("Import → Scan this folder"; files stay where they are) | requires a bind mount with the same path inside and outside the container; labels `dockhand.update=false`, `dockhand.notify=false`, `dockhand.adopt=false` |
 | **Dockge** (MIT) | stack folder | `/opt/stacks/<stack>/compose.yaml` | yes, if the stack is in the folder | last official release in January 2024; forks are where development happens now |
@@ -39,14 +39,14 @@ The core principle: **the truth lives on disk** (one folder per stack with `comp
 - **`compose.yml`/`.env` symlinks and per-stack backups with exclusions** (OMV compose). Source: openmediavault-compose changelog.
 - **Stack discovery via labels** (`com.docker.compose.project`, `…project.working_dir`, `…project.config_files`): this is how Dockhand identifies "Untracked" stacks. rynas can use them to list all stacks, whoever created them.
 - **Update checks without pulling the image**: query only registry metadata and pull only if the digest is new. Dockhand adds `MINIMUM_RELEASE_AGE_HOURS`.
-- **Separate standard compose from catalog metadata** (ZimaOS v2, Umbrel): the catalog adds metadata alongside an ordinary compose file.
+- **Separate standard compose from catalog metadata** (CasaOS v2 store, Umbrel): the catalog adds metadata alongside an ordinary compose file.
 
 ## 3. Mistakes to avoid (user complaints)
 
 1. **Hidden or proprietary state.** TrueNAS's `ix-apps` dataset ("any modification … instability") and Portainer's database (with limitations on external stacks and stacks lost after a volume restore) push users toward Dockge. There is a thread "Edit apps directly in compose.yaml like in dockge" on the TrueNAS forum.
-2. **Non-standard formats.** Unraid's XML templates, CasaOS's early JSON.
+2. **Non-standard formats.** A commercial NAS OS's XML templates, CasaOS's early JSON.
 3. **Apps installed with other tools vanishing from the GUI** (TrueNAS + Dockge). rynas must show all containers, not just its own.
-4. **Bind mounts on nonexistent folders** (Synology). rynas must create the folders with correct permissions, or flag them.
+4. **Bind mounts on nonexistent folders** (the reference NAS OS's container app). rynas must create the folders with correct permissions, or flag them.
 5. **Major Docker upgrades breaking clients.** Docker 29 raised the minimum API version to 1.44: old Portainer and Traefik broke. The temporary workaround is `min-api-version` in `daemon.json`.
 6. **Docker starting before the volume is mounted**: containers start on an empty folder on the system disk.
 7. **For Dockhand**: root-owned stack folders that block edits, and the security module being heavy below 4 GB of RAM.
@@ -139,7 +139,7 @@ Recommendation:
 - `DOCKER-USER` rule for the firewall plugin.
 
 **Phase 3**
-- App catalog from git, already planned in `03-modules-roadmap` ("schema → form"). Each entry is a **template** that generates a standard folder (`compose.yaml` + `.env` + `x-rynas` for metadata). After installation the app becomes an ordinary stack that other managers can edit too (lesson from CasaOS/ZimaOS and from the criticism of TrueNAS).
+- App catalog from git, already planned in `03-modules-roadmap` ("schema → form"). Each entry is a **template** that generates a standard folder (`compose.yaml` + `.env` + `x-rynas` for metadata). After installation the app becomes an ordinary stack that other managers can edit too (lesson from CasaOS and from the criticism of TrueNAS).
   - Pro: onboarding for users who don't know Docker; correct folders and permissions.
   - Con: ongoing maintenance of the entries, which is why Umbrel/CasaOS often lag behind upstream versions.
   - Therefore: a few curated entries (the typical "NAS" apps: Jellyfin, Immich, Nextcloud, Home Assistant…) plus third-party catalogs addable via git URL.
@@ -221,13 +221,10 @@ Plus `root = "/<vol>/docker/containerd"` in `/etc/containerd/config.toml`.
 - https://technotim.com/posts/truenas-docker-pro/
 - https://github.com/OpenMediaVault-Plugin-Developers/openmediavault-compose
 - https://raw.githubusercontent.com/OpenMediaVault-Plugin-Developers/openmediavault-compose/main/debian/changelog
-- https://forums.unraid.net/topic/200462-staxx-new-docker-compose-management-plugin/
 - https://www.wundertech.net/how-to-use-docker-on-a-synology-nas
-- https://hometechops.com/self-hosting/docker-on-synology-container-manager
-- https://shop.zimaspace.com/pages/zimaos-install-custom-docker-compose
 - https://www.linuxlinks.com/cockpit-podman-web-interface-managing-podman-containers/
 - https://michael-prokop.at/blog/2025/07/20/what-to-expect-from-debian-trixie-newintrixie/
 - https://www.redhat.com/it/blog/podman-compose-docker-compose
 - https://docs.rs/crate/bollard/latest
 
-**Weak sources:** Synology, Unraid, CasaOS and the manager comparisons rely on blogs and forums, not official documentation. How trixie ships compose v2 (`docker-compose` package) was not reliably verified. The lowering of the minimum API version to 1.40 in Docker 29.3, mentioned on a forum, also remains unconfirmed.
+**Weak sources:** the commercial NAS OSes, CasaOS and the manager comparisons rely on blogs and forums, not official documentation. How trixie ships compose v2 (`docker-compose` package) was not reliably verified. The lowering of the minimum API version to 1.40 in Docker 29.3, mentioned on a forum, also remains unconfirmed.

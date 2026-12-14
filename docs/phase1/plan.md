@@ -11,7 +11,7 @@ The interface must be **modern, appealing and very fast**. Translated into measu
 
 | Budget | Target |
 |---|---|
-| UI wasm (brotli) | ≤ 2 000 KiB for the whole built-in UI; first paint still < 300 ms on LAN. Raised from 350 KiB, then 900 KiB, on 2026-11-05, to 1 500 KiB on 2026-11-07 and to 2 000 KiB on 2026-11-11 (Marco): one bundle is simpler and still small next to DSM/TrueNAS; lazy pages (plugin loader) only if it grows past this |
+| UI wasm (brotli) | ≤ 2 000 KiB for the whole built-in UI; first paint still < 300 ms on LAN. Raised from 350 KiB, then 900 KiB, on 2026-11-05, to 1 500 KiB on 2026-11-07 and to 2 000 KiB on 2026-11-11 (Marco): one bundle is simpler and still small next to other NAS web UIs; lazy pages (plugin loader) only if it grows past this |
 | CSS + critical fonts (brotli) | ≤ 60 KB |
 | First paint on LAN | < 300 ms; no white flash (theme applied inline in `<head>`) |
 | Fully interactive on LAN | < 800 ms |
@@ -24,7 +24,7 @@ Style: clean surfaces, Inter typography, short micro-animations (120–200 ms, h
 saturated accents on a calm background, states always shown with icon + text.
 
 ## Priorities
-Goal of phase 1: **replace DSM on the reference DS920+** (Celeron J4125, system on two NVMe in RAID1, data on
+Goal of phase 1: **replace the vendor's OS on the reference DS920+** (Celeron J4125, system on two NVMe in RAID1, data on
 HDDs) for everyday use. Order of work, each item ending with tests, a real run and a commit:
 
 | P | Area | Why first | Decisions |
@@ -34,7 +34,7 @@ HDDs) for everyday use. Order of work, each item ending with tests, a real run a
 | P2 | Users & groups (local) + SMB/NFS shares with POSIX ACL matrix, `#recycle`, previous versions | the main daily use | D-IDENTITY, D-FILESVC |
 | P3 | Snapshots (btrbk engine, GFS, browse/restore) + task scheduler + notifications (SMTP/ntfy/Telegram) | protect the data, know when something breaks | D-SNAP, D-TASKS, D-NOTIFY |
 | P4 | Safe networking (networkd, timed confirmation, boot guard, rescue paths) + synology plugin (hardware, reset gesture) | headless NAS must never be locked out | D-NET, D-HW |
-| P5 | File manager (SynoFile port) | DSM File Station replacement | D-FM |
+| P5 | File manager (SynoFile port) | replaces the vendor OS's file manager | D-FM |
 | P6 | Updates page, UPS widget over synodeb-ups, maintenance/tweaks page, config export | operations | D-UPDATES, D-UPS, D-SYSTUNE |
 | Phase 2 | Docker plugin, backup plugin (restic-format repos), apps & plugins store, web access (Caddy), Tailscale, file-services plugin, dedup, firewall, encryption key options | | see decision log |
 
@@ -92,6 +92,7 @@ only goes to the debug log (A13).
 | 405 | `method_not_allowed` | known path, wrong method (`Allow` header kept) |
 | 409 | `conflict`, `busy`, `nothing_pending`, `apply_group_split`, `task_finished`, `already_exists`, `not_applied`, `totp_already_enabled`, `totp_not_enrolled` | state conflicts |
 | 409 | `plugin_not_installed` | a change to an optional plugin's settings in rynasd (`PUT /api/v1/photos/libraries/shared`, `POST /api/v1/photos/sync`) while that plugin is not installed |
+| 409 | `backup_restore_only` | B1: a run of a backup job whose last check found errors, until acknowledged |
 | 413 | `payload_too_large` | body over the limit (1 MiB unless documented) |
 | 415 | `unsupported_media_type` | JSON endpoint without a JSON body |
 | 429 | `rate_limited` | with `Retry-After` |
@@ -171,7 +172,7 @@ Rules:
   A restart of `rynas-web` (an update) keeps them: a clean stop writes them, token hashes only,
   to `/run/rynas-web/sessions.json` (0600, `--session-state`), read back once at the next start
   of the same boot; a reboot ends them all.
-- **Idle timeout = user inactivity** (DSM model): only user-initiated requests renew it. Event
+- **Idle timeout = user inactivity**: only user-initiated requests renew it. Event
   streams (`/events`, `*/stream`) and requests with `X-Rynas-Background: 1`
   (`rynas_api_types::BACKGROUND_HEADER`) are checked but do not renew it; the UI sets the header
   on every request made more than 60 s after the last key, click or wheel event (pollers,
@@ -237,7 +238,7 @@ Rules:
   one or all from the user's Security page or by an administrator in the user editor. A password
   changed outside rynas (`passwd`) does not forget them: revoke them by hand. Audit log
   (`rynas::audit`): remembered, revoked (by whom), forgotten (why), the setting changed. Logout
-  keeps them, as everywhere else (DSM, Bitwarden).
+  keeps them, as other web apps do.
 
 Processes: `rynasd` (root) listens on `/run/rynas/rynasd.sock` (0660, group `rynas`, `SO_PEERCRED`
 allow-list): PAM (service `rynas`, `packaging/pam.d/rynas`, fallback `login`), groups, TOTP secrets in
@@ -259,7 +260,7 @@ cargo run -p rynas-web -- --listen 127.0.0.1:8080 --rynasd-socket /tmp/x/rynasd.
 Wave W0 of `../research/web-access.md` (phase 1 debt before the web-access module): `rynas-web`
 serves HTTPS with rustls on its **own port `:8443`**, the emergency door that never goes through
 the reverse proxy (D-PROXY revised 2026-11-07: "rynas-web keeps `:8443` with rustls as emergency
-access … it reuses the active certificate"). Like DSM's 5001, Proxmox's 8006 and Cockpit's 9090.
+access … it reuses the active certificate"). Like Proxmox's 8006 and Cockpit's 9090.
 
 **Listeners** (`rynas-web`, `/etc/default/rynas-web`, unit `rynas-web.service`):
 
@@ -1426,11 +1427,11 @@ shows the Hardware › Synology tab only when the live provider is `synology` or
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/v1/modules/synology/status` | — | `SynologyStatus` {model, running, stale (older than 3 periods + 10 s, synohwd's rule), read_at_ms?, age_s?, period_s?, fan_duty_pct?, fan_fail, fans [{number, rpm?, alarm: ok\|stopped\|unknown}], status_led? off\|green\|green_blink\|orange\|orange_blink, bays [{number, present, powered, device?, temperature_c?, asleep}], cpu_temperature_c?, nvme/nic [{name, temperature_c?}], events [{at_ms?, text}], diagnostics {up_current_raw?}, boot?, led_schedule_supported, led_level_min?, led_level_max?, led_level_default?, led_level_now?, led_mode_now? normal\|reduced\|off (front LED chip, synodeb ≥ 4.8)} |
-| GET/PUT | `/api/v1/modules/synology/settings` | `SynologySettings` {fan_mode low\|high\|full, fan_period_s 5–300, fan_min_duty_pct 0–99, hysteresis_c 0–20, thermal_shutdown, power_button poweroff\|log\|ignore, reset_button log\|ignore\|network_rescue, beep_on_start, beep_on_error, disk_leds, led_brightness 1–255, disk_standby_minutes 0–330, wol, ac_recovery, led_schedule "" or 168 × 0\|1\|2 (Sunday first, DSM format), led_reduced_level 0–7} | `SynologySettingsState` {applied, pending?, foreign_commands, platform {model, bays, fans, synohwd_running}}; PUT stages; 400 `invalid_value` out of range (synohwd would clamp: rynas refuses), also a reduced level outside the running synohwd's `led_level_min..=max` or a new schedule when its status has no LED chip, 400 `bad_request` for unknown choices (`command:` values are not accepted: reserved for rynas handlers) |
+| GET/PUT | `/api/v1/modules/synology/settings` | `SynologySettings` {fan_mode low\|high\|full, fan_period_s 5–300, fan_min_duty_pct 0–99, hysteresis_c 0–20, thermal_shutdown, power_button poweroff\|log\|ignore, reset_button log\|ignore\|network_rescue, beep_on_start, beep_on_error, disk_leds, led_brightness 1–255, disk_standby_minutes 0–330, wol, ac_recovery, led_schedule "" or 168 × 0\|1\|2 (Sunday first, the vendor's format), led_reduced_level 0–7} | `SynologySettingsState` {applied, pending?, foreign_commands, platform {model, bays, fans, synohwd_running}}; PUT stages; 400 `invalid_value` out of range (synohwd would clamp: rynas refuses), also a reduced level outside the running synohwd's `led_level_min..=max` or a new schedule when its status has no LED chip, 400 `bad_request` for unknown choices (`command:` values are not accepted: reserved for rynas handlers) |
 | POST | `/api/v1/modules/synology/beep` | `BeepRequest` {kind: short\|long} | 204: uP `2`/`3` through synohwd's FIFO; 503 `backend_unavailable` when synohwd does not read it, 409 `busy` when the FIFO is full |
 | POST | `/api/v1/modules/synology/mute` | — | `MuteResult` {stopped_beep, acknowledged}: synohwd's beeps are single (no sequence it accepts stops one), so this acknowledges the open hardware notifications (their reminders stop) |
 | POST | `/api/v1/hardware/bays/{n}/identify` | `IdentifyRequest` {duration_s? 1–300, default 30} or empty | provider-neutral (the hardware module's `HardwareControl`; 404 without one). Synology: 204, the bay's orange LED blinks (kernel `timer` trigger, else a software blink), green off, then both restored; 404 for a bay the model does not have |
-| GET | `/api/v1/modules/synology/fan-curves` | — | `FanCurves` {model, active_mode (applied `fan_mode`), modes [{mode low\|high, curves [{class disk\|nvme\|cpu\|nic, points [{threshold_c, duty_pct}], shutdown_c}]}], readings [{class, sensor, temperature_c?}], duty_pct?}: DSM's tables of the model (synohwd's `FAN_TABLES`/`MODEL_FAN_TABLES`) |
+| GET | `/api/v1/modules/synology/fan-curves` | — | `FanCurves` {model, active_mode (applied `fan_mode`), modes [{mode low\|high, curves [{class disk\|nvme\|cpu\|nic, points [{threshold_c, duty_pct}], shutdown_c}]}], readings [{class, sensor, temperature_c?}], duty_pct?}: the vendor's tables of the model (synohwd's `FAN_TABLES`/`MODEL_FAN_TABLES`) |
 | GET/PUT | `/api/v1/power/schedule` | `PowerSchedule` {rules [{id, enabled, action startup\|shutdown, days [mon…sun], hour, minute, shutdown? {when_busy wait\|skip\|force, max_wait_min 1–720, check_storage, check_tasks, check_smb}}]} | `PowerScheduleState` {applied, pending?, rules [{id, pending?, task_id?}], next: `PowerNext`}; PUT stages the schedule and the scheduler tasks `power-off-<rule>` in one changeset; 400 `invalid_value`: ids, empty days, startup and shutdown at the same minute, a shutdown less than 10 minutes after a startup (across midnight and the week too), more than 50 rules |
 | GET | `/api/v1/power/next` | — | `PowerNext` {next_startup_ms?, next_startup_rule?, next_shutdown_ms?, next_shutdown_rule?, time_zone, wake {supported, rtc?, armed_ms?, last_armed? {at_ms, wake_ms?, rule?, rtc?, reason boot\|shutdown, error?}, warning?}, last_boot? {boot_ms, cause scheduled_startup\|watchdog\|unknown, previous_shutdown_clean?}} of the applied schedule |
 | GET | `/api/v1/system/power` | — | `SystemPowerState` {pending? {action restart\|shutdown, at_ms, by?}, warnings [{code raid_busy\|scrub_running\|task_running\|scheduler_task_running\|smb_open_files\|apt_running\|ups_on_battery\|boot_trial, subject?, op?, pct?, n?, text}]}; administrators only (rynasd checks too). See `../phase2/restart-shutdown.md` |
@@ -1809,8 +1810,8 @@ interface reachable on link-local.
 Crate `rynas-updates` (parsers, the `updates.auto` domain), served by `rynasd`
 (`crates/rynasd/src/updates.rs`, root: apt and `synodeb-dom` need it) and forwarded unchanged
 by `rynas-web` (deadline 90 s: the first read after apt's state changed runs two simulations).
-UI: System › Updates (`crates/rynas-ui/src/pages/updates.rs`). Ideas from DSM, Proxmox VE,
-Cockpit and TrueNAS: `../research/updates.md`. Types in `rynas_api_types::updates`. No new
+UI: System › Updates (`crates/rynas-ui/src/pages/updates.rs`). Ideas from Proxmox VE,
+Cockpit, TrueNAS and a commercial NAS OS: `../research/updates.md`. Types in `rynas_api_types::updates`. No new
 error codes.
 
 | Method | Path | Body | Response |

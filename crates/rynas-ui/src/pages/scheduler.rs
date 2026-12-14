@@ -1,4 +1,4 @@
-//! Task Scheduler (D-TASKS; DSM Control Panel › Task Scheduler, OMV Scheduled Jobs): tasks
+//! Task Scheduler (D-TASKS; OMV Scheduled Jobs): tasks
 //! that rynasd turns into persistent systemd units, with next run, last result, enable/disable,
 //! run now and the run history with its output (and the live output of the run going on now,
 //! [`super::scheduler_live`]); the shared schedule editor ([`crate::schedule::ScheduleEditor`],

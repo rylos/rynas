@@ -1,17 +1,17 @@
 # rynas: UPS page (P6)
 
 Short follow-up of `notifications-ups-updates.md` §2 (D-UPS), for the first UPS page on top of
-synodeb. Sources: the DSM help (Hardware & Power › UPS), TrueNAS SCALE (System › Services › UPS
-and the dashboard widget), Unraid (Settings › UPS, apcupsd/NUT plugin), NUT's `upsstats.cgi`,
+synodeb. Sources: the UPS help of the reference NAS OS, TrueNAS SCALE (System › Services › UPS
+and the dashboard widget), a commercial NAS OS with apcupsd/NUT, NUT's `upsstats.cgi`,
 `upsset.cgi` and `upsimage.cgi`.
 
 ## What the others show and allow
 
 | | Status | Policy | Test | Other |
 |---|---|---|---|---|
-| DSM | on/off battery, model, battery %, runtime | "Safe Mode after N minutes" or "until low battery"; network UPS server with allowed IPs | none in the UI | shutdown UPS when the NAS enters Safe Mode |
+| Reference NAS OS | on/off battery, model, battery %, runtime | "Safe Mode after N minutes" or "until low battery"; network UPS server with allowed IPs | none in the UI | shutdown UPS when the NAS enters Safe Mode |
 | TrueNAS | dashboard widget: status, charge, runtime, load | shutdown mode "UPS goes on battery" (after N s) or "UPS reaches low battery"; shutdown command; no hook order | none in the UI (shell `upscmd`) | driver picker, remote monitor, e-mail on events |
-| Unraid | charge, runtime, load, nominal power, model | "battery level", "runtime left" or "time on battery" thresholds, whichever first | apcupsd self-test only via CLI | kill UPS power, network server |
+| Another commercial NAS OS | charge, runtime, load, nominal power, model | "battery level", "runtime left" or "time on battery" thresholds, whichever first | apcupsd self-test only via CLI | kill UPS power, network server |
 | NUT CGI | `upsstats`: status flags decoded, charge/load/voltage bars, battery date, model | — (`upsset` edits variables, needs upsd users) | instant commands list | `upsimage` bar graphs |
 
 ## Picked
@@ -22,15 +22,15 @@ and the dashboard widget), Unraid (Settings › UPS, apcupsd/NUT plugin), NUT's 
   when the UPS reports them. Read straight from upsd's text protocol (no `upsc` process), every
   5 s only while a browser listens; never touches a disk. No chart of long ranges yet: the
   persistent history belongs to D-MONITOR's RRD.
-- **Safe Mode policy**: DSM's "after N minutes" timer, but shown as an *extra* trigger. Low
+- **Safe Mode policy**: an "after N minutes" timer, but shown as an *extra* trigger. Low
   battery (LB) and a critical UPS (OB+LB) always start Safe Mode, whichever comes first
-  (Unraid's "whichever first" wording, which is also synodeb's behaviour). Marco explicitly
+  ("whichever first", which is also synodeb's behaviour). Marco explicitly
   wants low battery to trigger it, so it is not a choice in the form, only a statement.
 - **Ordered stop before Safe Mode** (none of the others has it): synodeb's
   `ups-pre-safemode.d` hook asks rynasd to cancel its tasks and stop running scheduler units,
-  bounded well within `PRE_SAFEMODE_TIMEOUT` (editable, as DSM-style hooks need time for VMs
+  bounded well within `PRE_SAFEMODE_TIMEOUT` (editable, as such hooks need time for VMs
   and apps later).
-- **Battery test** in the UI (missing in DSM and TrueNAS): quick, deep (confirm dialog: LB still
+- **Battery test** in the UI (missing in the reference NAS OS and TrueNAS): quick, deep (confirm dialog: LB still
   starts Safe Mode, someone must be present), stop; the task follows `ups.test.result` to an
   outcome. Scheduling: a Task Scheduler command task (`synodeb-ups test quick` as root) for now;
   a dedicated task action can come with the `nut` plugin.
@@ -49,7 +49,7 @@ The page must work on any Debian with NUT, synodeb being only an extra backend w
 `upssched(8)` (`AT ONBATT * START-TIMER`, one `CMDSCRIPT`), Debian's `nut-server.service`
 (`ExecReload=upsd -c reload`).
 
-How the others do it: TrueNAS SCALE, the openmediavault-nut plugin and Unraid's NUT plugin
+How the others do it: TrueNAS SCALE, the openmediavault-nut plugin and a commercial NAS OS's NUT plugin
 **own the whole of `/etc/nut`**: they generate `ups.conf`, `upsd.users` (their own monitor user),
 `upsmon.conf` and, for "shut down after N seconds on battery", an `upssched.conf` timer whose
 command runs `upsmon -c fsd`. Battery tests are a shell `upscmd` in all three.
@@ -106,7 +106,7 @@ a running driver's socket; not needed for a one-shot test), NUT's hardware list
 How the others do it: TrueNAS SCALE offers a driver drop-down built from `driver.list`
 (manufacturer · model → driver), a port field, "auxiliary parameters" for `ups.conf` and
 owns `/etc/nut`; no detection. The openmediavault NUT plugin has driver, port and a free text
-of extra directives, also owning the files; no detection. Unraid's NUT plugin lists the USB
+of extra directives, also owning the files; no detection. A commercial NAS OS's NUT plugin lists the USB
 drivers (custom driver allowed); users report nut-scanner suggestions that start but never
 talk to the UPS. Home Assistant's NUT add-on takes a YAML list of devices (driver, port,
 config lines). None of them tests a driver before writing it.
@@ -201,16 +201,14 @@ Sources:
 - Home Assistant NUT integration (<https://www.home-assistant.io/integrations/nut/>): host,
   port 3493, user and password **optional**; without credentials no buttons/switches; those
   need `instcmds` on the server; the integration only reads variables otherwise.
-- Others: DSM "Enable network UPS server" with a list of "Permitted Synology NAS Devices"
-  (IPs), clients log in with the fixed `monuser`/`secret` as slave
-  (<https://kb.synology.com/en-id/DSM/help/DSM/AdminCenter/system_hardware_ups?version=7>,
-  <https://www.wundertech.net/use-a-synology-nas-as-a-nut-server/>); TrueNAS SCALE UPS
+- Others: the reference NAS OS has a network UPS server with a list of permitted NAS devices
+  (IPs), clients log in with the fixed `monuser`/`secret` as slave; TrueNAS SCALE UPS
   service: "Remote Monitor" listens on all interfaces with the known `upsmon`/`fixmepass`
   unless changed, "Monitor User/Password", free-text "Extra Users" in upsd.users format, no
   host list (<https://www.truenas.com/docs/scale/scaleuireference/systemsettings/services/upsservicesscreenscale/>);
-  openmediavault's nut plugin and Unraid's NUT plugin offer a netserver mode with a monitor
+  openmediavault's nut plugin and a commercial NAS OS's NUT plugin offer a netserver mode with a monitor
   user and free-text extra lines (community guides). None of them shows the client line to
-  paste, and DSM's host list is its own filter in front of a fixed password.
+  paste, and the reference NAS OS's host list is its own filter in front of a fixed password.
 
 Picked:
 

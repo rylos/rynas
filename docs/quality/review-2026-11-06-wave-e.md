@@ -20,7 +20,7 @@ then speed and memory. Time box ~30 min (overran to ~55 min: cold release build 
 | rynasd CPU at rest, watcher every 2 s | 0 clock ticks in 30 s (< 10 ms), ~5 wakeups/s |
 | rynas-web RSS at rest | 8.8 MB |
 | G7 (page + every element with overflow-x, incl. shadow roots): `/hardware#removable`, USB popover, `/notifications`, `/files` (files_mock), it/en, 1280/1024/390 | **0** sideways scroll |
-| Raw i18n keys / Synology-DSM-synodeb words (it, en; light + dark) | none besides the DS920+ "Synology" hardware tab (expected, G8d) |
+| Raw i18n keys / Synology/vendor-OS/synodeb words (it, en; light + dark) | none besides the DS920+ "Synology" hardware tab (expected, G8d) |
 | Event codes emitted by the backend (22) vs `nev.<code>.title` keys | all present |
 | zstd memory, measured (`zstd -T3`, 200 MB incompressible) | level 3: 87 MB, level 9: 194 MB (the worker uses 8 MiB jobs: ~110 MB at "best", per its own comment) |
 

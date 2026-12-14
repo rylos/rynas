@@ -160,7 +160,7 @@ This differs from Debian cron (it runs the skipped job right after the jump), fr
 6. **Jitter** for jobs that touch the network or the same disks (`RandomizedDelaySec`, Windows `RandomDelay`).
 7. **Conditions** (Windows: AC power, idle, network). For a NAS: UPS on battery, disks asleep, pool degraded or resyncing.
 8. **Retries with a count and an interval** (Windows). None of the NAS systems document any.
-9. **Run history per job** with exit code and output, kept within limits (k8s 3/1, DSM results). **Suspend without deleting** (k8s `suspend`, TrueNAS enabled).
+9. **Run history per job** with exit code and output, kept within limits (k8s 3/1, a commercial NAS's results). **Suspend without deleting** (k8s `suspend`, TrueNAS enabled).
 10. **DST-explicit semantics**, documented and tested. Warn when a time falls in the gap hour.
 11. **Calendar overview** of every job and window: no mainstream NAS UI does this well, so it is a place where rynas can lead.
 
@@ -536,7 +536,6 @@ S0–S1 can ship in one release without visible change except the new editor. S2
 - Proxmox Backup Server: https://pbs.proxmox.com/docs/calendarevents.html , https://pbs.proxmox.com/docs/maintenance.html , https://pbs.proxmox.com/docs/prune-simulator/
 - proxmox-time `calendar_event.rs`: https://git.proxmox.com/?p=proxmox.git;a=blob_plain;f=proxmox-time/src/calendar_event.rs;hb=HEAD
 - TrueNAS periodic snapshots, scrub, SMART, replication: https://www.truenas.com/docs/scale/dataprotection/periodicsnapshottasks/periodicsnapshottasksscreens/ , https://www.truenas.com/docs/core/13.3/uireference/tasks/scrubtasks , https://www.truenas.com/docs/scale/scaletutorials/dataprotection/smarttestsscale , https://www.truenas.com/docs/scale/23.10/scaletutorials/dataprotection/replication/advancedreplication/useadvancedreplicationscale/
-- Commercial NAS task scheduler help: https://kb.synology.com/da-dk/DSM/help/DSM/AdminCenter/system_taskscheduler ; crontab FAQ: https://www.qnap.com/en/how-to/faq/con_show.php?cid=3042
 - borgmatic: https://torsion.org/borgmatic/how-to/set-up-backups/ , https://torsion.org/borgmatic/reference/configuration/consistency-checks/
 - restic locks: https://restic.readthedocs.io/en/stable/100_references.html
 - Home Assistant triggers: https://www.home-assistant.io/docs/automation/trigger/

@@ -13,8 +13,8 @@ What mature systems offer for their SSH service:
 |---|---|
 | TrueNAS (Services › SSH) | port, password login groups, allow password authentication, TCP port forwarding (advised off), weak ciphers (off), bind interfaces, SFTP log level, auxiliary parameters ("unsupported"); keys in the user form |
 | OpenMediaVault | port, permit root login, password authentication, public key authentication, TCP forwarding, compression; shell access through the `ssh` group; keys in the user profile; SFTP for root and the group |
-| Synology DSM (Terminal & SNMP) | on/off, port; only administrators may log in; cipher strength levels under Security |
-| Unraid | on/off, port; root's authorized keys in the user page |
+| A commercial NAS OS | on/off, port; only administrators may log in; cipher strength levels under Security |
+| Another commercial NAS OS | on/off, port; root's authorized keys in the user page |
 | Proxmox VE | no sshd settings in the UI (root keys shared by the cluster) |
 | Cockpit (Accounts) | per-user authorized keys: list with comment and fingerprint, add, remove |
 
