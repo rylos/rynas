@@ -18,6 +18,10 @@ Camera kinds (what the maintainer's real cameras answer, research/cameras-and-ev
 - `onvif`: a generic ONVIF Profile S camera: device_service, media_service, events_service
   (CreatePullPointSubscription, PullMessages long poll with
   `tns1:RuleEngine/CellMotionDetector/Motion` IsMotion, Renew, Unsubscribe, at most 10 pull points).
+Each camera has a device name set on it ("Front door", "Garden", "Driveway"; " 2" for a second of
+a kind): Foscam `devName` (URL-encoded, as the firmware sends it), ISAPI `deviceName`, ONVIF
+`GetScopes` and WS-Discovery `onvif://www.onvif.org/name/...` (percent-encoded; not on the
+Foscam, whose real scopes have no name).
 
 ONVIF: GetSystemDateAndTime needs no login (Foscam also answers GetDeviceInformation,
 GetCapabilities and GetServices without one, as measured); everything else needs a
@@ -219,10 +223,16 @@ PROFILES = {  # kind -> (manufacturer, model, firmware, realm, streams [(token, 
 }
 
 
+# kind -> the name set on the camera (Foscam devName, ISAPI deviceName, ONVIF name scope); a
+# second camera of a kind gets " 2" and so on
+DEVICE_NAMES = {"foscam": "Front door", "abus": "Garden", "onvif": "Driveway"}
+
+
 class Cam:
-    def __init__(self, name, kind, index, port, rtsp_port):
+    def __init__(self, name, kind, index, port, rtsp_port, number=1):
         self.name, self.kind, self.index, self.port, self.rtsp_port = name, kind, index, port, rtsp_port
         self.manufacturer, self.model, self.firmware, self.realm, self.streams = PROFILES[kind]
+        self.device_name = DEVICE_NAMES[kind] + ("" if number == 1 else f" {number}")
         self.events_service = kind != "foscam"
         self.cond = threading.Condition()
         self.state = {"vmd": False, "pir": False}
@@ -273,7 +283,7 @@ class Cam:
     def info(self):
         with self.cond:
             now = time.time()
-            return {"name": self.name, "kind": self.kind, "port": self.port, "rtsp_port": self.rtsp_port,
+            return {"name": self.name, "device_name": self.device_name, "kind": self.kind, "port": self.port, "rtsp_port": self.rtsp_port,
                     "motion": self.state["vmd"], "pir": self.state["pir"], "fault": self.fault,
                     "delay": self.delay, "clock_offset": self.clock, "quirks": sorted(self.quirks),
                     "heartbeat": self.heartbeat, "events": self.seq, "requests": self.requests,
@@ -359,6 +369,9 @@ def onvif_answer(cam, h, root, path):
             f"<tds:GetDeviceInformationResponse><tds:Manufacturer>{cam.manufacturer}</tds:Manufacturer><tds:Model>{cam.model}</tds:Model>"
             f"<tds:FirmwareVersion>{cam.firmware}</tds:FirmwareVersion><tds:SerialNumber>BENCH{cam.index:04d}</tds:SerialNumber>"
             "<tds:HardwareId>1.4.1.10</tds:HardwareId></tds:GetDeviceInformationResponse>")
+    if op == "GetScopes":
+        items = "".join(f"<tt:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>{s}</tt:ScopeItem></tt:Scopes>" for s in scopes_of(cam).split())
+        return 200, envelope(f"<tds:GetScopesResponse>{items}</tds:GetScopesResponse>")
     if op == "GetCapabilities":
         ev = (f"<tt:Events><tt:XAddr>{base}/onvif/events_service</tt:XAddr><tt:WSSubscriptionPolicySupport>true</tt:WSSubscriptionPolicySupport>"
               "<tt:WSPullPointSupport>true</tt:WSPullPointSupport><tt:WSPausableSubscriptionManagerInterfaceSupport>false"
@@ -511,7 +524,7 @@ def foscam_answer(cam, qs):
                        ("upnpState", 0), ("isWifiConnected", 1), ("wifiConnectedAP", "bench"), ("infraLedState", 0)])
     if cmd == "getDevInfo":
         t = time.localtime(cam.now())
-        return res(0, [("productName", cam.model), ("serialNo", f"BENCH{cam.index:04d}"), ("devName", cam.name),
+        return res(0, [("productName", cam.model), ("serialNo", f"BENCH{cam.index:04d}"), ("devName", urllib.parse.quote(cam.device_name)),
                        ("mac", f"02FACECA00{cam.index:02X}"), ("year", t.tm_year), ("mon", t.tm_mon), ("day", t.tm_mday),
                        ("hour", t.tm_hour), ("min", t.tm_min), ("sec", t.tm_sec), ("timeZone", -3600),
                        ("firmwareVer", cam.firmware), ("hardwareVer", "1.4.1.10")])
@@ -548,7 +561,7 @@ def isapi_alert(cam, h, etype, state, count, desc):
 def isapi_doc(cam, h, path):
     ns = isapi_ns(cam)
     if path == "/ISAPI/System/deviceInfo":
-        return (f'<?xml version="1.0" encoding="UTF-8"?>\n<DeviceInfo {ns}>\n<deviceName>{cam.name}</deviceName>\n'
+        return (f'<?xml version="1.0" encoding="UTF-8"?>\n<DeviceInfo {ns}>\n<deviceName>{cam.device_name}</deviceName>\n'
                 f"<deviceID>{cam.uuid}</deviceID>\n<model>{cam.model}</model>\n<serialNumber>{cam.model}BENCH{cam.index:04d}</serialNumber>\n"
                 f"<macAddress>02:fa:ce:ca:00:{cam.index:02x}</macAddress>\n<firmwareVersion>{cam.firmware.split()[0]}</firmwareVersion>\n"
                 f"<firmwareReleasedDate>{cam.firmware.split()[-1]}</firmwareReleasedDate>\n<deviceType>IPCamera</deviceType>\n</DeviceInfo>\n")
@@ -859,7 +872,7 @@ def start_cameras(kinds, base, bind, rtsp_port):
         name = kind if count[kind] == 1 else f"{kind}{count[kind]}"
         h = type(f"H_{name}", (Handler,), {})
         srv = Server((bind, base + i if base else 0), h)
-        cam = Cam(name, kind, i + 1, srv.server_address[1], rtsp_port)
+        cam = Cam(name, kind, i + 1, srv.server_address[1], rtsp_port, count[kind])
         h.cam = cam
         CAMS[name] = cam
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -869,16 +882,22 @@ def start_cameras(kinds, base, bind, rtsp_port):
 
 # ---------------------------------------------------------------- WS-Discovery
 
+def scopes_of(cam):
+    """The ONVIF scopes (WS-Discovery and GetScopes), the device name percent-encoded; the
+    Foscam's as measured on the real ones (research/cameras-and-events.md §1): no name scope, its
+    name is only in getDevInfo."""
+    name = urllib.parse.quote(cam.device_name)
+    if cam.kind == "foscam":
+        return ("onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/type/audio_encoder onvif://www.onvif.org/type/ptz "
+                "onvif://www.onvif.org/hardware/IPC-model onvif://www.onvif.org/location/country/china")
+    return (f"onvif://www.onvif.org/Profile/Streaming onvif://www.onvif.org/Profile/G onvif://www.onvif.org/hardware/{cam.model} "
+            f"onvif://www.onvif.org/name/{name} onvif://www.onvif.org/location/city/bench")
+
+
 def wsd_match(cam, relates, host):
     xaddr = f"http://{NAT_HOST if 'wronghost' in cam.quirks else host}:{cam.port}/onvif/device_service"
-    if cam.kind == "foscam":
-        types = "tdn:NetworkVideoTransmitter"
-        scopes = ("onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/type/audio_encoder onvif://www.onvif.org/type/ptz "
-                  f"onvif://www.onvif.org/hardware/IPC-model onvif://www.onvif.org/location/country/china onvif://www.onvif.org/name/{cam.name}")
-    else:
-        types = "dn:NetworkVideoTransmitter tds:Device"
-        scopes = (f"onvif://www.onvif.org/Profile/Streaming onvif://www.onvif.org/Profile/G onvif://www.onvif.org/hardware/{cam.model} "
-                  f"onvif://www.onvif.org/name/{cam.name} onvif://www.onvif.org/location/city/bench")
+    types = "tdn:NetworkVideoTransmitter" if cam.kind == "foscam" else "dn:NetworkVideoTransmitter tds:Device"
+    scopes = scopes_of(cam)
     return ('<?xml version="1.0" encoding="UTF-8"?>\n<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
             'xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
             'xmlns:dn="http://www.onvif.org/ver10/network/wsdl" xmlns:tdn="http://www.onvif.org/ver10/network/wsdl" '
@@ -1233,7 +1252,7 @@ def selftest():
     ctl(fos, "motion", on=1)
     check("foscam: motion on -> motionDetectAlarm=2", b"<motionDetectAlarm>2</motionDetectAlarm>" in cgi("getDevState")[1])
     ctl(fos, "motion", on=0)
-    for cmd, needle in (("getDevInfo", b"<productName>FI9831W</productName>"), ("getProductModelName", b"<modelName>"),
+    for cmd, needle in (("getDevInfo", b"<devName>Front%20door</devName>"), ("getProductModelName", b"<modelName>"),
                         ("getPortInfo", b"<mediaPort>18554</mediaPort>"), ("getMotionDetectConfig", b"<isEnable>1</isEnable>")):
         body = cgi(cmd)[1]
         check(f"foscam: {cmd}", result(body) == 0 and needle in body, body)
@@ -1250,7 +1269,7 @@ def selftest():
     check("isapi: no auth -> 401 Digest + Basic", st == 401 and wa[0].startswith("Digest") and any(w.startswith("Basic") for w in wa), (st, wa))
     op = digest_opener(abus)
     st, body, _ = get(url(abus, "/ISAPI/System/deviceInfo"), opener=op)
-    check("isapi: deviceInfo (digest)", st == 200 and b"<model>TVIP11561</model>" in body, body)
+    check("isapi: deviceInfo (digest)", st == 200 and b"<model>TVIP11561</model>" in body and b"<deviceName>Garden</deviceName>" in body, body)
     st, body, _ = get(url(abus, "/ISAPI/Streaming/channels"), opener=op)
     check("isapi: channels 101/102", st == 200 and b"<id>101</id>" in body and b"<id>102</id>" in body)
     st, body, _ = get(url(abus, "/ISAPI/Event/triggers"), opener=op)
@@ -1349,6 +1368,8 @@ def selftest():
     check("onvif: token with the NAS clock refused (offset 29 min)", st == 400 and b"NotAuthorized" in body, body)
     st, body, _ = soap(onv, "<tds:GetDeviceInformation/>")
     check("onvif: token with the measured offset accepted", st == 200 and b"<tds:Model>ONVIF-S</tds:Model>" in body, body)
+    st, body, _ = soap(onv, "<tds:GetScopes/>")
+    check("onvif: GetScopes names the camera", st == 200 and b"onvif://www.onvif.org/name/Driveway</tt:ScopeItem>" in body, body)
     onv.clock = 0.0
     st, body, _ = soap(abus, "<tds:GetDeviceInformation/>", auth=False)
     check("onvif: abus GetDeviceInformation needs auth", st == 400 and b"NotAuthorized" in body)
