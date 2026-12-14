@@ -8,7 +8,8 @@
 //! last attempt. The gate reads the job's effective retry at each failure
 //! ([`rynas_backup::alerts::effective_retry`], so changed defaults count at once) and gives
 //! up at once on a failure no retry can fix ([`rynas_backup::alerts::retry_may_help`]: a
-//! wrong repository password, a job in restore-only).
+//! wrong repository password, a job in restore-only, a run refused for the destination's
+//! free space: notified once, tried again by the next scheduled run).
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;

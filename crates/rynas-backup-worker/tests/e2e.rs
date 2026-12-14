@@ -856,3 +856,190 @@ fn rotating_verification_finds_a_corrupted_pack() {
     let (slices, next, _, _, errors) = verify(0, 256, 0);
     assert!(!errors.is_empty() && !slices.contains(&bad) && next == 0);
 }
+
+// ---- B3 package B: destination space ----
+
+fn space_of(r: &(Vec<WorkerEvent>, bool, String)) -> (rynas_api_types::backup::SpaceSource, Option<u64>, Option<u64>) {
+    assert!(r.1, "{}", r.2);
+    match last(r) {
+        WorkerEvent::Space { source, total_bytes, free_bytes } => (*source, *total_bytes, *free_bytes),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn space_of_a_local_folder_and_the_unknown_ones() {
+    use rynas_api_types::backup::SpaceSource;
+    let d = tempfile::tempdir().unwrap();
+    // the repository is not created yet: its nearest existing parent
+    let (src, total, free) = space_of(&run(&spec(&d.path().join("repo/sub"), PW), WorkerOp::Space));
+    assert_eq!(src, SpaceSource::Filesystem);
+    assert!(total.unwrap() > 0 && free.unwrap() <= total.unwrap());
+    // never opens the repository: nothing was created
+    assert!(!d.path().join("repo").exists());
+    for repository in ["rest:http://127.0.0.1:1/", "opendal:s3", "opendal:b2"] {
+        let s = RepoSpec { repository: repository.into(), password: PW.into(), ..Default::default() };
+        assert_eq!(space_of(&run(&s, WorkerOp::Space)), (SpaceSource::Unknown, None, None));
+    }
+}
+
+#[test]
+fn space_of_an_sftp_destination() {
+    // the e2e has no SFTP server: the df parsing is a unit test of `space.rs`
+    eprintln!("skipped: no SFTP server in the worker's e2e (see space::tests::sftp_df_output)");
+}
+
+#[test]
+fn space_of_an_rclone_remote() {
+    use rynas_api_types::backup::SpaceSource;
+    // rclone is not on PATH in non-interactive shells: `RCLONE=/path/to/rclone`
+    let Some(rclone) = std::env::var_os("RCLONE").filter(|p| Path::new(p).is_file()) else {
+        eprintln!("skipped: set RCLONE to an rclone binary to test `rclone about`");
+        return;
+    };
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("repo")).unwrap();
+    let mut s = RepoSpec {
+        repository: format!("rclone:nas-local:{}/repo", d.path().display()),
+        password: PW.into(),
+        ..Default::default()
+    };
+    s.files.insert("RCLONE_CONFIG".into(), "[nas-local]\ntype = local\n".into());
+    let dir = Path::new(&rclone).parent().unwrap().display().to_string();
+    s.env.insert("PATH".into(), format!("{dir}:{}", std::env::var("PATH").unwrap_or_default()));
+    let (src, total, free) = space_of(&run(&s, WorkerOp::Space));
+    assert_eq!(src, SpaceSource::Cloud);
+    assert!(total.unwrap() > 0 && free.unwrap() <= total.unwrap());
+}
+
+/// B3 package C: a job definition is an ordinary version (`/rynas-definition/<job>` from a
+/// staging folder, tagged `rynas-definition` and `rynas-definition:<job>`): `Snapshots`
+/// without a scope lists it next to the job's versions, `Dump` reads its file, the job's
+/// scope never sees it, and its own `Forget` keeps the newest without touching the job.
+#[test]
+fn a_job_definition_is_an_ordinary_version() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let (data, staging) = (t.path().join("data"), t.path().join("definition-docs"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(data.join("a.txt"), "data").unwrap();
+    let s = spec(&repo, PW);
+    assert!(run(&s, WorkerOp::Init).1);
+    let machine = "rynas-machine:a";
+    let job_scope = SnapshotScope {
+        tag: "rynas-job:docs".into(),
+        host: "nas".into(),
+        machine: machine.into(),
+        legacy: false,
+    };
+    let def_scope = SnapshotScope {
+        tag: "rynas-definition:docs".into(),
+        ..job_scope.clone()
+    };
+    let r = run(
+        &s,
+        WorkerOp::Backup {
+            sources: vec![WorkerSource {
+                read: data.display().to_string(),
+                as_path: "/volume1/docs".into(),
+                excludes: vec![],
+            }],
+            tags: vec!["rynas".into(), "rynas-job:docs".into(), machine.into()],
+            host: "nas".into(),
+            excludes: vec![],
+            scope: Some(job_scope.clone()),
+        },
+    );
+    assert!(r.1, "{}", r.2);
+    let mut defs = Vec::new();
+    for i in 0..3 {
+        std::fs::write(staging.join("job.json"), format!("{{\"format\":1,\"n\":{i}}}")).unwrap();
+        let r = run(
+            &s,
+            WorkerOp::Backup {
+                sources: vec![WorkerSource {
+                    read: staging.display().to_string(),
+                    as_path: "/rynas-definition/docs".into(),
+                    excludes: vec![],
+                }],
+                tags: vec![
+                    "rynas".into(),
+                    "rynas-definition".into(),
+                    "rynas-definition:docs".into(),
+                    machine.into(),
+                ],
+                host: "nas".into(),
+                excludes: vec![],
+                scope: Some(def_scope.clone()),
+            },
+        );
+        assert!(r.1, "{}", r.2);
+        let WorkerEvent::BackedUp { snapshot } = last(&r) else { panic!("{}", r.2) };
+        defs.push(snapshot.id.clone());
+    }
+    let ids = |scope: Option<SnapshotScope>| -> Vec<String> {
+        let r = run(&s, WorkerOp::Snapshots { scope });
+        let WorkerEvent::Snapshots { list } = last(&r) else { panic!("{}", r.2) };
+        list.iter().map(|e| e.id.clone()).collect()
+    };
+    // plain listing: every version, the definitions too
+    let all = ids(None);
+    assert_eq!(all.len(), 4);
+    assert!(defs.iter().all(|d| all.contains(d)));
+    // the job's scope: never a definition
+    let job = ids(Some(job_scope.clone()));
+    assert_eq!(job.len(), 1);
+    assert!(!defs.contains(&job[0]));
+    // the file reads back, by id and as `latest` of the definition scope
+    for (snapshot, want) in [(defs[0].as_str(), "{\"format\":1,\"n\":0}"), ("latest", "{\"format\":1,\"n\":2}")] {
+        let out = t.path().join(format!("out-{snapshot}.json"));
+        let r = run(
+            &s,
+            WorkerOp::Dump {
+                snapshot: snapshot.into(),
+                path: "/rynas-definition/docs/job.json".into(),
+                out: out.display().to_string(),
+                max_bytes: 1 << 20,
+                scope: Some(def_scope.clone()),
+            },
+        );
+        assert!(r.1, "{}", r.2);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), want);
+    }
+    // the job's retention keeps its own version and never sees the definitions
+    let keep = |last: u32| Retention {
+        last,
+        hourly: 0,
+        daily: 0,
+        weekly: 0,
+        monthly: 0,
+        yearly: 0,
+        ..Retention::SMART
+    };
+    let r = run(
+        &s,
+        WorkerOp::Forget {
+            scope: job_scope,
+            retention: keep(1),
+            dry_run: false,
+            min_age_days: 0,
+        },
+    );
+    let WorkerEvent::Forgot { keep: k, remove } = last(&r) else { panic!("{}", r.2) };
+    assert_eq!((k.len(), remove.len()), (1, 0));
+    // the definitions' own retention: the newest two
+    let r = run(
+        &s,
+        WorkerOp::Forget {
+            scope: def_scope.clone(),
+            retention: keep(2),
+            dry_run: false,
+            min_age_days: 0,
+        },
+    );
+    let WorkerEvent::Forgot { remove, .. } = last(&r) else { panic!("{}", r.2) };
+    assert_eq!(remove.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), vec![defs[0].clone()]);
+    assert_eq!(ids(Some(def_scope)).len(), 2);
+    assert_eq!(ids(None).len(), 3);
+}

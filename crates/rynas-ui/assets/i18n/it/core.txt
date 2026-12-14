@@ -197,6 +197,12 @@ nev.backup.restore_only.cause.check	verifica del repository
 nev.backup.restore_only.cause.verify	verifica dei dati
 nev.backup.hooks_owed.title	Job di backup {name}: gli hook dopo il backup non sono stati eseguiti
 nev.backup.hooks_owed.body	rynasd si è fermato durante un'esecuzione del job dopo l'avvio degli hook prima del backup di {apps}; al riavvio gli hook dopo il backup marcati sempre non sono stati eseguiti tutti. Controlla queste app: potrebbero essere ancora nello stato di backup.
+nev.backup.destination_low.title	Job di backup {name}: destinazione quasi piena
+nev.backup.destination_low.body	{free} liberi su {total} ({pct}). Libera spazio o sposta il backup prima che le esecuzioni vengano rifiutate.
+nev.backup.destination_full.title	Job di backup {name} rifiutato: destinazione piena
+nev.backup.destination_full.body	{free} liberi, l'esecuzione ne richiede {needs}. Libera spazio nella destinazione o disattiva il controllo per questo job.
+nev.backup.adopt_waiting.title	Il job di backup {name} attende conferma
+nev.backup.adopt_waiting.body	Un'esecuzione pianificata è stata saltata: il job è stato ripreso da un backup esistente e viene eseguito solo dopo che un amministratore lo conferma in Backup.
 nev.sched.task_failed.title	Attività {name} non riuscita
 nev.sched.task_failed.body	Esito: {result}. L'output è nella cronologia dell'attività.
 nev.sched.task_ok.title	Attività {name} riuscita
@@ -1757,6 +1763,14 @@ err.backup_app_incomplete	Questa versione dell'app non si può ripristinare come
 err.config_archive_invalid	Questo file non è un file di impostazioni di rynas, è danneggiato o viene da un rynas più recente.
 err.config_passphrase_wrong	La passphrase non apre i segreti di questo file di impostazioni.
 err.config_upload_expired	Il file di impostazioni caricato non è più sul NAS. Caricalo di nuovo.
+err.cloud_signin_busy	Sul NAS c'è già un altro accesso al cloud in attesa. Completalo o annullalo, poi riprova.
+err.cloud_signin_expired	Questo accesso non è più in attesa. Ricomincia.
+err.cloud_redirect_invalid	Questo non è l'indirizzo di questo accesso. Incolla l'intero indirizzo mostrato dopo aver consentito l'accesso.
+err.cloud_signin_denied	Il servizio cloud non ha consentito l'accesso. Accedi di nuovo e consentilo.
+err.backup_destination_full	La destinazione non ha abbastanza spazio libero per questo backup.
+err.backup_adopt_unconfirmed	Questo job è stato ripreso da un backup esistente. Confermalo prima che venga eseguito.
+err.backup_definition_newer	Questo job è stato salvato da un rynas più recente. Aggiorna prima questo NAS.
+err.backup_repository_locked	La password non apre questo repository.
 err.photos_choices_damaged	Il file con gli utenti scelti per le foto di questa app è danneggiato. Le loro cartelle restano montate come sono. Rimuovi il file sul NAS (indicato sotto), poi scegli di nuovo gli utenti.
 pca.description_example	Portatile dell'ufficio
 err.generic	Qualcosa è andato storto. Riprova.
@@ -3457,7 +3471,7 @@ bk.dest.rest	Server REST
 bk.dest.sftp	SFTP
 bk.dest.s3	Compatibile S3
 bk.dest.b2	Backblaze B2
-bk.dest.rclone	rclone (Google Drive, OneDrive…)
+bk.dest.rclone	Altro remote rclone
 bk.u.last	ultime
 bk.u.h	h
 bk.u.d	g
@@ -3497,7 +3511,7 @@ bk.f.folders	Altre cartelle
 bk.f.folders_help	Un percorso assoluto per riga, ad esempio la cartella delle app Docker.
 bk.f.dest	Tipo di destinazione
 bk.f.path	Cartella
-bk.f.path_help	Una cartella su un disco USB o un altro volume; viene creata se manca.
+bk.f.path_help	Una cartella su un disco USB o un altro volume.
 bk.f.path_on	Su un volume
 bk.f.same_disk	Questa cartella è sul disco di sistema: il backup protegge da file cancellati o cifrati, non da un guasto di quel disco. Tieni un'altra copia altrove.
 bk.f.url	Indirizzo del server
@@ -3615,6 +3629,7 @@ bk.restore.done	Ripristino completato
 task.backup.run	Backup
 task.backup.check	Verifica integrità del backup
 task.backup.restore	Ripristino da backup
+task.backup.repository_scan	Lettura di un repository di backup
 bk.ret.mode	Come si sfoltiscono le versioni
 bk.ret.mode.rules	Regole di calendario
 bk.ret.mode.thinning	Sfoltimento
@@ -7815,6 +7830,184 @@ bk.cfg.r.unchanged	Già come nel file
 bk.cfg.r.skipped	Sconosciute qui, saltate
 bk.cfg.r.totp	Codici di accesso ripristinati
 bk.cfg.review	Rivedi le modifiche
+bk.dest.cloud	Servizi cloud
+bk.cs.title	Accedi a {name}
+bk.cs.starting	Avvio dell'accesso sul NAS…
+bk.cs.working	Completamento dell'accesso e lettura dell'account…
+bk.cs.step_open	Apri la pagina di accesso di {name} in una nuova scheda.
+bk.cs.open	Apri la pagina di accesso
+bk.cs.step_allow	Accedi con il tuo account {name} e consenti l'accesso.
+bk.cs.step_error	La scheda mostra poi una pagina di errore, come «Impossibile raggiungere il sito» o «Impossibile connettersi». È normale: quell'indirizzo è destinato al NAS, non a questo dispositivo. Inizia così:
+bk.cs.step_copy	Copia l'intero indirizzo dalla barra degli indirizzi di quella scheda e incollalo qui sotto. Su un telefono, tocca la barra degli indirizzi per vederlo e copiarlo.
+bk.cs.paste_label	Indirizzo della pagina di errore
+bk.cs.paste_help	Contiene il codice che completa l'accesso sul NAS.
+bk.cs.paste	Incolla
+bk.cs.paste_empty	Incolla prima l'indirizzo della pagina di errore.
+bk.cs.expires	Il NAS attende fino alle {time}.
+bk.cs.continue	Continua
+bk.cs.use	Usa questo account
+bk.cs.question	Il servizio cloud chiede ancora una cosa.
+bk.cs.answer	Risposta
+bk.cs.choose_one	Scegli prima una risposta.
+bk.cs.done	Accesso a {name} eseguito.
+bk.cs.done_help	Il job usa questo account quando lo salvi. Il token è conservato cifrato sul NAS.
+bk.cs.account	Account
+bk.cs.failed	L'accesso non è stato completato.
+bk.cs.signed_in	Accesso a {name} eseguito: salvando il job viene usato questo account.
+bk.cs.signed_in_stored	Questo job ha accesso a {name}.
+bk.cs.not_signed_in	Accesso a {name} non ancora eseguito.
+bk.cs.how	rynas avvia l'accesso sul NAS: consenti l'accesso in una nuova scheda e incolla qui l'indirizzo su cui termina. Non serve un computer con rclone.
+bk.cs.folder	Cartella nel cloud
+bk.cs.folder_help	Il backup è conservato in questa cartella; rynas la crea.
+bk.cs.options	Opzioni di accesso
+bk.cs.options_help	Valgono per il prossimo accesso.
+bk.cs.whole_drive	Accesso a tutti i file nel cloud
+bk.cs.whole_drive_help	Disattivato: rynas vede solo i file e le cartelle che crea (consigliato). Attivato: serve per usare un repository creato da un altro programma.
+bk.cs.own_client	Usa una mia registrazione dell'app
+bk.cs.own_client_help	Per impostazione predefinita l'accesso usa l'app condivisa di rclone. Con un tuo ID client i limiti del servizio valgono solo per la tua app.
+bk.cs.client_id	ID client
+bk.cs.client_secret	Segreto client
+bk.cs.drive_shared	L'app condivisa di rclone per Google Drive viene ritirata nel corso del 2026 e gli accessi tramite essa possono smettere di funzionare. Usa un tuo ID client in «Opzioni di accesso»: è gratuito e richiede circa 15 minuti.
+bk.cs.drive_guide	Come creare un ID client
+bk.cs.rclone_missing	rclone non è installato su questo NAS: installalo per eseguire il backup su un servizio cloud.
+bk.cs.rclone_old	rclone {version} è troppo vecchio per l'accesso: serve la {min} o successiva.
+bk.dn.title	Descrizione del job nel repository
+bk.dn.store	Conserva la descrizione del job nel repository
+bk.dn.store_help	Dopo ogni esecuzione riuscita in cui sono cambiate, le impostazioni del job (sorgenti, pianificazione, conservazione, e i volumi e le cartelle condivise su cui si trovano) vengono salvate come versione nel repository, cifrate insieme a esso. Un NAS reinstallato può così riprendere il job da lì.
+bk.dn.secrets	Conserva anche i segreti della destinazione
+bk.dn.secrets_help	Disattivato per impostazione predefinita. La password REST, il token cloud o la chiave SFTP sono proprio ciò che serve per raggiungere il repository, quindi una loro copia al suo interno serve solo quando lo stesso repository viene raggiunto in un altro modo, ad esempio una copia su disco di un backup nel cloud. Chiunque conosca la password del repository può leggerli. La password del repository non viene mai salvata.
+bk.dn.stored	Salvata {when}
+bk.dn.not_yet	Salvata dopo la prossima esecuzione riuscita
+bk.dn.off	Non conservata (disattivata nelle impostazioni avanzate del job)
+bk.dn.with_secrets	Con i segreti della destinazione
+bk.ra.waiting	In attesa di conferma
+bk.ra.confirm	Conferma
+bk.ra.waiting_text	Ripreso da {host} ({when}). I backup partono solo dopo la tua conferma: controlla prima le sorgenti, la destinazione e la pianificazione. Sfogliare e ripristinare funziona già.
+bk.ra.confirm_title	Confermare il job {name}?
+bk.ra.confirm_text	Da ora il job viene eseguito secondo la sua pianificazione e scrive nuove versioni nel repository. Conferma solo se il vecchio NAS non vi esegue più il backup.
+bk.ra.confirmed	Job {name} confermato
+bk.ra.from	Scritto da
+bk.ra.from_text	{host}, {when}
+bk.ra.title	Riprendi il job {name}
+bk.ra.go	Riprendi
+bk.ra.help	Su questo NAS viene creato un nuovo job dalla descrizione conservata nel repository, con la password del repository e le credenziali della destinazione che hai inserito.
+bk.ra.name_help	Il nome del job su questo NAS.
+bk.ra.history	Cronologia
+bk.ra.continue	Continua la sua cronologia
+bk.ra.new_history	Inizia una nuova cronologia
+bk.ra.continue_help	Le nuove versioni seguono le vecchie: conservazione, elenchi delle modifiche e il confronto della prossima esecuzione proseguono da lì. Scegli questa opzione quando il vecchio NAS non esegue più questo job.
+bk.ra.new_history_help	Le nuove versioni sono conservate accanto alle vecchie, che restano come sono.
+bk.ra.writer_recent	Il vecchio NAS ha scritto una versione negli ultimi due giorni: potrebbe ancora eseguire questo job. Continua la sua cronologia solo quando si è fermato, oppure inizia una nuova cronologia.
+bk.ra.name_taken	Un job di questo NAS ha già questo nome: scegline un altro.
+bk.ra.becomes	Qui: {path}
+bk.ra.p.share_missing	Nessuna cartella condivisa con questo nome qui: creala, altrimenti la sorgente viene esclusa.
+bk.ra.p.folder_missing	Questa cartella non esiste qui: associala a un'altra cartella qui sotto.
+bk.ra.p.app_missing	Questa app non è installata qui: ripristinala prima dalla sua versione.
+bk.ra.p.stack_missing	Lo stack Docker di questa app non è su questo NAS: installa o ripristina prima l'app, altrimenti questa sorgente viene esclusa.
+bk.ra.folders	Cartelle spostate
+bk.ra.folders_help	Una cartella del vecchio NAS e dove si trova qui; tutto ciò che contiene la segue. Lascia vuoto «Su questo NAS» per escludere quella cartella dal job.
+bk.ra.map_from	Sul vecchio NAS
+bk.ra.map_to	Su questo NAS
+bk.ra.plan	Cosa verrà salvato
+bk.ra.check	Ricontrolla il piano
+bk.ra.after	Riprendendolo, il job viene salvato e applicato. Poi attende la tua conferma nell'elenco dei job prima di essere eseguito.
+bk.ra.done	Job {name} ripreso: confermalo per avviare i backup
+bk.rp.add	Aggiungi repository esistente
+bk.rp.add_go	Aggiungi
+bk.rp.add_help	Un repository di backup creato da questo NAS prima di una reinstallazione, da un altro NAS o da restic su un computer. Una volta aggiunto puoi sfogliarlo e ripristinare da esso, riprenderne i job o eseguirvi il backup con un nuovo job. rynas vi scrive solo quando un job lo usa.
+bk.rp.password_help	La password con cui è stato creato il repository.
+bk.rp.password_needed	Inserisci la password del repository.
+bk.rp.folder_help	La cartella nel cloud che contiene il repository.
+bk.rp.label	Etichetta
+bk.rp.label_help	Facoltativa, per distinguerlo nell'elenco.
+bk.rp.find	Trova i repository su questo NAS
+bk.rp.find_help	Cerca nei volumi e nei dischi collegati (può risvegliare i dischi in sospensione).
+bk.rp.found_on	Su {place}
+bk.rp.known	Già in uso
+bk.rp.none_found	Nessun repository trovato.
+bk.rp.added	Repository aggiunto
+bk.rp.title	Repository
+bk.rp.help	Backup esistenti aggiunti per sfogliarli, ripristinarli e riprenderne i job. I loro dati restano dove sono.
+bk.rp.empty	Nessun repository aggiunto. Usa «Aggiungi repository esistente» per ripristinare da un backup creato prima di una reinstallazione o da un altro NAS.
+bk.rp.col.repo	Repository
+bk.rp.col.used_by	Usato da
+bk.rp.col.added	Aggiunto
+bk.rp.col.host	NAS o computer
+bk.rp.col.paths	Cartelle
+bk.rp.col.versions	Versioni
+bk.rp.unused	Nessun job
+bk.rp.remove	Rimuovi
+bk.rp.remove_title	Rimuovere il repository {name}?
+bk.rp.remove_text	rynas lo dimentica insieme alla password salvata. I dati del backup restano nella destinazione.
+bk.rp.removed	Repository rimosso
+bk.rp.gone	Questo repository non è più nell'elenco.
+bk.rp.new_job	Nuovo job qui
+bk.rp.new_job_help	Il job esegue il backup nel repository aggiunto, con la sua password, accanto alle versioni già presenti.
+bk.rp.password_kept	Viene usata la password del repository, quella inserita quando è stato aggiunto.
+bk.rp.held	Contenuto
+bk.rp.scanning	Lettura del repository. Può richiedere un paio di minuti.
+bk.rp.scan_again	Rileggi
+bk.rp.jobs	Job trovati
+bk.rp.jobs_help	Job di cui rynas ha conservato la descrizione nel repository: riprendine uno per eseguire di nuovo il backup come prima.
+bk.rp.no_jobs	Nessuna descrizione di job in questo repository. Le sue versioni si possono comunque sfogliare e ripristinare.
+bk.rp.job_from	Scritto da {host}, {when}
+bk.rp.name_taken	Nome già usato qui
+bk.rp.newer	Da un rynas più recente
+bk.rp.other_writer	Non è un job di rynas
+bk.rp.job_named	Job {name}
+bk.rp.versions_help	Tutte le versioni del repository, da qualunque NAS o computer siano state scritte.
+bk.sp.col	Spazio libero
+bk.sp.title	Spazio libero nella destinazione
+bk.sp.free	Libero
+bk.sp.free_of	{free} liberi su {total}
+bk.sp.free_only	{free} liberi
+bk.sp.not_reported	Non indicato dalla destinazione
+bk.sp.st.refused	Troppo piena per eseguire
+bk.sp.st.full	Spazio insufficiente
+bk.sp.st.low	Poco spazio
+bk.sp.not_filling	Non si sta riempiendo
+bk.sp.full_today	Piena entro un giorno
+bk.sp.per_day_up	+{size} al giorno
+bk.sp.per_day_down	−{size} al giorno
+bk.sp.free_rate	Spazio libero: {rate}
+bk.sp.repo_rate	Repository: {rate}
+bk.sp.measured	Misurato
+bk.sp.src.filesystem	cartella su questo NAS
+bk.sp.src.sftp	indicato dal server SFTP
+bk.sp.src.cloud	indicato dal servizio cloud
+bk.sp.src.unknown	solo dimensione del repository
+bk.sp.need	Serve alla prossima esecuzione
+bk.sp.trend	Andamento
+bk.sp.refused_text	Meno spazio libero di quello che serve alla prossima esecuzione ({need}): l'esecuzione verrà rifiutata finché non si libera spazio o la destinazione non viene ampliata.
+bk.sp.full_text	Meno spazio libero di quello che serve alla prossima esecuzione ({need}). Per questo job il controllo è disattivato: l'esecuzione parte comunque e può riempire la destinazione.
+bk.sp.low_text	È libero meno del {pct} della destinazione.
+bk.sp.rule_on	Misurato prima di ogni esecuzione: sotto ciò che serve, l'esecuzione viene rifiutata e ricevi una notifica.
+bk.sp.rule_off	Per questo job il controllo prima di ogni esecuzione è disattivato: le esecuzioni partono anche con la destinazione piena.
+bk.sp.rule_unknown	Questa destinazione non indica lo spazio libero: le esecuzioni non vengono mai rifiutate per questo, e si segue solo la crescita del repository.
+bk.sp.never	Non ancora misurato: viene misurato prima della prossima esecuzione, oppure subito con «Misura ora».
+bk.sp.measure	Misura ora
+bk.sp.trend_later	L'andamento compare dopo alcune misure.
+bk.sp.chart_aria	Spazio libero e dimensione del repository nel tempo: {value}
+bk.sp.help	Prima di ogni esecuzione rynas misura lo spazio libero nella destinazione. Sotto ciò che serve (il maggiore tra il minimo e il doppio di quanto hanno aggiunto le ultime esecuzioni), l'esecuzione viene rifiutata e ricevi una notifica. Le destinazioni che non indicano il loro spazio non vengono mai rifiutate.
+bk.sp.check	Rifiuta un'esecuzione senza spazio sufficiente
+bk.sp.check_help	Un'esecuzione che riempie la destinazione a metà lascia dati parziali e può far fallire la pulizia successiva.
+bk.sp.check_off_warn	Le esecuzioni partono anche quando la destinazione è troppo piena: un'esecuzione che la riempie può danneggiare il repository.
+bk.sp.check_on_short	Attivo: rifiutata sotto il necessario
+bk.sp.check_off_short	Disattivo: esegue comunque
+bk.sp.min	Spazio libero minimo (GB)
+bk.sp.min_help	Un'esecuzione ne richiede almeno questo, qualunque sia la sua stima.
+bk.sp.low	Avvisa sotto (% libero)
+bk.sp.low_help	Una notifica quando è libera meno di questa quota della destinazione (0: disattivato).
+bk.v.cloud_signin	Accedi prima al servizio cloud.
+bk.v.cloud_folder	Inserisci la cartella nel cloud.
+bk.sp.full_in.one	Piena tra circa {n} giorno
+bk.sp.full_in.other	Piena tra circa {n} giorni
+bk.ra.problems.one	{n} sorgente richiede attenzione
+bk.ra.problems.other	{n} sorgenti richiedono attenzione
+bk.ra.continues.one	Continua {n} versione del vecchio NAS
+bk.ra.continues.other	Continua {n} versioni del vecchio NAS
+bk.rp.groups.one	{n} versione, per NAS e cartelle
+bk.rp.groups.other	{n} versioni, per NAS e cartelle
 bk.sf.title	File di impostazioni
 bk.sf.mode	Cosa fare
 bk.sf.export	Esporta

@@ -4,7 +4,8 @@ name: Release
 # package (Debian 13, amd64) and the PC agent (static musl binaries, .deb and .rpm, x86_64
 # and aarch64), with SHA-256 sums. It becomes the "latest" release, which the agent commands
 # in the UI download from (releases/latest/download/rynas-agent-<arch>); the NUT backport
-# and the deduplication engine package (rynas-oans) keep their own fixed tags.
+# and the deduplication engine package (rynas-oans) keep their own fixed tags, as upstream
+# rclone re-hosted for the apt repository (rclone-v<version>, packaging/rclone).
 #
 # Run by hand (workflow_dispatch) on a branch or commit, it only builds: the packages stay as
 # the run's artifacts (`gh run download`), for a test install with `dpkg -i` (which reinstalls
@@ -175,6 +176,25 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.TAG }}
+      # Upstream rclone (packaging/rclone/versions.env): its own .deb files, unchanged, checked
+      # against the pinned SHA-256 and their package fields (fetch.sh), re-hosted once as the
+      # assets of the fixed release rclone-v<version> (never "latest"), which build-repo.sh
+      # adds to the index. A release that is already there is left as it is (build-repo.sh
+      # checks its files against the pins again).
+      - name: Upstream rclone
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . packaging/rclone/versions.env
+          rtag="rclone-v$RCLONE_VERSION"
+          if ! gh release view "$rtag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            packaging/rclone/fetch.sh "$RUNNER_TEMP/rclone"
+            gh release create "$rtag" --repo "$GITHUB_REPOSITORY" --latest=false --target "$GITHUB_SHA" \
+              --title "rclone $RCLONE_VERSION (upstream)" \
+              --notes "Upstream rclone $RCLONE_VERSION (https://github.com/rclone/rclone/releases/tag/v$RCLONE_VERSION), its .deb files unchanged, for the apt repository of rynas (packaging/rclone). MIT license, see the package." \
+              "$RUNNER_TEMP/rclone"/rclone-v"$RCLONE_VERSION"-linux-*.deb "$RUNNER_TEMP/rclone/SHA256SUMS"
+          fi
       - name: Build and upload the repository
         env:
           GH_TOKEN: ${{ github.token }}

@@ -8,7 +8,9 @@
 # own release (v0.9.70/rynas_0.9.70-1_amd64.deb). Nothing is copied: no GitHub Pages, no
 # branch growing with every release, only five small files replaced at each release.
 # Packages: the NAS ones (rynas, rynas-photos) and the PC agent (rynas-agent, amd64, arm64),
-# checked against their release's SHA256SUMS.
+# checked against their release's SHA256SUMS; upstream rclone (packaging/rclone, amd64 and
+# arm64) from the fixed release rclone-v<version>, checked against the pinned checksums of
+# packaging/rclone/versions.env (release.yml puts it there first).
 # The signing key must be in $GNUPGHOME; GH_TOKEN for gh.
 set -euo pipefail
 OUT=${1:?usage: build-repo.sh <output dir>}
@@ -37,9 +39,21 @@ for tag in "${TAGS[@]}"; do
     echo "added $tag: $(cd "$DL/$tag" && echo *.deb)"
 done
 
+# upstream rclone, unchanged: the pinned version only, never what else the release holds
+# shellcheck source=../rclone/versions.env
+. "$HERE/../rclone/versions.env"
+RTAG=rclone-v$RCLONE_VERSION
+gh release download "$RTAG" --repo "$REPO" -D "$DL/$RTAG" \
+    -p "rclone-v$RCLONE_VERSION-linux-amd64.deb" -p "rclone-v$RCLONE_VERSION-linux-arm64.deb"
+(cd "$DL/$RTAG" && printf '%s  %s\n' \
+    "$RCLONE_SHA256_AMD64" "rclone-v$RCLONE_VERSION-linux-amd64.deb" \
+    "$RCLONE_SHA256_ARM64" "rclone-v$RCLONE_VERSION-linux-arm64.deb" | sha256sum -c --quiet -)
+echo "added $RTAG: $(cd "$DL/$RTAG" && echo *.deb)"
+
 # Filename: <tag>/<file>, relative to .../releases/download/
-(cd "$DL" && for tag in "${TAGS[@]}"; do apt-ftparchive packages "$tag"; done) >"$OUT/Packages"
+(cd "$DL" && for tag in "${TAGS[@]}" "$RTAG"; do apt-ftparchive packages "$tag"; done) >"$OUT/Packages"
 grep -q '^Filename: v[0-9.]*/rynas_' "$OUT/Packages" || { echo "no rynas package in Packages" >&2; exit 1; }
+grep -q "^Filename: $RTAG/rclone-v$RCLONE_VERSION-linux-amd64.deb\$" "$OUT/Packages" || { echo "no rclone package in Packages" >&2; exit 1; }
 gzip -9nk "$OUT/Packages"
 xz -k "$OUT/Packages"
 # Suite and Codename "apt": a flat repository's are its directory, or apt warns

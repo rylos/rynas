@@ -210,3 +210,195 @@ Decisions taken with the contracts (to confirm with the maintainer):
   `rynasd import --restore-notifications` stays the way.
 - **Shares mapped into an app are not part of it** (back them up as shares); the manifest
   lists them as skipped so a restore can warn.
+
+## B3 API
+
+Contracts of milestone B3 (types in `crates/rynas-api-types/src/backup.rs`, section "B3").
+Every route is administrator-only, reads too (rynas-web `admin_read` prefix
+`/api/v1/backup/`), forwarded by rynas-web's proxy; rynasd paths drop `/api`. Packages and
+owned files: [`b3-work-packages.md`](b3-work-packages.md).
+
+| Method | Path | Body → answer | Package | Notes |
+|---|---|---|---|---|
+| GET | `/api/v1/backup/cloud/providers` | → `CloudProviders` | A | rclone's version and whether it is at least `RCLONE_MIN_VERSION` (1.60.0, Debian 13's); the drives offered (`CloudProviderId`: Google Drive, OneDrive, Dropbox, pCloud, Box) |
+| POST | `/api/v1/backup/cloud/signin` | `CloudSignInStart` → `CloudSignIn` | A | starts `rclone authorize` on the NAS; answer at `open_link` with the provider's sign-in address. 409 `cloud_signin_busy` while another sign-in waits (rclone's port is fixed), 503 `tool_missing` without rclone |
+| GET, DELETE | `/api/v1/backup/cloud/signin/{id}` | → `CloudSignIn` / → 204 | A | another user's sign-in, or 404 `cloud_signin_expired` after `CLOUD_SIGNIN_TTL_S` (15 min) or a cancel (rclone stopped); a failed one keeps answering its `failed` step until then, so the page polling it and the request that made it fail both see the real error. Logs and the audit trail show only 8 hex digits of the id's SHA-256 (the id is a handle to the finished configuration) |
+| POST | `/api/v1/backup/cloud/signin/{id}/redirect` | `CloudRedirect` → `CloudSignIn` | A | the address the browser ended on after "allow"; 400 `cloud_redirect_invalid` (`field` `url`): not `127.0.0.1`/`localhost`:53682, another `state`, no `code`; 400 `cloud_signin_denied` (`error=` from the provider, or the exchange refused) |
+| POST | `/api/v1/backup/cloud/signin/{id}/answer` | `CloudAnswer` → `CloudSignIn` | A | a question rclone asks after the sign-in that rynas does not answer itself (OneDrive: which drive) |
+| GET | `/api/v1/backup/restic/jobs/{name}/space` | → `DestinationSpace` | B | the history (`<state>/backup/<job>.space.json`, ≤ `SPACE_HISTORY_MAX`), the trend over `SPACE_TREND_DAYS`, what the next run needs, the effective settings |
+| POST | `/api/v1/backup/restic/jobs/{name}/space` | → `SpaceSample` | B | measures now (worker `Space`, 110 s; reads no repository, takes no repository lock). Samples are taken only here and before each run (no polling); with the job's `check_space: false` a run still records its sample and warns, but is never refused |
+| GET, POST | `/api/v1/backup/restic/repositories` | → `[RepositoryView]` / `RepositoryAdd` → 201 `RepositoryView` | D | an existing repository to browse and restore (`<state>/backup/repositories`, secrets sealed, no apply); it must open: 404 `not_found` (no repository there), 400 `backup_repository_locked` (`field` `repository_password`); audited |
+| GET | `/api/v1/backup/restic/repositories/discover` | → `[FoundRepository]` | D | restic repositories in this NAS' volumes and disks (on demand only; ≤ 4 levels; never snapshot, recycle-bin, indexing or hidden folders) |
+| DELETE | `/api/v1/backup/restic/repositories/{id}` | → 204 | D | forgets the entry; the data stays |
+| POST, GET | `…/repositories/{id}/scan`, `…/scan/{task}` | → 202 `TaskStarted` / → `RepositoryScan` | D (C reads) | the task `backup.repository_scan` (one per repository at a time, with progress: the version list, then each definition; a slow repository may take longer than a request may wait), then its result: version groups (host, machine tag, job, paths) and the job definitions found (newest per job and machine); the result is kept for the newest 16 scans, 404 while running or after a failure |
+| GET, POST | `…/repositories/{id}/snapshots`, `/browse`, `/download`, `/restore[?confirm=true]` | as the job routes | D | every owner's versions; restore targets and confirmation as a job's; `restore` is the task `backup.restore` |
+| POST | `…/repositories/{id}/adopt/plan` | `AdoptRequest` → `AdoptPlan` | D | `AdoptRequest::snapshot` names the definition's version from the scan (required: exactly that definition, never another NAS' job of the same name; 404 when it is not that job's definition); the version list and that one definition are read within 100 s (502 `backend_unavailable` past it), under the proxy's 120 s; no side effects: sources mapped (shares by name, folders through `paths`: whole path components, the longest `from` wins, `to` empty leaves the folder out), problems (a missing share is left out, a missing folder or app kept with its problem, a missing stop stack listed last as an app source with `stack_missing` and dropped), suggested mappings, name taken, whether the old NAS wrote in the last two days; `continue_history` with `rename` is refused (the versions carry the job's name) |
+| POST | `…/repositories/{id}/adopt` | `AdoptRequest` → 201 `BackupJobCreated` | D | stages the job (`backup` + `scheduler`, applied with `/api/v1/config/apply`) with the definition's schedule, the repository's secrets and a unique re-attach id (`BackupJob::adoption`, kept by every change, ignored in requests); `BackupStatus::adopted` set once applied; with `continue_history` the job takes the old machine tag; 409 `backup_definition_newer`, 409 `already_exists`; audited |
+| POST | `/api/v1/backup/restic/jobs/{name}/confirm` | → 204 | D | clears the wait of a re-attached job (`Adoption::confirmed_ms`; from the job's status alone when the record is gone, so a waiting job is never stuck); audited. The wait and the old machine tag are kept as a pending adoption in `<state>/backup/repositories`, written only after the job is staged and tied to it by the re-attach id; settled when the job carrying that id is applied (then copied into its status and `SnapshotIdentity`); forgotten at the next change of a changeset once no staged or applied job carries the id (the change discarded), after 7 days when never applied, and with the job; a change of the job's destination ends the re-attach (record, identity entries and the status' `adopted` together) |
+| POST | `/api/v1/backup/restic/jobs`, `PUT …/jobs/{name}`, `POST …/test` (existing) | + `secrets.cloud_session`, `secrets.from_repository` | A, D | a finished sign-in of the same user gives the rclone configuration (another user's: 404 `cloud_signin_expired`); an added repository its secrets (repository password included: nothing generated) when the destination is the same. A change of a cloud-drive job's folder keeps its stored rclone configuration while the remote (section) name stays |
+
+Changed documents (all additive; documents written before B3 read the same):
+
+- `DestinationSecrets` + `cloud_session`, `from_repository` (handles, not secrets).
+- `BackupJob` + `definition: DefinitionPolicy { store (default on), include_secrets (default off) }`, `adoption` (the re-attach id, package D; never written into a definition).
+- `AdoptRequest` + `snapshot` (the definition's version, required).
+- `BackupDefaults` + `space: SpaceSettings { check_before_run (on), min_free_bytes (1 GB), low_free_pct (10) }`; `JobOverrides` + `check_space`, `min_free_bytes`, `low_free_pct`.
+- `BackupStatus` + `space` (latest sample), `definition: DefinitionState` (last written: time, hash, version), `adopted: Adoption`.
+- `BackupJobView` + `cloud_provider` (from the sealed configuration's `type`).
+- rynasd's `SnapshotIdentity` + `machines` (job → the old NAS' machine tag of a job re-attached with `continue_history`; the job's scope and its new versions use it).
+- Worker protocol: op `space`, event `space` (package B). The definitions use the existing `Backup`, `Snapshots`, `Dump`, `Forget`.
+- Error codes: `cloud_signin_busy`, `cloud_signin_expired`, `cloud_redirect_invalid`, `cloud_signin_denied`, `backup_destination_full`, `backup_adopt_unconfirmed`, `backup_definition_newer`, `backup_repository_locked` (with `err.*` in the four languages). Missing rclone is the existing `tool_missing`.
+- Notification events (package B): `backup.destination_low`, `backup.destination_full`; (package D) `backup.adopt_waiting` (a scheduled run skipped because the job is not confirmed, once).
+
+Run sequence additions (`run_job`, hooks wired): `Init` → **free-space check**
+(`space::before_run`: measure, record the sample, refuse below the need, warn below the low
+mark) → B2 apps … backup … maintenance → **definition** (`definition::after_run`, only after
+a successful run, a failure is a warning). `spawn_run` refuses an unconfirmed re-attached job
+next to restore-only.
+
+### The cloud sign-in
+
+The sequence (package A, research in the local notes):
+
+1. `POST /cloud/signin`: rynasd starts `rclone authorize <type> [client_id client_secret]
+   --auth-no-open-browser` (an unprivileged sandboxed unit, its own temporary folder; the
+   drive's options — Google Drive's `drive.file` scope with `limited_access` — passed as
+   rclone's base64 options). rclone prints its local link
+   `http://127.0.0.1:53682/auth?state=<state>`; rynasd requests it on the NAS' loopback
+   without following the redirect and gives the browser the provider's address (the `302
+   Location`) as `open_link`. rynasd keeps `state`.
+2. The user signs in and allows in a new tab. The provider sends that tab to
+   `http://127.0.0.1:53682/?code=…&state=…` (`localhost` for some): on the user's computer or
+   phone nothing listens, the tab shows "unable to connect". The interface says so before,
+   and asks to copy that address.
+3. `POST …/redirect`: the pasted address is checked (scheme http or none, host `127.0.0.1` or
+   `localhost`, port 53682, the session's `state` (pCloud sends none), a `code`, or the
+   provider's `error`), then its query is sent unchanged to `http://127.0.0.1:53682/` **on the
+   NAS**, where rclone waits: rclone checks the state, exchanges the code (PKCE where the
+   backend uses it) and prints the token.
+4. rynasd writes the section (`type`, scope, own client) into a temporary configuration and
+   runs `rclone config update <remote> --non-interactive`, then `--continue --state …` with
+   each answer in `RCLONE_RESULT` (never on a command line: secrets and options reach rclone
+   through stdin, see `restic_backup/cloud.rs`), answering rclone's questions itself
+   (`config_is_local` false, `config_token` the token, Drive's shared client and shared-drive
+   questions, OneDrive's `config_type` and a single drive); a question it cannot answer
+   (OneDrive's drive among several) becomes `choose`. When rclone has no more questions, `rclone about`
+   reads the space and the sign-in is `done` with the section's name (`rynas-<type>-<8 hex of the id's SHA-256>`: the id itself never shows).
+5. A job (or an added repository) names the sign-in in `secrets.cloud_session`: rynasd seals
+   the section as `rclone_config`, the destination is `Rclone { remote: "<name>:<folder>" }`.
+   The worker goes on through `rclone serve restic` and re-seals refreshed tokens as before.
+   Signing in again for a job whose token was revoked: the same flow, then `PUT` the job with
+   the new `cloud_session`.
+
+Testing never uses a real account: a fake OAuth provider in the tests (an authorization and
+a token endpoint on the loopback, given to rclone as the backend's `auth_url` / `token_url`),
+and rclone's own `local` / `memory` backends for the backups.
+
+### The job definition in the repository
+
+- **Format** `JobDefinition` (`DEFINITION_FORMAT` 1): the job without `sealed` (sources with
+  apps, retention, maintenance, excludes, stop stacks, bandwidth, overrides, definition
+  policy), its schedule, enabled, notification policy, the writer's host name, machine tag
+  and rynas version, the volumes (mount point, filesystem UUID, label) and the shares (name,
+  path) its paths are on. **No secret** unless `include_secrets` (then the destination's
+  secrets, never the repository password).
+- **Where**: the file `/rynas-definition/<job>/job.json` of an ordinary version tagged
+  `rynas`, `rynas-definition`, `rynas-definition:<job>` and the machine tag, written by the
+  worker's `Backup` from a 0600 staging file. Encrypted and deduplicated as all restic data;
+  plain restic lists it (`restic snapshots --tag rynas-definition`) and reads it (`restic dump
+  <id> /rynas-definition/<job>/job.json`). It never carries the job's tag, so the job's
+  retention, lists, `latest`, parents, app versions and change lists never see it.
+- **Plain `restic forget` on the same repository** (checked 2026-12-14 with restic 0.20.0
+  on a repository written by rynas, `--dry-run`): restic's default grouping (`host,paths`)
+  puts the definition in a group of its own (path `/rynas-definition/<job>`), so
+  `--keep-last N`, `--keep-daily 7 --keep-weekly 4`, `--keep-within 1d`, `--tag rynas` and
+  `--tag rynas-job:<job>` (what rynas runs itself) all keep the newest definition;
+  `--group-by host,tags` too. **`--group-by host`** (alone, or with `--tag rynas`) mixes it
+  with the job's versions and removes it as soon as N newer versions exist. Advice for people
+  pruning by hand: filter with `--tag rynas-job:<job>`, or keep the default grouping. A
+  definition removed this way is written again at the job's next successful run: each run
+  lists the versions of its definition's tag (cheap next to the run) and writes it again
+  when the last one written is gone, even if the job did not change; a repository the run
+  had to create (`Init` created it) forgets the stored hash too.
+- **When**: after each successful run, when the hash (SHA-256 of the JSON without
+  `written_ms`) differs from the last one written (`BackupStatus::definition`) or that one
+  is no longer in the repository; then the
+  newest `DEFINITION_KEEP` (5) per job and NAS are kept (`Forget` in scope
+  `rynas-definition:<job>`).
+- **Re-attach**: add the repository (destination, credentials, password; a local disk is
+  found by `discover`) → `scan` (a task) lists the jobs found → pick one (its definition's
+  version goes with every request) → `adopt/plan` with the path
+  mappings the plan suggests → `adopt`: the job is staged with the definition's schedule,
+  `adopted` set, runs refused until `confirm` (the interface shows the job as "waiting for
+  confirmation" with what changed); browse and restore work at once. The NAS' own
+  configuration is a separate step (B2's settings restore from the job's configuration
+  version).
+
+### Existing repositories
+
+Any restic repository (made by rynas, by another NAS, by restic on a PC) is added with its
+destination and password and can be browsed and restored from at once, every owner's
+versions grouped by host and paths. Optionally a **new job** takes it as its destination
+(`secrets.from_repository`, its own new history next to the others) or, when a definition is
+there, a found job is **re-attached** as above. rynas writes into an added repository only
+once a job uses it.
+
+### Destination free space
+
+| Destination | How | Trend |
+|---|---|---|
+| local folder | `statvfs` | free and repository |
+| SFTP | `statvfs@openssh.com` (`sftp` batch `df` through the worker's `ssh` wrapper, key and pinned host key) | free and repository; unknown on servers without the extension |
+| REST server | none (rest-server has no space call) | repository only |
+| S3-like, B2 | none (no free space) | repository only |
+| rclone / cloud drive | `rclone about --json` (`total`, `free`) | free and repository; unknown for backends without `about` |
+
+The need of the next run is the larger of `min_free_bytes` and twice the median packed bytes
+added by the last 10 successful runs. Unknown space never refuses a run.
+
+Decisions taken with the contracts:
+
+- **Cloud sign-in = rclone `authorize` on the NAS + the redirect address pasted back.** It
+  needs no registration, no hosted relay and no route from the browser to the NAS' redirect,
+  so it works the same by IP, LAN name, VPN, and from a phone; rclone's own clients (or the
+  user's) are used, the token never passes through the browser. The config state machine
+  (`--non-interactive`) is used for the questions after the token. Rejected: a redirect page
+  served by rynas (each provider would need rynas' own client with every NAS' address as
+  redirect: refused for IPs, private names and plain http), a public relay (a service to run),
+  device-code flows (two providers only, with rynas' own registered apps and restricted
+  scopes), and the user pasting rclone configurations (kept as "Other rclone remote").
+- **The worker keeps `rclone serve restic`** for cloud drives: the OpenDAL drive services in
+  rustic's backend keep a rotated refresh token in memory only, need a client id of rynas'
+  own, and lack some drives.
+- **Google Drive defaults to limited access** (`drive.file`: only what rynas creates);
+  adding a repository another program made asks for the whole drive.
+- **One sign-in at a time** per NAS (rclone's port is fixed), 15 minutes.
+- **The definition is a version, not a repository file**: restic keeps opening, checking and
+  pruning the repository; no change of format; the repository key encrypts it.
+- **Re-attach continues the old history by default** (`continue_history`: the old machine
+  tag for this job), with a warning when the old NAS wrote in the last two days; the other
+  choice writes a new history next to it.
+- **A re-attached job waits for a confirmation** (runs refused, not disabled in the
+  scheduler: confirming changes no configuration and needs no apply).
+- **Added repositories are state, not configuration** (`<state>/backup/repositories`): browsing
+  an old backup should not need an apply, and a configuration restore should not bring back
+  credentials to repositories of another NAS.
+- **Free space refuses a run only when the destination says** and is below the need; prune
+  of the job's retention does not run first (a full destination is a problem to see, not to
+  hide by removing versions).
+
+Decisions taken by Marco (2026-12-14), all as recommended:
+
+1. **Which rclone** (decided: upstream rclone in rynas' apt repository). Debian 13 ships 1.60.1 (2022); providers change their APIs, and newer
+   rclone fixes them. Recommendation: keep `Suggests: rclone` from Debian and add upstream
+   rclone to rynas' own apt repository, so a NAS gets a current one with its updates.
+   Integration (2026-12-14): `rclone` moved from `Suggests` to `Recommends` of the rynas
+   package. A cloud drive "created without a PC" must not need a shell to install rclone
+   first (the sign-in answers 503 `tool_missing` without it); with rynas' apt repository
+   apt picks upstream's by version, without it Debian's 1.60.1 (≥ `RCLONE_MIN_VERSION`).
+2. **Space below the need** (decided: refuse, with the per-job override). Recommendation: refuse (a run that fills the
+   destination half-way leaves partial packs and may break the next prune), with the per-job
+   override to turn the check off.
+3. **`include_secrets`** (decided: kept, off by default, under Advanced). It helps only when the same repository is reached another
+   way (a USB copy of a cloud repository, B4). Recommendation: keep the option, off by default,
+   hidden under "Advanced".

@@ -9,14 +9,17 @@
 
 mod agent;
 mod app_restore;
+mod cloud_signin;
 mod config_restore;
 pub mod pcs;
+mod repositories;
 pub mod restore_requests;
 mod restic;
 mod restic_apps;
 mod restic_defaults;
 mod restic_retention;
 mod restic_runs;
+mod restic_space;
 mod restic_verify;
 pub mod settings_file;
 
@@ -35,6 +38,8 @@ pub fn BackupPage() -> impl IntoView {
     let edit = RwSignal::new(None::<Option<rynas_api_types::backup::BackupJobView>>);
     // the backup defaults drawer (alerts, retry), opened from the first tab's header
     let defaults = RwSignal::new(false);
+    // B3: "Add existing repository", opened from the first tab's header
+    let add_repo = RwSignal::new(false);
     // the settings file dialog (B2: export and import of the configuration)
     let settings_file = RwSignal::new(false);
     let add_pc = RwSignal::new(None::<bool>);
@@ -64,7 +69,7 @@ pub fn BackupPage() -> impl IntoView {
             {crate::shell::is_admin().then(|| restore_requests::restore_requests(None, "card widget w-12"))}
             <section class="card widget w-12">
                 {tabs("bkp", TABS, tab, "bk.title")}
-                <div role="tabpanel" id="bkp-p0" aria-labelledby="bkp-t0" hidden=move || !active0.get()>{move || seen0.get().then(|| restic::panel(edit, defaults))}</div>
+                <div role="tabpanel" id="bkp-p0" aria-labelledby="bkp-t0" hidden=move || !active0.get()>{move || seen0.get().then(|| restic::panel(edit, defaults, add_repo))}</div>
                 <div role="tabpanel" id="bkp-p1" aria-labelledby="bkp-t1" hidden=move || !active1.get()>{move || seen1.get().then(|| pcs::panel(add_pc, overview, active1))}</div>
                 <div role="tabpanel" id="bkp-p2" aria-labelledby="bkp-t2" hidden=move || !active2.get()>{move || seen2.get().then(|| agent::panel(agent_header, Callback::new(move |_| tab.set(1)), overview, active2))}</div>
             </section>

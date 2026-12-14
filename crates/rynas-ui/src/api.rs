@@ -198,12 +198,12 @@ async fn early_response(method: &str, url: &str) -> Option<Response> {
 }
 
 async fn send(method: &str, url: &str, body: Option<String>) -> Result<Response, ApiErr> {
-    send_within(method, url, body, true).await
+    send_within(method, url, body, true, TIMEOUT_MS).await
 }
 
-/// [`send`]; with `whole` false, [`TIMEOUT_MS`] is only the wait for the answer to start and
-/// its body may take as long as it needs (a download).
-async fn send_within(method: &str, url: &str, body: Option<String>, whole: bool) -> Result<Response, ApiErr> {
+/// [`send`]; with `whole` false, `wait_ms` is only the wait for the answer to start and its
+/// body may take as long as it needs (a download).
+async fn send_within(method: &str, url: &str, body: Option<String>, whole: bool, wait_ms: u32) -> Result<Response, ApiErr> {
     let early = early_response(method, url).await;
     let init = RequestInit::new();
     init.set_method(method);
@@ -229,7 +229,7 @@ async fn send_within(method: &str, url: &str, body: Option<String>, whole: bool)
             // races a timer that rejects with nothing
             let fetch = window().fetch_with_str_and_init(url, &init);
             let late = js_sys::Promise::new(&mut |_, reject| {
-                let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&reject, TIMEOUT_MS as i32);
+                let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&reject, wait_ms as i32);
             });
             JsFuture::from(js_sys::Promise::race(&js_sys::Array::of2(&fetch, &late)))
                 .await
@@ -238,7 +238,7 @@ async fn send_within(method: &str, url: &str, body: Option<String>, whole: bool)
         }
         None => {
             // the timeout starts here, after any wait for the early answer
-            init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(TIMEOUT_MS)));
+            init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(wait_ms)));
             JsFuture::from(window().fetch_with_str_and_init(url, &init))
                 .await
                 .map_err(|e| {
@@ -324,6 +324,21 @@ pub async fn post<B: Serialize, T: DeserializeOwned>(url: &str, body: Option<&B>
     json(send("POST", url, b).await?).await
 }
 
+/// The wait of the few routes that answer after slow work of their own, up to the server's
+/// 110 s (B3: a repository's scan, a destination's space measurement).
+pub const LONG_TIMEOUT_MS: u32 = 120_000;
+
+/// [`get`] that waits up to [`LONG_TIMEOUT_MS`].
+pub async fn get_long<T: DeserializeOwned>(url: &str) -> Result<T, ApiErr> {
+    json(send_within("GET", url, None, true, LONG_TIMEOUT_MS).await?).await
+}
+
+/// [`post`] that waits up to [`LONG_TIMEOUT_MS`].
+pub async fn post_long<B: Serialize, T: DeserializeOwned>(url: &str, body: Option<&B>) -> Result<T, ApiErr> {
+    let b = body.map(|b| serde_json::to_string(b).unwrap_or_default());
+    json(send_within("POST", url, b, true, LONG_TIMEOUT_MS).await?).await
+}
+
 /// POST whose answer has no body (204).
 pub async fn post_empty<B: Serialize>(url: &str, body: Option<&B>) -> Result<(), ApiErr> {
     let b = body.map(|b| serde_json::to_string(b).unwrap_or_default());
@@ -400,7 +415,7 @@ pub async fn delete_empty(url: &str) -> Result<(), ApiErr> {
 /// larger ones go through a plain link instead.
 pub async fn download(url: &str, file: &str) -> Result<(), ApiErr> {
     // a slow file out of a backup: only the start of the answer is timed
-    let resp = send_within("GET", url, None, false).await?;
+    let resp = send_within("GET", url, None, false, TIMEOUT_MS).await?;
     let blob: web_sys::Blob =
         JsFuture::from(resp.blob().map_err(|_| ApiErr::Decode)?).await.map_err(|_| ApiErr::Decode)?.unchecked_into();
     save_blob(file, &blob);

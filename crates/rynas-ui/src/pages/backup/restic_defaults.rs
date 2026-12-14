@@ -2,7 +2,7 @@
 //! changes, change spike, its baseline) and the automatic retry of a failed run.
 //!
 //! - The defaults drawer (`GET`/`PUT …/defaults`, applied with key `backup`), opened from the
-//!   tab's header.
+//!   tab's header; with the destination's space rules (B3, [`super::restic_space`]).
 //! - The job editor's overrides: each value either inherited from the defaults (shown with
 //!   its value) or the job's own; "Inherited" / "Overridden" next to each.
 //! - The job drawer's read-only list of the values the job uses, with the same marks.
@@ -12,6 +12,7 @@ use leptos::task::spawn_local;
 use rynas_api_types::backup::{AlertSettings, BackupDefaults, BackupJobView, JobOverrides};
 use rynas_api_types::scheduler::Retry;
 
+use super::restic_space::SpaceFields;
 use crate::api;
 use crate::form::{number_field, save_bar, switch};
 use crate::i18n::{self, t, tf, tn, tr};
@@ -126,31 +127,31 @@ pub fn retry_text(r: &Retry) -> String {
 }
 
 /// "Inherited" or "Overridden".
-fn mark(own: bool) -> AnyView {
+pub(super) fn mark(own: bool) -> AnyView {
     if own { ui::chip(Tone::Info, ui::text(t("bk.ovr.own").to_string())) } else { ui::chip(Tone::Ok, ui::text(t("bk.ovr.inherited").to_string())) }
 }
 
 /// The global defaults: a drawer with the alert thresholds and the retry, applied on Save.
 pub fn defaults_drawer(close: Callback<()>) -> AnyView {
     let remote = Remote::<BackupDefaults>::new(DEFAULTS);
-    let fields = RwSignal::new(None::<Fields>);
+    let fields = RwSignal::new(None::<(Fields, SpaceFields)>);
     Effect::new(move |_| {
         if let Some(d) = remote.data.get()
             && fields.get_untracked().is_none()
         {
-            fields.set(Some(Fields::new(&d)));
+            fields.set(Some((Fields::new(&d), SpaceFields::new(&d.space))));
         }
     });
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let save = Callback::new(move |_| {
-        let Some(f) = fields.get_untracked() else { return };
+        let Some((f, sf)) = fields.get_untracked() else { return };
         if busy.get_untracked() {
             return;
         }
         // what this form does not show (a newer client's defaults) is kept
         #[allow(clippy::needless_update)]
-        let d = BackupDefaults { alerts: f.alerts(), retry: f.retry(), ..remote.data.get_untracked().unwrap_or_default() };
+        let d = BackupDefaults { alerts: f.alerts(), retry: f.retry(), space: sf.value(), ..remote.data.get_untracked().unwrap_or_default() };
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -169,7 +170,7 @@ pub fn defaults_drawer(close: Callback<()>) -> AnyView {
         });
     });
     let body = remote.view(6, move || {
-        let Some(f) = fields.get() else { return view! { <crate::ui::Skeleton lines=6 /> }.into_any() };
+        let Some((f, sf)) = fields.get() else { return view! { <crate::ui::Skeleton lines=6 /> }.into_any() };
         view! {
             <form class="form" on:submit=move |ev| { ev.prevent_default(); save.run(()); }>
                 <p class="field-help">{tr("bk.def.help")}</p>
@@ -182,6 +183,7 @@ pub fn defaults_drawer(close: Callback<()>) -> AnyView {
                 </div>
                 <h3 class="form-section">{tr("bk.rt.title")}</h3>
                 {retry_fields(f)}
+                {super::restic_space::defaults_section(sf)}
                 <button type="submit" hidden=true></button>
             </form>
         }

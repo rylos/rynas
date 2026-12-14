@@ -1,0 +1,55 @@
+name: rclone (upstream)
+
+# Keeps the upstream rclone of the apt repository current (packaging/rclone): every week,
+# check-upstream.sh compares versions.env with rclone's latest release; when there is a
+# newer one, it takes the new checksums from upstream's SHA256SUMS (signature checked against
+# the pinned release key) and this workflow opens a pull request with the bump. Nothing is
+# published here: once merged, the next release's job "apt" (release.yml) fetches the new
+# .deb files, checks them against the pins, re-hosts them as rclone-v<version> and lists them
+# in the signed index.
+on:
+  schedule:
+    - cron: "23 6 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rclone-upstream
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Check upstream, open a pull request when newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . packaging/rclone/versions.env
+          old=$RCLONE_VERSION
+          packaging/rclone/check-upstream.sh --bump
+          . packaging/rclone/versions.env
+          [ "$RCLONE_VERSION" != "$old" ] || exit 0
+          branch="rclone-$RCLONE_VERSION"
+          # once per version: an open or closed pull request for it is not opened again
+          if gh pr list --repo "$GITHUB_REPOSITORY" --state all --head "$branch" --json number --jq '.[0].number' | grep -q .; then
+            echo "a pull request for rclone $RCLONE_VERSION exists"
+            exit 0
+          fi
+          # the new packages must match the new pins before anyone reviews the bump
+          packaging/rclone/fetch.sh "$RUNNER_TEMP/rclone"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -qam "Packaging: upstream rclone $RCLONE_VERSION"
+          git push -q origin "$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --head "$branch" \
+            --title "Packaging: upstream rclone $RCLONE_VERSION" \
+            --body "rclone $old → $RCLONE_VERSION (https://github.com/rclone/rclone/releases/tag/v$RCLONE_VERSION). Checksums from upstream's SHA256SUMS, signed by the pinned release key; the .deb files matched them. Published with the next release (release.yml, job apt). Before merging: try the cloud sign-in tests (crates/rynasd/tests/backup_cloud.rs) with this rclone."

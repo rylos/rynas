@@ -12,17 +12,23 @@
 //!   (C), [`alerts`] (D).
 //! - B2 ("apps and settings", `docs/backup/b2-work-packages.md`): [`apps`] (A), [`dumps`]
 //!   (B).
+//! - B3 ("destinations and re-attach", `docs/backup/b3-work-packages.md`): [`cloud`] (A),
+//!   [`space`] (B), [`definition`] (C), [`adopt`] (D).
 //!
 //! [`RepoSpec`]: rynas_api_types::backup::RepoSpec
 
+pub mod adopt;
 pub mod alerts;
 pub mod apps;
+pub mod cloud;
+pub mod definition;
 pub mod domain;
 pub mod dumps;
 pub mod history;
 pub mod repo;
 pub mod retention;
 pub mod runner;
+pub mod space;
 pub mod status;
 pub mod verify;
 

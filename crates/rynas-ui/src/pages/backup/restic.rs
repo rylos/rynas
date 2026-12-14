@@ -19,22 +19,30 @@
 //! - B1 parts live in their own modules: [`super::restic_retention`] (retention editor and
 //!   timeline), [`super::restic_runs`] (runs, change lists), [`super::restic_verify`]
 //!   (verification, restore-only), [`super::restic_defaults`] (global defaults, overrides).
+//! - B3: cloud drives as destinations with a sign-in started on the NAS
+//!   ([`super::cloud_signin`]); the destination's free space, its trend and the refusal of a
+//!   run without enough space ([`super::restic_space`]); the job's description kept in the
+//!   repository (Advanced); existing repositories added, browsed and their jobs re-attached
+//!   ([`super::repositories`]), with a re-attached job waiting for confirmation here.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::backup::{
-    APP_ROOT, AppBackup, BackupJob, BackupJobCreated, BackupJobRequest, CONFIG_ARCHIVE_PATH, BackupJobView, BackupSource, CheckRequest, Destination, DestinationSecrets, Maintenance,
-    NodeEntry, RestoreRequest, RestoreTarget, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome, TestRequest, TestResult, valid_label,
+    APP_ROOT, AppBackup, BackupJob, BackupJobCreated, BackupJobRequest, CONFIG_ARCHIVE_PATH, BackupJobView, BackupSource, CheckRequest, CloudProviderId, CloudProviders, DefinitionPolicy,
+    Destination, DestinationSecrets, Maintenance, NodeEntry, OwnClient, RepositoryView, RestoreRequest, RestoreTarget, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome,
+    TestRequest, TestResult, valid_label,
 };
 
+use super::cloud_signin::{self, SignedIn};
 use super::restic_defaults::{self, OverrideDraft};
 use super::restic_retention::{self, RetentionDraft};
-use super::{restic_runs, restic_verify};
+use super::restic_space::{self, SpaceOverrides};
+use super::{repositories, restic_runs, restic_verify};
 use rynas_api_types::scheduler::TaskTrigger;
 use rynas_api_types::{ShareView, TaskStatus};
 
 use crate::api;
-use crate::form::{In, SaveBar, area_field, number_field, save_bar, save_bar_with, segmented, select_field, switch, text_field};
+use crate::form::{In, SaveBar, area_field, number_field, save_bar, save_bar_with, segmented, switch, text_field};
 use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::schedule::ScheduleEditor;
@@ -50,7 +58,7 @@ pub(super) fn job_url(name: &str, rest: &str) -> String {
 }
 
 /// `[a-z0-9][a-z0-9-]{0,31}`.
-fn valid_name(n: &str) -> bool {
+pub(super) fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
     !b.is_empty() && b.len() <= 32 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
@@ -66,7 +74,20 @@ fn kind_key(d: &Destination) -> &'static str {
     }
 }
 
-fn source_text(s: &BackupSource) -> String {
+/// The destination's kind as the lists show it: a cloud drive by its own name.
+pub(super) fn dest_name(d: &Destination, cloud: Option<CloudProviderId>) -> String {
+    match (d, cloud) {
+        (Destination::Rclone { .. }, Some(p)) => p.display_name().to_string(),
+        _ => t(kind_key(d)).to_string(),
+    }
+}
+
+/// The job waits for a confirmation after a re-attach (runs refused until then).
+pub(super) fn waits_confirmation(v: &BackupJobView) -> bool {
+    v.status.adopted.as_ref().is_some_and(|a| a.confirmed_ms.is_none())
+}
+
+pub(super) fn source_text(s: &BackupSource) -> String {
     match s {
         BackupSource::Share { name } => name.clone(),
         BackupSource::Folder { path } => path.clone(),
@@ -85,8 +106,8 @@ pub fn create_button(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: Rw
     .into_any()
 }
 
-/// The tab: the job list and its dialogs.
-pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<bool>) -> AnyView {
+/// The tab: the job list, the added repositories (B3) and their dialogs.
+pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<bool>, add_repo: RwSignal<bool>) -> AnyView {
     let jobs = Remote::<Vec<BackupJobView>>::with_config(JOBS);
     let del = RwSignal::new(None::<String>);
     let versions = RwSignal::new(None::<String>);
@@ -95,7 +116,10 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<b
     // the change list open: the job and the versions of a run (one per source)
     let diff = RwSignal::new(None::<(String, Vec<String>)>);
     let shown_password = RwSignal::new(None::<String>);
-    let ctx = Ctx { jobs, edit, del, versions, check, detail, diff };
+    // B3: the confirmation of a re-attached job, and a new job into an added repository
+    let confirming = RwSignal::new(None::<BackupJobView>);
+    let from_repo = RwSignal::new(None::<RepositoryView>);
+    let ctx = Ctx { jobs, edit, del, versions, check, detail, diff, confirming };
     let table = move || {
         if let Some(v) = jobs.gate(4) {
             return v;
@@ -111,7 +135,7 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<b
         let offsite = rows.iter().any(|v| v.job.destination.offsite());
         view! {
             {(!offsite).then(|| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { <span>{tr("bk.no_offsite")}</span> }.into_any()))}
-            {ui::table("", &["bk.col.job", "bk.col.where", "sch.col.schedule", "sch.col.last", "bk.col.size", ""], rows.into_iter().map(|v| job_row(v, ctx)).collect::<Vec<_>>())}
+            {ui::table("", &["bk.col.job", "bk.col.where", "sch.col.schedule", "sch.col.last", "bk.col.size", "bk.sp.col", ""], rows.into_iter().map(|v| job_row(v, ctx)).collect::<Vec<_>>())}
         }
         .into_any()
     };
@@ -156,10 +180,13 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<b
     view! {
         <p class="sec-note"><Icon icon=icons::INFO size=16 />{tr("bk.help")}</p>
         {table}
+        {repositories::section(add_repo, from_repo, diff)}
         {move || detail.get().map(|n| job_drawer(n, ctx))}
         {deleter}
-        {move || edit.get().map(|v| job_editor(v, shown_password, Callback::new(move |_| edit.set(None))))}
-        {move || versions.get().map(|n| versions_drawer(n, diff, Callback::new(move |_| versions.set(None))))}
+        {move || confirming.get().map(|v| confirm_dialog(v, jobs, Callback::new(move |_| confirming.set(None))))}
+        {move || edit.get().map(|v| job_editor(v, None, shown_password, Callback::new(move |_| edit.set(None))))}
+        {move || from_repo.get().map(|r| job_editor(None, Some(r), shown_password, Callback::new(move |_| from_repo.set(None))))}
+        {move || versions.get().map(|n| versions_drawer(VersionsOf::job(&n), diff, Callback::new(move |_| versions.set(None))))}
         {move || check.get().map(|v| check_dialog(v, jobs, Callback::new(move |_| check.set(None))))}
         {move || diff.get().map(|(n, list)| restic_runs::diff_dialog(n, list, Callback::new(move |_| diff.set(None))))}
         {move || defaults.get().then(|| restic_defaults::defaults_drawer(Callback::new(move |_| defaults.set(false))))}
@@ -178,6 +205,8 @@ struct Ctx {
     check: RwSignal<Option<BackupJobView>>,
     detail: RwSignal<Option<String>>,
     diff: RwSignal<Option<(String, Vec<String>)>>,
+    /// B3: the confirmation of a re-attached job that is open.
+    confirming: RwSignal<Option<BackupJobView>>,
 }
 
 /// Starts a run of `name` and follows it (toasts), `running` while it lasts.
@@ -203,6 +232,75 @@ fn run_job(name: String, running: RwSignal<bool>, jobs: Remote<Vec<BackupJobView
             }
         }
     });
+}
+
+/// The confirmation of a job re-attached from a repository (B3): what it came from, what to
+/// check, then `POST …/confirm` (no configuration change, no apply).
+fn confirm_dialog(v: BackupJobView, jobs: Remote<Vec<BackupJobView>>, close: Callback<()>) -> AnyView {
+    let name = v.job.name.clone();
+    let a = v.status.adopted.clone().unwrap_or_default();
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let sources = v.job.sources.iter().map(source_text).collect::<Vec<_>>().join(", ");
+    let schedule = if v.enabled { v.schedule.as_ref().map(trigger_text).unwrap_or_else(|| ui::DASH.into()) } else { t("bk.paused").to_string() };
+    let extra = view! {
+        <dl class="kvs">
+            {ui::kv("bk.ra.from", ui::text(tf("bk.ra.from_text", &[("host", &a.from_host), ("when", &i18n::short_when(a.adopted_ms))])))}
+            {ui::kv("bk.col.job", view! { <span class="bk-wrap">{sources}</span> }.into_any())}
+            {ui::kv("bk.col.where", view! { <span class="mono bk-wrap">{v.job.destination.summary()}</span> }.into_any())}
+            {ui::kv("sch.col.schedule", ui::text(schedule))}
+        </dl>
+    }
+    .into_any();
+    let n = name.clone();
+    confirm(Confirm {
+        title: tf("bk.ra.confirm_title", &[("name", &name)]),
+        text: t("bk.ra.confirm_text").to_string(),
+        action: "bk.ra.confirm",
+        danger: false,
+        extra: Some(extra),
+        typed: Signal::stored(None),
+        busy,
+        error,
+        on_confirm: Callback::new(move |_| {
+            busy.set(true);
+            let n = n.clone();
+            spawn_local(async move {
+                let r = api::post_empty::<()>(&job_url(&n, "/confirm"), None).await;
+                let _ = busy.try_set(false);
+                match r {
+                    Ok(()) => {
+                        toast(Tone::Ok, tf("bk.ra.confirmed", &[("name", &n)]));
+                        jobs.reload();
+                        close.try_run(());
+                    }
+                    Err(e) => {
+                        let _ = error.try_set(Some(e.text()));
+                    }
+                }
+            });
+        }),
+        on_cancel: close,
+    })
+}
+
+/// The job's description kept in its repository (B3): when it was last stored, or why not.
+fn definition_line(v: &BackupJobView) -> AnyView {
+    let text = if !v.job.definition.store {
+        t("bk.dn.off").to_string()
+    } else {
+        match &v.status.definition {
+            Some(d) => tf("bk.dn.stored", &[("when", &i18n::short_when(d.written_ms))]),
+            None => t("bk.dn.not_yet").to_string(),
+        }
+    };
+    let secrets = (v.job.definition.store && v.job.definition.include_secrets).then(|| view! { <span class="cell-sub">{tr("bk.dn.with_secrets")}</span> });
+    view! {
+        <dl class="kvs">
+            {ui::kv("bk.dn.title", view! { <div class="cell-main"><span>{text}</span>{secrets}</div> }.into_any())}
+        </dl>
+    }
+    .into_any()
 }
 
 /// The last result of a job: a status pill and a line under it.
@@ -253,6 +351,7 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
         let not_applied = v.pending == Some(rynas_api_types::PendingOp::Add);
         let deleting = v.pending == Some(rynas_api_types::PendingOp::Delete);
         let restore_only = st.restore_only.is_some();
+        let waiting = waits_confirmation(&v);
         let (n1, n2) = (name.clone(), name.clone());
         let meta = [
             st.repository_bytes.map(i18n::bytes),
@@ -268,7 +367,7 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
                 </div>
                 <p class="status-meta small">{meta.into_iter().flatten().map(|m| view! { <span>{m}</span> }).collect_view()}</p>
                 <div class="btn-row">
-                    <button type="button" class="btn ghost sm" disabled=move || running.get() || not_applied || deleting || restore_only
+                    <button type="button" class="btn ghost sm" disabled=move || running.get() || not_applied || deleting || restore_only || waiting
                         on:click=move |_| run_job(n1.clone(), running, ctx.jobs)>
                         {crate::form::spinner_icon(running.into(), icons::PLAY)}{tr("run_now")}
                     </button>
@@ -279,6 +378,23 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
             </section>
         };
         let banner = st.restore_only.clone().map(|ro| restic_verify::restore_only_banner(name.clone(), ro, Callback::new(move |_| ctx.jobs.reload())));
+        // B3: re-attached from a repository, runs wait for a confirmation
+        let v_confirm = v.clone();
+        let adopted = st.adopted.clone().filter(|_| waiting).map(|a| {
+            ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+                <div class="cell-main">
+                    <span class="bk-wrap">{tf("bk.ra.waiting_text", &[("host", &a.from_host), ("when", &i18n::short_when(a.adopted_ms))])}</span>
+                    <div class="btn-row">
+                        <button type="button" class="btn primary sm" disabled=not_applied on:click=move |_| ctx.confirming.set(Some(v_confirm.clone()))>
+                            <Icon icon=icons::CHECK size=14 />{tr("bk.ra.confirm")}
+                        </button>
+                    </div>
+                </div>
+            }.into_any())
+        });
+        let stored = definition_line(&v);
+        let space = restic_space::space_card(name.clone());
+        let space_rules = restic_space::effective_section(&v);
         let last = st.last_run_stats.clone().map(|r| {
             let versions = r.snapshots.clone();
             let n3 = name.clone();
@@ -304,12 +420,16 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
         let sentences = restic_retention::sentences(&v.job.retention);
         view! {
             {status}
+            {adopted}
             {banner}
             {last}
             <div class="folds">{runs}</div>
+            {space}
+            {space_rules}
             {restic_verify::section(&v, check, Signal::derive(move || running.get() || not_applied))}
             <div class="sec-head"><h3 class="mini-title">{tr("bk.sec.versions")}</h3></div>
             <ul class="bkr-say">{sentences.into_iter().map(|s| view! { <li>{s}</li> }).collect_view()}<li>{tr("bk.ret.say.floor")}</li></ul>
+            {stored}
             {restic_defaults::effective_section(&v)}
         }
         .into_any()
@@ -349,6 +469,10 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
     let size = st.repository_bytes.map(i18n::bytes).unwrap_or_else(|| ui::DASH.into());
     let v_edit = v.clone();
     let v_check = v.clone();
+    let v_confirm = v.clone();
+    let waiting = waits_confirmation(&v);
+    let space = restic_space::space_cell(&v);
+    let where_name = dest_name(&v.job.destination, v.cloud_provider);
     let (n3, n4, n5, n6, n7, n8) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
     ui::row_class(
         vec![
@@ -361,7 +485,7 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
             .into_any()),
             ui::cell("bk.col.where", "", view! {
                 <div class="cell-main">
-                    <span>{tr(kind_key(&v.job.destination))}</span>
+                    <span>{where_name}</span>
                     <span class="cell-sub mono bk-wrap">{v.job.destination.summary()}</span>
                 </div>
             }
@@ -376,6 +500,14 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
             ui::cell("sch.col.last", "", view! {
                 <div class="cell-main">
                     <div class="chips">{last}{restore_only.then(|| ui::status(Tone::Err, t("bk.ro.title").to_string()))}{ui::pending_status(v.pending)}</div>
+                    {waiting.then(|| view! {
+                        <div class="chips">
+                            {ui::status(Tone::Warn, t("bk.ra.waiting").to_string())}
+                            <button type="button" class="btn ghost sm" disabled=not_applied on:click=move |_| ctx.confirming.set(Some(v_confirm.clone()))>
+                                <Icon icon=icons::CHECK size=14 />{tr("bk.ra.confirm")}
+                            </button>
+                        </div>
+                    })}
                     {(alerts > 0).then(|| view! { <span class="cell-sub warn-text bk-wrap">{tn("bk.al.n_alerts", alerts as u64, &[])}</span> })}
                     {(!warnings.is_empty()).then(|| view! {
                         <span class="cell-sub warn-text bk-wrap">{tf("bk.warnings_n", &[("n", &warnings.len().to_string())])}</span>
@@ -393,9 +525,10 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
                 </div>
             }
             .into_any()),
+            ui::cell("bk.sp.col", "", space),
             ui::actions(view! {
                 <button class="icon-btn sm" title=tr("run_now") aria-label=ui::verb_name("run_now", &n3)
-                    disabled=move || running.get() || not_applied || deleting || restore_only on:click=run>
+                    disabled=move || running.get() || not_applied || deleting || restore_only || waiting on:click=run>
                     {crate::form::spinner_icon(running.into(), icons::PLAY)}
                 </button>
                 <button class="icon-btn sm" title=tr("bk.versions") aria-label=ui::verb_name("bk.versions", &n4) disabled=not_applied
@@ -434,7 +567,7 @@ const PRESETS: &[(&str, &str)] = &[("custom", "bk.preset.custom"), ("settings", 
 
 /// The editor's fields, one signal each.
 #[derive(Clone, Copy)]
-struct Form {
+pub(super) struct Form {
     name: RwSignal<String>,
     description: RwSignal<String>,
     shares: RwSignal<Vec<String>>,
@@ -476,6 +609,31 @@ struct Form {
     check_days: RwSignal<String>,
     read_pct: RwSignal<String>,
     enabled: RwSignal<bool>,
+    /// B3: a cloud drive's sign-in made in this editor (its id goes in `secrets.cloud_session`).
+    cloud_session: RwSignal<Option<SignedIn>>,
+    /// The remote name of the drive the job already uses (`rynas-drive-…` of its stored
+    /// configuration), and the folder on the drive.
+    cloud_remote: RwSignal<String>,
+    cloud_stored: StoredValue<Option<CloudProviderId>>,
+    cloud_folder: RwSignal<String>,
+    /// The next sign-in: the user's own app instead of rclone's, Google Drive's whole drive.
+    own_client: RwSignal<bool>,
+    client_id: RwSignal<String>,
+    client_secret: RwSignal<String>,
+    whole_drive: RwSignal<bool>,
+    /// The form adds a repository that exists (B3): its cloud folder is read, not created.
+    existing: StoredValue<bool>,
+    /// B3: an added repository whose secrets the job takes (`secrets.from_repository`).
+    from_repository: StoredValue<Option<String>>,
+    /// B3: the job's description kept in its repository, and the destination's secrets in it.
+    def_store: RwSignal<bool>,
+    def_secrets: RwSignal<bool>,
+    space: SpaceOverrides,
+}
+
+/// The editor's choices of destination that are cloud drives (the value is rclone's type).
+fn cloud_kind(kind: &str) -> Option<CloudProviderId> {
+    CloudProviderId::from_rclone_type(kind)
 }
 
 fn s(v: impl Into<String>) -> RwSignal<String> {
@@ -483,7 +641,8 @@ fn s(v: impl Into<String>) -> RwSignal<String> {
 }
 
 impl Form {
-    fn from(v: Option<&BackupJobView>) -> Self {
+    /// The editor of `v` (a new job without), or a new job into the added repository `repo`.
+    pub(super) fn from(v: Option<&BackupJobView>, repo: Option<&RepositoryView>) -> Self {
         let j = v.map(|v| v.job.clone());
         let r = j.as_ref().map(|j| j.retention).unwrap_or_default();
         let m = j.as_ref().map(|j| j.maintenance).unwrap_or_default();
@@ -529,10 +688,47 @@ impl Form {
             check_days: s(m.check_every_days.to_string()),
             read_pct: s(m.check_read_percent.to_string()),
             enabled: RwSignal::new(v.is_none_or(|v| v.enabled)),
+            cloud_session: RwSignal::new(None),
+            cloud_remote: s(""),
+            cloud_stored: StoredValue::new(None),
+            cloud_folder: s(""),
+            own_client: RwSignal::new(false),
+            client_id: s(""),
+            client_secret: s(""),
+            // a repository another program made on Google Drive needs the whole drive
+            whole_drive: RwSignal::new(repo.is_some()),
+            existing: StoredValue::new(false),
+            from_repository: StoredValue::new(repo.map(|r| r.id.clone())),
+            def_store: RwSignal::new(j.as_ref().is_none_or(|j| j.definition.store)),
+            def_secrets: RwSignal::new(j.as_ref().is_some_and(|j| j.definition.include_secrets)),
+            space: SpaceOverrides::new(&j.as_ref().map(|j| j.overrides).unwrap_or_default(), &v.map(|v| v.effective.space).unwrap_or_default()),
         };
         if let Some(j) = &j {
-            match &j.destination {
-                Destination::Local { path } => f.path.set(path.clone()),
+            f.set_destination(&j.destination, v.and_then(|v| v.cloud_provider));
+        } else if let Some(r) = repo {
+            f.set_destination(&r.destination, r.cloud_provider);
+        }
+        f
+    }
+
+    /// The destination's fields from `d`; a cloud drive's remote is split into the stored
+    /// section's name and the folder.
+    fn set_destination(&self, d: &Destination, cloud: Option<CloudProviderId>) {
+        let f = self;
+        {
+            match d {
+                Destination::Rclone { remote } if cloud.is_some() => {
+                    let (name, folder) = remote.split_once(':').unwrap_or((remote.as_str(), ""));
+                    f.kind.set(cloud.map(CloudProviderId::rclone_type).unwrap_or("rclone").into());
+                    f.cloud_remote.set(name.to_string());
+                    f.cloud_stored.set_value(cloud);
+                    f.cloud_folder.set(folder.to_string());
+                    f.remote.set(remote.clone());
+                }
+                Destination::Local { path } => {
+                    f.kind.set("local".into());
+                    f.path.set(path.clone());
+                }
                 Destination::Rest { url, user } => {
                     f.kind.set("rest".into());
                     f.url.set(url.clone());
@@ -566,10 +762,9 @@ impl Form {
                 }
             }
         }
-        f
     }
 
-    fn destination(&self) -> Destination {
+    pub(super) fn destination(&self) -> Destination {
         let g = |s: RwSignal<String>| s.get_untracked().trim().to_string();
         match self.kind.get_untracked().as_str() {
             "rest" => Destination::Rest { url: g(self.url), user: g(self.user) },
@@ -577,12 +772,79 @@ impl Form {
             "s3" => Destination::S3 { endpoint: g(self.endpoint), region: g(self.region), bucket: g(self.bucket), prefix: g(self.prefix), access_key_id: g(self.key_id) },
             "b2" => Destination::B2 { bucket: g(self.bucket), bucket_id: g(self.bucket_id), prefix: g(self.prefix), key_id: g(self.key_id) },
             "rclone" => Destination::Rclone { remote: g(self.remote) },
-            _ => Destination::Local { path: g(self.path) },
+            k => match cloud_kind(k) {
+                Some(p) => {
+                    let remote = self.signed_in(p).map(|s| s.account.remote_name).or_else(|| self.stored_remote(p)).unwrap_or_default();
+                    Destination::Rclone { remote: format!("{remote}:{}", g(self.cloud_folder).trim_matches('/')) }
+                }
+                None => Destination::Local { path: g(self.path) },
+            },
         }
     }
 
-    fn secrets(&self) -> DestinationSecrets {
-        DestinationSecrets { password: self.secret.get_untracked(), rclone_config: self.rclone_config.get_untracked() }
+    /// The sign-in made in this editor for drive `p`.
+    fn signed_in(&self, p: CloudProviderId) -> Option<SignedIn> {
+        self.cloud_session.with_untracked(|s| s.clone().filter(|s| s.account.provider == p))
+    }
+
+    /// The stored configuration's section name when the job (or repository) is on drive `p`.
+    fn stored_remote(&self, p: CloudProviderId) -> Option<String> {
+        (self.cloud_stored.get_value() == Some(p)).then(|| self.cloud_remote.get_untracked()).filter(|r| !r.is_empty())
+    }
+
+    /// What a cloud drive still lacks: a sign-in (or the one the job has), a folder.
+    pub(super) fn check_destination(&self) -> Result<(), &'static str> {
+        if let Some(p) = cloud_kind(&self.kind.get_untracked()) {
+            if self.signed_in(p).is_none() && self.stored_remote(p).is_none() {
+                return Err("bk.v.cloud_signin");
+            }
+            if self.cloud_folder.with_untracked(|f| f.trim().trim_matches('/').is_empty()) {
+                return Err("bk.v.cloud_folder");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn secrets(&self) -> DestinationSecrets {
+        let kind = self.kind.get_untracked();
+        let cloud = cloud_kind(&kind);
+        DestinationSecrets {
+            password: self.secret.get_untracked(),
+            // a cloud drive's configuration comes from its sign-in, never pasted
+            rclone_config: if cloud.is_some() { String::new() } else { self.rclone_config.get_untracked() },
+            cloud_session: cloud.and_then(|p| self.signed_in(p)).map(|s| s.id).unwrap_or_default(),
+            from_repository: self.from_repository.get_value().unwrap_or_default(),
+        }
+    }
+
+    /// An empty destination form for adding an existing repository (B3): Google Drive asks
+    /// for the whole drive there (another program's folders).
+    pub(super) fn for_repository() -> Self {
+        let f = Form::from(None, None);
+        f.whole_drive.set(true);
+        f.existing.set_value(true);
+        f
+    }
+
+    /// The SFTP public key of the pair made in the form.
+    pub(super) fn ssh_public_key(&self) -> String {
+        self.public_key.get_untracked().trim().to_string()
+    }
+
+    /// Kind of destination chosen (`local`, `sftp`, a cloud drive's rclone type…).
+    pub(super) fn kind(&self) -> RwSignal<String> {
+        self.kind
+    }
+
+    /// The local folder field (filled by the repositories found on this NAS).
+    pub(super) fn local_path(&self) -> RwSignal<String> {
+        self.path
+    }
+
+    /// The next sign-in's own app, when the user gives one.
+    fn own_client(&self) -> Option<OwnClient> {
+        let id = self.client_id.get_untracked().trim().to_string();
+        (self.own_client.get_untracked() && !id.is_empty()).then(|| OwnClient { client_id: id, client_secret: self.client_secret.get_untracked().trim().to_string() })
     }
 
     fn job(&self) -> Result<BackupJob, &'static str> {
@@ -590,6 +852,7 @@ impl Form {
         if !valid_name(&name) {
             return Err("bk.v.name");
         }
+        self.check_destination()?;
         let mut sources: Vec<BackupSource> = self.shares.get_untracked().into_iter().map(|name| BackupSource::Share { name }).collect();
         for l in self.folders.get_untracked().lines().map(str::trim).filter(|l| !l.is_empty()) {
             if !l.starts_with('/') {
@@ -645,6 +908,8 @@ impl Form {
             sealed: None,
             ssh_public_key: String::new(),
             overrides: Default::default(),
+            definition: Default::default(),
+            adoption: None,
         });
         job.name = name;
         job.description = self.description.get_untracked().trim().to_string();
@@ -659,6 +924,10 @@ impl Form {
         job.sealed = None;
         job.ssh_public_key = self.public_key.get_untracked().trim().to_string();
         job.overrides = self.overrides.value();
+        self.space.apply(&mut job.overrides);
+        #[allow(clippy::needless_update)]
+        let definition = DefinitionPolicy { store: self.def_store.get_untracked(), include_secrets: self.def_store.get_untracked() && self.def_secrets.get_untracked(), ..job.definition };
+        job.definition = definition;
         Ok(job)
     }
 }
@@ -683,65 +952,17 @@ fn place_picks(path: RwSignal<String>) -> AnyView {
     .into_any()
 }
 
-fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<String>>, close: Callback<()>) -> AnyView {
-    let is_new = init.is_none();
-    let f = Form::from(init.as_ref());
-    let has_secret = init.as_ref().is_some_and(|v| v.has_destination_secret);
-    let has_rclone = init.as_ref().is_some_and(|v| v.has_rclone_config);
-    let shares = Remote::<Vec<ShareView>>::with_config("/api/v1/shares");
-    let trig = ScheduleEditor::new(&init.as_ref().and_then(|v| v.schedule.clone()).unwrap_or(TaskTrigger::Calendar {
-        on_calendar: "*-*-* 02:00:00".into(),
-        cron: None,
-        persistent: true,
-        randomized_delay_s: 600,
-    }));
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let testing = RwSignal::new(false);
-    let tested = RwSignal::new(None::<TestResult>);
+/// What the server already keeps for the destination (fields left empty keep it).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stored {
+    pub secret: bool,
+    pub rclone: bool,
+}
+
+/// The destination choice and its fields, shared by the job editor and "Add existing
+/// repository": the kinds, the cloud drives by name, "Other rclone remote".
+pub(super) fn destination_fields(f: Form, stored: Stored, error: RwSignal<Option<String>>) -> AnyView {
     let keygen = RwSignal::new(false);
-    let orig_name = init.as_ref().map(|v| v.job.name.clone());
-    // a new job starts from a preset ("Settings": the configuration only)
-    let preset = RwSignal::new("custom".to_string());
-
-    let share_list = move || {
-        // an encrypted share is backed up as its encrypted data: that folder is shown
-        let names: Vec<(String, String)> = shares.data.with(|l| {
-            l.iter()
-                .flatten()
-                .map(|s| {
-                    let p = s.status.crypt.as_ref().filter(|c| s.share.encrypted && !c.cipher_dir.is_empty()).map(|c| c.cipher_dir.clone());
-                    (s.share.name.clone(), p.unwrap_or_else(|| s.share.path.clone()))
-                })
-                .collect()
-        });
-        if names.is_empty() {
-            return view! { <p class="field-help">{tr("apps.w.no_shares_yet")}</p> }.into_any();
-        }
-        let any_crypt = shares.data.with(|l| l.iter().flatten().any(|s| s.share.encrypted));
-        view! {
-            {any_crypt.then(|| view! { <p class="field-help">{tr("bk.crypt_note")}</p> })}
-            <fieldset class="bk-checks">
-                <legend class="field-label">{tr("nav.shares")}</legend>
-                {names.into_iter().map(|(n, p)| {
-                    let n2 = n.clone();
-                    let checked = move || f.shares.with(|l| l.contains(&n2));
-                    let n3 = n.clone();
-                    view! {
-                        <label class="check">
-                            <input type="checkbox" prop:checked=checked on:change=move |ev| {
-                                let on = event_target_checked(&ev);
-                                f.shares.update(|l| { l.retain(|x| x != &n3); if on { l.push(n3.clone()); } });
-                            } />
-                            <span>{n.clone()}</span><span class="muted mono small bk-wrap">{p}</span>
-                        </label>
-                    }
-                }).collect_view()}
-            </fieldset>
-        }
-        .into_any()
-    };
-
     // a new pair replaces the key already on the server's authorized_keys: asked first
     let regen_ask = RwSignal::new(false);
     let gen_key = move |_| {
@@ -767,8 +988,25 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
             toast(Tone::Ok, t("bk.copied").to_string());
         }
     };
-    let secret_help = if has_secret { "bk.f.secret_kept" } else { "bk.f.secret_help" };
-    let dest_fields = move || match f.kind.get().as_str() {
+    let secret_help = if stored.secret { "bk.f.secret_kept" } else { "bk.f.secret_help" };
+    let has_rclone = stored.rclone;
+    let kind_select = {
+        let id = crate::form::fid();
+        let opt = move |v: &'static str, label: String| view! { <option value=v selected=move || f.kind.with(|k| k == v)>{label}</option> };
+        view! {
+            <div class="field">
+                <label class="field-label" for=id.clone()>{tr("bk.f.dest")}</label>
+                <select id=id class="input" on:change=move |ev| f.kind.set(event_target_value(&ev))>
+                    {DESTS.iter().filter(|(v, _)| *v != "rclone").map(|(v, k)| opt(v, t(k).to_string())).collect_view()}
+                    <optgroup label=tr("bk.dest.cloud")>
+                        {CloudProviderId::ALL.into_iter().map(|p| opt(p.rclone_type(), p.display_name().to_string())).collect_view()}
+                        {opt("rclone", t("bk.dest.rclone").to_string())}
+                    </optgroup>
+                </select>
+            </div>
+        }
+    };
+    let fields = move || match f.kind.get().as_str() {
         "rest" => view! {
             {field("bk.f.url", f.url, In { mono: true, placeholder: "https://nas2.lan:8000/nas1", help: Some("bk.f.url_help"), ..In::default() })}
             <div class="form-row">
@@ -844,16 +1082,163 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
         }
         .into_any(),
         "rclone" => view! {
-            {field("bk.f.remote", f.remote, In { mono: true, placeholder: "gdrive:backup/nas1", help: Some("bk.f.remote_help"), ..In::default() })}
-            {area_field("bk.f.rclone_config", f.rclone_config.into(), Callback::new(move |v| f.rclone_config.set(v)), Some(if has_rclone { "bk.f.rclone_kept" } else { "bk.f.rclone_help" }), "[gdrive]\ntype = drive\ntoken = {…}")}
+            {field("bk.f.remote", f.remote, In { mono: true, placeholder: "remote:backup/nas1", help: Some("bk.f.remote_help"), ..In::default() })}
+            {area_field("bk.f.rclone_config", f.rclone_config.into(), Callback::new(move |v| f.rclone_config.set(v)), Some(if has_rclone { "bk.f.rclone_kept" } else { "bk.f.rclone_help" }), "[remote]\ntype = …\ntoken = {…}")}
         }
         .into_any(),
-        _ => view! {
-            {field("bk.f.path", f.path, In { mono: true, placeholder: "/media/usb1/backup", help: Some("bk.f.path_help"), ..In::default() })}
-            {place_picks(f.path)}
-        }
-        .into_any(),
+        k => match cloud_kind(k) {
+            Some(p) => cloud_fields(f, p),
+            None => view! {
+                {field("bk.f.path", f.path, In { mono: true, placeholder: "/media/usb1/backup", help: Some("bk.f.path_help"), ..In::default() })}
+                {place_picks(f.path)}
+            }
+            .into_any(),
+        },
     };
+    view! { {kind_select}{fields} }.into_any()
+}
+
+/// The steps to make an own client ID for Google Drive (rclone's guide).
+const DRIVE_CLIENT_GUIDE: &str = "https://rclone.org/drive/#making-your-own-client-id";
+
+/// A cloud drive: rclone on this NAS, the account (sign in, or the one the job has, "Sign in
+/// again"), the folder on the drive, and the next sign-in's options.
+fn cloud_fields(f: Form, p: CloudProviderId) -> AnyView {
+    let providers = Remote::<CloudProviders>::new(format!("{}/providers", cloud_signin::CLOUD));
+    let unsupported = move || providers.data.with(|d| d.as_ref().filter(|d| !d.supported).map(|d| d.rclone_version.clone()));
+    let open = RwSignal::new(false);
+    let name = p.display_name();
+    let account = move || {
+        let session = f.cloud_session.get().filter(|s| s.account.provider == p);
+        let stored = (f.cloud_stored.get_value() == Some(p)).then(|| f.cloud_remote.get()).filter(|r| !r.is_empty());
+        let (text, remote, again) = match (session, stored) {
+            (Some(s), _) => (tf("bk.cs.signed_in", &[("name", name)]), Some(s.account.remote_name), true),
+            (None, Some(r)) => (tf("bk.cs.signed_in_stored", &[("name", name)]), Some(r), true),
+            (None, None) => (tf("bk.cs.not_signed_in", &[("name", name)]), None, false),
+        };
+        view! {
+            <div class="field">
+                <span class="field-label">{tr("bk.cs.account")}</span>
+                <div class="cell-main">
+                    <span>{text}</span>
+                    {remote.map(|r| view! { <span class="cell-sub mono bk-wrap">{r}</span> })}
+                </div>
+                <div class="btn-row">
+                    <button type="button" class=if again { "btn ghost sm" } else { "btn primary sm" } disabled=move || unsupported().is_some() on:click=move |_| open.set(true)>
+                        <Icon icon=icons::KEY size=14 />{if again { t("session.renew").to_string() } else { tf("bk.cs.title", &[("name", name)]) }}
+                    </button>
+                </div>
+                {(!again).then(|| view! { <span class="field-help">{tr("bk.cs.how")}</span> })}
+            </div>
+        }
+    };
+    view! {
+        {move || unsupported().map(|v| {
+            let text = match v {
+                Some(v) => tf("bk.cs.rclone_old", &[("version", &v), ("min", rynas_api_types::backup::RCLONE_MIN_VERSION)]),
+                None => t("bk.cs.rclone_missing").to_string(),
+            };
+            ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(text))
+        })}
+        // rclone's shared app for this provider is being retired: steer to an own client ID
+        {move || (p == CloudProviderId::Drive && !f.own_client.get()).then(|| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+            <span>{move || format!("{} ", t("bk.cs.drive_shared"))}</span>
+            <a href=DRIVE_CLIENT_GUIDE target="_blank" rel="noopener noreferrer">{tr("bk.cs.drive_guide")}</a>
+        }.into_any()))}
+        {account}
+        {field("bk.cs.folder", f.cloud_folder, In { mono: true, placeholder: "rynas/nas1", help: Some(if f.existing.get_value() { "bk.rp.folder_help" } else { "bk.cs.folder_help" }), ..In::default() })}
+        {ui::fold(None, "bk.cs.options", p == CloudProviderId::Drive, None, view! {
+            <p class="field-help">{tr("bk.cs.options_help")}</p>
+            {(p == CloudProviderId::Drive).then(|| switch("bk.cs.whole_drive", Some("bk.cs.whole_drive_help"), f.whole_drive.into(), Callback::new(move |v| f.whole_drive.set(v))))}
+            {switch("bk.cs.own_client", Some("bk.cs.own_client_help"), f.own_client.into(), Callback::new(move |v| f.own_client.set(v)))}
+            <Show when=move || f.own_client.get()>
+                <div class="form-row">
+                    {field("bk.cs.client_id", f.client_id, In { mono: true, ..In::default() })}
+                    {field("bk.cs.client_secret", f.client_secret, In { kind: "password", autocomplete: "new-password", ..In::default() })}
+                </div>
+            </Show>
+        }.into_any())}
+        {move || open.get().then(|| cloud_signin::signin_dialog(
+            p,
+            f.own_client(),
+            !f.whole_drive.get_untracked(),
+            Callback::new(move |s: SignedIn| f.cloud_session.set(Some(s))),
+            Callback::new(move |_| open.set(false)),
+        ))}
+    }
+    .into_any()
+}
+
+/// The job editor: `init` the job (a new one without), `repo` an added repository a new job
+/// goes into (B3: its destination and secrets, its own password).
+fn job_editor(init: Option<BackupJobView>, repo: Option<RepositoryView>, shown_password: RwSignal<Option<String>>, close: Callback<()>) -> AnyView {
+    let is_new = init.is_none();
+    let f = Form::from(init.as_ref(), repo.as_ref());
+    let into_repo = repo.is_some();
+    let has_secret = init.as_ref().is_some_and(|v| v.has_destination_secret) || repo.as_ref().is_some_and(|r| r.has_destination_secret);
+    let has_rclone = init.as_ref().is_some_and(|v| v.has_rclone_config);
+    if let Some(r) = &repo {
+        f.public_key.set(r.ssh_public_key.clone());
+    }
+    let shares = Remote::<Vec<ShareView>>::with_config("/api/v1/shares");
+    let trig = ScheduleEditor::new(&init.as_ref().and_then(|v| v.schedule.clone()).unwrap_or(TaskTrigger::Calendar {
+        on_calendar: "*-*-* 02:00:00".into(),
+        cron: None,
+        persistent: true,
+        randomized_delay_s: 600,
+    }));
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let testing = RwSignal::new(false);
+    let tested = RwSignal::new(None::<TestResult>);
+    let orig_name = init.as_ref().map(|v| v.job.name.clone());
+    // a new job starts from a preset ("Settings": the configuration only)
+    let preset = RwSignal::new("custom".to_string());
+
+    let share_list = move || {
+        // an encrypted share is backed up as its encrypted data: that folder is shown
+        let names: Vec<(String, String)> = shares.data.with(|l| {
+            l.iter()
+                .flatten()
+                .map(|s| {
+                    let p = s.status.crypt.as_ref().filter(|c| s.share.encrypted && !c.cipher_dir.is_empty()).map(|c| c.cipher_dir.clone());
+                    (s.share.name.clone(), p.unwrap_or_else(|| s.share.path.clone()))
+                })
+                .collect()
+        });
+        if names.is_empty() {
+            return view! { <p class="field-help">{tr("apps.w.no_shares_yet")}</p> }.into_any();
+        }
+        let any_crypt = shares.data.with(|l| l.iter().flatten().any(|s| s.share.encrypted));
+        view! {
+            {any_crypt.then(|| view! { <p class="field-help">{tr("bk.crypt_note")}</p> })}
+            <fieldset class="bk-checks">
+                <legend class="field-label">{tr("nav.shares")}</legend>
+                {names.into_iter().map(|(n, p)| {
+                    let n2 = n.clone();
+                    let checked = move || f.shares.with(|l| l.contains(&n2));
+                    let n3 = n.clone();
+                    view! {
+                        <label class="check">
+                            <input type="checkbox" prop:checked=checked on:change=move |ev| {
+                                let on = event_target_checked(&ev);
+                                f.shares.update(|l| { l.retain(|x| x != &n3); if on { l.push(n3.clone()); } });
+                            } />
+                            <span>{n.clone()}</span><span class="muted mono small bk-wrap">{p}</span>
+                        </label>
+                    }
+                }).collect_view()}
+            </fieldset>
+        }
+        .into_any()
+    };
+
+    let dest_fields = destination_fields(f, Stored { secret: has_secret, rclone: has_rclone }, error);
+    // another destination: the last test said nothing about it
+    Effect::new(move |_| {
+        f.kind.track();
+        tested.set(None);
+    });
 
     let job_name = orig_name.clone();
     let run_test = move |_| {
@@ -1026,7 +1411,7 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
             </Show>
 
             <h3 class="form-section">{tr("bk.sec.where")}</h3>
-            {select_field("bk.f.dest", None, DESTS, f.kind.into(), Callback::new(move |v| { f.kind.set(v); tested.set(None); }))}
+            {into_repo.then(|| view! { <p class="field-help">{tr("bk.rp.new_job_help")}</p> })}
             {(!is_new).then(|| view! { <p class="field-help">{tr("bk.f.dest_change")}</p> })}
             {dest_fields}
             <div class="btn-row">
@@ -1037,7 +1422,10 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
             {test_view}
 
             <h3 class="form-section">{tr("bk.sec.encryption")}</h3>
-            {if is_new {
+            {if into_repo {
+                // the added repository's own password: nothing is generated
+                view! { <p class="field-help">{tr("bk.rp.password_kept")}</p> }.into_any()
+            } else if is_new {
                 view! {
                     {segmented("bk.f.pw_mode", PW_MODES, f.pw_mode.into(), Callback::new(move |v| f.pw_mode.set(v)))}
                     {move || if f.pw_mode.get() == "own" {
@@ -1064,7 +1452,13 @@ fn job_editor(init: Option<BackupJobView>, shown_password: RwSignal<Option<Strin
 
             {ui::fold(None, "bk.al.title_retry", false, None, restic_defaults::overrides_editor(f.overrides))}
 
-            {ui::fold(None, "advanced", false, None, view! { 
+            {ui::fold(None, "bk.sp.title", false, None, restic_space::overrides_editor(f.space))}
+
+            {ui::fold(None, "advanced", false, None, view! {
+                {switch("bk.dn.store", Some("bk.dn.store_help"), f.def_store.into(), Callback::new(move |v| f.def_store.set(v)))}
+                <Show when=move || f.def_store.get()>
+                    {switch("bk.dn.secrets", Some("bk.dn.secrets_help"), f.def_secrets.into(), Callback::new(move |v| f.def_secrets.set(v)))}
+                </Show>
                 {switch("bk.f.use_snapshot", Some("bk.f.use_snapshot_help"), f.use_snapshot.into(), Callback::new(move |v| f.use_snapshot.set(v)))}
                 {field("bk.f.stop_stacks", f.stop_stacks, In { mono: true, help: Some("bk.f.stop_stacks_help"), ..In::default() })}
                 {area_field("bk.f.excludes", f.excludes.into(), Callback::new(move |v| f.excludes.set(v)), Some("bk.f.excludes_help"), "*.tmp\n**/cache")}
@@ -1181,10 +1575,32 @@ fn check_dialog(v: BackupJobView, jobs: Remote<Vec<BackupJobView>>, close: Callb
 
 // ------------------------------------------------------------------ versions and restore
 
-fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, close: Callback<()>) -> AnyView {
+/// Whose versions a drawer shows: a job's, or an added repository's (B3: every owner's,
+/// browse and restore only).
+#[derive(Clone)]
+pub(super) struct VersionsOf {
+    /// `…/jobs/{name}` or `…/repositories/{id}`: the snapshots, browse, download and restore
+    /// routes below it.
+    pub base: String,
+    pub title: String,
+    /// The job: its versions can be protected, labelled, compared, and restore apps and
+    /// settings.
+    pub job: Option<String>,
+}
+
+impl VersionsOf {
+    pub(super) fn job(name: &str) -> Self {
+        VersionsOf { base: job_url(name, ""), title: tf("bk.versions_of", &[("name", name)]), job: Some(name.to_string()) }
+    }
+}
+
+pub(super) fn versions_drawer(of: VersionsOf, diff: RwSignal<Option<(String, Vec<String>)>>, close: Callback<()>) -> AnyView {
+    let VersionsOf { base, title, job } = of;
+    let is_job = job.is_some();
+    let name = job.unwrap_or_default();
     // only this NAS' versions unless asked (?all_hosts=true: a repository shared with
-    // another NAS)
-    let all_hosts = RwSignal::new(false);
+    // another NAS); an added repository lists every owner's
+    let all_hosts = RwSignal::new(!is_job);
     let open = RwSignal::new(None::<SnapshotEntry>);
     let picked = RwSignal::new(Vec::<String>::new());
     let restore = RwSignal::new(false);
@@ -1196,10 +1612,11 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
     let cfg_restore = RwSignal::new(None::<String>);
     let again = RwSignal::new(0u32);
     let n0 = name.clone();
+    let b0 = base.clone();
     let list = move || {
         again.track();
         let all = all_hosts.get();
-        let url = format!("{}{}", job_url(&n0, "/snapshots"), if all { "?all_hosts=true" } else { "" });
+        let url = format!("{b0}/snapshots{}", if all && is_job { "?all_hosts=true" } else { "" });
         let snaps = Remote::<Vec<SnapshotEntry>>::new(url);
         let n1 = n0.clone();
         let rows = move || {
@@ -1269,10 +1686,12 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
                                     </span>
                                     <Icon icon=icons::CHEVRON_RIGHT size=16 />
                                 </button>
-                                <span class="bk-ver-acts">
-                                    {crate::form::spinner_when(busy)}
-                                    {restore_app}{restore_cfg}{pin}{label_btn}{changes}
-                                </span>
+                                {is_job.then(|| view! {
+                                    <span class="bk-ver-acts">
+                                        {crate::form::spinner_when(busy)}
+                                        {restore_app}{restore_cfg}{pin}{label_btn}{changes}
+                                    </span>
+                                })}
                             </li>
                         }
                     }).collect_view()}
@@ -1281,21 +1700,21 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
             .into_any()
         };
         view! {
-            {switch("bk.all_hosts", Some("bk.all_hosts_help"), all_hosts.into(), Callback::new(move |v| all_hosts.set(v)))}
-            <p class="small muted">{tr("bk.ver.help")}</p>
+            {is_job.then(|| switch("bk.all_hosts", Some("bk.all_hosts_help"), all_hosts.into(), Callback::new(move |v| all_hosts.set(v))))}
+            <p class="small muted">{tr(if is_job { "bk.ver.help" } else { "bk.rp.versions_help" })}</p>
             {rows}
         }
         .into_any()
     };
-    let n = name.clone();
+    let b1 = base.clone();
     let body = view! {
         {move || match open.get() {
             None => list(),
-            Some(s) => browser(n.clone(), s, picked, Callback::new(move |_| open.set(None))),
+            Some(s) => browser(b1.clone(), s, picked, Callback::new(move |_| open.set(None))),
         }}
     }
     .into_any();
-    let n2 = name.clone();
+    let n2 = base.clone();
     let n3 = name.clone();
     let (n4, n5) = (name.clone(), name.clone());
     let foot = view! {
@@ -1315,7 +1734,7 @@ fn versions_drawer(name: String, diff: RwSignal<Option<(String, Vec<String>)>>, 
         {move || cfg_restore.get().map(|id| super::config_restore::config_restore_dialog(n5.clone(), id, Callback::new(move |_| cfg_restore.set(None))))}
     }
     .into_any();
-    drawer(Signal::derive(move || tf("bk.versions_of", &[("name", &name)])), close, body, foot)
+    drawer(Signal::derive(move || title.clone()), close, body, foot)
 }
 
 /// Protects / labels a version (task `backup.tag`) and reads the list again: the version gets
@@ -1394,7 +1813,7 @@ fn label_dialog(name: String, s: SnapshotEntry, tagging: RwSignal<Option<String>
 }
 
 /// One snapshot: its folders, a selection (`picked`, restored from the drawer's footer) and
-/// downloads.
+/// downloads. `name`: the base URL of the job or added repository ([`VersionsOf::base`]).
 fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, back: Callback<()>) -> AnyView {
     let root = if snap.paths.len() == 1 { snap.paths[0].clone() } else { "/".to_string() };
     let path = RwSignal::new(root.clone());
@@ -1402,7 +1821,7 @@ fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, bac
     let (n, id) = (name.clone(), snap.id.clone());
     Effect::new(move |_| {
         let p = path.get();
-        let url = format!("{}?snapshot={}&path={}", job_url(&n, "/browse"), api::encode(&id), api::encode(&p));
+        let url = format!("{n}/browse?snapshot={}&path={}", api::encode(&id), api::encode(&p));
         entries.set(None);
         spawn_local(async move {
             let r = api::get::<Vec<NodeEntry>>(&url).await.map_err(|e| e.text());
@@ -1425,7 +1844,7 @@ fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, bac
                     let p3 = p.clone();
                     let checked = move || picked.with(|l| l.contains(&p2));
                     let dl = (!e.dir).then(|| {
-                        let url = format!("{}?snapshot={}&path={}", job_url(&n2, "/download"), api::encode(&id2), api::encode(&p));
+                        let url = format!("{n2}/download?snapshot={}&path={}", api::encode(&id2), api::encode(&p));
                         let fname = e.name.clone();
                         view! {
                             <button class="icon-btn sm" title=tr("bk.download") aria-label=ui::verb_name("bk.download", &e.name)
@@ -1482,6 +1901,8 @@ fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, bac
 
 const TARGETS: &[(&str, &str)] = &[("original", "bk.restore.original"), ("folder", "bk.restore.folder")];
 
+/// Restore of a version's paths (all without a selection); `name`: the base URL of the job
+/// or added repository ([`VersionsOf::base`]).
 fn restore_dialog(name: String, snapshot: String, paths: Vec<String>, close: Callback<()>) -> AnyView {
     let target = RwSignal::new("folder".to_string());
     let folder = RwSignal::new(String::new());
@@ -1504,7 +1925,7 @@ fn restore_dialog(name: String, snapshot: String, paths: Vec<String>, close: Cal
             RestoreTarget::Folder { path: f }
         };
         let req = RestoreRequest { snapshot: snapshot.clone(), paths: paths.clone(), target: t2 };
-        let url = format!("{}{}", job_url(&name, "/restore"), if to_original { "?confirm=true" } else { "" });
+        let url = format!("{name}/restore{}", if to_original { "?confirm=true" } else { "" });
         busy.set(true);
         error.set(None);
         spawn_local(async move {

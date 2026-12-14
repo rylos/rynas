@@ -498,6 +498,26 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/config/export", post(forward_fresh))
         .route("/backup/config/import", post(forward_upload))
         .route("/backup/config/import/{id}", post(forward).delete(forward))
+        // B3 (docs/backup/plan.md "B3 API"): cloud-drive sign-in through the browser, the
+        // destination's free space, existing repositories (browse, restore, re-attach)
+        .route("/backup/cloud/providers", get(forward))
+        .route("/backup/cloud/signin", post(forward))
+        .route("/backup/cloud/signin/{id}", get(forward).delete(forward))
+        .route("/backup/cloud/signin/{id}/redirect", post(forward))
+        .route("/backup/cloud/signin/{id}/answer", post(forward))
+        .route("/backup/restic/jobs/{name}/space", get(forward).post(forward))
+        .route("/backup/restic/jobs/{name}/confirm", post(forward))
+        .route("/backup/restic/repositories", get(forward).post(forward))
+        .route("/backup/restic/repositories/discover", get(forward))
+        .route("/backup/restic/repositories/{id}", delete(forward))
+        .route("/backup/restic/repositories/{id}/scan", post(forward))
+        .route("/backup/restic/repositories/{id}/scan/{task}", get(forward))
+        .route("/backup/restic/repositories/{id}/snapshots", get(forward))
+        .route("/backup/restic/repositories/{id}/browse", get(forward))
+        .route("/backup/restic/repositories/{id}/download", get(forward))
+        .route("/backup/restic/repositories/{id}/restore", post(forward))
+        .route("/backup/restic/repositories/{id}/adopt/plan", post(forward))
+        .route("/backup/restic/repositories/{id}/adopt", post(forward))
         // PC backup, file method (D-PCBACKUP): groups, PCs, pairing codes, versions,
         // browse, streamed downloads and zips, recovery kits, restore codes; the agents'
         // own routes are in crate::pc_agent

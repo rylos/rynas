@@ -34,6 +34,8 @@ pub const BASELINE_WINDOW: usize = 30;
 pub const SPIKE_MIN_BYTES: u64 = 10_000_000;
 /// The same floor for the changed files.
 pub const SPIKE_MIN_FILES: u64 = 100;
+/// The changed-files alert needs at least this many changed files, whatever the share.
+pub const CHANGES_MIN_FILES: u64 = 20;
 
 /// A value that may not be saved: the field (as the document names it) and why.
 pub type Invalid = (&'static str, String);
@@ -127,10 +129,18 @@ pub fn permanent_failure(error: &str) -> bool {
     WRONG_PASSWORD.iter().any(|w| error.contains(w))
 }
 
+/// A run refused because the destination lacks free space (B3,
+/// `backup_destination_full`): a retry minutes later would only be refused again (and
+/// notify again); the next scheduled run measures anew.
+pub fn space_refusal(error: &str) -> bool {
+    error.contains(rynas_api_types::error_codes::BACKUP_DESTINATION_FULL)
+}
+
 /// Whether retrying the failed run that started at `run_start_ms` may help, from the job's
 /// status: not for a job in restore-only (its runs are refused until an administrator
-/// acknowledges) nor for a wrong repository password. An error left by an earlier run
-/// (ended before this start) does not count.
+/// acknowledges), a wrong repository password, nor a run refused for the destination's free
+/// space (the next scheduled run tries again). An error left by an earlier run (ended before
+/// this start) does not count.
 pub fn retry_may_help(st: &BackupStatus, run_start_ms: Option<u64>) -> bool {
     if st.restore_only.is_some() {
         return false;
@@ -140,7 +150,7 @@ pub fn retry_may_help(st: &BackupStatus, run_start_ms: Option<u64>) -> bool {
         (Some(_), None) => true,
         (None, _) => false,
     };
-    !(this_run && st.last_error.as_deref().is_some_and(permanent_failure))
+    !(this_run && st.last_error.as_deref().is_some_and(|e| permanent_failure(e) || space_refusal(e)))
 }
 
 /// New + changed + removed files of a run.
@@ -217,7 +227,8 @@ pub fn evaluate(run: &RunStats, history: &[RunStats], settings: &AlertSettings) 
     }
     let (changes, previous) = (changed_files(run), previous_files(run));
     if settings.change_pct > 0 && previous > 0 {
-        let threshold = pct_of(previous, settings.change_pct);
+        // a share of a handful of files is noise ("100 % changed" on a one-file job)
+        let threshold = pct_of(previous, settings.change_pct).max(CHANGES_MIN_FILES - 1);
         if changes > threshold {
             out.push(BackupAlert { kind: AlertKind::FileChanges, value: changes, threshold, files: true });
         }
@@ -362,6 +373,10 @@ mod tests {
         assert_eq!(a, [BackupAlert { kind: AlertKind::FileChanges, value: 600, threshold: 500, files: true }]);
         // a first run (no previous version) changes nothing
         assert!(evaluate(&run(5, 1000, 1000, 0, 0, 1000), &[], &AlertSettings::default()).is_empty());
+        // a one-file job whose file changed: 100 %, but below the minimum count
+        assert!(evaluate(&run(5, 1, 0, 1, 0, 1000), &[], &AlertSettings::default()).is_empty());
+        // 30 files all changed: above the minimum
+        assert_eq!(evaluate(&run(5, 30, 0, 30, 0, 1000), &[], &AlertSettings::default())[0].kind, AlertKind::FileChanges);
     }
 
     /// Package D's done-when: a mass rename of a share (every file gone under its old name
@@ -435,6 +450,11 @@ mod tests {
             ..Default::default()
         };
         assert!(!retry_may_help(&st, Some(1000)));
+        // B3: a run refused for the destination's space waits for the next schedule
+        let full = "not enough free space at the destination (backup_destination_full): 500 B free, the run needs at least 1.0 GB";
+        let st = BackupStatus { last_end_ms: Some(2000), last_error: Some(full.into()), ..Default::default() };
+        assert!(!retry_may_help(&st, Some(1000)));
+        assert!(retry_may_help(&st, Some(3000)));
     }
 
     #[test]

@@ -302,6 +302,8 @@ mod tests {
             sealed: Some("c2VhbGVk".into()),
             ssh_public_key: String::new(),
             overrides: Default::default(),
+            definition: Default::default(),
+            adoption: None,
         }
     }
 

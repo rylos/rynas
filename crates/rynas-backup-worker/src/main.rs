@@ -53,6 +53,8 @@ mod diff;
 mod retention;
 /// Package B: rotating data verification with a time limit.
 mod verify;
+/// B3 package B: the destination's total and free space.
+mod space;
 
 use rynas_api_types::backup::{
     NodeEntry, RepoSpec, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
@@ -973,6 +975,7 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 .fold((0, 0), |(b, f), i| (b + i.size, f + i.count));
             Ok(WorkerEvent::Stats { bytes, files })
         }
+        WorkerOp::Space => space::measure(spec, private),
     }
 }
 

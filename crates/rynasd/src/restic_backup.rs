@@ -77,6 +77,16 @@ mod app_restore;
 /// B2 package D: settings restored by group, `.rynasbak` export and import.
 mod config_restore;
 
+// B3 "destinations and re-attach": one submodule per package (docs/backup/b3-work-packages.md).
+/// B3 package A: cloud-drive sign-in inside the web interface.
+mod cloud;
+/// B3 package B: destination free space before a run, and its trend.
+mod space;
+/// B3 package C: the job definition stored inside the repository.
+mod definition;
+/// B3 package D: existing repositories (browse, restore, adopt) and re-attach.
+mod repositories;
+
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
 /// A download is first written whole below rynasd's state (on the system disk) by the
@@ -245,6 +255,31 @@ pub fn router(st: RsState) -> Router {
             "/v1/backup/config/import/{id}",
             post(config_restore::import_apply).delete(config_restore::import_delete),
         )
+        // B3 (docs/backup/plan.md "B3 API")
+        .route("/v1/backup/cloud/providers", get(cloud::providers))
+        .route("/v1/backup/cloud/signin", post(cloud::start))
+        .route("/v1/backup/cloud/signin/{id}", get(cloud::get_one).delete(cloud::cancel))
+        .route("/v1/backup/cloud/signin/{id}/redirect", post(cloud::redirect))
+        .route("/v1/backup/cloud/signin/{id}/answer", post(cloud::answer))
+        .route(
+            "/v1/backup/restic/jobs/{name}/space",
+            get(space::get_space).post(space::measure),
+        )
+        .route(
+            "/v1/backup/restic/repositories",
+            get(repositories::list).post(repositories::add),
+        )
+        .route("/v1/backup/restic/repositories/discover", get(repositories::discover))
+        .route("/v1/backup/restic/repositories/{id}", axum::routing::delete(repositories::remove))
+        .route("/v1/backup/restic/repositories/{id}/scan", post(repositories::scan))
+        .route("/v1/backup/restic/repositories/{id}/scan/{task}", get(repositories::scan_result))
+        .route("/v1/backup/restic/repositories/{id}/snapshots", get(repositories::snapshots))
+        .route("/v1/backup/restic/repositories/{id}/browse", get(repositories::browse))
+        .route("/v1/backup/restic/repositories/{id}/download", get(repositories::download))
+        .route("/v1/backup/restic/repositories/{id}/restore", post(repositories::restore))
+        .route("/v1/backup/restic/repositories/{id}/adopt/plan", post(repositories::adopt_plan))
+        .route("/v1/backup/restic/repositories/{id}/adopt", post(repositories::adopt))
+        .route("/v1/backup/restic/jobs/{name}/confirm", post(repositories::confirm))
         .with_state(st)
 }
 
@@ -435,7 +470,9 @@ fn sweep(s: &ResticSvc) {
         return;
     };
     let Ok(b) = serde_json::from_value::<BackupConfig>(v) else { return };
-    let live: std::collections::HashSet<String> = b.jobs.into_iter().map(|j| j.name).collect();
+    let live: std::collections::HashSet<String> = b.jobs.iter().map(|j| j.name.clone()).collect();
+    // B3: re-attached jobs settled once applied, forgotten with the job (package D)
+    repositories::sweep(s, &b.jobs);
     let dir = status::dir(&s.prot.state_dir);
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
@@ -445,6 +482,14 @@ fn sweep(s: &ResticSvc) {
             && !live.contains(job)
         {
             rynas_backup::history::remove(&s.prot.state_dir, job);
+            continue;
+        }
+        // B3 destination space history (`<job>.space.json`)
+        if let Some(job) = n.strip_suffix(".space.json")
+            && rynas_backup::valid_job_name(job)
+            && !live.contains(job)
+        {
+            rynas_backup::space::remove(&s.prot.state_dir, job);
             continue;
         }
         let Some((job, ext)) = n.rsplit_once('.') else { continue };
@@ -466,6 +511,7 @@ fn sweep(s: &ResticSvc) {
 
 fn merge_secrets(
     s: &ResticSvc,
+    owner: &str,
     job: &BackupJob,
     prev: JobSecrets,
     req: &BackupJobRequest,
@@ -473,6 +519,15 @@ fn merge_secrets(
 ) -> Res<(JobSecrets, Option<String>)> {
     let mut sec = prev;
     let mut generated = None;
+    // B3: an added repository (package D) brings its secrets, repository password included
+    // (nothing is generated then); a finished cloud sign-in (package A) its configuration
+    let from_repository = repositories::secrets_for(s, &req.secrets.from_repository, &job.destination)?;
+    if let Some(r) = &from_repository {
+        sec = r.clone();
+    }
+    if let Some(c) = cloud::session_config(&req.secrets.cloud_session, owner)? {
+        sec.rclone_config = c;
+    }
     if !req.repository_password.is_empty() {
         if req.repository_password.len() < 8 {
             return Err(invalid("the repository password needs at least 8 characters"));
@@ -485,7 +540,7 @@ fn merge_secrets(
             ));
         }
         sec.repository_password = req.repository_password.clone();
-    } else if creating || sec.repository_password.is_empty() {
+    } else if (creating && from_repository.is_none()) || sec.repository_password.is_empty() {
         let pw = generate_password().map_err(Error::internal)?;
         sec.repository_password = pw.clone();
         generated = Some(pw);
@@ -532,10 +587,18 @@ fn merge_secrets(
     Ok((sec, generated))
 }
 
+/// The rclone section a `remote:path` destination names (`remote` alone has no section).
+fn rclone_section(d: &Destination) -> Option<&str> {
+    match d {
+        Destination::Rclone { remote } => remote.split_once(':').map(|(s, _)| s),
+        _ => None,
+    }
+}
+
 /// What a changed job keeps of its stored secrets (review L3): the repository password
-/// always; the destination's secret and rclone configuration only for the same destination;
-/// the SFTP key pair while the public key stays, its pinned host key only for the same
-/// server and port.
+/// always; the destination's secret only for the same destination; the rclone configuration
+/// while the remote (section) name stays, whatever the folder; the SFTP key pair while the
+/// public key stays, its pinned host key only for the same server and port.
 fn kept_secrets(old: &BackupJob, new: &BackupJob, prev: JobSecrets) -> JobSecrets {
     let same = old.destination == new.destination;
     let mut keep = JobSecrets {
@@ -544,6 +607,8 @@ fn kept_secrets(old: &BackupJob, new: &BackupJob, prev: JobSecrets) -> JobSecret
     };
     if same {
         keep.password = prev.password;
+    }
+    if same || rclone_section(&old.destination).is_some_and(|s| Some(s) == rclone_section(&new.destination)) {
         keep.rclone_config = prev.rclone_config;
     }
     if let (Destination::Sftp { host: h1, port: p1, .. }, Destination::Sftp { host: h2, port: p2, .. }) =
@@ -607,6 +672,8 @@ fn job_views(
             pending,
             has_destination_secret: !sec.password.is_empty(),
             has_rclone_config: !sec.rclone_config.is_empty(),
+            // B3 (package A): the cloud drive of the sealed rclone configuration
+            cloud_provider: cloud::provider_of(&sec),
             job: strip(j.clone()),
         }
     };
@@ -737,6 +804,8 @@ async fn job_create(
         let mut job = req.job.clone();
         // shape first (without secrets), then the secrets
         job.sealed = Some("-".into());
+        // only `…/adopt` makes a re-attached job
+        job.adoption = None;
         let mut job = normalize_job(job).map_err(invalid)?;
         if b.jobs.iter().any(|j| j.name == job.name) {
             return Err(conflict(
@@ -752,7 +821,7 @@ async fn job_create(
             ));
         }
         check_sources(p, &o, &job)?;
-        let (sec, generated) = merge_secrets(&s2, &job, JobSecrets::default(), &req, true)?;
+        let (sec, generated) = merge_secrets(&s2, &o, &job, JobSecrets::default(), &req, true)?;
         job.sealed = Some(seal(&s2, &sec)?);
         let task = job_task(
             p,
@@ -808,12 +877,14 @@ async fn job_put(
             .ok_or_else(|| not_found(format!("backup job {n}")))?;
         let mut job = req.job.clone();
         job.sealed = Some("-".into());
+        // the re-attach id stays the job's own (its pending adoption follows it)
+        job.adoption = old.adoption.clone();
         let mut job = normalize_job(job).map_err(invalid)?;
         check_sources(p, &o, &job)?;
         // with the secrets workers changed since (a refreshed rclone token)
         let prev = unseal_job(&s2, &old)?;
         let prev = kept_secrets(&old, &job, prev);
-        let (sec, _) = merge_secrets(&s2, &job, prev, &req, false)?;
+        let (sec, _) = merge_secrets(&s2, &o, &job, prev, &req, false)?;
         job.sealed = Some(seal(&s2, &sec)?);
         let tid = task_id_of(&n);
         let cur = sched.tasks.iter().find(|t| t.id == tid).cloned();
@@ -895,6 +966,8 @@ async fn test(
             sealed: Some("-".into()),
             ssh_public_key: String::new(),
             overrides: Default::default(),
+            definition: Default::default(),
+            adoption: None,
         };
         let dest = normalize_job(shape).map_err(invalid)?.destination;
         let mut sec = JobSecrets::default();
@@ -909,8 +982,18 @@ async fn test(
                 } else if let (Destination::Sftp { .. }, Destination::Sftp { .. }) = (&j.destination, &dest) {
                     // the job's own key pair, to a server the user names
                     sec.ssh_private_key = stored.ssh_private_key;
+                } else if rclone_section(&j.destination).is_some_and(|r| Some(r) == rclone_section(&dest)) {
+                    // the same cloud drive, another folder: its configuration (as a change keeps it)
+                    sec.rclone_config = stored.rclone_config;
                 }
             }
+        }
+        // B3: an added repository's secrets (package D), a finished cloud sign-in (package A)
+        if let Some(r) = repositories::secrets_for(&s2, &req.secrets.from_repository, &dest)? {
+            sec = r;
+        }
+        if let Some(c) = cloud::session_config(&req.secrets.cloud_session, &o)? {
+            sec.rclone_config = c;
         }
         if !req.secrets.password.is_empty() && req_public_key(&req).is_none() {
             sec.password = req.secrets.password.clone();
@@ -1295,6 +1378,11 @@ pub struct SnapshotIdentity {
     /// Jobs whose snapshot host is still to be looked up in their repository.
     #[serde(default)]
     pub probe: Vec<String>,
+    /// B3 (package D): jobs re-attached with `continue_history`: the old NAS' machine tag
+    /// (and its host in `jobs`), which the job's scope and its new versions carry from then
+    /// on. Removed with the job.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub machines: std::collections::BTreeMap<String, String>,
 }
 
 const IDENTITY_FILE: &str = "snapshot-identity";
@@ -1308,7 +1396,7 @@ impl SnapshotIdentity {
         SnapshotScope {
             tag: job_tag(job),
             host: self.host_of(job).to_string(),
-            machine: self.machine.clone(),
+            machine: self.machines.get(job).unwrap_or(&self.machine).clone(),
             legacy: self.legacy,
         }
     }
@@ -1385,6 +1473,7 @@ pub fn load_identity(state_dir: &FsPath, running: &str, machine_id: Option<&str>
         host: earlier.unwrap_or_else(|| running.to_string()),
         machine: machine_tag(machine_id),
         jobs: Default::default(),
+        machines: Default::default(),
     };
     if let Err(e) = id.save(state_dir) {
         tracing::warn!("backup: {}: {e}", p.display());
@@ -1451,6 +1540,8 @@ pub fn spawn_run(who: &str, job: &str) -> Res<String> {
     let (j, sec) = applied_job(&s, job)?;
     // B1: a job whose check found errors only restores (package B)
     verify::refuse_if_restore_only(&s.prot.state_dir, job)?;
+    // B3: a re-attached job runs once confirmed (package D)
+    repositories::refuse_if_unconfirmed(&s.prot.state_dir, job)?;
     let s2 = s.clone();
     spawn_locked(&s, "backup.run", who, &j.clone(), move |ctx| async move {
         let mut warnings = Vec::new();
@@ -1697,7 +1788,11 @@ async fn run_job(
     }
     if let WorkerEvent::Initialized { created: true } = op(s, job, &spec, WorkerOp::Init, ctx).await? {
         ctx.log("repository created");
+        // B3: a new repository holds no definition yet, whatever was written before
+        definition::repository_created(&s.prot.state_dir, &job.name);
     }
+    // B3: the destination's free space, before anything stops (package B)
+    space::before_run(s, job, &spec, ctx, warnings).await?;
     let state_dir = s.prot.state_dir.clone();
     let started_ms = rynas_tasks::now_ms();
     let mut paths = source_paths(s, job)?;
@@ -1921,7 +2016,11 @@ async fn run_job(
     let _ = std::fs::remove_dir_all(&cfg_dir);
     clear_run(&state_dir, &job.name);
     result?;
-    maintenance(s, job, &spec, ctx).await
+    maintenance(s, job, &spec, ctx).await?;
+    // B3: the job's definition into its repository when it changed (package C; a failure
+    // is a warning)
+    definition::after_run(s, job, &spec, ctx, warnings).await;
+    Ok(())
 }
 
 /// Changes the run state in the job's status (written at once).
@@ -2087,7 +2186,14 @@ async fn read_op(s: &Arc<ResticSvc>, name: &str, op: WorkerOp) -> Res<WorkerEven
         let (s2, n) = (s.clone(), name.to_string());
         blocking(&s.prot, move |_| applied_job(&s2, &n)).await?
     };
-    let req = s.request(name, repo_spec(&job.destination, &sec, job.bandwidth_kib), op);
+    read_op_in(s, &job, &sec, op).await
+}
+
+/// [`read_op`] on `job` (an applied job, or an added repository's synthetic job, B3
+/// package D) with its secrets.
+async fn read_op_in(s: &Arc<ResticSvc>, job: &BackupJob, sec: &JobSecrets, op: WorkerOp) -> Res<WorkerEvent> {
+    let name = job.name.as_str();
+    let req = s.request(name, repo_spec(&job.destination, sec, job.bandwidth_kib), op);
     let limits = Limits {
         timeout: Some(READ_TIMEOUT),
         ..Default::default()
@@ -2099,7 +2205,7 @@ async fn read_op(s: &Arc<ResticSvc>, name: &str, op: WorkerOp) -> Res<WorkerEven
         }
     })
     .await;
-    store_changed(s, &job, &changed, None);
+    store_changed(s, job, &changed, None);
     r.map_err(|e| {
         if e.starts_with("the file is too large") {
             conflict(error_codes::CONFLICT, e)
@@ -2127,10 +2233,25 @@ async fn snapshots(
     if q.all_hosts {
         scope = scope.any_owner();
     }
-    // kept per repository until a task changes it (crate::read_cache)
+    let (job, sec) = {
+        let (s2, n) = (s.clone(), name.clone());
+        blocking(&s.prot, move |_| applied_job(&s2, &n)).await?
+    };
+    Ok(Json(snapshots_in(&s, &job, &sec, Some(scope)).await?))
+}
+
+/// The versions of `job`'s repository in `scope` (`None`: every version), kept per
+/// repository until a task changes it ([`crate::read_cache`]). The job routes and the added
+/// repositories' (B3 package D) share it.
+async fn snapshots_in(
+    s: &Arc<ResticSvc>,
+    job: &BackupJob,
+    sec: &JobSecrets,
+    scope: Option<SnapshotScope>,
+) -> Res<Vec<SnapshotEntry>> {
     let key = format!("snapshots:{}", serde_json::to_string(&scope).unwrap_or_default());
-    match read_op_cached(&s, &name, WorkerOp::Snapshots { scope: Some(scope) }, &key).await? {
-        WorkerEvent::Snapshots { list } => Ok(Json(list)),
+    match read_op_cached_in(s, job, sec, WorkerOp::Snapshots { scope }, &key).await? {
+        WorkerEvent::Snapshots { list } => Ok(list),
         _ => Err(Error::internal("unexpected answer")),
     }
 }
@@ -2158,6 +2279,12 @@ async fn read_op_cached(s: &Arc<ResticSvc>, name: &str, op: WorkerOp, key: &str)
     };
     let repo = repo_cache_key(&job);
     crate::read_cache::cached(&repo, key, read_op(s, name, op)).await
+}
+
+/// [`read_op_cached`] on `job` with its secrets ([`read_op_in`]).
+async fn read_op_cached_in(s: &Arc<ResticSvc>, job: &BackupJob, sec: &JobSecrets, op: WorkerOp, key: &str) -> Res<WorkerEvent> {
+    let repo = repo_cache_key(job);
+    crate::read_cache::cached(&repo, key, read_op_in(s, job, sec, op)).await
 }
 
 #[derive(Deserialize)]
@@ -2191,17 +2318,36 @@ async fn browse(
     check_name(&name)?;
     check_snapshot_id(&q.snapshot)?;
     check_inner_path(&q.path)?;
+    let scope = scope_of(&s, &name).await;
+    let (job, sec) = {
+        let (s2, n) = (s.clone(), name.clone());
+        blocking(&s.prot, move |_| applied_job(&s2, &n)).await?
+    };
+    Ok(Json(browse_in(&s, &job, &sec, Some(scope), q).await?))
+}
+
+/// A folder of a version of `job`'s repository (the job routes and the added
+/// repositories').
+async fn browse_in(
+    s: &Arc<ResticSvc>,
+    job: &BackupJob,
+    sec: &JobSecrets,
+    scope: Option<SnapshotScope>,
+    q: BrowseQuery,
+) -> Res<Vec<NodeEntry>> {
+    check_snapshot_id(&q.snapshot)?;
+    check_inner_path(&q.path)?;
     // going back and forth in the browser reads each folder once (crate::read_cache)
     let key = format!("ls:{}:{}", q.snapshot, q.path);
     let op = WorkerOp::Ls {
         snapshot: q.snapshot,
         path: q.path,
-        scope: Some(scope_of(&s, &name).await),
+        scope,
     };
-    match read_op_cached(&s, &name, op, &key).await? {
+    match read_op_cached_in(s, job, sec, op, &key).await? {
         WorkerEvent::Entries { mut list } => {
             list.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
-            Ok(Json(list))
+            Ok(list)
         }
         _ => Err(Error::internal("unexpected answer")),
     }
@@ -2217,12 +2363,21 @@ async fn restore(
     let (s, owner) = (svc(&st)?, user(&h)?);
     check_name(&name)?;
     let req = json_body(body)?;
+    restore_target(&q, &req)?;
+    let (job, sec) = applied_job(&s, &name)?;
+    let scope = scope_of(&s, &name).await;
+    let id = restore_in(&s, &owner, job, sec, Some(scope), q, req)?;
+    audit(&owner, &format!("restore from {name} started"));
+    Ok(started(id))
+}
+
+/// The checked request of a restore: its folder (`None`: the original place, confirmed).
+fn restore_target(q: &RestoreQuery, req: &RestoreRequest) -> Res<Option<String>> {
     check_snapshot_id(&req.snapshot)?;
     for p in &req.paths {
         check_inner_path(p)?;
     }
-    let roots = restore_roots(&mountinfo());
-    let target = match &req.target {
+    match &req.target {
         RestoreTarget::Original => {
             if !q.confirm {
                 return Err(conflict(
@@ -2230,19 +2385,31 @@ async fn restore(
                     "restoring to the original place replaces the files there: confirm with ?confirm=true",
                 ));
             }
-            None
+            Ok(None)
         }
         RestoreTarget::Folder { path } => {
             let p = path.trim().trim_end_matches('/').to_string();
-            Some(check_target(&p, &roots).map_err(invalid)?)
+            Ok(Some(check_target(&p, &restore_roots(&mountinfo())).map_err(invalid)?))
         }
-    };
-    let (job, sec) = applied_job(&s, &name)?;
+    }
+}
+
+/// Starts the restore task `backup.restore` from `job`'s repository (an applied job, or an
+/// added repository's synthetic job) with versions in `scope` (`None`: any).
+fn restore_in(
+    s: &Arc<ResticSvc>,
+    owner: &str,
+    job: BackupJob,
+    sec: JobSecrets,
+    scope: Option<SnapshotScope>,
+    q: RestoreQuery,
+    req: RestoreRequest,
+) -> Res<String> {
+    let target = restore_target(&q, &req)?;
     let s2 = s.clone();
     let (snap, paths) = (req.snapshot.clone(), req.paths.clone());
-    let id = spawn_locked(&s, "backup.restore", &owner, &job.clone(), move |ctx| async move {
+    let id = spawn_locked(s, "backup.restore", owner, &job.clone(), move |ctx| async move {
         let spec = repo_spec(&job.destination, &sec, job.bandwidth_kib);
-        let scope = scope_of(&s2, &job.name).await;
         if let Some(t) = target {
             // into the system volume: its folder made ready and checked first (D-ROOTVOL),
             // never a plain folder made in its place
@@ -2269,7 +2436,7 @@ async fn restore(
                     snapshot: snap,
                     paths,
                     target: Some(t),
-                    scope: Some(scope),
+                    scope,
                 },
                 &ctx,
             )
@@ -2282,7 +2449,7 @@ async fn restore(
         // the original place: the snapshot resolved once (its paths when none are given),
         // each path restored into a fresh staging folder next to it, then moved in place
         // (review M2): a failed or cancelled restore leaves the originals as they were
-        let WorkerEvent::Snapshots { list } = op(&s2, &job, &spec, WorkerOp::Snapshots { scope: Some(scope.clone()) }, &ctx).await? else {
+        let WorkerEvent::Snapshots { list } = op(&s2, &job, &spec, WorkerOp::Snapshots { scope: scope.clone() }, &ctx).await? else {
             return Err("unexpected answer".into());
         };
         let entry = if snap == "latest" {
@@ -2307,7 +2474,7 @@ async fn restore(
                     snapshot: entry.id.clone(),
                     paths: vec![p.clone()],
                     target: Some(staging.display().to_string()),
-                    scope: Some(scope.clone()),
+                    scope: scope.clone(),
                 },
                 &ctx,
             )
@@ -2336,8 +2503,7 @@ async fn restore(
         ctx.log(&format!("restored {moved} files to their original place"));
         Ok(())
     })?;
-    audit(&owner, &format!("restore from {name} started"));
-    Ok(started(id))
+    Ok(id)
 }
 
 #[derive(Deserialize, Default)]
@@ -2668,6 +2834,25 @@ async fn download(
     check_name(&name)?;
     check_snapshot_id(&q.snapshot)?;
     check_inner_path(&q.path)?;
+    let scope = scope_of(&s, &name).await;
+    let (job, sec) = {
+        let (s2, n) = (s.clone(), name.clone());
+        blocking(&s.prot, move |_| applied_job(&s2, &n)).await?
+    };
+    download_in(&s, &job, &sec, Some(scope), q).await
+}
+
+/// One file of a version of `job`'s repository, streamed (the job routes and the added
+/// repositories').
+async fn download_in(
+    s: &Arc<ResticSvc>,
+    job: &BackupJob,
+    sec: &JobSecrets,
+    scope: Option<SnapshotScope>,
+    q: BrowseQuery,
+) -> Res<Response> {
+    check_snapshot_id(&q.snapshot)?;
+    check_inner_path(&q.path)?;
     // a folder both rynasd and the worker's unit see (each has a private /tmp): below
     // rynasd's state, 0700 root, one fresh folder per download, removed after (review H1)
     let base = dl_dir(&s.prot.state_dir);
@@ -2683,16 +2868,17 @@ async fn download(
         .map_err(Error::internal)?
     };
     let out = dir.path().join("file");
-    match read_op(
-        &s,
-        &name,
+    match read_op_in(
+        s,
+        job,
+        sec,
         WorkerOp::Dump {
             snapshot: q.snapshot.clone(),
             path: q.path.clone(),
             out: out.display().to_string(),
             // refused by the worker before a byte is written
             max_bytes: MAX_DOWNLOAD,
-            scope: Some(scope_of(&s, &name).await),
+            scope,
         },
     )
     .await?
@@ -2955,6 +3141,7 @@ async fn run_owed_hooks(s: Arc<ResticSvc>, owed: OwedHooks) {
 /// At rynasd's start: [`recover_with`] on the real system (not in `--dry-system`, which
 /// never stops containers nor takes snapshots), then the files of removed jobs. The
 /// `always` after-backup hooks those runs owed run in the background once Docker answers.
+/// From then on every change of a changeset sweeps again (B3: staged re-attaches).
 pub async fn recover(s: Arc<ResticSvc>) {
     let s2 = s.clone();
     let owed = tokio::task::spawn_blocking(move || {
@@ -2976,6 +3163,17 @@ pub async fn recover(s: Arc<ResticSvc>) {
     if !owed.is_empty() {
         tokio::spawn(run_owed_hooks(s.clone(), owed));
     }
+    // B3: a staged re-attach goes with its change as soon as it is discarded, and settles
+    // when applied (package D): looked at with every change of a changeset
+    let mut pending = s.prot.ops.subscribe_pending();
+    let s2 = s.clone();
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        while let Ok(_) | Err(RecvError::Lagged(_)) = pending.recv().await {
+            let s3 = s2.clone();
+            let _ = tokio::task::spawn_blocking(move || sweep(&s3)).await;
+        }
+    });
     // an upgraded NAS: the host each job's snapshots carry, before any job uses it
     settle_identity(&s).await;
 }
@@ -2997,7 +3195,7 @@ mod tests {
             destination: Destination::Local { path: "/x/y".into() },
             secrets: DestinationSecrets {
                 password: "ssh-ed25519 AAAA x".into(),
-                rclone_config: String::new(),
+                ..Default::default()
             },
             job: None,
             repository_password: String::new(),
@@ -3384,6 +3582,8 @@ mod tests {
             sealed: Some("x".into()),
             ssh_public_key: pk.into(),
             overrides: Default::default(),
+            definition: Default::default(),
+            adoption: None,
         };
         let sec = JobSecrets {
             repository_password: "repo".into(),
@@ -3416,6 +3616,13 @@ mod tests {
         assert_eq!((k.ssh_private_key.as_str(), k.ssh_known_hosts.as_str()), ("KEY", "nas2 ssh-ed25519 A"));
         let k = kept_secrets(&job(sftp("nas2"), "pk"), &job(sftp("nas3"), "pk"), sec.clone());
         assert!(k.ssh_known_hosts.is_empty() && k.ssh_private_key == "KEY");
+        // a cloud drive's folder changed: the same remote keeps its configuration
+        let rc = |r: &str| Destination::Rclone { remote: r.into() };
+        let k = kept_secrets(&job(rc("rynas-drive-ab:old"), ""), &job(rc("rynas-drive-ab:new/sub"), ""), sec.clone());
+        assert_eq!(k.rclone_config, "[r]");
+        // another remote: not sent there
+        let k = kept_secrets(&job(rc("rynas-drive-ab:old"), ""), &job(rc("other:old"), ""), sec.clone());
+        assert!(k.rclone_config.is_empty());
         // a refreshed rclone token applies only while the job still holds the old one
         let mut ov = std::collections::BTreeMap::new();
         ov.insert("rclone_config".to_string(), "[r] new token".to_string());

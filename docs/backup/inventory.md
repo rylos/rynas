@@ -65,8 +65,11 @@ D-TASKS), `docs/phase0/03-modules-roadmap.md`, `docs/phase2/dsm-migration-gaps.m
 | Worker sandbox and limits | done | `systemd-run` transient unit, MemoryHigh 1536M / MemoryMax 2G, Nice 19, idle I/O, `ProtectSystem=strict`, minimal capabilities (restore gets chown/fowner/…); at most 2 workers; 30 min stall timeout; per-job persistent cache `/var/cache/rynas/backup/<job>` |
 | Per-repository lock | done | normalized repository key, one write operation at a time per repository inside one NAS |
 | Lock across NASes (lease in the destination) | missing | |
+| Job definition inside the repository | done (B3) | `restic_backup/definition.rs`: after each successful run that changed it, `/rynas-definition/<job>/job.json` as an ordinary version tagged `rynas-definition`, `rynas-definition:<job>` and the machine tag (never the job's tag), newest 5 kept; plain restic lists and dumps it |
+| Existing repositories, re-attach | done (B3) | `restic_backup/repositories.rs`: add any restic repository (state `<state>/backup/repositories`, secrets sealed), discover on the volumes, browse/restore every owner's versions, scan the definitions, adopt with path mappings and `continue_history`; a re-attached job runs once confirmed (`backup_adopt_unconfirmed`, `backup.adopt_waiting` once) |
+| Cloud-drive sign-in in the web interface | done (B3) | `restic_backup/cloud.rs`: `rclone authorize` on the NAS (sandboxed unit), the redirect address pasted back; Google Drive, OneDrive, Dropbox, pCloud, Box; token sealed as the job's `rclone_config` |
 | Several destinations (copy) | missing | one destination per job |
-| Destination free-space check before a run | missing | only "local destination must not be on `/`" and a same-disk warning |
+| Destination free-space check before a run | done (B3) | `restic_backup/space.rs`: measured before every run (worker `Space`: `statvfs`, SFTP `df`, `rclone about`; REST/S3/B2 unknown), refused below the need (`backup_destination_full`, notified once per crossing, no automatic retry: the next scheduled run measures again), `backup.destination_low` below the mark; history and trend in `<state>/backup/<job>.space.json`; per-job override |
 | Warning for recycle bin / snapshots on the destination share | missing | |
 | 3-2-1 indicator, dashboard card | missing | |
 | restic safety net (monthly `restic check`, "Repair index") | missing | `restic` is only a `Recommends` of the package |
@@ -82,7 +85,7 @@ D-TASKS), `docs/phase0/03-modules-roadmap.md`, `docs/phase2/dsm-migration-gaps.m
 | `sftp` | `opendal:sftp` | done | key only: rynas generates ed25519 (`POST …/ssh-key`), host key pinned at the test, `ssh -F none` wrapper |
 | `s3` (and S3-compatible) | `opendal:s3` | done | `disable_config_load=true` |
 | `b2` (B2 native API) | `opendal:b2` | done | |
-| `rclone` (any remote, OAuth cloud drives) | `rclone:` | done | the remote's `rclone.conf` section is a sealed secret; refreshed tokens re-sealed in `<state>/backup/<job>.secrets`; needs `rclone` (`Suggests`) |
+| `rclone` (any remote, OAuth cloud drives; sign-in in the UI since B3) | `rclone:` | done | the remote's `rclone.conf` section is a sealed secret; refreshed tokens re-sealed in `<state>/backup/<job>.secrets`; needs `rclone` (`Recommends`; upstream from rynas' apt repository, B3) |
 | WebDAV, Azure, GCS through OpenDAL | — | missing | supported by `rustic_backend`, not offered |
 
 ### 2.4 Encryption and keys
@@ -106,11 +109,17 @@ D-TASKS), `docs/phase0/03-modules-roadmap.md`, `docs/phase2/dsm-migration-gaps.m
 | POST | `/jobs/{name}/run`, `/check`, `/restore` | tasks `backup.run`, `backup.check`, `backup.restore` (202) |
 | GET | `/jobs/{name}/snapshots[?all_hosts=true]`, `/browse?snapshot=&path=`, `/download?snapshot=&path=`, `/preview-retention` | reads, 110 s timeout, scoped to the job |
 
+| GET, POST | `/jobs/{name}/space` (B3) | the destination's space history, trend, next run's need; measure now |
+| POST | `/jobs/{name}/confirm` (B3) | a re-attached job may run |
+| GET, POST, DELETE | `/repositories[/{id}]`, `/repositories/discover`, `…/{id}/scan`, `/snapshots`, `/browse`, `/download`, `/restore`, `/adopt/plan`, `/adopt` (B3) | existing repositories and re-attach |
+| GET, POST, DELETE | `/api/v1/backup/cloud/providers`, `/cloud/signin[/{id}[/redirect\|/answer]]` (B3) | cloud-drive sign-in |
+
 ### 2.6 Worker protocol (`WorkerOp`)
 
 `test`, `init`, `backup`, `forget` (with `min_age_days`), `prune`, `check` (`read_percent`, `slice`),
 `snapshots`, `ls`, `restore`, `dump` (`max_bytes`), `stats`, `add_key`, `remove_key`, `init_pc`
-(`chunk_mib` 1|2, larger packs), `index_info`, `stream` (file or stored zip64 to stdout).
+(`chunk_mib` 1|2, larger packs), `index_info`, `stream` (file or stored zip64 to stdout),
+`space` (B3: the destination's total and free bytes; never opens the repository).
 Events (`WorkerEvent`) carry progress, results and `secret_changed`.
 
 ### 2.7 Data formats
@@ -122,6 +131,10 @@ Events (`WorkerEvent`) carry progress, results and `secret_changed`.
 - Configuration: key `backup` (`BackupConfig { jobs }`) in `config.db`; status JSON
   `<state>/backup/<job>.json`; identity `<state>/backup/snapshot-identity`; sealed overlay
   `<state>/backup/<job>.secrets`; downloads via `<state>/backup/dl/`.
+- B3: space samples `<state>/backup/<job>.space.json`; added repositories and pending
+  adoptions `<state>/backup/repositories` (0600, secrets sealed); the job definition
+  (`JobDefinition`, format 1) staged in `<state>/backup/definition-<job>/job.json` and stored
+  as `/rynas-definition/<job>/job.json` in the repository; `SnapshotIdentity::machines`.
 
 ### 2.8 UI (route `/backup`, tab 0 "Another NAS or cloud")
 
@@ -134,6 +147,11 @@ Events (`WorkerEvent`) carry progress, results and `secret_changed`.
   wizard;
 - `password_dialog`, `check_dialog`, `versions_drawer`, `browser`, `restore_dialog`
   (original place / folder).
+- B3: the cloud drives by name in the destination choice with the sign-in dialog
+  (`cloud_signin.rs`), the free-space column and the space card of the job drawer
+  (`restic_space.rs`), the "Repositories" section with add, discover, scan, browse, restore,
+  "New job here" and re-attach (`repositories.rs`), "Waiting for confirmation" with Confirm in
+  the job list.
 
 ### 2.9 Scheduler integration (unified scheduling)
 
@@ -149,7 +167,7 @@ week overview (`/system/schedule`). Code: `crates/rynas-scheduler`, `crates/ryna
 n/12 rotating read-data check for NAS jobs; "data not yet pruned"; 3-2-1 indicator counting
 btrbk replicas; recovery kit PDF; `key add` per administrator; multi-destination copy;
 lease-based lock across NASes; restic CI interop test; monthly restic check + "Repair index";
-destination space check (rustic #1731); recycle-bin/snapshot warning on the destination;
+recycle-bin/snapshot warning on the destination;
 browse in the file manager; snapshot diff; folder download as an archive. Phase 3: multi-NAS,
 central REST repository with private repos, object lock, scheduled restore tests, cold storage.
 

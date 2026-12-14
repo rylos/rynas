@@ -191,6 +191,12 @@ nev.backup.restore_only.cause.check	存储库检查
 nev.backup.restore_only.cause.verify	数据校验
 nev.backup.hooks_owed.title	备份任务 {name}：备份后钩子未运行
 nev.backup.hooks_owed.body	rynasd 在任务运行期间、{apps} 的备份前钩子开始后停止；启动时标记为始终运行的备份后钩子未全部运行。请检查这些应用：它们可能仍处于备份状态。
+nev.backup.destination_low.title	备份任务 {name}：目标位置即将用满
+nev.backup.destination_low.body	{total} 中可用 {free}（{pct}）。请在运行被拒绝前释放空间或迁移备份。
+nev.backup.destination_full.title	备份任务 {name} 被拒绝：目标位置已满
+nev.backup.destination_full.body	可用 {free}，运行需要 {needs}。请释放目标位置的空间，或为此任务关闭检查。
+nev.backup.adopt_waiting.title	备份任务 {name} 等待确认
+nev.backup.adopt_waiting.body	已跳过一次计划运行：该任务是从现有备份重新接入的，只有管理员在“备份”中确认后才会运行。
 nev.sched.task_failed.title	计划任务「{name}」失败
 nev.sched.task_failed.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.sched.task_ok.title	计划任务「{name}」已成功
@@ -1900,6 +1906,14 @@ err.backup_app_incomplete	无法按要求恢复此应用版本：缺少其描述
 err.config_archive_invalid	此文件不是 rynas 设置文件、已损坏，或来自更新的 rynas。
 err.config_passphrase_wrong	此密码短语无法打开该设置文件中的机密。
 err.config_upload_expired	上传的设置文件已不在 NAS 上。请重新上传。
+err.cloud_signin_busy	此 NAS 上已有另一个云登录在等待。请完成或取消它，然后重试。
+err.cloud_signin_expired	此登录已不再等待。请重新开始。
+err.cloud_redirect_invalid	这不是此登录的地址。请粘贴允许访问后显示的完整地址。
+err.cloud_signin_denied	云服务未允许访问。请重新登录并允许访问。
+err.backup_destination_full	目标位置没有足够的可用空间进行此备份。
+err.backup_adopt_unconfirmed	此任务接管自现有备份。请先确认，然后才能运行。
+err.backup_definition_newer	此任务由更新版本的 rynas 保存。请先更新此 NAS。
+err.backup_repository_locked	此密码无法打开该存储库。
 err.photos_choices_damaged	保存此应用照片所选用户的文件已损坏。这些用户的文件夹保持原样挂载。请在 NAS 上删除该文件（见下方），然后重新选择用户。
 pca.description_example	办公笔记本
 err.generic	操作失败，请重试。
@@ -3639,7 +3653,7 @@ bk.dest.rest	REST 服务器
 bk.dest.sftp	SFTP
 bk.dest.s3	S3 兼容
 bk.dest.b2	Backblaze B2
-bk.dest.rclone	rclone（Google Drive、OneDrive 等）
+bk.dest.rclone	其他 rclone 远程
 bk.u.last	个最新版本
 bk.u.h	小时
 bk.u.d	天
@@ -3679,7 +3693,7 @@ bk.f.folders	其他文件夹
 bk.f.folders_help	每行填一个绝对路径，例如 Docker 应用目录。
 bk.f.dest	目标类型
 bk.f.path	文件夹
-bk.f.path_help	指定 USB 硬盘或其他存储卷上的文件夹。文件夹不存在时会自动创建。
+bk.f.path_help	指定 USB 硬盘或其他存储卷上的文件夹。
 bk.f.path_on	存储卷上的文件夹
 bk.f.same_disk	此备份文件夹位于系统盘。原文件被误删或加密时可尝试恢复，但系统盘故障可能导致备份一并丢失。请在其他位置保留副本。
 bk.f.url	服务器地址
@@ -3797,6 +3811,7 @@ bk.restore.done	恢复完成
 task.backup.run	执行备份
 task.backup.check	检查备份完整性
 task.backup.restore	从备份恢复
+task.backup.repository_scan	读取备份存储库
 bk.ret.mode	版本精简方式
 bk.ret.mode.rules	日历规则
 bk.ret.mode.thinning	逐步精简
@@ -7718,6 +7733,180 @@ bk.cfg.r.unchanged	已与文件相同
 bk.cfg.r.skipped	此处未知，已跳过
 bk.cfg.r.totp	已恢复的登录验证码
 bk.cfg.review	审阅更改
+bk.dest.cloud	云盘
+bk.cs.title	登录 {name}
+bk.cs.starting	正在 NAS 上启动登录…
+bk.cs.working	正在完成登录并读取账户…
+bk.cs.step_open	在新标签页中打开 {name} 登录页面。
+bk.cs.open	打开登录页面
+bk.cs.step_allow	使用您的 {name} 账户登录并允许访问。
+bk.cs.step_error	随后该标签页会显示错误页面，例如“无法访问此网站”或“无法连接”。这是正常的：该地址是给 NAS 用的，不是给本设备用的。它的开头如下：
+bk.cs.step_copy	从该标签页的地址栏复制完整地址并粘贴到下方。在手机上，轻点地址栏即可查看并复制。
+bk.cs.paste_label	错误页面的地址
+bk.cs.paste_help	其中包含在 NAS 上完成登录所需的代码。
+bk.cs.paste	粘贴
+bk.cs.paste_empty	请先粘贴错误页面的地址。
+bk.cs.expires	NAS 将等待至 {time}。
+bk.cs.continue	继续
+bk.cs.use	使用此账户
+bk.cs.question	云服务还需要确认一个问题。
+bk.cs.answer	回答
+bk.cs.choose_one	请先选择一个答案。
+bk.cs.done	已登录 {name}。
+bk.cs.done_help	保存后任务将使用此账户。令牌以加密形式存储在 NAS 上。
+bk.cs.account	账户
+bk.cs.failed	登录未完成。
+bk.cs.signed_in	已登录 {name}：保存任务时将使用此账户。
+bk.cs.signed_in_stored	此任务已登录 {name}。
+bk.cs.not_signed_in	尚未登录 {name}。
+bk.cs.how	rynas 在 NAS 上发起登录：您在新标签页中允许访问，然后把该页最终停留的地址粘贴回来。无需装有 rclone 的电脑。
+bk.cs.folder	云端文件夹
+bk.cs.folder_help	备份保存在此文件夹中；rynas 会创建它。
+bk.cs.options	登录选项
+bk.cs.options_help	这些设置用于下一次登录。
+bk.cs.whole_drive	访问云端的所有文件
+bk.cs.whole_drive_help	关闭：rynas 只能看到它自己创建的文件和文件夹（推荐）。开启：使用其他程序创建的存储库时需要。
+bk.cs.own_client	使用我自己的应用注册
+bk.cs.own_client_help	默认情况下，登录使用 rclone 的共享应用。使用您自己的客户端 ID 时，服务商的限制只作用于您的应用。
+bk.cs.client_id	客户端 ID
+bk.cs.client_secret	客户端密钥
+bk.cs.drive_shared	rclone 用于 Google Drive 的共享应用将于 2026 年内停用，通过它登录可能会失效。请在“登录选项”中使用您自己的客户端 ID：免费，约需 15 分钟。
+bk.cs.drive_guide	如何创建客户端 ID
+bk.cs.rclone_missing	此 NAS 未安装 rclone：请安装后再备份到云盘。
+bk.cs.rclone_old	rclone {version} 版本过旧，无法登录：需要 {min} 或更高版本。
+bk.dn.title	存储库中的任务描述
+bk.dn.store	在存储库中保存任务描述
+bk.dn.store_help	每次成功运行后，如果任务设置（来源、计划、保留策略及其所在的卷和共享文件夹）有变化，就会作为一个版本保存到存储库中，并随存储库一起加密。重装后的 NAS 可以从那里重新接入该任务。
+bk.dn.secrets	同时保存目标位置的机密信息
+bk.dn.secrets_help	默认关闭。REST 密码、云令牌或 SFTP 密钥本来就是访问存储库所必需的，因此在存储库内保存一份副本，只有在以其他方式访问同一存储库时才有用，例如云备份在磁盘上的副本。任何知道存储库密码的人都能读取它们。存储库密码本身永远不会被保存。
+bk.dn.stored	已于 {when} 保存
+bk.dn.not_yet	将在下次成功运行后保存
+bk.dn.off	不保存（已在任务的高级设置中关闭）
+bk.dn.with_secrets	包含目标位置的机密信息
+bk.ra.waiting	等待确认
+bk.ra.confirm	确认
+bk.ra.waiting_text	已从 {host} 重新接入（{when}）。只有在您确认后才会运行备份：请先检查来源、目标位置和计划。浏览和恢复已经可用。
+bk.ra.confirm_title	确认任务 {name}？
+bk.ra.confirm_text	从现在起，该任务将按计划运行并向存储库写入新版本。只有在旧 NAS 不再向其备份时才确认。
+bk.ra.confirmed	任务 {name} 已确认
+bk.ra.from	写入者
+bk.ra.from_text	{host}，{when}
+bk.ra.title	重新接入任务 {name}
+bk.ra.go	重新接入
+bk.ra.help	将根据存储库中保存的描述在此 NAS 上创建新任务，并使用您添加时提供的存储库密码和目标位置凭据。
+bk.ra.name_help	任务在此 NAS 上的名称。
+bk.ra.history	历史
+bk.ra.continue	延续其历史
+bk.ra.new_history	开始新的历史
+bk.ra.continue_help	新版本接续旧版本：保留策略、变更列表和下次运行的比较都从旧版本继续。当旧 NAS 不再运行此任务时选择此项。
+bk.ra.new_history_help	新版本与旧版本并存，旧版本保持不变。
+bk.ra.writer_recent	旧 NAS 在过去两天内写入过版本：它可能仍在运行此任务。请在它停止后再延续其历史，或开始新的历史。
+bk.ra.name_taken	此 NAS 上已有同名任务：请另选名称。
+bk.ra.becomes	此处：{path}
+bk.ra.p.share_missing	此处没有同名的共享文件夹：请创建，否则将忽略该来源。
+bk.ra.p.folder_missing	此处不存在该文件夹：请在下方将其映射到其他文件夹。
+bk.ra.p.app_missing	此处未安装该应用：请先从其版本恢复它。
+bk.ra.p.stack_missing	此 NAS 上没有该应用的 Docker 堆栈：请先安装或恢复该应用，否则将忽略此来源。
+bk.ra.folders	已移动的文件夹
+bk.ra.folders_help	旧 NAS 上的文件夹及其在此处的位置；其下所有内容随之映射。将“此 NAS 上”留空即可把该文件夹排除在任务之外。
+bk.ra.map_from	旧 NAS 上
+bk.ra.map_to	此 NAS 上
+bk.ra.plan	将要保存的内容
+bk.ra.check	重新检查计划
+bk.ra.after	重新接入会保存并应用该任务。之后它会在任务列表中等待您确认，然后才会运行。
+bk.ra.done	任务 {name} 已重新接入：确认后即可开始备份
+bk.rp.add	添加现有存储库
+bk.rp.add_go	添加
+bk.rp.add_help	由此 NAS 重装前、其他 NAS 或电脑上的 restic 创建的备份存储库。添加后，您可以浏览并从中恢复、重新接入其中的任务，或用新任务向其备份。只有当某个任务使用它时，rynas 才会向其写入。
+bk.rp.password_help	创建存储库时使用的密码。
+bk.rp.password_needed	请输入存储库密码。
+bk.rp.folder_help	云端存放该存储库的文件夹。
+bk.rp.label	标签
+bk.rp.label_help	可选，用于在列表中区分。
+bk.rp.find	在此 NAS 上查找存储库
+bk.rp.find_help	搜索各卷和已连接的磁盘（可能会唤醒休眠的磁盘）。
+bk.rp.found_on	位于 {place}
+bk.rp.known	已在使用
+bk.rp.none_found	未找到存储库。
+bk.rp.added	存储库已添加
+bk.rp.title	存储库
+bk.rp.help	已添加的现有备份，可用于浏览、恢复和重新接入。其数据保留在原处。
+bk.rp.empty	尚未添加存储库。使用“添加现有存储库”，可从重装前或其他 NAS 创建的备份中恢复。
+bk.rp.col.repo	存储库
+bk.rp.col.used_by	使用者
+bk.rp.col.added	添加时间
+bk.rp.col.host	NAS 或电脑
+bk.rp.col.paths	文件夹
+bk.rp.col.versions	版本
+bk.rp.unused	无任务
+bk.rp.remove	移除
+bk.rp.remove_title	移除存储库 {name}？
+bk.rp.remove_text	rynas 将忘记它及其保存的密码。备份数据仍保留在目标位置。
+bk.rp.removed	存储库已移除
+bk.rp.gone	此存储库已不在列表中。
+bk.rp.new_job	在此新建任务
+bk.rp.new_job_help	该任务使用所添加存储库的密码向其备份，与已有版本并存。
+bk.rp.password_kept	使用存储库自己的密码，即添加时提供的密码。
+bk.rp.held	内容
+bk.rp.scanning	正在读取存储库，可能需要一两分钟。
+bk.rp.scan_again	重新读取
+bk.rp.jobs	找到的任务
+bk.rp.jobs_help	rynas 在存储库中保存了描述的任务：重新接入其中一个，即可像以前一样继续备份。
+bk.rp.no_jobs	此存储库中没有任务描述。仍可浏览和恢复其中的版本。
+bk.rp.job_from	由 {host} 写入，{when}
+bk.rp.name_taken	名称已被占用
+bk.rp.newer	来自更新版本的 rynas
+bk.rp.other_writer	非 rynas 任务
+bk.rp.job_named	任务 {name}
+bk.rp.versions_help	存储库中的所有版本，无论由哪台 NAS 或电脑写入。
+bk.sp.col	可用空间
+bk.sp.title	目标位置可用空间
+bk.sp.free	可用
+bk.sp.free_of	{total} 中可用 {free}
+bk.sp.free_only	可用 {free}
+bk.sp.not_reported	目标位置未报告
+bk.sp.st.refused	空间不足，无法运行
+bk.sp.st.full	空间不足
+bk.sp.st.low	空间偏低
+bk.sp.not_filling	未在增长
+bk.sp.full_today	一天内将用满
+bk.sp.per_day_up	每天 +{size}
+bk.sp.per_day_down	每天 −{size}
+bk.sp.free_rate	可用空间：{rate}
+bk.sp.repo_rate	存储库：{rate}
+bk.sp.measured	测量时间
+bk.sp.src.filesystem	此 NAS 上的文件夹
+bk.sp.src.sftp	由 SFTP 服务器报告
+bk.sp.src.cloud	由云服务报告
+bk.sp.src.unknown	仅存储库大小
+bk.sp.need	下次运行需要
+bk.sp.trend	趋势
+bk.sp.refused_text	可用空间少于下次运行所需（{need}）：在释放空间或扩容目标位置之前，运行将被拒绝。
+bk.sp.full_text	可用空间少于下次运行所需（{need}）。此任务已关闭检查：运行仍会开始，并可能占满目标位置。
+bk.sp.low_text	目标位置的可用空间不足 {pct}。
+bk.sp.rule_on	每次运行前都会测量：低于运行所需时，将拒绝运行并通知您。
+bk.sp.rule_off	此任务已关闭运行前检查：即使目标位置已满也会开始运行。
+bk.sp.rule_unknown	此目标位置不报告可用空间：不会因此拒绝运行，只跟踪存储库的增长。
+bk.sp.never	尚未测量：将在下次运行前测量，也可点击“立即测量”。
+bk.sp.measure	立即测量
+bk.sp.trend_later	测量几次后会显示趋势。
+bk.sp.chart_aria	可用空间和存储库大小随时间的变化：{value}
+bk.sp.help	每次运行前，rynas 会测量目标位置的可用空间。低于运行所需（最低值与近期运行新增量两倍中的较大者）时，将拒绝运行并通知您。不报告空间的目标位置永远不会被拒绝。
+bk.sp.check	空间不足时拒绝运行
+bk.sp.check_help	如果运行中途占满目标位置，会留下不完整的数据，并可能导致下一次清理失败。
+bk.sp.check_off_warn	即使目标位置空间不足也会开始运行：占满空间的运行可能会损坏存储库。
+bk.sp.check_on_short	开启：不足时拒绝
+bk.sp.check_off_short	关闭：照常运行
+bk.sp.min	最小可用空间（GB）
+bk.sp.min_help	无论估算如何，运行至少需要这么多空间。
+bk.sp.low	低于此值时警告（可用 %）
+bk.sp.low_help	当目标位置的可用比例低于此值时发出通知（0：关闭）。
+bk.v.cloud_signin	请先登录云盘。
+bk.v.cloud_folder	请输入云端文件夹。
+bk.sp.full_in.other	约 {n} 天后用满
+bk.ra.problems.other	{n} 个来源需要处理
+bk.ra.continues.other	延续旧 NAS 的 {n} 个版本
+bk.rp.groups.other	{n} 个版本，按 NAS 和文件夹分组
 bk.sf.title	设置文件
 bk.sf.mode	操作
 bk.sf.export	导出

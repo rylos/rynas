@@ -169,6 +169,15 @@ pub struct DestinationSecrets {
     /// rclone configuration of the remote (`[name]` section with its token).
     #[serde(default)]
     pub rclone_config: String,
+    /// B3 (package A): a finished cloud sign-in ([`CloudSignIn::id`]): its rclone
+    /// configuration becomes `rclone_config`. A handle, not a secret.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cloud_session: String,
+    /// B3 (package D): an added repository ([`RepositoryView::id`]) whose stored secrets
+    /// (repository password included) fill the empty fields when the destination is the
+    /// same. A handle, not a secret.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from_repository: String,
 }
 
 /// What a job backs up.
@@ -400,6 +409,14 @@ pub struct BackupJob {
     /// global defaults.
     #[serde(default, skip_serializing_if = "JobOverrides::is_empty")]
     pub overrides: JobOverrides,
+    /// B3 (package C): what the job keeps of itself in its repository.
+    #[serde(default, skip_serializing_if = "DefinitionPolicy::is_default")]
+    pub definition: DefinitionPolicy,
+    /// B3 (package D): the re-attach that made this job (a unique id set by `…/adopt`, kept
+    /// by every change, ignored in requests): its pending adoption settles only onto the
+    /// job that carries the same id, never onto another job of that name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption: Option<String>,
 }
 
 fn yes() -> bool {
@@ -498,6 +515,16 @@ pub struct BackupStatus {
     /// The last run's statistics and alerts (B1; the history is `<job>.runs.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_stats: Option<RunStats>,
+    /// B3 (package B): the destination's latest space measurement (history in
+    /// `<job>.space.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceSample>,
+    /// B3 (package C): the last job definition written into the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<DefinitionState>,
+    /// B3 (package D): re-created from a definition; runs wait for a confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Adoption>,
 }
 
 /// The system changes of a run in progress ([`BackupStatus::run`]).
@@ -559,6 +586,10 @@ pub struct BackupJobView {
     /// Coverage of the rotating data verification (`None`: not rotating).
     #[serde(default)]
     pub coverage: Option<VerifyCoverage>,
+    /// B3 (package A): the cloud drive of an rclone destination (from the `type` of its
+    /// sealed configuration), `None` for other rclone backends and other destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<CloudProviderId>,
 }
 
 /// `POST /api/v1/backup/restic/test`: can rynas reach the destination with these settings?
@@ -1172,6 +1203,9 @@ pub struct BackupDefaults {
     /// Automatic retry of a failed run (the scheduler's gate): attempts are the cap.
     #[serde(default = "default_retry")]
     pub retry: Retry,
+    /// B3 (package B): the destination's free-space rules.
+    #[serde(default)]
+    pub space: SpaceSettings,
 }
 
 fn default_retry() -> Retry {
@@ -1183,6 +1217,7 @@ impl Default for BackupDefaults {
         BackupDefaults {
             alerts: AlertSettings::default(),
             retry: default_retry(),
+            space: SpaceSettings::default(),
         }
     }
 }
@@ -1200,6 +1235,13 @@ pub struct JobOverrides {
     pub baseline_runs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<Retry>,
+    /// B3 (package B): [`SpaceSettings`] per job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_space: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_free_pct: Option<u32>,
 }
 
 impl JobOverrides {
@@ -1219,6 +1261,11 @@ impl BackupDefaults {
                 baseline_runs: o.baseline_runs.unwrap_or(self.alerts.baseline_runs),
             },
             retry: o.retry.unwrap_or(self.retry),
+            space: SpaceSettings {
+                check_before_run: o.check_space.unwrap_or(self.space.check_before_run),
+                min_free_bytes: o.min_free_bytes.unwrap_or(self.space.min_free_bytes),
+                low_free_pct: o.low_free_pct.unwrap_or(self.space.low_free_pct),
+            },
         }
     }
 }
@@ -1816,6 +1863,596 @@ pub struct ConfigUpload {
     pub archive: ConfigArchiveView,
 }
 
+// ---- B3: destinations and re-attach (docs/backup/plan.md "B3 API") ----
+
+// Ownership (docs/backup/b3-work-packages.md): the types below are the contract of every B3
+// package; a package adds fields only as `#[serde(default)]` and tells the others.
+
+// -- cloud drives: sign-in inside the web interface (package A) --
+
+/// The oldest rclone the cloud sign-in runs with (Debian 13's): `rclone authorize` with
+/// `--auth-no-open-browser`, and `rclone config create --non-interactive` (its JSON questions).
+pub const RCLONE_MIN_VERSION: &str = "1.60.0";
+/// The port rclone's sign-in listens on, on the NAS' loopback (a constant in rclone): the
+/// provider sends the browser to `http://127.0.0.1:53682/?code=…` (or `localhost`), an
+/// address the user copies back into rynas.
+pub const RCLONE_REDIRECT_PORT: u16 = 53682;
+/// How long a sign-in waits for its pasted address and answers (then rclone is stopped).
+pub const CLOUD_SIGNIN_TTL_S: u64 = 900;
+
+/// A consumer cloud drive rynas signs in to (an rclone backend with OAuth). Other rclone
+/// backends stay reachable with a pasted configuration ([`DestinationSecrets::rclone_config`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudProviderId {
+    Drive,
+    Onedrive,
+    Dropbox,
+    Pcloud,
+    Box,
+}
+
+impl CloudProviderId {
+    pub const ALL: [CloudProviderId; 5] = [
+        CloudProviderId::Drive,
+        CloudProviderId::Onedrive,
+        CloudProviderId::Dropbox,
+        CloudProviderId::Pcloud,
+        CloudProviderId::Box,
+    ];
+
+    /// rclone's backend type (`type = …` in the configuration section).
+    pub fn rclone_type(self) -> &'static str {
+        match self {
+            CloudProviderId::Drive => "drive",
+            CloudProviderId::Onedrive => "onedrive",
+            CloudProviderId::Dropbox => "dropbox",
+            CloudProviderId::Pcloud => "pcloud",
+            CloudProviderId::Box => "box",
+        }
+    }
+
+    pub fn from_rclone_type(t: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.rclone_type() == t)
+    }
+
+    /// The provider's own name, shown as the destination (needed for compatibility).
+    pub fn display_name(self) -> &'static str {
+        match self {
+            CloudProviderId::Drive => "Google Drive",
+            CloudProviderId::Onedrive => "OneDrive",
+            CloudProviderId::Dropbox => "Dropbox",
+            CloudProviderId::Pcloud => "pCloud",
+            CloudProviderId::Box => "Box",
+        }
+    }
+}
+
+/// `GET /api/v1/backup/cloud/providers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudProviders {
+    /// The installed rclone's version; `None`: not installed.
+    #[serde(default)]
+    pub rclone_version: Option<String>,
+    /// rclone is installed and at least [`RCLONE_MIN_VERSION`].
+    pub supported: bool,
+    pub providers: Vec<CloudProviderId>,
+}
+
+/// The user's own OAuth client (advanced): rclone's shared one is the default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OwnClient {
+    pub client_id: String,
+    /// A secret: kept in the sign-in, then in the sealed rclone configuration only.
+    #[serde(default)]
+    pub client_secret: String,
+}
+
+/// `POST /api/v1/backup/cloud/signin`: starts a sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudSignInStart {
+    pub provider: CloudProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_client: Option<OwnClient>,
+    /// Google Drive: only the files and folders rynas creates (`drive.file`); `false`: the
+    /// whole drive (needed for a repository another program made). Ignored by the others.
+    #[serde(default = "yes")]
+    pub limited_access: bool,
+}
+
+/// A question rclone asks after the sign-in (OneDrive: which drive), with its choices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudQuestion {
+    /// rclone's option name (`config_driveid`).
+    pub name: String,
+    /// rclone's help text (English).
+    #[serde(default)]
+    pub help: String,
+    #[serde(default)]
+    pub choices: Vec<CloudChoice>,
+    /// Any text is accepted, not only a choice.
+    #[serde(default)]
+    pub free_text: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudChoice {
+    pub value: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// The signed-in account, once the configuration is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAccount {
+    /// The section name in the sealed rclone configuration: the destination's remote is
+    /// `<remote_name>:<folder>` ([`Destination::Rclone`]).
+    pub remote_name: String,
+    pub provider: CloudProviderId,
+    /// The drive's space, when the provider says (`rclone about`).
+    #[serde(default)]
+    pub space: Option<SpaceSample>,
+}
+
+/// Where a sign-in is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum CloudSignInStep {
+    /// rclone is starting.
+    Starting,
+    /// Open `url` (the provider's sign-in page) in a new tab, allow, then paste the address
+    /// the browser ends on ([`CloudRedirect`]).
+    OpenLink { url: String },
+    /// The code is being exchanged, or rclone is reading the account.
+    Working,
+    /// Answer with [`CloudAnswer`].
+    Choose { question: CloudQuestion },
+    /// Ready: name the sign-in in a job request ([`DestinationSecrets::cloud_session`]).
+    Done { account: CloudAccount },
+    /// `code` is an [`crate::error_codes`] code (`cloud_signin_denied`…).
+    Failed { code: String, message: String },
+}
+
+/// A sign-in as the interface sees it (`GET /api/v1/backup/cloud/signin/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudSignIn {
+    pub id: String,
+    pub provider: CloudProviderId,
+    pub step: CloudSignInStep,
+    pub expires_ms: u64,
+}
+
+/// `POST …/signin/{id}/redirect`: the address the browser ended on after "allow"
+/// (`http://127.0.0.1:53682/?code=…&state=…`, also without the scheme).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRedirect {
+    pub url: String,
+}
+
+/// `POST …/signin/{id}/answer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAnswer {
+    pub name: String,
+    pub value: String,
+}
+
+// -- destination free space (package B) --
+
+/// How a destination's space was measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceSource {
+    /// `statvfs` of a local folder.
+    Filesystem,
+    /// The SFTP server's `statvfs@openssh.com` extension.
+    Sftp,
+    /// The cloud drive's quota (`rclone about`).
+    Cloud,
+    /// The destination does not say (REST server, S3-like, B2, a server without the
+    /// extension): only the repository's size is followed.
+    #[default]
+    Unknown,
+}
+
+/// One measurement of a destination (`<state>/backup/<job>.space.json`, newest first, at
+/// most [`SPACE_HISTORY_MAX`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SpaceSample {
+    pub at_ms: u64,
+    #[serde(default)]
+    pub source: SpaceSource,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub free_bytes: Option<u64>,
+    /// The repository's size then (the job's status after its last run).
+    #[serde(default)]
+    pub repository_bytes: Option<u64>,
+}
+
+/// Samples kept per job (one per run and per measurement on demand).
+pub const SPACE_HISTORY_MAX: usize = 400;
+
+/// Free-space rules: global default ([`BackupDefaults::space`]), overridable per job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSettings {
+    /// Measure the destination before each run and refuse to start below the need
+    /// (`backup_destination_full`). Default on.
+    #[serde(default = "yes")]
+    pub check_before_run: bool,
+    /// The least free space a run needs, whatever its estimate. Default 1 GB.
+    #[serde(default = "default_min_free_bytes")]
+    pub min_free_bytes: u64,
+    /// Warn (`backup.destination_low`) below this share of the total, in whole percent (0:
+    /// off). Default 10.
+    #[serde(default = "default_low_free_pct")]
+    pub low_free_pct: u32,
+}
+
+fn default_min_free_bytes() -> u64 {
+    1_000_000_000
+}
+fn default_low_free_pct() -> u32 {
+    10
+}
+
+impl Default for SpaceSettings {
+    fn default() -> Self {
+        SpaceSettings {
+            check_before_run: true,
+            min_free_bytes: default_min_free_bytes(),
+            low_free_pct: default_low_free_pct(),
+        }
+    }
+}
+
+/// The trend of a destination, from its samples of the last [`SPACE_TREND_DAYS`] days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SpaceTrend {
+    /// Change of the free space per day (negative: filling).
+    #[serde(default)]
+    pub free_per_day: Option<i64>,
+    /// Growth of the repository per day.
+    #[serde(default)]
+    pub repository_per_day: Option<i64>,
+    /// At this pace, days until the destination is full (`None`: not filling, or unknown).
+    #[serde(default)]
+    pub days_to_full: Option<u32>,
+    /// Samples the trend is computed from (fewer than 3: no trend).
+    #[serde(default)]
+    pub samples: u32,
+}
+
+/// Days of samples a trend reads.
+pub const SPACE_TREND_DAYS: u32 = 30;
+
+/// `GET /api/v1/backup/restic/jobs/{name}/space`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DestinationSpace {
+    #[serde(default)]
+    pub latest: Option<SpaceSample>,
+    /// Newest first.
+    #[serde(default)]
+    pub history: Vec<SpaceSample>,
+    #[serde(default)]
+    pub trend: SpaceTrend,
+    /// What the next run needs free (the floor, or more after large runs).
+    #[serde(default)]
+    pub next_run_needs_bytes: u64,
+    /// The job's effective settings.
+    #[serde(default)]
+    pub settings: SpaceSettings,
+}
+
+// -- the job definition inside the repository (package C) --
+
+/// Format of [`JobDefinition`]; a re-attach refuses a newer one
+/// (`backup_definition_newer`).
+pub const DEFINITION_FORMAT: u32 = 1;
+/// Tag of every version that holds a job definition (never the job's own tag: retention,
+/// lists and `latest` of the job never see it).
+pub const DEFINITION_TAG: &str = "rynas-definition";
+/// Tag naming the job of a definition version: `rynas-definition:<job>`.
+pub const DEFINITION_TAG_PREFIX: &str = "rynas-definition:";
+/// Path a definition version records: `/rynas-definition/<job>/job.json`.
+pub const DEFINITION_ROOT: &str = "/rynas-definition";
+pub const DEFINITION_FILE: &str = "job.json";
+/// Definition versions kept per job and NAS (the newest).
+pub const DEFINITION_KEEP: u32 = 5;
+/// Largest definition read back.
+pub const DEFINITION_MAX_BYTES: u64 = 1 << 20;
+
+/// `rynas-definition:<job>`.
+pub fn definition_tag(job: &str) -> String {
+    format!("{DEFINITION_TAG_PREFIX}{job}")
+}
+
+/// `/rynas-definition/<job>`: the folder recorded in a definition version.
+pub fn definition_path(job: &str) -> String {
+    format!("{DEFINITION_ROOT}/{job}")
+}
+
+/// What a job keeps of itself in its repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefinitionPolicy {
+    /// Write the job's definition into its repository after a successful run when it
+    /// changed. Default on.
+    #[serde(default = "yes")]
+    pub store: bool,
+    /// Also the destination's secrets (REST password, cloud key or token, SFTP key), never
+    /// the repository password. Default off: they are needed to reach the repository in the
+    /// first place, so they help only when the same repository is reached another way.
+    #[serde(default)]
+    pub include_secrets: bool,
+}
+
+impl Default for DefinitionPolicy {
+    fn default() -> Self {
+        DefinitionPolicy {
+            store: true,
+            include_secrets: false,
+        }
+    }
+}
+
+impl DefinitionPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == DefinitionPolicy::default()
+    }
+}
+
+/// A volume a definition's paths are on, to map them on another NAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefinitionVolume {
+    /// Mount point (`/volume1`).
+    pub path: String,
+    /// The filesystem's UUID (btrfs), empty when unknown.
+    #[serde(default)]
+    pub uuid: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// A share a definition's sources name, with where it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefinitionShare {
+    pub name: String,
+    pub path: String,
+}
+
+/// The job definition stored in the repository (`/rynas-definition/<job>/job.json`, in a
+/// version tagged [`DEFINITION_TAG`] and [`definition_tag`], encrypted with the repository
+/// key as any restic data). Everything a reinstalled NAS needs to re-create the job besides
+/// the repository password and the destination's credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobDefinition {
+    pub format: u32,
+    pub written_ms: u64,
+    #[serde(default)]
+    pub rynas_version: String,
+    /// The NAS that wrote it: host name and machine tag ([`MACHINE_TAG_PREFIX`]).
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub machine: String,
+    /// Without `sealed`; sources, retention, maintenance, excludes, apps, overrides.
+    pub job: BackupJob,
+    #[serde(default)]
+    pub schedule: Option<TaskTrigger>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub notify: Option<NotifyPolicy>,
+    #[serde(default)]
+    pub volumes: Vec<DefinitionVolume>,
+    #[serde(default)]
+    pub shares: Vec<DefinitionShare>,
+    /// Only with [`DefinitionPolicy::include_secrets`]: the destination's secrets by field
+    /// (`password`, `rclone_config`, `ssh_private_key`, `ssh_known_hosts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<BTreeMap<String, String>>,
+}
+
+/// The last definition a job wrote ([`BackupStatus::definition`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DefinitionState {
+    pub written_ms: u64,
+    /// Hash of the definition without `written_ms`: a run writes a new one only when it
+    /// differs.
+    pub hash: String,
+    pub snapshot: String,
+}
+
+// -- existing repositories and re-attach (package D) --
+
+/// A repository added to browse and restore (`<state>/backup/repositories`, no extension so
+/// it is never taken for a job's status; the secrets sealed): not configuration, no apply
+/// needed; rynas never writes into it until a job takes it as its destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryView {
+    /// `repo-<8 hex>`.
+    pub id: String,
+    pub label: String,
+    pub destination: Destination,
+    pub added_ms: u64,
+    /// The jobs that took it as their destination (adopted, or created from it).
+    #[serde(default)]
+    pub used_by: Vec<String>,
+    #[serde(default)]
+    pub has_destination_secret: bool,
+    #[serde(default)]
+    pub cloud_provider: Option<CloudProviderId>,
+    /// The SFTP public key the repository was reached with.
+    #[serde(default)]
+    pub ssh_public_key: String,
+}
+
+/// `POST /api/v1/backup/restic/repositories`: opens it first (it must open: 400
+/// `backup_repository_locked` otherwise, `not_found` when there is no repository).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryAdd {
+    #[serde(default)]
+    pub label: String,
+    pub destination: Destination,
+    #[serde(default)]
+    pub secrets: DestinationSecrets,
+    pub repository_password: String,
+    /// SFTP: the public key of a pair from `POST …/ssh-key`.
+    #[serde(default)]
+    pub ssh_public_key: String,
+}
+
+/// A folder of this NAS that holds a restic repository (`GET …/repositories/discover`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundRepository {
+    pub path: String,
+    /// The volume or disk it is on (`/volume1`, `/media/usb1`).
+    pub on: String,
+    /// A job or added repository of this NAS already uses it.
+    #[serde(default)]
+    pub known: bool,
+}
+
+/// A group of versions in a repository: by host, machine tag, job tag and paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VersionGroup {
+    pub hostname: String,
+    /// Empty: not written by rynas, or by a rynas before machine tags.
+    #[serde(default)]
+    pub machine: String,
+    /// The rynas job name of `rynas-job:<name>`, empty for other writers.
+    #[serde(default)]
+    pub job: String,
+    pub paths: Vec<String>,
+    pub versions: u32,
+    pub newest_ms: u64,
+    pub oldest_ms: u64,
+}
+
+/// A job definition found in a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundJob {
+    pub definition: JobDefinition,
+    /// The version holding it.
+    pub snapshot: String,
+    /// The job's versions in the repository (any host).
+    pub versions: u32,
+    #[serde(default)]
+    pub newest_ms: Option<u64>,
+    /// A job of this NAS has this name.
+    #[serde(default)]
+    pub name_taken: bool,
+    /// The definition is from a newer rynas: shown, not adoptable.
+    #[serde(default)]
+    pub newer_format: bool,
+}
+
+/// `GET …/repositories/{id}/scan/{task}`: what the repository holds (the result of the
+/// scan task `POST …/repositories/{id}/scan` started).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RepositoryScan {
+    #[serde(default)]
+    pub jobs: Vec<FoundJob>,
+    #[serde(default)]
+    pub groups: Vec<VersionGroup>,
+    #[serde(default)]
+    pub total_versions: u32,
+}
+
+/// A path of a definition and where it goes on this NAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathMapping {
+    pub from: String,
+    pub to: String,
+}
+
+/// `POST …/repositories/{id}/adopt/plan` and `…/adopt`: re-create a found job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptRequest {
+    /// The definition's job name ([`FoundJob`]).
+    pub job: String,
+    /// The version holding that definition ([`FoundJob::snapshot`]): exactly this one is
+    /// used (another NAS may have written a job of the same name). Required.
+    #[serde(default)]
+    pub snapshot: String,
+    /// Another name here (the name is taken, or wanted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<String>,
+    /// Folder and volume paths that moved (a prefix maps everything below it).
+    #[serde(default)]
+    pub paths: Vec<PathMapping>,
+    /// Continue the old NAS' history: new versions carry its machine tag, so parents,
+    /// retention and `latest` go on from its versions. Only when that NAS no longer backs
+    /// up into this repository. `false`: a new history next to the old one.
+    #[serde(default = "yes")]
+    pub continue_history: bool,
+}
+
+/// A source of the definition and what it becomes here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptSource {
+    pub source: BackupSource,
+    /// The source as it will be saved (shares by name, folders mapped).
+    #[serde(default)]
+    pub becomes: Option<BackupSource>,
+    #[serde(default)]
+    pub problem: Option<AdoptProblem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptProblem {
+    /// No share of this name here (create it, or leave the source out).
+    ShareMissing,
+    /// The folder does not exist here (map it).
+    FolderMissing,
+    /// No compose stack of this name here (restore the app first, B2).
+    AppMissing,
+    /// A stack named in `stop_stacks` is not here (dropped from the list).
+    StackMissing,
+}
+
+/// No side effects: what `…/adopt` would save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptPlan {
+    /// The job as it would be saved (paths mapped, the destination the repository was
+    /// reached with, disabled until confirmed).
+    pub job: BackupJob,
+    pub sources: Vec<AdoptSource>,
+    /// Paths of the definition that may need a mapping, with a proposal (same folder on
+    /// another volume that has it).
+    #[serde(default)]
+    pub suggested: Vec<PathMapping>,
+    #[serde(default)]
+    pub schedule: Option<TaskTrigger>,
+    #[serde(default)]
+    pub name_taken: bool,
+    /// Versions of the old NAS' history this job would continue.
+    #[serde(default)]
+    pub continues_versions: u32,
+    /// The old NAS wrote a version in the last two days: it may still be running.
+    #[serde(default)]
+    pub writer_recent: bool,
+}
+
+/// [`BackupStatus::adopted`]: a job re-created from a definition; its runs are refused
+/// (`backup_adopt_unconfirmed`, scheduled ones skipped and notified once) until
+/// `POST …/jobs/{name}/confirm`. Browse and restore work at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Adoption {
+    pub adopted_ms: u64,
+    /// Where it came from: the old NAS' host name and machine tag.
+    #[serde(default)]
+    pub from_host: String,
+    #[serde(default)]
+    pub from_machine: String,
+    /// The definition version it was made from.
+    #[serde(default)]
+    pub snapshot: String,
+    #[serde(default)]
+    pub confirmed_ms: Option<u64>,
+}
+
 // ---- the worker protocol ----
 
 /// How the worker reaches a repository: a rustic backend string and its options, plus the
@@ -2102,6 +2739,10 @@ pub enum WorkerOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         kinds: Vec<ChangeKind>,
     },
+    /// B3 (package B): the destination's total and free space ([`WorkerEvent::Space`]):
+    /// `statvfs` of a local folder, the SFTP `statvfs@openssh.com` extension, `rclone about`;
+    /// unknown for the others. Does not need the repository to exist.
+    Space,
 }
 
 /// Standard input of the worker.
@@ -2200,6 +2841,14 @@ pub enum WorkerEvent {
     },
     /// Answer of [`WorkerOp::Diff`] (with `csv`, `diff.entries` is empty).
     Diffed { diff: SnapshotDiff },
+    /// Answer of [`WorkerOp::Space`] (B3, package B).
+    Space {
+        source: SpaceSource,
+        #[serde(default)]
+        total_bytes: Option<u64>,
+        #[serde(default)]
+        free_bytes: Option<u64>,
+    },
     /// The operation failed (the last line).
     Error { message: String },
 }
@@ -2293,5 +2942,43 @@ mod b1_tests {
         assert!(matches!(op, WorkerOp::Tag { protected: Some(true), label: None, .. }));
         let r: KeepReason = serde_json::from_str(r#"{"kind":"rule","rule":"thin_daily"}"#).unwrap();
         assert_eq!(r, KeepReason::Rule(RetentionRule::ThinDaily));
+    }
+}
+
+#[cfg(test)]
+mod b3_tests {
+    use super::*;
+
+    #[test]
+    fn documents_from_before_b3_still_read() {
+        let s: BackupStatus = serde_json::from_str(r#"{"snapshots":2}"#).unwrap();
+        assert!(s.space.is_none() && s.definition.is_none() && s.adopted.is_none());
+        let d: BackupDefaults = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(d.space, SpaceSettings::default());
+        let sec: DestinationSecrets = serde_json::from_str(r#"{"password":"x"}"#).unwrap();
+        assert!(sec.cloud_session.is_empty() && sec.from_repository.is_empty());
+        let op: WorkerOp = serde_json::from_str(r#"{"op":"space"}"#).unwrap();
+        assert_eq!(op, WorkerOp::Space);
+        let p: DefinitionPolicy = serde_json::from_str("{}").unwrap();
+        assert!(p.store && !p.include_secrets && p.is_default());
+    }
+
+    #[test]
+    fn space_overrides_and_definition_names() {
+        let o = JobOverrides { min_free_bytes: Some(5), check_space: Some(false), ..Default::default() };
+        let e = BackupDefaults::default().with(&o);
+        assert_eq!((e.space.min_free_bytes, e.space.check_before_run), (5, false));
+        assert_eq!(e.space.low_free_pct, SpaceSettings::default().low_free_pct);
+        assert_eq!(definition_tag("docs"), "rynas-definition:docs");
+        assert_eq!(definition_path("docs"), "/rynas-definition/docs");
+        // never a job's own tag (`rynas-job:<name>`): the job's retention never sees it
+        assert!(!definition_tag("docs").starts_with("rynas-job:"));
+        for p in CloudProviderId::ALL {
+            assert_eq!(CloudProviderId::from_rclone_type(p.rclone_type()), Some(p));
+        }
+        let step: CloudSignInStep = serde_json::from_str(r#"{"step":"open_link","url":"https://x"}"#).unwrap();
+        assert!(matches!(step, CloudSignInStep::OpenLink { .. }));
+        let a: AdoptRequest = serde_json::from_str(r#"{"job":"docs"}"#).unwrap();
+        assert!(a.continue_history && a.paths.is_empty());
     }
 }

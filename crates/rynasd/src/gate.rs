@@ -1354,7 +1354,8 @@ pub fn after_run(p: &Protection, task: &ScheduledTask, run: &NewRun) -> bool {
         _ => 0,
     };
     // a backup's failure no retry can fix (a wrong repository password, a job that only
-    // restores): notified now, the chain ends (B1)
+    // restores, B1; a destination without the free space the run needs, B3): notified
+    // now, the chain ends; the next scheduled run tries again
     if !backup_retry_may_help(p, task, run) {
         tracing::info!("scheduler: task {} failed in a way a retry cannot fix: not retried", task.id);
         let _ = p.history.clear_retry(&task.id);
@@ -1411,7 +1412,8 @@ fn backup_retry(p: &Protection, task: &ScheduledTask) -> Option<rynas_api_types:
 }
 
 /// Whether retrying a failed run of `task` may help: always, except for a backup whose job
-/// is in restore-only or whose repository refused its password (B1).
+/// is in restore-only or whose repository refused its password (B1), or whose run was
+/// refused for the destination's free space (B3).
 fn backup_retry_may_help(p: &Protection, task: &ScheduledTask, run: &NewRun) -> bool {
     match &task.action {
         TaskAction::Backup { job } => {

@@ -579,6 +579,27 @@ pub mod error_codes {
     /// B2: an uploaded configuration archive that is no longer kept (its hour passed, or it
     /// was imported or removed): upload it again (404).
     pub const CONFIG_UPLOAD_EXPIRED: &str = "config_upload_expired";
+    /// B3: another cloud sign-in is waiting on this NAS (rclone's sign-in port is shared):
+    /// finish or cancel it first (409).
+    pub const CLOUD_SIGNIN_BUSY: &str = "cloud_signin_busy";
+    /// B3: a cloud sign-in that is no longer kept (its time passed, it failed, or it was used
+    /// or cancelled): start again (404).
+    pub const CLOUD_SIGNIN_EXPIRED: &str = "cloud_signin_expired";
+    /// B3: the pasted address is not the one this sign-in waits for (another address, another
+    /// sign-in's state, no code) (400, `field` `url`).
+    pub const CLOUD_REDIRECT_INVALID: &str = "cloud_redirect_invalid";
+    /// B3: the provider refused the sign-in, or access was not allowed (400).
+    pub const CLOUD_SIGNIN_DENIED: &str = "cloud_signin_denied";
+    /// B3: the destination has less free space than the run needs (409; a run fails with it).
+    pub const BACKUP_DESTINATION_FULL: &str = "backup_destination_full";
+    /// B3: a job re-created from a repository's definition runs only after it is confirmed
+    /// (409).
+    pub const BACKUP_ADOPT_UNCONFIRMED: &str = "backup_adopt_unconfirmed";
+    /// B3: a job definition written by a newer rynas (409).
+    pub const BACKUP_DEFINITION_NEWER: &str = "backup_definition_newer";
+    /// B3: a repository is there, but the password does not open it (400, `field`
+    /// `repository_password`).
+    pub const BACKUP_REPOSITORY_LOCKED: &str = "backup_repository_locked";
 
     /// The code of a status when nothing more precise applies: used to turn framework
     /// rejections (bad query string, 405, 413...) into an `ApiError`.
@@ -686,6 +707,14 @@ pub mod error_codes {
         CONFIG_ARCHIVE_INVALID,
         CONFIG_PASSPHRASE_WRONG,
         CONFIG_UPLOAD_EXPIRED,
+        CLOUD_SIGNIN_BUSY,
+        CLOUD_SIGNIN_EXPIRED,
+        CLOUD_REDIRECT_INVALID,
+        CLOUD_SIGNIN_DENIED,
+        BACKUP_DESTINATION_FULL,
+        BACKUP_ADOPT_UNCONFIRMED,
+        BACKUP_DEFINITION_NEWER,
+        BACKUP_REPOSITORY_LOCKED,
     ];
 }
 
