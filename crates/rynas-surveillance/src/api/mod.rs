@@ -24,6 +24,7 @@ use crate::server::{Ctx, Fail, Peer};
 pub mod cameras;
 pub mod discovery;
 pub mod internal;
+pub mod recordings;
 pub mod settings;
 
 /// `/v1/plugins/surveillance/<rest>`.
@@ -45,5 +46,5 @@ async fn root_only(req: Request, next: Next) -> Response {
 /// Every V1 route.
 pub(crate) fn routes() -> Router<Ctx> {
     let internal = Router::new().merge(internal::routes()).merge(discovery::routes()).route_layer(middleware::from_fn(root_only));
-    Router::new().merge(cameras::routes()).merge(settings::routes()).merge(internal)
+    Router::new().merge(cameras::routes()).merge(settings::routes()).merge(recordings::routes()).merge(internal)
 }

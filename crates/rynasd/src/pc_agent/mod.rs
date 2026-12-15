@@ -229,6 +229,24 @@ pub struct Dev {
     /// the next run report, ignored after [`WOKEN_FOR_MS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub woken_ms: Option<u64>,
+    /// The agent held back a due backup for the plan's conditions (away from the home
+    /// networks, on battery); cleared by the next run report ([`held_now`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<PcHeld>,
+}
+
+/// The due backup the agent held back for the plan's conditions, while it still speaks for
+/// the PC's last contact: the plan still has conditions, and the PC was last seen within the
+/// agent's next report of it (once a day, or once an interval when longer) and
+/// [`LATE_MARGIN_MS`]. A PC that came home and did not back up is judged as usual again.
+pub fn held_now(d: &Dev, tz: &jiff::tz::TimeZone, now: u64) -> Option<PcHeld> {
+    let h = d.held?;
+    if !d.settings.plan.has_conditions() {
+        return None;
+    }
+    let every_h = followed(d, false, tz, now).map_or(d.settings.plan.interval_hours, |(s, _)| s.every_h);
+    let again = (u64::from(every_h.max(1)) * 3_600_000).max(86_400_000);
+    d.last_seen_ms.is_none_or(|seen| seen <= h.at_ms.saturating_add(again).saturating_add(LATE_MARGIN_MS)).then_some(h)
 }
 
 /// How long a "woken by the NAS" mark stays in the plan without a run report.
@@ -985,6 +1003,8 @@ impl PcAgent {
             command: d.command.clone().filter(|c| !is_power_command(Some(c))),
             command_at_ms: d.command_at_ms.filter(|_| !is_power_command(d.command.as_ref())),
             revoked: d.revoked,
+            gateways: d.facts.as_ref().map(|f| f.gateways.clone()).unwrap_or_default(),
+            held: held_now(d, &tz, now).filter(|_| !d.revoked),
         }
     }
 
@@ -1275,8 +1295,9 @@ pub fn last_ok(d: &Dev) -> Option<rynas_schedule::window::LastOk> {
 /// agent would have started it ([`rynas_schedule::window::agent_due`] from the last good run,
 /// at least the plan's delay after the PC came online, then [`start_at`] for the allowed
 /// window, which may push it past a closed window) and the PC was still seen
-/// [`LATE_MARGIN_MS`] after that, in the same stretch online. Nothing is missed while paused
-/// or while the PC is off.
+/// [`LATE_MARGIN_MS`] after that, in the same stretch online. Nothing is missed while paused,
+/// while the PC is off, or while its agent holds the backup back for the plan's conditions
+/// ([`held_now`]).
 ///
 /// "Also at every start of the PC" is not judged here: the NAS cannot tell a boot from a
 /// resume after sleep or a network that came back (the agent runs it only after a boot), so
@@ -1284,6 +1305,10 @@ pub fn last_ok(d: &Dev) -> Option<rynas_schedule::window::LastOk> {
 ///
 /// [`start_at`]: rynas_schedule::window::start_at
 pub fn missed_online(d: &Dev, paused_all: bool, tz: &jiff::tz::TimeZone, now: u64) -> bool {
+    // held back by the plan's conditions (not at home, on battery): not missed
+    if held_now(d, tz, now).is_some() {
+        return false;
+    }
     let Some((s, spec)) = followed(d, paused_all, tz, now) else { return false };
     let (Some(seen), Some(since)) = (d.last_seen_ms, d.online_since_ms) else { return false };
     let due = rynas_schedule::window::agent_due(
@@ -1729,6 +1754,15 @@ pub fn check_settings(s: &PcDeviceSettings) -> Res<()> {
         if rynas_schedule::window::calendar_min_gap_ms(&spec, &tz, now).is_some_and(|g| g < 3_600_000) {
             return Err(Error::invalid("plan.calendar", "set times at least an hour apart"));
         }
+    }
+    // the routers' MACs as the agent reports them (lower case, colons)
+    if s.plan.home_networks.len() > MAX_HOME_NETWORKS
+        || s.plan.home_networks.iter().any(|m| rynas_api_types::wol::normalize_mac(m).as_deref() != Some(m.as_str()))
+    {
+        return Err(Error::invalid("plan.home_networks", "up to 16 MAC addresses as aa:bb:cc:dd:ee:ff"));
+    }
+    if s.plan.battery_min_pct > 100 {
+        return Err(Error::invalid("plan.battery_min_pct", "0–100 %"));
     }
     if s.plan.excludes.len() > 200
         || s
@@ -2505,6 +2539,9 @@ pub fn bound_facts(mut f: AgentFacts) -> AgentFacts {
         None => false,
     });
     f.nics.truncate(MAX_NICS);
+    f.gateways = f.gateways.iter().filter_map(|m| rynas_api_types::wol::normalize_mac(m)).take(8).collect();
+    f.gateways.sort();
+    f.gateways.dedup();
     // a mode this NAS does not know is never offered nor sent
     f.sleep.retain(|m| *m != SleepMode::Unknown);
     f.sleep.dedup();
@@ -3223,6 +3260,60 @@ mod tests {
         let mut d = pc("0.8.22", t, t + 20 * H, t + 30 * H);
         d.revoked = true;
         assert!(!late(&d, t + 30 * H));
+    }
+
+    #[test]
+    fn held_back_away_from_home_is_not_late() {
+        use rynas_api_types::scheduler::SkipReason;
+        let t = t0();
+        let utc = jiff::tz::TimeZone::UTC;
+        // on (elsewhere) across the due time (24 h): late without the condition
+        let mut d = pc("0.9.86", t, t + 20 * H, t + 30 * H);
+        assert!(late(&d, t + 30 * H));
+        // the agent said "not at home" when it was due: not missed, no alert
+        d.settings.plan.home_networks = vec!["a8:bb:cc:00:00:01".into()];
+        d.held = Some(PcHeld { reason: SkipReason::NotHome, at_ms: t + 24 * H, since_ms: t + 24 * H });
+        assert!(!late(&d, t + 30 * H));
+        assert_eq!(held_now(&d, &utc, t + 30 * H).map(|h| h.reason), Some(SkipReason::NotHome));
+        assert_eq!(state_of(&d, false, false, t + 30 * H), PcState::Ok);
+        assert_eq!(maint::want_alert(&d, false, &utc, t + 30 * H), Alert::None);
+        // still away past the critical hours (72): one warning, never critical
+        d.last_seen_ms = Some(t + 73 * H);
+        d.held = Some(PcHeld { reason: SkipReason::NotHome, at_ms: t + 72 * H, since_ms: t + 24 * H });
+        assert!(!late(&d, t + 73 * H));
+        assert_eq!(maint::want_alert(&d, false, &utc, t + 73 * H), Alert::Late);
+        // an alert already open stays (no "backups arrive again")
+        d.alert = Alert::Critical;
+        assert_eq!(maint::want_alert(&d, false, &utc, t + 73 * H), Alert::Critical);
+        d.alert = Alert::None;
+        // the report is old for the last contact (home again for over a day, nothing ran):
+        // judged as usual
+        d.last_seen_ms = Some(t + 72 * H + 25 * H);
+        assert!(held_now(&d, &utc, t + 97 * H).is_none());
+        assert!(late(&d, t + 97 * H));
+        // the conditions were turned off: the old report does not count
+        d.last_seen_ms = Some(t + 73 * H);
+        d.settings.plan.home_networks.clear();
+        assert!(held_now(&d, &utc, t + 73 * H).is_none());
+    }
+
+    #[test]
+    fn conditions_are_checked_on_save() {
+        let mut s = PcDeviceSettings::default();
+        s.plan.home_networks = vec!["a8:bb:cc:00:00:01".into()];
+        assert!(check_settings(&s).is_ok());
+        for bad in ["A8:BB:CC:00:00:01", "a8-bb-cc-00-00-01", "ff:ff:ff:ff:ff:ff", "x"] {
+            s.plan.home_networks = vec![bad.into()];
+            assert!(check_settings(&s).is_err(), "{bad}");
+        }
+        s.plan.home_networks = (0..17).map(|i| format!("a8:bb:cc:00:00:{i:02x}")).collect();
+        assert!(check_settings(&s).is_err());
+        s.plan.home_networks.clear();
+        s.plan.skip_on_battery = true;
+        s.plan.battery_min_pct = 101;
+        assert!(check_settings(&s).is_err());
+        s.plan.battery_min_pct = 40;
+        assert!(check_settings(&s).is_ok());
     }
 
     #[test]

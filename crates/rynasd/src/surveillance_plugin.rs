@@ -44,7 +44,14 @@
 //! replies to it while the scan runs (only when the rynas firewall is on), calls the plugin's
 //! `internal/discover` with that port, closes the hole and answers the [`DiscoveryResult`].
 //!
-//! Recording storage, the notify relay and the boot start come with V2/V5.
+//! The notify relay and the boot start come with V5.
+//!
+//! ## V2: recordings storage
+//!
+//! [`storage`] (package I): `GET`/`PUT /v1/surveillance/storage` (administrators) choose the
+//! volume; `@surveillance` there (a NOCOW btrfs subvolume, else a plain folder) with the plugin
+//! user's ACL, the unit's `ReadWritePaths=` drop-in and the choice handed to the plugin in
+//! `/run/rynas/surveillance/storage.json`, written again at every rynasd start.
 //!
 //! [`CameraTestRequest`]: rynas_api_types::surveillance::CameraTestRequest
 //! [`ProbeResult`]: rynas_api_types::surveillance::ProbeResult
@@ -82,6 +89,7 @@ use crate::roles::AdminPolicy;
 
 mod discovery;
 pub use discovery::{Discovery, init as init_discovery};
+pub mod storage;
 
 use crate::ops::{Error, Res};
 
@@ -844,6 +852,8 @@ pub fn install(svc: Arc<Svc>) -> Arc<Svc> {
 /// system bus (not with `dry`), then the access list and the credentials delivered.
 pub fn spawn(root: &Path, state: &Path, admins: AdminPolicy, dry: bool) {
     set_dry(dry);
+    // V2: the recordings folder's file again from the state (`/run` is empty after a boot)
+    storage::init(root, state, dry);
     let svc = match Svc::new(root, state, admins) {
         Ok(s) => install(Arc::new(s)),
         Err(e) => {
@@ -1073,6 +1083,7 @@ pub fn router() -> Router {
         .route("/v1/surveillance/cameras/test", post(camera_test))
         .route("/v1/surveillance/sync", post(sync_post))
         .merge(discovery::router())
+        .merge(storage::router())
 }
 
 #[cfg(test)]

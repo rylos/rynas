@@ -525,6 +525,9 @@ pub struct BackupStatus {
     /// B3 (package D): re-created from a definition; runs wait for a confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted: Option<Adoption>,
+    /// B6: the recovery kit last shown, the last change of rynas' own password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryState>,
 }
 
 /// The system changes of a run in progress ([`BackupStatus::run`]).
@@ -2453,6 +2456,144 @@ pub struct Adoption {
     pub confirmed_ms: Option<u64>,
 }
 
+// ---- B6 (part 1): recovery kit and repository keys of NAS jobs (docs/backup/plan.md
+// "B6 (part 1) API") ----
+
+/// `POST …/jobs/{name}/recovery-kit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RecoveryKitRequest {
+    /// Also the destination's own secrets (REST password, S3 secret key, B2 application
+    /// key, SFTP private key, rclone configuration with its token). Off: the kit names them
+    /// and leaves their values out.
+    #[serde(default)]
+    pub include_destination_secrets: bool,
+}
+
+/// An environment variable restic needs for the destination (`RESTIC_REST_USERNAME`,
+/// `AWS_ACCESS_KEY_ID`, `B2_ACCOUNT_KEY`, `RCLONE_CONFIG`…).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KitVar {
+    pub name: String,
+    /// Empty for a secret left out of the kit.
+    #[serde(default)]
+    pub value: String,
+    /// A secret of the destination (its value only with `include_destination_secrets`).
+    #[serde(default)]
+    pub secret: bool,
+}
+
+/// A file restic needs next to the kit (only with the destination's secrets): the SFTP
+/// private key, the rclone configuration. `name` is the file name the kit's commands use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KitFile {
+    pub name: String,
+    pub content: String,
+}
+
+/// What the reader of a kit must know about its destination, told in the interface's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KitNote {
+    /// A folder of this NAS (a volume, a USB disk): on another machine, use the folder's
+    /// path there (the disk plugged in, or a copy of the folder).
+    LocalFolder,
+    /// SFTP without the key in the kit: log in with the job's key (or another key the
+    /// server accepts).
+    SftpKey,
+    /// rclone without its configuration in the kit: set up a remote of the same name.
+    RcloneRemote,
+    /// The destination's secrets are in the kit: keep it as safe as the password.
+    SecretsIncluded,
+}
+
+/// The recovery kit of a NAS job: everything stock restic needs to open its repository on
+/// any machine. Shown only after a recent sign-in (`reauth_required`); audited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct JobRecoveryKit {
+    pub job: String,
+    #[serde(default)]
+    pub description: String,
+    /// The NAS' host name.
+    #[serde(default)]
+    pub nas: String,
+    /// [`Destination::kind`] and [`Destination::summary`].
+    #[serde(default)]
+    pub destination_kind: String,
+    #[serde(default)]
+    pub destination: String,
+    /// restic's `-r` value (`/volume1/backup/docs`, `sftp:…`, `rest:…`, `s3:…`, `b2:…`,
+    /// `rclone:…`); never with a secret in it.
+    pub repository: String,
+    /// Environment variables restic needs for the destination.
+    #[serde(default)]
+    pub env: Vec<KitVar>,
+    /// Extra options of every restic command (`-o sftp.args=…`).
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<KitFile>,
+    #[serde(default)]
+    pub notes: Vec<KitNote>,
+    /// The repository password rynas uses (its own key).
+    pub password: String,
+    /// The tag of the job's versions ([`JOB_TAG_PREFIX`]`<job>`): the kit's commands filter by it.
+    pub tag: String,
+    pub created_ms: u64,
+}
+
+/// The tag of a NAS job's versions: `rynas-job:<job>`.
+pub const JOB_TAG_PREFIX: &str = "rynas-job:";
+
+/// One key of a repository (`GET …/jobs/{name}/keys`): a password that opens it. A key's
+/// password is never kept: only shown once by the add.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RepositoryKey {
+    /// The key file's id (64 hex digits).
+    pub id: String,
+    /// The host the key was made on, or the label given to it.
+    #[serde(default)]
+    pub hostname: String,
+    /// Who made it (the administrator, `rynas` for the job's own).
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub created_ms: Option<u64>,
+    /// The key rynas opens the repository with for this job: never removed.
+    #[serde(default)]
+    pub current: bool,
+    /// Another job (or an added repository) of this NAS opens the repository with it: never
+    /// removed either.
+    #[serde(default)]
+    pub in_use: bool,
+}
+
+/// `POST …/jobs/{name}/keys`: a new key for an administrator or an offline copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KeyAddRequest {
+    /// What the key is for ("Marco's laptop", "offline copy"): stored as the key's host.
+    pub label: String,
+}
+
+/// Answer of a key add: its generated password, shown once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KeyCreated {
+    pub key: RepositoryKey,
+    pub password: String,
+}
+
+/// The longest key label.
+pub const KEY_LABEL_MAX: usize = 64;
+
+/// [`BackupStatus::recovery`]: when the job's recovery kit was last shown, and when rynas'
+/// own password last changed (a kit from before it no longer opens the repository).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RecoveryState {
+    #[serde(default)]
+    pub kit_ms: Option<u64>,
+    #[serde(default)]
+    pub password_changed_ms: Option<u64>,
+}
+
 // ---- the worker protocol ----
 
 /// How the worker reaches a repository: a rustic backend string and its options, plus the
@@ -2659,6 +2800,22 @@ pub enum WorkerOp {
     },
     /// Removes a key file (never the one the worker opened the repository with).
     RemoveKey { id: String },
+    /// B6: every key of the repository ([`WorkerEvent::Keys`]): `current` for the key the
+    /// request's password opened, `in_use` for the keys one of `passwords` opens (other
+    /// jobs on the same repository).
+    ListKeys {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        passwords: Vec<String>,
+    },
+    /// B6: adds a key with this password, `hostname` (a label) and `username`, with its
+    /// creation time ([`WorkerEvent::KeyAdded`]).
+    AddLabelledKey {
+        password: String,
+        #[serde(default)]
+        hostname: String,
+        #[serde(default)]
+        username: String,
+    },
     /// Creates the repository of a PC backup group: larger packs and a larger average chunk
     /// than the restic defaults (fewer blobs, a smaller index, less memory for prune and
     /// check; still readable by stock restic). Nothing happens when one exists.
@@ -2813,6 +2970,8 @@ pub enum WorkerEvent {
     Stats { bytes: u64, files: u64 },
     KeyAdded { id: String },
     KeyRemoved,
+    /// Answer of [`WorkerOp::ListKeys`] (B6).
+    Keys { list: Vec<RepositoryKey> },
     IndexInfo {
         data_blobs: u64,
         tree_blobs: u64,

@@ -43,7 +43,9 @@
 # FAKE_SURVEILLANCE=1: the Surveillance plugin as installed: the real rynas-surveillanced (built if
 # missing) on a socket below the instance folder, its interface (crates/rynas-surveillance-ui/dist)
 # and manifest in the same plugins folder (and in rynasd's dry root, with its socket linked there),
-# an access list where tester and this user are administrators; implies the ADMIN login.
+# an access list where tester and this user are administrators; implies the ADMIN login. Recordings
+# go to $R/surveillance/rec (the plugin's --storage-file); rynasd's dry storage routes offer the
+# dry root's volume1 and volume2.
 # FAKE_CAMS=1 (or a list like foscam,abus): fake IP cameras (fakecam.py: Foscam CGI, ABUS/Hikvision
 # ISAPI alertStream, ONVIF PullPoint; HTTP on PORT+200.., login bench / bench-pass, control API
 # /_ctl/<cam>/motion?on=1) and, when ffmpeg is installed, their RTSP streams (fakecam-rtsp.sh on
@@ -175,10 +177,16 @@ if [ -n "${FAKE_SURVEILLANCE:-}" ]; then
   # tester and this user are administrators, viewer is not
   printf '{"revision": %s, "users": [{"name": "tester", "groups": ["rynas-admin"], "admin": true}, {"name": "%s", "groups": ["%s"], "admin": true}, {"name": "viewer", "groups": ["family"], "admin": false}]}\n' \
     "$(date +%s)" "$(id -un)" "$(id -gn)" > "$R/surveillance/access.json"
+  # recordings (V2): the plugin's storage file points at $R/surveillance/rec (rynasd's own,
+  # written by the storage routes, goes to its dry root and is not read by this plugin); the
+  # dry root's volume1/volume2 folders are the volumes those routes offer
+  mkdir -p "$R/surveillance/rec" "$DS/volume1" "$DS/volume2"
+  printf '{"revision": %s, "path": "%s", "volume": "volume1"}\n' "$(date +%s)" "$R/surveillance/rec" > "$R/surveillance/storage.json"
   rm -f "$R/plugins/run/surveillance.sock"
   # started before rynasd: rynasd's start delivers the stored camera credentials to it
   target/release/rynas-surveillanced --socket "$R/plugins/run/surveillance.sock" --state-dir "$R/surveillance/state" \
-    --cache-dir "$R/surveillance/cache" --idle-exit 86400 --access-file "$R/surveillance/access.json" --trust-uid "$(id -u)" > "$R/surveillance.log" 2>&1 &
+    --cache-dir "$R/surveillance/cache" --idle-exit 86400 --access-file "$R/surveillance/access.json" \
+    --storage-file "$R/surveillance/storage.json" --trust-uid "$(id -u)" > "$R/surveillance.log" 2>&1 &
   echo $! >> "$R/pids"
   for _ in $(seq 30); do [ -S "$R/plugins/run/surveillance.sock" ] && break; sleep 0.1; done
 fi

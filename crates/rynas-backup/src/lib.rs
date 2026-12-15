@@ -14,6 +14,7 @@
 //!   (B).
 //! - B3 ("destinations and re-attach", `docs/backup/b3-work-packages.md`): [`cloud`] (A),
 //!   [`space`] (B), [`definition`] (C), [`adopt`] (D).
+//! - B6 (part 1, recovery kit and keys): [`recovery`] (the repository for stock restic).
 //!
 //! [`RepoSpec`]: rynas_api_types::backup::RepoSpec
 
@@ -25,6 +26,7 @@ pub mod definition;
 pub mod domain;
 pub mod dumps;
 pub mod history;
+pub mod recovery;
 pub mod repo;
 pub mod retention;
 pub mod runner;

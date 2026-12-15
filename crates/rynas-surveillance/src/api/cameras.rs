@@ -236,8 +236,9 @@ fn credentials_move(old: &CameraAddress, new: &CameraAddress) -> bool {
         || old.rtsp_port != new.rtsp_port
 }
 
-/// `DELETE cameras/{id}` (administrators): the camera, its settings, events and index rows;
-/// recordings follow retention (V2). Its credentials leave the plugin's RAM at once; rynasd
+/// `DELETE cameras/{id}` (administrators): the camera, its settings, clips and index rows,
+/// and its recordings (its folder below the recordings folder, removed by the recorder's
+/// writer: without their rows nothing could list or expire them). Its credentials leave the plugin's RAM at once; rynasd
 /// drops its sealed entry at the next delivery (`SecretsAck::unknown`): the id is never given
 /// again (index migration 3), so it stays unknown and no new camera inherits them.
 async fn delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<Response, Fail> {
@@ -251,6 +252,7 @@ async fn delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Re
     }
     ctx.supervisor.stop(id);
     with_db(&ctx, move |c| store::delete(c, id)).await?;
+    ctx.pipeline.forget(id);
     ctx.secrets.forget(id);
     ctx.registry.remove(id);
     ctx.activity.set_enabled(ctx.registry.enabled());

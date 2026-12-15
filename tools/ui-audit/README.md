@@ -114,3 +114,24 @@ test login `bench` / `bench-pass`, never a real one); `fakecam-rtsp.sh` serves t
   fan-out to any number of clients, each starting at the last key frame. Every camera path is an
   alias (`/videoMain`, `/Streaming/Channels/101`, `/main`; `/videoSub`, `.../102`, `/sub`;
   `/h265/main`). CPU on pc-work: about 0.4 core for main, 0.15 for sub, 1 core for H.265.
+- Recording (V2): with `FAKE_SURVEILLANCE=1` the plugin gets `--storage-file
+  $R/surveillance/storage.json`, pointing at `$R/surveillance/rec` (ready at once, nothing
+  chosen by hand). rynasd's own storage routes (`GET`/`PUT /api/v1/surveillance/storage`) run in
+  `--dry-system`: they offer the dry root's `volume1` and `volume2` folders, make a plain
+  `@surveillance` folder there, log the btrfs, ACL, drop-in and systemctl steps without running
+  them and write their state and storage file below the dry root (not the plugin's: the bench
+  plugin keeps recording to `$R/surveillance/rec`).
+- Streams of a camera added by hand: nothing is configured, so add one through the API (as
+  this user, an administrator on the bench), e.g. a camera at `127.0.0.1` with HTTP port
+  PORT+200, `rtsp_port` PORT+254, streams `{"role": "main", "url_path": "/main"}` and
+  `{"role": "sub", "url_path": "/sub"}` (`POST /api/v1/plugins/surveillance/cameras`), then its
+  login `bench` / `bench-pass` (`PUT /api/v1/surveillance/cameras/{id}/secret`). The plugin opens
+  the main stream at once (recording mode "events"): `GET .../cameras/{id}/status` shows it
+  connected, 25 fps, GOP 2000 ms and the prebuffer (pre-roll + up to one GOP, about 5–7 s).
+- The relay serves any number of sessions at once (each its own TCP connection, fan-out of
+  the same RTP) and a client that stops reading is dropped after 5 s without holding up the
+  others. To check reconnects, kill `fakecam-rtsp.sh` (its PID is in `$R/pids`; it stops the
+  relay and both ffmpeg feeds) and start it again with
+  `FAKECAM_RTSP_DIR=$R/fakecam-rtsp tools/ui-audit/fakecam-rtsp.sh PORT+254`: the plugin's
+  status shows `stream_failed` meanwhile and connected again within the back-off (1 s doubling
+  to 30 s).

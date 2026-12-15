@@ -67,3 +67,34 @@ Typical split, each package in its own module with its own tests:
   sysusers, manifest, postinst/postrm), `rynas-surveillance` .deb from `build-deb.sh`, release
   artifact and apt index; bench `FAKE_SURVEILLANCE=1 tools/ui-audit/start.sh`.
 - Not yet: install from Apps and plugins, `.deb` install/remove on hardware, RSS on the NAS.
+
+**V2, event recording (2026-12-15, not released yet; packages in `v2-work-packages.md`):**
+
+- Ingest (`src/ingest/`): one RTSP session per recorded stream (retina, credentials from rynasd,
+  session kept while address and login are unchanged), `StreamHub` fan-out with a RAM prebuffer
+  of whole GOPs (pre-roll + 3 s slack, 48 MiB cap), NAS-clock timestamps with re-anchoring when
+  the camera clock drifts more than 2 s.
+- Recorder (`src/record/`): state machine (pre, post, quiet timeout, merge gap, max clip);
+  level sources (Foscam poll, ONVIF pull/push) hold the clip until their end event (10 min cap),
+  pulse sources end after the quiet timeout; fMP4 writer thread (fragments ≤ 3 s, a clip's files
+  share one time origin and join on download), index thread, crash recovery (tail truncated to
+  the last whole fragment, rows rebuilt from files), retention by days or quota, disk-full guard,
+  continuous mode as an option, manual recording (`cameras/{id}/record`: start with a duration or
+  open-ended, extend, stop; cause `manual` with the user).
+- API: `events` (paged list of clips), `events/{id}`, `events/{id}/clip.mp4` (streamed download),
+  `storage`; camera status carries the recorder state and prebuffer. Deleting a camera deletes
+  its recordings.
+- rynasd: `@surveillance` subvolume on the chosen volume (NOCOW, outside snapshots, ACL for the
+  plugin user, `ReadWritePaths` drop-in restored at start), `storage.json` for the plugin;
+  rynas-web forwards the storage calls.
+- UI: Events section (list, filters, download), Record buttons and a Recording card on the camera
+  page, storage panel and notice, en/it/ru/zh-CN.
+- Bench (fakecam motion, port 18740): pre-roll 6–7 s before the motion command (checked on the
+  burned-in clock), two events 6 s apart merged into one clip, a 40 s held motion recorded as one
+  clip, kill -9 while recording lost nothing that was written (recovered clip ends 1 s after the
+  kill), a 15 s manual recording yields one 27 s clip, downloads play (ffprobe h264); 5 idle
+  minutes with zero plugin `write_bytes`.
+- Not yet (needs the real cameras): walk test in front of each home camera, one idle hour with
+  `fatrace` and disks spinning down on the DS920+, RSS and CPU with 3 cameras on the QNAP and the
+  DS920+, `.deb` install with the subvolume on hardware. `@surveillance` should also be added to
+  the restic backup skip list.

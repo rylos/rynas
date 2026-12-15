@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BrowseQuery, READ_TIMEOUT, ResticSvc, RestoreQuery, RsState, audit, check_name, cloud, default_schedule, definition,
-    json_body, mountinfo, seal, svc, unseal_job, write_private_file,
+    json_body, mountinfo, seal, svc, unseal, unseal_job, write_private_file,
 };
 use crate::error::created;
 use crate::ops::{Error, Res, user};
@@ -407,7 +407,7 @@ pub(super) async fn add(
 }
 
 /// Folder names [`discover`] never enters.
-const SKIP: [&str; 5] = ["#snapshot", "#recycle", "@eaDir", ".snapshots", ".rynas-backup"];
+const SKIP: [&str; 6] = ["#snapshot", "#recycle", "@eaDir", ".snapshots", ".rynas-backup", "@surveillance"];
 
 /// A restic repository: `config` file, `keys/` and `data/` folders.
 fn is_repository(d: &FsPath) -> bool {
@@ -1037,6 +1037,36 @@ pub(super) fn secrets_for(s: &ResticSvc, id: &str, dest: &Destination) -> Res<Op
         ));
     }
     Ok(Some(sec))
+}
+
+/// B6: the repository passwords of the added repositories at repository `key`
+/// ([`repo_key`]): a key one of them opens is never removed.
+pub(super) fn passwords_at(s: &ResticSvc, key: &str) -> Vec<String> {
+    read_file(&s.prot.state_dir)
+        .repositories
+        .iter()
+        .filter(|e| repo_key(&e.destination) == key)
+        .filter_map(|e| unseal_job(s, &synthetic(e)).ok())
+        .map(|sec| sec.repository_password)
+        .collect()
+}
+
+/// B6: rynas' password of a job changed from `old` to `new`: the added repositories at
+/// repository `key` that used `old` take `new` (their key is about to go). Their count.
+pub(super) fn reseal_password(s: &ResticSvc, key: &str, old: &str, new: &str) -> Res<usize> {
+    update(&s.prot.state_dir, |st| {
+        let mut n = 0;
+        for e in st.repositories.iter_mut().filter(|e| repo_key(&e.destination) == key) {
+            let Ok(mut sec) = unseal(s, &synthetic(e)) else { continue };
+            if sec.repository_password != old {
+                continue;
+            }
+            sec.repository_password = new.to_string();
+            e.sealed = seal(s, &sec)?;
+            n += 1;
+        }
+        Ok(n)
+    })
 }
 
 /// Applies a re-attach to the applied job `job`: the old machine tag and host in the

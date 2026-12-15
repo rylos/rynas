@@ -46,13 +46,18 @@ pub struct Ctx {
     pub http: crate::drivers::http::HttpClient,
     /// The add wizard's last test probes, for the camera saved after them (V1).
     pub recent_probes: Arc<crate::probe::RecentProbes>,
+    /// Streams, prebuffers, recorders and the recordings folder (V2).
+    pub pipeline: Arc<crate::pipeline::Pipeline>,
 }
 
 impl Ctx {
     /// A context around an open index, with empty V1 state (the daemon's start and tests).
     pub fn new(db: Connection, version: &'static str) -> Result<Self, String> {
+        let db = Arc::new(std::sync::Mutex::new(db));
+        let pipeline = Arc::new(crate::pipeline::Pipeline::new(db.clone(), Arc::default()));
         Ok(Self {
-            db: Arc::new(std::sync::Mutex::new(db)),
+            pipeline,
+            db,
             version,
             activity: Arc::default(),
             registry: Arc::default(),
@@ -283,6 +288,7 @@ const DRAIN: Duration = Duration::from_secs(5);
 pub async fn serve(listener: PeerChecked, ctx: Ctx, idle: Duration) -> std::io::Result<()> {
     let activity = ctx.activity.clone();
     let supervisor = ctx.supervisor.clone();
+    let pipeline = ctx.pipeline.clone();
     let stopped = Arc::new(tokio::sync::Notify::new());
     let stopped_tx = stopped.clone();
     let stop = async move {
@@ -293,6 +299,7 @@ pub async fn serve(listener: PeerChecked, ctx: Ctx, idle: Duration) -> std::io::
             _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
         }
         supervisor.shutdown(crate::camera::supervisor::SHUTDOWN_WAIT).await;
+        pipeline.shutdown(crate::camera::supervisor::SHUTDOWN_WAIT).await;
         stopped_tx.notify_one();
     };
     let serving = axum::serve(listener, router(ctx).into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).into_future();

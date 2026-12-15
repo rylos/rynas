@@ -810,6 +810,18 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
     // else changes (not a run: no version, no alert, the command stays)
     if let Some(reason) = run.skipped {
         svc.device(device)?;
+        // held back by the plan's conditions: the PC is not late for it (`held_now`)
+        if matches!(reason, rynas_api_types::scheduler::SkipReason::NotHome | rynas_api_types::scheduler::SkipReason::OnBattery) {
+            let at = now_ms();
+            svc.edit(|reg| {
+                if let Some(d) = reg.devices.get_mut(device) {
+                    let since = d.held.filter(|h| h.reason == reason).map_or(at, |h| h.since_ms);
+                    d.held = Some(PcHeld { reason, at_ms: at, since_ms: since });
+                }
+                Ok(())
+            })?;
+            svc.changed.notify_waiters();
+        }
         record_skip(svc, device, &run, reason);
         return Ok(());
     }
@@ -860,6 +872,8 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
         d.command = None;
         // the run the NAS woke the PC for (if any) is over
         d.woken_ms = None;
+        // a run (also "Back up now" while away): nothing held back any more
+        d.held = None;
         d.rev += 1;
         d.history.push_back(run);
         while d.history.len() > HISTORY {
@@ -915,7 +929,8 @@ fn record_run(svc: &PcAgent, device: &str, run: &PcRun) {
 }
 
 /// A scheduled start the agent skipped, in the scheduler's history: paused (by the PC's own
-/// pause or Pause all on the NAS), or due outside the allowed window (it waits for it).
+/// pause or Pause all on the NAS), due outside the allowed window (it waits for it), or held
+/// back by the plan's conditions (not at home, on battery).
 fn record_skip(svc: &PcAgent, device: &str, run: &PcRun, reason: rynas_api_types::scheduler::SkipReason) {
     use rynas_api_types::scheduler::{RunTrigger, SkipReason};
     let Some(link) = svc.scheduler.get() else { return };
@@ -925,6 +940,8 @@ fn record_skip(svc: &PcAgent, device: &str, run: &PcRun, reason: rynas_api_types
         SkipReason::Paused | SkipReason::PausedAll => (SkipReason::Paused, None),
         // the interface names it (the row's task says it is a PC's backup)
         SkipReason::Window => (SkipReason::Window, None),
+        // the plan's conditions: not at home, on battery
+        SkipReason::NotHome | SkipReason::OnBattery => (reason, None),
         // nothing else is a reason an agent gives
         _ => return,
     };
@@ -1270,7 +1287,9 @@ fn backup_pending(reg: &Registry, group: &str, now: u64, paused_all: bool) -> bo
         let due = !p.paused
             && !paused_all
             && rynas_schedule::window::plan_due(spec.as_ref(), u64::from(every_h) * 3_600_000, &tz, super::last_ok(d), 0, 0) <= now
-            && p.window.as_deref().is_none_or(|w| rynas_schedule::window::is_open(w, &tz, now));
+            && p.window.as_deref().is_none_or(|w| rynas_schedule::window::is_open(w, &tz, now))
+            // held back by the plan's conditions (away, on battery): not about to start
+            && super::held_now(d, &tz, now).is_none();
         // (a power command is no backup)
         let now_cmd = matches!(d.command, Some(AgentCommand::BackupNow { .. }));
         d.group == group && !d.revoked && online && (now_cmd || due)
@@ -1280,11 +1299,22 @@ fn backup_pending(reg: &Registry, group: &str, now: u64, paused_all: bool) -> bo
 /// The notification a device should have open: late or critical only when a backup was
 /// missed while the PC was online ([`super::missed_online`]), and only once its last good
 /// version (or the pairing) is older than `alert_hours` (critical: `critical_hours`, see
-/// [`super::state_of`]). A PC that is merely off never notifies.
+/// [`super::state_of`]). A PC whose agent holds the backup back for the plan's conditions
+/// ([`super::held_now`]) gets at most one warning, after `critical_hours`. A PC that is
+/// merely off never notifies.
 pub(super) fn want_alert(d: &Dev, paused_all: bool, tz: &jiff::tz::TimeZone, now: u64) -> Alert {
     let missed = super::missed_online(d, paused_all, tz, now);
     let since = d.last_ok_ms.unwrap_or(d.created_ms);
     let old = |h: u32| h > 0 && now.saturating_sub(since) >= u64::from(h) * 3_600_000;
+    // held back by the plan's conditions (not at home, on battery): one warning once the
+    // last good version is older than the critical hours, never critical; an alert already
+    // open stays as it is (no "backups arrive again" while none does)
+    if super::held_now(d, tz, now).is_some() && !paused_all && !d.settings.plan.paused {
+        return match d.alert {
+            Alert::None if d.settings.alert_hours > 0 && old(d.settings.critical_hours) => Alert::Late,
+            a => a,
+        };
+    }
     match super::state_of(d, false, missed, now) {
         PcState::Critical => Alert::Critical,
         PcState::Late if old(d.settings.alert_hours) => Alert::Late,
@@ -1313,12 +1343,26 @@ fn alerts(svc: &PcAgent, name: &str, d: &Dev) {
         return;
     }
     let key = late_key(name);
+    let held = super::held_now(d, &rynas_power::system_tz(), now_ms());
     let ev = match want {
         Alert::None => field(
             code(resolved(NotifyCategory::Backup, "pcbackup", key, format!("Backups from {name} arrive again")), "pcbackup.agent_resumed"),
             "device",
             name,
         ),
+        // held back by the plan's conditions: "not seen at home", never a failure
+        Alert::Late if held.is_some() => {
+            let h = d.settings.critical_hours;
+            let hours = english_plural(u64::from(h), "hour", "hours");
+            let (c, title, body) = if held.is_some_and(|x| x.reason == rynas_api_types::scheduler::SkipReason::OnBattery) {
+                ("pcbackup.agent_on_battery", format!("No backup from {name} for {h} {hours}: on battery"), format!("{name} was on but ran on battery whenever a backup was due; it backs up on mains power."))
+            } else {
+                ("pcbackup.agent_away", format!("No backup from {name} for {h} {hours}: not seen at home"), format!("{name} was on but not on its home network whenever a backup was due; it backs up once it is home."))
+            };
+            let mut ev = firing(NotifyCategory::Backup, NotifySeverity::Warning, "pcbackup", key, title);
+            ev.body = body;
+            field(field(code(ev, c), "device", name), "hours", h)
+        }
         Alert::Late | Alert::Critical => {
             let (sev, c, h) = if want == Alert::Late {
                 (NotifySeverity::Warning, "pcbackup.agent_late", d.settings.alert_hours)

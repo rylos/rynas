@@ -64,6 +64,8 @@ struct Deps {
     http: HttpClient,
     sources: SourceFactory,
     probes: ProbeFactory,
+    /// Streams and recorders (V2): synced with every start and stop, fed the events.
+    pipeline: Arc<crate::pipeline::Pipeline>,
 }
 
 struct Running {
@@ -129,7 +131,9 @@ impl Supervisor {
 
     /// [`Supervisor::attach`] with other drivers (tests).
     pub fn attach_with(&self, ctx: &Ctx, sources: SourceFactory, probes: ProbeFactory) {
-        let _ = self.deps.set(Deps { db: ctx.db.clone(), registry: ctx.registry.clone(), secrets: ctx.secrets.clone(), http: ctx.http.clone(), sources, probes });
+        ctx.pipeline.attach(ctx.registry.clone(), ctx.secrets.clone());
+        ctx.registry.set_pipeline(ctx.pipeline.clone());
+        let _ = self.deps.set(Deps { db: ctx.db.clone(), registry: ctx.registry.clone(), secrets: ctx.secrets.clone(), http: ctx.http.clone(), sources, probes, pipeline: ctx.pipeline.clone() });
     }
 
     /// The probes in trial order (the attached ones, else the real drivers).
@@ -155,6 +159,8 @@ impl Supervisor {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // the stream and the recorder follow the same changes (V2)
+        d.pipeline.sync(id);
         let prev = running.remove(&id);
         if let Some(p) = &prev {
             let _ = p.stop.send(true);
@@ -204,6 +210,11 @@ impl Supervisor {
                     e.tracker.disabled();
                 }
             });
+            // a camera still enabled keeps its stream and recorder (credentials removed: the
+            // session reports it); a deleted one is stopped by `Pipeline::forget`
+            if !d.registry.get(id).is_some_and(|e| e.camera.enabled) {
+                d.pipeline.sync(id);
+            }
         }
     }
 
@@ -389,7 +400,11 @@ async fn run_source(d: &Deps, id: u64, driver: EventDriver, source: &dyn EventSo
         let stopping = *ltx.borrow();
         tokio::select! {
             r = &mut run => break r,
-            Some(ev) = erx.recv() => d.registry.on_event(id, driver, &ev),
+            Some(ev) = erx.recv() => {
+                d.registry.on_event(id, driver, &ev);
+                // a disabled camera's walk test records nothing (the pipeline does not run it)
+                d.pipeline.event(id, driver, &ev);
+            }
             Ok(()) = srx.changed() => {
                 let s = srx.borrow_and_update().clone();
                 d.registry.update(id, |e| e.tracker.source_status(&s, now_ms()));
@@ -408,6 +423,7 @@ async fn run_source(d: &Deps, id: u64, driver: EventDriver, source: &dyn EventSo
     };
     while let Ok(ev) = erx.try_recv() {
         d.registry.on_event(id, driver, &ev);
+        d.pipeline.event(id, driver, &ev);
     }
     result
 }

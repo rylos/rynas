@@ -402,3 +402,36 @@ Decisions taken by Marco (2026-12-14), all as recommended:
 3. **`include_secrets`** (decided: kept, off by default, under Advanced). It helps only when the same repository is reached another
    way (a USB copy of a cloud repository, B4). Recommendation: keep the option, off by default,
    hidden under "Advanced".
+
+## B6 (part 1) API
+
+Recovery kit and repository keys of NAS jobs (types in `crates/rynas-api-types/src/backup.rs`,
+section "B6 (part 1)"; rynasd `restic_backup/keys.rs`, the restic location in
+`rynas_backup::recovery`, UI `pages/backup/restic_keys.rs`). Every route is
+administrator-only (rynas-web `admin_read` prefix `/api/v1/backup/`), forwarded by rynas-web's
+proxy; rynasd paths drop `/api`. What shows a password needs a **recent sign-in**: rynas-web's
+`forward_fresh` adds the fresh header when the session signed in (or re-authenticated with
+`POST /api/v1/auth/reauth`) within `REAUTH_WINDOW_S`, otherwise 403 `reauth_required` and the
+interface asks for the password (and TOTP code) again. Every call is audited.
+
+| Method | Path | Body → answer | Notes |
+|---|---|---|---|
+| POST | `/api/v1/backup/restic/jobs/{name}/recovery-kit` | `RecoveryKitRequest` (optional) → `JobRecoveryKit` | recent sign-in. The job's name, the NAS, the destination, restic's `-r` value (`/path`, `rest:…/`, `sftp://user@host:port//path`, `s3:host/bucket/prefix`, `b2:bucket:prefix`, `rclone:remote:path`; never a secret in it), the destination's variables (`RESTIC_REST_USERNAME`/`_PASSWORD`, `AWS_*`, `B2_ACCOUNT_*`, `RCLONE_CONFIG`) and options, rynas' own repository password, the job's tag `rynas-job:<job>`. The destination's secrets (and the SFTP key / rclone configuration as files) only with `include_destination_secrets`; else the variables are named with no value and a note says what to set up. `BackupStatus::recovery.kit_ms` is set. No repository access, no lock |
+| GET | `/api/v1/backup/restic/jobs/{name}/keys` | → `[RepositoryKey]` | worker `list_keys`: id, label (the key file's host), who made it, created; `current` (rynas opens with it for this job), `in_use` (another applied job or added repository on the same repository opens with it: their passwords are tried against each key). A read, as restic's `key list`: no repository lock, so it answers during a long backup |
+| POST | `/api/v1/backup/restic/jobs/{name}/keys` | `KeyAddRequest` → 201 `KeyCreated` | recent sign-in; repository lock. A generated password (shown once), the label as the key's host (1–`KEY_LABEL_MAX` characters), the administrator as its user, with the creation time (worker `add_labelled_key`). One per administrator, an offline copy… |
+| DELETE | `/api/v1/backup/restic/jobs/{name}/keys/{id}` | → 204 | repository lock. 409 `backup_key_in_use` for a `current` or `in_use` key or the last one; 404 for an unknown id |
+| POST | `/api/v1/backup/restic/jobs/{name}/keys/rotate` | → `JobRecoveryKit` | recent sign-in; repository lock. A new password for rynas' own key, crash-safe: (1) the key rynas opens with is noted, (2) a new key is added and (3) opened with the new password (else removed again), (4) one apply (`Config::apply_update`, author the administrator) seals the new password into every applied job on that repository that used the old one, and the added repositories that did, (5) only then the old key is removed (kept, with a warning, when something of this NAS still opens with it). Stopped between two steps, every job still opens the repository; at worst an extra key is listed. The steps run to the end even when the caller goes away; when the apply's outcome is unclear, both keys stay. Staged changes of the `backup` key made before become conflicts (their base changed): discarded and staged again, never applied over the new password. A configuration revision from before the change, restored, brings back the old password, whose key is gone: the job then needs its password again (open point). The answer is the new kit (without the destination's secrets); `recovery.password_changed_ms` is set on every job switched, `kit_ms` on this one and cleared on the others |
+
+Changed documents (additive): `BackupStatus` + `recovery: RecoveryState { kit_ms,
+password_changed_ms }`. Worker protocol: ops `list_keys { passwords }` → event `keys`,
+`add_labelled_key { password, hostname, username }` → `key_added`; the passwords of an
+operation are redacted from every line the worker prints. Error code `backup_key_in_use` (with
+`err.*` in the four languages).
+
+The interface (job drawer, section "Recovery"): when the kit was last shown (a warning when
+never since the password was set), "Include the destination's sign-in details", "Show recovery
+kit" (dialog with the password, its QR code, the notes and the commands; "Copy" as text,
+"Download page" as a printable HTML page made in the browser), "Change repository password", and the key
+list (read when the section opens) with "New key" and "Revoke key". Checked 2026-12-15 with stock
+restic 0.18.1 on a repository written by rynas: the kit's password and commands list and
+restore the job's versions.

@@ -37,7 +37,7 @@ use super::cloud_signin::{self, SignedIn};
 use super::restic_defaults::{self, OverrideDraft};
 use super::restic_retention::{self, RetentionDraft};
 use super::restic_space::{self, SpaceOverrides};
-use super::{repositories, restic_runs, restic_verify};
+use super::{repositories, restic_keys, restic_runs, restic_verify};
 use rynas_api_types::scheduler::TaskTrigger;
 use rynas_api_types::{ShareView, TaskStatus};
 
@@ -342,6 +342,8 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
         }
     });
     let folds = ui::Folds::new();
+    // B6: the Recovery section's state and dialogs outlive the body's rebuilds
+    let rk = restic_keys::Rk::new(name.clone(), Callback::new(move |_| ctx.jobs.reload()));
     let body = move || {
         let Some(v) = current.get() else {
             return ctx.jobs.gate(6).unwrap_or_else(|| ui::empty_line("bk.gone"));
@@ -431,9 +433,11 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
             <ul class="bkr-say">{sentences.into_iter().map(|s| view! { <li>{s}</li> }).collect_view()}<li>{tr("bk.ret.say.floor")}</li></ul>
             {stored}
             {restic_defaults::effective_section(&v)}
+            <div class="folds">{restic_keys::section(&v, rk)}</div>
         }
         .into_any()
     };
+    let body = view! { {body} {restic_keys::dialogs(rk)} };
     let n5 = name.clone();
     let edit = move || {
         current.get().map(|v| {

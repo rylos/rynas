@@ -36,9 +36,11 @@ OOMPolicy=stop
 LimitCORE=0
 Environment=GLIBC_TUNABLES=glibc.malloc.arena_max=2
 
-# Sandbox (§2, §14). ReadWritePaths for the recordings' subvolume come with V2 (rynasd
-# creates it and grants the ACL); PrivateDevices until V8 asks for the DRM nodes. Snapshots
-# and exports use ffmpeg as a child (software decode, no JIT).
+# Sandbox (§2, §14). The recordings folder (`@surveillance` on the chosen volume) is made
+# writable by rynasd's drop-in rynas-surveillanced.service.d/50-rynas-storage.conf
+# (ReadWritePaths=, written when a volume is chosen in Settings, put back at rynasd's start);
+# rynasd creates the folder and grants this user's ACL. PrivateDevices until V8 asks for the
+# DRM nodes. Snapshots and exports use ffmpeg as a child (software decode, no JIT).
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

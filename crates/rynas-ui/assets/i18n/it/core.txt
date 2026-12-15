@@ -1771,6 +1771,7 @@ err.backup_destination_full	La destinazione non ha abbastanza spazio libero per 
 err.backup_adopt_unconfirmed	Questo job è stato ripreso da un backup esistente. Confermalo prima che venga eseguito.
 err.backup_definition_newer	Questo job è stato salvato da un rynas più recente. Aggiorna prima questo NAS.
 err.backup_repository_locked	La password non apre questo repository.
+err.backup_key_in_use	rynas apre il repository con questa chiave, oppure è l'ultima: non si può rimuovere.
 err.photos_choices_damaged	Il file con gli utenti scelti per le foto di questa app è danneggiato. Le loro cartelle restano montate come sono. Rimuovi il file sul NAS (indicato sotto), poi scegli di nuovo gli utenti.
 pca.description_example	Portatile dell'ufficio
 err.generic	Qualcosa è andato storto. Riprova.
@@ -2850,6 +2851,8 @@ sv.mw.own_time	Parte al suo orario
 sv.mw.own_time_help	Per far attendere la finestra a uno di questi, modificalo in Attività pianificate e attiva Segui la finestra di manutenzione.
 sv.mw.none	Nessuno
 sch.skip.interrupted	Saltata: il NAS si è riavviato
+sch.skip.not_home	Saltata: non sulla rete di casa
+sch.skip.on_battery	Saltata: a batteria
 sch.interrupted.again	Era in attesa quando il NAS si è riavviato; avviata di nuovo
 sch.interrupted.not_again	Era in attesa quando il NAS si è riavviato; non avviata di nuovo
 sv.mw.saved	Finestra di manutenzione salvata
@@ -6274,6 +6277,9 @@ pca.off_for	Spento da {time}
 pca.catch_up	recupera all'avvio
 pca.next_backup	prossimo backup {when}
 pca.not_seen	Non visto da {time}
+pca.not_seen_home	Non visto a casa da {time}
+pca.held.away	Backup in attesa da {time}: non sulla rete di casa
+pca.held.battery	Backup in attesa da {time}: a batteria
 pca.waiting_pc	In attesa del PC
 pca.starts_on_contact	Il backup parte quando il PC si ricollega
 pca.pair_again	Abbina di nuovo
@@ -6416,6 +6422,21 @@ pca.f.mode.every	Ogni N ore
 pca.f.mode.calendar	A orari fissi
 pca.f.at_boot	Anche a ogni avvio del PC
 pca.f.at_boot_help	Un backup in più a ogni avvio del PC, dopo il ritardo dall'avvio, anche se l'ultimo è recente. La pianificazione qui sopra continua a valere. Il solo riavvio dell'agente non conta.
+pca.c.title	Condizioni
+pca.c.home	Solo sulla rete di casa
+pca.c.home_help	I backup pianificati partono solo mentre il PC è su una di queste reti, riconosciute dal loro router. Altrove il backup aspetta e parte poco dopo che il PC è tornato a casa. Esegui backup ora funziona sempre.
+pca.c.here	il PC è su questa rete ora
+pca.c.remove	Rimuovi la rete {mac}
+pca.c.add_now	Usa la rete su cui è ora questo PC
+pca.c.list_help	Ogni rete è l'indirizzo hardware del suo router. Collega il PC a casa, poi aggiungi qui la sua rete.
+pca.c.now_unknown	Il PC non ha ancora comunicato la sua rete: lo fa quando gira il suo agente (versione 0.9.86 o successiva).
+pca.c.no_network	Aggiungi almeno una rete, oppure disattiva Solo sulla rete di casa.
+pca.c.battery	Non a batteria
+pca.c.battery_help	I backup pianificati aspettano mentre il PC va a batteria e partono con l'alimentazione di rete. Esegui backup ora funziona sempre.
+pca.c.min_pct	A meno che la carica sia almeno (%)
+pca.c.min_pct_help	0: mai a batteria.
+pca.c.charge_invalid	La carica è un numero da 0 a 100.
+pca.c.old_agent	L'agente di questo PC ({version}) ignora queste condizioni e fa backup ovunque: aggiornalo alla 0.9.86 o successiva.
 pca.f.old_agent_mode	L'agente di questo PC ({version}) non conosce gli orari fissi né i backup all'avvio: finché non viene aggiornato alla 0.8.21 o successiva continua a fare backup a intervalli regolari, con frequenza simile.
 pca.f.consistency	Filesystem senza snapshot
 pca.f.read	ext e XFS senza LVM
@@ -6455,6 +6476,12 @@ nev.pcbackup.agent_late.title.hours.one	Nessun backup da {device} da {hours} ora
 nev.pcbackup.agent_late.title.hours.other	Nessun backup da {device} da {hours} ore
 nev.pcbackup.agent_late.body.hours.one	Un backup era dovuto mentre {device} era acceso e non è partito; l'ultima versione riuscita è più vecchia di {hours} ora.
 nev.pcbackup.agent_late.body.hours.other	Un backup era dovuto mentre {device} era acceso e non è partito; l'ultima versione riuscita è più vecchia di {hours} ore.
+nev.pcbackup.agent_away.title.hours.one	Nessun backup da {device} da {hours} ora: non visto a casa
+nev.pcbackup.agent_away.title.hours.other	Nessun backup da {device} da {hours} ore: non visto a casa
+nev.pcbackup.agent_away.body	{device} era acceso ma non sulla rete di casa ogni volta che un backup era dovuto; farà il backup quando torna a casa.
+nev.pcbackup.agent_on_battery.title.hours.one	Nessun backup da {device} da {hours} ora: a batteria
+nev.pcbackup.agent_on_battery.title.hours.other	Nessun backup da {device} da {hours} ore: a batteria
+nev.pcbackup.agent_on_battery.body	{device} era acceso ma andava a batteria ogni volta che un backup era dovuto; farà il backup con l'alimentazione di rete.
 nev.pcbackup.agent_critical.title.hours.one	Nessun backup da {device} da {hours} ora
 nev.pcbackup.agent_critical.title.hours.other	Nessun backup da {device} da {hours} ore
 nev.pcbackup.agent_critical.body.hours.one	Un backup era dovuto mentre {device} era acceso e non è partito; nessuna versione riuscita da {hours} ora.
@@ -8006,6 +8033,54 @@ bk.ra.problems.one	{n} sorgente richiede attenzione
 bk.ra.problems.other	{n} sorgenti richiedono attenzione
 bk.ra.continues.one	Continua {n} versione del vecchio NAS
 bk.ra.continues.other	Continua {n} versioni del vecchio NAS
+bk.rk.title	Ripristino
+bk.rk.intro	Il kit di ripristino permette a restic di aprire questo backup su qualsiasi computer, anche senza questo NAS. Conserva la sua password in un gestore di password.
+bk.rk.kit_open	Mostra kit di ripristino
+bk.rk.kit_last	Ultimo kit di ripristino mostrato: {when}.
+bk.rk.kit_never	Nessun kit di ripristino mostrato da quando la password è stata impostata: mostralo e conserva la password in un gestore di password.
+bk.rk.pw_changed	Password cambiata: {when}.
+bk.rk.not_applied	Disponibile quando il job è applicato.
+bk.rk.with_secrets	Includi le credenziali della destinazione
+bk.rk.with_secrets_help	Spento: il kit le nomina senza i valori. Acceso: custodisci il kit con la stessa cura della password.
+bk.rk.rotate	Cambia password del repository
+bk.rk.rotate_q	rynas riceve una nuova password per questo repository e la sua vecchia chiave viene rimossa: i kit di ripristino mostrati prima smettono di funzionare. Le altre chiavi continuano a funzionare.
+bk.rk.rotated	Password cambiata: conserva il nuovo kit di ripristino.
+bk.rk.keys	Chiavi
+bk.rk.keys_text	Ogni chiave è una password che apre il repository. Aggiungine una per ogni amministratore o per una copia offline; rimuovi una chiave per revocarla.
+bk.rk.key_add	Nuova chiave
+bk.rk.key_add_text	rynas crea una nuova password per la chiave e la mostra una volta sola.
+bk.rk.key_label	A cosa serve la chiave
+bk.rk.key_label_ph	Portatile, copia offline…
+bk.rk.label_long	Al massimo 64 caratteri.
+bk.rk.key_created	Chiave del repository aggiunta
+bk.rk.key_once	Questa password è mostrata solo ora. Conservala in un gestore di password: con essa, restic apre il repository.
+bk.rk.key_remove	Revoca chiave
+bk.rk.key_remove_q	Revocare la chiave «{label}»? La sua password non aprirà più il repository.
+bk.rk.key_removed	Chiave revocata.
+bk.rk.key_own	Usata da rynas
+bk.rk.key_other	Usata da un altro job
+bk.rk.col.key	Chiave
+bk.rk.col.user	Creata da
+bk.rk.col.created	Creata il
+bk.rk.job	Job
+bk.rk.nas	NAS
+bk.rk.destination	Destinazione
+bk.rk.repository	Repository (restic -r)
+bk.rk.password	Password
+bk.rk.made	Creato il
+bk.rk.qr	Codice QR della password
+bk.rk.kit_keep	Conserva questo kit in un gestore di password o stampato in un luogo sicuro: con esso, restic apre il backup su qualsiasi computer.
+bk.rk.cmds	Comandi (restic chiede la password):
+bk.rk.secret_ph	segreto, non nel kit
+bk.rk.file_save	Salva come {name}:
+bk.rk.download	Scarica pagina
+bk.rk.note.local	Il repository è una cartella di questo NAS: su un altro computer usa il percorso di quella cartella lì (il disco collegato o una copia della cartella).
+bk.rk.note.sftp	SFTP: accedi con la chiave del job o con un'altra chiave accettata dal server (opzione di restic -o sftp.args="-i <file della chiave>").
+bk.rk.note.rclone	rclone: sul computer, configura prima un remote con lo stesso nome (rclone config).
+bk.rk.note.secrets	Questo kit contiene le credenziali della destinazione: custodiscilo con la stessa cura della password.
+bk.rk.reauth_title	Conferma la tua identità
+bk.rk.reauth_text	Le password si mostrano solo dopo un accesso recente: inserisci di nuovo la tua password.
+bk.rk.reauth_go	Continua
 bk.rp.groups.one	{n} versione, per NAS e cartelle
 bk.rp.groups.other	{n} versioni, per NAS e cartelle
 bk.sf.title	File di impostazioni

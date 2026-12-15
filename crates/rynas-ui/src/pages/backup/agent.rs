@@ -119,8 +119,12 @@ fn off_for_ms(p: &PcDevice) -> Option<u64> {
 
 /// The grey line under the chip of a PC that is off: for how long, and what its next start
 /// brings: a backup missed while it was off is caught up once, the plan's delay after the PC
-/// starts; else when the next one is due. `None` while the PC is on.
+/// starts; else when the next one is due. A PC that is on while its agent holds the due
+/// backup back for the plan's conditions: why ([`held_note`]). `None` otherwise.
 pub(super) fn off_note(p: &PcDevice) -> Option<String> {
+    if let Some(n) = held_note(p) {
+        return Some(n);
+    }
     let off = off_for_ms(p)?;
     let off = tf("pca.off_for", &[("time", &i18n::approx(off / 1000))]);
     let now = js_sys::Date::now() as u64;
@@ -131,6 +135,15 @@ pub(super) fn off_note(p: &PcDevice) -> Option<String> {
     })
 }
 
+/// The agent holds the due backup back for the plan's conditions while the PC is on: why,
+/// and for how long ("Backup waiting for 2 days: not on the home network").
+fn held_note(p: &PcDevice) -> Option<String> {
+    let h = p.held.filter(|_| !p.revoked && p.state != PcState::Running && !unreachable(p))?;
+    let key = if h.reason == rynas_api_types::scheduler::SkipReason::OnBattery { "pca.held.battery" } else { "pca.held.away" };
+    let since = (js_sys::Date::now() as u64).saturating_sub(h.since_ms);
+    Some(tf(key, &[("time", &i18n::approx(since / 1000))]))
+}
+
 /// Hours off after which a PC also gets a neutral "Not seen for…" chip: its critical hours,
 /// else its alert hours (a btrfs PC has only its folder's), else three days.
 pub(super) fn not_seen_after_h(critical_hours: u32, alert_hours: u32) -> u64 {
@@ -138,10 +151,21 @@ pub(super) fn not_seen_after_h(critical_hours: u32, alert_hours: u32) -> u64 {
 }
 
 /// A neutral chip next to the state once a PC has been off for longer than its critical
-/// hours ([`not_seen_after_h`]): a fact, not an error (no notification either).
+/// hours ([`not_seen_after_h`]): a fact, not an error (no notification either). With home
+/// networks it says "Not seen at home for…", counted while the PC is off or on elsewhere.
 pub(super) fn not_seen_chip(p: &PcDevice) -> Option<AnyView> {
+    let limit = not_seen_after_h(p.settings.critical_hours, p.settings.alert_hours) * 3_600_000;
+    // a PC with home networks: "Not seen at home for…", also while it is on elsewhere and its
+    // agent holds the backup back
+    let home = !p.settings.plan.home_networks.is_empty();
+    if home
+        && let Some(h) = p.held.filter(|h| h.reason == rynas_api_types::scheduler::SkipReason::NotHome && !p.revoked && !unreachable(p))
+    {
+        let away = (js_sys::Date::now() as u64).saturating_sub(h.since_ms);
+        return (away >= limit).then(|| ui::status(Tone::Unknown, tf("pca.not_seen_home", &[("time", &i18n::approx(away / 1000))])));
+    }
     let off = off_for_ms(p)?;
-    (off >= not_seen_after_h(p.settings.critical_hours, p.settings.alert_hours) * 3_600_000).then(|| not_seen_view(off))
+    (off >= limit).then(|| if home { ui::status(Tone::Unknown, tf("pca.not_seen_home", &[("time", &i18n::approx(off / 1000))])) } else { not_seen_view(off) })
 }
 
 /// The neutral "Not seen for…" chip, `off_ms` since the last contact.
@@ -1469,12 +1493,13 @@ fn device_settings(p: PcDevice, saved: Callback<()>, close: Callback<()>) -> Any
     let alert = RwSignal::new(s.alert_hours.to_string());
     let critical = RwSignal::new(s.critical_hours.to_string());
     let wake = crate::pages::wake::pc::WakeSettings::new(&s.plan, &p.device);
+    let conditions = super::pc_conditions::ConditionsEditor::new(&s.plan, &p.gateways, &p.agent_version);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let dev = StoredValue::new(p.device.clone());
     let save = move |_| {
         let n = |s: RwSignal<String>| s.get_untracked().trim().parse::<u32>().unwrap_or(0);
-        if let Some(k) = schedule.problem() {
+        if let Some(k) = schedule.problem().or_else(|| conditions.problem()) {
             error.set(Some(t(k).to_string()));
             return;
         }
@@ -1490,6 +1515,7 @@ fn device_settings(p: PcDevice, saved: Callback<()>, close: Callback<()>) -> Any
             ..PcPlan::default()
         };
         schedule.apply(&mut plan);
+        conditions.apply(&mut plan);
         wake.apply(&mut plan);
         let body = PcDeviceSettings {
             description: description.get_untracked().trim().to_string(),
@@ -1548,6 +1574,7 @@ fn device_settings(p: PcDevice, saved: Callback<()>, close: Callback<()>) -> Any
         {text_field("bk.f.description", description.into(), Callback::new(move |v| description.set(v)), Signal::stored(None), In { maxlength: 120, ..In::default() })}
         <h3 class="mini-title">{tr("pca.f.schedule")}</h3>
         {schedule.view()}
+        {conditions.view()}
         {wake.view()}
         {files_only}
         {form_error(error)}

@@ -274,3 +274,49 @@ rynas-surveillance {
 .sv-tile-ph { padding: 8px 12px; text-align: center; font-size: 0.875rem; color: var(--text-muted, inherit); }
 .sv-tile-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; padding: 8px 12px; }
 .sv-tile-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+
+/* --- V2: recordings (work package U): recording badge, manual Record, Events, storage ---------
+   Same rule: nothing scrolls sideways; rows wrap at 390 px. */
+.sv-cam-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sv-rec-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 0.875rem; font-weight: 600; white-space: nowrap; padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor; color: var(--danger, #f37575); }
+.sv-rec-dot { color: var(--danger, #f37575); font-size: 0.75rem; line-height: 1; }
+.sv-cam-rec-err { margin: 6px 0 0; font-size: 0.9rem; }
+.sv-rec { margin-top: 10px; min-width: 0; }
+.sv-rec-idle { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.sv-rec-menu { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.sv-rec-ask { font-size: 0.875rem; color: var(--text-muted, inherit); flex-basis: 100%; }
+.sv-rec-run { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.sv-rec-line { margin: 0; font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.sv-rec-line .sv-rec-dot { margin-right: 4px; }
+.sv-rec-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.sv-rec-summary { margin: 4px 0; overflow-wrap: anywhere; }
+.sv-rec-link { margin: 10px 0 0; }
+
+.sv-ev-head { max-width: 960px; }
+.sv-ev-filter { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 280px; }
+.sv-ev-filter > span { font-weight: 600; font-size: 0.9rem; }
+.sv-ev-filter select { flex: 1 1 auto; }
+.sv-clips { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-width: 960px; }
+.sv-clip { border: 1px solid var(--border, rgba(127, 127, 127, 0.25)); border-radius: 10px; background: var(--surface, transparent); padding: 10px 14px; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; }
+.sv-clip-open { border-left: 4px solid var(--danger, #f37575); }
+.sv-clip-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+.sv-clip-cam { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.sv-clip-meta { grid-column: 1; margin: 0; display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 0.9rem; color: var(--text-muted, inherit); overflow-wrap: anywhere; }
+.sv-clip-time { color: var(--text, inherit); font-variant-numeric: tabular-nums; }
+.sv-clip-actions { grid-column: 2; grid-row: 1 / span 2; }
+.sv-clip .sv-chip { white-space: normal; overflow-wrap: anywhere; }
+.sv-chip-manual { color: var(--accent, #5b9cf5); border-color: currentColor; }
+.sv-chip-plain { color: var(--text-muted, inherit); }
+.sv-ev-more { justify-content: center; max-width: 960px; }
+@media (max-width: 599px) {
+  .sv-clip { grid-template-columns: minmax(0, 1fr); }
+  .sv-clip-actions { grid-column: 1; grid-row: auto; }
+}
+
+.sv-notice { border: 1px solid var(--accent, #5b9cf5); border-radius: 10px; padding: 10px 14px; margin: 0 0 16px; max-width: 960px; }
+.sv-notice-title { font-weight: 600; margin: 0 0 4px; }
+.sv-notice .sv-row { margin: 10px 0 0; }
+.sv-store-vol { align-items: flex-start; }
+.sv-store-text { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+.sv-store-name { font-weight: 600; overflow-wrap: anywhere; }
+.sv-store-line { flex-basis: 100%; margin: 0; }

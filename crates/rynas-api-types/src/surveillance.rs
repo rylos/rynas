@@ -489,6 +489,8 @@ pub enum EventKind {
     Io,
     /// Video loss (also the heartbeat of some event streams).
     VideoLoss,
+    /// A recording started by a user (D-SV-MANUAL); never sent by a camera.
+    Manual,
     /// Anything else (the topic or type is in the raw payload).
     #[serde(other)]
     Other,
@@ -582,6 +584,12 @@ pub enum CameraErrorCode {
     /// An answer rynas could not read.
     #[default]
     Protocol,
+    /// No recordings folder yet (rynasd's storage not chosen), or it cannot be written.
+    NoStorage,
+    /// The video stream (RTSP) cannot be read.
+    StreamFailed,
+    /// The recordings volume is full: the disk-full guard deletes the oldest recordings.
+    DiskFull,
 }
 
 /// A failure with its time.
@@ -644,6 +652,9 @@ pub struct CameraHealth {
     /// the plugin started; `None`: not read yet, the findings say nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings_checked_ms: Option<u64>,
+    /// The recorder now (V2).
+    #[serde(default)]
+    pub recording: RecordingNow,
 }
 
 /// `GET status/cameras`: the health of every camera the user may see.
@@ -922,6 +933,223 @@ pub struct CameraTestRequest {
     pub camera_id: Option<u64>,
 }
 
+// --- recording (V2) ---------------------------------------------------------------------------
+
+/// What a camera's recorder does now (RAM only; in [`CameraHealth::recording`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderState {
+    /// Not recording; the prebuffer fills (or nothing runs: mode `off`, camera disabled).
+    #[default]
+    Idle,
+    /// A window is open: an event, a manual recording or continuous mode.
+    Recording,
+    /// The last event ended; recording goes on for the post-roll.
+    PostRoll,
+}
+
+/// Why a window (a clip) records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipCause {
+    /// Camera events (merged when they come close together).
+    #[default]
+    Event,
+    /// Started by a user (D-SV-MANUAL).
+    Manual,
+    /// Continuous mode (D-SV-CONT).
+    Continuous,
+    /// Rebuilt from the files after the index was lost (cause unknown).
+    #[serde(other)]
+    Unknown,
+}
+
+/// A manual recording that runs (D-SV-MANUAL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ManualRecording {
+    pub camera_id: u64,
+    /// Who started it.
+    pub by_user: String,
+    pub started_ms: u64,
+    /// When it stops by itself; `None`: until someone stops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// The clip it records into (see [`Clip::id`]).
+    #[serde(default)]
+    pub clip_id: u64,
+}
+
+/// `POST cameras/{id}/record` (start) and `PUT cameras/{id}/record` (extend or shorten): how
+/// long. At most one of the two; neither: until stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ManualRecordInput {
+    /// From now on, seconds (1 s – 7 days).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<u32>,
+    /// Until this time, Unix ms (in the future, at most 7 days ahead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+}
+
+/// Longest manual recording asked with a duration or an end time (7 days).
+pub const MANUAL_MAX_S: u32 = 7 * 24 * 3600;
+
+/// `GET cameras/{id}/record`: the manual recording running on the camera, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ManualState {
+    pub camera_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual: Option<ManualRecording>,
+}
+
+/// The recorder of one camera now (part of [`CameraHealth`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RecordingNow {
+    pub state: RecorderState,
+    /// The open clip ([`Clip::id`]) while recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual: Option<ManualRecording>,
+    /// Bytes held in the RAM prebuffer.
+    #[serde(default)]
+    pub prebuffer_bytes: u64,
+    /// Seconds of video the prebuffer covers (from its oldest key frame).
+    #[serde(default)]
+    pub prebuffer_s: f32,
+    /// Why nothing can be recorded (no storage, stream down, disk full), if so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<CameraError>,
+    /// When the last clip closed (since the plugin started), Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_end_ms: Option<u64>,
+}
+
+/// A clip: one recording window of one camera (merged events, a manual recording, or a piece
+/// of continuous recording), with its files. `GET events` lists them, newest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Clip {
+    pub id: u64,
+    pub camera_id: u64,
+    /// The camera's name (as it is now).
+    #[serde(default)]
+    pub camera: String,
+    pub cause: ClipCause,
+    /// The first event's kind (`Other` for manual and continuous clips).
+    #[serde(default)]
+    pub kind: EventKind,
+    /// Every kind seen in the window.
+    #[serde(default)]
+    pub kinds: Vec<EventKind>,
+    /// Camera events merged into the clip.
+    #[serde(default)]
+    pub events: u32,
+    /// Who started a manual recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_user: Option<String>,
+    /// First trigger (event start, manual start), Unix ms, NAS clock.
+    pub trigger_ms: u64,
+    /// First recorded frame (`trigger_ms` minus the pre-roll the prebuffer had), Unix ms.
+    pub start_ms: u64,
+    /// Last recorded frame; `None` while it records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    /// Bytes of its files.
+    #[serde(default)]
+    pub bytes: u64,
+    /// Number of files.
+    #[serde(default)]
+    pub files: u32,
+    /// Recording goes on.
+    #[serde(default)]
+    pub open: bool,
+    /// Protected from retention.
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// `GET events?camera=<id>&before=<ms>&limit=<n>`: clips, newest first (`limit` default 50,
+/// at most 200); `next_before` continues the list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ClipList {
+    pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
+}
+
+/// `GET storage`: where recordings go and how full it is (any user with a camera right).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StorageStatus {
+    /// rynasd gave a recordings folder and the plugin can write it.
+    pub ready: bool,
+    /// The folder (administrators only; empty for others).
+    #[serde(default)]
+    pub path: String,
+    /// The volume it is on (`volume1`), empty when not set.
+    #[serde(default)]
+    pub volume: String,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
+    /// Bytes of the recordings in the index.
+    #[serde(default)]
+    pub recorded_bytes: u64,
+    /// The disk-full guard deleted recordings regardless of retention since the plugin
+    /// started (when, Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_since_ms: Option<u64>,
+    /// Why it is not ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A data volume recordings may go to (rynasd, `GET /v1/surveillance/storage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StorageVolume {
+    /// Volume name (`volume1`); its mount point is `/<name>`.
+    pub name: String,
+    /// Label shown in the interface (the volume's own label, else its name).
+    #[serde(default)]
+    pub label: String,
+    /// `btrfs` (subvolume, NOCOW) or another file system (a plain folder).
+    #[serde(default)]
+    pub fs: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
+    /// The one preselected: the largest data volume (D-SV-STOREDEF).
+    #[serde(default)]
+    pub suggested: bool,
+}
+
+/// `GET /v1/surveillance/storage` (rynasd, administrators): the chosen location and the
+/// volumes to choose from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StorageChoice {
+    /// The chosen volume's name, `None` until chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// The recordings folder (`/volume1/@surveillance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub volumes: Vec<StorageVolume>,
+    /// The folder holds recordings: another volume cannot be chosen (moving comes later).
+    #[serde(default)]
+    pub has_recordings: bool,
+}
+
+/// `PUT /v1/surveillance/storage` (rynasd, administrators): put recordings on this volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct StorageSet {
+    pub volume: String,
+}
+
 /// Contracts between rynasd and the plugin (root only on the plugin socket).
 pub mod internal {
     use serde::{Deserialize, Serialize};
@@ -943,6 +1171,10 @@ pub mod internal {
     /// `POST` [`DiscoverRequest`]: WS-Discovery from the port rynasd opened. Answers
     /// [`super::DiscoveryResult`].
     pub const INTERNAL_DISCOVER: &str = "/v1/plugins/surveillance/internal/discover";
+    /// Written by rynasd (root, 0644, replaced atomically), read by the plugin at its start
+    /// and on [`INTERNAL_SYNC`]: the recordings folder ([`StorageFile`]). Rewritten at
+    /// rynasd's start from its own state (`<state>/surveillance/storage.json`).
+    pub const STORAGE_FILE: &str = "/run/rynas/surveillance/storage.json";
 
     /// One user of [`ACCESS_FILE`].
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1000,6 +1232,20 @@ pub mod internal {
     pub struct SecretsAck {
         #[serde(default)]
         pub unknown: Vec<u64>,
+    }
+
+    /// [`STORAGE_FILE`]: where recordings go. rynasd created the folder (`@surveillance`, a
+    /// btrfs subvolume with NOCOW, or a plain folder on another file system), gave the plugin
+    /// user rw on it and let the plugin's unit write it (`ReadWritePaths` drop-in).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct StorageFile {
+        /// Grows at every write.
+        pub revision: u64,
+        /// The recordings folder, absolute (`/volume1/@surveillance`).
+        pub path: String,
+        /// The volume's name (`volume1`).
+        #[serde(default)]
+        pub volume: String,
     }
 
     /// Body of [`INTERNAL_PROBE`].

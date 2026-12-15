@@ -373,6 +373,10 @@ pub fn SettingsSection() -> impl IntoView {
     let continuous = Signal::derive(move || texts.with_value(|v| v.iter().any(|(f, s)| f.name == "record_mode" && s.get() == "continuous")));
     view! {
         <p class="sv-lead">{t("set.lead")}</p>
+        // V2: where recordings go (administrators)
+        <Show when=move || admin.get()>
+            <crate::storage::StoragePanel/>
+        </Show>
         {move || match loaded.get() {
             None => loading(),
             Some(Err(e)) => err_note(&e, Some(Callback::new(move |_| load()))),
@@ -472,6 +476,7 @@ pub fn CameraPage(id: u64) -> impl IntoView {
                         />
                     </Show>
                     <HealthCard health=health enabled=c.enabled settle_until=settle_until/>
+                    <RecordingCard id=id effective=c.effective.clone() health=health rights=rights enabled=c.enabled refresh=Callback::new(move |_| load_health())/>
                     <Show when=move || manage.get()>
                         <FindingsCard id=id health=health/>
                         <WalkTestCard id=id/>
@@ -1500,6 +1505,74 @@ fn RemoveCamera(id: u64, name: String) -> impl IntoView {
                 <button type="button" class="sv-button sv-danger" disabled=move || busy.get() on:click=confirm>{t("cam.remove.do")}</button>
             </div>
         </dialog>
+    }
+}
+
+// --- V2: the recording card (work package U) ----------------------------------------------------
+
+/// One line from a camera's effective settings ("Recording: on events, 5 sec before, 5 sec
+/// after, kept 30 days").
+pub fn record_summary(s: &Settings) -> String {
+    use rynas_api_types::surveillance::RecordMode;
+    let keep = if s.keep_days == 0 { t("rec.keep.none").to_string() } else { tf("rec.keep.days", &[("days", &unit(f64::from(s.keep_days), "day"))]) };
+    match s.record_mode {
+        RecordMode::Events => tf(
+            "rec.sum.events",
+            &[("pre", &unit(f64::from(s.pre_s), "second")), ("post", &unit(f64::from(s.post_s), "second")), ("keep", &keep)],
+        ),
+        RecordMode::Continuous => tf("rec.sum.continuous", &[("keep", &keep)]),
+        RecordMode::Off => t("rec.sum.off").to_string(),
+    }
+}
+
+/// The camera's recording: the summary of its settings, what the recorder does now, why it
+/// cannot record, the manual Record button (`live`) and its clips in Events (`playback`).
+#[component]
+fn RecordingCard(
+    id: u64,
+    effective: Settings,
+    health: RwSignal<Option<Result<CameraHealth, api::Err>>>,
+    rights: RwSignal<CameraRights>,
+    enabled: bool,
+    refresh: Callback<()>,
+) -> impl IntoView {
+    let rec = Memo::new(move |_| health.with(|h| h.as_ref().and_then(|h| h.as_ref().ok()).map(|h| h.recording.clone())));
+    let manual = Signal::derive(move || rec.with(|r| r.as_ref().and_then(|r| r.manual.clone())));
+    let open: RwSignal<Option<u64>> = RwSignal::new(None);
+    let summary = record_summary(&effective);
+    view! {
+        <section class="sv-card" aria-labelledby="sv-rec-h">
+            <h3 class="sv-h3" id="sv-rec-h">
+                {t("rec.title")}
+                {move || rec.with(|r| r.as_ref().and_then(crate::cameras::recording_now)).map(crate::cameras::recording_badge)}
+            </h3>
+            <p class="sv-rec-summary">{summary}</p>
+            {move || rec.get().map(|r| {
+                use rynas_api_types::surveillance::RecorderState;
+                let line = match r.state {
+                    // a manual recording says so below, with its time
+                    _ if r.manual.is_some() => None,
+                    RecorderState::Recording => Some(match r.since_ms { Some(ms) => tf("rec.now.since", &[("time", &clock(ms))]), None => t("rec.badge").to_string() }),
+                    RecorderState::PostRoll => Some(t("rec.now.post").to_string()),
+                    RecorderState::Idle => Some(match r.last_end_ms { Some(ms) => tf("rec.now.last", &[("time", &ago(ms))]), None => t("rec.now.idle").to_string() }),
+                };
+                view! {
+                    {line.map(|l| view! { <p class="sv-help">{l}</p> })}
+                    {r.error.map(|e| view! {
+                        <div class="sv-error">
+                            <p class="sv-error-text">{t(cam_err_key(e.code))}" · "<span class="sv-detail">{when(e.at_ms)}</span></p>
+                            {tech_details(e.message.clone())}
+                        </div>
+                    })}
+                }
+            })}
+            <Show when=move || enabled && rights.get().live>
+                <crate::cameras::RecordControl id=id manual=manual open=open on_done=refresh/>
+            </Show>
+            <Show when=move || rights.get().playback>
+                <p class="sv-rec-link">{link(crate::events::events_href(Some(id)), "sv-crumb", t("rec.see_events"))}</p>
+            </Show>
+        </section>
     }
 }
 

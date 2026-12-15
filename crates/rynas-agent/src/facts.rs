@@ -197,6 +197,8 @@ pub fn collect(exec: &dyn Exec, sys: &Path, ipv4: &[(String, String)], kept: &[S
         root_btrfs: Some(root_btrfs),
         nics,
         sleep: sleep_modes(exec, sys),
+        // the service adds them (`crate::conditions::gateway_macs`)
+        gateways: Vec::new(),
     }
 }
 
@@ -239,10 +241,11 @@ impl Sender {
         self.last.is_some() && now_ms >= self.addr_next_ms
     }
 
-    /// The reported cards' IPv4 addresses changed: the facts go out at once.
-    pub fn check_addresses(&mut self, now_ms: u64, ipv4: &[(String, String)]) {
+    /// The reported cards' IPv4 addresses or the default gateways (the network the PC is on)
+    /// changed: the facts go out at once.
+    pub fn check_addresses(&mut self, now_ms: u64, ipv4: &[(String, String)], gateways: &[String]) {
         self.addr_next_ms = now_ms + ADDR_EVERY_MS;
-        if self.last.as_ref().is_some_and(|l| addresses_changed(l, ipv4)) {
+        if self.last.as_ref().is_some_and(|l| addresses_changed(l, ipv4) || l.gateways != gateways) {
             self.next_ms = 0;
         }
     }
@@ -389,9 +392,13 @@ mod tests {
         // the addresses: same (another card's do not count) = nothing; changed = at once
         assert!(s.addresses_due(2000));
         let same = [("enp3s0".to_string(), "192.0.2.20/24".to_string()), ("lo".into(), "127.0.0.1/8".into())];
-        s.check_addresses(2000, &same);
+        s.check_addresses(2000, &same, &[]);
         assert!(!s.due(2000) && !s.addresses_due(2000 + ADDR_EVERY_MS - 1) && s.addresses_due(2000 + ADDR_EVERY_MS));
-        s.check_addresses(2000 + ADDR_EVERY_MS, &[("enp3s0".to_string(), "192.0.2.21/24".to_string())]);
+        // another network (its router's MAC) with the same addresses: at once too
+        s.check_addresses(2000, &same, &["a8:bb:cc:00:00:01".to_string()]);
+        assert!(s.due(2000));
+        s.next_ms = 1000 + EVERY_MS * 2;
+        s.check_addresses(2000 + ADDR_EVERY_MS, &[("enp3s0".to_string(), "192.0.2.21/24".to_string())], &[]);
         assert!(s.due(2000 + ADDR_EVERY_MS));
         // a failed send: again in 10 min
         s.tick(2000, b.clone(), |_| Err("HTTP 502: down".into()));

@@ -600,6 +600,9 @@ pub mod error_codes {
     /// B3: a repository is there, but the password does not open it (400, `field`
     /// `repository_password`).
     pub const BACKUP_REPOSITORY_LOCKED: &str = "backup_repository_locked";
+    /// B6: the repository key cannot be removed: rynas opens the repository with it (this
+    /// job, another job or an added repository), or it is the last one (409).
+    pub const BACKUP_KEY_IN_USE: &str = "backup_key_in_use";
 
     /// The code of a status when nothing more precise applies: used to turn framework
     /// rejections (bad query string, 405, 413...) into an `ApiError`.
@@ -715,6 +718,7 @@ pub mod error_codes {
         BACKUP_ADOPT_UNCONFIRMED,
         BACKUP_DEFINITION_NEWER,
         BACKUP_REPOSITORY_LOCKED,
+        BACKUP_KEY_IN_USE,
     ];
 }
 

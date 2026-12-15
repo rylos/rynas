@@ -215,3 +215,12 @@ pub async fn sv_blob_url(path: &str) -> Result<String, Err> {
 pub async fn api_get<T: DeserializeOwned>(url: &str) -> Result<T, Err> {
     send::<(), T>("GET", url, None).await
 }
+
+// --- V2: recordings (work package U) ------------------------------------------------------------
+
+/// A request with a JSON body whose answer is not read (an empty 204 or a body the caller
+/// does not need).
+pub async fn send_ignore<B: serde::Serialize>(method: &str, url: &str, body: &B) -> Result<(), Err> {
+    let b = serde_json::to_string(body).map_err(|_| Err::network())?;
+    call_text(method, url, Some(b)).await.map(|_| ())
+}

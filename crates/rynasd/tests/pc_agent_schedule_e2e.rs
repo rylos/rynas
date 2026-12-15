@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use rynas_api_types::pcagent::{AgentPlan, PairResponse, PairingCreated, PcDevice, PcDeviceSettings};
+use rynas_api_types::pcagent::{AgentPlan, PairResponse, PairingCreated, PcDevice, PcDeviceSettings, PcState};
 use rynas_api_types::scheduler::{PauseInfo, RunTrigger, SkipReason, TaskRun};
 use rynas_auth::ManualClock;
 use rynas_auth::backend::{AuthError, Authenticator, BoxFuture, Identity};
@@ -153,7 +153,7 @@ async fn an_agent_with_a_window_starts_only_inside_it() {
     assert!(paired.plan.trigger.is_some());
     assert_eq!(paired.plan.plan.interval_hours, 24);
 
-    let set = |window: String| {
+    let set = |window: String, home: Vec<String>| {
         let app = app.clone();
         async move {
             let (s, b) = call(&app, "GET", "/v1/pcbackup/devices/laptop", None).await;
@@ -163,6 +163,7 @@ async fn an_agent_with_a_window_starts_only_inside_it() {
             settings.plan.interval_hours = 1;
             settings.plan.start_delay_min = 0;
             settings.plan.window = Some(window);
+            settings.plan.home_networks = home;
             let (s, b) = call(&app, "PUT", "/v1/pcbackup/devices/laptop", Some(serde_json::to_value(&settings).unwrap())).await;
             assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
             serde_json::from_slice::<PcDevice>(&b).unwrap()
@@ -185,7 +186,7 @@ async fn an_agent_with_a_window_starts_only_inside_it() {
 
     // 1. the window is closed now: a backup is due (never backed up, no delay) but does not
     //    start; one skipped start in the history
-    set(window_now(false)).await;
+    set(window_now(false), Vec::new()).await;
     let (bin1, dir1) = (bin.clone(), agent_dir.clone());
     let out = tokio::task::spawn_blocking(move || run_agent(&bin1, &dir1, 12)).await.unwrap();
     assert!(out.contains("outside the allowed window"), "{out}");
@@ -195,14 +196,32 @@ async fn an_agent_with_a_window_starts_only_inside_it() {
     assert_eq!(r[0].skipped, Some(SkipReason::Window));
     assert!(agent.device("laptop").unwrap().last_ok_ms.is_none());
 
+    // 1b. the window open, but only on a network this host is not on (a router MAC nobody
+    //     has): held back, a skipped start "not on the home network", the PC not late
+    set(window_now(true), vec!["a8:bb:cc:00:00:01".into()]).await;
+    let (bin1, dir1) = (bin.clone(), agent_dir.clone());
+    let out = tokio::task::spawn_blocking(move || run_agent(&bin1, &dir1, 12)).await.unwrap();
+    assert!(out.contains("not on its home network"), "{out}");
+    assert!(!out.contains("scheduled backup"), "{out}");
+    let r: Vec<TaskRun> = rows();
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[0].skipped, Some(SkipReason::NotHome));
+    let d: PcDevice = {
+        let (s, b) = call(&app, "GET", "/v1/pcbackup/devices/laptop", None).await;
+        assert_eq!(s, StatusCode::OK);
+        serde_json::from_value(serde_json::from_slice::<Value>(&b).unwrap()["device"].clone()).unwrap()
+    };
+    assert_eq!(d.held.map(|h| h.reason), Some(SkipReason::NotHome));
+    assert!(!matches!(d.state, PcState::Late | PcState::Critical), "{:?}", d.state);
+
     // 2. the window open now: it starts at once; the run is in the history (trigger timer)
     let before = rynas_tasks::now_ms();
-    set(window_now(true)).await;
+    set(window_now(true), Vec::new()).await;
     let (bin2, dir2) = (bin.clone(), agent_dir.clone());
     let out = tokio::task::spawn_blocking(move || run_agent(&bin2, &dir2, 12)).await.unwrap();
     assert!(out.contains("scheduled backup"), "{out}");
     let r: Vec<TaskRun> = rows();
-    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r.len(), 3, "{r:?}");
     assert!(r[0].ok && r[0].skipped.is_none(), "{:?}", r[0]);
     assert_eq!(r[0].trigger, Some(RunTrigger::Timer));
     let started = r[0].start_ms.unwrap();
@@ -212,7 +231,7 @@ async fn an_agent_with_a_window_starts_only_inside_it() {
     // not due again (every hour): nothing more
     let (bin3, dir3) = (bin.clone(), agent_dir.clone());
     tokio::task::spawn_blocking(move || run_agent(&bin3, &dir3, 6)).await.unwrap();
-    assert_eq!(rows().len(), 2);
+    assert_eq!(rows().len(), 3);
 
     // 3. Pause all on the NAS: the plan an agent receives is paused, with its own revision
     let plan_of = || {
@@ -308,27 +327,33 @@ async fn an_agent_with_a_window_starts_only_inside_it() {
     assert!(new.is_empty(), "the next time is tomorrow at 03:00: {new:?}");
     // 4d. also at every start of the PC: the last good backup just before this boot (an
     //     earlier boot), every 168 h: without the switch nothing is due; with it one backup a
-    //     minute after start, and none again in the same boot (a restart of the agent)
-    plan_with(Box::new(|p| {
-        p.calendar = None;
-        p.interval_hours = 168;
-        p.start_delay_min = 0;
-        p.at_boot = false;
-    }))
-    .await;
-    last_ok(Some(boot_ms - 60_000));
-    let (new, _) = run_for(8).await;
-    assert!(new.is_empty(), "{new:?}");
-    plan_with(Box::new(|p| {
-        p.at_boot = true;
-        p.start_delay_min = 1;
-    }))
-    .await;
-    let (new, t0) = run_for(80).await;
-    in_delay(&new, t0);
-    plan_with(Box::new(|p| p.start_delay_min = 0)).await;
-    let (new, _) = run_for(8).await;
-    assert!(new.is_empty(), "same boot: {new:?}");
+    //     minute after start, and none again in the same boot (a restart of the agent). Only
+    //     when this machine booted less than 167 h ago: the longest interval is 168 h, so on
+    //     a host up longer the backup before the boot is due anyway.
+    if rynas_tasks::now_ms().saturating_sub(boot_ms) < 167 * 3_600_000 {
+        plan_with(Box::new(|p| {
+            p.calendar = None;
+            p.interval_hours = 168;
+            p.start_delay_min = 0;
+            p.at_boot = false;
+        }))
+        .await;
+        last_ok(Some(boot_ms - 60_000));
+        let (new, _) = run_for(8).await;
+        assert!(new.is_empty(), "{new:?}");
+        plan_with(Box::new(|p| {
+            p.at_boot = true;
+            p.start_delay_min = 1;
+        }))
+        .await;
+        let (new, t0) = run_for(80).await;
+        in_delay(&new, t0);
+        plan_with(Box::new(|p| p.start_delay_min = 0)).await;
+        let (new, _) = run_for(8).await;
+        assert!(new.is_empty(), "same boot: {new:?}");
+    } else {
+        println!("4d skipped: this machine booted more than 167 h ago");
+    }
     // an agent older than 0.8.21 is told the calendar's spacing
     plan_with(Box::new(|p| {
         p.at_boot = false;

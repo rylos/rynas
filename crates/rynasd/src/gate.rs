@@ -921,6 +921,8 @@ fn reason_text(r: SkipReason) -> &'static str {
         SkipReason::Busy => "it waited in the queue past its deadline",
         SkipReason::Maintenance => "outside the maintenance window, which opens only after its deadline",
         SkipReason::Interrupted => "it was waiting when the NAS restarted",
+        SkipReason::NotHome => "the PC was not on its home network",
+        SkipReason::OnBattery => "the PC ran on battery",
     }
 }
 

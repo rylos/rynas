@@ -16,6 +16,13 @@
 //! [`probe`] (capabilities across drivers), [`health`] (the health indicator), [`secrets`]
 //! (credentials from rynasd, RAM only), [`access`] (rynasd's access list), [`api`] (the V1
 //! routes).
+//!
+//! V2 (event recording; owners per file in `docs/surveillance/v2-work-packages.md`):
+//! [`media`] (frames and their parameters), [`ingest`] (RTSP sessions, the stream hub and its
+//! RAM prebuffer), [`record`] (state machine, writer and index threads, recovery, retention,
+//! disk-full guard), [`storage`] (the recordings folder rynasd gives), [`pipeline`] (which
+//! camera runs which stream and recorder), `api::recordings` (clips, download, manual
+//! recording, storage).
 
 pub mod access;
 pub mod activation;
@@ -25,6 +32,11 @@ pub mod db;
 pub mod discovery;
 pub mod drivers;
 pub mod health;
+pub mod ingest;
+pub mod media;
+pub mod pipeline;
 pub mod probe;
+pub mod record;
 pub mod secrets;
 pub mod server;
+pub mod storage;

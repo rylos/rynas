@@ -1181,6 +1181,7 @@ fn settings_dialog(pcs: Pcs, p: PcTarget, agent_dev: Option<PcDevice>) -> AnyVie
         live.as_ref().map(|d| d.agent_version.as_str()).unwrap_or_default(),
     );
     let wake = has_agent.then(|| crate::pages::wake::pc::WakeSettings::new(&plan, &p.device));
+    let conditions = live.as_ref().map(|d| super::pc_conditions::ConditionsEditor::new(&plan, &d.gateways, &d.agent_version));
     // a subvolume left out = its mount point in the agent's excludes and no alert for it on
     // the NAS; excludes that name no known subvolume stay as written
     // (a nested subvolume without a mount: its place inside its parent, `/home/games`)
@@ -1236,7 +1237,7 @@ fn settings_dialog(pcs: Pcs, p: PcTarget, agent_dev: Option<PcDevice>) -> AnyVie
         // the agent's schedule first (answers at once), then the folder (a task)
         if is_agent
             && has_agent
-            && let Some(k) = sched.problem()
+            && let Some(k) = sched.problem().or_else(|| conditions.and_then(|c| c.problem()))
         {
             error.set(Some(t(k).to_string()));
             return;
@@ -1246,6 +1247,9 @@ fn settings_dialog(pcs: Pcs, p: PcTarget, agent_dev: Option<PcDevice>) -> AnyVie
             sched.apply(&mut s.plan);
             if let Some(w) = wake {
                 w.apply(&mut s.plan);
+            }
+            if let Some(c) = conditions {
+                c.apply(&mut s.plan);
             }
             let ignored = f.ignored.get_untracked();
             let mut ex: Vec<String> = other.get_untracked().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
@@ -1325,6 +1329,7 @@ fn settings_dialog(pcs: Pcs, p: PcTarget, agent_dev: Option<PcDevice>) -> AnyVie
             <Show when=move || agent.get()>
                 <h3 class="mini-title">{tr("pca.f.schedule")}</h3>
                 {sched.view()}
+                {conditions.map(|c| c.view())}
                 {wake.map(|w| w.view())}
             </Show>
         }

@@ -87,6 +87,10 @@ mod definition;
 /// B3 package D: existing repositories (browse, restore, adopt) and re-attach.
 mod repositories;
 
+// B6 (part 1, docs/backup/plan.md "B6 (part 1) API").
+/// The recovery kit of a job, its repository's keys, rynas' own password changed.
+mod keys;
+
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
 /// A download is first written whole below rynasd's state (on the system disk) by the
@@ -280,6 +284,10 @@ pub fn router(st: RsState) -> Router {
         .route("/v1/backup/restic/repositories/{id}/adopt/plan", post(repositories::adopt_plan))
         .route("/v1/backup/restic/repositories/{id}/adopt", post(repositories::adopt))
         .route("/v1/backup/restic/jobs/{name}/confirm", post(repositories::confirm))
+        .route("/v1/backup/restic/jobs/{name}/recovery-kit", post(keys::recovery_kit))
+        .route("/v1/backup/restic/jobs/{name}/keys", get(keys::keys).post(keys::key_add))
+        .route("/v1/backup/restic/jobs/{name}/keys/rotate", post(keys::rotate))
+        .route("/v1/backup/restic/jobs/{name}/keys/{id}", axum::routing::delete(keys::key_remove))
         .with_state(st)
 }
 
@@ -2069,7 +2077,8 @@ fn anchored_to(excludes: &[String], as_path: &str, read: &str) -> Vec<String> {
 /// At most `limit` folders are read (`true`: the walk stopped there).
 fn child_subvolumes(root: &FsPath, limit: usize) -> (Vec<PathBuf>, bool) {
     use std::os::unix::fs::MetadataExt;
-    const SKIP: [&str; 4] = [".rynas-backup", ".snapshots", "#recycle", "@eaDir"];
+    // `@surveillance`: the recordings' own subvolume (surveillance plugin), never snapshotted
+    const SKIP: [&str; 5] = [".rynas-backup", ".snapshots", "#recycle", "@eaDir", "@surveillance"];
     let Ok(m) = std::fs::symlink_metadata(root) else {
         return (Vec::new(), false);
     };

@@ -186,6 +186,24 @@ const MIGRATIONS: &[&str] = &[
         UPDATE meta SET value = max(CAST(value AS INTEGER), NEW.id) WHERE key = 'camera_id_max';
     END;
     ALTER TABLE camera ADD COLUMN creds_revoked INTEGER NOT NULL DEFAULT 0;",
+    // 4: V2 recording (docs/surveillance/v2-work-packages.md). An `event` row is a **clip**:
+    // one recording window of a camera (merged camera events, a manual recording or a piece of
+    // continuous recording); `start_ms`/`end_ms` stay the first trigger and the last trigger's
+    // end, `rec_start_ms`/`rec_end_ms` the first and last recorded frame (NULL end: open).
+    // `recording.open` is 1 from the file's creation until it is closed cleanly: at start the
+    // plugin truncates such files to their last complete fragment (crash recovery).
+    "ALTER TABLE event ADD COLUMN cause TEXT NOT NULL DEFAULT 'event' CHECK (cause IN ('event', 'manual', 'continuous', 'unknown'));
+    ALTER TABLE event ADD COLUMN by_user TEXT;
+    ALTER TABLE event ADD COLUMN triggers INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE event ADD COLUMN kinds TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE event ADD COLUMN rec_start_ms INTEGER;
+    ALTER TABLE event ADD COLUMN rec_end_ms INTEGER;
+    ALTER TABLE event ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX event_start ON event (start_ms);
+    ALTER TABLE recording ADD COLUMN open INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE recording ADD COLUMN role TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'sub'));
+    CREATE INDEX recording_event ON recording (event_id);
+    CREATE INDEX recording_open ON recording (open) WHERE open != 0;",
 ];
 
 /// The schema version this build writes.

@@ -535,6 +535,69 @@ pub const V1: &[(&str, [&str; 4])] = &[
     ("set.merge_gap_s.help", ["Two recordings this close become one.", "Due registrazioni così vicine diventano una sola.", "Две записи с таким промежутком объединяются в одну.", "间隔这么近的两段录像会合并为一段。"]),
     ("set.max_clip_s", ["Longest recording", "Registrazione più lunga", "Максимальная длина записи", "单段录像最长"]),
     ("set.max_clip_s.help", ["A longer event goes on in a new recording.", "Un evento più lungo continua in una nuova registrazione.", "Более длинное событие продолжается в новой записи.", "更长的事件会在新录像中继续。"]),
+    // --- V2: recordings (work package U) ---
+    ("kind.manual", ["Manual recording", "Registrazione manuale", "Ручная запись", "手动录像"]),
+    ("camerr.no_storage", ["No location for recordings is chosen yet, or it cannot be written.", "Non è ancora stata scelta una posizione per le registrazioni, oppure non è scrivibile.", "Место для записей ещё не выбрано, или в него нельзя записывать.", "尚未选择录像存放位置，或该位置无法写入。"]),
+    ("camerr.stream_failed", ["The camera's video stream cannot be read.", "Non si riesce a leggere il flusso video della telecamera.", "Не удаётся прочитать видеопоток камеры.", "无法读取摄像头的视频流。"]),
+    ("camerr.disk_full", ["The recordings volume is full: the oldest recordings are deleted to make room.", "Il volume delle registrazioni è pieno: le registrazioni più vecchie vengono eliminate per fare spazio.", "Том с записями заполнен: самые старые записи удаляются, чтобы освободить место.", "录像所在的卷已满：正在删除最旧的录像以腾出空间。"]),
+    ("rec.title", ["Recording", "Registrazione", "Запись", "录像"]),
+    ("rec.badge", ["Recording", "In registrazione", "Идёт запись", "正在录像"]),
+    ("rec.badge.manual", ["Recording (manual)", "In registrazione (manuale)", "Идёт запись (вручную)", "正在录像（手动）"]),
+    ("rec.record", ["Record", "Registra", "Записать", "录像"]),
+    ("rec.for_how_long", ["For how long?", "Per quanto tempo?", "Как долго?", "录多久？"]),
+    ("rec.until_stop", ["Until I stop", "Finché non la fermo", "Пока не остановлю", "直到我停止"]),
+    ("rec.manual_running", ["Manual recording by {user}", "Registrazione manuale di {user}", "Ручная запись ({user})", "{user} 的手动录像"]),
+    ("rec.left", ["{time} left", "ancora {time}", "осталось {time}", "剩余 {time}"]),
+    ("rec.until_stopped", ["until stopped", "finché non viene fermata", "до остановки", "直到停止"]),
+    ("rec.extend", ["Extend +30 min", "Prolunga di 30 min", "Продлить на 30 мин", "延长 30 分钟"]),
+    ("rec.stop", ["Stop", "Ferma", "Остановить", "停止"]),
+    ("rec.err.cannot", ["This camera cannot record now: check that it is enabled and that a location for recordings is chosen.", "Questa telecamera ora non può registrare: controlla che sia attiva e che sia stata scelta una posizione per le registrazioni.", "Эта камера сейчас не может записывать: проверьте, что она включена и что выбрано место для записей.", "此摄像头当前无法录像：请检查它已启用，并且已选择录像存放位置。"]),
+    ("rec.sum.events", ["Recording: on events, {pre} before, {post} after, {keep}", "Registrazione: sugli eventi, {pre} prima, {post} dopo, {keep}", "Запись: по событиям, {pre} до, {post} после, {keep}", "录像：按事件，事件前 {pre}，事件后 {post}，{keep}"]),
+    ("rec.sum.continuous", ["Recording: continuous, {keep}", "Registrazione: continua, {keep}", "Запись: непрерывная, {keep}", "录像：连续，{keep}"]),
+    ("rec.sum.off", ["Recording: off (live view only)", "Registrazione: disattivata (solo visione dal vivo)", "Запись: выключена (только просмотр)", "录像：关闭（仅实时查看）"]),
+    ("rec.keep.days", ["kept {days}", "conservate {days}", "хранятся {days}", "保留 {days}"]),
+    ("rec.keep.none", ["kept with no age limit", "conservate senza limite di tempo", "хранятся без ограничения срока", "保留时间不限"]),
+    ("rec.now.since", ["Recording since {time}", "In registrazione dalle {time}", "Запись идёт с {time}", "自 {time} 起正在录像"]),
+    ("rec.now.post", ["Finishing the recording (after the event)", "Chiusura della registrazione (dopo l'evento)", "Завершение записи (после события)", "正在完成录像（事件后）"]),
+    ("rec.now.idle", ["Not recording now", "Ora non sta registrando", "Сейчас запись не идёт", "当前未在录像"]),
+    ("rec.now.last", ["Not recording now · the last recording ended {time}", "Ora non sta registrando · l'ultima registrazione è terminata {time}", "Сейчас запись не идёт · последняя запись завершилась {time}", "当前未在录像 · 上次录像结束：{time}"]),
+    ("rec.see_events", ["Recordings of this camera", "Registrazioni di questa telecamera", "Записи этой камеры", "此摄像头的录像"]),
+    ("ev.lead", ["Recordings, newest first.", "Registrazioni, dalla più recente.", "Записи, сначала новые.", "录像，最新的在前。"]),
+    ("ev.filter", ["Camera", "Telecamera", "Камера", "摄像头"]),
+    ("ev.all", ["All cameras", "Tutte le telecamere", "Все камеры", "所有摄像头"]),
+    ("ev.manual_by", ["Manual, by {user}", "Manuale, di {user}", "Вручную ({user})", "手动（{user}）"]),
+    ("ev.continuous", ["Continuous", "Continua", "Непрерывная", "连续录像"]),
+    ("ev.unknown", ["Recovered (cause unknown)", "Recuperata (causa sconosciuta)", "Восстановлена (причина неизвестна)", "已恢复（原因未知）"]),
+    ("ev.events", ["Events: {n}", "Eventi: {n}", "Событий: {n}", "事件：{n}"]),
+    ("ev.trigger", ["Started by an event at {time}", "Avviata da un evento alle {time}", "Начата событием в {time}", "由 {time} 的事件触发"]),
+    ("ev.open", ["Recording…", "In registrazione…", "Идёт запись…", "正在录像…"]),
+    ("ev.download", ["Download", "Scarica", "Скачать", "下载"]),
+    ("ev.more", ["Load more", "Carica altre", "Загрузить ещё", "加载更多"]),
+    ("ev.empty.title", ["No recordings yet", "Ancora nessuna registrazione", "Записей пока нет", "暂无录像"]),
+    ("ev.empty.text", ["Recordings appear here when a camera sees an event or someone starts a recording.", "Le registrazioni compaiono qui quando una telecamera rileva un evento o qualcuno avvia una registrazione.", "Записи появляются здесь, когда камера фиксирует событие или кто-то запускает запись.", "当摄像头检测到事件或有人开始录像时，录像会显示在这里。"]),
+    ("ev.nostore.title", ["Recordings have no location yet", "Le registrazioni non hanno ancora una posizione", "Для записей ещё не выбрано место", "尚未设置录像存放位置"]),
+    ("ev.nostore.admin", ["Choose the volume recordings go to; nothing is recorded until then.", "Scegli il volume in cui salvare le registrazioni; fino ad allora non viene registrato nulla.", "Выберите том для записей; до этого ничего не записывается.", "请选择存放录像的卷；在此之前不会录像。"]),
+    ("ev.nostore.user", ["An administrator has to choose where recordings are kept; nothing is recorded until then.", "Un amministratore deve scegliere dove conservare le registrazioni; fino ad allora non viene registrato nulla.", "Администратор должен выбрать место для записей; до этого ничего не записывается.", "需要管理员选择录像存放位置；在此之前不会录像。"]),
+    ("ev.nostore.warn", ["Nothing can be recorded right now: the recordings location is not ready.", "Ora non si può registrare nulla: la posizione delle registrazioni non è pronta.", "Сейчас ничего не записывается: место для записей не готово.", "当前无法录像：录像存放位置尚未就绪。"]),
+    ("store.title", ["Recordings location", "Posizione delle registrazioni", "Место для записей", "录像存放位置"]),
+    ("store.lead", ["The volume recordings are kept on, in a folder of their own.", "Il volume in cui vengono conservate le registrazioni, in una cartella dedicata.", "Том, на котором хранятся записи, в отдельной папке.", "存放录像的卷，录像保存在其专用文件夹中。"]),
+    ("store.volume", ["Volume", "Volume", "Том", "卷"]),
+    ("store.folder", ["Folder", "Cartella", "Папка", "文件夹"]),
+    ("store.space", ["Free space", "Spazio libero", "Свободно", "可用空间"]),
+    ("store.space.v", ["{free} free of {total}", "{free} liberi su {total}", "{free} свободно из {total}", "{total} 中可用 {free}"]),
+    ("store.recorded", ["Recordings", "Registrazioni", "Записи", "录像"]),
+    ("store.guard", ["Space ran low: the oldest recordings were deleted before their time (since {time}).", "Lo spazio è finito: le registrazioni più vecchie sono state eliminate prima del tempo (da {time}).", "Место заканчивалось: самые старые записи удалены раньше срока (с {time}).", "空间不足：最旧的录像已被提前删除（自 {time} 起）。"]),
+    ("store.not_set", ["No location is chosen yet: nothing is recorded until one is.", "Non è ancora stata scelta una posizione: finché non la scegli non viene registrato nulla.", "Место ещё не выбрано: пока его нет, ничего не записывается.", "尚未选择位置：选择之前不会录像。"]),
+    ("store.not_ready", ["The recordings folder cannot be used right now.", "Ora la cartella delle registrazioni non è utilizzabile.", "Папку для записей сейчас нельзя использовать.", "录像文件夹当前无法使用。"]),
+    ("store.pick", ["Volume for recordings", "Volume per le registrazioni", "Том для записей", "用于录像的卷"]),
+    ("store.suggested", ["Suggested", "Consigliato", "Рекомендуется", "推荐"]),
+    ("store.no_volumes", ["No data volume is available. Create a data volume first: the system volume is never used for recordings.", "Nessun volume dati disponibile. Crea prima un volume dati: il volume di sistema non viene mai usato per le registrazioni.", "Нет доступного тома данных. Сначала создайте том данных: системный том для записей не используется.", "没有可用的数据卷。请先创建数据卷：系统卷不会用于录像。"]),
+    ("store.locked", ["This location holds recordings, so another volume cannot be chosen for now.", "Questa posizione contiene registrazioni, quindi per ora non si può scegliere un altro volume.", "Здесь уже есть записи, поэтому другой том пока выбрать нельзя.", "此位置已有录像，因此暂时无法选择其他卷。"]),
+    ("store.use", ["Use this volume", "Usa questo volume", "Использовать этот том", "使用此卷"]),
+    ("store.choose", ["Choose a location", "Scegli una posizione", "Выбрать место", "选择位置"]),
+    ("store.notice.title", ["Choose where recordings are kept", "Scegli dove conservare le registrazioni", "Выберите место для записей", "选择录像存放位置"]),
+    ("store.notice.text", ["Cameras record only once a location for recordings is chosen. The largest data volume is suggested.", "Le telecamere registrano solo dopo che è stata scelta una posizione per le registrazioni. Viene proposto il volume dati più grande.", "Камеры начнут записывать только после выбора места для записей. Предлагается самый большой том данных.", "选择录像存放位置后，摄像头才会录像。系统会推荐最大的数据卷。"]),
+    ("store.later", ["Not now", "Non ora", "Не сейчас", "以后再说"]),
 ];
 
 #[cfg(test)]
@@ -610,5 +673,33 @@ mod tests {
         assert_eq!(text("it", "cams.add"), "Aggiungi telecamera");
         assert_eq!(text("zh-CN", "walk.title"), "走动测试");
         assert_eq!(text("pl", "walk.title"), "Walk test");
+    }
+}
+
+/// V2 (work package U): the keys of the Events section and the recordings location.
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    #[test]
+    fn v2_keys_are_listed() {
+        let known = |k: &str| V1.iter().any(|(x, _)| *x == k) || en(k).is_some();
+        for src in [include_str!("events.rs"), include_str!("storage.rs")] {
+            for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
+                for (i, _) in src.match_indices(pat) {
+                    let key = &src[i + pat.len()..];
+                    let key = &key[..key.find('"').unwrap_or(0)];
+                    let looks_like_key = key.contains('.') && key.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_') && !key.starts_with('.');
+                    let call = pat.starts_with('t') && !src[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    if call || looks_like_key {
+                        assert!(known(key), "{key}");
+                    }
+                }
+            }
+        }
+        for k in ["kind.manual", "camerr.no_storage", "camerr.stream_failed", "camerr.disk_full"] {
+            assert!(V1.iter().any(|(x, _)| *x == k), "{k}");
+        }
+        assert_eq!(text("it", "ev.download"), "Scarica");
     }
 }

@@ -915,6 +915,11 @@ pub enum SkipReason {
     /// rynas starts it again when it may still run (detail `started_again` or
     /// `not_started_again`).
     Interrupted,
+    /// A PC's backup: the PC was not on one of its home networks
+    /// (`crate::pcagent::PcPlan::home_networks`); it starts once the PC is home.
+    NotHome,
+    /// A PC's backup: the PC ran on battery (`crate::pcagent::PcPlan::skip_on_battery`).
+    OnBattery,
 }
 
 /// One recorded run (from the `ExecStopPost` hook).

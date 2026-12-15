@@ -21,6 +21,7 @@ mod backup;
 mod bootcopy;
 mod btrbk;
 mod btrfs;
+mod conditions;
 mod facts;
 mod freeze;
 // the whole GPT reader/writer of abb-restore: the btrfs method's restore will use the rest
@@ -378,6 +379,23 @@ fn status() -> Result<(), String> {
         if p.freeze == FreezeMode::Freeze { format!("freeze up to {} s", p.freeze_max_secs) } else { "read in use".into() },
         if p.paused { ", paused" } else { "" }
     );
+    if p.has_conditions() {
+        let exec = power::System;
+        let net = conditions::read_net(std::path::Path::new("/proc"), &exec, false);
+        let mut only = Vec::new();
+        if !p.home_networks.is_empty() {
+            only.push(format!("on the home networks {}", p.home_networks.join(", ")));
+        }
+        if p.skip_on_battery {
+            only.push(match p.battery_min_pct {
+                0 => "not on battery".to_string(),
+                n => format!("on battery only from {n} % charge"),
+            });
+        }
+        let gw = conditions::gateway_macs(&net);
+        println!("only         {} (scheduled backups; \"Back up now\" always runs)", only.join(", "));
+        println!("network now  {}", if gw.is_empty() { "no gateway MAC known".to_string() } else { format!("gateway {}", gw.join(", ")) });
+    }
     let when = |ms: Option<u64>| ms.map(|m| format!("{} min ago", now_ms().saturating_sub(m) / 60_000)).unwrap_or_else(|| "never".into());
     println!("last good    {}", when(st.last_ok_ms));
     println!("last attempt {}{}", when(st.last_attempt_ms), if st.failures > 0 { format!(" ({} failed in a row)", st.failures) } else { String::new() });

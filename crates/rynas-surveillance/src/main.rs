@@ -25,6 +25,9 @@ struct Args {
     /// rynasd's access list (users, groups, administrators); another file only on a test bench.
     #[arg(long, default_value = rynas_api_types::surveillance::internal::ACCESS_FILE)]
     access_file: PathBuf,
+    /// rynasd's storage file (the recordings folder); another file only on a test bench.
+    #[arg(long, default_value = rynas_api_types::surveillance::internal::STORAGE_FILE)]
+    storage_file: PathBuf,
     /// Test bench only: a uid besides root allowed on the internal routes (a `--dry-system`
     /// rynasd running as an ordinary user). Never set by the package's unit.
     #[arg(long, hide = true)]
@@ -111,6 +114,18 @@ fn run(args: Args) -> Result<(), String> {
         }
         if let Err(e) = ctx.access.reload_default() {
             tracing::warn!("access list: {e}");
+        }
+        // V2: the recordings folder, then crash recovery (files left open by a crash are cut
+        // to their last complete fragment) before any recorder starts
+        ctx.pipeline.storage.set_path(args.storage_file.clone());
+        if let Err(e) = ctx.pipeline.storage.reload() {
+            tracing::warn!("recordings folder: {e}");
+        }
+        let recorder = ctx.pipeline.recorder.clone();
+        match tokio::task::spawn_blocking(move || recorder.recover()).await.map_err(|e| e.to_string())? {
+            Ok(r) if r != rynas_surveillance::record::RecoveryReport::default() => tracing::info!("recordings recovered: {r:?}"),
+            Ok(_) => {}
+            Err(e) => tracing::error!("recordings recovery: {e}"),
         }
         rynas_surveillance::camera::init(&ctx)?;
         tracing::info!("rynas-surveillanced {} serving ({cameras} cameras, {enabled} enabled)", env!("CARGO_PKG_VERSION"));

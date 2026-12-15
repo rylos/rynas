@@ -428,6 +428,8 @@ pub fn routes() -> Router<AppState> {
         .route("/surveillance/cameras/test", post(forward))
         .route("/surveillance/discovery", post(forward))
         .route("/surveillance/sync", post(forward))
+        // V2: the recordings location (rynasd, administrators)
+        .route("/surveillance/storage", get(forward).put(forward))
         .route("/apps/installed/{stack}/{action}", post(forward))
         // Syncthing adoption (docs/phase2/syncthing.md §3)
         .route("/syncthing/adopt/preview", post(forward))
@@ -518,6 +520,12 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/repositories/{id}/restore", post(forward))
         .route("/backup/restic/repositories/{id}/adopt/plan", post(forward))
         .route("/backup/restic/repositories/{id}/adopt", post(forward))
+        // B6 part 1 (docs/backup/plan.md "B6 (part 1) API"): a job's recovery kit, its
+        // repository's keys; what shows a password needs a recent sign-in
+        .route("/backup/restic/jobs/{name}/recovery-kit", post(forward_fresh))
+        .route("/backup/restic/jobs/{name}/keys", get(forward).post(forward_fresh))
+        .route("/backup/restic/jobs/{name}/keys/rotate", post(forward_fresh))
+        .route("/backup/restic/jobs/{name}/keys/{id}", delete(forward))
         // PC backup, file method (D-PCBACKUP): groups, PCs, pairing codes, versions,
         // browse, streamed downloads and zips, recovery kits, restore codes; the agents'
         // own routes are in crate::pc_agent

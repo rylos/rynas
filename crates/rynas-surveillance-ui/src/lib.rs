@@ -12,6 +12,9 @@ pub mod cameras;
 pub mod i18n;
 pub mod live;
 pub mod wizard;
+// V2: recordings (work package U)
+pub mod events;
+pub mod storage;
 
 use leptos::prelude::*;
 use rynas_api_types::surveillance::SurveillanceStatus;
@@ -202,6 +205,8 @@ fn Root() -> impl IntoView {
                     Status::Ready(_) if section.get() == Section::Settings => view! { <camera_page::SettingsSection/> }.into_any(),
                     // stills until the live video of V3
                     Status::Ready(_) if section.get() == Section::Live => view! { <live::LiveSection/> }.into_any(),
+                    // the recorded clips (V2)
+                    Status::Ready(_) if section.get() == Section::Events => view! { <events::EventsSection/> }.into_any(),
                     // recordings and the event history come with the next version
                     Status::Ready(_) => live::soon(section.get()),
                 }}

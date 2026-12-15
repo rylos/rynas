@@ -417,6 +417,44 @@ fn pc_repository_keys_stream_and_min_age() {
     assert!(!r.1, "{}", r.2);
 }
 
+/// B6 keys: the list marks the key the request opened (`current`) and the keys another
+/// password opens (`in_use`); a labelled key carries its label, user and creation time and
+/// opens the repository; the current key is never removed; another one is.
+#[test]
+fn repository_keys_list_add_remove() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let nas = spec(&repo, PW);
+    let r = run(&nas, WorkerOp::Init);
+    assert!(matches!(last(&r), WorkerEvent::Initialized { created: true }), "{}", r.2);
+    let r = run(&nas, WorkerOp::ListKeys { passwords: vec![] });
+    let WorkerEvent::Keys { list } = last(&r).clone() else { panic!("{}", r.2) };
+    assert_eq!(list.len(), 1);
+    assert!(list[0].current && !list[0].in_use);
+    let own = list[0].id.clone();
+    let r = run(&nas, WorkerOp::AddLabelledKey { password: "offline-copy-pw".into(), hostname: "offline copy".into(), username: "marco".into() });
+    let WorkerEvent::KeyAdded { id } = last(&r).clone() else { panic!("{}", r.2) };
+    assert!(!r.2.contains("offline-copy-pw"), "the new password is never printed: {}", r.2);
+    // listed through the new key: it is the current one, the NAS' own is in use by "another job"
+    let other = spec(&repo, "offline-copy-pw");
+    let r = run(&other, WorkerOp::ListKeys { passwords: vec![PW.into()] });
+    let WorkerEvent::Keys { list } = last(&r).clone() else { panic!("{}", r.2) };
+    assert_eq!(list.len(), 2);
+    let added = list.iter().find(|k| k.id == id).unwrap();
+    assert!(added.current && !added.in_use);
+    assert_eq!((added.hostname.as_str(), added.username.as_str()), ("offline copy", "marco"));
+    assert!(added.created_ms.is_some_and(|ms| ms > 1_700_000_000_000));
+    let nas_key = list.iter().find(|k| k.id == own).unwrap();
+    assert!(!nas_key.current && nas_key.in_use);
+    // never the key the request opened with
+    let r = run(&nas, WorkerOp::RemoveKey { id: own.clone() });
+    assert!(!r.1, "{}", r.2);
+    let r = run(&nas, WorkerOp::RemoveKey { id });
+    assert!(matches!(last(&r), WorkerEvent::KeyRemoved), "{}", r.2);
+    let r = run(&other, WorkerOp::ListKeys { passwords: vec![] });
+    assert!(!r.1, "the removed key opens nothing: {}", r.2);
+}
+
 #[test]
 fn invalid_request_is_an_error_line() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rynas-backup-worker"))

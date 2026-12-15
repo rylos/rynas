@@ -1556,6 +1556,10 @@ kbd {
 .rule > .switch-row, .rule-remove { grid-column: 1 / -1; }
 .rule-remove { justify-self: start; }
 .plain-list { margin: 0; padding: 0; list-style: none; font-weight: 500; }
+/* a PC's home networks (Backup › PC settings › Conditions) */
+.pc-net { display: flex; align-items: center; gap: var(--s-2); padding: var(--s-1) 0; border-top: 1px solid var(--border); min-width: 0; }
+.pc-net:first-child { border-top: 0; }
+.pc-net-text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s-2); overflow-wrap: anywhere; }
 /* Users adopt / UID change */
 .id-paths { min-width: 0; overflow-wrap: anywhere; }
 .id-folders { display: flex; flex-direction: column; gap: var(--s-1); }
@@ -2585,6 +2589,11 @@ body:has(.sysp-overlay), body:has(.sysp-overlay) .main { overflow: hidden; }
   .app { height: auto; display: block; }
   .main { overflow: visible; }
 }
+
+/* Backup job recovery kit and keys (pages/backup/restic_keys): the password beside its QR code */
+.rk-pw { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); margin: var(--s-2) 0; min-width: 0; }
+.rk-pw .secret.rk { flex: 1 1 200px; min-width: 0; }
+.rk-pw .qr { width: 148px; height: 148px; }
 
 /* Wake-on-LAN (pages/wake): the device list, the wake progress under a row, the Sleep menu */
 .wol-name { display: flex; align-items: flex-start; gap: var(--s-2); min-width: 0; }

@@ -1,5 +1,5 @@
 //! QR code drawn as SVG (qrcodegen, no image or canvas): used for the TOTP enrollment URI, the pairing codes
-//! of mobile devices and the Android app's address.
+//! of mobile devices, the Android app's address and a backup job's repository password.
 
 use leptos::prelude::*;
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -38,4 +38,15 @@ pub fn QrSvg(#[prop(into)] text: String, #[prop(optional)] label: Option<&'stati
             </svg>
         }
     })
+}
+
+/// The QR code of `text` as a standalone SVG document fragment (dark on white, `px` wide), for
+/// pages made in the browser and saved as files (a backup job's recovery kit).
+pub fn svg_markup(text: &str, px: u32) -> Option<String> {
+    let qr = QrCode::encode_text(text, QrCodeEcc::Medium).ok()?;
+    let size = qr.size() + 8;
+    Some(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{px}\" height=\"{px}\" viewBox=\"0 0 {size} {size}\" shape-rendering=\"crispEdges\"><rect width=\"{size}\" height=\"{size}\" fill=\"#fff\"/><path d=\"{}\" fill=\"#000\"/></svg>",
+        path(&qr)
+    ))
 }

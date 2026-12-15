@@ -197,8 +197,10 @@ pub enum Decision {
 }
 
 /// [`Decision`] at `now_ms`. Skipped starts are reported only to a NAS that sent the shared
-/// trigger (an older one would count them as failed runs).
-pub fn decide(st: &State, started_ms: u64, now_ms: u64, tz: &TimeZone) -> Decision {
+/// trigger (an older one would count them as failed runs). `held` says whether the plan's
+/// conditions hold a start back (`crate::conditions::held_now`); it is asked only when a
+/// backup is due, not paused and inside its window.
+pub fn decide(st: &State, started_ms: u64, now_ms: u64, tz: &TimeZone, held: impl FnOnce() -> Option<SkipReason>) -> Decision {
     let s = st.plan.schedule();
     if now_ms < due_ms(st, started_ms) {
         return Decision::Idle;
@@ -214,7 +216,8 @@ pub fn decide(st: &State, started_ms: u64, now_ms: u64, tz: &TimeZone) -> Decisi
     {
         Some(SkipReason::Window)
     } else {
-        None
+        // the plan's conditions (home network, battery): read only now
+        held()
     };
     match blocked {
         Some(r) if may_report(r) => Decision::Skip(r),
@@ -444,6 +447,12 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
     let mut last_poll_error: Option<Instant> = None;
     // the trust and addresses: at the first contact, then every few hours
     let mut trust_due = 0u64;
+    // when a start the plan's conditions held back is looked at again
+    let mut recheck_at = 0u64;
+    // a start held back by the plan's conditions whose report the NAS has not had yet (away
+    // from home the NAS is often out of reach): told at the next check it answers, so a PC
+    // that reaches it from elsewhere is not taken as late; logged once
+    let mut unreported: Option<SkipReason> = None;
     let end = mode.for_s.map(|s| Instant::now() + Duration::from_secs(s));
     while !STOP.load(Ordering::SeqCst) && end.is_none_or(|e| Instant::now() < e) {
         // a short poll while a backup runs (to see Cancel), a long one otherwise, ending when
@@ -451,10 +460,14 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
         let wait = if running.is_some() {
             5
         } else {
-            next_due(&st, effective_start(&st, started, now_ms()), now_ms()).map_or(50, |d| (d.saturating_sub(now_ms()) / 1000).clamp(5, 50))
+            next_due(&st, effective_start(&st, started, now_ms()), now_ms())
+                .map_or(50, |d| (d.max(recheck_at).saturating_sub(now_ms()) / 1000).clamp(5, 50))
         };
         let wait = end.map_or(wait, |e| wait.min(e.saturating_duration_since(Instant::now()).as_secs().max(1)));
-        match poll(&st, wait) {
+        let polled = poll(&st, wait);
+        // the NAS answered (the network condition's fallback)
+        let nas_answered = polled.is_ok();
+        match polled {
             Ok((plan, url)) => {
                 // the whole plan: a NAS whose zone changed sends the same revision
                 if plan.rev != st.plan.rev || plan != st.plan {
@@ -477,7 +490,11 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                         st.handled_command = id;
                         let _ = State::update(|s| s.handled_command = id);
                         if running.is_none() {
-                            eprintln!("back up now (from the NAS)");
+                            // the plan's conditions are for scheduled backups only
+                            match crate::conditions::held_now(&st.plan.plan, exec.as_ref(), &st.url, true) {
+                                Some(r) => eprintln!("back up now (from the NAS), although {}", crate::conditions::why(r)),
+                                None => eprintln!("back up now (from the NAS)"),
+                            }
                             running = start_backup(RunTrigger::Manual, mode).map_err(|e| eprintln!("{e}")).ok();
                             woken_run = None;
                         }
@@ -533,11 +550,14 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                 }
                 // the PC's facts: after the first good contact, then every 6 h when changed
                 let now = now_ms();
+                // the network the PC is on: its default gateways' MACs
+                let gateways = || crate::conditions::gateway_macs(&crate::conditions::read_net(std::path::Path::new("/proc"), exec.as_ref(), false));
                 if facts.addresses_due(now) {
-                    facts.check_addresses(now, &crate::facts::ipv4_by_name());
+                    facts.check_addresses(now, &crate::facts::ipv4_by_name(), &gateways());
                 }
                 if facts.due(now) {
-                    let f = crate::facts::collect(exec.as_ref(), sys, &crate::facts::ipv4_by_name(), &st.wol_kept, root_btrfs);
+                    let mut f = crate::facts::collect(exec.as_ref(), sys, &crate::facts::ipv4_by_name(), &st.wol_kept, root_btrfs);
+                    f.gateways = gateways();
                     facts.tick(now, f, |f| client_of(&st).and_then(|c| crate::facts::post(&c, f)));
                 }
                 last_poll_error = None;
@@ -594,9 +614,22 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                 take_outcome(&mut st, &fresh);
             }
             let now = now_ms();
-            match decide(&st, effective_start(&st, started, now), now, &zone(&st.plan)) {
+            // a start the plan's conditions held back: looked at again after a while
+            let decision = if now < recheck_at {
+                Decision::Idle
+            } else {
+                let mut held = None;
+                let d = decide(&st, effective_start(&st, started, now), now, &zone(&st.plan), || {
+                    held = crate::conditions::held_now(&st.plan.plan, exec.as_ref(), &st.url, nas_answered);
+                    held
+                });
+                recheck_at = if held.is_some() { now + crate::conditions::RECHECK_MS } else { 0 };
+                d
+            };
+            match decision {
                 Decision::Idle => {}
                 Decision::Start(trigger) => {
+                    unreported = None;
                     woken_run = crate::power::recent_wake(&st.plan, now);
                     if woken_run.is_some() {
                         eprintln!("scheduled backup (the NAS woke this PC for it)");
@@ -613,16 +646,35 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                     }
                 }
                 Decision::Skip(reason) => {
-                    match reason {
-                        SkipReason::Paused => eprintln!("a backup is due, but scheduled backups are paused"),
-                        _ => eprintln!("a backup is due outside the allowed window: it starts when the window opens"),
+                    let condition = matches!(reason, SkipReason::NotHome | SkipReason::OnBattery);
+                    let logged = condition && unreported == Some(reason);
+                    if !logged {
+                        match reason {
+                            SkipReason::Paused => eprintln!("a backup is due, but scheduled backups are paused"),
+                            SkipReason::NotHome => eprintln!("a backup is due, but this PC is not on its home network: it starts once it is"),
+                            SkipReason::OnBattery => eprintln!("a backup is due, but this PC runs on battery: it starts on mains power"),
+                            _ => eprintln!("a backup is due outside the allowed window: it starts when the window opens"),
+                        }
                     }
-                    if let Err(e) = report_skip(&st, reason, now) {
-                        eprintln!("report to the NAS: {e}");
+                    let sent = if condition && !nas_answered { Err("the NAS did not answer".to_string()) } else { report_skip(&st, reason, now) };
+                    match sent {
+                        // the conditions: told again at the next check the NAS answers
+                        Err(e) if condition => {
+                            if !logged {
+                                eprintln!("report to the NAS: {e} (told once it answers)");
+                            }
+                            unreported = Some(reason);
+                        }
+                        r => {
+                            if let Err(e) = r {
+                                eprintln!("report to the NAS: {e}");
+                            }
+                            unreported = None;
+                            // noted even when the NAS did not answer: one report per wait
+                            st.skip_noted = Some((now, reason));
+                            let _ = State::update(|s| s.skip_noted = Some((now, reason)));
+                        }
                     }
-                    // noted even when the NAS did not answer: one report per wait
-                    st.skip_noted = Some((now, reason));
-                    let _ = State::update(|s| s.skip_noted = Some((now, reason)));
                 }
             }
         }
@@ -709,9 +761,9 @@ mod tests {
         let afternoon = rome_ms("2026-11-17T15:00");
         // older NAS: due at 14:00, started at once, no skipped starts ever reported
         assert_eq!(next_due(&st, 0, 0), Some(rome_ms("2026-11-17T14:00")));
-        assert_eq!(decide(&st, 0, afternoon, &tz), Decision::Start(RunTrigger::Timer));
+        assert_eq!(decide(&st, 0, afternoon, &tz, || None), Decision::Start(RunTrigger::Timer));
         st.plan.plan.paused = true;
-        assert_eq!(decide(&st, 0, afternoon, &tz), Decision::Idle);
+        assert_eq!(decide(&st, 0, afternoon, &tz, || None), Decision::Idle);
         st.plan.plan.paused = false;
         // new NAS: the trigger wins over the old fields; waits for 22:00 in the NAS's zone
         st.plan.trigger = Some(TaskTrigger::Interval { hours: 6, after_boot_min: 0 });
@@ -720,22 +772,22 @@ mod tests {
         assert_eq!(next_due(&st, 0, 0), Some(rome_ms("2026-11-17T22:00")));
         // overdue since the night and the window closed now: the next opening, never the past
         assert_eq!(next_due(&st, 0, rome_ms("2026-11-18T09:00")), Some(rome_ms("2026-11-18T22:00")));
-        assert_eq!(decide(&st, 0, afternoon, &tz), Decision::Skip(SkipReason::Window));
+        assert_eq!(decide(&st, 0, afternoon, &tz, || None), Decision::Skip(SkipReason::Window));
         // reported once per wait
         st.skip_noted = Some((afternoon, SkipReason::Window));
-        assert_eq!(decide(&st, 0, afternoon + 3_600_000, &tz), Decision::Idle);
+        assert_eq!(decide(&st, 0, afternoon + 3_600_000, &tz, || None), Decision::Idle);
         // the window opens: the backup starts (a retry after a failure)
-        assert_eq!(decide(&st, 0, rome_ms("2026-11-17T22:00"), &tz), Decision::Start(RunTrigger::Timer));
+        assert_eq!(decide(&st, 0, rome_ms("2026-11-17T22:00"), &tz, || None), Decision::Start(RunTrigger::Timer));
         st.failures = 1;
         st.last_attempt_ms = Some(rome_ms("2026-11-17T22:00"));
-        assert_eq!(decide(&st, 0, rome_ms("2026-11-17T22:05"), &tz), Decision::Idle);
-        assert_eq!(decide(&st, 0, rome_ms("2026-11-17T22:10"), &tz), Decision::Start(RunTrigger::Retry));
+        assert_eq!(decide(&st, 0, rome_ms("2026-11-17T22:05"), &tz, || None), Decision::Idle);
+        assert_eq!(decide(&st, 0, rome_ms("2026-11-17T22:10"), &tz, || None), Decision::Start(RunTrigger::Retry));
         // a retry due after the window closed waits for the next night
-        assert_eq!(decide(&st, 0, rome_ms("2026-11-18T00:10"), &tz), Decision::Idle);
+        assert_eq!(decide(&st, 0, rome_ms("2026-11-18T00:10"), &tz, || None), Decision::Idle);
         // still waiting a day later: reported again; another reason at once
-        assert_eq!(decide(&st, 0, afternoon + 86_400_000, &tz), Decision::Skip(SkipReason::Window));
+        assert_eq!(decide(&st, 0, afternoon + 86_400_000, &tz, || None), Decision::Skip(SkipReason::Window));
         st.plan.plan.paused = true;
-        assert_eq!(decide(&st, 0, afternoon + 86_400_000 + 60_000, &tz), Decision::Skip(SkipReason::Paused));
+        assert_eq!(decide(&st, 0, afternoon + 86_400_000 + 60_000, &tz, || None), Decision::Skip(SkipReason::Paused));
         assert_eq!(next_due(&st, 0, 0), None);
         // the zone: the NAS's, else the PC's
         assert_eq!(zone(&st.plan).iana_name(), Some("Europe/Rome"));
@@ -746,6 +798,32 @@ mod tests {
         let z = zone(&st.plan);
         assert!(!rynas_schedule::window::is_open(&night(), &z, rome_ms("2026-07-01T21:30")));
         assert!(rynas_schedule::window::is_open(&night(), &z, rome_ms("2026-07-01T22:30")));
+    }
+
+    /// The plan's conditions (home network, battery): asked only when a start is due and
+    /// allowed, reported once per wait like the window, and the backup starts once they let it.
+    #[test]
+    fn conditions_hold_a_start_back() {
+        let tz = TimeZone::get("Europe/Rome").unwrap();
+        let mut st = State::default();
+        st.plan.trigger = Some(TaskTrigger::Interval { hours: 24, after_boot_min: 0 });
+        st.plan.plan.start_delay_min = 0;
+        st.plan.plan.home_networks = vec!["a8:bb:cc:00:00:01".into()];
+        st.last_ok_ms = Some(rome_ms("2026-11-17T08:00"));
+        let away = || Some(SkipReason::NotHome);
+        // not due: the conditions are not even read
+        assert_eq!(decide(&st, 0, rome_ms("2026-11-17T09:00"), &tz, || panic!("read too early")), Decision::Idle);
+        let due = rome_ms("2026-11-18T09:00");
+        assert_eq!(decide(&st, 0, due, &tz, away), Decision::Skip(SkipReason::NotHome));
+        st.skip_noted = Some((due, SkipReason::NotHome));
+        assert_eq!(decide(&st, 0, due + 60_000, &tz, away), Decision::Idle);
+        // on battery is another reason: reported at once
+        assert_eq!(decide(&st, 0, due + 120_000, &tz, || Some(SkipReason::OnBattery)), Decision::Skip(SkipReason::OnBattery));
+        // home again: the overdue backup starts (a timer start, not a failure's retry)
+        assert_eq!(decide(&st, 0, due + 180_000, &tz, || None), Decision::Start(RunTrigger::Timer));
+        // paused wins, and the conditions are not read then
+        st.plan.plan.paused = true;
+        assert_eq!(decide(&st, 0, due + 240_000, &tz, || panic!("read while paused")), Decision::Skip(SkipReason::Paused));
     }
 
     #[test]
@@ -795,15 +873,15 @@ mod tests {
         st.plan.plan.start_delay_min = 10;
         let started = 100_000_000_000;
         st.last_ok_ms = Some(started - 2 * 86_400_000);
-        assert_eq!(decide(&st, effective_start(&st, started, started + 1000), started + 1000, &tz), Decision::Idle);
+        assert_eq!(decide(&st, effective_start(&st, started, started + 1000), started + 1000, &tz, || None), Decision::Idle);
         st.plan.woken_ms = Some(started - 60_000);
         assert_eq!(effective_start(&st, started, started + 1000), started - 600_000);
-        assert_eq!(decide(&st, effective_start(&st, started, started + 1000), started + 1000, &tz), Decision::Start(RunTrigger::Timer));
+        assert_eq!(decide(&st, effective_start(&st, started, started + 1000), started + 1000, &tz, || None), Decision::Start(RunTrigger::Timer));
         // an old wake: the delay again
         assert_eq!(effective_start(&st, started, started + 31 * 60_000), started);
         // woken, but nothing due: nothing starts
         st.last_ok_ms = Some(started - 3_600_000);
-        assert_eq!(decide(&st, effective_start(&st, started, started + 1000), started + 1000, &tz), Decision::Idle);
+        assert_eq!(decide(&st, effective_start(&st, started, started + 1000), started + 1000, &tz, || None), Decision::Idle);
     }
 
     /// Set times (0.8.21): a time missed while the PC was off is caught up once, the delay
@@ -821,12 +899,12 @@ mod tests {
         st.last_ok_ms = Some(rome_ms("2026-11-16T02:05"));
         let start = rome_ms("2026-11-17T08:00");
         assert_eq!(due_ms_at(&st, start, None), start + 600_000);
-        assert_eq!(decide(&st, start, start + 300_000, &tz), Decision::Idle);
-        assert_eq!(decide(&st, start, start + 600_000, &tz), Decision::Start(RunTrigger::Timer));
+        assert_eq!(decide(&st, start, start + 300_000, &tz, || None), Decision::Idle);
+        assert_eq!(decide(&st, start, start + 600_000, &tz, || None), Decision::Start(RunTrigger::Timer));
         // that run ends at 08:12: tomorrow at 02:00, no second catch-up
         st.last_ok_ms = Some(start + 720_000);
         assert_eq!(next_due(&st, start, start + 720_000), Some(rome_ms("2026-11-18T02:00")));
-        assert_eq!(decide(&st, start, rome_ms("2026-11-17T23:00"), &tz), Decision::Idle);
+        assert_eq!(decide(&st, start, rome_ms("2026-11-17T23:00"), &tz, || None), Decision::Idle);
         // with a window 22–24 the 02:00 time is outside it: the next opening
         st.plan.plan.window = Some(night());
         assert_eq!(next_due(&st, start, start + 720_000), Some(rome_ms("2026-11-18T22:00")));
@@ -843,11 +921,11 @@ mod tests {
         // a fixed noon: with the clock the next 03:00 is under an hour away between 02:00 and 03:00
         let t = rome_ms("2026-11-18T12:00");
         st.last_ok_ms = Some(t - 2 * 86_400_000);
-        assert_eq!(decide(&st, t, t + 61_000, &tz), Decision::Start(RunTrigger::Timer));
+        assert_eq!(decide(&st, t, t + 61_000, &tz, || None), Decision::Start(RunTrigger::Timer));
         st.last_ok_ms = Some(t + 63_000);
         let d = due_ms_at(&st, t, None);
         assert!(d > t + 3_600_000, "due {} s after start", (d - t) / 1000);
-        assert_eq!(decide(&st, t, t + 68_000, &tz), Decision::Idle);
+        assert_eq!(decide(&st, t, t + 68_000, &tz, || None), Decision::Idle);
     }
 
     /// Also at every start of the PC (0.8.21, on top of the interval or the calendar): the

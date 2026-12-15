@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use leptos::prelude::*;
 use rynas_api_types::surveillance::{
-    CameraErrorCode, CameraHealth, CameraList, CameraState, EventDriver, EventKind, EventSourceChoice, HealthLevel, HealthList,
+    CameraErrorCode, CameraHealth, CameraList, CameraState, EventDriver, EventKind, EventSourceChoice, HealthLevel, HealthList, ManualRecordInput,
+    ManualRecording, RecorderState, RecordingNow,
 };
 
 use crate::api;
-use crate::i18n::{ago, t, tf, when};
+use crate::i18n::{ago, dur, secs_until, t, tf, unit, when};
 
 /// Where the list is.
 pub const LIST: &str = "/surveillance/cameras";
@@ -210,6 +211,7 @@ pub fn kind_key(k: EventKind) -> &'static str {
         EventKind::Tamper => "kind.tamper",
         EventKind::Io => "kind.io",
         EventKind::VideoLoss => "kind.video_loss",
+        EventKind::Manual => "kind.manual",
         EventKind::Other => "kind.other",
     }
 }
@@ -224,6 +226,9 @@ pub fn cam_err_key(c: CameraErrorCode) -> &'static str {
         CameraErrorCode::NoCredentials => "camerr.no_credentials",
         CameraErrorCode::Unsupported => "camerr.unsupported",
         CameraErrorCode::Protocol => "camerr.protocol",
+        CameraErrorCode::NoStorage => "camerr.no_storage",
+        CameraErrorCode::StreamFailed => "camerr.stream_failed",
+        CameraErrorCode::DiskFull => "camerr.disk_full",
     }
 }
 
@@ -267,6 +272,12 @@ struct Row {
     state: &'static str,
     events: String,
     last_title: Option<String>,
+    /// V2: the user may watch it (and so record by hand).
+    live: bool,
+    /// V2: recording now (`true`: by hand).
+    rec: Option<bool>,
+    /// V2: why it cannot record.
+    rec_err: Option<CameraErrorCode>,
 }
 
 #[component]
@@ -274,7 +285,8 @@ fn CameraListView() -> impl IntoView {
     let admin = RwSignal::new(false);
     leptos::task::spawn_local(async move {
         if let Ok((_, a)) = api::session(false).await {
-            admin.set(a);
+            // the list may be gone already (left for another section)
+            admin.try_set(a);
         }
     });
     let list: RwSignal<Option<Result<CameraList, api::Err>>> = RwSignal::new(None);
@@ -286,19 +298,22 @@ fn CameraListView() -> impl IntoView {
         leptos::task::spawn_local(async move {
             let r = api::sv_get::<CameraList>("/cameras").await;
             // a poll that fails keeps what is shown, unless nothing is
-            if (r.is_ok() || !quiet || !matches!(list.get_untracked(), Some(Ok(_)))) && list.get_untracked().as_ref() != Some(&r) {
-                list.set(Some(r));
+            // try_: the list may be gone already (left for another section)
+            if list.try_with_untracked(|l| (r.is_ok() || !quiet || !matches!(l, Some(Ok(_)))) && l.as_ref() != Some(&r)) == Some(true) {
+                list.try_set(Some(r));
             }
             if let Ok(h) = api::sv_get::<HealthList>("/status/cameras").await {
                 let m: HashMap<u64, CameraHealth> = h.cameras.into_iter().map(|c| (c.camera_id, c)).collect();
-                if health.get_untracked() != m {
-                    health.set(m);
+                if health.try_with_untracked(|old| *old != m) == Some(true) {
+                    health.try_set(m);
                 }
             }
         });
     };
     load(false);
     poll(Duration::from_secs(10), move || load(true));
+    // whose manual-recording durations are open
+    let rec_open: RwSignal<Option<u64>> = RwSignal::new(None);
     let rows = Memo::new(move |_| {
         let Some(Ok(l)) = list.get() else { return Vec::new() };
         let hs = health.get();
@@ -316,6 +331,9 @@ fn CameraListView() -> impl IntoView {
                     state: state_key(h.map(|h| h.state).unwrap_or(c.state)),
                     events: events_line(c.enabled, h, 0.0),
                     last_title: h.and_then(|h| h.last_event_ms).map(when),
+                    live: c.rights.live && c.enabled,
+                    rec: h.and_then(|h| recording_now(&h.recording)),
+                    rec_err: h.and_then(|h| h.recording.error.as_ref()).map(|e| e.code),
                 }
             })
             .collect::<Vec<_>>()
@@ -329,6 +347,7 @@ fn CameraListView() -> impl IntoView {
                 </button>
             </Show>
         </div>
+        <crate::storage::StorageNotice show=Signal::derive(move || admin.get() && matches!(list.get(), Some(Ok(l)) if !l.cameras.is_empty()))/>
         {move || match list.get() {
             None => loading(),
             Some(Err(e)) => err_note(&e, Some(Callback::new(move |_| load(false)))),
@@ -345,19 +364,213 @@ fn CameraListView() -> impl IntoView {
                         <li class="sv-cam">
                             <div class="sv-cam-top">
                                 {link(camera_href(r.id), "sv-cam-name", r.name.clone())}
-                                {if r.connecting { connecting_badge() } else { health_badge(r.level).into_any() }}
+                                <span class="sv-cam-badges">
+                                    {r.rec.map(recording_badge)}
+                                    {if r.connecting { connecting_badge() } else { health_badge(r.level).into_any() }}
+                                </span>
                             </div>
                             <p class="sv-cam-meta">
                                 {(!r.what.is_empty()).then(|| view! { <span>{r.what.clone()}</span> })}
                                 <span>{t(r.state)}</span>
                             </p>
                             <p class="sv-cam-events" title=r.last_title.clone()>{r.events.clone()}</p>
+                            {r.rec_err.map(|c| view! { <p class="sv-warn-text sv-cam-rec-err" role="note"><span aria-hidden="true">"▲ "</span>{t(cam_err_key(c))}</p> })}
+                            {r.live.then(|| {
+                                let id = r.id;
+                                view! {
+                                    <RecordControl
+                                        id=id
+                                        manual=Signal::derive(move || health.with(|m| m.get(&id).and_then(|h| h.recording.manual.clone())))
+                                        open=rec_open
+                                        on_done=Callback::new(move |_| load(true))
+                                    />
+                                }
+                            })}
                         </li>
                     </For>
                 </ul>
             }
             .into_any(),
         }}
+    }
+}
+
+// --- V2: recording state and manual recording (work package U) ----------------------------------
+
+/// The recorder records now (`Some`; `true`: a manual recording runs).
+pub fn recording_now(r: &RecordingNow) -> Option<bool> {
+    if r.manual.is_some() {
+        return Some(true);
+    }
+    matches!(r.state, RecorderState::Recording | RecorderState::PostRoll).then_some(false)
+}
+
+/// The red "Recording" badge (word and dot, never colour alone).
+pub fn recording_badge(manual: bool) -> AnyView {
+    view! {
+        <span class="sv-rec-badge">
+            <span class="sv-rec-dot" aria-hidden="true">"●"</span>
+            {if manual { t("rec.badge.manual") } else { t("rec.badge") }}
+        </span>
+    }
+    .into_any()
+}
+
+/// The durations offered for a manual recording, seconds; 0: until stopped (D-SV-MANUAL).
+pub const REC_CHOICES: [u32; 6] = [1800, 3600, 7200, 14_400, 28_800, 0];
+/// Extend adds this much, seconds.
+pub const REC_EXTEND_S: u64 = 1800;
+/// Where the last duration used is kept (this browser).
+const REC_LAST_KEY: &str = "rynas-sv-rec-last";
+
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok()?
+}
+
+fn rec_last() -> Option<u32> {
+    local_storage()?.get_item(REC_LAST_KEY).ok()??.parse().ok()
+}
+
+/// The choices, the last one used first.
+pub fn rec_choices(last: Option<u32>) -> Vec<u32> {
+    let mut v = REC_CHOICES.to_vec();
+    if let Some(i) = last.and_then(|l| v.iter().position(|c| *c == l)) {
+        let c = v.remove(i);
+        v.insert(0, c);
+    }
+    v
+}
+
+fn rec_choice_text(s: u32) -> String {
+    match s {
+        0 => t("rec.until_stop").to_string(),
+        s if s < 3600 => unit(f64::from(s / 60), "minute"),
+        s => unit(f64::from(s / 3600), "hour"),
+    }
+}
+
+/// What a failed record request says (409: the camera cannot record now).
+fn rec_err_text(e: &api::Err) -> &'static str {
+    if e.status == 409 { t("rec.err.cannot") } else { t(e.key()) }
+}
+
+/// The Record button with its durations, or the running manual recording with its remaining
+/// time, Extend and Stop (`cameras/{id}/record`). `manual` is the state from the camera's
+/// status; `open` says whose duration list is open (one at a time on a page).
+#[component]
+pub fn RecordControl(id: u64, #[prop(into)] manual: Signal<Option<ManualRecording>>, open: RwSignal<Option<u64>>, #[prop(into)] on_done: Callback<()>) -> impl IntoView {
+    // the answer of the last action, until the status shows a change
+    let local: RwSignal<Option<Option<ManualRecording>>> = RwSignal::new(None);
+    Effect::new(move |prev: Option<Option<ManualRecording>>| {
+        let m = manual.get();
+        if prev.is_some_and(|p| p != m) {
+            local.set(None);
+        }
+        m
+    });
+    let cur = Memo::new(move |_| local.get().unwrap_or_else(|| manual.get()));
+    let busy = RwSignal::new(false);
+    let err: RwSignal<Option<api::Err>> = RwSignal::new(None);
+    // the remaining time moves on while a recording runs (no request)
+    let tick = RwSignal::new(0u32);
+    poll(Duration::from_secs(15), move || {
+        if cur.with_untracked(Option::is_some) {
+            tick.update(|t| *t += 1);
+        }
+    });
+    let run = move |method: &'static str, input: Option<ManualRecordInput>| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        err.set(None);
+        leptos::task::spawn_local(async move {
+            let url = format!("{}/cameras/{id}/record", api::BASE);
+            let r = match input {
+                None if method == "DELETE" => api::send_empty("DELETE", &url).await.map(|_| None),
+                i => api::send::<_, ManualRecording>(method, &url, i.as_ref()).await.map(Some),
+            };
+            match r {
+                Ok(m) => {
+                    local.try_set(Some(m));
+                    open.try_update(|o| {
+                        if *o == Some(id) {
+                            *o = None;
+                        }
+                    });
+                    on_done.run(());
+                }
+                Err(e) => {
+                    err.try_set(Some(e));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <div class="sv-rec">
+            {move || match cur.get() {
+                Some(m) => {
+                    tick.track();
+                    let left = match m.until_ms {
+                        Some(u) => tf("rec.left", &[("time", &dur(secs_until(u) as f64))]),
+                        None => t("rec.until_stopped").to_string(),
+                    };
+                    let until = m.until_ms;
+                    view! {
+                        <div class="sv-rec-run">
+                            <p class="sv-rec-line" role="status">
+                                <span class="sv-rec-dot" aria-hidden="true">"●"</span>
+                                {tf("rec.manual_running", &[("user", &m.by_user)])}" · "{left}
+                            </p>
+                            <div class="sv-rec-actions">
+                                {until.map(|u| view! {
+                                    <button type="button" class="sv-button sv-small" disabled=move || busy.get() on:click=move |_| {
+                                        let base = u.max(js_sys::Date::now() as u64);
+                                        run("PUT", Some(ManualRecordInput { duration_s: None, until_ms: Some(base + REC_EXTEND_S * 1000) }));
+                                    }>{t("rec.extend")}</button>
+                                })}
+                                <button type="button" class="sv-button sv-small sv-danger" disabled=move || busy.get() on:click=move |_| run("DELETE", None)>
+                                    {t("rec.stop")}
+                                </button>
+                            </div>
+                        </div>
+                    }
+                    .into_any()
+                }
+                None => view! {
+                    <div class="sv-rec-idle">
+                        <button
+                            type="button"
+                            class="sv-button sv-small sv-rec-btn"
+                            aria-expanded=move || (open.get() == Some(id)).to_string()
+                            on:click=move |_| open.update(|o| *o = if *o == Some(id) { None } else { Some(id) })
+                        >
+                            <span class="sv-rec-dot" aria-hidden="true">"●"</span>
+                            {t("rec.record")}
+                        </button>
+                        <Show when=move || open.get() == Some(id)>
+                            <div class="sv-rec-menu" role="group" aria-label=t("rec.for_how_long")>
+                                <span class="sv-rec-ask">{t("rec.for_how_long")}</span>
+                                {rec_choices(rec_last())
+                                    .into_iter()
+                                    .map(|s| view! {
+                                        <button type="button" class="sv-button sv-small sv-rec-choice" disabled=move || busy.get() on:click=move |_| {
+                                            if let Some(st) = local_storage() {
+                                                let _ = st.set_item(REC_LAST_KEY, &s.to_string());
+                                            }
+                                            run("POST", Some(ManualRecordInput { duration_s: (s > 0).then_some(s), until_ms: None }));
+                                        }>{rec_choice_text(s)}</button>
+                                    })
+                                    .collect_view()}
+                            </div>
+                        </Show>
+                    </div>
+                }
+                .into_any(),
+            }}
+            {move || err.get().map(|e| view! { <p class="sv-form-error" role="alert">{rec_err_text(&e)}</p> })}
+        </div>
     }
 }
 

@@ -1914,6 +1914,7 @@ err.backup_destination_full	目标位置没有足够的可用空间进行此备�
 err.backup_adopt_unconfirmed	此任务接管自现有备份。请先确认，然后才能运行。
 err.backup_definition_newer	此任务由更新版本的 rynas 保存。请先更新此 NAS。
 err.backup_repository_locked	此密码无法打开该存储库。
+err.backup_key_in_use	rynas 正在使用此密钥打开存储库，或它是最后一个密钥：无法删除。
 err.photos_choices_damaged	保存此应用照片所选用户的文件已损坏。这些用户的文件夹保持原样挂载。请在 NAS 上删除该文件（见下方），然后重新选择用户。
 pca.description_example	办公笔记本
 err.generic	操作失败，请重试。
@@ -2996,6 +2997,8 @@ sch.act.md_check	RAID 检查
 sch.act.md_check_continue	RAID 检查（继续）
 sch.skip.maintenance	已跳过，超出维护时段
 sch.skip.interrupted	已跳过，NAS 已重启
+sch.skip.not_home	已跳过，不在家庭网络
+sch.skip.on_battery	已跳过，正在使用电池
 sch.interrupted.again	NAS 重启时此任务仍在等待，现已重新启动。
 sch.interrupted.not_again	NAS 重启时此任务仍在等待，现已停止等待。
 sch.q.window	等待维护窗口（{when}）
@@ -6956,6 +6959,9 @@ pca.off_for	已离线 {time}
 pca.catch_up	开机后补做备份
 pca.next_backup	下次备份 {when}
 pca.not_seen	已 {time} 未联系
+pca.not_seen_home	已 {time} 未在家中出现
+pca.held.away	备份已等待 {time}：不在家庭网络
+pca.held.battery	备份已等待 {time}：正在使用电池
 pca.waiting_pc	等待电脑上线
 pca.starts_on_contact	电脑重新上线后开始备份。
 pca.pair_again	重新配对
@@ -7098,6 +7104,21 @@ pca.f.mode.every	每 N 小时
 pca.f.mode.calendar	在设定的时间
 pca.f.at_boot	每次电脑开机时也备份
 pca.f.at_boot_help	每次开机并等待设定的延迟后，额外运行一次备份，不受上次备份时间影响。原计划继续运行。单独重启代理不会触发此备份。
+pca.c.title	条件
+pca.c.home	仅在家庭网络
+pca.c.home_help	仅当电脑连接到以下网络之一时才启动计划备份，网络由其路由器识别。在其他地方备份会等待，电脑回家后不久即开始。「立即备份」始终可用。
+pca.c.here	此电脑当前在此网络
+pca.c.remove	移除网络 {mac}
+pca.c.add_now	使用此电脑当前所在的网络
+pca.c.list_help	每个网络即其路由器的硬件地址。在家连接电脑后，在此添加其网络。
+pca.c.now_unknown	电脑尚未报告其网络：代理（0.9.86 或更高版本）运行后会报告。
+pca.c.no_network	请至少添加一个网络，或关闭「仅在家庭网络」。
+pca.c.battery	不使用电池时
+pca.c.battery_help	电脑使用电池时计划备份会等待，接通电源后开始。「立即备份」始终可用。
+pca.c.min_pct	除非电量不低于（%）
+pca.c.min_pct_help	0：使用电池时从不备份。
+pca.c.charge_invalid	电量为 0 到 100 之间的数字。
+pca.c.old_agent	此电脑的代理（{version}）不支持这些条件，会在任何地方备份：请升级到 0.9.86 或更高版本。
 pca.f.old_agent_mode	此电脑的代理（{version}）不支持定时点和开机备份。升级到 0.8.21 或更高版本前，将继续按近似频率定期备份。
 pca.f.consistency	无快照时的文件一致性
 pca.f.read	未使用 LVM 的 ext 和 XFS
@@ -7135,6 +7156,10 @@ task.pcbackup.retention	应用电脑备份保留策略
 task.pcbackup.delete-group	删除电脑备份组
 nev.pcbackup.agent_late.title.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份
 nev.pcbackup.agent_late.body.hours.other	{device} 在计划备份时处于开机状态，但任务未运行。距上次成功备份已超过 {hours} 小时。
+nev.pcbackup.agent_away.title.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份：未在家中出现
+nev.pcbackup.agent_away.body	每次应备份时 {device} 虽已开机，但不在家庭网络；回家后将进行备份。
+nev.pcbackup.agent_on_battery.title.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份：正在使用电池
+nev.pcbackup.agent_on_battery.body	每次应备份时 {device} 虽已开机，但正在使用电池；接通电源后将进行备份。
 nev.pcbackup.agent_critical.title.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份
 nev.pcbackup.agent_critical.body.hours.other	{device} 在计划备份时处于开机状态，但任务未运行。已连续 {hours} 小时没有成功备份。
 nev.pcbackup.agent_resumed.title	已恢复接收 {device} 的备份
@@ -7906,6 +7931,54 @@ bk.v.cloud_folder	请输入云端文件夹。
 bk.sp.full_in.other	约 {n} 天后用满
 bk.ra.problems.other	{n} 个来源需要处理
 bk.ra.continues.other	延续旧 NAS 的 {n} 个版本
+bk.rk.title	恢复
+bk.rk.intro	借助恢复资料，标准版 restic 可以在任何计算机上打开此备份，无需此 NAS。请将其密码保存在密码管理器中。
+bk.rk.kit_open	显示恢复资料
+bk.rk.kit_last	上次显示恢复资料：{when}。
+bk.rk.kit_never	自设置密码以来尚未显示过恢复资料：请显示它，并将密码保存在密码管理器中。
+bk.rk.pw_changed	密码修改于：{when}。
+bk.rk.not_applied	任务应用后可用。
+bk.rk.with_secrets	包含目标的登录信息
+bk.rk.with_secrets_help	关闭：恢复资料只列出名称，不含其值。开启：请像保管密码一样保管恢复资料。
+bk.rk.rotate	更改存储库密码
+bk.rk.rotate_q	rynas 将为此存储库使用新密码，并删除其旧密钥：之前显示的恢复资料将失效。其他密钥仍然有效。
+bk.rk.rotated	密码已更改：请保存新的恢复资料。
+bk.rk.keys	密钥
+bk.rk.keys_text	每个密钥都是一个可打开存储库的密码。可为每位管理员或离线副本添加一个密钥；删除密钥即可将其撤销。
+bk.rk.key_add	新密钥
+bk.rk.key_add_text	rynas 会为该密钥生成新密码，且只显示一次。
+bk.rk.key_label	密钥用途
+bk.rk.key_label_ph	笔记本电脑、离线副本…
+bk.rk.label_long	最多 64 个字符。
+bk.rk.key_created	已添加存储库密钥
+bk.rk.key_once	此密码只在此时显示。请将其保存在密码管理器中：有了它，标准版 restic 即可打开存储库。
+bk.rk.key_remove	撤销密钥
+bk.rk.key_remove_q	撤销密钥“{label}”？其密码将无法再打开存储库。
+bk.rk.key_removed	密钥已撤销。
+bk.rk.key_own	rynas 正在使用
+bk.rk.key_other	另一任务正在使用
+bk.rk.col.key	密钥
+bk.rk.col.user	创建者
+bk.rk.col.created	创建时间
+bk.rk.job	任务
+bk.rk.nas	NAS
+bk.rk.destination	目标
+bk.rk.repository	存储库（restic -r）
+bk.rk.password	密码
+bk.rk.made	生成时间
+bk.rk.qr	密码的二维码
+bk.rk.kit_keep	请将此恢复资料保存在密码管理器中，或打印后存放在安全的地方：有了它，标准版 restic 即可在任何计算机上打开备份。
+bk.rk.cmds	命令（restic 会询问密码）：
+bk.rk.secret_ph	机密，不在恢复资料中
+bk.rk.file_save	另存为 {name}：
+bk.rk.download	下载页面
+bk.rk.note.local	存储库是此 NAS 上的一个文件夹：在其他计算机上，请使用该文件夹在那里的路径（连接的磁盘或文件夹的副本）。
+bk.rk.note.sftp	SFTP：请使用该任务的密钥或服务器接受的其他密钥登录（restic 选项 -o sftp.args="-i <密钥文件>"）。
+bk.rk.note.rclone	rclone：请先在计算机上设置同名的 remote（rclone config）。
+bk.rk.note.secrets	此恢复资料包含目标的登录信息：请像保管密码一样妥善保管。
+bk.rk.reauth_title	确认是您本人
+bk.rk.reauth_text	只有在最近登录后才会显示密码：请再次输入您的密码。
+bk.rk.reauth_go	继续
 bk.rp.groups.other	{n} 个版本，按 NAS 和文件夹分组
 bk.sf.title	设置文件
 bk.sf.mode	操作

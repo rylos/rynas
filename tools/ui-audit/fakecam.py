@@ -1197,6 +1197,9 @@ class Relay:
             s, _ = self.sock.accept()
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.settimeout(None)
+            # a client that stops reading (stalled, gone without a FIN) must not block the
+            # fan-out to the others: its sends fail after 5 s and it is dropped
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 5, 0))
             threading.Thread(target=RtspClient(s, self).run, daemon=True).start()
 
 

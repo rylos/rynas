@@ -54,6 +54,30 @@ fn unreadable(what: &str) -> Fail {
 }
 
 async fn sync(State(ctx): State<Ctx>) -> Result<StatusCode, Fail> {
+    // V2: the storage file too; a new recordings folder is recovered, then every recorder
+    // restarts on it
+    let pipeline = ctx.pipeline.clone();
+    let moved = tokio::task::spawn_blocking(move || match pipeline.storage.reload() {
+        Ok(true) => {
+            if let Err(e) = pipeline.recorder.recover() {
+                tracing::error!("recordings recovery: {e}");
+            }
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::warn!("recordings folder: {e}");
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if moved {
+        tracing::info!("recordings folder: {}", ctx.pipeline.storage.root().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
+        for e in ctx.registry.list().into_iter().filter(|e| e.camera.enabled) {
+            ctx.supervisor.start(e.camera.id);
+        }
+    }
     let access = ctx.access.clone();
     match tokio::task::spawn_blocking(move || access.reload_default()).await {
         Ok(Ok(_)) => Ok(StatusCode::ACCEPTED),
@@ -244,6 +268,9 @@ mod tests {
         let logs = Logs::default();
         let sub = tracing_subscriber::fmt().with_writer(logs.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
         let _log = tracing::subscriber::set_default(sub);
+        // tests on other threads (no subscriber) may have cached "never" for a call site while
+        // this one was not set yet: ask every call site again (else the log line is lost)
+        tracing::callsite::rebuild_interest_cache();
 
         let d = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&d.path().join(crate::db::FILE)).unwrap();

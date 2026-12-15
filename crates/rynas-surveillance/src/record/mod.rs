@@ -1,0 +1,355 @@
+//! Event recording (`docs/surveillance/01-architecture.md` §4.3, §6–§8): per camera a task
+//! that runs the recording state machine on the camera's events and its [`StreamHub`], a
+//! writer thread for the recordings folder (fMP4 files through `rynas-mp4`), an index thread
+//! (SQLite, batched), crash recovery, retention and the disk-full guard.
+//!
+//! **Owner: package R** (`docs/surveillance/v2-work-packages.md`); the public API of
+//! [`Recorder`] below is the frozen contract the rest of the daemon uses.
+//!
+//! - [`machine`]: the state machine (pure, unit-tested with a fake clock).
+//! - [`task`]: one async task per camera (hub subscriber, its own GOP ring, RAM timers).
+//! - [`writer`]: one std thread per recordings folder (bounded channel), fMP4 files.
+//! - [`index`]: one std thread for the index (batched transactions, retention after closes).
+//! - [`files`]: layout, meta file and lock, fragment index, retention and the disk-full guard.
+//! - [`recovery`]: crash recovery at start.
+//!
+//! Idle (no clip open) nothing writes: the threads block on their channels and the camera
+//! tasks only keep frames in RAM (D-SV-IDLE).
+
+mod files;
+mod index;
+mod machine;
+mod recovery;
+mod task;
+mod writer;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use rynas_api_types::surveillance::{ManualRecording, RecorderState, RecordingNow, Settings};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::drivers::NormalizedEvent;
+use crate::ingest::StreamHub;
+use crate::storage::Storage;
+use files::FolderLock;
+use index::IMsg;
+use machine::Manual;
+use task::Ctl;
+use writer::{Common, WCmd};
+
+/// Why a recorder call was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordError {
+    /// The camera does not record (disabled, mode `off`, no stream yet).
+    NotRunning,
+    /// No recordings folder, or it cannot be written.
+    NoStorage(String),
+    /// No manual recording runs on the camera.
+    NoManual,
+    /// A bad value (the message names it).
+    Invalid(String),
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RecordError::NotRunning => write!(f, "the camera does not record now (disabled, recording off, or its video stream is not connected)"),
+            RecordError::NoStorage(e) => write!(f, "no recordings folder: {e}"),
+            RecordError::NoManual => write!(f, "no manual recording runs on this camera"),
+            RecordError::Invalid(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// What recovery did at the daemon's start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Files left open by a crash, truncated to their last complete fragment.
+    pub truncated: u32,
+    /// Bytes cut from their tails.
+    pub cut_bytes: u64,
+    /// Rows rebuilt from files (the index was lost or did not know them).
+    pub rebuilt: u32,
+    /// Rows whose file is gone, dropped.
+    pub dropped: u32,
+}
+
+/// A camera's recorder now, as its task last published it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Status {
+    pub state: RecorderState,
+    pub clip_key: Option<u64>,
+    pub since_ms: Option<u64>,
+    pub manual: Option<Manual>,
+    pub last_end_ms: Option<u64>,
+}
+
+/// What the recorder, its camera tasks and its threads share.
+pub(crate) struct Shared {
+    db: Arc<Mutex<Connection>>,
+    storage: Arc<Storage>,
+    common: Arc<Common>,
+    /// clip key → its row id (kept by the index thread while the clip is open)
+    ids: Arc<Mutex<HashMap<u64, u64>>>,
+    status: Mutex<HashMap<u64, Status>>,
+    index: Mutex<Option<std::sync::mpsc::Sender<IMsg>>>,
+    writers: Mutex<HashMap<PathBuf, mpsc::Sender<WCmd>>>,
+    locks: Mutex<HashMap<PathBuf, FolderLock>>,
+    next_key: AtomicU64,
+}
+
+impl Shared {
+    /// The index thread (started on first use).
+    fn index(&self) -> std::sync::mpsc::Sender<IMsg> {
+        let mut i = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        i.get_or_insert_with(|| index::spawn(self.db.clone(), self.ids.clone())).clone()
+    }
+
+    /// The writer of the current recordings folder (started, and the folder claimed, on first
+    /// use).
+    fn writer(&self) -> Result<mpsc::Sender<WCmd>, String> {
+        let root = self.storage.check()?;
+        let mut w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = w.get(&root)
+            && !tx.is_closed()
+        {
+            return Ok(tx.clone());
+        }
+        {
+            let mut l = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            if !l.contains_key(&root)
+                && let Some(lock) = files::claim(&root, &self.db, true)?
+            {
+                l.insert(root.clone(), lock);
+            }
+        }
+        let tx = writer::spawn(root.clone(), self.db.clone(), self.index(), self.common.clone());
+        w.insert(root, tx.clone());
+        Ok(tx)
+    }
+
+    fn next_key(&self) -> u64 {
+        self.next_key.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+struct Handle {
+    ctl: mpsc::UnboundedSender<Ctl>,
+}
+
+/// Every camera's recorder.
+pub struct Recorder {
+    sh: Arc<Shared>,
+    tasks: Mutex<HashMap<u64, Handle>>,
+}
+
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recorder").finish_non_exhaustive()
+    }
+}
+
+impl Recorder {
+    /// A recorder writing below `storage`'s folder and indexing in `db`. Its threads start with
+    /// the first clip (or [`Recorder::recover`]); idle, nothing runs that touches a disk.
+    pub fn new(db: Arc<Mutex<Connection>>, storage: Arc<Storage>) -> Self {
+        let sh = Shared {
+            db,
+            storage,
+            common: Arc::default(),
+            ids: Arc::default(),
+            status: Mutex::default(),
+            index: Mutex::default(),
+            writers: Mutex::default(),
+            locks: Mutex::default(),
+            next_key: AtomicU64::new(1),
+        };
+        Self { sh: Arc::new(sh), tasks: Mutex::default() }
+    }
+
+    fn ctl(&self, camera_id: u64) -> Option<mpsc::UnboundedSender<Ctl>> {
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).get(&camera_id).map(|h| h.ctl.clone())
+    }
+
+    /// The daemon's start, before any camera is attached (blocking; call off the runtime):
+    /// files left open are truncated to their last complete fragment and their rows closed;
+    /// rows without a file dropped; when the folder's meta file says the index is not the one
+    /// that wrote it (or the index is empty while files exist) the rows are rebuilt from the
+    /// files; then one retention run. Without storage it does nothing.
+    pub fn recover(&self) -> Result<RecoveryReport, String> {
+        let Ok(root) = self.sh.storage.check() else { return Ok(RecoveryReport::default()) };
+        recovery::recover(&self.sh.db, &root, &self.sh.locks)
+    }
+
+    /// Starts (or replaces) camera `camera_id`'s recorder task on `hub` with these settings
+    /// (on the current tokio runtime). Mode `continuous` opens a clip at once; `events` waits
+    /// for events; `off` is never attached.
+    pub fn attach(&self, camera_id: u64, hub: Arc<StreamHub>, settings: Settings) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let old = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).insert(camera_id, Handle { ctl: tx });
+        if let Some(old) = old {
+            let _ = old.ctl.send(Ctl::Stop);
+        }
+        tokio::spawn(task::run(camera_id, hub, settings, rx, self.sh.clone()));
+    }
+
+    /// Stops camera `camera_id`'s recorder: an open clip is closed (its post-roll is not
+    /// waited for), its files flushed.
+    pub fn detach(&self, camera_id: u64) {
+        if let Some(h) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&camera_id) {
+            let _ = h.ctl.send(Ctl::Stop);
+        }
+    }
+
+    /// The camera's settings changed (pre/post-roll, quiet timeout, merge gap, max clip,
+    /// retention, mode between `events` and `continuous`).
+    pub fn set_settings(&self, camera_id: u64, settings: Settings) {
+        if let Some(c) = self.ctl(camera_id) {
+            let _ = c.send(Ctl::Settings(settings));
+        }
+    }
+
+    /// A camera event (from the supervisor, NAS receive time): opens or extends a clip. An
+    /// event without its end holds the clip for the quiet timeout after its last pulse.
+    pub fn event(&self, camera_id: u64, ev: &NormalizedEvent) {
+        self.send_event(camera_id, ev, false);
+    }
+
+    /// A camera event from a source that reports each event's end (a state: polling, ONVIF):
+    /// it holds the clip until that end (at most 10 minutes without news), however long.
+    pub fn event_held(&self, camera_id: u64, ev: &NormalizedEvent) {
+        self.send_event(camera_id, ev, true);
+    }
+
+    fn send_event(&self, camera_id: u64, ev: &NormalizedEvent, held: bool) {
+        if let Some(c) = self.ctl(camera_id) {
+            let _ = c.send(Ctl::Event { kind: ev.kind, active: ev.active, at_ms: ev.received_at_ms, held });
+        }
+    }
+
+    fn manual_of(&self, camera_id: u64, m: &Manual) -> ManualRecording {
+        let st = self.sh.status.lock().unwrap_or_else(|e| e.into_inner());
+        let key = st.get(&camera_id).and_then(|s| s.clip_key);
+        let clip_id = key.and_then(|k| self.sh.ids.lock().unwrap_or_else(|e| e.into_inner()).get(&k).copied()).unwrap_or(0);
+        ManualRecording { camera_id, by_user: m.by_user.clone(), started_ms: m.started_ms, until_ms: m.until_ms, clip_id }
+    }
+
+    /// Starts a manual recording by `user` until `until_ms` (`None`: until stopped). Recording
+    /// is continuous from now (with the pre-roll) whatever the events; events in the window
+    /// are counted on the clip. A manual recording already running is replaced (same clip,
+    /// new end, new user).
+    pub async fn manual_start(&self, camera_id: u64, user: &str, until_ms: Option<u64>) -> Result<ManualRecording, RecordError> {
+        let ctl = self.ctl(camera_id).ok_or(RecordError::NotRunning)?;
+        self.sh.storage.check().map_err(RecordError::NoStorage)?;
+        let (tx, rx) = oneshot::channel();
+        ctl.send(Ctl::ManualStart { user: user.to_string(), until_ms, reply: tx }).map_err(|_| RecordError::NotRunning)?;
+        let (m, key) = rx.await.map_err(|_| RecordError::NotRunning)?.map_err(RecordError::NoStorage)?;
+        let mut clip_id = 0;
+        if let Some(key) = key {
+            let (tx, rx) = oneshot::channel();
+            let _ = self.sh.index().send(IMsg::WaitClip { key, reply: tx });
+            clip_id = tokio::time::timeout(Duration::from_secs(5), rx).await.ok().and_then(Result::ok).unwrap_or(0);
+        }
+        Ok(ManualRecording { camera_id, by_user: m.by_user, started_ms: m.started_ms, until_ms: m.until_ms, clip_id })
+    }
+
+    /// Moves the end of the running manual recording (`None`: until stopped).
+    pub fn manual_set_until(&self, camera_id: u64, until_ms: Option<u64>) -> Result<ManualRecording, RecordError> {
+        let ctl = self.ctl(camera_id).ok_or(RecordError::NoManual)?;
+        let mut m = self.sh.status.lock().unwrap_or_else(|e| e.into_inner()).get(&camera_id).and_then(|s| s.manual.clone()).ok_or(RecordError::NoManual)?;
+        ctl.send(Ctl::ManualSet { until_ms }).map_err(|_| RecordError::NoManual)?;
+        m.until_ms = until_ms;
+        if let Some(s) = self.sh.status.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&camera_id) {
+            s.manual = Some(m.clone());
+        }
+        Ok(self.manual_of(camera_id, &m))
+    }
+
+    /// Stops the running manual recording (the clip ends after the post-roll unless events
+    /// or continuous mode keep it open).
+    pub fn manual_stop(&self, camera_id: u64) -> Result<(), RecordError> {
+        let ctl = self.ctl(camera_id).ok_or(RecordError::NoManual)?;
+        let mut st = self.sh.status.lock().unwrap_or_else(|e| e.into_inner());
+        let s = st.get_mut(&camera_id).filter(|s| s.manual.is_some()).ok_or(RecordError::NoManual)?;
+        ctl.send(Ctl::ManualStop).map_err(|_| RecordError::NoManual)?;
+        s.manual = None;
+        Ok(())
+    }
+
+    /// The camera's recorder now (RAM only).
+    pub fn now(&self, camera_id: u64) -> RecordingNow {
+        let s = self.sh.status.lock().unwrap_or_else(|e| e.into_inner()).get(&camera_id).cloned().unwrap_or_default();
+        let clip_id = s.clip_key.and_then(|k| self.sh.ids.lock().unwrap_or_else(|e| e.into_inner()).get(&k).copied());
+        let manual = s.manual.as_ref().map(|m| ManualRecording { camera_id, by_user: m.by_user.clone(), started_ms: m.started_ms, until_ms: m.until_ms, clip_id: clip_id.unwrap_or(0) });
+        let error = self.sh.common.errors.lock().unwrap_or_else(|e| e.into_inner()).get(&camera_id).cloned();
+        RecordingNow {
+            state: s.state,
+            clip_id: if s.state == RecorderState::Idle { None } else { clip_id },
+            since_ms: s.since_ms,
+            manual,
+            prebuffer_bytes: 0,
+            prebuffer_s: 0.0,
+            error,
+            last_end_ms: s.last_end_ms,
+        }
+    }
+
+    /// When the disk-full guard last had to delete recordings regardless of retention (since
+    /// the daemon started), Unix ms.
+    pub fn guard_since_ms(&self) -> Option<u64> {
+        *self.sh.common.guard_since.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A camera was deleted (its rows went with it): its folder below the recordings folder
+    /// is removed by the writer thread.
+    pub fn forget(&self, camera_id: u64) {
+        self.sh.common.clear_error(camera_id);
+        let Ok(tx) = self.sh.writer() else { return };
+        if let Err(mpsc::error::TrySendError::Full(cmd)) = tx.try_send(WCmd::Forget { camera_id }) {
+            // a busy writer: queued from a plain thread (this may run on the runtime)
+            std::thread::spawn(move || {
+                let _ = tx.blocking_send(cmd);
+            });
+        }
+    }
+
+    /// The daemon's stop: open clips closed, files synced and closed, the index written,
+    /// within `wait`.
+    pub async fn shutdown(&self, wait: Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
+        let tasks: Vec<Handle> = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, h)| h).collect();
+        let mut done = Vec::new();
+        for h in tasks {
+            let (tx, rx) = oneshot::channel();
+            if h.ctl.send(Ctl::Shutdown(tx)).is_ok() {
+                done.push(rx);
+            }
+        }
+        for rx in done {
+            let _ = tokio::time::timeout_at(deadline, rx).await;
+        }
+        let writers: Vec<mpsc::Sender<WCmd>> = self.sh.writers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let mut flushed = false;
+        for w in writers {
+            let (tx, rx) = oneshot::channel();
+            if tokio::time::timeout_at(deadline, w.send(WCmd::Flush { reply: tx })).await.is_ok_and(|r| r.is_ok()) {
+                let _ = tokio::time::timeout_at(deadline, rx).await;
+                flushed = true;
+            }
+        }
+        let index = self.sh.index.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !flushed && let Some(i) = index {
+            let (tx, rx) = oneshot::channel();
+            let _ = i.send(IMsg::Flush { reply: tx });
+            let _ = tokio::time::timeout_at(deadline, rx).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

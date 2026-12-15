@@ -63,6 +63,8 @@ pub struct Registry {
     grants: RwLock<Vec<PermissionEntry>>,
     /// Woken when a walk test changes (its long-poll readers wait on it).
     walk_changed: Notify,
+    /// Streams and recorders (V2): their state goes into [`Registry::health`].
+    pipeline: std::sync::OnceLock<std::sync::Arc<crate::pipeline::Pipeline>>,
 }
 
 /// Loads the registry and starts the sources (the daemon's start; tests attach fake drivers
@@ -193,6 +195,17 @@ impl Registry {
             }
             h
         })
+        .map(|mut h| {
+            if let Some(p) = self.pipeline.get() {
+                p.decorate(&mut h);
+            }
+            h
+        })
+    }
+
+    /// Connects the streams and recorders (once), for [`Registry::health`].
+    pub fn set_pipeline(&self, p: std::sync::Arc<crate::pipeline::Pipeline>) {
+        let _ = self.pipeline.set(p);
     }
 
     /// An event of camera `id` from its `driver`: into the health tracker and, while a walk

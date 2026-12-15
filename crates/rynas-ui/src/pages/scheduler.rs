@@ -402,6 +402,9 @@ pub fn run_status(r: &TaskRun) -> (Tone, String) {
             SkipReason::Busy => (Tone::Warn, "sch.skip.busy"),
             SkipReason::Maintenance => (Tone::Unknown, "sch.skip.maintenance"),
             SkipReason::Interrupted => (Tone::Warn, "sch.skip.interrupted"),
+            // a PC's backup held back by its plan's conditions: it starts once they allow
+            SkipReason::NotHome => (Tone::Unknown, "sch.skip.not_home"),
+            SkipReason::OnBattery => (Tone::Unknown, "sch.skip.on_battery"),
         };
         return (tone, t(key).to_string());
     }

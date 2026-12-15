@@ -36,6 +36,13 @@ base64.workspace = true
 getrandom.workspace = true
 # camera credentials held in RAM only, wiped on drop
 zeroize = "1.9.1"
+# V2 recording: the fMP4 writer/reader (same tree), RTSP (MIT OR Apache-2.0; D-SV-RTSP), the
+# frames' shared buffers and the stream URLs retina takes
+rynas-mp4 = { path = "../rynas-mp4" }
+retina = "0.4.22"
+bytes = "1.11.0"
+url = "2.5.7"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile.workspace = true

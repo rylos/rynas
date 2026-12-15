@@ -8,8 +8,10 @@ use rynas_api_types::storage::{BtrfsFilesystem, SubvolumeInfo, SubvolumeSettings
 
 use crate::host::Host;
 
-/// Created by rynas with every volume and never changed through the subvolume API.
-pub const SYSTEM_SUBVOLUMES: [&str; 2] = [".snapshots", "@rynas-cache"];
+/// Created by rynas (with every volume; `@surveillance`: the Surveillance plugin's recordings,
+/// made by rynasd when a volume is chosen for them) and never changed through the subvolume
+/// API.
+pub const SYSTEM_SUBVOLUMES: [&str; 3] = [".snapshots", "@rynas-cache", "@surveillance"];
 
 /// [`rynas_api_types::validate::subvolume_name`].
 pub use rynas_api_types::validate::subvolume_name as valid_name;

@@ -1123,6 +1123,60 @@ What runs (API in `../phase1/plan.md` "API v1: PC backup, file method"):
 - the agent binary is not served by the NAS yet (the commands point to the GitHub release);
 - the btrfs method's source in the TUI (B3) is in since 2026-11-13 (§11.10).
 
+## 13. Conditions: only on the home network, not on battery (2026-12-15)
+
+A notebook should back up only at home: away, the agent would try over whatever route reaches
+the NAS (a tunnel, tethering) or fail and alert. Two per-PC conditions on scheduled backups,
+both off by default (API and states in `../phase1/plan.md`, "Conditions: only at home, not on
+battery"):
+
+- **Only on these networks** (`PcPlan.home_networks`): a network is the MAC of its router, the
+  default gateway. It is the same on every visit, cannot be guessed from an address plan
+  (the same private subnet is in many homes) and needs no SSID (wired, and no Wi-Fi tools on the PC). The
+  agent reads the default routes (`/proc/net/route`, `/proc/net/ipv6_route`) and the
+  gateway's neighbour entry (`/proc/net/arp`, `ip -6 neigh` for IPv6 link-local routers); any
+  default gateway whose MAC is listed means home. When no gateway MAC can be read (a tunnel as
+  the default route, a gateway not resolved yet), the fallback is the NAS itself: it answered
+  the last poll from an address that is a neighbour of the PC (a MAC on the same link) and the
+  route to it goes straight out of that card (`ip route get`: no `via`, not the tunnel), so a
+  stale neighbour entry or the same address on another network never counts; the TLS pin
+  proves it is the NAS. A held-back start the NAS could not be told about (away from home it
+  is often out of reach) is told at the next check it answers, so a PC that reaches the NAS
+  from elsewhere is not judged late. The UI adds the network
+  the PC is on now in one click: the agent reports its gateways' MACs in its facts (sent again
+  within 5 minutes when they change).
+- **Not on battery** (`skip_on_battery`, optional `battery_min_pct`): on battery = no adapter
+  online (`Mains`, `USB*`) and a system battery discharging; batteries of peripherals
+  (`scope` `Device`) do not count. With a minimum charge, a backup still starts on battery at
+  or above it.
+
+Rules:
+
+- Checked only when a scheduled start is due, not paused and inside the window (paused and the
+  window come first), and only reads `/proc`, `/sys` and at most one `ip` call: nothing runs
+  while no backup is due (idle PCs stay idle).
+- "Back up now" from the NAS ignores the conditions (the agent's log says it ran away from home
+  or on battery). A start at boot ("also at every start") follows the same check: a laptop
+  that boots away backs up once it is home.
+- A start held back is not a failure: it is a skipped start in the scheduler history
+  ("Skipped: not on the home network", "Skipped: on battery"), reported once a day (or once an
+  interval when longer) while it waits, with no retry back-off. The agent looks again every
+  minute; the overdue backup starts as soon as the PC is home or on mains power.
+- Overdue: the NAS keeps the last report (`Dev.held`) until the next run; while it speaks for
+  the PC's last contact (the PC was seen within one report period of it), a due backup is not
+  missed, so the PC is never late for it. The console says "Backup waiting for …: not on the
+  home network"; past the critical hours a neutral "Not seen at home for …" (also when the PC
+  is off); one warning (`pcbackup.agent_away`, `pcbackup.agent_on_battery`) once the last good
+  version is older than the critical hours, never critical. A PC that comes home and still
+  does not back up is judged as before.
+- Compatibility: older agents ignore the fields (the form warns); only a NAS that sends the
+  conditions gets the new skip reasons, so no older NAS sees a reason it cannot read.
+
+Not done (on purpose): SSID matching (needs NetworkManager or iw on the PC, and says nothing
+on a wired network), metered-connection detection (no
+generic Linux source without NetworkManager), and a group-wide default (groups hold
+repositories, not plans; each PC has its own plan).
+
 ## Sources
 
 Checked 2026-11-11 unless noted.

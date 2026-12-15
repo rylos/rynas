@@ -160,6 +160,41 @@ pub struct PcPlan {
     /// meanwhile. Agents older than 0.8.26 ignore it.
     #[serde(default, skip_serializing_if = "AfterWake::is_stay")]
     pub after_wake: AfterWake,
+    /// Scheduled backups start only on these networks: the MAC addresses of their routers
+    /// (the PC's default gateway, IPv4 or IPv6; lower case, `aa:bb:cc:dd:ee:ff`, at most
+    /// [`MAX_HOME_NETWORKS`]). When no gateway MAC can be read (a tunnel as the default
+    /// route), the NAS answering on an address next to the PC (a neighbour with a MAC, the route to
+    /// it going through no router) counts
+    /// as home. A due backup elsewhere is skipped
+    /// ([`crate::scheduler::SkipReason::NotHome`]) and looked at again every minute, so it
+    /// starts soon after the PC is home. Empty: any network. "Back up now" always runs.
+    /// Agents older than 0.9.86 ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home_networks: Vec<String>,
+    /// Scheduled backups wait while the PC runs on battery
+    /// ([`crate::scheduler::SkipReason::OnBattery`]), looked at again every minute. "Back up
+    /// now" always runs. Agents older than 0.9.86 ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_on_battery: bool,
+    /// With [`PcPlan::skip_on_battery`]: on battery a backup still starts at this charge or
+    /// above (1–100 %); 0: never on battery.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub battery_min_pct: u8,
+}
+
+/// Most networks in [`PcPlan::home_networks`].
+pub const MAX_HOME_NETWORKS: usize = 16;
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+impl PcPlan {
+    /// The plan holds back scheduled backups by the PC's network or power (agents from
+    /// 0.9.86).
+    pub fn has_conditions(&self) -> bool {
+        !self.home_networks.is_empty() || self.skip_on_battery
+    }
 }
 
 /// After a backup the NAS woke the PC for ([`PcPlan::after_wake`]).
@@ -238,6 +273,11 @@ pub struct AgentFacts {
     /// What [`AgentCommand::Sleep`] can do here (`systemctl can-suspend` & co.).
     #[serde(default)]
     pub sleep: Vec<SleepMode>,
+    /// The MAC addresses of the PC's default gateways now (IPv4 and IPv6, lower case): the
+    /// network it is on, for [`PcPlan::home_networks`]. Empty: none readable, or an agent
+    /// older than 0.9.86.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<String>,
 }
 
 pub const AGENT_FACTS: &str = "/api/v1/pcbackup/agent/facts";
@@ -260,6 +300,9 @@ impl Default for PcPlan {
             at_boot: false,
             wake_for_backup: false,
             after_wake: AfterWake::Stay,
+            home_networks: Vec::new(),
+            skip_on_battery: false,
+            battery_min_pct: 0,
         }
     }
 }
@@ -831,6 +874,27 @@ pub struct PcDevice {
     /// Revoked: no token, no key; the versions stay readable until the group is deleted.
     #[serde(default)]
     pub revoked: bool,
+    /// The MAC addresses of the PC's default gateways as its agent last reported them
+    /// ([`AgentFacts::gateways`]): "use the network this PC is on now" for
+    /// [`PcPlan::home_networks`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<String>,
+    /// The agent held back a due backup for the plan's conditions (away from the home
+    /// networks, on battery) since its last run; while it is recent the PC is not late.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<PcHeld>,
+}
+
+/// A due backup the agent held back for the plan's conditions ([`PcDevice::held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcHeld {
+    /// [`crate::scheduler::SkipReason::NotHome`] or [`crate::scheduler::SkipReason::OnBattery`].
+    pub reason: crate::scheduler::SkipReason,
+    /// The agent's last report of it (it reports once a day, or once an interval when
+    /// longer, while it waits).
+    pub at_ms: u64,
+    /// The first report of this wait.
+    pub since_ms: u64,
 }
 
 /// Settings of a backup group (`PUT /api/v1/pcbackup/groups/{group}`).
@@ -1111,6 +1175,15 @@ pub const CALENDAR_AGENT: (u32, u32, u32) = (0, 8, 21);
 /// current.
 pub fn agent_follows_calendar(agent_version: &str) -> bool {
     agent_at_least(agent_version, CALENDAR_AGENT)
+}
+
+/// The first agent version that follows the plan's conditions ([`PcPlan::home_networks`],
+/// [`PcPlan::skip_on_battery`]) and reports its default gateways.
+pub const CONDITIONS_AGENT: (u32, u32, u32) = (0, 9, 86);
+
+/// The agent of this version follows the plan's conditions; an unknown one is taken as current.
+pub fn agent_follows_conditions(agent_version: &str) -> bool {
+    agent_at_least(agent_version, CONDITIONS_AGENT)
 }
 
 /// The first agent version that counts its interval from the start of the last good run

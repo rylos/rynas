@@ -57,7 +57,7 @@ mod verify;
 mod space;
 
 use rynas_api_types::backup::{
-    NodeEntry, RepoSpec, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
+    NodeEntry, RepoSpec, RepositoryKey, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
     WORKER_SNAPSHOT_MISSING, WorkerEvent, WorkerOp, WorkerRequest, WorkerSource, redact_secrets,
 };
 
@@ -399,6 +399,32 @@ fn open(cx: &Cx) -> Res<Repository<OpenStatus>> {
     repository(cx.spec, cx.private, cx.cache)?
         .open(&credentials(cx.spec))
         .map_err(err)
+}
+
+/// Every key file of `repo` (B6), oldest first: `current` for the key it was opened with,
+/// `in_use` for the keys one of `passwords` opens (one scrypt per key and password).
+fn list_keys(repo: &Repository<OpenStatus>, passwords: &[String]) -> Res<Vec<RepositoryKey>> {
+    use rustic_core::repofile::KeyFile;
+    let current = repo.key_id().as_ref().map(|id| id.to_hex().to_string());
+    let mut out = Vec::new();
+    for k in repo.stream_files::<KeyFile>().map_err(err)? {
+        let (id, file) = k.map_err(err)?;
+        let id = id.to_hex().to_string();
+        let in_use = passwords.iter().any(|p| file.key_from_password(p).is_ok());
+        out.push(RepositoryKey {
+            current: current.as_deref() == Some(id.as_str()),
+            id,
+            hostname: file.hostname.clone().unwrap_or_default(),
+            username: file.username.clone().unwrap_or_default(),
+            created_ms: file
+                .created
+                .as_ref()
+                .and_then(|z| u64::try_from(z.timestamp().as_millisecond()).ok()),
+            in_use,
+        });
+    }
+    out.sort_by(|a, b| a.created_ms.cmp(&b.created_ms).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
 }
 
 /// What every operation needs.
@@ -890,6 +916,28 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             repo.delete_key(&id).map_err(err)?;
             Ok(WorkerEvent::KeyRemoved)
         }
+        WorkerOp::ListKeys { passwords } => {
+            let repo = open(&cx)?;
+            Ok(WorkerEvent::Keys {
+                list: list_keys(&repo, &passwords)?,
+            })
+        }
+        WorkerOp::AddLabelledKey {
+            password,
+            hostname,
+            username,
+        } => {
+            let repo = open(&cx)?;
+            let mut opts = KeyOptions::default().with_created(true);
+            if !hostname.is_empty() {
+                opts = opts.hostname(Some(hostname));
+            }
+            if !username.is_empty() {
+                opts = opts.username(Some(username));
+            }
+            let id = repo.add_key(&password, &opts).map_err(err)?;
+            Ok(WorkerEvent::KeyAdded { id: id.to_hex().to_string() })
+        }
         WorkerOp::Stream {
             snapshot,
             paths,
@@ -1055,7 +1103,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let _ = SECRETS.set(req.repo.secret_values());
+    // the passwords of the operation itself too (a new key's, the other jobs' of `list_keys`)
+    let mut secrets = req.repo.secret_values();
+    match &req.op {
+        WorkerOp::AddKey { password, .. } | WorkerOp::AddLabelledKey { password, .. } => secrets.push(password.clone()),
+        WorkerOp::ListKeys { passwords } => secrets.extend(passwords.iter().cloned()),
+        _ => {}
+    }
+    secrets.retain(|s| !s.is_empty());
+    let _ = SECRETS.set(secrets);
     if matches!(req.op, WorkerOp::Stream { .. } | WorkerOp::Diff { csv: true, .. }) {
         RAW_STDOUT.store(true, Ordering::Relaxed);
     }

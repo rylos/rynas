@@ -153,7 +153,7 @@ fn rank(k: EventKind) -> u8 {
         EventKind::Tamper => 4,
         EventKind::Io => 5,
         EventKind::VideoLoss => 6,
-        EventKind::Other => 7,
+        EventKind::Other | EventKind::Manual => 7,
     }
 }
 

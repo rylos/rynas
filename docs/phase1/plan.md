@@ -2063,7 +2063,7 @@ takes the repository from the day's PC backups; past 6 hours it waits for the ne
 | POST | `/api/v1/pcbackup/groups/{group}/maintenance` | — | 202 (`pcbackup.maintenance`); 409 `busy` while a PC of the group uploads |
 | POST | `/api/v1/pcbackup/groups/{group}/recovery-kit` | — | `RecoveryKit` {group, description, devices, repository, password, created_ms, fingerprint?}: a new recovery key file each time (the previous one is removed); the password is answered only here |
 | GET | `/api/v1/pcbackup/devices/{device}` | — | `PcDeviceDetail` {device `PcDevice`, history: [`PcRun`] newest first, manifest? `Manifest`} |
-| PUT | `/api/v1/pcbackup/devices/{device}` | `PcDeviceSettings` {description, plan `PcPlan` {interval_hours 1–168, start_delay_min ≤ 1440, excludes ≤ 200, freeze hot\|freeze, freeze_max_secs 5–3600, paused, window (optional allowed start window: 168 cells `0`/`1`, Sunday first, NAS local time; agents ≥ 0.8.20), calendar (optional set times: a systemd calendar expression in the NAS's zone, a missed time caught up once after the start delay; agents ≥ 0.8.21, older ones get the calendar's spacing as `interval_hours`), at_boot (also one backup at every start of the PC; agents ≥ 0.8.21)}, retention `Retention`, min_age_days, alert_hours, critical_hours, method files\|btrfs} | `PcDevice`; the plan reaches the agent at once (its long poll answers); 400 field `method` for btrfs without an agent folder of the PC's name, or files for a PC paired for btrfs only |
+| PUT | `/api/v1/pcbackup/devices/{device}` | `PcDeviceSettings` {description, plan `PcPlan` {interval_hours 1–168, start_delay_min ≤ 1440, excludes ≤ 200, freeze hot\|freeze, freeze_max_secs 5–3600, paused, window (optional allowed start window: 168 cells `0`/`1`, Sunday first, NAS local time; agents ≥ 0.8.20), calendar (optional set times: a systemd calendar expression in the NAS's zone, a missed time caught up once after the start delay; agents ≥ 0.8.21, older ones get the calendar's spacing as `interval_hours`), at_boot (also one backup at every start of the PC; agents ≥ 0.8.21), home_networks (≤ 16 router MACs, lower case `aa:bb:cc:dd:ee:ff`: scheduled backups only on those networks; agents ≥ 0.9.86), skip_on_battery, battery_min_pct 0–100 (on battery only from that charge; 0 never; agents ≥ 0.9.86)}, retention `Retention`, min_age_days, alert_hours, critical_hours, method files\|btrfs} | `PcDevice`; the plan reaches the agent at once (its long poll answers); 400 field `method` for btrfs without an agent folder of the PC's name, or files for a PC paired for btrfs only |
 | DELETE | `/api/v1/pcbackup/devices/{device}` | — | 202 (`pcbackup.revoke`): the token stops at once, the PC's key file is removed; the versions stay readable in the group until the group is deleted |
 | POST | `/api/v1/pcbackup/devices/{device}/backup-now` | — | 204 (a command for the agent's poll); 409 when revoked |
 | POST | `/api/v1/pcbackup/devices/{device}/cancel` | — | 204 |
@@ -2087,7 +2087,29 @@ recovery_kit_ms?}. Notifications `pcbackup.agent_late` (warning) / `pcbackup.age
 (critical) close with `pcbackup.agent_resumed`; a failed run raises `pcbackup.agent_failed`
 once per failure streak.
 
-**Late means online while due** (both methods with rynas-agent): the NAS keeps, per PC, the start of its current stretch online (`online_since_ms`: the first contact after more than 5 min without one). A backup is missed when the agent would have started it (`rynas_schedule::window::agent_due` from the last good run, at least the plan's delay after the stretch began, then the allowed window) and the PC was still seen 30 min (`LATE_MARGIN_MS`) after that; the schedule is the one the agent's version follows (before 0.8.20 the interval only, 0.8.20 no set times). "Also at every start" is never judged (a boot cannot be told from a resume). Then the state is late, critical once the last good version is older than `critical_hours`; `agent_late` fires once it is older than `alert_hours`. A PC that is off keeps its state: the console shows how long it has been off, "catches up at start" or the next backup, and a neutral "Not seen for…" after `critical_hours`, with no notification. A btrfs folder fed by rynas-agent follows its agent the same way (`pcbackup.late`, warning); a btrbk folder cannot tell a PC that is off, so it is never late and raises `pcbackup.quiet` (info) after its alert time instead.
+**Late means online while due** (both methods with rynas-agent): the NAS keeps, per PC, the start of its current stretch online (`online_since_ms`: the first contact after more than 5 min without one). A backup is missed when the agent would have started it (`rynas_schedule::window::agent_due` from the last good run, at least the plan's delay after the stretch began, then the allowed window) and the PC was still seen 30 min (`LATE_MARGIN_MS`) after that; the schedule is the one the agent's version follows (before 0.8.20 the interval only, 0.8.20 no set times). "Also at every start" is never judged (a boot cannot be told from a resume). Then the state is late, critical once the last good version is older than `critical_hours`; `agent_late` fires once it is older than `alert_hours`. A due backup the agent held back for the plan's conditions (not at home, on battery) is never missed while its report speaks for the PC's last contact (see Conditions below). A PC that is off keeps its state: the console shows how long it has been off, "catches up at start" or the next backup, and a neutral "Not seen for…" after `critical_hours`, with no notification. A btrfs folder fed by rynas-agent follows its agent the same way (`pcbackup.late`, warning); a btrbk folder cannot tell a PC that is off, so it is never late and raises `pcbackup.quiet` (info) after its alert time instead.
+
+**Conditions: only at home, not on battery** (`PcPlan.home_networks`, `skip_on_battery`,
+`battery_min_pct`; both off by default, per PC, in the PC's settings for both methods; design
+in `../research/pc-backup.md` §13): the agent checks them right before a scheduled backup
+would start (due, not paused, inside the window), never for Back up now (its log notes when
+it runs away from home or on battery). Home = a default gateway's MAC (IPv4 `/proc/net/route`
++ `/proc/net/arp`, IPv6 `/proc/net/ipv6_route` + `ip -6 neigh`) is in the list; when no
+gateway MAC can be read, the NAS answering the last poll from an address that is a neighbour
+of the PC (a MAC on the same link) reached straight out of that card (`ip route get`, no
+`via`). Battery = no adapter online and a system battery
+discharging (`/sys/class/power_supply`, peripherals with `scope` `Device` ignored). A start
+held back is reported like a window skip (`PcRun.skipped` = `not_home` | `on_battery`, once a
+day or once an interval when longer), recorded in the scheduler history ("Skipped: not on the
+home network", not a failure) and kept as `Dev.held` until the next run report; the agent looks
+again every minute, so the overdue backup starts soon after the PC is home. While `held`
+speaks for the PC's last contact the PC is never missed/late (`held_now`), the console says
+"Backup waiting for …: not on the home network" and, past the critical hours, "Not seen at
+home for …" (also for a PC with home networks that is off); one warning
+`pcbackup.agent_away` / `pcbackup.agent_on_battery` fires once the last good version is older
+than `critical_hours` (files method; an alert already open stays as it is; a btrfs folder's `pcbackup.late` follows the same missed rule and stays quiet). The UI adds the PC's current
+network in one click from `PcDevice.gateways`; older agents ignore the conditions (the form
+says so).
 
 ### Agent
 
@@ -2199,7 +2221,7 @@ behind `require_admin`. Runtime state (status, last address, history ≤ 20 per 
 | POST | `/api/v1/wol/devices/{id}/sleep` | `WolSleepRequest` {mode suspend\|hibernate\|poweroff} | 202 (a command in the agent's plan); 409 `conflict` without a paired agent, an agent below 0.8.26 or a mode it did not report; 409 `busy` while a backup runs |
 | POST | `/api/v1/wol/devices/{id}/enable` | — | 202 (`EnableWol` with the PC's wired cards that support magic packets); 409 `conflict` as for sleep or without such a card; administrators |
 | GET | `/api/v1/wol/discover` | — | `[WolCandidate]` {mac, ip?, name? (agent host name or reverse DNS), iface?, source agent\|network, pc_device?, nic?, known? (the device holding the MAC)}: every paired agent's cards, then the neighbor table; never the NAS's own MACs; administrators |
-| POST | `/api/v1/pcbackup/agent/facts` | `AgentFacts` {agent_version, root_btrfs?, nics [`AgentNic` {name, mac, ipv4, wireless, up, wol_supported?, wol_enabled?, wol_kept}] (≤ 32), sleep} (device token) | 204; stored with the PC (`Dev.facts`, also its version and root filesystem); 401 unknown token |
+| POST | `/api/v1/pcbackup/agent/facts` | `AgentFacts` {agent_version, root_btrfs?, nics [`AgentNic` {name, mac, ipv4, wireless, up, wol_supported?, wol_enabled?, wol_kept}] (≤ 32), sleep, gateways (the MACs of the PC's default gateways now, agents ≥ 0.9.86; ≤ 8, shown as `PcDevice.gateways`)} (device token) | 204; stored with the PC (`Dev.facts`, also its version and root filesystem); 401 unknown token |
 
 Sending: on the fixed interface, else the up interface whose IPv4 subnet holds the device's
 address (the agent's card first, then `host`, the neighbor table by MAC, the last one seen),

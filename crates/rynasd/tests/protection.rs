@@ -806,8 +806,10 @@ async fn the_system_timers_are_gated() {
     let (s, _) = call(&e, "POST", "/v1/scheduler/pause", Some(json!({}))).await;
     assert_eq!(s, StatusCode::OK);
     let a = ask("ee02", true).await;
-    // (a timer start away from the daily time: a catch-up)
-    assert_eq!((a.run, a.skipped, a.trigger), (false, Some(SkipReason::PausedAll), RunTrigger::CatchUp));
+    // (a timer start away from the daily time is a catch-up, one near it a timer start: the
+    // test runs at any hour, so both are accepted; the point is the skip under the pause)
+    assert_eq!((a.run, a.skipped), (false, Some(SkipReason::PausedAll)), "{a:?}");
+    assert!(matches!(a.trigger, RunTrigger::CatchUp | RunTrigger::Timer), "{a:?}");
     let a = ask("ee03", false).await;
     assert_eq!((a.run, a.trigger), (true, RunTrigger::Other));
     gate_end(&e, "apt-upgrade", "ee03", "exit-code").await;
