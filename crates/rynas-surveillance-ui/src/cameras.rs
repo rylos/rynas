@@ -231,6 +231,7 @@ pub fn cam_err_key(c: CameraErrorCode) -> &'static str {
         CameraErrorCode::NoStorage => "camerr.no_storage",
         CameraErrorCode::StreamFailed => "camerr.stream_failed",
         CameraErrorCode::DiskFull => "camerr.disk_full",
+        CameraErrorCode::LimitReached => "camerr.limit_reached",
     }
 }
 

@@ -887,7 +887,9 @@ pub fn TimelineSection(list: bool) -> impl IntoView {
     tl.load(false);
     leptos::task::spawn_local(async move {
         if let Ok(l) = api::sv_get::<CameraList>("/cameras").await {
-            let v: Vec<Cam> = l.cameras.into_iter().filter(|c| c.rights.playback).map(|c| Cam { id: c.id, name: c.name, export: c.rights.export }).collect();
+            let mut v: Vec<Cam> = l.cameras.into_iter().filter(|c| c.rights.playback).map(|c| Cam { id: c.id, name: c.name, export: c.rights.export }).collect();
+            // removed cameras kept for their recordings (playback and export only)
+            v.extend(l.removed.into_iter().filter(|c| c.rights.playback).map(|c| Cam { id: c.id, name: tf("tl.lane.removed", &[("name", &c.name)]), export: c.rights.export }));
             tl.cams.try_set(v);
         }
     });
@@ -1611,7 +1613,8 @@ fn LanesView(tl: Tl, root: NodeRef<Div>, mounted: f64) -> impl IntoView {
                             .enumerate()
                             .map(|(i, l)| {
                                 let id = l.camera_id;
-                                let name = l.camera.clone();
+                                // a removed camera kept for its recordings: said in the name
+                                let name = if l.removed { tf("tl.lane.removed", &[("name", &l.camera)]) } else { l.camera.clone() };
                                 let label = tf("tl.lane.main", &[("name", &name)]);
                                 view! {
                                     <button

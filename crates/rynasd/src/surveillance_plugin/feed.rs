@@ -37,6 +37,10 @@ pub const CODE: &str = "surveillance.motion";
 pub const CODE_OFFLINE: &str = "surveillance.offline";
 pub const CODE_ONLINE: &str = "surveillance.online";
 pub const CODE_DISK_FULL: &str = "surveillance.disk_full";
+/// A recordings folder's margin or cap deleted the camera's oldest recordings.
+pub const CODE_ROTATION: &str = "surveillance.rotation";
+/// The camera stopped recording at its own limit.
+pub const CODE_LIMIT_REACHED: &str = "surveillance.limit_reached";
 
 /// Where alerts go (once).
 pub fn set_engine(e: Engine) {
@@ -254,6 +258,8 @@ pub fn event_of(a: &AlertNotice) -> NewEvent {
         Some(AlertProblem::Offline) => (CODE_OFFLINE, NotifySeverity::Error, format!("Camera offline: {}", a.camera)),
         Some(AlertProblem::Online) => (CODE_ONLINE, NotifySeverity::Notice, format!("Camera back online: {}", a.camera)),
         Some(AlertProblem::DiskFull) => (CODE_DISK_FULL, NotifySeverity::Error, format!("Recording stopped, the volume is full: {}", a.camera)),
+        Some(AlertProblem::Rotation) => (CODE_ROTATION, NotifySeverity::Warning, format!("Oldest recordings deleted to free space: {}", a.camera)),
+        Some(AlertProblem::LimitReached) => (CODE_LIMIT_REACHED, NotifySeverity::Error, format!("Recording stopped at the camera's limit: {}", a.camera)),
     };
     let mut ev = rynas_notify::event::oneshot(NotifyCategory::Surveillance, severity, "surveillance", format!("surveillance:alert:{}", a.alert_id), title);
     ev.code = code.into();
@@ -384,6 +390,10 @@ mod tests {
         assert_eq!((up.code.as_str(), up.severity), (CODE_ONLINE, NotifySeverity::Notice));
         let full = event_of(&AlertNotice { problem: Some(AlertProblem::DiskFull), ..down.clone() });
         assert_eq!(full.code, CODE_DISK_FULL);
+        let rot = event_of(&AlertNotice { problem: Some(AlertProblem::Rotation), ..down.clone() });
+        assert_eq!((rot.code.as_str(), rot.severity, rot.fields["problem"].as_str()), (CODE_ROTATION, NotifySeverity::Warning, "rotation"));
+        let lim = event_of(&AlertNotice { problem: Some(AlertProblem::LimitReached), ..down.clone() });
+        assert_eq!((lim.code.as_str(), lim.fields["problem"].as_str()), (CODE_LIMIT_REACHED, "limit_reached"));
         assert_eq!(push_of(&down).problem, Some(AlertProblem::Offline));
     }
 

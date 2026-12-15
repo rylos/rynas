@@ -133,6 +133,20 @@ fn run(args: Args) -> Result<(), String> {
         ctx.alerts.set_dir(args.state_dir.join("alerts"));
         ctx.pipeline.set_alerts(ctx.alerts.clone());
         rynas_surveillance::camera::init(&ctx)?;
+        // the daily cleanup (the recovery above was the start's): keep days and quotas of
+        // every camera, stopped, offline and removed ones too; index reads only when nothing
+        // expires
+        {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(rynas_surveillance::record::CLEANUP_EVERY).await;
+                    let rec = ctx.pipeline.recorder.clone();
+                    let _ = tokio::task::spawn_blocking(move || rec.cleanup()).await;
+                    rynas_surveillance::camera::refresh_removed(&ctx).await;
+                }
+            });
+        }
         ctx.alerts.attach(&ctx);
         ctx.mqtt.attach(&ctx);
         tracing::info!("rynas-surveillanced {} serving ({cameras} cameras, {enabled} enabled)", env!("CARGO_PKG_VERSION"));

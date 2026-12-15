@@ -320,6 +320,15 @@ rynas-surveillance {
 .sv-store-text { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
 .sv-store-name { font-weight: 600; overflow-wrap: anywhere; }
 .sv-store-line { flex-basis: 100%; margin: 0; }
+/* several recordings folders (2026-12-15) */
+.sv-h4 { font-size: 0.95rem; font-weight: 600; margin: 14px 0 6px; overflow-wrap: anywhere; }
+.sv-block { display: block; }
+.sv-store-folders { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sv-store-folder { border: 1px solid var(--border, rgba(127, 127, 127, 0.25)); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.sv-store-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0 0 4px; min-width: 0; }
+.sv-store-edit { margin: 8px 0 0; min-width: 0; }
+.sv-store-edit .sv-num select, .sv-store-add .sv-num select { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.sv-store-add { margin: 14px 0 0; min-width: 0; }
 
 /* --- V3: live video (work package U) ---------------------------------------------------------
    A grid of players: 1 column below 700 px, 2 up to 4 cameras, 3 beyond; the single view is the

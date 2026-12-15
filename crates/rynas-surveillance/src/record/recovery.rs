@@ -3,8 +3,10 @@
 //! closed with the rebuilt fragment index; rows whose file is gone are dropped; when the
 //! folder's meta file names another index (the index was lost or the disk swapped) the files
 //! the index does not know are indexed again (`cause = unknown`, one clip per run of files that
-//! share a decode-time origin, i.e. were written as one clip); clips left open are closed; then
-//! one retention run and the disk-full guard. Nothing is written when nothing needs it.
+//! share a decode-time origin, i.e. were written as one clip); clips left open are closed.
+//! One folder at a time (`recording.folder_id`); a folder that cannot be read is skipped, its
+//! rows kept. Retention and the folders' limits follow in the cleanup run
+//! ([`super::housekeep::run`]). Nothing is written when nothing needs it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -16,7 +18,6 @@ use rynas_api_types::surveillance::StreamRole;
 
 use super::RecoveryReport;
 use super::files::{self, FolderLock, FragIndex};
-use crate::drivers::now_ms;
 use crate::media::{TICKS_PER_MS, ms_to_90k};
 
 /// What a scan says about a file.
@@ -84,7 +85,7 @@ fn sample_entry(c: &Connection, s: &Scanned) -> Result<i64, String> {
 }
 
 /// See the module's documentation.
-pub(crate) fn recover(db: &Mutex<Connection>, root: &Path, locks: &Mutex<HashMap<PathBuf, FolderLock>>) -> Result<RecoveryReport, String> {
+pub(crate) fn recover(db: &Mutex<Connection>, folder_id: u64, root: &Path, locks: &Mutex<HashMap<PathBuf, FolderLock>>) -> Result<RecoveryReport, String> {
     let mut rep = RecoveryReport::default();
     let meta = files::read_meta(root)?;
     {
@@ -102,8 +103,8 @@ pub(crate) fn recover(db: &Mutex<Connection>, root: &Path, locks: &Mutex<HashMap
     // 1. files left open
     let open: Vec<(i64, String, i64)> = {
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = q(c.prepare("SELECT id, file, start_90k FROM recording WHERE open != 0"))?;
-        let rows = q(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        let mut st = q(c.prepare("SELECT id, file, start_90k FROM recording WHERE open != 0 AND folder_id = ?1"))?;
+        let rows = q(st.query_map([folder_id as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
         q(rows.collect::<Result<Vec<_>, _>>())?
     };
     for (id, file, start) in open {
@@ -131,8 +132,8 @@ pub(crate) fn recover(db: &Mutex<Connection>, root: &Path, locks: &Mutex<HashMap
     // 2. rows without their file
     let gone: Vec<i64> = {
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = q(c.prepare("SELECT id, file FROM recording"))?;
-        let rows = q(st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))))?;
+        let mut st = q(c.prepare("SELECT id, file FROM recording WHERE folder_id = ?1"))?;
+        let rows = q(st.query_map([folder_id as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))))?;
         let mut gone = Vec::new();
         for r in rows {
             let (id, file) = q(r)?;
@@ -160,7 +161,7 @@ pub(crate) fn recover(db: &Mutex<Connection>, root: &Path, locks: &Mutex<HashMap
     if !matched {
         let on_disk = files::walk(root);
         if meta.is_some() || !on_disk.is_empty() {
-            rebuild(db, root, &on_disk, &mut rep)?;
+            rebuild(db, folder_id, root, &on_disk, &mut rep)?;
             let mut l = locks.lock().unwrap_or_else(|e| e.into_inner());
             if l.contains_key(root) {
                 // locked already (a meta file of another index): name this index in it
@@ -199,13 +200,7 @@ pub(crate) fn recover(db: &Mutex<Connection>, root: &Path, locks: &Mutex<HashMap
         }
     }
 
-    // 5. retention and the guard
-    let cams = files::cameras_with_files(&db.lock().unwrap_or_else(|e| e.into_inner()))?;
-    let now = now_ms();
-    for cam in cams {
-        files::retention(db, root, cam, now)?;
-    }
-    files::guard(db, root, 0, now, crate::storage::space)?;
+    // retention and the folders' limits: the cleanup run after every folder is recovered
     Ok(rep)
 }
 
@@ -213,9 +208,11 @@ pub(crate) fn recover(db: &Mutex<Connection>, root: &Path, locks: &Mutex<HashMap
 type Found = (String, u64, u64, Scanned);
 
 /// Indexes the files the index does not know.
-fn rebuild(db: &Mutex<Connection>, root: &Path, on_disk: &[String], rep: &mut RecoveryReport) -> Result<(), String> {
+fn rebuild(db: &Mutex<Connection>, folder_id: u64, root: &Path, on_disk: &[String], rep: &mut RecoveryReport) -> Result<(), String> {
     let known: HashSet<String> = {
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
+        // every folder's: `recording.file` is unique, and a file another folder's row names is
+        // not indexed twice
         let mut st = q(c.prepare("SELECT file FROM recording"))?;
         let rows = q(st.query_map([], |r| r.get::<_, String>(0)))?;
         q(rows.collect::<Result<HashSet<_>, _>>())?
@@ -271,9 +268,9 @@ fn rebuild(db: &Mutex<Connection>, root: &Path, on_disk: &[String], rep: &mut Re
                 let end = start + (s.span.1 - s.span.0);
                 let gap = i > 0 && run[i - 1].1 + (run[i - 1].3.span.1 - run[i - 1].3.span.0) < *start;
                 q(tx.execute(
-                    "INSERT INTO recording (camera_id, stream_id, file, start_90k, end_90k, bytes, sample_entry_id, frag_index, event_id, open, role, gap_before) \
-                     VALUES (?1, (SELECT id FROM stream WHERE camera_id = ?1 AND role = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?2, ?10)",
-                    params![cam as i64, files::role_str(role), rel, *start as i64, end as i64, s.valid_len as i64, se, s.frag_index, ev, gap],
+                    "INSERT INTO recording (camera_id, stream_id, file, start_90k, end_90k, bytes, sample_entry_id, frag_index, event_id, open, role, gap_before, folder_id) \
+                     VALUES (?1, (SELECT id FROM stream WHERE camera_id = ?1 AND role = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?2, ?10, ?11)",
+                    params![cam as i64, files::role_str(role), rel, *start as i64, end as i64, s.valid_len as i64, se, s.frag_index, ev, gap, folder_id as i64],
                 ))?;
                 rep.rebuilt += 1;
             }

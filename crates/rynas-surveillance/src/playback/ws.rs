@@ -12,7 +12,6 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,7 +73,8 @@ fn locked(db: &Mutex<Connection>) -> std::sync::MutexGuard<'_, Connection> {
 /// One playback timeline (package P step 3), the socket's state.
 pub struct Player {
     camera: u64,
-    root: PathBuf,
+    /// Every recordings folder: the camera's files may be in several.
+    root: footage::Roots,
     codecs: Vec<VideoCodec>,
     serial: u32,
     asked_keyframes: bool,
@@ -102,10 +102,10 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(camera: u64, root: PathBuf, codecs: Vec<VideoCodec>) -> Self {
+    pub fn new(camera: u64, root: impl Into<footage::Roots>, codecs: Vec<VideoCodec>) -> Self {
         Self {
             camera,
-            root,
+            root: root.into(),
             codecs,
             serial: 0,
             asked_keyframes: false,
@@ -315,7 +315,7 @@ impl Player {
     fn fragment(&mut self, p: Pos, kf: bool) -> Result<Vec<u8>, String> {
         let row = &self.rows[p.0];
         if self.file.as_ref().is_none_or(|f| f.0 != row.id) {
-            let path = footage::path_of(&self.root, &row.file).ok_or("outside the recordings folder")?;
+            let path = footage::path_of(&self.root, row).ok_or("outside the recordings folder")?;
             let (f, i) = remux::open(&path, row.init_len)?;
             self.file = Some((row.id, f, i));
         }
@@ -494,7 +494,8 @@ async fn serve(ctx: Ctx, user: String, camera: u64, codecs: Vec<VideoCodec>, soc
     let (sink, mut client) = socket.split();
     let queue = Arc::new(Queue::default());
     let writer = tokio::spawn(write(sink, queue.clone()));
-    let end = match ctx.pipeline.storage.root() {
+    let roots = ctx.pipeline.storage.roots();
+    let end = match (!roots.is_empty()).then_some(roots) {
         None => Some((PlayErrorCode::Unavailable, "no recordings folder".to_string())),
         Some(root) => {
             let player = Arc::new(Mutex::new(Player::new(camera, root, codecs)));
@@ -760,7 +761,7 @@ mod tests {
         let dir = fx._dir.path();
         let ctx = Ctx::new(crate::db::open(&dir.join(crate::db::FILE)).unwrap(), "9.9.9").unwrap();
         let sf = dir.join("storage.json");
-        std::fs::write(&sf, serde_json::to_vec(&StorageFile { revision: 1, path: fx.root.display().to_string(), volume: "v".into() }).unwrap()).unwrap();
+        std::fs::write(&sf, serde_json::to_vec(&StorageFile { revision: 1, path: fx.root.display().to_string(), volume: "v".into(), folders: Vec::new() }).unwrap()).unwrap();
         ctx.pipeline.storage.set_path(sf);
         ctx.pipeline.storage.reload().unwrap();
         let user = |n: &str, admin| AccessUser { name: n.into(), groups: vec![], admin };

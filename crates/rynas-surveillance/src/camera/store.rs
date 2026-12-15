@@ -119,7 +119,7 @@ fn overrides(c: &Connection) -> Result<HashMap<u64, SettingsOverride>, String> {
     let mut st = c
         .prepare(
             "SELECT camera_id, record_mode, record_stream, pre_s, post_s, quiet_timeout_s, merge_gap_s, max_clip_s, keep_days, quota_bytes, audio,
-                    quiet_warn_h FROM camera_setting",
+                    quiet_warn_h, folder_id, limit_action FROM camera_setting",
         )
         .map_err(err)?;
     let rows = st
@@ -139,6 +139,8 @@ fn overrides(c: &Connection) -> Result<HashMap<u64, SettingsOverride>, String> {
                     audio: r.get::<_, Option<i64>>(10)?.map(|a| a != 0),
                     event_source: None,
                     quiet_warn_h: u32o(r.get(11)?),
+                    folder_id: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                    limit_action: dec_opt(r.get(13)?)?,
                 },
             ))
         })
@@ -152,7 +154,7 @@ pub fn cameras(c: &Connection) -> Result<Vec<Camera>, String> {
     let d = defaults(c)?;
     let mut streams = streams(c)?;
     let mut overrides = overrides(c)?;
-    let mut st = c.prepare(&format!("SELECT {CAMERA_COLS} FROM camera ORDER BY id")).map_err(err)?;
+    let mut st = c.prepare(&format!("SELECT {CAMERA_COLS} FROM camera WHERE removed_ms IS NULL ORDER BY id")).map_err(err)?;
     let rows = st.query_map([], camera_row).map_err(err)?;
     let mut out = Vec::new();
     for row in rows {
@@ -178,7 +180,7 @@ fn parse_offers(s: &str) -> Vec<EventSourceOffer> {
 
 /// What each camera's last probe offered as event sources.
 pub fn offers(c: &Connection) -> Result<HashMap<u64, Vec<EventSourceOffer>>, String> {
-    let mut st = c.prepare("SELECT id, event_offers FROM camera").map_err(err)?;
+    let mut st = c.prepare("SELECT id, event_offers FROM camera WHERE removed_ms IS NULL").map_err(err)?;
     let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, parse_offers(&r.get::<_, String>(1)?)))).map_err(err)?;
     rows.map(|r| r.map_err(err)).collect()
 }
@@ -237,7 +239,7 @@ fn write_streams(c: &Connection, id: u64, streams: &[StreamInfo]) -> Result<(), 
 fn write_overrides(c: &Connection, id: u64, o: &SettingsOverride) -> Result<(), String> {
     c.execute(
         "INSERT OR REPLACE INTO camera_setting (camera_id, record_mode, record_stream, pre_s, post_s, quiet_timeout_s, merge_gap_s, max_clip_s,
-             keep_days, quota_bytes, audio, quiet_warn_h) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             keep_days, quota_bytes, audio, quiet_warn_h, folder_id, limit_action) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             id as i64,
             o.record_mode.map(|v| enc(&v)),
@@ -250,7 +252,9 @@ fn write_overrides(c: &Connection, id: u64, o: &SettingsOverride) -> Result<(), 
             o.keep_days.map(i64::from),
             o.quota_bytes.map(|q| q as i64),
             o.audio.map(i64::from),
-            o.quiet_warn_h.map(i64::from)
+            o.quiet_warn_h.map(i64::from),
+            o.folder_id.map(|v| v as i64),
+            o.limit_action.map(|v| enc(&v))
         ],
     )
     .map_err(err)?;
@@ -350,6 +354,56 @@ pub fn delete(c: &Connection, id: u64) -> Result<bool, String> {
     Ok(c.execute("DELETE FROM camera WHERE id = ?1", params![id as i64]).map_err(err)? > 0)
 }
 
+/// Removes a camera but keeps its recordings (`DELETE cameras/{id}?recordings=keep`): the row
+/// stays, marked removed at `now_ms` and disabled, with its clips, recordings, locks,
+/// permissions and audit; its streams, own settings, alert rules' hooks, snoozes, webhooks and
+/// manual-recording choices go. Without any recording the camera is deleted outright.
+/// `false` when it did not exist (or was removed already).
+pub fn remove_keep(c: &Connection, id: u64, now_ms: u64) -> Result<bool, String> {
+    let tx = c.unchecked_transaction().map_err(err)?;
+    let has: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM recording WHERE camera_id = ?1)", params![id as i64], |r| r.get(0)).map_err(err)?;
+    let n = if has {
+        let n = tx
+            .execute("UPDATE camera SET removed_ms = ?2, enabled = 0, state = 'disabled' WHERE id = ?1 AND removed_ms IS NULL", params![id as i64, now_ms as i64])
+            .map_err(err)?;
+        if n > 0 {
+            for t in ["camera_setting", "manual_use", "snooze", "webhook"] {
+                tx.execute(&format!("DELETE FROM {t} WHERE camera_id = ?1"), params![id as i64]).map_err(err)?;
+            }
+        }
+        n
+    } else {
+        tx.execute("DELETE FROM camera WHERE id = ?1 AND removed_ms IS NULL", params![id as i64]).map_err(err)?
+    };
+    tx.commit().map_err(err)?;
+    Ok(n > 0)
+}
+
+/// The removed cameras whose recordings were kept: (id, name, removed at, bytes left).
+pub fn removed(c: &Connection) -> Result<Vec<(u64, String, u64, u64)>, String> {
+    let mut st = c
+        .prepare(
+            "SELECT c.id, c.name, c.removed_ms, (SELECT ifnull(sum(bytes), 0) FROM recording r WHERE r.camera_id = c.id) \
+             FROM camera c WHERE c.removed_ms IS NOT NULL ORDER BY c.name, c.id",
+        )
+        .map_err(err)?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64))).map_err(err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(err)
+}
+
+/// Deletes the removed cameras left without any recording (after retention); returns their
+/// ids.
+pub fn purge_removed(c: &Connection) -> Result<Vec<u64>, String> {
+    let mut st = c
+        .prepare("SELECT id FROM camera WHERE removed_ms IS NOT NULL AND NOT EXISTS (SELECT 1 FROM recording r WHERE r.camera_id = camera.id)")
+        .map_err(err)?;
+    let ids = st.query_map([], |r| r.get::<_, i64>(0)).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?;
+    for id in &ids {
+        c.execute("DELETE FROM camera WHERE id = ?1", params![id]).map_err(err)?;
+    }
+    Ok(ids.into_iter().map(|i| i as u64).collect())
+}
+
 /// Marks a camera's credentials revoked at `at_ms` (its address changed: the credentials sealed
 /// in rynasd before then were given for the old one); `0` clears the mark (new credentials
 /// delivered or removed).
@@ -427,7 +481,7 @@ pub fn set_driver(c: &Connection, id: u64, d: EventDriver) -> Result<(), String>
 pub fn defaults(c: &Connection) -> Result<Settings, String> {
     c.query_row(
         "SELECT record_mode, record_stream, pre_s, post_s, quiet_timeout_s, merge_gap_s, max_clip_s, keep_days, quota_bytes, audio, event_source,
-                quiet_warn_h FROM setting_default WHERE id = 1",
+                quiet_warn_h, folder_id, limit_action FROM setting_default WHERE id = 1",
         [],
         |r| {
             Ok(Settings {
@@ -443,6 +497,8 @@ pub fn defaults(c: &Connection) -> Result<Settings, String> {
                 audio: r.get::<_, i64>(9)? != 0,
                 event_source: dec(&r.get::<_, String>(10)?)?,
                 quiet_warn_h: r.get::<_, i64>(11)? as u32,
+                folder_id: r.get::<_, i64>(12)? as u64,
+                limit_action: dec(&r.get::<_, String>(13)?)?,
             })
         },
     )
@@ -453,7 +509,8 @@ pub fn defaults(c: &Connection) -> Result<Settings, String> {
 pub fn set_defaults(c: &Connection, s: &Settings) -> Result<(), String> {
     c.execute(
         "UPDATE setting_default SET record_mode = ?1, record_stream = ?2, pre_s = ?3, post_s = ?4, quiet_timeout_s = ?5, merge_gap_s = ?6,
-             max_clip_s = ?7, keep_days = NULLIF(?8, 0), quota_bytes = NULLIF(?9, 0), audio = ?10, event_source = ?11, quiet_warn_h = ?12 WHERE id = 1",
+             max_clip_s = ?7, keep_days = NULLIF(?8, 0), quota_bytes = NULLIF(?9, 0), audio = ?10, event_source = ?11, quiet_warn_h = ?12,
+             folder_id = ?13, limit_action = ?14 WHERE id = 1",
         params![
             enc(&s.record_mode),
             enc(&s.record_stream),
@@ -466,7 +523,9 @@ pub fn set_defaults(c: &Connection, s: &Settings) -> Result<(), String> {
             s.quota_bytes as i64,
             s.audio,
             enc(&s.event_source),
-            s.quiet_warn_h
+            s.quiet_warn_h,
+            s.folder_id as i64,
+            enc(&s.limit_action)
         ],
     )
     .map_err(err)?;

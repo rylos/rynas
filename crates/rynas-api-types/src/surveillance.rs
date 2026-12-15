@@ -92,6 +92,47 @@ pub struct CameraSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CameraList {
     pub cameras: Vec<CameraSummary>,
+    /// Removed cameras whose recordings were kept (`DELETE cameras/{id}?recordings=keep`),
+    /// for users who may play them back: browsable in the timeline until retention removes
+    /// their last recording.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovedCamera>,
+}
+
+/// A removed camera with recordings left ([`CameraList::removed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemovedCamera {
+    pub id: u64,
+    /// Its name when it was removed.
+    pub name: String,
+    /// When it was removed, Unix ms.
+    pub removed_ms: u64,
+    /// Bytes of its recordings left.
+    #[serde(default)]
+    pub bytes: u64,
+    /// What the user may do with them (playback, export, manage).
+    #[serde(default)]
+    pub rights: CameraRights,
+}
+
+/// What `DELETE cameras/{id}` does with the camera's recordings (`?recordings=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveRecordings {
+    /// Deleted with the camera (locked ones too). The default when the query names nothing:
+    /// what `DELETE cameras/{id}` always did.
+    #[default]
+    Delete,
+    /// Kept: browsable as a removed camera, removed by the global `keep_days` and counted in
+    /// their folder's limits.
+    Keep,
+}
+
+/// Query of `DELETE cameras/{id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemoveCameraQuery {
+    #[serde(default)]
+    pub recordings: RemoveRecordings,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -268,6 +309,26 @@ pub struct Settings {
     /// "Quiet too long" warning after this many hours without events; 0: learned from the
     /// camera's own pattern.
     pub quiet_warn_h: u32,
+    /// The recordings folder new recordings go to ([`StorageFolder::id`]); 0: the first
+    /// folder. A camera moved to another folder keeps its older recordings where they are.
+    #[serde(default)]
+    pub folder_id: u64,
+    /// What happens when the camera reaches its own `keep_days` or `quota_bytes`.
+    #[serde(default)]
+    pub limit_action: LimitAction,
+}
+
+/// What a camera does at its own retention limit (maintainer's decision 2026-12-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitAction {
+    /// The oldest unlocked recordings go (the default).
+    #[default]
+    Delete,
+    /// Nothing is deleted: the camera stops recording (live goes on) and an alert says so
+    /// once; it records again when it is back under its limit (recordings deleted, unlocked,
+    /// or the limit raised).
+    Stop,
 }
 
 /// Largest pre-roll (the RAM prebuffer).
@@ -290,6 +351,8 @@ impl Default for Settings {
             audio: false,
             event_source: EventSourceChoice::Auto,
             quiet_warn_h: 0,
+            folder_id: 0,
+            limit_action: LimitAction::Delete,
         }
     }
 }
@@ -321,6 +384,10 @@ pub struct SettingsOverride {
     pub event_source: Option<EventSourceChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_warn_h: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_action: Option<LimitAction>,
 }
 
 impl Settings {
@@ -339,6 +406,8 @@ impl Settings {
             audio: o.audio.unwrap_or(self.audio),
             event_source: o.event_source.unwrap_or(self.event_source),
             quiet_warn_h: o.quiet_warn_h.unwrap_or(self.quiet_warn_h),
+            folder_id: o.folder_id.unwrap_or(self.folder_id),
+            limit_action: o.limit_action.unwrap_or(self.limit_action),
         }
     }
 }
@@ -594,6 +663,9 @@ pub enum CameraErrorCode {
     StreamFailed,
     /// The recordings volume is full: the disk-full guard deletes the oldest recordings.
     DiskFull,
+    /// The camera reached its own retention limit and its [`LimitAction`] is `stop`: it does
+    /// not record until it is back under the limit.
+    LimitReached,
 }
 
 /// A failure with its time.
@@ -1159,6 +1231,10 @@ pub struct RecordingNow {
     /// When the last clip closed (since the plugin started), Unix ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_end_ms: Option<u64>,
+    /// When the free-space margin or the size cap of a recordings folder last deleted this
+    /// camera's recordings (since the plugin started), Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_ms: Option<u64>,
 }
 
 /// A clip: one recording window of one camera (merged events, a manual recording, or a piece
@@ -1244,6 +1320,136 @@ pub struct StorageStatus {
     /// Why it is not ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Every recordings folder (the fields above are the first one's, `recorded_bytes` the
+    /// total).
+    #[serde(default)]
+    pub folders: Vec<FolderStatus>,
+    /// When the daily cleanup last ran (since the plugin started), Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_ms: Option<u64>,
+}
+
+/// One recordings folder in [`StorageStatus::folders`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FolderStatus {
+    pub id: u64,
+    pub volume: String,
+    /// Administrators only (empty for others).
+    #[serde(default)]
+    pub path: String,
+    /// The plugin can write it.
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
+    /// Bytes of the recordings in it.
+    #[serde(default)]
+    pub recorded_bytes: u64,
+    /// Bytes of locked recordings in it (never deleted by retention or rotation).
+    #[serde(default)]
+    pub locked_bytes: u64,
+    #[serde(default)]
+    pub margin: StorageMargin,
+    /// Free space the margin asks for now (bytes), at least one hour of the current bitrate.
+    #[serde(default)]
+    pub need_free_bytes: u64,
+    /// 0: no cap.
+    #[serde(default)]
+    pub cap_bytes: u64,
+    /// Cameras whose new recordings go here.
+    #[serde(default)]
+    pub cameras: Vec<u64>,
+    /// When rotation (margin or cap) last deleted recordings here, Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_ms: Option<u64>,
+}
+
+/// The unit of a [`StorageMargin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginUnit {
+    /// Percent of the volume's size.
+    #[default]
+    Percent,
+    /// A fixed amount, bytes (typed in GB).
+    Bytes,
+}
+
+/// The free space a recordings folder's volume keeps: below it the oldest unlocked recordings
+/// of the folder are deleted (rotation). Never less than one hour of the recording bitrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StorageMargin {
+    pub unit: MarginUnit,
+    /// Percent (1–[`MARGIN_PERCENT_MAX`]) or bytes.
+    pub value: u64,
+}
+
+/// Default margin: 10 % (the maintainer's setting on his current recorder).
+pub const MARGIN_PERCENT_DEFAULT: u64 = 10;
+/// Largest margin in percent.
+pub const MARGIN_PERCENT_MAX: u64 = 90;
+
+impl Default for StorageMargin {
+    fn default() -> Self {
+        Self { unit: MarginUnit::Percent, value: MARGIN_PERCENT_DEFAULT }
+    }
+}
+
+impl StorageMargin {
+    /// The bytes it asks to keep free on a volume of `total` bytes.
+    pub fn bytes_of(&self, total: u64) -> u64 {
+        match self.unit {
+            MarginUnit::Percent => (u128::from(total) * u128::from(self.value.min(100)) / 100) as u64,
+            MarginUnit::Bytes => self.value,
+        }
+    }
+
+    /// Why it is not acceptable, `None` when it is.
+    pub fn invalid(&self) -> Option<String> {
+        match self.unit {
+            MarginUnit::Percent if !(1..=MARGIN_PERCENT_MAX).contains(&self.value) => Some(format!("a margin in percent goes from 1 to {MARGIN_PERCENT_MAX}")),
+            MarginUnit::Bytes if self.value == 0 => Some("a margin in bytes must be above 0".into()),
+            _ => None,
+        }
+    }
+}
+
+/// A recordings folder: `@surveillance` on a volume (one per volume), made by rynasd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StorageFolder {
+    /// Stable, from 1 (the folder of an installation made before several folders existed).
+    pub id: u64,
+    pub volume: String,
+    /// `/volume1/@surveillance`.
+    pub path: String,
+    #[serde(default)]
+    pub margin: StorageMargin,
+    /// Optional total size of all the cameras' recordings in it, bytes; 0: none.
+    #[serde(default)]
+    pub cap_bytes: u64,
+}
+
+/// `POST /v1/surveillance/storage/folders` (rynasd, administrators): one more folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct StorageFolderInput {
+    pub volume: String,
+    #[serde(default)]
+    pub margin: StorageMargin,
+    #[serde(default)]
+    pub cap_bytes: u64,
+}
+
+/// `PUT /v1/surveillance/storage/folders/{id}` (rynasd, administrators): a folder's limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct StorageFolderLimits {
+    pub margin: StorageMargin,
+    #[serde(default)]
+    pub cap_bytes: u64,
 }
 
 /// A data volume recordings may go to (rynasd, `GET /v1/surveillance/storage`).
@@ -1281,6 +1487,12 @@ pub struct StorageChoice {
     /// The folder holds recordings: another volume cannot be chosen (moving comes later).
     #[serde(default)]
     pub has_recordings: bool,
+    /// Every folder (`volume` and `path` above are the first one's).
+    #[serde(default)]
+    pub folders: Vec<StorageFolder>,
+    /// The folders holding recordings (they cannot be removed).
+    #[serde(default)]
+    pub with_recordings: Vec<u64>,
 }
 
 /// `PUT /v1/surveillance/storage` (rynasd, administrators): put recordings on this volume.
@@ -1391,6 +1603,9 @@ pub struct DayLane {
     /// pulse is one camera event (a trigger merged into a clip).
     #[serde(default)]
     pub density: Vec<[u32; 2]>,
+    /// A removed camera whose recordings were kept (`camera` is its last name).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// An hour boundary in the NAS's time zone (labels of the time axis; DST days have 23 or 25).
@@ -1837,7 +2052,10 @@ pub const ALERT_OFFLINE_MAX_MIN: u32 = 1440;
 /// camera's stream and event source have been unreachable for the rule's
 /// [`AlertRuleInput::offline_min`], `online` when it is reachable again after an `offline`
 /// alert (implied by `offline` in a rule), `disk_full` when its recording stopped because the
-/// recordings volume is full and the disk-full guard could free nothing more.
+/// recordings volume is full and the disk-full guard could free nothing more, `rotation` when
+/// the free-space margin or the size cap of its recordings folder deleted its oldest
+/// recordings (the episode ends after a day without such deletions), `limit_reached` when it
+/// stopped recording at its own limit ([`LimitAction::Stop`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertProblem {
@@ -1845,13 +2063,15 @@ pub enum AlertProblem {
     Offline,
     Online,
     DiskFull,
+    Rotation,
+    LimitReached,
     #[serde(other)]
     Other,
 }
 
 impl AlertProblem {
     /// The problems a rule names (`online` comes with `offline`).
-    pub const RULE: [AlertProblem; 2] = [AlertProblem::Offline, AlertProblem::DiskFull];
+    pub const RULE: [AlertProblem; 4] = [AlertProblem::Offline, AlertProblem::DiskFull, AlertProblem::Rotation, AlertProblem::LimitReached];
 
     /// As the API and the index name it.
     pub fn as_str(self) -> &'static str {
@@ -1859,6 +2079,8 @@ impl AlertProblem {
             Self::Offline => "offline",
             Self::Online => "online",
             Self::DiskFull => "disk_full",
+            Self::Rotation => "rotation",
+            Self::LimitReached => "limit_reached",
             Self::Other => "other",
         }
     }
@@ -2422,6 +2644,21 @@ pub mod internal {
         /// The volume's name (`volume1`).
         #[serde(default)]
         pub volume: String,
+        /// Every recordings folder, the first one being `path` above (a file written before
+        /// several folders existed has none: `path` is then folder 1, with the default
+        /// margin and no cap).
+        #[serde(default)]
+        pub folders: Vec<super::StorageFolder>,
+    }
+
+    impl StorageFile {
+        /// The folders, with the old single-folder form read as folder 1.
+        pub fn all(&self) -> Vec<super::StorageFolder> {
+            if !self.folders.is_empty() || self.path.is_empty() {
+                return self.folders.clone();
+            }
+            vec![super::StorageFolder { id: 1, volume: self.volume.clone(), path: self.path.clone(), ..Default::default() }]
+        }
     }
 
     /// Body of [`INTERNAL_PROBE`].

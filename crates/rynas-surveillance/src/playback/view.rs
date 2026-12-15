@@ -255,7 +255,7 @@ async fn rec(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): UrlPath<
     let rec: u64 = file.strip_suffix(".mp4").and_then(|n| n.parse().ok()).ok_or_else(|| super::not_found("recording"))?;
     let root = super::root(&ctx)?;
     let row = with_db(&ctx, move |c| footage::row(c, id, rec)).await?.ok_or_else(|| super::not_found("recording"))?;
-    let path = footage::path_of(&root, &row.file).ok_or_else(|| super::not_found("recording"))?;
+    let path = footage::path_of(&root, &row).ok_or_else(|| super::not_found("recording"))?;
     let (path, len) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), String> {
         if row.open {
             let mut row = row;
@@ -292,7 +292,7 @@ mod tests {
     fn plan_for(fx: &Fx, from: u64, to: u64) -> Arc<Plan> {
         let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, from * 90, to * 90, 100).unwrap();
         let e = plan::etag(1, from, to, &rows);
-        Arc::new(plan::build(&fx.root, &rows, from, to, e).unwrap().unwrap())
+        Arc::new(plan::build(&fx.root.clone().into(), &rows, from, to, e).unwrap().unwrap())
     }
 
     fn read(plan: &Arc<Plan>, a: u64, b: u64) -> Vec<u8> {
@@ -344,7 +344,29 @@ mod tests {
         assert_ne!(plan_for(&fx, T0 + 3000, T0 + 21_000).etag, plan.etag);
         // no footage in a range
         let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, (T0 + 90_000) * 90, (T0 + 99_000) * 90, 100).unwrap();
-        assert!(plan::build(&fx.root, &rows, T0 + 90_000, T0 + 99_000, String::new()).unwrap().is_none());
+        assert!(plan::build(&fx.root.clone().into(), &rows, T0 + 90_000, T0 + 99_000, String::new()).unwrap().is_none());
+    }
+
+    /// A camera moved to another recordings folder: its older files stay where they were, one
+    /// plan reads across both folders; a folder no longer known leaves its files out.
+    #[test]
+    fn a_plan_reads_files_from_several_folders() {
+        let fx = Fx::new();
+        let two = fx._dir.path().join("rec2");
+        std::fs::create_dir_all(two.join("1/main")).unwrap();
+        std::fs::rename(fx.root.join("1/main/b1.mp4"), two.join("1/main/b1.mp4")).unwrap();
+        fx.db.lock().unwrap().execute("UPDATE recording SET folder_id = 2 WHERE id = 3", []).unwrap();
+        let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, (T0 + 3000) * 90, (T0 + 21_000) * 90, 100).unwrap();
+        let both = footage::Roots::of([(1, fx.root.clone()), (2, two.clone())]);
+        let plan = Arc::new(plan::build(&both, &rows, T0 + 3000, T0 + 21_000, String::new()).unwrap().unwrap());
+        assert_eq!((plan.start_ms, plan.end_ms, plan.frags.len()), (T0 + 2000, T0 + 22_000, 4));
+        let whole = read(&plan, 0, plan.total - 1);
+        let idx = rynas_mp4::reader::scan(&mut std::io::Cursor::new(&whole)).unwrap();
+        assert_eq!(idx.fragments.len(), 4, "the fragment from folder 2 is in");
+        // folder 2 removed: its file is not read (nothing from it in the plan)
+        let one = footage::Roots::of([(1, fx.root.clone())]);
+        let plan = plan::build(&one, &rows, T0 + 3000, T0 + 21_000, String::new()).unwrap().unwrap();
+        assert_eq!(plan.frags.len(), 3);
     }
 
     #[test]

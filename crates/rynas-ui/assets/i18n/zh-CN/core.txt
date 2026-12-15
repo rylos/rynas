@@ -275,6 +275,8 @@ nev.surveillance.motion.kind.other	摄像机事件
 nev.surveillance.offline.title	摄像头离线：{camera}
 nev.surveillance.online.title	摄像头已恢复在线：{camera}
 nev.surveillance.disk_full.title	录像已停止，卷已满：{camera}
+nev.surveillance.rotation.title	已删除最早的录像以释放空间：{camera}
+nev.surveillance.limit_reached.title	录像已在摄像头上限处停止：{camera}
 nev.files.job_failed.error_code.permission_denied	没有权限执行此操作
 nev.files.job_failed.error_code.not_found	找不到项目，可能已被移动或删除
 nev.files.job_failed.error_code.already_exists	已存在同名项目

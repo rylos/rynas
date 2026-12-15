@@ -650,6 +650,10 @@ pub struct RuleForm {
     pub offline: bool,
     pub offline_min: String,
     pub disk_full: bool,
+    /// A folder's margin or cap deleted the camera's oldest recordings.
+    pub rotation: bool,
+    /// The camera stopped recording at its own limit.
+    pub limit_reached: bool,
 }
 
 /// "HH:MM" of minutes after midnight.
@@ -693,6 +697,8 @@ impl RuleForm {
             offline: r.problems.contains(&AlertProblem::Offline),
             offline_min: r.offline_min.to_string(),
             disk_full: r.problems.contains(&AlertProblem::DiskFull),
+            rotation: r.problems.contains(&AlertProblem::Rotation),
+            limit_reached: r.problems.contains(&AlertProblem::LimitReached),
         }
     }
 
@@ -737,11 +743,20 @@ impl RuleForm {
         if self.push && !self.admins && !self.everyone && users.is_empty() && groups.is_empty() {
             return Err("al.err.audience");
         }
-        if !self.events && !self.offline && !self.disk_full {
+        if !self.events && !self.offline && !self.disk_full && !self.rotation && !self.limit_reached {
             return Err("al.err.what");
         }
         let offline_min = num(&self.offline_min).filter(|n| (1..=ALERT_OFFLINE_MAX_MIN).contains(n)).ok_or("al.err.offline_min")?;
-        let problems: Vec<AlertProblem> = [(self.offline, AlertProblem::Offline), (self.disk_full, AlertProblem::DiskFull)].into_iter().filter(|(on, _)| *on).map(|(_, p)| p).collect();
+        let problems: Vec<AlertProblem> = [
+            (self.offline, AlertProblem::Offline),
+            (self.disk_full, AlertProblem::DiskFull),
+            (self.rotation, AlertProblem::Rotation),
+            (self.limit_reached, AlertProblem::LimitReached),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, p)| p)
+        .collect();
         let mut kinds: Vec<EventKind> = RULE_KINDS.into_iter().filter(|k| self.kinds.contains(k)).collect();
         kinds.dedup();
         let mut cameras = self.cameras.clone();
@@ -835,6 +850,8 @@ pub fn problem_key(p: AlertProblem) -> &'static str {
         AlertProblem::Offline => "al.pb.offline",
         AlertProblem::Online => "al.pb.online",
         AlertProblem::DiskFull => "al.pb.disk_full",
+        AlertProblem::Rotation => "al.pb.rotation",
+        AlertProblem::LimitReached => "al.pb.limit_reached",
         AlertProblem::Other => "al.st.other",
     }
 }
@@ -1071,6 +1088,14 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
                     <label class="sv-check">
                         <input type="checkbox" prop:checked=move || form.with(|f| f.disk_full) on:change=move |e| form.update(|f| f.disk_full = event_target_checked(&e))/>
                         <span>{t("al.f.disk_full")}</span>
+                    </label>
+                    <label class="sv-check">
+                        <input type="checkbox" prop:checked=move || form.with(|f| f.rotation) on:change=move |e| form.update(|f| f.rotation = event_target_checked(&e))/>
+                        <span>{t("al.f.rotation")}</span>
+                    </label>
+                    <label class="sv-check">
+                        <input type="checkbox" prop:checked=move || form.with(|f| f.limit_reached) on:change=move |e| form.update(|f| f.limit_reached = event_target_checked(&e))/>
+                        <span>{t("al.f.limit_reached")}</span>
                     </label>
                     <p class="sv-help" id="sv-alr-pb-help">{t("al.f.problems.help")}</p>
                 </fieldset>
@@ -1386,6 +1411,12 @@ mod tests {
         let i = f.input().unwrap();
         assert_eq!((i.events, i.problems.clone(), i.offline_min), (false, vec![AlertProblem::Offline, AlertProblem::DiskFull], 15));
         assert_eq!(RuleForm::of(&i).input().unwrap(), i);
+        // the space problems alone are enough
+        let mut g = RuleForm { offline: false, disk_full: false, rotation: true, limit_reached: true, ..f.clone() };
+        assert_eq!(g.input().unwrap().problems, vec![AlertProblem::Rotation, AlertProblem::LimitReached]);
+        g.limit_reached = false;
+        let back = RuleForm::of(&g.input().unwrap());
+        assert_eq!((back.offline, back.disk_full, back.rotation, back.limit_reached), (false, false, true, false));
     }
 
     #[test]

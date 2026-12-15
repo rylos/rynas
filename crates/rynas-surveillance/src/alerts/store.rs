@@ -12,6 +12,9 @@ pub const KEEP_ROWS: u64 = 2000;
 pub const DEFAULT_MADE: &str = "alerts.default_made";
 /// The meta key marking the default camera problems rule as made.
 pub const PROBLEMS_DEFAULT_MADE: &str = "alerts.problems_default_made";
+/// The meta key marking the default problems rule as given the space problems (rotation and
+/// the camera limit, 2026-12-15).
+pub const SPACE_PROBLEMS_ADDED: &str = "alerts.space_problems_added";
 /// The meta key of the open camera problem episodes ([`super::watch::Saved`]).
 pub const PROBLEMS: &str = "alerts.problems";
 
@@ -116,7 +119,26 @@ pub fn ensure_default(c: &Connection, now: u64, motion: bool) -> Result<bool, St
         };
         insert_rule(c, &r, now, true)?;
         mark(PROBLEMS_DEFAULT_MADE)?;
+        mark(SPACE_PROBLEMS_ADDED)?;
         any = true;
+    }
+    // an index made before the space problems (2026-12-15): the default problems rule as it
+    // was made (offline and disk full) names rotation and the camera limit too, once; a rule
+    // the administrator changed stays as it is
+    if !made(SPACE_PROBLEMS_ADDED)? {
+        let mut st = c.prepare("SELECT id, body FROM alert_rule WHERE is_default != 0").map_err(e)?;
+        let rows: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        for (id, body) in rows {
+            let Ok(mut r) = serde_json::from_str::<AlertRuleInput>(&body) else { continue };
+            let mut had = r.problems.clone();
+            had.sort_by_key(|p| p.as_str());
+            if !r.events && had == [AlertProblem::DiskFull, AlertProblem::Offline] {
+                r.problems = AlertProblem::RULE.to_vec();
+                update_rule(c, id as u64, &r)?;
+                any = true;
+            }
+        }
+        mark(SPACE_PROBLEMS_ADDED)?;
     }
     Ok(any)
 }
@@ -306,4 +328,28 @@ pub fn put_snooze(c: &Connection, user: &str, camera: Option<u64>, everyone: boo
 
 pub fn delete_snooze(c: &Connection, id: u64) -> Result<bool, String> {
     Ok(c.execute("DELETE FROM snooze WHERE id = ?1", [id as i64]).map_err(e)? > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An index made before the space problems: the default problems rule as made gets
+    /// rotation and the camera limit, once; one the administrator changed stays.
+    #[test]
+    fn the_old_default_problems_rule_gets_the_space_problems_once() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&d.path().join(crate::db::FILE)).unwrap();
+        let old = |p: Vec<AlertProblem>| AlertRuleInput { name: "Camera problems".into(), events: false, problems: p, ..Default::default() };
+        let a = insert_rule(&c, &old(vec![AlertProblem::Offline, AlertProblem::DiskFull]), 1, true).unwrap();
+        let b = insert_rule(&c, &old(vec![AlertProblem::Offline]), 1, true).unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES (?1, '1')", [PROBLEMS_DEFAULT_MADE]).unwrap();
+        assert!(ensure_default(&c, 2, false).unwrap());
+        assert_eq!(rule(&c, a.id).unwrap().unwrap().rule.problems, AlertProblem::RULE.to_vec());
+        assert_eq!(rule(&c, b.id).unwrap().unwrap().rule.problems, [AlertProblem::Offline]);
+        // once: taken away again by the administrator, it stays away
+        update_rule(&c, a.id, &old(vec![AlertProblem::Offline, AlertProblem::DiskFull])).unwrap();
+        assert!(!ensure_default(&c, 3, false).unwrap());
+        assert_eq!(rule(&c, a.id).unwrap().unwrap().rule.problems.len(), 2);
+    }
 }

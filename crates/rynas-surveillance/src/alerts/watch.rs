@@ -12,7 +12,10 @@
 //! "Unreachable": neither the recorded stream nor the event source is connected (a camera
 //! with neither running, recording off and no event source, is not watched). "Disk full": the
 //! recorder's error is `disk_full`; the episode ends after [`DISK_CLEAR_MS`] without it (the
-//! guard runs every 10 s and a file may open in between).
+//! guard runs every 10 s and a file may open in between). "Rotation": a folder's free-space
+//! margin or cap deleted the camera's oldest recordings; the episode ends after
+//! [`ROTATION_CLEAR_MS`] without another. "Limit reached": the camera stopped recording at its
+//! own keep days or quota (`limit_action` stop); the episode ends when it records again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -25,21 +28,32 @@ pub const TICK: Duration = Duration::from_secs(30);
 /// A disk-full episode ends after this long without the error.
 pub const DISK_CLEAR_MS: u64 = 15 * 60_000;
 
+/// A rotation episode ends after this long without another rotation of the camera's
+/// recordings (one alert a day at most while the folder stays full).
+pub const ROTATION_CLEAR_MS: u64 = 24 * 3_600_000;
+
 /// A camera as the watch sees it now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CamNow {
     pub id: u64,
     /// `None`: not watched (disabled, or nothing of it runs).
     pub reachable: Option<bool>,
     pub disk_full: bool,
+    /// When rotation (a folder's free-space margin or cap) last deleted its recordings.
+    pub rotated_ms: Option<u64>,
+    /// Recording stopped at the camera's own limit (`limit_action` stop).
+    pub limit: bool,
 }
 
 impl CamNow {
     /// From an enabled camera's health.
     pub fn of(h: &CameraHealth) -> CamNow {
-        let disk_full = h.recording.error.as_ref().is_some_and(|e| e.code == CameraErrorCode::DiskFull);
+        let code = h.recording.error.as_ref().map(|e| e.code);
+        let disk_full = code == Some(CameraErrorCode::DiskFull);
+        let limit = code == Some(CameraErrorCode::LimitReached);
+        let rotated_ms = h.recording.rotated_ms;
         if h.state == CameraState::Disabled {
-            return CamNow { id: h.camera_id, reachable: None, disk_full: false };
+            return CamNow { id: h.camera_id, rotated_ms, ..Default::default() };
         }
         let has_events = h.event_driver != EventDriver::None;
         let reachable = if h.streams.is_empty() && !has_events {
@@ -47,7 +61,7 @@ impl CamNow {
         } else {
             Some(h.streams.iter().any(|s| s.connected) || (has_events && h.connected && h.state == CameraState::Online))
         };
-        CamNow { id: h.camera_id, reachable, disk_full }
+        CamNow { id: h.camera_id, reachable, disk_full, rotated_ms, limit }
     }
 }
 
@@ -69,6 +83,29 @@ pub struct Saved {
     pub offline: BTreeMap<u64, Episode>,
     #[serde(default)]
     pub disk_full: BTreeMap<u64, Episode>,
+    #[serde(default)]
+    pub rotation: BTreeMap<u64, Episode>,
+    #[serde(default)]
+    pub limit_reached: BTreeMap<u64, Episode>,
+}
+
+/// One alert per episode and rule for a problem seen now (`on`), the episode ending when
+/// `clear` says so; returns whether the saved form changed.
+fn once(m: &mut BTreeMap<u64, Episode>, rules: &[AlertRule], p: AlertProblem, camera: u64, on: Option<u64>, clear: bool, due: &mut Vec<Due>) -> bool {
+    let mut changed = false;
+    if let Some(seen) = on {
+        let ep = m.entry(camera).or_insert_with(|| Episode { since_ms: seen, ..Default::default() });
+        ep.seen_ms = seen;
+        for r in rules.iter().filter(|r| applies(r, p, camera)) {
+            if ep.fired.insert(r.id) {
+                changed = true;
+                due.push(Due { rule: r.clone(), camera, problem: p, since_ms: ep.since_ms });
+            }
+        }
+    } else if clear && let Some(ep) = m.remove(&camera) {
+        changed |= !ep.fired.is_empty();
+    }
+    changed
 }
 
 /// An alert to fire.
@@ -100,12 +137,18 @@ impl Watch {
     /// The episodes that alerted, to save.
     pub fn saved_json(&self) -> String {
         let keep = |m: &BTreeMap<u64, Episode>| m.iter().filter(|(_, e)| !e.fired.is_empty()).map(|(k, v)| (*k, v.clone())).collect();
-        serde_json::to_string(&Saved { offline: keep(&self.s.offline), disk_full: keep(&self.s.disk_full) }).unwrap_or_default()
+        serde_json::to_string(&Saved {
+            offline: keep(&self.s.offline),
+            disk_full: keep(&self.s.disk_full),
+            rotation: keep(&self.s.rotation),
+            limit_reached: keep(&self.s.limit_reached),
+        })
+        .unwrap_or_default()
     }
 
     /// No episode is open.
     pub fn is_empty(&self) -> bool {
-        self.s.offline.is_empty() && self.s.disk_full.is_empty()
+        self.s.offline.is_empty() && self.s.disk_full.is_empty() && self.s.rotation.is_empty() && self.s.limit_reached.is_empty()
     }
 
     /// The alerts due at `now` for `cams` (every camera there is) under `rules`, and whether
@@ -114,7 +157,7 @@ impl Watch {
         let mut due = Vec::new();
         let mut changed = false;
         let present: BTreeSet<u64> = cams.iter().map(|c| c.id).collect();
-        for m in [&mut self.s.offline, &mut self.s.disk_full] {
+        for m in [&mut self.s.offline, &mut self.s.disk_full, &mut self.s.rotation, &mut self.s.limit_reached] {
             m.retain(|id, e| {
                 let keep = present.contains(id);
                 changed |= !keep && !e.fired.is_empty();
@@ -165,6 +208,12 @@ impl Watch {
             {
                 changed |= !ep.fired.is_empty();
             }
+            // rotation: a deletion within the last day keeps the episode open
+            let recent = c.rotated_ms.filter(|t| now.saturating_sub(*t) < ROTATION_CLEAR_MS);
+            let was = self.s.rotation.get(&c.id).map(|e| e.seen_ms);
+            let on = recent.filter(|t| was.is_none_or(|w| *t >= w));
+            changed |= once(&mut self.s.rotation, rules, AlertProblem::Rotation, c.id, on, recent.is_none(), &mut due);
+            changed |= once(&mut self.s.limit_reached, rules, AlertProblem::LimitReached, c.id, c.limit.then_some(now), true, &mut due);
         }
         (due, changed)
     }
@@ -184,7 +233,37 @@ mod tests {
     }
 
     fn cam(id: u64, reachable: Option<bool>, disk_full: bool) -> CamNow {
-        CamNow { id, reachable, disk_full }
+        CamNow { id, reachable, disk_full, ..Default::default() }
+    }
+
+    #[test]
+    fn rotation_once_a_day_and_the_limit_once_until_it_is_gone() {
+        let rules = vec![rule(1, |_| {}), rule(2, |r| r.problems = vec![AlertProblem::Offline])];
+        let mut w = Watch::default();
+        let rot = |t: u64| CamNow { id: 5, reachable: Some(true), rotated_ms: Some(t), ..Default::default() };
+        let t0 = 10 * ROTATION_CLEAR_MS;
+        assert_eq!(what(&w.step(&rules, &[rot(t0)], t0).0), vec![(1, 5, AlertProblem::Rotation)], "only the rule naming it");
+        // more rotations the same day: one alert
+        for h in 1..20 {
+            assert!(w.step(&rules, &[rot(t0 + h * 3_600_000)], t0 + h * 3_600_000).0.is_empty());
+        }
+        // a day without: the episode ends, the next rotation alerts again
+        let last = t0 + 19 * 3_600_000;
+        let (d, changed) = w.step(&rules, &[rot(last)], last + ROTATION_CLEAR_MS);
+        assert!(d.is_empty() && changed && w.is_empty());
+        let t1 = last + ROTATION_CLEAR_MS + 1;
+        assert_eq!(what(&w.step(&rules, &[rot(t1)], t1).0), vec![(1, 5, AlertProblem::Rotation)]);
+        // the limit
+        let mut w = Watch::default();
+        let lim = |on: bool| CamNow { id: 6, reachable: Some(true), limit: on, ..Default::default() };
+        assert_eq!(what(&w.step(&rules, &[lim(true)], 1).0), vec![(1, 6, AlertProblem::LimitReached)]);
+        assert!(w.step(&rules, &[lim(true)], 2).0.is_empty());
+        let (d, changed) = w.step(&rules, &[lim(false)], 3);
+        assert!(d.is_empty() && changed && w.is_empty());
+        assert_eq!(what(&w.step(&rules, &[lim(true)], 4).0).len(), 1, "a new episode");
+        // saved and restored: no repeat
+        let mut w = Watch::restore(&w.saved_json());
+        assert!(w.step(&rules, &[lim(true)], 5).0.is_empty());
     }
 
     fn what(d: &[Due]) -> Vec<(u64, u64, AlertProblem)> {
@@ -274,7 +353,7 @@ mod tests {
         assert_eq!(CamNow::of(&h).reachable, None, "nothing runs: not watched");
         h.state = CameraState::Disabled;
         h.recording.error = Some(CameraError { code: CameraErrorCode::DiskFull, ..Default::default() });
-        assert_eq!(CamNow::of(&h), CamNow { id: 4, reachable: None, disk_full: false });
+        assert_eq!(CamNow::of(&h), CamNow { id: 4, ..Default::default() });
         h.state = CameraState::Online;
         assert!(CamNow::of(&h).disk_full);
     }

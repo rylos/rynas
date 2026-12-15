@@ -117,7 +117,7 @@ async fn visible(ctx: &Ctx, user: &str, id: u64) -> Result<Row, Fail> {
 
 /// A camera's name (a deleted camera: `camera <id>`).
 fn camera_name(ctx: &Ctx, id: u64) -> String {
-    ctx.registry.get(id).map(|e| e.camera.name).unwrap_or_else(|| format!("camera {id}"))
+    ctx.registry.get(id).map(|e| e.camera.name).or_else(|| ctx.registry.removed(id)).unwrap_or_else(|| format!("camera {id}"))
 }
 
 /// The files of an export (bytes from the plans) as `user` sees it: only cameras the user may
@@ -131,7 +131,7 @@ async fn info(ctx: &Ctx, user: &str, r: &Row) -> Result<ExportInfo, Fail> {
             continue;
         }
         let name = camera_name(ctx, cam);
-        let plan = if ctx.registry.contains(cam) { plan_of(ctx, cam, r.from_ms, r.to_ms).await?.1 } else { None };
+        let plan = if ctx.registry.playable(cam) { plan_of(ctx, cam, r.from_ms, r.to_ms).await?.1 } else { None };
         files.push(ExportFile {
             camera_id: cam,
             name: crate::api::recordings::download_name(&name, plan.as_ref().map_or(r.from_ms, |p| p.start_ms)),
@@ -342,7 +342,7 @@ mod tests {
         // a zip of two plans: the central directory lists them, the data are the plans' bytes
         let plan = |from: u64, to: u64| {
             let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, from * 90, to * 90, 100).unwrap();
-            Arc::new(plan::build(&fx.root, &rows, from, to, String::new()).unwrap().unwrap())
+            Arc::new(plan::build(&fx.root.clone().into(), &rows, from, to, String::new()).unwrap().unwrap())
         };
         let (p1, p2) = (plan(T0, T0 + 8000), plan(T0 + 20_000, T0 + 26_000));
         let zip = write_zip(vec![("a.mp4".into(), p1.clone()), ("b.mp4".into(), p2.clone())], 1_765_791_000, Vec::new()).unwrap();

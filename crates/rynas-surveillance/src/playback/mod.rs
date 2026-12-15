@@ -17,7 +17,6 @@
 //! Nothing runs while nobody watches: no timer, no task; thumbnails and plans are kept in
 //! RAM only.
 
-use std::path::PathBuf;
 
 use axum::Router;
 use axum::http::{StatusCode, Uri};
@@ -93,9 +92,17 @@ pub(crate) fn internal(what: &str, e: String) -> Fail {
 /// `user`'s rights on camera `id` and the camera: 404 when it does not exist or the user has
 /// no right on it.
 pub(crate) fn rights_on(ctx: &Ctx, user: &str, id: u64) -> Result<(Camera, CameraRights), Fail> {
-    let entry = ctx.registry.get(id).ok_or_else(|| not_found("camera"))?;
     let r = rights::rights(&ctx.access, &ctx.registry.grants(), user, id);
-    if r.any() { Ok((entry.camera, r)) } else { Err(not_found("camera")) }
+    let camera = match ctx.registry.get(id) {
+        Some(e) => e.camera,
+        // a removed camera kept for its recordings: playback and export only
+        None => {
+            let name = ctx.registry.removed(id).ok_or_else(|| not_found("camera"))?;
+            let r = CameraRights { live: false, ptz: false, alerts: false, ..r };
+            return if r.any() { Ok((Camera { id, name, ..Default::default() }, r)) } else { Err(not_found("camera")) };
+        }
+    };
+    if r.any() { Ok((camera, r)) } else { Err(not_found("camera")) }
 }
 
 /// The camera when `user` may play its recordings back (404 / 403).
@@ -112,12 +119,14 @@ pub(crate) fn may_export(ctx: &Ctx, user: &str, id: u64) -> Result<Camera, Fail>
 
 /// Whether `user` may still play camera `id` back (checked again while a socket is open).
 pub(crate) fn still_playing(ctx: &Ctx, user: &str, id: u64) -> bool {
-    ctx.registry.contains(id) && rights::rights(&ctx.access, &ctx.registry.grants(), user, id).playback
+    ctx.registry.playable(id) && rights::rights(&ctx.access, &ctx.registry.grants(), user, id).playback
 }
 
-/// The recordings folder (409 when none is set).
-pub(crate) fn root(ctx: &Ctx) -> Result<PathBuf, Fail> {
-    ctx.pipeline.storage.root().ok_or_else(|| Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "no recordings folder".into()))
+/// Every recordings folder's root (409 when none is set): a camera's recordings may be in
+/// several (it was moved to another folder).
+pub(crate) fn root(ctx: &Ctx) -> Result<footage::Roots, Fail> {
+    let r = ctx.pipeline.storage.roots();
+    if r.is_empty() { Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "no recordings folder".into())) } else { Ok(r) }
 }
 
 /// One audit entry, written off the request's path (errors only logged).
@@ -140,7 +149,7 @@ pub(crate) fn audit_view(ctx: &Ctx, user: &str, camera: u64, from_ms: u64, to_ms
 
 /// The rows of `camera` covering `[from_ms, to_ms)` (open rows rescanned), read on a
 /// blocking thread.
-pub(crate) async fn rows_range(ctx: &Ctx, root: PathBuf, camera: u64, from_ms: u64, to_ms: u64, limit: usize) -> Result<Vec<footage::FileRow>, Fail> {
+pub(crate) async fn rows_range(ctx: &Ctx, root: footage::Roots, camera: u64, from_ms: u64, to_ms: u64, limit: usize) -> Result<Vec<footage::FileRow>, Fail> {
     let mut rows = with_db(ctx, move |c| footage::rows_from(c, camera, from_ms.saturating_mul(90), to_ms.saturating_mul(90), limit)).await?;
     if rows.iter().any(|r| r.open) {
         rows = tokio::task::spawn_blocking(move || {

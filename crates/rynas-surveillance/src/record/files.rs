@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use rynas_api_types::surveillance::StreamRole;
+use rynas_api_types::surveillance::{StorageMargin, StreamRole};
 use serde::{Deserialize, Serialize};
 
 use crate::media::{TICKS_PER_MS, TICKS_PER_S};
+use crate::storage::{Folder, Roots};
 
 /// The meta file at the folder's root.
 pub(crate) const META: &str = ".rynas-surv-meta";
@@ -304,6 +305,8 @@ pub(crate) struct FileRow {
     pub event_id: Option<i64>,
     pub start_ms: u64,
     pub end_ms: u64,
+    /// The recordings folder it is in.
+    pub folder_id: u64,
 }
 
 /// A protected range of the `lock` table.
@@ -342,28 +345,26 @@ fn protected(l: &[LockRange], f: &FileRow) -> bool {
     l.iter().any(|r| r.covers(f.camera_id, f.start_ms, f.end_ms))
 }
 
-/// Closed, unlocked files (of `camera`, or of every camera), oldest first, not in a lock.
-fn candidates(c: &Connection, camera: Option<u64>, now_ms: u64) -> Result<Vec<FileRow>, String> {
+/// Which files a deletion looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// One camera's, in every folder.
+    Camera(u64),
+    /// Every camera's in one folder.
+    Folder(u64),
+}
+
+const ROW_COLS: &str = "id, file, bytes, camera_id, event_id, start_90k, end_90k, folder_id";
+
+/// Closed, unlocked files of `scope`, oldest first, not in a lock.
+fn candidates(c: &Connection, scope: Scope, now_ms: u64) -> Result<Vec<FileRow>, String> {
     let l = locks(c, now_ms)?;
-    let mut st = c
-        .prepare(
-            "SELECT id, file, bytes, camera_id, event_id, start_90k, end_90k FROM recording \
-             WHERE open = 0 AND locked = 0 AND (?1 IS NULL OR camera_id = ?1) ORDER BY start_90k, id",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = st
-        .query_map([camera.map(|c| c as i64)], |r| {
-            Ok(FileRow {
-                id: r.get(0)?,
-                file: r.get(1)?,
-                bytes: r.get::<_, i64>(2)? as u64,
-                camera_id: r.get::<_, i64>(3)? as u64,
-                event_id: r.get(4)?,
-                start_ms: r.get::<_, i64>(5)? as u64 / TICKS_PER_MS,
-                end_ms: r.get::<_, i64>(6)? as u64 / TICKS_PER_MS,
-            })
-        })
-        .map_err(|e| e.to_string())?;
+    let (cond, v) = match scope {
+        Scope::Camera(id) => ("camera_id = ?1", id),
+        Scope::Folder(id) => ("folder_id = ?1", id),
+    };
+    let mut st = c.prepare(&format!("SELECT {ROW_COLS} FROM recording WHERE open = 0 AND locked = 0 AND {cond} ORDER BY start_90k, id")).map_err(|e| e.to_string())?;
+    let rows = st.query_map([v as i64], file_row).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for r in rows {
         let r = r.map_err(|e| e.to_string())?;
@@ -376,8 +377,16 @@ fn candidates(c: &Connection, camera: Option<u64>, now_ms: u64) -> Result<Vec<Fi
 
 /// The files of clip `event_id` (open ones too: [`delete_files`] leaves those).
 pub(crate) fn clip_rows(c: &Connection, event_id: u64) -> Result<Vec<FileRow>, String> {
-    let mut st = c.prepare("SELECT id, file, bytes, camera_id, event_id, start_90k, end_90k FROM recording WHERE event_id = ?1 ORDER BY start_90k, id").map_err(|e| e.to_string())?;
+    let mut st = c.prepare(&format!("SELECT {ROW_COLS} FROM recording WHERE event_id = ?1 ORDER BY start_90k, id")).map_err(|e| e.to_string())?;
     let rows = st.query_map([event_id as i64], file_row).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// Every file of folder `folder_id` (open ones too: [`delete_files`] leaves those), oldest
+/// first.
+pub(crate) fn folder_rows(c: &Connection, folder_id: u64) -> Result<Vec<FileRow>, String> {
+    let mut st = c.prepare(&format!("SELECT {ROW_COLS} FROM recording WHERE folder_id = ?1 ORDER BY start_90k, id")).map_err(|e| e.to_string())?;
+    let rows = st.query_map([folder_id as i64], file_row).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
@@ -390,6 +399,7 @@ fn file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
         event_id: r.get(4)?,
         start_ms: r.get::<_, i64>(5)? as u64 / TICKS_PER_MS,
         end_ms: r.get::<_, i64>(6)? as u64 / TICKS_PER_MS,
+        folder_id: r.get::<_, i64>(7)? as u64,
     })
 }
 
@@ -397,8 +407,9 @@ fn file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
 /// drops), the empty day/month/year folders above them (one `fsync` per folder touched), then
 /// their rows and the closed clips left without files, in one transaction. Under the index
 /// lock, the rows are checked again first: a row gone, open, flagged `locked` or inside a lock
-/// unexpired at `now_ms` is left alone. Returns the files deleted.
-pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow], now_ms: u64) -> Result<usize, String> {
+/// unexpired at `now_ms` is left alone, and so is a row whose folder is not in `roots` (a
+/// folder whose volume is gone: its rows stay until it is back). Returns the files deleted.
+pub(crate) fn delete_files(db: &Mutex<Connection>, roots: &Roots, rows: &[FileRow], now_ms: u64) -> Result<usize, String> {
     if rows.is_empty() {
         return Ok(0);
     }
@@ -410,16 +421,16 @@ pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow]
     {
         let mut st = c.prepare_cached("SELECT locked, open FROM recording WHERE id = ?1").map_err(|e| e.to_string())?;
         for r in rows {
+            let Some(p) = roots.path_of(r.folder_id, &r.file) else { continue };
             let now: Option<(i64, i64)> = st.query_row([r.id], |x| Ok((x.get(0)?, x.get(1)?))).optional().map_err(|e| e.to_string())?;
             if now == Some((0, 0)) && !protected(&l, r) {
-                keep.push(r);
+                keep.push((r, p));
             }
         }
     }
     let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
-    for r in &keep {
-        let p = root.join(&r.file);
-        match std::fs::remove_file(&p) {
+    for (_, p) in &keep {
+        match std::fs::remove_file(p) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!("{}: {e}", p.display()),
@@ -440,7 +451,7 @@ pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow]
     }
     let tx = c.transaction().map_err(|e| e.to_string())?;
     let mut clips = HashSet::new();
-    for r in &keep {
+    for (r, _) in &keep {
         tx.execute("DELETE FROM recording WHERE id = ?1", [r.id]).map_err(|e| e.to_string())?;
         if let Some(e) = r.event_id {
             clips.insert(e);
@@ -458,83 +469,132 @@ pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow]
     Ok(keep.len())
 }
 
-/// A camera's retention (D-SV-RETAINRUN): `keep_days` and `quota_bytes` from its effective
-/// settings in the index (0 or NULL: no limit). Returns the files deleted.
-pub(crate) fn retention(db: &Mutex<Connection>, root: &Path, camera: u64, now_ms: u64) -> Result<usize, String> {
-    let doomed = {
+/// A camera's own limits: `keep_days` and `quota_bytes` (0: none) and what happens at them. A
+/// removed camera whose recordings were kept: the global `keep_days`, no quota, delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Limits {
+    pub keep_days: u64,
+    pub quota: u64,
+    pub stop: bool,
+}
+
+pub(crate) fn limits(c: &Connection, camera: u64) -> Result<Limits, String> {
+    c.query_row(
+        "SELECT ifnull(CASE WHEN cam.removed_ms IS NULL THEN coalesce(cs.keep_days, d.keep_days) ELSE d.keep_days END, 0), \
+                CASE WHEN cam.removed_ms IS NULL THEN ifnull(coalesce(cs.quota_bytes, d.quota_bytes), 0) ELSE 0 END, \
+                CASE WHEN cam.removed_ms IS NULL THEN coalesce(cs.limit_action, d.limit_action) ELSE 'delete' END \
+         FROM setting_default d LEFT JOIN camera cam ON cam.id = ?1 LEFT JOIN camera_setting cs ON cs.camera_id = ?1 WHERE d.id = 1",
+        [camera as i64],
+        |r| Ok(Limits { keep_days: r.get::<_, i64>(0)?.max(0) as u64, quota: r.get::<_, i64>(1)?.max(0) as u64, stop: r.get::<_, String>(2)? == "stop" }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// What a camera's retention did: files deleted, and whether the camera is over its own
+/// limit with `stop` as its action (it must not record until this is `false` again).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Retained {
+    pub deleted: usize,
+    pub over: bool,
+}
+
+/// A camera's retention (D-SV-RETAINRUN, D-SV-SPACE-LIMIT): with `delete`, its unlocked files
+/// older than `keep_days` go, then the oldest until its files fit `quota_bytes` (locked ones
+/// count, never go); with `stop` nothing is deleted and [`Retained::over`] says whether an
+/// unlocked file is older than `keep_days` or its files reach `quota_bytes`. Index queries
+/// only when nothing is due. Files in folders not in `roots` are not deleted.
+pub(crate) fn retention(db: &Mutex<Connection>, roots: &Roots, camera: u64, now_ms: u64) -> Result<Retained, String> {
+    let (doomed, over) = {
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
-        let (keep_days, quota): (i64, i64) = c
-            .query_row(
-                "SELECT ifnull(coalesce(cs.keep_days, d.keep_days), 0), ifnull(coalesce(cs.quota_bytes, d.quota_bytes), 0) \
-                 FROM setting_default d LEFT JOIN camera_setting cs ON cs.camera_id = ?1 WHERE d.id = 1",
-                [camera as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| e.to_string())?;
-        if keep_days <= 0 && quota <= 0 {
-            return Ok(0);
+        let lim = limits(&c, camera)?;
+        if lim.keep_days == 0 && lim.quota == 0 {
+            return Ok(Retained::default());
         }
-        let cands = candidates(&c, Some(camera), now_ms)?;
-        let mut doomed = Vec::new();
-        let mut rest = cands.as_slice();
-        if keep_days > 0 {
-            let limit = now_ms.saturating_sub(keep_days as u64 * 86_400_000);
-            let n = rest.iter().take_while(|r| r.end_ms < limit).count();
-            doomed.extend_from_slice(&rest[..n]);
-            rest = &rest[n..];
-        }
-        if quota > 0 {
-            let total: i64 = c.query_row("SELECT ifnull(sum(bytes), 0) FROM recording WHERE camera_id = ?1", [camera as i64], |r| r.get(0)).map_err(|e| e.to_string())?;
-            let mut total = (total as u64).saturating_sub(doomed.iter().map(|r: &FileRow| r.bytes).sum());
-            for r in rest {
-                if total <= quota as u64 {
-                    break;
+        let cands = candidates(&c, Scope::Camera(camera), now_ms)?;
+        let total = || -> Result<u64, String> {
+            c.query_row("SELECT ifnull(sum(bytes), 0) FROM recording WHERE camera_id = ?1", [camera as i64], |r| r.get::<_, i64>(0)).map(|t| t as u64).map_err(|e| e.to_string())
+        };
+        let age_limit = now_ms.saturating_sub(lim.keep_days.saturating_mul(86_400_000));
+        let n_old = if lim.keep_days > 0 { cands.iter().take_while(|r| r.end_ms < age_limit).count() } else { 0 };
+        if lim.stop {
+            let over = n_old > 0 || (lim.quota > 0 && total()? >= lim.quota);
+            (Vec::new(), over)
+        } else {
+            let mut doomed: Vec<FileRow> = cands[..n_old].to_vec();
+            if lim.quota > 0 {
+                let mut left = total()?.saturating_sub(doomed.iter().map(|r| r.bytes).sum());
+                for r in &cands[n_old..] {
+                    if left <= lim.quota {
+                        break;
+                    }
+                    left = left.saturating_sub(r.bytes);
+                    doomed.push(r.clone());
                 }
-                total = total.saturating_sub(r.bytes);
-                doomed.push(r.clone());
             }
+            (doomed, false)
         }
-        doomed
     };
-    let n = delete_files(db, root, &doomed, now_ms)?;
-    if n > 0 {
-        tracing::info!("camera {camera}: retention deleted {n} recording files");
+    let deleted = delete_files(db, roots, &doomed, now_ms)?;
+    if deleted > 0 {
+        tracing::info!("camera {camera}: retention deleted {deleted} recording files");
     }
-    Ok(n)
+    Ok(Retained { deleted, over })
 }
 
-/// What the disk-full guard needs free: max(5 % of the volume, 1 h at `bytes_per_s`).
-pub(crate) fn guard_need(total: u64, bytes_per_s: u64) -> u64 {
-    (total / 20).max(bytes_per_s.saturating_mul(3600))
+/// What a folder's volume must keep free: its margin, at least 1 h at `bytes_per_s`.
+pub(crate) fn guard_need(total: u64, bytes_per_s: u64, margin: &StorageMargin) -> u64 {
+    margin.bytes_of(total).max(bytes_per_s.saturating_mul(3600))
 }
 
-/// The disk-full guard: while free < [`guard_need`], the oldest unlocked files of every camera
-/// go, whatever retention says. `space` gives (total, free). Returns (files deleted, enough
-/// space now).
-pub(crate) fn guard(db: &Mutex<Connection>, root: &Path, bytes_per_s: u64, now_ms: u64, space: impl Fn(&Path) -> Option<(u64, u64)>) -> Result<(usize, bool), String> {
-    let Some((total, free)) = space(root) else { return Ok((0, true)) };
-    let need = guard_need(total, bytes_per_s);
-    if free >= need {
-        return Ok((0, true));
-    }
-    let cands = {
+/// What a folder's guard did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Guarded {
+    pub deleted: usize,
+    /// The folder is within its margin and cap now.
+    pub ok: bool,
+    /// The cameras whose files went.
+    pub cameras: Vec<u64>,
+}
+
+/// The rotation of one recordings folder (D-SV-SPACE-MARGIN, D-SV-SPACE-CAP): while its
+/// volume's free space is below [`guard_need`], or its files (every camera's, locked ones
+/// included) are above `cap_bytes`, the folder's oldest unlocked files go, whatever the
+/// cameras' own retention says. `space` gives (total, free) of `root`. Nothing is read from
+/// the disk but `statvfs`, and the index only when something must go.
+pub(crate) fn guard(db: &Mutex<Connection>, folder: &Folder, root: &Path, bytes_per_s: u64, now_ms: u64, space: impl Fn(&Path) -> Option<(u64, u64)>) -> Result<Guarded, String> {
+    let (total, free) = space(root).unwrap_or((0, u64::MAX));
+    let need = if total == 0 { 0 } else { guard_need(total, bytes_per_s, &folder.margin) };
+    let (cands, recorded) = {
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
-        candidates(&c, None, now_ms)?
+        let recorded = if folder.cap_bytes > 0 {
+            c.query_row("SELECT ifnull(sum(bytes), 0) FROM recording WHERE folder_id = ?1", [folder.id as i64], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as u64
+        } else {
+            0
+        };
+        if free >= need && (folder.cap_bytes == 0 || recorded <= folder.cap_bytes) {
+            return Ok(Guarded { ok: true, ..Default::default() });
+        }
+        (candidates(&c, Scope::Folder(folder.id), now_ms)?, recorded)
     };
     let mut doomed = Vec::new();
-    let mut est = free;
+    let (mut est_free, mut est_rec) = (free, recorded);
+    let fits = |f: u64, r: u64| f >= need && (folder.cap_bytes == 0 || r <= folder.cap_bytes);
     for r in cands {
-        if est >= need {
+        if fits(est_free, est_rec) {
             break;
         }
-        est += r.bytes;
+        est_free = est_free.saturating_add(r.bytes);
+        est_rec = est_rec.saturating_sub(r.bytes);
         doomed.push(r);
     }
-    let n = delete_files(db, root, &doomed, now_ms)?;
-    if n > 0 {
-        tracing::warn!("recordings folder nearly full: the disk-full guard deleted {n} files");
+    let mut cameras: Vec<u64> = doomed.iter().map(|r| r.camera_id).collect();
+    cameras.sort_unstable();
+    cameras.dedup();
+    let deleted = delete_files(db, &Roots::of([(folder.id, root.to_path_buf())]), &doomed, now_ms)?;
+    if deleted > 0 {
+        tracing::warn!("recordings folder {} ({}): below its free-space margin or over its cap: {deleted} of the oldest files deleted", folder.id, folder.volume);
     }
-    Ok((n, est >= need))
+    Ok(Guarded { deleted, ok: fits(est_free, est_rec), cameras })
 }
 
 /// Every camera with recordings in the index.
@@ -583,6 +643,7 @@ pub(crate) fn secs_90k(s: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rynas_api_types::surveillance::MarginUnit;
 
     #[test]
     fn paths_are_utc_dates_and_read_back() {
@@ -675,7 +736,8 @@ mod tests {
             c.execute("INSERT INTO lock (camera_ids, from_ms, to_ms, by_user, expires_ms) VALUES ('[1]', ?1, ?1, 'a', 5)", [(day0 + 4 * 86_400_000 + 1000) as i64]).unwrap();
         }
         // default 30 days
-        let n = retention(&db, &root, 1, now).unwrap();
+        let roots = Roots::from(&root);
+        let n = retention(&db, &roots, 1, now).unwrap().deleted;
         assert_eq!(n, 8, "days 0..10 minus the two protected");
         let c = db.lock().unwrap();
         assert_eq!(count(&c, "recording"), 32);
@@ -686,7 +748,7 @@ mod tests {
         drop(c);
         // a quota of 10 files' bytes on top
         db.lock().unwrap().execute("INSERT INTO camera_setting (camera_id, quota_bytes) VALUES (1, 10000)", []).unwrap();
-        retention(&db, &root, 1, now).unwrap();
+        retention(&db, &roots, 1, now).unwrap();
         let c = db.lock().unwrap();
         let total: i64 = c.query_row("SELECT sum(bytes) FROM recording", [], |r| r.get(0)).unwrap();
         assert!(total <= 10_000, "{total}");
@@ -694,7 +756,7 @@ mod tests {
         drop(c);
         // keep_days 0 and no quota: nothing
         db.lock().unwrap().execute("UPDATE camera_setting SET keep_days = 0, quota_bytes = 0", []).unwrap();
-        assert_eq!(retention(&db, &root, 1, now).unwrap(), 0);
+        assert_eq!(retention(&db, &roots, 1, now).unwrap(), Retained::default());
     }
 
     #[test]
@@ -709,15 +771,151 @@ mod tests {
             c.execute("UPDATE recording SET camera_id = 2 WHERE id % 2 = 0", []).unwrap();
             touch_all(&c, &root);
         }
-        // 100 MB volume with 2 MB free: needs 5 MB (5 %) → 3 files of 1 MB
+        // 100 MB volume with 2 MB free, a 5 % margin: needs 5 MB → 3 files of 1 MB
+        let five = Folder { margin: StorageMargin { unit: MarginUnit::Percent, value: 5 }, ..Folder::plain(1, &root, "v") };
         let space = |_: &Path| Some((100_000_000u64, 2_000_000u64));
-        assert_eq!(guard(&db, &root, 0, now, space).unwrap(), (3, true));
+        let g = guard(&db, &five, &root, 0, now, space).unwrap();
+        assert_eq!((g.deleted, g.ok, g.cameras), (3, true, vec![1, 2]));
         assert_eq!(count(&db.lock().unwrap(), "recording"), 7);
         // the bit rate rule: 1 h at 10 kB/s = 36 MB, more than everything left
-        assert_eq!(guard(&db, &root, 10_000, now, space).unwrap(), (7, false));
+        let g = guard(&db, &five, &root, 10_000, now, space).unwrap();
+        assert_eq!((g.deleted, g.ok), (7, false));
         // enough space: nothing
-        assert_eq!(guard(&db, &root, 0, now, |_: &Path| Some((100, 50))).unwrap(), (0, true));
-        assert_eq!(guard_need(1000, 0), 50);
+        assert!(guard(&db, &five, &root, 0, now, |_: &Path| Some((100, 50))).unwrap().ok);
+        assert_eq!(guard_need(1000, 0, &five.margin), 50);
+        assert_eq!(guard_need(1000, 0, &StorageMargin::default()), 100, "10 % by default");
+        assert_eq!(guard_need(1000, 1, &StorageMargin::default()), 3600, "never less than 1 h of bit rate");
+    }
+
+    #[test]
+    fn the_margin_in_percent_or_bytes_and_the_cap_rotate_one_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Mutex::new(crate::db::open(&d.path().join("surv.db")).unwrap());
+        let (r1, r2) = (d.path().join("rec1"), d.path().join("rec2"));
+        let now = 1_765_791_045_000u64;
+        {
+            let c = db.lock().unwrap();
+            seed(&c, 10, 1_000_000, now - 10 * 86_400_000);
+            // days 5..9 are in folder 2
+            c.execute("UPDATE recording SET folder_id = 2 WHERE id > 5", []).unwrap();
+            c.execute("UPDATE recording SET locked = 1 WHERE id = 1", []).unwrap();
+            touch_all(&c, &r1);
+            touch_all(&c, &r2);
+        }
+        let in_folder = |f: i64| db.lock().unwrap().query_row("SELECT count(*) FROM recording WHERE folder_id = ?1", [f], |r| r.get::<_, i64>(0)).unwrap();
+        // 10 % of 100 MB = 10 MB wanted, 8 MB free: folder 1 gives 2 files (not the locked one)
+        let f1 = Folder::plain(1, &r1, "volume1");
+        let g = guard(&db, &f1, &r1, 0, now, |_: &Path| Some((100_000_000, 8_000_000))).unwrap();
+        assert_eq!((g.deleted, g.ok), (2, true));
+        assert_eq!((in_folder(1), in_folder(2)), (3, 5), "folder 2 untouched");
+        assert!(r1.join(rel_path(1, StreamRole::Main, now - 10 * 86_400_000)).exists(), "the locked file stays");
+        // a fixed margin of 3 GB on folder 2 with 1 GB free: everything unlocked goes and it
+        // still is not enough
+        let f2 = Folder { margin: StorageMargin { unit: MarginUnit::Bytes, value: 3_000_000_000 }, ..Folder::plain(2, &r2, "volume2") };
+        let g = guard(&db, &f2, &r2, 0, now, |_: &Path| Some((1_000_000_000_000, 1_000_000_000))).unwrap();
+        assert_eq!((g.deleted, g.ok), (5, false));
+        assert_eq!(in_folder(2), 0);
+        // the cap: folder 1 holds 3 MB (one locked); a 1.5 MB cap with plenty of space: the
+        // two unlocked files go (3 → 2 → 1 MB), the locked one stays
+        let capped = Folder { cap_bytes: 1_500_000, ..f1.clone() };
+        let g = guard(&db, &capped, &r1, 0, now, |_: &Path| Some((100_000_000, 90_000_000))).unwrap();
+        assert_eq!((g.deleted, g.ok), (2, true));
+        assert_eq!(in_folder(1), 1);
+        // under a cap only locked files are left: not ok, nothing more deleted
+        let tiny = Folder { cap_bytes: 10, ..f1 };
+        let g = guard(&db, &tiny, &r1, 0, now, |_: &Path| Some((100_000_000, 90_000_000))).unwrap();
+        assert_eq!((g.deleted, g.ok), (0, false));
+    }
+
+    #[test]
+    fn stop_at_the_limit_deletes_nothing_and_says_over() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Mutex::new(crate::db::open(&d.path().join("surv.db")).unwrap());
+        let root = d.path().join("rec");
+        let roots = Roots::from(&root);
+        let now = 1_765_791_045_000u64;
+        {
+            let c = db.lock().unwrap();
+            seed(&c, 5, 1000, now - 5 * 86_400_000);
+            touch_all(&c, &root);
+            c.execute("INSERT INTO camera_setting (camera_id, keep_days, quota_bytes, limit_action) VALUES (1, 30, 10000, 'stop')", []).unwrap();
+        }
+        // under both limits
+        assert_eq!(retention(&db, &roots, 1, now).unwrap(), Retained { deleted: 0, over: false });
+        // the quota reached: over, nothing deleted
+        db.lock().unwrap().execute("UPDATE camera_setting SET quota_bytes = 5000", []).unwrap();
+        assert_eq!(retention(&db, &roots, 1, now).unwrap(), Retained { deleted: 0, over: true });
+        // the age limit: a file older than 2 days is over; locked old files do not count
+        db.lock().unwrap().execute("UPDATE camera_setting SET quota_bytes = NULL, keep_days = 2", []).unwrap();
+        assert!(retention(&db, &roots, 1, now).unwrap().over);
+        db.lock().unwrap().execute("UPDATE recording SET locked = 1 WHERE end_90k < ?1", [((now - 2 * 86_400_000) * 90) as i64]).unwrap();
+        assert!(!retention(&db, &roots, 1, now).unwrap().over, "only locked files are old: under");
+        assert_eq!(count(&db.lock().unwrap(), "recording"), 5);
+        // the same with delete: the unlocked old ones go, never over
+        db.lock().unwrap().execute("UPDATE recording SET locked = 0", []).unwrap();
+        db.lock().unwrap().execute("UPDATE camera_setting SET limit_action = 'delete'", []).unwrap();
+        assert_eq!(retention(&db, &roots, 1, now).unwrap(), Retained { deleted: 3, over: false });
+    }
+
+    #[test]
+    fn a_removed_camera_follows_the_global_days_and_a_missing_folder_keeps_its_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Mutex::new(crate::db::open(&d.path().join("surv.db")).unwrap());
+        let root = d.path().join("rec");
+        let now = 1_765_791_045_000u64;
+        {
+            let c = db.lock().unwrap();
+            seed(&c, 40, 1000, now - 40 * 86_400_000);
+            touch_all(&c, &root);
+            // its own settings said 90 days and stop: a removed camera has none any more
+            c.execute("INSERT INTO camera_setting (camera_id, keep_days, limit_action) VALUES (1, 90, 'stop')", []).unwrap();
+            assert!(crate::camera::store::remove_keep(&c, 1, now).unwrap());
+            assert_eq!(c.query_row("SELECT count(*) FROM camera_setting", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+        // its folder's volume is gone: nothing deleted, rows kept
+        assert_eq!(retention(&db, &Roots::default(), 1, now).unwrap(), Retained::default());
+        assert_eq!(count(&db.lock().unwrap(), "recording"), 40);
+        // back: the global 30 days
+        assert_eq!(retention(&db, &Roots::from(&root), 1, now).unwrap().deleted, 10);
+        let c = db.lock().unwrap();
+        assert_eq!(crate::camera::store::removed(&c).unwrap().len(), 1);
+        assert!(crate::camera::store::purge_removed(&c).unwrap().is_empty(), "recordings left: kept");
+        c.execute("DELETE FROM recording", []).unwrap();
+        assert_eq!(crate::camera::store::purge_removed(&c).unwrap(), vec![1]);
+        assert_eq!(count(&c, "camera"), 1, "camera 2 is a configured one");
+    }
+
+    /// The daily cleanup: a camera that is not running (no recorder ever closes a file of it)
+    /// still loses what is past its days; a camera stopped at its limit records again once
+    /// under it; a second run with nothing due deletes nothing.
+    #[test]
+    fn the_cleanup_run_covers_cameras_that_do_not_record() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Mutex::new(crate::db::open(&d.path().join("surv.db")).unwrap());
+        let root = d.path().join("rec");
+        let now = 1_765_791_045_000u64;
+        {
+            let c = db.lock().unwrap();
+            seed(&c, 40, 1000, now - 40 * 86_400_000);
+            touch_all(&c, &root);
+        }
+        let storage = crate::storage::Storage::fixed(&root, "volume1");
+        let common = super::super::writer::Common::default();
+        let space = |_: &Path| Some((100_000_000_000u64, 90_000_000_000u64));
+        let r = super::super::housekeep::run(&db, &storage, &common, now, &space);
+        assert_eq!((r.cameras, r.deleted, r.rotated), (1, 10, 0), "the global 30 days");
+        assert_eq!(*common.cleanup_ms.lock().unwrap(), Some(now));
+        let r = super::super::housekeep::run(&db, &storage, &common, now + 1000, &space);
+        assert_eq!((r.deleted, r.rotated), (0, 0));
+        assert_eq!(count(&db.lock().unwrap(), "recording"), 30);
+        // stop at 20 days: stopped (nothing deleted), then the limit raised: records again
+        db.lock().unwrap().execute("INSERT INTO camera_setting (camera_id, keep_days, limit_action) VALUES (1, 20, 'stop')", []).unwrap();
+        super::super::housekeep::run(&db, &storage, &common, now, &space);
+        assert!(common.is_stopped(1));
+        assert_eq!(count(&db.lock().unwrap(), "recording"), 30);
+        db.lock().unwrap().execute("UPDATE camera_setting SET keep_days = 60", []).unwrap();
+        super::super::housekeep::camera(&db, &storage, &common, 1, now);
+        assert!(!common.is_stopped(1));
     }
 
     #[test]
@@ -731,7 +929,7 @@ mod tests {
             let c = db.lock().unwrap();
             seed(&c, 6, 1000, day0);
             touch_all(&c, &root);
-            candidates(&c, Some(1), now).unwrap()
+            candidates(&c, Scope::Camera(1), now).unwrap()
         };
         assert_eq!(cands.len(), 6);
         {
@@ -743,7 +941,7 @@ mod tests {
             c.execute("UPDATE recording SET open = 1 WHERE id = ?1", [cands[3].id]).unwrap();
             c.execute("INSERT INTO lock (camera_ids, from_ms, to_ms, by_user, expires_ms) VALUES ('[]', ?1, ?1, 'a', 5)", [(day0 + 4 * 86_400_000 + 1000) as i64]).unwrap();
         }
-        assert_eq!(delete_files(&db, &root, &cands, now).unwrap(), 3, "days 0, 4 and 5");
+        assert_eq!(delete_files(&db, &Roots::from(&root), &cands, now).unwrap(), 3, "days 0, 4 and 5");
         for (i, r) in cands.iter().enumerate() {
             let kept = (1..=3).contains(&i);
             assert_eq!(root.join(&r.file).exists(), kept, "day {i}");
@@ -753,6 +951,6 @@ mod tests {
         assert_eq!(count(&c, "event"), 3);
         drop(c);
         // nothing left to delete twice
-        assert_eq!(delete_files(&db, &root, &cands, now).unwrap(), 0);
+        assert_eq!(delete_files(&db, &Roots::from(&root), &cands, now).unwrap(), 0);
     }
 }

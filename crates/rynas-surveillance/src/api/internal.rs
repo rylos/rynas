@@ -54,30 +54,41 @@ fn unreadable(what: &str) -> Fail {
 }
 
 async fn sync(State(ctx): State<Ctx>) -> Result<StatusCode, Fail> {
-    // V2: the storage file too; a new recordings folder is recovered, then every recorder
-    // restarts on it
+    // V2: the storage file too. A folder added or moved is recovered, then every recorder
+    // restarts (a camera may record into it now); a change of margins or caps only runs the
+    // cleanup.
     let pipeline = ctx.pipeline.clone();
-    let moved = tokio::task::spawn_blocking(move || match pipeline.storage.reload() {
-        Ok(true) => {
-            if let Err(e) = pipeline.recorder.recover() {
-                tracing::error!("recordings recovery: {e}");
+    let moved = tokio::task::spawn_blocking(move || {
+        let before: Vec<(u64, std::path::PathBuf)> = pipeline.storage.folders().into_iter().map(|f| (f.id, f.path)).collect();
+        match pipeline.storage.reload() {
+            Ok(true) => {
+                let after: Vec<(u64, std::path::PathBuf)> = pipeline.storage.folders().into_iter().map(|f| (f.id, f.path)).collect();
+                if after == before {
+                    pipeline.recorder.cleanup();
+                    return false;
+                }
+                if let Err(e) = pipeline.recorder.recover_new(&before) {
+                    tracing::error!("recordings recovery: {e}");
+                }
+                true
             }
-            true
-        }
-        Ok(false) => false,
-        Err(e) => {
-            tracing::warn!("recordings folder: {e}");
-            false
+            Ok(false) => false,
+            Err(e) => {
+                tracing::warn!("recordings folder: {e}");
+                false
+            }
         }
     })
     .await
     .unwrap_or(false);
     if moved {
-        tracing::info!("recordings folder: {}", ctx.pipeline.storage.root().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
+        let names: Vec<String> = ctx.pipeline.storage.folders().iter().map(|f| format!("{} {}", f.id, f.path.display())).collect();
+        tracing::info!("recordings folders: {}", if names.is_empty() { "none".to_string() } else { names.join(", ") });
         for e in ctx.registry.list().into_iter().filter(|e| e.camera.enabled) {
             ctx.supervisor.start(e.camera.id);
         }
     }
+    crate::camera::refresh_removed(&ctx).await;
     let access = ctx.access.clone();
     match tokio::task::spawn_blocking(move || access.reload_default()).await {
         Ok(Ok(_)) => Ok(StatusCode::ACCEPTED),

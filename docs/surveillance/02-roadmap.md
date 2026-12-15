@@ -261,6 +261,21 @@ Typical split, each package in its own module with its own tests:
   "until Wed, Dec 16, 12:00 AM"; a fake camera stopped with the rule at 1 minute gave one
   offline alert after 81 s (none more in the next 60 s) and one back-online alert when it came
   back, each to the two administrators only, as `surveillance.offline`/`.online`.
+- Recordings space (maintainer's decisions of 2026-12-15, D-SV-SPACE-*; not released yet):
+  migration 10 (`recording.folder_id`, `limit_action` and `folder_id` settings,
+  `camera.removed_ms`); several recordings folders (rynasd state and run file with `folders`,
+  automatic migration of the single folder to folder 1, drop-in with every folder, routes to
+  add, limit and remove folders; the plugin reads every folder for playback and exports);
+  per-folder margin (percent or GB, default 10 %) and optional cap with oldest-first rotation
+  and a `rotation` alert once per episode; per-camera `limit_action` delete or stop with a
+  `limit_reached` alert; the cleanup at start, daily and after changes, also for stopped,
+  offline and removed cameras; deleting a camera keeps or deletes its recordings (removed
+  cameras browsable in the timeline); the default "Camera problems" rule of an older index
+  gets the two new problems once. UI: Settings > Recordings location lists the folders
+  (volume, space, recordings, margin, cap, cameras, last rotation), adds and removes them and
+  changes limits; camera settings get "Recordings folder" and "At the camera's limit"; the
+  remove-camera dialog asks keep or delete; the alert rule dialog has the two problems;
+  rynas notification titles `surveillance.rotation` and `.limit_reached`; en/it/ru/zh-CN.
 - Deferred: camera push (D-SV-PUSH: inbound listener, firewall row, camera writes); zones of
   interest from the camera (needs real-camera fixtures); snapshots attached to e-mail and ntfy;
   "events lost" (event source down, stream up) as an alert.

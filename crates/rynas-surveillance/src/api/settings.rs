@@ -77,6 +77,7 @@ async fn settings_put(State(ctx): State<Ctx>, h: HeaderMap, Json(s): Json<Settin
         return Err(forbidden("changing the surveillance settings"));
     }
     check_settings(&s).map_err(invalid)?;
+    check_folder(&ctx, s.folder_id)?;
     let saved = s.clone();
     with_db(&ctx, move |c| store::set_defaults(c, &saved)).await?;
     let before: Vec<_> = ctx.registry.list().into_iter().map(|e| (e.camera.id, e.camera.effective.event_source)).collect();
@@ -87,8 +88,25 @@ async fn settings_put(State(ctx): State<Ctx>, h: HeaderMap, Json(s): Json<Settin
         }
     }
     ctx.mqtt.cameras_changed();
+    after_limits(&ctx);
     tracing::info!("surveillance settings changed by {user}");
     Ok(Json(ctx.registry.defaults()))
+}
+
+/// A recordings folder a setting names: 0 (the first) or one rynasd set up.
+pub(crate) fn check_folder(ctx: &Ctx, id: u64) -> Result<(), Fail> {
+    if id == 0 || ctx.pipeline.storage.folder(id).is_some() { Ok(()) } else { Err(invalid(format!("unknown recordings folder {id}"))) }
+}
+
+/// After a change of keep days, quotas, limit behaviour or folder: the cleanup runs at once
+/// (in the background) and the cameras stopped at their limit are looked at again.
+pub(crate) fn after_limits(ctx: &Ctx) {
+    let rec = ctx.pipeline.recorder.clone();
+    let reg = ctx.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || rec.cleanup()).await;
+        crate::camera::refresh_removed(&reg).await;
+    });
 }
 
 async fn permissions_get(State(ctx): State<Ctx>, h: HeaderMap) -> Result<Json<Permissions>, Fail> {

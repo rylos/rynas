@@ -847,6 +847,8 @@ dict! { BLOB, LENS;
     "nev.surveillance.offline.title" => "Camera offline: {camera}";
     "nev.surveillance.online.title" => "Camera back online: {camera}";
     "nev.surveillance.disk_full.title" => "Recording stopped, the volume is full: {camera}";
+    "nev.surveillance.rotation.title" => "Oldest recordings deleted to free space: {camera}";
+    "nev.surveillance.limit_reached.title" => "Recording stopped at the camera's limit: {camera}";
     // power
     "nev.power.shutdown_skipped.title" => "Scheduled shutdown {rule} skipped";
     "nev.power.shutdown_skipped.body" => "The NAS stayed on: {reasons}.";

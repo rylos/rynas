@@ -65,6 +65,19 @@ pub struct Registry {
     walk_changed: Notify,
     /// Streams and recorders (V2): their state goes into [`Registry::health`].
     pipeline: std::sync::OnceLock<std::sync::Arc<crate::pipeline::Pipeline>>,
+    /// Removed cameras whose recordings were kept: id → (last name, removed at). Not
+    /// cameras any more (no source, no recorder, not in [`Registry::list`]); their recordings
+    /// stay browsable ([`Registry::removed`]).
+    removed: RwLock<BTreeMap<u64, (String, u64)>>,
+}
+
+/// Reads the removed cameras again (after a removal that kept recordings, or a cleanup that
+/// deleted the last recording of one).
+pub async fn refresh_removed(ctx: &Ctx) {
+    match crate::server::with_db(ctx, store::removed).await {
+        Ok(v) => ctx.registry.set_removed(v.into_iter().map(|(id, name, at, _)| (id, (name, at))).collect()),
+        Err(e) => tracing::warn!("removed cameras: {}", e.2),
+    }
 }
 
 /// Loads the registry and starts the sources (the daemon's start; tests attach fake drivers
@@ -105,7 +118,29 @@ impl Registry {
         }
         *self.defaults.write().unwrap_or_else(|e| e.into_inner()) = defaults;
         *self.grants.write().unwrap_or_else(|e| e.into_inner()) = grants;
+        drop(map);
+        self.set_removed(store::removed(conn)?.into_iter().map(|(id, name, at, _)| (id, (name, at))).collect());
         Ok(())
+    }
+
+    /// Replaces the removed cameras kept for their recordings.
+    pub fn set_removed(&self, v: BTreeMap<u64, (String, u64)>) {
+        *self.removed.write().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+
+    /// A removed camera kept for its recordings: its last name.
+    pub fn removed(&self, id: u64) -> Option<String> {
+        self.removed.read().unwrap_or_else(|e| e.into_inner()).get(&id).map(|r| r.0.clone())
+    }
+
+    /// Every removed camera kept for its recordings: (id, last name, removed at).
+    pub fn removed_list(&self) -> Vec<(u64, String, u64)> {
+        self.removed.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, (n, at))| (*id, n.clone(), *at)).collect()
+    }
+
+    /// A configured camera, or a removed one kept for its recordings.
+    pub fn playable(&self, id: u64) -> bool {
+        self.contains(id) || self.removed.read().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
     }
 
     /// One camera.

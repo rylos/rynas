@@ -222,6 +222,14 @@ impl Pipeline {
         self.recorder.forget(id);
     }
 
+    /// A camera removed with its recordings kept: its streams and recorder go, its files
+    /// stay.
+    pub fn forget_kept(&self, id: u64) {
+        self.ports.forget(id);
+        self.stop(id);
+        self.recorder.forget_kept(id);
+    }
+
     /// A camera event from `driver` (the recorder opens or extends a clip). Sources that
     /// report a state with its end (Foscam-type polling, ONVIF) hold the clip until the end;
     /// the vendor event stream repeats pulses while active and may never send an end, so the
@@ -258,7 +266,7 @@ impl Pipeline {
             h.streams.push(sh);
         }
         if now.error.is_none() {
-            now.error = match self.storage.check() {
+            now.error = match self.storage.check_folder(s.folder_id).map(|_| ()) {
                 Err(e) => Some(CameraError { code: CameraErrorCode::NoStorage, message: e, at_ms: now_ms() }),
                 Ok(_) if !hub.as_ref().is_some_and(|h| h.health().connected) => self.ingest.error(id),
                 Ok(_) => None,

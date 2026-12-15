@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rynas_mp4::reader::InitInfo;
@@ -70,7 +70,7 @@ pub fn etag(camera: u64, from_ms: u64, to_ms: u64, rows: &[FileRow]) -> String {
 /// Builds the plan of `[from_ms, to_ms)` from `rows` (time order, open rows rescanned): from
 /// the key fragment at or before `from_ms` to the last fragment starting before `to_ms`, all
 /// of one sample entry (a change of resolution ends it). `None`: no footage.
-pub fn build(root: &Path, rows: &[FileRow], from_ms: u64, to_ms: u64, etag: String) -> Result<Option<Plan>, String> {
+pub fn build(root: &footage::Roots, rows: &[FileRow], from_ms: u64, to_ms: u64, etag: String) -> Result<Option<Plan>, String> {
     let Some(mut pos) = footage::locate(rows, from_ms) else { return Ok(None) };
     let Some(entry): Option<Arc<Entry>> = rows[pos.0].entry.clone() else { return Ok(None) };
     let (init, _) = entry.init()?;
@@ -84,7 +84,14 @@ pub fn build(root: &Path, rows: &[FileRow], from_ms: u64, to_ms: u64, etag: Stri
             break;
         }
         if open.as_ref().is_none_or(|o| o.0 != pos.0) {
-            let Some(p) = footage::path_of(root, &row.file) else { return Err(format!("{}: outside the recordings folder", row.file)) };
+            // a folder not known any more reads as a file gone (skipped); a path outside its
+            // folder is refused below
+            let p = match footage::path_of(root, row) {
+                Some(p) => p,
+                // the empty path: opening fails, it does not exist
+                None if root.get(row.folder_id).is_none() => PathBuf::new(),
+                None => return Err(format!("{}: outside the recordings folder", row.file)),
+            };
             match remux::open(&p, row.init_len) {
                 Ok((f, i)) => {
                     plan.files.push((p, row.init_len));

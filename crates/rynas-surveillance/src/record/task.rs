@@ -206,8 +206,12 @@ impl Task {
                 self.apply(acts, now).await;
             }
             Ctl::ManualStart { user, until_ms, reply } => {
-                if let Err(e) = self.sh.storage.check() {
+                if let Err(e) = self.sh.storage.check_folder(self.settings.folder_id) {
                     let _ = reply.send(Err(e));
+                    return;
+                }
+                if self.sh.common.is_stopped(self.cam) {
+                    let _ = reply.send(Err("the camera reached its own retention limit: delete or unlock recordings, or raise the limit".into()));
                     return;
                 }
                 let acts = self.m.manual_start(now, &user, until_ms);
@@ -293,7 +297,12 @@ impl Task {
     }
 
     async fn open_clip(&mut self, cause: ClipCause, kind: EventKind, by_user: Option<String>, trigger_ms: u64, frames: Vec<Arc<Frame>>) {
-        let writer = match self.sh.writer() {
+        if self.sh.common.is_stopped(self.cam) {
+            // at its own limit with `stop`: no clip (retention set the error)
+            return;
+        }
+        // the folder of the camera's settings now: a clip stays in the folder it began in
+        let writer = match self.sh.writer(self.settings.folder_id) {
             Ok(w) => w,
             Err(e) => {
                 self.sh.common.set_error(self.cam, CameraErrorCode::NoStorage, e);

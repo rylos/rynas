@@ -64,8 +64,10 @@ fn bench() -> Bench {
     let root = dir.join("rec");
     std::fs::create_dir(&root).unwrap();
     let db = db_with_camera(&dir, "surv.db");
-    let idx = index::spawn(db.clone(), Arc::default());
-    let w = writer::spawn(root.clone(), db.clone(), idx.clone(), Arc::new(Common::default()));
+    let storage = Arc::new(crate::storage::Storage::fixed(&root, "v"));
+    let common = Arc::new(Common::default());
+    let idx = index::spawn(db.clone(), storage.clone(), common.clone(), Arc::default());
+    let w = writer::spawn(root.clone(), 1, storage, db.clone(), idx.clone(), common);
     Bench { _d: d, dir, root, db, idx, w }
 }
 

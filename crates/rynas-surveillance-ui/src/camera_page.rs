@@ -99,6 +99,44 @@ enum Kind {
     Number { unit: &'static str, max: u32, zero: Option<&'static str> },
     /// Bytes, typed in GB; 0: no quota.
     Gigabytes,
+    /// A recordings folder's id; 0: the first folder ([`folder_list`]).
+    Folder,
+}
+
+const LIMIT_ACTIONS: &[(&str, &str)] = &[("delete", "set.limit.delete"), ("stop", "set.limit.stop")];
+
+thread_local! {
+    static FOLDERS: std::cell::OnceCell<RwSignal<Vec<(u64, String)>>> = const { std::cell::OnceCell::new() };
+}
+
+/// The recordings folders (id, volume), read from the plugin once per page load.
+fn folder_list() -> RwSignal<Vec<(u64, String)>> {
+    FOLDERS.with(|c| {
+        *c.get_or_init(|| {
+            // owned by a root of its own, kept for the page's life: the page that first asked
+            // for it may go, the list stays
+            let owner = Owner::new_root(None);
+            let s = owner.with(|| RwSignal::new(Vec::new()));
+            std::mem::forget(owner);
+            leptos::task::spawn_local(async move {
+                if let Ok(st) = crate::api::sv_get::<rynas_api_types::surveillance::StorageStatus>("/storage").await {
+                    s.try_set(st.folders.iter().map(|f| (f.id, f.volume.clone())).collect());
+                }
+            });
+            s
+        })
+    })
+}
+
+/// A folder's name in the forms: its volume (0: the first folder).
+fn folder_text(id: u64, list: &[(u64, String)]) -> String {
+    if id == 0 {
+        return match list.first() {
+            Some((_, v)) => tf("set.folder.first_v", &[("volume", v)]),
+            None => t("set.folder.first").to_string(),
+        };
+    }
+    list.iter().find(|(x, _)| *x == id).map(|(_, v)| v.clone()).unwrap_or_else(|| tf("set.folder.gone", &[("id", &id.to_string())]))
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +170,8 @@ const FIELDS: &[Field] = &[
     Field { name: "post_s", label: "set.post_s", help: Some("set.post_s.help"), kind: Kind::Number { unit: "second", max: 600, zero: None }, advanced: false },
     Field { name: "keep_days", label: "set.keep_days", help: Some("set.keep_days.help"), kind: Kind::Number { unit: "day", max: 3650, zero: Some("set.no_limit") }, advanced: false },
     Field { name: "quota_bytes", label: "set.quota", help: Some("set.quota.help"), kind: Kind::Gigabytes, advanced: false },
+    Field { name: "limit_action", label: "set.limit_action", help: Some("set.limit_action.help"), kind: Kind::Choice(LIMIT_ACTIONS), advanced: false },
+    Field { name: "folder_id", label: "set.folder", help: Some("set.folder.help"), kind: Kind::Folder, advanced: false },
     Field { name: "audio", label: "set.audio", help: Some("set.audio.help"), kind: Kind::Choice(ON_OFF), advanced: false },
     Field { name: "event_source", label: "set.event_source", help: Some("set.event_source.help"), kind: Kind::Choice(SOURCES), advanced: false },
     Field { name: "quiet_warn_h", label: "set.quiet_warn_h", help: Some("set.quiet_warn_h.help"), kind: Kind::Number { unit: "hour", max: 8760, zero: Some("set.learned") }, advanced: true },
@@ -174,6 +214,7 @@ fn from_text(f: &Field, s: &str) -> Result<Value, &'static str> {
             Ok(g) if g >= 0.0 && g.is_finite() => Ok(Value::from((g * GB).round() as u64)),
             _ => Err("set.err.number"),
         },
+        Kind::Folder => s.parse::<u64>().map(Value::from).map_err(|_| "set.err.choice"),
     }
 }
 
@@ -195,6 +236,7 @@ fn value_text(f: &Field, v: &Value) -> String {
             let n = v.as_f64().unwrap_or(0.0);
             if n == 0.0 { t("set.no_quota").to_string() } else { unit(n / GB, "gigabyte") }
         }
+        Kind::Folder => folder_list().with(|l| folder_text(v.as_u64().unwrap_or(0), l)),
     }
 }
 
@@ -225,6 +267,35 @@ fn field_view(f: Field, own: RwSignal<String>, default: Signal<Option<Value>>, d
             </select>
         }
         .into_any(),
+        Kind::Folder => {
+            let list = folder_list();
+            view! {
+                <select id=id.clone() aria-describedby=help_id.clone() disabled=move || disabled.get() on:change=move |ev| own.set(event_target_value(&ev))>
+                    <Show when=per_camera>
+                        <option value="" selected=move || own.get().is_empty()>{default_text}</option>
+                    </Show>
+                    // the first folder, then every folder by its volume (one set to a folder
+                    // removed since shows as such)
+                    {move || {
+                        let l = list.get();
+                        let mut ids: Vec<u64> = std::iter::once(0).chain(l.iter().map(|(i, _)| *i)).collect();
+                        if let Ok(cur) = own.get_untracked().parse::<u64>()
+                            && !ids.contains(&cur)
+                        {
+                            ids.push(cur);
+                        }
+                        ids.into_iter()
+                            .map(|i| {
+                                let v = i.to_string();
+                                let v2 = v.clone();
+                                view! { <option value=v selected=move || own.get() == v2>{folder_text(i, &l)}</option> }
+                            })
+                            .collect_view()
+                    }}
+                </select>
+            }
+            .into_any()
+        }
         Kind::Number { .. } | Kind::Gigabytes => {
             let u = match f.kind {
                 Kind::Number { unit: u, .. } => u,
@@ -1504,11 +1575,16 @@ fn RemoveCamera(id: u64, name: String) -> impl IntoView {
             d.close();
         }
     };
+    // what happens to its recordings: kept (browsable as a removed camera until they expire)
+    // or deleted with it; nothing is preselected
+    let keep: RwSignal<Option<bool>> = RwSignal::new(None);
     let confirm = move |_| {
+        let Some(k) = keep.get_untracked() else { return };
         busy.set(true);
         err.set(None);
         leptos::task::spawn_local(async move {
-            match api::send_empty("DELETE", &format!("{}/cameras/{id}", api::BASE)).await {
+            let what = if k { "keep" } else { "delete" };
+            match api::send_empty("DELETE", &format!("{}/cameras/{id}?recordings={what}", api::BASE)).await {
                 Ok(()) => {
                     close();
                     crate::navigate(LIST);
@@ -1525,11 +1601,28 @@ fn RemoveCamera(id: u64, name: String) -> impl IntoView {
         </div>
         <dialog node_ref=dlg class="sv-dialog" aria-labelledby="sv-remove-h">
             <h3 class="sv-h3" id="sv-remove-h">{title}</h3>
-            <p>{t("cam.remove.text")}</p>
+            <p>{t("cam.remove.text2")}</p>
+            <fieldset class="sv-radios">
+                <legend>{t("cam.remove.rec")}</legend>
+                <label class="sv-radio">
+                    <input type="radio" name="sv-remove-rec" value="keep" prop:checked=move || keep.get() == Some(true) on:change=move |_| keep.set(Some(true))/>
+                    <span>
+                        <span>{t("cam.remove.keep")}</span>
+                        <span class="sv-help sv-block">{t("cam.remove.keep.help")}</span>
+                    </span>
+                </label>
+                <label class="sv-radio">
+                    <input type="radio" name="sv-remove-rec" value="delete" prop:checked=move || keep.get() == Some(false) on:change=move |_| keep.set(Some(false))/>
+                    <span>
+                        <span>{t("cam.remove.delete")}</span>
+                        <span class="sv-help sv-block">{t("cam.remove.delete.help")}</span>
+                    </span>
+                </label>
+            </fieldset>
             {move || err.get().map(|e| err_note(&e, None))}
             <div class="sv-foot">
                 <button type="button" class="sv-button sv-ghost" autofocus on:click=move |_| close()>{t("cancel")}</button>
-                <button type="button" class="sv-button sv-danger" disabled=move || busy.get() on:click=confirm>{t("cam.remove.do")}</button>
+                <button type="button" class="sv-button sv-danger" disabled=move || busy.get() || keep.get().is_none() on:click=confirm>{t("cam.remove.do")}</button>
             </div>
         </dialog>
     }

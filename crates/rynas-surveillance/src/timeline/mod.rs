@@ -88,10 +88,12 @@ pub fn filter_of(pairs: &[(String, String)]) -> ClipFilter {
 
 /// The user's rights on camera `id`; 404 when it does not exist or the user has none.
 pub(crate) fn rights_on(ctx: &Ctx, user: &str, id: u64) -> Result<CameraRights, Fail> {
-    if !ctx.registry.contains(id) {
+    if !ctx.registry.playable(id) {
         return Err(not_found("camera"));
     }
     let r = rights::rights(&ctx.access, &ctx.registry.grants(), user, id);
+    // a removed camera: only its recordings are left
+    let r = if ctx.registry.contains(id) { r } else { CameraRights { live: false, ptz: false, alerts: false, ..r } };
     if r.any() { Ok(r) } else { Err(not_found("camera")) }
 }
 
@@ -112,6 +114,15 @@ pub(crate) fn playable(ctx: &Ctx, user: &str, asked: &[u64]) -> Result<Vec<(u64,
         .filter(|e| rights::rights(&ctx.access, &grants, user, e.camera.id).playback)
         .map(|e| (e.camera.id, e.camera.name))
         .collect();
+    // removed cameras kept for their recordings, under their last name
+    out.extend(
+        ctx.registry
+            .removed_list()
+            .into_iter()
+            .filter(|(id, _, _)| asked.is_empty() || asked.contains(id))
+            .filter(|(id, _, _)| rights::rights(&ctx.access, &grants, user, *id).playback)
+            .map(|(id, name, _)| (id, name)),
+    );
     out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
     Ok(out)
 }
@@ -134,7 +145,10 @@ async fn day_route(State(ctx): State<Ctx>, h: HeaderMap, uri: Uri) -> Result<Res
         (None, None, None) => (now.saturating_sub(86_400_000), now),
         _ => return Err(bad("from and to (Unix ms) must make a range of at most 7 days")),
     };
-    let d = with_db(&ctx, move |c| day::day(c, &cams, from, to, asked_day, &user, now, &tz)).await?;
+    let mut d = with_db(&ctx, move |c| day::day(c, &cams, from, to, asked_day, &user, now, &tz)).await?;
+    for l in &mut d.lanes {
+        l.removed = !ctx.registry.contains(l.camera_id);
+    }
     let tag = day::etag(&d);
     let hit = h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == tag || t.trim() == "*"));
     let mut r = if hit { StatusCode::NOT_MODIFIED.into_response() } else { Json(d).into_response() };
@@ -289,6 +303,9 @@ async fn lock_delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) 
     })
     .await?;
     tracing::info!("lock {id} removed by {user}");
+    // the cameras stopped at their own limit are looked at again
+    let rec = ctx.pipeline.recorder.clone();
+    tokio::task::spawn_blocking(move || rec.recheck_stopped());
     Ok(StatusCode::NO_CONTENT)
 }
 

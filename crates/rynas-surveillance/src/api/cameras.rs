@@ -27,12 +27,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rynas_api_types::error_codes;
 use rynas_api_types::surveillance::{
-    Camera, CameraAddress, CameraCreated, CameraDriver, CameraHealth, CameraInput, CameraList, CameraRights, CameraSummary, HealthList, ProbeResult, SetupChecks,
-    StreamRole, WalkTest, WalkTestStart,
+    Camera, CameraAddress, CameraCreated, CameraDriver, CameraHealth, CameraInput, CameraList, CameraRights, CameraSummary, HealthList, ProbeResult, RemoveCameraQuery,
+    RemoveRecordings, RemovedCamera, SetupChecks, StreamRole, WalkTest, WalkTestStart,
 };
 
 use super::path;
-use super::settings::{check_override, forbidden, invalid};
+use super::settings::{check_folder, check_override, forbidden, invalid};
 use crate::camera::supervisor::target_of;
 use crate::camera::{Entry, rights, store};
 use crate::drivers::{DriverError, now_ms};
@@ -137,7 +137,24 @@ async fn list(State(ctx): State<Ctx>, h: HeaderMap) -> Result<Json<CameraList>, 
             CameraSummary { id: c.id, name: c.name, enabled: c.enabled, vendor: c.vendor, model: c.model, state: h.state, events: c.event_driver, level: h.level, rights }
         })
         .collect();
-    Ok(Json(CameraList { cameras }))
+    // removed cameras kept for their recordings: for whoever may play them back
+    let gone: Vec<(u64, String, u64, CameraRights)> = ctx
+        .registry
+        .removed_list()
+        .into_iter()
+        .filter_map(|(id, name, at)| {
+            let r = rights::rights(&ctx.access, &grants, &user, id);
+            let r = CameraRights { live: false, ptz: false, alerts: false, ..r };
+            r.playback.then_some((id, name, at, r))
+        })
+        .collect();
+    let removed = if gone.is_empty() {
+        Vec::new()
+    } else {
+        let bytes: std::collections::HashMap<u64, u64> = with_db(&ctx, store::removed).await?.into_iter().map(|(id, _, _, b)| (id, b)).collect();
+        gone.into_iter().map(|(id, name, removed_ms, rights)| RemovedCamera { id, name, removed_ms, bytes: bytes.get(&id).copied().unwrap_or(0), rights }).collect()
+    };
+    Ok(Json(CameraList { cameras, removed }))
 }
 
 /// `POST cameras` (administrators).
@@ -148,6 +165,7 @@ async fn create(State(ctx): State<Ctx>, h: HeaderMap, Json(mut input): Json<Came
     }
     input.name = input.name.trim().to_string();
     check_input(&input).map_err(invalid)?;
+    check_folder(&ctx, input.overrides.folder_id.unwrap_or(0))?;
     // the wizard's test has just probed this address: kept as the first probe (offers, clock,
     // pin, findings), so the first source starts without probing the camera again
     let probed = ctx.recent_probes.take(&input.address, now_ms());
@@ -189,6 +207,7 @@ async fn update(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, Json(
     let old = managed(&ctx, &user, id, "editing this camera")?;
     input.name = input.name.trim().to_string();
     check_input(&input).map_err(invalid)?;
+    check_folder(&ctx, input.overrides.folder_id.unwrap_or(0))?;
     let moved = credentials_move(&old.camera.address, &input.address);
     if moved && !rights::is_admin(&ctx.access, &user) {
         return Err(forbidden("changing where this camera's credentials are sent"));
@@ -221,6 +240,14 @@ async fn update(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, Json(
     }
     // V5: Home Assistant sees the new name and record mode at once
     ctx.mqtt.cameras_changed();
+    let o = &old.camera.effective;
+    if ctx.registry.get(id).is_some_and(|n| {
+        let n = &n.camera.effective;
+        (n.keep_days, n.quota_bytes, n.limit_action, n.folder_id) != (o.keep_days, o.quota_bytes, o.limit_action, o.folder_id)
+    }) {
+        let rec = ctx.pipeline.recorder.clone();
+        tokio::task::spawn_blocking(move || rec.recheck(id));
+    }
     let e = ctx.registry.get(id).ok_or_else(no_camera)?;
     Ok(Json(shown(&ctx, &e)))
 }
@@ -243,29 +270,60 @@ fn credentials_move(old: &CameraAddress, new: &CameraAddress) -> bool {
         || old.rtsp_port != new.rtsp_port
 }
 
-/// `DELETE cameras/{id}` (administrators): the camera, its settings, clips and index rows,
-/// and its recordings (its folder below the recordings folder, removed by the recorder's
-/// writer: without their rows nothing could list or expire them). Its credentials leave the plugin's RAM at once; rynasd
-/// drops its sealed entry at the next delivery (`SecretsAck::unknown`): the id is never given
-/// again (index migration 3), so it stays unknown and no new camera inherits them.
-async fn delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<Response, Fail> {
+/// `DELETE cameras/{id}?recordings=delete|keep` (administrators). `delete` (the default, what
+/// the route always did): the camera, its settings, clips and index rows, and its recordings
+/// (its folder below every recordings folder, removed by the recorder's writers: without their
+/// rows nothing could list or expire them). `keep`: the camera stops being one, its recordings
+/// stay browsable as a removed camera under its last name, expire by the global `keep_days`
+/// and count in their folders' limits (the cleanup deletes the camera once its last recording
+/// went). Its credentials leave the plugin's RAM at once; rynasd drops its sealed entry at the
+/// next delivery (`SecretsAck::unknown`): the id is never given again (index migration 3), so
+/// it stays unknown and no new camera inherits them.
+async fn delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, uri: Uri) -> Result<Response, Fail> {
     let user = user_of(&h)?;
     if !rights::is_admin(&ctx.access, &user) {
         visible(&ctx, &user, id)?;
         return Err(forbidden("deleting cameras"));
     }
+    let keep = match remove_query(uri.query().unwrap_or("")) {
+        Some(q) => q.recordings == RemoveRecordings::Keep,
+        None => return Err(invalid("recordings is delete or keep")),
+    };
     if !ctx.registry.contains(id) {
         return Err(no_camera());
     }
     ctx.supervisor.stop(id);
-    with_db(&ctx, move |c| store::delete(c, id)).await?;
-    ctx.pipeline.forget(id);
+    if keep {
+        let now = now_ms();
+        with_db(&ctx, move |c| store::remove_keep(c, id, now)).await?;
+        ctx.pipeline.forget_kept(id);
+    } else {
+        with_db(&ctx, move |c| store::delete(c, id)).await?;
+        ctx.pipeline.forget(id);
+    }
     ctx.secrets.forget(id);
     ctx.registry.remove(id);
+    crate::camera::refresh_removed(&ctx).await;
     ctx.activity.set_enabled(ctx.registry.enabled());
     ctx.mqtt.cameras_changed();
-    tracing::info!("camera {id} deleted by {user}");
+    tracing::info!("camera {id} deleted by {user}{}", if keep { ", its recordings kept" } else { "" });
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The query of `DELETE cameras/{id}` (`recordings=delete|keep`, default delete); `None`
+/// when it names something else.
+pub(crate) fn remove_query(q: &str) -> Option<RemoveCameraQuery> {
+    let mut out = RemoveCameraQuery::default();
+    for (k, v) in q.split('&').filter_map(|p| p.split_once('=')) {
+        if k == "recordings" {
+            out.recordings = match v {
+                "delete" => RemoveRecordings::Delete,
+                "keep" => RemoveRecordings::Keep,
+                _ => return None,
+            };
+        }
+    }
+    Some(out)
 }
 
 /// `GET cameras/{id}/status` (any right).
@@ -520,7 +578,7 @@ mod tests {
         let id = add(&ctx, "192.0.2.10").await;
         deliver(&ctx, false, id, "first-pass").await;
         assert!(ctx.secrets.has(id));
-        assert_eq!(ok(delete(State(ctx.clone()), as_user("admin"), Path(id)).await).status(), StatusCode::NO_CONTENT);
+        assert_eq!(ok(delete(State(ctx.clone()), as_user("admin"), Path(id), Uri::from_static("/x")).await).status(), StatusCode::NO_CONTENT);
         assert!(!ctx.secrets.has(id), "the credentials stay in RAM after the delete");
         let next = add(&ctx, "192.0.2.11").await;
         assert!(next > id, "camera {next} reuses the deleted camera's id");
@@ -529,6 +587,34 @@ mod tests {
         let ack = deliver(&ctx, true, id, "first-pass").await;
         assert_eq!(ack.unknown, vec![id]);
         assert!(!ctx.secrets.has(id) && !ctx.secrets.has(next));
+    }
+
+    /// `DELETE cameras/{id}?recordings=keep`: the camera goes, its recordings stay listed under
+    /// its last name for whoever may play them; without recordings nothing is kept. A wrong
+    /// value is refused, the default deletes.
+    #[tokio::test]
+    async fn a_camera_removed_with_its_recordings_kept_stays_browsable() {
+        let (_d, ctx) = bench();
+        let id = add(&ctx, "192.0.2.10").await;
+        let bare = add(&ctx, "192.0.2.11").await;
+        let _ = with_db(&ctx, move |c| {
+            c.execute("INSERT INTO recording (camera_id, file, start_90k, end_90k, bytes) VALUES (?1, 'x/1.mp4', 0, 90000, 700)", [id as i64]).map_err(|e| e.to_string())
+        })
+        .await;
+        let bad = delete(State(ctx.clone()), as_user("admin"), Path(id), Uri::from_static("/x?recordings=maybe")).await.err().unwrap();
+        assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+        for c in [id, bare] {
+            assert_eq!(ok(delete(State(ctx.clone()), as_user("admin"), Path(c), Uri::from_static("/x?recordings=keep")).await).status(), StatusCode::NO_CONTENT);
+        }
+        assert!(!ctx.registry.contains(id) && ctx.registry.playable(id));
+        assert!(!ctx.registry.playable(bare), "nothing to keep: deleted outright");
+        let l = ok(list(State(ctx.clone()), as_user("admin")).await).0;
+        assert!(l.cameras.iter().all(|c| c.id != id));
+        assert_eq!(l.removed.iter().map(|r| (r.id, r.bytes, r.rights.playback, r.rights.live)).collect::<Vec<_>>(), [(id, 700, true, false)]);
+        assert!(crate::timeline::rights_on(&ctx, "admin", id).is_ok_and(|r| r.playback && !r.live));
+        // removed again (the delete route on a removed camera): 404
+        assert!(delete(State(ctx.clone()), as_user("admin"), Path(id), Uri::from_static("/x")).await.is_err());
+        assert_eq!(remove_query("").unwrap().recordings, RemoveRecordings::Delete);
     }
 
     /// Changing where the credentials go (host, any port, HTTPS) needs an administrator and

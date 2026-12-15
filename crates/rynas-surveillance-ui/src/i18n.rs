@@ -231,8 +231,72 @@ pub fn bitrate(bps: u32) -> String {
 
 /// The text of a V1 key in language `ix` (0 en, 1 it, 2 ru, 3 zh-CN).
 fn v1(ix: usize, key: &str) -> Option<&'static str> {
-    V1.iter().chain(V4.iter()).chain(V5.iter()).find(|(k, _)| *k == key).map(|(_, l)| l[ix])
+    rows().find(|(k, _)| *k == key).map(|(_, l)| l[ix])
 }
+
+/// Every row of the tables.
+fn rows() -> impl Iterator<Item = &'static (&'static str, [&'static str; 4])> {
+    V1.iter().chain(V4.iter()).chain(V5.iter()).chain(SPACE.iter())
+}
+
+/// The recordings space (maintainer's decisions of 2026-12-15): folders, margins, caps, the
+/// camera's limit behaviour and folder, removing a camera with or without its recordings.
+pub const SPACE: &[(&str, [&str; 4])] = &[
+    ("store.lead2", ["Recordings are kept in a folder of their own on a data volume. You can add folders on other volumes and choose one per camera.", "Le registrazioni sono conservate in una cartella dedicata su un volume dati. Puoi aggiungere cartelle su altri volumi e sceglierne una per ogni telecamera.", "Записи хранятся в отдельной папке на томе данных. Можно добавить папки на других томах и выбрать папку для каждой камеры.", "录像保存在数据卷上的专用文件夹中。可以在其他卷上添加文件夹，并为每个摄像头选择一个。"]),
+    ("store.folders", ["Recordings folders", "Cartelle delle registrazioni", "Папки для записей", "录像文件夹"]),
+    ("store.default", ["Default", "Predefinita", "По умолчанию", "默认"]),
+    ("store.folder.not_ready", ["This folder cannot be used right now (is its volume available?). Its recordings are kept.", "Ora questa cartella non è utilizzabile (il suo volume è disponibile?). Le sue registrazioni restano.", "Эту папку сейчас нельзя использовать (доступен ли её том?). Записи в ней сохраняются.", "此文件夹当前无法使用（其所在卷是否可用？）。其中的录像会保留。"]),
+    ("store.recorded.v", ["{size} ({locked} locked)", "{size} ({locked} protette)", "{size} ({locked} защищено)", "{size}（{locked} 已锁定）"]),
+    ("store.margin", ["Keep free", "Spazio da lasciare libero", "Оставлять свободным", "保留可用空间"]),
+    ("store.margin.unit", ["Unit", "Unità", "Единица", "单位"]),
+    ("store.margin.pct", ["% of the volume", "% del volume", "% тома", "卷的百分比"]),
+    ("store.margin.pct_v", ["{n} % of the volume", "{n} % del volume", "{n} % тома", "卷的 {n}%"]),
+    ("store.margin.gb", ["GB", "GB", "ГБ", "GB"]),
+    ("store.margin.help", ["When the volume's free space drops below this, the oldest recordings in this folder are deleted (locked ones never). An alert says so.", "Quando lo spazio libero del volume scende sotto questo valore, vengono eliminate le registrazioni più vecchie di questa cartella (mai quelle protette). Un avviso lo segnala.", "Когда свободное место на томе становится меньше этого значения, удаляются самые старые записи этой папки (защищённые никогда). Об этом сообщает оповещение.", "当卷的可用空间低于此值时，会删除此文件夹中最早的录像（已锁定的除外），并发出提醒。"]),
+    ("store.cap", ["Size limit", "Limite di dimensione", "Предел размера", "大小上限"]),
+    ("store.cap.none", ["No limit", "Nessun limite", "Без ограничения", "无上限"]),
+    ("store.cap.help", ["Optional: the most all recordings in this folder may take. Leave it empty for no limit.", "Facoltativo: lo spazio massimo che possono occupare tutte le registrazioni di questa cartella. Lascia vuoto per nessun limite.", "Необязательно: сколько максимум могут занимать все записи этой папки. Оставьте пустым, чтобы не ограничивать.", "可选：此文件夹中所有录像最多可占用的空间。留空表示不限制。"]),
+    ("store.cameras", ["Cameras", "Telecamere", "Камеры", "摄像头"]),
+    ("store.cameras.none", ["No camera records here", "Nessuna telecamera registra qui", "Сюда не пишет ни одна камера", "没有摄像头录像到此处"]),
+    ("store.rotated", ["The oldest recordings were deleted to keep space free (last at {time}).", "Le registrazioni più vecchie sono state eliminate per mantenere spazio libero (l'ultima volta {time}).", "Самые старые записи удалены, чтобы сохранить свободное место (последний раз {time}).", "为保留可用空间，已删除最早的录像（最近一次：{time}）。"]),
+    ("store.edit", ["Change limits", "Modifica i limiti", "Изменить пределы", "修改限制"]),
+    ("store.remove", ["Remove folder", "Rimuovi la cartella", "Убрать папку", "移除文件夹"]),
+    ("store.remove.title", ["Remove the folder on {volume}?", "Rimuovere la cartella su {volume}?", "Убрать папку на {volume}?", "移除 {volume} 上的文件夹？"]),
+    ("store.remove.text", ["Cameras set to it record in the default folder from now on. The empty folder stays on the volume.", "Le telecamere impostate su questa cartella da ora registrano in quella predefinita. La cartella vuota resta sul volume.", "Камеры, настроенные на эту папку, теперь будут записывать в папку по умолчанию. Пустая папка остаётся на томе.", "设置为此文件夹的摄像头今后将录像到默认文件夹。空文件夹会保留在卷上。"]),
+    ("store.remove.rec", ["It holds {size} of recordings: they are deleted first. Locked recordings are not deleted: unlock them before.", "Contiene {size} di registrazioni: vengono eliminate prima. Quelle protette non vengono eliminate: togli prima la protezione.", "В ней {size} записей: сначала они будут удалены. Защищённые записи не удаляются: сначала снимите защиту.", "其中有 {size} 的录像：会先将其删除。已锁定的录像不会删除：请先解除锁定。"]),
+    ("store.remove.do", ["Remove", "Rimuovi", "Убрать", "移除"]),
+    ("store.remove.do_rec", ["Delete recordings and remove", "Elimina le registrazioni e rimuovi", "Удалить записи и убрать", "删除录像并移除"]),
+    ("store.add", ["Another volume", "Un altro volume", "Другой том", "其他卷"]),
+    ("store.add.lead", ["Add a recordings folder on another volume; each camera then picks its folder in its settings.", "Aggiungi una cartella delle registrazioni su un altro volume; ogni telecamera sceglie poi la sua cartella nelle impostazioni.", "Добавьте папку для записей на другом томе; затем каждая камера выбирает свою папку в настройках.", "在其他卷上添加录像文件夹；之后每个摄像头可在其设置中选择文件夹。"]),
+    ("store.add.open", ["Add a folder", "Aggiungi una cartella", "Добавить папку", "添加文件夹"]),
+    ("store.add.volume", ["Volume for the new folder", "Volume per la nuova cartella", "Том для новой папки", "新文件夹所在的卷"]),
+    ("store.add.do", ["Add folder", "Aggiungi la cartella", "Добавить папку", "添加文件夹"]),
+    ("store.add.none", ["Every data volume already has a recordings folder.", "Ogni volume dati ha già una cartella delle registrazioni.", "На каждом томе данных уже есть папка для записей.", "每个数据卷都已有录像文件夹。"]),
+    ("store.cleanup", ["Last cleanup of expired recordings: {time}", "Ultima pulizia delle registrazioni scadute: {time}", "Последняя очистка устаревших записей: {time}", "最近一次清理过期录像：{time}"]),
+    ("store.err.margin", ["Enter a percentage from 1 to 90, or a size in GB above 0.", "Inserisci una percentuale da 1 a 90, oppure una dimensione in GB maggiore di 0.", "Введите процент от 1 до 90 или размер в ГБ больше 0.", "请输入 1 到 90 的百分比，或大于 0 的 GB 数。"]),
+    ("store.err.cap", ["Enter a size in GB, or leave it empty.", "Inserisci una dimensione in GB, oppure lascia vuoto.", "Введите размер в ГБ или оставьте поле пустым.", "请输入以 GB 为单位的大小，或留空。"]),
+    ("set.limit_action", ["At the camera's limit", "Al limite della telecamera", "При достижении предела камеры", "达到摄像头上限时"]),
+    ("set.limit_action.help", ["The limit is its days to keep or its size quota. Stopping keeps what is there, alerts, and records again once under the limit (after deleting or unlocking recordings, or a higher limit). Live view keeps working.", "Il limite sono i giorni di conservazione o la quota di spazio. Fermando la registrazione resta ciò che c'è, arriva un avviso e si riprende a registrare appena si torna sotto il limite (eliminando o sbloccando registrazioni, o alzando il limite). La diretta continua a funzionare.", "Предел — это срок хранения или квота размера. При остановке имеющиеся записи остаются, приходит оповещение, а запись возобновляется, когда снова будет ниже предела (после удаления или снятия защиты, или повышения предела). Живое видео продолжает работать.", "上限指保留天数或大小配额。停止录像时会保留现有录像并发出提醒，回到上限以下后（删除或解锁录像，或提高上限）会重新录像。实时画面不受影响。"]),
+    ("set.limit.delete", ["Delete the oldest recordings", "Elimina le registrazioni più vecchie", "Удалять самые старые записи", "删除最早的录像"]),
+    ("set.limit.stop", ["Stop recording", "Ferma la registrazione", "Остановить запись", "停止录像"]),
+    ("set.folder", ["Recordings folder", "Cartella delle registrazioni", "Папка для записей", "录像文件夹"]),
+    ("set.folder.help", ["Where new recordings go. Recordings already made stay where they are and can still be played.", "Dove vanno le nuove registrazioni. Quelle già fatte restano dove sono e si possono ancora riprodurre.", "Куда сохраняются новые записи. Уже сделанные остаются на месте и по-прежнему воспроизводятся.", "新录像的存放位置。已有录像保留在原处，仍可播放。"]),
+    ("set.folder.first", ["Default folder", "Cartella predefinita", "Папка по умолчанию", "默认文件夹"]),
+    ("set.folder.first_v", ["Default folder ({volume})", "Cartella predefinita ({volume})", "Папка по умолчанию ({volume})", "默认文件夹（{volume}）"]),
+    ("set.folder.gone", ["Folder {id} (removed)", "Cartella {id} (rimossa)", "Папка {id} (убрана)", "文件夹 {id}（已移除）"]),
+    ("camerr.limit_reached", ["Recording stopped: the camera reached its limit (days to keep or size)", "Registrazione ferma: la telecamera ha raggiunto il suo limite (giorni o dimensione)", "Запись остановлена: камера достигла своего предела (срок или размер)", "录像已停止：摄像头已达到其上限（保留天数或大小）"]),
+    ("cam.remove.text2", ["Its settings, events, permissions and stored credentials go.", "Spariscono impostazioni, eventi, permessi e credenziali memorizzate.", "Удаляются её настройки, события, права и сохранённые учётные данные.", "其设置、事件、权限和保存的凭据将被删除。"]),
+    ("cam.remove.rec", ["Its recordings", "Le sue registrazioni", "Её записи", "其录像"]),
+    ("cam.remove.keep", ["Keep the recordings", "Conserva le registrazioni", "Сохранить записи", "保留录像"]),
+    ("cam.remove.keep.help", ["They stay in the timeline under this name until they expire after the default days to keep, and count toward the folders' limits.", "Restano nella timeline con questo nome finché scadono dopo i giorni di conservazione predefiniti, e contano nei limiti delle cartelle.", "Они остаются на шкале времени под этим именем, пока не истечёт срок хранения по умолчанию, и учитываются в пределах папок.", "录像以此名称保留在时间轴中，直到按默认保留天数过期，并计入文件夹的限制。"]),
+    ("cam.remove.delete", ["Delete the recordings", "Elimina le registrazioni", "Удалить записи", "删除录像"]),
+    ("cam.remove.delete.help", ["Every recording of this camera is deleted now, locked ones too.", "Tutte le registrazioni di questa telecamera vengono eliminate subito, anche quelle protette.", "Все записи этой камеры удаляются сразу, включая защищённые.", "此摄像头的所有录像将立即删除，包括已锁定的。"]),
+    ("tl.lane.removed", ["{name} (removed)", "{name} (rimossa)", "{name} (убрана)", "{name}（已移除）"]),
+    ("al.f.rotation", ["The oldest recordings were deleted to keep space free", "Le registrazioni più vecchie sono state eliminate per mantenere spazio libero", "Самые старые записи удалены, чтобы сохранить свободное место", "为保留可用空间删除了最早的录像"]),
+    ("al.f.limit_reached", ["Recording stopped at the camera's limit", "La registrazione si è fermata al limite della telecamera", "Запись остановлена на пределе камеры", "录像在摄像头上限处停止"]),
+    ("al.pb.rotation", ["Oldest recordings deleted for space", "Registrazioni più vecchie eliminate per spazio", "Старые записи удалены ради места", "为空间删除了最早的录像"]),
+    ("al.pb.limit_reached", ["Recording stopped at its limit", "Registrazione ferma al limite", "Запись остановлена на пределе", "录像已在上限处停止"]),
+];
 
 /// The texts of V1 (cameras, wizard, camera page, settings): key → [en, it, ru, zh-CN]. One row
 /// per key, so no language can miss one.
@@ -989,7 +1053,7 @@ mod tests {
     /// placeholders in every language.
     #[test]
     fn v1_keys_are_listed_once_with_the_same_placeholders() {
-        let known = |k: &str| KEYS.contains(&k) || V1.iter().chain(V4.iter()).any(|(x, _)| *x == k);
+        let known = |k: &str| KEYS.contains(&k) || rows().any(|(x, _)| *x == k);
         for src in [include_str!("cameras.rs"), include_str!("wizard.rs"), include_str!("camera_page.rs"), include_str!("api.rs"), include_str!("live.rs")] {
             for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
                 for (i, _) in src.match_indices(pat) {
@@ -1031,7 +1095,7 @@ mod v2_tests {
 
     #[test]
     fn v2_keys_are_listed() {
-        let known = |k: &str| V1.iter().chain(V4.iter()).any(|(x, _)| *x == k) || en(k).is_some();
+        let known = |k: &str| rows().any(|(x, _)| *x == k) || en(k).is_some();
         for src in [include_str!("events.rs"), include_str!("storage.rs")] {
             for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
                 for (i, _) in src.match_indices(pat) {
@@ -1059,7 +1123,7 @@ mod v3_tests {
 
     #[test]
     fn v3_keys_are_listed() {
-        let known = |k: &str| V1.iter().chain(V4.iter()).any(|(x, _)| *x == k) || en(k).is_some();
+        let known = |k: &str| rows().any(|(x, _)| *x == k) || en(k).is_some();
         for src in [include_str!("player.rs"), include_str!("live.rs"), include_str!("cameras.rs")] {
             for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
                 for (i, _) in src.match_indices(pat) {
@@ -1086,7 +1150,7 @@ mod v4_tests {
 
     #[test]
     fn v4_keys_are_listed_once_with_the_same_placeholders() {
-        let known = |k: &str| V1.iter().chain(V4.iter()).any(|(x, _)| *x == k) || en(k).is_some();
+        let known = |k: &str| rows().any(|(x, _)| *x == k) || en(k).is_some();
         let sources = [
             include_str!("timeline.rs"),
             include_str!("lanes.rs"),
@@ -1140,7 +1204,7 @@ mod v5_tests {
 
     #[test]
     fn v5_keys_are_listed_once_with_the_same_placeholders() {
-        let known = |k: &str| V1.iter().chain(V4.iter()).chain(V5.iter()).any(|(x, _)| *x == k) || en(k).is_some();
+        let known = |k: &str| rows().any(|(x, _)| *x == k) || en(k).is_some();
         for src in [include_str!("alerts.rs"), include_str!("counts.rs"), include_str!("integrations.rs")] {
             for pat in ["t(\"", "tf(\"", "=> \"", "(\"", "Some(\""] {
                 for (i, _) in src.match_indices(pat) {
@@ -1174,5 +1238,47 @@ mod v5_tests {
         assert_eq!(text("it", "nav.alerts"), "Avvisi");
         assert_eq!(text("zh-CN", "snz.h1"), "1 小时");
         assert_eq!(text("pl", "al.resend"), "Send again");
+    }
+}
+
+/// The recordings space (2026-12-15): every key once, in every language, with the same
+/// placeholders, and every key the views use listed.
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+
+    #[test]
+    fn space_keys_are_listed_once_with_the_same_placeholders() {
+        let known = |k: &str| rows().any(|(x, _)| *x == k) || en(k).is_some();
+        for src in [include_str!("storage.rs"), include_str!("camera_page.rs"), include_str!("alerts.rs"), include_str!("timeline.rs"), include_str!("cameras.rs")] {
+            for pat in ["t(\"", "tf(\""] {
+                for (i, _) in src.match_indices(pat) {
+                    let key = &src[i + pat.len()..];
+                    let key = &key[..key.find('"').unwrap_or(0)];
+                    let call = !src[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    if call && !key.is_empty() {
+                        assert!(known(key), "{key}");
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (k, l) in SPACE {
+            assert!(seen.insert(*k), "twice: {k}");
+            assert!(!V1.iter().chain(V4.iter()).chain(V5.iter()).any(|(x, _)| x == k) && en(k).is_none(), "already listed: {k}");
+            let marks = |s: &str| {
+                let mut v: Vec<String> = s.match_indices('{').map(|(i, _)| s[i..].split('}').next().unwrap_or("").to_string()).collect();
+                v.sort();
+                v
+            };
+            for s in l {
+                assert!(!s.is_empty(), "{k}");
+                assert_eq!(marks(s), marks(l[0]), "{k}");
+            }
+        }
+        for k in ["store.err.margin", "store.err.cap", "set.limit.delete", "set.limit.stop", "al.pb.rotation", "al.pb.limit_reached", "camerr.limit_reached"] {
+            assert!(known(k), "{k}");
+        }
+        assert_eq!(text("it", "set.limit.stop"), "Ferma la registrazione");
     }
 }

@@ -27,6 +27,17 @@ Research behind each row: `research/`.
 | D-SV-MANUAL | Manual recording | from the Android app (and the web UI) a user with the right starts, in two taps, a **continuous** recording on a camera for a chosen time (a smart list: the durations this user used most on this camera first, then 30 min, 1 h, 2 h, 4 h, 8 h, "until <time>" (e.g. until 07:00 tomorrow), any custom duration, "until I stop"; the last choice is one tap): from that moment the camera records without interruption, whatever the events; the event-based programme stays active underneath (events in that window are still detected, marked on the timeline and notified) and takes over again when the time ends. It runs on the NAS (not tied to the phone), includes the pre-roll, shows the remaining time, can be extended or stopped; it is logged as a `manual` recording with who started it, kept like other recordings (lockable) |
 | D-SV-PLAYNAV | Playback navigation (web and app) | goal set by the maintainer (2026-12-13), design confirmed (2026-12-14): extremely simple on web and Android, the best ideas of all systems merged. **One screen**: player on top, timeline and event list as two views of the same data (no separate events/recordings places), default "last 24 hours"; web horizontal timeline with one lane per camera, phone **vertical** timeline with a fixed playhead; event clips coloured by kind with activity density, continuous segments pale, manual recordings outlined with who started them, gaps with a reason; **compressed quiet time** for event-only cameras (toggle to real time); next/previous (unreviewed) event across days, play-through-events and smart speed (quiet parts 8×); calendar with per-day density and unreviewed dots that follows the filters; sticky filters; per-user reviewed state; synced 2×2 keeping the time; keyboard shortcuts (`?` sheet) on the web, known gestures on the phone (pinch/double-tap zoom, double-tap ∓10 s, long-press 2×, swipe for event/day, swipe down to live); scrub thumbnails are stored **key frames decoded by the client** (WebCodecs, MediaCodec) with a lazy cached server JPEG fallback, nothing decoded at record time; one `timeline/day` request draws the screen; targets in `01-architecture.md` §9.1.8 (first frame after a seek < 200 ms on the QNAP). Research notes kept locally |
 
+## Taken (maintainer, 2026-12-15): recordings space
+
+| ID | Topic | Decision |
+|---|---|---|
+| D-SV-SPACE-RUN | When limits are applied | a daily cleanup run in the plugin (plus at its start and after a settings or folder change) applies keep days and per-camera and per-folder limits also to stopped, offline and removed cameras; it reads only the index and writes nothing when nothing expires |
+| D-SV-SPACE-MARGIN | Free space kept | configurable per recordings folder, in percent or a fixed size, default 10 % (never less than 1 hour of the bitrate); below it the oldest unlocked recordings of that folder are deleted and a `rotation` notification goes out once per episode; `disk_full` stays for when nothing can be freed |
+| D-SV-SPACE-LIMIT | At a camera's own limit | per camera (and global default): "delete the oldest" (default) or "stop recording"; stopping alerts once per episode (`limit_reached`), resumes when back under the limit (after deletions, unlocks or a higher limit), live keeps working |
+| D-SV-SPACE-REMOVE | Deleting a camera | the user chooses to delete or keep its recordings; kept ones stay browsable in the timeline as a removed camera under its last name, expire by the global keep days and count in the folders' limits; API `DELETE cameras/{id}?recordings=delete\|keep`, default `delete` (unchanged behaviour) |
+| D-SV-SPACE-CAP | Folder size | an optional total size cap per recordings folder, enforced like the margin |
+| D-SV-SPACE-FOLDERS | Several folders | recordings folders on several volumes, one `@surveillance` subvolume per volume made by rynasd; each camera picks its folder (default the first); moving a camera sends new recordings there while old ones stay playable; a folder holding recordings is removed only after they are deleted; the single folder of an older installation becomes folder 1 automatically |
+
 ## Proposed (technical)
 
 | ID | Topic | Recommendation |
@@ -44,7 +55,7 @@ Research behind each row: `research/`.
 | D-SV-PERM | Permissions | per camera (or all) on users and groups: live, playback, export, ptz, alerts, manage; administrators all |
 | D-SV-CAMHOST | Addresses | host and port typed by the user are kept; camera-returned URLs give only path and query (NAT, VPN, tunnels) |
 | D-SV-SNAP | Thumbnails | camera snapshot URI at event start; else ffmpeg on one prebuffer key frame; stored on the system volume |
-| D-SV-RETAINRUN | Retention runs | at file close and when disks are awake (`when_awake`), never a timer that spins disks up; disk-full guard always |
+| D-SV-RETAINRUN | Retention runs | at file close and when disks are awake (`when_awake`), never a timer that spins disks up; disk-full guard always. **Superseded in part by D-SV-SPACE-RUN** (2026-12-15): a daily plugin timer runs the cleanup on the index only and touches the recordings disks only when something is due |
 
 ## Answered by the maintainer (2026-12-13)
 

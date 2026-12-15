@@ -309,6 +309,20 @@ const MIGRATIONS: &[&str] = &[
     // problem, NULL for a camera event's alert. The open episodes are in `meta` key
     // `alerts.problems`, written only when such an alert fires or its episode ends.
     "ALTER TABLE alert ADD COLUMN problem TEXT;",
+    // 10: recording space and retention (maintainer's decisions 2026-12-15,
+    // docs/surveillance/04-decisions.md D-SV-SPACE*): the folder each recording file is in
+    // (`StorageFolder::id`; every file of an index made before several folders existed is in
+    // folder 1), the folder new recordings go to and what a camera does at its own limit
+    // (global default and per camera), and the removed cameras whose recordings were kept
+    // (`removed_ms`: when; such a camera is not configured any more, its row stays while it
+    // has recordings).
+    "ALTER TABLE recording ADD COLUMN folder_id INTEGER NOT NULL DEFAULT 1;
+    CREATE INDEX recording_folder_start ON recording (folder_id, start_90k);
+    ALTER TABLE setting_default ADD COLUMN folder_id INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE setting_default ADD COLUMN limit_action TEXT NOT NULL DEFAULT 'delete' CHECK (limit_action IN ('delete', 'stop'));
+    ALTER TABLE camera_setting ADD COLUMN folder_id INTEGER;
+    ALTER TABLE camera_setting ADD COLUMN limit_action TEXT CHECK (limit_action IN ('delete', 'stop'));
+    ALTER TABLE camera ADD COLUMN removed_ms INTEGER;",
 ];
 
 /// The schema version this build writes.
@@ -372,7 +386,7 @@ pub fn schema(c: &Connection) -> Result<u32, String> {
 
 /// Cameras configured and cameras enabled.
 pub fn camera_counts(c: &Connection) -> Result<(u32, u32), String> {
-    c.query_row("SELECT COUNT(*), COALESCE(SUM(enabled != 0), 0) FROM camera", [], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)))
+    c.query_row("SELECT COUNT(*), COALESCE(SUM(enabled != 0), 0) FROM camera WHERE removed_ms IS NULL", [], |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)))
         .map_err(|e| e.to_string())
 }
 

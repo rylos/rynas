@@ -208,6 +208,7 @@ starts it; the camera page shows the health indicator, the setup findings and th
 /var/lib/rynas-surveillance/surv.db          SQLite WAL (system volume)
 /var/cache/rynas-surveillance/               thumbnails (JPEG), export temp, HLS init cache
 <volume>/@surveillance/                      btrfs subvolume: no snapshots, NOCOW, no compression
+                                             (one per volume: several recordings folders, below)
   .rynas-surv-meta                           dir uuid + db uuid (catches swapped disks, two writers: flock)
   <camera-id>/<main|sub>/YYYY/MM/DD/HHMMSS-<rec-id>.mp4    fMP4, ≤ 60 s each
   exports/                                   user exports, outside retention
@@ -226,6 +227,30 @@ starts it; the camera page shows the health indicator, the setup findings and th
   keep deleted video alive and fill the volume), and grants `rynas-surveillance` rw ACLs.
   NOCOW costs data checksums on these files only; on rynas' md RAID + btrfs layouts btrfs
   could detect but not repair them anyway. On non-btrfs volumes: a plain folder.
+- **Several recordings folders** (maintainer, 2026-12-15, D-SV-SPACE-FOLDERS): one
+  `@surveillance` per volume, made by rynasd as above, each with a stable id (never given
+  again), a free-space margin and an optional size cap (§8). rynasd keeps them in
+  `<state>/surveillance/storage.json` (`folders`, `next_id`; the first folder also as
+  `volume`/`path`, so an older rynasd still reads it) and hands them to the plugin in
+  `/run/rynas/surveillance/storage.json` (`StorageFile.folders`); a file of the single-folder
+  form is folder 1 with the default margin and no cap (both sides migrate it). The unit's
+  drop-in lists every folder as `ReadWritePaths=-<path>` (`-`: a folder whose volume is not
+  mounted does not stop the plugin). Routes (administrators): `PUT /v1/surveillance/storage`
+  sets the first folder's volume (refused while it holds recordings); `POST …/storage/folders`
+  adds one on a volume without one (plugin restarted: its sandbox needs the path);
+  `PUT …/storage/folders/{id}` changes margin and cap (the plugin's `sync` reads them, no
+  restart); `DELETE …/storage/folders/{id}` is refused while it holds recordings, while its
+  volume is not there and for the only folder (the empty folder stays on the volume). The
+  plugin's `DELETE storage/folders/{id}/recordings` deletes a folder's unlocked recordings
+  first (409 with the count of locked or open ones left).
+  Every `recording` row has its `folder_id` (migration 10; older rows are folder 1). Each
+  camera has a folder (`Settings.folder_id`, 0 = the first one, global default or per camera);
+  a clip stays in the folder it began in, the next one goes to the camera's folder now.
+  Recordings already made stay where they are: timeline, playback, thumbnails, downloads and
+  exports read each row from its own folder (`Roots`); a row of a folder no longer known is
+  skipped like a file gone. Recovery runs per folder (at the start for all, after a `sync`
+  only for folders added or moved, never under a recorder writing there). A folder whose
+  volume is gone is skipped by every deletion: its rows stay until it is back.
 - Optional read-only share "Surveillance" over the subvolume for administrators (SMB, File),
   no recycle bin (D-SV-SHARE, open).
 - **Crash recovery**: at start, the tail of each file left open is truncated to the last
@@ -264,13 +289,39 @@ meta(key, value)
   current setting (D-SV-RETAIN).
   Whole files deleted oldest first; locked ranges and exports never; batches with one
   directory `fsync`.
-- **Disk-full guard**: when the volume's free space falls below max(5 %, 1 hour of the
-  current total bitrate), the oldest unlocked recordings of all cameras go regardless of
-  retention, and a warning is raised.
-- **No timer while idle**: retention runs when a recording file closes (the disk is awake then)
-  and at most once a day piggy-backed on rynasd's `disk_standby::when_awake` (never a spin-up
-  for it). Projected days per camera from the measured bitrate and event duty cycle shown on
-  the storage page.
+- **At the camera's limit** (`Settings.limit_action`, maintainer 2026-12-15,
+  D-SV-SPACE-LIMIT): `delete` (default) deletes its oldest files as above; `stop` deletes
+  nothing: the recorder opens no new file or clip (live keeps working), the health error is
+  `limit_reached` and an alert fires once per episode (`AlertProblem::LimitReached`); it
+  records again once under the limit (after files are deleted or unlocked, or the limit is
+  raised: re-checked at file close, after a clip deletion, an unlock, a settings change and at
+  every cleanup). "Over" means an unlocked file older than `keep_days`, or the camera's files
+  at or above `quota_bytes`.
+- **Free-space margin and size cap per folder** (D-SV-SPACE-MARGIN, D-SV-SPACE-CAP): each
+  folder keeps free max(margin, 1 hour of the current total bitrate written there); the
+  margin is a percent of the volume (default 10 %, 1–90) or a fixed size. Below it, or when
+  all recordings in the folder (locked and open ones included) reach its optional cap, the
+  oldest unlocked closed files of every camera in that folder go, whatever the cameras' own
+  limits or limit behaviour. Each camera whose files went gets one `rotation` alert per
+  episode (an episode ends after 24 h without another rotation); `disk_full` (recording
+  stopped) stays for when nothing more can be freed.
+- **When it runs** (D-SV-SPACE-RUN): a camera's own limits when one of its files closes; each
+  folder's guard every 10 s while its writer records; the whole **cleanup** at the plugin's
+  start (after recovery), once a day (a timer in the plugin), after a settings change, a
+  folder change from rynasd, a deleted camera with kept recordings and a folder's recordings
+  deleted: every camera with recordings (stopped, offline, disabled and removed ones too),
+  every camera stopped at its limit, every folder's margin and cap, then the removed cameras
+  left without recordings deleted for good. The cleanup reads the index and does one
+  `statvfs` per folder; it writes to the disks only when something is due.
+- **A removed camera** (D-SV-SPACE-REMOVE): `DELETE cameras/{id}?recordings=delete|keep`
+  (default `delete`, what the route always did). `keep`: the camera row stays marked
+  `removed_ms` (no source, no recorder, not in the camera list; its settings, snoozes and
+  webhooks go), its recordings, locks and permissions stay; `GET cameras` lists it in
+  `removed` (name, when, bytes) for users with `playback` on it; timeline lanes say
+  `removed`; its files follow the global `keep_days` (no quota, always `delete`) and count in
+  their folders' margins and caps; the camera row goes with its last recording.
+- Projected days per camera from the measured bitrate and event duty cycle shown on the
+  storage page (later).
 - Later (not phase 1): tiered retention ("main stream N days, sub stream M days").
 
 ## 9. Live and playback

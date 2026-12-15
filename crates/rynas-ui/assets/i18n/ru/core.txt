@@ -7495,6 +7495,8 @@ nev.surveillance.motion.kind.other	Событие камеры
 nev.surveillance.offline.title	Камера недоступна: {camera}
 nev.surveillance.online.title	Камера снова доступна: {camera}
 nev.surveillance.disk_full.title	Запись остановлена, том заполнен: {camera}
+nev.surveillance.rotation.title	Самые старые записи удалены, чтобы освободить место: {camera}
+nev.surveillance.limit_reached.title	Запись остановлена на лимите камеры: {camera}
 nev.files.job_failed.error_code.permission_denied	У вас нет прав на это действие
 nev.files.job_failed.error_code.not_found	Не найдено: возможно, объект был перемещён или удалён
 nev.files.job_failed.error_code.already_exists	Элемент с таким именем уже существует

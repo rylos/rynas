@@ -374,7 +374,7 @@ async fn watch_problems(ctx: Ctx, mut stop: tokio::sync::watch::Receiver<bool>) 
                 let id = e.camera.id;
                 match e.camera.enabled.then(|| ctx.registry.health(id, now)).flatten() {
                     Some(h) => watch::CamNow::of(&h),
-                    None => watch::CamNow { id, reachable: None, disk_full: false },
+                    None => watch::CamNow { id, ..Default::default() },
                 }
             })
             .collect();

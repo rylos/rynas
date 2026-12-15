@@ -4,8 +4,10 @@
 //! read with `rynas_mp4::reader::scan`. Paths come from the index only and stay below the
 //! recordings root ([`path_of`]).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+
+pub use crate::storage::Roots;
 
 use rusqlite::{Connection, params};
 use rynas_api_types::surveillance::VideoCodec;
@@ -68,8 +70,10 @@ impl AbsFrag {
 #[derive(Debug, Clone)]
 pub struct FileRow {
     pub id: u64,
-    /// Relative to the recordings root.
+    /// Relative to its recordings folder's root.
     pub file: String,
+    /// The recordings folder it is in (`recording.folder_id`).
+    pub folder_id: u64,
     pub start_90k: u64,
     pub end_90k: u64,
     pub event_id: Option<u64>,
@@ -86,8 +90,8 @@ pub struct FileRow {
 
 impl FileRow {
     /// Reads the file's fragments again from the file itself (an open file's tail).
-    pub fn rescan(&mut self, root: &Path) -> Result<(), String> {
-        let Some(p) = path_of(root, &self.file) else { return Err(format!("{}: not below the recordings folder", self.file)) };
+    pub fn rescan(&mut self, roots: &Roots) -> Result<(), String> {
+        let Some(p) = path_of(roots, self) else { return Err(format!("{}: not below the recordings folder", self.file)) };
         let mut f = match std::fs::File::open(&p) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -116,14 +120,10 @@ impl FileRow {
     }
 }
 
-/// `rel` joined to `root`, only when it stays below it (no absolute path, no `..`).
-pub fn path_of(root: &Path, rel: &str) -> Option<PathBuf> {
-    let r = Path::new(rel);
-    if rel.is_empty() || !r.components().all(|c| matches!(c, Component::Normal(_))) {
-        return None;
-    }
-    let p = root.join(r);
-    p.starts_with(root).then_some(p)
+/// A row's file below its folder's root, only when it stays below it (no absolute path, no
+/// `..`) and the folder is known ([`Roots::path_of`]).
+pub fn path_of(roots: &Roots, row: &FileRow) -> Option<PathBuf> {
+    roots.path_of(row.folder_id, &row.file)
 }
 
 fn codec_of(s: &str) -> VideoCodec {
@@ -135,7 +135,7 @@ fn codec_of(s: &str) -> VideoCodec {
 }
 
 const COLS: &str = "r.id, r.file, r.start_90k, r.end_90k, r.event_id, r.open, r.gap_before, r.bytes, r.frag_index, \
-    r.sample_entry_id, s.codec, s.avcc_hvcc, s.width, s.height";
+    r.sample_entry_id, s.codec, s.avcc_hvcc, s.width, s.height, r.folder_id";
 
 /// The recorded role of a camera: `main`, unless only `sub` is recorded.
 const ROLE: &str = "(CASE WHEN EXISTS (SELECT 1 FROM recording WHERE camera_id = ?1 AND role = 'main') THEN 'main' ELSE 'sub' END)";
@@ -175,6 +175,7 @@ impl Rows {
         Ok(FileRow {
             id: r.get::<_, i64>(0)? as u64,
             file: r.get(1)?,
+            folder_id: r.get::<_, i64>(14)? as u64,
             start_90k,
             end_90k: r.get::<_, i64>(3)? as u64,
             event_id: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
@@ -244,9 +245,9 @@ pub fn row(c: &Connection, camera: u64, id: u64) -> Result<Option<FileRow>, Stri
 }
 
 /// Rescans the open rows (their tails past the index).
-pub fn refresh_open(root: &Path, rows: &mut [FileRow]) {
+pub fn refresh_open(roots: &Roots, rows: &mut [FileRow]) {
     for r in rows.iter_mut().filter(|r| r.open) {
-        if let Err(e) = r.rescan(root) {
+        if let Err(e) = r.rescan(roots) {
             tracing::debug!("recording {}: {e}", r.id);
         }
     }
@@ -329,6 +330,7 @@ mod tests {
         FileRow {
             id,
             file: format!("1/main/{id}.mp4"),
+            folder_id: 1,
             start_90k: start_s * TICKS_PER_S,
             end_90k: 0,
             event_id: None,
@@ -344,10 +346,18 @@ mod tests {
 
     #[test]
     fn paths_stay_below_the_root() {
-        let root = Path::new("/rec");
-        assert_eq!(path_of(root, "1/main/2026/12/15/093000-4.mp4"), Some(PathBuf::from("/rec/1/main/2026/12/15/093000-4.mp4")));
+        let roots = Roots::of([(1, PathBuf::from("/rec")), (2, PathBuf::from("/other/rec"))]);
+        let mut r = row(4, 0, &[]);
+        r.file = "1/main/2026/12/15/093000-4.mp4".into();
+        assert_eq!(path_of(&roots, &r), Some(PathBuf::from("/rec/1/main/2026/12/15/093000-4.mp4")));
+        r.folder_id = 2;
+        assert_eq!(path_of(&roots, &r), Some(PathBuf::from("/other/rec/1/main/2026/12/15/093000-4.mp4")), "its own folder");
+        r.folder_id = 3;
+        assert_eq!(path_of(&roots, &r), None, "a folder not known");
+        r.folder_id = 1;
         for bad in ["", "/etc/passwd", "../x", "1/../../x", "./1", "1//.."] {
-            assert_eq!(path_of(root, bad), None, "{bad}");
+            r.file = bad.into();
+            assert_eq!(path_of(&roots, &r), None, "{bad}");
         }
     }
 

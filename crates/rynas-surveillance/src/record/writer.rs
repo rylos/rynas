@@ -28,6 +28,7 @@ use super::files::{self, Frag, FragIndex};
 use super::index::{BATCH, IMsg};
 use crate::drivers::now_ms;
 use crate::media::{Frame, TICKS_PER_MS, TICKS_PER_S, VideoParams};
+use crate::storage::{Folder, Storage};
 
 /// Commands queued for the writer (bounded: a slow disk holds the camera tasks back, and
 /// their hub receivers lag, which they record as a gap).
@@ -57,9 +58,64 @@ pub(crate) enum WCmd {
 pub(crate) struct Common {
     pub errors: Mutex<HashMap<u64, CameraError>>,
     pub guard_since: Mutex<Option<u64>>,
+    /// Cameras over their own limit with `stop` as their action → since when (Unix ms).
+    pub stopped: Mutex<HashMap<u64, u64>>,
+    /// Camera → when a folder's rotation last deleted its files.
+    pub rotated: Mutex<HashMap<u64, u64>>,
+    /// Folder → when its rotation last deleted files.
+    pub folder_rotated: Mutex<HashMap<u64, u64>>,
+    /// When the daily cleanup last ran.
+    pub cleanup_ms: Mutex<Option<u64>>,
+}
+
+fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Common {
+    /// Whether camera `cam` is stopped at its own limit.
+    pub(crate) fn is_stopped(&self, cam: u64) -> bool {
+        lk(&self.stopped).contains_key(&cam)
+    }
+
+    /// A camera's retention outcome: stopped (with its error) while over its limit with
+    /// `stop`, recording again once under it.
+    pub(crate) fn note_retained(&self, cam: u64, r: files::Retained) {
+        if r.over {
+            let fresh = lk(&self.stopped).insert(cam, now_ms()).is_none();
+            if fresh || lk(&self.errors).get(&cam).is_none_or(|e| e.code != CameraErrorCode::LimitReached) {
+                self.set_error(cam, CameraErrorCode::LimitReached, "the camera reached its own retention limit and stops recording until it is back under it".into());
+            }
+        } else if lk(&self.stopped).remove(&cam).is_some() {
+            tracing::info!("camera {cam}: back under its retention limit, recording again");
+            let mut e = lk(&self.errors);
+            if e.get(&cam).is_some_and(|x| x.code == CameraErrorCode::LimitReached) {
+                e.remove(&cam);
+            }
+        }
+    }
+
+    /// A folder's rotation outcome.
+    pub(crate) fn note_guard(&self, folder: u64, g: &files::Guarded) {
+        if g.deleted == 0 {
+            return;
+        }
+        let now = now_ms();
+        *lk(&self.guard_since) = Some(now);
+        lk(&self.folder_rotated).insert(folder, now);
+        let mut r = lk(&self.rotated);
+        for c in &g.cameras {
+            r.insert(*c, now);
+        }
+    }
+
+    /// A camera deleted: nothing of it is kept.
+    pub(crate) fn forget(&self, cam: u64) {
+        self.clear_error(cam);
+        lk(&self.stopped).remove(&cam);
+        lk(&self.rotated).remove(&cam);
+    }
+
     pub(crate) fn set_error(&self, cam: u64, code: CameraErrorCode, message: String) {
         let mut e = self.errors.lock().unwrap_or_else(|e| e.into_inner());
         if e.get(&cam).is_none_or(|x| x.code != code) {
@@ -99,6 +155,9 @@ struct Open {
 
 struct Writer {
     root: PathBuf,
+    /// The folder's id (its limits are read from `storage` at each guard run).
+    folder_id: u64,
+    storage: Arc<Storage>,
     db: Arc<Mutex<Connection>>,
     idx: Sender<IMsg>,
     common: Arc<Common>,
@@ -113,11 +172,13 @@ struct Writer {
     last_guard: Instant,
 }
 
-/// Starts the writer thread of `root`.
-pub(crate) fn spawn(root: PathBuf, db: Arc<Mutex<Connection>>, idx: Sender<IMsg>, common: Arc<Common>) -> mpsc::Sender<WCmd> {
+/// Starts the writer thread of folder `folder_id` at `root`.
+pub(crate) fn spawn(root: PathBuf, folder_id: u64, storage: Arc<Storage>, db: Arc<Mutex<Connection>>, idx: Sender<IMsg>, common: Arc<Common>) -> mpsc::Sender<WCmd> {
     let (tx, rx) = mpsc::channel(QUEUE);
     let w = Writer {
         root,
+        folder_id,
+        storage,
         db,
         idx,
         common,
@@ -178,7 +239,7 @@ impl Writer {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => tracing::warn!("{}: {e}", dir.display()),
                     }
-                    self.common.clear_error(camera_id);
+                    self.common.forget(camera_id);
                 }
                 WCmd::Flush { reply } => {
                     let cams: Vec<u64> = self.files.keys().copied().collect();
@@ -226,6 +287,10 @@ impl Writer {
             }
             if !f.key {
                 return; // a file starts at a key frame
+            }
+            if self.common.is_stopped(cam) {
+                // at its own limit with `stop`: no new file (the error is set by retention)
+                return;
             }
             match self.open(cam, role, clip, &f, gap) {
                 Ok(o) => {
@@ -299,6 +364,7 @@ impl Writer {
             camera_id: cam,
             role,
             file: rel,
+            folder_id: self.folder_id,
             start_90k: f.time_90k,
             codec: super::index::snake(&p.codec),
             record: p.record.clone(),
@@ -398,7 +464,7 @@ impl Writer {
     }
 
     fn finish_row(&self, cam: u64, o: &Open) {
-        let _ = self.idx.send(IMsg::FileClose { row: o.row, end_90k: o.end_90k, bytes: o.bytes, frag_index: o.index.bytes(), camera_id: cam, root: self.root.clone() });
+        let _ = self.idx.send(IMsg::FileClose { row: o.row, end_90k: o.end_90k, bytes: o.bytes, frag_index: o.index.bytes(), camera_id: cam });
     }
 
     /// The disk-full guard before a file opens (`opening`) and at each 10 s batch; `false`
@@ -409,15 +475,14 @@ impl Writer {
         }
         self.last_guard = Instant::now();
         let rate: u64 = self.rate.values().sum();
-        match files::guard(&self.db, &self.root, rate, now_ms(), crate::storage::space) {
-            Ok((n, ok)) => {
-                if n > 0 {
-                    *self.common.guard_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
+        let folder = self.storage.folder(self.folder_id).unwrap_or_else(|| Folder::plain(self.folder_id, &self.root, ""));
+        match files::guard(&self.db, &folder, &self.root, rate, now_ms(), crate::storage::space) {
+            Ok(g) => {
+                self.common.note_guard(self.folder_id, &g);
+                if !g.ok {
+                    self.common.set_error(cam, CameraErrorCode::DiskFull, "the recordings folder is full (free-space margin or size cap) and nothing more can be deleted".into());
                 }
-                if !ok {
-                    self.common.set_error(cam, CameraErrorCode::DiskFull, "the recordings volume is full and nothing more can be deleted".into());
-                }
-                ok
+                g.ok
             }
             Err(e) => {
                 tracing::warn!("disk-full guard: {e}");

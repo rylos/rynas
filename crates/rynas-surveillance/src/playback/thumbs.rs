@@ -6,7 +6,6 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -102,12 +101,12 @@ pub fn keyframes(rows: &[FileRow], from_ms: u64, to_ms: u64, step_ms: u64) -> Ve
 
 /// The key frame at or before `t_ms` as init + one fragment (decode time 0): its time and the
 /// bytes. `None`: no key frame there.
-pub fn keyframe(root: &Path, rows: &[FileRow], t_ms: u64) -> Result<Option<(u64, Vec<u8>)>, String> {
+pub fn keyframe(root: &footage::Roots, rows: &[FileRow], t_ms: u64) -> Result<Option<(u64, Vec<u8>)>, String> {
     let Some((ri, fi)) = footage::key_at_or_before(rows, t_ms) else { return Ok(None) };
     let row = &rows[ri];
     let Some(entry) = &row.entry else { return Ok(None) };
     let frag = row.frags[fi];
-    let path = footage::path_of(root, &row.file).ok_or("outside the recordings folder")?;
+    let path = footage::path_of(root, row).ok_or("outside the recordings folder")?;
     let (mut f, init) = remux::open(&path, row.init_len)?;
     let (traf, _) = remux::read_moof(&mut f, &frag, &init)?;
     let mut s = traf.samples[0];
@@ -120,7 +119,7 @@ pub fn keyframe(root: &Path, rows: &[FileRow], t_ms: u64) -> Result<Option<(u64,
 }
 
 /// The rows around `t_ms` for a key frame lookup (the last two starting at or before it).
-async fn rows_at(ctx: &Ctx, root: PathBuf, camera: u64, t_ms: u64) -> Result<Vec<FileRow>, Fail> {
+async fn rows_at(ctx: &Ctx, root: footage::Roots, camera: u64, t_ms: u64) -> Result<Vec<FileRow>, Fail> {
     let mut rows = with_db(ctx, move |c| footage::rows_before(c, camera, t_ms.saturating_mul(TICKS_PER_MS))).await?;
     if rows.iter().any(|r| r.open) {
         rows = tokio::task::spawn_blocking(move || {
@@ -282,13 +281,13 @@ mod tests {
     fn a_keyframe_is_init_and_one_sample() {
         let fx = Fx::new();
         let r = footage::rows_before(&fx.db.lock().unwrap(), 1, (T0 + 15_000) * 90).unwrap();
-        let (t, mp4) = keyframe(&fx.root, &r, T0 + 15_000).unwrap().unwrap();
+        let (t, mp4) = keyframe(&fx.root.clone().into(), &r, T0 + 15_000).unwrap().unwrap();
         assert_eq!(t, T0 + 6000, "in a hole: the last key frame before it");
         let idx = rynas_mp4::reader::scan(&mut std::io::Cursor::new(&mp4)).unwrap();
         assert_eq!(idx.valid_len, mp4.len() as u64);
         assert_eq!((idx.fragments.len(), idx.fragments[0].tracks[0].samples, idx.fragments[0].tracks[0].start), (1, 1, 0));
         let r = footage::rows_before(&fx.db.lock().unwrap(), 1, (T0 - 1) * 90).unwrap();
-        assert!(keyframe(&fx.root, &r, T0 - 1).unwrap().is_none());
+        assert!(keyframe(&fx.root.clone().into(), &r, T0 - 1).unwrap().is_none());
     }
 
     #[test]

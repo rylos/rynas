@@ -36,6 +36,7 @@ use rusqlite::Connection;
 use rynas_api_types::error_codes;
 use rynas_api_types::surveillance::{
     AuditAction, Clip, ClipCause, ClipList, EventKind, MANUAL_MAX_S, MANUAL_RECENT_MAX, ManualChoice, ManualRecordInput, ManualRecording, ManualState, StorageStatus,
+    FolderStatus,
 };
 
 use super::path;
@@ -44,6 +45,7 @@ use crate::camera::rights;
 use crate::drivers::now_ms;
 use crate::record::RecordError;
 use crate::record::files;
+use crate::storage::Roots;
 use crate::timeline::{self, clips};
 use crate::server::{Ctx, Fail, user_of, with_db};
 
@@ -63,11 +65,7 @@ fn forbidden(what: &str) -> Fail {
 
 /// The user's rights on camera `id`; 404 when it does not exist or the user has none.
 fn rights_on(ctx: &Ctx, user: &str, id: u64) -> Result<rynas_api_types::surveillance::CameraRights, Fail> {
-    if !ctx.registry.contains(id) {
-        return Err(not_found("camera"));
-    }
-    let r = rights::rights(&ctx.access, &ctx.registry.grants(), user, id);
-    if r.any() { Ok(r) } else { Err(not_found("camera")) }
+    timeline::rights_on(ctx, user, id)
 }
 
 fn record_failed(e: RecordError) -> Fail {
@@ -143,10 +141,10 @@ pub fn clip(c: &Connection, id: u64) -> Result<Option<Clip>, String> {
     }
 }
 
-/// The files of a clip (relative to the recordings folder), in time order.
-pub fn clip_files(c: &Connection, id: u64) -> Result<Vec<String>, String> {
-    let mut st = c.prepare("SELECT file FROM recording WHERE event_id = ?1 ORDER BY start_90k, id").map_err(|e| e.to_string())?;
-    let rows = st.query_map([id as i64], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+/// The files of a clip (its folder, the path relative to it), in time order.
+pub fn clip_files(c: &Connection, id: u64) -> Result<Vec<(u64, String)>, String> {
+    let mut st = c.prepare("SELECT folder_id, file FROM recording WHERE event_id = ?1 ORDER BY start_90k, id").map_err(|e| e.to_string())?;
+    let rows = st.query_map([id as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
@@ -193,7 +191,7 @@ async fn clip_for(ctx: &Ctx, user: &str, id: u64, export: bool) -> Result<Clip, 
     if export && !r.export {
         return Err(forbidden("downloading recordings"));
     }
-    c.camera = ctx.registry.get(c.camera_id).map(|e| e.camera.name).unwrap_or_default();
+    c.camera = ctx.registry.get(c.camera_id).map(|e| e.camera.name).or_else(|| ctx.registry.removed(c.camera_id)).unwrap_or_default();
     Ok(c)
 }
 
@@ -214,7 +212,7 @@ pub(crate) enum Kept {
 
 /// Deletes clip `id`'s files and row below `root` at `now_ms` (`Ok(Err(_))`: refused, nothing
 /// or only unprotected files deleted).
-pub(crate) fn delete_clip_now(db: &std::sync::Mutex<Connection>, root: &std::path::Path, id: u64, now_ms: u64) -> Result<Result<(), Kept>, String> {
+pub(crate) fn delete_clip_now(db: &std::sync::Mutex<Connection>, root: &Roots, id: u64, now_ms: u64) -> Result<Result<(), Kept>, String> {
     let rows = {
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
         let mut k = clip(&c, id)?;
@@ -241,7 +239,10 @@ async fn delete_clip(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) 
     if !rights_on(&ctx, &user, k.camera_id).map_err(|_| not_found("clip"))?.manage {
         return Err(forbidden("deleting recordings"));
     }
-    let root = ctx.pipeline.storage.root().ok_or_else(|| Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "no recordings folder".into()))?;
+    let root = ctx.pipeline.storage.ready_roots();
+    if root.is_empty() {
+        return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "no recordings folder".into()));
+    }
     let db = ctx.db.clone();
     let now = now_ms();
     let r = tokio::task::spawn_blocking(move || delete_clip_now(&db, &root, id, now)).await.map_err(|e| e.to_string()).and_then(|r| r).map_err(|e| {
@@ -256,15 +257,19 @@ async fn delete_clip(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) 
     let who = user.clone();
     with_db(&ctx, move |c| audit::record(c, now, &who, AuditAction::Delete, Some(k.camera_id), Some(k.start_ms), k.end_ms, &format!("clip {id}"))).await?;
     tracing::info!("clip {id} deleted by {user}");
+    // a camera stopped at its own limit may record again
+    let rec = ctx.pipeline.recorder.clone();
+    tokio::task::spawn_blocking(move || rec.recheck(k.camera_id));
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The byte ranges of `files` that make one MP4: `(path, from, to)`.
-fn plan_download(root: &std::path::Path, files: &[String]) -> Result<Vec<(PathBuf, u64, u64)>, String> {
+fn plan_download(roots: &Roots, files: &[(u64, String)]) -> Result<Vec<(PathBuf, u64, u64)>, String> {
     let mut out = Vec::new();
     let mut first_init: Option<Vec<u8>> = None;
-    for f in files {
-        let p = root.join(f);
+    for (folder, f) in files {
+        // a folder not known any more (removed while it held this clip): its files are gone
+        let Some(p) = roots.path_of(*folder, f) else { continue };
         let mut file = match std::fs::File::open(&p) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -310,7 +315,7 @@ pub fn download_name(camera: &str, start_ms: u64) -> String {
 async fn download(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<Response, Fail> {
     let user = user_of(&h)?;
     let c = clip_for(&ctx, &user, id, true).await?;
-    let root = ctx.pipeline.storage.root().ok_or_else(|| Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "no recordings folder".into()))?;
+    let root = crate::playback::root(&ctx)?;
     let files = with_db(&ctx, move |c| clip_files(c, id)).await?;
     let plan = tokio::task::spawn_blocking(move || plan_download(&root, &files))
         .await
@@ -457,24 +462,91 @@ async fn manual_stop(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) 
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET storage`.
+/// `GET storage`: every recordings folder with its space, limits and cameras.
 async fn storage(State(ctx): State<Ctx>, h: HeaderMap) -> Result<Json<StorageStatus>, Fail> {
     let user = user_of(&h)?;
     let admin = rights::is_admin(&ctx.access, &user);
     let s = &ctx.pipeline.storage;
+    // per folder: recorded and locked bytes (one grouped query), which cameras record there
+    let sums: Vec<(u64, u64, u64)> = with_db(&ctx, |c| {
+        let mut st = c
+            .prepare("SELECT folder_id, ifnull(sum(bytes), 0), ifnull(sum(CASE WHEN locked != 0 THEN bytes ELSE 0 END), 0) FROM recording GROUP BY folder_id")
+            .map_err(|e| e.to_string())?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    })
+    .await?;
+    let cams: Vec<(u64, u64)> = ctx.registry.list().into_iter().map(|e| (e.camera.id, e.camera.effective.folder_id)).collect();
+    let folders: Vec<FolderStatus> = s
+        .folders()
+        .into_iter()
+        .map(|f| {
+            let check = f.check();
+            let (total_bytes, free_bytes) = crate::storage::space(&f.path).unwrap_or((0, 0));
+            let (recorded_bytes, locked_bytes) = sums.iter().find(|x| x.0 == f.id).map_or((0, 0), |x| (x.1, x.2));
+            let cameras = cams.iter().filter(|(_, fid)| s.resolve(*fid).is_some_and(|r| r.id == f.id)).map(|(id, _)| *id).collect();
+            FolderStatus {
+                id: f.id,
+                volume: f.volume.clone(),
+                path: if admin { f.path.display().to_string() } else { String::new() },
+                ready: check.is_ok(),
+                error: check.err().map(|e| if admin { e } else { "recordings cannot be written".into() }),
+                total_bytes,
+                free_bytes,
+                recorded_bytes,
+                locked_bytes,
+                margin: f.margin,
+                need_free_bytes: ctx.pipeline.recorder.folder_need(f.id, total_bytes),
+                cap_bytes: f.cap_bytes,
+                cameras,
+                rotated_ms: ctx.pipeline.recorder.folder_rotated_ms(f.id),
+            }
+        })
+        .collect();
     let check = s.check();
-    let (total_bytes, free_bytes) = s.space().unwrap_or((0, 0));
-    let recorded_bytes = with_db(&ctx, |c| c.query_row("SELECT ifnull(sum(bytes), 0) FROM recording", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())).await? as u64;
+    let (total_bytes, free_bytes) = folders.first().map_or((0, 0), |f| (f.total_bytes, f.free_bytes));
     Ok(Json(StorageStatus {
         ready: check.is_ok(),
         path: if admin { s.root().map(|p| p.display().to_string()).unwrap_or_default() } else { String::new() },
         volume: s.volume(),
         total_bytes,
         free_bytes,
-        recorded_bytes,
+        recorded_bytes: sums.iter().map(|x| x.1).sum(),
         guard_since_ms: ctx.pipeline.recorder.guard_since_ms(),
         error: check.err().map(|e| if admin { e } else { "recordings cannot be written".into() }),
+        folders,
+        cleanup_ms: ctx.pipeline.recorder.cleanup_ms(),
     }))
+}
+
+/// `DELETE storage/folders/{id}/recordings` (administrators): every unlocked, closed
+/// recording of the folder goes (before rynasd removes the folder). 409 when locked or open
+/// ones are left (they are listed by count in the message).
+async fn delete_folder_recordings(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<StatusCode, Fail> {
+    let user = user_of(&h)?;
+    if !rights::is_admin(&ctx.access, &user) {
+        return Err(forbidden("deleting a recordings folder's recordings"));
+    }
+    if ctx.pipeline.storage.folder(id).is_none() {
+        return Err(not_found("recordings folder"));
+    }
+    let rec = ctx.pipeline.recorder.clone();
+    let (n, left) = tokio::task::spawn_blocking(move || rec.delete_folder_recordings(id))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map_err(|e| Fail(StatusCode::CONFLICT, error_codes::CONFLICT, e))?;
+    let who = user.clone();
+    with_db(&ctx, move |db| audit::record(db, now_ms(), &who, AuditAction::Delete, None, None, None, &format!("recordings folder {id}: {n} files"))).await?;
+    tracing::info!("recordings folder {id}: {n} files deleted by {user}");
+    // removed cameras left without recordings go
+    let rec = ctx.pipeline.recorder.clone();
+    let _ = tokio::task::spawn_blocking(move || rec.cleanup()).await;
+    crate::camera::refresh_removed(&ctx).await;
+    if left > 0 {
+        return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, format!("{left} recordings are locked or still being written: unlock them or wait, then try again")));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) fn routes() -> Router<Ctx> {
@@ -484,6 +556,7 @@ pub(crate) fn routes() -> Router<Ctx> {
         .route(&path("events/{id}/clip.mp4"), get(download))
         .route(&path("cameras/{id}/record"), get(manual_get).post(manual_start).put(manual_set).delete(manual_stop))
         .route(&path("storage"), get(storage))
+        .route(&path("storage/folders/{id}/recordings"), axum::routing::delete(delete_folder_recordings))
 }
 
 #[cfg(test)]
@@ -556,7 +629,7 @@ mod tests {
         let one = clips::Sel { cameras: &[1], ..sel.clone() };
         assert_eq!(clips::list(&c, &one, clips::Page { to_ms: Some(2000), ..clips::Page::default() }, 10).unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [10]);
         assert!(clips::list(&c, &clips::Sel { cameras: &[], ..sel.clone() }, clips::Page::default(), 10).unwrap().is_empty());
-        assert_eq!(clip_files(&c, 10).unwrap(), ["a/1.mp4", "a/2.mp4"]);
+        assert_eq!(clip_files(&c, 10).unwrap(), [(1, "a/1.mp4".to_string()), (1, "a/2.mp4".to_string())]);
         assert_eq!(clip(&c, 12).unwrap().unwrap().start_ms, 2000);
         assert!(clip(&c, 99).unwrap().is_none());
     }
@@ -584,9 +657,9 @@ mod tests {
                 std::fs::write(root.join(format!("1/{f}.mp4")), b"x").unwrap();
             }
         }
-        assert_eq!(delete_clip_now(&db, &root, 11, 10_000).unwrap(), Err(Kept::Open));
-        assert_eq!(delete_clip_now(&db, &root, 12, 10_000).unwrap(), Err(Kept::Locked));
-        assert_eq!(delete_clip_now(&db, &root, 10, 10_000).unwrap(), Ok(()));
+        assert_eq!(delete_clip_now(&db, &Roots::from(&root), 11, 10_000).unwrap(), Err(Kept::Open));
+        assert_eq!(delete_clip_now(&db, &Roots::from(&root), 12, 10_000).unwrap(), Err(Kept::Locked));
+        assert_eq!(delete_clip_now(&db, &Roots::from(&root), 10, 10_000).unwrap(), Ok(()));
         assert!(!root.join("1/a.mp4").exists() && !root.join("1/b.mp4").exists());
         assert!(root.join("1/c.mp4").exists() && root.join("1/d.mp4").exists());
         let c = db.lock().unwrap();

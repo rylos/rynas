@@ -10,13 +10,19 @@
 //! - [`task`]: one async task per camera (hub subscriber, its own GOP ring, RAM timers).
 //! - [`writer`]: one std thread per recordings folder (bounded channel), fMP4 files.
 //! - [`index`]: one std thread for the index (batched transactions, retention after closes).
-//! - [`files`]: layout, meta file and lock, fragment index, retention and the disk-full guard.
-//! - [`recovery`]: crash recovery at start.
+//! - [`files`]: layout, meta file and lock, fragment index, retention and the folders'
+//!   rotation (free-space margin, size cap).
+//! - [`housekeep`]: when retention and rotation run (file close, the daily cleanup).
+//! - [`recovery`]: crash recovery at start, per folder.
 //!
 //! Idle (no clip open) nothing writes: the threads block on their channels and the camera
 //! tasks only keep frames in RAM (D-SV-IDLE).
 
 pub(crate) mod files;
+mod housekeep;
+
+/// How often the cleanup runs besides the start and changes of settings or folders.
+pub const CLEANUP_EVERY: std::time::Duration = std::time::Duration::from_secs(86_400);
 mod index;
 mod machine;
 mod recovery;
@@ -33,10 +39,11 @@ use rusqlite::Connection;
 use rynas_api_types::surveillance::{ManualRecording, RecorderState, RecordingNow, Settings};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::drivers::NormalizedEvent;
+use crate::drivers::{self, NormalizedEvent};
 use crate::ingest::StreamHub;
 use crate::storage::Storage;
 use files::FolderLock;
+pub use housekeep::Cleanup;
 use index::IMsg;
 use machine::Manual;
 use task::Ctl;
@@ -107,13 +114,14 @@ impl Shared {
     /// The index thread (started on first use).
     fn index(&self) -> std::sync::mpsc::Sender<IMsg> {
         let mut i = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        i.get_or_insert_with(|| index::spawn(self.db.clone(), self.ids.clone())).clone()
+        i.get_or_insert_with(|| index::spawn(self.db.clone(), self.storage.clone(), self.common.clone(), self.ids.clone())).clone()
     }
 
-    /// The writer of the current recordings folder (started, and the folder claimed, on first
-    /// use).
-    fn writer(&self) -> Result<mpsc::Sender<WCmd>, String> {
-        let root = self.storage.check()?;
+    /// The writer of the folder a camera set to `folder_id` records into
+    /// ([`Storage::resolve`]; started, and the folder claimed, on first use).
+    fn writer(&self, folder_id: u64) -> Result<mpsc::Sender<WCmd>, String> {
+        let folder = self.storage.check_folder(folder_id)?;
+        let root = folder.path.clone();
         let mut w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = w.get(&root)
             && !tx.is_closed()
@@ -128,7 +136,7 @@ impl Shared {
                 l.insert(root.clone(), lock);
             }
         }
-        let tx = writer::spawn(root.clone(), self.db.clone(), self.index(), self.common.clone());
+        let tx = writer::spawn(root.clone(), folder.id, self.storage.clone(), self.db.clone(), self.index(), self.common.clone());
         w.insert(root, tx.clone());
         Ok(tx)
     }
@@ -180,10 +188,100 @@ impl Recorder {
     /// files left open are truncated to their last complete fragment and their rows closed;
     /// rows without a file dropped; when the folder's meta file says the index is not the one
     /// that wrote it (or the index is empty while files exist) the rows are rebuilt from the
-    /// files; then one retention run. Without storage it does nothing.
+    /// files. Each folder that can be written now, one after the other (one that cannot keeps
+    /// its rows); then the cleanup run ([`Recorder::cleanup`]). Without storage it does
+    /// nothing.
     pub fn recover(&self) -> Result<RecoveryReport, String> {
-        let Ok(root) = self.sh.storage.check() else { return Ok(RecoveryReport::default()) };
-        recovery::recover(&self.sh.db, &root, &self.sh.locks)
+        self.recover_new(&[])
+    }
+
+    /// [`Recorder::recover`] of the folders not in `known` (id, path) only: after rynasd added
+    /// or moved a folder, those still recorded into are left alone (their open files are
+    /// being written).
+    pub fn recover_new(&self, known: &[(u64, std::path::PathBuf)]) -> Result<RecoveryReport, String> {
+        let mut rep = RecoveryReport::default();
+        let mut first_err = None;
+        for f in self.sh.storage.folders() {
+            if known.iter().any(|(id, p)| *id == f.id && *p == f.path) {
+                continue;
+            }
+            let Ok(root) = f.check() else { continue };
+            match recovery::recover(&self.sh.db, f.id, &root, &self.sh.locks) {
+                Ok(r) => {
+                    rep.truncated += r.truncated;
+                    rep.cut_bytes += r.cut_bytes;
+                    rep.rebuilt += r.rebuilt;
+                    rep.dropped += r.dropped;
+                }
+                Err(e) => {
+                    tracing::error!("recordings folder {}: recovery: {e}", f.id);
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if self.sh.storage.folders().is_empty() {
+            return Ok(rep);
+        }
+        self.cleanup();
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(rep),
+        }
+    }
+
+    /// The cleanup run (blocking; call off the runtime): every camera's own limits (removed,
+    /// stopped and offline ones too), every folder's margin and cap, the removed cameras left
+    /// without recordings deleted. At start, daily and after a settings or storage change.
+    pub fn cleanup(&self) -> Cleanup {
+        housekeep::run(&self.sh.db, &self.sh.storage, &self.sh.common, drivers::now_ms(), &crate::storage::space)
+    }
+
+    /// Camera `camera_id`'s own limits again (blocking): after its settings changed, or a
+    /// recording of it was deleted or unlocked (a camera stopped at its limit may record
+    /// again).
+    pub fn recheck(&self, camera_id: u64) {
+        housekeep::camera(&self.sh.db, &self.sh.storage, &self.sh.common, camera_id, drivers::now_ms());
+    }
+
+    /// The cameras stopped at their own limit looked at again (blocking; after an unlock).
+    pub fn recheck_stopped(&self) {
+        let cams: Vec<u64> = self.sh.common.stopped.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        for c in cams {
+            self.recheck(c);
+        }
+    }
+
+    /// Whether the camera is stopped at its own limit.
+    pub fn limit_stopped(&self, camera_id: u64) -> bool {
+        self.sh.common.is_stopped(camera_id)
+    }
+
+    /// When rotation last deleted recordings in folder `folder_id` (since the start).
+    pub fn folder_rotated_ms(&self, folder_id: u64) -> Option<u64> {
+        self.sh.common.folder_rotated.lock().unwrap_or_else(|e| e.into_inner()).get(&folder_id).copied()
+    }
+
+    /// When the cleanup last ran.
+    pub fn cleanup_ms(&self) -> Option<u64> {
+        *self.sh.common.cleanup_ms.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The free space folder `folder_id`'s margin asks for on a volume of `total` bytes (while
+    /// recording its writer also keeps at least one hour of the bitrate free).
+    pub fn folder_need(&self, folder_id: u64, total: u64) -> u64 {
+        self.sh.storage.folder(folder_id).map_or(0, |f| files::guard_need(total, 0, &f.margin))
+    }
+
+    /// Deletes every unlocked, closed recording of folder `folder_id` (blocking; the folder
+    /// can then be removed in rynasd). Returns (files deleted, files left: locked or open).
+    pub fn delete_folder_recordings(&self, folder_id: u64) -> Result<(usize, usize), String> {
+        let rows = files::folder_rows(&self.sh.db.lock().unwrap_or_else(|e| e.into_inner()), folder_id)?;
+        let roots = self.sh.storage.ready_roots();
+        if roots.get(folder_id).is_none() {
+            return Err(format!("recordings folder {folder_id} cannot be written now"));
+        }
+        let n = files::delete_files(&self.sh.db, &roots, &rows, drivers::now_ms())?;
+        Ok((n, rows.len() - n))
     }
 
     /// Starts (or replaces) camera `camera_id`'s recorder task on `hub` with these settings
@@ -245,7 +343,9 @@ impl Recorder {
     /// new end, new user).
     pub async fn manual_start(&self, camera_id: u64, user: &str, until_ms: Option<u64>) -> Result<ManualRecording, RecordError> {
         let ctl = self.ctl(camera_id).ok_or(RecordError::NotRunning)?;
-        self.sh.storage.check().map_err(RecordError::NoStorage)?;
+        if self.sh.storage.folders().is_empty() {
+            return Err(RecordError::NoStorage("no recordings folder chosen yet".into()));
+        }
         let (tx, rx) = oneshot::channel();
         ctl.send(Ctl::ManualStart { user: user.to_string(), until_ms, reply: tx }).map_err(|_| RecordError::NotRunning)?;
         let (m, key) = rx.await.map_err(|_| RecordError::NotRunning)?.map_err(RecordError::NoStorage)?;
@@ -296,6 +396,7 @@ impl Recorder {
             prebuffer_s: 0.0,
             error,
             last_end_ms: s.last_end_ms,
+            rotated_ms: self.sh.common.rotated.lock().unwrap_or_else(|e| e.into_inner()).get(&camera_id).copied(),
         }
     }
 
@@ -305,17 +406,24 @@ impl Recorder {
         *self.sh.common.guard_since.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A camera was deleted (its rows went with it): its folder below the recordings folder
-    /// is removed by the writer thread.
+    /// A camera was deleted with its recordings (its rows went with it): its folder below each
+    /// recordings folder is removed by that folder's writer thread.
     pub fn forget(&self, camera_id: u64) {
-        self.sh.common.clear_error(camera_id);
-        let Ok(tx) = self.sh.writer() else { return };
-        if let Err(mpsc::error::TrySendError::Full(cmd)) = tx.try_send(WCmd::Forget { camera_id }) {
-            // a busy writer: queued from a plain thread (this may run on the runtime)
-            std::thread::spawn(move || {
-                let _ = tx.blocking_send(cmd);
-            });
+        self.sh.common.forget(camera_id);
+        for f in self.sh.storage.folders() {
+            let Ok(tx) = self.sh.writer(f.id) else { continue };
+            if let Err(mpsc::error::TrySendError::Full(cmd)) = tx.try_send(WCmd::Forget { camera_id }) {
+                // a busy writer: queued from a plain thread (this may run on the runtime)
+                std::thread::spawn(move || {
+                    let _ = tx.blocking_send(cmd);
+                });
+            }
         }
+    }
+
+    /// A camera was removed with its recordings kept: its recorder state goes, its files stay.
+    pub fn forget_kept(&self, camera_id: u64) {
+        self.sh.common.forget(camera_id);
     }
 
     /// The daemon's stop: open clips closed, files synced and closed, the index written,

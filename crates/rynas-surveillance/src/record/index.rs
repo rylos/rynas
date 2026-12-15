@@ -5,7 +5,6 @@
 //! Retention runs here after a file's close is committed (the disk is awake then).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +15,9 @@ use rynas_api_types::surveillance::{ClipCause, EventKind, StreamRole};
 use tokio::sync::oneshot;
 
 use super::files;
+use super::writer::Common;
 use crate::drivers::now_ms;
+use crate::storage::Storage;
 
 /// How long open files' progress waits before it is committed.
 pub(crate) const BATCH: Duration = Duration::from_secs(10);
@@ -49,11 +50,11 @@ pub(crate) enum IMsg {
     /// The clip is over (sent by the writer after the clip's last file closed).
     ClipClose { key: u64, end_ms: u64, rec_end_ms: Option<u64> },
     /// A file was created (its row has `open` = 1).
-    FileOpen { row: u64, clip: u64, camera_id: u64, role: StreamRole, file: String, start_90k: u64, codec: String, record: Bytes, width: u32, height: u32, gap_before: bool },
+    FileOpen { row: u64, clip: u64, camera_id: u64, role: StreamRole, file: String, folder_id: u64, start_90k: u64, codec: String, record: Bytes, width: u32, height: u32, gap_before: bool },
     /// An open file's progress (batched).
     FileProgress { row: u64, end_90k: u64, bytes: u64, frag_index: Vec<u8> },
-    /// A file was closed cleanly; retention runs for its camera below `root` afterwards.
-    FileClose { row: u64, end_90k: u64, bytes: u64, frag_index: Vec<u8>, camera_id: u64, root: PathBuf },
+    /// A file was closed cleanly; retention runs for its camera afterwards.
+    FileClose { row: u64, end_90k: u64, bytes: u64, frag_index: Vec<u8>, camera_id: u64 },
     /// One camera event of an open clip (its activity density, V4): batched like the
     /// progress, dropped once the clip has closed.
     Pulse { key: u64, t_ms: u64, kind: EventKind },
@@ -72,6 +73,8 @@ struct Progress {
 /// The thread's state.
 struct Index {
     db: Arc<Mutex<Connection>>,
+    storage: Arc<Storage>,
+    common: Arc<Common>,
     /// clip key → event id (shared with [`super::Recorder::now`]).
     ids: Arc<Mutex<HashMap<u64, u64>>>,
     /// file key → (recording id, event id)
@@ -83,9 +86,9 @@ struct Index {
 }
 
 /// Starts the index thread.
-pub(crate) fn spawn(db: Arc<Mutex<Connection>>, ids: Arc<Mutex<HashMap<u64, u64>>>) -> Sender<IMsg> {
+pub(crate) fn spawn(db: Arc<Mutex<Connection>>, storage: Arc<Storage>, common: Arc<Common>, ids: Arc<Mutex<HashMap<u64, u64>>>) -> Sender<IMsg> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let ix = Index { db, ids, rows: HashMap::new(), pending: HashMap::new(), pulses: Vec::new(), since: None };
+    let ix = Index { db, storage, common, ids, rows: HashMap::new(), pending: HashMap::new(), pulses: Vec::new(), since: None };
     std::thread::Builder::new()
         .name("surv-index".into())
         .spawn(move || ix.run(rx))
@@ -137,7 +140,7 @@ impl Index {
                 self.commit(|_, _| Ok(()));
                 let _ = reply.send(());
             }
-            IMsg::FileClose { row, end_90k, bytes, frag_index, camera_id, root } => {
+            IMsg::FileClose { row, end_90k, bytes, frag_index, camera_id } => {
                 self.pending.remove(&row);
                 let r = self.rows.remove(&row);
                 self.commit(|_, tx| {
@@ -147,9 +150,7 @@ impl Index {
                     }
                     Ok(())
                 });
-                if let Err(e) = files::retention(&self.db, &root, camera_id, now_ms()) {
-                    tracing::warn!("camera {camera_id}: retention: {e}");
-                }
+                super::housekeep::camera(&self.db, &self.storage, &self.common, camera_id, now_ms());
             }
             other => self.commit(move |ix, tx| ix.apply(tx, other)),
         }
@@ -195,7 +196,7 @@ impl Index {
                     params![end_ms as i64, rec_end_ms.map(|v| v as i64), id as i64],
                 )?;
             }
-            IMsg::FileOpen { row, clip, camera_id, role, file, start_90k, codec, record, width, height, gap_before } => {
+            IMsg::FileOpen { row, clip, camera_id, role, file, folder_id, start_90k, codec, record, width, height, gap_before } => {
                 let se: Option<i64> = tx
                     .query_row(
                         "SELECT id FROM sample_entry WHERE codec = ?1 AND avcc_hvcc = ?2 AND width = ?3 AND height = ?4",
@@ -213,9 +214,9 @@ impl Index {
                 let ev = self.id(clip).map(|v| v as i64);
                 let role = files::role_str(role);
                 let n = tx.execute(
-                    "INSERT INTO recording (camera_id, stream_id, file, start_90k, end_90k, bytes, sample_entry_id, event_id, open, role, gap_before) \
-                     SELECT ?1, (SELECT id FROM stream WHERE camera_id = ?1 AND role = ?2), ?3, ?4, ?4, 0, ?5, ?6, 1, ?2, ?7 FROM camera WHERE id = ?1",
-                    params![camera_id as i64, role, file, start_90k as i64, se, ev, gap_before],
+                    "INSERT INTO recording (camera_id, stream_id, file, start_90k, end_90k, bytes, sample_entry_id, event_id, open, role, gap_before, folder_id) \
+                     SELECT ?1, (SELECT id FROM stream WHERE camera_id = ?1 AND role = ?2), ?3, ?4, ?4, 0, ?5, ?6, 1, ?2, ?7, ?8 FROM camera WHERE id = ?1",
+                    params![camera_id as i64, role, file, start_90k as i64, se, ev, gap_before, folder_id as i64],
                 )?;
                 if n == 1 {
                     self.rows.insert(row, (tx.last_insert_rowid(), ev));
