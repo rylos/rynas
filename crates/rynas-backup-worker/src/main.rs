@@ -55,6 +55,8 @@ mod retention;
 mod verify;
 /// B3 package B: the destination's total and free space.
 mod space;
+/// B6 (part 2): search by name across the versions of a job.
+mod find;
 
 use rynas_api_types::backup::{
     NodeEntry, RepoSpec, RepositoryKey, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
@@ -803,6 +805,7 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                             .mtime
                             .as_ref()
                             .map(|t| t.as_millisecond().max(0) as u64),
+                        special: !n.is_dir() && !n.is_file(),
                     }
                 })
                 .collect();
@@ -815,6 +818,16 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             scope,
         } => {
             let target = target.ok_or("a restore needs a target folder")?;
+            // rynasd's staging folder: held open, written through its descriptor
+            let held = staging_dir(&target)?;
+            let shown = target.clone();
+            let target = match &held {
+                Some(d) => {
+                    use std::os::fd::AsRawFd;
+                    format!("/proc/self/fd/{}", d.as_raw_fd())
+                }
+                None => target,
+            };
             let repo = open(&cx)?.to_indexed().map_err(err)?;
             let snap = pick(&repo, &snapshot, scope.as_ref())?;
             let paths = if paths.is_empty() {
@@ -829,7 +842,7 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 let node = repo.node_from_snapshot_and_path(&snap, &p).map_err(err)?;
                 let dest = format!("{}/{}", target.trim_end_matches('/'), p.trim_start_matches('/'));
                 emit(&WorkerEvent::Step {
-                    title: format!("restoring {p} to {dest}"),
+                    title: format!("restoring {p} to {}/{}", shown.trim_end_matches('/'), p.trim_start_matches('/')),
                 });
                 let ls = repo.ls(&node, &LsOptions::default()).map_err(err)?;
                 let dest = LocalDestination::new(&dest, true, !node.is_dir()).map_err(err)?;
@@ -840,6 +853,7 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 bytes += plan.restore_size;
                 repo.restore(plan, &opts, ls, &dest).map_err(err)?;
             }
+            drop(held);
             Ok(WorkerEvent::Restored { files, bytes })
         }
         WorkerOp::Dump {
@@ -1024,6 +1038,12 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             Ok(WorkerEvent::Stats { bytes, files })
         }
         WorkerOp::Space => space::measure(spec, private),
+        WorkerOp::Find {
+            pattern,
+            max,
+            time_limit_s,
+            scope,
+        } => find::find(&cx, &pattern, max, time_limit_s, scope.as_ref()),
     }
 }
 
@@ -1056,6 +1076,56 @@ fn pc_profile(chunk_mib: u8) -> ConfigOptions {
 
 /// The start of the error of a dump over its `max_bytes` (rynasd answers 409 on it).
 const TOO_LARGE: &str = "the file is too large to download";
+
+/// Whether the filesystem of the open `d` keeps Unix owners and modes (not FAT, exFAT, NTFS
+/// or FUSE; rynasd `restic_backup.rs` `keeps_owners`).
+// `f_type`'s type differs between architectures
+#[allow(clippy::unnecessary_cast)]
+fn keeps_owners(d: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: fstatfs fills the struct on success
+    if unsafe { libc::fstatfs(d.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    // SAFETY: filled by the successful call above
+    let t = unsafe { st.assume_init() }.f_type as i64;
+    !matches!(t, 0x4d44 | 0x2011_bab0 | 0x5346_544e | 0x6573_5546)
+}
+
+/// The prefix of rynasd's restore staging folders (`restic_backup.rs` `Staging`).
+const STAGING_PREFIX: &str = ".rynas-restore-";
+
+/// A restore target that is one of rynasd's staging folders (its last name starts with
+/// [`STAGING_PREFIX`]), opened and checked; `None` for any other target (the apps' restores).
+///
+/// The staging folder lies in a folder that share users may write: they may rename it and
+/// put a symlink or a folder of their own under its name at any moment. So it is opened with
+/// `O_NOFOLLOW` (a symlink in its place is refused), must be a folder of this process' user
+/// with mode 0700 (only root makes those; a user's own folder in its place is refused), and
+/// the restore then writes below `/proc/self/fd/N`: the very folder checked, wherever it is
+/// renamed to meanwhile. Nothing can be planted inside it: only its owner can enter it.
+fn staging_dir(target: &str) -> Res<Option<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+    let p = Path::new(target);
+    if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(STAGING_PREFIX)) {
+        return Ok(None);
+    }
+    let d = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(p)
+        .map_err(|e| format!("{target}: the staging folder cannot be opened safely: {e}"))?;
+    let m = d.metadata().map_err(err)?;
+    // SAFETY: no arguments, cannot fail
+    let me = unsafe { libc::geteuid() };
+    // FAT, exFAT, NTFS and FUSE disks show the mount's owner and mask on every entry: there
+    // only the folder itself (no symlink) is checked
+    if !m.is_dir() || (keeps_owners(&d) && (m.uid() != me || m.mode() & 0o7777 != 0o700)) {
+        return Err(format!("{target}: not the staging folder rynas made (replaced meanwhile?): not restored"));
+    }
+    Ok(Some(d))
+}
 
 /// `/a/b/` → `/a/b`; always absolute.
 fn clean(p: &str) -> String {
@@ -1154,6 +1224,41 @@ mod tests {
             message: "bad hun\"ter".into(),
         });
         assert_eq!(ev, WorkerEvent::Error { message: "bad ***".into() });
+    }
+
+    #[test]
+    fn staging_folders_are_checked_and_followed_by_descriptor() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let share = t.path().join("share");
+        let elsewhere = t.path().join("etc");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        // any other target: left to the caller
+        assert!(staging_dir(&share.display().to_string()).unwrap().is_none());
+        let st = share.join(".rynas-restore-1-0");
+        std::fs::DirBuilder::new().mode(0o700).create(&st).unwrap();
+        let s = st.display().to_string();
+        // a symlink in its place, or a folder with another mode, is refused
+        std::fs::rename(&st, share.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &st).unwrap();
+        assert!(staging_dir(&s).is_err());
+        std::fs::remove_file(&st).unwrap();
+        std::fs::create_dir(&st).unwrap();
+        std::fs::set_permissions(&st, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(staging_dir(&s).is_err());
+        std::fs::remove_dir(&st).unwrap();
+        std::fs::rename(share.join("moved"), &st).unwrap();
+        let d = staging_dir(&s).unwrap().unwrap();
+        // swapped after the check: the writes still land in the folder checked
+        std::fs::rename(&st, share.join("renamed")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &st).unwrap();
+        let via = format!("/proc/self/fd/{}/a/b.txt", d.as_raw_fd());
+        std::fs::create_dir_all(Path::new(&via).parent().unwrap()).unwrap();
+        std::fs::write(&via, "x").unwrap();
+        assert_eq!(std::fs::read_to_string(share.join("renamed/a/b.txt")).unwrap(), "x");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]

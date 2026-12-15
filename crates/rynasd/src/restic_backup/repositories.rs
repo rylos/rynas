@@ -100,7 +100,7 @@ struct Stored {
 
 /// An added repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Entry {
+pub(super) struct Entry {
     id: String,
     #[serde(default)]
     label: String,
@@ -216,7 +216,7 @@ fn find(s: &ResticSvc, id: &str) -> Res<(Entry, BackupJob, JobSecrets)> {
     Ok((e, job, sec))
 }
 
-async fn find_async(s: &Arc<ResticSvc>, id: &str) -> Res<(Entry, BackupJob, JobSecrets)> {
+pub(super) async fn find_async(s: &Arc<ResticSvc>, id: &str) -> Res<(Entry, BackupJob, JobSecrets)> {
     let (s2, id) = (s.clone(), id.to_string());
     blocking(&s.prot, move |_| find(&s2, &id)).await
 }

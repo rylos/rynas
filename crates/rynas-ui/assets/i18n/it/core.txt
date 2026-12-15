@@ -3623,12 +3623,35 @@ bk.restore.to	Ripristina in
 bk.restore.original	Posizione originale
 bk.restore.folder	Un'altra cartella
 bk.restore.folder_path	Cartella di destinazione
-bk.restore.folder_help	I file vanno al suo interno con il percorso completo, ad esempio /volume1/restore/volume1/docs.
+bk.restore.folder_help	Gli elementi selezionati vanno direttamente al suo interno; se manca, la cartella viene creata.
 bk.restore.original_warn	I file cambiati dopo questa versione vengono sovrascritti; i file più nuovi restano.
 bk.restore.all_text	Viene ripristinato tutto il contenuto di questa versione.
-bk.restore.n_text	Vengono ripristinati {n} elementi selezionati con le loro cartelle.
+bk.restore.n_text	Vengono ripristinati {n} elementi selezionati, le cartelle con tutto il loro contenuto.
 bk.restore.started	Ripristino avviato
 bk.restore.done	Ripristino completato
+bk.zip_folder	Scarica questa cartella (zip)
+bk.zip_selected	Scarica {n} selezionati (zip)
+bk.zip_too_long	Troppi elementi selezionati per un solo zip: selezionane meno o scarica la loro cartella.
+bk.rc.label	Se un elemento è già presente
+bk.rc.keep_both	Mantieni entrambi
+bk.rc.skip	Salta
+bk.rc.overwrite	Sovrascrivi
+bk.rc.keep_both_help	Il file ripristinato riceve un nuovo nome, ad esempio “report (restored 2026-12-15).pdf”; i file identici restano come sono.
+bk.rc.skip_help	I file già presenti restano come sono; vengono ripristinati solo quelli mancanti.
+bk.rc.overwrite_help	I file già presenti vengono sostituiti da quelli ripristinati; gli altri file restano.
+bk.rf.top	Volumi e dischi
+bk.rf.none	Nessuna cartella qui.
+bk.rf.truncated	Sono elencate solo le prime cartelle: scrivi il percorso.
+bk.rf.open	Apri
+bk.find.label	Cerca per nome in tutte le versioni
+bk.find.go	Cerca
+bk.find.stop	Ferma
+bk.find.help	Parte di un nome, o uno schema come *.pdf. Scegli una versione di un risultato per sfogliarla lì.
+bk.find.summary	{n} trovati in {done} versioni su {total}
+bk.find.truncated	La ricerca si è fermata prima: precisa il nome per vedere tutti i risultati.
+bk.find.none	Niente con questo nome nelle versioni.
+bk.find.more	+{n} più vecchie
+bk.find.open	Sfoglia la versione del
 task.backup.run	Backup
 task.backup.check	Verifica integrità del backup
 task.backup.restore	Ripristino da backup

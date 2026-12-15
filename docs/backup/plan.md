@@ -435,3 +435,76 @@ kit" (dialog with the password, its QR code, the notes and the commands; "Copy" 
 list (read when the section opens) with "New key" and "Revoke key". Checked 2026-12-15 with stock
 restic 0.18.1 on a repository written by rynas: the kit's password and commands list and
 restore the job's versions.
+
+## B6 (part 2) API
+
+Restore you can rely on, for NAS jobs and added repositories (types in
+`crates/rynas-api-types/src/backup.rs`, section "B6 (part 2)"; rynasd `restic_backup/files.rs`
+and the restore in `restic_backup.rs` (`restore_in`, `merge_at`); worker `src/find.rs`; UI
+`pages/backup/restic_restore.rs` and the version browser in `pages/backup/restic.rs`). Every route
+is administrator-only (rynas-web `admin_read` prefix `/api/v1/backup/`), forwarded by rynas-web's
+proxy; rynasd paths drop `/api`. The permission model is unchanged: restores and downloads are
+for administrators, restores write only below a volume, the system volume's folder or a disk
+mounted below `/media`.
+
+| Method | Path | Body → answer | Notes |
+|---|---|---|---|
+| GET | `/api/v1/backup/restic/jobs/{name}/download?snapshot=&path=` (and `…/repositories/{id}/download`) | → the file | **no size limit any more** (was 64 MiB): worker `stream` (no zip) written to its standard output, streamed by rynasd and rynas-web without holding it (the PC backups' `from_worker`), `Content-Length` from the worker's `stream_size` event, a worker that fails midway breaks the body (the browser shows a failed download, never a short file). No `Range`: the worker reads a file from its start, a resumed download starts again |
+| GET | `/api/v1/backup/restic/jobs/{name}/zip?snapshot=&path=…&path=…` (and `…/repositories/{id}/zip`) | → `application/zip` | 1–1000 paths (files and folders of one version; the address carries them, the UI refuses past 7000 characters); a stored zip64 made by the worker while it reads (`zipstream.rs`), no size cap, nothing on disk; names inside relative to each path's parent; file name `<item>.zip` for one path, `<job>-files.zip` for several. A client that goes away closes the pipe: the worker's next write fails and it ends. At most 3 downloads at once (429 `rate_limited`) |
+| GET | `/api/v1/backup/restic/jobs/{name}/find?q=&max=` (and `…/repositories/{id}/find`) | → `FindResult` | search by name across every version in scope (this NAS' for a job, every owner's for an added repository): `q` 1–`FIND_QUERY_MAX` characters, a glob (`*`, `?`) against the whole name or else a substring, case ignored (`name_matches`); hits = distinct paths sorted, each with the versions holding it (newest first: version id and time, the item's size and modification time there), at most `FIND_MAX` (500) paths, a 90 s time limit between two versions; `truncated` when cut, `versions_searched` / `versions_total`. Worker `find`: each tree read once and its matches kept by tree id (a folder unchanged across versions costs nothing the second time); trees with no match only remembered as an id set. Kept in the read cache until the repository changes. `id` (1–64 of `A-Za-z0-9-_`, optional): the page's name for this search, fresh each time; the worker runs in a task of its own whose token is cancelled when the request is dropped (the browser left) or by `find/cancel`, so its unit is stopped at once (not left to its next progress line). Past 200 000 matches kept for reuse, trees are no longer kept (memory bounded for `*`) |
+| POST | `/api/v1/backup/restic/find/cancel?id=` | → 204 | Stop of the search box: stops the search the page named `id` (its worker's unit); nothing when it already ended |
+| GET | `/api/v1/backup/restic/folders?path=` | → `RestoreFolders` | the restore dialog's folder picker: `path` empty lists the places a restore may write (`restore_roots`); else the sub-folders of `path` (checked like a restore target: below a root, no symbolic link in it), never a symlink, nor names starting with `.`, `#` or `@`; at most `RESTORE_FOLDERS_MAX`; `parent` for "Up" |
+| POST | `/api/v1/backup/restic/jobs/{name}/restore[?confirm=true]` (and `…/repositories/{id}/restore`) | `RestoreRequest` → 202 task `backup.restore` | two new fields, both defaulting to the behaviour before B6: `conflict` (`overwrite` · `skip` · `keep_both`) and `keep_paths` (`true`: below the folder with the snapshot's whole path; `false`: each item directly inside the folder with its own name, as the interface sends) |
+
+The restore (task `backup.restore`): the version is resolved once; into a folder (made from its
+root down with `mkdirat`, never through a symlink; each new folder made like a share user's
+folder in the file manager: the owner, group and mode of the folder it is made in, set-group-id
+kept, and that folder's default ACL, which the kernel gives it; never 0700 root, so restored data
+in a new folder stays reachable over SMB) every item is restored by the worker into one
+fresh staging folder inside it (same filesystem, so the move is a rename), to the original place
+each path into a staging folder inside or next to it. Every restore goes through a staging
+folder (the request's `keep_paths` + `overwrite` too, which before wrote straight into the
+folder). The staging folder lies where share users may write, so its name proves nothing (a
+user may rename it and put a symlink or a folder of their own in its place at any moment): it is
+used only through descriptors. rynasd makes it with `mkdirat` (mode 0700) in a folder opened from
+the volume down without following a symlink, opens it with `O_NOFOLLOW` and checks it is its
+own, keeps that descriptor for the move and empties it through it (its name is then removed,
+which only ever removes an empty folder); the worker opens the path it gets with `O_NOFOLLOW`,
+refuses anything but a folder of its own user with mode 0700, and writes below
+`/proc/self/fd/N`, the very folder it checked wherever it is renamed to. Only root can enter
+it, so nothing can be planted inside. On FAT, exFAT, NTFS and FUSE disks below `/media` (every
+entry shows the mount's owner and mask) only "a folder, not a symlink" is checked and new
+folders keep what the mount gives them: whoever may write such a disk owns all of it, and the
+worker's unit only gets the staging folder writable. Then the staged tree is moved in place
+relative to folder descriptors opened from the volume down without following a symlink
+(`openat(O_NOFOLLOW)`, `renameat`, `renameat2(RENAME_NOREPLACE)` for new names, `mkdirat`,
+`unlinkat`), so a folder swapped for a symlink while it runs leads nowhere. Folders always merge;
+for each file already there the choice applies: **overwrite** (replaced; a folder in the way is
+left and reported), **skip** (left; counted as skipped), **keep both** (the restored one gets
+`name (restored YYYY-MM-DD).ext`, then ` 2`, ` 3`… inside the brackets, `restored_name`, the
+date in the NAS' time zone; a file with the same size and modification time is left and counted
+as skipped). Owner, mode, times and extended attributes (ACLs among them) come from the worker's
+restore (rustic, with the ownership capabilities of the restore unit) and travel with the rename;
+across filesystems (a nested subvolume) files are copied with their owner, mode, time and
+extended attributes, and a merged or copied folder gets its own owner, mode, attributes and
+times back after its contents (only when overwriting: skip and keep both leave a folder that was
+there as it was). An entry that fails is noted and the rest goes on: the log lists the first 50
+errors, ends with `summary: N restored, N skipped, N renamed, N errors`, the task ends
+**partial** when anything failed, and the summary is audited. A failed or cancelled worker leaves
+what was there untouched (the staging folder is removed).
+
+Changed documents (additive): `RestoreRequest` + `conflict`, `keep_paths`. Worker protocol: op
+`find { pattern, max, time_limit_s, scope }` → event `found { result }`.
+
+The interface (versions drawer of a job or added repository): a search box above the versions
+("Search by name in every version"; results with their path and up to six newest versions as
+buttons, a click opens that version at the hit's folder, or at the folder itself for a folder;
+the results stay while browsing; Stop, or a newer search, stops the search on the NAS through
+`find/cancel`); in the browser, checkboxes, a download link per file (streamed,
+any size) and "Download this folder (zip)" / "Download N selected (zip)"; "Restore…" opens the
+dialog: Original place / Another folder (folder picker: Volumes and disks, Up, a click opens and
+chooses a folder; the path stays editable and a missing folder is made), "If an item is already
+there": Keep both (default) / Skip / Overwrite (to the original place, Overwrite asks for the
+confirmation checkbox and turns the button red); once started the dialog shows the task with its
+progress, live log, the summary line and Stop. Out of this part: file history in the file
+manager, the monthly restore test.

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -90,12 +90,12 @@ mod repositories;
 // B6 (part 1, docs/backup/plan.md "B6 (part 1) API").
 /// The recovery kit of a job, its repository's keys, rynas' own password changed.
 mod keys;
+// B6 (part 2, docs/backup/plan.md "B6 (part 2) API").
+/// Streamed downloads and zips, search by name across versions, the restore folder picker.
+mod files;
 
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
-/// A download is first written whole below rynasd's state (on the system disk) by the
-/// worker, then streamed: larger files are restored to a folder.
-pub const MAX_DOWNLOAD: u64 = 64 << 20;
 /// Generated SSH keys wait this long for their job.
 const KEY_TTL: Duration = Duration::from_secs(3600);
 
@@ -288,6 +288,13 @@ pub fn router(st: RsState) -> Router {
         .route("/v1/backup/restic/jobs/{name}/keys", get(keys::keys).post(keys::key_add))
         .route("/v1/backup/restic/jobs/{name}/keys/rotate", post(keys::rotate))
         .route("/v1/backup/restic/jobs/{name}/keys/{id}", axum::routing::delete(keys::key_remove))
+        // B6 (part 2): streamed zips, search by name, the restore folder picker
+        .route("/v1/backup/restic/jobs/{name}/zip", get(files::zip))
+        .route("/v1/backup/restic/jobs/{name}/find", get(files::find))
+        .route("/v1/backup/restic/find/cancel", post(files::find_cancel))
+        .route("/v1/backup/restic/repositories/{id}/zip", get(files::zip_repo))
+        .route("/v1/backup/restic/repositories/{id}/find", get(files::find_repo))
+        .route("/v1/backup/restic/folders", get(files::folders))
         .with_state(st)
 }
 
@@ -2201,6 +2208,11 @@ async fn read_op(s: &Arc<ResticSvc>, name: &str, op: WorkerOp) -> Res<WorkerEven
 /// [`read_op`] on `job` (an applied job, or an added repository's synthetic job, B3
 /// package D) with its secrets.
 async fn read_op_in(s: &Arc<ResticSvc>, job: &BackupJob, sec: &JobSecrets, op: WorkerOp) -> Res<WorkerEvent> {
+    read_op_until(s, job, sec, op, &CancellationToken::new()).await
+}
+
+/// [`read_op_in`] that `cancel` stops (the worker's unit is stopped, not only left).
+async fn read_op_until(s: &Arc<ResticSvc>, job: &BackupJob, sec: &JobSecrets, op: WorkerOp, cancel: &CancellationToken) -> Res<WorkerEvent> {
     let name = job.name.as_str();
     let req = s.request(name, repo_spec(&job.destination, sec, job.bandwidth_kib), op);
     let limits = Limits {
@@ -2208,7 +2220,7 @@ async fn read_op_in(s: &Arc<ResticSvc>, job: &BackupJob, sec: &JobSecrets, op: W
         ..Default::default()
     };
     let mut changed = Vec::new();
-    let r = run_worker(&s.launch, name, &req, &CancellationToken::new(), &limits, |ev| {
+    let r = run_worker(&s.launch, name, &req, cancel, &limits, |ev| {
         if let WorkerEvent::SecretChanged { name, content } = ev {
             changed.push((name.clone(), content.clone()));
         }
@@ -2404,7 +2416,8 @@ fn restore_target(q: &RestoreQuery, req: &RestoreRequest) -> Res<Option<String>>
 }
 
 /// Starts the restore task `backup.restore` from `job`'s repository (an applied job, or an
-/// added repository's synthetic job) with versions in `scope` (`None`: any).
+/// added repository's synthetic job) with versions in `scope` (`None`: any): staged, then
+/// moved in place with the request's conflict choice, a summary line at the end (B6 part 2).
 fn restore_in(
     s: &Arc<ResticSvc>,
     owner: &str,
@@ -2416,14 +2429,15 @@ fn restore_in(
 ) -> Res<String> {
     let target = restore_target(&q, &req)?;
     let s2 = s.clone();
-    let (snap, paths) = (req.snapshot.clone(), req.paths.clone());
+    let who = owner.to_string();
+    let (snap, paths, conflict, keep_paths) = (req.snapshot.clone(), req.paths.clone(), req.conflict, req.keep_paths);
     let id = spawn_locked(s, "backup.restore", owner, &job.clone(), move |ctx| async move {
         let spec = repo_spec(&job.destination, &sec, job.bandwidth_kib);
-        if let Some(t) = target {
+        if let Some(t) = &target {
             // into the system volume: its folder made ready and checked first (D-ROOTVOL),
             // never a plain folder made in its place
             let sys = rynas_api_types::storage::SYSTEM_VOLUME_DIR;
-            if (t == sys || crate::places::in_system_dir(&t)) && !s2.dry {
+            if (t == sys || crate::places::in_system_dir(t)) && !s2.dry {
                 let c = ctx.clone();
                 tokio::task::spawn_blocking(move || {
                     crate::places::ensure_system_dir(FsPath::new("/"), true, &|m| c.log(m))
@@ -2431,33 +2445,11 @@ fn restore_in(
                 .await
                 .map_err(|e| e.to_string())??;
             }
-            // checked again here: the task may have waited long for a worker slot, and a
-            // share user may have put a symlink in the path meanwhile (the worker's unit
-            // gets the folder writable, wherever the path leads)
-            let roots = restore_roots(&mountinfo());
-            let t = check_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
-            make_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
-            let r = op(
-                &s2,
-                &job,
-                &spec,
-                WorkerOp::Restore {
-                    snapshot: snap,
-                    paths,
-                    target: Some(t),
-                    scope,
-                },
-                &ctx,
-            )
-            .await?;
-            if let WorkerEvent::Restored { files, bytes: b } = r {
-                ctx.log(&format!("restored {files} files, {}", bytes(b)));
-            }
-            return Ok(());
         }
-        // the original place: the snapshot resolved once (its paths when none are given),
-        // each path restored into a fresh staging folder next to it, then moved in place
-        // (review M2): a failed or cancelled restore leaves the originals as they were
+        // the snapshot resolved once (its paths when none are given); everything restored
+        // into a fresh staging folder on the destination's filesystem, then moved in place
+        // with the conflict choice (review M2): a failed or cancelled restore leaves what
+        // was there as it was
         let WorkerEvent::Snapshots { list } = op(&s2, &job, &spec, WorkerOp::Snapshots { scope: scope.clone() }, &ctx).await? else {
             return Err("unexpected answer".into());
         };
@@ -2467,49 +2459,134 @@ fn restore_in(
             list.iter().find(|e| e.id.starts_with(&snap))
         }
         .ok_or_else(|| format!("no snapshot {snap} of this job on this NAS"))?;
-        let paths = if paths.is_empty() { entry.paths.clone() } else { paths };
+        let paths: Vec<String> = if paths.is_empty() { entry.paths.clone() } else { paths }
+            .iter()
+            .map(|p| p.trim_end_matches('/').to_string())
+            .collect();
         let roots = restore_roots(&mountinfo());
-        let mut moved = 0u64;
-        for (n, p) in paths.iter().enumerate() {
-            let p = p.trim_end_matches('/').to_string();
-            check_target(&p, &roots).map_err(|e| format!("{p}: not restored to its original place: {e}"))?;
-            let root = root_of(&p, &roots).map(PathBuf::from).ok_or_else(|| format!("{p}: not restored to its original place"))?;
-            let staging = staging_for(FsPath::new(&p), n).map_err(|e| format!("{p}: staging folder: {e}"))?;
-            let r = op(
-                &s2,
-                &job,
-                &spec,
-                WorkerOp::Restore {
-                    snapshot: entry.id.clone(),
-                    paths: vec![p.clone()],
-                    target: Some(staging.display().to_string()),
-                    scope: scope.clone(),
-                },
-                &ctx,
-            )
-            .await;
-            let res = match r {
-                Ok(_) => {
-                    let (src, dst) = (staging.join(p.trim_start_matches('/')), PathBuf::from(&p));
-                    tokio::task::spawn_blocking(move || {
-                        let (src, dst) = from_missing_parent(src, dst);
-                        let mut m = Moved::default();
-                        merge_move(&root, &src, &dst, &mut m).map(|_| m)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| format!("{p}: moving the restored files in place: {e}")))
-                }
-                Err(e) => Err(e),
-            };
-            let _ = std::fs::remove_dir_all(&staging);
-            let m = res?;
-            for w in &m.skipped {
-                ctx.log(&format!("warning: {w}"));
+        let mut m = Moved::for_restore(conflict);
+        match target {
+            Some(t) => {
+                let t = check_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
+                make_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
+                let root = root_of(&t, &roots).map(PathBuf::from).ok_or_else(|| format!("{t}: not restored"))?;
+                let staging = Staging::new(&root, FsPath::new(&t), 0).map_err(|e| format!("{t}: staging folder: {e}"))?;
+                ctx.log(&format!("restoring {} item(s) of version {} into {t}", paths.len(), short(&entry.id)));
+                let r = op(
+                    &s2,
+                    &job,
+                    &spec,
+                    WorkerOp::Restore {
+                        snapshot: entry.id.clone(),
+                        paths: paths.clone(),
+                        target: Some(staging.path.display().to_string()),
+                        scope: scope.clone(),
+                    },
+                    &ctx,
+                )
+                .await;
+                let res = match r {
+                    Ok(_) => {
+                        tokio::task::spawn_blocking(move || {
+                            for p in &paths {
+                                let rel = p.trim_start_matches('/');
+                                let src = staging.path.join(rel);
+                                let dst = if keep_paths {
+                                    PathBuf::from(&t).join(rel)
+                                } else {
+                                    match FsPath::new(p).file_name() {
+                                        Some(n) => PathBuf::from(&t).join(n),
+                                        None => {
+                                            m.error(FsPath::new(p), &std::io::Error::other("choose the folders to restore, not the top of the version"));
+                                            continue;
+                                        }
+                                    }
+                                };
+                                let (src, dst) = if keep_paths { from_missing_parent(src, dst) } else { (src, dst) };
+                                if let Err(e) = merge_staged(&staging, &src, &root, &dst, &mut m) {
+                                    m.error(&dst, &e);
+                                }
+                            }
+                            // emptied here, off the runtime's threads
+                            drop(staging);
+                            m
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                    }
+                    Err(e) => {
+                        let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+                        Err(e)
+                    }
+                };
+                m = res?;
             }
-            moved += m.files;
+            None => {
+                for (n, p) in paths.iter().enumerate() {
+                    check_target(p, &roots).map_err(|e| format!("{p}: not restored to its original place: {e}"))?;
+                    let root = root_of(p, &roots).map(PathBuf::from).ok_or_else(|| format!("{p}: not restored to its original place"))?;
+                    let staging = Staging::new(&root, FsPath::new(p), n).map_err(|e| format!("{p}: staging folder: {e}"))?;
+                    let r = op(
+                        &s2,
+                        &job,
+                        &spec,
+                        WorkerOp::Restore {
+                            snapshot: entry.id.clone(),
+                            paths: vec![p.clone()],
+                            target: Some(staging.path.display().to_string()),
+                            scope: scope.clone(),
+                        },
+                        &ctx,
+                    )
+                    .await;
+                    let res = match r {
+                        Ok(_) => {
+                            let (src, dst) = (staging.path.join(p.trim_start_matches('/')), PathBuf::from(p));
+                            let mut mm = std::mem::take(&mut m);
+                            tokio::task::spawn_blocking(move || {
+                                let (src, dst) = from_missing_parent(src, dst);
+                                if let Err(e) = merge_staged(&staging, &src, &root, &dst, &mut mm) {
+                                    mm.error(&dst, &e);
+                                }
+                                drop(staging);
+                                mm
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                        }
+                        Err(e) => {
+                            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+                            Err(e)
+                        }
+                    };
+                    match res {
+                        Ok(x) => m = x,
+                        // the paths before this one are in place already: say so
+                        Err(e) if n > 0 => {
+                            ctx.log(&m.summary());
+                            audit(&who, &format!("restore from {} stopped: {}", job.name, m.summary()));
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
         }
-        ctx.log(&format!("restored {moved} files to their original place"));
+        for w in &m.skipped {
+            ctx.log(&format!("warning: {w}"));
+        }
+        for e in &m.errors {
+            ctx.log(&format!("error: {e}"));
+        }
+        if m.error_count > m.errors.len() as u64 {
+            ctx.log(&format!("… and {} more errors", m.error_count - m.errors.len() as u64));
+        }
+        ctx.log(&m.summary());
+        ctx.progress(100);
+        audit(&who, &format!("restore from {}: {}", job.name, m.summary()));
+        if m.error_count > 0 {
+            ctx.partial(format!("{} item(s) could not be restored", m.error_count));
+        }
         Ok(())
     })?;
     Ok(id)
@@ -2586,14 +2663,13 @@ fn root_of<'a>(p: &str, roots: &'a [String]) -> Option<&'a str> {
 
 /// Makes the restore folder `t` (passed [`check_target`] with `roots`): from its root down,
 /// each folder is opened without following a symlink and a missing one is made with
-/// `mkdirat` (0700, as rynasd's umask made them), so a symlink put anywhere in the path
-/// refuses the restore instead of letting the worker's unit write through it.
+/// `mkdirat` like its parent ([`ensure_dirs_like_parent`]), so a symlink put anywhere in the
+/// path refuses the restore instead of leading it elsewhere.
 fn make_target(t: &str, roots: &[String]) -> Result<(), String> {
-    use rynas_docker::safefs;
     let root = root_of(t, roots).ok_or("not inside a volume or a mounted disk")?;
     let rest = &t[root.trim_end_matches('/').len() + 1..];
-    safefs::open_start(FsPath::new(root))
-        .and_then(|start| safefs::ensure_dirs(&start, rest, 0o700, None))
+    rynas_docker::safefs::open_start(FsPath::new(root))
+        .and_then(|start| ensure_dirs_like_parent(&start, rest))
         .map(|_| ())
         .map_err(|e| match e.raw_os_error() {
             Some(libc::ELOOP) | Some(libc::ENOTDIR) => "a symbolic link or a file is in its path".to_string(),
@@ -2601,8 +2677,78 @@ fn make_target(t: &str, roots: &[String]) -> Result<(), String> {
         })
 }
 
+/// Walks `rel` below the open folder `dir` without following a symlink, making each missing
+/// folder as a share user making it in the file manager would find it: the owner, group and
+/// mode of the folder it is made in (set-group-id kept, set-user-id and sticky bits not), and
+/// that folder's default ACL, which the kernel gives it at `mkdirat` (then the mode is left
+/// as the ACL made it). Never 0700 root: restored data in a new folder stays reachable over
+/// SMB by those who could reach its parent.
+fn ensure_dirs_like_parent(dir: &std::fs::File, rel: &str) -> std::io::Result<std::fs::File> {
+    use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
+    use nix::unistd::{Gid, Uid, fchown};
+    let mut cur = dir.try_clone()?;
+    for c in rynas_docker::safefs::components(rel)? {
+        let name = CString::new(c)?;
+        match open_dir_nofollow(&cur, &name) {
+            Ok(d) => {
+                cur = d;
+                continue;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+        let pm = fstat(&cur)?;
+        let acl = has_default_acl(&cur);
+        let made = match mkdirat(&cur, name.as_c_str(), Mode::from_bits_truncate(pm.st_mode & 0o777)) {
+            Ok(()) => true,
+            // made by someone else meanwhile: used as it is
+            Err(nix::errno::Errno::EEXIST) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let d = open_dir_nofollow(&cur, &name)?;
+        // only the folder this call made, still root's (not swapped meanwhile)
+        if made && keeps_owners(&d) && fstat(&d)?.st_uid == nix::unistd::geteuid().as_raw() {
+            let _ = fchown(&d, Some(Uid::from_raw(pm.st_uid)), Some(Gid::from_raw(pm.st_gid)));
+            if !acl {
+                // the owner first: a chown clears set-id bits
+                fchmod(&d, Mode::from_bits_truncate(pm.st_mode & 0o2777))?;
+            }
+        }
+        cur = d;
+    }
+    Ok(cur)
+}
+
+/// Whether the open folder `d` has a default ACL (`system.posix_acl_default`).
+fn has_default_acl(d: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a size query on an open descriptor with a NUL-terminated name
+    unsafe { libc::fgetxattr(d.as_raw_fd(), c"system.posix_acl_default".as_ptr(), std::ptr::null_mut(), 0) > 0 }
+}
+
+/// Whether the filesystem of the open folder `d` keeps Unix owners and modes: not on FAT,
+/// exFAT, NTFS or FUSE disks (below `/media`), where every entry shows the mount's owner and
+/// mask, so a staging folder cannot be told from another by its owner (there a swap gains
+/// nothing either: everyone who may write the disk owns all of it, and the worker's unit
+/// only gets the staging folder writable).
+// `f_type`'s type differs between architectures
+#[allow(clippy::unnecessary_cast)]
+fn keeps_owners(d: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: fstatfs fills the struct on success
+    if unsafe { libc::fstatfs(d.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    // SAFETY: filled by the successful call above
+    let t = unsafe { st.assume_init() }.f_type as i64;
+    !matches!(t, 0x4d44 | 0x2011_bab0 | 0x5346_544e | 0x6573_5546)
+}
+
 /// A fresh staging folder for restoring `p` in place: inside `p` when it is a folder (the
-/// same subvolume as what it replaces, so the move is a rename), else next to it.
+/// same subvolume as what it replaces, so the move is a rename), else next to it. Tests
+/// only: restores use [`Staging`], held by its descriptor.
+#[cfg(test)]
 fn staging_for(p: &FsPath, n: usize) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let name = format!(".rynas-restore-{}-{n}", rynas_tasks::now_ms());
@@ -2619,6 +2765,118 @@ fn staging_for(p: &FsPath, n: usize) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The staging folder of a restore (B6 part 2), held by its descriptor.
+///
+/// It lies in a folder that share users may write (inside the restore's destination, so that
+/// the move in place is a rename on the same subvolume), so its name proves nothing: a user
+/// may rename it and put a symlink or a folder of their own in its place at any moment.
+/// Hence everything goes through descriptors: rynasd makes it with `mkdirat` in a folder
+/// opened from the volume down without following a symlink, opens it with `O_NOFOLLOW` and
+/// checks it is its own (else it was swapped between the two calls), then moves the restored
+/// tree out of it and empties it through that descriptor only. The worker, which gets its
+/// path, opens it the same way and refuses anything but a folder of its own user with mode
+/// 0700 (`rynas-backup-worker` `staging_dir`), then writes through `/proc/self/fd/N`: a
+/// renamed staging folder is followed, a planted symlink is never entered. Only root can enter
+/// the folder itself, so nothing below it can be planted.
+struct Staging {
+    /// Its path when it was made: the worker's target, and the base of the restored paths.
+    path: PathBuf,
+    dir: std::fs::File,
+    parent: std::fs::File,
+    name: CString,
+}
+
+impl Staging {
+    /// A fresh staging folder for restoring `p` (below `root`): inside `p` when it is a
+    /// folder (the same subvolume as what it replaces), else in the deepest existing folder
+    /// above it.
+    fn new(root: &FsPath, p: &FsPath, n: usize) -> std::io::Result<Self> {
+        use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
+        let rel = p
+            .strip_prefix(root)
+            .map_err(|_| std::io::Error::other(format!("{} is not below {}", p.display(), root.display())))?;
+        let mut base = rel.to_path_buf();
+        let parent = loop {
+            let r = rynas_docker::safefs::open_dir(root, base.to_str().ok_or_else(|| std::io::Error::other("not UTF-8"))?);
+            match r {
+                Ok(d) => break d,
+                // missing, or a file: one folder up
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) && !base.as_os_str().is_empty() => {
+                    base = base.parent().map(FsPath::to_path_buf).unwrap_or_default();
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let name = format!(".rynas-restore-{}-{n}", rynas_tasks::now_ms());
+        let cname = CString::new(name.clone())?;
+        mkdirat(&parent, cname.as_c_str(), Mode::from_bits_truncate(0o700))?;
+        let dir = open_dir_nofollow(&parent, &cname)?;
+        if keeps_owners(&dir) && fstat(&dir)?.st_uid != nix::unistd::geteuid().as_raw() {
+            return Err(std::io::Error::other("the staging folder was replaced while it was made"));
+        }
+        // 0700 whatever the parent's set-group-id bit or default ACL gave it
+        if keeps_owners(&dir) {
+            fchmod(&dir, Mode::from_bits_truncate(0o700))?;
+        }
+        Ok(Staging {
+            path: root.join(base).join(name),
+            dir,
+            parent,
+            name: cname,
+        })
+    }
+
+    /// `p` (a path below [`Staging::path`]): the folder holding it, walked from the staging
+    /// folder's descriptor without following a symlink, and its name there.
+    fn open_parent(&self, p: &FsPath) -> std::io::Result<(std::fs::File, CString)> {
+        let rel = p
+            .strip_prefix(&self.path)
+            .map_err(|_| std::io::Error::other(format!("{} is not in the staging folder", p.display())))?;
+        open_parent_in(self.dir.try_clone()?, rel, p)
+    }
+
+    /// The staging folder by its descriptor (`/proc/self/fd/N`): reads below it reach the
+    /// folder made, wherever it was renamed to, never a symlink put under its name.
+    fn fd_path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
+    }
+}
+
+impl Drop for Staging {
+    /// Emptied through its descriptor; then its name is removed, which only ever removes an
+    /// empty folder (a folder a user put there meanwhile is not empty, or is theirs to lose).
+    fn drop(&mut self) {
+        remove_below(&self.dir);
+        let _ = nix::unistd::unlinkat(&self.parent, self.name.as_c_str(), nix::unistd::UnlinkatFlags::RemoveDir);
+    }
+}
+
+/// Everything below the open folder `dir` removed, each folder opened from its parent's
+/// descriptor without following a symlink.
+fn remove_below(dir: &std::fs::File) {
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    for n in entry_names(dir).unwrap_or_default() {
+        match open_dir_nofollow(dir, &n) {
+            Ok(sub) => {
+                remove_below(&sub);
+                let _ = unlinkat(dir, n.as_c_str(), UnlinkatFlags::RemoveDir);
+            }
+            Err(_) => {
+                let _ = unlinkat(dir, n.as_c_str(), UnlinkatFlags::NoRemoveDir);
+            }
+        }
+    }
+}
+
+/// [`merge_move`] from a [`Staging`] folder: `src` is a path below it, reached through its
+/// descriptor; `dst` is walked from `root` as there.
+fn merge_staged(stage: &Staging, src: &FsPath, root: &FsPath, dst: &FsPath, m: &mut Moved) -> std::io::Result<()> {
+    let (sdir, sname) = stage.open_parent(src)?;
+    let (ddir, dname) = open_parent_below(root, dst)?;
+    merge_at(&sdir, &sname, &ddir, &dname, dst, m)
+}
+
 /// The pair [`merge_move`] starts from: `src` and `dst` moved up together to the first
 /// folder missing at the destination (the parents of a restored path were deleted too: a
 /// rename into a folder that is not there fails), so the restored parents come back with it.
@@ -2633,22 +2891,139 @@ fn from_missing_parent(mut src: PathBuf, mut dst: PathBuf) -> (PathBuf, PathBuf)
     (src, dst)
 }
 
-/// What [`merge_move`] did.
+/// What [`merge_move`] did, and how it treats what is already there.
 #[derive(Default, Debug)]
 struct Moved {
+    /// Files put in place under their own name.
     files: u64,
+    /// Warnings (a folder in the way of a restored file).
     skipped: Vec<String>,
+    /// B6 (part 2): what happens to a file already there (default: replaced).
+    conflict: RestoreConflict,
+    /// The date in the name of a file kept next to an existing one
+    /// ([`RestoreConflict::KeepBoth`], [`restored_name`]).
+    date: String,
+    /// Keep going past an entry that fails, noting it in `errors` (else the first error
+    /// stops the move, as the app restore wants).
+    tolerant: bool,
+    /// Files left out because one was there already (skip, or the same file for keep both).
+    kept: u64,
+    /// Files and folders put in place under a new name (keep both).
+    renamed: u64,
+    /// Entries that could not be put in place (`tolerant`), the first [`MAX_LISTED_ERRORS`].
+    errors: Vec<String>,
+    error_count: u64,
+}
+
+/// The errors of a restore listed one by one in its log; the rest are counted.
+const MAX_LISTED_ERRORS: usize = 50;
+
+impl Moved {
+    /// A move for a restore with the conflict choice `conflict`, dated today (local time),
+    /// that keeps going past a failed entry.
+    fn for_restore(conflict: RestoreConflict) -> Self {
+        let date = jiff::Timestamp::now().to_zoned(rynas_power::system_tz()).date().to_string();
+        Moved {
+            conflict,
+            date,
+            tolerant: true,
+            ..Default::default()
+        }
+    }
+
+    fn error(&mut self, shown: &FsPath, e: &std::io::Error) {
+        self.error_count += 1;
+        if self.errors.len() < MAX_LISTED_ERRORS {
+            self.errors.push(format!("{}: {e}", shown.display()));
+        }
+    }
+
+    /// The summary line of a restore's log.
+    fn summary(&self) -> String {
+        format!(
+            "summary: {} restored, {} skipped, {} renamed, {} errors",
+            self.files, self.kept, self.renamed, self.error_count
+        )
+    }
+}
+
+/// A free name for `name` next to an existing entry in `dir` (keep both): `name (restored
+/// <date>).ext`, then ` 2`, ` 3`… inside the brackets.
+fn free_name(dir: &std::fs::File, name: &CStr, date: &str, is_dir: bool) -> std::io::Result<CString> {
+    use nix::fcntl::AtFlags;
+    let base = String::from_utf8_lossy(name.to_bytes()).into_owned();
+    for n in 1..1000 {
+        let cand = CString::new(restored_name(&base, date, n, is_dir))?;
+        if nix::sys::stat::fstatat(dir, cand.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW).is_err() {
+            return Ok(cand);
+        }
+    }
+    Err(std::io::Error::other("no free name"))
+}
+
+/// `renameat2(RENAME_NOREPLACE)`: never over an entry that appeared meanwhile.
+fn rename_noreplace(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CStr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: valid descriptors and NUL-terminated names for the call's duration
+    let r = unsafe { libc::renameat2(sdir.as_raw_fd(), sname.as_ptr(), ddir.as_raw_fd(), dname.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// The extended attributes (ACLs among them) of `from` copied onto `to`, both open
+/// descriptors; failures are left silent (a filesystem without them).
+fn copy_xattrs(from: &std::fs::File, to: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let (f, t) = (from.as_raw_fd(), to.as_raw_fd());
+    // SAFETY: plain buffer calls on open descriptors; lengths come from the kernel
+    unsafe {
+        let n = libc::flistxattr(f, std::ptr::null_mut(), 0);
+        if n <= 0 {
+            return;
+        }
+        let mut names = vec![0u8; n as usize];
+        let n = libc::flistxattr(f, names.as_mut_ptr().cast(), names.len());
+        if n <= 0 {
+            return;
+        }
+        names.truncate(n as usize);
+        for name in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let Ok(cname) = CString::new(name) else { continue };
+            let len = libc::fgetxattr(f, cname.as_ptr(), std::ptr::null_mut(), 0);
+            if len < 0 {
+                continue;
+            }
+            let mut val = vec![0u8; len as usize];
+            let len = libc::fgetxattr(f, cname.as_ptr(), val.as_mut_ptr().cast(), val.len());
+            if len < 0 {
+                continue;
+            }
+            libc::fsetxattr(t, cname.as_ptr(), val.as_ptr().cast(), len as usize, 0);
+        }
+    }
+}
+
+/// A restored folder's own metadata as in the snapshot, on the destination folder `d`:
+/// owner and mode ([`owner_mode_of`]), extended attributes from the staged folder `s`, and
+/// its times (set last: adding the entries changed them).
+fn folder_meta(s: &std::fs::File, d: &std::fs::File, sm: &nix::sys::stat::FileStat) {
+    owner_mode_of(d, sm);
+    copy_xattrs(s, d);
+    let ts = |sec: i64, nsec: i64| nix::sys::time::TimeSpec::new(sec, nsec);
+    let _ = nix::sys::stat::futimens(d, &ts(sm.st_atime, sm.st_atime_nsec), &ts(sm.st_mtime, sm.st_mtime_nsec));
 }
 
 /// Moves the restored tree `src` onto `dst`, both below `root`: files replace files (rename,
-/// atomic), folders merge; across filesystems (a nested subvolume) files are copied. A
+/// atomic) or not as `m.conflict` says, folders merge; across filesystems (a nested
+/// subvolume) files are copied with their owner, mode, time and extended attributes. A
 /// folder in the way of a file is left alone and reported.
 ///
 /// Users may write in the destination while it runs, and a walk over a big folder takes
 /// minutes: every step goes relative to descriptors of folders opened from `root` down
 /// without following a symlink (`openat(O_NOFOLLOW)`, `renameat`, `mkdirat`, `unlinkat`,
 /// owner and mode set on the descriptor), so a folder swapped for a symlink after it was
-/// checked leads nowhere: a symlink is only ever replaced, never followed.
+/// checked leads nowhere: a symlink is only ever replaced, never followed. Restores move
+/// out of a [`Staging`] folder with [`merge_staged`]; this path form is for the tests.
+#[cfg(test)]
 fn merge_move(root: &FsPath, src: &FsPath, dst: &FsPath, m: &mut Moved) -> std::io::Result<()> {
     let (sdir, sname) = open_parent_below(root, src)?;
     let (ddir, dname) = open_parent_below(root, dst)?;
@@ -2658,15 +3033,20 @@ fn merge_move(root: &FsPath, src: &FsPath, dst: &FsPath, m: &mut Moved) -> std::
 /// The folder holding `p` (below `root`), walked from `root` without following a symlink,
 /// and `p`'s name in it.
 fn open_parent_below(root: &FsPath, p: &FsPath) -> std::io::Result<(std::fs::File, CString)> {
-    use std::os::unix::ffi::OsStrExt;
     let rel = p
         .strip_prefix(root)
         .map_err(|_| std::io::Error::other(format!("{} is not below {}", p.display(), root.display())))?;
-    let name = rel.file_name().ok_or_else(|| std::io::Error::other(format!("{}: no name", p.display())))?;
-    let mut d = rynas_docker::safefs::open_start(root)?;
+    open_parent_in(rynas_docker::safefs::open_start(root)?, rel, p)
+}
+
+/// The folder holding `rel` below the open folder `d`, walked without following a symlink,
+/// and `rel`'s name in it (`shown`: the path for messages).
+fn open_parent_in(mut d: std::fs::File, rel: &FsPath, shown: &FsPath) -> std::io::Result<(std::fs::File, CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = rel.file_name().ok_or_else(|| std::io::Error::other(format!("{}: no name", shown.display())))?;
     for c in rel.parent().map(|x| x.components()).into_iter().flatten() {
         let std::path::Component::Normal(c) = c else {
-            return Err(std::io::Error::other(format!("{}: not a plain path", p.display())));
+            return Err(std::io::Error::other(format!("{}: not a plain path", shown.display())));
         };
         d = open_dir_nofollow(&d, &CString::new(c.as_bytes())?)?;
     }
@@ -2707,7 +3087,10 @@ fn owner_mode_of(d: &std::fs::File, sm: &nix::sys::stat::FileStat) {
 }
 
 /// [`merge_move`] of the entry `sname` of `sdir` onto the entry `dname` of `ddir`; `shown`
-/// is the destination's path, for the messages only.
+/// is the destination's path, for the messages only. A file already there is replaced,
+/// left (counted in `kept`) or kept next to the restored one under a new name, as
+/// `m.conflict` says; folders always merge. With `m.tolerant` a failed entry is noted and
+/// the rest goes on.
 fn merge_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CStr, shown: &FsPath, m: &mut Moved) -> std::io::Result<()> {
     use nix::errno::Errno;
     use nix::fcntl::{AtFlags, renameat};
@@ -2715,66 +3098,114 @@ fn merge_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CS
     use nix::unistd::{UnlinkatFlags, unlinkat};
     let sm = fstatat(sdir, sname, AtFlags::AT_SYMLINK_NOFOLLOW)?;
     let dm = fstatat(ddir, dname, AtFlags::AT_SYMLINK_NOFOLLOW).ok();
+    let is_reg = |s: &nix::sys::stat::FileStat| s.st_mode & libc::S_IFMT == libc::S_IFREG;
     if !is_dir_mode(&sm) {
-        if dm.as_ref().is_some_and(is_dir_mode) {
-            m.skipped.push(format!("{}: a folder is there now, the restored file was not put in its place", shown.display()));
-            return Ok(());
+        // the name the restored file takes: its own, or a new one next to the one there
+        let mut name = dname.to_owned();
+        if let Some(d) = dm.as_ref() {
+            match m.conflict {
+                RestoreConflict::Overwrite if is_dir_mode(d) => {
+                    m.skipped.push(format!("{}: a folder is there now, the restored file was not put in its place", shown.display()));
+                    return Ok(());
+                }
+                RestoreConflict::Overwrite => {}
+                RestoreConflict::Skip => {
+                    m.kept += 1;
+                    return Ok(());
+                }
+                RestoreConflict::KeepBoth => {
+                    if is_reg(&sm) && is_reg(d) && sm.st_size == d.st_size && (sm.st_mtime, sm.st_mtime_nsec) == (d.st_mtime, d.st_mtime_nsec) {
+                        // the same file: nothing to keep twice
+                        m.kept += 1;
+                        return Ok(());
+                    }
+                    name = free_name(ddir, dname, &m.date, false)?;
+                }
+            }
         }
-        // a rename replaces a symlink put there, it never follows it
-        return match renameat(sdir, sname, ddir, dname) {
-            Err(Errno::EXDEV) => {
-                copy_across_at(sdir, sname, ddir, dname, &sm)?;
-                m.files += 1;
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-            Ok(()) => {
-                m.files += 1;
-                Ok(())
-            }
+        let renamed = name.as_c_str() != dname;
+        // a rename replaces a symlink put there, it never follows it; under a new name it
+        // never replaces anything
+        let r = if renamed {
+            rename_noreplace(sdir, sname, ddir, &name).map_err(|e| Errno::from_raw(e.raw_os_error().unwrap_or(libc::EIO)))
+        } else {
+            renameat(sdir, sname, ddir, name.as_c_str())
         };
+        match r {
+            Err(Errno::EXDEV) => copy_across_at(sdir, sname, ddir, &name, &sm)?,
+            Err(e) => return Err(e.into()),
+            Ok(()) => {}
+        }
+        if renamed { m.renamed += 1 } else { m.files += 1 }
+        return Ok(());
     }
     let children = |s: &std::fs::File, d: &std::fs::File, m: &mut Moved| -> std::io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         for name in entry_names(s)? {
             let p = shown.join(std::ffi::OsStr::from_bytes(name.as_bytes()));
-            merge_at(s, &name, d, &name, &p, m)?;
+            if let Err(e) = merge_at(s, &name, d, &name, &p, m) {
+                if !m.tolerant {
+                    return Err(e);
+                }
+                m.error(&p, &e);
+            }
         }
         Ok(())
     };
+    // a folder where a file or symlink is: replaced (overwrite), left out (skip), or put
+    // next to it under a new name (keep both)
+    let mut name = dname.to_owned();
     match dm {
         Some(d) if is_dir_mode(&d) => {
             let s = open_dir_nofollow(sdir, sname)?;
             // opened as it is now: a symlink swapped in since the look is refused
             let d = open_dir_nofollow(ddir, dname)?;
             children(&s, &d, m)?;
-            // the folder's own owner and mode, as in the snapshot
-            owner_mode_of(&d, &sm);
+            // the folder's own owner, mode, attributes and times as in the snapshot when it
+            // is overwritten; skip and keep both leave the folder there as it is
+            if m.conflict == RestoreConflict::Overwrite {
+                folder_meta(&s, &d, &sm);
+            }
             let _ = unlinkat(sdir, sname, UnlinkatFlags::RemoveDir);
+            return Ok(());
+        }
+        Some(_) => match m.conflict {
+            RestoreConflict::Overwrite => unlinkat(ddir, dname, UnlinkatFlags::NoRemoveDir)?,
+            RestoreConflict::Skip => {
+                m.kept += open_dir_nofollow(sdir, sname).map(|s| count_at(&s)).unwrap_or(0);
+                return Ok(());
+            }
+            RestoreConflict::KeepBoth => name = free_name(ddir, dname, &m.date, true)?,
+        },
+        None => {}
+    }
+    let renamed = name.as_c_str() != dname;
+    // counted before it moves, in the staging folder only root can enter
+    let files = open_dir_nofollow(sdir, sname).map(|s| count_at(&s)).unwrap_or(0);
+    let r = if renamed {
+        rename_noreplace(sdir, sname, ddir, &name).map_err(|e| Errno::from_raw(e.raw_os_error().unwrap_or(libc::EIO)))
+    } else {
+        renameat(sdir, sname, ddir, name.as_c_str())
+    };
+    match r {
+        Err(Errno::EXDEV) => {
+            mkdirat(ddir, name.as_c_str(), Mode::from_bits_truncate(0o700))?;
+            let s = open_dir_nofollow(sdir, sname)?;
+            let d = open_dir_nofollow(ddir, &name)?;
+            children(&s, &d, m)?;
+            folder_meta(&s, &d, &sm);
+            if renamed {
+                m.renamed += 1;
+            }
             Ok(())
         }
-        other => {
-            if other.is_some() {
-                // a file or symlink where the folder was: replaced
-                unlinkat(ddir, dname, UnlinkatFlags::NoRemoveDir)?;
+        Err(e) => Err(e.into()),
+        Ok(()) => {
+            m.files += files;
+            if renamed {
+                m.renamed += 1;
             }
-            // counted before it moves, in the staging folder only root can enter
-            let files = open_dir_nofollow(sdir, sname).map(|s| count_at(&s)).unwrap_or(0);
-            match renameat(sdir, sname, ddir, dname) {
-                Err(Errno::EXDEV) => {
-                    mkdirat(ddir, dname, Mode::from_bits_truncate(0o700))?;
-                    let s = open_dir_nofollow(sdir, sname)?;
-                    let d = open_dir_nofollow(ddir, dname)?;
-                    children(&s, &d, m)?;
-                    owner_mode_of(&d, &sm);
-                    Ok(())
-                }
-                Err(e) => Err(e.into()),
-                Ok(()) => {
-                    m.files += files;
-                    Ok(())
-                }
-            }
+            Ok(())
         }
     }
 }
@@ -2823,6 +3254,8 @@ fn copy_across_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dnam
         // the owner first: a chown after the mode would clear its set-id bits
         let _ = fchown(&to, uid, gid);
         fchmod(&to, Mode::from_bits_truncate(sm.st_mode & 0o7777))?;
+        // extended attributes and ACLs, as the restore wrote them in the staging folder
+        copy_xattrs(&from, &to);
         if let Ok(t) = from.metadata().and_then(|x| x.modified()) {
             let _ = to.set_modified(t);
         }
@@ -2860,84 +3293,9 @@ async fn download_in(
     scope: Option<SnapshotScope>,
     q: BrowseQuery,
 ) -> Res<Response> {
-    check_snapshot_id(&q.snapshot)?;
-    check_inner_path(&q.path)?;
-    // a folder both rynasd and the worker's unit see (each has a private /tmp): below
-    // rynasd's state, 0700 root, one fresh folder per download, removed after (review H1)
-    let base = dl_dir(&s.prot.state_dir);
-    let dir = {
-        let b = base.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::TempDir> {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&b)?;
-            tempfile::Builder::new().prefix("dl-").tempdir_in(&b)
-        })
-        .await
-        .map_err(Error::internal)?
-        .map_err(Error::internal)?
-    };
-    let out = dir.path().join("file");
-    match read_op_in(
-        s,
-        job,
-        sec,
-        WorkerOp::Dump {
-            snapshot: q.snapshot.clone(),
-            path: q.path.clone(),
-            out: out.display().to_string(),
-            // refused by the worker before a byte is written
-            max_bytes: MAX_DOWNLOAD,
-            scope,
-        },
-    )
-    .await?
-    {
-        WorkerEvent::Dumped { bytes } if bytes > MAX_DOWNLOAD => {
-            return Err(conflict(
-                error_codes::CONFLICT,
-                "the file is too large to download: restore it to a folder",
-            ));
-        }
-        WorkerEvent::Dumped { .. } => {}
-        _ => return Err(Error::internal("unexpected answer")),
-    }
-    let (f, len) = {
-        let o = out.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
-            use std::os::unix::fs::OpenOptionsExt;
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&o)?;
-            let len = f.metadata()?.len();
-            Ok((f, len))
-        })
-        .await
-        .map_err(Error::internal)?
-        .map_err(Error::internal)?
-    };
-    // the open file stays readable once its folder is removed: nothing is left behind,
-    // whether the client takes the whole file or goes away midway
-    drop(dir);
-    if len > MAX_DOWNLOAD {
-        return Err(conflict(
-            error_codes::CONFLICT,
-            "the file is too large to download: restore it to a folder",
-        ));
-    }
-    // streamed: a few hundred KiB of rynasd's memory per download, not the whole file
-    let body = {
-        use tokio::io::AsyncReadExt;
-        tokio_util::io::ReaderStream::with_capacity(tokio::fs::File::from_std(f).take(len), 256 << 10)
-    };
-    let mut r = Response::new(axum::body::Body::from_stream(body));
-    let hd = r.headers_mut();
-    hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    hd.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    if let Ok(v) = HeaderValue::from_str(&content_disposition(q.path.rsplit('/').next().unwrap_or("file"))) {
-        hd.insert(header::CONTENT_DISPOSITION, v);
-    }
-    Ok(r)
+    // B6 (part 2): streamed from the worker whatever its size (before: written whole below
+    // rynasd's state first, at most 64 MiB)
+    files::download_file(s, job, sec, scope, q).await
 }
 
 /// `<state>/backup/dl`: downloads in flight (emptied at rynasd's start).
@@ -3532,6 +3890,131 @@ mod tests {
         assert_eq!(std::fs::read_to_string(vol.join("docs/link/g")).unwrap(), "g");
         assert_eq!(m.files, 2);
         assert!(empty(&elsewhere));
+    }
+
+    /// B6 part 2 review: a share user swaps the staging folder (renamed away, a symlink or a
+    /// folder of their own put under its name) between the restore and the move: rynasd
+    /// moves only what is in the folder it made (held by its descriptor), never enters the
+    /// symlink, and its clean-up never empties the folder put in its place.
+    #[test]
+    fn a_swapped_staging_folder_leads_nowhere() {
+        let t = tempfile::tempdir().unwrap();
+        let vol = t.path().join("volume1");
+        let dst = vol.join("share/dest");
+        let elsewhere = t.path().join("etc");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("passwd"), "system").unwrap();
+        let stage = Staging::new(&vol, &dst, 0).unwrap();
+        assert_eq!(stage.path.parent().unwrap(), dst);
+        let mode = std::fs::metadata(&stage.path).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o7777, 0o700);
+        // the worker's restore, in the folder made
+        std::fs::create_dir_all(stage.path.join("docs")).unwrap();
+        std::fs::write(stage.path.join("docs/a.txt"), "restored").unwrap();
+        // the swap: the real folder renamed, a symlink to the system put in its place
+        let real = dst.join("renamed-by-user");
+        std::fs::rename(&stage.path, &real).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &stage.path).unwrap();
+        let mut m = Moved::for_restore(RestoreConflict::Overwrite);
+        merge_staged(&stage, &stage.path.join("docs"), &vol, &dst.join("docs"), &mut m).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("docs/a.txt")).unwrap(), "restored");
+        assert_eq!(std::fs::read_to_string(elsewhere.join("passwd")).unwrap(), "system");
+        // a folder of the user's under its name now, with someone's files: left alone
+        std::fs::remove_file(&stage.path).unwrap();
+        std::fs::create_dir(&stage.path).unwrap();
+        std::fs::write(stage.path.join("victim.txt"), "keep").unwrap();
+        std::fs::write(real.join("left.txt"), "x").unwrap();
+        let name = stage.path.clone();
+        drop(stage);
+        assert_eq!(std::fs::read_to_string(name.join("victim.txt")).unwrap(), "keep");
+        // the real one was emptied through its descriptor
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    }
+
+    /// B6 part 2 review: folders a restore makes take their parent's owner, group and mode
+    /// (set-group-id kept), not 0700 root.
+    #[test]
+    fn new_restore_folders_are_made_like_their_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let vol = t.path().join("volume1");
+        std::fs::create_dir_all(vol.join("share")).unwrap();
+        std::fs::set_permissions(vol.join("share"), std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let roots = vec![vol.display().to_string()];
+        make_target(&format!("{}/share/restored/deeper", vol.display()), &roots).unwrap();
+        for p in ["share/restored", "share/restored/deeper"] {
+            let m = std::fs::metadata(vol.join(p)).unwrap();
+            assert_eq!(m.permissions().mode() & 0o7777, 0o2775, "{p}");
+        }
+    }
+
+    /// B6 (part 2): the conflict choice on each file, folders always merged, the summary.
+    #[test]
+    fn restore_conflicts_skip_overwrite_keep_both() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let vol = t.path().join("volume1");
+        let setup = |name: &str, n: usize| -> (PathBuf, PathBuf) {
+            let dst = vol.join(name);
+            std::fs::create_dir_all(dst.join("sub")).unwrap();
+            std::fs::write(dst.join("a.txt"), "local").unwrap();
+            std::fs::write(dst.join("same.txt"), "same").unwrap();
+            std::fs::write(dst.join("sub/b.txt"), "local b").unwrap();
+            std::fs::write(dst.join("notes"), "a file where the folder was").unwrap();
+            let staging = staging_for(&dst, n).unwrap();
+            let src = staging.join("docs");
+            std::fs::create_dir_all(src.join("sub")).unwrap();
+            std::fs::create_dir_all(src.join("notes")).unwrap();
+            std::fs::write(src.join("a.txt"), "restored").unwrap();
+            std::fs::write(src.join("new.txt"), "new").unwrap();
+            std::fs::write(src.join("sub/b.txt"), "restored b").unwrap();
+            std::fs::write(src.join("notes/n.txt"), "n").unwrap();
+            // the same file: same size and time
+            std::fs::write(src.join("same.txt"), "same").unwrap();
+            let when = std::fs::metadata(dst.join("same.txt")).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(src.join("same.txt")).unwrap().set_modified(when).unwrap();
+            std::fs::set_permissions(&src, std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
+            (src, dst)
+        };
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        // skip: everything there stays, only the new file comes
+        let (src, dst) = setup("skip", 0);
+        let mut m = Moved::for_restore(RestoreConflict::Skip);
+        merge_move(&vol, &src, &dst, &mut m).unwrap();
+        assert_eq!(read(dst.join("a.txt")), "local");
+        assert_eq!(read(dst.join("sub/b.txt")), "local b");
+        assert_eq!(read(dst.join("new.txt")), "new");
+        assert!(dst.join("notes").is_file());
+        assert_eq!((m.files, m.kept, m.renamed, m.error_count), (1, 4, 0, 0));
+        assert_ne!(std::fs::metadata(&dst).unwrap().mode() & 0o777, 0o750);
+        // overwrite: restored files replace, the folder's mode as in the version
+        let (src, dst) = setup("over", 0);
+        let mut m = Moved::for_restore(RestoreConflict::Overwrite);
+        merge_move(&vol, &src, &dst, &mut m).unwrap();
+        assert_eq!(read(dst.join("a.txt")), "restored");
+        assert_eq!(read(dst.join("sub/b.txt")), "restored b");
+        assert_eq!(read(dst.join("notes/n.txt")), "n");
+        assert_eq!(m.files, 5);
+        assert_eq!(std::fs::metadata(&dst).unwrap().mode() & 0o777, 0o750);
+        // keep both: restored copies next to the files there, the same file once
+        let (src, dst) = setup("both", 0);
+        let mut m = Moved::for_restore(RestoreConflict::KeepBoth);
+        m.date = "2026-12-15".into();
+        merge_move(&vol, &src, &dst, &mut m).unwrap();
+        assert_eq!(read(dst.join("a.txt")), "local");
+        assert_eq!(read(dst.join("a (restored 2026-12-15).txt")), "restored");
+        assert_eq!(read(dst.join("sub/b (restored 2026-12-15).txt")), "restored b");
+        assert!(dst.join("notes").is_file());
+        assert_eq!(read(dst.join("notes (restored 2026-12-15)/n.txt")), "n");
+        assert!(!dst.join("same (restored 2026-12-15).txt").exists());
+        assert_eq!((m.kept, m.renamed), (1, 3));
+        // a second restore the same day: the next free name
+        let (src, _) = setup("both", 1);
+        merge_move(&vol, &src, &dst, &mut m).unwrap();
+        assert_eq!(read(dst.join("a (restored 2026-12-15 2).txt")), "restored");
+        assert!(m.summary().starts_with("summary: "));
     }
 
     #[test]

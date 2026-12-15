@@ -2084,7 +2084,7 @@ fn paths_of(raw: Option<&str>) -> Res<(String, Vec<String>)> {
     Ok((version, paths))
 }
 
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

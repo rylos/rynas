@@ -1103,24 +1103,31 @@ fn make_stack_dir(env: &Env, to: &str, ctx: &TaskCtx) -> Result<(), String> {
 }
 
 /// Restores the folder `from` of version `snap` onto the folder `dst` (which exists):
-/// into a staging folder inside it, then moved in place.
+/// into a staging folder inside it (held by its descriptor, [`super::Staging`]: a container
+/// or user that swaps it for a symlink or a folder of its own leads nowhere), then moved in
+/// place.
 async fn restore_folder(repo: &dyn Repo, snap: &str, from: &str, dst: &FsPath, n: usize, ctx: &TaskCtx) -> Result<(), String> {
-    let staging = super::staging_for(dst, n).map_err(|e| format!("{}: staging folder: {e}", dst.display()))?;
-    let res = match repo.restore(snap, from, &staging).await {
+    let root = dst.parent().map(FsPath::to_path_buf).ok_or("invalid folder")?;
+    let staging = super::Staging::new(&root, dst, n).map_err(|e| format!("{}: staging folder: {e}", dst.display()))?;
+    let res = match repo.restore(snap, from, &staging.path).await {
         Ok(()) => {
-            let (src, dst2) = (staging.join(from.trim_start_matches('/')), dst.to_path_buf());
-            let root = dst.parent().map(FsPath::to_path_buf).ok_or("invalid folder")?;
+            let (src, dst2) = (staging.path.join(from.trim_start_matches('/')), dst.to_path_buf());
             tokio::task::spawn_blocking(move || {
                 let mut m = super::Moved::default();
-                super::merge_move(&root, &src, &dst2, &mut m).map(|_| m)
+                let r = super::merge_staged(&staging, &src, &root, &dst2, &mut m).map(|_| m);
+                // emptied through its descriptor, off the runtime's threads
+                drop(staging);
+                r
             })
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| format!("{}: moving the restored files in place: {e}", dst.display())))
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+            Err(e)
+        }
     };
-    let _ = std::fs::remove_dir_all(&staging);
     let m = res?;
     for w in &m.skipped {
         ctx.log(&format!("warning: {w}"));
@@ -1341,17 +1348,6 @@ fn refusal(plan: &AppRestorePlan) -> Option<Error> {
 
 // ------------------------------------------------------------------ restore
 
-/// Removes a folder when dropped (the dumps' staging folder, whatever happens).
-struct Staged(Option<PathBuf>);
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_dir_all(p);
-        }
-    }
-}
-
 /// The restore of `plan` (no blocking problem left, checked by the caller).
 #[allow(clippy::too_many_arguments)]
 async fn restore_with(
@@ -1453,7 +1449,8 @@ async fn restore_with(
     }
     let mut servers: Vec<(String, &DbDump)> = Vec::new();
     let mut loads: Vec<(&DumpRecord, &DbDump)> = Vec::new();
-    let mut _staged = Staged(None);
+    // the dumps' staging folder, emptied when dropped, whatever happens
+    let mut _staged: Option<super::Staging> = None;
     let mut dumps_base = PathBuf::new();
     if req.database == DbRestore::Dumps {
         for rec in m.dumps.iter().filter(|r| r.globals).chain(m.dumps.iter().filter(|r| !r.globals)) {
@@ -1483,12 +1480,15 @@ async fn restore_with(
                 }
             }
         }
-        let staging = super::staging_for(FsPath::new(&stack_dir), plan.folders.len())
+        let sd = FsPath::new(&stack_dir);
+        let staging = super::Staging::new(sd.parent().ok_or("invalid stack folder")?, sd, plan.folders.len())
             .map_err(|e| format!("{stack_dir}: staging folder: {e}"))?;
-        _staged = Staged(Some(staging.clone()));
         let from = app_path(&m.stack);
-        repo.restore(&mentry.id, &from, &staging).await?;
-        dumps_base = staging.join(from.trim_start_matches('/'));
+        repo.restore(&mentry.id, &from, &staging.path).await?;
+        // the dumps read through the staging folder's descriptor: a symlink put in its place
+        // (to a secret of the system) is never read into a database
+        dumps_base = staging.fd_path().join(from.trim_start_matches('/'));
+        _staged = Some(staging);
         for (rec, d) in loads.iter().filter(|(_, d)| d.engine == DbEngine::Sqlite) {
             let binds = mounts.get(&d.service).map(|m| m.binds.clone()).unwrap_or_default();
             let host = restore_sqlite(&dumps_base.join(&rec.file), d, &binds, &written)?;
@@ -1932,6 +1932,65 @@ mod tests {
         let p = plan_with(&env, &list, &mentry, &m, &AppRestoreRequest { replace: true, ..request(&mentry.id) }, &cancel).await;
         assert!(!kinds(&p).contains(&AppRestoreProblemKind::VolumeShared), "{:?}", p.problems);
         assert_eq!(p.folders[2].role, AppFolderRole::Volume { name: "shared-media".into() });
+    }
+
+    /// A repository whose restore writes into the staging folder, then plays the container
+    /// that swaps it: the folder renamed away, a symlink to the system put under its name.
+    struct SwapRepo {
+        elsewhere: PathBuf,
+    }
+
+    impl Repo for SwapRepo {
+        fn snapshots(&self) -> BoxFuture<'_, Result<Vec<SnapshotEntry>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn dump<'a>(&'a self, _: &'a str, _: &'a str, _: &'a FsPath, _: u64) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("not in this test".to_string()) })
+        }
+
+        fn restore<'a>(&'a self, _: &'a str, path: &'a str, target: &'a FsPath) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                let dir = target.join(path.trim_start_matches('/'));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("app.conf"), "restored").unwrap();
+                std::fs::rename(target, target.with_file_name("renamed-by-container")).unwrap();
+                std::os::unix::fs::symlink(&self.elsewhere, target).unwrap();
+                Ok(())
+            })
+        }
+
+        fn scratch(&self) -> PathBuf {
+            PathBuf::new()
+        }
+    }
+
+    /// B6 part 2 review: an app folder's staging folder swapped for a symlink while the
+    /// worker restores leads nowhere: the restored files come from the folder rynasd made
+    /// (held by its descriptor), the symlink's target is neither written nor emptied.
+    #[tokio::test]
+    async fn a_swapped_app_staging_folder_leads_nowhere() {
+        let d = tempfile::tempdir().unwrap();
+        let dst = d.path().join("vol1/apps/app/config");
+        let elsewhere = d.path().join("etc");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("shadow"), "secret").unwrap();
+        let repo = SwapRepo { elsewhere: elsewhere.clone() };
+        let t = tempfile::tempdir().unwrap();
+        let tasks = rynas_tasks::TaskManager::new(t.path().join("tasks"), "nas", Default::default()).unwrap();
+        let dst2 = dst.clone();
+        let id = tasks
+            .spawn("backup.app_restore", "admin", move |ctx| async move {
+                restore_folder(&repo, "abc", "/vol1/apps/app/config", &dst2, 0, &ctx).await
+            })
+            .unwrap();
+        let info = tasks.wait(&id).await.unwrap();
+        assert_eq!(info.status, rynas_tasks::TaskStatus::Ok, "{:?}", info.error);
+        assert_eq!(std::fs::read_to_string(dst.join("app.conf")).unwrap(), "restored");
+        let names: Vec<_> = std::fs::read_dir(&elsewhere).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("shadow")]);
+        assert_eq!(std::fs::read_to_string(elsewhere.join("shadow")).unwrap(), "secret");
     }
 
     #[test]

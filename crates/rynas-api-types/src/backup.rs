@@ -678,6 +678,10 @@ pub struct NodeEntry {
     pub size: u64,
     #[serde(default)]
     pub mtime_ms: Option<u64>,
+    /// Neither a folder nor a regular file (a symbolic link, a device…): restorable, not
+    /// downloadable on its own (B6 part 2).
+    #[serde(default)]
+    pub special: bool,
 }
 
 /// Where a restore writes.
@@ -686,7 +690,8 @@ pub struct NodeEntry {
 pub enum RestoreTarget {
     /// Back where it was: existing files with other contents are replaced.
     Original,
-    /// Into this folder (created when missing), keeping the snapshot's path below it.
+    /// Into this folder (created when missing): each path with its own name directly inside
+    /// it, or below it with the snapshot's whole path when [`RestoreRequest::keep_paths`].
     Folder { path: String },
 }
 
@@ -698,6 +703,15 @@ pub struct RestoreRequest {
     #[serde(default)]
     pub paths: Vec<String>,
     pub target: RestoreTarget,
+    /// B6: what happens to a file already at the destination (default: replaced, as before).
+    #[serde(default)]
+    pub conflict: RestoreConflict,
+    /// Into a folder: below it with the snapshot's whole path (`/volume1/restore` +
+    /// `/volume1/docs/a` → `/volume1/restore/volume1/docs/a`, the default and the
+    /// behaviour before B6); `false`: each path directly inside it with its own name
+    /// (`/volume1/restore/a`). Ignored for the original place.
+    #[serde(default = "yes")]
+    pub keep_paths: bool,
 }
 
 /// `POST /api/v1/backup/restic/jobs/{name}/check`.
@@ -2594,6 +2608,133 @@ pub struct RecoveryState {
     pub password_changed_ms: Option<u64>,
 }
 
+// ---- B6 (part 2): restore you can rely on (docs/backup/plan.md "B6 (part 2) API") ----
+
+/// What a restore does with an item that is already at the destination
+/// ([`RestoreRequest::conflict`]). Folders always merge: the choice applies to each file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreConflict {
+    /// The restored file replaces the one there (the behaviour before B6).
+    #[default]
+    Overwrite,
+    /// The file there stays; the restored one is left out (counted as skipped).
+    Skip,
+    /// Both stay: the restored file gets the name `name (restored YYYY-MM-DD).ext`
+    /// ([`restored_name`]); a file with the same size and modification time as the
+    /// restored one is left as it is (counted as skipped).
+    KeepBoth,
+}
+
+/// The name a restore with [`RestoreConflict::KeepBoth`] gives a restored file next to an
+/// existing one: ` (restored <date>)` before the extension (`report.pdf` →
+/// `report (restored 2026-12-15).pdf`), after the whole name for a folder, a name starting
+/// with a dot or without an extension; `n` > 1 adds ` n` inside the brackets
+/// (`report (restored 2026-12-15 2).pdf`).
+pub fn restored_name(name: &str, date: &str, n: u32, is_dir: bool) -> String {
+    let tag = if n > 1 { format!(" (restored {date} {n})") } else { format!(" (restored {date})") };
+    let split = (!is_dir)
+        .then(|| name.rfind('.'))
+        .flatten()
+        .filter(|&i| i > 0 && i + 1 < name.len() && name.len() - i <= 10);
+    match split {
+        Some(i) => format!("{}{tag}{}", &name[..i], &name[i..]),
+        None => format!("{name}{tag}"),
+    }
+}
+
+/// `GET …/jobs/{name}/find?q=…`: the most hits (distinct paths) one search returns.
+pub const FIND_MAX: u32 = 500;
+/// The longest search text.
+pub const FIND_QUERY_MAX: usize = 200;
+
+/// Where a search hit exists: one version, with the item's size and time in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FoundIn {
+    pub snapshot: String,
+    /// The version's time.
+    pub time_ms: u64,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+}
+
+/// A path whose name matches a search, with the versions it is in (newest first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FindHit {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub dir: bool,
+    pub versions: Vec<FoundIn>,
+}
+
+/// Answer of a search by name across the versions of a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FindResult {
+    /// Sorted by path.
+    pub hits: Vec<FindHit>,
+    /// The versions looked at (every version of the job on this NAS, newest first, until
+    /// the time limit).
+    pub versions_searched: u32,
+    pub versions_total: u32,
+    /// More hits than [`FIND_MAX`], or the time limit stopped the search: the list is
+    /// incomplete.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Whether `name` matches a search text: a glob (`*`, `?`) against the whole name, else the
+/// text anywhere in the name; letters compared ignoring case either way.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    let (p, n) = (pattern.to_lowercase(), name.to_lowercase());
+    if !p.contains(['*', '?']) {
+        return n.contains(&p);
+    }
+    let (p, n): (Vec<char>, Vec<char>) = (p.chars().collect(), n.chars().collect());
+    // iterative glob with one backtrack point (linear for patterns with several stars)
+    let (mut pi, mut ni, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// `GET /api/v1/backup/restic/folders?path=`: the folders a restore may write into, one
+/// level at a time (`path` empty: the volumes and mounted disks themselves).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RestoreFolders {
+    /// The folder listed (empty: the top level).
+    pub path: String,
+    /// Its parent inside the places a restore may write (`Some("")` at a volume's top: the
+    /// top level; `None` at the top level).
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Sub-folders (absolute paths), sorted by name; symbolic links and rynas' own
+    /// temporary folders are left out.
+    pub folders: Vec<String>,
+    /// More than [`RESTORE_FOLDERS_MAX`] folders: the list is cut.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The most folders one [`RestoreFolders`] lists.
+pub const RESTORE_FOLDERS_MAX: usize = 2000;
+
 // ---- the worker protocol ----
 
 /// How the worker reaches a repository: a rustic backend string and its options, plus the
@@ -2900,6 +3041,19 @@ pub enum WorkerOp {
     /// `statvfs` of a local folder, the SFTP `statvfs@openssh.com` extension, `rclone about`;
     /// unknown for the others. Does not need the repository to exist.
     Space,
+    /// B6 (part 2): the paths whose name matches `pattern` ([`name_matches`]) in every
+    /// version in `scope`, newest first, each folder tree read once whatever the number of
+    /// versions sharing it; at most `max` paths, stopping after `time_limit_s` (0: none)
+    /// ([`WorkerEvent::Found`]).
+    Find {
+        pattern: String,
+        #[serde(default)]
+        max: u32,
+        #[serde(default)]
+        time_limit_s: u32,
+        #[serde(default)]
+        scope: Option<SnapshotScope>,
+    },
 }
 
 /// Standard input of the worker.
@@ -3008,6 +3162,8 @@ pub enum WorkerEvent {
         #[serde(default)]
         free_bytes: Option<u64>,
     },
+    /// Answer of [`WorkerOp::Find`] (B6 part 2).
+    Found { result: FindResult },
     /// The operation failed (the last line).
     Error { message: String },
 }
@@ -3139,5 +3295,48 @@ mod b3_tests {
         assert!(matches!(step, CloudSignInStep::OpenLink { .. }));
         let a: AdoptRequest = serde_json::from_str(r#"{"job":"docs"}"#).unwrap();
         assert!(a.continue_history && a.paths.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod b6_restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_requests_from_before_b6_keep_their_meaning() {
+        let r: RestoreRequest =
+            serde_json::from_str(r#"{"snapshot":"latest","target":{"kind":"folder","path":"/v/r"}}"#).unwrap();
+        assert_eq!(r.conflict, RestoreConflict::Overwrite);
+        assert!(r.keep_paths);
+        let r: RestoreRequest =
+            serde_json::from_str(r#"{"snapshot":"a","target":{"kind":"original"},"conflict":"keep_both","keep_paths":false}"#)
+                .unwrap();
+        assert_eq!((r.conflict, r.keep_paths), (RestoreConflict::KeepBoth, false));
+    }
+
+    #[test]
+    fn restored_names_keep_the_extension() {
+        let d = "2026-12-15";
+        assert_eq!(restored_name("report.pdf", d, 1, false), "report (restored 2026-12-15).pdf");
+        assert_eq!(restored_name("report.pdf", d, 2, false), "report (restored 2026-12-15 2).pdf");
+        assert_eq!(restored_name("archive.tar.gz", d, 1, false), "archive.tar (restored 2026-12-15).gz");
+        assert_eq!(restored_name(".bashrc", d, 1, false), ".bashrc (restored 2026-12-15)");
+        assert_eq!(restored_name("notes", d, 1, false), "notes (restored 2026-12-15)");
+        assert_eq!(restored_name("photos.2024", d, 1, true), "photos.2024 (restored 2026-12-15)");
+        assert_eq!(restored_name("x.", d, 1, false), "x. (restored 2026-12-15)");
+    }
+
+    #[test]
+    fn names_match_by_text_or_glob() {
+        assert!(name_matches("port", "Report.PDF"));
+        assert!(!name_matches("xyz", "report.pdf"));
+        assert!(name_matches("*.pdf", "Report.PDF"));
+        assert!(!name_matches("*.pdf", "report.pdf.bak"));
+        assert!(name_matches("r?port*", "report 2024.pdf"));
+        assert!(name_matches("*a*b*c*", "xaxbxcx"));
+        assert!(!name_matches("*a*b*c", "xaxbxcx"));
+        assert!(name_matches("*", ""));
+        let op: WorkerOp = serde_json::from_str(r#"{"op":"find","pattern":"*.pdf"}"#).unwrap();
+        assert!(matches!(op, WorkerOp::Find { max: 0, time_limit_s: 0, scope: None, .. }));
     }
 }

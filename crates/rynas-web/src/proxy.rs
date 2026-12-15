@@ -526,6 +526,14 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/jobs/{name}/keys", get(forward).post(forward_fresh))
         .route("/backup/restic/jobs/{name}/keys/rotate", post(forward_fresh))
         .route("/backup/restic/jobs/{name}/keys/{id}", delete(forward))
+        // B6 part 2 (docs/backup/plan.md "B6 (part 2) API"): streamed zips of a version's
+        // files and folders, search by name across versions, the restore folder picker
+        .route("/backup/restic/jobs/{name}/zip", get(forward))
+        .route("/backup/restic/jobs/{name}/find", get(forward))
+        .route("/backup/restic/repositories/{id}/zip", get(forward))
+        .route("/backup/restic/repositories/{id}/find", get(forward))
+        .route("/backup/restic/find/cancel", post(forward))
+        .route("/backup/restic/folders", get(forward))
         // PC backup, file method (D-PCBACKUP): groups, PCs, pairing codes, versions,
         // browse, streamed downloads and zips, recovery kits, restore codes; the agents'
         // own routes are in crate::pc_agent

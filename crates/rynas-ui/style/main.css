@@ -2353,6 +2353,15 @@ select.input { height: var(--input-h); padding-right: var(--s-6); }
 .bk-entry > .link-btn { margin-left: 0; flex: 1; justify-content: flex-start; height: auto; text-align: left; font-size: inherit; font-weight: inherit; }
 .bk-size { flex: none; }
 .bk-browser { display: flex; flex-direction: column; gap: var(--s-3); }
+.bk-browser > .btn-row { flex-wrap: wrap; }
+/* B6 part 2: restore folder picker, search across versions */
+.bk-picker { display: flex; flex-direction: column; gap: var(--s-2); margin-bottom: var(--s-3); min-width: 0; }
+.bk-picker-list { max-height: 16rem; overflow-y: auto; overflow-x: hidden; border: 1px solid var(--border); border-radius: var(--r-md); padding: 0 var(--s-2); }
+.bk-search { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin-bottom: var(--s-1); min-width: 0; }
+.bk-search > .table-search { flex: 1 1 14rem; min-width: 0; max-width: none; }
+.bk-search > .table-search .input { width: 100%; min-width: 0; }
+.bk-hit { display: flex; flex-direction: column; gap: var(--s-1); padding: var(--s-2) 0; min-width: 0; }
+.bk-hit-vers { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-1); padding-left: calc(16px + var(--s-2)); min-width: 0; }
 /* ---- Apps & Plugins (D-APPCAT) */
 .apps-first { margin-bottom: var(--s-3); }
 .apps-first-note { margin-bottom: var(--s-3); }

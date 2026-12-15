@@ -29,7 +29,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::backup::{
     APP_ROOT, AppBackup, BackupJob, BackupJobCreated, BackupJobRequest, CONFIG_ARCHIVE_PATH, BackupJobView, BackupSource, CheckRequest, CloudProviderId, CloudProviders, DefinitionPolicy,
-    Destination, DestinationSecrets, Maintenance, NodeEntry, OwnClient, RepositoryView, RestoreRequest, RestoreTarget, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome,
+    Destination, DestinationSecrets, Maintenance, NodeEntry, OwnClient, RepositoryView, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome,
     TestRequest, TestResult, valid_label,
 };
 
@@ -1606,6 +1606,10 @@ pub(super) fn versions_drawer(of: VersionsOf, diff: RwSignal<Option<(String, Vec
     // another NAS); an added repository lists every owner's
     let all_hosts = RwSignal::new(!is_job);
     let open = RwSignal::new(None::<SnapshotEntry>);
+    // B6: the folder the browser opens on (a search hit's), the search and its results
+    let start = RwSignal::new(None::<String>);
+    let find_q = RwSignal::new(String::new());
+    let found = RwSignal::new(None::<Result<rynas_api_types::backup::FindResult, String>>);
     let picked = RwSignal::new(Vec::<String>::new());
     let restore = RwSignal::new(false);
     // the version being protected / labelled (its id), and the one whose label is edited
@@ -1676,7 +1680,7 @@ pub(super) fn versions_drawer(of: VersionsOf, diff: RwSignal<Option<(String, Vec
                         });
                         view! {
                             <li class="bk-ver">
-                                <button class="bk-item" on:click=move |_| { picked.set(Vec::new()); open.set(Some(s2.clone())); }>
+                                <button class="bk-item" on:click=move |_| { picked.set(Vec::new()); start.set(None); open.set(Some(s2.clone())); }>
                                     <Icon icon=icons::HISTORY size=16 />
                                     <span class="cell-main">
                                         <span class="tnum">{when.clone()}<span class="muted mono small">{format!(" · {}", s.id.get(..8).unwrap_or(&s.id))}</span></span>
@@ -1711,10 +1715,19 @@ pub(super) fn versions_drawer(of: VersionsOf, diff: RwSignal<Option<(String, Vec
         .into_any()
     };
     let b1 = base.clone();
+    let b_find = base.clone();
     let body = view! {
         {move || match open.get() {
-            None => list(),
-            Some(s) => browser(b1.clone(), s, picked, Callback::new(move |_| open.set(None))),
+            None => view! {
+                {super::restic_restore::search_panel(b_find.clone(), find_q, found, Callback::new(move |(s, folder): (SnapshotEntry, String)| {
+                    picked.set(Vec::new());
+                    start.set(Some(folder));
+                    open.set(Some(s));
+                }))}
+                {list()}
+            }
+            .into_any(),
+            Some(s) => browser(b1.clone(), s, start.get_untracked(), picked, Callback::new(move |_| open.set(None))),
         }}
     }
     .into_any();
@@ -1731,7 +1744,7 @@ pub(super) fn versions_drawer(of: VersionsOf, diff: RwSignal<Option<(String, Vec
         })}
         {move || restore.get().then(|| {
             let id = open.with_untracked(|s| s.as_ref().map(|s| s.id.clone()).unwrap_or_default());
-            restore_dialog(n2.clone(), id, picked.get_untracked(), Callback::new(move |_| restore.set(false)))
+            super::restic_restore::restore_dialog(n2.clone(), id, picked.get_untracked(), Callback::new(move |_| restore.set(false)))
         })}
         {move || labelling.get().map(|s| label_dialog(n3.clone(), s, tagging, Callback::new(move |_| labelling.set(None)), Callback::new(move |_| again.update(|n| *n += 1))))}
         {move || app_restore.get().map(|(stack, id)| super::app_restore::app_restore_dialog(n4.clone(), stack, id, Callback::new(move |_| app_restore.set(None))))}
@@ -1816,11 +1829,13 @@ fn label_dialog(name: String, s: SnapshotEntry, tagging: RwSignal<Option<String>
     dialog(DlgKind::Normal, Signal::derive(|| t("bk.ver.label_title").to_string()), close, body, Some(foot))
 }
 
-/// One snapshot: its folders, a selection (`picked`, restored from the drawer's footer) and
-/// downloads. `name`: the base URL of the job or added repository ([`VersionsOf::base`]).
-fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, back: Callback<()>) -> AnyView {
+/// One snapshot: its folders (from `start`, else the version's top), a selection
+/// (`picked`, restored from the drawer's footer), downloads of a file and zips of the
+/// selection or the folder. `name`: the base URL of the job or added repository
+/// ([`VersionsOf::base`]).
+fn browser(name: String, snap: SnapshotEntry, start: Option<String>, picked: RwSignal<Vec<String>>, back: Callback<()>) -> AnyView {
     let root = if snap.paths.len() == 1 { snap.paths[0].clone() } else { "/".to_string() };
-    let path = RwSignal::new(root.clone());
+    let path = RwSignal::new(start.unwrap_or_else(|| root.clone()));
     let entries = RwSignal::new(None::<Result<Vec<NodeEntry>, String>>);
     let (n, id) = (name.clone(), snap.id.clone());
     Effect::new(move |_| {
@@ -1847,14 +1862,13 @@ fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, bac
                     let p2 = p.clone();
                     let p3 = p.clone();
                     let checked = move || picked.with(|l| l.contains(&p2));
-                    let dl = (!e.dir).then(|| {
+                    // B6: a plain link, streamed by the NAS whatever the file's size
+                    let dl = (!e.dir && !e.special).then(|| {
                         let url = format!("{n2}/download?snapshot={}&path={}", api::encode(&id2), api::encode(&p));
-                        let fname = e.name.clone();
                         view! {
-                            <button class="icon-btn sm" title=tr("bk.download") aria-label=ui::verb_name("bk.download", &e.name)
-                                on:click=move |_| { let (u, f) = (url.clone(), fname.clone()); spawn_local(async move { if let Err(err) = api::download(&u, &f).await { toast(Tone::Err, err.text()); } }); }>
+                            <a class="icon-btn sm" href=url title=tr("bk.download") aria-label=ui::verb_name("bk.download", &e.name) download="">
                                 <Icon icon=icons::DOWNLOAD size=16 />
-                            </button>
+                            </a>
                         }
                     });
                     let open_dir = e.dir.then(|| {
@@ -1889,11 +1903,13 @@ fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, bac
         }
     };
     let r3 = root.clone();
+    let zip = super::restic_restore::zip_button(name.clone(), snap.id.clone(), picked, path.into());
     view! {
         <div class="bk-browser">
             <div class="btn-row">
                 <button type="button" class="btn ghost sm" on:click=move |_| back.run(())><Icon icon=icons::ARROW_LEFT size=14 />{tr("bk.all_versions")}</button>
                 <button type="button" class="btn ghost sm" disabled=move || path.with(|p| *p == r3 || p == "/") on:click=up><Icon icon=icons::ARROW_UP size=14 />{tr("bk.up")}</button>
+                {zip}
             </div>
             <p class="strong">{i18n::short_when(snap.time_ms)}</p>
             <p class="mono small bk-wrap">{move || path.get()}</p>
@@ -1903,79 +1919,6 @@ fn browser(name: String, snap: SnapshotEntry, picked: RwSignal<Vec<String>>, bac
     .into_any()
 }
 
-const TARGETS: &[(&str, &str)] = &[("original", "bk.restore.original"), ("folder", "bk.restore.folder")];
-
-/// Restore of a version's paths (all without a selection); `name`: the base URL of the job
-/// or added repository ([`VersionsOf::base`]).
-fn restore_dialog(name: String, snapshot: String, paths: Vec<String>, close: Callback<()>) -> AnyView {
-    let target = RwSignal::new("folder".to_string());
-    let folder = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    // the original place is overwritten: an explicit confirmation (?confirm=true)
-    let overwrite_ok = RwSignal::new(false);
-    let original = move || target.get() == "original";
-    let count = paths.len();
-    let go = move |_| {
-        let to_original = target.get_untracked() == "original";
-        let t2 = if to_original {
-            RestoreTarget::Original
-        } else {
-            let f = folder.get_untracked().trim().to_string();
-            if !f.starts_with('/') {
-                error.set(Some(t("bk.v.restore_folder").to_string()));
-                return;
-            }
-            RestoreTarget::Folder { path: f }
-        };
-        let req = RestoreRequest { snapshot: snapshot.clone(), paths: paths.clone(), target: t2 };
-        let url = format!("{name}/restore{}", if to_original { "?confirm=true" } else { "" });
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            match api::start_task(&url, serde_json::to_string(&req).ok()).await {
-                Ok(id) => {
-                    toast(Tone::Info, t("bk.restore.started").to_string());
-                    close.try_run(());
-                    match tasks::follow(&id).await {
-                        Ok(t2) if t2.status == TaskStatus::Ok => toast(Tone::Ok, t("bk.restore.done").to_string()),
-                        Ok(t2) => toast(Tone::Err, tasks::task_error(&t2)),
-                        Err(_) => {}
-                    }
-                }
-                Err(e) => {
-                    busy.set(false);
-                    error.set(Some(e.text()));
-                }
-            }
-        });
-    };
-    let body = view! {
-        <p class="dialog-text">{if count == 0 { t("bk.restore.all_text").to_string() } else { tf("bk.restore.n_text", &[("n", &count.to_string())]) }}</p>
-        {segmented("bk.restore.to", TARGETS, target.into(), Callback::new(move |v| { overwrite_ok.set(false); target.set(v); }))}
-        {move || if original() {
-            view! {
-                {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { <span>{tr("bk.restore.original_warn")}</span> }.into_any())}
-                <label class="check">
-                    <input type="checkbox" prop:checked=move || overwrite_ok.get() on:change=move |ev| overwrite_ok.set(event_target_checked(&ev)) />
-                    <span>{tr("bk.restore.original_confirm")}</span>
-                </label>
-            }
-            .into_any()
-        } else {
-            field("bk.restore.folder_path", folder, In { mono: true, placeholder: "/volume1/restore", help: Some("bk.restore.folder_help"), ..In::default() })
-        }}
-        {crate::form::form_error(error)}
-    }
-    .into_any();
-    let foot = save_bar_with(SaveBar {
-        can_save: Signal::derive(move || !(original() && !overwrite_ok.get())),
-        danger: Signal::derive(original),
-        label: Signal::derive(move || if original() { t("bk.restore.overwrite") } else { t("bk.restore") }.to_string()),
-        ..SaveBar::new(busy, "bk.restore", close, Callback::new(go))
-    });
-    dialog(DlgKind::Normal, Signal::derive(|| t("bk.restore").to_string()), close, body, Some(foot))
-}
 
 #[cfg(test)]
 mod tests {

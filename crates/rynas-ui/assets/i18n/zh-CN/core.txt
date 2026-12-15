@@ -3805,12 +3805,35 @@ bk.restore.to	恢复到
 bk.restore.original	原位置
 bk.restore.folder	其他文件夹
 bk.restore.folder_path	目标文件夹
-bk.restore.folder_help	系统会在目标文件夹下按原完整路径恢复文件，例如 /volume1/restore/volume1/docs。
+bk.restore.folder_help	选中的项目会直接放入该文件夹；文件夹不存在时会自动创建。
 bk.restore.original_warn	此备份版本中已有的文件，如果之后发生过更改，恢复时会被覆盖。之后新增的文件会保留。
 bk.restore.all_text	将恢复此版本中的全部内容。
-bk.restore.n_text	将恢复选中的 {n} 项及其目录结构。
+bk.restore.n_text	将恢复选中的 {n} 项，文件夹连同其全部内容。
 bk.restore.started	已开始恢复
 bk.restore.done	恢复完成
+bk.zip_folder	下载此文件夹（zip）
+bk.zip_selected	下载选中的 {n} 项（zip）
+bk.zip_too_long	选中的项目太多，无法打包成一个 zip：请少选一些，或下载它们所在的文件夹。
+bk.rc.label	如果目标位置已有该项目
+bk.rc.keep_both	保留两者
+bk.rc.skip	跳过
+bk.rc.overwrite	覆盖
+bk.rc.keep_both_help	恢复的文件会使用新名称，例如“report (restored 2026-12-15).pdf”；完全相同的文件保持不变。
+bk.rc.skip_help	已存在的文件保持不变；只恢复缺失的文件。
+bk.rc.overwrite_help	已存在的文件会被恢复的文件替换；其他文件保留。
+bk.rf.top	存储卷和磁盘
+bk.rf.none	此处没有文件夹。
+bk.rf.truncated	仅列出前面的文件夹：请输入路径。
+bk.rf.open	打开
+bk.find.label	在所有版本中按名称搜索
+bk.find.go	搜索
+bk.find.stop	停止
+bk.find.help	输入名称的一部分，或 *.pdf 这样的模式。选择结果的某个版本即可在该处浏览。
+bk.find.summary	在 {total} 个版本中的 {done} 个里找到 {n} 项
+bk.find.truncated	搜索提前停止：请细化名称以查看全部匹配。
+bk.find.none	各版本中没有此名称的项目。
+bk.find.more	另有 {n} 个更早版本
+bk.find.open	浏览此版本：
 task.backup.run	执行备份
 task.backup.check	检查备份完整性
 task.backup.restore	从备份恢复

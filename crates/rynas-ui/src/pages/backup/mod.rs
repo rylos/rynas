@@ -19,6 +19,7 @@ mod restic;
 mod restic_apps;
 mod restic_defaults;
 mod restic_keys;
+mod restic_restore;
 mod restic_retention;
 mod restic_runs;
 mod restic_space;

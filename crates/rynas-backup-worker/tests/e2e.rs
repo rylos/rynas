@@ -164,6 +164,29 @@ fn backup_restore_forget_prune_check() {
         );
     }
 
+    // B6 (part 2): search by name across this NAS' versions (not nas2's), newest first
+    let find = |pattern: &str, max: u32| WorkerOp::Find { pattern: pattern.into(), max, time_limit_s: 0, scope: docs() };
+    let r = run(&s, find("*.TXT", 0));
+    let WorkerEvent::Found { result } = last(&r) else { panic!("{}", r.2) };
+    assert_eq!((result.versions_searched, result.versions_total, result.truncated), (2, 2, false), "{result:?}");
+    let a = result.hits.iter().find(|h| h.path == "/volume1/docs/a.txt").expect("a.txt");
+    assert_eq!(a.versions.len(), 2);
+    assert!(a.versions[0].time_ms >= a.versions[1].time_ms);
+    assert_eq!((a.versions[0].size, a.versions[1].size), (11, 5));
+    assert_eq!(a.versions[1].snapshot, first.id);
+    assert!(!result.hits.iter().any(|h| h.name == "old.txt"), "{result:?}");
+    let r = run(&s, find("b.b", 0));
+    let WorkerEvent::Found { result } = last(&r) else { panic!("{}", r.2) };
+    assert_eq!(result.hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), vec!["/volume1/docs/sub/b.bin"]);
+    let r = run(&s, find("su", 0));
+    let WorkerEvent::Found { result } = last(&r) else { panic!("{}", r.2) };
+    assert!(result.hits.iter().any(|h| h.path == "/volume1/docs/sub" && h.dir), "{result:?}");
+    let r = run(&s, find("*", 1));
+    let WorkerEvent::Found { result } = last(&r) else { panic!("{}", r.2) };
+    assert!(result.truncated && result.hits.len() == 1, "{result:?}");
+    let r = run(&s, find("  ", 0));
+    assert!(!r.1);
+
     // restore everything elsewhere, keeping the path below the folder
     let dest = t.path().join("restore");
     let r = run(&s, WorkerOp::Restore {
@@ -188,6 +211,27 @@ fn backup_restore_forget_prune_check() {
         std::fs::read_to_string(t.path().join("one/volume1/docs/a.txt")).unwrap(),
         "hello again"
     );
+    // into rynasd's staging folder (0700, this user's): written through its descriptor
+    let st = t.path().join("share/.rynas-restore-1-0");
+    std::fs::create_dir_all(st.parent().unwrap()).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&st).unwrap();
+    let staged = |target: &Path| WorkerOp::Restore {
+        snapshot: "latest".into(),
+        paths: vec!["/volume1/docs/a.txt".into()],
+        target: Some(target.display().to_string()),
+        scope: docs(),
+    };
+    let r = run(&s, staged(&st));
+    assert!(r.1, "{}", r.2);
+    assert_eq!(std::fs::read_to_string(st.join("volume1/docs/a.txt")).unwrap(), "hello again");
+    // a symlink put in its place: refused, nothing written where it leads
+    let away = t.path().join("away");
+    std::fs::create_dir_all(&away).unwrap();
+    std::fs::rename(&st, t.path().join("share/moved")).unwrap();
+    std::os::unix::fs::symlink(&away, &st).unwrap();
+    let r = run(&s, staged(&st));
+    assert!(!r.1 && r.2.contains("staging folder"), "{}", r.2);
+    assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
     // no target: refused
     let r = run(&s, WorkerOp::Restore {
         snapshot: "latest".into(),

@@ -57,9 +57,10 @@ D-TASKS), `docs/phase0/03-modules-roadmap.md`, `docs/phase2/dsm-migration-gaps.m
 | Check / verify | partial | every `check_every_days` (default 7), random `check_read_percent` (default 2 %) subset; manual check dialog (structure / 5 % / 100 %). The n/12 rotation is implemented in the worker (`Check.slice`) and used by PC groups, **not** by NAS jobs (`slice: None`) |
 | Statistics | partial | `BackupStatus`: snapshots, repository bytes, source bytes, added bytes, last ok/error/end, last prune/check (+ok), warnings, interrupted. No dedup ratio, no "data not yet pruned", no history chart |
 | Restore: browse versions and folders | done | versions drawer + browser in the UI |
-| Restore to another folder | done | only below a rynas volume or a disk under `/media`, no symlink in the path |
-| Restore to the original place | done | needs `?confirm=true`; staged in `.rynas-restore-<ms>-<n>` then moved into place |
-| Download | partial | one file ≤ 64 MiB (`MAX_DOWNLOAD`); folders/zip not for NAS jobs (the worker's `Stream` op with zip exists, used by PC backup) |
+| Restore to another folder | done | only below a rynas volume or a disk under `/media`, no symlink in the path; B6 part 2: folder picker, items directly inside the folder, conflict choice skip / overwrite / keep both, summary, partial on errors |
+| Restore to the original place | done | needs `?confirm=true`; staged in `.rynas-restore-<ms>-<n>` then moved into place with the conflict choice (B6 part 2) |
+| Download | done (B6 part 2) | one file of any size and a zip of a selection or a folder, streamed from the worker (`restic_backup/files.rs`); no `Range` |
+| Search by name across versions | done (B6 part 2) | worker `find`, each tree read once; UI search box in the versions drawer |
 | Restore to a new share, snapshot diff, browse from the file manager | missing | |
 | Crash/upgrade recovery | done | worker unit `BindsTo=rynasd.service`; at start leftover units stopped, containers restarted, temp snapshots removed, `interrupted` flag |
 | Worker sandbox and limits | done | `systemd-run` transient unit, MemoryHigh 1536M / MemoryMax 2G, Nice 19, idle I/O, `ProtectSystem=strict`, minimal capabilities (restore gets chown/fowner/…); at most 2 workers; 30 min stall timeout; per-job persistent cache `/var/cache/rynas/backup/<job>` |
@@ -338,7 +339,7 @@ in `pages/shares.rs`; the firewall already detects port 873. rrsync over SSH wou
 
 ## 8. Known limits (summary)
 
-- NAS jobs: one destination each, random check subset, downloads ≤ 64 MiB, no retention
+- NAS jobs: one destination each, random check subset, no retention
   preview in the UI, no space check on the destination, no cross-NAS lock, no object lock.
 - Secrets depend on rynasd's age key: a lost `<state>/notify/secret.key` means re-entering the
   destination secrets (the repository password must be kept by the user).
