@@ -7374,6 +7374,8 @@ nev.surveillance.offline.title	Telecamera non raggiungibile: {camera}
 nev.surveillance.online.title	Telecamera di nuovo raggiungibile: {camera}
 nev.surveillance.disk_full.title	Registrazione ferma, il volume è pieno: {camera}
 nev.surveillance.rotation.title	Registrazioni più vecchie cancellate per liberare spazio: {camera}
+nev.surveillance.camera_restarted.title	Telecamera riavviata, mancava il video: {camera}
+nev.surveillance.restart_failed.title	Telecamera riavviata ma il video non è tornato: {camera}
 nev.surveillance.limit_reached.title	Registrazione ferma al limite della telecamera: {camera}
 nev.files.job_failed.error_code.permission_denied	Non hai il permesso per questa operazione
 nev.files.job_failed.error_code.not_found	Non trovato: forse è stato spostato o eliminato

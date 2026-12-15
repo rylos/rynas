@@ -866,6 +866,8 @@ dict! { BLOB, LENS;
     "nev.surveillance.online.title" => "Camera back online: {camera}";
     "nev.surveillance.disk_full.title" => "Recording stopped, the volume is full: {camera}";
     "nev.surveillance.rotation.title" => "Oldest recordings deleted to free space: {camera}";
+    "nev.surveillance.camera_restarted.title" => "Camera restarted, its video was missing: {camera}";
+    "nev.surveillance.restart_failed.title" => "Camera restarted but its video did not come back: {camera}";
     "nev.surveillance.limit_reached.title" => "Recording stopped at the camera's limit: {camera}";
     // power
     "nev.power.shutdown_skipped.title" => "Scheduled shutdown {rule} skipped";

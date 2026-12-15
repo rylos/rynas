@@ -269,6 +269,18 @@ pub async fn discover_rtsp_port(http: &http::HttpClient, target: &CameraTarget, 
     }
 }
 
+/// Restarts the camera with its control protocol (`crate::restart`): ONVIF `SystemReboot`,
+/// ISAPI `PUT /ISAPI/System/reboot`, Foscam CGI `rebootSystem`. `Unsupported` for a camera
+/// without one ([`CameraDriver::can_restart`]).
+pub async fn reboot(http: &http::HttpClient, target: &CameraTarget, control: CameraDriver) -> Result<(), DriverError> {
+    match control {
+        CameraDriver::Onvif => onvif::reboot(http, target).await,
+        CameraDriver::Isapi => isapi::reboot(http, target).await,
+        CameraDriver::Foscam => foscam::reboot(http, target).await.map_err(|e| foscam::scrub_error(e, target.credentials.as_ref())),
+        CameraDriver::None => Err(DriverError::Unsupported("a restart: the camera has no control protocol".into())),
+    }
+}
+
 /// Reads a camera with one protocol.
 pub trait CameraProbe: Send + Sync {
     fn driver(&self) -> CameraDriver;

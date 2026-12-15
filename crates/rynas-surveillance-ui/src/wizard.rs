@@ -249,6 +249,8 @@ pub fn AddWizard() -> impl IntoView {
             streams,
             overrides: Default::default(),
             probed: Some(p.identity.clone()),
+            // on by default (the plugin's own default)
+            auto_restart: None,
         };
         let u = user.get_untracked().trim().to_string();
         saving.set(true);

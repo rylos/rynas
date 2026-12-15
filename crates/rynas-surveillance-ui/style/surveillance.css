@@ -179,6 +179,9 @@ rynas-surveillance {
 .sv-check { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0; cursor: pointer; }
 .sv-check input { margin-top: 4px; flex: none; }
 .sv-check-inline { display: inline-flex; margin: 0; }
+.sv-check-help { margin: -4px 0 8px 28px; }
+.sv-check input:disabled + span { color: var(--text-muted, inherit); }
+.sv-restart-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 8px; }
 .sv-radios { border: none; padding: 0; margin: 12px 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .sv-radios legend { font-weight: 600; font-size: 0.9rem; margin-bottom: 4px; padding: 0; }
 .sv-radio { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; overflow-wrap: anywhere; }

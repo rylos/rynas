@@ -506,6 +506,14 @@ pub struct Camera {
     /// user's edit of the port clears it.
     #[serde(default)]
     pub rtsp_port_detected: bool,
+    /// Restart the camera when it answers but its video has been missing for 10 minutes (at
+    /// most once every 6 hours; maintainer's decision 2026-12-15). On by default; does
+    /// nothing for a camera whose protocol cannot restart it ([`CameraDriver::can_restart`]).
+    #[serde(default = "yes")]
+    pub auto_restart: bool,
+    /// The last restart (by a user or automatic), `None` before the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<CameraRestart>,
 }
 
 /// `POST cameras` and `PUT cameras/{id}`: what a user sets. Vendor, model, firmware, pin and
@@ -530,6 +538,9 @@ pub struct CameraInput {
     /// probe); ignored on `PUT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probed: Option<ProbedIdentity>,
+    /// [`Camera::auto_restart`]; `None`: on for a new camera, unchanged on `PUT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_restart: Option<bool>,
 }
 
 /// Vendor, model, firmware and the camera's own name read by a probe.
@@ -2002,6 +2013,8 @@ pub enum AuditAction {
     Unlock,
     /// Deleted a clip.
     Delete,
+    /// Restarted a camera (`POST cameras/{id}/restart`).
+    Restart,
     #[serde(other)]
     Other,
 }
@@ -2105,7 +2118,10 @@ pub const ALERT_OFFLINE_MAX_MIN: u32 = 1440;
 /// recordings volume is full and the disk-full guard could free nothing more, `rotation` when
 /// the free-space margin or the size cap of its recordings folder deleted its oldest
 /// recordings (the episode ends after a day without such deletions), `limit_reached` when it
-/// stopped recording at its own limit ([`LimitAction::Stop`]).
+/// stopped recording at its own limit ([`LimitAction::Stop`]), `camera_restarted` when rynas
+/// restarted it because it answered but its video was missing ([`Camera::auto_restart`]),
+/// `restart_failed` when such a restart did not bring the video back (the camera refused the
+/// command, or answered again without video for 10 minutes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertProblem {
@@ -2115,13 +2131,16 @@ pub enum AlertProblem {
     DiskFull,
     Rotation,
     LimitReached,
+    CameraRestarted,
+    RestartFailed,
     #[serde(other)]
     Other,
 }
 
 impl AlertProblem {
-    /// The problems a rule names (`online` comes with `offline`).
-    pub const RULE: [AlertProblem; 4] = [AlertProblem::Offline, AlertProblem::DiskFull, AlertProblem::Rotation, AlertProblem::LimitReached];
+    /// The problems a rule names (`online` comes with `offline`; `restart_failed` with
+    /// `camera_restarted`).
+    pub const RULE: [AlertProblem; 5] = [AlertProblem::Offline, AlertProblem::DiskFull, AlertProblem::Rotation, AlertProblem::LimitReached, AlertProblem::CameraRestarted];
 
     /// As the API and the index name it.
     pub fn as_str(self) -> &'static str {
@@ -2131,6 +2150,8 @@ impl AlertProblem {
             Self::DiskFull => "disk_full",
             Self::Rotation => "rotation",
             Self::LimitReached => "limit_reached",
+            Self::CameraRestarted => "camera_restarted",
+            Self::RestartFailed => "restart_failed",
             Self::Other => "other",
         }
     }

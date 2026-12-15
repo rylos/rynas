@@ -285,7 +285,7 @@ async fn set_record_mode(deps: &Deps, id: u64, mode: RecordMode) -> Result<Optio
         let Some(cam) = store::one(&c, id)? else { return Ok(None) };
         let mut overrides = cam.overrides.clone();
         overrides.record_mode = Some(mode);
-        let input = CameraInput { name: cam.name, enabled: cam.enabled, address: cam.address, control: cam.control, events: cam.events, streams: cam.streams, overrides, probed: None };
+        let input = CameraInput { name: cam.name, enabled: cam.enabled, address: cam.address, control: cam.control, events: cam.events, streams: cam.streams, overrides, probed: None, auto_restart: None };
         if !store::update(&c, id, &input)? {
             return Ok(None);
         }

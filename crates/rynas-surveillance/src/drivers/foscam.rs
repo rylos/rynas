@@ -355,6 +355,13 @@ pub async fn port_info(http: &HttpClient, target: &CameraTarget) -> Result<PortI
     Ok(PortInfo::from_cgi(&r))
 }
 
+/// Restarts the camera: `rebootSystem` (CGI guide 2015, "System"; libpyfoscamcgi
+/// `reboot_system`). The camera answers `result` 0, then leaves the network for about two
+/// minutes (measured on an FI98xx on 2026-12-15: RTSP answered again after the restart).
+pub async fn reboot(http: &HttpClient, target: &CameraTarget) -> Result<(), DriverError> {
+    call(http, target, "rebootSystem").await.map(|_| ())
+}
+
 /// Frame rate and bit rate of parameter set `n` (`frameRateN`, `bitRateN`: bit/s, 20480 to
 /// 2097152, CGI guide 2015 `getVideoStreamParam` / `getSubVideoStreamParam`). Width, height
 /// and codec are left to the RTSP stream: the guide does not list the `resolutionN` codes, and

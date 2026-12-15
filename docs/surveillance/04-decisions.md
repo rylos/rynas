@@ -38,6 +38,12 @@ Research behind each row: `research/`.
 | D-SV-SPACE-CAP | Folder size | an optional total size cap per recordings folder, enforced like the margin |
 | D-SV-SPACE-FOLDERS | Several folders | recordings folders on several volumes, one `@surveillance` subvolume per volume made by rynasd; each camera picks its folder (default the first); moving a camera sends new recordings there while old ones stay playable; a folder holding recordings is removed only after they are deleted; the single folder of an older installation becomes folder 1 automatically |
 
+## Taken (maintainer, 2026-12-15): camera restart
+
+| ID | Topic | Decision |
+|---|---|---|
+| D-SV-RESTART | Restarting a camera | a "Restart camera" button on the camera page (the `manage` right, a confirmation saying the camera is away for about 2 minutes, an audit entry) and a per-camera **automatic restart, on by default** (`auto_restart`, existing cameras included): when the camera's control interface answers (its event source is subscribed) but its video stream has been missing for 10 minutes, rynas restarts it with its control protocol (ONVIF `SystemReboot`, ISAPI `PUT /ISAPI/System/reboot`, Foscam CGI `rebootSystem`), at most once every 6 hours per camera (counted from its last restart, kept in the index), and sends a `camera_restarted` alert; a `restart_failed` alert when the command is refused or the video is not back 10 minutes after the camera answers again, and then no more automatic restarts until the video has come back once or a user presses the button. Never for a camera that is merely unreachable (the `offline` alert's case), disabled, without credentials or without a control protocol (no button there, with the reason); a camera with recording off is restarted too when someone watches it live. Both alerts are in the default "Camera problems" rule. Background: on 2026-12-15 an old camera of the CGI family refused RTSP `DESCRIBE` for hours while its HTTP CGI answered; `rebootSystem` fixed it in about 2 minutes |
+
 ## Proposed (technical)
 
 | ID | Topic | Recommendation |

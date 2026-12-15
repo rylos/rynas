@@ -15,6 +15,8 @@ pub const PROBLEMS_DEFAULT_MADE: &str = "alerts.problems_default_made";
 /// The meta key marking the default problems rule as given the space problems (rotation and
 /// the camera limit, 2026-12-15).
 pub const SPACE_PROBLEMS_ADDED: &str = "alerts.space_problems_added";
+/// The meta key marking the default problems rule as given the camera restarts (2026-12-15).
+pub const RESTART_PROBLEMS_ADDED: &str = "alerts.restart_problems_added";
 /// The meta key of the open camera problem episodes ([`super::watch::Saved`]).
 pub const PROBLEMS: &str = "alerts.problems";
 
@@ -120,6 +122,7 @@ pub fn ensure_default(c: &Connection, now: u64, motion: bool) -> Result<bool, St
         insert_rule(c, &r, now, true)?;
         mark(PROBLEMS_DEFAULT_MADE)?;
         mark(SPACE_PROBLEMS_ADDED)?;
+        mark(RESTART_PROBLEMS_ADDED)?;
         any = true;
     }
     // an index made before the space problems (2026-12-15): the default problems rule as it
@@ -139,6 +142,24 @@ pub fn ensure_default(c: &Connection, now: u64, motion: bool) -> Result<bool, St
             }
         }
         mark(SPACE_PROBLEMS_ADDED)?;
+    }
+    // an index made before the camera restarts (2026-12-15): the default problems rule as it
+    // was made names them too, once; a rule the administrator changed stays as it is
+    if !made(RESTART_PROBLEMS_ADDED)? {
+        let mut st = c.prepare("SELECT id, body FROM alert_rule WHERE is_default != 0").map_err(e)?;
+        let rows: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        let before = [AlertProblem::DiskFull, AlertProblem::LimitReached, AlertProblem::Offline, AlertProblem::Rotation];
+        for (id, body) in rows {
+            let Ok(mut r) = serde_json::from_str::<AlertRuleInput>(&body) else { continue };
+            let mut had = r.problems.clone();
+            had.sort_by_key(|p| p.as_str());
+            if !r.events && had == before {
+                r.problems = AlertProblem::RULE.to_vec();
+                update_rule(c, id as u64, &r)?;
+                any = true;
+            }
+        }
+        mark(RESTART_PROBLEMS_ADDED)?;
     }
     Ok(any)
 }
@@ -351,5 +372,31 @@ mod tests {
         update_rule(&c, a.id, &old(vec![AlertProblem::Offline, AlertProblem::DiskFull])).unwrap();
         assert!(!ensure_default(&c, 3, false).unwrap());
         assert_eq!(rule(&c, a.id).unwrap().unwrap().rule.problems.len(), 2);
+    }
+
+    /// An index made before the camera restarts: the default problems rule as it was gets the
+    /// restart alerts, once; one the administrator changed stays.
+    #[test]
+    fn the_default_problems_rule_gets_the_restarts_once() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&d.path().join(crate::db::FILE)).unwrap();
+        let old = |p: Vec<AlertProblem>| AlertRuleInput { name: "Camera problems".into(), events: false, problems: p, ..Default::default() };
+        let space = vec![AlertProblem::Offline, AlertProblem::DiskFull, AlertProblem::Rotation, AlertProblem::LimitReached];
+        let a = insert_rule(&c, &old(space.clone()), 1, true).unwrap();
+        let b = insert_rule(&c, &old(vec![AlertProblem::Offline, AlertProblem::Rotation]), 1, true).unwrap();
+        for k in [PROBLEMS_DEFAULT_MADE, SPACE_PROBLEMS_ADDED] {
+            c.execute("INSERT INTO meta (key, value) VALUES (?1, '1')", [k]).unwrap();
+        }
+        assert!(ensure_default(&c, 2, false).unwrap());
+        let got = rule(&c, a.id).unwrap().unwrap().rule.problems;
+        assert!(got.contains(&AlertProblem::CameraRestarted) && got.len() == 5, "{got:?}");
+        assert_eq!(rule(&c, b.id).unwrap().unwrap().rule.problems.len(), 2);
+        update_rule(&c, a.id, &old(space)).unwrap();
+        assert!(!ensure_default(&c, 3, false).unwrap());
+        // a new index: the default rule names them from the start
+        let d2 = tempfile::tempdir().unwrap();
+        let c2 = crate::db::open(&d2.path().join(crate::db::FILE)).unwrap();
+        assert!(ensure_default(&c2, 1, false).unwrap());
+        assert!(rules(&c2).unwrap().iter().any(|r| r.rule.problems.contains(&AlertProblem::CameraRestarted)));
     }
 }

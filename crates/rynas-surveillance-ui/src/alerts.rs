@@ -654,6 +654,8 @@ pub struct RuleForm {
     pub rotation: bool,
     /// The camera stopped recording at its own limit.
     pub limit_reached: bool,
+    /// rynas restarted the camera (its video was missing), and when that did not help.
+    pub restarted: bool,
 }
 
 /// "HH:MM" of minutes after midnight.
@@ -699,6 +701,7 @@ impl RuleForm {
             disk_full: r.problems.contains(&AlertProblem::DiskFull),
             rotation: r.problems.contains(&AlertProblem::Rotation),
             limit_reached: r.problems.contains(&AlertProblem::LimitReached),
+            restarted: r.problems.contains(&AlertProblem::CameraRestarted),
         }
     }
 
@@ -743,7 +746,7 @@ impl RuleForm {
         if self.push && !self.admins && !self.everyone && users.is_empty() && groups.is_empty() {
             return Err("al.err.audience");
         }
-        if !self.events && !self.offline && !self.disk_full && !self.rotation && !self.limit_reached {
+        if !self.events && !self.offline && !self.disk_full && !self.rotation && !self.limit_reached && !self.restarted {
             return Err("al.err.what");
         }
         let offline_min = num(&self.offline_min).filter(|n| (1..=ALERT_OFFLINE_MAX_MIN).contains(n)).ok_or("al.err.offline_min")?;
@@ -752,6 +755,7 @@ impl RuleForm {
             (self.disk_full, AlertProblem::DiskFull),
             (self.rotation, AlertProblem::Rotation),
             (self.limit_reached, AlertProblem::LimitReached),
+            (self.restarted, AlertProblem::CameraRestarted),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
@@ -852,6 +856,8 @@ pub fn problem_key(p: AlertProblem) -> &'static str {
         AlertProblem::DiskFull => "al.pb.disk_full",
         AlertProblem::Rotation => "al.pb.rotation",
         AlertProblem::LimitReached => "al.pb.limit_reached",
+        AlertProblem::CameraRestarted => "al.pb.camera_restarted",
+        AlertProblem::RestartFailed => "al.pb.restart_failed",
         AlertProblem::Other => "al.st.other",
     }
 }
@@ -1096,6 +1102,10 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
                     <label class="sv-check">
                         <input type="checkbox" prop:checked=move || form.with(|f| f.limit_reached) on:change=move |e| form.update(|f| f.limit_reached = event_target_checked(&e))/>
                         <span>{t("al.f.limit_reached")}</span>
+                    </label>
+                    <label class="sv-check">
+                        <input type="checkbox" prop:checked=move || form.with(|f| f.restarted) on:change=move |e| form.update(|f| f.restarted = event_target_checked(&e))/>
+                        <span>{t("al.f.restarted")}</span>
                     </label>
                     <p class="sv-help" id="sv-alr-pb-help">{t("al.f.problems.help")}</p>
                 </fieldset>
@@ -1417,6 +1427,10 @@ mod tests {
         g.limit_reached = false;
         let back = RuleForm::of(&g.input().unwrap());
         assert_eq!((back.offline, back.disk_full, back.rotation, back.limit_reached), (false, false, true, false));
+        // the restart alone is enough, and reads back
+        let r = RuleForm { rotation: false, restarted: true, ..g.clone() };
+        assert_eq!(r.input().unwrap().problems, vec![AlertProblem::CameraRestarted]);
+        assert!(RuleForm::of(&r.input().unwrap()).restarted);
     }
 
     #[test]

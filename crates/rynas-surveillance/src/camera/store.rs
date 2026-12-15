@@ -54,7 +54,7 @@ fn u32o(v: Option<i64>) -> Option<u32> {
 }
 
 const CAMERA_COLS: &str =
-    "id, name, enabled, vendor, model, firmware, host, http_port, https_port, onvif_port, onvif_path, rtsp_port, driver_events, driver_ctl, tls_pin, clock_offset_ms, event_choice, rtsp_port_auto";
+    "id, name, enabled, vendor, model, firmware, host, http_port, https_port, onvif_port, onvif_path, rtsp_port, driver_events, driver_ctl, tls_pin, clock_offset_ms, event_choice, rtsp_port_auto, auto_restart, restart";
 
 fn camera_row(r: &Row) -> rusqlite::Result<Camera> {
     let choice: Option<EventSourceChoice> = dec_opt(r.get(16)?)?;
@@ -80,6 +80,8 @@ fn camera_row(r: &Row) -> rusqlite::Result<Camera> {
         events: choice.unwrap_or_default(),
         overrides: SettingsOverride { event_source: choice, ..Default::default() },
         rtsp_port_detected: r.get::<_, i64>(17)? != 0 && r.get::<_, Option<i64>>(11)?.is_some(),
+        auto_restart: r.get::<_, i64>(18)? != 0,
+        restart: crate::restart::Stored::parse(r.get::<_, Option<String>>(19)?.as_deref()).last,
         ..Default::default()
     })
 }
@@ -270,8 +272,8 @@ pub fn insert(c: &Connection, input: &CameraInput) -> Result<u64, String> {
         // the id above every id ever given (index migration 3): a deleted camera's id, under
         // which rynasd may still hold sealed credentials, never comes back
         "INSERT INTO camera (id, name, enabled, vendor, model, firmware, host, http_port, https_port, onvif_port, onvif_path, rtsp_port, driver_ctl,
-             event_choice) VALUES (max(ifnull((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'camera_id_max'), 0), ifnull((SELECT max(id) FROM camera), 0)) + 1,
-             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             event_choice, auto_restart) VALUES (max(ifnull((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'camera_id_max'), 0), ifnull((SELECT max(id) FROM camera), 0)) + 1,
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             input.name,
             input.enabled,
@@ -285,7 +287,8 @@ pub fn insert(c: &Connection, input: &CameraInput) -> Result<u64, String> {
             a.onvif_path,
             a.rtsp_port,
             enc(&input.control),
-            choice_of(input).map(|v| enc(&v))
+            choice_of(input).map(|v| enc(&v)),
+            input.auto_restart.unwrap_or(true)
         ],
     )
     .map_err(err)?;
@@ -325,7 +328,7 @@ pub fn update(c: &Connection, id: u64, input: &CameraInput) -> Result<bool, Stri
         // the port read from the camera stays marked as such while the edit keeps it
         "UPDATE camera SET name = ?2, enabled = ?3, host = ?4, http_port = ?5, https_port = ?6, onvif_port = ?7, onvif_path = ?8,
              rtsp_port_auto = CASE WHEN rtsp_port IS ?9 THEN rtsp_port_auto ELSE 0 END, rtsp_port = ?9, driver_ctl = ?10, event_choice = ?11, tls_pin = CASE WHEN ?12 THEN NULL ELSE tls_pin END,
-             event_offers = CASE WHEN ?13 THEN '[]' ELSE event_offers END WHERE id = ?1",
+             event_offers = CASE WHEN ?13 THEN '[]' ELSE event_offers END, auto_restart = ifnull(?14, auto_restart) WHERE id = ?1",
         params![
             id as i64,
             input.name,
@@ -339,7 +342,8 @@ pub fn update(c: &Connection, id: u64, input: &CameraInput) -> Result<bool, Stri
             enc(&input.control),
             choice_of(input).map(|v| enc(&v)),
             drop_pin,
-            drop_offers
+            drop_offers,
+            input.auto_restart
         ],
     )
     .map_err(err)?;
@@ -477,6 +481,24 @@ pub fn set_driver(c: &Connection, id: u64, d: EventDriver) -> Result<(), String>
     Ok(())
 }
 
+/// Every camera's restart state (`crate::restart`), by id; cameras never restarted are left out.
+pub fn restarts(c: &Connection) -> Result<HashMap<u64, crate::restart::Stored>, String> {
+    let mut st = c.prepare("SELECT id, restart FROM camera WHERE restart IS NOT NULL AND removed_ms IS NULL").map_err(err)?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))).map_err(err)?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, s) = row.map_err(err)?;
+        out.insert(id, crate::restart::Stored::parse(Some(&s)));
+    }
+    Ok(out)
+}
+
+/// Keeps camera `id`'s restart state; `false` when the camera does not exist.
+pub fn set_restart(c: &Connection, id: u64, s: &crate::restart::Stored) -> Result<bool, String> {
+    let json = serde_json::to_string(s).map_err(|e| e.to_string())?;
+    Ok(c.execute("UPDATE camera SET restart = ?2 WHERE id = ?1", params![id as i64, json]).map_err(err)? > 0)
+}
+
 /// The global settings (`setting_default`).
 pub fn defaults(c: &Connection) -> Result<Settings, String> {
     c.query_row(
@@ -607,7 +629,42 @@ mod tests {
             streams: vec![StreamInfo { role: StreamRole::Main, url_path: "/videoMain".into(), ..Default::default() }],
             overrides: SettingsOverride { pre_s: Some(10), keep_days: Some(0), ..Default::default() },
             probed: Some(ProbedIdentity { vendor: "Foscam".into(), model: "FI9900P".into(), firmware: "2.x".into(), name: "Front door".into() }),
+            auto_restart: None,
         }
+    }
+
+    /// The automatic restart: on for a new camera unless asked otherwise, kept by an edit that
+    /// does not name it, and on for every camera of an index made before it (migration 11).
+    #[test]
+    fn auto_restart_defaults_on_and_migrates_on() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&d.path().join(crate::db::FILE)).unwrap();
+        let id = insert(&c, &input()).unwrap();
+        assert!(one(&c, id).unwrap().unwrap().auto_restart);
+        let off = insert(&c, &CameraInput { auto_restart: Some(false), ..input() }).unwrap();
+        assert!(!one(&c, off).unwrap().unwrap().auto_restart);
+        assert!(update(&c, off, &input()).unwrap());
+        assert!(!one(&c, off).unwrap().unwrap().auto_restart, "an edit without it keeps it");
+        assert!(update(&c, off, &CameraInput { auto_restart: Some(true), ..input() }).unwrap());
+        assert!(one(&c, off).unwrap().unwrap().auto_restart);
+        // the restart state reads back with the camera
+        let s = crate::restart::Stored::sent(42, Some("ann"));
+        assert!(set_restart(&c, id, &s).unwrap());
+        assert_eq!(one(&c, id).unwrap().unwrap().restart, s.last);
+        assert_eq!(restarts(&c).unwrap().get(&id), Some(&s));
+        assert!(!set_restart(&c, 999, &s).unwrap());
+        // an index of schema 10 with a camera: migrated with the restart on
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(crate::db::FILE);
+        {
+            let c = crate::db::open(&p).unwrap();
+            insert(&c, &CameraInput { auto_restart: Some(false), ..input() }).unwrap();
+            c.execute_batch("ALTER TABLE camera DROP COLUMN restart; ALTER TABLE camera DROP COLUMN auto_restart; PRAGMA user_version = 10;").unwrap();
+        }
+        let c = crate::db::open(&p).unwrap();
+        assert_eq!(crate::db::schema(&c).unwrap(), crate::db::SCHEMA);
+        let cams = cameras(&c).unwrap();
+        assert!(cams.len() == 1 && cams[0].auto_restart && cams[0].restart.is_none());
     }
 
     #[test]

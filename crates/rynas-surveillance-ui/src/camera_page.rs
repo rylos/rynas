@@ -11,8 +11,9 @@ use std::time::Duration;
 use leptos::prelude::*;
 use rynas_api_types::PrincipalKind;
 use rynas_api_types::surveillance::{
-    Camera, CameraDriver, CameraHealth, CameraInput, CameraState, CameraList, CameraRights, CameraSecretInput, CameraSecretState, EventSourceChoice, FindingKind,
-    FindingLevel, PermissionEntry, Permissions, SetupChecks, SetupFinding, Settings, SettingsOverride, StreamRole, WalkTest, WalkTestStart,
+    Camera, CameraDriver, CameraHealth, CameraInput, CameraList, CameraRestart, CameraRights, CameraSecretInput, CameraSecretState, CameraState, EventSourceChoice,
+    FindingKind, FindingLevel, PermissionEntry, Permissions, RestartOutcome, SetupChecks, SetupFinding, Settings, SettingsOverride, StreamRole, WalkTest,
+    WalkTestStart,
 };
 use serde_json::{Map, Value};
 
@@ -20,7 +21,7 @@ use crate::api;
 use crate::cameras::{
     LIST, SETTLE_MS, cam_err_key, choice_key, driver_key, err_note, events_line, health_view, kind_key, link, loading, poll, settling, state_key, tech_details,
 };
-use crate::i18n::{ago, bitrate, clock, dur, num, secs_until, t, tf, unit, when};
+use crate::i18n::{ago, bitrate, clock, dur, hm, num, secs_until, t, tf, unit, when};
 
 pub fn control_key(d: CameraDriver) -> &'static str {
     match d {
@@ -532,7 +533,7 @@ pub fn CameraPage(id: u64) -> impl IntoView {
             Some(Err(e)) => err_note(&e, Some(Callback::new(move |_| load()))),
             Some(Ok(c)) => {
                 let name = c.name.clone();
-                let (for_settings, for_address, for_details) = (c.clone(), c.clone(), c.clone());
+                let (for_settings, for_address, for_details, for_restart) = (c.clone(), c.clone(), c.clone(), c.clone());
                 let snap_alt = tf("cam.snapshot", &[("name", &name)]);
                 let remove_name = name.clone();
                 let watchable = c.enabled;
@@ -565,6 +566,7 @@ pub fn CameraPage(id: u64) -> impl IntoView {
                     <HealthCard health=health enabled=c.enabled settle_until=settle_until/>
                     <RecordingCard id=id effective=c.effective.clone() health=health rights=rights enabled=c.enabled refresh=Callback::new(move |_| load_health())/>
                     <Show when=move || manage.get()>
+                        <RestartCard cam=for_restart.clone()/>
                         <FindingsCard id=id health=health/>
                         <WalkTestCard id=id/>
                     </Show>
@@ -645,6 +647,132 @@ fn HealthCard(health: RwSignal<Option<Result<CameraHealth, api::Err>>>, enabled:
                     .into_any()
                 }
             }}
+        </section>
+    }
+}
+
+/// "07:42" today, the date and time on another day.
+fn restart_time(ms: u64) -> String {
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
+    if d.to_date_string() == js_sys::Date::new_0().to_date_string() { hm(ms) } else { when(ms) }
+}
+
+/// The key of a restart's outcome.
+fn outcome_key(o: RestartOutcome) -> &'static str {
+    match o {
+        RestartOutcome::Waiting => "rs.o.waiting",
+        RestartOutcome::VideoBack => "rs.o.video_back",
+        RestartOutcome::NoVideo => "rs.o.no_video",
+        RestartOutcome::Failed => "rs.o.failed",
+        RestartOutcome::Other => "al.st.other",
+    }
+}
+
+/// Why the camera cannot be restarted now (the button's reason), `None` when it can.
+fn restart_blocked(c: &Camera) -> Option<&'static str> {
+    if !c.control.can_restart() {
+        Some("rs.no.protocol")
+    } else if !c.enabled {
+        Some("rs.no.disabled")
+    } else if !c.credentials_set {
+        Some("rs.no.creds")
+    } else {
+        None
+    }
+}
+
+/// The camera's last restart (by a user or automatic, with what came of it) and the restart
+/// button with its confirmation (maintainer's decision 2026-12-15).
+#[component]
+fn RestartCard(cam: Camera) -> impl IntoView {
+    let id = cam.id;
+    let last = RwSignal::new(cam.restart.clone());
+    let blocked = restart_blocked(&cam);
+    // the outcome changes while the page is open (the video comes back, an automatic restart)
+    poll(Duration::from_secs(10), move || {
+        leptos::task::spawn_local(async move {
+            if let Ok(c) = api::sv_get::<Camera>(&format!("/cameras/{id}")).await
+                && last.get_untracked() != c.restart
+            {
+                last.set(c.restart);
+            }
+        });
+    });
+    let dlg: NodeRef<leptos::html::Dialog> = NodeRef::new();
+    let busy = RwSignal::new(false);
+    let sent = RwSignal::new(false);
+    let err: RwSignal<Option<api::Err>> = RwSignal::new(None);
+    let open = move |_| {
+        err.set(None);
+        if let Some(d) = dlg.get() {
+            let _ = d.show_modal();
+        }
+    };
+    let close = move || {
+        if let Some(d) = dlg.get() {
+            d.close();
+        }
+    };
+    let confirm = move |_| {
+        busy.set(true);
+        err.set(None);
+        sent.set(false);
+        leptos::task::spawn_local(async move {
+            match api::send::<(), CameraRestart>("POST", &format!("{}/cameras/{id}/restart", api::BASE), None).await {
+                Ok(r) => {
+                    last.set(Some(r));
+                    sent.set(true);
+                    close();
+                }
+                Err(e) => err.set(Some(e)),
+            }
+            busy.set(false);
+        });
+    };
+    let title = tf("rs.confirm.title", &[("name", &cam.name)]);
+    view! {
+        <section class="sv-card" aria-labelledby="sv-restart-h">
+            <h3 class="sv-h3" id="sv-restart-h">{t("rs.title")}</h3>
+            <p class="sv-help">{t("rs.lead")}</p>
+            {move || match last.get() {
+                None => view! { <p class="sv-help">{t("rs.none")}</p> }.into_any(),
+                Some(r) => {
+                    let at = restart_time(r.at_ms);
+                    let line = if r.automatic { tf("rs.at.auto", &[("time", &at)]) } else { tf("rs.at.user", &[("time", &at), ("user", &r.user)]) };
+                    let bad = matches!(r.outcome, RestartOutcome::NoVideo | RestartOutcome::Failed);
+                    view! {
+                        <p class="sv-events-line" title=when(r.at_ms)>{line}</p>
+                        <p class=if bad { "sv-warn-text" } else { "sv-help" } role="status">{t(outcome_key(r.outcome))}</p>
+                        {tech_details(r.message.clone())}
+                        {r.auto_paused.then(|| view! { <p class="sv-warn-text" role="note"><span aria-hidden="true">"▲ "</span>{t("rs.paused")}</p> })}
+                    }
+                    .into_any()
+                }
+            }}
+            {move || sent.get().then(|| view! { <p class="sv-ok-line" role="status">{t("rs.sent")}</p> })}
+            <div class="sv-restart-foot">
+                <button
+                    type="button"
+                    class="sv-button"
+                    aria-describedby=blocked.map(|_| "sv-restart-why")
+                    disabled=move || blocked.is_some() || busy.get()
+                    on:click=open
+                >
+                    {move || if busy.get() { t("rs.sending") } else { t("rs.button") }}
+                </button>
+                {blocked.map(|k| view! { <p class="sv-help" id="sv-restart-why">{t(k)}</p> })}
+            </div>
+            <dialog node_ref=dlg class="sv-dialog" aria-labelledby="sv-restart-dlg-h">
+                <h3 class="sv-h3" id="sv-restart-dlg-h">{title}</h3>
+                <p>{t("rs.confirm.text")}</p>
+                {move || err.get().map(|e| err_note(&e, None))}
+                <div class="sv-foot">
+                    <button type="button" class="sv-button sv-ghost" autofocus on:click=move |_| close()>{t("cancel")}</button>
+                    <button type="button" class="sv-button sv-primary" disabled=move || busy.get() on:click=confirm>
+                        {move || if busy.get() { t("rs.sending") } else { t("rs.do") }}
+                    </button>
+                </div>
+            </dialog>
         </section>
     }
 }
@@ -871,6 +999,8 @@ fn CameraSettingsCard(cam: Camera, health: RwSignal<Option<Result<CameraHealth, 
     let name = RwSignal::new(cam.with_value(|c| c.name.clone()));
     let enabled = RwSignal::new(cam.with_value(|c| c.enabled));
     let events = RwSignal::new(cam.with_value(|c| c.events));
+    let auto_restart = RwSignal::new(cam.with_value(|c| c.auto_restart));
+    let can_restart = cam.with_value(|c| c.control.can_restart());
     // every override but the event source (the camera's own `events`)
     let fields: Vec<(Field, RwSignal<String>)> = FIELDS.iter().filter(|f| f.name != "event_source").map(|f| (*f, RwSignal::new(String::new()))).collect();
     let fields = StoredValue::new(fields);
@@ -878,6 +1008,7 @@ fn CameraSettingsCard(cam: Camera, health: RwSignal<Option<Result<CameraHealth, 
         name.set(c.name.clone());
         enabled.set(c.enabled);
         events.set(c.events);
+        auto_restart.set(c.auto_restart);
         let m = obj(&c.overrides);
         fields.with_value(|v| {
             for (f, s) in v {
@@ -921,6 +1052,7 @@ fn CameraSettingsCard(cam: Camera, health: RwSignal<Option<Result<CameraHealth, 
             streams: c.streams.clone(),
             overrides,
             probed: None,
+            auto_restart: can_restart.then(|| auto_restart.get_untracked()),
         };
         busy.set(true);
         err.set(None);
@@ -985,6 +1117,17 @@ fn CameraSettingsCard(cam: Camera, health: RwSignal<Option<Result<CameraHealth, 
                     <input type="checkbox" prop:checked=move || enabled.get() on:change=move |ev| enabled.set(event_target_checked(&ev))/>
                     <span>{t("cam.enabled")}</span>
                 </label>
+                <label class="sv-check">
+                    <input
+                        type="checkbox"
+                        aria-describedby="sv-cam-autors-help"
+                        disabled=!can_restart
+                        prop:checked=move || can_restart && auto_restart.get()
+                        on:change=move |ev| auto_restart.set(event_target_checked(&ev))
+                    />
+                    <span>{t("rs.auto")}</span>
+                </label>
+                <p class="sv-help sv-check-help" id="sv-cam-autors-help">{if can_restart { t("rs.auto.help") } else { t("rs.auto.none") }}</p>
                 {fields_view(list, disabled, continuous)}
                 {move || bad.get().map(|k| view! { <p class="sv-form-error" role="alert">{t(k)}</p> })}
                 {move || err.get().map(|e| err_note(&e, None))}
@@ -1096,7 +1239,7 @@ fn AddressCard(cam: Camera, on_saved: Callback<Camera>) -> impl IntoView {
             }
             _ => c.streams.clone(),
         };
-        let input = CameraInput { name: c.name.clone(), enabled: c.enabled, address, control: c.control, events: c.events, streams, overrides: c.overrides.clone(), probed: None };
+        let input = CameraInput { name: c.name.clone(), enabled: c.enabled, address, control: c.control, events: c.events, streams, overrides: c.overrides.clone(), probed: None, auto_restart: None };
         busy.set(true);
         err.set(None);
         saved.set(false);

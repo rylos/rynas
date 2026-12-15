@@ -323,6 +323,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE camera_setting ADD COLUMN folder_id INTEGER;
     ALTER TABLE camera_setting ADD COLUMN limit_action TEXT CHECK (limit_action IN ('delete', 'stop'));
     ALTER TABLE camera ADD COLUMN removed_ms INTEGER;",
+    // 11: camera restart (maintainer's decision 2026-12-15, docs/surveillance/04-decisions.md
+    // D-SV-RESTART): the automatic restart is on for every camera, the existing ones too;
+    // `restart` holds the last restart and what came of it (`crate::restart::Stored`, JSON),
+    // NULL before the first, so the 6-hour spacing outlives a restart of the plugin.
+    "ALTER TABLE camera ADD COLUMN auto_restart INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE camera ADD COLUMN restart TEXT;",
 ];
 
 /// The schema version this build writes.

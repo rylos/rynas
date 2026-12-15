@@ -276,6 +276,20 @@ Typical split, each package in its own module with its own tests:
   changes limits; camera settings get "Recordings folder" and "At the camera's limit"; the
   remove-camera dialog asks keep or delete; the alert rule dialog has the two problems;
   rynas notification titles `surveillance.rotation` and `.limit_reached`; en/it/ru/zh-CN.
+- Camera restart (maintainer's decision of 2026-12-15, D-SV-RESTART; not released yet):
+  migration 11 (`camera.auto_restart` on for every camera, `camera.restart` JSON state);
+  `drivers::reboot` (ONVIF `SystemReboot`, ISAPI `PUT /ISAPI/System/reboot`, Foscam CGI
+  `rebootSystem`), `POST cameras/{id}/restart` (manage right, audit `restart`), the automatic
+  restart in `src/restart.rs` on the problems' watch tick (control interface answering, video
+  missing 10 min, at most once every 6 h, spacing kept in the index before the command goes,
+  outcome waited for, pause after a restart that did not help), alerts `camera_restarted` and
+  `restart_failed` (default "Camera problems" rule, older indexes get it once; rynasd codes
+  `surveillance.camera_restarted` / `.restart_failed`). UI: "Restart" card on the camera page
+  (last restart with time, user or automatic, outcome, pause; button with confirmation or the
+  reason it is off), "Restart automatically" in camera settings, the problem in the alert rule
+  dialog; en/it/ru/zh-CN. Bench knobs `--test-restart-timers` and the fakecam quirk `rtspdead`.
+  Not yet: the rynas notification titles of the two codes (rynas-ui), a restart of a real
+  camera through rynas.
 - Deferred: camera push (D-SV-PUSH: inbound listener, firewall row, camera writes); zones of
   interest from the camera (needs real-camera fixtures); snapshots attached to e-mail and ntfy;
   "events lost" (event source down, stream up) as an alert.

@@ -590,6 +590,23 @@ pub async fn rtsp_port(http: &HttpClient, target: &CameraTarget) -> Result<Optio
     run.await.map_err(|e| e.into_driver(creds))
 }
 
+/// Restarts the camera: the device service's `SystemReboot` (ONVIF Core, "System", every
+/// profile; onvif-zeep-async exposes it as `devicemgmt.SystemReboot`). The camera answers a
+/// message ("Rebooting in 30 seconds") and leaves the network for a minute or two.
+pub async fn reboot(http: &HttpClient, target: &CameraTarget) -> Result<(), DriverError> {
+    let creds = target.credentials.as_ref();
+    if creds.is_none() {
+        return Err(DriverError::NoCredentials);
+    }
+    let run = async {
+        let mut s = Session::new(http, target);
+        let _ = s.measure_clock().await;
+        let dev = s.device_url();
+        s.call(&dev, "", "<tds:SystemReboot/>", true, None).await.map(|_| ())
+    };
+    run.await.map_err(|e| e.into_driver(creds))
+}
+
 async fn checks(http: &HttpClient, target: &CameraTarget) -> Result<Vec<SetupFinding>, OnvifError> {
     let mut s = Session::new(http, target);
     let offset = s.measure_clock().await?;

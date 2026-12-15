@@ -124,6 +124,32 @@ Start|Pulse|End, received_at, camera_time?, raw }`.
 - Reliability (`research/cameras-and-events.md` §4.4): watchdog per source, reconnect with
   exponential backoff, "events lost since …" shown, no pull-point leaks, walk test showing the
   last raw event per camera.
+- **Camera restart (D-SV-RESTART, `src/restart.rs`)**: `POST cameras/{id}/restart` (`manage`,
+  audited as `restart`; 409 without a control protocol, disabled or without credentials, 502
+  when the camera refuses) sends the control protocol's restart (`drivers::reboot`: ONVIF
+  `SystemReboot`, ISAPI `PUT /ISAPI/System/reboot`, Foscam CGI `rebootSystem`) with the stored
+  credentials. **Automatic** (`Camera::auto_restart`, default on, migration 11 turns it on for
+  existing cameras): on the camera problems' watch tick (every 30 s, RAM only, no request to
+  the camera) a camera is restarted when it is enabled, has credentials and a protocol with a
+  restart, its event source is subscribed (the control interface answers), and a stream of it
+  runs (recorded, or watched live) without video for 10 minutes, with a failure a restart may
+  fix (not a refused login, not a missing stream); at most once every 6 hours, counted from
+  its last restart (by hand too), which is written to the index (`camera.restart`, JSON)
+  **before** the command goes, so neither a crash nor a plugin restart shortens the spacing.
+  After a restart the outcome waits for the video: back → `video_back`; the camera answers
+  again (after being seen down, or 10 minutes after the command when that was not seen) and
+  the video is still missing 10 minutes later → `no_video` and automatic restarts **pause**
+  until the video has come back once or a user restarts it; a refused command → `failed`.
+  An unreachable camera is never restarted and its wait does not run out (the `offline` alert
+  speaks). Alerts: `camera_restarted` (automatic restart sent) and `restart_failed` (refused,
+  or no video), through the rules naming `camera_restarted` (the default "Camera problems"
+  rule does, older indexes get it once), as `surveillance.camera_restarted` /
+  `.restart_failed`; restarts by hand alert nobody. The camera page shows "Restarted at
+  HH:MM (automatic)" or "… by <user>", the outcome and the pause; camera settings have
+  "Restart automatically when the video is missing" (disabled, with the reason, for a camera
+  without a control protocol). Test bench: `--test-restart-timers missing,every,verify,tick`
+  (seconds, only with `--trust-uid`; `SURV_RESTART_TIMERS` in `start.sh`) and the fakecam
+  quirk `rtspdead` (RTSP on the web port closed until a restart command).
 
 ### 4.3 State machine (per camera)
 
