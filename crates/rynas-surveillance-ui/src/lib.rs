@@ -4,7 +4,7 @@
 //! in the plugin's package, so the shell's wasm carries none of it.
 //!
 //! The rail with its sections: Live (video, V3), Timeline and Events (one screen of recorded
-//! footage, V4), Cameras and Settings.
+//! footage, V4), Alerts (history, snoozes and rules, V5), Cameras and Settings.
 
 pub mod api;
 pub mod camera_page;
@@ -26,6 +26,10 @@ pub mod scrub;
 pub mod shortcuts;
 pub mod timeline;
 pub mod zone;
+// V5: events, alerts, integrations (work package U)
+pub mod alerts;
+pub mod counts;
+pub mod integrations;
 
 use leptos::prelude::*;
 use rynas_api_types::surveillance::SurveillanceStatus;
@@ -53,18 +57,21 @@ pub enum Section {
     Live,
     Timeline,
     Events,
+    /// V5: the alert history, snoozes and rules.
+    Alerts,
     Cameras,
     Settings,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [Section::Live, Section::Timeline, Section::Events, Section::Cameras, Section::Settings];
+    pub const ALL: [Section; 6] = [Section::Live, Section::Timeline, Section::Events, Section::Alerts, Section::Cameras, Section::Settings];
 
     pub fn slug(self) -> &'static str {
         match self {
             Section::Live => "",
             Section::Timeline => "timeline",
             Section::Events => "events",
+            Section::Alerts => "alerts",
             Section::Cameras => "cameras",
             Section::Settings => "settings",
         }
@@ -75,6 +82,7 @@ impl Section {
             Section::Live => "nav.live",
             Section::Timeline => "nav.timeline",
             Section::Events => "nav.events",
+            Section::Alerts => "nav.alerts",
             Section::Cameras => "nav.cameras",
             Section::Settings => "nav.settings",
         }
@@ -222,6 +230,8 @@ fn Root() -> impl IntoView {
                     .into_any(),
                     Status::Ready(_) if section.get() == Section::Cameras => view! { <cameras::CamerasSection/> }.into_any(),
                     Status::Ready(_) if section.get() == Section::Settings => view! { <camera_page::SettingsSection/> }.into_any(),
+                    // V5: alert history, snoozes, rules
+                    Status::Ready(_) if section.get() == Section::Alerts => view! { <alerts::AlertsSection/> }.into_any(),
                     // the live video (V3)
                     Status::Ready(_) if section.get() == Section::Live => view! { <live::LiveSection/> }.into_any(),
                     // the recordings: one screen, the list in front from the rail's Events (V4)
@@ -244,6 +254,7 @@ mod tests {
         assert_eq!(Section::of_path("/surveillance/timeline?day=2026-12-13"), Section::Timeline);
         assert_eq!(Section::of_path("/surveillance/events/12"), Section::Events);
         assert_eq!(Section::of_path("/surveillance/cameras"), Section::Cameras);
+        assert_eq!(Section::of_path(alerts::ALERTS), Section::Alerts);
         assert_eq!(Section::of_path("/surveillance/settings#x"), Section::Settings);
         assert_eq!(Section::of_path("/surveillance/nope"), Section::Live);
         for s in Section::ALL {

@@ -410,6 +410,21 @@ impl Engine {
         action: Option<rynas_api_types::devices::PushAction>,
         allow: &(dyn Fn(&str) -> bool + Sync),
     ) -> usize {
+        self.push_direct_with(n, category, action, None, allow).await
+    }
+
+    /// [`Engine::push_direct`] with a Surveillance alert's part in the payload
+    /// ([`rynas_api_types::devices::PushPayload::surveillance`]): rynasd pushes an alert to the
+    /// devices of the users the plugin named (`allow`), whatever the rules say (the plugin's
+    /// own rules, rights and snoozes already chose them).
+    pub async fn push_direct_with(
+        &self,
+        n: &Notification,
+        category: &str,
+        action: Option<rynas_api_types::devices::PushAction>,
+        surveillance: Option<rynas_api_types::surveillance::SurveillancePush>,
+        allow: &(dyn Fn(&str) -> bool + Sync),
+    ) -> usize {
         let Some(dir) = self.0.push.get().cloned() else { return 0 };
         let targets = match self.targets() {
             Ok(t) => t,
@@ -437,6 +452,7 @@ impl Engine {
                 source: e.source,
                 ts_ms: e.ts_ms,
                 action: action.clone(),
+                surveillance: surveillance.clone(),
                 ..Default::default()
             };
             match webpush::post(&sub, &webpush::payload_json(p), "high").await {
@@ -451,14 +467,19 @@ impl Engine {
         sent
     }
 
-    /// Whether a personal event (an opt-in category: a user's file transfers) may go to the
-    /// target whose stored `config` this is: a `device` target only when its device belongs to
-    /// the event's `user`; every other kind when a rule names the category (checked by the
-    /// matcher).
+    /// Whether a personal event (an opt-in category: a user's file transfers, a Surveillance
+    /// alert) may go to the target whose stored `config` this is: a `device` target only when
+    /// its device belongs to the event's `user` (never for a Surveillance alert: rynasd pushes
+    /// those itself); every other kind when a rule names the category (checked by the matcher).
     fn personal_ok(&self, config: &str, n: &Notification) -> bool {
         let Ok(TargetConfig::Device { device_id }) = serde_json::from_str::<TargetConfig>(config) else {
             return !config.contains("\"kind\":\"device\"");
         };
+        // a Surveillance alert reaches devices only through rynasd's direct push, to the users
+        // the plugin named (rights and snoozes applied): never through a rule
+        if n.category == NotifyCategory::Surveillance {
+            return false;
+        }
         let user = n.fields.get("user").map(String::as_str).unwrap_or("");
         !user.is_empty()
             && self

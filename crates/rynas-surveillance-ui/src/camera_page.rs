@@ -408,6 +408,11 @@ pub fn SettingsSection() -> impl IntoView {
                 .into_any()
             }
         }}
+        // V5: MQTT / Home Assistant and webhooks (administrators)
+        <Show when=move || admin.get()>
+            <crate::integrations::MqttCard/>
+            <crate::integrations::WebhooksCard/>
+        </Show>
     }
 }
 
@@ -470,6 +475,12 @@ pub fn CameraPage(id: u64) -> impl IntoView {
                         </Show>
                     </div>
                     {added.then(|| view! { <p class="sv-ok-line" role="status">{t("cam.added")}</p> })}
+                    // V5: silence this camera's alerts for a while
+                    <Show when=move || rights.get().alerts>
+                        <div class="sv-cam-snooze">
+                            <crate::alerts::SnoozeControl camera=Some(id) admin=Signal::derive(move || admin.get())/>
+                        </div>
+                    </Show>
                     // a still from the camera, as Home Assistant's generic camera flow shows a preview
                     // before confirming (generic/strings.json, user_confirm); hidden when it fails
                     <Show when=move || rights.get().live && !snap_failed.get()>

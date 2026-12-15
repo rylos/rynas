@@ -259,6 +259,8 @@ async fn device(
             state: field_of(e, "state"),
             user: field_of(e, "user"),
             action: None,
+            // a Surveillance alert never goes to a device through the rules (rynasd pushes it)
+            surveillance: None,
         })
         .collect();
     if payloads.is_empty() {

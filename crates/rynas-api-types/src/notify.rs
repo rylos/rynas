@@ -34,10 +34,15 @@ pub enum NotifyCategory {
     /// category, and delivered to `device` targets only when the device belongs to the
     /// event's `user` (docs/phase2/mobile-devices.md §4).
     Files,
+    /// The Surveillance plugin's alerts (`surveillance.motion`): selected only by rules that
+    /// name this category; never delivered to `device` targets through rules (rynasd pushes
+    /// them to the devices of the users the plugin names, `docs/surveillance/01-architecture.md`
+    /// §11).
+    Surveillance,
 }
 
 impl NotifyCategory {
-    pub const ALL: [NotifyCategory; 10] = [
+    pub const ALL: [NotifyCategory; 11] = [
         Self::Storage,
         Self::Hardware,
         Self::Ups,
@@ -48,6 +53,7 @@ impl NotifyCategory {
         Self::App,
         Self::Task,
         Self::Files,
+        Self::Surveillance,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -62,6 +68,7 @@ impl NotifyCategory {
             Self::App => "app",
             Self::Task => "task",
             Self::Files => "files",
+            Self::Surveillance => "surveillance",
         }
     }
 
@@ -72,7 +79,7 @@ impl NotifyCategory {
     /// Events of this category reach a rule only when the rule names it (personal events, not
     /// for the administrators' catch-all rules).
     pub fn opt_in(self) -> bool {
-        self == Self::Files
+        matches!(self, Self::Files | Self::Surveillance)
     }
 }
 

@@ -264,6 +264,17 @@ nev.files.job_failed.kind.sync	同步失败
 nev.files.job_failed.body	{error_path} · {error_code}
 nev.files.job_failed.body_2	{error_code}
 nev.files.job_failed.body_3	{error}
+nev.surveillance.motion.title	{kind}：{camera}
+nev.surveillance.motion.kind.motion	移动
+nev.surveillance.motion.kind.pir	移动（红外）
+nev.surveillance.motion.kind.line	越线
+nev.surveillance.motion.kind.field	入侵
+nev.surveillance.motion.kind.tamper	遮挡破坏
+nev.surveillance.motion.kind.io	报警输入
+nev.surveillance.motion.kind.other	摄像机事件
+nev.surveillance.offline.title	摄像头离线：{camera}
+nev.surveillance.online.title	摄像头已恢复在线：{camera}
+nev.surveillance.disk_full.title	录像已停止，卷已满：{camera}
 nev.files.job_failed.error_code.permission_denied	没有权限执行此操作
 nev.files.job_failed.error_code.not_found	找不到项目，可能已被移动或删除
 nev.files.job_failed.error_code.already_exists	已存在同名项目
@@ -2765,6 +2776,7 @@ nt.cat.backup	备份
 nt.cat.app	应用
 nt.cat.task	任务
 nt.cat.files	文件
+nt.cat.surveillance	视频监控
 nt.source	来源
 nt.key	事件键
 nt.key_help	在末尾加 * 可静默所有具有相同前缀的事件。

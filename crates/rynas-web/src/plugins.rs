@@ -496,9 +496,102 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Activity<T> {
 /// The Photos plugin's public links (D-PH-LINK), outside the session: the page `/s/<key>` and
 /// its API `/api/v1/public/photos/<key>/…`, forwarded without a user (the plugin checks the key,
 /// the link's end and its password). Only GET and POST, small bodies, a link's own cookie as a
-/// header; the session cookie never goes.
+/// header; the session cookie never goes. V5: the Surveillance plugin's webhooks.
 pub fn public_routes() -> Router<AppState> {
-    Router::new().route("/public/photos/{key}/{*rest}", any(forward_public))
+    Router::new()
+        .route("/public/photos/{key}/{*rest}", any(forward_public))
+        // V5: the Surveillance plugin's incoming webhooks (their token, checked by the plugin)
+        .route("/public/surveillance/hooks/{token}", any(forward_hook))
+}
+
+/// Calls of the public webhook route per second, every hook and caller together, before
+/// anything reaches the plugin (each hook has its own limit there, 10 a second): a flood of
+/// guessed tokens neither keeps the plugin busy nor wakes it again and again.
+pub const HOOK_CALLS_PER_S: u32 = 30;
+
+/// A fixed one-second window over every call.
+#[derive(Debug)]
+pub struct SecondWindow {
+    max: u32,
+    cur: Mutex<Option<(Instant, u32)>>,
+}
+
+impl SecondWindow {
+    pub const fn new(max: u32) -> Self {
+        Self { max, cur: Mutex::new(None) }
+    }
+
+    /// Whether one more call fits in the second that `now` falls in.
+    pub fn admit(&self, now: Instant) -> bool {
+        let mut cur = self.cur.lock().unwrap_or_else(|e| e.into_inner());
+        match cur.as_mut() {
+            Some((start, n)) if now.saturating_duration_since(*start) < Duration::from_secs(1) => {
+                if *n >= self.max {
+                    return false;
+                }
+                *n += 1;
+            }
+            _ => *cur = Some((now, 1)),
+        }
+        true
+    }
+}
+
+static HOOK_CALLS: SecondWindow = SecondWindow::new(HOOK_CALLS_PER_S);
+
+/// A webhook's token as the Surveillance plugin makes them (URL-safe characters).
+fn valid_hook_token(t: &str) -> bool {
+    t.len() == rynas_api_types::surveillance::WEBHOOK_TOKEN_LEN && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `POST /api/v1/public/surveillance/hooks/<token>`: an outside system's event for a camera,
+/// forwarded without a user (no session, no cookie) to the plugin's `public/hooks/<token>`,
+/// which checks the token (only its hash is stored) and limits the rate. A small JSON body
+/// at most; nothing but the status and a JSON answer comes back.
+async fn forward_hook(State(st): State<AppState>, UrlPath(token): UrlPath<String>, req: Request) -> Response {
+    let gone = || Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such webhook".to_string()).into_response();
+    if !valid_hook_token(&token) {
+        return gone();
+    }
+    if req.method() != axum::http::Method::POST {
+        return Error::new(StatusCode::METHOD_NOT_ALLOWED, error_codes::BAD_REQUEST, "POST only".to_string()).into_response();
+    }
+    if !HOOK_CALLS.admit(Instant::now()) {
+        let mut r = Error::new(StatusCode::TOO_MANY_REQUESTS, error_codes::RATE_LIMITED, "too many webhook calls: try again in a second".to_string()).into_response();
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return r;
+    }
+    let id = rynas_api_types::surveillance::PLUGIN_ID;
+    let socket = st.plugins.socket(id);
+    if !socket.exists() {
+        return gone();
+    }
+    let (parts, body) = req.into_parts();
+    let declared = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > PUBLIC_BODY as u64) {
+        return Error::new(StatusCode::PAYLOAD_TOO_LARGE, error_codes::PAYLOAD_TOO_LARGE, "request body too large".to_string()).into_response();
+    }
+    let target = format!("/v1/plugins/{id}/public/hooks/{token}");
+    let headers: Vec<_> = [header::CONTENT_TYPE].iter().filter_map(|n| parts.headers.get(n).map(|v| (n.clone(), v.clone()))).collect();
+    let body = Body::new(Limited::new(body, PUBLIC_BODY).map_err(axum::Error::new));
+    let client = RynasdClient::new(socket);
+    let resp = match client.send_stream_anonymous(parts.method, &target, &headers, body).await {
+        Ok(r) => r,
+        Err(UpstreamError::Unavailable(m)) => {
+            tracing::warn!("plugin {id}: {m}");
+            return Error::new(StatusCode::SERVICE_UNAVAILABLE, error_codes::BACKEND_UNAVAILABLE, format!("the {id} plugin does not answer")).into_response();
+        }
+        Err(e) => return Error::from(e).into_response(),
+    };
+    let (rparts, incoming) = resp.into_parts();
+    let mut out = Response::new(Body::new(incoming));
+    *out.status_mut() = rparts.status;
+    for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+        if let Some(v) = rparts.headers.get(&name) {
+            out.headers_mut().insert(name, v.clone());
+        }
+    }
+    out
 }
 
 /// The page of a public link (outside `/api`).
@@ -636,6 +729,17 @@ async fn share_page_below(State(plugins): State<std::sync::Arc<Plugins>>, UrlPat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_public_webhook_route_takes_a_bounded_number_of_calls_a_second() {
+        let w = SecondWindow::new(HOOK_CALLS_PER_S);
+        let t0 = Instant::now();
+        let took = (0..100).filter(|i| w.admit(t0 + Duration::from_millis(*i))).count();
+        assert_eq!(took, HOOK_CALLS_PER_S as usize);
+        // the next second takes calls again
+        assert!(w.admit(t0 + Duration::from_millis(1000)));
+        assert!(!valid_hook_token("short") && !valid_hook_token(&"a".repeat(31)) && valid_hook_token(&"a-_9".repeat(8)));
+    }
 
     fn manifest(dir: &Path, folder: &str, text: &str) {
         std::fs::create_dir_all(dir.join(folder)).unwrap();

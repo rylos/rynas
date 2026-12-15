@@ -369,7 +369,7 @@ rynas-surveillance {
    Player + lanes on the left, the event list on the right from 1100 px; below that the list is
    a tab under the player. One kind palette for both themes (mid tones readable on light and
    dark). Nothing scrolls sideways: the lanes fit the width (zoom instead), controls wrap. */
-.sv-tl {
+.sv-tl, .sv-al {
   --sv-k-motion: #d9902a;
   --sv-k-pir: #e2553f;
   --sv-k-line: #c2408a;
@@ -550,3 +550,118 @@ rynas-surveillance {
 .sv-cal-dot { width: 8px; height: 8px; border-radius: 999px; margin-left: auto; flex: none; }
 .sv-cal-bar { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); height: 6px; border-radius: 2px; overflow: hidden; background: var(--sv-track); }
 .sv-cal-bar i { display: block; background: var(--accent, #5b9cf5); opacity: 0; }
+
+/* --- V5: alerts, snoozes, rules, counts, MQTT, webhooks (work package U) ----------------------
+   Same rule: nothing scrolls sideways; rows and menus wrap at 390 px, buttons stay finger-sized. */
+.sv-al { min-width: 0; }
+.sv-al-lead { margin-bottom: 12px; }
+.sv-al .sv-sec-head { margin-bottom: 8px; }
+/* the Snooze control */
+.sv-snz { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.sv-snz-on { margin: 0; font-size: 0.9rem; font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.sv-snz-menu { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-basis: 100%; min-width: 0; }
+.sv-snz-all { flex-basis: 100%; }
+.sv-snz-open { flex-basis: 100%; }
+.sv-ltile .sv-snz { flex: 0 1 auto; }
+.sv-ltile .sv-snz.sv-snz-open { flex-basis: 100%; }
+.sv-cam-snooze { margin: 0 0 12px; max-width: 960px; }
+.sv-snz-list { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sv-snz-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 6px 10px; border: 1px solid var(--border, rgba(127, 127, 127, 0.25)); border-radius: 8px; min-width: 0; }
+.sv-snz-what { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; overflow-wrap: anywhere; }
+.sv-snz-cam { font-weight: 600; }
+.sv-card .sv-snz { margin-top: 8px; }
+/* history */
+.sv-al-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.sv-al-item { border: 1px solid var(--border, rgba(127, 127, 127, 0.25)); border-radius: 10px; padding: 8px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.sv-al-main { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.sv-al-thumb { flex: none; width: 128px; height: 72px; object-fit: cover; border-radius: 6px; background: #0b0d10; }
+.sv-al-nothumb { display: flex; align-items: center; justify-content: center; color: #98a2b3; font-size: 1.2rem; }
+.sv-al-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 auto; }
+.sv-al-line { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; overflow-wrap: anywhere; }
+.sv-al-cam { font-weight: 600; min-width: 0; }
+.sv-al-meta { color: var(--text-muted, inherit); font-size: 0.875rem; }
+.sv-al-time { font-variant-numeric: tabular-nums; color: var(--text, inherit); }
+.sv-al-st { white-space: normal; }
+.sv-al-st-sent { color: var(--success, #3cc47c); border-color: currentColor; }
+.sv-al-st-pending { color: var(--info, #56c2e6); border-color: currentColor; }
+.sv-al-st-warn { color: var(--warning, #e7a93a); border-color: currentColor; }
+.sv-al-st-quiet { color: var(--text-subtle, #98a2b3); }
+.sv-al-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; min-width: 0; }
+.sv-al-actions .sv-snz { flex: 1 1 auto; margin-top: 0; }
+.sv-al-item .sv-ok-line { margin: 0; }
+/* rules */
+.sv-alr-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.sv-alr { border: 1px solid var(--border, rgba(127, 127, 127, 0.25)); border-radius: 10px; padding: 8px 12px; min-width: 0; }
+.sv-alr-off .sv-alr-name, .sv-alr-off .sv-alr-line { opacity: 0.6; }
+.sv-alr-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.sv-alr-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.sv-alr-line { margin: 4px 0 0; font-size: 0.9rem; overflow-wrap: anywhere; color: var(--text-muted, inherit); }
+.sv-alr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.sv-alr-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.sv-switch { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; cursor: pointer; font-size: 0.9rem; min-height: 32px; }
+.sv-switch input { width: 20px; height: 20px; margin: 0; flex: none; }
+/* the rule dialog */
+.sv-al-dialog { width: min(600px, calc(100vw - 24px)); }
+.sv-al-form { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sv-al-form .sv-field { margin: 6px 0; }
+.sv-al-set { margin: 8px 0; }
+.sv-al-checks { display: flex; flex-wrap: wrap; gap: 6px 14px; min-width: 0; }
+.sv-al-checks .sv-check-inline { min-height: 32px; align-items: center; overflow-wrap: anywhere; min-width: 0; }
+.sv-al-checks .sv-check-inline input { margin-top: 0; }
+.sv-al-hours { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 6px; }
+.sv-al-offline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.sv-al-offline .sv-check-inline { overflow-wrap: anywhere; min-width: 0; }
+.sv-al-offline .sv-num { flex: 1 1 200px; min-width: 0; }
+.sv-al-offline .sv-num input { flex: 0 1 90px; max-width: 110px; }
+.sv-al-offline .sv-unit { overflow-wrap: anywhere; min-width: 0; }
+.sv-kdot.sv-al-pb { background: var(--danger, #f37575); border-radius: 2px; }
+.sv-al-dialog input[type=text], .sv-al-dialog input[type=number], .sv-al-dialog input[type=time], .sv-wh-dialog textarea {
+  font: inherit; color: inherit; background: var(--bg-sunken, transparent); border: 1px solid var(--border-strong, rgba(127, 127, 127, 0.5));
+  border-radius: 8px; padding: 6px 8px; min-height: 36px; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
+}
+.sv-al-dialog input[type=time] { width: auto; }
+.sv-al-dialog .sv-num input { flex: 1 1 80px; width: auto; }
+.sv-al-nums { grid-template-columns: repeat(auto-fill, minmax(min(100%, 160px), 1fr)); margin: 6px 0; }
+.sv-al-dialog .sv-check, .sv-al-dialog .sv-radio { overflow-wrap: anywhere; }
+.sv-al-dialog legend { font-weight: 600; }
+.sv-al-dialog *, .sv-wh-dialog * { box-sizing: border-box; }
+/* counts above the event list */
+.sv-cnt { min-width: 0; padding-bottom: 6px; border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25)); margin-bottom: 4px; }
+.sv-cnt-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.sv-cnt-title { margin: 0; font-size: 0.9rem; }
+.sv-cnt-toggle { display: flex; gap: 4px; }
+.sv-cnt-toggle .sv-button[aria-pressed="true"] { background: var(--row-sel, rgba(80, 140, 255, 0.18)); border-color: var(--accent, #5b9cf5); font-weight: 600; }
+.sv-cnt-bars { list-style: none; margin: 6px 0 0; padding: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; min-height: 92px; min-width: 0; }
+.sv-cnt-item { min-width: 0; }
+.sv-cnt-bars { overflow-x: clip; }
+.sv-cnt-bar { all: unset; box-sizing: border-box; display: flex; flex-direction: column; align-items: stretch; gap: 2px; width: 100%; height: 92px; cursor: pointer; border-radius: 4px; padding: 0 1px; }
+.sv-cnt-bar:hover { background: var(--surface-hover, rgba(127, 127, 127, 0.1)); }
+.sv-cnt-bar:focus-visible { outline: 2px solid var(--accent, #7aa2f7); outline-offset: 1px; }
+.sv-cnt-n { font-size: 0.65rem; text-align: center; min-height: 0.9em; line-height: 1; font-variant-numeric: tabular-nums; color: var(--text-muted, inherit); overflow: hidden; }
+.sv-cnt-track { position: relative; flex: 1 1 auto; display: flex; align-items: flex-end; border-radius: 3px; background: rgba(127, 127, 127, 0.1); overflow: hidden; }
+.sv-cnt-fill { display: block; width: 100%; background: var(--accent, #5b9cf5); border-radius: 3px 3px 0 0; }
+.sv-cnt-new .sv-cnt-fill { background: #d9902a; }
+.sv-cnt-al { position: absolute; top: 3px; left: 50%; width: 6px; height: 6px; margin-left: -3px; border-radius: 999px; background: var(--danger, #f37575); }
+.sv-cnt-lbl { font-size: 0.65rem; text-align: center; color: var(--text-muted, inherit); white-space: nowrap; overflow: visible; display: flex; justify-content: center; line-height: 1.2; min-height: 1.2em; }
+.sv-cnt-wait { opacity: 0.4; }
+/* MQTT and webhooks */
+.sv-mq-status { margin: 8px 0 12px; }
+.sv-mq-form, .sv-mq-pw, .sv-wh-add { margin-top: 12px; min-width: 0; }
+.sv-mq-pw { border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25)); padding-top: 12px; }
+.sv-mq-pw-state { margin: 4px 0; }
+.sv-mq-pw-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; min-width: 0; }
+.sv-main .sv-mq-pw-row input[type=password] { flex: 1 1 200px; width: auto; }
+.sv-wh-list { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sv-wh { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 8px 10px; border: 1px solid var(--border, rgba(127, 127, 127, 0.25)); border-radius: 8px; min-width: 0; }
+.sv-wh-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.sv-wh-name { font-weight: 600; }
+.sv-wh-meta { font-size: 0.85rem; color: var(--text-muted, inherit); }
+.sv-wh-add { border-top: 1px solid var(--border, rgba(127, 127, 127, 0.25)); padding-top: 12px; }
+.sv-wh-dialog { width: min(560px, calc(100vw - 24px)); }
+.sv-wh-url { resize: none; word-break: break-all; overflow-wrap: anywhere; white-space: pre-wrap; }
+@media (max-width: 599px) {
+  .sv-al-thumb { width: 96px; height: 54px; }
+  .sv-switch { margin-left: 0; }
+  .sv-al-dialog, .sv-wh-dialog { padding: 12px 14px; }
+  .sv-al .sv-button, .sv-snz .sv-button, .sv-mq-form .sv-button, .sv-mq-pw .sv-button, .sv-wh .sv-button, .sv-wh-add .sv-button, .sv-al-dialog .sv-button, .sv-wh-dialog .sv-button { min-height: 40px; }
+}

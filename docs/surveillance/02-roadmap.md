@@ -215,3 +215,54 @@ Typical split, each package in its own module with its own tests:
 - Not yet (needs the real cameras or hardware): the §9.1.8 timings on the QNAP and the DS920+,
   an exported clip in VLC and on a phone, one idle hour with `fatrace` on the DS920+ after a
   review session, Firefox and Safari.
+
+**V5, events, alerts, integrations (2026-12-15, not released yet; packages in `v5-work-packages.md`):**
+
+- Index migration 8: `alert_rule`, `alert` (history with state, snapshot, suppressed count,
+  recipients, resent), `snooze`, `webhook` (token hash only); MQTT settings in `meta`.
+- Plugin: rules with checks, a pure evaluator (kinds, cameras, schedule across midnight in the
+  NAS zone, "N in T", cooldown per rule and camera, suppressed count), recipients from the
+  audience ∩ `alerts` right − snoozes, snooze presets (20 min, 1/2/4/8 h, rest of the day; for
+  everyone by administrators), history (rights-filtered, paged, pruned at insert), "send
+  again", snapshots (camera picture or prebuffer key frame, 0600), per-day/week counts (DST
+  safe), the root-only alerts feed, the default rule with the first camera; MQTT client with
+  HA discovery (motion, snapshot, record mode, last event; record mode from HA), webhooks in.
+- rynasd: feed reader → rynas-notify (category `surveillance`, opt-in, quiet unless the rule
+  says notify) and direct device push with the payload's `surveillance` part; the MQTT
+  password sealed and delivered; the plugin started at boot when it is stopped. rynas-web: the
+  public webhook route (no session) and the MQTT secret route.
+- UI: Alerts section (history with snapshot, open in the timeline, send again; rules dialog;
+  snoozes), Snooze menu on Live tiles, the camera page and history items, counts above Events
+  (14 days / 12 weeks), MQTT / Home Assistant and Webhooks cards in Settings; en/it/ru/zh-CN.
+- Bench (port 18747, 3 fake cameras, rynasd `--dry-system`, real feed and notify engine, no
+  real targets): fake motion → stored notification in 325–400 ms (417 ms seen by the API
+  poll) with camera name, kind and timeline link, snapshot 19 KB JPEG; a flood of 20 motion
+  pulses → 1 alert, 19 suppressed, 1 notification; a 20-minute snooze by both administrators
+  on one camera → that alert `snoozed`, nothing sent, the other cameras still alert; a user
+  without the right gets 404 on the snapshot and an empty history; MQTT against a mosquitto 2
+  container: 4 retained configs per camera, motion ON/OFF, event and snapshot, a rename
+  re-published at once, `record_mode/set continuous` from the broker applied to the camera;
+  idle 170 s with MQTT connected: 0 bytes written by the plugin. UI at 1440 and 390 px
+  without horizontal scroll (Alerts, Live, camera page, Events, Settings, dialogs open).
+- Review (2026-12-15): camera problems as alerts through the same rules, recipients, snoozes,
+  history, feed and push (`AlertRuleInput.events/problems/offline_min`, `AlertProblem`,
+  migration 9 `alert.problem`, codes `surveillance.offline`/`.online`/`.disk_full`): a camera
+  whose stream and event source are both down for `offline_min` (default 10) minutes alerts
+  once, and once more when it is back; a recorder stopped by the disk-full guard alerts once;
+  episodes that alerted survive a plugin restart (`meta` `alerts.problems`); a second default
+  rule "Camera problems" (administrators, push) with the first camera or at the start of an
+  older index. The public webhook route takes at most 30 calls/s in all (429, `Retry-After`)
+  before anything reaches the plugin. A snooze ending on another day shows the day ("Wed 16
+  Dec, 00:00"). The rule dialog refuses a rule without push and other targets (the server
+  did). rynasd's feed reader on the bench (`--dry-system`) looks for a restarted plugin again
+  every 5 s instead of waiting for a unit start that never comes there.
+  Bench (18748, headless chromium): rule dialog with the new "What sends an alert" part at
+  1440/390 px, no horizontal scroll, it/ru/zh-CN without raw keys; a rest-of-day snooze reads
+  "until Wed, Dec 16, 12:00 AM"; a fake camera stopped with the rule at 1 minute gave one
+  offline alert after 81 s (none more in the next 60 s) and one back-online alert when it came
+  back, each to the two administrators only, as `surveillance.offline`/`.online`.
+- Deferred: camera push (D-SV-PUSH: inbound listener, firewall row, camera writes); zones of
+  interest from the camera (needs real-camera fixtures); snapshots attached to e-mail and ntfy;
+  "events lost" (event source down, stream up) as an alert.
+- Not yet (needs the real cameras or hardware): the 3 s path to a real phone through the push
+  service, a real Home Assistant, one idle hour with `fatrace` on the DS920+.

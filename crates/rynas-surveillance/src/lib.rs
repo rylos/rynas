@@ -32,9 +32,14 @@
 //! [`timeline`] (day and month summaries, clip queries, review state, locks), [`playback`]
 //! (recorded footage by time: key frames, thumbnails, the playback WebSocket, `view.mp4`,
 //! HLS VOD, exports), [`audit`] (who watched, exported, locked, deleted).
+//!
+//! V5 (events, alerts, integrations; owners per file in `docs/surveillance/v5-work-packages.md`):
+//! [`alerts`] (rules, snoozes, history with snapshots, the feed rynasd reads, counts),
+//! [`mqtt`] (MQTT client with Home Assistant discovery), [`hooks`] (incoming webhooks).
 
 pub mod access;
 pub mod activation;
+pub mod alerts;
 pub mod api;
 pub mod audit;
 pub mod camera;
@@ -42,9 +47,11 @@ pub mod db;
 pub mod discovery;
 pub mod drivers;
 pub mod health;
+pub mod hooks;
 pub mod ingest;
 pub mod live;
 pub mod media;
+pub mod mqtt;
 pub mod pipeline;
 pub mod playback;
 pub mod probe;

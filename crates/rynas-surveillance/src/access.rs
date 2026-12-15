@@ -80,6 +80,11 @@ impl AccessList {
         self.file.read().unwrap_or_else(|e| e.into_inner()).users.iter().find(|u| u.name == name).cloned()
     }
 
+    /// Every user of the list.
+    pub fn users(&self) -> Vec<AccessUser> {
+        self.file.read().unwrap_or_else(|e| e.into_inner()).users.clone()
+    }
+
     /// The applied revision.
     pub fn revision(&self) -> u64 {
         self.file.read().unwrap_or_else(|e| e.into_inner()).revision

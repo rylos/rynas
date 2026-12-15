@@ -1766,6 +1766,566 @@ pub struct AuditList {
     pub next_before: Option<u64>,
 }
 
+// --- events, alerts, integrations (V5, `docs/surveillance/v5-work-packages.md`) ---------------
+
+/// When an [`AlertRule`] applies, in the NAS's time zone: days of the week and a window of the
+/// day. `from_min == to_min`: the whole day; `from_min > to_min`: across midnight (22:00–06:00
+/// belongs to the day it starts on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertSchedule {
+    /// Bit 0 Monday … bit 6 Sunday; `0x7f` every day.
+    pub days: u8,
+    /// Minutes after midnight, 0–1439.
+    #[serde(default)]
+    pub from_min: u16,
+    #[serde(default)]
+    pub to_min: u16,
+}
+
+impl Default for AlertSchedule {
+    fn default() -> Self {
+        Self { days: 0x7f, from_min: 0, to_min: 0 }
+    }
+}
+
+impl AlertSchedule {
+    /// Whether local `weekday` (0 Monday … 6 Sunday) at `minute` (0–1439) is inside.
+    pub fn contains(&self, weekday: u8, minute: u16) -> bool {
+        let day = |d: u8| self.days & (1 << (d % 7)) != 0;
+        if self.from_min == self.to_min {
+            return day(weekday);
+        }
+        if self.from_min < self.to_min {
+            return day(weekday) && minute >= self.from_min && minute < self.to_min;
+        }
+        // across midnight: the evening of a selected day, or the morning after one
+        (day(weekday) && minute >= self.from_min) || (day((weekday + 6) % 7) && minute < self.to_min)
+    }
+}
+
+/// Who an alert goes to. Only users with the `alerts` right on the camera ever get it
+/// (administrators have every right): the audience is intersected with them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlertAudience {
+    /// Every administrator.
+    #[serde(default)]
+    pub admins: bool,
+    /// Every user with the `alerts` right on the camera.
+    #[serde(default)]
+    pub everyone_with_right: bool,
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+/// Default cooldown of a rule, seconds (§12: one push per camera per minute).
+pub const ALERT_COOLDOWN_S: u32 = 60;
+/// Most events of an "N in T" rule.
+pub const ALERT_COUNT_MAX: u32 = 100;
+/// Longest "T" of an "N in T" rule, seconds.
+pub const ALERT_WINDOW_MAX_S: u32 = 3600;
+/// Longest cooldown, seconds.
+pub const ALERT_COOLDOWN_MAX_S: u32 = 86_400;
+/// Default minutes a camera must be unreachable before [`AlertProblem::Offline`] fires.
+pub const ALERT_OFFLINE_MIN: u32 = 10;
+/// Longest [`AlertRuleInput::offline_min`], minutes (one day).
+pub const ALERT_OFFLINE_MAX_MIN: u32 = 1440;
+
+/// A camera problem a rule can alert on ([`AlertRuleInput::problems`]) and that an alert
+/// reports ([`AlertRecord::problem`]). One alert per episode and rule: `offline` once the
+/// camera's stream and event source have been unreachable for the rule's
+/// [`AlertRuleInput::offline_min`], `online` when it is reachable again after an `offline`
+/// alert (implied by `offline` in a rule), `disk_full` when its recording stopped because the
+/// recordings volume is full and the disk-full guard could free nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertProblem {
+    #[default]
+    Offline,
+    Online,
+    DiskFull,
+    #[serde(other)]
+    Other,
+}
+
+impl AlertProblem {
+    /// The problems a rule names (`online` comes with `offline`).
+    pub const RULE: [AlertProblem; 2] = [AlertProblem::Offline, AlertProblem::DiskFull];
+
+    /// As the API and the index name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Online => "online",
+            Self::DiskFull => "disk_full",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// `POST alerts/rules`, `PUT alerts/rules/{id}` (administrators): what fires an alert and
+/// where it goes. A camera event qualifies when the rule is enabled, the camera and the kind
+/// match, it starts or repeats (an event's end never fires) and the schedule contains its NAS
+/// receive time. `count` qualifying events within `window_s` fire the alert (`count` 1: the
+/// first one); for `cooldown_s` after an alert the same rule and camera only count the events
+/// folded into it ([`AlertRecord::suppressed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertRuleInput {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Empty: any camera event (not video loss, not a manual recording).
+    #[serde(default)]
+    pub kinds: Vec<EventKind>,
+    /// Empty: every camera, present and future.
+    #[serde(default)]
+    pub cameras: Vec<u64>,
+    /// `None`: always.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<AlertSchedule>,
+    /// N of "N in T", 1–[`ALERT_COUNT_MAX`].
+    #[serde(default = "one")]
+    pub count: u32,
+    /// T of "N in T", seconds, 0–[`ALERT_WINDOW_MAX_S`] (ignored when `count` is 1).
+    #[serde(default)]
+    pub window_s: u32,
+    /// 0–[`ALERT_COOLDOWN_MAX_S`].
+    #[serde(default = "cooldown")]
+    pub cooldown_s: u32,
+    pub audience: AlertAudience,
+    /// Push to the audience's paired devices (the rynas app).
+    #[serde(default = "yes")]
+    pub push: bool,
+    /// Also to rynas' other notification targets (e-mail, ntfy, …) through the notification
+    /// rules that name the category `surveillance`. They get the camera's name and the link,
+    /// never the picture.
+    #[serde(default)]
+    pub notify: bool,
+    /// Camera events fire it (`kinds`, `count`, `window_s`, `cooldown_s` and `schedule` apply
+    /// to them). `false`: only the `problems`.
+    #[serde(default = "yes")]
+    pub events: bool,
+    /// Camera problems it alerts on ([`AlertProblem::RULE`]), once per episode, whatever the
+    /// schedule and the cooldown (cameras, audience, snoozes and channels apply).
+    #[serde(default)]
+    pub problems: Vec<AlertProblem>,
+    /// Minutes unreachable before `offline` fires, 1–[`ALERT_OFFLINE_MAX_MIN`].
+    #[serde(default = "offline_min")]
+    pub offline_min: u32,
+}
+
+fn offline_min() -> u32 {
+    ALERT_OFFLINE_MIN
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn cooldown() -> u32 {
+    ALERT_COOLDOWN_S
+}
+
+impl Default for AlertRuleInput {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            kinds: Vec::new(),
+            cameras: Vec::new(),
+            schedule: None,
+            count: 1,
+            window_s: 0,
+            cooldown_s: ALERT_COOLDOWN_S,
+            audience: AlertAudience::default(),
+            push: true,
+            notify: false,
+            events: true,
+            problems: Vec::new(),
+            offline_min: ALERT_OFFLINE_MIN,
+        }
+    }
+}
+
+/// One rule (`GET alerts/rules`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlertRule {
+    pub id: u64,
+    #[serde(flatten)]
+    pub rule: AlertRuleInput,
+    #[serde(default)]
+    pub created_ms: u64,
+    /// The rule made with the first camera ("motion on any camera → administrators").
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// `GET alerts/rules` (administrators).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlertRuleList {
+    pub rules: Vec<AlertRule>,
+}
+
+/// The snooze choices (§12): 20 minutes, 1/2/4/8 hours, the rest of the day (until midnight
+/// in the NAS's zone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SnoozePreset {
+    #[default]
+    M20,
+    H1,
+    H2,
+    H4,
+    H8,
+    RestOfDay,
+}
+
+impl SnoozePreset {
+    pub const ALL: [SnoozePreset; 6] = [Self::M20, Self::H1, Self::H2, Self::H4, Self::H8, Self::RestOfDay];
+
+    /// The fixed length, seconds (`None`: the rest of the day, computed by the plugin).
+    pub fn seconds(self) -> Option<u64> {
+        match self {
+            Self::M20 => Some(20 * 60),
+            Self::H1 => Some(3600),
+            Self::H2 => Some(2 * 3600),
+            Self::H4 => Some(4 * 3600),
+            Self::H8 => Some(8 * 3600),
+            Self::RestOfDay => None,
+        }
+    }
+}
+
+/// `POST alerts/snoozes`: silence one camera (or all) for the asking user, for a preset or
+/// until a time (at most 7 days ahead). `everyone` (administrators only): nobody gets the
+/// camera's alerts meanwhile, on any channel. A new snooze of the same user, camera and scope
+/// replaces the old one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SnoozeInput {
+    /// `None`: every camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<SnoozePreset>,
+    /// Instead of a preset, Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    #[serde(default)]
+    pub everyone: bool,
+}
+
+/// Longest snooze, ms.
+pub const SNOOZE_MAX_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// One snooze in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Snooze {
+    pub id: u64,
+    pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<u64>,
+    pub until_ms: u64,
+    #[serde(default)]
+    pub everyone: bool,
+    pub created_ms: u64,
+}
+
+/// `GET alerts/snoozes`: the asking user's own snoozes and the ones for everyone, in force
+/// (`DELETE alerts/snoozes/{id}`: its user, or an administrator for one for everyone).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SnoozeList {
+    pub snoozes: Vec<Snooze>,
+}
+
+/// What happened to an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertState {
+    /// Waiting for rynasd to take it (rynasd reads the plugin's feed while the plugin runs).
+    #[default]
+    Pending,
+    /// Handed to rynas' notifications.
+    Sent,
+    /// Every recipient had snoozed the camera (or a snooze for everyone): kept here only.
+    Snoozed,
+    /// Nobody of the audience has the `alerts` right on the camera, and no other target.
+    NoRecipients,
+    /// Not taken by rynasd within 10 minutes (rynasd not running): kept here only.
+    Expired,
+    #[serde(other)]
+    Other,
+}
+
+/// One alert of the history (§12 "notification history").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlertRecord {
+    pub id: u64,
+    /// `None`: the rule was deleted since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<u64>,
+    /// The rule's name when it fired.
+    #[serde(default)]
+    pub rule: String,
+    pub camera_id: u64,
+    /// The camera's name when it fired.
+    pub camera: String,
+    pub kind: EventKind,
+    /// The event that fired it, NAS receive time, Unix ms.
+    pub at_ms: u64,
+    /// Where playback of the moment starts (`at_ms` minus the camera's pre-roll).
+    pub start_ms: u64,
+    /// A snapshot is kept (`alerts/{id}/snapshot.jpg`).
+    #[serde(default)]
+    pub snapshot: bool,
+    /// Qualifying events folded into it during the cooldown.
+    #[serde(default)]
+    pub suppressed: u32,
+    pub state: AlertState,
+    /// When rynasd took it (the last time, after a "send again").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_ms: Option<u64>,
+    /// How many users it went to (the device push audience after rights and snoozes).
+    #[serde(default)]
+    pub recipients: u32,
+    /// Times it was sent again.
+    #[serde(default)]
+    pub resent: u32,
+    /// The moment in the timeline: `/surveillance/timeline?cam=<id>&t=<start_ms>`.
+    pub link: String,
+    /// A camera problem's alert (`kind` is then `other`); `None` for a camera event's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<AlertProblem>,
+}
+
+/// `GET alerts/history?before=&limit=&camera=`: newest first, cameras the user has the
+/// `alerts` right on (administrators: all); `POST alerts/history/{id}/resend` sends it again
+/// (administrators: to its first audience and targets; anyone else with the right: to their
+/// own devices only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AlertHistory {
+    pub alerts: Vec<AlertRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
+}
+
+/// How [`EventCounts`] groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CountBucket {
+    #[default]
+    Day,
+    /// ISO weeks, Monday to Sunday.
+    Week,
+}
+
+/// One day or week of [`EventCounts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CountRow {
+    /// `YYYY-MM-DD` (a week: its Monday), NAS zone.
+    pub day: String,
+    pub start_ms: u64,
+    /// Clips (review items: merged events).
+    pub clips: u32,
+    /// Camera events merged into them.
+    pub events: u32,
+    /// Clips per kind (a clip counts once per kind it saw), `[kind, n]`.
+    #[serde(default)]
+    pub kinds: Vec<(EventKind, u32)>,
+    /// Alerts fired.
+    #[serde(default)]
+    pub alerts: u32,
+    /// Clips the asking user has not reviewed.
+    #[serde(default)]
+    pub unreviewed: u32,
+}
+
+/// `GET events/counts?from=&to=&bucket=day|week` + [`ClipFilter`] keys (right `playback`;
+/// at most 400 days): per day or week in the NAS's zone, oldest first, every bucket of the
+/// range present (zeros included).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EventCounts {
+    pub zone: String,
+    pub bucket: CountBucket,
+    pub rows: Vec<CountRow>,
+}
+
+/// The MQTT client's settings (D-SV-MQTT; `GET`/`PUT mqtt`, administrators). The broker's
+/// password is not here: rynasd seals it (`PUT /v1/surveillance/mqtt/secret`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MqttSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "mqtt_port")]
+    pub port: u16,
+    /// MQTT over TLS (the broker's certificate checked against the system's roots).
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub username: String,
+    /// Prefix of every topic (`rynas/surveillance`).
+    #[serde(default = "mqtt_base")]
+    pub base_topic: String,
+    /// Home Assistant's discovery messages.
+    #[serde(default = "yes")]
+    pub discovery: bool,
+    #[serde(default = "mqtt_discovery")]
+    pub discovery_prefix: String,
+    /// The snapshot of each alert (and each motion start, at most every 10 s per camera) as a
+    /// camera entity's picture (retained).
+    #[serde(default = "yes")]
+    pub snapshots: bool,
+}
+
+fn mqtt_port() -> u16 {
+    1883
+}
+
+fn mqtt_base() -> String {
+    "rynas/surveillance".into()
+}
+
+fn mqtt_discovery() -> String {
+    "homeassistant".into()
+}
+
+impl Default for MqttSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: mqtt_port(),
+            tls: false,
+            username: String::new(),
+            base_topic: mqtt_base(),
+            discovery: true,
+            discovery_prefix: mqtt_discovery(),
+            snapshots: true,
+        }
+    }
+}
+
+/// The MQTT client's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MqttState {
+    #[default]
+    Off,
+    Connecting,
+    Connected,
+    Error,
+}
+
+/// `GET mqtt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MqttStatus {
+    pub settings: MqttSettings,
+    pub state: MqttState,
+    /// Whether rynasd delivered a password.
+    #[serde(default)]
+    pub password_set: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    /// Messages published since the plugin started.
+    #[serde(default)]
+    pub published: u64,
+}
+
+/// `PUT /v1/surveillance/mqtt/secret` (rynasd, administrators): the broker's password, sealed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MqttSecretInput {
+    pub password: String,
+}
+
+impl std::fmt::Debug for MqttSecretInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MqttSecretInput").field("password", &"***").finish()
+    }
+}
+
+/// Answer of rynasd's MQTT secret routes: never the password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MqttSecretState {
+    pub set: bool,
+}
+
+/// One incoming webhook (`GET webhooks`, administrators): an outside system (a doorbell, an
+/// alarm panel, a home automation) posts an event for a camera to
+/// `/api/v1/public/surveillance/hooks/<token>`, without a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Webhook {
+    pub id: u64,
+    pub name: String,
+    pub camera_id: u64,
+    pub kind: EventKind,
+    pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ms: Option<u64>,
+    #[serde(default)]
+    pub uses: u64,
+}
+
+/// `POST webhooks` (administrators).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WebhookInput {
+    pub name: String,
+    pub camera_id: u64,
+    #[serde(default)]
+    pub kind: EventKind,
+}
+
+/// Answer of `POST webhooks`: the token, shown this once (only its hash is kept).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WebhookCreated {
+    pub hook: Webhook,
+    pub token: String,
+    /// `/api/v1/public/surveillance/hooks/<token>`.
+    pub path: String,
+}
+
+/// `GET webhooks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WebhookList {
+    pub hooks: Vec<Webhook>,
+}
+
+/// Optional JSON body of a webhook call: without one, a pulse of the hook's kind. `active`
+/// false ends a held event ("motion stopped").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WebhookCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
+/// Length of a webhook token (URL-safe characters, 192 random bits).
+pub const WEBHOOK_TOKEN_LEN: usize = 32;
+
+/// A device push's surveillance part ([`crate::devices::PushPayload::surveillance`]): the app
+/// fetches the snapshot with its bearer (the plugin checks the user's rights again) and opens
+/// playback at `start_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SurveillancePush {
+    pub alert_id: u64,
+    pub camera_id: u64,
+    pub camera: String,
+    pub kind: EventKind,
+    pub at_ms: u64,
+    pub start_ms: u64,
+    /// `/api/v1/plugins/surveillance/alerts/<id>/snapshot.jpg`, empty without a snapshot.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snapshot: String,
+    /// The web page of the moment (`/surveillance/timeline?cam=…&t=…`).
+    pub link: String,
+    /// A camera problem's alert ([`AlertRecord::problem`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<AlertProblem>,
+}
+
 /// Contracts between rynasd and the plugin (root only on the plugin socket).
 pub mod internal {
     use serde::{Deserialize, Serialize};
@@ -1884,6 +2444,81 @@ pub mod internal {
         pub request: super::DiscoveryRequest,
         /// The local UDP port the probe must be sent from.
         pub port: u16,
+    }
+
+    // --- V5: the alerts feed and the MQTT password ----------------------------------------
+
+    /// `GET`: the alerts feed (§11 "notify relay"), NDJSON, one [`FeedMsg`] per line, open as
+    /// long as rynasd reads it (one reader: a new connection ends the older one). rynasd opens
+    /// it while the plugin's unit is active (never to wake it); the plugin sends a
+    /// [`FeedMsg::Hello`] first, then each alert not taken yet (pending ones up to 10 minutes
+    /// old), then new ones as they fire. The stream is not counted as the plugin's activity and
+    /// ends when the plugin stops.
+    pub const INTERNAL_FEED: &str = "/v1/plugins/surveillance/internal/feed";
+    /// `POST` [`MqttSecretDelivery`]: the broker's password, unsealed, RAM only (at the
+    /// plugin's start, with the credentials, and on change). Answers 204.
+    pub const INTERNAL_MQTT_SECRET: &str = "/v1/plugins/surveillance/internal/mqtt-secret";
+
+    /// One line of [`INTERNAL_FEED`].
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum FeedMsg {
+        Hello { version: String },
+        Alert(AlertNotice),
+        /// The plugin stops (idle exit, SIGTERM): rynasd does not reconnect until the unit
+        /// starts again (a connection would start it).
+        Bye,
+    }
+
+    /// An alert for rynas' notifications. rynasd stores it as a notification (category
+    /// `surveillance`, code `surveillance.motion`, key `surveillance:alert:<id>`; `resend`
+    /// stores it again even when the key was just seen), sends it to the other targets through
+    /// the notification rules naming the category when `notify`, and pushes it to the devices
+    /// of `recipients` when `push` (rules aside: the plugin already applied its rules, rights
+    /// and snoozes; a device of anyone else never gets it).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct AlertNotice {
+        pub alert_id: u64,
+        pub camera_id: u64,
+        pub camera: String,
+        pub kind: super::EventKind,
+        pub at_ms: u64,
+        pub start_ms: u64,
+        #[serde(default)]
+        pub rule: String,
+        /// Users whose devices get the push: the rule's audience with the `alerts` right on
+        /// the camera, minus their snoozes.
+        #[serde(default)]
+        pub recipients: Vec<String>,
+        #[serde(default)]
+        pub push: bool,
+        #[serde(default)]
+        pub notify: bool,
+        #[serde(default)]
+        pub resend: bool,
+        /// Events folded into it so far.
+        #[serde(default)]
+        pub suppressed: u32,
+        #[serde(default)]
+        pub snapshot: bool,
+        /// [`super::AlertRecord::link`].
+        pub link: String,
+        /// [`super::AlertRecord::problem`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub problem: Option<super::AlertProblem>,
+    }
+
+    /// Body of [`INTERNAL_MQTT_SECRET`]. `None`: no password stored.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub struct MqttSecretDelivery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub password: Option<String>,
+    }
+
+    impl std::fmt::Debug for MqttSecretDelivery {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MqttSecretDelivery").field("password", &self.password.as_ref().map(|_| "***")).finish()
+        }
     }
 }
 

@@ -64,6 +64,7 @@ pub fn category_key(c: NotifyCategory) -> &'static str {
         NotifyCategory::App => "nt.cat.app",
         NotifyCategory::Task => "nt.cat.task",
         NotifyCategory::Files => "nt.cat.files",
+        NotifyCategory::Surveillance => "nt.cat.surveillance",
     }
 }
 

@@ -27,7 +27,8 @@ fn month_label(month: &str) -> String {
     zone::fmt(&Zone::default(), ms, &[("month", "long"), ("year", "numeric")])
 }
 
-fn weekday_names() -> Vec<String> {
+/// The short names of the days of the week, Monday first, in the page's language.
+pub fn weekday_names() -> Vec<String> {
     // 2024-01-01 was a Monday
     let base = zone::days_from_civil(2024, 1, 1) as u64;
     (0..7).map(|i| zone::fmt(&Zone::default(), (base + i) * zone::DAY_MS + 12 * zone::HOUR_MS, &[("weekday", "short")])).collect()

@@ -1387,3 +1387,63 @@ async fn files_jobs_reach_only_their_owners_devices() {
     assert_eq!(got.len(), 2);
     assert!(got.iter().all(|(_, p)| p.job_id.is_empty() && p.state.is_empty() && p.user.is_empty()));
 }
+
+/// A Surveillance alert: rules naming the category take it to the other targets (here a
+/// webhook-free check: the outbox of a device target stays empty even with a catch-all and a
+/// category rule on it), and only rynasd's direct push reaches devices, those of the users the
+/// plugin named, with the camera, the snapshot's path and the link in the payload.
+#[tokio::test]
+async fn surveillance_alerts_reach_devices_only_by_direct_push() {
+    use rynas_api_types::devices::{PushPayload, PushSubscription};
+    use rynas_api_types::surveillance::{EventKind, SurveillancePush};
+    use rynas_notify::engine::webpush;
+    let push = fake_push().await;
+    let e = env_with(|o| o.push_loopback_http = true);
+    let dir = Arc::new(Directory::default());
+    for (id, user) in [("d_0a", "alice"), ("d_0b", "bob")] {
+        dir.owners.lock().unwrap().insert(id.into(), user.into());
+        dir.subs.lock().unwrap().insert(
+            id.into(),
+            PushSubscription { endpoint: format!("{}/up-{user}", push.url), p256dh: UA_PUBLIC.into(), auth: UA_AUTH.into() },
+        );
+    }
+    e.engine.set_push_directory(dir.clone());
+    let ta = e.engine.create_target(&device_target("d_0a")).unwrap();
+    let tb = e.engine.create_target(&TargetRequest { name: "Phone".into(), ..device_target("d_0b") }).unwrap();
+    // the devices' catch-all rule, and an administrator's rule naming the category
+    e.engine.create_rule(&rule(vec![ta.id, tb.id])).unwrap();
+    e.engine
+        .create_rule(&NotifyRule { name: "cameras".into(), categories: vec![NotifyCategory::Surveillance], ..rule(vec![ta.id, tb.id]) })
+        .unwrap();
+    let mut ev = event::oneshot(NotifyCategory::Surveillance, NotifySeverity::Warning, "surveillance", "surveillance:alert:7", "Motion: Gate");
+    ev.code = "surveillance.motion".into();
+    ev.fields.insert("camera".into(), "Gate".into());
+    let n = e.engine.ingest(ev, false).unwrap().unwrap();
+    e.engine.deliver_due().await.unwrap();
+    assert!(push.reqs.lock().unwrap().is_empty(), "no device through the rules");
+    let s = SurveillancePush {
+        alert_id: 7,
+        camera_id: 2,
+        camera: "Gate".into(),
+        kind: EventKind::Motion,
+        at_ms: 1_000,
+        start_ms: 0,
+        snapshot: "/api/v1/plugins/surveillance/alerts/7/snapshot.jpg".into(),
+        link: "/surveillance/timeline?cam=2&t=0".into(),
+        problem: None,
+    };
+    let sent = e.engine.push_direct_with(&n, "surveillance", None, Some(s.clone()), &|owner| owner == "bob").await;
+    assert_eq!(sent, 1);
+    let reqs = std::mem::take(&mut *push.reqs.lock().unwrap());
+    assert_eq!(reqs.len(), 1);
+    let (line, _, body) = &reqs[0];
+    assert!(line.starts_with("POST /up-bob "), "{line}");
+    let secret: [u8; 32] = b64u(UA_SECRET).try_into().unwrap();
+    let plain = webpush::decrypt(&secret, &b64u(UA_AUTH), body).unwrap();
+    assert!(plain.len() <= rynas_api_types::devices::PUSH_MAX_PAYLOAD);
+    let p: PushPayload = serde_json::from_slice(&plain).unwrap();
+    assert_eq!((p.category.as_str(), p.title.as_str()), ("surveillance", "Motion: Gate"));
+    assert_eq!(p.surveillance, Some(s));
+    // other pushes carry no surveillance key
+    assert!(serde_json::to_value(PushPayload::default()).unwrap().get("surveillance").is_none());
+}

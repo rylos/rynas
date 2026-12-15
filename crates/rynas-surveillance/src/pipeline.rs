@@ -43,6 +43,8 @@ pub struct Pipeline {
     ports: PortFinder,
     /// Itself, for the tasks it starts.
     me: OnceLock<Weak<Pipeline>>,
+    /// V5: every camera event also goes to the alerts ([`Pipeline::set_alerts`]).
+    alerts: OnceLock<Arc<crate::alerts::Alerts>>,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -63,7 +65,13 @@ impl Pipeline {
             db,
             ports: PortFinder::default(),
             me: OnceLock::new(),
+            alerts: OnceLock::new(),
         }
+    }
+
+    /// V5: camera events go to `alerts` too (once, at the daemon's start).
+    pub fn set_alerts(&self, alerts: Arc<crate::alerts::Alerts>) {
+        let _ = self.alerts.set(alerts);
     }
 
     /// Connects it to the cameras, their credentials and the drivers' HTTP client (once); a
@@ -221,6 +229,10 @@ impl Pipeline {
     pub fn event(&self, id: u64, driver: EventDriver, ev: &NormalizedEvent) {
         if ev.kind == rynas_api_types::surveillance::EventKind::VideoLoss {
             return;
+        }
+        // V5: rules, MQTT (the alerts skip disabled cameras: a walk test alerts nobody)
+        if let Some(a) = self.alerts.get() {
+            a.on_event(id, driver, ev);
         }
         if held_by(driver) {
             self.recorder.event_held(id, ev);

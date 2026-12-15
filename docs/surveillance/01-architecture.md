@@ -567,10 +567,10 @@ rynasd keeps open.
 | Recording storage | create `@surveillance` on the chosen volume, `chattr +C`, exclude from snapshot schedules and backup sources, rw ACL for the plugin user, the path in `/run/rynas/surveillance/storage.json`; move to another volume on request (task) |
 | **Secrets** | camera user/password entered in the UI go to a rynasd route (`PUT /api/v1/surveillance/cameras/{id}/secret`, administrators), **sealed with rynasd's age key** (`SecretBox`, as backup, UPS and notification secrets) in `<state>/surveillance/secrets.json`; never returned by any API; delivered unsealed to the plugin over its socket (`POST internal/secrets`, root only) at the plugin's start and on change; the plugin keeps them in memory only (zeroized on drop), never in its DB, logs or exports. A "test" before saving sends the password to the plugin in the request body, used once, never stored |
 | Access list | `/run/rynas/surveillance/access.json`: users, their groups, administrator flag (as `libraries.json`), revision; rewritten on users/groups applies; `POST internal/sync` |
-| Notify relay | a long-lived `GET internal/feed` (NDJSON) to the plugin while it runs: events raised by the plugin (motion alert, camera offline, disk full, events lost) become rynas-notify events (source `surveillance`, new opt-in category `surveillance`) |
-| Push routing | rynas-notify delivers category `surveillance` to `device` targets only when the device's user has the `alerts` right on that camera (from the plugin's event fields) |
+| Notify relay | a long-lived `GET internal/feed` (NDJSON) to the plugin while its unit is active (never to a stopped unit: a connection would start it; the plugin says `bye` when it stops): alerts raised by the plugin's rules become rynas-notify events (source `surveillance`, opt-in category `surveillance`, code `surveillance.motion`; camera problems `surveillance.offline`, `.online`, `.disk_full`). **Done in V5** (`surveillance_plugin/feed.rs`); events lost as an alert is later |
+| Push routing | the plugin names the users (rule audience ∩ `alerts` right ∩ not snoozed); rynasd pushes to their devices directly (`Engine::push_direct_with`, payload `surveillance`), and rynas-notify never delivers category `surveillance` to `device` targets through rules; e-mail, ntfy and the other targets get it through rules naming the category when the plugin's rule asks (`notify`), with the name and link, never the picture. **Done in V5** |
 | Firewall | while a WS-Discovery scan runs, accept replies to the probe's source port (the rynas firewall drops unicast replies to a multicast probe otherwise); a row for the push listener when D-SV-PUSH is on |
-| Boot | start the plugin when cameras are enabled (a request to the socket) |
+| Boot | at rynasd's start a stopped plugin gets one request (it stays while a camera is enabled, else leaves after its idle time). **Done in V5** (`Svc::boot_start`) |
 | Config backup | the plugin's DB (settings, permissions, events without video) as an optional part of `.rynasbak`; secrets stay sealed in rynasd's state |
 
 ## 12. Notifications, push, apps
@@ -588,6 +588,33 @@ rynasd keeps open.
   LL-HLS, later the WS fMP4 `DataSource`), timeline/playback (HLS VOD), events list, push that
   opens the moment, modes (V7), presence for home/away (V7). Details researched at V6 with the
   rynas-apk session.
+- **As built (V5).** The plugin decides: rules (`alerts/rules`: kinds, cameras, schedule in the
+  NAS zone, "N in T", cooldown per rule and camera, audience: administrators, everyone with
+  the right, users, groups), recipients = audience ∩ `alerts` right − personal snoozes, a
+  snooze for everyone silences all. A firing is a row in `alert` (history, 30 days / 2000
+  rows) with a snapshot (the camera's picture ≤ 1.5 s, else the prebuffer key frame) and goes
+  out on the root-only NDJSON feed `internal/feed` (Hello, pending alerts ≤ 10 min old, live
+  ones, Bye at stop; one reader). rynasd reads it while the unit is active, stores a quiet
+  notification (category `surveillance`, code `surveillance.motion`, `notify` on → other
+  targets through their rules naming the category) and pushes to the recipients' devices only
+  (`push_direct_with`, payload part `surveillance`); device targets never get the category
+  through rules. The app fetches `alerts/<id>/snapshot.jpg` with its bearer; the plugin checks
+  the right again (404 without it). A default rule (any motion → administrators, 60 s
+  cooldown) is made with the first camera, once. "Send again": administrators to the stored
+  recipients still holding the right, others to themselves. Snapshots attached to e-mail or
+  ntfy: later.
+- **Camera problems (V5).** A rule may name `problems` (`offline`, `disk_full`) besides or
+  instead of camera events (`events` off). The plugin looks at the enabled cameras' health in
+  RAM every 30 s while such a rule is on or an episode is open: a camera whose recorded stream
+  and event source are both down for the rule's `offline_min` (default 10) alerts once
+  (`offline`, timeline at the episode's start), and once more when it is back (`online`); a
+  recorder stopped by the disk-full guard alerts once (`disk_full`; the episode ends after
+  15 min without the error). Same recipients, snoozes, history, feed and push as the events'
+  (no snapshot for `offline` and `disk_full`); schedule, "N in T" and cooldown do not apply.
+  The episodes that alerted are kept in `meta` `alerts.problems` (written only when an alert
+  fires or such an episode ends): a restart neither repeats an `offline` alert nor loses its
+  `online`. A second default rule, "Camera problems" (both, administrators, push), is made
+  once with the first camera or, on an older index, at the plugin's start.
 
 ## 13. Home Assistant and MQTT
 
@@ -596,6 +623,17 @@ rynasd keeps open.
   snapshot, select for the mode, sensor for last event), `rynas/surveillance/<cam>/event`
   messages, mode switching and manual events from HA. Broker password sealed by rynasd.
 - **Webhooks**: in (`POST events` with a per-hook token) and out (rynas-notify webhook target).
+- **As built (V5).** `mqtt` settings (administrators; `meta` key `mqtt`), the password only
+  through rynasd (`PUT /api/v1/surveillance/mqtt/secret`, sealed with the camera secrets,
+  delivered to `internal/mqtt-secret`, RAM only). One HA device per camera (`rynas_<nas
+  hash>_<id>`): motion binary sensor, snapshot camera entity, record mode select, last event
+  sensor; `<base>/status` online/offline (retained last will), discovery redone at camera
+  changes and emptied for deleted cameras; snapshots at motion start (≤ 1 per 10 s) and at
+  each alert; record mode and trigger commands ≤ 10/s per camera. Nothing is published while
+  idle (keepalive is network only). Webhooks in: `POST /api/v1/public/surveillance/hooks/<token>`
+  (rynas-web, no session, body ≤ 4 KiB, at most 30 calls/s over every hook before anything
+  reaches the plugin), 32-char token shown once, only its SHA-256 kept and compared in
+  constant time, 10 calls/s per hook, the event through the normal pipeline.
 - **Restream** so HA stops opening its own sessions to the cameras: later, open (needs an
   RTSP server side; HLS with a token URL is the cheap first step).
 

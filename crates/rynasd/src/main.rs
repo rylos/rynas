@@ -1608,6 +1608,8 @@ fn main() -> std::io::Result<()> {
             // the Surveillance plugin (nothing while it is not installed): its access list and
             // the cameras' sealed credentials, now and every time its process starts
             rynasd::surveillance_plugin::spawn(&docker.root, &args.state_dir, docker.ops.admins.clone(), args.dry_system);
+            // V5: its alerts become notifications and pushes to the users it names
+            rynasd::surveillance_plugin::set_engine(engine.clone());
             state.apps = Some(apps);
             state.docker = Some(docker);
         }

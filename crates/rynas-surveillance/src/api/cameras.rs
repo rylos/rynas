@@ -154,6 +154,8 @@ async fn create(State(ctx): State<Ctx>, h: HeaderMap, Json(mut input): Json<Came
     let kept = probed.clone();
     let cam = with_db(&ctx, move |c| {
         let id = store::insert(c, &input)?;
+        // V5: the first camera brings the default alert rule (works with zero setup)
+        crate::alerts::ensure_default_rule(c)?;
         if let Some(r) = &kept {
             store::set_probed(c, id, r)?;
         }
@@ -168,6 +170,7 @@ async fn create(State(ctx): State<Ctx>, h: HeaderMap, Json(mut input): Json<Came
     }
     ctx.activity.set_enabled(ctx.registry.enabled());
     ctx.supervisor.start(id);
+    ctx.mqtt.cameras_changed();
     tracing::info!("camera {id} added by {user}");
     Ok(Json(CameraCreated { id }))
 }
@@ -216,6 +219,8 @@ async fn update(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, Json(
     if restart {
         ctx.supervisor.start(id);
     }
+    // V5: Home Assistant sees the new name and record mode at once
+    ctx.mqtt.cameras_changed();
     let e = ctx.registry.get(id).ok_or_else(no_camera)?;
     Ok(Json(shown(&ctx, &e)))
 }
@@ -258,6 +263,7 @@ async fn delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Re
     ctx.secrets.forget(id);
     ctx.registry.remove(id);
     ctx.activity.set_enabled(ctx.registry.enabled());
+    ctx.mqtt.cameras_changed();
     tracing::info!("camera {id} deleted by {user}");
     Ok(StatusCode::NO_CONTENT.into_response())
 }

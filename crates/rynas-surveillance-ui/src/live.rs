@@ -49,6 +49,8 @@ struct TileRow {
     rec: Option<bool>,
     manual: Option<ManualRecording>,
     viewers: u32,
+    /// V5: the user gets this camera's alerts (the Snooze control).
+    alerts: bool,
 }
 
 /// What the section shows: changes only when the shape does, so a poll keeps the tiles (and
@@ -119,6 +121,7 @@ pub fn LiveSection() -> impl IntoView {
                     rec: h.and_then(|h| recording_now(&h.recording)),
                     manual: h.and_then(|h| h.recording.manual.clone()),
                     viewers: h.map(|h| h.viewers).unwrap_or(0),
+                    alerts: c.rights.alerts || admin.get() == Some(true),
                 }
             })
             .collect::<Vec<_>>()
@@ -145,6 +148,9 @@ pub fn LiveSection() -> impl IntoView {
     });
     on_cleanup(move || esc.remove());
     let refresh = Callback::new(move |_| load(true));
+    // V5: the snoozes in force, asked once for every tile
+    crate::alerts::load_snoozes(true);
+    let is_admin = Signal::derive(move || admin.get() == Some(true));
     move || match phase.get() {
         Phase::Loading => loading(),
         Phase::Failed(e) => err_note(&e, Some(Callback::new(move |_| load(false)))),
@@ -181,7 +187,7 @@ pub fn LiveSection() -> impl IntoView {
                 }
             }>
                 <For each=move || ids.get() key=|id| *id let:id>
-                    <LiveTile id=id rows=rows single=single open=open refresh=refresh/>
+                    <LiveTile id=id rows=rows single=single open=open refresh=refresh admin=is_admin/>
                 </For>
             </ul>
         }
@@ -207,7 +213,8 @@ fn badges(r: &TileRow) -> impl IntoView + use<> {
 /// One camera: a tile of the grid, or the single view when it is the one shown large. The
 /// player stays the same across both.
 #[component]
-fn LiveTile(id: u64, rows: Memo<Vec<TileRow>>, single: Memo<Option<u64>>, open: RwSignal<Option<u64>>, refresh: Callback<()>) -> impl IntoView {
+fn LiveTile(id: u64, rows: Memo<Vec<TileRow>>, single: Memo<Option<u64>>, open: RwSignal<Option<u64>>, refresh: Callback<()>, admin: Signal<bool>) -> impl IntoView {
+    let alerts = Memo::new(move |_| rows.with(|rs| rs.iter().any(|r| r.id == id && r.alerts)));
     let row = Memo::new(move |_| rows.with(|rs| rs.iter().find(|r| r.id == id).cloned()));
     let is_single = Memo::new(move |_| single.get() == Some(id));
     let enabled = Memo::new(move |_| row.with(|r| r.as_ref().is_some_and(|r| r.enabled)));
@@ -269,6 +276,10 @@ fn LiveTile(id: u64, rows: Memo<Vec<TileRow>>, single: Memo<Option<u64>>, open: 
             <div class="sv-ltile-actions">
                 <Show when=move || enabled.get()>
                     <RecordControl id=id manual=manual open=open on_done=refresh/>
+                </Show>
+                // V5: silence this camera's alerts for a while
+                <Show when=move || alerts.get()>
+                    <crate::alerts::SnoozeControl camera=Some(id) admin=admin/>
                 </Show>
                 <Show when=move || !is_single.get()>
                     <button type="button" class="sv-button sv-small sv-enlarge" on:click=move |_| enlarge()>

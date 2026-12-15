@@ -312,6 +312,11 @@ pub struct PushPayload {
     /// restore); absent for plain notifications. Added after rynas 0.9.16: older apps ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<PushAction>,
+    /// A Surveillance alert (category `surveillance`): the camera, the moment and where its
+    /// snapshot is; absent otherwise. Added with the Surveillance plugin's V5: older apps
+    /// ignore it and show title and body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surveillance: Option<crate::surveillance::SurveillancePush>,
 }
 
 /// [`PushPayload::action`]. `kind` `pc_restore` (the only one so far): a restore TUI waits for

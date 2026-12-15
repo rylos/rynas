@@ -20,3 +20,4 @@ notify.category.backup	备份
 notify.category.app	应用
 notify.category.task	任务
 notify.category.files	文件
+notify.category.surveillance	视频监控

@@ -44,7 +44,14 @@
 //! replies to it while the scan runs (only when the rynas firewall is on), calls the plugin's
 //! `internal/discover` with that port, closes the hole and answers the [`DiscoveryResult`].
 //!
-//! The notify relay and the boot start come with V5.
+//! ## V5: alerts feed, MQTT password, boot start
+//!
+//! [`feed`]: rynasd follows the plugin's `internal/feed` while its unit is active and turns
+//! each alert into a notification of category `surveillance` and a direct push to the devices
+//! of the users the plugin named (rights and snoozes are the plugin's). `mqtt`: the broker's
+//! password sealed beside the cameras' credentials (`GET`/`PUT`/`DELETE
+//! /v1/surveillance/mqtt/secret`), delivered to `internal/mqtt-secret`. At rynasd's start a
+//! stopped plugin is started once ([`Svc::boot_start`]): with an enabled camera it stays.
 //!
 //! ## V2: recordings storage
 //!
@@ -90,6 +97,10 @@ use crate::roles::AdminPolicy;
 mod discovery;
 pub use discovery::{Discovery, init as init_discovery};
 pub mod storage;
+// V5: the alerts feed (notify relay, push routing) and the MQTT broker's password
+pub mod feed;
+pub use feed::set_engine;
+mod mqtt;
 
 use crate::ops::{Error, Res};
 
@@ -203,6 +214,9 @@ pub struct SealedEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SealedFile {
     pub cameras: BTreeMap<u64, SealedEntry>,
+    /// V5: the MQTT broker's password (`username` unused: the plugin's settings hold it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mqtt: Option<SealedEntry>,
 }
 
 /// The sealed credentials of every camera: each change a read-modify-write of [`SealedFile`]
@@ -711,7 +725,8 @@ impl Svc {
     }
 
     /// rynasd started: the access list, and the credentials when there are some (not while
-    /// the plugin's process is known to be stopped).
+    /// the plugin's process is known to be stopped); V5: the MQTT password, and the alerts
+    /// feed may connect.
     pub async fn startup(&self) {
         if let Err(e) = self.refresh_access().await {
             tracing::warn!("surveillance: access list: {e}");
@@ -721,9 +736,32 @@ impl Svc {
         {
             tracing::warn!("surveillance: credentials: {e}");
         }
+        self.deliver_mqtt("rynasd started").await;
+        feed::wake();
+        self.boot_start().await;
     }
 
-    /// The plugin's process started (installed, activated, restarted): it has no credentials.
+    /// §11 "Boot": the plugin's unit is stopped at rynasd's start (after a boot): one request
+    /// to its socket starts it; with an enabled camera it stays (recording, alerts), without
+    /// one it leaves again after its idle time. Its start is seen on the bus and brings the
+    /// credentials, the MQTT password and the feed. Nothing under `--dry-system` (the bench
+    /// runs the plugin by hand) or when the unit's state is unknown.
+    async fn boot_start(&self) {
+        if DRY.load(Ordering::SeqCst) || !self.asleep() || !self.installed().await {
+            return;
+        }
+        let sock = self.paths.socket.clone();
+        let path = format!("/v1/plugins/{PLUGIN_ID}/status");
+        match crate::apps::blocking(move || request(&sock, "GET", &path, None, b"", CALL_TIMEOUT)).await {
+            Ok(Some((s, _))) if (200..300).contains(&s) => tracing::info!("surveillance: the plugin was started (it stays while a camera is enabled)"),
+            Ok(Some((s, _))) => tracing::warn!("surveillance: the plugin answered {s} at its start"),
+            Ok(None) => tracing::debug!("surveillance: no socket: the plugin was not started"),
+            Err(e) => tracing::warn!("surveillance: the plugin was not started: {e}"),
+        }
+    }
+
+    /// The plugin's process started (installed, activated, restarted): it has no credentials
+    /// (nor, V5, the MQTT password), and its alerts feed is followed again.
     pub async fn plugin_started(&self) {
         if let Err(e) = self.refresh_access().await {
             tracing::warn!("surveillance: access list: {e}");
@@ -731,6 +769,8 @@ impl Svc {
         if let Err(e) = self.deliver_all("the plugin started", true).await {
             tracing::warn!("surveillance: credentials: {e}");
         }
+        self.deliver_mqtt("the plugin started").await;
+        feed::wake();
     }
 }
 
@@ -861,6 +901,8 @@ pub fn spawn(root: &Path, state: &Path, admins: AdminPolicy, dry: bool) {
             return;
         }
     };
+    // V5: the alerts feed, connected while the plugin runs (woken by its starts)
+    tokio::spawn(feed::run(svc.clone()));
     tokio::spawn(async move {
         let watch = if dry {
             None
@@ -1084,6 +1126,7 @@ pub fn router() -> Router {
         .route("/v1/surveillance/sync", post(sync_post))
         .merge(discovery::router())
         .merge(storage::router())
+        .merge(mqtt::router())
 }
 
 #[cfg(test)]

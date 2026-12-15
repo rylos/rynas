@@ -62,6 +62,27 @@ impl Zone {
         Zone { pts }
     }
 
+    /// V5: from the rows of `events/counts` (each row starts at a local midnight; a week's at
+    /// its Monday's).
+    pub fn from_rows(rows: &[rynas_api_types::surveillance::CountRow]) -> Zone {
+        let mut pts: Vec<(u64, i64)> = Vec::new();
+        for r in rows {
+            if let Some((y, m, d)) = parse_ymd(&r.day) {
+                let o = days_from_civil(y, m, d) * DAY - r.start_ms as i64;
+                if pts.last().is_none_or(|p| p.1 != o) {
+                    pts.push((r.start_ms, o));
+                }
+            }
+        }
+        Zone { pts }
+    }
+
+    /// V5: the browser's own offset now, when the NAS's cannot be read.
+    pub fn browser() -> Zone {
+        let d = js_sys::Date::new_0();
+        Zone { pts: vec![(0, -(d.get_timezone_offset() as i64) * 60_000)] }
+    }
+
     pub fn known(&self) -> bool {
         !self.pts.is_empty()
     }

@@ -47,6 +47,10 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 jiff.workspace = true
 # V4 playback: exports as one zip, stored and streamed (same tree)
 rynas-zip.workspace = true
+# V5 MQTT client to an existing broker (Apache-2.0; D-SV-MQTT), the tree's native TLS
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-native-tls"] }
+# V5 webhooks: the token's hash compared in constant time
+subtle.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

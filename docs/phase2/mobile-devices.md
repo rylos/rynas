@@ -188,7 +188,12 @@ Bearer checks happen where `require_session` runs, without a round trip to rynas
   other failures follow the engine's retry like every target.
 - Payload (UTF-8 JSON, at most 3 KiB, the body shortened to fit):
   `{v: 1, id, title, body, severity, category, source, ts_ms}`, plus `job_id`, `state` and
-  `user` for a file transfer's events (category `files`; left out otherwise).
+  `user` for a file transfer's events (category `files`; left out otherwise); `surveillance`
+  for a Surveillance alert (category `surveillance`, pushed by rynasd straight to the devices
+  of the users the plugin named, never through rules): `{alert_id, camera_id, camera, kind,
+  at_ms, start_ms, snapshot, link}`, `snapshot` = `/api/v1/plugins/surveillance/alerts/<id>/snapshot.jpg`
+  fetched with the device's bearer (the plugin checks the user's right again), `link` = the
+  moment in the web timeline (`docs/surveillance/v5-work-packages.md`).
 - No VAPID in v1 (ntfy does not need it); added if a distributor requires it.
 
 As implemented (`rynas_notify::engine::webpush`, `crates/rynasd/src/devices.rs`):

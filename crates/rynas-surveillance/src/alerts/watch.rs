@@ -1,0 +1,281 @@
+//! Camera problems (V5): a camera unreachable for a rule's `offline_min` minutes, back online
+//! after that, its recording stopped on a full disk. One alert per episode and rule, through
+//! the same rules, recipients, snoozes, history and feed as the camera events'.
+//!
+//! The cameras' health is looked at every [`TICK`] in RAM (the plugin is resident while a
+//! camera is enabled; nothing is looked at while no enabled rule names a problem and no
+//! episode is open). Nothing is written while nothing changes: the open episodes that already
+//! alerted are saved (`meta` key [`super::store::PROBLEMS`]) only when an alert fires or such
+//! an episode ends, so a restart of the plugin neither repeats an `offline` alert nor loses
+//! the `online` one that follows it.
+//!
+//! "Unreachable": neither the recorded stream nor the event source is connected (a camera
+//! with neither running, recording off and no event source, is not watched). "Disk full": the
+//! recorder's error is `disk_full`; the episode ends after [`DISK_CLEAR_MS`] without it (the
+//! guard runs every 10 s and a file may open in between).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use rynas_api_types::surveillance::{AlertProblem, AlertRule, CameraErrorCode, CameraHealth, CameraState, EventDriver};
+use serde::{Deserialize, Serialize};
+
+/// How often the cameras' health is looked at.
+pub const TICK: Duration = Duration::from_secs(30);
+/// A disk-full episode ends after this long without the error.
+pub const DISK_CLEAR_MS: u64 = 15 * 60_000;
+
+/// A camera as the watch sees it now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CamNow {
+    pub id: u64,
+    /// `None`: not watched (disabled, or nothing of it runs).
+    pub reachable: Option<bool>,
+    pub disk_full: bool,
+}
+
+impl CamNow {
+    /// From an enabled camera's health.
+    pub fn of(h: &CameraHealth) -> CamNow {
+        let disk_full = h.recording.error.as_ref().is_some_and(|e| e.code == CameraErrorCode::DiskFull);
+        if h.state == CameraState::Disabled {
+            return CamNow { id: h.camera_id, reachable: None, disk_full: false };
+        }
+        let has_events = h.event_driver != EventDriver::None;
+        let reachable = if h.streams.is_empty() && !has_events {
+            None
+        } else {
+            Some(h.streams.iter().any(|s| s.connected) || (has_events && h.connected && h.state == CameraState::Online))
+        };
+        CamNow { id: h.camera_id, reachable, disk_full }
+    }
+}
+
+/// One episode of a camera's problem: since when, and the rules that alerted on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Episode {
+    pub since_ms: u64,
+    #[serde(default)]
+    pub fired: BTreeSet<u64>,
+    /// Disk full: the last time the error was seen.
+    #[serde(default)]
+    pub seen_ms: u64,
+}
+
+/// The open episodes (the saved form keeps only those that alerted).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub offline: BTreeMap<u64, Episode>,
+    #[serde(default)]
+    pub disk_full: BTreeMap<u64, Episode>,
+}
+
+/// An alert to fire.
+#[derive(Debug, Clone)]
+pub struct Due {
+    pub rule: AlertRule,
+    pub camera: u64,
+    pub problem: AlertProblem,
+    /// When the episode started (the timeline opens there).
+    pub since_ms: u64,
+}
+
+/// The episodes (pure: no index, no clock).
+#[derive(Debug, Default)]
+pub struct Watch {
+    s: Saved,
+}
+
+fn applies(r: &AlertRule, p: AlertProblem, camera: u64) -> bool {
+    r.rule.enabled && r.rule.problems.contains(&p) && (r.rule.cameras.is_empty() || r.rule.cameras.contains(&camera))
+}
+
+impl Watch {
+    /// From the saved episodes (empty or unreadable: none).
+    pub fn restore(json: &str) -> Watch {
+        Watch { s: serde_json::from_str(json).unwrap_or_default() }
+    }
+
+    /// The episodes that alerted, to save.
+    pub fn saved_json(&self) -> String {
+        let keep = |m: &BTreeMap<u64, Episode>| m.iter().filter(|(_, e)| !e.fired.is_empty()).map(|(k, v)| (*k, v.clone())).collect();
+        serde_json::to_string(&Saved { offline: keep(&self.s.offline), disk_full: keep(&self.s.disk_full) }).unwrap_or_default()
+    }
+
+    /// No episode is open.
+    pub fn is_empty(&self) -> bool {
+        self.s.offline.is_empty() && self.s.disk_full.is_empty()
+    }
+
+    /// The alerts due at `now` for `cams` (every camera there is) under `rules`, and whether
+    /// the saved form changed.
+    pub fn step(&mut self, rules: &[AlertRule], cams: &[CamNow], now: u64) -> (Vec<Due>, bool) {
+        let mut due = Vec::new();
+        let mut changed = false;
+        let present: BTreeSet<u64> = cams.iter().map(|c| c.id).collect();
+        for m in [&mut self.s.offline, &mut self.s.disk_full] {
+            m.retain(|id, e| {
+                let keep = present.contains(id);
+                changed |= !keep && !e.fired.is_empty();
+                keep
+            });
+        }
+        for c in cams {
+            match c.reachable {
+                Some(false) => {
+                    let ep = self.s.offline.entry(c.id).or_insert_with(|| Episode { since_ms: now, ..Default::default() });
+                    for r in rules.iter().filter(|r| applies(r, AlertProblem::Offline, c.id)) {
+                        let after = u64::from(r.rule.offline_min.max(1)) * 60_000;
+                        if !ep.fired.contains(&r.id) && now.saturating_sub(ep.since_ms) >= after {
+                            ep.fired.insert(r.id);
+                            changed = true;
+                            due.push(Due { rule: r.clone(), camera: c.id, problem: AlertProblem::Offline, since_ms: ep.since_ms });
+                        }
+                    }
+                }
+                Some(true) => {
+                    if let Some(ep) = self.s.offline.remove(&c.id)
+                        && !ep.fired.is_empty()
+                    {
+                        changed = true;
+                        for r in rules.iter().filter(|r| ep.fired.contains(&r.id) && applies(r, AlertProblem::Offline, c.id)) {
+                            due.push(Due { rule: r.clone(), camera: c.id, problem: AlertProblem::Online, since_ms: now });
+                        }
+                    }
+                }
+                None => {
+                    // disabled, or nothing of it runs: the episode ends without a word
+                    if let Some(ep) = self.s.offline.remove(&c.id) {
+                        changed |= !ep.fired.is_empty();
+                    }
+                }
+            }
+            if c.disk_full {
+                let ep = self.s.disk_full.entry(c.id).or_insert_with(|| Episode { since_ms: now, ..Default::default() });
+                ep.seen_ms = now;
+                for r in rules.iter().filter(|r| applies(r, AlertProblem::DiskFull, c.id)) {
+                    if ep.fired.insert(r.id) {
+                        changed = true;
+                        due.push(Due { rule: r.clone(), camera: c.id, problem: AlertProblem::DiskFull, since_ms: ep.since_ms });
+                    }
+                }
+            } else if self.s.disk_full.get(&c.id).is_some_and(|e| c.reachable.is_none() || now.saturating_sub(e.seen_ms) >= DISK_CLEAR_MS)
+                && let Some(ep) = self.s.disk_full.remove(&c.id)
+            {
+                changed |= !ep.fired.is_empty();
+            }
+        }
+        (due, changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rynas_api_types::surveillance::{AlertRuleInput, CameraError, StreamHealth};
+
+    const MIN: u64 = 60_000;
+
+    fn rule(id: u64, f: impl FnOnce(&mut AlertRuleInput)) -> AlertRule {
+        let mut r = AlertRuleInput { name: format!("r{id}"), events: false, problems: AlertProblem::RULE.to_vec(), ..Default::default() };
+        f(&mut r);
+        AlertRule { id, rule: r, created_ms: 1, default: false }
+    }
+
+    fn cam(id: u64, reachable: Option<bool>, disk_full: bool) -> CamNow {
+        CamNow { id, reachable, disk_full }
+    }
+
+    fn what(d: &[Due]) -> Vec<(u64, u64, AlertProblem)> {
+        d.iter().map(|d| (d.rule.id, d.camera, d.problem)).collect()
+    }
+
+    #[test]
+    fn one_offline_alert_per_episode_then_back_online() {
+        let rules = vec![rule(1, |_| {}), rule(2, |r| r.offline_min = 30), rule(3, |r| r.problems = vec![AlertProblem::DiskFull])];
+        let mut w = Watch::default();
+        let t0 = 1_000_000;
+        // a short drop: nothing, and nothing to save
+        let (d, changed) = w.step(&rules, &[cam(7, Some(false), false)], t0);
+        assert!(d.is_empty() && !changed);
+        let (d, changed) = w.step(&rules, &[cam(7, Some(true), false)], t0 + 9 * MIN);
+        assert!(d.is_empty() && !changed && w.is_empty(), "a short drop says nothing");
+        // down for good: rule 1 after 10 minutes, once; rule 2 after 30
+        let mut fired = Vec::new();
+        let mut saved = Vec::new();
+        for m in 0..=70 {
+            let (d, changed) = w.step(&rules, &[cam(7, Some(false), false), cam(8, Some(true), false)], t0 + 10 * MIN + m * MIN / 2);
+            fired.extend(what(&d));
+            if changed {
+                saved.push(w.saved_json());
+            }
+        }
+        assert_eq!(fired, vec![(1, 7, AlertProblem::Offline), (2, 7, AlertProblem::Offline)]);
+        assert_eq!(saved.len(), 2, "written only when an alert fires");
+        // a restart in the middle: no repeat, and the way back is known
+        let mut w = Watch::restore(&w.saved_json());
+        let (d, _) = w.step(&rules, &[cam(7, Some(false), false)], t0 + 60 * MIN);
+        assert!(d.is_empty());
+        let (d, changed) = w.step(&rules, &[cam(7, Some(true), false)], t0 + 61 * MIN);
+        assert_eq!((what(&d), changed), (vec![(1, 7, AlertProblem::Online), (2, 7, AlertProblem::Online)], true));
+        assert!(w.is_empty());
+        // a rule deleted in between says nothing about the way back
+        let mut w = Watch::default();
+        w.step(&rules, &[cam(7, Some(false), false)], t0);
+        assert_eq!(what(&w.step(&rules, &[cam(7, Some(false), false)], t0 + 10 * MIN).0), vec![(1, 7, AlertProblem::Offline)]);
+        assert!(w.step(&rules[1..], &[cam(7, Some(true), false)], t0 + 11 * MIN).0.is_empty());
+    }
+
+    #[test]
+    fn disabled_deleted_and_other_cameras() {
+        let rules = vec![rule(1, |r| r.cameras = vec![7]), rule(2, |r| r.enabled = false)];
+        let mut w = Watch::default();
+        w.step(&rules, &[cam(7, Some(false), false), cam(8, Some(false), false)], 0);
+        let (d, _) = w.step(&rules, &[cam(7, Some(false), false), cam(8, Some(false), false)], 10 * MIN);
+        assert_eq!(what(&d), vec![(1, 7, AlertProblem::Offline)], "rule 1 is for camera 7, rule 2 is off");
+        // disabled: the episode ends quietly
+        let (d, changed) = w.step(&rules, &[cam(7, None, false), cam(8, Some(false), false)], 11 * MIN);
+        assert!(d.is_empty() && changed);
+        assert!(w.step(&rules, &[cam(7, Some(true), false)], 12 * MIN).0.is_empty());
+        // deleted: gone too
+        w.step(&rules, &[cam(7, Some(false), false)], 13 * MIN);
+        w.step(&rules, &[cam(7, Some(false), false)], 23 * MIN);
+        let (d, changed) = w.step(&rules, &[], 24 * MIN);
+        assert!(d.is_empty() && changed && w.is_empty());
+    }
+
+    #[test]
+    fn disk_full_once_until_it_has_been_gone_a_while() {
+        let rules = vec![rule(1, |_| {})];
+        let mut w = Watch::default();
+        assert_eq!(what(&w.step(&rules, &[cam(3, Some(true), true)], 0).0), vec![(1, 3, AlertProblem::DiskFull)]);
+        // it comes and goes while the guard works: one alert
+        for m in 1..20 {
+            assert!(w.step(&rules, &[cam(3, Some(true), m % 3 == 0)], m * MIN).0.is_empty());
+        }
+        // gone for good: the episode ends, a new one alerts again
+        let (d, changed) = w.step(&rules, &[cam(3, Some(true), false)], 40 * MIN);
+        assert!(d.is_empty() && changed);
+        assert_eq!(what(&w.step(&rules, &[cam(3, Some(true), true)], 41 * MIN).0), vec![(1, 3, AlertProblem::DiskFull)]);
+    }
+
+    #[test]
+    fn reachable_from_health() {
+        let mut h = CameraHealth { camera_id: 4, state: CameraState::Offline, event_driver: EventDriver::Isapi, ..Default::default() };
+        assert_eq!(CamNow::of(&h).reachable, Some(false));
+        h.streams.push(StreamHealth { connected: true, ..Default::default() });
+        assert_eq!(CamNow::of(&h).reachable, Some(true), "the stream is enough");
+        h.streams.clear();
+        h.state = CameraState::Online;
+        h.connected = true;
+        assert_eq!(CamNow::of(&h).reachable, Some(true), "the event source is enough");
+        h.event_driver = EventDriver::None;
+        assert_eq!(CamNow::of(&h).reachable, None, "nothing runs: not watched");
+        h.state = CameraState::Disabled;
+        h.recording.error = Some(CameraError { code: CameraErrorCode::DiskFull, ..Default::default() });
+        assert_eq!(CamNow::of(&h), CamNow { id: 4, reachable: None, disk_full: false });
+        h.state = CameraState::Online;
+        assert!(CamNow::of(&h).disk_full);
+    }
+}

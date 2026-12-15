@@ -54,6 +54,10 @@ pub struct Ctx {
     pub playback: Arc<crate::playback::Playback>,
     /// The audit's view thinning (V4, `crate::audit`).
     pub views: Arc<crate::audit::Views>,
+    /// Rules, snoozes, history, the feed to rynasd (V5, `crate::alerts`).
+    pub alerts: Arc<crate::alerts::Alerts>,
+    /// The MQTT client (V5, `crate::mqtt`).
+    pub mqtt: Arc<crate::mqtt::Mqtt>,
 }
 
 impl Ctx {
@@ -75,6 +79,8 @@ impl Ctx {
             live: Arc::default(),
             playback: Arc::default(),
             views: Arc::default(),
+            alerts: Arc::default(),
+            mqtt: Arc::default(),
         })
     }
 }
@@ -298,6 +304,7 @@ pub async fn serve(listener: PeerChecked, ctx: Ctx, idle: Duration) -> std::io::
     let activity = ctx.activity.clone();
     let supervisor = ctx.supervisor.clone();
     let pipeline = ctx.pipeline.clone();
+    let (alerts, mqtt) = (ctx.alerts.clone(), ctx.mqtt.clone());
     let stopped = Arc::new(tokio::sync::Notify::new());
     let stopped_tx = stopped.clone();
     let stop = async move {
@@ -309,6 +316,10 @@ pub async fn serve(listener: PeerChecked, ctx: Ctx, idle: Duration) -> std::io::
         }
         supervisor.shutdown(crate::camera::supervisor::SHUTDOWN_WAIT).await;
         pipeline.shutdown(crate::camera::supervisor::SHUTDOWN_WAIT).await;
+        // V5: the feed to rynasd ends (it is a streaming answer the drain would wait for),
+        // MQTT says offline
+        alerts.shutdown().await;
+        mqtt.shutdown().await;
         stopped_tx.notify_one();
     };
     let serving = axum::serve(listener, router(ctx).into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).into_future();

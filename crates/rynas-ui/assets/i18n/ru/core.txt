@@ -2643,6 +2643,7 @@ nt.cat.backup	Резервное копирование
 nt.cat.app	Приложения
 nt.cat.task	Задачи
 nt.cat.files	Файлы
+nt.cat.surveillance	Видеонаблюдение
 nt.source	Источник
 nt.key	Ключ
 nt.key_help	Добавьте в конце *, чтобы заглушить все ключи, начинающиеся с этого.
@@ -7483,6 +7484,17 @@ nev.files.job_failed.kind.sync	Не удалось синхронизирова�
 nev.files.job_failed.body	{error_path} · {error_code}
 nev.files.job_failed.body_2	{error_code}
 nev.files.job_failed.body_3	{error}
+nev.surveillance.motion.title	{kind}: {camera}
+nev.surveillance.motion.kind.motion	Движение
+nev.surveillance.motion.kind.pir	Движение (ИК)
+nev.surveillance.motion.kind.line	Пересечение линии
+nev.surveillance.motion.kind.field	Вторжение
+nev.surveillance.motion.kind.tamper	Саботаж
+nev.surveillance.motion.kind.io	Тревожный вход
+nev.surveillance.motion.kind.other	Событие камеры
+nev.surveillance.offline.title	Камера недоступна: {camera}
+nev.surveillance.online.title	Камера снова доступна: {camera}
+nev.surveillance.disk_full.title	Запись остановлена, том заполнен: {camera}
 nev.files.job_failed.error_code.permission_denied	У вас нет прав на это действие
 nev.files.job_failed.error_code.not_found	Не найдено: возможно, объект был перемещён или удалён
 nev.files.job_failed.error_code.already_exists	Элемент с таким именем уже существует

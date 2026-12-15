@@ -86,6 +86,7 @@ async fn settings_put(State(ctx): State<Ctx>, h: HeaderMap, Json(s): Json<Settin
             ctx.supervisor.start(id);
         }
     }
+    ctx.mqtt.cameras_changed();
     tracing::info!("surveillance settings changed by {user}");
     Ok(Json(ctx.registry.defaults()))
 }

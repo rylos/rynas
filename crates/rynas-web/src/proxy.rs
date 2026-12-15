@@ -430,6 +430,8 @@ pub fn routes() -> Router<AppState> {
         .route("/surveillance/sync", post(forward))
         // V2: the recordings location (rynasd, administrators)
         .route("/surveillance/storage", get(forward).put(forward))
+        // V5: the MQTT broker's password (rynasd seals it, administrators)
+        .route("/surveillance/mqtt/secret", get(forward).put(forward).delete(forward))
         .route("/apps/installed/{stack}/{action}", post(forward))
         // Syncthing adoption (docs/phase2/syncthing.md §3)
         .route("/syncthing/adopt/preview", post(forward))

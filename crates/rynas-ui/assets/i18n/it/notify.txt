@@ -20,3 +20,4 @@ notify.category.backup	Backup
 notify.category.app	App
 notify.category.task	Attività
 notify.category.files	File
+notify.category.surveillance	Videosorveglianza

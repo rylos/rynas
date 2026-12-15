@@ -2583,6 +2583,7 @@ nt.cat.backup	Backup
 nt.cat.app	App
 nt.cat.task	Attività
 nt.cat.files	File
+nt.cat.surveillance	Videosorveglianza
 nt.source	Origine
 nt.key	Chiave
 nt.key_help	Termina con * per silenziare tutte le chiavi che iniziano così.
@@ -7317,6 +7318,17 @@ nev.files.job_failed.kind.sync	Sincronizzazione non riuscita
 nev.files.job_failed.body	{error_path} · {error_code}
 nev.files.job_failed.body_2	{error_code}
 nev.files.job_failed.body_3	{error}
+nev.surveillance.motion.title	{kind}: {camera}
+nev.surveillance.motion.kind.motion	Movimento
+nev.surveillance.motion.kind.pir	Movimento (infrarossi)
+nev.surveillance.motion.kind.line	Linea attraversata
+nev.surveillance.motion.kind.field	Intrusione
+nev.surveillance.motion.kind.tamper	Manomissione
+nev.surveillance.motion.kind.io	Ingresso allarme
+nev.surveillance.motion.kind.other	Evento della telecamera
+nev.surveillance.offline.title	Telecamera non raggiungibile: {camera}
+nev.surveillance.online.title	Telecamera di nuovo raggiungibile: {camera}
+nev.surveillance.disk_full.title	Registrazione ferma, il volume è pieno: {camera}
 nev.files.job_failed.error_code.permission_denied	Non hai il permesso per questa operazione
 nev.files.job_failed.error_code.not_found	Non trovato: forse è stato spostato o eliminato
 nev.files.job_failed.error_code.already_exists	Esiste già un elemento con questo nome

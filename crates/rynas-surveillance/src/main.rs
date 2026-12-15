@@ -127,7 +127,14 @@ fn run(args: Args) -> Result<(), String> {
             Ok(_) => {}
             Err(e) => tracing::error!("recordings recovery: {e}"),
         }
+        // V5: alerts (snapshots in the state folder, on the system volume) get every event
+        // from the cameras' start on (events before `attach` are ignored), then MQTT, which
+        // follows the alerts
+        ctx.alerts.set_dir(args.state_dir.join("alerts"));
+        ctx.pipeline.set_alerts(ctx.alerts.clone());
         rynas_surveillance::camera::init(&ctx)?;
+        ctx.alerts.attach(&ctx);
+        ctx.mqtt.attach(&ctx);
         tracing::info!("rynas-surveillanced {} serving ({cameras} cameras, {enabled} enabled)", env!("CARGO_PKG_VERSION"));
         server::serve(listener, ctx, Duration::from_secs(args.idle_exit.max(1))).await.map_err(|e| e.to_string())
     })?;

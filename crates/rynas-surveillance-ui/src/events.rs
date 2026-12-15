@@ -183,6 +183,8 @@ pub fn EventList(tl: Tl, new_count: Memo<usize>) -> impl IntoView {
 
     view! {
         <div class="sv-evl">
+            // V5: clips per day or week, with the same filters
+            <crate::counts::CountBars tl=tl/>
             <div class="sv-evl-head">
                 <h2 class="sv-h3 sv-evl-title">
                     {move || {

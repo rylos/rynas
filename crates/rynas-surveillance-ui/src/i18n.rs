@@ -41,6 +41,7 @@ fn en(key: &str) -> Option<&'static str> {
         "nav.live" => "Live",
         "nav.timeline" => "Timeline",
         "nav.events" => "Events",
+        "nav.alerts" => "Alerts",
         "nav.cameras" => "Cameras",
         "nav.settings" => "Settings",
         "loading" => "Loading…",
@@ -60,6 +61,7 @@ fn it(key: &str) -> Option<&'static str> {
         "nav.live" => "Dal vivo",
         "nav.timeline" => "Cronologia",
         "nav.events" => "Eventi",
+        "nav.alerts" => "Avvisi",
         "nav.cameras" => "Telecamere",
         "nav.settings" => "Impostazioni",
         "loading" => "Caricamento…",
@@ -79,6 +81,7 @@ fn ru(key: &str) -> Option<&'static str> {
         "nav.live" => "Онлайн",
         "nav.timeline" => "Хронология",
         "nav.events" => "События",
+        "nav.alerts" => "Оповещения",
         "nav.cameras" => "Камеры",
         "nav.settings" => "Настройки",
         "loading" => "Загрузка…",
@@ -98,6 +101,7 @@ fn zh(key: &str) -> Option<&'static str> {
         "nav.live" => "实时",
         "nav.timeline" => "时间线",
         "nav.events" => "事件",
+        "nav.alerts" => "警报",
         "nav.cameras" => "摄像头",
         "nav.settings" => "设置",
         "loading" => "正在加载…",
@@ -227,7 +231,7 @@ pub fn bitrate(bps: u32) -> String {
 
 /// The text of a V1 key in language `ix` (0 en, 1 it, 2 ru, 3 zh-CN).
 fn v1(ix: usize, key: &str) -> Option<&'static str> {
-    V1.iter().chain(V4.iter()).find(|(k, _)| *k == key).map(|(_, l)| l[ix])
+    V1.iter().chain(V4.iter()).chain(V5.iter()).find(|(k, _)| *k == key).map(|(_, l)| l[ix])
 }
 
 /// The texts of V1 (cameras, wizard, camera page, settings): key → [en, it, ru, zh-CN]. One row
@@ -760,12 +764,196 @@ pub const V4: &[(&str, [&str; 4])] = &[
     ("tl.open_here", ["Timeline", "Cronologia", "Хронология", "时间线"]),
 ];
 
+/// The texts of V5 (alerts, snoozes, rules, counts, MQTT / Home Assistant, webhooks): key →
+/// [en, it, ru, zh-CN], looked up after [`V4`].
+pub const V5: &[(&str, [&str; 4])] = &[
+    // snooze
+    ("snz.snooze", ["Snooze alerts…", "Silenzia avvisi…", "Отключить оповещения…", "暂停警报…"]),
+    ("snz.snooze_all", ["Snooze all cameras…", "Silenzia tutte le telecamere…", "Отключить для всех камер…", "暂停所有摄像头…"]),
+    ("snz.change", ["Change…", "Cambia…", "Изменить…", "更改…"]),
+    ("snz.cancel", ["Cancel snooze", "Annulla silenzio", "Возобновить оповещения", "取消暂停"]),
+    ("snz.cancel_for", ["Cancel snooze: {camera}", "Annulla silenzio: {camera}", "Возобновить оповещения: {camera}", "取消暂停：{camera}"]),
+    ("snz.for_how_long", ["No alerts for:", "Nessun avviso per:", "Без оповещений:", "暂停时长："]),
+    ("snz.m20", ["20 minutes", "20 minuti", "20 минут", "20 分钟"]),
+    ("snz.h1", ["1 hour", "1 ora", "1 час", "1 小时"]),
+    ("snz.h2", ["2 hours", "2 ore", "2 часа", "2 小时"]),
+    ("snz.h4", ["4 hours", "4 ore", "4 часа", "4 小时"]),
+    ("snz.h8", ["8 hours", "8 ore", "8 часов", "8 小时"]),
+    ("snz.rest", ["Rest of the day", "Resto della giornata", "До конца дня", "今天剩余时间"]),
+    ("snz.everyone", ["For everyone", "Per tutti", "Для всех", "对所有人"]),
+    ("snz.until", ["Snoozed until {time}", "Silenziata fino alle {time}", "Оповещения отключены до {time}", "已暂停至 {time}"]),
+    ("snz.everyone_until", ["Snoozed for everyone until {time}", "Silenziata per tutti fino alle {time}", "Оповещения отключены для всех до {time}", "已对所有人暂停至 {time}"]),
+    ("snz.all_until", ["All cameras snoozed until {time}", "Tutte le telecamere silenziate fino alle {time}", "Оповещения всех камер отключены до {time}", "所有摄像头已暂停至 {time}"]),
+    ("snz.all_everyone_until", ["All cameras snoozed for everyone until {time}", "Tutte le telecamere silenziate per tutti fino alle {time}", "Оповещения всех камер отключены для всех до {time}", "所有摄像头已对所有人暂停至 {time}"]),
+    ("snz.everyone_by", ["For everyone · {user}", "Per tutti · {user}", "Для всех · {user}", "对所有人 · {user}"]),
+    // the section
+    ("al.lead", ["Alerts tell you on your phone when a camera sees something. Here are the alerts sent, your snoozes and, for administrators, the rules.", "Gli avvisi ti informano sul telefono quando una telecamera vede qualcosa. Qui trovi gli avvisi inviati, le tue pause e, per gli amministratori, le regole.", "Оповещения сообщают на телефон, когда камера что-то замечает. Здесь — отправленные оповещения, ваши паузы и, для администраторов, правила.", "摄像头检测到情况时，警报会通知到您的手机。这里列出已发送的警报、您的暂停设置，以及（管理员可见的）规则。"]),
+    ("al.snoozes", ["Snoozed now", "Silenziate ora", "Сейчас отключены", "当前已暂停"]),
+    ("al.snoozes.none", ["No camera is snoozed: alerts arrive as usual.", "Nessuna telecamera è silenziata: gli avvisi arrivano come sempre.", "Ни одна камера не отключена: оповещения приходят как обычно.", "没有摄像头被暂停：警报照常发送。"]),
+    ("al.all_cameras", ["All cameras", "Tutte le telecamere", "Все камеры", "所有摄像头"]),
+    ("al.camera", ["Camera", "Telecamera", "Камера", "摄像头"]),
+    ("al.history", ["Alerts sent", "Avvisi inviati", "Отправленные оповещения", "已发送的警报"]),
+    ("al.history.none", ["No alerts yet.", "Ancora nessun avviso.", "Оповещений пока нет.", "还没有警报。"]),
+    ("al.st.pending", ["Waiting", "In attesa", "Ожидает", "等待中"]),
+    ("al.st.sent", ["Sent", "Inviato", "Отправлено", "已发送"]),
+    ("al.st.sent_to", ["Sent to {n}", "Inviato a {n}", "Отправлено: {n}", "已发送给 {n} 人"]),
+    ("al.st.snoozed", ["Snoozed", "Silenziato", "Пауза", "已暂停"]),
+    ("al.st.no_recipients", ["Nobody to send to", "Nessun destinatario", "Нет получателей", "无接收人"]),
+    ("al.st.expired", ["Not sent (NAS service down)", "Non inviato (servizio del NAS fermo)", "Не отправлено (служба NAS не работала)", "未发送（NAS 服务未运行）"]),
+    ("al.st.other", ["Unknown", "Sconosciuto", "Неизвестно", "未知"]),
+    ("al.rule_gone", ["Deleted rule", "Regola eliminata", "Удалённое правило", "已删除的规则"]),
+    ("al.more", ["+{n} more", "+{n} altri", "ещё +{n}", "另有 +{n} 个"]),
+    ("al.resent_n", ["sent again {n}×", "reinviato {n}×", "отправлено повторно {n}×", "已重发 {n} 次"]),
+    ("al.open", ["Open", "Apri", "Открыть", "打开"]),
+    ("al.open_at", ["Open this moment of {camera} in the timeline", "Apri questo momento di {camera} nella cronologia", "Открыть этот момент камеры {camera} в хронологии", "在时间线中打开 {camera} 的这一时刻"]),
+    ("al.resend", ["Send again", "Invia di nuovo", "Отправить ещё раз", "再次发送"]),
+    ("al.sending", ["Sending…", "Invio…", "Отправка…", "正在发送…"]),
+    ("al.resent", ["Sent again.", "Inviato di nuovo.", "Отправлено ещё раз.", "已再次发送。"]),
+    // rules
+    ("al.rules", ["Rules", "Regole", "Правила", "规则"]),
+    ("al.rules.lead", ["A rule says which events of which cameras send an alert, when, and to whom.", "Una regola stabilisce quali eventi di quali telecamere inviano un avviso, quando e a chi.", "Правило определяет, какие события каких камер отправляют оповещение, когда и кому.", "规则决定哪些摄像头的哪些事件在何时向谁发送警报。"]),
+    ("al.rules.none", ["No rules: no alerts are sent.", "Nessuna regola: non viene inviato alcun avviso.", "Правил нет: оповещения не отправляются.", "没有规则：不会发送任何警报。"]),
+    ("al.rule.add", ["Add rule", "Aggiungi regola", "Добавить правило", "添加规则"]),
+    ("al.rule.add_title", ["New alert rule", "Nuova regola di avviso", "Новое правило оповещений", "新建警报规则"]),
+    ("al.rule.edit", ["Edit", "Modifica", "Изменить", "编辑"]),
+    ("al.rule.edit_title", ["Edit alert rule", "Modifica regola di avviso", "Изменить правило оповещений", "编辑警报规则"]),
+    ("al.rule.delete", ["Delete", "Elimina", "Удалить", "删除"]),
+    ("al.rule.delete_q", ["Delete this rule?", "Eliminare questa regola?", "Удалить это правило?", "删除此规则？"]),
+    ("al.rule.default", ["Default", "Predefinita", "По умолчанию", "默认"]),
+    ("al.rule.enabled_for", ["Rule {name} on", "Regola {name} attiva", "Правило {name} включено", "规则 {name} 已启用"]),
+    ("al.any_event", ["Any event", "Qualsiasi evento", "Любое событие", "任何事件"]),
+    ("al.always", ["Always", "Sempre", "Всегда", "始终"]),
+    ("al.every_day", ["Every day", "Ogni giorno", "Каждый день", "每天"]),
+    ("al.all_day", ["all day", "tutto il giorno", "весь день", "全天"]),
+    ("al.each_event", ["at the first event", "al primo evento", "при первом событии", "首个事件即触发"]),
+    ("al.n_in_t", ["{n} events within {time}", "{n} eventi entro {time}", "{n} событий за {time}", "{time} 内 {n} 个事件"]),
+    ("al.pause", ["then quiet for {time}", "poi pausa di {time}", "затем пауза {time}", "随后静默 {time}"]),
+    ("al.no_pause", ["no pause", "nessuna pausa", "без паузы", "不静默"]),
+    ("al.aud.admins", ["Administrators", "Amministratori", "Администраторы", "管理员"]),
+    ("al.aud.everyone", ["Everyone with the alerts permission on the camera", "Tutti quelli con il permesso avvisi sulla telecamera", "Все, у кого есть право на оповещения этой камеры", "拥有该摄像头警报权限的所有人"]),
+    ("al.push", ["Push to the rynas app", "Notifica push all'app rynas", "Push-уведомление в приложение rynas", "推送到 rynas 应用"]),
+    ("al.notify", ["Also the other notification targets (e-mail and others)", "Anche gli altri canali di notifica (e-mail e altri)", "Также другие каналы уведомлений (e-mail и другие)", "同时发送到其他通知渠道（电子邮件等）"]),
+    ("al.to", ["{how} → {who}", "{how} → {who}", "{how} → {who}", "{how} → {who}"]),
+    ("al.history_only", ["Kept in the list only (no push, no other targets)", "Solo nell'elenco (nessuna notifica push né altri canali)", "Только в списке (без push и других каналов)", "仅记录在列表中（不推送，也不发往其他渠道）"]),
+    // the rule dialog
+    ("al.f.name", ["Name", "Nome", "Название", "名称"]),
+    ("al.f.enabled", ["Rule on", "Regola attiva", "Правило включено", "启用规则"]),
+    ("al.f.kinds", ["Events", "Eventi", "События", "事件"]),
+    ("al.f.kinds.help", ["None ticked: any event (not video loss).", "Nessuna spunta: qualsiasi evento (esclusa la perdita video).", "Ничего не отмечено: любое событие (кроме потери видео).", "不勾选：任何事件（视频丢失除外）。"]),
+    ("al.f.cameras", ["Cameras", "Telecamere", "Камеры", "摄像头"]),
+    ("al.f.cameras.help", ["None ticked: every camera, also the ones added later.", "Nessuna spunta: tutte le telecamere, anche quelle aggiunte in seguito.", "Ничего не отмечено: все камеры, в том числе добавленные позже.", "不勾选：所有摄像头，包括以后添加的。"]),
+    ("al.f.when", ["When", "Quando", "Когда", "时间"]),
+    ("al.f.scheduled", ["On these days and hours", "In questi giorni e orari", "В эти дни и часы", "在以下日期和时段"]),
+    ("al.f.from", ["From", "Dalle", "С", "从"]),
+    ("al.f.to", ["To", "Alle", "До", "至"]),
+    ("al.f.hours.help", ["Times of the NAS. The same time twice: the whole day; an end before the start: until the next morning.", "Orari del NAS. Stessa ora due volte: tutto il giorno; una fine prima dell'inizio: fino al mattino dopo.", "Время NAS. Одинаковое время: весь день; конец раньше начала: до следующего утра.", "使用 NAS 的时间。两个时间相同：全天；结束早于开始：持续到次日早上。"]),
+    ("al.f.count", ["Alert after", "Avviso dopo", "Оповещать после", "触发条件"]),
+    ("al.f.events", ["events", "eventi", "событий", "个事件"]),
+    ("al.f.window", ["Within", "Entro", "В течение", "时间范围"]),
+    ("al.f.seconds", ["seconds", "secondi", "секунд", "秒"]),
+    ("al.f.cooldown", ["Then quiet for", "Poi pausa di", "Затем пауза", "随后静默"]),
+    ("al.f.flood.help", ["Events during the pause do not send another alert: they are counted in the last one.", "Gli eventi durante la pausa non inviano un altro avviso: vengono contati nell'ultimo.", "События во время паузы не отправляют новое оповещение: они учитываются в последнем.", "静默期间的事件不会再次发送警报，而是计入上一条警报。"]),
+    ("al.f.audience", ["Who gets it", "Chi lo riceve", "Кто получает", "接收人"]),
+    ("al.f.users", ["Users (comma-separated)", "Utenti (separati da virgola)", "Пользователи (через запятую)", "用户（用逗号分隔）"]),
+    ("al.f.groups", ["Groups (comma-separated)", "Gruppi (separati da virgola)", "Группы (через запятую)", "用户组（用逗号分隔）"]),
+    ("al.f.audience.help", ["Only people with the alerts permission on the camera get its alerts.", "Ricevono gli avvisi di una telecamera solo le persone con il permesso avvisi su di essa.", "Оповещения камеры получают только те, у кого есть право на её оповещения.", "只有拥有该摄像头警报权限的人才会收到它的警报。"]),
+    ("al.f.how", ["How", "Come", "Как", "方式"]),
+    ("al.f.notify.help", ["Other targets get the camera's name and a link, never the picture.", "Gli altri canali ricevono il nome della telecamera e un link, mai l'immagine.", "Другие каналы получают название камеры и ссылку, но не изображение.", "其他渠道只收到摄像头名称和链接，不含图片。"]),
+    ("al.err.name", ["Enter a name of 1 to 80 characters.", "Inserisci un nome da 1 a 80 caratteri.", "Введите название длиной от 1 до 80 символов.", "请输入 1 到 80 个字符的名称。"]),
+    ("al.err.count", ["Enter a number of events from 1 to 100.", "Inserisci un numero di eventi da 1 a 100.", "Введите число событий от 1 до 100.", "请输入 1 到 100 之间的事件数。"]),
+    ("al.err.window", ["Enter a time from 1 to 3600 seconds.", "Inserisci un tempo da 1 a 3600 secondi.", "Введите время от 1 до 3600 секунд.", "请输入 1 到 3600 秒之间的时间。"]),
+    ("al.err.cooldown", ["Enter a pause from 0 to 86400 seconds.", "Inserisci una pausa da 0 a 86400 secondi.", "Введите паузу от 0 до 86400 секунд.", "请输入 0 到 86400 秒之间的静默时间。"]),
+    ("al.err.days", ["Tick at least one day.", "Spunta almeno un giorno.", "Отметьте хотя бы один день.", "请至少勾选一天。"]),
+    ("al.err.time", ["Enter both times.", "Inserisci entrambi gli orari.", "Введите оба времени.", "请输入两个时间。"]),
+    ("al.err.audience", ["Choose who gets the push.", "Scegli chi riceve la notifica push.", "Выберите, кто получает push-уведомление.", "请选择推送的接收人。"]),
+    ("al.err.how", ["Choose the push, the other targets or both.", "Scegli la notifica push, gli altri canali o entrambi.", "Выберите push-уведомление, другие каналы или и то, и другое.", "请选择推送、其他渠道或两者。"]),
+    ("al.err.what", ["Choose camera events, a camera problem or both.", "Scegli gli eventi delle telecamere, un problema delle telecamere o entrambi.", "Выберите события камер, проблему камеры или и то, и другое.", "请选择摄像头事件、摄像头故障或两者。"]),
+    ("al.err.offline_min", ["Enter a time from 1 to 1440 minutes.", "Inserisci un tempo da 1 a 1440 minuti.", "Введите время от 1 до 1440 минут.", "请输入 1 到 1440 分钟之间的时间。"]),
+    ("al.f.what", ["What sends an alert", "Cosa invia un avviso", "Что отправляет оповещение", "触发警报的情况"]),
+    ("al.f.camera_events", ["Camera events (motion, line crossing, …)", "Eventi delle telecamere (movimento, linea attraversata, …)", "События камер (движение, пересечение линии, …)", "摄像头事件（移动、越线等）"]),
+    ("al.f.offline", ["The camera is unreachable for", "La telecamera non è raggiungibile per", "Камера недоступна в течение", "摄像头无法连接达"]),
+    ("al.f.minutes", ["minutes, and when it is back", "minuti, e quando torna", "минут, и когда она снова доступна", "分钟，以及恢复时"]),
+    ("al.f.disk_full", ["Recording stopped because the volume is full", "La registrazione si è fermata perché il volume è pieno", "Запись остановлена, потому что том заполнен", "因卷已满而停止录像"]),
+    ("al.f.problems.help", ["A camera problem sends one alert when it starts and, for an unreachable camera, one when it is back; at any hour, without a pause.", "Un problema di una telecamera invia un avviso quando inizia e, per una telecamera non raggiungibile, uno quando torna; a qualsiasi ora, senza pausa.", "Проблема камеры отправляет одно оповещение при её начале и, для недоступной камеры, ещё одно, когда она снова доступна; в любое время, без паузы.", "摄像头故障开始时发送一条警报；摄像头无法连接时，恢复后再发送一条；不受时段限制，也没有静默期。"]),
+    ("al.pb.offline", ["Unreachable", "Non raggiungibile", "Недоступна", "无法连接"]),
+    ("al.pb.offline_for", ["Unreachable for {time}", "Non raggiungibile per {time}", "Недоступна {time}", "无法连接达 {time}"]),
+    ("al.pb.online", ["Back online", "Di nuovo raggiungibile", "Снова доступна", "已恢复在线"]),
+    ("al.pb.disk_full", ["Recording stopped: volume full", "Registrazione ferma: volume pieno", "Запись остановлена: том заполнен", "录像已停止：卷已满"]),
+    // counts above the event list
+    ("cnt.title_days", ["{n} events in 14 days", "{n} eventi in 14 giorni", "Событий за 14 дней: {n}", "14 天内 {n} 个事件"]),
+    ("cnt.title_weeks", ["{n} events in 12 weeks", "{n} eventi in 12 settimane", "Событий за 12 недель: {n}", "12 周内 {n} 个事件"]),
+    ("cnt.period", ["Period", "Periodo", "Период", "时间段"]),
+    ("cnt.days", ["14 days", "14 giorni", "14 дней", "14 天"]),
+    ("cnt.weeks", ["12 weeks", "12 settimane", "12 недель", "12 周"]),
+    ("cnt.week_of", ["Week of {day}", "Settimana del {day}", "Неделя с {day}", "{day} 所在周"]),
+    ("cnt.clips", ["{n} events", "{n} eventi", "событий: {n}", "{n} 个事件"]),
+    ("cnt.alerts", ["{n} alerts", "{n} avvisi", "оповещений: {n}", "{n} 条警报"]),
+    ("cnt.unreviewed", ["{n} not reviewed", "{n} da rivedere", "непросмотренных: {n}", "{n} 个未查看"]),
+    // MQTT / Home Assistant
+    ("mq.title", ["MQTT / Home Assistant", "MQTT / Home Assistant", "MQTT / Home Assistant", "MQTT / Home Assistant"]),
+    ("mq.lead", ["Sends motion, snapshots and the last event of each camera to an MQTT broker; Home Assistant finds the cameras by itself and can change the recording mode.", "Invia movimento, istantanee e l'ultimo evento di ogni telecamera a un broker MQTT; Home Assistant trova le telecamere da solo e può cambiare la modalità di registrazione.", "Отправляет движение, снимки и последнее событие каждой камеры на MQTT-брокер; Home Assistant сам находит камеры и может менять режим записи.", "将每个摄像头的移动、快照和最新事件发送到 MQTT 代理；Home Assistant 会自动发现摄像头，并可更改录像模式。"]),
+    ("mq.state", ["Connection", "Connessione", "Подключение", "连接"]),
+    ("mq.st.off", ["Off", "Disattivata", "Выключено", "已关闭"]),
+    ("mq.st.connecting", ["Connecting…", "Connessione in corso…", "Подключение…", "正在连接…"]),
+    ("mq.st.connected", ["Connected", "Connessa", "Подключено", "已连接"]),
+    ("mq.st.error", ["Error", "Errore", "Ошибка", "错误"]),
+    ("mq.since", ["Since", "Da", "С", "自"]),
+    ("mq.error", ["Last error", "Ultimo errore", "Последняя ошибка", "最近错误"]),
+    ("mq.published", ["Messages sent", "Messaggi inviati", "Отправлено сообщений", "已发送消息"]),
+    ("mq.enabled", ["Connect to the broker", "Collegati al broker", "Подключаться к брокеру", "连接到代理"]),
+    ("mq.host", ["Broker address", "Indirizzo del broker", "Адрес брокера", "代理地址"]),
+    ("mq.port", ["Port", "Porta", "Порт", "端口"]),
+    ("mq.tls", ["Encrypted connection (TLS)", "Connessione cifrata (TLS)", "Шифрованное подключение (TLS)", "加密连接（TLS）"]),
+    ("mq.user", ["User name", "Nome utente", "Имя пользователя", "用户名"]),
+    ("mq.base", ["Topic prefix", "Prefisso dei topic", "Префикс топиков", "主题前缀"]),
+    ("mq.discovery", ["Home Assistant discovery", "Rilevamento automatico di Home Assistant", "Автообнаружение Home Assistant", "Home Assistant 自动发现"]),
+    ("mq.prefix", ["Discovery prefix", "Prefisso di rilevamento", "Префикс обнаружения", "发现前缀"]),
+    ("mq.snapshots", ["Send snapshots (camera pictures)", "Invia istantanee (immagini delle telecamere)", "Отправлять снимки (изображения камер)", "发送快照（摄像头图片）"]),
+    ("mq.pw", ["Broker password", "Password del broker", "Пароль брокера", "代理密码"]),
+    ("mq.pw.set", ["Set", "Impostata", "Задан", "已设置"]),
+    ("mq.pw.unset", ["Not set", "Non impostata", "Не задан", "未设置"]),
+    ("mq.pw.help", ["Kept sealed on the NAS; it is never shown again.", "Conservata cifrata sul NAS; non viene più mostrata.", "Хранится в зашифрованном виде на NAS и больше не показывается.", "密码加密保存在 NAS 上，不会再次显示。"]),
+    ("mq.pw.new", ["Password", "Password", "Пароль", "密码"]),
+    ("mq.pw.replace", ["New password to replace it", "Nuova password per sostituirla", "Новый пароль для замены", "输入新密码以替换"]),
+    ("mq.pw.save", ["Save password", "Salva password", "Сохранить пароль", "保存密码"]),
+    ("mq.pw.saved", ["Password saved.", "Password salvata.", "Пароль сохранён.", "密码已保存。"]),
+    ("mq.pw.removed", ["Password removed.", "Password rimossa.", "Пароль удалён.", "密码已移除。"]),
+    ("mq.err.host", ["Enter the broker's address (a name or an IP address, no spaces).", "Inserisci l'indirizzo del broker (un nome o un indirizzo IP, senza spazi).", "Введите адрес брокера (имя или IP-адрес, без пробелов).", "请输入代理地址（主机名或 IP 地址，不含空格）。"]),
+    ("mq.err.port", ["Enter a port from 1 to 65535.", "Inserisci una porta da 1 a 65535.", "Введите порт от 1 до 65535.", "请输入 1 到 65535 之间的端口。"]),
+    ("mq.err.topic", ["Enter a topic prefix without + or #.", "Inserisci un prefisso di topic senza + o #.", "Введите префикс топика без + и #.", "请输入不含 + 或 # 的主题前缀。"]),
+    // webhooks
+    ("wh.title", ["Webhooks", "Webhook", "Веб-хуки", "Webhook"]),
+    ("wh.lead", ["Another system (a doorbell, an alarm panel, a home automation) can start an event of a camera by calling a secret address.", "Un altro sistema (un campanello, una centrale d'allarme, una domotica) può avviare un evento di una telecamera chiamando un indirizzo segreto.", "Другая система (дверной звонок, охранная панель, умный дом) может создать событие камеры, обратившись по секретному адресу.", "其他系统（门铃、报警面板、家庭自动化）可通过调用一个秘密地址来触发摄像头事件。"]),
+    ("wh.none", ["No webhooks yet.", "Ancora nessun webhook.", "Веб-хуков пока нет.", "还没有 Webhook。"]),
+    ("wh.created", ["created {when}", "creato il {when}", "создан {when}", "创建于 {when}"]),
+    ("wh.used", ["used {n}×, last {when}", "usato {n}×, l'ultima {when}", "использован {n}×, последний раз {when}", "已使用 {n} 次，最近 {when}"]),
+    ("wh.unused", ["never used", "mai usato", "ни разу не использован", "从未使用"]),
+    ("wh.delete", ["Delete", "Elimina", "Удалить", "删除"]),
+    ("wh.delete_q", ["Delete it? Its address stops working.", "Eliminarlo? Il suo indirizzo smette di funzionare.", "Удалить? Его адрес перестанет работать.", "删除？其地址将失效。"]),
+    ("wh.add", ["Add a webhook", "Aggiungi un webhook", "Добавить веб-хук", "添加 Webhook"]),
+    ("wh.name", ["Name", "Nome", "Название", "名称"]),
+    ("wh.camera", ["Camera", "Telecamera", "Камера", "摄像头"]),
+    ("wh.pick_camera", ["Choose a camera", "Scegli una telecamera", "Выберите камеру", "选择摄像头"]),
+    ("wh.kind", ["Event", "Evento", "Событие", "事件"]),
+    ("wh.add_do", ["Create address", "Crea indirizzo", "Создать адрес", "创建地址"]),
+    ("wh.err.name", ["Enter a name of 1 to 80 characters.", "Inserisci un nome da 1 a 80 caratteri.", "Введите название длиной от 1 до 80 символов.", "请输入 1 到 80 个字符的名称。"]),
+    ("wh.err.camera", ["Choose a camera.", "Scegli una telecamera.", "Выберите камеру.", "请选择摄像头。"]),
+    ("wh.created_title", ["Webhook address", "Indirizzo del webhook", "Адрес веб-хука", "Webhook 地址"]),
+    ("wh.once", ["Copy it now: it is shown only this once. If you lose it, delete the webhook and create a new one.", "Copialo ora: viene mostrato solo questa volta. Se lo perdi, elimina il webhook e creane uno nuovo.", "Скопируйте его сейчас: он показывается только один раз. Если потеряете, удалите веб-хук и создайте новый.", "请立即复制：它只显示这一次。如果丢失，请删除此 Webhook 并新建一个。"]),
+    ("wh.url", ["Address", "Indirizzo", "Адрес", "地址"]),
+    ("wh.howto", ["Send a POST request to it; the body {\"active\": false} ends a held event.", "Invia una richiesta POST a questo indirizzo; il corpo {\"active\": false} termina un evento in corso.", "Отправьте на него POST-запрос; тело {\"active\": false} завершает длящееся событие.", "向该地址发送 POST 请求；请求体 {\"active\": false} 可结束持续中的事件。"]),
+    ("wh.copy", ["Copy", "Copia", "Копировать", "复制"]),
+    ("wh.copied", ["Copied.", "Copiato.", "Скопировано.", "已复制。"]),
+    ("wh.copy_failed", ["The browser did not allow copying: select the address and copy it.", "Il browser non ha consentito la copia: seleziona l'indirizzo e copialo.", "Браузер не разрешил копирование: выделите адрес и скопируйте его.", "浏览器不允许复制：请选中地址后手动复制。"]),
+    ("wh.done", ["Done", "Fatto", "Готово", "完成"]),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const KEYS: &[&str] = &[
-        "title", "back", "nav.live", "nav.timeline", "nav.events", "nav.cameras", "nav.settings", "loading", "missing", "error", "retry",
+        "title", "back", "nav.live", "nav.timeline", "nav.events", "nav.alerts", "nav.cameras", "nav.settings", "loading", "missing", "error", "retry",
         "empty.title", "empty.text",
     ];
 
@@ -941,5 +1129,50 @@ mod v4_tests {
         assert_eq!(text("it", "tl.last24"), "Ultime 24 ore");
         assert_eq!(text("zh-CN", "tl.today"), "今天");
         assert_eq!(text("pl", "tl.keys.title"), "Keyboard shortcuts");
+    }
+}
+
+/// V5 (work package U): the keys of alerts, snoozes, counts, MQTT and webhooks, once, in every
+/// language, with the same placeholders.
+#[cfg(test)]
+mod v5_tests {
+    use super::*;
+
+    #[test]
+    fn v5_keys_are_listed_once_with_the_same_placeholders() {
+        let known = |k: &str| V1.iter().chain(V4.iter()).chain(V5.iter()).any(|(x, _)| *x == k) || en(k).is_some();
+        for src in [include_str!("alerts.rs"), include_str!("counts.rs"), include_str!("integrations.rs")] {
+            for pat in ["t(\"", "tf(\"", "=> \"", "(\"", "Some(\""] {
+                for (i, _) in src.match_indices(pat) {
+                    let key = &src[i + pat.len()..];
+                    let key = &key[..key.find('"').unwrap_or(0)];
+                    let looks_like_key = key.contains('.') && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_') && !key.starts_with('.');
+                    let call = pat.starts_with('t') && !src[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    if call || looks_like_key {
+                        assert!(known(key), "{key}");
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (k, l) in V5 {
+            assert!(seen.insert(*k), "twice: {k}");
+            assert!(!V1.iter().chain(V4.iter()).any(|(x, _)| x == k) && en(k).is_none(), "already listed: {k}");
+            let marks = |s: &str| {
+                let mut v: Vec<String> = s.match_indices('{').map(|(i, _)| s[i..].split('}').next().unwrap_or("").to_string()).collect();
+                v.sort();
+                v
+            };
+            for s in l {
+                assert!(!s.is_empty(), "{k}");
+                assert_eq!(marks(s), marks(l[0]), "{k}");
+            }
+        }
+        for p in rynas_api_types::surveillance::SnoozePreset::ALL {
+            assert!(known(crate::alerts::preset_key(p)));
+        }
+        assert_eq!(text("it", "nav.alerts"), "Avvisi");
+        assert_eq!(text("zh-CN", "snz.h1"), "1 小时");
+        assert_eq!(text("pl", "al.resend"), "Send again");
     }
 }

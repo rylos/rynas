@@ -255,6 +255,60 @@ const MIGRATIONS: &[&str] = &[
     // camera saved without an RTSP port gets the one its own API names (probe, or the stream's
     // start: `crate::rtsp_port`), and a user's edit of the port clears the mark.
     "ALTER TABLE camera ADD COLUMN rtsp_port_auto INTEGER NOT NULL DEFAULT 0;",
+    // 8: V5 (docs/surveillance/v5-work-packages.md): alert rules (`AlertRuleInput` fields as
+    // JSON in `body`), the alerts fired (history; the snapshot is a file `<state>/alerts/<id>.jpg`),
+    // the users' snoozes, the incoming webhooks (only the token's SHA-256 is kept) and the
+    // MQTT settings (`meta` key `mqtt`). Written only on a user's action or when an alert fires.
+    "CREATE TABLE alert_rule (
+        id INTEGER PRIMARY KEY,
+        body TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        is_default INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE alert (
+        id INTEGER PRIMARY KEY,
+        rule_id INTEGER REFERENCES alert_rule(id) ON DELETE SET NULL,
+        rule TEXT NOT NULL DEFAULT '',
+        camera_id INTEGER NOT NULL REFERENCES camera(id) ON DELETE CASCADE,
+        camera TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        start_ms INTEGER NOT NULL,
+        snapshot INTEGER NOT NULL DEFAULT 0,
+        suppressed INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'pending',
+        sent_ms INTEGER,
+        -- the users the push went to (JSON array) and the rule's channels when it fired
+        recipients TEXT NOT NULL DEFAULT '[]',
+        push INTEGER NOT NULL DEFAULT 1,
+        notify INTEGER NOT NULL DEFAULT 0,
+        resent INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX alert_at ON alert (at_ms);
+    CREATE INDEX alert_camera_at ON alert (camera_id, at_ms);
+    CREATE TABLE snooze (
+        id INTEGER PRIMARY KEY,
+        user TEXT NOT NULL,
+        camera_id INTEGER REFERENCES camera(id) ON DELETE CASCADE,
+        until_ms INTEGER NOT NULL,
+        everyone INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX snooze_one ON snooze (user, ifnull(camera_id, 0), everyone);
+    CREATE TABLE webhook (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        camera_id INTEGER NOT NULL REFERENCES camera(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        token_sha256 TEXT NOT NULL UNIQUE,
+        created_ms INTEGER NOT NULL,
+        last_ms INTEGER,
+        uses INTEGER NOT NULL DEFAULT 0
+    );",
+    // 9: V5 camera problems (`AlertProblem`: offline, back online, disk full): the alert's
+    // problem, NULL for a camera event's alert. The open episodes are in `meta` key
+    // `alerts.problems`, written only when such an alert fires or its episode ends.
+    "ALTER TABLE alert ADD COLUMN problem TEXT;",
 ];
 
 /// The schema version this build writes.

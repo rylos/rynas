@@ -37,7 +37,7 @@ struct Dict {
     test_title: &'static str,
     test_body: &'static str,
     severity: [&'static str; 5],
-    category: [&'static str; 10],
+    category: [&'static str; 11],
 }
 
 /// The source texts; every other language has them in its `notify.txt` (`notify.<field>`,
@@ -52,7 +52,7 @@ const EN: Dict = Dict {
     severity: ["Info", "Notice", "Warning", "Error", "Critical"],
     category: [
         "Storage", "Hardware", "UPS", "System", "Security", "Updates", "Backup", "Apps", "Tasks",
-        "Files",
+        "Files", "Surveillance",
     ],
 };
 

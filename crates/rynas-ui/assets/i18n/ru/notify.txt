@@ -20,3 +20,4 @@ notify.category.backup	Резервное копирование
 notify.category.app	Приложения
 notify.category.task	Задачи
 notify.category.files	Файлы
+notify.category.surveillance	Видеонаблюдение
