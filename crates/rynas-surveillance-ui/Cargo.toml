@@ -20,6 +20,8 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 console_error_panic_hook.workspace = true
+# V6: QR code of the Android app's address (same crate as the shell's)
+qrcodegen = "1"
 
 [dependencies.web-sys]
 workspace = true

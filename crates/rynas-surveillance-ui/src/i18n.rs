@@ -236,8 +236,19 @@ fn v1(ix: usize, key: &str) -> Option<&'static str> {
 
 /// Every row of the tables.
 fn rows() -> impl Iterator<Item = &'static (&'static str, [&'static str; 4])> {
-    V1.iter().chain(V4.iter()).chain(V5.iter()).chain(SPACE.iter())
+    V1.iter().chain(V4.iter()).chain(V5.iter()).chain(SPACE.iter()).chain(APP.iter())
 }
+
+/// V6: the Android app dialog.
+pub const APP: &[(&str, [&str; 4])] = &[
+    ("app.button", ["Android app", "App Android", "Приложение для Android", "Android 应用"]),
+    ("app.title", ["RyNAS Surveillance for Android", "RyNAS Surveillance per Android", "RyNAS Surveillance для Android", "RyNAS Surveillance Android 版"]),
+    ("app.lead", ["Watch the cameras live, browse the recordings and get motion alerts that open the clip, on your phone.", "Guarda le telecamere dal vivo, sfoglia le registrazioni e ricevi gli avvisi di movimento che aprono la clip, sul telefono.", "Смотрите камеры в реальном времени, просматривайте записи и получайте оповещения о движении, которые открывают нужный фрагмент, прямо на телефоне.", "在手机上实时查看摄像头、浏览录像，并接收可直接打开片段的移动提醒。"]),
+    ("app.scan", ["Scan the code with the phone to download the app, then pair it with this NAS from the app.", "Inquadra il codice col telefono per scaricare l'app, poi abbinala a questo NAS dall'app.", "Отсканируйте код телефоном, чтобы скачать приложение, затем свяжите его с этим NAS в приложении.", "用手机扫描二维码下载应用，然后在应用中将其与此 NAS 配对。"]),
+    ("app.download", ["Download the app", "Scarica l'app", "Скачать приложение", "下载应用"]),
+    ("app.requires", ["Android 12 or later.", "Android 12 o successivo.", "Android 12 или новее.", "需要 Android 12 或更高版本。"]),
+    ("app.qr", ["QR code of the app's download address", "Codice QR dell'indirizzo per scaricare l'app", "QR-код адреса для скачивания приложения", "应用下载地址的二维码"]),
+];
 
 /// The recordings space (maintainer's decisions of 2026-12-15): folders, margins, caps, the
 /// camera's limit behaviour and folder, removing a camera with or without its recordings.

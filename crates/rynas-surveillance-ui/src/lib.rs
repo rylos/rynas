@@ -6,6 +6,7 @@
 //! The rail with its sections: Live (video, V3), Timeline and Events (one screen of recorded
 //! footage, V4), Alerts (history, snoozes and rules, V5), Cameras and Settings.
 
+pub mod android_app;
 pub mod api;
 pub mod camera_page;
 pub mod cameras;
@@ -202,6 +203,8 @@ fn Root() -> impl IntoView {
                         }
                     })
                     .collect_view()}
+                // V6: where to get the phone app
+                <android_app::AndroidAppButton/>
             </nav>
             <main class="sv-main">
                 // a camera's page and the add wizard carry their own title under the back link
