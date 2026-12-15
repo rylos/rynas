@@ -227,7 +227,9 @@ async fn update(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, Json(
 /// camera's host changes in its onvif and hikvision reconfigure flows,
 /// homeassistant/components/onvif/config_flow.py `async_step_reconfigure`). `CameraInput`
 /// carries no credentials: new ones go through rynasd (`PUT /v1/surveillance/cameras/{id}/secret`,
-/// administrators), whose partial delivery clears the mark (`api::internal`).
+/// administrators), whose partial delivery clears the mark (`api::internal`). The RTSP port the
+/// plugin reads from the camera itself (`crate::rtsp_port`: same host, the credentials it was
+/// given) is not a user's edit and never comes here; an edit that keeps that port is no move.
 fn credentials_move(old: &CameraAddress, new: &CameraAddress) -> bool {
     !old.host.trim().eq_ignore_ascii_case(new.host.trim())
         || old.http_port != new.http_port
@@ -295,10 +297,14 @@ async fn probe(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Res
         let saved = with_db(&ctx, move |c| if store::set_probed(c, id, &kept)? { store::one(c, id) } else { Ok(None) }).await?;
         if let Some(cam) = saved {
             let changed = e.offers != r.event_sources;
+            // a missing RTSP port filled from the probe
+            let moved = e.camera.address != cam.address;
             ctx.registry.upsert(cam, Some(r.event_sources.clone()));
             ctx.registry.update(id, |x| x.tracker.set_findings(r.findings.clone(), now_ms()));
             if changed {
                 ctx.supervisor.start(id);
+            } else if moved {
+                ctx.pipeline.sync(id);
             }
         }
     }

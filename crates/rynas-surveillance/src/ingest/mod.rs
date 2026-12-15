@@ -450,6 +450,12 @@ impl Ingest {
         self.hubs.lock().unwrap_or_else(|e| e.into_inner()).get(&(camera_id, role)).cloned()
     }
 
+    /// What is told the camera id when a stream's connection fails (refused, unreachable);
+    /// set once by the pipeline.
+    pub fn on_connect_failure(&self, f: rtsp::ConnectFailed) {
+        self.sessions.on_connect_failure(f);
+    }
+
     /// The last error of the camera's session (stream unreachable, refused, unsupported
     /// codec), `None` while it streams.
     pub fn error(&self, camera_id: u64) -> Option<rynas_api_types::surveillance::CameraError> {

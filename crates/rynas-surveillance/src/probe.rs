@@ -12,7 +12,7 @@
 //!
 //! Merge rules: protocols that answered are listed vendor first (ISAPI, Foscam, then ONVIF:
 //! the vendor API reads more, e.g. "notify center"); identity fields, streams (per role),
-//! snapshot and pin come from the first protocol that has them, the clock offset preferably
+//! snapshot, pin and RTSP port come from the first protocol that has them, the clock offset preferably
 //! from ONVIF; event offers are joined per driver (kinds merged) in D-SV-EVSRC order; the
 //! camera's own name from the first protocol that read one. A driver's failure becomes the
 //! result's error only when no driver answered: the control protocol's own when the camera
@@ -192,6 +192,8 @@ pub fn merge(mut ok: Vec<(CameraDriver, Capabilities)>) -> ProbeResult {
         tls_pin: ok.iter().find_map(|(_, c)| c.tls_pin.clone()),
         findings,
         error: None,
+        // the vendor API's first (it knows its own port settings), else ONVIF's stream URI
+        rtsp_port: ok.iter().find_map(|(_, c)| c.rtsp_port),
     }
 }
 

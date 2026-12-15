@@ -243,6 +243,30 @@ pub struct Capabilities {
     pub clock_offset_ms: Option<i64>,
     pub tls_pin: Option<String>,
     pub findings: Vec<SetupFinding>,
+    /// The RTSP port the camera says it streams on (only the port: the host stays the typed
+    /// one, D-SV-CAMHOST).
+    pub rtsp_port: Option<u16>,
+}
+
+/// The RTSP port camera `target` says it streams on, read with its control protocol's own API
+/// (the same host and stored credentials): ISAPI `GET /ISAPI/Security/adminAccesses` (the
+/// `RTSP` protocol's `portNo`, else the channels' `Transport/rtspPortNo`), the Foscam CGI
+/// `getPortInfo` (else the web port, where those firmwares serve RTSP), ONVIF `GetStreamUri`.
+/// `Ok(None)` when the camera does not say; never anything for a camera without a known
+/// control protocol (no vendor API is tried blind: the Foscam CGI carries the password in the
+/// query string).
+pub async fn discover_rtsp_port(http: &http::HttpClient, target: &CameraTarget, control: CameraDriver) -> Result<Option<u16>, DriverError> {
+    match control {
+        CameraDriver::Isapi => isapi::rtsp_port(http, target).await,
+        CameraDriver::Foscam => match foscam::port_info(http, target).await {
+            Ok(p) => Ok(p.rtsp_port()),
+            // a user that may not read the ports: these firmwares stream on the web port
+            Err(DriverError::Unsupported(_) | DriverError::Protocol(_)) => Ok(Some(target.address.http_port)),
+            Err(e) => Err(e),
+        },
+        CameraDriver::Onvif => onvif::rtsp_port(http, target).await,
+        CameraDriver::None => Ok(None),
+    }
 }
 
 /// Reads a camera with one protocol.

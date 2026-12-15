@@ -131,7 +131,7 @@ impl Supervisor {
 
     /// [`Supervisor::attach`] with other drivers (tests).
     pub fn attach_with(&self, ctx: &Ctx, sources: SourceFactory, probes: ProbeFactory) {
-        ctx.pipeline.attach(ctx.registry.clone(), ctx.secrets.clone());
+        ctx.pipeline.attach(ctx.registry.clone(), ctx.secrets.clone(), ctx.http.clone());
         ctx.registry.set_pipeline(ctx.pipeline.clone());
         let _ = self.deps.set(Deps { db: ctx.db.clone(), registry: ctx.registry.clone(), secrets: ctx.secrets.clone(), http: ctx.http.clone(), sources, probes, pipeline: ctx.pipeline.clone() });
     }
@@ -275,8 +275,13 @@ async fn keep_probe(d: &Deps, id: u64, r: &ProbeResult) {
     let rr = r.clone();
     match blocking(d, move |c| if store::set_probed(c, id, &rr)? { store::one(c, id) } else { Ok(None) }).await {
         Ok(Some(cam)) => {
+            // the probe filled a missing RTSP port: the stream restarts on it
+            let moved = d.registry.get(id).is_some_and(|e| e.camera.address != cam.address);
             d.registry.upsert(cam, Some(r.event_sources.clone()));
             d.registry.update(id, |e| e.tracker.set_findings(r.findings.clone(), now_ms()));
+            if moved {
+                d.pipeline.sync(id);
+            }
         }
         Ok(None) => {}
         Err(e) => tracing::error!("camera {id}: keeping the probe: {e}"),
@@ -616,6 +621,7 @@ pub(crate) mod fake {
                     clock_offset_ms: Some(120),
                     tls_pin: None,
                     findings: vec![],
+                    rtsp_port: None,
                 })
             })
         }

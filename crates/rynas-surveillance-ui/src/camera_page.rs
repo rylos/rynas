@@ -1056,6 +1056,7 @@ fn AddressCard(cam: Camera, on_saved: Callback<Camera>) -> impl IntoView {
         }
     };
     let current = cam.with_value(|c| c.streams.iter().map(|s| (s.role, stream_text(s))).collect::<Vec<_>>());
+    let rtsp_now = cam.with_value(rtsp_state);
     view! {
         <section class="sv-card" aria-labelledby="sv-addr-h">
             <h3 class="sv-h3" id="sv-addr-h">{t("cam.where")}</h3>
@@ -1077,6 +1078,7 @@ fn AddressCard(cam: Camera, on_saved: Callback<Camera>) -> impl IntoView {
                 <ul class="sv-streams">
                     {current.into_iter().map(|(r, s)| view! { <li><span class="sv-stream-role">{t(role_key(r))}</span>" "<span class="sv-wrap">{s}</span></li> }).collect_view()}
                 </ul>
+                <p class="sv-help sv-wrap" id="sv-addr-rtsp-state">{t("cam.rtsp")}" "<strong>{rtsp_now}</strong></p>
                 <div class="sv-row">
                     <button type="button" class="sv-button" disabled=move || probing.get() on:click=reprobe>
                         {move || if probing.get() { t("wiz.testing") } else { t("cam.reprobe") }}
@@ -1430,6 +1432,16 @@ fn PermissionsCard(id: u64) -> impl IntoView {
     }
 }
 
+/// The RTSP port the camera's streams use and where it comes from (read from the camera, set
+/// by hand, or 554 until the plugin has read it).
+fn rtsp_state(c: &Camera) -> String {
+    match c.address.rtsp_port {
+        Some(p) if c.rtsp_port_detected => format!("{p} · {}", t("cam.rtsp.detected")),
+        Some(p) => format!("{p} · {}", t("cam.rtsp.manual")),
+        None => format!("554 · {}", t("cam.rtsp.default")),
+    }
+}
+
 #[component]
 fn DetailsCard(cam: Camera) -> impl IntoView {
     let who = [cam.vendor.as_str(), cam.model.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
@@ -1441,9 +1453,7 @@ fn DetailsCard(cam: Camera) -> impl IntoView {
     if let Some(p) = a.onvif_port {
         addr.push_str(&format!(" · ONVIF {p}"));
     }
-    if let Some(p) = a.rtsp_port {
-        addr.push_str(&format!(" · RTSP {p}"));
-    }
+    let rtsp = rtsp_state(&cam);
     view! {
         <details class="sv-card sv-fold-card">
             <summary class="sv-h3">{t("cam.details")}</summary>
@@ -1451,6 +1461,7 @@ fn DetailsCard(cam: Camera) -> impl IntoView {
                 {(!who.is_empty()).then(|| view! { <dt>{t("cam.model")}</dt><dd>{who}</dd> })}
                 {(!cam.firmware.is_empty()).then(|| view! { <dt>{t("cam.firmware")}</dt><dd>{cam.firmware.clone()}</dd> })}
                 <dt>{t("cam.address")}</dt><dd class="sv-wrap">{addr}</dd>
+                <dt>{t("cam.rtsp")}</dt><dd class="sv-wrap">{rtsp}</dd>
                 {cam.address.onvif_path.clone().map(|p| view! { <dt>{t("wiz.onvif_path")}</dt><dd class="sv-wrap">{p}</dd> })}
                 <dt>{t("cam.control")}</dt><dd>{t(control_key(cam.control))}</dd>
                 <dt>{t("cam.events_chosen")}</dt><dd>{t(choice_key(cam.events))}</dd>

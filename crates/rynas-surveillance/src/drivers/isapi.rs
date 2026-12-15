@@ -49,6 +49,9 @@ const TRIGGERS_CAP: &str = "/ISAPI/Event/triggersCap";
 const MOTION: &str = "/ISAPI/System/Video/inputs/channels/1/motionDetection";
 const MOTION_SCHEDULE: &str = "/ISAPI/Event/schedules/motionDetections/VMD_video1";
 const ALERT_STREAM: &str = "/ISAPI/Event/notification/alertStream";
+/// The ports the camera serves each protocol on (`AdminAccessProtocolList`: one
+/// `AdminAccessProtocol` per protocol, `protocol` HTTP/HTTPS/DEV_MANAGE/RTSP/…, `portNo`).
+const ADMIN_ACCESSES: &str = "/ISAPI/Security/adminAccesses";
 /// No byte from the event stream for this long: reconnect (heartbeats come every few seconds).
 pub const WATCHDOG: Duration = Duration::from_secs(30);
 /// A camera clock further off than this is reported (events use the NAS time anyway).
@@ -69,7 +72,11 @@ impl CameraProbe for IsapiProbe {
             let r = Reading::read(http, target).await?;
             let kinds = r.kinds();
             let findings = r.findings(&Settings::default());
+            // a user that may not read the security settings still gets the channels' port
+            let admin = optional(http, target, ADMIN_ACCESSES).await.ok().flatten();
+            let rtsp_port = admin.as_ref().and_then(admin_rtsp_port).or(r.rtsp_port);
             Ok(Capabilities {
+                rtsp_port,
                 identity: r.identity.clone(),
                 event_sources: vec![EventSourceOffer { driver: EventDriver::Isapi, kinds }],
                 streams: r.channels.iter().map(|c| c.stream.clone()).collect(),
@@ -128,6 +135,32 @@ struct Reading {
     schedule_blocks: Option<usize>,
     clock_offset_ms: Option<i64>,
     tls_pin: Option<String>,
+    /// The channels' `Transport/rtspPortNo`.
+    rtsp_port: Option<u16>,
+}
+
+/// The RTSP port of an `AdminAccessProtocolList`: the `portNo` of the `AdminAccessProtocol`
+/// whose `protocol` is `RTSP` (not disabled).
+fn admin_rtsp_port(doc: &XmlNode) -> Option<u16> {
+    doc.descendants("AdminAccessProtocol")
+        .into_iter()
+        .filter(|p| p.text_of("protocol").is_some_and(|v| v.eq_ignore_ascii_case("RTSP")))
+        .filter(|p| !p.text_of("enabled").is_some_and(|v| v.eq_ignore_ascii_case("false")))
+        .find_map(|p| p.text_of("portNo").and_then(|v| v.parse::<u16>().ok()).filter(|p| *p != 0))
+}
+
+/// The first `Transport/rtspPortNo` of a `StreamingChannelList` (or one `StreamingChannel`).
+fn channels_rtsp_port(doc: &XmlNode) -> Option<u16> {
+    doc.descendants("rtspPortNo").into_iter().find_map(|n| n.text.trim().parse::<u16>().ok().filter(|p| *p != 0))
+}
+
+/// The RTSP port the camera says it serves: [`ADMIN_ACCESSES`] (`protocol` RTSP, `portNo`),
+/// else the channels' `Transport/rtspPortNo` (a user that may not read the security settings).
+pub async fn rtsp_port(http: &HttpClient, target: &CameraTarget) -> Result<Option<u16>, DriverError> {
+    if let Some(p) = optional(http, target, ADMIN_ACCESSES).await?.as_ref().and_then(admin_rtsp_port) {
+        return Ok(Some(p));
+    }
+    Ok(optional(http, target, CHANNELS).await?.as_ref().and_then(channels_rtsp_port))
 }
 
 impl Reading {
@@ -146,7 +179,9 @@ impl Reading {
         let mut r = Reading { identity: identity(&doc), tls_pin: info.tls_pin.clone(), ..Default::default() };
         let mid = (sent_at + now_ms()) / 2;
         r.clock_offset_ms = info.date().and_then(parse_http_date).map(|cam| cam - mid as i64);
-        r.channels = optional(http, target, CHANNELS).await?.map(|d| channels(&d)).unwrap_or_default();
+        let doc = optional(http, target, CHANNELS).await?;
+        r.rtsp_port = doc.as_ref().and_then(channels_rtsp_port);
+        r.channels = doc.map(|d| channels(&d)).unwrap_or_default();
         if r.channels.is_empty() {
             r.channels = default_channels();
         }
@@ -985,6 +1020,24 @@ mod tests {
     }
 
     #[test]
+    fn the_rtsp_port_comes_from_admin_accesses_else_the_channels() {
+        let admin = XmlNode::parse(
+            r#"<AdminAccessProtocolList version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+            <AdminAccessProtocol><id>1</id><enabled>true</enabled><protocol>HTTP</protocol><portNo>8890</portNo></AdminAccessProtocol>
+            <AdminAccessProtocol><id>2</id><enabled>true</enabled><protocol>HTTPS</protocol><portNo>443</portNo></AdminAccessProtocol>
+            <AdminAccessProtocol><id>4</id><enabled>true</enabled><protocol>RTSP</protocol><portNo>8554</portNo></AdminAccessProtocol>
+            </AdminAccessProtocolList>"#,
+        )
+        .unwrap();
+        assert_eq!(admin_rtsp_port(&admin), Some(8554));
+        let off = XmlNode::parse("<AdminAccessProtocolList><AdminAccessProtocol><enabled>false</enabled><protocol>rtsp</protocol><portNo>10554</portNo></AdminAccessProtocol></AdminAccessProtocolList>").unwrap();
+        assert_eq!(admin_rtsp_port(&off), None);
+        let ch = XmlNode::parse("<StreamingChannelList><StreamingChannel><id>101</id><Transport><rtspPortNo>10554</rtspPortNo></Transport></StreamingChannel></StreamingChannelList>").unwrap();
+        assert_eq!(channels_rtsp_port(&ch), Some(10554));
+        assert_eq!(channels_rtsp_port(&admin), None);
+    }
+
+    #[test]
     fn findings_follow_what_the_camera_says() {
         let mut r = Reading {
             channels: channels(&XmlNode::parse(&fixture("channels.xml")).unwrap()),
@@ -1013,6 +1066,8 @@ mod tests {
         assert_eq!(c.streams.iter().map(|s| (s.role, s.url_path.as_str())).collect::<Vec<_>>(), [(StreamRole::Main, "/Streaming/Channels/101"), (StreamRole::Sub, "/Streaming/Channels/102")]);
         assert_eq!(c.event_sources, [EventSourceOffer { driver: EventDriver::Isapi, kinds: vec![EventKind::Motion, EventKind::Pir] }]);
         assert_eq!(c.snapshot_path.as_deref(), Some(SNAPSHOT));
+        // the bench's relay port, from adminAccesses
+        assert_eq!(c.rtsp_port, Some(18554));
         let off = c.clock_offset_ms.unwrap();
         assert!((1_738_000..=1_742_000).contains(&off), "{off}");
         assert_eq!(c.findings.iter().map(|f| f.kind).collect::<Vec<_>>(), [FindingKind::ClockOffset]);

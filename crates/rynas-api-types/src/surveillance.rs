@@ -383,6 +383,10 @@ pub struct Camera {
     /// rynasd has delivered credentials for this camera.
     #[serde(default)]
     pub credentials_set: bool,
+    /// `address.rtsp_port` was read from the camera (its own API), not typed by a user; a
+    /// user's edit of the port clears it.
+    #[serde(default)]
+    pub rtsp_port_detected: bool,
 }
 
 /// `POST cameras` and `PUT cameras/{id}`: what a user sets. Vendor, model, firmware, pin and
@@ -832,6 +836,10 @@ pub struct ProbeResult {
     pub findings: Vec<SetupFinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<CameraError>,
+    /// The RTSP port the camera says it serves its streams on (ISAPI `adminAccesses`, the
+    /// Foscam `getPortInfo`, ONVIF `GetStreamUri`); a camera saved without an RTSP port takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtsp_port: Option<u16>,
 }
 
 // --- permissions (D-SV-PERM) ------------------------------------------------------------------

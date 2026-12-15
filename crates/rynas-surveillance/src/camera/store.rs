@@ -54,7 +54,7 @@ fn u32o(v: Option<i64>) -> Option<u32> {
 }
 
 const CAMERA_COLS: &str =
-    "id, name, enabled, vendor, model, firmware, host, http_port, https_port, onvif_port, onvif_path, rtsp_port, driver_events, driver_ctl, tls_pin, clock_offset_ms, event_choice";
+    "id, name, enabled, vendor, model, firmware, host, http_port, https_port, onvif_port, onvif_path, rtsp_port, driver_events, driver_ctl, tls_pin, clock_offset_ms, event_choice, rtsp_port_auto";
 
 fn camera_row(r: &Row) -> rusqlite::Result<Camera> {
     let choice: Option<EventSourceChoice> = dec_opt(r.get(16)?)?;
@@ -79,6 +79,7 @@ fn camera_row(r: &Row) -> rusqlite::Result<Camera> {
         clock_offset_ms: r.get(15)?,
         events: choice.unwrap_or_default(),
         overrides: SettingsOverride { event_source: choice, ..Default::default() },
+        rtsp_port_detected: r.get::<_, i64>(17)? != 0 && r.get::<_, Option<i64>>(11)?.is_some(),
         ..Default::default()
     })
 }
@@ -317,8 +318,9 @@ pub fn update(c: &Connection, id: u64, input: &CameraInput) -> Result<bool, Stri
     let drop_pin = old.host != a.host || old.https_port != a.https_port;
     let drop_offers = drop_pin || old.http_port != a.http_port || old.onvif_port != a.onvif_port || old.onvif_path != a.onvif_path || ctl != enc(&input.control);
     tx.execute(
-        "UPDATE camera SET name = ?2, enabled = ?3, host = ?4, http_port = ?5, https_port = ?6, onvif_port = ?7, onvif_path = ?8, rtsp_port = ?9,
-             driver_ctl = ?10, event_choice = ?11, tls_pin = CASE WHEN ?12 THEN NULL ELSE tls_pin END,
+        // the port read from the camera stays marked as such while the edit keeps it
+        "UPDATE camera SET name = ?2, enabled = ?3, host = ?4, http_port = ?5, https_port = ?6, onvif_port = ?7, onvif_path = ?8,
+             rtsp_port_auto = CASE WHEN rtsp_port IS ?9 THEN rtsp_port_auto ELSE 0 END, rtsp_port = ?9, driver_ctl = ?10, event_choice = ?11, tls_pin = CASE WHEN ?12 THEN NULL ELSE tls_pin END,
              event_offers = CASE WHEN ?13 THEN '[]' ELSE event_offers END WHERE id = ?1",
         params![
             id as i64,
@@ -365,7 +367,8 @@ pub fn creds_revoked(c: &Connection) -> Result<Vec<(u64, u64)>, String> {
 
 /// Keeps what a probe read: identity (where not empty), clock offset, the certificate (only
 /// when none is pinned yet), the event-source offers, the control protocol (when none was
-/// set) and the streams (when the camera has none). `false` when the camera does not exist.
+/// set), the RTSP port (when the camera has none: marked as read from the camera) and the
+/// streams (when the camera has none). `false` when the camera does not exist.
 pub fn set_probed(c: &Connection, id: u64, r: &ProbeResult) -> Result<bool, String> {
     let tx = c.unchecked_transaction().map_err(err)?;
     let offers = serde_json::to_string(&r.event_sources).map_err(|e| e.to_string())?;
@@ -374,7 +377,9 @@ pub fn set_probed(c: &Connection, id: u64, r: &ProbeResult) -> Result<bool, Stri
             "UPDATE camera SET vendor = CASE WHEN ?2 <> '' THEN ?2 ELSE vendor END, model = CASE WHEN ?3 <> '' THEN ?3 ELSE model END,
                  firmware = CASE WHEN ?4 <> '' THEN ?4 ELSE firmware END, clock_offset_ms = COALESCE(?5, clock_offset_ms),
                  tls_pin = COALESCE(tls_pin, ?6), event_offers = ?7,
-                 driver_ctl = CASE WHEN driver_ctl = 'none' AND ?8 IS NOT NULL THEN ?8 ELSE driver_ctl END WHERE id = ?1",
+                 driver_ctl = CASE WHEN driver_ctl = 'none' AND ?8 IS NOT NULL THEN ?8 ELSE driver_ctl END,
+                 rtsp_port_auto = CASE WHEN rtsp_port IS NULL AND ?9 IS NOT NULL THEN 1 ELSE rtsp_port_auto END,
+                 rtsp_port = COALESCE(rtsp_port, ?9) WHERE id = ?1",
             params![
                 id as i64,
                 r.identity.vendor,
@@ -383,7 +388,8 @@ pub fn set_probed(c: &Connection, id: u64, r: &ProbeResult) -> Result<bool, Stri
                 r.clock_offset_ms,
                 r.tls_pin,
                 offers,
-                r.drivers.first().map(enc)
+                r.drivers.first().map(enc),
+                r.rtsp_port
             ],
         )
         .map_err(err)?;
@@ -396,6 +402,19 @@ pub fn set_probed(c: &Connection, id: u64, r: &ProbeResult) -> Result<bool, Stri
     }
     tx.commit().map_err(err)?;
     Ok(true)
+}
+
+/// Sets the RTSP port read from the camera (`crate::rtsp_port`), marked as such; not a user's
+/// address change (the credentials stay). Writes nothing when the camera already has that port
+/// from the camera; `false` then, or when the camera does not exist.
+pub fn set_rtsp_port(c: &Connection, id: u64, port: u16) -> Result<bool, String> {
+    let n = c
+        .execute(
+            "UPDATE camera SET rtsp_port = ?2, rtsp_port_auto = 1 WHERE id = ?1 AND (rtsp_port IS NOT ?2 OR rtsp_port_auto = 0)",
+            params![id as i64, port],
+        )
+        .map_err(err)?;
+    Ok(n > 0)
 }
 
 /// The driver that runs now (resolved by the supervisor).
@@ -592,6 +611,42 @@ mod tests {
         assert_eq!((cam.streams.len(), cam.event_driver), (1, EventDriver::Isapi));
         assert_eq!(offers(&c).unwrap()[&id], r.event_sources);
         assert!(!set_probed(&c, 99, &r).unwrap());
+    }
+
+    /// A port read from the camera fills a missing one (marked), never a typed one; an edit
+    /// that keeps it keeps the mark, one that changes it clears it.
+    #[test]
+    fn the_rtsp_port_read_from_the_camera_is_marked() {
+        let (_d, c) = db();
+        let id = insert(&c, &input()).unwrap();
+        let probed = ProbeResult { drivers: vec![CameraDriver::Foscam], rtsp_port: Some(88), ..Default::default() };
+        assert!(set_probed(&c, id, &probed).unwrap());
+        let cam = one(&c, id).unwrap().unwrap();
+        assert_eq!((cam.address.rtsp_port, cam.rtsp_port_detected), (Some(88), true));
+        // a later probe naming another port does not overwrite it
+        assert!(set_probed(&c, id, &ProbeResult { rtsp_port: Some(554), ..probed.clone() }).unwrap());
+        assert_eq!(one(&c, id).unwrap().unwrap().address.rtsp_port, Some(88));
+        // the same port again: nothing written
+        assert!(!set_rtsp_port(&c, id, 88).unwrap());
+        assert!(set_rtsp_port(&c, id, 8554).unwrap());
+        assert!(!set_rtsp_port(&c, 99, 8554).unwrap());
+        // an edit that keeps the port keeps the mark
+        let mut i = input();
+        i.address.rtsp_port = Some(8554);
+        assert!(update(&c, id, &i).unwrap());
+        assert!(one(&c, id).unwrap().unwrap().rtsp_port_detected);
+        // typed by hand
+        i.address.rtsp_port = Some(10554);
+        assert!(update(&c, id, &i).unwrap());
+        let cam = one(&c, id).unwrap().unwrap();
+        assert_eq!((cam.address.rtsp_port, cam.rtsp_port_detected), (Some(10554), false));
+        assert!(set_probed(&c, id, &probed).unwrap());
+        assert_eq!(one(&c, id).unwrap().unwrap().address.rtsp_port, Some(10554));
+        // cleared: no port, no mark
+        i.address.rtsp_port = None;
+        assert!(update(&c, id, &i).unwrap());
+        let cam = one(&c, id).unwrap().unwrap();
+        assert_eq!((cam.address.rtsp_port, cam.rtsp_port_detected), (None, false));
     }
 
     #[test]

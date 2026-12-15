@@ -270,11 +270,22 @@ pub struct Sessions {
     errors: Errors,
     /// Every session of the daemon: stale sessions waited for, `TEARDOWN`s awaited at the stop.
     group: Arc<SessionGroup>,
+    /// Told the camera id when a session could not connect ([`Sessions::on_connect_failure`]).
+    connect_failed: Arc<std::sync::OnceLock<ConnectFailed>>,
 }
+
+/// Called with the camera id when a stream's connection fails (refused, unreachable): the
+/// pipeline then asks the camera for its RTSP port (`crate::rtsp_port`, rate-limited there).
+pub type ConnectFailed = Arc<dyn Fn(u64) + Send + Sync>;
 
 impl Sessions {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, StreamRole), Running>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sets what is told about connections that fail (once; later calls change nothing).
+    pub fn on_connect_failure(&self, f: ConnectFailed) {
+        let _ = self.connect_failed.set(f);
     }
 
     fn set_error(&self, key: (u64, StreamRole), e: Option<CameraError>) {
@@ -317,7 +328,7 @@ impl Sessions {
         });
         self.set_error(key, None);
         let (tx, rx) = watch::channel(false);
-        let task = rt.spawn(run(target.clone(), hub, self.errors.clone(), self.group.clone(), rx, prev));
+        let task = rt.spawn(run(target.clone(), hub, self.errors.clone(), self.group.clone(), self.connect_failed.clone(), rx, prev));
         running.insert(key, Running { target, stop: tx, task });
     }
 
@@ -381,7 +392,15 @@ struct LogState {
 }
 
 /// The session task of one stream: connect, stream, reconnect until stopped.
-async fn run(t: Target, hub: Arc<StreamHub>, errors: Errors, group: Arc<SessionGroup>, mut stop: watch::Receiver<bool>, prev: Option<JoinHandle<()>>) {
+async fn run(
+    t: Target,
+    hub: Arc<StreamHub>,
+    errors: Errors,
+    group: Arc<SessionGroup>,
+    connect_failed: Arc<std::sync::OnceLock<ConnectFailed>>,
+    mut stop: watch::Receiver<bool>,
+    prev: Option<JoinHandle<()>>,
+) {
     if let Some(p) = prev {
         let _ = tokio::time::timeout(STOP_WAIT, p).await;
     }
@@ -417,6 +436,11 @@ async fn run(t: Target, hub: Arc<StreamHub>, errors: Errors, group: Arc<SessionG
         }
         log.connected = false;
         log.last_error = Some(failed.message.clone());
+        if crate::rtsp_port::is_connect_failure(&failed.message)
+            && let Some(f) = connect_failed.get()
+        {
+            f(t.camera_id);
+        }
         errors.lock().unwrap_or_else(|e| e.into_inner()).insert(key, failed);
         if began.elapsed() >= BACKOFF_RESET {
             backoff = BACKOFF_MIN;
@@ -796,6 +820,61 @@ mod tests {
         assert_eq!(c.teardowns.load(Ordering::SeqCst), 1, "TEARDOWN sent");
         while next(&mut rx).await.is_some() {}
         assert!(!hub.health().connected);
+    }
+
+    /// A camera saved without an RTSP port (an older build) on a camera that does not serve
+    /// 554: the stream's start asks the camera (ISAPI `adminAccesses`), the port is kept as
+    /// read from the camera, the credentials stay, and the stream runs on it.
+    #[tokio::test]
+    async fn a_camera_saved_without_its_rtsp_port_finds_it() {
+        use rynas_api_types::surveillance::internal::{CameraSecret, SecretsDelivery};
+        use rynas_api_types::surveillance::{CameraDriver, CameraInput, EventSourceChoice};
+        let (rtsp, _) = server(None).await;
+        let Some(fake) = crate::drivers::http::testbench::FakeCam::start("abus", &["--rtsp-port", &rtsp.to_string()]) else { return };
+        let d = tempfile::tempdir().unwrap();
+        let ctx = crate::server::Ctx::new(crate::db::open(&d.path().join(crate::db::FILE)).unwrap(), "9.9.9").unwrap();
+        let input = CameraInput {
+            name: "Garden".into(),
+            enabled: true,
+            address: CameraAddress { host: "127.0.0.1".into(), http_port: fake.port, ..Default::default() },
+            control: CameraDriver::Isapi,
+            events: EventSourceChoice::None,
+            streams: vec![StreamInfo { role: StreamRole::Main, url_path: "/main".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let cam = {
+            let c = ctx.db.lock().unwrap();
+            let id = crate::camera::store::insert(&c, &input).unwrap();
+            crate::camera::store::one(&c, id).unwrap().unwrap()
+        };
+        let id = cam.id;
+        assert_eq!(cam.address.rtsp_port, None);
+        ctx.registry.upsert(cam, None);
+        let secret = CameraSecret { camera_id: id, username: "bench".into(), password: "bench-pass".into(), updated_ms: 1 };
+        ctx.secrets.apply(SecretsDelivery { full: true, secrets: vec![secret], removed: vec![] }, &|_| true);
+        ctx.supervisor.attach(&ctx);
+        ctx.pipeline.sync(id);
+        let t0 = Instant::now();
+        let hub = ctx.pipeline.ingest.hub(id, StreamRole::Main).expect("the recorded stream's hub");
+        let (_, mut rx) = hub.subscribe();
+        let frame = loop {
+            assert!(t0.elapsed() < crate::rtsp_port::START_DELAY + Duration::from_secs(20), "no frame from the port read from the camera");
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Ok(HubItem::Frame(f))) => break f,
+                _ => continue,
+            }
+        };
+        assert!(frame.key);
+        let e = ctx.registry.get(id).unwrap();
+        assert_eq!((e.camera.address.rtsp_port, e.camera.rtsp_port_detected), (Some(rtsp), true));
+        {
+            let c = ctx.db.lock().unwrap();
+            let stored = crate::camera::store::one(&c, id).unwrap().unwrap();
+            assert_eq!((stored.address.rtsp_port, stored.rtsp_port_detected), (Some(rtsp), true));
+            assert!(crate::camera::store::creds_revoked(&c).unwrap().is_empty(), "not a user's address change");
+        }
+        assert!(ctx.secrets.has(id), "the credentials stay");
+        ctx.pipeline.shutdown(Duration::from_secs(2)).await;
     }
 
     #[tokio::test]

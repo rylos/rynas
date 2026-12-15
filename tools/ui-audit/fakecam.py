@@ -47,7 +47,8 @@ Control API (no auth, on every camera port; GET works too):
          /ISAPI/Event/triggers without "notify surveillance center"; motionoff: Foscam motion
          detection disabled (motionDetectAlarm 0, isEnable 0); motionalarm: ONVIF topic
          tns1:VideoSource/MotionAlarm (State) instead of CellMotionDetector (IsMotion);
-         wronghost: XAddrs and URIs name 192.0.2.10
+         wronghost: XAddrs and URIs name 192.0.2.10; rtsphttp: the Foscam's getPortInfo names
+         its web port as mediaPort and no rtspPort, as the FI98xx firmwares do
     POST /_ctl/<cam>/heartbeat?secs=5           ISAPI heartbeat interval
 
 Faults: `wrongpass` (the camera's password was changed: bench-pass is refused everywhere),
@@ -63,7 +64,10 @@ RTSP: `--rtsp-relay PORT --stream main=UDPPORT:SDPFILE ...` turns this script in
 RTSP server of fakecam-rtsp.sh (RTP over TCP interleaved, Digest, fan-out of the RTP that ffmpeg
 sends to UDPPORT, the packets since the last key frame sent first). Camera paths are aliases:
 /videoMain /Streaming/Channels/101 /main -> main, /videoSub /Streaming/Channels/102 /sub -> sub,
-/h265/main -> main265. --rtsp-port (default 18554) is what the cameras announce.
+/h265/main -> main265. --rtsp-port (default 18554) is what the cameras announce (ISAPI
+`/ISAPI/Security/adminAccesses` protocol RTSP `portNo`, the channels' `rtspPortNo`, ONVIF
+GetStreamUri, the Foscam getPortInfo). A Foscam also serves RTSP on its HTTP port, as the FI98xx
+do: a connection whose first line ends in RTSP/1.0 is passed to the relay on --rtsp-port.
 
 Only plain python3; binds 127.0.0.1 by default (--bind).
 """
@@ -99,7 +103,7 @@ USER, PASSWORD = "bench", "bench-pass"   # test-only credentials of the fake cam
 CHANGED_PASSWORD = "changed-on-the-camera"  # fault wrongpass: what the camera expects instead
 NAT_HOST = "192.0.2.10"                  # quirk wronghost (TEST-NET-1, never routed)
 MAX_PULLPOINTS = 10
-QUIRKS = {"noinactive", "stall", "xmixed", "ns10", "nocenter", "motionoff", "motionalarm", "wronghost"}
+QUIRKS = {"noinactive", "stall", "xmixed", "ns10", "nocenter", "motionoff", "motionalarm", "wronghost", "rtsphttp"}
 
 # 64x36 testsrc2 frame, the snapshot when ffmpeg is missing
 TINY_JPEG = base64.b64decode(
@@ -531,6 +535,8 @@ def foscam_answer(cam, qs):
     if cmd == "getProductModelName":
         return res(0, [("modelName", cam.model)])
     if cmd == "getPortInfo":
+        if "rtsphttp" in cam.quirks:  # FI98xx: RTSP on the web port, no rtspPort field
+            return res(0, [("webPort", cam.port), ("mediaPort", cam.port), ("httpsPort", 0), ("onvifPort", cam.port)])
         return res(0, [("webPort", cam.port), ("mediaPort", cam.rtsp_port), ("httpsPort", 0), ("onvifPort", cam.port),
                        ("rtspPort", cam.rtsp_port)])
     if cmd == "getMotionDetectConfig":
@@ -577,6 +583,11 @@ def isapi_doc(cam, h, path):
                       f"<videoQualityControlType>CBR</videoQualityControlType><constantBitRate>{kbps}</constantBitRate>"
                       "<maxFrameRate>2500</maxFrameRate><GovLength>50</GovLength></Video>\n</StreamingChannel>\n")
         return f'<?xml version="1.0" encoding="UTF-8"?>\n<StreamingChannelList {ns}>\n{items}</StreamingChannelList>\n'
+    if path == "/ISAPI/Security/adminAccesses":
+        items = "".join(f"<AdminAccessProtocol>\n<id>{i}</id>\n<enabled>true</enabled>\n<protocol>{proto}</protocol>\n<portNo>{port}</portNo>\n"
+                        "</AdminAccessProtocol>\n" for i, (proto, port) in enumerate((("HTTP", cam.port), ("HTTPS", 443), ("DEV_MANAGE", 8000),
+                                                                                       ("RTSP", cam.rtsp_port)), 1))
+        return f'<?xml version="1.0" encoding="UTF-8"?>\n<AdminAccessProtocolList {ns}>\n{items}</AdminAccessProtocolList>\n'
     if path == "/ISAPI/Event/triggers":
         center = "" if "nocenter" in cam.quirks else \
             "<EventTriggerNotification><id>center</id><notificationMethod>center</notificationMethod></EventTriggerNotification>"
@@ -619,6 +630,50 @@ def snapshot(cam):
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     cam = None  # set per server
+
+    def handle(self):
+        if self.cam.kind == "foscam" and self.rtsp_on_http():
+            return
+        super().handle()
+
+    def rtsp_on_http(self):
+        """The FI98xx serve RTSP on their web port: a connection whose first line is an RTSP
+        request is passed, both ways, to the relay on the camera's RTSP port."""
+        try:
+            head = self.connection.recv(1024, socket.MSG_PEEK)
+        except OSError:
+            return False
+        if not head.split(b"\r\n", 1)[0].rstrip().endswith(b"RTSP/1.0"):
+            return False
+        host = self.server.server_address[0]
+        host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+        try:
+            up = socket.create_connection((host, self.cam.rtsp_port), timeout=5)
+        except OSError:
+            return True  # nothing behind: the connection closes, as a camera without RTSP would
+        up.settimeout(None)
+
+        def pump(src, dst):
+            try:
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except OSError:
+                pass
+            for x in (src, dst):
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=pump, args=(up, self.connection), daemon=True)
+        t.start()
+        pump(self.connection, up)
+        t.join()
+        up.close()
+        return True
 
     def log_message(self, fmt, *args):
         if os.environ.get("FAKECAM_VERBOSE"):
@@ -1262,6 +1317,30 @@ def selftest():
     st, body, hd = cgi("snapPicture2")
     check("foscam: snapPicture2 JPEG", body[:2] == b"\xff\xd8" and hd.get("Content-Type") == "image/jpeg")
     check("foscam: unknown cmd -> -3", result(cgi("rebootSystem")[1]) == -3)
+    ctl(fos, "quirk", set="rtsphttp")
+    body = cgi("getPortInfo")[1]
+    check("foscam: quirk rtsphttp -> mediaPort is the web port", f"<mediaPort>{fos.port}</mediaPort>".encode() in body and b"rtspPort" not in body, body)
+    ctl(fos, "quirk", set="")
+    # RTSP on the web port: passed to the relay port (a listener standing in for it here)
+    lst = socket.socket()
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(1)
+    old_rtsp, fos.rtsp_port = fos.rtsp_port, lst.getsockname()[1]
+    try:
+        c = socket.create_connection(("127.0.0.1", fos.port), timeout=5)
+        c.sendall(f"OPTIONS rtsp://127.0.0.1:{fos.port}/videoMain RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
+        lst.settimeout(5)
+        s2, _ = lst.accept()
+        s2.settimeout(5)
+        got = s2.recv(1024)
+        s2.sendall(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n")
+        back = c.recv(1024)
+        check("foscam: RTSP on the web port reaches the relay", got.startswith(b"OPTIONS rtsp://") and back.startswith(b"RTSP/1.0 200"), (got, back))
+        c.close()
+        s2.close()
+    finally:
+        fos.rtsp_port = old_rtsp
+        lst.close()
     ctl(fos, "quirk", set="motionoff")
     check("foscam: quirk motionoff -> 0", b"<motionDetectAlarm>0</motionDetectAlarm>" in cgi("getDevState")[1])
     ctl(fos, "quirk", set="")
@@ -1277,6 +1356,9 @@ def selftest():
     check("isapi: channels 101/102", st == 200 and b"<id>101</id>" in body and b"<id>102</id>" in body)
     st, body, _ = get(url(abus, "/ISAPI/Event/triggers"), opener=op)
     check("isapi: triggers notify center", b"<notificationMethod>center</notificationMethod>" in body)
+    st, body, _ = get(url(abus, "/ISAPI/Security/adminAccesses"), opener=op)
+    check("isapi: adminAccesses names the RTSP port", st == 200 and
+          f"<protocol>RTSP</protocol>\n<portNo>{abus.rtsp_port}</portNo>".encode() in body, body)
     basic = urllib.request.Request(url(abus, "/ISAPI/System/deviceInfo"),
                                    headers={"Authorization": "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()})
     check("isapi: basic accepted", urllib.request.urlopen(basic, timeout=5).status == 200)

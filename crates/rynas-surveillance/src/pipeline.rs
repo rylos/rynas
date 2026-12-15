@@ -4,16 +4,19 @@
 //! [`Recorder`] task; anything else gets neither. The supervisor calls [`Pipeline::sync`]
 //! whenever it (re)starts or stops a camera, and hands every camera event to
 //! [`Pipeline::event`]. The health indicator gets the recorder's state and the stream's
-//! measured values from [`Pipeline::decorate`].
+//! measured values from [`Pipeline::decorate`]. A camera without an RTSP port, or whose stream
+//! cannot connect, is asked for its port ([`Pipeline::find_rtsp_port`], `crate::rtsp_port`).
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use rusqlite::Connection;
-use rynas_api_types::surveillance::{CameraError, CameraErrorCode, CameraHealth, EventDriver, RecordMode, RecorderState, StreamHealth};
+use rynas_api_types::surveillance::{CameraDriver, CameraError, CameraErrorCode, CameraHealth, EventDriver, RecordMode, RecorderState, StreamHealth};
 
-use crate::camera::Registry;
+use crate::camera::{Registry, store};
+use crate::drivers::http::HttpClient;
 use crate::drivers::{NormalizedEvent, now_ms};
+use crate::rtsp_port::{Found, PortFinder, START_DELAY, Why, look_up};
 use crate::ingest::Ingest;
 use crate::record::Recorder;
 use crate::secrets::SecretStore;
@@ -31,9 +34,15 @@ pub struct Pipeline {
     pub ingest: Arc<Ingest>,
     pub recorder: Arc<Recorder>,
     pub storage: Arc<Storage>,
-    deps: OnceLock<(Arc<Registry>, Arc<SecretStore>)>,
+    deps: OnceLock<(Arc<Registry>, Arc<SecretStore>, HttpClient)>,
     /// Cameras whose stream and recorder run, with the settings they run with.
     running: Mutex<std::collections::HashMap<u64, rynas_api_types::surveillance::Settings>>,
+    /// The index (the RTSP port read from a camera is kept there).
+    db: Arc<Mutex<Connection>>,
+    /// Look-ups of cameras' RTSP ports ([`crate::rtsp_port`]).
+    ports: PortFinder,
+    /// Itself, for the tasks it starts.
+    me: OnceLock<Weak<Pipeline>>,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -45,19 +54,106 @@ impl std::fmt::Debug for Pipeline {
 impl Pipeline {
     /// Around the index and the recordings folder; [`Pipeline::attach`] before use.
     pub fn new(db: Arc<Mutex<Connection>>, storage: Arc<Storage>) -> Self {
-        Self { ingest: Arc::default(), recorder: Arc::new(Recorder::new(db, storage.clone())), storage, deps: OnceLock::new(), running: Mutex::default() }
+        Self {
+            ingest: Arc::default(),
+            recorder: Arc::new(Recorder::new(db.clone(), storage.clone())),
+            storage,
+            deps: OnceLock::new(),
+            running: Mutex::default(),
+            db,
+            ports: PortFinder::default(),
+            me: OnceLock::new(),
+        }
     }
 
-    /// Connects it to the cameras and their credentials (once).
-    pub fn attach(&self, registry: Arc<Registry>, secrets: Arc<SecretStore>) {
-        let _ = self.deps.set((registry, secrets));
+    /// Connects it to the cameras, their credentials and the drivers' HTTP client (once); a
+    /// stream whose connection fails from then on has its camera asked for its RTSP port.
+    pub fn attach(self: &Arc<Self>, registry: Arc<Registry>, secrets: Arc<SecretStore>, http: HttpClient) {
+        if self.deps.set((registry, secrets, http)).is_err() {
+            return;
+        }
+        let _ = self.me.set(Arc::downgrade(self));
+        let me = Arc::downgrade(self);
+        self.ingest.on_connect_failure(Arc::new(move |id| {
+            if let Some(p) = me.upgrade() {
+                p.find_rtsp_port(id, Why::Refused);
+            }
+        }));
+    }
+
+    /// Asks camera `id` for its RTSP port unless one look-up runs or ran too recently
+    /// ([`crate::rtsp_port`]); a new port that answers is kept and the camera's streams restart.
+    pub fn find_rtsp_port(self: &Arc<Self>, id: u64, why: Why) {
+        let Some((registry, _, _)) = self.deps.get() else { return };
+        let Some(e) = registry.get(id) else { return };
+        if !e.camera.enabled || e.camera.control == CameraDriver::None || !self.ports.begin(&e.camera, now_ms()) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.ports.end(id, false, false, now_ms());
+            return;
+        };
+        let me = self.clone();
+        rt.spawn(async move {
+            let (asked, changed) = me.rtsp_look_up(id, why).await;
+            me.ports.end(id, asked, changed, now_ms());
+        });
+    }
+
+    /// One look-up: whether the camera was asked, and whether its port changed.
+    async fn rtsp_look_up(self: &Arc<Self>, id: u64, why: Why) -> (bool, bool) {
+        if why == Why::Start {
+            tokio::time::sleep(START_DELAY).await;
+        }
+        let Some((registry, secrets, http)) = self.deps.get() else { return (false, false) };
+        let Some(e) = registry.get(id) else { return (false, false) };
+        // disabled meanwhile, or the probe filled the port
+        if !e.camera.enabled || (why == Why::Start && e.camera.address.rtsp_port.is_some()) {
+            return (false, false);
+        }
+        let Some(creds) = secrets.get(id) else { return (false, false) };
+        let old = e.camera.address.rtsp_port;
+        let port = match look_up(http, &e.camera, creds).await {
+            Found::Port(p) => p,
+            Found::Same | Found::Nothing => return (true, false),
+            Found::Silent(p) => {
+                tracing::info!("camera {id}: the camera names RTSP port {p}, which does not answer: the port is kept");
+                return (true, false);
+            }
+            Found::Failed(m) => {
+                tracing::info!("camera {id}: its RTSP port could not be read: {m}");
+                return (true, false);
+            }
+        };
+        let db = self.db.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let c = db.lock().unwrap_or_else(|e| e.into_inner());
+            if store::set_rtsp_port(&c, id, port)? { store::one(&c, id) } else { Ok(None) }
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match saved {
+            Ok(Some(cam)) => {
+                let was = old.map_or_else(|| "none, 554 tried".to_string(), |p| p.to_string());
+                tracing::info!("camera {id}: RTSP port {port} read from the camera (was {was})");
+                registry.upsert(cam, None);
+                self.sync(id);
+                (true, true)
+            }
+            Ok(None) => (true, false),
+            Err(m) => {
+                tracing::error!("camera {id}: keeping its RTSP port: {m}");
+                (true, false)
+            }
+        }
     }
 
     /// Starts, restarts or stops camera `id`'s stream and recorder after a change of the
     /// camera, its credentials or the settings (on the current runtime); streams held by live
     /// viewers follow a new address or login, a disabled or deleted camera ends them.
     pub fn sync(&self, id: u64) {
-        let Some((registry, secrets)) = self.deps.get() else { return };
+        let Some((registry, secrets, _)) = self.deps.get() else { return };
         let entry = registry.get(id);
         let enabled = entry.as_ref().filter(|e| e.camera.enabled);
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
@@ -71,6 +167,12 @@ impl Pipeline {
         };
         // V3: streams held by live viewers follow a new address or login
         self.ingest.refresh(&e.camera, secrets.get(id));
+        // a camera saved without an RTSP port (554 is tried meanwhile): ask it for its own
+        if e.camera.address.rtsp_port.is_none()
+            && let Some(me) = self.me.get().and_then(Weak::upgrade)
+        {
+            me.find_rtsp_port(id, Why::Start);
+        }
         let s = e.camera.effective.clone();
         if s.record_mode == RecordMode::Off {
             if let Some(old) = running.remove(&id) {
@@ -107,6 +209,7 @@ impl Pipeline {
 
     /// Camera `id` was deleted: stopped, its recordings' folder removed.
     pub fn forget(&self, id: u64) {
+        self.ports.forget(id);
         self.stop(id);
         self.recorder.forget(id);
     }

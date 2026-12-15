@@ -510,6 +510,8 @@ async fn probe_camera(http: &HttpClient, target: &CameraTarget) -> Result<Capabi
     let main = optional(http, target, "getVideoStreamParam").await?;
     let sub_kind = optional(http, target, "getSubVideoStreamType").await?;
     let sub = optional(http, target, "getSubVideoStreamParam").await?;
+    // admin only: a lower account leaves the port to the source's own discovery
+    let ports = optional(http, target, "getPortInfo").await?.map(|r| PortInfo::from_cgi(&r));
     let mut findings = findings(http, target, &state, clock, None).await?;
     if !pollable {
         findings.push(finding(FindingKind::NoEventSource, FindingLevel::Warning));
@@ -522,6 +524,7 @@ async fn probe_camera(http: &HttpClient, target: &CameraTarget) -> Result<Capabi
         clock_offset_ms: clock,
         tls_pin: answer.tls_pin.clone(),
         findings,
+        rtsp_port: ports.and_then(|p| p.rtsp_port()),
     })
 }
 

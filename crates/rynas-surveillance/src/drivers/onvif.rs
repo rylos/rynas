@@ -354,20 +354,27 @@ impl<'a> Session<'a> {
         Ok(events::topic_kinds(&r))
     }
 
-    /// Profiles → main and sub streams with their RTSP path and query.
-    async fn streams(&mut self, svc: &Services) -> Result<(Vec<StreamInfo>, Vec<Profile>), OnvifError> {
+    /// Profiles → main and sub streams with their RTSP path and query, and the port of the
+    /// first `rtsp://` URI (554 when it names none).
+    async fn streams(&mut self, svc: &Services) -> Result<(Vec<StreamInfo>, Vec<Profile>, Option<u16>), OnvifError> {
         let profiles = self.profiles(svc).await?;
         let (main, sub) = pick_streams(&profiles);
         let mut out = Vec::new();
+        let mut port = None;
         for (role, p) in [(StreamRole::Main, main), (StreamRole::Sub, sub)] {
             let Some(p) = p else { continue };
             match self.media_uri(svc, "GetStreamUri", &p.token).await {
-                Ok(uri) => out.push(p.stream(role, path_and_query(&uri))),
+                Ok(uri) => {
+                    if port.is_none() && uri.trim().to_ascii_lowercase().starts_with("rtsp://") {
+                        port = url_port(uri.trim()).filter(|p| *p != 0);
+                    }
+                    out.push(p.stream(role, path_and_query(&uri)));
+                }
                 Err(e) if e.refused() => return Err(e),
                 Err(e) => tracing::debug!("ONVIF GetStreamUri {}: {}", p.token, e.into_driver(self.creds())),
             }
         }
-        Ok((out, profiles))
+        Ok((out, profiles, port))
     }
 
     /// The snapshot URL on the typed host: on the ONVIF port when the camera announced its
@@ -530,8 +537,9 @@ async fn probe(http: &HttpClient, target: &CameraTarget) -> Result<Capabilities,
         Err(e) => return anonymous(e, caps),
     };
     let profiles = match s.streams(&svc).await {
-        Ok((streams, profiles)) => {
+        Ok((streams, profiles, port)) => {
             caps.streams = streams;
+            caps.rtsp_port = port;
             profiles
         }
         Err(e) => return anonymous(e, caps),
@@ -568,6 +576,18 @@ async fn snapshot(http: &HttpClient, target: &CameraTarget) -> Result<Vec<u8>, O
         401 | 403 => Err(DriverError::BadCredentials.into()),
         st => Err(DriverError::Protocol(format!("HTTP {st} from the snapshot URI")).into()),
     }
+}
+
+/// The port of the camera's `GetStreamUri` (only the port: the host stays the typed one).
+pub async fn rtsp_port(http: &HttpClient, target: &CameraTarget) -> Result<Option<u16>, DriverError> {
+    let creds = target.credentials.as_ref();
+    let run = async {
+        let mut s = Session::new(http, target);
+        let _ = s.measure_clock().await;
+        let svc = s.services().await?;
+        Ok::<_, OnvifError>(s.streams(&svc).await?.2)
+    };
+    run.await.map_err(|e| e.into_driver(creds))
 }
 
 async fn checks(http: &HttpClient, target: &CameraTarget) -> Result<Vec<SetupFinding>, OnvifError> {

@@ -48,6 +48,7 @@ pub mod media;
 pub mod pipeline;
 pub mod playback;
 pub mod probe;
+pub mod rtsp_port;
 pub mod record;
 pub mod secrets;
 pub mod server;

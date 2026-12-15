@@ -251,6 +251,10 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX event_review_user ON event_review (user, event_id);
     CREATE INDEX event_camera_rec ON event (camera_id, rec_start_ms);",
+    // 7: whether `camera.rtsp_port` was read from the camera (1) or typed by a user (0): a
+    // camera saved without an RTSP port gets the one its own API names (probe, or the stream's
+    // start: `crate::rtsp_port`), and a user's edit of the port clears the mark.
+    "ALTER TABLE camera ADD COLUMN rtsp_port_auto INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build writes.
