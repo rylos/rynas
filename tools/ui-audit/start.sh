@@ -50,6 +50,8 @@
 # ISAPI alertStream, ONVIF PullPoint; HTTP on PORT+200.., login bench / bench-pass, control API
 # /_ctl/<cam>/motion?on=1) and, when ffmpeg is installed, their RTSP streams (fakecam-rtsp.sh on
 # PORT+254: /main /sub and the cameras' own paths). Nothing is configured in rynas: add them by hand.
+# SURV_RESTART_TIMERS=missing_s,every_s,verify_s,tick_s: shorter automatic camera restart timers
+# (with FAKE_SURVEILLANCE; e.g. 20,60,30,5 with the fakecam quirk rtspdead).
 # GENERIC=1: a plain PC instead of the DS920+ (no Synology platform, no synohwd status), to check
 # that no Synology screen, tab or hint shows up on generic hardware (G8d).
 set -e
@@ -186,7 +188,7 @@ if [ -n "${FAKE_SURVEILLANCE:-}" ]; then
   # started before rynasd: rynasd's start delivers the stored camera credentials to it
   target/release/rynas-surveillanced --socket "$R/plugins/run/surveillance.sock" --state-dir "$R/surveillance/state" \
     --cache-dir "$R/surveillance/cache" --idle-exit 86400 --access-file "$R/surveillance/access.json" \
-    --storage-file "$R/surveillance/storage.json" --trust-uid "$(id -u)" > "$R/surveillance.log" 2>&1 &
+    --storage-file "$R/surveillance/storage.json" --trust-uid "$(id -u)" ${SURV_RESTART_TIMERS:+--test-restart-timers "$SURV_RESTART_TIMERS"} > "$R/surveillance.log" 2>&1 &
   echo $! >> "$R/pids"
   for _ in $(seq 30); do [ -S "$R/plugins/run/surveillance.sock" ] && break; sleep 0.1; done
 fi
