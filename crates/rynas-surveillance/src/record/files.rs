@@ -308,13 +308,21 @@ pub(crate) struct FileRow {
 
 /// A protected range of the `lock` table.
 #[derive(Debug, Clone)]
-struct LockRange {
-    cameras: Vec<u64>,
-    from_ms: u64,
-    to_ms: u64,
+pub(crate) struct LockRange {
+    pub cameras: Vec<u64>,
+    pub from_ms: u64,
+    pub to_ms: u64,
 }
 
-fn locks(c: &Connection, now_ms: u64) -> Result<Vec<LockRange>, String> {
+impl LockRange {
+    /// Whether the lock covers camera `camera` anywhere in `[from_ms, to_ms]`.
+    pub(crate) fn covers(&self, camera: u64, from_ms: u64, to_ms: u64) -> bool {
+        (self.cameras.is_empty() || self.cameras.contains(&camera)) && from_ms <= self.to_ms && to_ms >= self.from_ms
+    }
+}
+
+/// The locks unexpired at `now_ms`.
+pub(crate) fn locks(c: &Connection, now_ms: u64) -> Result<Vec<LockRange>, String> {
     let mut st = c.prepare("SELECT camera_ids, from_ms, to_ms, expires_ms FROM lock").map_err(|e| e.to_string())?;
     let rows = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)))
@@ -331,7 +339,7 @@ fn locks(c: &Connection, now_ms: u64) -> Result<Vec<LockRange>, String> {
 }
 
 fn protected(l: &[LockRange], f: &FileRow) -> bool {
-    l.iter().any(|r| (r.cameras.is_empty() || r.cameras.contains(&f.camera_id)) && f.start_ms <= r.to_ms && f.end_ms >= r.from_ms)
+    l.iter().any(|r| r.covers(f.camera_id, f.start_ms, f.end_ms))
 }
 
 /// Closed, unlocked files (of `camera`, or of every camera), oldest first, not in a lock.
@@ -366,15 +374,50 @@ fn candidates(c: &Connection, camera: Option<u64>, now_ms: u64) -> Result<Vec<Fi
     Ok(out)
 }
 
+/// The files of clip `event_id` (open ones too: [`delete_files`] leaves those).
+pub(crate) fn clip_rows(c: &Connection, event_id: u64) -> Result<Vec<FileRow>, String> {
+    let mut st = c.prepare("SELECT id, file, bytes, camera_id, event_id, start_90k, end_90k FROM recording WHERE event_id = ?1 ORDER BY start_90k, id").map_err(|e| e.to_string())?;
+    let rows = st.query_map([event_id as i64], file_row).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
+    Ok(FileRow {
+        id: r.get(0)?,
+        file: r.get(1)?,
+        bytes: r.get::<_, i64>(2)? as u64,
+        camera_id: r.get::<_, i64>(3)? as u64,
+        event_id: r.get(4)?,
+        start_ms: r.get::<_, i64>(5)? as u64 / TICKS_PER_MS,
+        end_ms: r.get::<_, i64>(6)? as u64 / TICKS_PER_MS,
+    })
+}
+
 /// Deletes the files (unlinked first: a crash then leaves rows without files, which recovery
 /// drops), the empty day/month/year folders above them (one `fsync` per folder touched), then
-/// their rows and the closed clips left without files, in one transaction.
-pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow]) -> Result<(), String> {
+/// their rows and the closed clips left without files, in one transaction. Under the index
+/// lock, the rows are checked again first: a row gone, open, flagged `locked` or inside a lock
+/// unexpired at `now_ms` is left alone. Returns the files deleted.
+pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow], now_ms: u64) -> Result<usize, String> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
+    }
+    // the index lock is held from the re-check to the rows' deletion: a lock (or a locked
+    // flag) committed after the candidates were chosen always wins
+    let mut c = db.lock().unwrap_or_else(|e| e.into_inner());
+    let l = locks(&c, now_ms)?;
+    let mut keep = Vec::with_capacity(rows.len());
+    {
+        let mut st = c.prepare_cached("SELECT locked, open FROM recording WHERE id = ?1").map_err(|e| e.to_string())?;
+        for r in rows {
+            let now: Option<(i64, i64)> = st.query_row([r.id], |x| Ok((x.get(0)?, x.get(1)?))).optional().map_err(|e| e.to_string())?;
+            if now == Some((0, 0)) && !protected(&l, r) {
+                keep.push(r);
+            }
+        }
     }
     let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
-    for r in rows {
+    for r in &keep {
         let p = root.join(&r.file);
         match std::fs::remove_file(&p) {
             Ok(()) => {}
@@ -395,10 +438,9 @@ pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow]
     for d in &touched {
         sync_dir(d);
     }
-    let mut c = db.lock().unwrap_or_else(|e| e.into_inner());
     let tx = c.transaction().map_err(|e| e.to_string())?;
     let mut clips = HashSet::new();
-    for r in rows {
+    for r in &keep {
         tx.execute("DELETE FROM recording WHERE id = ?1", [r.id]).map_err(|e| e.to_string())?;
         if let Some(e) = r.event_id {
             clips.insert(e);
@@ -412,13 +454,14 @@ pub(crate) fn delete_files(db: &Mutex<Connection>, root: &Path, rows: &[FileRow]
         .map_err(|e| e.to_string())?;
         tx.execute("UPDATE event SET bytes = (SELECT ifnull(sum(bytes), 0) FROM recording WHERE event_id = ?1) WHERE id = ?1", [e]).map_err(|e| e.to_string())?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(keep.len())
 }
 
 /// A camera's retention (D-SV-RETAINRUN): `keep_days` and `quota_bytes` from its effective
 /// settings in the index (0 or NULL: no limit). Returns the files deleted.
 pub(crate) fn retention(db: &Mutex<Connection>, root: &Path, camera: u64, now_ms: u64) -> Result<usize, String> {
-    let (doomed, n) = {
+    let doomed = {
         let c = db.lock().unwrap_or_else(|e| e.into_inner());
         let (keep_days, quota): (i64, i64) = c
             .query_row(
@@ -451,10 +494,9 @@ pub(crate) fn retention(db: &Mutex<Connection>, root: &Path, camera: u64, now_ms
                 doomed.push(r.clone());
             }
         }
-        let n = doomed.len();
-        (doomed, n)
+        doomed
     };
-    delete_files(db, root, &doomed)?;
+    let n = delete_files(db, root, &doomed, now_ms)?;
     if n > 0 {
         tracing::info!("camera {camera}: retention deleted {n} recording files");
     }
@@ -488,8 +530,7 @@ pub(crate) fn guard(db: &Mutex<Connection>, root: &Path, bytes_per_s: u64, now_m
         est += r.bytes;
         doomed.push(r);
     }
-    let n = doomed.len();
-    delete_files(db, root, &doomed)?;
+    let n = delete_files(db, root, &doomed, now_ms)?;
     if n > 0 {
         tracing::warn!("recordings folder nearly full: the disk-full guard deleted {n} files");
     }
@@ -677,5 +718,41 @@ mod tests {
         // enough space: nothing
         assert_eq!(guard(&db, &root, 0, now, |_: &Path| Some((100, 50))).unwrap(), (0, true));
         assert_eq!(guard_need(1000, 0), 50);
+    }
+
+    #[test]
+    fn a_lock_taken_while_retention_runs_wins() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Mutex::new(crate::db::open(&d.path().join("surv.db")).unwrap());
+        let root = d.path().join("rec");
+        let now = 1_765_791_045_000u64;
+        let day0 = now - 10 * 86_400_000;
+        let cands = {
+            let c = db.lock().unwrap();
+            seed(&c, 6, 1000, day0);
+            touch_all(&c, &root);
+            candidates(&c, Some(1), now).unwrap()
+        };
+        assert_eq!(cands.len(), 6);
+        {
+            // between the choice and the deletion: a lock on day 1, the flag on day 2, day 3
+            // reopened (never in practice, still never deleted), an expired lock on day 4
+            let c = db.lock().unwrap();
+            c.execute("INSERT INTO lock (camera_ids, from_ms, to_ms, by_user) VALUES ('[1]', ?1, ?1, 'a')", [(day0 + 86_400_000 + 1000) as i64]).unwrap();
+            c.execute("UPDATE recording SET locked = 1 WHERE id = ?1", [cands[2].id]).unwrap();
+            c.execute("UPDATE recording SET open = 1 WHERE id = ?1", [cands[3].id]).unwrap();
+            c.execute("INSERT INTO lock (camera_ids, from_ms, to_ms, by_user, expires_ms) VALUES ('[]', ?1, ?1, 'a', 5)", [(day0 + 4 * 86_400_000 + 1000) as i64]).unwrap();
+        }
+        assert_eq!(delete_files(&db, &root, &cands, now).unwrap(), 3, "days 0, 4 and 5");
+        for (i, r) in cands.iter().enumerate() {
+            let kept = (1..=3).contains(&i);
+            assert_eq!(root.join(&r.file).exists(), kept, "day {i}");
+        }
+        let c = db.lock().unwrap();
+        assert_eq!(count(&c, "recording"), 3);
+        assert_eq!(count(&c, "event"), 3);
+        drop(c);
+        // nothing left to delete twice
+        assert_eq!(delete_files(&db, &root, &cands, now).unwrap(), 0);
     }
 }

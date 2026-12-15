@@ -46,5 +46,15 @@ async fn root_only(req: Request, next: Next) -> Response {
 /// Every V1 route.
 pub(crate) fn routes() -> Router<Ctx> {
     let internal = Router::new().merge(internal::routes()).merge(discovery::routes()).route_layer(middleware::from_fn(root_only));
-    Router::new().merge(cameras::routes()).merge(settings::routes()).merge(recordings::routes()).merge(internal)
+    Router::new()
+        .merge(cameras::routes())
+        .merge(settings::routes())
+        .merge(recordings::routes())
+        // V3: live view
+        .merge(crate::live::ws::routes())
+        .merge(crate::live::hls::routes())
+        // V4: timeline and playback
+        .merge(crate::timeline::routes())
+        .merge(crate::playback::routes())
+        .merge(internal)
 }

@@ -11,9 +11,11 @@ use rynas_api_types::surveillance::{
     CameraErrorCode, CameraHealth, CameraList, CameraState, EventDriver, EventKind, EventSourceChoice, HealthLevel, HealthList, ManualRecordInput,
     ManualRecording, RecorderState, RecordingNow,
 };
+// V3: the smart list of manual recording
+use rynas_api_types::surveillance::{MANUAL_MAX_S, MANUAL_RECENT_MAX, ManualChoice, ManualState};
 
 use crate::api;
-use crate::i18n::{ago, dur, secs_until, t, tf, unit, when};
+use crate::i18n::{ago, hm, secs_until, t, tf, unit, when};
 
 /// Where the list is.
 pub const LIST: &str = "/surveillance/cameras";
@@ -420,17 +422,6 @@ pub fn recording_badge(manual: bool) -> AnyView {
 pub const REC_CHOICES: [u32; 6] = [1800, 3600, 7200, 14_400, 28_800, 0];
 /// Extend adds this much, seconds.
 pub const REC_EXTEND_S: u64 = 1800;
-/// Where the last duration used is kept (this browser).
-const REC_LAST_KEY: &str = "rynas-sv-rec-last";
-
-fn local_storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.local_storage().ok()?
-}
-
-fn rec_last() -> Option<u32> {
-    local_storage()?.get_item(REC_LAST_KEY).ok()??.parse().ok()
-}
-
 /// The choices, the last one used first.
 pub fn rec_choices(last: Option<u32>) -> Vec<u32> {
     let mut v = REC_CHOICES.to_vec();
@@ -441,12 +432,111 @@ pub fn rec_choices(last: Option<u32>) -> Vec<u32> {
     v
 }
 
-fn rec_choice_text(s: u32) -> String {
-    match s {
-        0 => t("rec.until_stop").to_string(),
-        s if s < 3600 => unit(f64::from(s / 60), "minute"),
-        s => unit(f64::from(s / 3600), "hour"),
+// --- V3: the smart list of manual recording (work package U) ------------------------------------
+
+/// One entry of the Record list: a choice taken at once, or a small form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecItem {
+    Pick(ManualChoice),
+    /// "Until…": a time of day (today, or tomorrow when already past).
+    UntilForm,
+    /// "Custom…": a number of minutes or hours.
+    CustomForm,
+}
+
+/// The Record list (D-SV-MANUAL smart list): the user's most used choices on this camera first
+/// ([`ManualState::recent`]), then 30 min, 1 h, 2 h, 4 h, 8 h, "Until…", "Custom…" and "Until I
+/// stop", nothing twice.
+pub fn rec_list(recent: &[ManualChoice]) -> Vec<RecItem> {
+    let fixed = REC_CHOICES.iter().filter(|s| **s > 0).map(|s| ManualChoice::For { duration_s: *s });
+    let recent = recent.iter().copied().filter(|c| *c != ManualChoice::For { duration_s: 0 }).take(MANUAL_RECENT_MAX);
+    let mut picks: Vec<ManualChoice> = Vec::new();
+    for c in recent.chain(fixed) {
+        if !picks.contains(&c) {
+            picks.push(c);
+        }
     }
+    let open_shown = picks.contains(&ManualChoice::Open);
+    let mut v: Vec<RecItem> = picks.into_iter().map(RecItem::Pick).collect();
+    v.push(RecItem::UntilForm);
+    v.push(RecItem::CustomForm);
+    if !open_shown {
+        v.push(RecItem::Pick(ManualChoice::Open));
+    }
+    v
+}
+
+/// The next time `minute` (after midnight, local time) comes: Unix ms, and whether it is
+/// tomorrow.
+pub fn next_until(minute: u16) -> (u64, bool) {
+    let d = js_sys::Date::new_0();
+    let now = d.get_time();
+    d.set_hours(u32::from(minute / 60));
+    d.set_minutes(u32::from(minute % 60));
+    d.set_seconds(0);
+    d.set_milliseconds(0);
+    let tomorrow = d.get_time() <= now;
+    if tomorrow {
+        d.set_date(d.get_date() + 1);
+    }
+    (d.get_time() as u64, tomorrow)
+}
+
+/// A length as the list shows it ("30 min", "2 hr", "90 min").
+fn length_text(s: u32) -> String {
+    if s >= 3600 && s.is_multiple_of(3600) { unit(f64::from(s / 3600), "hour") } else { unit((f64::from(s) / 60.0).round(), "minute") }
+}
+
+/// The words of a choice ("1 hr", "Until 07:00 tomorrow", "Until I stop").
+pub fn choice_text(c: ManualChoice) -> String {
+    match c {
+        ManualChoice::For { duration_s } => length_text(duration_s),
+        ManualChoice::Until { minute } => {
+            let (ms, tomorrow) = next_until(minute);
+            tf(if tomorrow { "rec.until_tomorrow" } else { "rec.until_at" }, &[("time", &hm(ms))])
+        }
+        ManualChoice::Open => t("rec.until_stop").to_string(),
+    }
+}
+
+/// What a choice asks the server for (the time itself; `choice` is set by the caller).
+pub fn rec_input(c: ManualChoice) -> ManualRecordInput {
+    match c {
+        ManualChoice::For { duration_s } => ManualRecordInput { duration_s: Some(duration_s), until_ms: None, choice: None },
+        ManualChoice::Until { minute } => ManualRecordInput { duration_s: None, until_ms: Some(next_until(minute).0), choice: None },
+        ManualChoice::Open => ManualRecordInput::default(),
+    }
+}
+
+/// "07:30" (a time field's value) → minutes after midnight.
+pub fn parse_hm(s: &str) -> Option<u16> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u16, u16) = (h.parse().ok()?, m.get(..2).unwrap_or(m).parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// A custom length in seconds, or the i18n key of what is wrong with it.
+pub fn custom_secs(n: &str, hours: bool) -> Result<u32, &'static str> {
+    let n: f64 = n.trim().replace(',', ".").parse().map_err(|_| "rec.err.number")?;
+    let s = (n * if hours { 3600.0 } else { 60.0 }).round();
+    if !(60.0..=f64::from(u32::MAX)).contains(&s) {
+        return Err("rec.err.number");
+    }
+    if s > f64::from(MANUAL_MAX_S) {
+        return Err("rec.err.too_long");
+    }
+    Ok(s as u32)
+}
+
+/// Time left as a clock that moves each second ("1:05:09", "4:59").
+pub fn countdown(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// The time field's first value: the next full hour.
+fn default_until() -> String {
+    format!("{:02}:00", (js_sys::Date::new_0().get_hours() + 1) % 24)
 }
 
 /// What a failed record request says (409: the camera cannot record now).
@@ -454,9 +544,12 @@ fn rec_err_text(e: &api::Err) -> &'static str {
     if e.status == 409 { t("rec.err.cannot") } else { t(e.key()) }
 }
 
-/// The Record button with its durations, or the running manual recording with its remaining
-/// time, Extend and Stop (`cameras/{id}/record`). `manual` is the state from the camera's
-/// status; `open` says whose duration list is open (one at a time on a page).
+/// The Record button with its smart list (V3: the user's most used choices first, then the
+/// fixed lengths, "Until…", "Custom…", "Until I stop"), or the running manual recording with
+/// who started it, its time left ticking each second, Extend (+30 min or a new end from the
+/// same list) and Stop (`cameras/{id}/record`). `manual` is the state from the camera's status
+/// (a recording started in the app shows the same way); `open` says whose list is open (one at
+/// a time on a page).
 #[component]
 pub fn RecordControl(id: u64, #[prop(into)] manual: Signal<Option<ManualRecording>>, open: RwSignal<Option<u64>>, #[prop(into)] on_done: Callback<()>) -> impl IntoView {
     // the answer of the last action, until the status shows a change
@@ -469,21 +562,45 @@ pub fn RecordControl(id: u64, #[prop(into)] manual: Signal<Option<ManualRecordin
         m
     });
     let cur = Memo::new(move |_| local.get().unwrap_or_else(|| manual.get()));
+    let running = Memo::new(move |_| cur.with(Option::is_some));
     let busy = RwSignal::new(false);
     let err: RwSignal<Option<api::Err>> = RwSignal::new(None);
-    // the remaining time moves on while a recording runs (no request)
+    // the user's remembered choices on this camera (V3)
+    let recent: RwSignal<Vec<ManualChoice>> = RwSignal::new(Vec::new());
+    let load_recent = move || {
+        leptos::task::spawn_local(async move {
+            if let Ok(s) = api::sv_get::<ManualState>(&format!("/cameras/{id}/record")).await {
+                recent.try_set(s.recent);
+            }
+        })
+    };
+    load_recent();
+    // the open form of the list ("Until…", "Custom…") and its values
+    let form: RwSignal<Option<RecItem>> = RwSignal::new(None);
+    let form_err: RwSignal<Option<&'static str>> = RwSignal::new(None);
+    let until_val = RwSignal::new(default_until());
+    let custom_n = RwSignal::new("45".to_string());
+    let custom_hours = RwSignal::new(false);
+    // the time left moves on each second while a timed recording runs (no request)
     let tick = RwSignal::new(0u32);
-    poll(Duration::from_secs(15), move || {
-        if cur.with_untracked(Option::is_some) {
+    poll(Duration::from_secs(1), move || {
+        if cur.with_untracked(|m| m.as_ref().is_some_and(|m| m.until_ms.is_some())) {
             tick.update(|t| *t += 1);
         }
     });
+    let is_open = Memo::new(move |_| open.get() == Some(id));
+    let toggle = move || {
+        form.set(None);
+        form_err.set(None);
+        open.update(|o| *o = if *o == Some(id) { None } else { Some(id) });
+    };
     let run = move |method: &'static str, input: Option<ManualRecordInput>| {
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
         err.set(None);
+        form_err.set(None);
         leptos::task::spawn_local(async move {
             let url = format!("{}/cameras/{id}/record", api::BASE);
             let r = match input {
@@ -493,11 +610,15 @@ pub fn RecordControl(id: u64, #[prop(into)] manual: Signal<Option<ManualRecordin
             match r {
                 Ok(m) => {
                     local.try_set(Some(m));
+                    form.try_set(None);
                     open.try_update(|o| {
                         if *o == Some(id) {
                             *o = None;
                         }
                     });
+                    if method == "POST" {
+                        load_recent();
+                    }
                     on_done.run(());
                 }
                 Err(e) => {
@@ -507,67 +628,138 @@ pub fn RecordControl(id: u64, #[prop(into)] manual: Signal<Option<ManualRecordin
             busy.try_set(false);
         });
     };
+    // a start remembers the choice; an extension (a new end) does not
+    let pick = move |c: ManualChoice, extend: bool| {
+        let mut i = rec_input(c);
+        if !extend {
+            i.choice = Some(c);
+        }
+        run(if extend { "PUT" } else { "POST" }, Some(i));
+    };
+    let go_key = move |extend: bool| if extend { t("rec.apply") } else { t("rec.go") };
+    let menu = move |extend: bool| {
+        let ask = if extend { t("rec.new_end") } else { t("rec.for_how_long") };
+        view! {
+            <div class="sv-rec-menu" role="group" aria-label=ask>
+                <span class="sv-rec-ask">{ask}</span>
+                {move || {
+                    rec_list(&recent.get())
+                        .into_iter()
+                        .map(|item| match item {
+                            RecItem::Pick(c) => view! {
+                                <button type="button" class="sv-button sv-small sv-rec-choice" disabled=move || busy.get() on:click=move |_| pick(c, extend)>
+                                    {choice_text(c)}
+                                </button>
+                            }
+                            .into_any(),
+                            f => view! {
+                                <button
+                                    type="button"
+                                    class="sv-button sv-small sv-rec-choice"
+                                    aria-expanded=move || (form.get() == Some(f)).to_string()
+                                    on:click=move |_| {
+                                        form_err.set(None);
+                                        form.update(|o| *o = if *o == Some(f) { None } else { Some(f) });
+                                    }
+                                >
+                                    {if f == RecItem::UntilForm { t("rec.until_pick") } else { t("rec.custom") }}
+                                </button>
+                            }
+                            .into_any(),
+                        })
+                        .collect_view()
+                }}
+                {move || match form.get() {
+                    Some(RecItem::UntilForm) => Some(view! {
+                        <div class="sv-rec-form">
+                            <label class="sv-rec-field">
+                                <span>{t("rec.time")}</span>
+                                <input type="time" prop:value=move || until_val.get() on:input=move |e| until_val.set(event_target_value(&e))/>
+                            </label>
+                            <button type="button" class="sv-button sv-small sv-primary" disabled=move || busy.get() on:click=move |_| {
+                                match parse_hm(&until_val.get_untracked()) {
+                                    Some(minute) => pick(ManualChoice::Until { minute }, extend),
+                                    None => form_err.set(Some("rec.err.time")),
+                                }
+                            }>{go_key(extend)}</button>
+                        </div>
+                    }
+                    .into_any()),
+                    Some(RecItem::CustomForm) => Some(view! {
+                        <div class="sv-rec-form">
+                            <label class="sv-rec-field">
+                                <span>{t("rec.amount")}</span>
+                                <input type="number" min="1" step="1" inputmode="decimal" prop:value=move || custom_n.get() on:input=move |e| custom_n.set(event_target_value(&e))/>
+                            </label>
+                            <select class="sv-rec-unit" aria-label=t("rec.unit") on:change=move |e| custom_hours.set(event_target_value(&e) == "h")>
+                                <option value="m" selected=move || !custom_hours.get()>{t("rec.minutes")}</option>
+                                <option value="h" selected=move || custom_hours.get()>{t("rec.hours")}</option>
+                            </select>
+                            <button type="button" class="sv-button sv-small sv-primary" disabled=move || busy.get() on:click=move |_| {
+                                match custom_secs(&custom_n.get_untracked(), custom_hours.get_untracked()) {
+                                    Ok(duration_s) => pick(ManualChoice::For { duration_s }, extend),
+                                    Err(k) => form_err.set(Some(k)),
+                                }
+                            }>{go_key(extend)}</button>
+                        </div>
+                    }
+                    .into_any()),
+                    _ => None,
+                }}
+                {move || form_err.get().map(|k| view! { <p class="sv-form-error" role="alert">{t(k)}</p> })}
+            </div>
+        }
+    };
     view! {
         <div class="sv-rec">
-            {move || match cur.get() {
-                Some(m) => {
-                    tick.track();
-                    let left = match m.until_ms {
-                        Some(u) => tf("rec.left", &[("time", &dur(secs_until(u) as f64))]),
-                        None => t("rec.until_stopped").to_string(),
-                    };
-                    let until = m.until_ms;
+            {move || {
+                if running.get() {
                     view! {
                         <div class="sv-rec-run">
-                            <p class="sv-rec-line" role="status">
+                            <p class="sv-rec-line">
                                 <span class="sv-rec-dot" aria-hidden="true">"●"</span>
-                                {tf("rec.manual_running", &[("user", &m.by_user)])}" · "{left}
+                                {move || cur.with(|m| m.as_ref().map(|m| tf("rec.manual_running", &[("user", &m.by_user)])))}
+                                " · "
+                                <span class="sv-rec-left">
+                                    {move || {
+                                        tick.track();
+                                        cur.with(|m| match m.as_ref().and_then(|m| m.until_ms) {
+                                            Some(u) => tf("rec.left", &[("time", &countdown(secs_until(u)))]),
+                                            None => t("rec.until_stopped").to_string(),
+                                        })
+                                    }}
+                                </span>
                             </p>
                             <div class="sv-rec-actions">
-                                {until.map(|u| view! {
+                                {move || cur.with(|m| m.as_ref().and_then(|m| m.until_ms)).map(|u| view! {
                                     <button type="button" class="sv-button sv-small" disabled=move || busy.get() on:click=move |_| {
                                         let base = u.max(js_sys::Date::now() as u64);
-                                        run("PUT", Some(ManualRecordInput { duration_s: None, until_ms: Some(base + REC_EXTEND_S * 1000) }));
+                                        run("PUT", Some(ManualRecordInput { duration_s: None, until_ms: Some(base + REC_EXTEND_S * 1000), choice: None }));
                                     }>{t("rec.extend")}</button>
                                 })}
+                                <button type="button" class="sv-button sv-small" aria-expanded=move || is_open.get().to_string() on:click=move |_| toggle()>
+                                    {t("rec.change_end")}
+                                </button>
                                 <button type="button" class="sv-button sv-small sv-danger" disabled=move || busy.get() on:click=move |_| run("DELETE", None)>
                                     {t("rec.stop")}
                                 </button>
                             </div>
+                            <Show when=move || is_open.get()>{menu(true)}</Show>
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <div class="sv-rec-idle">
+                            <button type="button" class="sv-button sv-small sv-rec-btn" aria-expanded=move || is_open.get().to_string() on:click=move |_| toggle()>
+                                <span class="sv-rec-dot" aria-hidden="true">"●"</span>
+                                {t("rec.record")}
+                            </button>
+                            <Show when=move || is_open.get()>{menu(false)}</Show>
                         </div>
                     }
                     .into_any()
                 }
-                None => view! {
-                    <div class="sv-rec-idle">
-                        <button
-                            type="button"
-                            class="sv-button sv-small sv-rec-btn"
-                            aria-expanded=move || (open.get() == Some(id)).to_string()
-                            on:click=move |_| open.update(|o| *o = if *o == Some(id) { None } else { Some(id) })
-                        >
-                            <span class="sv-rec-dot" aria-hidden="true">"●"</span>
-                            {t("rec.record")}
-                        </button>
-                        <Show when=move || open.get() == Some(id)>
-                            <div class="sv-rec-menu" role="group" aria-label=t("rec.for_how_long")>
-                                <span class="sv-rec-ask">{t("rec.for_how_long")}</span>
-                                {rec_choices(rec_last())
-                                    .into_iter()
-                                    .map(|s| view! {
-                                        <button type="button" class="sv-button sv-small sv-rec-choice" disabled=move || busy.get() on:click=move |_| {
-                                            if let Some(st) = local_storage() {
-                                                let _ = st.set_item(REC_LAST_KEY, &s.to_string());
-                                            }
-                                            run("POST", Some(ManualRecordInput { duration_s: (s > 0).then_some(s), until_ms: None }));
-                                        }>{rec_choice_text(s)}</button>
-                                    })
-                                    .collect_view()}
-                            </div>
-                        </Show>
-                    </div>
-                }
-                .into_any(),
             }}
             {move || err.get().map(|e| view! { <p class="sv-form-error" role="alert">{rec_err_text(&e)}</p> })}
         </div>
@@ -586,5 +778,39 @@ mod tests {
         assert_eq!(Route::of_path("/surveillance/cameras/12?x=1"), Route::Camera(12));
         assert_eq!(Route::of_path("/surveillance/cameras/nope"), Route::List);
         assert_eq!(Route::of_path(&camera_href(3)), Route::Camera(3));
+    }
+
+    /// V3: recent choices first, then the fixed ones, nothing twice, "Until I stop" once.
+    #[test]
+    fn smart_list_has_no_duplicates() {
+        use ManualChoice::*;
+        let fixed: Vec<RecItem> = rec_list(&[]);
+        assert_eq!(fixed.len(), 8);
+        assert_eq!(fixed[0], RecItem::Pick(For { duration_s: 1800 }));
+        assert_eq!(fixed[5], RecItem::UntilForm);
+        assert_eq!(fixed[7], RecItem::Pick(Open));
+        let l = rec_list(&[For { duration_s: 3600 }, Until { minute: 420 }, Open]);
+        assert_eq!(l[..3], [RecItem::Pick(For { duration_s: 3600 }), RecItem::Pick(Until { minute: 420 }), RecItem::Pick(Open)]);
+        assert_eq!(l.len(), 9);
+        assert_eq!(l.iter().filter(|i| **i == RecItem::Pick(For { duration_s: 3600 })).count(), 1);
+        assert_eq!(l.iter().filter(|i| **i == RecItem::Pick(Open)).count(), 1);
+        let l = rec_list(&[For { duration_s: 2700 }]);
+        assert_eq!(l[0], RecItem::Pick(For { duration_s: 2700 }));
+        assert_eq!(l.len(), 9);
+    }
+
+    #[test]
+    fn record_fields() {
+        assert_eq!(parse_hm("07:30"), Some(450));
+        assert_eq!(parse_hm("23:59:00"), Some(1439));
+        assert_eq!(parse_hm("24:00"), None);
+        assert_eq!(parse_hm(""), None);
+        assert_eq!(custom_secs("45", false), Ok(2700));
+        assert_eq!(custom_secs("1,5", true), Ok(5400));
+        assert_eq!(custom_secs("0", false), Err("rec.err.number"));
+        assert_eq!(custom_secs("x", false), Err("rec.err.number"));
+        assert_eq!(custom_secs("200", true), Err("rec.err.too_long"));
+        assert_eq!(countdown(3909), "1:05:09");
+        assert_eq!(countdown(299), "4:59");
     }
 }

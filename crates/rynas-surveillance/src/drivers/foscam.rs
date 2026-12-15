@@ -964,10 +964,10 @@ mod tests {
     }
 
     /// Captures every log line of this (current-thread) test, every level.
-    fn capture() -> (Logs, tracing::subscriber::DefaultGuard) {
+    fn capture() -> (Logs, crate::testlog::Guard) {
         let logs = Logs::default();
         let sub = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
-        (logs, tracing::subscriber::set_default(sub))
+        (logs, crate::testlog::set_default(sub))
     }
 
     fn assert_clean(what: &str, text: &str) {

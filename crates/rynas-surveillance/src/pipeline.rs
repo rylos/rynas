@@ -54,44 +54,55 @@ impl Pipeline {
     }
 
     /// Starts, restarts or stops camera `id`'s stream and recorder after a change of the
-    /// camera, its credentials or the settings (on the current runtime).
+    /// camera, its credentials or the settings (on the current runtime); streams held by live
+    /// viewers follow a new address or login, a disabled or deleted camera ends them.
     pub fn sync(&self, id: u64) {
         let Some((registry, secrets)) = self.deps.get() else { return };
         let entry = registry.get(id);
-        let want = entry.as_ref().filter(|e| e.camera.enabled && e.camera.effective.record_mode != RecordMode::Off);
+        let enabled = entry.as_ref().filter(|e| e.camera.enabled);
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        match want {
-            None => {
-                if running.remove(&id).is_some() {
-                    self.recorder.detach(id);
-                    self.ingest.stop(id);
-                }
+        let Some(e) = enabled else {
+            // disabled or deleted: no recording and no live view
+            if running.remove(&id).is_some() {
+                self.recorder.detach(id);
             }
-            Some(e) => {
-                let s = e.camera.effective.clone();
-                if running.get(&id).is_some_and(|old| old.record_stream != s.record_stream) {
-                    // another stream recorded now: the old one's session and hub go
-                    self.recorder.detach(id);
-                    self.ingest.stop(id);
-                    running.remove(&id);
-                }
-                let hub = self.ingest.start(&e.camera, secrets.get(id), s.record_stream, s.pre_s);
-                if running.get(&id).is_some_and(|old| old.record_stream == s.record_stream) {
-                    self.recorder.set_settings(id, s.clone());
-                } else {
-                    self.recorder.attach(id, hub, s.clone());
-                }
-                running.insert(id, s);
+            self.ingest.stop(id);
+            return;
+        };
+        // V3: streams held by live viewers follow a new address or login
+        self.ingest.refresh(&e.camera, secrets.get(id));
+        let s = e.camera.effective.clone();
+        if s.record_mode == RecordMode::Off {
+            if let Some(old) = running.remove(&id) {
+                self.recorder.detach(id);
+                self.ingest.unrecord(id, old.record_stream);
             }
+            return;
         }
+        if let Some(old) = running.get(&id)
+            && old.record_stream != s.record_stream
+        {
+            // another stream recorded now: the old one's session goes unless viewers hold it
+            self.recorder.detach(id);
+            self.ingest.unrecord(id, old.record_stream);
+            running.remove(&id);
+        }
+        let hub = self.ingest.start(&e.camera, secrets.get(id), s.record_stream, s.pre_s);
+        if running.get(&id).is_some_and(|old| old.record_stream == s.record_stream) {
+            self.recorder.set_settings(id, s.clone());
+        } else {
+            self.recorder.attach(id, hub, s.clone());
+        }
+        running.insert(id, s);
     }
 
-    /// Stops camera `id`'s stream and recorder.
+    /// Stops camera `id`'s stream, recorder and live viewers.
     pub fn stop(&self, id: u64) {
         if self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).is_some() {
             self.recorder.detach(id);
-            self.ingest.stop(id);
         }
+        // live viewers too (V3)
+        self.ingest.stop(id);
     }
 
     /// Camera `id` was deleted: stopped, its recordings' folder removed.
@@ -118,6 +129,7 @@ impl Pipeline {
     /// The recorder's state and the stream's live values into a camera's health.
     pub fn decorate(&self, h: &mut CameraHealth) {
         let id = h.camera_id;
+        h.viewers = self.ingest.viewers(id);
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
         let Some(s) = running else { return };
         let mut now = self.recorder.now(id);

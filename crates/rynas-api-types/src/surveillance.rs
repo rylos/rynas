@@ -655,6 +655,9 @@ pub struct CameraHealth {
     /// The recorder now (V2).
     #[serde(default)]
     pub recording: RecordingNow,
+    /// Live viewers now (V3): open live WebSockets plus users fetching the live HLS.
+    #[serde(default)]
+    pub viewers: u32,
 }
 
 /// `GET status/cameras`: the health of every camera the user may see.
@@ -989,6 +992,10 @@ pub struct ManualRecordInput {
     /// Until this time, Unix ms (in the future, at most 7 days ahead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<u64>,
+    /// V3: what the user picked from the list, remembered (on `POST` only) for the smart list
+    /// of [`ManualState::recent`]; the time itself still comes from the two fields above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<ManualChoice>,
 }
 
 /// Longest manual recording asked with a duration or an end time (7 days).
@@ -1000,7 +1007,126 @@ pub struct ManualState {
     pub camera_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualRecording>,
+    /// V3 (D-SV-MANUAL "smart list"): the choices the asking user made most often on this
+    /// camera, most used first (ties: the latest first), at most [`MANUAL_RECENT_MAX`]. The
+    /// clients show them first, then the fixed ones (30 min, 1 h, 2 h, 4 h, 8 h, "until
+    /// <time>", a custom duration, "until I stop") without repeating these.
+    #[serde(default)]
+    pub recent: Vec<ManualChoice>,
 }
+
+/// How many remembered choices [`ManualState::recent`] gives.
+pub const MANUAL_RECENT_MAX: usize = 3;
+
+/// One entry of the manual-recording list as the user picked it (V3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ManualChoice {
+    /// For this many seconds.
+    For { duration_s: u32 },
+    /// Until this time of day in the user's own time zone (minutes after midnight, 0–1439):
+    /// today when still ahead, else tomorrow. The client turns it into `until_ms`.
+    Until { minute: u16 },
+    /// Until someone stops it.
+    Open,
+}
+
+// --- live view (V3) ---------------------------------------------------------------------------
+
+/// Route of the live WebSocket below the plugin's prefix, `{id}` the camera:
+/// `GET cameras/{id}/live?stream=sub|main&codecs=h264,h265` with `Upgrade: websocket`
+/// (right `live`). `stream`: the stream asked (default `sub`); `codecs`: what the browser's
+/// `MediaSource.isTypeSupported` accepts (default `h264`).
+///
+/// Protocol (`docs/surveillance/v3-work-packages.md` "Live WebSocket"): the server sends a
+/// text [`LiveMsg::Hello`], then a binary init segment (`ftyp`+`moov`), then one binary
+/// fragment (`moof`+`mdat`) per frame, the first from the newest key frame of the RAM
+/// prebuffer. Fragment decode times count from [`LiveHello::start_ms`] (tfdt 0). A new
+/// `Hello` (new parameters, or the stream back after [`LiveMsg::Lost`]) starts a new
+/// timeline: the client resets its `MediaSource`. The client sends [`LiveClientMsg::Ack`]
+/// about every 250 ms (V3: the server's slow-client measure).
+pub const LIVE_WS: &str = "cameras/{id}/live";
+
+/// Server → client text messages of the live WebSocket (JSON, `type` tag).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveMsg {
+    /// A (new) timeline starts: the init segment follows as the next binary message.
+    Hello(LiveHello),
+    /// The client fell behind (its connection is slower than the stream): this many
+    /// milliseconds of video were skipped; frames resume at the next key frame with decode
+    /// times that keep counting from the same `start_ms` (a gap the client jumps).
+    Drop { skipped_ms: u64 },
+    /// The camera's stream dropped; a new `Hello` follows when it is back.
+    Lost,
+    /// No video can be served; the server closes after it.
+    Error { code: LiveErrorCode, message: String },
+}
+
+/// Client → server text messages of the live WebSocket (JSON, `type` tag).
+///
+/// The bytes between the plugin and the browser sit in several buffers (the plugin's socket,
+/// rynas-web's splice, the TCP send and receive buffers: megabytes), so the server cannot see a
+/// slow client from its own writes alone. The client acknowledges what it received; the server
+/// measures the lag from the acknowledgements (`docs/surveillance/v3-work-packages.md`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveClientMsg {
+    /// Sent about every 250 ms while fragments arrive: the decode time (ms from the current
+    /// `Hello`'s `start_ms`) of the newest fragment received.
+    Ack { t_ms: u64 },
+}
+
+/// The start of a live timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LiveHello {
+    pub camera_id: u64,
+    /// The stream served.
+    pub stream: StreamRole,
+    /// Why it is not the one asked, if so (the client shows a notice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<LiveFallback>,
+    pub codec: VideoCodec,
+    /// For `MediaSource.isTypeSupported` / `addSourceBuffer`: `video/mp4; codecs="avc1.640028"`.
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    /// NAS time (Unix ms) of decode time 0: a frame shown at `currentTime` t was received by
+    /// the NAS at `start_ms + t × 1000` (live latency = now − that).
+    pub start_ms: u64,
+}
+
+/// Why a live view shows another stream than the one asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveFallback {
+    /// The asked stream's codec is not in the client's `codecs` (H.265 in most browsers):
+    /// the other stream is served (D-SV-H265).
+    Codec,
+    /// The camera has no such stream.
+    Missing,
+}
+
+/// Why a live view cannot be served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveErrorCode {
+    /// The camera is disabled.
+    Disabled,
+    /// No stream of the camera has a codec the client plays.
+    UnsupportedCodec,
+    /// The camera's stream does not come (unreachable, refused, no key frame in time).
+    #[default]
+    Unavailable,
+    /// The user lost the `live` right on the camera while watching.
+    Forbidden,
+}
+
+/// Route prefix of the live LL-HLS of a camera stream (Android, Safari; right `live`):
+/// `cameras/{id}/hls/{stream}/index.m3u8` (`_HLS_msn`, `_HLS_part` blocking reloads),
+/// `init-{gen}.mp4`, `s{msn}.m4s` (segment), `p{msn}.{part}.m4s` (partial segment); the
+/// playlist names them relatively. `docs/surveillance/v3-work-packages.md` "LL-HLS".
+pub const LIVE_HLS: &str = "cameras/{id}/hls/{stream}";
 
 /// The recorder of one camera now (part of [`CameraHealth`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1068,6 +1194,9 @@ pub struct Clip {
     /// Protected from retention.
     #[serde(default)]
     pub locked: bool,
+    /// V4: the asking user marked it reviewed (or watched enough of it, §9.1.6).
+    #[serde(default)]
+    pub reviewed: bool,
 }
 
 /// `GET events?camera=<id>&before=<ms>&limit=<n>`: clips, newest first (`limit` default 50,
@@ -1077,6 +1206,9 @@ pub struct ClipList {
     pub clips: Vec<Clip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before: Option<u64>,
+    /// V4: the `cursor` of the next page (opaque), `None` at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// `GET storage`: where recordings go and how full it is (any user with a camera right).
@@ -1148,6 +1280,482 @@ pub struct StorageChoice {
 #[serde(deny_unknown_fields)]
 pub struct StorageSet {
     pub volume: String,
+}
+
+// --- timeline and playback (V4, `docs/surveillance/v4-work-packages.md`) ----------------------
+//
+// Every time is Unix ms (UTC, NAS clock). Days are computed in the NAS's time zone, which the
+// summaries carry. The common query of the clip lists (`events`, `events/next`,
+// `timeline/calendar`) is [`ClipFilter`]'s.
+
+impl EventKind {
+    /// How much a kind says (the colour of a block holding several: the strongest). Intrusion
+    /// kinds first, then PIR, inputs, motion, tamper, video loss; manual and other last.
+    pub fn strength(self) -> u8 {
+        match self {
+            EventKind::Line | EventKind::Field => 7,
+            EventKind::Pir => 6,
+            EventKind::Io => 5,
+            EventKind::Motion => 4,
+            EventKind::Tamper => 3,
+            EventKind::VideoLoss => 2,
+            EventKind::Manual => 1,
+            EventKind::Other => 0,
+        }
+    }
+}
+
+/// What a piece of footage is (the look of a timeline span, §9.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Footage {
+    /// An event clip (solid, coloured by [`Span::kind`]).
+    #[default]
+    Event,
+    /// Continuous mode (pale band).
+    Continuous,
+    /// A manual recording (outlined, with who started it).
+    Manual,
+}
+
+/// The query of the clip lists, as query-string keys (absent or empty: no filter):
+/// `cameras=1,2` (cameras the user may play), `kinds=motion,pir,manual,continuous` (event
+/// kinds of [`EventKind`] in snake case, `manual` for manual clips, `continuous` for continuous
+/// ones; a clip matches when its cause or one of its kinds is listed), `unreviewed=1` (not
+/// reviewed by the asking user), `locked=1` (inside a lock or with a locked file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ClipFilter {
+    #[serde(default)]
+    pub cameras: Vec<u64>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub unreviewed: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// One continuous run of recorded video of a camera inside one clip (consecutive files
+/// without a gap between them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Span {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub clip_id: u64,
+    pub footage: Footage,
+    /// The strongest kind of the clip ([`EventKind::strength`]); `Other` for manual and
+    /// continuous clips without events.
+    #[serde(default)]
+    pub kind: EventKind,
+    /// The clip still records (the span grows).
+    #[serde(default)]
+    pub open: bool,
+}
+
+/// Why a camera has no footage where it should (a hatched strip with the reason, §9.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GapReason {
+    /// The stream was lost inside a clip (a file with `gap_before`).
+    #[default]
+    StreamLost,
+}
+
+/// A hole inside a clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Gap {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub reason: GapReason,
+}
+
+/// One camera's lane of a [`TimelineDay`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DayLane {
+    pub camera_id: u64,
+    pub camera: String,
+    /// Oldest first.
+    pub spans: Vec<Span>,
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
+    /// Activity density: `[minute, pulses]` pairs, `minute` counted from
+    /// [`TimelineDay::from_ms`] (one-minute buckets), only buckets with pulses, in order. A
+    /// pulse is one camera event (a trigger merged into a clip).
+    #[serde(default)]
+    pub density: Vec<[u32; 2]>,
+}
+
+/// An hour boundary in the NAS's time zone (labels of the time axis; DST days have 23 or 25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HourMark {
+    pub t_ms: u64,
+    /// The local hour starting there (0–23).
+    pub hour: u8,
+}
+
+/// `GET timeline/day?day=YYYY-MM-DD` (a day in the NAS's zone) or `?from=&to=` (at most 7
+/// days; neither: the last 24 hours) `&cameras=1,2`: everything one screen draws, right
+/// `playback` (cameras without it are left out; an asked camera without any right: 404,
+/// with rights but not `playback`: 403). Clips are
+/// those overlapping the range, every kind (the client filters the loaded day itself). Has
+/// an `ETag`; `If-None-Match` → 304.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TimelineDay {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    /// The day asked, if one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<String>,
+    /// The NAS's time zone (IANA name, `UTC` when unknown).
+    pub tz: String,
+    #[serde(default)]
+    pub hours: Vec<HourMark>,
+    /// In the order of the Live page (by name).
+    pub lanes: Vec<DayLane>,
+    /// The clips overlapping the range, newest first, with `camera` and `reviewed` filled.
+    pub clips: Vec<Clip>,
+    /// The locks overlapping the range on the shown cameras.
+    #[serde(default)]
+    pub locks: Vec<LockInfo>,
+    /// The server's time when it answered (the "now" of a range ending now).
+    pub now_ms: u64,
+}
+
+/// One day of a [`CalendarMonth`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CalendarDay {
+    /// `YYYY-MM-DD`.
+    pub day: String,
+    /// The day's bounds in the NAS's zone.
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// Seconds of footage (every matching clip of the shown cameras, summed).
+    #[serde(default)]
+    pub recorded_s: u64,
+    /// Matching clips.
+    #[serde(default)]
+    pub clips: u32,
+    /// Matching clips the asking user has not reviewed.
+    #[serde(default)]
+    pub unreviewed: u32,
+    /// The strongest kind among the unreviewed clips (the dot's colour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreviewed_kind: Option<EventKind>,
+    /// A manual recording on that day.
+    #[serde(default)]
+    pub manual: bool,
+    /// Matching clips starting in each local hour (23, 24 or 25 entries).
+    #[serde(default)]
+    pub hours: Vec<u32>,
+    /// Before the oldest footage the retention keeps (struck out).
+    #[serde(default)]
+    pub beyond_retention: bool,
+}
+
+/// `GET timeline/calendar?month=YYYY-MM` + [`ClipFilter`] keys: per-day summaries of the
+/// month (every day of the month, in order), right `playback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CalendarMonth {
+    pub month: String,
+    pub tz: String,
+    pub days: Vec<CalendarDay>,
+    /// The oldest footage of the shown cameras (any filter), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_ms: Option<u64>,
+    pub now_ms: u64,
+}
+
+/// `GET events/next?t=&dir=next|prev` + [`ClipFilter`] keys: the first matching clip
+/// starting after `t` (`next`) or before it (`prev`), any day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NextClip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<Clip>,
+}
+
+/// `POST events/review`: mark clips reviewed (or not) for the asking user, by id or every
+/// clip of a range (the "all shown" action). Clips without `playback` are skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReviewInput {
+    #[serde(default)]
+    pub ids: Vec<u64>,
+    /// Every clip starting in this range matching the filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<ReviewRange>,
+    /// `false`: mark them not reviewed again.
+    #[serde(default = "yes")]
+    pub reviewed: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The range of a [`ReviewInput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReviewRange {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    #[serde(default)]
+    pub filter: ClipFilter,
+}
+
+/// The answer of `POST events/review`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ReviewResult {
+    /// Clips whose state changed.
+    pub changed: u32,
+}
+
+/// `GET cameras/{id}/keyframes?from=&to=&step_ms=`: the key frames (fragment starts) of a
+/// camera, at most one per `step_ms` slot (the first in each; `step_ms` ≥ 1000, default
+/// 60 000; at most 2000 answered), from the index only (no recording is read). Right
+/// `playback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KeyframeList {
+    pub camera_id: u64,
+    pub frames: Vec<KeyframeRef>,
+}
+
+/// One key frame of a [`KeyframeList`]: `t_ms` is what `cameras/{id}/keyframe?t=` and
+/// `thumb.jpg?t=` take to answer exactly this frame (`Cache-Control: immutable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KeyframeRef {
+    pub t_ms: u64,
+    /// Bytes of its fragment (a hint for slow links).
+    pub bytes: u64,
+}
+
+/// Route of the playback WebSocket below the plugin's prefix (right `playback`):
+/// `GET cameras/{id}/play?codecs=h264[,h265]` with `Upgrade: websocket`. The recorded stream
+/// is played (the main stream, or whatever the camera records).
+///
+/// Protocol (`docs/surveillance/v4-work-packages.md` "Playback WebSocket"): the client sends
+/// [`PlayClientMsg::Seek`]; the server cancels whatever it had not sent yet and answers a
+/// text [`PlayMsg::Hello`] with the seek's `serial`, a binary init segment, then binary
+/// fragments (`moof`+`mdat`) from the key frame at or before `t_ms`, in time order across
+/// files and clips (gaps skipped: [`PlayMsg::Jump`]), decode times counted from
+/// [`PlayHello::origin_ms`]. It sends ahead of the client's [`PlayClientMsg::Ack`] position
+/// by a window that grows with the rate. A change of parameters (another resolution) sends a
+/// new `Hello` (same serial): the client resets its source buffer. Binary messages carry the
+/// serial of the last `Hello`; the client drops binaries that arrive before the `Hello` of
+/// its newest seek.
+pub const PLAY_WS: &str = "cameras/{id}/play";
+
+/// Server → client text messages of the playback WebSocket (JSON, `type` tag).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PlayMsg {
+    /// A (new) timeline: the init segment follows as the next binary message.
+    Hello(PlayHello),
+    /// No footage from `from_ms` to `to_ms` (a quiet time or a gap): the next fragment
+    /// starts at `to_ms`; the client jumps there (play through, §9.1.4).
+    Jump { serial: u32, from_ms: u64, to_ms: u64 },
+    /// No footage after `at_ms` (yet): the client stops there (or returns to live).
+    End { serial: u32, at_ms: u64 },
+    /// Nothing can be played; the server closes after it.
+    Error { code: PlayErrorCode, message: String },
+}
+
+/// Client → server text messages of the playback WebSocket (JSON, `type` tag).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PlayClientMsg {
+    /// Play from `t_ms` (the key frame at or before it first; the client shows `t_ms`
+    /// exactly). `serial` grows with every seek. `keyframes_only`: send only each fragment's
+    /// key frame (scrubbing, 8× and 16×).
+    Seek {
+        t_ms: u64,
+        serial: u32,
+        #[serde(default)]
+        keyframes_only: bool,
+    },
+    /// The playback rate (0.5–16): the window sent ahead grows with it; ≥ 8 switches to key
+    /// frames only from the next fragment on, < 8 back to every frame.
+    Rate { x: f32 },
+    /// About every 250 ms while playing (also paused): the playhead's time.
+    Ack { serial: u32, at_ms: u64 },
+}
+
+/// The start of a playback timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PlayHello {
+    pub serial: u32,
+    pub camera_id: u64,
+    pub codec: VideoCodec,
+    /// For `MediaSource.isTypeSupported` / `addSourceBuffer`.
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    /// NAS time (Unix ms) of decode time 0: `currentTime` t shows the frame recorded at
+    /// `origin_ms + t × 1000`.
+    pub origin_ms: u64,
+    /// The first fragment's time (the key frame at or before the seek).
+    pub start_ms: u64,
+    /// Key frames only (as asked, or because of the rate).
+    #[serde(default)]
+    pub keyframes_only: bool,
+}
+
+/// Why playback cannot be served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayErrorCode {
+    /// No recording at or after the time asked.
+    #[default]
+    NoFootage,
+    /// The recorded codec is not in the client's `codecs`.
+    UnsupportedCodec,
+    /// The recordings folder is not available.
+    Unavailable,
+    /// The user lost the `playback` right while watching.
+    Forbidden,
+}
+
+/// One lock: a protected range retention never deletes in (§7 `lock`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LockInfo {
+    pub id: u64,
+    /// Empty: every camera.
+    #[serde(default)]
+    pub cameras: Vec<u64>,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    #[serde(default)]
+    pub note: String,
+    pub by_user: String,
+    #[serde(default)]
+    pub created_ms: u64,
+    /// When it stops protecting; `None`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
+}
+
+/// `POST locks`: lock a range of cameras (right `export` on each; an empty list = every
+/// camera, administrators only). `GET locks?from=&to=` lists the locks overlapping a range
+/// on cameras the user may play ([`LockList`]); `DELETE locks/{id}`: its author or an
+/// administrator; `PUT locks/{id}` ([`LockInput`]): note and expiry only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LockInput {
+    #[serde(default)]
+    pub cameras: Vec<u64>,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
+}
+
+/// `GET locks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LockList {
+    pub locks: Vec<LockInfo>,
+}
+
+/// `POST exports`: a range of footage of one or more cameras to download (right `export` on
+/// each; at most 7 days). Nothing is copied: the export is a record whose files are
+/// streamed from the recordings when downloaded (`exports/{id}/{camera}.mp4`, or
+/// `exports/{id}/export.zip` with one MP4 per camera when `merge`). `GET exports` lists the
+/// user's own (administrators: all), `DELETE exports/{id}` removes the record. An export
+/// does not protect its range: lock it for that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ExportInput {
+    pub cameras: Vec<u64>,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    /// One zip with every camera's file.
+    #[serde(default)]
+    pub merge: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// One export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ExportInfo {
+    pub id: u64,
+    pub by_user: String,
+    pub created_ms: u64,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    #[serde(default)]
+    pub merge: bool,
+    #[serde(default)]
+    pub note: String,
+    pub files: Vec<ExportFile>,
+    /// Path of the zip below the plugin's prefix when `merge` (`exports/{id}/export.zip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip: Option<String>,
+}
+
+/// One camera's file of an [`ExportInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ExportFile {
+    pub camera_id: u64,
+    pub camera: String,
+    /// The download's file name (`Camera_2026-12-15_09-30-00Z.mp4`).
+    pub name: String,
+    /// Path below the plugin's prefix (`exports/{id}/{camera}.mp4`).
+    pub path: String,
+    /// Bytes of the file (0: no footage in the range).
+    pub bytes: u64,
+    /// Footage actually covered (key frame at or before `from_ms` to the last fragment).
+    #[serde(default)]
+    pub start_ms: u64,
+    #[serde(default)]
+    pub end_ms: u64,
+}
+
+/// `GET exports`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ExportList {
+    pub exports: Vec<ExportInfo>,
+}
+
+/// What an audit entry records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditAction {
+    /// Watched recordings (playback, `view.mp4`, HLS VOD; one entry per user and camera per
+    /// 10 minutes of watching).
+    #[default]
+    View,
+    /// Created an export.
+    Export,
+    /// Downloaded footage (an export's file or zip, a clip, `view.mp4?download=1`).
+    Download,
+    Lock,
+    Unlock,
+    /// Deleted a clip.
+    Delete,
+    #[serde(other)]
+    Other,
+}
+
+/// One audit entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AuditEntry {
+    pub id: u64,
+    pub t_ms: u64,
+    pub user: String,
+    pub action: AuditAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ms: Option<u64>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// `GET audit?before=&limit=&user=&camera=` (administrators): newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AuditList {
+    pub entries: Vec<AuditEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
 }
 
 /// Contracts between rynasd and the plugin (root only on the plugin socket).

@@ -157,6 +157,11 @@ pub fn clock(ms: u64) -> String {
     date_of(ms, &[("hour", "2-digit"), ("minute", "2-digit"), ("second", "2-digit")])
 }
 
+/// V3: hours and minutes of a Unix time in milliseconds ("07:00").
+pub fn hm(ms: u64) -> String {
+    date_of(ms, &[("hour", "2-digit"), ("minute", "2-digit")])
+}
+
 fn now_ms() -> f64 {
     js_sys::Date::now()
 }
@@ -222,7 +227,7 @@ pub fn bitrate(bps: u32) -> String {
 
 /// The text of a V1 key in language `ix` (0 en, 1 it, 2 ru, 3 zh-CN).
 fn v1(ix: usize, key: &str) -> Option<&'static str> {
-    V1.iter().find(|(k, _)| *k == key).map(|(_, l)| l[ix])
+    V1.iter().chain(V4.iter()).find(|(k, _)| *k == key).map(|(_, l)| l[ix])
 }
 
 /// The texts of V1 (cameras, wizard, camera page, settings): key → [en, it, ru, zh-CN]. One row
@@ -598,6 +603,157 @@ pub const V1: &[(&str, [&str; 4])] = &[
     ("store.notice.title", ["Choose where recordings are kept", "Scegli dove conservare le registrazioni", "Выберите место для записей", "选择录像存放位置"]),
     ("store.notice.text", ["Cameras record only once a location for recordings is chosen. The largest data volume is suggested.", "Le telecamere registrano solo dopo che è stata scelta una posizione per le registrazioni. Viene proposto il volume dati più grande.", "Камеры начнут записывать только после выбора места для записей. Предлагается самый большой том данных.", "选择录像存放位置后，摄像头才会录像。系统会推荐最大的数据卷。"]),
     ("store.later", ["Not now", "Non ora", "Не сейчас", "以后再说"]),
+    // V3: live video and the smart Record list (work package U)
+    ("live.connecting", ["Connecting…", "Connessione…", "Подключение…", "正在连接…"]),
+    ("live.reconnecting", ["Reconnecting…", "Riconnessione…", "Переподключение…", "正在重新连接…"]),
+    ("live.err.unavailable", ["The camera's video is not available right now.", "Il video della telecamera ora non è disponibile.", "Видео с камеры сейчас недоступно.", "摄像头视频当前不可用。"]),
+    ("live.err.retrying", ["Trying again…", "Nuovo tentativo…", "Повторная попытка…", "正在重试…"]),
+    ("live.err.unsupported_codec", ["This browser cannot play this camera's video.", "Questo browser non può riprodurre il video di questa telecamera.", "Этот браузер не может воспроизвести видео этой камеры.", "此浏览器无法播放该摄像头的视频。"]),
+    ("live.err.disabled", ["This camera is disabled.", "Questa telecamera è disattivata.", "Эта камера отключена.", "此摄像头已停用。"]),
+    ("live.err.forbidden", ["You can no longer watch this camera.", "Non puoi più guardare questa telecamera.", "Вы больше не можете смотреть эту камеру.", "您已无权查看此摄像头。"]),
+    ("live.err.no_mse", ["This browser cannot play live video.", "Questo browser non può riprodurre video dal vivo.", "Этот браузер не может воспроизводить видео в реальном времени.", "此浏览器无法播放实时视频。"]),
+    ("live.fallback.codec", ["Shown in lower quality: this browser cannot play the camera's main stream (H.265)", "Mostrato in qualità inferiore: questo browser non può riprodurre il flusso principale della telecamera (H.265)", "Показано в более низком качестве: этот браузер не может воспроизвести основной поток камеры (H.265)", "以较低画质显示：此浏览器无法播放摄像头的主码流 (H.265)"]),
+    ("live.fallback.missing", ["Shown in lower quality: this camera has no main stream", "Mostrato in qualità inferiore: questa telecamera non ha un flusso principale", "Показано в более низком качестве: у этой камеры нет основного потока", "以较低画质显示：此摄像头没有主码流"]),
+    ("live.video", ["Live video of {name}", "Video dal vivo di {name}", "Видео с камеры {name} в реальном времени", "{name} 的实时视频"]),
+    ("live.enlarge", ["Enlarge", "Ingrandisci", "Увеличить", "放大"]),
+    ("live.back", ["All cameras", "Tutte le telecamere", "Все камеры", "所有摄像头"]),
+    ("live.settings", ["Camera settings", "Impostazioni telecamera", "Настройки камеры", "摄像头设置"]),
+    ("live.viewers", ["{n} people watching", "{n} persone stanno guardando", "Смотрят: {n}", "{n} 人正在观看"]),
+    ("live.size", ["Picture: {w} × {h}", "Immagine: {w} × {h}", "Изображение: {w} × {h}", "画面：{w} × {h}"]),
+    ("live.not_found", ["This camera does not exist or you cannot watch it.", "Questa telecamera non esiste o non puoi guardarla.", "Эта камера не существует или вам нельзя её смотреть.", "此摄像头不存在，或您无权查看。"]),
+    ("live.disabled", ["Camera disabled", "Telecamera disattivata", "Камера отключена", "摄像头已停用"]),
+    ("live.empty.admin.video", ["Add a camera to watch it live here.", "Aggiungi una telecamera per guardarla qui dal vivo.", "Добавьте камеру, чтобы смотреть её здесь в реальном времени.", "添加摄像头后，即可在这里观看实时画面。"]),
+    ("cam.watch_live", ["Watch live", "Guarda dal vivo", "Смотреть онлайн", "观看实时画面"]),
+    ("rec.until_pick", ["Until…", "Fino alle…", "До…", "直到…"]),
+    ("rec.custom", ["Custom…", "Personalizzata…", "Другое…", "自定义…"]),
+    ("rec.until_at", ["Until {time}", "Fino alle {time}", "До {time}", "直到 {time}"]),
+    ("rec.until_tomorrow", ["Until {time} tomorrow", "Fino alle {time} di domani", "До {time} завтра", "直到明天 {time}"]),
+    ("rec.time", ["Time", "Ora", "Время", "时间"]),
+    ("rec.amount", ["Length", "Durata", "Длительность", "时长"]),
+    ("rec.unit", ["Unit", "Unità", "Единица", "单位"]),
+    ("rec.minutes", ["minutes", "minuti", "минут", "分钟"]),
+    ("rec.hours", ["hours", "ore", "часов", "小时"]),
+    ("rec.go", ["Start", "Avvia", "Начать", "开始"]),
+    ("rec.apply", ["Apply", "Applica", "Применить", "应用"]),
+    ("rec.change_end", ["Change end…", "Cambia fine…", "Изменить окончание…", "更改结束时间…"]),
+    ("rec.new_end", ["Record until when?", "Registrare fino a quando?", "До какого времени записывать?", "录到什么时候？"]),
+    ("rec.err.time", ["Enter a time.", "Inserisci un orario.", "Введите время.", "请输入时间。"]),
+    ("rec.err.number", ["Enter a length of at least 1 minute.", "Inserisci una durata di almeno 1 minuto.", "Введите длительность не меньше 1 минуты.", "请输入至少 1 分钟的时长。"]),
+    ("rec.err.too_long", ["A manual recording lasts at most 7 days.", "Una registrazione manuale dura al massimo 7 giorni.", "Ручная запись длится не более 7 дней.", "手动录像最长 7 天。"]),
+];
+
+/// The texts of V4 (the Timeline screen: player, lanes, event list, calendar, export, locks,
+/// shortcuts): key → [en, it, ru, zh-CN], looked up after [`V1`].
+pub const V4: &[(&str, [&str; 4])] = &[
+    ("tl.last24", ["Last 24 hours", "Ultime 24 ore", "Последние 24 часа", "最近 24 小时"]),
+    ("tl.today", ["Today", "Oggi", "Сегодня", "今天"]),
+    ("tl.yesterday", ["Yesterday", "Ieri", "Вчера", "昨天"]),
+    ("tl.day.prev", ["Previous day", "Giorno precedente", "Предыдущий день", "前一天"]),
+    ("tl.day.next", ["Next day", "Giorno successivo", "Следующий день", "后一天"]),
+    ("tl.range.open", ["{range}: choose a day", "{range}: scegli un giorno", "{range}: выбрать день", "{range}：选择日期"]),
+    ("tl.range", ["Range", "Intervallo", "Интервал", "时间段"]),
+    ("tl.f.cameras", ["Cameras", "Telecamere", "Камеры", "摄像头"]),
+    ("tl.f.cams_n", ["Cameras: {n}", "Telecamere: {n}", "Камер: {n}", "摄像头：{n}"]),
+    ("tl.f.kinds", ["Event types", "Tipi di evento", "Типы событий", "事件类型"]),
+    ("tl.f.all_kinds", ["All types", "Tutti i tipi", "Все типы", "所有类型"]),
+    ("tl.f.kinds_n", ["Types: {n}", "Tipi: {n}", "Типов: {n}", "类型：{n}"]),
+    ("tl.f.unreviewed", ["Unreviewed", "Da rivedere", "Непросмотренные", "未查看"]),
+    ("tl.f.locked", ["Locked", "Protetti", "Защищённые", "已锁定"]),
+    ("tl.f.clear", ["Clear filters", "Azzera filtri", "Сбросить фильтры", "清除筛选"]),
+    ("tl.k.line", ["Line crossing / intrusion", "Attraversamento linea / intrusione", "Пересечение линии / вторжение", "越线 / 区域入侵"]),
+    ("tl.empty.cams", ["No camera to play back", "Nessuna telecamera da riprodurre", "Нет камер для просмотра записей", "没有可回放的摄像头"]),
+    ("tl.empty.cams.text", ["Recordings appear here for the cameras you may play back.", "Qui compaiono le registrazioni delle telecamere che puoi riprodurre.", "Здесь появляются записи камер, которые вам разрешено просматривать.", "这里显示您有权回放的摄像头的录像。"]),
+    ("tl.empty.range", ["No recordings in this range.", "Nessuna registrazione in questo intervallo.", "В этом интервале нет записей.", "此时间段内没有录像。"]),
+    ("tl.end", ["No more footage", "Non ci sono altre registrazioni", "Записей дальше нет", "没有更多录像"]),
+    ("tl.err.no_footage", ["No footage at this time.", "Nessuna registrazione in questo momento.", "В это время записей нет.", "此时间没有录像。"]),
+    ("tl.err.unavailable", ["The recordings cannot be read right now.", "Ora le registrazioni non si possono leggere.", "Записи сейчас недоступны для чтения.", "录像当前无法读取。"]),
+    ("tl.fast", ["Fast", "Veloce", "Быстро", "快速"]),
+    ("tl.video", ["Recording of {name}", "Registrazione di {name}", "Запись камеры {name}", "{name} 的录像"]),
+    ("tl.controls", ["Playback", "Riproduzione", "Воспроизведение", "回放"]),
+    ("tl.play", ["Play", "Riproduci", "Воспроизвести", "播放"]),
+    ("tl.pause", ["Pause", "Pausa", "Пауза", "暂停"]),
+    ("tl.prev_event", ["Previous event", "Evento precedente", "Предыдущее событие", "上一个事件"]),
+    ("tl.next_event", ["Next event", "Evento successivo", "Следующее событие", "下一个事件"]),
+    ("tl.back10", ["Back 10 seconds", "Indietro di 10 secondi", "Назад на 10 секунд", "后退 10 秒"]),
+    ("tl.fwd10", ["Forward 10 seconds", "Avanti di 10 secondi", "Вперёд на 10 секунд", "前进 10 秒"]),
+    ("tl.speed", ["Speed", "Velocità", "Скорость", "速度"]),
+    ("tl.smart", ["Smart speed", "Velocità intelligente", "Умная скорость", "智能速度"]),
+    ("tl.smart.help", ["Plays at 8× where nothing happened, at the chosen speed during events", "Riproduce a 8× dove non succede nulla e alla velocità scelta durante gli eventi", "Воспроизводит в 8× там, где ничего не происходит, и с выбранной скоростью во время событий", "无事件时以 8× 播放，事件期间以所选速度播放"]),
+    ("tl.export", ["Export", "Esporta", "Экспорт", "导出"]),
+    ("tl.lock", ["Lock", "Proteggi", "Защитить", "锁定"]),
+    ("tl.locked", ["Locked", "Protetto", "Защищено", "已锁定"]),
+    ("tl.copy_link", ["Copy link at this time", "Copia link a quest'ora", "Скопировать ссылку на это время", "复制此时刻的链接"]),
+    ("tl.link_copied", ["Link copied", "Link copiato", "Ссылка скопирована", "链接已复制"]),
+    ("tl.grid", ["2×2", "2×2", "2×2", "2×2"]),
+    ("tl.fullscreen", ["Full screen", "Schermo intero", "Во весь экран", "全屏"]),
+    ("tl.no_audio", ["These recordings have no sound", "Queste registrazioni non hanno audio", "В этих записях нет звука", "这些录像没有声音"]),
+    ("tl.lanes", ["Timeline: click to play from a time, drag to scrub", "Cronologia: clic per riprodurre da un'ora, trascina per scorrere", "Хронология: щелчок — воспроизвести с этого времени, перетаскивание — перемотка", "时间线：点击从该时间播放，拖动以快速浏览"]),
+    ("tl.lane.main", ["Show {name} in the player", "Mostra {name} nel lettore", "Показать {name} в плеере", "在播放器中显示 {name}"]),
+    ("tl.quiet", ["Quiet {time}", "Nessuna attività per {time}", "Тишина {time}", "无活动 {time}"]),
+    ("tl.zoom", ["Zoom", "Zoom", "Масштаб", "缩放"]),
+    ("tl.zoom.in", ["Zoom in", "Ingrandisci", "Увеличить", "放大"]),
+    ("tl.zoom.out", ["Zoom out", "Riduci", "Уменьшить", "缩小"]),
+    ("tl.zoom.fit", ["Whole range", "Intervallo intero", "Весь интервал", "整个时间段"]),
+    ("tl.real_time", ["Real time", "Tempo reale", "Реальное время", "真实时间"]),
+    ("tl.sel.in", ["Start here", "Inizio qui", "Начало здесь", "从此处开始"]),
+    ("tl.sel.out", ["End here", "Fine qui", "Конец здесь", "到此处结束"]),
+    ("tl.sel.clear", ["Clear range", "Annulla intervallo", "Сбросить интервал", "清除时间段"]),
+    ("tl.events_new", ["Events ({n} new)", "Eventi ({n} nuovi)", "События (новых: {n})", "事件（{n} 个新）"]),
+    ("tl.tab.events_new", ["Events ({n} new)", "Eventi ({n} nuovi)", "События (новых: {n})", "事件（{n} 个新）"]),
+    ("tl.review_all", ["Mark all reviewed", "Segna tutti come visti", "Отметить все просмотренными", "全部标记为已查看"]),
+    ("tl.reviewed", ["Reviewed", "Visto", "Просмотрено", "已查看"]),
+    ("tl.reviewed_n", ["Marked reviewed: {n}", "Segnati come visti: {n}", "Отмечено просмотренными: {n}", "已标记为已查看：{n}"]),
+    ("tl.mark_one", ["Mark reviewed: {time}, {camera}", "Segna come visto: {time}, {camera}", "Отметить просмотренным: {time}, {camera}", "标记为已查看：{time}，{camera}"]),
+    ("tl.card", ["{time}, {what}, {camera}, {length}: play", "{time}, {what}, {camera}, {length}: riproduci", "{time}, {what}, {camera}, {length}: воспроизвести", "{time}，{what}，{camera}，{length}：播放"]),
+    ("tl.list.empty", ["No events in this range with these filters.", "Nessun evento in questo intervallo con questi filtri.", "В этом интервале нет событий с такими фильтрами.", "此时间段内没有符合筛选条件的事件。"]),
+    ("tl.no_more_events", ["No more events", "Non ci sono altri eventi", "Других событий нет", "没有更多事件"]),
+    ("tl.close", ["Close", "Chiudi", "Закрыть", "关闭"]),
+    ("tl.note", ["Note", "Nota", "Заметка", "备注"]),
+    ("tl.cal.title", ["Choose a day", "Scegli un giorno", "Выберите день", "选择日期"]),
+    ("tl.cal.prev", ["Previous month", "Mese precedente", "Предыдущий месяц", "上个月"]),
+    ("tl.cal.next", ["Next month", "Mese successivo", "Следующий месяц", "下个月"]),
+    ("tl.cal.day", ["{date}: {n} events, {new} new", "{date}: {n} eventi, {new} nuovi", "{date}: событий {n}, новых {new}", "{date}：{n} 个事件，{new} 个新"]),
+    ("tl.cal.day_future", ["{date}: not yet", "{date}: non ancora", "{date}: ещё не наступил", "{date}：尚未到来"]),
+    ("tl.cal.day_gone", ["{date}: deleted by retention", "{date}: eliminato dalla conservazione", "{date}: удалено по сроку хранения", "{date}：已按保留期限删除"]),
+    ("tl.export.title", ["Export a clip", "Esporta una clip", "Экспорт фрагмента", "导出片段"]),
+    ("tl.export.no_range", ["Select a range with Start here and End here, or play a clip.", "Seleziona un intervallo con Inizio qui e Fine qui, oppure riproduci una clip.", "Выберите интервал кнопками «Начало здесь» и «Конец здесь» или воспроизведите фрагмент.", "请用“从此处开始”和“到此处结束”选择时间段，或播放一个片段。"]),
+    ("tl.export.merge", ["Merge into one zip", "Unisci in un unico zip", "Объединить в один zip", "合并为一个 zip"]),
+    ("tl.export.go", ["Export", "Esporta", "Экспортировать", "导出"]),
+    ("tl.export.ready", ["The export is ready to download.", "L'esportazione è pronta da scaricare.", "Экспорт готов к загрузке.", "导出已可下载。"]),
+    ("tl.export.zip", ["Download zip", "Scarica zip", "Скачать zip", "下载 zip"]),
+    ("tl.export.file_empty", ["{name}: no footage in this range", "{name}: nessuna registrazione in questo intervallo", "{name}: в этом интервале нет записей", "{name}：此时间段内没有录像"]),
+    ("tl.lock.title", ["Lock a range", "Proteggi un intervallo", "Защитить интервал", "锁定时间段"]),
+    ("tl.lock.lead", ["Locked footage is never deleted by retention or when space runs low.", "Le registrazioni protette non vengono mai eliminate dalla conservazione né quando lo spazio finisce.", "Защищённые записи не удаляются ни по сроку хранения, ни при нехватке места.", "锁定的录像不会因保留期限或空间不足而被删除。"]),
+    ("tl.lock.expiry", ["Keep locked", "Mantieni protetto", "Держать защиту", "锁定期限"]),
+    ("tl.lock.never", ["Until unlocked", "Finché non viene sbloccato", "Пока не снята", "直到解除锁定"]),
+    ("tl.lock.days", ["{n} days", "{n} giorni", "{n} дн.", "{n} 天"]),
+    ("tl.lock.go", ["Lock", "Proteggi", "Защитить", "锁定"]),
+    ("tl.lock.done", ["Range locked", "Intervallo protetto", "Интервал защищён", "时间段已锁定"]),
+    ("tl.lock.existing", ["Locks over this range", "Protezioni su questo intervallo", "Защиты в этом интервале", "此时间段内的锁定"]),
+    ("tl.unlock", ["Unlock", "Sblocca", "Снять защиту", "解除锁定"]),
+    ("tl.unlock.done", ["Lock removed", "Protezione rimossa", "Защита снята", "已解除锁定"]),
+    ("tl.keys.title", ["Keyboard shortcuts", "Scorciatoie da tastiera", "Сочетания клавиш", "键盘快捷键"]),
+    ("tl.keys.lead", ["They work when the cursor is not in a text field.", "Funzionano quando il cursore non è in un campo di testo.", "Работают, когда курсор не в текстовом поле.", "光标不在文本框中时可用。"]),
+    ("tl.keys.play", ["Play / pause", "Riproduci / pausa", "Воспроизведение / пауза", "播放 / 暂停"]),
+    ("tl.keys.speed", ["Slower / faster", "Più lento / più veloce", "Медленнее / быстрее", "减速 / 加速"]),
+    ("tl.keys.skip10", ["Back / forward 10 seconds", "Indietro / avanti di 10 secondi", "Назад / вперёд на 10 секунд", "后退 / 前进 10 秒"]),
+    ("tl.keys.skip60", ["Back / forward 1 minute", "Indietro / avanti di 1 minuto", "Назад / вперёд на 1 минуту", "后退 / 前进 1 分钟"]),
+    ("tl.keys.frame", ["One frame back / forward (paused)", "Un fotogramma indietro / avanti (in pausa)", "Кадр назад / вперёд (на паузе)", "后退 / 前进一帧（暂停时）"]),
+    ("tl.keys.event", ["Next / previous event", "Evento successivo / precedente", "Следующее / предыдущее событие", "下一个 / 上一个事件"]),
+    ("tl.keys.unreviewed", ["Next / previous unreviewed event", "Evento da rivedere successivo / precedente", "Следующее / предыдущее непросмотренное событие", "下一个 / 上一个未查看事件"]),
+    ("tl.keys.day", ["Previous / next day", "Giorno precedente / successivo", "Предыдущий / следующий день", "前一天 / 后一天"]),
+    ("tl.keys.ends", ["First / latest footage", "Prima / ultima registrazione", "Первая / последняя запись", "最早 / 最新录像"]),
+    ("tl.keys.zoom", ["Zoom in / out, whole range", "Ingrandisci / riduci, intervallo intero", "Увеличить / уменьшить, весь интервал", "放大 / 缩小，整个时间段"]),
+    ("tl.keys.lane", ["Camera n in the player", "Telecamera n nel lettore", "Камера n в плеере", "在播放器中显示第 n 个摄像头"]),
+    ("tl.keys.grid", ["2×2 grid / one camera", "Griglia 2×2 / una telecamera", "Сетка 2×2 / одна камера", "2×2 网格 / 单个摄像头"]),
+    ("tl.keys.range", ["Range start / end, export it", "Inizio / fine intervallo, esportalo", "Начало / конец интервала, экспорт", "时间段开始 / 结束，导出"]),
+    ("tl.keys.review", ["Mark reviewed (Shift: all shown)", "Segna come visto (Maiusc: tutti quelli mostrati)", "Отметить просмотренным (Shift: все показанные)", "标记为已查看（Shift：全部显示的）"]),
+    ("tl.keys.mute", ["Sound (none in these recordings)", "Audio (assente in queste registrazioni)", "Звук (в этих записях нет)", "声音（这些录像没有）"]),
+    ("tl.keys.full", ["Full screen", "Schermo intero", "Во весь экран", "全屏"]),
+    ("tl.keys.live", ["Back to live", "Torna alla visione dal vivo", "Вернуться к онлайн-просмотру", "返回实时画面"]),
+    ("tl.keys.esc", ["Clear the selection, close dialogs", "Annulla la selezione, chiudi le finestre", "Сбросить выделение, закрыть окна", "清除选择，关闭对话框"]),
+    ("tl.keys.sheet", ["This list", "Questo elenco", "Этот список", "此列表"]),
+    ("tl.open_here", ["Timeline", "Cronologia", "Хронология", "时间线"]),
 ];
 
 #[cfg(test)]
@@ -641,7 +797,7 @@ mod tests {
     /// placeholders in every language.
     #[test]
     fn v1_keys_are_listed_once_with_the_same_placeholders() {
-        let known = |k: &str| KEYS.contains(&k) || V1.iter().any(|(x, _)| *x == k);
+        let known = |k: &str| KEYS.contains(&k) || V1.iter().chain(V4.iter()).any(|(x, _)| *x == k);
         for src in [include_str!("cameras.rs"), include_str!("wizard.rs"), include_str!("camera_page.rs"), include_str!("api.rs"), include_str!("live.rs")] {
             for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
                 for (i, _) in src.match_indices(pat) {
@@ -683,7 +839,7 @@ mod v2_tests {
 
     #[test]
     fn v2_keys_are_listed() {
-        let known = |k: &str| V1.iter().any(|(x, _)| *x == k) || en(k).is_some();
+        let known = |k: &str| V1.iter().chain(V4.iter()).any(|(x, _)| *x == k) || en(k).is_some();
         for src in [include_str!("events.rs"), include_str!("storage.rs")] {
             for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
                 for (i, _) in src.match_indices(pat) {
@@ -701,5 +857,85 @@ mod v2_tests {
             assert!(V1.iter().any(|(x, _)| *x == k), "{k}");
         }
         assert_eq!(text("it", "ev.download"), "Scarica");
+    }
+}
+
+/// V3 (work package U): the keys of the live player.
+#[cfg(test)]
+mod v3_tests {
+    use super::*;
+
+    #[test]
+    fn v3_keys_are_listed() {
+        let known = |k: &str| V1.iter().chain(V4.iter()).any(|(x, _)| *x == k) || en(k).is_some();
+        for src in [include_str!("player.rs"), include_str!("live.rs"), include_str!("cameras.rs")] {
+            for pat in ["t(\"", "tf(\"", "=> \"", "(\""] {
+                for (i, _) in src.match_indices(pat) {
+                    let key = &src[i + pat.len()..];
+                    let key = &key[..key.find('"').unwrap_or(0)];
+                    let looks_like_key = key.contains('.') && key.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_') && !key.starts_with('.');
+                    let call = pat.starts_with('t') && !src[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    if call || looks_like_key {
+                        assert!(known(key), "{key}");
+                    }
+                }
+            }
+        }
+        assert_eq!(text("it", "live.enlarge"), "Ingrandisci");
+        assert_eq!(text("pl", "rec.go"), "Start");
+    }
+}
+
+/// V4 (work package U): the keys of the Timeline screen, once, in every language, with the
+/// same placeholders.
+#[cfg(test)]
+mod v4_tests {
+    use super::*;
+
+    #[test]
+    fn v4_keys_are_listed_once_with_the_same_placeholders() {
+        let known = |k: &str| V1.iter().chain(V4.iter()).any(|(x, _)| *x == k) || en(k).is_some();
+        let sources = [
+            include_str!("timeline.rs"),
+            include_str!("lanes.rs"),
+            include_str!("playback.rs"),
+            include_str!("scrub.rs"),
+            include_str!("calendar.rs"),
+            include_str!("shortcuts.rs"),
+            include_str!("export.rs"),
+            include_str!("events.rs"),
+            include_str!("zone.rs"),
+            include_str!("live.rs"),
+        ];
+        for src in sources {
+            for pat in ["t(\"", "tf(\"", "=> \"", "(\"", "title=\""] {
+                for (i, _) in src.match_indices(pat) {
+                    let key = &src[i + pat.len()..];
+                    let key = &key[..key.find('"').unwrap_or(0)];
+                    let looks_like_key = key.contains('.') && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_') && !key.starts_with('.');
+                    let call = pat.starts_with('t') && !pat.starts_with("title") && !src[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                    if call || looks_like_key {
+                        assert!(known(key), "{key}");
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (k, l) in V4 {
+            assert!(seen.insert(*k), "twice: {k}");
+            assert!(!V1.iter().any(|(x, _)| x == k) && en(k).is_none(), "already listed: {k}");
+            let marks = |s: &str| {
+                let mut v: Vec<String> = s.match_indices('{').map(|(i, _)| s[i..].split('}').next().unwrap_or("").to_string()).collect();
+                v.sort();
+                v
+            };
+            for s in l {
+                assert!(!s.is_empty(), "{k}");
+                assert_eq!(marks(s), marks(l[0]), "{k}");
+            }
+        }
+        assert_eq!(text("it", "tl.last24"), "Ultime 24 ore");
+        assert_eq!(text("zh-CN", "tl.today"), "今天");
+        assert_eq!(text("pl", "tl.keys.title"), "Keyboard shortcuts");
     }
 }

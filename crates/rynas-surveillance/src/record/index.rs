@@ -1,7 +1,7 @@
 //! The index thread: every row the recorder writes goes through it, one SQLite transaction
 //! per batch. Clip and file opens, closes and clip updates commit at once; the progress of open
 //! files (`end_90k`, `bytes`, `frag_index`, sent by the writer at each 10 s `fdatasync`) is
-//! held and committed ≈ every 10 s. Idle, it blocks on its channel: no timer, no write.
+//! held and committed ≈ every 10 s, with the activity pulses of open clips (V4). Idle, it blocks on its channel: no timer, no write.
 //! Retention runs here after a file's close is committed (the disk is awake then).
 
 use std::collections::HashMap;
@@ -54,6 +54,9 @@ pub(crate) enum IMsg {
     FileProgress { row: u64, end_90k: u64, bytes: u64, frag_index: Vec<u8> },
     /// A file was closed cleanly; retention runs for its camera below `root` afterwards.
     FileClose { row: u64, end_90k: u64, bytes: u64, frag_index: Vec<u8>, camera_id: u64, root: PathBuf },
+    /// One camera event of an open clip (its activity density, V4): batched like the
+    /// progress, dropped once the clip has closed.
+    Pulse { key: u64, t_ms: u64, kind: EventKind },
     /// The clip's row id, once it is known.
     WaitClip { key: u64, reply: oneshot::Sender<u64> },
     /// Commit everything pending, then answer.
@@ -74,13 +77,15 @@ struct Index {
     /// file key → (recording id, event id)
     rows: HashMap<u64, (i64, Option<i64>)>,
     pending: HashMap<u64, Progress>,
+    /// Pulses waiting for the next commit: (event id, t_ms, kind).
+    pulses: Vec<(u64, u64, String)>,
     since: Option<Instant>,
 }
 
 /// Starts the index thread.
 pub(crate) fn spawn(db: Arc<Mutex<Connection>>, ids: Arc<Mutex<HashMap<u64, u64>>>) -> Sender<IMsg> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let ix = Index { db, ids, rows: HashMap::new(), pending: HashMap::new(), since: None };
+    let ix = Index { db, ids, rows: HashMap::new(), pending: HashMap::new(), pulses: Vec::new(), since: None };
     std::thread::Builder::new()
         .name("surv-index".into())
         .spawn(move || ix.run(rx))
@@ -114,6 +119,13 @@ impl Index {
                     self.since = Some(Instant::now());
                 } else if self.since.is_some_and(|t| t.elapsed() >= BATCH) {
                     self.commit(|_, _| Ok(()));
+                }
+            }
+            IMsg::Pulse { key, t_ms, kind } => {
+                let Some(id) = self.id(key) else { return };
+                self.pulses.push((id, t_ms, snake(&kind)));
+                if self.since.is_none() {
+                    self.since = Some(Instant::now());
                 }
             }
             IMsg::WaitClip { key, reply } => {
@@ -209,7 +221,7 @@ impl Index {
                     self.rows.insert(row, (tx.last_insert_rowid(), ev));
                 }
             }
-            IMsg::FileProgress { .. } | IMsg::FileClose { .. } | IMsg::WaitClip { .. } | IMsg::Flush { .. } => {}
+            IMsg::FileProgress { .. } | IMsg::FileClose { .. } | IMsg::Pulse { .. } | IMsg::WaitClip { .. } | IMsg::Flush { .. } => {}
         }
         Ok(())
     }
@@ -221,11 +233,15 @@ impl Index {
     /// One transaction: the pending progress, then `f`.
     fn commit(&mut self, f: impl FnOnce(&mut Self, &Transaction<'_>) -> rusqlite::Result<()>) {
         let pending = std::mem::take(&mut self.pending);
+        let pulses = std::mem::take(&mut self.pulses);
         self.since = None;
         let db = self.db.clone();
         let mut c = db.lock().unwrap_or_else(|e| e.into_inner());
         let r = (|| {
             let tx = c.transaction()?;
+            for (ev, t, kind) in &pulses {
+                tx.execute("INSERT INTO event_pulse (event_id, t_ms, kind) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM event WHERE id = ?1)", params![*ev as i64, *t as i64, kind])?;
+            }
             for (row, p) in &pending {
                 if let Some((id, ev)) = self.rows.get(row).copied() {
                     tx.execute("UPDATE recording SET end_90k = ?1, bytes = ?2, frag_index = ?3 WHERE id = ?4", params![p.end_90k as i64, p.bytes as i64, p.frag_index, id])?;

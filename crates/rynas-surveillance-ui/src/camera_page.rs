@@ -459,10 +459,15 @@ pub fn CameraPage(id: u64) -> impl IntoView {
                 let (for_settings, for_address, for_details) = (c.clone(), c.clone(), c.clone());
                 let snap_alt = tf("cam.snapshot", &[("name", &name)]);
                 let remove_name = name.clone();
+                let watchable = c.enabled;
                 view! {
                     <div class="sv-cam-head">
                         <h1 class="sv-title sv-sub-title">{name.clone()}</h1>
                         {move || health.get().and_then(Result::ok).map(|h| health_view(&h, settle_until))}
+                        // V3: the camera's live video, large
+                        <Show when=move || watchable && rights.get().live>
+                            {link(crate::live::single_href(id), "sv-button sv-small sv-watch", view! { <span aria-hidden="true">"▶ "</span>{t("cam.watch_live")} })}
+                        </Show>
                     </div>
                     {added.then(|| view! { <p class="sv-ok-line" role="status">{t("cam.added")}</p> })}
                     // a still from the camera, as Home Assistant's generic camera flow shows a preview

@@ -44,6 +44,21 @@ struct Clip {
     rec_start_known: bool,
     /// The last frame sent to the writer.
     last_90k: Option<u64>,
+    /// Pulses sent to the index (at most [`MAX_PULSES`]).
+    pulses: u32,
+}
+
+/// Most activity pulses kept per clip (a camera stuck sending events fills no table).
+pub(crate) const MAX_PULSES: u32 = 5000;
+
+impl Clip {
+    /// One camera event at `t_ms` into the index's density rows.
+    fn pulse(&mut self, sh: &Shared, t_ms: u64, kind: EventKind) {
+        if self.pulses < MAX_PULSES {
+            self.pulses += 1;
+            let _ = sh.index().send(IMsg::Pulse { key: self.key, t_ms, kind });
+        }
+    }
 }
 
 /// The task's own prebuffer: whole GOPs, oldest first.
@@ -299,7 +314,11 @@ impl Task {
             kinds: kinds.clone(),
             rec_start_ms,
         });
-        self.clip = Some(Clip { key, writer, triggers, kinds, by_user, rec_start_known: rec_start_ms.is_some(), last_90k: None });
+        let mut clip = Clip { key, writer, triggers, kinds, by_user, rec_start_known: rec_start_ms.is_some(), last_90k: None, pulses: 0 };
+        if cause == ClipCause::Event {
+            clip.pulse(&self.sh, trigger_ms, kind);
+        }
+        self.clip = Some(clip);
         self.need_key = frames.is_empty();
         self.gap_next = false;
         for f in frames {
@@ -331,6 +350,7 @@ impl Task {
                         c.kinds.push(kind);
                     }
                     let _ = self.sh.index().send(IMsg::ClipUpdate { key: c.key, triggers: c.triggers, kinds: c.kinds.clone(), by_user: c.by_user.clone(), rec_start_ms: None });
+                    c.pulse(&self.sh, now, kind);
                 }
                 Act::ManualOn { by_user } => {
                     let Some(c) = &mut self.clip else { continue };

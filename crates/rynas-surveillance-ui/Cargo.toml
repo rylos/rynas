@@ -28,4 +28,11 @@ features = [
   "Request", "RequestInit", "RequestCredentials", "Response", "Event", "EventTarget", "MouseEvent", "PopStateEvent",
   "Headers", "HtmlDialogElement", "HtmlInputElement", "Storage", "VisibilityState",
   "Blob", "Url", "HtmlImageElement",
+  # V3: the live player (work package U)
+  "WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "MediaSource", "MediaSourceReadyState", "SourceBuffer",
+  "SourceBufferAppendMode", "TimeRanges", "HtmlMediaElement", "HtmlVideoElement", "HtmlDivElement", "Performance",
+  "KeyboardEvent", "Node",
+  # V4: the Timeline screen (work package U)
+  "PointerEvent", "WheelEvent", "HtmlCanvasElement", "CanvasRenderingContext2d", "CssStyleDeclaration", "DomRect",
+  "Navigator", "HtmlUListElement",
 ]

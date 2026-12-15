@@ -23,20 +23,35 @@
 //! disk-full guard), [`storage`] (the recordings folder rynasd gives), [`pipeline`] (which
 //! camera runs which stream and recorder), `api::recordings` (clips, download, manual
 //! recording, storage).
+//!
+//! V3 (live; owners per file in `docs/surveillance/v3-work-packages.md`): [`live`] (MSE over
+//! WebSocket, LL-HLS; the stream sessions shared with the recorder through
+//! [`ingest::Ingest::watch`]).
+//!
+//! V4 (timeline and playback; owners per file in `docs/surveillance/v4-work-packages.md`):
+//! [`timeline`] (day and month summaries, clip queries, review state, locks), [`playback`]
+//! (recorded footage by time: key frames, thumbnails, the playback WebSocket, `view.mp4`,
+//! HLS VOD, exports), [`audit`] (who watched, exported, locked, deleted).
 
 pub mod access;
 pub mod activation;
 pub mod api;
+pub mod audit;
 pub mod camera;
 pub mod db;
 pub mod discovery;
 pub mod drivers;
 pub mod health;
 pub mod ingest;
+pub mod live;
 pub mod media;
 pub mod pipeline;
+pub mod playback;
 pub mod probe;
 pub mod record;
 pub mod secrets;
 pub mod server;
 pub mod storage;
+#[cfg(test)]
+pub(crate) mod testlog;
+pub mod timeline;

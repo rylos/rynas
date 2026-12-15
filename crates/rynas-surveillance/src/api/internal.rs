@@ -267,10 +267,9 @@ mod tests {
     async fn credentials_stay_in_ram_and_out_of_the_index_logs_and_answers() {
         let logs = Logs::default();
         let sub = tracing_subscriber::fmt().with_writer(logs.clone()).with_max_level(tracing::Level::TRACE).with_ansi(false).finish();
-        let _log = tracing::subscriber::set_default(sub);
-        // tests on other threads (no subscriber) may have cached "never" for a call site while
-        // this one was not set yet: ask every call site again (else the log line is lost)
-        tracing::callsite::rebuild_interest_cache();
+        // other tests call the delivery handler on their own threads without a subscriber: a
+        // plain set_default lets them cache "never" for its log line (crate::testlog)
+        let _log = crate::testlog::set_default(sub);
 
         let d = tempfile::tempdir().unwrap();
         let conn = crate::db::open(&d.path().join(crate::db::FILE)).unwrap();

@@ -9,13 +9,19 @@
 //!   in between ([`StreamHub::subscribe`]).
 //! - [`Ingest`] (package I, `ingest/rtsp.rs`): starts, restarts and stops the sessions
 //!   (retina, TCP interleaved, Digest), with reconnect back-off; nothing is written to disk.
+//!
+//! V3 (live, `docs/surveillance/v3-work-packages.md`): a camera's RTSP session per stream is
+//! **shared** by the recorder and every live viewer (cheap cameras allow few sessions). A
+//! viewer holds a [`Lease`] ([`Ingest::watch`]): the session of a stream nobody records starts
+//! with its first viewer and stops [`LIVE_LINGER`] after its last one left (a grid ↔ single
+//! switch or a page reload reuses it); no viewer and no recording → no session, no work.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rynas_api_types::surveillance::{Camera, StreamHealth, StreamRole};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::drivers::Credentials;
 use crate::media::{Frame, TICKS_PER_S, VideoParams};
@@ -200,11 +206,36 @@ fn trim(i: &mut Inner) {
     }
 }
 
-/// The RTSP sessions of every recorded stream (package I fills `rtsp.rs`).
+/// How long the session of a stream nobody records stays up after its last viewer left: a
+/// switch between grid and single view, a reload or a phone's HLS player pausing reuse it.
+pub const LIVE_LINGER: Duration = Duration::from_secs(10);
+
+type Key = (u64, StreamRole);
+
+/// One camera's live state: bumped at [`Ingest::stop`] so leases from before it are not
+/// counted again, and the signal that ends them.
+struct CamHold {
+    epoch: u64,
+    ended: watch::Sender<bool>,
+}
+
+/// Who holds which stream: the recorder ([`Ingest::start`]) and viewers ([`Ingest::watch`]).
+#[derive(Default)]
+struct Holds {
+    recorded: HashSet<Key>,
+    viewers: HashMap<Key, usize>,
+    /// A stream waiting out [`LIVE_LINGER`] and the token its timer checks.
+    lingers: HashMap<Key, u64>,
+    cams: HashMap<u64, CamHold>,
+    next: u64,
+}
+
+/// The RTSP sessions of every recorded or watched stream (package I fills `rtsp.rs`).
 #[derive(Default)]
 pub struct Ingest {
     hubs: Mutex<HashMap<(u64, StreamRole), Arc<StreamHub>>>,
     sessions: rtsp::Sessions,
+    holds: Mutex<Holds>,
 }
 
 impl std::fmt::Debug for Ingest {
@@ -213,34 +244,205 @@ impl std::fmt::Debug for Ingest {
     }
 }
 
+/// A live viewer's hold on a camera stream ([`Ingest::watch`]): the session runs while one
+/// exists (or the stream is recorded). Dropping it lets the session go after [`LIVE_LINGER`].
+pub struct Lease {
+    ingest: Arc<Ingest>,
+    key: Key,
+    epoch: u64,
+    /// The stream: [`StreamHub::subscribe`] for the prebuffer and the frames after it.
+    pub hub: Arc<StreamHub>,
+    ended: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease").field("key", &self.key).finish_non_exhaustive()
+    }
+}
+
+impl Lease {
+    /// Resolves once the camera's streams were stopped for good (camera disabled or deleted,
+    /// daemon stopping): the viewer must end; its hub gets no more frames.
+    pub async fn ended(&mut self) {
+        let _ = self.ended.wait_for(|e| *e).await;
+    }
+
+    /// Whether [`Lease::ended`] would resolve now.
+    pub fn is_ended(&self) -> bool {
+        *self.ended.borrow() || self.ended.has_changed().is_err()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.ingest.unwatch(self.key, self.epoch);
+    }
+}
+
 impl Ingest {
+    fn holds(&self) -> std::sync::MutexGuard<'_, Holds> {
+        self.holds.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn hub_or_new(&self, key: Key, prebuffer_s: u32) -> Arc<StreamHub> {
+        let mut hubs = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+        hubs.entry(key).or_insert_with(|| StreamHub::new(key.0, key.1, prebuffer_s)).clone()
+    }
+
+    /// Ends one stream's session and forgets its hub (its subscribers see `Lost`).
+    fn stop_key(&self, key: Key) {
+        self.sessions.stop_role(key);
+        let gone = self.hubs.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if let Some(h) = gone {
+            h.push(HubItem::Lost { at_ms: crate::drivers::now_ms() });
+        }
+    }
+
     /// Starts (or restarts, after a change of the camera, its credentials or its pre-roll)
-    /// the session of `camera`'s `role` stream; the hub stays the same across restarts (its
-    /// subscribers keep their receiver; they see a [`HubItem::Lost`]). Runs on the current
-    /// tokio runtime. A camera without that stream (no `url_path`) gets a hub that stays
-    /// empty, and the session reports the error through [`Ingest::error`].
+    /// the session of `camera`'s `role` stream **for the recorder**; the hub stays the same
+    /// across restarts (its subscribers keep their receiver; they see a [`HubItem::Lost`]).
+    /// Runs on the current tokio runtime. A camera without that stream (no `url_path`) gets a
+    /// hub that stays empty, and the session reports the error through [`Ingest::error`].
+    /// Live viewers of the same stream share the session.
     pub fn start(&self, camera: &Camera, creds: Option<Credentials>, role: StreamRole, prebuffer_s: u32) -> Arc<StreamHub> {
-        let hub = {
-            let mut hubs = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
-            hubs.entry((camera.id, role)).or_insert_with(|| StreamHub::new(camera.id, role, prebuffer_s)).clone()
-        };
+        let key = (camera.id, role);
+        {
+            let mut h = self.holds();
+            h.recorded.insert(key);
+            h.lingers.remove(&key);
+        }
+        let hub = self.hub_or_new(key, prebuffer_s);
         hub.set_prebuffer_s(prebuffer_s);
         self.sessions.start(camera, creds, hub.clone());
         hub
     }
 
+    /// The recorder no longer records `role` of camera `camera_id` (mode off, another stream
+    /// recorded): the session stops now unless viewers hold it (then it lives on for them,
+    /// with a live-only prebuffer).
+    pub fn unrecord(&self, camera_id: u64, role: StreamRole) {
+        let key = (camera_id, role);
+        let mut h = self.holds();
+        h.recorded.remove(&key);
+        if !h.viewers.contains_key(&key) {
+            // under the holds: a viewer arriving now waits and then starts a fresh session,
+            // it never gets the hub being stopped
+            h.lingers.remove(&key);
+            self.stop_key(key);
+        } else if let Some(hub) = self.hub(camera_id, role) {
+            hub.set_prebuffer_s(0);
+        }
+    }
+
+    /// A live viewer for `camera`'s `role` stream: starts its session unless it runs (shared
+    /// with the recorder and other viewers). The camera must be enabled (the caller checks).
+    pub fn watch(self: &Arc<Self>, camera: &Camera, creds: Option<Credentials>, role: StreamRole) -> Lease {
+        let key = (camera.id, role);
+        let (epoch, ended) = {
+            let mut h = self.holds();
+            h.lingers.remove(&key);
+            *h.viewers.entry(key).or_default() += 1;
+            let c = h.cams.entry(camera.id).or_insert_with(|| CamHold { epoch: 0, ended: watch::channel(false).0 });
+            (c.epoch, c.ended.subscribe())
+        };
+        // a stream nobody records keeps only what a viewer starts from (the newest GOP)
+        let hub = self.hub_or_new(key, 0);
+        self.sessions.start(camera, creds, hub.clone());
+        Lease { ingest: self.clone(), key, epoch, hub, ended }
+    }
+
+    fn unwatch(self: &Arc<Self>, key: Key, epoch: u64) {
+        let token = {
+            let mut h = self.holds();
+            if h.cams.get(&key.0).is_none_or(|c| c.epoch != epoch) {
+                return;
+            }
+            let Some(n) = h.viewers.get_mut(&key) else { return };
+            *n -= 1;
+            if *n > 0 {
+                return;
+            }
+            h.viewers.remove(&key);
+            if h.recorded.contains(&key) {
+                return;
+            }
+            h.next += 1;
+            let t = h.next;
+            h.lingers.insert(key, t);
+            t
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.linger_end(key, token);
+            return;
+        };
+        let me = self.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(LIVE_LINGER).await;
+            me.linger_end(key, token);
+        });
+    }
+
+    fn linger_end(&self, key: Key, token: u64) {
+        let mut h = self.holds();
+        if h.lingers.get(&key) != Some(&token) || h.viewers.contains_key(&key) || h.recorded.contains(&key) {
+            return;
+        }
+        h.lingers.remove(&key);
+        // stopped under the holds: a viewer or the recorder arriving meanwhile waits for it
+        // and then gets a fresh hub and session, never the one going away
+        self.stop_key(key);
+    }
+
+    /// After a change of the camera or its credentials: the sessions viewers hold (and nobody
+    /// records) restart with the new address or login; the recorded one is restarted by
+    /// [`Ingest::start`].
+    pub fn refresh(&self, camera: &Camera, creds: Option<Credentials>) {
+        let keys: Vec<Key> = {
+            let h = self.holds();
+            [StreamRole::Main, StreamRole::Sub]
+                .into_iter()
+                .map(|r| (camera.id, r))
+                .filter(|k| !h.recorded.contains(k) && (h.viewers.contains_key(k) || h.lingers.contains_key(k)))
+                .collect()
+        };
+        for k in keys {
+            if let Some(hub) = self.hub(k.0, k.1) {
+                self.sessions.start(camera, creds.clone(), hub);
+            }
+        }
+    }
+
+    /// Live viewers of the camera now (both streams).
+    pub fn viewers(&self, camera_id: u64) -> u32 {
+        self.holds().viewers.iter().filter(|(k, _)| k.0 == camera_id).map(|(_, n)| *n as u32).sum()
+    }
+
     /// Stops every session of the camera and forgets its hubs (subscribers see `Lost`, then
-    /// the end of the channel).
+    /// the end of the channel); live viewers' leases end ([`Lease::ended`]).
     pub fn stop(&self, camera_id: u64) {
+        // the holds stay locked until the hubs are gone: a viewer arriving meanwhile gets a
+        // fresh hub, never one being stopped
+        let mut h = self.holds();
+        h.recorded.retain(|k| k.0 != camera_id);
+        h.viewers.retain(|k, _| k.0 != camera_id);
+        h.lingers.retain(|k, _| k.0 != camera_id);
+        if let Some(c) = h.cams.get_mut(&camera_id) {
+            c.epoch += 1;
+            let _ = c.ended.send(true);
+            // later viewers get a fresh signal
+            c.ended = watch::channel(false).0;
+        }
         self.sessions.stop(camera_id);
         let gone: Vec<Arc<StreamHub>> = {
             let mut hubs = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<_> = hubs.keys().filter(|(c, _)| *c == camera_id).copied().collect();
             keys.into_iter().filter_map(|k| hubs.remove(&k)).collect()
         };
-        for h in gone {
-            h.push(HubItem::Lost { at_ms: crate::drivers::now_ms() });
+        for hub in gone {
+            hub.push(HubItem::Lost { at_ms: crate::drivers::now_ms() });
         }
+        drop(h);
     }
 
     /// The hub of a running stream.
@@ -254,8 +456,21 @@ impl Ingest {
         self.sessions.error(camera_id)
     }
 
-    /// The daemon's stop: every session sends TEARDOWN and closes, waiting at most `wait`.
+    /// The last error of one stream's session.
+    pub fn stream_error(&self, camera_id: u64, role: StreamRole) -> Option<rynas_api_types::surveillance::CameraError> {
+        self.sessions.role_error((camera_id, role))
+    }
+
+    /// The daemon's stop: every session sends TEARDOWN and closes, waiting at most `wait`;
+    /// live viewers' leases end.
     pub async fn shutdown(&self, wait: Duration) {
+        {
+            let mut h = self.holds();
+            for c in h.cams.values_mut() {
+                c.epoch += 1;
+                let _ = c.ended.send(true);
+            }
+        }
         self.sessions.shutdown(wait).await;
     }
 }
@@ -339,5 +554,64 @@ pub(crate) mod tests {
         hub.push(HubItem::Frame(big(100, true)));
         let (frames, _) = hub.subscribe();
         assert!(frames.len() == 1 && frames[0].key);
+    }
+
+    // V3: leases. A camera without stream paths: the sessions fail at once (no network), the
+    // hubs and holds behave as with a real camera.
+    #[tokio::test(start_paused = true)]
+    async fn viewers_share_a_stream_that_goes_after_the_last_one() {
+        let ing = Arc::new(Ingest::default());
+        let cam = Camera { id: 3, enabled: true, ..Default::default() };
+        let a = ing.watch(&cam, None, StreamRole::Sub);
+        let b = ing.watch(&cam, None, StreamRole::Sub);
+        assert!(Arc::ptr_eq(&a.hub, &b.hub));
+        assert_eq!(ing.viewers(3), 2);
+        let first = a.hub.clone();
+        drop((a, b));
+        assert_eq!(ing.viewers(3), 0);
+        assert!(ing.hub(3, StreamRole::Sub).is_some(), "kept for the linger");
+        // back within the linger: the same stream
+        tokio::time::sleep(LIVE_LINGER / 2).await;
+        let c = ing.watch(&cam, None, StreamRole::Sub);
+        assert!(Arc::ptr_eq(&c.hub, &first));
+        drop(c);
+        tokio::time::sleep(LIVE_LINGER + Duration::from_secs(1)).await;
+        assert!(ing.hub(3, StreamRole::Sub).is_none(), "gone after the linger");
+
+        // a recorded stream stays when its viewers leave, and is shared with them
+        let rec = ing.start(&cam, None, StreamRole::Main, 5);
+        let v = ing.watch(&cam, None, StreamRole::Main);
+        assert!(Arc::ptr_eq(&v.hub, &rec));
+        drop(v);
+        tokio::time::sleep(LIVE_LINGER * 2).await;
+        assert!(ing.hub(3, StreamRole::Main).is_some());
+        // no longer recorded while watched: stays for the viewer, then goes
+        let v = ing.watch(&cam, None, StreamRole::Main);
+        ing.unrecord(3, StreamRole::Main);
+        assert!(ing.hub(3, StreamRole::Main).is_some());
+        drop(v);
+        tokio::time::sleep(LIVE_LINGER + Duration::from_secs(1)).await;
+        assert!(ing.hub(3, StreamRole::Main).is_none());
+        // not recorded and not watched: goes at once
+        ing.start(&cam, None, StreamRole::Main, 5);
+        ing.unrecord(3, StreamRole::Main);
+        assert!(ing.hub(3, StreamRole::Main).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_a_camera_ends_its_viewers() {
+        let ing = Arc::new(Ingest::default());
+        let cam = Camera { id: 4, enabled: true, ..Default::default() };
+        let mut w = ing.watch(&cam, None, StreamRole::Sub);
+        assert!(!w.is_ended());
+        ing.stop(4);
+        assert!(w.is_ended());
+        w.ended().await;
+        assert_eq!(ing.viewers(4), 0);
+        // a new viewer after the stop counts once, and the old lease's drop does not touch it
+        let n = ing.watch(&cam, None, StreamRole::Sub);
+        drop(w);
+        assert_eq!(ing.viewers(4), 1);
+        assert!(!n.is_ended());
     }
 }

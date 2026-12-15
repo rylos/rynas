@@ -48,6 +48,12 @@ pub struct Ctx {
     pub recent_probes: Arc<crate::probe::RecentProbes>,
     /// Streams, prebuffers, recorders and the recordings folder (V2).
     pub pipeline: Arc<crate::pipeline::Pipeline>,
+    /// The live view's state (V3).
+    pub live: Arc<crate::live::Live>,
+    /// Playback's state: thumbnail cache, the cache folder (V4, `crate::playback`).
+    pub playback: Arc<crate::playback::Playback>,
+    /// The audit's view thinning (V4, `crate::audit`).
+    pub views: Arc<crate::audit::Views>,
 }
 
 impl Ctx {
@@ -66,6 +72,9 @@ impl Ctx {
             access: Arc::default(),
             http: crate::drivers::http::HttpClient::new().map_err(|e| e.to_string())?,
             recent_probes: Arc::default(),
+            live: Arc::default(),
+            playback: Arc::default(),
+            views: Arc::default(),
         })
     }
 }

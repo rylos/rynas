@@ -42,14 +42,18 @@ rynas-mp4 = { path = "../rynas-mp4" }
 retina = "0.4.22"
 bytes = "1.11.0"
 url = "2.5.7"
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+# V4 timeline: days and hours in the NAS's time zone (DST days of 23 and 25 hours)
+jiff.workspace = true
+# V4 playback: exports as one zip, stored and streamed (same tree)
+rynas-zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 # Debian package `rynas-surveillance`, the optional Surveillance plugin (D-SV-PKG). Built by
 # packaging/build-deb.sh after the rynas package, with the same version.

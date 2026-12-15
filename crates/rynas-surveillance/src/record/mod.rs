@@ -16,7 +16,7 @@
 //! Idle (no clip open) nothing writes: the threads block on their channels and the camera
 //! tasks only keep frames in RAM (D-SV-IDLE).
 
-mod files;
+pub(crate) mod files;
 mod index;
 mod machine;
 mod recovery;

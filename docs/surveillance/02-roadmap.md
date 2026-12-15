@@ -36,6 +36,8 @@ Typical split, each package in its own module with its own tests:
 - V2: (1) retina ingest + StreamHub; (2) prebuffer; (3) state machine; (4) writer thread +
   recovery; (5) index thread; (6) retention + disk-full guard; (7) rynasd subvolume;
   (8) events list UI.
+- V3 (as done, `v3-work-packages.md`): (W) live WebSocket; (H) LL-HLS; (U) player, live grid
+  and single view, record control; integrator: shared sessions, contracts, smart list.
 - V4: (1) day/calendar summaries + per-day totals + `events`/`events/next`/review API;
   (2) key frame index, `keyframe` fMP4 and `thumb.jpg` fallback with its cache; (3) MSE playback
   WebSocket (seek cancel, rate, key frames only) shared with live; (4) `view.mp4` + HLS VOD;
@@ -98,3 +100,118 @@ Typical split, each package in its own module with its own tests:
   `fatrace` and disks spinning down on the DS920+, RSS and CPU with 3 cameras on the QNAP and the
   DS920+, `.deb` install with the subvolume on hardware. `@surveillance` should also be added to
   the restic backup skip list.
+
+**V3, live (2026-12-15, not released yet; packages in `v3-work-packages.md`):**
+
+- Shared sessions (`ingest`): one RTSP session per camera stream for the recorder and every
+  viewer (`Ingest::watch` leases); a stream nobody records starts with its first viewer and
+  stops 10 s after the last; cameras with record mode `off` are live-only. Disabling or
+  deleting a camera ends its viewers.
+- MSE over WebSocket (`cameras/{id}/live?stream&codecs`, right `live`): hello + init + one
+  fragment per frame from the prebuffer's newest key frame; stream choice with the H.265 →
+  sub-stream fallback (`fallback: codec|missing`); client acknowledgements every 250 ms and
+  `drop` when more than 1.5 s behind (resume at a key frame once the bytes in flight drained,
+  or after 3 s of silence); ping and rights re-check every 20 s; never a disk write.
+- LL-HLS (`cameras/{id}/hls/{stream}/index.m3u8`, parts ≈ 0.5 s, blocking reloads, preload
+  hints, discontinuities after a loss) for Android and Safari; one muxer per watched stream
+  while somebody fetches, HLS users counted as viewers.
+- `CameraHealth::viewers`; manual recording's smart list (`ManualState::recent`, index
+  migration 5 `manual_use`, written only when a recording starts; `ManualRecordInput::choice`).
+- UI: Live grid (sub stream; 1 column below 700 px) and single view `/surveillance/live/{id}`
+  (main stream, Escape back), switch without a black frame, latency kept near 0.3 s (1.1×
+  catch-up, jump when > 1.5 s), 10 s of buffer kept, sockets closed while the tab is hidden,
+  reconnect with back-off, fallback notice; Record control on tiles, single view, camera
+  cards and the camera page (recent choices, 30 min–8 h, "Until…" a time, "Custom…", "Until I
+  stop"; who started it, a per-second countdown, Extend, change end, Stop); "Watch live" on
+  the camera page; en/it/ru/zh-CN.
+- Bench (port 18742, fake cameras H.264 720p main / 360p sub, 25 fps, GOP 2 s, through
+  rynas-web's proxy, headless chromium, real clicks): first picture 20–80 ms in the
+  grid and 26–44 ms in the single view (`requestVideoFrameCallback`), first fragment 25 ms over
+  the socket; screen vs. the encoder's burned-in clock 0.4–0.9 s (bench clock, see "Open");
+  single ↔ grid 6 rounds without a frozen video; slow client (ack at 12.5 fps of 25) gets `drop`
+  at 4.6 s and resumes 4 times in 20 s; 10 min soak with 4 tiles + 1 single view in two windows:
+  JS heap 3–5 MB flat, renderers 760–800 MB flat, plugin RSS 25 MB, plugin `write_bytes` 4 KiB
+  for the whole run (no disk writes from live), 0 drops, buffer capped at 9–13 s — flat, so 30
+  min extrapolated the same; LL-HLS through the proxy read by ffmpeg (5.000 s, 125 frames); no
+  horizontal scroll at 1440 and 390 px including the record menu; tests 177 surveillance + 19 UI.
+  The 4 tiles count 15–25 presented fps in the hidden window while the server sends 26 fps
+  (headless compositing).
+- Found and fixed on the bench: buffers between plugin and browser hide a slow reader (40 s at
+  half speed without `drop`) → client acknowledgements; the first acknowledgement of a burst
+  caused a `drop` that never resumed (a video froze after the 2nd–4th open) → ack floor at
+  each hello and a 3 s resume.
+- Not yet (needs the real cameras or hardware): first picture and latency on the home cameras
+  over the SSH tunnels and through the web access proxy from outside; Firefox; Safari/iOS and
+  Android with the LL-HLS (Media3 in V6); the H.265 fallback against a real H.265 camera; RSS
+  and CPU per viewer on the QNAP and the DS920+; how many RTSP sessions each home camera
+  allows (the shared session keeps it at one per stream).
+- Review and fixes (2026-12-15, bench on port 18743): frame times were anchored at a session's
+  first frame, so a camera (or the bench relay) sending its buffered GOP on connect put NAS
+  times up to a GOP ahead (V2's 6–7 s pre-roll for 5 s) → the anchor is now the least-delayed
+  frame (smallest receive time − RTP elapsed; the burst frames take their receive times, a time
+  is never after its receipt), tested with a burst-then-real-time source; on the bench the
+  NAS times now sit at a constant −0.26 s from the burned-in clock (the encoder's own start
+  offset) and three motion clips start 4.9, 4.9 and 6.0 s before the trigger on the burned-in
+  clock (5 s pre-roll from the key frame at or before it, GOP 2 s). A stream back after a loss
+  (or with new parameters) is shown on a second `<video>` under the old picture and swapped at
+  its first frame: relay stopped 4 s and restarted, 500 samples of the shown picture, none
+  blank or dark. LL-HLS: segments only at key frames, `TARGETDURATION` from the GOP (the hub's,
+  else the first segment's: the playlist waits for it; up to 12 s, longer GOPs cut at the
+  target); a disabled camera answers 404 "the camera is disabled" (was 409, which players
+  retry). Ingest: a session whose linger ends, or a stream no longer recorded, is stopped
+  under the holds lock (a viewer arriving at that moment got the hub being stopped and froze).
+  First picture 65–71 ms (grid, 1440 px) and 20–49 ms (390 px), single view's main stream on
+  screen 135 ms after the click; no horizontal scroll at 1440 and 390 px (grid, single, record
+  menu).
+
+**V4, timeline and playback (2026-12-15, not released yet; packages in `v4-work-packages.md`):**
+
+- Index migration 6: `event_pulse` (the motion pulses of a clip, at most 5000, for the density
+  bars), `lock.created_ms`, `audit`, `export`, indexes for the per-user reviewed state.
+- API (rights per camera: none → 404, without the specific right → 403): `timeline/day`
+  (`day=YYYY-MM-DD` in the NAS time zone or `from&to`; lanes with spans by footage kind, gaps
+  with their reason, density, hour marks across DST, the clips with the user's reviewed state,
+  the locks; ETag/304), `timeline/calendar?month=`, `events` (filters, `cursor`,
+  `next_cursor`), `events/next` (across days), `events/review` (ids or a range, per user),
+  `DELETE events/{id}`, `locks` (note, expiry; locked files are skipped by retention, checked
+  again under the index mutex just before a delete), `exports` (a record of a range, the files
+  are rebuilt from the recordings on each download: per camera `.mp4` or one zip, no copies),
+  `audit` (admin; views thinned to one per user and camera per 10 min, pruned after 400 days).
+  Playback: `cameras/{id}/play` (MSE over WebSocket, seek with serial and cancel, rate 0.5–16×,
+  key frames only above 4×, acknowledgements, rights re-checked while open), `keyframes`,
+  `keyframe` (one key frame as a tiny fMP4), `thumb.jpg` (ffmpeg, RAM LRU only), `view.mp4`
+  (range rebuilt as one fragmented MP4, Range/206/416, ETag/304, `download=1` needs `export`),
+  `vod.m3u8` + `rec/{id}.mp4` (HLS VOD from byte ranges).
+- UI (`/surveillance/timeline`): player over horizontal lanes (one per camera, kinds coloured,
+  manual outlined, continuous pale, gaps hatched, locks marked), quiet time compressed (toggle
+  "real time"), zoom full range … 1 min, scrub thumbnails decoded by WebCodecs with the JPEG
+  fallback, I/O selection, export and lock dialogs, copy link to the time (`?cam&t[&to]`),
+  2×2 synced view, smart speed, event list (tab on narrow screens, mark reviewed, "mark all"),
+  month calendar with density, unreviewed dots and manual marks, sticky filters, shortcut
+  sheet (`?`); en/it/ru/zh-CN.
+- Bench (port 18744, 3 fake cameras H.264 720p, a cloned day of 336 clips, pc-work AMD Ryzen 7
+  1800X 32 GB, headless chromium through rynas-web's proxy, real clicks and keys):
+  `timeline/day` 7 ms (304 in 3 ms), calendar 1 ms, `events` 0.8 ms, `keyframe` 1.1 ms,
+  `thumb.jpg` 148 ms first / 0.7 ms cached; day of 3 cameras drawn 22–25 ms after mount,
+  ~306 ms from navigation including the wasm load (deep link), 45–55 ms switching day from the
+  calendar; event tap to first frame 23–40 ms (`requestVideoFrameCallback`); scrub thumbnail
+  10–34 ms new, 4–5 ms cached (WebCodecs); 42 shortcuts driven, all with the expected effect
+  (M is off: no audio yet); exported zip and `view.mp4` read by ffprobe (h264 1280×720, 17.2 s);
+  a locked clip survived a retention run with `keep_days` 1 (38 other files of that camera
+  deleted, the one under the lock kept); audit shows view, download, export and lock; no
+  horizontal scroll at 1440 and 390 px (open, calendar, end of the run); after the session
+  the plugin wrote 0 bytes in 10 idle minutes and no file changed (thumbnails only in RAM).
+- Found and fixed on the bench: a `>` in a `view!` attribute leaked text into the page;
+  Esc did not leave full screen; scrub thumbnails showed footage from hours before over quiet
+  time and were measured from the first hover → only a key frame within two slots, slots every
+  6 px; ← into a gap jumped forward again (the seek plays from the next footage) → it goes to
+  the end of the footage before; on narrow screens an event tap now brings the player into view.
+- Deferred: audio in playback and exports (M shortcut off); clocks other than 90 kHz;
+  `GET exports` lists the last 50; a resolution change ends a `view.mp4` or an export at that
+  point; export share link, progress and watermark; touch pinch-zoom and month swipe;
+  play-through into another camera's next event; thumbnails along the bar at 1 h zoom; Cache
+  API and slow-link halving for thumbnails; long-press to mark unreviewed; the "N min left"
+  chip of a manual recording and its user in the lane tooltip.
+- Not yet (needs the real cameras or hardware): the §9.1.8 timings on the QNAP and the DS920+,
+  an exported clip in VLC and on a phone, one idle hour with `fatrace` on the DS920+ after a
+  review session, Firefox and Safari.

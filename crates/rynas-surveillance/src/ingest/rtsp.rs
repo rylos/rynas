@@ -5,8 +5,8 @@
 //! A session: `DESCRIBE` (the camera's credentials through retina's `Credentials`, never in the
 //! URL) → `SETUP` of the first H.264/H.265 video stream, RTP over TCP interleaved,
 //! [`FrameFormat::MP4`] (4-byte length-prefixed NAL units, parameter sets out of band) →
-//! `PLAY` → demuxed frames → [`Frame`]s pushed to the hub. Times are anchored once per session
-//! to the NAS clock ([`Clock`], D-SV-CLOCK). A lost session pushes [`HubItem::Lost`] and
+//! `PLAY` → demuxed frames → [`Frame`]s pushed to the hub. Times follow the camera's RTP clock,
+//! anchored to the NAS clock on the least-delayed frame ([`Clock`], D-SV-CLOCK). A lost session pushes [`HubItem::Lost`] and
 //! reconnects with a back-off of 1 s doubling to 30 s (reset after a session that ran a
 //! minute); the reason stays for [`Sessions::error`]. Stopping drops the session: retina then
 //! sends `TEARDOWN` on the open connection (`TeardownPolicy::Auto` over TCP), which
@@ -79,17 +79,22 @@ pub(crate) fn stream_url(a: &CameraAddress, path: &str) -> Result<url::Url, Stri
     Ok(u)
 }
 
-/// Frame times on the NAS clock (D-SV-CLOCK, `media` header): the NAS time of the session's
-/// first frame + the frame's RTP time elapsed since it, in 90 kHz. Strictly increasing: a time
-/// not after the previous one (B-frames in decode order, a camera's bad timestamps) becomes the
-/// previous + 1 tick and is counted in [`Clock::bumped`]. Within a session the times follow
-/// the camera's RTP clock, not small NAS clock steps; at a key frame more than
-/// [`DRIFT_MAX_90K`] away from the NAS clock (the camera's clock drifts, or the NAS clock was
-/// set) the session is anchored again ([`Clock::drift`]).
+/// Frame times on the NAS clock (D-SV-CLOCK, `media` header): the frame's RTP time elapsed
+/// since the session's start plus an offset, the **smallest** (NAS receive time − RTP elapsed)
+/// seen in the session, i.e. the frame that came with the least delay. Anchoring once at the
+/// first frame put every time up to a GOP ahead when a camera (or a relay) sends a buffered GOP
+/// on connect: that burst arrives at once, so the offset falls frame by frame while it lasts
+/// (each burst frame takes its receive time) and stays at the real-time frames' value after
+/// it. A time is thus never after its receive time. Strictly increasing: a time not after the
+/// previous one (B-frames in decode order, a camera's bad timestamps) becomes the previous + 1
+/// tick and is counted in [`Clock::bumped`]. Within a session the times follow the camera's RTP
+/// clock, not small NAS clock steps; at a key frame more than [`DRIFT_MAX_90K`] away from the
+/// NAS clock (the camera's clock is slow, or the NAS clock was set) the session is anchored
+/// again ([`Clock::drift`]); a fast camera clock lowers the offset by itself.
 #[derive(Debug, Default)]
 pub(crate) struct Clock {
-    /// (NAS 90 kHz, RTP elapsed in 90 kHz) of the first frame.
-    origin: Option<(u64, i64)>,
+    /// NAS 90 kHz − RTP elapsed in 90 kHz, the smallest seen since the last anchor.
+    offset: Option<i64>,
     last: Option<u64>,
     /// Frames whose time was bumped.
     pub(crate) bumped: u64,
@@ -126,7 +131,7 @@ impl Clock {
     /// Anchors the clock again: the next frame takes the NAS time; with `keep_last` the times
     /// still never go back.
     pub(crate) fn reanchor(&mut self, keep_last: bool) {
-        self.origin = None;
+        self.offset = None;
         if !keep_last {
             self.last = None;
         }
@@ -134,12 +139,17 @@ impl Clock {
 }
 
 impl Clock {
-    /// The time of a frame `elapsed` RTP ticks (at `rate` Hz) after the stream's start;
-    /// `now_90k` is used only for the first frame.
+    /// The time of a frame `elapsed` RTP ticks (at `rate` Hz) after the stream's start,
+    /// received at `now_90k` (NAS clock).
     pub(crate) fn time(&mut self, elapsed: i64, rate: u32, now_90k: u64) -> u64 {
         let e = (i128::from(elapsed) * i128::from(TICKS_PER_S) / i128::from(rate.max(1))) as i64;
-        let (nas, e0) = *self.origin.get_or_insert((now_90k, e));
-        let t = (nas as i64).saturating_add(e - e0).max(0) as u64;
+        let c = (now_90k as i64).saturating_sub(e);
+        let off = match self.offset {
+            Some(o) if o <= c => o,
+            _ => c,
+        };
+        self.offset = Some(off);
+        let t = off.saturating_add(e).max(0) as u64;
         let t = match self.last {
             Some(l) if t <= l => {
                 self.bumped += 1;
@@ -322,6 +332,20 @@ impl Sessions {
         }
         drop(running);
         self.errors.lock().unwrap_or_else(|e| e.into_inner()).retain(|(c, _), _| *c != camera_id);
+    }
+
+    /// Stops one stream's session (TEARDOWN) and forgets its error (V3: a live-only stream
+    /// whose last viewer left).
+    pub fn stop_role(&self, key: (u64, StreamRole)) {
+        if let Some(r) = self.lock().remove(&key) {
+            let _ = r.stop.send(true);
+        }
+        self.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+
+    /// One stream's last session error, `None` while it streams.
+    pub fn role_error(&self, key: (u64, StreamRole)) -> Option<CameraError> {
+        self.errors.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
     }
 
     /// The camera's last session error (the main stream's first), `None` while it streams.
@@ -518,21 +542,46 @@ mod tests {
     }
 
     #[test]
-    fn times_are_anchored_once_and_strictly_increasing() {
+    fn times_follow_the_rtp_clock_and_strictly_increase() {
         let mut c = Clock::default();
         let nas = 1_765_000_000 * TICKS_PER_S;
         // the RTP clock starts anywhere: only the elapsed time counts
         assert_eq!(c.time(1000, 90_000, nas), nas);
-        assert_eq!(c.time(1000 + 3600, 90_000, nas + 999_999), nas + 3600, "the NAS clock is read once");
+        assert_eq!(c.time(1000 + 3600, 90_000, nas + 3600 + 500), nas + 3600, "a later arrival does not move the times");
         // a timestamp going back (decode order) is bumped by one tick and counted
-        assert_eq!(c.time(1000 + 1800, 90_000, 0), nas + 3601);
-        assert_eq!(c.time(1000 + 3600, 90_000, 0), nas + 3602);
+        assert_eq!(c.time(1000 + 1800, 90_000, nas + 4500), nas + 3601);
+        assert_eq!(c.time(1000 + 3600, 90_000, nas + 5000), nas + 3602);
         assert_eq!(c.bumped, 2);
-        assert_eq!(c.time(1000 + 7200, 90_000, 0), nas + 7200);
+        assert_eq!(c.time(1000 + 7200, 90_000, nas + 7300), nas + 7200);
         // another clock rate converts to 90 kHz
         let mut c = Clock::default();
         c.time(0, 1000, nas);
-        assert_eq!(c.time(40, 1000, 0), nas + 3600);
+        assert_eq!(c.time(40, 1000, nas + 3700), nas + 3600);
+    }
+
+    /// A camera (or relay) that sends its buffered GOP at once on connect, then real time:
+    /// the times end up at the capture time + the network delay, not a GOP ahead.
+    #[test]
+    fn a_buffered_gop_on_connect_does_not_put_the_times_ahead() {
+        let mut c = Clock::default();
+        let t0 = 1_765_000_000 * TICKS_PER_S;
+        let base = 123_456_i64;
+        let delay = 900; // 10 ms
+        let capture = |k: u64| t0 + k * 3600;
+        let mut last = 0;
+        for k in 0..300u64 {
+            // frames 0..50 (2 s at 25 fps) were buffered: they arrive at once, 20 µs apart, just
+            // before frame 50; then real time with up to 6 ms of jitter
+            let now = if k <= 50 { capture(50) + delay - (50 - k) * 2 } else { capture(k) + delay + (k % 7) * 90 };
+            let t = c.time(base + (k * 3600) as i64, 90_000, now);
+            assert!(t > last, "strictly increasing at {k}");
+            assert!(t <= now, "never after its receive time at {k}");
+            if k >= 50 {
+                assert_eq!(t, capture(k) + delay, "real-time frame {k} on the capture clock");
+            }
+            last = t;
+        }
+        assert_eq!(c.bumped, 0);
     }
 
     #[test]
@@ -651,7 +700,10 @@ mod tests {
         let mut tmp = [0u8; 4096];
         let mut playing = false;
         let mut sent = 0usize;
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        // real time (25 fps): the clock follows the least-delayed frame, so a faster sender
+        // would squeeze the times
+        let mut tick = tokio::time::interval(Duration::from_millis(40));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             while let Some(req) = take_request(&mut buf) {
                 let mut words = req.split_whitespace();
@@ -727,10 +779,15 @@ mod tests {
         let mut last = f.time_90k;
         for _ in 0..40 {
             let g = next(&mut rx).await.expect("a frame");
-            assert_eq!(g.time_90k, last + 3600, "RTP time, 25 fps");
+            // RTP time, 25 fps: a frame arriving late moves nothing; one arriving with less
+            // delay than every frame before (the first frames wait for the session's setup)
+            // takes its receive time, so a gap is at most one frame
+            let d = g.time_90k - last;
+            assert!((1..=3600).contains(&d), "RTP time, 25 fps: {d}");
             assert!(Arc::ptr_eq(&g.params, &f.params), "the parameters are shared");
             last = g.time_90k;
         }
+        assert!(last - f.time_90k >= 40 * 3600 - TICKS_PER_S / 2, "the RTP clock, not the arrivals: {}", last - f.time_90k);
         assert!(hub.health().connected && s.error(7).is_none());
         // a start with the same address and login keeps the session
         s.start(&camera(port, "/main"), bench(), hub.clone());

@@ -3,8 +3,8 @@
 //! shows it at `/surveillance` as a page of its own and handles the session; this bundle lives
 //! in the plugin's package, so the shell's wasm carries none of it.
 //!
-//! The rail with its sections: Live (stills until the video of V3), Timeline and Events (with
-//! the next version), Cameras and Settings.
+//! The rail with its sections: Live (video, V3), Timeline and Events (one screen of recorded
+//! footage, V4), Cameras and Settings.
 
 pub mod api;
 pub mod camera_page;
@@ -15,6 +15,17 @@ pub mod wizard;
 // V2: recordings (work package U)
 pub mod events;
 pub mod storage;
+// V3: live video (work package U)
+pub mod player;
+// V4: timeline and playback (work package U)
+pub mod calendar;
+pub mod export;
+pub mod lanes;
+pub mod playback;
+pub mod scrub;
+pub mod shortcuts;
+pub mod timeline;
+pub mod zone;
 
 use leptos::prelude::*;
 use rynas_api_types::surveillance::SurveillanceStatus;
@@ -186,7 +197,15 @@ fn Root() -> impl IntoView {
             </nav>
             <main class="sv-main">
                 // a camera's page and the add wizard carry their own title under the back link
-                <Show when=move || section.get() != Section::Cameras || cameras::Route::of_path(&page_path().get()) == cameras::Route::List>
+                // so does the Live section's single view (V3)
+                <Show when=move || {
+                    let p = page_path().get();
+                    match section.get() {
+                        Section::Cameras => cameras::Route::of_path(&p) == cameras::Route::List,
+                        Section::Live => live::single_of_path(&p).is_none(),
+                        _ => true,
+                    }
+                }>
                     <h1 class="sv-title">{move || t(section.get().key())}</h1>
                 </Show>
                 {move || match status.get() {
@@ -203,12 +222,11 @@ fn Root() -> impl IntoView {
                     .into_any(),
                     Status::Ready(_) if section.get() == Section::Cameras => view! { <cameras::CamerasSection/> }.into_any(),
                     Status::Ready(_) if section.get() == Section::Settings => view! { <camera_page::SettingsSection/> }.into_any(),
-                    // stills until the live video of V3
+                    // the live video (V3)
                     Status::Ready(_) if section.get() == Section::Live => view! { <live::LiveSection/> }.into_any(),
-                    // the recorded clips (V2)
-                    Status::Ready(_) if section.get() == Section::Events => view! { <events::EventsSection/> }.into_any(),
-                    // recordings and the event history come with the next version
-                    Status::Ready(_) => live::soon(section.get()),
+                    // the recordings: one screen, the list in front from the rail's Events (V4)
+                    Status::Ready(_) if section.get() == Section::Events => view! { <timeline::TimelineSection list=true/> }.into_any(),
+                    Status::Ready(_) => view! { <timeline::TimelineSection list=false/> }.into_any(),
                 }}
             </main>
         </div>

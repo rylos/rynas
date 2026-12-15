@@ -493,3 +493,31 @@ async fn continuous_mode_records_from_the_start_and_a_detach_closes_the_clip() {
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].4);
 }
+
+#[tokio::test]
+async fn every_event_of_a_clip_leaves_a_pulse() {
+    let s = Settings { post_s: 5, ..quick() };
+    let mut l = Live::new(&s);
+    l.rec.attach(1, l.hub.clone(), s.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let e = ev(EventKind::Motion, true);
+    let trigger = e.received_at_ms;
+    l.rec.event(1, &e);
+    until("recording", || l.rec.now(1).state == RecorderState::Recording).await;
+    l.push(10);
+    l.rec.event(1, &ev(EventKind::Pir, true));
+    l.rec.event(1, &ev(EventKind::Pir, false));
+    l.rec.event(1, &ev(EventKind::Motion, true));
+    l.rec.event(1, &ev(EventKind::Io, true));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    l.rec.shutdown(Duration::from_secs(5)).await;
+    let c = l.db.lock().unwrap();
+    let mut st = c.prepare("SELECT t_ms, kind FROM event_pulse ORDER BY rowid").unwrap();
+    let pulses: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(pulses.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["motion", "pir", "io"], "the trigger, then each new kind (a repeat is no trigger)");
+    assert_eq!(pulses[0].0 as u64, trigger);
+    let ev_id: i64 = c.query_row("SELECT id FROM event", [], |r| r.get(0)).unwrap();
+    drop(st);
+    c.execute("DELETE FROM event WHERE id = ?1", [ev_id]).unwrap();
+    assert_eq!(c.query_row("SELECT count(*) FROM event_pulse", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "pulses go with their clip");
+}

@@ -277,13 +277,22 @@ meta(key, value)
 
 | Path | Use | Milestone |
 |---|---|---|
-| **MSE over WebSocket** (`GET cameras/{id}/{stream}/live`, WS) | browser live: JSON hello with codec strings → client checks `MediaSource.isTypeSupported` → binary init segment + one fMP4 fragment per frame/GOP; `drop` message on slow clients (jump to the latest key frame); first frame from the prebuffer | V3 |
+| **MSE over WebSocket** (`GET cameras/{id}/live?stream&codecs`, WS) | browser live: JSON hello with codec strings → client checks `MediaSource.isTypeSupported` → binary init segment + one fMP4 fragment per frame/GOP; `drop` message on slow clients (jump to the latest key frame); first frame from the prebuffer | V3 |
 | **HLS fMP4** (`live.m3u8` LL-HLS, `vod.m3u8?from&to`) | Android (Media3), Safari/iOS; VOD segments are **byte ranges of the stored fragments** (`EXT-X-MAP` = init, no remux) | V3 (live), V4 (VOD) |
 | **`view.mp4?from&to`** | progressive MP4 for any range (new `moov` built from the fragment index + Range over existing `mdat` bytes), ETag, Range; download and export | V4 |
 | **WebRTC** (str0m, WHEP-style) | lowest latency, two-way audio | after V6 |
 
 - Grid tiles use the sub-stream, a maximised tile the main stream; switching keeps the old
   frame until the new key frame arrives.
+- **Done in V3** (`v3-work-packages.md`): one RTSP session per (camera, stream) shared by the
+  recorder and every viewer (`Ingest::watch` leases; a stream nobody records starts with its
+  first viewer and stops 10 s after the last). The WebSocket sends one fragment per frame from
+  the prebuffer's newest key frame; the client acknowledges what it received every 250 ms
+  (`LiveClientMsg::Ack`), because the socket, proxy and TCP buffers between plugin and browser
+  hold megabytes and hide a slow reader from the server's own writes; more than 1.5 s behind →
+  `drop`, resume at a key frame once the bytes in flight drained (or after 3 s of silence).
+  LL-HLS (`cameras/{id}/hls/{stream}/index.m3u8`, parts of ≈ 0.5 s, blocking reloads) for
+  Android and Safari, one muxer per watched stream while somebody fetches.
 - **H.265** (D-SV-H265, open): stored as is; when the browser cannot decode it, the sub-stream
   (H.264 on most cameras) is served with a notice; no transcode by default; optional on-demand
   VAAPI transcode only where a GPU decodes HEVC (J4125). The home cameras are H.264.

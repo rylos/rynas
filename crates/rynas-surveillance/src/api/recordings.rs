@@ -4,11 +4,12 @@
 //!
 //! | Method | Path | Answer | Right |
 //! |---|---|---|---|
-//! | GET | `events?camera&before&limit` | [`ClipList`], newest first | `playback` (cameras without it are left out) |
+//! | GET | `events?camera&before&limit` (V4: + `ClipFilter` keys, `from`, `to`, `cursor`) | [`ClipList`], newest first | `playback` (cameras without it are left out) |
 //! | GET | `events/{id}` | [`Clip`] | `playback` |
-//! | GET | `events/{id}/clip.mp4` | the clip as one fragmented MP4 (its files joined) | `export` |
-//! | GET | `cameras/{id}/record` | [`ManualState`] | any |
-//! | POST | `cameras/{id}/record` | [`ManualRecordInput`] → [`ManualRecording`] | `live` |
+//! | DELETE | `events/{id}` | 204; 409 while it records or when locked (V4, audit `delete`) | `manage` |
+//! | GET | `events/{id}/clip.mp4` | the clip as one fragmented MP4 (its files joined; V4: audit `download`) | `export` |
+//! | GET | `cameras/{id}/record` | [`ManualState`] (with the user's smart list, V3) | any |
+//! | POST | `cameras/{id}/record` | [`ManualRecordInput`] → [`ManualRecording`] (its `choice` counted, V3) | `live` |
 //! | PUT | `cameras/{id}/record` | [`ManualRecordInput`] → [`ManualRecording`] (new end) | `live` |
 //! | DELETE | `cameras/{id}/record` | 204 | `live` |
 //! | GET | `storage` | [`StorageStatus`] (the folder only for administrators) | any user |
@@ -33,12 +34,17 @@ use axum::routing::get;
 use axum::{Json, Router};
 use rusqlite::Connection;
 use rynas_api_types::error_codes;
-use rynas_api_types::surveillance::{Clip, ClipCause, ClipList, EventKind, MANUAL_MAX_S, ManualRecordInput, ManualRecording, ManualState, StorageStatus};
+use rynas_api_types::surveillance::{
+    AuditAction, Clip, ClipCause, ClipList, EventKind, MANUAL_MAX_S, MANUAL_RECENT_MAX, ManualChoice, ManualRecordInput, ManualRecording, ManualState, StorageStatus,
+};
 
 use super::path;
+use crate::audit;
 use crate::camera::rights;
 use crate::drivers::now_ms;
 use crate::record::RecordError;
+use crate::record::files;
+use crate::timeline::{self, clips};
 use crate::server::{Ctx, Fail, user_of, with_db};
 
 /// Clips per page unless asked otherwise, and at most.
@@ -86,30 +92,7 @@ pub fn manual_until(i: &ManualRecordInput, now: u64) -> Result<Option<u64>, Stri
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ListQuery {
-    camera: Option<u64>,
-    before: Option<u64>,
-    limit: Option<u32>,
-}
-
-impl ListQuery {
-    /// From the query string (unknown keys and unreadable numbers are ignored).
-    fn of(uri: &Uri) -> Self {
-        let mut q = Self::default();
-        for (k, v) in uri.query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')) {
-            match k {
-                "camera" => q.camera = v.parse().ok(),
-                "before" => q.before = v.parse().ok(),
-                "limit" => q.limit = v.parse().ok(),
-                _ => {}
-            }
-        }
-        q
-    }
-}
-
-fn kind_of(s: &str) -> EventKind {
+pub(crate) fn kind_of(s: &str) -> EventKind {
     serde_json::from_value(serde_json::Value::String(s.to_string())).unwrap_or(EventKind::Other)
 }
 
@@ -117,12 +100,15 @@ fn cause_of(s: &str) -> ClipCause {
     serde_json::from_value(serde_json::Value::String(s.to_string())).unwrap_or(ClipCause::Unknown)
 }
 
-const CLIP_COLUMNS: &str = "e.id, e.camera_id, e.cause, e.kind, e.kinds, e.triggers, e.by_user, e.start_ms, e.rec_start_ms, e.rec_end_ms, \
+/// The columns [`clip_row`] reads, on `event e`.
+pub(crate) const CLIP_COLUMNS: &str = "e.id, e.camera_id, e.cause, e.kind, e.kinds, e.triggers, e.by_user, e.start_ms, e.rec_start_ms, e.rec_end_ms, \
     (SELECT ifnull(sum(r.bytes), 0) FROM recording r WHERE r.event_id = e.id), \
     (SELECT count(*) FROM recording r WHERE r.event_id = e.id), \
     (SELECT ifnull(max(r.locked), 0) FROM recording r WHERE r.event_id = e.id)";
 
-fn clip_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
+/// A [`Clip`] from [`CLIP_COLUMNS`] (`reviewed` and the locks' cover are filled by
+/// `timeline::clips::decorate`).
+pub(crate) fn clip_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
     let kinds: String = r.get(4)?;
     let start: i64 = r.get(7)?;
     let rec_start: Option<i64> = r.get(8)?;
@@ -143,19 +129,8 @@ fn clip_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
         files: r.get::<_, i64>(11)? as u32,
         open: rec_end.is_none(),
         locked: r.get::<_, i64>(12)? != 0,
+        reviewed: false,
     })
-}
-
-/// Clips of `cameras`, newest first, triggered before `before` (ms).
-pub fn list_clips(c: &Connection, cameras: &[u64], before: Option<u64>, limit: u32) -> Result<Vec<Clip>, String> {
-    if cameras.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids = cameras.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-    let sql = format!("SELECT {CLIP_COLUMNS} FROM event e WHERE e.camera_id IN ({ids}) AND e.start_ms < ?1 ORDER BY e.start_ms DESC, e.id DESC LIMIT ?2");
-    let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = st.query_map((before.unwrap_or(i64::MAX as u64) as i64, i64::from(limit)), clip_row).map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
 /// One clip.
@@ -175,42 +150,42 @@ pub fn clip_files(c: &Connection, id: u64) -> Result<Vec<String>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-/// `GET events`.
+/// `GET events`: V4's filter keys, `from`/`to`, `cursor` (V2's `camera` and `before` too).
 async fn list(State(ctx): State<Ctx>, h: HeaderMap, uri: Uri) -> Result<Json<ClipList>, Fail> {
     let user = user_of(&h)?;
-    let q = ListQuery::of(&uri);
-    let grants = ctx.registry.grants();
-    let mut names = std::collections::HashMap::new();
-    let cameras: Vec<u64> = ctx
-        .registry
-        .list()
-        .into_iter()
-        .filter(|e| q.camera.is_none_or(|c| c == e.camera.id))
-        .filter(|e| rights::rights(&ctx.access, &grants, &user, e.camera.id).playback)
-        .map(|e| {
-            names.insert(e.camera.id, e.camera.name);
-            e.camera.id
-        })
-        .collect();
-    if let Some(c) = q.camera
-        && cameras.is_empty()
-    {
-        rights_on(&ctx, &user, c)?;
-        return Err(forbidden(&format!("the recordings of camera {c}")));
+    let p = timeline::query_pairs(&uri);
+    let filter = timeline::filter_of(&p);
+    let cams = timeline::playable(&ctx, &user, &filter.cameras)?;
+    let limit = timeline::q::<u32>(&p, "limit").unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX);
+    let cursor = timeline::q::<String>(&p, "cursor").and_then(|s| clips::parse_cursor(&s));
+    let before: Option<u64> = timeline::q(&p, "before");
+    let to = match (timeline::q::<u64>(&p, "to"), before) {
+        (Some(t), Some(b)) => Some(t.min(b)),
+        (t, b) => t.or(b),
+    };
+    let page = clips::Page { from_ms: timeline::q(&p, "from"), to_ms: to, cursor };
+    let ids: Vec<u64> = cams.iter().map(|c| c.0).collect();
+    let now = now_ms();
+    let mut list = with_db(&ctx, move |c| clips::list(c, &clips::Sel { cameras: &ids, filter: &filter, user: &user, now_ms: now }, page, limit)).await?;
+    for c in &mut list {
+        c.camera = cams.iter().find(|x| x.0 == c.camera_id).map(|x| x.1.clone()).unwrap_or_default();
     }
-    let limit = q.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX);
-    let before = q.before;
-    let mut clips = with_db(&ctx, move |c| list_clips(c, &cameras, before, limit)).await?;
-    for c in &mut clips {
-        c.camera = names.get(&c.camera_id).cloned().unwrap_or_default();
-    }
-    let next_before = (clips.len() == limit as usize).then(|| clips.last().map(|c| c.trigger_ms)).flatten();
-    Ok(Json(ClipList { clips, next_before }))
+    let full = list.len() == limit as usize;
+    let next_before = full.then(|| list.last().map(|c| c.start_ms)).flatten();
+    let next_cursor = full.then(|| list.last().map(clips::cursor_of)).flatten();
+    Ok(Json(ClipList { clips: list, next_before, next_cursor }))
 }
 
 /// A clip the user may see with `right` (404 otherwise, as a camera without any right).
 async fn clip_for(ctx: &Ctx, user: &str, id: u64, export: bool) -> Result<Clip, Fail> {
-    let mut c = with_db(ctx, move |c| clip(c, id)).await?.ok_or_else(|| not_found("clip"))?;
+    let who = user.to_string();
+    let mut c = with_db(ctx, move |c| {
+        let mut k = clip(c, id)?;
+        clips::decorate(c, &who, now_ms(), k.as_mut_slice())?;
+        Ok(k)
+    })
+    .await?
+    .ok_or_else(|| not_found("clip"))?;
     let r = rights_on(ctx, user, c.camera_id).map_err(|_| not_found("clip"))?;
     if !r.playback && !(export && r.export) {
         return Err(not_found("clip"));
@@ -226,6 +201,62 @@ async fn clip_for(ctx: &Ctx, user: &str, id: u64, export: bool) -> Result<Clip, 
 async fn get_one(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<Json<Clip>, Fail> {
     let user = user_of(&h)?;
     Ok(Json(clip_for(&ctx, &user, id, false).await?))
+}
+
+/// Why a clip is not deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// It still records.
+    Open,
+    /// A file is flagged locked or the clip lies in a lock (also one taken meanwhile).
+    Locked,
+}
+
+/// Deletes clip `id`'s files and row below `root` at `now_ms` (`Ok(Err(_))`: refused, nothing
+/// or only unprotected files deleted).
+pub(crate) fn delete_clip_now(db: &std::sync::Mutex<Connection>, root: &std::path::Path, id: u64, now_ms: u64) -> Result<Result<(), Kept>, String> {
+    let rows = {
+        let c = db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut k = clip(&c, id)?;
+        clips::decorate(&c, "", now_ms, k.as_mut_slice())?;
+        match k {
+            None => return Ok(Ok(())),
+            Some(k) if k.open => return Ok(Err(Kept::Open)),
+            Some(k) if k.locked => return Ok(Err(Kept::Locked)),
+            Some(_) => files::clip_rows(&c, id)?,
+        }
+    };
+    if files::delete_files(db, root, &rows, now_ms)? < rows.len() {
+        return Ok(Err(Kept::Locked));
+    }
+    let c = db.lock().unwrap_or_else(|e| e.into_inner());
+    c.execute("DELETE FROM event WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM recording WHERE event_id = ?1)", [id as i64]).map_err(|e| e.to_string())?;
+    Ok(Ok(()))
+}
+
+/// `DELETE events/{id}`.
+async fn delete_clip(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<StatusCode, Fail> {
+    let user = user_of(&h)?;
+    let k = with_db(&ctx, move |c| clip(c, id)).await?.ok_or_else(|| not_found("clip"))?;
+    if !rights_on(&ctx, &user, k.camera_id).map_err(|_| not_found("clip"))?.manage {
+        return Err(forbidden("deleting recordings"));
+    }
+    let root = ctx.pipeline.storage.root().ok_or_else(|| Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "no recordings folder".into()))?;
+    let db = ctx.db.clone();
+    let now = now_ms();
+    let r = tokio::task::spawn_blocking(move || delete_clip_now(&db, &root, id, now)).await.map_err(|e| e.to_string()).and_then(|r| r).map_err(|e| {
+        tracing::warn!("clip {id}: {e}");
+        Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, "the clip could not be deleted".into())
+    })?;
+    match r {
+        Err(Kept::Open) => return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "the clip is still recording".into())),
+        Err(Kept::Locked) => return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "the clip is locked".into())),
+        Ok(()) => {}
+    }
+    let who = user.clone();
+    with_db(&ctx, move |c| audit::record(c, now, &who, AuditAction::Delete, Some(k.camera_id), Some(k.start_ms), k.end_ms, &format!("clip {id}"))).await?;
+    tracing::info!("clip {id} deleted by {user}");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The byte ranges of `files` that make one MP4: `(path, from, to)`.
@@ -292,6 +323,8 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> 
     if plan.is_empty() {
         return Err(not_found("recording of this clip"));
     }
+    let (who, cam, from, to) = (user.clone(), c.camera_id, c.start_ms, c.end_ms);
+    with_db(&ctx, move |db| audit::record(db, now_ms(), &who, AuditAction::Download, Some(cam), Some(from), to, &format!("clip {id}"))).await?;
     let total: u64 = plan.iter().map(|(_, a, b)| b - a).sum();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
     // read on a blocking thread, a chunk at a time (a long clip never sits in RAM)
@@ -343,7 +376,47 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> 
 async fn manual_get(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<Json<ManualState>, Fail> {
     let user = user_of(&h)?;
     rights_on(&ctx, &user, id)?;
-    Ok(Json(ManualState { camera_id: id, manual: ctx.pipeline.recorder.now(id).manual }))
+    let who = user.clone();
+    let recent = with_db(&ctx, move |c| recent_choices(c, &who, id)).await?;
+    Ok(Json(ManualState { camera_id: id, manual: ctx.pipeline.recorder.now(id).manual, recent }))
+}
+
+/// A choice worth remembering: the values the list can offer again.
+fn valid_choice(c: &ManualChoice) -> bool {
+    match *c {
+        ManualChoice::For { duration_s } => (1..=MANUAL_MAX_S).contains(&duration_s),
+        ManualChoice::Until { minute } => minute < 24 * 60,
+        ManualChoice::Open => true,
+    }
+}
+
+/// Counts one use of `choice` by `user` on camera `id` (V3 smart list).
+pub fn remember_choice(c: &Connection, user: &str, id: u64, choice: &ManualChoice, now: u64) -> Result<(), String> {
+    let json = serde_json::to_string(choice).map_err(|e| e.to_string())?;
+    c.execute(
+        "INSERT INTO manual_use (user, camera_id, choice, uses, last_ms) VALUES (?1, ?2, ?3, 1, ?4)
+         ON CONFLICT (user, camera_id, choice) DO UPDATE SET uses = uses + 1, last_ms = excluded.last_ms",
+        rusqlite::params![user, id as i64, json, now as i64],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// `user`'s most used choices on camera `id`, most used first (ties: the latest first).
+pub fn recent_choices(c: &Connection, user: &str, id: u64) -> Result<Vec<ManualChoice>, String> {
+    let mut st = c
+        .prepare_cached("SELECT choice FROM manual_use WHERE user = ?1 AND camera_id = ?2 ORDER BY uses DESC, last_ms DESC LIMIT ?3")
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map(rusqlite::params![user, id as i64, MANUAL_RECENT_MAX as i64], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        if let Ok(ch) = serde_json::from_str::<ManualChoice>(&r.map_err(|e| e.to_string())?) {
+            out.push(ch);
+        }
+    }
+    Ok(out)
 }
 
 fn may_record(ctx: &Ctx, user: &str, id: u64) -> Result<(), Fail> {
@@ -357,6 +430,13 @@ async fn manual_start(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>,
     let until = manual_until(&body, now_ms()).map_err(|m| Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, m))?;
     let m = ctx.pipeline.recorder.manual_start(id, &user, until).await.map_err(record_failed)?;
     tracing::info!("camera {id}: manual recording started by {user}");
+    // the smart list (V3): the disk is awake anyway, a recording starts
+    if let Some(ch) = body.choice.filter(valid_choice) {
+        let who = user.clone();
+        if let Err(e) = with_db(&ctx, move |c| remember_choice(c, &who, id, &ch, now_ms())).await {
+            tracing::debug!("camera {id}: choice not remembered: {}", e.2);
+        }
+    }
     Ok(Json(m))
 }
 
@@ -400,7 +480,7 @@ async fn storage(State(ctx): State<Ctx>, h: HeaderMap) -> Result<Json<StorageSta
 pub(crate) fn routes() -> Router<Ctx> {
     Router::new()
         .route(&path("events"), get(list))
-        .route(&path("events/{id}"), get(get_one))
+        .route(&path("events/{id}"), get(get_one).delete(delete_clip))
         .route(&path("events/{id}/clip.mp4"), get(download))
         .route(&path("cameras/{id}/record"), get(manual_get).post(manual_start).put(manual_set).delete(manual_stop))
         .route(&path("storage"), get(storage))
@@ -414,19 +494,34 @@ mod tests {
     fn manual_durations_are_checked() {
         let now = 1_000_000;
         assert_eq!(manual_until(&ManualRecordInput::default(), now), Ok(None));
-        assert_eq!(manual_until(&ManualRecordInput { duration_s: Some(60), until_ms: None }, now), Ok(Some(now + 60_000)));
-        assert!(manual_until(&ManualRecordInput { duration_s: Some(0), until_ms: None }, now).is_err());
-        assert!(manual_until(&ManualRecordInput { duration_s: Some(MANUAL_MAX_S + 1), until_ms: None }, now).is_err());
-        assert!(manual_until(&ManualRecordInput { duration_s: Some(1), until_ms: Some(now + 5) }, now).is_err());
-        assert!(manual_until(&ManualRecordInput { duration_s: None, until_ms: Some(now) }, now).is_err());
-        assert_eq!(manual_until(&ManualRecordInput { duration_s: None, until_ms: Some(now + 5) }, now), Ok(Some(now + 5)));
+        assert_eq!(manual_until(&ManualRecordInput { duration_s: Some(60), until_ms: None, choice: None }, now), Ok(Some(now + 60_000)));
+        assert!(manual_until(&ManualRecordInput { duration_s: Some(0), until_ms: None, choice: None }, now).is_err());
+        assert!(manual_until(&ManualRecordInput { duration_s: Some(MANUAL_MAX_S + 1), until_ms: None, choice: None }, now).is_err());
+        assert!(manual_until(&ManualRecordInput { duration_s: Some(1), until_ms: Some(now + 5), choice: None }, now).is_err());
+        assert!(manual_until(&ManualRecordInput { duration_s: None, until_ms: Some(now), choice: None }, now).is_err());
+        assert_eq!(manual_until(&ManualRecordInput { duration_s: None, until_ms: Some(now + 5), choice: None }, now), Ok(Some(now + 5)));
     }
 
     #[test]
-    fn the_list_query_is_read() {
-        let u: Uri = "/x/events?camera=3&before=1700&limit=x&other=1".parse().unwrap();
-        assert_eq!(ListQuery::of(&u), ListQuery { camera: Some(3), before: Some(1700), limit: None });
-        assert_eq!(ListQuery::of(&"/x/events".parse().unwrap()), ListQuery::default());
+    fn the_smart_list_puts_the_most_used_choices_first() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::db::open(&d.path().join(crate::db::FILE)).unwrap();
+        c.execute_batch("INSERT INTO camera (id, name, host) VALUES (1, 'A', 'h'), (2, 'B', 'h');").unwrap();
+        let hour = ManualChoice::For { duration_s: 3600 };
+        let seven = ManualChoice::Until { minute: 7 * 60 };
+        for (ch, t) in [(hour, 1), (seven, 2), (hour, 3), (ManualChoice::Open, 4), (ManualChoice::For { duration_s: 60 }, 5)] {
+            remember_choice(&c, "ann", 1, &ch, t).unwrap();
+        }
+        remember_choice(&c, "bob", 1, &seven, 9).unwrap();
+        remember_choice(&c, "ann", 2, &seven, 9).unwrap();
+        // hour twice; then the latest of the single uses
+        assert_eq!(recent_choices(&c, "ann", 1).unwrap(), [hour, ManualChoice::For { duration_s: 60 }, ManualChoice::Open]);
+        assert_eq!(recent_choices(&c, "bob", 1).unwrap(), [seven]);
+        assert!(recent_choices(&c, "eve", 1).unwrap().is_empty());
+        c.execute("DELETE FROM camera WHERE id = 1", []).unwrap();
+        assert!(recent_choices(&c, "ann", 1).unwrap().is_empty(), "gone with the camera");
+        assert!(valid_choice(&seven) && !valid_choice(&ManualChoice::Until { minute: 1440 }) && !valid_choice(&ManualChoice::For { duration_s: 0 }));
+        assert_eq!(serde_json::to_string(&seven).unwrap(), r#"{"kind":"until","minute":420}"#);
     }
 
     #[test]
@@ -450,15 +545,51 @@ mod tests {
                (1, 'a/1.mp4', 0, 1, 100, 10), (1, 'a/2.mp4', 2, 3, 50, 10);",
         )
         .unwrap();
-        let all = list_clips(&c, &[1, 2], None, 10).unwrap();
+        let none = rynas_api_types::surveillance::ClipFilter::default();
+        let sel = clips::Sel { cameras: &[1, 2], filter: &none, user: "ann", now_ms: 10_000 };
+        let all = clips::list(&c, &sel, clips::Page::default(), 10).unwrap();
         assert_eq!(all.iter().map(|c| c.id).collect::<Vec<_>>(), [12, 11, 10]);
         let a = &all[2];
         assert_eq!((a.cause, a.kind, a.kinds.clone(), a.events, a.bytes, a.files, a.open), (ClipCause::Event, EventKind::Motion, vec![EventKind::Motion, EventKind::Pir], 3, 150, 2, false));
         assert!(all[1].open && all[1].cause == ClipCause::Manual);
-        assert_eq!(list_clips(&c, &[1], Some(3000), 10).unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [10]);
-        assert!(list_clips(&c, &[], None, 10).unwrap().is_empty());
+        // V2's `before` is a bound on the start
+        let one = clips::Sel { cameras: &[1], ..sel.clone() };
+        assert_eq!(clips::list(&c, &one, clips::Page { to_ms: Some(2000), ..clips::Page::default() }, 10).unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [10]);
+        assert!(clips::list(&c, &clips::Sel { cameras: &[], ..sel.clone() }, clips::Page::default(), 10).unwrap().is_empty());
         assert_eq!(clip_files(&c, 10).unwrap(), ["a/1.mp4", "a/2.mp4"]);
         assert_eq!(clip(&c, 12).unwrap().unwrap().start_ms, 2000);
         assert!(clip(&c, 99).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_clip_is_deleted_unless_open_or_locked() {
+        let d = tempfile::tempdir().unwrap();
+        let db = std::sync::Mutex::new(crate::db::open(&d.path().join(crate::db::FILE)).unwrap());
+        let root = d.path().join("rec");
+        {
+            let c = db.lock().unwrap();
+            c.execute_batch(
+                "INSERT INTO camera (id, name, host) VALUES (1, 'A', 'h');
+                 INSERT INTO event (id, camera_id, kind, source, start_ms, cause, rec_start_ms, rec_end_ms) VALUES
+                   (10, 1, 'motion', 'x', 1000, 'event', 1000, 3000), (11, 1, 'motion', 'x', 5000, 'event', 5000, NULL),
+                   (12, 1, 'motion', 'x', 7000, 'event', 7000, 8000);
+                 INSERT INTO recording (camera_id, file, start_90k, end_90k, bytes, event_id, open) VALUES
+                   (1, '1/a.mp4', 90000, 180000, 1, 10, 0), (1, '1/b.mp4', 180000, 270000, 1, 10, 0),
+                   (1, '1/c.mp4', 450000, 450000, 1, 11, 1), (1, '1/d.mp4', 630000, 720000, 1, 12, 0);
+                 INSERT INTO lock (camera_ids, from_ms, to_ms, by_user) VALUES ('[1]', 7500, 7600, 'a');",
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("1")).unwrap();
+            for f in ["a", "b", "c", "d"] {
+                std::fs::write(root.join(format!("1/{f}.mp4")), b"x").unwrap();
+            }
+        }
+        assert_eq!(delete_clip_now(&db, &root, 11, 10_000).unwrap(), Err(Kept::Open));
+        assert_eq!(delete_clip_now(&db, &root, 12, 10_000).unwrap(), Err(Kept::Locked));
+        assert_eq!(delete_clip_now(&db, &root, 10, 10_000).unwrap(), Ok(()));
+        assert!(!root.join("1/a.mp4").exists() && !root.join("1/b.mp4").exists());
+        assert!(root.join("1/c.mp4").exists() && root.join("1/d.mp4").exists());
+        let c = db.lock().unwrap();
+        assert!(clip(&c, 10).unwrap().is_none() && clip(&c, 12).unwrap().is_some());
     }
 }

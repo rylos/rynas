@@ -204,6 +204,53 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE recording ADD COLUMN role TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'sub'));
     CREATE INDEX recording_event ON recording (event_id);
     CREATE INDEX recording_open ON recording (open) WHERE open != 0;",
+    // 5: V3 (docs/surveillance/v3-work-packages.md): the manual-recording choices each user
+    // made on each camera (`ManualChoice` as JSON), for the smart list (D-SV-MANUAL). Written
+    // only when a user starts a manual recording.
+    "CREATE TABLE manual_use (
+        user TEXT NOT NULL,
+        camera_id INTEGER NOT NULL REFERENCES camera(id) ON DELETE CASCADE,
+        choice TEXT NOT NULL,
+        uses INTEGER NOT NULL DEFAULT 0,
+        last_ms INTEGER NOT NULL,
+        PRIMARY KEY (user, camera_id, choice)
+    ) WITHOUT ROWID;",
+    // 6: V4 (docs/surveillance/v4-work-packages.md): the camera events merged into each clip
+    // (one row per trigger: the timeline's activity density; written with the clip's own
+    // update, while it records), the lock's creation time, the audit of views, exports,
+    // downloads, locks and deletes (no camera reference: entries outlive their camera), the
+    // export records (nothing copied: files are streamed from the recordings), and indexes for
+    // the per-user review state and the time-ordered clip lists.
+    "CREATE TABLE event_pulse (
+        event_id INTEGER NOT NULL REFERENCES event(id) ON DELETE CASCADE,
+        t_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL
+    );
+    CREATE INDEX event_pulse_event ON event_pulse (event_id, t_ms);
+    ALTER TABLE lock ADD COLUMN created_ms INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE audit (
+        id INTEGER PRIMARY KEY,
+        t_ms INTEGER NOT NULL,
+        user TEXT NOT NULL,
+        action TEXT NOT NULL,
+        camera_id INTEGER,
+        from_ms INTEGER,
+        to_ms INTEGER,
+        detail TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX audit_t ON audit (t_ms);
+    CREATE TABLE export (
+        id INTEGER PRIMARY KEY,
+        by_user TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        camera_ids TEXT NOT NULL DEFAULT '[]',
+        from_ms INTEGER NOT NULL,
+        to_ms INTEGER NOT NULL,
+        merge INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX event_review_user ON event_review (user, event_id);
+    CREATE INDEX event_camera_rec ON event (camera_id, rec_start_ms);",
 ];
 
 /// The schema version this build writes.
