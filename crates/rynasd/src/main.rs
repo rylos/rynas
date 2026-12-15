@@ -1531,6 +1531,12 @@ fn main() -> std::io::Result<()> {
                 system_usb_ids,
             );
             let _ = ops.removable.set(removable.clone());
+            // issue #114: backup jobs bound to a drive start when it is plugged in, and the
+            // machine's buzzer (a hardware module's) signals them
+            if let Some(restic) = rynasd::restic_backup::SVC.get() {
+                rynasd::restic_backup::removable::set_feedback(opened.modules.device_feedback());
+                rynasd::restic_backup::removable::init(removable.clone(), restic.clone());
+            }
             rynasd::removable::spawn_watch(removable.clone());
             // the file manager lists mounted removable volumes and ejects their drives; the
             // jobs' links to the phones exist before its manager starts the clean-up of the

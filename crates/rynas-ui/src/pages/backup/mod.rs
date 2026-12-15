@@ -23,6 +23,7 @@ mod restic_restore;
 mod restic_retention;
 mod restic_runs;
 mod restic_space;
+mod restic_usb;
 mod restic_verify;
 pub mod settings_file;
 

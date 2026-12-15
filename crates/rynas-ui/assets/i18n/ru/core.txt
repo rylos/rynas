@@ -196,6 +196,22 @@ nev.backup.job_ok.title	Задание резервного копировани
 nev.backup.job_ok.body	Результат: {result}. Вывод можно посмотреть в журнале задач.
 nev.backup.job_finished.title	Задание резервного копирования «{name}» завершено
 nev.backup.job_finished.body	Результат: {result}. Вывод можно посмотреть в журнале задач.
+nev.backup.usb_started.title	Идёт копирование {drive}
+nev.backup.usb_started.body	Задание {name}: не отключайте накопитель до окончания копирования.
+nev.backup.usb_done.title	{drive} скопирован: его можно отключить
+nev.backup.usb_done.body	Скопирован заданием {jobs} и безопасно извлечён.
+nev.backup.usb_done_mounted.title	{drive} скопирован
+nev.backup.usb_done_mounted.body	Скопирован заданием {jobs}. Накопитель остаётся подключённым: безопасно извлеките его перед отключением.
+nev.backup.usb_not_ejected.title	{drive} скопирован, но не извлечён безопасно
+nev.backup.usb_not_ejected.body	Пока не отключайте его: {error}. Безопасно извлеките его в разделе «Съёмные диски».
+nev.backup.usb_failed.title	Ошибка копирования {drive}
+nev.backup.usb_failed.body	Накопитель остаётся подключённым; отключать его пока небезопасно. {error}
+nev.backup.usb_interrupted.title	{drive} отключён во время копирования
+nev.backup.usb_interrupted.body	Копирование не завершено; оно запустится снова при следующем подключении.
+nev.backup.usb_ignored.title	{drive} не скопирован заданием {name}
+nev.backup.usb_ignored.body	{reason}
+nev.backup.usb_skipped.title	{drive} не скопирован заданием {name}
+nev.backup.usb_skipped.body	{reason}
 nev.backup.growth.title	Задание резервного копирования «{name}» добавило {added}
 nev.backup.growth.body	Запуск добавил в репозиторий {added} — больше порога оповещения {threshold}.
 nev.backup.file_changes.title	Задание резервного копирования «{name}»: изменено много файлов
@@ -8005,6 +8021,43 @@ bk.preset.custom	Свой выбор
 bk.preset.settings	Только настройки
 bk.preset.custom_help	Выберите ниже общие папки, приложения и папки.
 bk.preset.settings_help	Только конфигурация rynas, каждый день: она небольшая, и её первой восстанавливают на новом NAS.
+bk.preset.usb	USB-накопитель
+bk.preset.usb_help	USB-накопитель или карта памяти: копируется при подключении, затем безопасно извлекается.
+bk.v.usb	Выберите USB-накопитель для резервного копирования.
+bk.v.usb_folder	Папка на накопителе не может содержать "..".
+bk.usb.source	{drive} ({folder})
+bk.usb.none	USB-накопители не подключены. Подключите накопитель и нажмите «Обновить».
+bk.usb.drive	Накопитель
+bk.usb.drive_help	Накопитель распознаётся по UUID файловой системы: подойдёт любой USB-порт.
+bk.usb.bound_to	Уже копируется заданием {jobs}
+bk.usb.uuid	UUID {uuid}
+bk.usb.no_uuid	Нет UUID файловой системы: выбрать нельзя.
+bk.usb.locked	Зашифрован: сначала разблокируйте его в разделе «Съёмные диски».
+bk.usb.not_plugged	Сейчас не подключён
+bk.usb.refresh	Обновить
+bk.usb.folder	Папка на накопителе
+bk.usb.folder_help	Пусто: весь накопитель.
+bk.usb.serial	Только этот накопитель
+bk.usb.serial_help	Также проверяется серийный номер: копия накопителя с тем же UUID не копируется.
+bk.usb.read_only	Только чтение во время копирования
+bk.usb.read_only_help	Во время чтения накопитель нельзя изменить; после копирования запись снова разрешается.
+bk.usb.eject	Безопасно извлечь после успешного копирования
+bk.usb.eject_help	После ошибки накопитель всегда остаётся подключённым.
+bk.usb.signals	Звуковой сигнал в начале, в конце и при ошибке
+bk.usb.signals_help	Уведомления отправляются всегда.
+bk.usb.signals_none	У этого NAS нет зуммера, доступного rynas: только уведомления.
+bk.usb.when	При подключении накопителя
+bk.usb.when_help	Также кнопкой «Создать копию сейчас», пока накопитель подключён. Подключение во время выполнения задания игнорируется; несколько накопителей копируются по очереди.
+bk.usb.trigger	При подключении
+bk.usb.plugged	Подключён
+bk.usb.not_plugged_short	Не подключён
+bk.usb.o.ejected	Скопирован, безопасно извлечён
+bk.usb.o.done	Скопирован
+bk.usb.o.not_ejected	Скопирован, не извлечён
+bk.usb.o.failed	Ошибка, накопитель подключён
+bk.usb.o.interrupted	Извлечён во время копирования
+bk.usb.o.ignored	Подключён во время выполнения: пропущено
+bk.usb.o.skipped	Не скопирован
 bk.preset.settings_desc	Настройки rynas
 bk.ar.open	Восстановить приложение
 bk.ar.title	Восстановление приложения {name}

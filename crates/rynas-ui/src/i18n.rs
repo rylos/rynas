@@ -734,6 +734,22 @@ dict! { BLOB, LENS;
     "nev.backup.job_ok.body" => "Result: {result}. See the task history for the output.";
     "nev.backup.job_finished.title" => "Backup job {name} finished";
     "nev.backup.job_finished.body" => "Result: {result}. See the task history for the output.";
+    "nev.backup.usb_started.title" => "Backing up {drive}";
+    "nev.backup.usb_started.body" => "Job {name}: do not unplug the drive until the backup is done.";
+    "nev.backup.usb_done.title" => "{drive} backed up: it can be unplugged";
+    "nev.backup.usb_done.body" => "Backed up by {jobs} and removed safely.";
+    "nev.backup.usb_done_mounted.title" => "{drive} backed up";
+    "nev.backup.usb_done_mounted.body" => "Backed up by {jobs}. It stays mounted: remove it safely before unplugging it.";
+    "nev.backup.usb_not_ejected.title" => "{drive} backed up but not removed safely";
+    "nev.backup.usb_not_ejected.body" => "Do not unplug it yet: {error}. Remove it safely from Removable drives.";
+    "nev.backup.usb_failed.title" => "Backup of {drive} failed";
+    "nev.backup.usb_failed.body" => "The drive stays mounted; it is not safe to unplug it yet. {error}";
+    "nev.backup.usb_interrupted.title" => "{drive} was unplugged during its backup";
+    "nev.backup.usb_interrupted.body" => "The backup did not finish; it runs again the next time the drive is plugged in.";
+    "nev.backup.usb_ignored.title" => "{drive} not backed up by {name}";
+    "nev.backup.usb_ignored.body" => "{reason}";
+    "nev.backup.usb_skipped.title" => "{drive} not backed up by {name}";
+    "nev.backup.usb_skipped.body" => "{reason}";
     "nev.backup.growth.title" => "Backup job {name} added {added}";
     "nev.backup.growth.body" => "The run added {added} to the repository, more than the alert threshold of {threshold}.";
     "nev.backup.file_changes.title" => "Backup job {name}: many files changed";
@@ -4928,6 +4944,43 @@ dict! { BLOB, LENS;
     "bk.preset.custom_help" => "Choose shares, apps and folders below.";
     "bk.preset.settings_help" => "The rynas configuration only, every day: small, and the first thing to restore on a new NAS.";
     "bk.preset.settings_desc" => "rynas settings";
+    "bk.preset.usb" => "A USB drive";
+    "bk.preset.usb_help" => "A USB drive or memory card, backed up when it is plugged in, then removed safely.";
+    "bk.v.usb" => "Choose the USB drive to back up.";
+    "bk.v.usb_folder" => "The folder on the drive cannot contain \"..\".";
+    "bk.usb.source" => "{drive} ({folder})";
+    "bk.usb.none" => "No USB drive is plugged in. Plug it in, then choose Refresh.";
+    "bk.usb.drive" => "Drive";
+    "bk.usb.drive_help" => "The drive is recognized by its filesystem UUID: any USB port works.";
+    "bk.usb.bound_to" => "Already backed up by {jobs}";
+    "bk.usb.uuid" => "UUID {uuid}";
+    "bk.usb.no_uuid" => "No filesystem UUID: it cannot be chosen.";
+    "bk.usb.locked" => "Encrypted: unlock it first in Removable drives.";
+    "bk.usb.not_plugged" => "Not plugged in now";
+    "bk.usb.refresh" => "Refresh";
+    "bk.usb.folder" => "Folder on the drive";
+    "bk.usb.folder_help" => "Empty: the whole drive.";
+    "bk.usb.serial" => "Only this drive";
+    "bk.usb.serial_help" => "Also checks the drive's serial number: a copy of the drive with the same UUID is not backed up.";
+    "bk.usb.read_only" => "Read-only during the backup";
+    "bk.usb.read_only_help" => "Nothing can change the drive while it is read; it is made writable again afterwards.";
+    "bk.usb.eject" => "Remove safely after a successful backup";
+    "bk.usb.eject_help" => "After a failure the drive always stays mounted.";
+    "bk.usb.signals" => "Beep at start, end and on errors";
+    "bk.usb.signals_help" => "Notifications are always sent.";
+    "bk.usb.signals_none" => "This NAS has no buzzer rynas can use: only notifications.";
+    "bk.usb.when" => "When the drive is plugged in";
+    "bk.usb.when_help" => "Also with Back up now while it is plugged in. A plug-in while the job runs is ignored; several drives plugged together are backed up one after the other.";
+    "bk.usb.trigger" => "When plugged in";
+    "bk.usb.plugged" => "Plugged in";
+    "bk.usb.not_plugged_short" => "Not plugged in";
+    "bk.usb.o.ejected" => "Backed up, removed safely";
+    "bk.usb.o.done" => "Backed up";
+    "bk.usb.o.not_ejected" => "Backed up, not removed";
+    "bk.usb.o.failed" => "Failed, still mounted";
+    "bk.usb.o.interrupted" => "Unplugged during the backup";
+    "bk.usb.o.ignored" => "Plugged in during a run: ignored";
+    "bk.usb.o.skipped" => "Not backed up";
     "bk.ar.open" => "Restore app";
     "bk.ar.title" => "Restore the app {name}";
     "bk.ar.version" => "Version";
@@ -9613,7 +9666,7 @@ mod tests {
                 || s.contains("example")
                 || matches!(s, "a.b" | "metrics.sample" | "hardware.status" | "task.started" | "task.updated" | "task.finished" | "removable.state" | "docker.stats" | "docker.changed" | "storage.changed" | "config.pending" | "pcbackup.restore_request" | "pcbackup.restore_resolved" | "files.devices" | "eth0.10")
                 // task types named to the task store (`tasks::use_task`, `tasks::reports`)
-                || matches!(s, "config.apply" | "space.preview" | "space.scan" | "pcbackup.usage" | "crypt.create" | "replication.run" | "updates.status")
+                || matches!(s, "config.apply" | "space.preview" | "space.scan" | "pcbackup.usage" | "crypt.create" | "backup.run" | "replication.run" | "updates.status")
         };
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).expect("src dir").flatten() {

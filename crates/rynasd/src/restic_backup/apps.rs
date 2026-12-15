@@ -843,6 +843,7 @@ impl AppRun {
                     read: p.display().to_string(),
                     as_path: app_path(&a.app.stack),
                     excludes: Vec::new(),
+                    ignore_ctime: false,
                 })
             })
             .collect();
@@ -861,6 +862,7 @@ impl AppRun {
                         excludes: super::anchored_to(&ex, &f.path, &read),
                         read,
                         as_path: f.path.clone(),
+                        ignore_ctime: false,
                     });
                 }
             }
@@ -877,6 +879,7 @@ impl AppRun {
                     excludes: super::anchored_to(&ex, &v.path, &read),
                     read,
                     as_path: v.path.clone(),
+                    ignore_ctime: false,
                 });
             }
         }

@@ -155,6 +155,17 @@ struct Inner {
     /// The include file as last written.
     smb_written: Option<String>,
     first: bool,
+    /// Drives a job is reading (issue #114): drive name → what (`backup job docs`). Unmount,
+    /// lock and safe removal are refused meanwhile.
+    in_use: HashMap<String, String>,
+}
+
+/// Told about each reading of the drives (outside every lock, on a blocking thread): the
+/// jobs bound to removable drives (issue #114 today, B4's rotating copies later) start on
+/// `arrived` (drives plugged in since the last reading, not those found at rynasd's start)
+/// and stop on `gone`. Must not block: long work goes into tasks.
+pub trait DriveListener: Send + Sync {
+    fn reading(&self, drives: &[RemovableDrive], arrived: &[String], gone: &[String]);
 }
 
 /// What the removable endpoints work on.
@@ -168,6 +179,7 @@ pub struct RemovableSvc {
     scan: std::sync::mpsc::SyncSender<ScanReq>,
     /// Samba is installed: the SMB include is kept up to date.
     pub smb: bool,
+    listeners: Mutex<Vec<Arc<dyn DriveListener>>>,
 }
 
 pub type RmState = Option<Arc<RemovableSvc>>;
@@ -265,7 +277,55 @@ impl RemovableSvc {
             tx,
             scan: scan_tx,
             smb,
+            listeners: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Adds a listener of the readings ([`DriveListener`]).
+    pub fn listen(&self, l: Arc<dyn DriveListener>) {
+        self.listeners.lock().unwrap().push(l);
+    }
+
+    /// The drives of the last reading.
+    pub fn drives(&self) -> Vec<RemovableDrive> {
+        self.inner.lock().unwrap().drives.clone()
+    }
+
+    /// Marks `drive` as read by `what` until [`Self::release_drive`]: unmount, lock and
+    /// safe removal are refused meanwhile. `false` when another job holds it.
+    pub fn hold_drive(&self, drive: &str, what: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.in_use.get(drive) {
+            Some(w) if w != what => false,
+            _ => {
+                inner.in_use.insert(drive.to_string(), what.to_string());
+                true
+            }
+        }
+    }
+
+    pub fn release_drive(&self, drive: &str, what: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.in_use.get(drive).is_some_and(|w| w == what) {
+            inner.in_use.remove(drive);
+        }
+    }
+
+    /// Refuses an action on `drive` (or on the drive of the volume `name`) while a job reads
+    /// it.
+    fn check_free(&self, name: &str) -> Res<()> {
+        let inner = self.inner.lock().unwrap();
+        let drive = find_volume(&inner.drives, name)
+            .map(|(d, _)| d.name.clone())
+            .unwrap_or_else(|| name.to_string());
+        match inner.in_use.get(&drive) {
+            Some(what) => Err(Error::new(
+                StatusCode::CONFLICT,
+                error_codes::BUSY,
+                format!("{what} is reading {drive}: wait for it to finish or cancel it"),
+            )),
+            None => Ok(()),
+        }
     }
 
     pub fn settings(&self) -> RemovableSettings {
@@ -355,6 +415,10 @@ impl RemovableSvc {
     fn process(self: &Arc<Self>, seq: u64, drives: Vec<RemovableDrive>) {
         let settings = self.settings();
         let mut arrivals = Vec::new();
+        // for the listeners: plugged in while rynasd runs (never those found at its start),
+        // and gone
+        let mut plugged = Vec::new();
+        let mut unplugged = Vec::new();
         let job = {
             let mut inner = self.inner.lock().unwrap();
             // two refreshes at once may get here out of order: an older reading would bring
@@ -375,6 +439,9 @@ impl RemovableSvc {
                 if new && (!first || uptime_s(self.svc.tree()) < BOOT_WINDOW_S) {
                     arrivals.push(d.name.clone());
                 }
+                if new && !first {
+                    plugged.push(d.name.clone());
+                }
                 if mounts.is_empty() {
                     // seen released: a later mount counts again
                     inner.released.remove(&d.name);
@@ -393,12 +460,14 @@ impl RemovableSvc {
                 let (title, serial, mounts) = inner.known.remove(&name).unwrap_or_default();
                 let released = inner.released.remove(&name);
                 inner.pending.remove(&name);
+                inner.in_use.remove(&name);
+                unplugged.push(name.clone());
                 if !mounts.is_empty() && !released {
                     self.notifier
                         .emit(unplugged_event(&name, &title, &serial, &mounts));
                 }
             }
-            inner.drives = drives;
+            inner.drives = drives.clone();
             let job = self.update_shares(&mut inner, &settings);
             self.publish(&mut inner);
             job
@@ -408,6 +477,10 @@ impl RemovableSvc {
             for name in arrivals {
                 self.auto_mount(&name);
             }
+        }
+        let listeners = self.listeners.lock().unwrap().clone();
+        for l in listeners {
+            l.reading(&drives, &plugged, &unplugged);
         }
     }
 
@@ -844,6 +917,7 @@ async fn unmount(
     let (s, who) = (rsvc(&st)?, user(&hd)?);
     check_name(&name)?;
     let drives = fresh(&s).await?;
+    s.check_free(&name)?;
     let mp = s.svc.check_unmount(&drives, &name)?;
     // a walk of every process's descriptors and maps: off the async threads
     let (s2, m) = (s.clone(), mp.clone());
@@ -931,6 +1005,7 @@ async fn lock(State(st): State<RmState>, hd: HeaderMap, Path(name): Path<String>
     let (s, who) = (rsvc(&st)?, user(&hd)?);
     check_name(&name)?;
     let drives = fresh(&s).await?;
+    s.check_free(&name)?;
     s.svc.check_lock(&drives, &name)?;
     if let Some((_, v)) = find_volume(&drives, &name)
         && let Some(mp) = &v.mount_point
@@ -988,6 +1063,46 @@ async fn remove_one(
     drive: &str,
     pending: Pending,
 ) -> Result<(), String> {
+    remove_one_as(s, ctx, drive, pending, s.settings().notify_safe_removal).await.map(|_| ())
+}
+
+/// The safe removal of a drive bound to a job, inside that job's task (issue #114): after
+/// its run the job gives the drive up ([`RemovableSvc::release_drive`]) and removes it here.
+/// `notify`: also send `removable.safe_to_remove` (the job sends its own notification).
+pub async fn eject_for(
+    s: &Arc<RemovableSvc>,
+    ctx: rynas_tasks::TaskCtx,
+    drive: &str,
+    notify: bool,
+) -> Result<RemoveMethod, String> {
+    check_name(drive).map_err(|e| e.2)?;
+    let drives = fresh(s).await.map_err(|e| e.2)?;
+    s.check_free(drive).map_err(|e| e.2)?;
+    s.svc.check_remove(&drives, drive).map_err(|e| e.to_string())?;
+    let pending = Pending::claim(s, drive, RemovableAction::Remove).map_err(|e| e.2)?;
+    remove_one_as(s, ctx, drive, pending, notify).await
+}
+
+/// A mounted volume made read-only for a job's run, or writable again after it (issue #114).
+/// `Ok(true)` when something changed.
+pub async fn remount_for(
+    s: &Arc<RemovableSvc>,
+    ctx: rynas_tasks::TaskCtx,
+    volume: &str,
+    read_only: bool,
+) -> Result<bool, String> {
+    check_name(volume).map_err(|e| e.2)?;
+    let v = volume.to_string();
+    run_action(s.clone(), ctx, move |svc, drives, c| svc.svc.remount(drives, &v, read_only, c)).await
+}
+
+async fn remove_one_as(
+    s: &Arc<RemovableSvc>,
+    ctx: rynas_tasks::TaskCtx,
+    drive: &str,
+    pending: Pending,
+    notify: bool,
+) -> Result<RemoveMethod, String> {
     s.inner.lock().unwrap().released.insert(drive.to_string());
     let d = drive.to_string();
     let r = run_action(s.clone(), ctx, move |svc, drives, c| {
@@ -1000,7 +1115,7 @@ async fn remove_one(
     drop(pending);
     match &r {
         Ok((title, how)) => {
-            if s.settings().notify_safe_removal {
+            if notify {
                 s.notifier.emit(safe_event(title, drive, *how));
             }
         }
@@ -1009,7 +1124,7 @@ async fn remove_one(
         }
     }
     let _ = s.refresh(true).await;
-    r.map(|_| ())
+    r.map(|(_, how)| how)
 }
 
 /// The safe removal of a drive as a task (`POST …/drives/{name}/remove`), for the file
@@ -1017,6 +1132,7 @@ async fn remove_one(
 pub async fn start_remove(s: &Arc<RemovableSvc>, who: &str, drive: &str) -> Res<String> {
     check_name(drive)?;
     let drives = fresh(s).await?;
+    s.check_free(drive)?;
     s.svc.check_remove(&drives, drive)?;
     let pending = Pending::claim(s, drive, RemovableAction::Remove)?;
     let (s2, d) = (s.clone(), drive.to_string());
@@ -1048,6 +1164,7 @@ async fn remove_all(State(st): State<RmState>, hd: HeaderMap) -> Res<Response> {
         ));
     }
     for d in &drives {
+        s.check_free(&d.name)?;
         s.svc.check_remove(&drives, &d.name)?;
     }
     // every drive with its mark: refused while an action works on one of them

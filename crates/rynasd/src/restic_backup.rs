@@ -93,6 +93,8 @@ mod keys;
 // B6 (part 2, docs/backup/plan.md "B6 (part 2) API").
 /// Streamed downloads and zips, search by name across versions, the restore folder picker.
 mod files;
+// issue #114: a removable drive as a job's source
+pub mod removable;
 
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
@@ -295,6 +297,9 @@ pub fn router(st: RsState) -> Router {
         .route("/v1/backup/restic/repositories/{id}/zip", get(files::zip_repo))
         .route("/v1/backup/restic/repositories/{id}/find", get(files::find_repo))
         .route("/v1/backup/restic/folders", get(files::folders))
+        // issue #114: the drives a job can bind, the folders on one
+        .route("/v1/backup/restic/removable", get(removable::candidates))
+        .route("/v1/backup/restic/removable/{volume}/folders", get(removable::folders))
         .with_state(st)
 }
 
@@ -689,6 +694,11 @@ fn job_views(
             has_rclone_config: !sec.rclone_config.is_empty(),
             // B3 (package A): the cloud drive of the sealed rclone configuration
             cloud_provider: cloud::provider_of(&sec),
+            // issue #114: the bound drive (plugged now, the last plug-in's outcome)
+            drive: removable::binding_of(j).map(|b| match removable::usb() {
+                Some(u) => u.view(&j.name, b),
+                None => DriveView { state: removable::read_state(&p.state_dir, &j.name), ..Default::default() },
+            }),
             job: strip(j.clone()),
         }
     };
@@ -1563,11 +1573,25 @@ pub fn spawn_run(who: &str, job: &str) -> Res<String> {
         let started_ms = rynas_tasks::now_ms();
         let mut written = Vec::new();
         let res = run_job(&s2, &j, &sec, &ctx, &mut warnings, &mut written).await;
+        // issue #114: a run that failed before its drive was given back gives it back now
+        // (the session's end: signal, notification, no eject after a failure)
+        let unplugged = match removable::binding_of(&j).and(removable::usb()) {
+            Some(usb) => {
+                usb.end(&j.name, removable::job_end(&res, &ctx), &ctx).await;
+                usb.take_unplugged(&j.name)
+            }
+            None => false,
+        };
         // the run's own fields were set as it went
         let mut cur = status::read(&s2.prot.state_dir, &j.name);
         cur.last_end_ms = Some(rynas_tasks::now_ms());
         cur.last_warnings = warnings;
         match &res {
+            // issue #114: the drive went away during the run (which was cancelled for it)
+            Err(_) if unplugged => {
+                cur.last_error = Some("interrupted: the drive was unplugged during the run".into());
+                cur.interrupted = false;
+            }
             Ok(()) => {
                 cur.last_ok_ms = cur.last_end_ms;
                 cur.last_error = None;
@@ -1669,6 +1693,13 @@ fn source_paths(s: &ResticSvc, job: &BackupJob) -> Result<Vec<(String, Option<Ba
             BackupSource::Config => out.push((String::new(), Some(BackupSource::Config))),
             // B2: an app's folders come from its plan (`apps::AppRun::paths`)
             BackupSource::App(_) => {}
+            // issue #114: where the drive is mounted now (a run reads what it prepared)
+            BackupSource::Removable(b) => {
+                let p = removable::usb()
+                    .ok_or("removable drives are not enabled in this rynasd")?
+                    .current_path(b)?;
+                out.push((p, Some(src.clone())));
+            }
         }
     }
     Ok(out)
@@ -1775,6 +1806,15 @@ async fn run_job(
         job.destination.summary(),
         job.destination.kind()
     ));
+    // issue #114: the bound drive first (its turn, read-only, the start signal): a drive
+    // that is not there fails the run before anything else
+    let usb = match removable::binding_of(job) {
+        Some(b) => {
+            let c = removable::usb().ok_or("removable drives are not enabled in this rynasd")?;
+            Some((c.clone(), c.prepare(&job.name, b, ctx, warnings).await?))
+        }
+        None => None,
+    };
     if let Destination::Local { path } = &job.destination
         && !s.dry
     {
@@ -1865,6 +1905,18 @@ async fn run_job(
     let prepared: Result<(), String> = async {
         before.clone()?;
         for (path, special) in &paths {
+            // issue #114: the drive's folder as prepared, recorded under its stable path
+            if let Some(BackupSource::Removable(b)) = special {
+                let (_, p) = usb.as_ref().ok_or("the removable drive was not prepared")?;
+                let as_path = b.as_path();
+                sources.push(WorkerSource {
+                    excludes: anchored_to(&job.excludes, &as_path, &p.read),
+                    read: p.read.clone(),
+                    as_path,
+                    ignore_ctime: p.ignore_ctime,
+                });
+                continue;
+            }
             if special.is_some() {
                 let _ = std::fs::remove_dir_all(&cfg_dir);
                 std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
@@ -1886,6 +1938,7 @@ async fn run_job(
                     read: cfg_dir.display().to_string(),
                     as_path: "/rynas-config".into(),
                     excludes: vec![],
+                    ignore_ctime: false,
                 });
                 continue;
             }
@@ -1897,6 +1950,7 @@ async fn run_job(
                     read: path.clone(),
                     as_path: path.clone(),
                     excludes,
+                    ignore_ctime: false,
                 });
                 continue;
             }
@@ -1944,6 +1998,7 @@ async fn run_job(
                     excludes: anchored_to(&excludes, &sub, &read),
                     read,
                     as_path: sub,
+                    ignore_ctime: false,
                 });
             }
         }
@@ -2030,6 +2085,12 @@ async fn run_job(
     let result = app_run.after(s, job, result, ctx, warnings).await;
     let _ = std::fs::remove_dir_all(&cfg_dir);
     clear_run(&state_dir, &job.name);
+    // issue #114: the drive is no longer needed (the maintenance below does not read it):
+    // given back now, ejected after a success, its turn passed on
+    if let Some((c, prepared)) = usb {
+        c.end(&job.name, removable::job_end(&result, ctx), ctx).await;
+        drop(prepared);
+    }
     result?;
     maintenance(s, job, &spec, ctx).await?;
     // B3: the job's definition into its repository when it changed (package C; a failure
@@ -2386,6 +2447,13 @@ async fn restore(
     let req = json_body(body)?;
     restore_target(&q, &req)?;
     let (job, sec) = applied_job(&s, &name)?;
+    // issue #114: the versions of a drive are recorded under `/removable/<uuid>`, which is
+    // no place on this NAS
+    if removable::binding_of(&job).is_some() && matches!(req.target, RestoreTarget::Original) {
+        return Err(invalid(
+            "the versions of a removable drive are restored into a folder (a share, or the drive under /media)",
+        ));
+    }
     let scope = scope_of(&s, &name).await;
     let id = restore_in(&s, &owner, job, sec, Some(scope), q, req)?;
     audit(&owner, &format!("restore from {name} started"));

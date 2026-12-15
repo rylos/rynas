@@ -114,6 +114,7 @@ async fn write(
             read: staging.display().to_string(),
             as_path: definition_path(&job.name),
             excludes: vec![],
+            ignore_ctime: false,
         }],
         tags,
         host: own.host.clone(),
@@ -206,7 +207,7 @@ fn context(s: &ResticSvc, job: &BackupJob, host: &str, machine: &str) -> Result<
                 }
             }
             BackupSource::Folder { path } => paths.push(path.clone()),
-            BackupSource::Config | BackupSource::App(_) => {}
+            BackupSource::Config | BackupSource::App(_) | BackupSource::Removable(_) => {}
         }
     }
     let mi = super::mountinfo();
@@ -617,6 +618,7 @@ mod tests {
                         read: data_s.clone(),
                         as_path: data_s,
                         excludes: vec![],
+                        ignore_ctime: false,
                     }],
                     tags: vec!["rynas".into(), rynas_backup::job_tag("docs"), own.machine.clone()],
                     host: own.host.clone(),

@@ -539,6 +539,9 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/repositories/{id}/find", get(forward))
         .route("/backup/restic/find/cancel", post(forward))
         .route("/backup/restic/folders", get(forward))
+        // issue #114: the drives a job can bind, the folders on one
+        .route("/backup/restic/removable", get(forward))
+        .route("/backup/restic/removable/{volume}/folders", get(forward))
         // PC backup, file method (D-PCBACKUP): groups, PCs, pairing codes, versions,
         // browse, streamed downloads and zips, recovery kits, restore codes; the agents'
         // own routes are in crate::pc_agent

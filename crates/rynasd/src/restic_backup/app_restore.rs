@@ -2485,6 +2485,7 @@ volumes:
             read: read.into(),
             as_path: as_path.into(),
             excludes: Vec::new(),
+            ignore_ctime: false,
         };
         let staging_s = staging.display().to_string();
         repo1

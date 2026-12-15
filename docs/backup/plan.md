@@ -508,3 +508,68 @@ there": Keep both (default) / Skip / Overwrite (to the original place, Overwrite
 confirmation checkbox and turns the button red); once started the dialog shows the task with its
 progress, live log, the summary line and Stop. Out of this part: file history in the file
 manager, the monthly restore test.
+
+## USB drive as a source (issue #114)
+
+A removable drive (USB stick, disk, memory card) is the source of a normal job: every run is a
+version in the job's restic repository, with the job's retention, alerts, verification and
+restore. Only administrators configure it (all of `/api/v1/backup/` needs an administrator).
+
+**Binding.** `BackupSource::Removable(RemovableBinding)` is the job's only source:
+`fs_uuid` (required; the filesystem UUID, compared case-insensitively), `drive_serial` (optional:
+a clone with the same UUID and another serial is skipped), `label`/`drive_title`/`fs_type`/
+`size_bytes` (shown), `folder` (relative, empty = the whole drive), `run_on_plug` (default on),
+`read_only` (default on), `eject` (`on_success` default, `never`), `signals` (default on). The
+versions record the drive as `/removable/<uuid>[/<folder>]` whatever its mount point, so the
+history stays one across ports and mount names; such versions are restored into a folder only
+(`target: original` is refused with 400). Older documents read the same (all fields additive).
+Shared helpers (validation, locating a drive, plug plan, per-drive session) are in
+`rynas-backup/src/removable.rs`, the controller in `rynasd/src/restic_backup/removable.rs`: the
+reverse direction (B4) can reuse both.
+
+**Trigger.** Event driven: the removable watcher (`RemovableSvc::process`, uevents) tells the
+controller which drives arrived and went. A drive that arrived and is mounted (auto-mount) starts
+every enabled job bound to it with `run_on_plug`; drives present when rynasd starts start
+nothing. A plug-in while the job runs is ignored (outcome `ignored`, notification); runs of
+several drives wait their turn (one drive read at a time); "Back up now" works while it is
+plugged. The job's schedule is `manual` (the editor shows "When plugged in").
+
+**Run.** Before the repository is touched: the drive is held (manual unmount/eject/lock answer
+409 while it is read), each mounted volume is remounted read-only (`mount -o remount,ro`; failure
+= a warning, the run reads it as mounted), start signal + `backup.usb_started`. After the backup
+step (before prune/check, which do not read the drive) the drive is released: the session of the
+drive ends when all its runs ended. Success → safe removal (unmount + power off, the same path as
+Removable drives) → outcome `ejected`, success signal, `backup.usb_done`; the eject failing (in
+use) → made writable again, `not_ejected`, failure signal, `backup.usb_not_ejected`. Failure → the
+drive stays mounted and writable again, `failed`, failure signal, `backup.usb_failed`; never "safe
+to remove". Unplugged during the run → the run is cancelled, the job's last error says
+"interrupted", outcome `interrupted`, `backup.usb_interrupted`; no retry until the next plug-in;
+the partial packs go at the next prune. `eject: never` → `done`, `backup.usb_done_mounted`.
+
+**Change detection.** FAT, exFAT, NTFS (also via FUSE), HFS+, ISO 9660 and UDF have no stable
+ctime: the worker gets `WorkerSource.ignore_ctime` and passes `ParentOptions::ignore_ctime` to
+the backup, so a remount does not read everything again (size + mtime decide). The inode check
+stays as rustic does it (in rustic_core 0.13 `ignore_inode: false` already skips it).
+Test: `rynas-backup-worker/tests/e2e.rs` `removable_source_is_not_read_again_after_a_remount`.
+
+**Signals.** `rynas_module::DeviceFeedback` (`Started`, `Done`, `Failed`): Synology one short
+beep / one long / three short (synohwd); QNAP short / long / three short (the buzzer).
+Notifications are always sent; `signals: false` silences the buzzer only. The QNAP front copy
+button and USB LED are not wired (a separate change: the button's event comes from another
+input device and the LED needs its own state machine).
+
+**State.** `<state>/backup/<job>.drive.json` (`DriveRunState`: `last_seen_ms`, `last_outcome`,
+`last_outcome_ms`, `note`), written only at a plug-in and at an outcome. The job list returns
+`drive: DriveView` (`plugged`, `mount_point`, `device` + the state).
+
+API (administrators):
+
+- `GET /api/v1/backup/restic/removable` → `RemovableSources { volumes: [RemovableCandidate {
+  drive, volume, drive_title, serial, label, fs_type, size_bytes, fs_uuid, mount_point, luks,
+  jobs }], signals_available }`.
+- `GET /api/v1/backup/restic/removable/{volume}/folders?path=` → `DriveFolders { path, folders,
+  truncated }` (relative to the volume, never through a symlink, system folders and hidden ones
+  left out, at most 500).
+- Jobs: the usual `POST/PUT /api/v1/backup/restic/jobs…` with `sources: [{kind: "removable",
+  fs_uuid, …}]`; `normalize_job` refuses another source beside it, a folder with `..` or an
+  absolute one, an empty UUID.

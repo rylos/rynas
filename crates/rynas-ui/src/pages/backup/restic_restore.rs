@@ -156,6 +156,7 @@ pub(super) fn restore_dialog(name: String, snapshot: String, paths: Vec<String>,
     let original = move || target.get() == "original";
     let replaces = move || original() && conflict.get() == "overwrite";
     let count = paths.len();
+    let from_drive = paths.iter().any(|p| p == "/removable" || p.starts_with("/removable/"));
     let go = move |_| {
         let to_original = target.get_untracked() == "original";
         let t2 = if to_original {
@@ -201,7 +202,8 @@ pub(super) fn restore_dialog(name: String, snapshot: String, paths: Vec<String>,
     let form = move || {
         view! {
             <p class="dialog-text">{if count == 0 { t("bk.restore.all_text").to_string() } else { tf("bk.restore.n_text", &[("n", &count.to_string())]) }}</p>
-            {segmented("bk.restore.to", TARGETS, target.into(), Callback::new(move |v| { overwrite_ok.set(false); target.set(v); }))}
+            // issue #114: a USB drive's files have no original place on the NAS
+            {(!from_drive).then(|| segmented("bk.restore.to", TARGETS, target.into(), Callback::new(move |v| { overwrite_ok.set(false); target.set(v); })))}
             {move || (!original()).then(|| folder_picker(folder))}
             {segmented("bk.rc.label", CONFLICTS, conflict.into(), Callback::new(move |v| { overwrite_ok.set(false); conflict.set(v); }))}
             <p class="small muted">{move || tr(help())}</p>

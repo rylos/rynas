@@ -660,7 +660,14 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 let mut opts = backup_options(src, &excludes);
                 if let Some(sc) = &scope {
                     opts = opts.parent_opts(match parent_in(&all, sc, &src.as_path) {
-                        Some(p) => ParentOptions::default().parents(vec![p.id.to_string()]),
+                        // a removable FAT/exFAT/NTFS source (issue #114): its ctime is no
+                        // change time, so type + size + mtime decide. Inode numbers (new at
+                        // each mount there) never count: rustic_core 0.13 compares them only
+                        // when `ignore_inode` is set (the flag works the other way round), so
+                        // it stays off.
+                        Some(p) => ParentOptions::default()
+                            .parents(vec![p.id.to_string()])
+                            .ignore_ctime(src.ignore_ctime),
                         None => ParentOptions::default().force(true),
                     });
                 }

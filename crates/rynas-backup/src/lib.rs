@@ -27,6 +27,7 @@ pub mod domain;
 pub mod dumps;
 pub mod history;
 pub mod recovery;
+pub mod removable;
 pub mod repo;
 pub mod retention;
 pub mod runner;

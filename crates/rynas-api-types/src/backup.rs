@@ -193,6 +193,181 @@ pub enum BackupSource {
     /// A Docker compose stack with its folders, named volumes and database dumps, kept
     /// consistent as [`AppBackup`] says (B2). Restorable on its own ("B2 API").
     App(AppBackup),
+    /// A folder on a removable drive (issue #114): run when the drive is plugged in, read
+    /// through a read-only mount, the drive ejected after a successful run. The job's only
+    /// source. Recorded in the versions as [`RemovableBinding::as_path`].
+    Removable(RemovableBinding),
+}
+
+/// What to do with a bound drive after a run of its jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EjectPolicy {
+    /// Unmount and power off after a successful run (never after a failure: the drive stays
+    /// mounted and the failure is signalled).
+    #[default]
+    OnSuccess,
+    /// Leave the drive mounted (it must still be removed safely before unplugging).
+    Never,
+}
+
+/// A removable drive bound to a job (issue #114), independent of the direction: today the
+/// source of a backup job; the copies of NAS backups to rotating USB disks (B4) are to bind
+/// their destination the same way.
+///
+/// The drive is recognised by its filesystem UUID (the LUKS header's for an encrypted
+/// volume); a reformatted drive has a new one and must be bound again. When
+/// [`Self::drive_serial`] is set, a drive with that UUID but another serial number (a clone
+/// made with `dd`, a card in another reader) is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemovableBinding {
+    /// Filesystem UUID of the volume (`1A2B-3C4D`, `6A1C2F3E1C2F0A7B`, an ext4/LUKS UUID).
+    pub fs_uuid: String,
+    /// Serial number of the drive that must carry the volume; empty: any drive.
+    #[serde(default)]
+    pub drive_serial: String,
+    /// Filesystem label when bound: shown only, never trusted.
+    #[serde(default)]
+    pub label: String,
+    /// The drive's vendor and model when bound: shown only.
+    #[serde(default)]
+    pub drive_title: String,
+    /// Filesystem type when bound (`vfat`, `exfat`, `ntfs`, `ext4`…): shown only.
+    #[serde(default)]
+    pub fs_type: String,
+    /// Volume size when bound: shown only.
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// The folder on the drive, relative to its root (`DCIM/100CANON`); empty: the whole
+    /// volume. A missing folder means "wrong drive or reformatted": no run.
+    #[serde(default)]
+    pub folder: String,
+    /// Run the job when the drive is plugged in (and mounted).
+    #[serde(default = "yes")]
+    pub run_on_plug: bool,
+    /// Read through a read-only mount during the run (the drive is never written).
+    #[serde(default = "yes")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub eject: EjectPolicy,
+    /// Buzzer and LED signals at the start, at the end and on a failure, where the hardware
+    /// has them (notifications are always sent).
+    #[serde(default = "yes")]
+    pub signals: bool,
+}
+
+impl RemovableBinding {
+    /// The path recorded in the versions: stable whatever the mount point
+    /// (`/removable/<uuid>[/<folder>]`), so that each run's parent is the previous one.
+    pub fn as_path(&self) -> String {
+        let f = self.folder.trim_matches('/');
+        if f.is_empty() {
+            format!("/removable/{}", self.fs_uuid)
+        } else {
+            format!("/removable/{}/{f}", self.fs_uuid)
+        }
+    }
+
+    /// The name shown for the drive: its label, else the drive's title, else the UUID.
+    pub fn display_name(&self) -> &str {
+        [&self.label, &self.drive_title, &self.fs_uuid]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+/// How the last plug-in (or run) of a bound drive ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveOutcome {
+    /// Backed up and removed safely: it can be unplugged.
+    Ejected,
+    /// Backed up; left mounted by the job's eject policy.
+    Done,
+    /// Backed up, but the safe removal failed (in use): it must not be unplugged yet.
+    NotEjected,
+    /// The run failed: the drive stays mounted.
+    Failed,
+    /// Unplugged during the run.
+    Interrupted,
+    /// Plugged in while the job was already running: nothing started.
+    Ignored,
+    /// Not run: another drive with the same UUID, the serial number or the folder did not
+    /// match ([`DriveRunState::note`] says which).
+    Skipped,
+}
+
+/// What rynasd keeps of a bound drive (`<state>/backup/<job>.drive.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DriveRunState {
+    /// The drive was last seen plugged in.
+    #[serde(default)]
+    pub last_seen_ms: Option<u64>,
+    #[serde(default)]
+    pub last_outcome: Option<DriveOutcome>,
+    #[serde(default)]
+    pub last_outcome_ms: Option<u64>,
+    /// English detail of the outcome (the error, the reason of a skip).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// The bound drive of a job as the job list shows it ([`BackupJobView::drive`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DriveView {
+    /// Plugged in now (and recognised).
+    pub plugged: bool,
+    /// Where it is mounted now.
+    #[serde(default)]
+    pub mount_point: Option<String>,
+    /// Kernel name of the drive now (`sdc`).
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(flatten)]
+    pub state: DriveRunState,
+}
+
+/// A volume of a plugged drive that a job can bind (`GET /api/v1/backup/restic/removable`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemovableCandidate {
+    /// Kernel name of the drive (`sdc`) and of the volume (`sdc1`).
+    pub drive: String,
+    pub volume: String,
+    pub drive_title: String,
+    pub serial: String,
+    pub label: String,
+    pub fs_type: String,
+    pub size_bytes: u64,
+    /// `None`: no UUID, cannot be bound.
+    pub fs_uuid: Option<String>,
+    pub mount_point: Option<String>,
+    /// A locked LUKS volume (bindable; its runs wait for an unlock).
+    #[serde(default)]
+    pub luks: bool,
+    /// Jobs bound to this volume already.
+    #[serde(default)]
+    pub jobs: Vec<String>,
+}
+
+/// `GET /api/v1/backup/restic/removable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemovableSources {
+    pub volumes: Vec<RemovableCandidate>,
+    /// The machine can beep or light an LED for a bound drive.
+    pub signals_available: bool,
+}
+
+/// `GET /api/v1/backup/restic/removable/{volume}/folders?path=`: the sub-folders of a
+/// folder of a mounted volume, relative to its root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DriveFolders {
+    /// The folder listed (relative, empty: the root).
+    pub path: String,
+    /// Relative paths.
+    pub folders: Vec<String>,
+    pub truncated: bool,
 }
 
 /// Snapshots to keep (0: that rule is off). At least one rule must be on.
@@ -593,6 +768,9 @@ pub struct BackupJobView {
     /// sealed configuration), `None` for other rclone backends and other destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_provider: Option<CloudProviderId>,
+    /// Issue #114: the bound drive of a job whose source is a removable drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveView>,
 }
 
 /// `POST /api/v1/backup/restic/test`: can rynas reach the destination with these settings?
@@ -2816,6 +2994,12 @@ pub struct WorkerSource {
     /// Exclude globs of this source only (anchored ones rewritten to `read`).
     #[serde(default)]
     pub excludes: Vec<String>,
+    /// A file is unchanged when its type, size and modification time match the parent's,
+    /// whatever its ctime: filesystems without Unix metadata (FAT, exFAT, NTFS on a removable
+    /// drive) give no stable ctime (nor inode numbers, which the comparison never uses), and
+    /// every run would read every file again (issue #114).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_ctime: bool,
 }
 
 /// Which snapshots an operation may see: the job's tag, and (for `latest`, lists and

@@ -391,6 +391,32 @@ impl Removable {
         self.unmount_at(&mp, volume, ctx)
     }
 
+    /// Makes a mounted volume read-only (or read-write again) in place: the work of a job
+    /// bound to the drive reads it without any write reaching the medium (issue #114).
+    /// A volume whose filesystem is always read-only, or already as asked, is left alone.
+    /// Returns whether it changed something. Fails while a file is open for writing.
+    pub fn remount(&self, drives: &[RemovableDrive], volume: &str, read_only: bool, ctx: &Ctx) -> Result<bool> {
+        let (d, v) = find_volume(drives, volume)
+            .ok_or_else(|| RemovableError::NotFound(format!("no removable volume {volume}")))?;
+        let mp = v
+            .mount_point
+            .clone()
+            .ok_or_else(|| RemovableError::Conflict(format!("{volume} is not mounted")))?;
+        if v.read_only == read_only || (!read_only && (d.read_only || mount::always_read_only(v.mounted_fs()))) {
+            return Ok(false);
+        }
+        let o = self.run(ctx, &mount::remount_argv(&mp, read_only), None, MOUNT_TIMEOUT)?;
+        if !o.ok() {
+            return Err(RemovableError::Failed(format!(
+                "cannot make {mp} {}: {}",
+                if read_only { "read-only" } else { "writable again" },
+                o.reason()
+            )));
+        }
+        (ctx.log)(&format!("{mp} {}", if read_only { "read-only" } else { "writable again" }));
+        Ok(true)
+    }
+
     fn mapper_name(v: &RemovableVolume) -> String {
         match &v.uuid {
             Some(u) => format!("luks-{u}"),

@@ -277,6 +277,17 @@ pub fn mount_argv(systemd: bool, dev: &str, dir: &str, spec: &MountSpec) -> Vec<
     v
 }
 
+/// The command that makes the volume mounted at `dir` read-only or read-write again, every
+/// other option kept (`mount -o remount,ro`; a systemd mount unit stays as it is).
+pub fn remount_argv(dir: &str, read_only: bool) -> Vec<String> {
+    vec![
+        "mount".into(),
+        "-o".into(),
+        if read_only { "remount,ro" } else { "remount,rw" }.into(),
+        dir.into(),
+    ]
+}
+
 /// The command that unmounts `dir` (never lazy: a busy volume stays mounted).
 pub fn umount_argv(systemd: bool, dir: &str) -> Vec<String> {
     if systemd {

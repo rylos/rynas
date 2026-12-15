@@ -825,6 +825,15 @@ mod tests {
             assert_eq!(status(false, Method::GET, p).await, StatusCode::FORBIDDEN);
             assert_eq!(status(true, Method::GET, p).await, StatusCode::OK);
         }
+        // issue #114: only administrators bind a USB drive to a job, or even list the
+        // drives and the folders on them
+        for p in ["/api/v1/backup/restic/removable", "/api/v1/backup/restic/removable/sdc1/folders"] {
+            assert_eq!(status(false, Method::GET, p).await, StatusCode::FORBIDDEN);
+            assert_eq!(status(true, Method::GET, p).await, StatusCode::OK);
+        }
+        for m in [Method::POST, Method::PUT] {
+            assert_eq!(status(false, m.clone(), "/api/v1/backup/restic/jobs/usb").await, StatusCode::FORBIDDEN);
+        }
         assert!(is_admin(Role::Admin));
     }
 

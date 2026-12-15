@@ -178,6 +178,22 @@ nev.backup.job_ok.title	备份任务「{name}」已成功
 nev.backup.job_ok.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.backup.job_finished.title	备份任务「{name}」已完成
 nev.backup.job_finished.body	运行结果为 {result}。可在任务历史中查看详细输出。
+nev.backup.usb_started.title	正在备份 {drive}
+nev.backup.usb_started.body	任务 {name}：备份完成前请勿拔出驱动器。
+nev.backup.usb_done.title	{drive} 已备份，可以拔出
+nev.backup.usb_done.body	已由 {jobs} 备份并安全移除。
+nev.backup.usb_done_mounted.title	{drive} 已备份
+nev.backup.usb_done_mounted.body	已由 {jobs} 备份。驱动器仍挂载：拔出前请先安全移除。
+nev.backup.usb_not_ejected.title	{drive} 已备份，但未能安全移除
+nev.backup.usb_not_ejected.body	请暂勿拔出：{error}。请在“可移动存储”中安全移除。
+nev.backup.usb_failed.title	{drive} 备份失败
+nev.backup.usb_failed.body	驱动器仍挂载，现在拔出并不安全。{error}
+nev.backup.usb_interrupted.title	{drive} 在备份期间被拔出
+nev.backup.usb_interrupted.body	备份未完成；下次插入驱动器时将重新运行。
+nev.backup.usb_ignored.title	{name} 未备份 {drive}
+nev.backup.usb_ignored.body	{reason}
+nev.backup.usb_skipped.title	{name} 未备份 {drive}
+nev.backup.usb_skipped.body	{reason}
 nev.backup.growth.title	备份任务「{name}」新增了 {added}
 nev.backup.growth.body	本次运行向存储库新增了 {added}，超过了告警阈值 {threshold}。
 nev.backup.file_changes.title	备份任务「{name}」：大量文件发生变化
@@ -7728,6 +7744,43 @@ bk.preset.custom	自行选择
 bk.preset.settings	仅设置
 bk.preset.custom_help	在下方选择共享文件夹、应用和文件夹。
 bk.preset.settings_help	仅 rynas 配置，每天一次：体积小，也是在新 NAS 上首先要恢复的内容。
+bk.preset.usb	USB 驱动器
+bk.preset.usb_help	USB 驱动器或存储卡：插入时自动备份，完成后安全移除。
+bk.v.usb	请选择要备份的 USB 驱动器。
+bk.v.usb_folder	驱动器上的文件夹不能包含 ".."。
+bk.usb.source	{drive}（{folder}）
+bk.usb.none	未插入 USB 驱动器。请插入后点击“刷新”。
+bk.usb.drive	驱动器
+bk.usb.drive_help	通过文件系统 UUID 识别驱动器：任意 USB 端口均可。
+bk.usb.bound_to	已由 {jobs} 备份
+bk.usb.uuid	UUID {uuid}
+bk.usb.no_uuid	没有文件系统 UUID，无法选择。
+bk.usb.locked	已加密：请先在“可移动存储”中解锁。
+bk.usb.not_plugged	当前未插入
+bk.usb.refresh	刷新
+bk.usb.folder	驱动器上的文件夹
+bk.usb.folder_help	留空表示整个驱动器。
+bk.usb.serial	仅限此驱动器
+bk.usb.serial_help	同时核对驱动器序列号：具有相同 UUID 的克隆驱动器不会被备份。
+bk.usb.read_only	备份期间只读
+bk.usb.read_only_help	读取期间任何程序都无法修改驱动器，结束后恢复可写。
+bk.usb.eject	备份成功后安全移除
+bk.usb.eject_help	备份失败时驱动器始终保持挂载。
+bk.usb.signals	开始、结束和出错时蜂鸣提示
+bk.usb.signals_help	通知始终会发送。
+bk.usb.signals_none	此 NAS 没有 rynas 可用的蜂鸣器：仅发送通知。
+bk.usb.when	插入驱动器时
+bk.usb.when_help	插入时也可点击“立即备份”。任务运行时再次插入会被忽略；同时插入的多个驱动器将依次备份。
+bk.usb.trigger	插入时
+bk.usb.plugged	已插入
+bk.usb.not_plugged_short	未插入
+bk.usb.o.ejected	已备份并安全移除
+bk.usb.o.done	已备份
+bk.usb.o.not_ejected	已备份，未移除
+bk.usb.o.failed	失败，仍挂载
+bk.usb.o.interrupted	备份期间被拔出
+bk.usb.o.ignored	运行期间插入：已忽略
+bk.usb.o.skipped	未备份
 bk.preset.settings_desc	rynas 设置
 bk.ar.open	恢复应用
 bk.ar.title	恢复应用 {name}

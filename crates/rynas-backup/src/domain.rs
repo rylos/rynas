@@ -165,7 +165,15 @@ pub fn normalize_job(mut j: BackupJob) -> Result<BackupJob, String> {
             BackupSource::Config => {}
             // B2 (package A; dumps and hooks: package B)
             BackupSource::App(a) => crate::apps::validate(a).map_err(|e| format!("job {n}: {e}"))?,
+            // issue #114
+            BackupSource::Removable(b) => {
+                crate::removable::check_binding(b).map_err(|e| format!("job {n}: {e}"))?
+            }
         }
+    }
+    // a drive is plugged in now and then: a job that also read the NAS would fail without it
+    if j.sources.iter().any(|s| matches!(s, BackupSource::Removable(_))) && j.sources.len() > 1 {
+        return Err(format!("job {n}: a removable drive must be the job's only source"));
     }
     crate::apps::validate_sources(&j.sources).map_err(|e| format!("job {n}: {e}"))?;
     let mut seen = Vec::new();
@@ -385,6 +393,31 @@ mod tests {
         for d in bad {
             assert!(normalize_job(job("x", d.clone())).is_err(), "{d:?}");
         }
+    }
+
+    #[test]
+    fn a_removable_drive_is_the_only_source() {
+        use rynas_api_types::backup::RemovableBinding;
+        let usb = BackupSource::Removable(RemovableBinding {
+            fs_uuid: "1A2B-3C4D".into(),
+            folder: "/DCIM/".into(),
+            ..Default::default()
+        });
+        let mut j = job("usb", Destination::Local { path: "/volume1/backup".into() });
+        j.sources = vec![usb.clone()];
+        let n = normalize_job(j.clone()).unwrap();
+        let BackupSource::Removable(b) = &n.sources[0] else { panic!() };
+        assert_eq!(b.folder, "DCIM");
+        j.sources.push(BackupSource::Config);
+        assert!(normalize_job(j).unwrap_err().contains("only source"));
+        // an old document (no removable source) reads the same
+        let old = r#"{"kind":"share","name":"docs"}"#;
+        assert_eq!(serde_json::from_str::<BackupSource>(old).unwrap(), BackupSource::Share { name: "docs".into() });
+        let v = serde_json::to_value(&usb).unwrap();
+        assert_eq!((v["kind"].as_str(), v["fs_uuid"].as_str()), (Some("removable"), Some("1A2B-3C4D")));
+        let back: BackupSource = serde_json::from_str(r#"{"kind":"removable","fs_uuid":"X"}"#).unwrap();
+        let BackupSource::Removable(b) = back else { panic!() };
+        assert!(b.run_on_plug && b.read_only && b.signals && b.eject == rynas_api_types::backup::EjectPolicy::OnSuccess);
     }
 
     #[test]

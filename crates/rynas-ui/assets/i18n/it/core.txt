@@ -184,6 +184,22 @@ nev.backup.job_ok.title	Job di backup {name} riuscito
 nev.backup.job_ok.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
 nev.backup.job_finished.title	Job di backup {name} completato
 nev.backup.job_finished.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
+nev.backup.usb_started.title	Backup di {drive} in corso
+nev.backup.usb_started.body	Job {name}: non scollegare l'unità finché il backup non è finito.
+nev.backup.usb_done.title	{drive} salvata: si può scollegare
+nev.backup.usb_done.body	Salvata da {jobs} e rimossa in sicurezza.
+nev.backup.usb_done_mounted.title	{drive} salvata
+nev.backup.usb_done_mounted.body	Salvata da {jobs}. Resta montata: rimuovila in sicurezza prima di scollegarla.
+nev.backup.usb_not_ejected.title	{drive} salvata ma non rimossa in sicurezza
+nev.backup.usb_not_ejected.body	Non scollegarla ancora: {error}. Rimuovila in sicurezza da Unità rimovibili.
+nev.backup.usb_failed.title	Backup di {drive} non riuscito
+nev.backup.usb_failed.body	L'unità resta montata; non è ancora sicuro scollegarla. {error}
+nev.backup.usb_interrupted.title	{drive} è stata scollegata durante il backup
+nev.backup.usb_interrupted.body	Il backup non è finito; ripartirà al prossimo collegamento dell'unità.
+nev.backup.usb_ignored.title	{drive} non salvata da {name}
+nev.backup.usb_ignored.body	{reason}
+nev.backup.usb_skipped.title	{drive} non salvata da {name}
+nev.backup.usb_skipped.body	{reason}
 nev.backup.growth.title	Il job di backup {name} ha aggiunto {added}
 nev.backup.growth.body	L'esecuzione ha aggiunto {added} al repository, più della soglia di avviso di {threshold}.
 nev.backup.file_changes.title	Job di backup {name}: molti file modificati
@@ -7823,6 +7839,43 @@ bk.preset.custom	Scelta mia
 bk.preset.settings	Solo impostazioni
 bk.preset.custom_help	Scegli qui sotto cartelle condivise, app e cartelle.
 bk.preset.settings_help	Solo la configurazione di rynas, ogni giorno: piccola, ed è la prima cosa da ripristinare su un NAS nuovo.
+bk.preset.usb	Un'unità USB
+bk.preset.usb_help	Un'unità USB o una scheda di memoria, salvata quando viene collegata e poi rimossa in sicurezza.
+bk.v.usb	Scegli l'unità USB da salvare.
+bk.v.usb_folder	La cartella sull'unità non può contenere "..".
+bk.usb.source	{drive} ({folder})
+bk.usb.none	Nessuna unità USB collegata. Collegala, poi scegli Aggiorna.
+bk.usb.drive	Unità
+bk.usb.drive_help	L'unità è riconosciuta dall'UUID del filesystem: va bene qualsiasi porta USB.
+bk.usb.bound_to	Già salvata da {jobs}
+bk.usb.uuid	UUID {uuid}
+bk.usb.no_uuid	Nessun UUID del filesystem: non si può scegliere.
+bk.usb.locked	Cifrata: sbloccala prima in Unità rimovibili.
+bk.usb.not_plugged	Non collegata ora
+bk.usb.refresh	Aggiorna
+bk.usb.folder	Cartella sull'unità
+bk.usb.folder_help	Vuota: tutta l'unità.
+bk.usb.serial	Solo questa unità
+bk.usb.serial_help	Controlla anche il numero di serie: una copia dell'unità con lo stesso UUID non viene salvata.
+bk.usb.read_only	In sola lettura durante il backup
+bk.usb.read_only_help	Niente può modificare l'unità mentre viene letta; dopo torna scrivibile.
+bk.usb.eject	Rimuovi in sicurezza dopo un backup riuscito
+bk.usb.eject_help	Dopo un errore l'unità resta sempre montata.
+bk.usb.signals	Segnale acustico all'inizio, alla fine e in caso di errore
+bk.usb.signals_help	Le notifiche vengono sempre inviate.
+bk.usb.signals_none	Questo NAS non ha un cicalino utilizzabile da rynas: solo notifiche.
+bk.usb.when	Quando l'unità viene collegata
+bk.usb.when_help	Anche con Salva ora mentre è collegata. Un collegamento mentre il job è in corso viene ignorato; più unità collegate insieme vengono salvate una dopo l'altra.
+bk.usb.trigger	Al collegamento
+bk.usb.plugged	Collegata
+bk.usb.not_plugged_short	Non collegata
+bk.usb.o.ejected	Salvata, rimossa in sicurezza
+bk.usb.o.done	Salvata
+bk.usb.o.not_ejected	Salvata, non rimossa
+bk.usb.o.failed	Non riuscito, ancora montata
+bk.usb.o.interrupted	Scollegata durante il backup
+bk.usb.o.ignored	Collegata durante un'esecuzione: ignorata
+bk.usb.o.skipped	Non salvata
 bk.preset.settings_desc	Impostazioni di rynas
 bk.ar.open	Ripristina l'app
 bk.ar.title	Ripristina l'app {name}
