@@ -693,11 +693,20 @@ async fn list(
     Ok(Json(v))
 }
 
+/// rynasd's path for `?app=`: RyNAS Photos (`app=photos`), RyNAS Surveillance
+/// (`app=surveillance`), else the management app. Only these exact queries pass through.
+fn android_app_path(q: Option<&str>) -> &'static str {
+    match q {
+        Some("app=photos") => "/v1/devices/android-app?app=photos",
+        Some("app=surveillance") => "/v1/devices/android-app?app=surveillance",
+        _ => "/v1/devices/android-app",
+    }
+}
+
 /// The Android app published on GitHub, as rynasd last read it (`rynasd::android_app`); an
 /// unreachable rynasd is "unavailable" too: the page links the APK anyway.
 async fn android_app(State(st): State<AppState>, axum::extract::RawQuery(q): axum::extract::RawQuery) -> Json<AndroidApp> {
-    // the RyNAS Photos app (`?app=photos`), else the management app
-    let path = if q.as_deref() == Some("app=photos") { "/v1/devices/android-app?app=photos" } else { "/v1/devices/android-app" };
+    let path = android_app_path(q.as_deref());
     Json(
         st.rynasd
             .call(Method::GET, path, None, None::<&()>)
@@ -1036,5 +1045,15 @@ mod tests {
             "rynas://pair?v=1&sid=SID_x&n=nas%20casa&c=c0de\
              &u=https%3A%2F%2F192.168.1.10%3A8443&u=https%3A%2F%2Fnas.example.org&p=a-b_c&exp=1795000000"
         );
+    }
+
+    #[test]
+    fn the_android_app_query_names_one_of_the_apps() {
+        assert_eq!(android_app_path(None), "/v1/devices/android-app");
+        assert_eq!(android_app_path(Some("app=photos")), "/v1/devices/android-app?app=photos");
+        assert_eq!(android_app_path(Some("app=surveillance")), "/v1/devices/android-app?app=surveillance");
+        for q in ["app=other", "app=photos&x=1", "app=surveillance%00", ""] {
+            assert_eq!(android_app_path(Some(q)), "/v1/devices/android-app", "{q}");
+        }
     }
 }

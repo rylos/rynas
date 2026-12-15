@@ -299,6 +299,13 @@ answering, is `{"state":"unavailable"}`.
 sends the window event `rynas-photos:android-app` and the shell opens the same dialog with
 only the RyNAS Photos box. The pairing dialog keeps only the management app.
 
+**RyNAS Surveillance app.** The same for the surveillance app: fixed release
+`android-surveillance` (`rynas-surveillance-android.apk` and `android-surveillance.json`), read
+with `GET /v1/devices/android-app?app=surveillance` (its own cache). The Surveillance plugin's
+"Android app" dialog links the fixed APK address and, when the metadata was read, shows the
+version and the size. Both phone apps check the same answer for their own updates and install
+only from their own release.
+
 ## 7. Phases
 
 | Phase | Content |
