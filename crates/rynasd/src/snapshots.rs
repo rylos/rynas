@@ -781,10 +781,16 @@ async fn restore_one(
             "choose a file or folder; the whole shared folder goes back with a rollback",
         ));
     }
-    let task = p
+    Ok(started(spawn_restore(&p, &who, l, id, req, now_s())?))
+}
+
+/// The task `snapshot.restore` of `req.path` from the snapshot `id` of `l` (the Snapshots
+/// page, and the file manager's file history, B6 part 3); `now_s` names a copy.
+fn spawn_restore(p: &Arc<Protection>, who: &str, l: Located, id: String, req: RestoreRequest, now_s: i64) -> Res<String> {
+    Ok(p
         .ops
         .tasks
-        .spawn("snapshot.restore", &who, move |ctx| async move {
+        .spawn("snapshot.restore", who, move |ctx| async move {
             // in place: Syncthing folders holding the path would send the old version to
             // every device; paused, and left paused for the user to check
             if req.mode == rynas_api_types::snapshots::RestoreMode::Replace
@@ -810,7 +816,7 @@ async fn restore_one(
                     &l.subvolume,
                     &req.path,
                     req.mode,
-                    now_s(),
+                    now_s,
                     &|| c.is_cancelled(),
                 )
                 .map_err(|e| e.to_string())?;
@@ -833,8 +839,95 @@ async fn restore_one(
             })
             .await
             .map_err(|e| e.to_string())?
-        })?;
-    Ok(started(task))
+        })?)
+}
+
+// ---- B6 (part 3): the snapshots of one item, for the file manager's file history ----
+
+/// One snapshot that holds an item ([`file_versions`]).
+#[derive(Debug, Clone)]
+pub(crate) struct SnapVersion {
+    pub job: String,
+    pub name: String,
+    pub created_ms: u64,
+    pub dir: bool,
+    pub size: u64,
+    pub mtime_ms: u64,
+    /// Equal in two snapshots when the item looks the same (size and time to the ns).
+    pub fingerprint: String,
+}
+
+/// The share snapshot jobs (never the system's restore points) whose subvolume holds `real`,
+/// with the path of `real` below it.
+fn covering(p: &Protection, real: &FsPath) -> Res<Vec<(Located, String)>> {
+    Ok(sources(&applied_snapshots(p)?)
+        .into_iter()
+        .filter(|l| !l.system)
+        .filter_map(|l| {
+            let rel = real.strip_prefix(&l.subvolume).ok()?.to_string_lossy().into_owned();
+            (!rel.is_empty()).then_some((l, rel))
+        })
+        .collect())
+}
+
+/// Every snapshot of the jobs that cover `real` that holds it (newest first), and those jobs.
+/// Each item is reached name by name from the snapshot's root without following a link.
+pub(crate) fn file_versions(p: &Protection, real: &FsPath) -> Res<(Vec<String>, Vec<SnapVersion>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut jobs = Vec::new();
+    let mut out = Vec::new();
+    for (l, rel) in covering(p, real)? {
+        jobs.push(l.job.clone());
+        for s in scan::scan(&l.dir, &l.job).map_err(Error::internal)? {
+            let Ok(item) = browse::resolve(&s.path, &rel) else { continue };
+            let m = &item.meta;
+            if !(m.is_file() || m.is_dir()) {
+                continue;
+            }
+            let mtime_ms = (m.mtime().max(0) as u64) * 1000 + (m.mtime_nsec().max(0) as u64) / 1_000_000;
+            out.push(SnapVersion {
+                job: l.job.clone(),
+                name: s.name,
+                created_ms: s.created_ms.max(0) as u64,
+                dir: m.is_dir(),
+                size: if m.is_dir() { 0 } else { m.len() },
+                mtime_ms,
+                fingerprint: format!("{}:{}:{}", m.len(), m.mtime(), m.mtime_nsec()),
+            });
+        }
+    }
+    out.sort_by_key(|v| std::cmp::Reverse(v.created_ms));
+    Ok((jobs, out))
+}
+
+/// The file `real` as the snapshot `name` holds it, open for reading (404 when the snapshot
+/// is not of a job covering `real`, or does not hold a regular file there).
+pub(crate) fn open_in_snapshot(p: &Protection, name: &str, real: &FsPath) -> Res<std::fs::File> {
+    let (l, rel) = covering(p, real)?
+        .into_iter()
+        .find(|(l, _)| split_snapshot_name(name).is_some_and(|(job, _)| job == l.job))
+        .ok_or_else(|| not_found(format!("snapshot {name}")))?;
+    if name.contains('/') || !scan::names(&l.dir, &l.job).map_err(Error::internal)?.iter().any(|n| n == name) {
+        return Err(not_found(format!("snapshot {name}")));
+    }
+    let item = browse::resolve(&l.dir.join(name), &rel)?;
+    if !item.meta.is_file() {
+        return Err(not_found(format!("{rel} in snapshot {name}")));
+    }
+    // the O_PATH handle of the very file reached, opened again for reading
+    std::fs::File::open(browse::fd_path(&item.handle)).map_err(Error::internal)
+}
+
+/// Restores `real` from the snapshot `name` (task `snapshot.restore`): a copy next to it
+/// named after `label_s` (the snapshot's time), or in its place with the current one kept
+/// aside.
+pub(crate) fn restore_for_files(p: &Arc<Protection>, who: &str, name: &str, real: &FsPath, mode: rynas_api_types::snapshots::RestoreMode, label_s: i64) -> Res<String> {
+    let (l, rel) = covering(p, real)?
+        .into_iter()
+        .find(|(l, _)| split_snapshot_name(name).is_some_and(|(job, _)| job == l.job))
+        .ok_or_else(|| not_found(format!("snapshot {name}")))?;
+    browse::components(&rel)?;
+    spawn_restore(p, who, l, name.to_string(), RestoreRequest { path: rel, mode }, label_s)
 }
 
 async fn rollback(

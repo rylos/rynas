@@ -230,6 +230,7 @@ async fn old_nas(exe: &Path, base: &Path, repo: &Path, stay: &Path, moved: &Path
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         },
         schedule: Some(TaskTrigger::Calendar {
             on_calendar: "*-*-* 03:00:00".into(),

@@ -154,6 +154,56 @@ pub enum CameraDriver {
     None,
 }
 
+impl CameraDriver {
+    /// Whether rynas can restart a camera read with this protocol (`POST cameras/{id}/restart`:
+    /// ONVIF `SystemReboot`, ISAPI `PUT /ISAPI/System/reboot`, Foscam CGI `rebootSystem`). A
+    /// camera without one has no restart button and no automatic restart.
+    pub fn can_restart(self) -> bool {
+        self != CameraDriver::None
+    }
+}
+
+/// How a camera restart went (maintainer's decision 2026-12-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartOutcome {
+    /// The camera took the command; rynas waits for its video.
+    #[default]
+    Waiting,
+    /// The video came back.
+    VideoBack,
+    /// The camera answered again but its video did not come back within 10 minutes: no more
+    /// automatic restarts until the video comes back once or a user restarts it.
+    NoVideo,
+    /// The camera refused the command or could not be reached ([`CameraRestart::message`]).
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+/// A camera's last restart (`Camera::restart`): by a user (`POST cameras/{id}/restart`) or by
+/// rynas (`Camera::auto_restart`: the camera answers but its video has been missing for 10
+/// minutes; at most one restart every 6 hours).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CameraRestart {
+    /// When the command was sent, Unix ms (NAS clock).
+    pub at_ms: u64,
+    /// Sent by rynas, not by a user.
+    #[serde(default)]
+    pub automatic: bool,
+    /// The user who pressed the button (empty when automatic).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    #[serde(default)]
+    pub outcome: RestartOutcome,
+    /// Why it failed (English, never a credential).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    /// Automatic restarts are paused after one that did not bring the video back.
+    #[serde(default)]
+    pub auto_paused: bool,
+}
+
 /// The event source a user picks (D-SV-EVSRC, in priority order); `Auto` takes the best one the
 /// camera offers at setup. The driver that really runs is an [`EventDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

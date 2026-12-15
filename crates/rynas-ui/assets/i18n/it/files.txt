@@ -900,3 +900,41 @@ files.sidebar.device_timeout	Non ha risposto
 files.sidebar.device_permission_denied	Nessun permesso per aprirlo
 files.sidebar.device_unreachable	Impossibile aprirlo
 files.sidebar.connect_device_again	Ricollega
+files.versions.versions_menu	Versioni…
+files.versions.versions_button	Versioni
+files.versions.versions_of_x	Versioni di {x}
+files.versions.looking	Ricerca delle versioni nei backup e negli snapshot…
+files.versions.count.versions.one	{n} versione
+files.versions.count.versions.other	{n} versioni
+files.versions.none_found	Nessun backup o snapshot contiene ancora questo elemento
+files.versions.not_covered	Nessun job di backup o snapshot del NAS copre questo elemento
+files.versions.backup_x	Backup {x}
+files.versions.snapshot_x	Snapshot {x}
+files.versions.modified_x	modificato {x}
+files.versions.changed	cambiato
+files.versions.unchanged	invariato
+files.versions.same_as_now	uguale ad ora
+files.versions.select_to_compare	Seleziona per confrontare
+files.versions.pick_to_compare	Seleziona una versione da confrontare con il file attuale, oppure due
+files.versions.compare_with_current	Confronta con il file attuale
+files.versions.compare_two	Confronta le due versioni
+files.versions.compare	Confronta
+files.versions.compare_x	Confronta {x}
+files.versions.comparing	Confronto in corso…
+files.versions.now	Adesso
+files.versions.identical	Le due sono identiche
+files.versions.files_differ	I file sono diversi ({s}); non sono testo, quindi niente confronto per righe
+files.versions.too_large	Troppo grande da confrontare ({s}): il confronto di testo arriva a {max} per lato
+files.versions.approximate	Molte modifiche: il confronto è mostrato a blocchi interi
+files.versions.restore_copy	Ripristina una copia
+files.versions.restore_next_to_hint	Ripristina questa versione accanto all'elemento, con la data nel nome
+files.versions.restore_over	Sostituisci
+files.versions.restore_over_hint	Metti questa versione al posto dell'elemento
+files.versions.restore_over_title	Sostituire con una versione precedente?
+files.versions.restore_over_message	{x} sarà sostituito dalla sua versione del {d}. Quello che c'è ora viene sovrascritto.
+files.versions.restoring	Ripristino in corso…
+files.versions.restored_next_to	Versione ripristinata accanto all'elemento
+files.versions.restored_over	Versione ripristinata al posto dell'elemento
+files.versions.restore_failed	Il ripristino non è riuscito
+files.versions.open_in_backup	Apri in Backup
+files.versions.open_in_backup_hint	Apri la cartella di questa versione nella pagina Backup

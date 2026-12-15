@@ -230,6 +230,9 @@ pub fn normalize_job(mut j: BackupJob) -> Result<BackupJob, String> {
     if j.bandwidth_kib > 10_000_000 {
         return Err(format!("job {n}: invalid bandwidth limit"));
     }
+    if let Some(e) = j.restore_test.invalid() {
+        return Err(format!("job {n}: {e}"));
+    }
     if !matches!(j.destination, Destination::Sftp { .. }) {
         j.ssh_public_key.clear();
     }
@@ -312,6 +315,7 @@ mod tests {
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         }
     }
 

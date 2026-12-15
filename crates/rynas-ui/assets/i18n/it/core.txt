@@ -202,6 +202,8 @@ nev.backup.usb_skipped.title	{drive} non salvata da {name}
 nev.backup.usb_skipped.body	{reason}
 nev.backup.growth.title	Il job di backup {name} ha aggiunto {added}
 nev.backup.growth.body	L'esecuzione ha aggiunto {added} al repository, più della soglia di avviso di {threshold}.
+nev.backup.restore_test_failed.title	Job di backup {name}: il test di ripristino ha trovato {count} file diversi
+nev.backup.restore_test_failed.body	I file ripristinati non corrispondono all'origine: {paths}. Esegui un controllo del repository.
 nev.backup.file_changes.title	Job di backup {name}: molti file modificati
 nev.backup.file_changes.body	File aggiunti, modificati o rimossi: {changes}, su {previous} nella versione precedente (l'avviso scatta oltre il {pct}%).
 nev.backup.change_spike.title	Job di backup {name}: molte più modifiche del solito
@@ -3816,6 +3818,32 @@ bk.diff.csv	Scarica CSV
 bk.diff.first	La prima versione della sua sorgente: è tutto nuovo.
 bk.diff.busy	Sono già in corso due download di elenchi delle modifiche. Riprova quando uno è finito.
 bk.vf.title	Verifica
+bk.rtest.title	Test di ripristino
+bk.rtest.enabled	Test di ripristino mensile
+bk.rtest.enabled_help	Subito dopo un'esecuzione, al massimo una volta ogni 30 giorni: un campione di file viene ripristinato dalla nuova versione in una cartella privata e confrontato byte per byte con l'origine.
+bk.rtest.files	File per test
+bk.rtest.mib	Dati massimi per test (MiB)
+bk.rtest.v.limits	Test di ripristino: da 1 a 200 file e da 1 a 4096 MiB
+bk.rtest.line_error	Test di ripristino non eseguito · {when}
+bk.rtest.line_bad.one	Test di ripristino: {n} file diverso · {when}
+bk.rtest.line_bad.other	Test di ripristino: {n} file diversi · {when}
+bk.rtest.line_ok.one	Test di ripristino superato, {n} file · {when}
+bk.rtest.line_ok.other	Test di ripristino superato, {n} file · {when}
+bk.rtest.passed	Test di ripristino superato
+bk.rtest.schedule	Ogni 30 giorni, subito dopo un'esecuzione: fino a {files} file, al massimo {size}
+bk.rtest.off	Disattivato: nessun test di ripristino automatico
+bk.rtest.manual	Avviato con Prova ora
+bk.rtest.against_snapshot	Lo snapshot da cui è stata letta la versione
+bk.rtest.against_live	I file attuali (quelli cambiati nel frattempo sono saltati)
+bk.rtest.figures	{checked} confrontati, {bad} diversi, {skipped} saltati ({size} ripristinati)
+bk.rtest.compared	File
+bk.rtest.against	Confrontati con
+bk.rtest.problem	Problema
+bk.rtest.bad_title	File ripristinati con contenuto diverso
+bk.rtest.bad_text	Questi file non sono tornati come erano stati salvati. Esegui un controllo del repository e verifica il disco della destinazione.
+bk.rtest.skipped_help	Saltati: cambiati o spariti da quando è stata creata la versione
+bk.rtest.test_now	Prova ora
+bk.rtest.last	Ultimo test
 bk.vf.months	Leggi tutti i dati ogni (mesi, 0 disattivato)
 bk.vf.months_help	Ogni verifica pianificata legge le porzioni successive, così tutti i dati vengono riletti una volta in questi mesi. Disattivato: ogni verifica legge a caso la quota di dati impostata nelle opzioni avanzate.
 bk.vf.limit	Limite di tempo per verifica (minuti, 0 nessuno)

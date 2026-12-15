@@ -507,7 +507,69 @@ chooses a folder; the path stays editable and a missing folder is made), "If an 
 there": Keep both (default) / Skip / Overwrite (to the original place, Overwrite asks for the
 confirmation checkbox and turns the button red); once started the dialog shows the task with its
 progress, live log, the summary line and Stop. Out of this part: file history in the file
-manager, the monthly restore test.
+manager, the monthly restore test (part 3).
+
+## B6 (part 3) API
+
+File history in the file manager, diff between two versions, the monthly restore test (types in
+`crates/rynas-api-types/src/backup.rs`, section "B6 (part 3)"; rynasd
+`restic_backup/history.rs`, `restic_backup/restore_test.rs`, the file manager's routes in
+`files.rs` (`versions_route`) and the snapshot side in `snapshots.rs` (`file_versions`,
+`open_in_snapshot`, `restore_for_files`); worker `src/history.rs`; text diff
+`rynas-backup/src/textdiff.rs`; UI `files-app/js/versions.js`, `pages/backup/restic_verify.rs`).
+
+**File history** routes are the file manager's (`/api/v1/files/versions…`, forwarded by
+rynas-web with the session's user like every file route), so **any user** may use them, not
+only administrators. Who may see what is decided before any version is read: the item must be a
+file or folder inside a shared folder (not the share itself, `/@apps`, `/@backups`, an archive's
+inside, a remote connection), the file manager's `stat` **run as the user** (their own worker,
+the kernel's permissions) must find it readable, and every component from the share's root down
+is checked with `lstat` as root: an item reached through a symbolic link is refused (the versions
+are looked up by its literal path). A restore also needs the user's write access to the folder
+it lies in, and for Overwrite to the item itself (`stat` as the user again).
+
+| Method | Path | Body → answer | Notes |
+|---|---|---|---|
+| GET | `/api/v1/files/versions?path=` | → `FileVersions` | every version of the item, newest first: from each **applied NAS job whose folder sources cover it** (a share or a folder; never the configuration, an app or a USB source) worker `history` on this NAS' versions (read cache until the repository changes), and from the **btrfs snapshots** of the snapshot jobs of its shared folder (each reached name by name without following a link, `browse::resolve`). Each: `source` (`backup` · `snapshot`), `job`, `version` (snapshot id or snapshot name), `time_ms`, `dir`, `size`, `mtime_ms`, `changed` (differs from the next older version of the same job: content fingerprint for backups, size + time to the ns for snapshots), `same_as_current` (size and second equal the item now). `jobs` (what covers it), `problems` (a repository that cannot be read: the others still list), `backup_path` (the item's NAS path, **administrators only**: the "Open in Backup" link) |
+| GET | `/api/v1/files/versions/download?path=&source=&job=&version=` | → the file / a zip | a backup's file streamed (no cap), a backup's folder as a zip (`stream_in`, at most 3 at once); a snapshot's file read through the descriptor reached without links. The version must be one the history lists for this path |
+| GET | `/api/v1/files/versions/diff?path=&a=&b=` | → `FileDiff` | `a`/`b`: `current` · `backup:<job>:<version>` · `snapshot:<name>` (`VersionRef::parse`: no `/`, `..` or control characters in names). Each side read up to `DIFF_MAX_BYTES` (1 MiB) + 1: a larger side → `too_large` with both sizes, nothing compared. Backup sides dumped by the worker into a private 0700 folder of rynasd (`<state>/backup/dl/diff-…`, removed after, and emptied at every start). Equal → `same`; not UTF-8 or with a NUL → `binary` with sizes and SHA-256; else `unified` (3 lines of context, Myers bounded at 4000 edits; beyond that whole blocks and `approximate`) |
+| POST | `/api/v1/files/versions/restore` | `VersionRestoreRequest {path, source, job, version, mode, confirm}` → 202 `TaskStarted` | `next_to` (default): a copy next to the item, named with the version's date: `name (restored YYYY-MM-DD).ext` for a backup (`restore_in` with `keep_both` into the item's folder), `name (restored YYYY-MM-DD HHMM)` for a snapshot (`rynas_btrfs::restore` `Copy`, the snapshot's time). `overwrite`: needs `confirm: true` (else 409 `confirmation_required`): a backup restores to the original place with `overwrite`; a snapshot puts the version in place and keeps the current one aside (`Replace`). Tasks `backup.restore` / `snapshot.restore` owned by the user; audited. The folder holding the item's share counts as a restore root for this restore (`FromFiles`), so a share of a generic system outside the volumes restores too |
+| GET | `/api/v1/files/versions/task?id=` | → `TaskInfo` | the user's own restore tasks only (404 otherwise) |
+
+The interface: the item menu and the details panel of the file manager have **Versions** (right
+click → Versions → Download / Restore a copy: three clicks). The panel lists every version with
+date, source, size, modification time and a changed / unchanged / same as now marker; actions
+Download, Restore a copy, Replace (confirmation), and for administrators Open in Backup
+(`/backup?job=&snapshot=&path=` opens the job's versions drawer at that version's folder). Two
+checkboxes (or one: against the file now) and Compare open the diff: unified lines coloured,
+wrapped (no horizontal scroll at 390 px), or "the files differ" with sizes and hashes.
+
+**Monthly restore test** (per NAS job, `BackupJob::restore_test: RestoreTestSettings { enabled
+(default on), files (20, 1–200), max_mib (200, 1–4096) }`). Never a run of its own: it runs
+**right after a regular run that succeeded** when `restore_test_due` (never tested, last test
+failed to run, or 30 days since), inside that run, so under its scheduler gate lease and volume
+claims, while the disks are awake anyway (nothing periodic). Worker `sample` picks up to `files`
+random regular files (reservoir, never below `#snapshot`, `#recycle`, `@eaDir`, `.snapshots`,
+`.rynas-backup`, `.rynas-restore-*`; each at most `max / ceil(files/4)`, total within
+`max_mib`) from the versions the run wrote for folder sources; worker `restore` writes them into
+`<state>/backup/dl/.rynas-restore-test-<job>-<ms>` (0700 root, removed after; the configuration,
+apps and USB sources are never sampled). Each is compared byte for byte (1 MiB at a time) with
+the **read-only btrfs snapshot the run read** (still there: the run deletes it after the test);
+a source backed up live is compared only when size and modification time still match, else
+**skipped**. "Test now" (`POST /api/v1/backup/restic/jobs/{name}/restore-test` → 202 task
+`backup.restore-test`, administrators, the repository reserved like a manual check) tests the latest
+version of each folder source against the live files the same way. The result goes to
+`BackupStatus::restore_test: RestoreTestResult { ms, manual, versions, checked, mismatched,
+skipped, bytes, mismatches (≤ 50 "path: why"), skipped_paths, against_snapshot, error }`; a
+mismatch raises the notification `backup.restore_test_failed` (Backup, error) with the paths. The
+job card shows the last test in a line, the drawer a "Restore test" section (figures, what it
+compared with, the differing and skipped paths, Test now), the editor its three fields.
+
+Changed documents (additive): `BackupJob` + `restore_test`, `BackupStatus` + `restore_test`.
+Worker protocol: op `history { path, scope }` → event `history { list: [PathVersion] }`; op
+`sample { snapshots, n, max_bytes, scope }` → event `sampled { files: [SampledFile] }`.
+
+Status (2026-12-15): B6 complete (parts 1–3).
 
 ## USB drive as a source (issue #114)
 

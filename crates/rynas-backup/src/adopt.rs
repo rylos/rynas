@@ -323,6 +323,7 @@ mod tests {
                 overrides: Default::default(),
                 definition: Default::default(),
                 adoption: None,
+                restore_test: Default::default(),
             },
             schedule: None,
             enabled: true,

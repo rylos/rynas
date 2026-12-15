@@ -217,6 +217,9 @@ export const api = {
   view: (path) => url("view", { path }),
   thumb: (path, big) => url("thumb", { path, size: big ? "big" : undefined }),
   download: (paths) => url("download", { paths: JSON.stringify(paths) }),
+  // file history (B6 part 3): every kept version of an item, and two of them compared
+  versions: (path) => call("versions", { params: { path } }),
+  versionsDiff: (path, a, b) => call("versions/diff", { params: { path, a, b } }),
   conns: () => call("conns"),
   saveConn: (c) => call("conns/save", { body: c }),
   testConn: (c) => call("conns/test", { body: c }),

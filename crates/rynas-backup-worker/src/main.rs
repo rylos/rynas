@@ -57,6 +57,8 @@ mod verify;
 mod space;
 /// B6 (part 2): search by name across the versions of a job.
 mod find;
+/// B6 (part 3): one path's versions (file history) and a restore test's sample.
+mod history;
 
 use rynas_api_types::backup::{
     NodeEntry, RepoSpec, RepositoryKey, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
@@ -1051,6 +1053,14 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             time_limit_s,
             scope,
         } => find::find(&cx, &pattern, max, time_limit_s, scope.as_ref()),
+        // B6 (part 3)
+        WorkerOp::History { path, scope } => history::history(&cx, &path, scope.as_ref()),
+        WorkerOp::Sample {
+            snapshots,
+            n,
+            max_bytes,
+            scope,
+        } => history::sample(&cx, &snapshots, n, max_bytes, scope.as_ref()),
     }
 }
 

@@ -1183,3 +1183,66 @@ fn a_job_definition_is_an_ordinary_version() {
     assert_eq!(ids(Some(def_scope)).len(), 2);
     assert_eq!(ids(None).len(), 3);
 }
+
+/// B6 (part 3): a path's versions with a changed / unchanged fingerprint, and the restore
+/// test's sample (never below `#snapshot` or `#recycle`, within its budget).
+#[test]
+fn file_history_and_restore_test_sample() {
+    use rynas_api_types::backup::{PathVersion, SampledFile};
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let data = t.path().join("snap");
+    std::fs::create_dir_all(data.join("sub")).unwrap();
+    std::fs::create_dir_all(data.join("#snapshot/old")).unwrap();
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    std::fs::write(data.join("sub/b.txt"), "same").unwrap();
+    std::fs::write(data.join("#snapshot/old/c.txt"), "never sampled").unwrap();
+    let s = spec(&repo, PW);
+    assert!(run(&s, WorkerOp::Init).1);
+    let backup = || WorkerOp::Backup {
+        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![], ignore_ctime: false }],
+        tags: vec!["rynas".into(), "rynas-job:docs".into()],
+        host: "nas".into(),
+        excludes: vec![],
+        scope: None,
+    };
+    assert!(run(&s, backup()).1);
+    std::fs::write(data.join("a.txt"), "two, longer").unwrap();
+    let r = run(&s, backup());
+    assert!(r.1, "{}", r.2);
+    let WorkerEvent::BackedUp { snapshot: newest } = last(&r) else { panic!("{}", r.2) };
+
+    let history = |path: &str| {
+        let r = run(&s, WorkerOp::History { path: path.into(), scope: docs() });
+        assert!(r.1, "{}", r.2);
+        let WorkerEvent::History { list } = last(&r).clone() else { panic!("{}", r.2) };
+        list
+    };
+    let a: Vec<PathVersion> = history("/volume1/docs/a.txt");
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[0].snapshot, newest.id, "newest first");
+    assert_eq!((a[0].size, a[1].size), (11, 3));
+    assert_ne!(a[0].fingerprint, a[1].fingerprint);
+    let b = history("/volume1/docs/sub/b.txt");
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].fingerprint, b[1].fingerprint, "unchanged");
+    let sub = history("/volume1/docs/sub");
+    assert!(sub.iter().all(|v| v.dir) && sub[0].fingerprint == sub[1].fingerprint);
+    // a path no version holds, another job's versions
+    assert!(history("/volume1/docs/missing.txt").is_empty());
+    assert!(history("/volume2/x").is_empty());
+    let r = run(&s, WorkerOp::History { path: "/volume1/docs/a.txt".into(), scope: Some(scope("rynas-job:other", "")) });
+    assert!(matches!(last(&r), WorkerEvent::History { list } if list.is_empty()), "{}", r.2);
+    let r = run(&s, WorkerOp::History { path: "/".into(), scope: docs() });
+    assert!(!r.1);
+
+    let r = run(&s, WorkerOp::Sample { snapshots: vec![newest.id.clone()], n: 20, max_bytes: 1 << 20, scope: docs() });
+    assert!(r.1, "{}", r.2);
+    let WorkerEvent::Sampled { files } = last(&r).clone() else { panic!("{}", r.2) };
+    let paths: Vec<&str> = files.iter().map(|f: &SampledFile| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["/volume1/docs/a.txt", "/volume1/docs/sub/b.txt"]);
+    assert!(files.iter().all(|f| f.snapshot == newest.id && f.mtime_ms.is_some()));
+    // the budget: 5 bytes leave room for b.txt (4) only
+    let r = run(&s, WorkerOp::Sample { snapshots: vec![newest.id.clone()], n: 2, max_bytes: 5, scope: docs() });
+    assert!(matches!(last(&r), WorkerEvent::Sampled { files } if files.len() == 1 && files[0].size == 4), "{}", r.2);
+}

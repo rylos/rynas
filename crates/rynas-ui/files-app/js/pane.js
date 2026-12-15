@@ -15,6 +15,7 @@ import { isRemote } from "./conns.js";
 import { APPS_PATH } from "./appdata.js";
 import { BACKUPS_PATH, entryLabel, entryParts, entryTime, isBackupInternal, pathLabel, isPcFolder, compareSnapshots, isBackupTop, isWholeBackup } from "./backups.js";
 import { host, mount } from "./host.js";
+import { openVersions, hasVersions } from "./versions.js";
 
 const COLS = {
   mode: { label: "files.common.permissions", width: "92px", cls: "mono pm" },
@@ -1598,8 +1599,10 @@ export class Pane {
         ${isDirLike(e) ? "" : `<button class="btn small dl">${svg("download")} ${t("files.common.download")}</button><button class="btn small info-preview">${svg("eye")} ${t("files.common.preview")}</button>`}
         ${this.app.editable(this, e) ? `<button class="btn small info-edit">${svg("rename")} ${t("files.common.edit")}</button>` : ""}
         <button class="btn small cp">${svg("link")} ${t("files.common.copy_path")}</button>
+        ${hasVersions(e, this) && !isWholeBackup(e.path) ? `<button class="btn small info-versions">${svg("clock")} ${t("files.versions.versions_button")}</button>` : ""}
       </div>
       ${this.summable(e) ? this.checksumHTML() : ""}`;
+    $(".info-versions", this.infoEl)?.addEventListener("click", () => openVersions(this.app, e));
     $(".calc", this.infoEl)?.addEventListener("click", () => this.app.computeSizes(this, [e]));
     if ($(".checksum", this.infoEl)) this.bindChecksum(e);
     if (pickable) $(".preview-box", this.infoEl).onclick = (ev) => pickIcon(ev.currentTarget, e.path);

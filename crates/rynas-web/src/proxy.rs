@@ -539,6 +539,8 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/repositories/{id}/find", get(forward))
         .route("/backup/restic/find/cancel", post(forward))
         .route("/backup/restic/folders", get(forward))
+        // B6 (part 3): the restore test now
+        .route("/backup/restic/jobs/{name}/restore-test", post(forward))
         // issue #114: the drives a job can bind, the folders on one
         .route("/backup/restic/removable", get(forward))
         .route("/backup/restic/removable/{volume}/folders", get(forward))

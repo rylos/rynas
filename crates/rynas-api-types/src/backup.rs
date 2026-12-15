@@ -592,6 +592,9 @@ pub struct BackupJob {
     /// job that carries the same id, never onto another job of that name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<String>,
+    /// B6 (part 3): the monthly restore test (on by default).
+    #[serde(default, skip_serializing_if = "RestoreTestSettings::is_default")]
+    pub restore_test: RestoreTestSettings,
 }
 
 fn yes() -> bool {
@@ -703,6 +706,9 @@ pub struct BackupStatus {
     /// B6: the recovery kit last shown, the last change of rynas' own password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryState>,
+    /// B6 (part 3): the last restore test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_test: Option<RestoreTestResult>,
 }
 
 /// The system changes of a run in progress ([`BackupStatus::run`]).
@@ -2913,6 +2919,325 @@ pub struct RestoreFolders {
 /// The most folders one [`RestoreFolders`] lists.
 pub const RESTORE_FOLDERS_MAX: usize = 2000;
 
+// ---- B6 (part 3): file history, diff and the monthly restore test (docs/backup/plan.md
+// "B6 (part 3) API") ----
+
+/// Where a version of an item of the file manager comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionSource {
+    /// A version in the repository of a NAS backup job whose sources cover the item.
+    Backup,
+    /// A btrfs snapshot of the shared folder (Snapshots).
+    Snapshot,
+}
+
+/// One version of a file or folder (`GET /api/v1/files/versions?path=`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    pub source: VersionSource,
+    /// The backup job, or the snapshot job.
+    pub job: String,
+    /// The backup version's id, or the snapshot's name.
+    pub version: String,
+    /// When the version was made.
+    pub time_ms: u64,
+    #[serde(default)]
+    pub dir: bool,
+    /// The file's size in that version (0 for a folder).
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+    /// Differs from the next older version of the same job (the oldest one is `true`): a
+    /// file's contents, a folder's tree (backups) or its modification time (snapshots).
+    #[serde(default)]
+    pub changed: bool,
+    /// A file with the size and modification time it has now.
+    #[serde(default)]
+    pub same_as_current: bool,
+}
+
+/// A job whose versions could not be read (the others are still listed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VersionsProblem {
+    pub job: String,
+    /// English, as the engine said it.
+    pub message: String,
+}
+
+/// `GET /api/v1/files/versions?path=`: every version of an item the user may read now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FileVersions {
+    /// The file manager's path asked for.
+    pub path: String,
+    #[serde(default)]
+    pub dir: bool,
+    /// Newest first.
+    #[serde(default)]
+    pub versions: Vec<FileVersion>,
+    /// The backup jobs and snapshot jobs that cover the item (looked at).
+    #[serde(default)]
+    pub jobs: Vec<String>,
+    #[serde(default)]
+    pub problems: Vec<VersionsProblem>,
+    /// The item's path in the backups (`/volume1/docs/report.odt`), for "Open in Backup":
+    /// only for administrators (the Backup page is theirs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+}
+
+/// What a restore from the file manager does with the version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionRestoreMode {
+    /// Next to the item, named after the version's date (`report (restored 2026-11-03).odt`,
+    /// [`restored_name`]); nothing is replaced.
+    #[default]
+    NextTo,
+    /// In place of the item (needs `confirm`): a backup version replaces the files it holds
+    /// (a folder merges), a snapshot keeps the current item renamed aside.
+    Overwrite,
+}
+
+/// `POST /api/v1/files/versions/restore` → 202 [`crate::TaskStarted`] (task `backup.restore`
+/// or `snapshot.restore`, followed with `GET …/versions/task?id=`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionRestoreRequest {
+    /// The file manager's path of the item.
+    pub path: String,
+    pub source: VersionSource,
+    pub job: String,
+    pub version: String,
+    #[serde(default)]
+    pub mode: VersionRestoreMode,
+    /// Required for [`VersionRestoreMode::Overwrite`] (409 `confirmation_required`).
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// One side of a diff, as `GET …/versions/diff?a=&b=` names it: `current`,
+/// `backup:<job>:<version id>` or `snapshot:<snapshot name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionRef {
+    Current,
+    Backup { job: String, version: String },
+    Snapshot { name: String },
+}
+
+impl VersionRef {
+    /// Parses a side; `None` for anything else (an empty job or version, a `/` in a name,
+    /// control characters).
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.len() > 200 || s.chars().any(char::is_control) {
+            return None;
+        }
+        if s == "current" {
+            return Some(VersionRef::Current);
+        }
+        if let Some(rest) = s.strip_prefix("backup:") {
+            let (job, version) = rest.split_once(':')?;
+            let ok = !job.is_empty()
+                && (1..=64).contains(&version.len())
+                && version.bytes().all(|b| b.is_ascii_hexdigit())
+                && job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            return ok.then(|| VersionRef::Backup { job: job.into(), version: version.into() });
+        }
+        let name = s.strip_prefix("snapshot:")?;
+        (!name.is_empty() && !name.contains('/') && name != "." && name != "..")
+            .then(|| VersionRef::Snapshot { name: name.into() })
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            VersionRef::Current => "current".into(),
+            VersionRef::Backup { job, version } => format!("backup:{job}:{version}"),
+            VersionRef::Snapshot { name } => format!("snapshot:{name}"),
+        }
+    }
+}
+
+/// The largest side a diff reads (each); larger: sizes only, `too_large`.
+pub const DIFF_MAX_BYTES: u64 = 1 << 20;
+
+/// One side of a [`FileDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiffSide {
+    pub size: u64,
+    /// SHA-256 (hex) of the contents; `None` past [`DIFF_MAX_BYTES`].
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// `GET /api/v1/files/versions/diff?path=&a=&b=`: two versions of a text file compared
+/// (`a` the older, as the interface sends it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FileDiff {
+    pub a: DiffSide,
+    pub b: DiffSide,
+    /// Byte for byte the same.
+    pub same: bool,
+    /// Not text (a NUL byte, or not UTF-8): only "the files differ" with sizes and hashes.
+    #[serde(default)]
+    pub binary: bool,
+    /// A side is larger than [`DIFF_MAX_BYTES`]: sizes only.
+    #[serde(default)]
+    pub too_large: bool,
+    /// The unified diff (`--- a`, `+++ b`, `@@` hunks with 3 lines of context) of two texts.
+    #[serde(default)]
+    pub unified: Option<String>,
+    /// Too many differences to find the shortest edit: the changed region is shown removed
+    /// and added whole.
+    #[serde(default)]
+    pub approximate: bool,
+}
+
+/// A restore test runs after a regular run of the job once this many days passed since the
+/// last test that completed.
+pub const RESTORE_TEST_EVERY_DAYS: u32 = 30;
+/// The most files one restore test samples.
+pub const RESTORE_TEST_FILES_MAX: u32 = 200;
+/// The most data one restore test restores, in MiB.
+pub const RESTORE_TEST_MIB_MAX: u32 = 4096;
+/// The most paths a [`RestoreTestResult`] lists (mismatches, skipped).
+pub const RESTORE_TEST_LISTED: usize = 50;
+
+/// A job's monthly restore test (B6): a sample of its files restored from the latest
+/// version into a private folder and compared byte for byte with the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreTestSettings {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Files sampled (1–[`RESTORE_TEST_FILES_MAX`]).
+    #[serde(default = "restore_test_files")]
+    pub files: u32,
+    /// The most data restored, in MiB (1–[`RESTORE_TEST_MIB_MAX`]).
+    #[serde(default = "restore_test_mib")]
+    pub max_mib: u32,
+}
+
+fn restore_test_files() -> u32 {
+    20
+}
+
+fn restore_test_mib() -> u32 {
+    200
+}
+
+impl Default for RestoreTestSettings {
+    fn default() -> Self {
+        RestoreTestSettings { enabled: true, files: restore_test_files(), max_mib: restore_test_mib() }
+    }
+}
+
+impl RestoreTestSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The settings' error in English, if any.
+    pub fn invalid(&self) -> Option<String> {
+        if !(1..=RESTORE_TEST_FILES_MAX).contains(&self.files) {
+            return Some(format!("a restore test samples 1 to {RESTORE_TEST_FILES_MAX} files"));
+        }
+        if !(1..=RESTORE_TEST_MIB_MAX).contains(&self.max_mib) {
+            return Some(format!("a restore test restores 1 to {RESTORE_TEST_MIB_MAX} MiB"));
+        }
+        None
+    }
+}
+
+/// The last restore test of a job ([`BackupStatus::restore_test`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RestoreTestResult {
+    /// When it ended.
+    pub ms: u64,
+    /// Started with "Test now" (else after a regular run).
+    #[serde(default)]
+    pub manual: bool,
+    /// The versions sampled (one per source of the run).
+    #[serde(default)]
+    pub versions: Vec<String>,
+    /// Files restored and compared.
+    #[serde(default)]
+    pub checked: u32,
+    /// Files restored whose bytes differ from the source (or that did not restore).
+    #[serde(default)]
+    pub mismatched: u32,
+    /// Files not compared: changed (or gone) since the version was made, and no snapshot of
+    /// that time left to compare with.
+    #[serde(default)]
+    pub skipped: u32,
+    /// The data restored.
+    #[serde(default)]
+    pub bytes: u64,
+    /// The paths that differ, with why (at most [`RESTORE_TEST_LISTED`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatches: Vec<String>,
+    /// The paths skipped (at most [`RESTORE_TEST_LISTED`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_paths: Vec<String>,
+    /// Compared with the btrfs snapshot the version was read from (else with the live files).
+    #[serde(default)]
+    pub against_snapshot: bool,
+    /// The test could not run to the end (English): no comparison was possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RestoreTestResult {
+    /// Ran to the end with every compared file equal.
+    pub fn passed(&self) -> bool {
+        self.error.is_none() && self.mismatched == 0
+    }
+}
+
+/// Whether a regular run that just ended should be followed by a restore test: on, and
+/// [`RESTORE_TEST_EVERY_DAYS`] since the last test that ran to the end (a test that failed
+/// to run is tried again after the next run).
+pub fn restore_test_due(settings: &RestoreTestSettings, last: Option<&RestoreTestResult>, now_ms: u64) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    match last {
+        Some(r) if r.error.is_none() => now_ms.saturating_sub(r.ms) >= u64::from(RESTORE_TEST_EVERY_DAYS) * 86_400_000,
+        _ => true,
+    }
+}
+
+/// A folder a restore test never samples from: the NAS' own folders (`#snapshot`,
+/// `#recycle`, `@eaDir`) and rynas' temporary ones.
+pub fn sample_excluded(name: &str) -> bool {
+    matches!(name, "#snapshot" | "#recycle" | "@eaDir" | ".snapshots" | ".rynas-backup") || name.starts_with(".rynas-restore-")
+}
+
+/// One version of a path in a repository ([`WorkerEvent::History`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PathVersion {
+    pub snapshot: String,
+    pub time_ms: u64,
+    #[serde(default)]
+    pub dir: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+    /// Equal in two versions when the contents are (a file's data blobs, a folder's tree).
+    #[serde(default)]
+    pub fingerprint: String,
+}
+
+/// A file a restore test sampled ([`WorkerEvent::Sampled`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SampledFile {
+    pub snapshot: String,
+    /// Its path in the version (the source's path on the NAS).
+    pub path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+}
+
 // ---- the worker protocol ----
 
 /// How the worker reaches a repository: a rustic backend string and its options, plus the
@@ -3238,6 +3563,24 @@ pub enum WorkerOp {
         #[serde(default)]
         scope: Option<SnapshotScope>,
     },
+    /// B6 (part 3): every version in `scope` that holds `path` (absolute), newest first,
+    /// with the item's facts there ([`WorkerEvent::History`]). A folder tree shared by
+    /// several versions is read once.
+    History {
+        path: String,
+        #[serde(default)]
+        scope: Option<SnapshotScope>,
+    },
+    /// B6 (part 3): up to `n` random regular files of the versions `snapshots` (non-empty,
+    /// together at most `max_bytes`), never below a folder [`sample_excluded`] names
+    /// ([`WorkerEvent::Sampled`]).
+    Sample {
+        snapshots: Vec<String>,
+        n: u32,
+        max_bytes: u64,
+        #[serde(default)]
+        scope: Option<SnapshotScope>,
+    },
 }
 
 /// Standard input of the worker.
@@ -3348,6 +3691,10 @@ pub enum WorkerEvent {
     },
     /// Answer of [`WorkerOp::Find`] (B6 part 2).
     Found { result: FindResult },
+    /// Answer of [`WorkerOp::History`] (B6 part 3), newest first.
+    History { list: Vec<PathVersion> },
+    /// Answer of [`WorkerOp::Sample`] (B6 part 3).
+    Sampled { files: Vec<SampledFile> },
     /// The operation failed (the last line).
     Error { message: String },
 }
@@ -3522,5 +3869,66 @@ mod b6_restore_tests {
         assert!(name_matches("*", ""));
         let op: WorkerOp = serde_json::from_str(r#"{"op":"find","pattern":"*.pdf"}"#).unwrap();
         assert!(matches!(op, WorkerOp::Find { max: 0, time_limit_s: 0, scope: None, .. }));
+    }
+}
+
+#[cfg(test)]
+mod b6_history_tests {
+    use super::*;
+
+    #[test]
+    fn version_refs_parse_only_safe_sides() {
+        assert_eq!(VersionRef::parse("current"), Some(VersionRef::Current));
+        let b = VersionRef::parse("backup:docs:0a1b2c3d").unwrap();
+        assert_eq!(b, VersionRef::Backup { job: "docs".into(), version: "0a1b2c3d".into() });
+        assert_eq!(VersionRef::parse(&b.text()), Some(b));
+        let s = VersionRef::parse("snapshot:docs.20261105T1200").unwrap();
+        assert_eq!(s, VersionRef::Snapshot { name: "docs.20261105T1200".into() });
+        for bad in ["", "backup:", "backup:docs", "backup::abc", "backup:docs:xyz", "backup:../x:ab", "snapshot:", "snapshot:../x", "snapshot:a/b", "snapshot:..", "other:x", "snapshot:a\nb"] {
+            assert_eq!(VersionRef::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn restore_tests_run_once_per_thirty_days() {
+        let on = RestoreTestSettings::default();
+        assert!(on.enabled && on.files == 20 && on.max_mib == 200 && on.invalid().is_none());
+        let day = 86_400_000u64;
+        let now = 100 * day;
+        // never tested: due
+        assert!(restore_test_due(&on, None, now));
+        // tested 29 days ago: not yet; 30 days: due
+        let last = RestoreTestResult { ms: now - 29 * day, ..Default::default() };
+        assert!(!restore_test_due(&on, Some(&last), now));
+        let last = RestoreTestResult { ms: now - 30 * day, ..Default::default() };
+        assert!(restore_test_due(&on, Some(&last), now));
+        // a mismatch counts as a test that ran: not again before 30 days
+        let found = RestoreTestResult { ms: now - day, mismatched: 2, ..Default::default() };
+        assert!(!restore_test_due(&on, Some(&found), now) && !found.passed());
+        // a test that could not run: tried again after the next run
+        let failed = RestoreTestResult { ms: now - day, error: Some("x".into()), ..Default::default() };
+        assert!(restore_test_due(&on, Some(&failed), now));
+        // off: never
+        let off = RestoreTestSettings { enabled: false, ..on };
+        assert!(!restore_test_due(&off, None, now));
+        assert!(RestoreTestSettings { files: 0, ..on }.invalid().is_some());
+        assert!(RestoreTestSettings { max_mib: RESTORE_TEST_MIB_MAX + 1, ..on }.invalid().is_some());
+        // a job saved before B6 part 3 has the test on; the default is not written
+        let j: RestoreTestSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(j, on);
+    }
+
+    #[test]
+    fn samples_leave_out_the_nas_own_folders() {
+        for n in ["#snapshot", "#recycle", "@eaDir", ".rynas-restore-x"] {
+            assert!(sample_excluded(n), "{n}");
+        }
+        for n in ["docs", "snapshot", "recycle", ".hidden"] {
+            assert!(!sample_excluded(n), "{n}");
+        }
+        let op: WorkerOp = serde_json::from_str(r#"{"op":"history","path":"/volume1/docs/a.txt"}"#).unwrap();
+        assert!(matches!(op, WorkerOp::History { scope: None, .. }));
+        let op: WorkerOp = serde_json::from_str(r#"{"op":"sample","snapshots":["ab"],"n":20,"max_bytes":1}"#).unwrap();
+        assert!(matches!(op, WorkerOp::Sample { n: 20, .. }));
     }
 }

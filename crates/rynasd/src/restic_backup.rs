@@ -93,6 +93,11 @@ mod keys;
 // B6 (part 2, docs/backup/plan.md "B6 (part 2) API").
 /// Streamed downloads and zips, search by name across versions, the restore folder picker.
 mod files;
+// B6 (part 3, docs/backup/plan.md "B6 (part 3) API").
+/// The monthly restore test of a job.
+mod restore_test;
+/// File history for the file manager: the versions of a path, their download, diff, restore.
+pub mod history;
 // issue #114: a removable drive as a job's source
 pub mod removable;
 
@@ -297,6 +302,8 @@ pub fn router(st: RsState) -> Router {
         .route("/v1/backup/restic/repositories/{id}/zip", get(files::zip_repo))
         .route("/v1/backup/restic/repositories/{id}/find", get(files::find_repo))
         .route("/v1/backup/restic/folders", get(files::folders))
+        // B6 (part 3): the restore test now
+        .route("/v1/backup/restic/jobs/{name}/restore-test", post(restore_test::test_now))
         // issue #114: the drives a job can bind, the folders on one
         .route("/v1/backup/restic/removable", get(removable::candidates))
         .route("/v1/backup/restic/removable/{volume}/folders", get(removable::folders))
@@ -993,6 +1000,7 @@ async fn test(
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         };
         let dest = normalize_job(shape).map_err(invalid)?.destination;
         let mut sec = JobSecrets::default();
@@ -2080,6 +2088,11 @@ async fn run_job(
         ctx.log("starting the stacks again");
         docker(&["start"], &stopped, ctx).await;
     }
+    // B6 (part 3): the monthly restore test, while the run's snapshots are still there
+    if result.is_ok() {
+        let read: Vec<PathBuf> = snaps.iter().map(|t| t.parent.join(&t.name)).collect();
+        restore_test::after_run(s, job, &spec, &sources, &read, written, ctx).await;
+    }
     drop_snapshots(&snaps, ctx);
     // B2: the apps' after-backup hooks (the stacks run again), their staging folders removed
     let result = app_run.after(s, job, result, ctx, warnings).await;
@@ -2455,7 +2468,7 @@ async fn restore(
         ));
     }
     let scope = scope_of(&s, &name).await;
-    let id = restore_in(&s, &owner, job, sec, Some(scope), q, req)?;
+    let id = restore_in(&s, &owner, job, sec, Some(scope), q, req, None)?;
     audit(&owner, &format!("restore from {name} started"));
     Ok(started(id))
 }
@@ -2483,9 +2496,35 @@ fn restore_target(q: &RestoreQuery, req: &RestoreRequest) -> Res<Option<String>>
     }
 }
 
+/// B6 (part 3): a restore the file manager's file history starts for one item.
+pub(super) struct FromFiles {
+    /// The date in the name of a kept-both copy (the version's, not today's).
+    pub label: String,
+    /// The item's shared folder, checked by the file manager: a restore root too (a share of
+    /// a generic system may lie outside the volumes).
+    pub share_root: String,
+}
+
+/// The folders a restore may write below, with the file history's share.
+fn roots_with(from: Option<&FromFiles>) -> Vec<String> {
+    let mut roots = restore_roots(&mountinfo());
+    // the folder holding the share: a target is strictly below a root, and the item's folder
+    // may be the share itself (the target is always the item's folder or its original place)
+    if let Some(f) = from
+        && let Some(parent) = FsPath::new(&f.share_root).parent().map(|p| p.display().to_string())
+        && parent != "/"
+        && root_of(&f.share_root, &roots).is_none()
+        && !roots.contains(&parent)
+    {
+        roots.push(parent);
+    }
+    roots
+}
+
 /// Starts the restore task `backup.restore` from `job`'s repository (an applied job, or an
 /// added repository's synthetic job) with versions in `scope` (`None`: any): staged, then
 /// moved in place with the request's conflict choice, a summary line at the end (B6 part 2).
+#[allow(clippy::too_many_arguments)]
 fn restore_in(
     s: &Arc<ResticSvc>,
     owner: &str,
@@ -2494,8 +2533,19 @@ fn restore_in(
     scope: Option<SnapshotScope>,
     q: RestoreQuery,
     req: RestoreRequest,
+    // B6 (part 3): from the file manager's file history (default: the Backup page)
+    from: Option<FromFiles>,
 ) -> Res<String> {
-    let target = restore_target(&q, &req)?;
+    let target = match (&from, &req.target) {
+        (Some(f), RestoreTarget::Folder { path }) => {
+            check_snapshot_id(&req.snapshot)?;
+            for p in &req.paths {
+                check_inner_path(p)?;
+            }
+            Some(check_target(path.trim_end_matches('/'), &roots_with(Some(f))).map_err(invalid)?)
+        }
+        _ => restore_target(&q, &req)?,
+    };
     let s2 = s.clone();
     let who = owner.to_string();
     let (snap, paths, conflict, keep_paths) = (req.snapshot.clone(), req.paths.clone(), req.conflict, req.keep_paths);
@@ -2531,8 +2581,11 @@ fn restore_in(
             .iter()
             .map(|p| p.trim_end_matches('/').to_string())
             .collect();
-        let roots = restore_roots(&mountinfo());
+        let roots = roots_with(from.as_ref());
         let mut m = Moved::for_restore(conflict);
+        if let Some(f) = from {
+            m.date = f.label;
+        }
         match target {
             Some(t) => {
                 let t = check_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
@@ -4144,6 +4197,7 @@ mod tests {
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         };
         let sec = JobSecrets {
             repository_password: "repo".into(),

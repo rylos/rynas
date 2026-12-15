@@ -33,6 +33,7 @@ pub mod retention;
 pub mod runner;
 pub mod space;
 pub mod status;
+pub mod textdiff;
 pub mod verify;
 
 pub use domain::{BackupDomain, normalize_job, valid_job_name};

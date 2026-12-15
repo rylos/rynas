@@ -14,6 +14,7 @@ import { isReadOnly, isBackupTop, hasNoSmbPath } from "./backups.js";
 import { selectByPattern, selectDifferences } from "./select.js";
 import { undo, undoLabel } from "./undo.js";
 import { findDuplicates } from "./dupes.js";
+import { openVersions, hasVersions } from "./versions.js";
 import { syncFolders } from "./sync.js";
 
 export const menuMethods = {
@@ -97,6 +98,7 @@ export const menuMethods = {
       dir && !whole && { label: t("files.menus.compute_size"), icon: "drive", action: () => this.computeSizes(pane, list) },
       !many && dir && !arch && !remote && !whole && { label: t("files.common.space_analysis"), icon: "pie", action: () => this.analyseSpace(entry.path) },
       !many && dir && !arch && !remote && !whole && !isBackupTop(entry.path) && { label: t("files.dupes.find_duplicates"), icon: "copy", action: () => findDuplicates(this, entry.path) },
+      !many && !bin && hasVersions(entry, pane) && { label: t("files.versions.versions_menu"), icon: "clock", action: () => openVersions(this, entry) },
       !many && pane.summable(entry) && { label: t("files.menus.checksum"), icon: "hash", action: () => pane.checksumDialog(entry) },
       !remote && { label: t("files.common.copy_path"), icon: "link", key: "Ctrl+Shift+C", action: () => this.copyPaths(list, "nas") },
       !remote && !noSmb && { label: t("files.menus.copy_network_path_nas"), icon: "link", action: () => this.copyPaths(list, "smb") },

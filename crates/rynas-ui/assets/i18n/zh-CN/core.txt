@@ -196,6 +196,8 @@ nev.backup.usb_skipped.title	{name} 未备份 {drive}
 nev.backup.usb_skipped.body	{reason}
 nev.backup.growth.title	备份任务「{name}」新增了 {added}
 nev.backup.growth.body	本次运行向存储库新增了 {added}，超过了告警阈值 {threshold}。
+nev.backup.restore_test_failed.title	备份任务 {name}：恢复测试发现 {count} 个文件不同
+nev.backup.restore_test_failed.body	恢复的文件与源不一致：{paths}。请对存储库运行检查。
 nev.backup.file_changes.title	备份任务「{name}」：大量文件发生变化
 nev.backup.file_changes.body	新增、修改或删除的文件：{changes} 个，上一版本共 {previous} 个（告警阈值为 {pct}%）。
 nev.backup.change_spike.title	备份任务「{name}」：变化远超平常
@@ -3995,6 +3997,30 @@ bk.diff.csv	下载 CSV
 bk.diff.first	这是该来源的第一个版本：所有内容都是新的。
 bk.diff.busy	已有两个变更列表正在下载。请等其中一个完成后再试。
 bk.vf.title	校验
+bk.rtest.title	恢复测试
+bk.rtest.enabled	每月恢复测试
+bk.rtest.enabled_help	在运行之后立即进行，每 30 天最多一次：从新版本中抽样恢复文件到私有文件夹，并与源逐字节比较。
+bk.rtest.files	每次测试的文件数
+bk.rtest.mib	每次测试的最大数据量 (MiB)
+bk.rtest.v.limits	恢复测试：1 到 200 个文件，1 到 4096 MiB
+bk.rtest.line_error	恢复测试未运行 · {when}
+bk.rtest.line_bad.other	恢复测试：{n} 个文件不同 · {when}
+bk.rtest.line_ok.other	恢复测试通过，{n} 个文件 · {when}
+bk.rtest.passed	恢复测试通过
+bk.rtest.schedule	每 30 天，在运行之后立即进行：最多 {files} 个文件，最多 {size}
+bk.rtest.off	关闭：没有自动恢复测试
+bk.rtest.manual	通过“立即测试”启动
+bk.rtest.against_snapshot	读取该版本时所用的快照
+bk.rtest.against_live	当前文件（之后更改的文件会被跳过）
+bk.rtest.figures	已比较 {checked}，不同 {bad}，跳过 {skipped}（已恢复 {size}）
+bk.rtest.compared	文件
+bk.rtest.against	比较对象
+bk.rtest.problem	问题
+bk.rtest.bad_title	恢复的文件内容不同
+bk.rtest.bad_text	这些文件恢复后与保存时不一致。请对存储库运行检查，并检查目标的磁盘。
+bk.rtest.skipped_help	已跳过：自版本创建以来已更改或已删除
+bk.rtest.test_now	立即测试
+bk.rtest.last	上次测试
 bk.vf.months	每隔多久读取全部数据（月，0 关闭）
 bk.vf.months_help	每次计划校验都会读取后续分片，确保在设定的月数内把全部数据读回一次。关闭时，每次校验随机读取高级选项中设置的数据比例。
 bk.vf.limit	每次校验时限（分钟，0 不限）

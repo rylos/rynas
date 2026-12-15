@@ -938,3 +938,43 @@ files.sidebar.device_timeout	Не отвечает
 files.sidebar.device_permission_denied	Нет прав на открытие
 files.sidebar.device_unreachable	Не удалось открыть
 files.sidebar.connect_device_again	Подключить снова
+files.versions.versions_menu	Версии…
+files.versions.versions_button	Версии
+files.versions.versions_of_x	Версии {x}
+files.versions.looking	Поиск версий в резервных копиях и снимках…
+files.versions.count.versions.one	{n} версия
+files.versions.count.versions.few	{n} версии
+files.versions.count.versions.many	{n} версий
+files.versions.count.versions.other	{n} версии
+files.versions.none_found	Ни одна резервная копия или снимок пока не содержит этот элемент
+files.versions.not_covered	Ни одно задание резервного копирования или снимков NAS не охватывает этот элемент
+files.versions.backup_x	Резервная копия {x}
+files.versions.snapshot_x	Снимок {x}
+files.versions.modified_x	изменён {x}
+files.versions.changed	изменён
+files.versions.unchanged	без изменений
+files.versions.same_as_now	как сейчас
+files.versions.select_to_compare	Выбрать для сравнения
+files.versions.pick_to_compare	Выберите одну версию для сравнения с текущим файлом или две
+files.versions.compare_with_current	Сравнить с текущим файлом
+files.versions.compare_two	Сравнить две версии
+files.versions.compare	Сравнить
+files.versions.compare_x	Сравнение {x}
+files.versions.comparing	Сравнение…
+files.versions.now	Сейчас
+files.versions.identical	Они идентичны
+files.versions.files_differ	Файлы различаются ({s}); это не текст, построчное сравнение невозможно
+files.versions.too_large	Слишком большой для сравнения ({s}): текст сравнивается до {max} с каждой стороны
+files.versions.approximate	Много изменений: сравнение показано целыми блоками
+files.versions.restore_copy	Восстановить копию
+files.versions.restore_next_to_hint	Восстановить эту версию рядом с элементом, с датой в имени
+files.versions.restore_over	Заменить
+files.versions.restore_over_hint	Поставить эту версию на место элемента
+files.versions.restore_over_title	Заменить более старой версией?
+files.versions.restore_over_message	{x} будет заменён версией от {d}. Текущее содержимое будет перезаписано.
+files.versions.restoring	Восстановление…
+files.versions.restored_next_to	Версия восстановлена рядом с элементом
+files.versions.restored_over	Версия восстановлена на место элемента
+files.versions.restore_failed	Восстановление не удалось
+files.versions.open_in_backup	Открыть в Backup
+files.versions.open_in_backup_hint	Открыть папку этой версии на странице Backup

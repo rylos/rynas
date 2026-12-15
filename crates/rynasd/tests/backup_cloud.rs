@@ -346,6 +346,7 @@ fn job(name: &str, src: &Path, repo: &Path) -> BackupJob {
         overrides: Default::default(),
         definition: Default::default(),
         adoption: None,
+        restore_test: Default::default(),
     }
 }
 

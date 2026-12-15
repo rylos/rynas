@@ -599,6 +599,7 @@ mod tests {
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         };
         let spec = RepoSpec {
             repository: b.join("repo").display().to_string(),

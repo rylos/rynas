@@ -881,3 +881,40 @@ files.sidebar.device_timeout	未响应
 files.sidebar.device_permission_denied	没有打开权限
 files.sidebar.device_unreachable	无法打开
 files.sidebar.connect_device_again	重新连接
+files.versions.versions_menu	版本…
+files.versions.versions_button	版本
+files.versions.versions_of_x	{x} 的版本
+files.versions.looking	正在备份和快照中查找版本…
+files.versions.count.versions.other	{n} 个版本
+files.versions.none_found	还没有备份或快照包含此项目
+files.versions.not_covered	NAS 的备份任务或快照均未覆盖此项目
+files.versions.backup_x	备份 {x}
+files.versions.snapshot_x	快照 {x}
+files.versions.modified_x	修改于 {x}
+files.versions.changed	已更改
+files.versions.unchanged	未更改
+files.versions.same_as_now	与当前相同
+files.versions.select_to_compare	选择以比较
+files.versions.pick_to_compare	选择一个版本与当前文件比较，或选择两个
+files.versions.compare_with_current	与当前文件比较
+files.versions.compare_two	比较两个版本
+files.versions.compare	比较
+files.versions.compare_x	比较 {x}
+files.versions.comparing	正在比较…
+files.versions.now	当前
+files.versions.identical	两者完全相同
+files.versions.files_differ	文件不同（{s}）；不是文本，无法逐行比较
+files.versions.too_large	太大，无法比较（{s}）：文本比较每侧最多 {max}
+files.versions.approximate	更改很多：比较以整块显示
+files.versions.restore_copy	恢复副本
+files.versions.restore_next_to_hint	将此版本恢复到项目旁边，名称中带日期
+files.versions.restore_over	替换
+files.versions.restore_over_hint	用此版本替换项目
+files.versions.restore_over_title	用旧版本替换？
+files.versions.restore_over_message	{x} 将被替换为 {d} 的版本。当前内容将被覆盖。
+files.versions.restoring	正在恢复…
+files.versions.restored_next_to	版本已恢复到项目旁边
+files.versions.restored_over	版本已替换项目
+files.versions.restore_failed	恢复失败
+files.versions.open_in_backup	在备份中打开
+files.versions.open_in_backup_hint	在备份页面打开此版本的文件夹
