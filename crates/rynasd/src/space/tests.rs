@@ -377,6 +377,38 @@ async fn scan_pin_preview_delete() {
     assert!(!w.env.vol.join("docs.rynas-rollback-20261105T101010").exists());
 }
 
+/// The review list of an older scan names a kernel apt removed since and an image: the
+/// kernel counts as done ("already removed"), the image that cannot go fails on its own
+/// and names why, the rollback copy is still removed, and what went leaves the cached list.
+#[tokio::test]
+async fn review_delete_goes_on_past_a_failed_item_and_gone_items_are_done() {
+    let w = world();
+    let (_, b) = call(&w, "admin", "POST", "/v1/space/scan", None).await;
+    assert_eq!(task(&w, &b).await.status, TaskStatus::Ok);
+    let leftover = overview(&w).await.review.into_iter().find(|r| r.label.contains("rynas-rollback")).unwrap();
+    // what a scan of weeks ago left in the cache
+    let gone_kernel = "kernel:linux-image-0.0.1-1-gone".to_string();
+    let image = "image:sha256:e88415a90dd2f7efecdbc18de0490aff292764a3ac471531bf1d0481725591bd".to_string();
+    let path = w.env.state.join("space/_global.json");
+    let mut g: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (id, kind) in [(&gone_kernel, "old_kernel"), (&image, "unused_image")] {
+        g["review"].as_array_mut().unwrap().push(json!({"id": id, "kind": kind, "volume": "system", "label": id, "bytes": 1, "created_ms": null}));
+    }
+    std::fs::write(&path, g.to_string()).unwrap();
+
+    let ids = [gone_kernel.clone(), image.clone(), leftover.id.clone()];
+    let (_, b) = call(&w, "admin", "POST", "/v1/space/review/delete", Some(json!({"ids": ids, "confirm": 3}))).await;
+    let t = task(&w, &b).await;
+    assert_eq!(t.status, TaskStatus::Error);
+    let err = t.error.unwrap_or_default();
+    // only the image failed (this world has no Docker), and the error says which and why
+    assert!(err.starts_with("1 of 3 not removed: image:sha256:e884") && err.contains("Docker is not installed"), "{err}");
+    assert!(!w.env.vol.join("docs.rynas-rollback-20261105T101010").exists(), "the others go on");
+    let left: Vec<String> = overview(&w).await.review.into_iter().map(|r| r.id).collect();
+    assert!(!left.contains(&gone_kernel) && !left.contains(&leftover.id), "{left:?}");
+    assert!(left.contains(&image), "a failed item stays to be reviewed: {left:?}");
+}
+
 #[tokio::test]
 async fn pins_go_only_with_their_snapshot_and_unreadable_config_stops_everything() {
     let w = world();

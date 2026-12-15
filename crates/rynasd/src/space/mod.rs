@@ -439,6 +439,9 @@ pub struct DockerFacts {
     pub unused_images: Vec<(String, String, u64)>,
     /// Named volumes no container uses: `(name, bytes)`.
     pub unused_volumes: Vec<(String, u64)>,
+    /// The ids of every image now (`None`: not read): an automatic scan reads only this,
+    /// to drop review items of images gone meanwhile.
+    pub present_images: Option<BTreeSet<String>>,
 }
 
 /// The cached answer of one volume and the global part.
@@ -1562,6 +1565,7 @@ impl Space {
                 let mut g = prev_global;
                 g.review.retain(|r| r.volume.as_deref() != Some(o) || matches!(r.kind, ReviewKind::OldKernel | ReviewKind::UnusedImage | ReviewKind::UnusedVolume));
                 g.review.extend(review);
+                self.refresh_system_review(&mut g.review, docker.present_images.as_ref());
                 self.write_json("_global.json", &g);
             }
             return Ok(ScanEnd { partial: partial_of(&stopped) });
@@ -1586,9 +1590,7 @@ impl Space {
             act(SafeActionKind::IdenticalAppSnapshots, 0, identical.len() as u32),
         ];
         // kernels and Docker leftovers
-        for k in self.old_kernels() {
-            review.push(ReviewItem { id: format!("kernel:{}", k.package), kind: ReviewKind::OldKernel, volume: Some(rynas_api_types::storage::SYSTEM_VOLUME.into()), label: k.package, bytes: Some(k.bytes), created_ms: None });
-        }
+        review.extend(self.kernel_review().unwrap_or_default());
         for (id, name, bytes) in &docker.unused_images {
             review.push(ReviewItem { id: format!("image:{id}"), kind: ReviewKind::UnusedImage, volume: docker.volume.clone(), label: name.clone(), bytes: Some(*bytes), created_ms: None });
         }
@@ -1621,17 +1623,60 @@ impl Space {
         (domain::effective_journal_cap(admin, domain::journald_cap_now(&root)), admin.is_some())
     }
 
-    fn old_kernels(&self) -> Vec<actions::Kernel> {
-        let q = actions::run(Cmd::new("dpkg-query").args(["-W", "-f", "${Package}\t${db:Status-Abbrev}\t${Installed-Size}\n", "linux-image-*"]).timeout(Duration::from_secs(30)));
-        let Ok(out) = q else { return Vec::new() };
+    /// The installed kernels, the running release and the held packages (`None`: dpkg or
+    /// `uname` did not answer).
+    fn kernel_facts(&self) -> Option<(Vec<actions::Kernel>, String, BTreeSet<String>)> {
+        // every package, not the pattern `linux-image-*`: with no kernel package at all (a
+        // container) dpkg-query fails on a pattern, and the answer is "none", not "unreadable"
+        let out = actions::run(Cmd::new("dpkg-query").args(["-W", "-f", "${Package}\t${db:Status-Abbrev}\t${Installed-Size}\n"]).timeout(Duration::from_secs(30))).ok()?;
         let running = actions::run(Cmd::new("uname").arg("-r").timeout(Duration::from_secs(5))).map(|s| s.trim().to_string()).unwrap_or_default();
         if running.is_empty() {
-            return Vec::new();
+            return None;
         }
         let held: BTreeSet<String> = actions::run(Cmd::new("apt-mark").arg("showhold").timeout(Duration::from_secs(30)))
             .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
             .unwrap_or_default();
-        actions::old_kernels(&actions::parse_kernels(&out), &running, &held)
+        Some((actions::parse_kernels(&out), running, held))
+    }
+
+    /// The review items "old kernel" now (`None`: the kernels could not be read).
+    fn kernel_review(&self) -> Option<Vec<ReviewItem>> {
+        let (installed, running, held) = self.kernel_facts()?;
+        Some(
+            actions::old_kernels(&installed, &running, &held)
+                .into_iter()
+                .map(|k| ReviewItem { id: format!("kernel:{}", k.package), kind: ReviewKind::OldKernel, volume: Some(rynas_api_types::storage::SYSTEM_VOLUME.into()), label: k.package, bytes: Some(k.bytes), created_ms: None })
+                .collect(),
+        )
+    }
+
+    /// Brings the system-wide review items of `review` up to date between full scans (an
+    /// automatic scan reads no Docker disk usage): the old kernels again (dpkg), and the
+    /// unused images that are no longer there at all (`present`: every image id now, when
+    /// the engine answered) dropped. Without it a kernel apt removed, or an image pruned,
+    /// stayed in the list until the next Measure and its removal "failed".
+    fn refresh_system_review(&self, review: &mut Vec<ReviewItem>, present: Option<&BTreeSet<String>>) {
+        if let Some(k) = self.kernel_review() {
+            review.retain(|r| r.kind != ReviewKind::OldKernel);
+            review.extend(k);
+        }
+        if let Some(p) = present {
+            review.retain(|r| r.kind != ReviewKind::UnusedImage || r.id.strip_prefix("image:").is_some_and(|id| p.contains(id)));
+        }
+    }
+
+    /// Drops the review items `ids` (removed, or found gone) from the cached list, so the
+    /// card does not offer them again before the next scan.
+    fn forget_review(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(mut g) = std::fs::read(self.dir.join("_global.json")).ok().and_then(|b| serde_json::from_slice::<Global>(&b).ok()) else { return };
+        let before = g.review.len();
+        g.review.retain(|r| !ids.contains(&r.id));
+        if g.review.len() != before {
+            self.write_json("_global.json", &g);
+        }
     }
 }
 
@@ -2000,26 +2045,29 @@ impl Space {
         out
     }
 
-    /// Task `space.review-delete`: each id must still be in a fresh review list.
-    pub fn run_review_delete(&self, ids: &[String], log: &dyn Fn(&str)) -> Result<(), String> {
+    /// Task `space.review-delete` (all but Docker): each id must still be in a fresh review
+    /// list. Each item on its own: one refused never stops the others. The ids done (removed,
+    /// or already gone) and the failures (`id: why`); `Err` only when nothing could be read.
+    pub fn run_review_delete(&self, ids: &[String], log: &dyn Fn(&str)) -> Result<(Vec<String>, Vec<String>), String> {
         let d = self.discover()?;
         let mut touched = BTreeSet::new();
-        let mut failed = 0usize;
+        let mut done = Vec::new();
+        let mut failed = Vec::new();
         for id in ids {
-            let r = self.review_one(&d, id, log);
-            match r {
-                Ok(Some(v)) => {
-                    touched.insert(v);
+            match self.review_one(&d, id, log) {
+                Ok(v) => {
+                    touched.extend(v);
+                    done.push(id.clone());
                 }
-                Ok(None) => {}
                 Err(e) => {
-                    failed += 1;
-                    log(&format!("{id}: {e}"));
+                    let m = format!("{id}: {e}");
+                    log(&m);
+                    failed.push(m);
                 }
             }
         }
         self.sync_volumes(&d, &touched, log);
-        if failed == 0 { Ok(()) } else { Err(format!("{failed} of {} not removed", ids.len())) }
+        Ok((done, failed))
     }
 
     /// Removes one review item; the volume to sync, if any.
@@ -2084,8 +2132,15 @@ impl Space {
                 Ok(Some(vol))
             }
             "kernel" => {
-                if !self.old_kernels().iter().any(|k| k.package == rest) {
-                    return Err("not an old kernel any more".into());
+                let (installed, running, held) = self.kernel_facts().ok_or("the installed kernels cannot be read (dpkg-query, uname)")?;
+                match actions::kernel_now(rest, &installed, &running, &held) {
+                    // apt removed it since the list was made: nothing left to do
+                    actions::KernelNow::Gone => {
+                        log(&format!("{rest}: already removed"));
+                        return Ok(None);
+                    }
+                    actions::KernelNow::Kept => return Err("kept: it is now the running kernel, the newest of its series, or held".into()),
+                    actions::KernelNow::Old => {}
                 }
                 log(&format!("removing {rest}"));
                 self.env.run(crate::updates::apt(&["purge", rest], Duration::from_secs(1800)))?;
@@ -2550,6 +2605,15 @@ impl Space {
     }
 }
 
+/// The ids of every Docker image now (`None`: no Docker, or the engine did not answer). An
+/// image list from the engine only: no disk usage, no disk woken.
+pub async fn present_images(d: &crate::docker::DkState) -> Option<BTreeSet<String>> {
+    let s = d.as_ref()?;
+    s.engine().await.ok()?;
+    let v = s.call(|e| async move { e.images().await }).await.ok()?;
+    Some(v.into_iter().map(|i| i.id).collect())
+}
+
 /// Docker facts for a scan (empty without Docker).
 pub async fn docker_facts(d: &crate::docker::DkState) -> DockerFacts {
     let Some(s) = d.as_ref() else { return DockerFacts::default() };
@@ -2566,6 +2630,7 @@ pub async fn docker_facts(d: &crate::docker::DkState) -> DockerFacts {
             }).collect();
         }
     }
+    f.present_images = present_images(d).await;
     if let Ok(v) = crate::docker::removable_now(s).await {
         for i in v {
             if i.dangling {
@@ -2596,6 +2661,56 @@ async fn remove_images(d: &crate::docker::DkState, which: Option<&BTreeSet<Strin
     }
     s.changed();
     Ok(())
+}
+
+/// The review items "unused image" `ids` (image ids): each removed when still removable
+/// now, counted done when no longer there at all (pruned or removed since the list was
+/// made), refused when something needs it now. The ids done (`image:<id>`) and the
+/// failures (`image:<id>: why`), each also in the log.
+async fn remove_review_images(d: &crate::docker::DkState, ids: &BTreeSet<String>, ctx: &TaskCtx) -> (Vec<String>, Vec<String>) {
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    let mut fail = |id: &str, why: &str| {
+        let m = format!("image:{id}: {why}");
+        ctx.log(&m);
+        failed.push(m);
+    };
+    let Some(s) = d.as_ref() else {
+        ids.iter().for_each(|id| fail(id, "Docker is not installed"));
+        return (done, failed);
+    };
+    let removable = match crate::docker::removable_now(s).await {
+        Ok(v) => v,
+        Err(e) => {
+            ids.iter().for_each(|id| fail(id, &e.2));
+            return (done, failed);
+        }
+    };
+    let present = present_images(d).await;
+    for id in ids {
+        match removable.iter().find(|i| &i.id == id) {
+            Some(i) => {
+                let id2 = id.clone();
+                match s.call(move |e| async move { e.remove_image(&id2).await }).await {
+                    Ok(()) => {
+                        ctx.log(&format!("removed image {} ({})", i.tags.first().unwrap_or(&i.id), rynas_api_types::units::human_bytes(i.size_bytes)));
+                        done.push(format!("image:{id}"));
+                    }
+                    Err(e) => fail(id, &format!("kept ({})", e.2)),
+                }
+            }
+            None => match &present {
+                Some(p) if !p.contains(id) => {
+                    ctx.log(&format!("image {id}: already removed"));
+                    done.push(format!("image:{id}"));
+                }
+                Some(_) => fail(id, "kept: a container, a stack or a rollback point uses it now"),
+                None => fail(id, "kept: the Docker engine does not answer"),
+            },
+        }
+    }
+    s.changed();
+    (done, failed)
 }
 
 /// The holder (other than Space's own work and deduplication, which gives way) that holds
@@ -2732,7 +2847,8 @@ impl Space {
             let s = flag.0.clone();
             let s2 = s.clone();
             // `docker system df` sizes every Docker volume: only when a person asked
-            let docker = if mode == ScanMode::Full { docker_facts(&s.docker).await } else { DockerFacts::default() };
+            // otherwise only the image list, to drop review items of images gone meanwhile
+            let docker = if mode == ScanMode::Full { docker_facts(&s.docker).await } else { DockerFacts { present_images: present_images(&s.docker).await, ..Default::default() } };
             s.refresh_stack_images().await;
             let c = ctx.clone();
             let r = in_thread(move || {
@@ -3084,42 +3200,88 @@ async fn review_delete(State(st): State<SpaceState>, h: HeaderMap, body: Result<
         .ops
         .tasks
         .spawn("space.review-delete", &who, move |ctx| async move {
+            // each item on its own: one refused never stops the others; the task fails when
+            // one was not removed, naming which and why
+            let total = req.ids.len();
+            let mut done: Vec<String> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
             let images: BTreeSet<String> = req.ids.iter().filter_map(|i| i.strip_prefix("image:")).map(str::to_string).collect();
             let volumes: Vec<String> = req.ids.iter().filter_map(|i| i.strip_prefix("volume:")).map(str::to_string).collect();
             if !images.is_empty() {
-                remove_images(&s2.docker, Some(&images), &ctx).await?;
+                let (d, f) = remove_review_images(&s2.docker, &images, &ctx).await;
+                done.extend(d);
+                failed.extend(f);
             }
-            if !volumes.is_empty() {
-                let d = s2.docker.as_ref().ok_or("Docker is not installed")?;
-                for v in volumes {
-                    // a fresh disk usage right before each removal (never the cached one): a
-                    // volume taken into use, or labeled for a known stack, stops the removals
-                    let unused = crate::docker::unused_volume_names(d, true).await.map_err(|e| e.2)?;
-                    if !unused.contains(&v) {
-                        return Err(format!("{v}: in use now or part of a stack rynas knows: kept, nothing more removed"));
-                    }
-                    let env = s2.env.clone();
-                    let v2 = v.clone();
-                    match tokio::task::spawn_blocking(move || env.run(Cmd::new("docker").args(["volume", "rm"]).arg(&v2).timeout(Duration::from_secs(300)))).await.map_err(|e| e.to_string())? {
-                        Ok(_) => ctx.log(&format!("removed volume {v}")),
-                        Err(e) => ctx.log(&format!("{v}: {e}")),
+            for v in volumes {
+                let mut fail = |why: String| {
+                    let m = format!("volume:{v}: {why}");
+                    ctx.log(&m);
+                    failed.push(m);
+                };
+                let Some(d) = s2.docker.as_ref() else {
+                    fail("Docker is not installed".into());
+                    continue;
+                };
+                // a fresh disk usage right before each removal (never the cached one): a
+                // volume taken into use, or labeled for a known stack, is kept
+                match crate::docker::unused_volume_names(d, true).await {
+                    Err(e) => fail(e.2),
+                    Ok(unused) if !unused.contains(&v) => fail("kept: in use now or part of a stack rynas knows".into()),
+                    Ok(_) => {
+                        let env = s2.env.clone();
+                        let v2 = v.clone();
+                        match tokio::task::spawn_blocking(move || env.run(Cmd::new("docker").args(["volume", "rm"]).arg(&v2).timeout(Duration::from_secs(300)))).await.map_err(|e| e.to_string()) {
+                            Ok(Ok(_)) => {
+                                ctx.log(&format!("removed volume {v}"));
+                                done.push(format!("volume:{v}"));
+                            }
+                            Ok(Err(e)) | Err(e) => fail(e),
+                        }
                     }
                 }
             }
             let rest: Vec<String> = req.ids.into_iter().filter(|i| !i.starts_with("image:") && !i.starts_with("volume:")).collect();
-            if rest.is_empty() {
-                return Ok(());
+            if !rest.is_empty() {
+                // the volumes of the paths the ids name (a top-level system copy: the root)
+                let paths: Vec<String> = rest
+                    .iter()
+                    .filter_map(|i| i.split_once(':').map(|(k, p)| if k == "rollback-top" { "/".to_string() } else { p.to_string() }))
+                    .filter(|p| p.starts_with('/'))
+                    .collect();
+                let mounts = s2.mounts_of(paths.iter().map(String::as_str));
+                let r = match s2.claim_volumes(&mounts, "space.review-delete").await {
+                    Ok(claim) => {
+                        let (s3, c) = (s2.clone(), ctx.clone());
+                        let rest2 = rest.clone();
+                        let r = in_thread(move || s3.run_review_delete(&rest2, &|m| c.log(m))).await.and_then(|r| r);
+                        drop(claim);
+                        r
+                    }
+                    Err(e) => Err(e),
+                };
+                match r {
+                    Ok((d, f)) => {
+                        done.extend(d);
+                        failed.extend(f);
+                    }
+                    Err(e) => {
+                        for id in &rest {
+                            let m = format!("{id}: {e}");
+                            ctx.log(&m);
+                            failed.push(m);
+                        }
+                    }
+                }
             }
-            // the volumes of the paths the ids name (a top-level system copy: the root)
-            let paths: Vec<String> = rest
-                .iter()
-                .filter_map(|i| i.split_once(':').map(|(k, p)| if k == "rollback-top" { "/".to_string() } else { p.to_string() }))
-                .filter(|p| p.starts_with('/'))
-                .collect();
-            let mounts = s2.mounts_of(paths.iter().map(String::as_str));
-            let _claim = s2.claim_volumes(&mounts, "space.review-delete").await?;
-            let c = ctx.clone();
-            in_thread(move || s2.run_review_delete(&rest, &|m| c.log(m))).await?
+            // what went (or was gone already) leaves the card now, not at the next scan
+            let s3 = s2.clone();
+            let _ = in_thread(move || s3.forget_review(&done)).await;
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                let more = if failed.len() > 3 { "; …" } else { "" };
+                Err(format!("{} of {total} not removed: {}{more}", failed.len(), failed[..failed.len().min(3)].join("; ")))
+            }
         })
         .map_err(Error::internal)?;
     Ok(started(id))

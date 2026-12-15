@@ -108,6 +108,28 @@ pub fn old_kernels(installed: &[Kernel], running: &str, held: &BTreeSet<String>)
         .collect()
 }
 
+/// What a removal finds of the review item "old kernel" `package` now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelNow {
+    /// Still installed and still old: it may go.
+    Old,
+    /// No longer installed (apt removed it meanwhile): nothing to do.
+    Gone,
+    /// Installed but no longer old: the running one, the newest of its series, or held.
+    Kept,
+}
+
+/// [`KernelNow`] of `package` among the `installed` kernels ([`parse_kernels`]).
+pub fn kernel_now(package: &str, installed: &[Kernel], running: &str, held: &BTreeSet<String>) -> KernelNow {
+    if !installed.iter().any(|k| k.package == package) {
+        KernelNow::Gone
+    } else if old_kernels(installed, running, held).iter().any(|k| k.package == package) {
+        KernelNow::Old
+    } else {
+        KernelNow::Kept
+    }
+}
+
 /// Files of the thumbnail cache, least recently used first: `(path, bytes, used at s)`.
 pub fn cache_files(root: &Path) -> Vec<(PathBuf, u64, i64)> {
     use std::os::unix::fs::MetadataExt;
@@ -391,6 +413,24 @@ mod tests {
         let names: Vec<&str> = old.iter().map(|k| k.release.as_str()).collect();
         assert_eq!(names, ["6.12.9+deb13-amd64", "6.12.30+deb13-amd64"]);
         assert_eq!(old[0].bytes, 400000 * 1024);
+    }
+
+    #[test]
+    fn a_kernel_apt_removed_meanwhile_is_gone_not_refused() {
+        let out = "linux-image-7.3.8-22-synodeb\tii \t60000\n\
+                   linux-image-7.3.8-23-synodeb\tii \t60000\n\
+                   linux-image-7.3.8-24-synodeb\tii \t60000\n\
+                   linux-image-7.3.5-13-synodeb\trc \t0\n";
+        let k = parse_kernels(out);
+        let none = BTreeSet::new();
+        let run = "7.3.8-24-synodeb";
+        // listed by an older scan, purged by apt since: already gone, not a failure
+        assert_eq!(kernel_now("linux-image-7.3.5-13-synodeb", &k, run, &none), KernelNow::Gone);
+        assert_eq!(kernel_now("linux-image-7.3.8-22-synodeb", &k, run, &none), KernelNow::Old);
+        // the running one and the newest of the series stay
+        assert_eq!(kernel_now("linux-image-7.3.8-24-synodeb", &k, run, &none), KernelNow::Kept);
+        let held: BTreeSet<String> = ["linux-image-7.3.8-22-synodeb".to_string()].into();
+        assert_eq!(kernel_now("linux-image-7.3.8-22-synodeb", &k, run, &held), KernelNow::Kept);
     }
 
     #[test]
