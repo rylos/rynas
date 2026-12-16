@@ -26,7 +26,7 @@ use axum::http::{HeaderMap, StatusCode};
 use rynas_api_types::backup::{
     BACKUP_KEY, BackupConfig, RepoSpec, VersionsShare, VersionsShareView, WorkerEvent, WorkerOp, WorkerRequest,
 };
-use rynas_api_types::{ADMIN_GROUP, SharesConfig, error_codes};
+use rynas_api_types::{ADMIN_GROUPS, SharesConfig, error_codes};
 use rynas_backup::runner::{Launch, Limits};
 use rynas_backup::versions_share::{IDLE_S, MOUNTPOINT};
 use rynas_services::SHARES_KEY;
@@ -317,12 +317,15 @@ fn administrators(s: &ResticSvc) -> Vec<String> {
     v
 }
 
-/// The access list may only name administrators and the administrators' group.
+/// The access list may only name administrators and the administrators' groups.
 pub fn check_access(access: &[String], is_admin: impl Fn(&str) -> bool) -> Result<(), String> {
     for a in access {
         match a.strip_prefix('@') {
-            Some(g) if g == ADMIN_GROUP => {}
-            Some(g) => return Err(format!("@{g}: only the administrators' group (@{ADMIN_GROUP}) may open the share of the backup versions")),
+            Some(g) if ADMIN_GROUPS.contains(&g) => {}
+            Some(g) => {
+                let all = ADMIN_GROUPS.join(", @");
+                return Err(format!("@{g}: only the administrators' groups (@{all}) may open the share of the backup versions"));
+            }
             None if is_admin(a) => {}
             None => return Err(format!("{a} is not an administrator: the share of the backup versions is for administrators only")),
         }
@@ -332,27 +335,29 @@ pub fn check_access(access: &[String], is_admin: impl Fn(&str) -> bool) -> Resul
 
 /// The names the mount answers, checked again when it starts (the settings may have been
 /// restored or imported, a user may no longer be an administrator): the users named who are
-/// administrators now, and the administrators' group.
-pub fn allowed_names(access: &[String], is_admin: impl Fn(&str) -> bool) -> (Vec<String>, bool) {
+/// administrators now, and the administrators' groups named (all of them when nobody is
+/// named: an administrator through `sudo` only reads it too).
+pub fn allowed_names(access: &[String], is_admin: impl Fn(&str) -> bool) -> (Vec<String>, Vec<String>) {
     let mut users = Vec::new();
-    let mut group = access.is_empty();
+    let mut groups: Vec<String> =
+        if access.is_empty() { ADMIN_GROUPS.iter().map(|g| g.to_string()).collect() } else { Vec::new() };
     for a in access {
         match a.strip_prefix('@') {
-            Some(g) if g == ADMIN_GROUP => group = true,
+            Some(g) if ADMIN_GROUPS.contains(&g) && !groups.iter().any(|x| x == g) => groups.push(g.to_string()),
             Some(_) => {}
             None if is_admin(a) => users.push(a.clone()),
             None => {}
         }
     }
-    (users, group)
+    (users, groups)
 }
 
 /// uids and gids the mount answers ([`allowed_names`]).
 fn allowed_ids(access: &[String], is_admin: impl Fn(&str) -> bool) -> (Vec<u32>, Vec<u32>) {
     use nix::unistd::{Group, User};
-    let (users, group) = allowed_names(access, is_admin);
+    let (users, groups) = allowed_names(access, is_admin);
     let uids = users.iter().filter_map(|u| User::from_name(u).ok().flatten()).map(|u| u.uid.as_raw()).collect();
-    let gids = if group { Group::from_name(ADMIN_GROUP).ok().flatten().map(|g| g.gid.as_raw()).into_iter().collect() } else { Vec::new() };
+    let gids = groups.iter().filter_map(|g| Group::from_name(g).ok().flatten()).map(|g| g.gid.as_raw()).collect();
     (uids, gids)
 }
 
@@ -449,6 +454,7 @@ pub(super) async fn open(State(st): State<RsState>, Query(q): Query<OpenQuery>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rynas_api_types::ADMIN_GROUP;
     use std::sync::Mutex;
 
     /// Answers like the worker: "mounted" at once (or an error), "idle" when told.
@@ -537,12 +543,14 @@ mod tests {
     fn only_administrators_are_let_in_by_the_mount() {
         let admin = |u: &str| u == "anna";
         // nobody named: the administrators' group
-        assert_eq!(allowed_names(&[], admin), (vec![], true));
+        let all: Vec<String> = ADMIN_GROUPS.iter().map(|g| g.to_string()).collect();
+        assert_eq!(allowed_names(&[], admin), (vec![], all), "every administrators' group, sudo too");
         // a user no longer an administrator (settings restored or imported): left out
-        assert_eq!(allowed_names(&["anna".into(), "bob".into()], admin), (vec!["anna".to_string()], false));
+        assert_eq!(allowed_names(&["anna".into(), "bob".into()], admin), (vec!["anna".to_string()], vec![]));
         // another group never
-        assert_eq!(allowed_names(&["@users".into(), format!("@{ADMIN_GROUP}")], admin), (vec![], true));
-        assert_eq!(allowed_names(&["@users".into()], admin), (vec![], false));
+        let named = allowed_names(&["@users".into(), format!("@{ADMIN_GROUP}"), "@sudo".into()], admin);
+        assert_eq!(named, (vec![], vec![ADMIN_GROUP.to_string(), "sudo".into()]));
+        assert_eq!(allowed_names(&["@users".into()], admin), (vec![], vec![]));
     }
 
     #[tokio::test]
@@ -587,6 +595,7 @@ mod tests {
         let admin = |u: &str| u == "anna";
         assert!(check_access(&[], admin).is_ok());
         assert!(check_access(&["anna".into(), format!("@{ADMIN_GROUP}")], admin).is_ok());
+        assert!(check_access(&["@sudo".into()], admin).is_ok());
         assert!(check_access(&["bob".into()], admin).unwrap_err().contains("not an administrator"));
         assert!(check_access(&["@users".into()], admin).unwrap_err().contains("administrators' group"));
         assert!(unavailable(false, true).unwrap().contains("FUSE"));
