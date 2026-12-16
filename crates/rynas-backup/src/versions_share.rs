@@ -7,7 +7,7 @@
 //! and refuses the connection when that fails (`root preexec close`). rynasd unmounts it
 //! after [`IDLE_S`] seconds without a request, closing the share's connections first.
 
-use rynas_api_types::ADMIN_GROUP;
+use rynas_api_types::ADMIN_GROUPS;
 use rynas_api_types::backup::VersionsShare;
 
 /// The file `smb.conf` includes (`rynas_services::smb::VERSIONS_INCLUDE`).
@@ -19,9 +19,14 @@ pub const OPEN_CMD: &str = "/usr/libexec/rynas/rynasctl backup-versions open '%u
 /// Seconds without a request before the mount goes.
 pub const IDLE_S: u64 = 600;
 
-/// `valid users` of the share: the access list, else the administrators' group.
+/// `valid users` of the share: the access list, else every administrators' group (an
+/// administrator through `sudo` only is let in as well).
 pub fn valid_users(access: &[String]) -> String {
-    if access.is_empty() { format!("@{ADMIN_GROUP}") } else { access.join(" ") }
+    if access.is_empty() {
+        ADMIN_GROUPS.iter().map(|g| format!("@{g}")).collect::<Vec<_>>().join(" ")
+    } else {
+        access.join(" ")
+    }
 }
 
 /// The include file: the share when enabled, else only the header.
@@ -72,13 +77,13 @@ mod tests {
         let t = render(&s);
         assert!(t.contains("\n[Backup versions]\n   path = /run/rynas/backup-versions\n"), "{t}");
         assert!(t.contains("read only = yes"));
-        assert!(t.contains(&format!("valid users = @{ADMIN_GROUP}\n")));
+        assert!(t.contains("valid users = @rynas-admin @sudo\n"), "{t}");
         assert!(t.contains("root preexec = /usr/libexec/rynas/rynasctl backup-versions open '%u'\n"));
         assert!(t.contains("root preexec close = yes"));
         assert!(t.contains("oplocks = no") && t.contains("vfs objects = catia"));
         assert!(!t.contains("guest ok = yes"));
-        s.access = vec!["anna".into(), format!("@{ADMIN_GROUP}")];
-        assert!(render(&s).contains(&format!("valid users = anna @{ADMIN_GROUP}\n")));
+        s.access = vec!["anna".into(), "@rynas-admin".into()];
+        assert!(render(&s).contains("valid users = anna @rynas-admin\n"));
         // a name Samba would misread is never written
         s.name = "bad]name".into();
         assert!(!render(&s).contains('['));
@@ -99,6 +104,8 @@ mod tests {
         // another group: never, whatever the document came from (a restore, an import)
         let s = VersionsShare { access: vec!["@users".into()], ..ok.clone() };
         assert_eq!(s.check().unwrap_err().0, "access");
+        let s = VersionsShare { access: vec!["@sudo".into(), "anna".into()], ..ok.clone() };
+        assert!(s.check().is_ok());
         let s = VersionsShare { access: vec!["@rynas-admin".into(), "anna".into()], ..ok };
         assert!(s.check().is_ok());
     }

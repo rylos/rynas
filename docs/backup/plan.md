@@ -718,10 +718,10 @@ the share's folder itself and would keep it mounted.
 
 - **Settings** (key `backup`, `versions_share`): `enabled` (default off), `name` (default
   `Backup versions`, translatable in the interface; 1–80 characters, no `[]\/:*?"<>|%;,=+`, not a
-  share's name), `access` (users and `@groups`; empty: the administrators' group). **Administrators
+  share's name), `access` (users and `@groups`; empty: every administrators' group, `@rynas-admin @sudo`). **Administrators
   only**: per-user filtering inside one mount would need a check on every lookup against recorded
   and live permissions with no way to hide entries per user in Samba's cache; the access list
-  takes only administrators and `@rynas-admin` (the group checked with the document, wherever it
+  takes only administrators and their groups `@rynas-admin` and `@sudo` (checked with the document, wherever it
   comes from; users when saved, and again at every connect and mount start: the mount answers
   only those still administrators), and the interface says so. A shared folder cannot take the
   share's name, nor the share a shared folder's (case ignored).

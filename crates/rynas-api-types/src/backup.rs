@@ -676,9 +676,9 @@ impl VersionsShare {
             if !ok {
                 return Err(("access", format!("{a:?} is not a user or @group name")));
             }
-            // administrators only: the one group is theirs (users are checked by rynasd)
-            if a.starts_with('@') && w != crate::ADMIN_GROUP {
-                return Err(("access", format!("{a}: only the administrators' group (@{}) may open this share", crate::ADMIN_GROUP)));
+            // administrators only: their groups (users are checked by rynasd)
+            if a.starts_with('@') && !crate::ADMIN_GROUPS.contains(&w) {
+                return Err(("access", format!("{a}: only the administrators' groups (@{}) may open this share", crate::ADMIN_GROUPS.join(", @"))));
             }
         }
         Ok(())
