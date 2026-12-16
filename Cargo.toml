@@ -44,7 +44,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.92"
+version = "0.9.93"
 edition = "2024"
 authors = ["Marco Ziliani"]
 license = "AGPL-3.0-or-later"
