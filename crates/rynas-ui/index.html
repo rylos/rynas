@@ -87,8 +87,9 @@
   <link data-trunk rel="copy-file" href="assets/favicon.svg">
   <!-- the file manager (Web Component), loaded only by the Files page: pages/files.rs -->
   <link data-trunk rel="copy-dir" href="files-app">
-  <!-- data-integrity none: the glue fetches the wasm without integrity metadata, and a preload
-       with it is never reused (the wasm came twice); the files are same-origin and content-hashed -->
+  <!-- the preload and the loader script come from pattern_preload / pattern_script in Trunk.toml
+       (one fetch of the wasm, handed to init: WebKit would fetch a preloaded wasm again);
+       data-integrity none: no integrity metadata, the files are same-origin and content-hashed -->
   <link data-trunk rel="rust" data-bin="rynas-ui" data-integrity="none" data-wasm-opt="2" data-wasm-opt-params="--low-memory-unused" data-weak-refs data-cargo-profile-release="wasm-release">
   <style>
     #boot { position: fixed; inset: 0; display: grid; place-items: center; }

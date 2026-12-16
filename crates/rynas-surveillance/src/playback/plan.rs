@@ -2,7 +2,9 @@
 //! length known before the first byte. The plan keeps per fragment only where it is and how
 //! long its rebuilt header is; the header is built again (identically) while streaming, so a
 //! plan of days stays small. Plans live in a small RAM LRU for the `Range` requests that
-//! follow ([`Plans`]); a [`PlanReader`] reads any byte range of one.
+//! follow ([`Plans`]); a [`PlanReader`] reads any byte range of one. A range with a file still
+//! being written gets a new ETag with every fragment: its last plan is kept by range too, for
+//! the `Range` requests that go on with it.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -20,6 +22,8 @@ use crate::media::TICKS_PER_MS;
 /// Plans kept, and fragments in all of them at most.
 const PLANS_MAX: usize = 16;
 const PLAN_FRAGS_MAX: usize = 400_000;
+/// Plan summaries kept for listings (a few dozen bytes each).
+const SUMMARIES_MAX: usize = 4096;
 /// Bytes per chunk of a download.
 pub const CHUNK: usize = 256 << 10;
 
@@ -132,13 +136,36 @@ pub fn build(root: &footage::Roots, rows: &[FileRow], from_ms: u64, to_ms: u64, 
     Ok((!plan.frags.is_empty()).then_some(plan))
 }
 
-/// The plans recently answered, by ETag (RAM only).
+/// A plan's size and footage, for listings (`GET exports`) without the plan itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub total: u64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl From<&Plan> for Summary {
+    fn from(p: &Plan) -> Self {
+        Self { total: p.total, start_ms: p.start_ms, end_ms: p.end_ms }
+    }
+}
+
+/// A camera's range: (camera, from_ms, to_ms).
+pub type RangeKey = (u64, u64, u64);
+
+/// The plans recently answered, by ETag (RAM only); the last plan of each range that held a
+/// file still being written ([`Plans::set_open`]); the summaries of plans built for a
+/// listing ([`Plans::summary`]).
 #[derive(Debug, Default)]
-pub struct Plans(Mutex<VecDeque<Arc<Plan>>>);
+pub struct Plans {
+    recent: Mutex<VecDeque<Arc<Plan>>>,
+    open: Mutex<VecDeque<(RangeKey, Arc<Plan>)>>,
+    summaries: Mutex<VecDeque<(String, Option<Summary>)>>,
+}
 
 impl Plans {
     pub fn get(&self, etag: &str) -> Option<Arc<Plan>> {
-        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let i = q.iter().position(|p| p.etag == etag)?;
         let p = q.remove(i)?;
         q.push_front(p.clone());
@@ -146,13 +173,54 @@ impl Plans {
     }
 
     pub fn put(&self, p: Arc<Plan>) {
-        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         q.retain(|o| o.etag != p.etag);
         q.push_front(p);
         while q.len() > PLANS_MAX || (q.len() > 1 && q.iter().map(|p| p.frags.len()).sum::<usize>() > PLAN_FRAGS_MAX) {
             q.pop_back();
         }
     }
+
+    /// The plan just answered for range `key`: kept when one of its files was still being
+    /// written (its rows, so its ETag, change with every fragment written), else (`None`)
+    /// the range's kept plan is forgotten (its files are closed: its ETag holds).
+    pub fn set_open(&self, key: RangeKey, p: Option<Arc<Plan>>) {
+        let mut q = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|(k, _)| *k != key);
+        if let Some(p) = p {
+            q.push_front((key, p));
+            q.truncate(PLANS_MAX);
+        }
+    }
+
+    /// The plan kept by [`Plans::set_open`] for range `key`: the `Range` requests that go on
+    /// with a download or a seek read the same bytes (same length, same ETag) instead of a
+    /// plan built again from the grown file.
+    pub fn open_plan(&self, key: RangeKey) -> Option<Arc<Plan>> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone())
+    }
+
+    /// The summary of the plan of ETag `etag` (`Some(None)`: no footage), when known.
+    pub fn summary(&self, etag: &str) -> Option<Option<Summary>> {
+        if let Some(p) = self.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.etag == etag) {
+            return Some(Some(Summary::from(&**p)));
+        }
+        self.summaries.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(e, _)| e == etag).map(|(_, s)| *s)
+    }
+
+    pub fn put_summary(&self, etag: String, s: Option<Summary>) {
+        let mut q = self.summaries.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|(e, _)| *e != etag);
+        q.push_front((etag, s));
+        q.truncate(SUMMARIES_MAX);
+    }
+}
+
+/// Whether a `Range` header goes on with a body already begun (it does not start at byte 0).
+pub fn continues(range: Option<&str>) -> bool {
+    let Some(spec) = range.and_then(|h| h.trim().strip_prefix("bytes=")) else { return false };
+    let Some((a, _)) = spec.trim().split_once('-') else { return false };
+    a.trim().parse::<u64>().map_or(a.trim().is_empty(), |a| a > 0)
 }
 
 /// What a `Range` header asks of `total` bytes.
@@ -335,5 +403,38 @@ mod tests {
         assert_eq!(parse_range(Some("items=0-1"), 100), Whole);
         assert!(matches(Some("\"ab\""), "\"ab\"") && matches(Some("W/\"x\", \"ab\""), "\"ab\"") && matches(Some("*"), "\"ab\""));
         assert!(!matches(Some("\"ac\""), "\"ab\"") && !matches(None, "\"ab\""));
+        assert!(continues(Some("bytes=500-")) && continues(Some("bytes=10-19")) && continues(Some("bytes=-100")));
+        assert!(!continues(None) && !continues(Some("bytes=0-")) && !continues(Some("bytes=0-99")) && !continues(Some("bytes=x-")) && !continues(Some("items=5-")));
+    }
+
+    fn plan(etag: &str, total: u64) -> Arc<Plan> {
+        Arc::new(Plan { init: Vec::new(), files: Vec::new(), frags: Vec::new(), origin_90k: 0, total, start_ms: 1, end_ms: 2, etag: etag.into() })
+    }
+
+    #[test]
+    fn open_plans_and_summaries_are_kept() {
+        let ps = Plans::default();
+        // the plan of a range with an open file, by range
+        assert!(ps.open_plan((1, 10, 20)).is_none());
+        ps.set_open((1, 10, 20), Some(plan("\"a\"", 100)));
+        ps.set_open((1, 10, 20), Some(plan("\"b\"", 200)));
+        ps.set_open((2, 10, 20), Some(plan("\"c\"", 300)));
+        assert_eq!(ps.open_plan((1, 10, 20)).unwrap().etag, "\"b\"", "the latest of a range");
+        assert_eq!(ps.open_plan((2, 10, 20)).unwrap().total, 300);
+        for i in 0..PLANS_MAX as u64 {
+            ps.set_open((9, i, i + 1), Some(plan("\"x\"", 1)));
+        }
+        assert!(ps.open_plan((1, 10, 20)).is_none(), "at most PLANS_MAX ranges");
+        ps.set_open((9, 0, 1), None);
+        assert!(ps.open_plan((9, 0, 1)).is_none(), "its files closed: forgotten");
+        assert!(ps.open_plan((9, 1, 2)).is_some());
+        // summaries: from a recent plan, or kept alone (no footage too)
+        assert_eq!(ps.summary("\"d\""), None);
+        ps.put(plan("\"d\"", 400));
+        assert_eq!(ps.summary("\"d\""), Some(Some(Summary { total: 400, start_ms: 1, end_ms: 2 })));
+        ps.put_summary("\"e\"".into(), None);
+        ps.put_summary("\"f\"".into(), Some(Summary { total: 5, start_ms: 6, end_ms: 7 }));
+        assert_eq!(ps.summary("\"e\""), Some(None));
+        assert_eq!(ps.summary("\"f\"").unwrap().unwrap().total, 5);
     }
 }

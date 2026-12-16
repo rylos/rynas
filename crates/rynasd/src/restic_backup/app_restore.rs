@@ -1137,21 +1137,42 @@ async fn restore_folder(repo: &dyn Repo, snap: &str, from: &str, dst: &FsPath, n
 }
 
 /// Puts the SQLite database file of preset `d` back on the host (the container path through
-/// the service's binds): copied next to it, then renamed over it; its WAL files go.
+/// the service's binds): copied next to it, then renamed over it; its WAL files go. The copy
+/// is a new file (a leftover or a link planted at its name is removed, never followed), and
+/// it is removed again when anything fails.
 fn restore_sqlite(file: &FsPath, d: &DbDump, binds: &[(String, String)], allowed: &[String]) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let host = rynas_backup::dumps::host_path(&d.path, binds)
         .ok_or_else(|| format!("{}: no folder of service {} holds it", d.path, d.service))?;
     if !allowed.iter().any(|a| within(&host, a)) {
         return Err(format!("{host} is not inside a folder this restore wrote"));
     }
     let tmp = format!("{host}.rynas-restore");
-    std::fs::copy(file, &tmp).map_err(|e| format!("{tmp}: {e}"))?;
-    if let Ok(m) = std::fs::metadata(&host) {
-        use std::os::unix::fs::MetadataExt;
-        let _ = std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid()));
-        let _ = std::fs::set_permissions(&tmp, m.permissions());
+    let _ = std::fs::remove_file(&tmp);
+    let put = || -> Result<(), String> {
+        let mut src = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
+        std::io::copy(&mut src, &mut out).map_err(|e| format!("{tmp}: {e}"))?;
+        // the database's owner and mode, else the dump's mode
+        match std::fs::metadata(&host) {
+            Ok(m) => {
+                let _ = std::os::unix::fs::fchown(&out, Some(m.uid()), Some(m.gid()));
+                let _ = out.set_permissions(m.permissions());
+            }
+            Err(_) => {
+                if let Ok(m) = src.metadata() {
+                    let _ = out.set_permissions(m.permissions());
+                }
+            }
+        }
+        out.sync_all().map_err(|e| format!("{tmp}: {e}"))?;
+        drop(out);
+        std::fs::rename(&tmp, &host).map_err(|e| format!("{host}: {e}"))
+    };
+    if let Err(e) = put() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, &host).map_err(|e| format!("{host}: {e}"))?;
     for x in ["-wal", "-shm", "-journal"] {
         let _ = std::fs::remove_file(format!("{host}{x}"));
     }
@@ -1754,6 +1775,43 @@ mod tests {
             bytes: Some(1000),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_sqlite_restore_leaves_no_temporary_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_str().unwrap().to_string();
+        let app = format!("{root}/app");
+        std::fs::create_dir_all(&app).unwrap();
+        let dump = d.path().join("dump.db");
+        std::fs::write(&dump, b"new").unwrap();
+        let preset = DbDump { engine: DbEngine::Sqlite, service: "web".into(), databases: vec![], user: String::new(), password_env: String::new(), path: "/data/app.db".into() };
+        let binds = [(app.clone(), "/data".to_string())];
+        let allowed = [app.clone()];
+        let host = format!("{app}/app.db");
+        let tmp = format!("{host}.rynas-restore");
+        // put in place over the old file, its WAL gone; a leftover link at the temporary name
+        // is removed, not written through
+        std::fs::write(&host, b"old").unwrap();
+        std::fs::write(format!("{host}-wal"), b"w").unwrap();
+        let target = d.path().join("elsewhere");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        assert_eq!(restore_sqlite(&dump, &preset, &binds, &allowed).unwrap(), host);
+        assert_eq!(std::fs::read(&host).unwrap(), b"new");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(!FsPath::new(&format!("{host}-wal")).exists());
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
+        // the rename fails (a folder holds the name): the copy does not stay behind
+        std::fs::remove_file(&host).unwrap();
+        std::fs::create_dir_all(format!("{host}/x")).unwrap();
+        assert!(restore_sqlite(&dump, &preset, &binds, &allowed).is_err());
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
+        // the dump cannot be read: nothing behind either
+        assert!(restore_sqlite(&d.path().join("missing.db"), &preset, &binds, &allowed).is_err());
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
+        // outside the folders this restore wrote: refused
+        assert!(restore_sqlite(&dump, &preset, &binds, &[format!("{root}/other")]).is_err());
     }
 
     /// The manifest of stack `app` on `<root>/vol1`: its folder, an outside folder and a

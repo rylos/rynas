@@ -134,7 +134,7 @@ impl<R: MountRunner> Mounts<R> {
         }
         drop(g);
         // the worker's events until it ends (a failed one too: the next waits for its end)
-        let me = self.clone();
+        let (me, stopped) = (self.clone(), cancel.clone());
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 match ev {
@@ -142,8 +142,11 @@ impl<R: MountRunner> Mounts<R> {
                         me.stop_generation(Some(generation), "idle").await;
                     }
                     MountEvent::Ended(r) => {
-                        if let Err(e) = r {
-                            tracing::warn!("backup versions: {e}");
+                        match r {
+                            // stopped on purpose (idle, a run, new settings): already logged
+                            Err(_) if stopped.is_cancelled() => {}
+                            Err(e) => tracing::warn!("backup versions: {e}"),
+                            Ok(_) => {}
                         }
                         break;
                     }

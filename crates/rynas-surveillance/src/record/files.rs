@@ -597,6 +597,42 @@ pub(crate) fn guard(db: &Mutex<Connection>, folder: &Folder, root: &Path, bytes_
     Ok(Guarded { deleted, ok: fits(est_free, est_rec), cameras })
 }
 
+/// Drops the rows of recordings folders rynasd no longer lists (`known`: the folders now): it
+/// removes a folder only once no recording is left in it (folder ids are never given again),
+/// so these rows name files that are gone. Rows only, never a file; the closed clips left
+/// without files go with them, and a removed camera left without recordings then goes in
+/// the cleanup. Nothing while no folder is known (no storage file: nothing chosen, or not
+/// read yet). Returns the rows dropped.
+pub(crate) fn drop_removed_folders(db: &Mutex<Connection>, known: &[u64]) -> Result<usize, String> {
+    if known.is_empty() {
+        return Ok(0);
+    }
+    let ids = known.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let mut c = db.lock().unwrap_or_else(|e| e.into_inner());
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    let clips: Vec<i64> = {
+        let mut st = tx
+            .prepare(&format!("SELECT DISTINCT event_id FROM recording WHERE folder_id NOT IN ({ids}) AND event_id IS NOT NULL"))
+            .map_err(|e| e.to_string())?;
+        let rows = st.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    let n = tx.execute(&format!("DELETE FROM recording WHERE folder_id NOT IN ({ids})"), []).map_err(|e| e.to_string())?;
+    for e in clips {
+        tx.execute(
+            "DELETE FROM event WHERE id = ?1 AND rec_end_ms IS NOT NULL AND NOT EXISTS (SELECT 1 FROM recording WHERE event_id = ?1)",
+            [e],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("UPDATE event SET bytes = (SELECT ifnull(sum(bytes), 0) FROM recording WHERE event_id = ?1) WHERE id = ?1", [e]).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    if n > 0 {
+        tracing::info!("{n} recordings of removed recordings folders dropped from the index");
+    }
+    Ok(n)
+}
+
 /// Every camera with recordings in the index.
 pub(crate) fn cameras_with_files(c: &Connection) -> Result<Vec<u64>, String> {
     let mut st = c.prepare("SELECT DISTINCT camera_id FROM recording").map_err(|e| e.to_string())?;
@@ -757,6 +793,30 @@ mod tests {
         // keep_days 0 and no quota: nothing
         db.lock().unwrap().execute("UPDATE camera_setting SET keep_days = 0, quota_bytes = 0", []).unwrap();
         assert_eq!(retention(&db, &roots, 1, now).unwrap(), Retained::default());
+    }
+
+    #[test]
+    fn rows_of_a_removed_folder_are_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Mutex::new(crate::db::open(&d.path().join("surv.db")).unwrap());
+        {
+            let c = db.lock().unwrap();
+            seed(&c, 6, 1000, 1_765_791_045_000 - 6 * 86_400_000);
+            // files 4..6 in folder 2, file 6 locked; clip 3 has a file in each folder
+            c.execute("UPDATE recording SET folder_id = 2 WHERE id > 3", []).unwrap();
+            c.execute("UPDATE recording SET locked = 1 WHERE id = 6", []).unwrap();
+            c.execute("UPDATE recording SET event_id = 3 WHERE id = 4", []).unwrap();
+            c.execute("DELETE FROM event WHERE id = 4", []).unwrap();
+        }
+        assert_eq!(drop_removed_folders(&db, &[]).unwrap(), 0, "no folder known: nothing");
+        assert_eq!(drop_removed_folders(&db, &[1, 2]).unwrap(), 0, "both still there");
+        assert_eq!(drop_removed_folders(&db, &[1]).unwrap(), 3);
+        let c = db.lock().unwrap();
+        assert_eq!(count(&c, "recording"), 3);
+        let left: Vec<i64> = c.prepare("SELECT id FROM event ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(left, [1, 2, 3], "the clips left without files went; clip 3 keeps its file in folder 1");
+        let bytes: i64 = c.query_row("SELECT bytes FROM event WHERE id = 3", [], |r| r.get(0)).unwrap();
+        assert_eq!(bytes, 1000);
     }
 
     #[test]

@@ -556,7 +556,6 @@ pub const V1: &[(&str, [&str; 4])] = &[
     ("cam.reprobe", ["Read the camera again", "Rileggi la telecamera", "Прочитать камеру заново", "重新读取摄像头"]),
     ("cam.snapshot", ["Still image from {name}", "Fermo immagine di {name}", "Снимок с камеры {name}", "{name} 的抓图"]),
     ("cam.remove.title", ["Remove camera {name}?", "Rimuovere la telecamera {name}?", "Убрать камеру {name}?", "移除摄像头 {name}？"]),
-    ("cam.remove.text", ["Its settings, events and stored credentials go; recordings stay until retention removes them.", "Spariscono impostazioni, eventi e credenziali memorizzate; le registrazioni restano finché la conservazione non le elimina.", "Её настройки, события и сохранённые учётные данные удаляются; записи остаются, пока их не удалит политика хранения.", "其设置、事件和保存的凭据将被删除；录像会保留，直到按保留策略删除。"]),
     ("cam.remove.do", ["Remove", "Rimuovi", "Убрать", "移除"]),
     // walk test
     ("walk.title", ["Walk test", "Prova di passaggio", "Тест прохода", "走动测试"]),

@@ -292,6 +292,22 @@ fn plan_download(roots: &Roots, files: &[(u64, String)]) -> Result<Vec<(PathBuf,
     Ok(out)
 }
 
+/// The `Content-Disposition` of a download named `name` (RFC 6266): `filename` with every
+/// character outside printable ASCII (and `"`, `\\`) as `_`, for old clients, and the exact
+/// name in `filename*=UTF-8''…` (a header value must be ASCII: a camera named `Ingresso è`
+/// would otherwise lose its file name).
+pub fn attachment(name: &str) -> String {
+    let ascii: String = name.chars().map(|c| if (c.is_ascii_graphic() && c != '"' && c != '\\') || c == ' ' { c } else { '_' }).collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
 /// A file name for the download: the camera's name and the clip's start (UTC).
 pub fn download_name(camera: &str, start_ms: u64) -> String {
     let name: String = camera.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
@@ -371,7 +387,7 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> 
     hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
     hd.insert(header::CONTENT_LENGTH, HeaderValue::from(total));
     hd.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+    if let Ok(v) = HeaderValue::from_str(&attachment(&name)) {
         hd.insert(header::CONTENT_DISPOSITION, v);
     }
     Ok(r)
@@ -602,6 +618,13 @@ mod tests {
         assert_eq!(download_name("Front door", 0), "Front_door_1970-01-01_00-00-00Z.mp4");
         assert_eq!(download_name("../x", 1_765_791_045_000), "___x_2025-12-15_09-30-45Z.mp4");
         assert_eq!(download_name("", 951_782_400_000), "camera_2000-02-29_00-00-00Z.mp4");
+        // a non-ASCII camera name: an ASCII fallback and the exact name, a valid header value
+        let name = download_name("Ingresso è", 0);
+        assert_eq!(name, "Ingresso_è_1970-01-01_00-00-00Z.mp4");
+        let cd = attachment(&name);
+        assert_eq!(cd, "attachment; filename=\"Ingresso___1970-01-01_00-00-00Z.mp4\"; filename*=UTF-8''Ingresso_%C3%A8_1970-01-01_00-00-00Z.mp4");
+        assert!(HeaderValue::from_str(&cd).is_ok());
+        assert_eq!(attachment("a \"b\".zip"), "attachment; filename=\"a _b_.zip\"; filename*=UTF-8''a%20%22b%22.zip");
     }
 
     #[test]

@@ -4,6 +4,21 @@ target = "index.html"
 dist = "dist"
 filehash = true
 minify = "on_release"
+# The wasm is fetched once, by a script at the end of <head> (where trunk's preload link was),
+# and the loader hands that answer to init(): WebKit never reuses a `<link rel=preload
+# as=fetch>` for fetch() (WebKit bug 236009, still open; the one pairing it reuses, no-cors, is an
+# opaque answer that WebAssembly.instantiateStreaming refuses), so the 10 MB came twice there.
+# One request in every browser; a failed early fetch falls back to the loader's own. The inline
+# scripts are hashed into the CSP by rynas-web (static_files.rs) from the built file. Only {base},
+# {js} and {wasm} are replaced in the patterns: no other "{name}" may appear in them.
+pattern_preload = '<link rel="modulepreload" href="{base}{js}" crossorigin><script>window.__rynasWasm=fetch("{base}{wasm}",{priority:"high"});</script>'
+pattern_script = """<script type="module">
+import init, * as bindings from '{base}{js}';
+const early = window.__rynasWasm ? await window.__rynasWasm.catch(() => null) : null;
+const wasm = await init({ module_or_path: early && early.ok ? early : '{base}{wasm}' });
+window.wasmBindings = bindings;
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", { detail: { wasm: wasm } }));
+</script>"""
 
 # Hooks of one stage run concurrently: each post_build hook touches its own files only
 # (hash-files-app.sh: files-app/ and index.html; i18n-bundle.sh: i18n/).
