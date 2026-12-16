@@ -168,6 +168,14 @@ export function openVersions(app, entry) {
 
 const sideName = (v) => (v === "current" ? t("files.versions.now") : `${dateTime(Math.floor(v.time_ms / 1000))} (${sourceLabel(v)})`);
 
+/**
+ * "Compare" in Backups: a backup's file (`snapshot` of `job`, from `time_ms`) with the item
+ * now (`live`: its path in the shared folders).
+ */
+export function compareBackup(live, name, job, snapshot, time_ms) {
+  return showDiff({ path: live, name }, { source: "backup", job, version: snapshot, time_ms }, "current");
+}
+
 /** The comparison of two versions (or one and the item now) of a text file. */
 async function showDiff(entry, a, b) {
   const dlg = dialog(

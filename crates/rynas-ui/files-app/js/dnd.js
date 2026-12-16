@@ -9,6 +9,7 @@ import { upload, fromDataTransfer } from "./uploads.js";
 import { connected } from "./host.js";
 import { changed as appChanged } from "./appdata.js";
 import { atBackups, backupsToast } from "./backups.js";
+import { atVersions, versionsToast } from "./nasbackups.js";
 
 /** How long a drag rests on a folder before it opens, and each step of its blink. */
 const SPRING_MS = 700;
@@ -18,7 +19,7 @@ let disarmSpring = null;
 
 // what letting go would do, at the bottom of the pane under the pointer (one at a time)
 let hint = null;
-const HINTS = { copy: "files.dnd.copy_to_x", move: "files.dnd.move_to_x", extract: "files.menus.extract_x", ask: "files.dnd.choose_for_x" };
+const HINTS = { copy: "files.dnd.copy_to_x", move: "files.dnd.move_to_x", extract: "files.menus.extract_x", ask: "files.dnd.choose_for_x", restore: "files.nasbackups.restore_to_x" };
 
 const shareOf = (path) => path.split("/").filter(Boolean)[0] || "";
 
@@ -96,7 +97,7 @@ export const dndMethods = {
         this.dropSays(op, d, el);
       } else {
         ev.dataTransfer.dropEffect = "copy";
-        this.dropSays(archiveOf(d) || atBackups(d) ? null : "upload", d);
+        this.dropSays(archiveOf(d) || atBackups(d) || atVersions(d) ? null : "upload", d);
       }
       if (!blinking) light(true, ev);
       armSpring(d);
@@ -126,6 +127,7 @@ export const dndMethods = {
       } else if (ev.dataTransfer.types.includes("Files")) {
         if (archiveOf(d)) return readOnlyToast();
         if (atBackups(d)) return backupsToast();
+        if (atVersions(d)) return versionsToast();
         let items;
         try {
           items = await fromDataTransfer(ev.dataTransfer);
@@ -183,7 +185,7 @@ export const dndMethods = {
 
   dropMenu(ev, paths, dest) {
     // out of a backup (or into one, refused anyway by transfer) nothing moves: it is copied
-    const fixed = atBackups(dest) || paths.some(atBackups);
+    const fixed = atBackups(dest) || paths.some(atBackups) || paths.some(atVersions);
     openMenu(ev.clientX, ev.clientY, [
       { title: this.pathName(dest) },
       { label: t("files.common.copy_here"), icon: "copy", action: () => this.transfer("copy", paths, dest) },

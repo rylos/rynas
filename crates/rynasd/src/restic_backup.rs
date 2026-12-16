@@ -100,6 +100,10 @@ mod restore_test;
 pub mod history;
 // issue #114: a removable drive as a job's source
 pub mod removable;
+/// Browsing backups in the file manager and over SMB: jobs, versions, folders, files.
+pub mod browse;
+/// The read-only SMB share of the versions and its FUSE mount.
+pub mod versions_share;
 
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
@@ -307,6 +311,16 @@ pub fn router(st: RsState) -> Router {
         // issue #114: the drives a job can bind, the folders on one
         .route("/v1/backup/restic/removable", get(removable::candidates))
         .route("/v1/backup/restic/removable/{volume}/folders", get(removable::folders))
+        // browsing backups over SMB (docs/backup/plan.md "Browsing backups (File and SMB)")
+        .route(
+            "/v1/backup/restic/versions-share",
+            get(versions_share::get_share).put(versions_share::put_share),
+        )
+        .merge(
+            Router::new()
+                .route("/v1/backup/versions-share/open", post(versions_share::open))
+                .route_layer(axum::middleware::from_fn(crate::server::require_root_peer)),
+        )
         .with_state(st)
 }
 
@@ -2363,6 +2377,8 @@ fn repo_cache_key(job: &BackupJob) -> String {
 /// Something may change the job's repository: its kept read answers go.
 fn repo_changed(job: &BackupJob) {
     crate::read_cache::global().invalidate(&repo_cache_key(job));
+    // the SMB share's mount shows the old versions: it goes, the next visit mounts again
+    versions_share::repository_changed();
 }
 
 /// [`read_op`] whose answer is kept per repository under `key` until a task changes the
@@ -3653,13 +3669,19 @@ pub async fn recover(s: Arc<ResticSvc>) {
     }
     // B3: a staged re-attach goes with its change as soon as it is discarded, and settles
     // when applied (package D): looked at with every change of a changeset
+    // the SMB share of the versions: its mount never outlives the settings it was made from
     let mut pending = s.prot.ops.subscribe_pending();
     let s2 = s.clone();
+    versions_share::settings_changed(&s2);
     tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         while let Ok(_) | Err(RecvError::Lagged(_)) = pending.recv().await {
             let s3 = s2.clone();
-            let _ = tokio::task::spawn_blocking(move || sweep(&s3)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                sweep(&s3);
+                versions_share::settings_changed(&s3);
+            })
+            .await;
         }
     });
     // an upgraded NAS: the host each job's snapshots carry, before any job uses it
@@ -3917,6 +3939,36 @@ mod tests {
         assert!(!is_temp_snapshot(FsPath::new("/v/.rynas-backup/docs-a"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/x/docs-1"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/.rynas-backup/docsx-1"), "docs"));
+    }
+
+    /// "Backups" in File and the SMB share read folders from the read cache: a run or a
+    /// prune of the repository (every task through `spawn_locked`, a forget) drops them, so
+    /// the next visit sees the new versions and never a removed one.
+    #[tokio::test]
+    async fn listings_are_read_again_after_a_run_or_a_prune() {
+        let job: BackupJob = serde_json::from_value(serde_json::json!({
+            "name": "browse-cache", "sources": [], "destination": {"kind": "local", "path": "/volume1/bk"}
+        }))
+        .unwrap();
+        let repo = repo_cache_key(&job);
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let read = || async { Ok::<u32, Error>(reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) };
+        let key = "ls:abcd:/volume1/docs";
+        assert_eq!(crate::read_cache::cached(&repo, key, read()).await.unwrap(), 1);
+        // the same folder again: from the cache
+        assert_eq!(crate::read_cache::cached(&repo, key, read()).await.unwrap(), 1);
+        // a run (or a prune) changed the repository
+        repo_changed(&job);
+        assert_eq!(crate::read_cache::cached(&repo, key, read()).await.unwrap(), 2);
+        // another job's repository keeps its answers
+        let other: BackupJob = serde_json::from_value(serde_json::json!({
+            "name": "browse-other", "sources": [], "destination": {"kind": "local", "path": "/volume1/bk2"}
+        }))
+        .unwrap();
+        let orepo = repo_cache_key(&other);
+        assert_eq!(crate::read_cache::cached(&orepo, key, read()).await.unwrap(), 3);
+        repo_changed(&job);
+        assert_eq!(crate::read_cache::cached(&orepo, key, read()).await.unwrap(), 3);
     }
 
     #[test]

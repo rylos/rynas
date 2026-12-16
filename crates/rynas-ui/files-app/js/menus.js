@@ -16,6 +16,7 @@ import { undo, undoLabel } from "./undo.js";
 import { findDuplicates } from "./dupes.js";
 import { openVersions, hasVersions } from "./versions.js";
 import { syncFolders } from "./sync.js";
+import { atVersions, versionsMenu } from "./nasbackups.js";
 
 export const menuMethods = {
   contextMenu(pane, entry, x, y) {
@@ -50,6 +51,8 @@ export const menuMethods = {
         baseName(pane.path) === "#recycle" && !remote && !isReadOnly(pane) && { label: t("files.common.empty_recycle_bin"), icon: "trash", danger: true, action: () => this.emptyBin(pane.path) },
       ]);
     }
+    // the NAS backups' versions: read-only, their own actions
+    if (atVersions(pane.path)) return versionsMenu(this, pane, entry, x, y);
     const dir = isDirLike(entry);
     const share = !!entry.share;
     // a recycle bin is emptied, not thrown away

@@ -4082,6 +4082,18 @@ bk.rt.text.other	重试 {n} 次，间隔 {delay}
 bk.rt.doubling	逐次加倍，最长 {max}
 bk.def.title	备份默认设置
 bk.def.help	每个任务都使用这些值，除非它有自己的设置（在任务编辑器的“警报和自动重试”中）。
+bk.vs.title	版本的 SMB 共享
+bk.vs.help	将 NAS 备份任务的版本作为只读共享文件夹打开：任务、日期和时间，然后是当时的文件夹。有人打开时启动，10 分钟无人使用后停止。仅限管理员：它会显示所有文件，无论原来谁能读取。
+bk.vs.unavailable	此系统不可用：
+bk.vs.default_name	备份版本
+bk.vs.enabled	通过 SMB 共享版本
+bk.vs.enabled_help	只读。默认关闭。
+bk.vs.name	共享名称
+bk.vs.name_help	计算机在网络上看到的名称。不能与共享文件夹的名称相同。
+bk.vs.access	谁可以打开
+bk.vs.access_help	仅限管理员。未选择时：管理员组。
+bk.vs.admin_group	管理员组
+bk.vs.mounted	当前已打开：有人正在浏览版本。
 bk.ovr.inherited	继承
 bk.ovr.own	已覆盖
 bk.ovr.override	覆盖

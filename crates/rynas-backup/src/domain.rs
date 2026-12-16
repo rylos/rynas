@@ -263,7 +263,8 @@ pub fn normalize(c: BackupConfig) -> Result<BackupConfig, String> {
         return Err("at most 64 backup jobs".into());
     }
     crate::alerts::validate_defaults(&c.defaults)?;
-    Ok(BackupConfig { jobs, defaults: c.defaults })
+    c.versions_share.check().map_err(|(_, e)| e)?;
+    Ok(BackupConfig { jobs, defaults: c.defaults, versions_share: c.versions_share })
 }
 
 /// The `backup` key.
@@ -286,8 +287,24 @@ impl Applier for BackupDomain {
         serde_json::to_value(c).map_err(|e| e.to_string().into())
     }
 
-    fn render(&self, _value: &Value, _ctx: &ApplyCtx) -> Result<Vec<ManagedFile>, String> {
-        Ok(Vec::new())
+    /// The Samba section of the share of the versions (docs/backup/plan.md "Browsing backups
+    /// (File and SMB)"), included by `smb.conf`; the jobs themselves render nothing.
+    fn render(&self, value: &Value, _ctx: &ApplyCtx) -> Result<Vec<ManagedFile>, String> {
+        let c: BackupConfig = serde_json::from_value(value.clone()).map_err(|e| format!("invalid backup document: {e}"))?;
+        Ok(vec![ManagedFile::whole(
+            crate::versions_share::INCLUDE,
+            crate::versions_share::render(&c.versions_share),
+            false,
+        )])
+    }
+
+    /// smbd reads its configuration again when the include changed; nothing when it does
+    /// not run.
+    fn reload(&self, _value: Option<&Value>, ctx: &ApplyCtx) -> Result<(), String> {
+        if ctx.replaced(std::path::Path::new(crate::versions_share::INCLUDE)) && ctx.system.unit_active("smbd.service").unwrap_or(false) {
+            ctx.system.reload_or_restart_unit("smbd.service")?;
+        }
+        Ok(())
     }
 }
 

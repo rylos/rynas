@@ -18,6 +18,7 @@ import { mount } from "./host.js";
 import { serverAddress } from "./conns.js";
 import { changed as appChanged } from "./appdata.js";
 import { isReadOnly, readOnlyHere, atBackups, backupsToast, isBackupTop, isWholeBackup } from "./backups.js";
+import { atVersions, insideVersion, versionsToast, restoreTo } from "./nasbackups.js";
 import { recordRename, recordNewFolder, recordTransfer } from "./undo.js";
 import { batchRename } from "./rename.js";
 
@@ -56,6 +57,9 @@ export function transferPlan(op, paths, dest) {
   if (archiveOf(dest)) return no(readOnlyToast);
   // a backup takes nothing in and gives nothing away: its files are copied out
   if (atBackups(dest) || (op === "move" && paths.some(atBackups))) return no(backupsToast);
+  // a NAS backup's version takes nothing in; its items come back with a restore (a copy)
+  if (atVersions(dest) || (op === "move" && paths.some(atVersions))) return no(versionsToast);
+  if (paths.some(atVersions)) return paths.every(insideVersion) && !dest.startsWith("/:") && !dest.startsWith("/@") ? { op: "restore" } : no(versionsToast);
   const from = insideArchive(paths[0]);
   // out of an archive: those items are extracted, never moved
   if (from) return paths.some((p) => insideArchive(p)?.root !== from.root) ? no() : { op: "extract" };
@@ -114,7 +118,7 @@ export const actionMethods = {
   download(entries) {
     if (!entries.length) return;
     // a PC's whole backup or whole snapshot is not zipped from here
-    if (entries.some((e) => isDirLike(e) && isWholeBackup(e.path))) return;
+    if (entries.some((e) => isDirLike(e) && isWholeBackup(e.path) && !insideVersion(e.path))) return;
     // out of an archive only single files: the rest is extracted
     if (insideArchive(entries[0].path) && (entries.length > 1 || isDirLike(entries[0]))) return toast(t("files.actions.inside_archive_only_single_files"), { kind: "error" });
     const a = document.createElement("a");
@@ -264,6 +268,7 @@ export const actionMethods = {
       plan.why?.();
       return false;
     }
+    if (plan.op === "restore") return restoreTo(this, paths, dest);
     if (plan.op === "extract") {
       return !!(await transfers.start({ op: "extract", sources: [insideArchive(paths[0]).root], members: paths.map((p) => insideArchive(p).inner), dest, conflict: prefs.conflict === "ask" ? "rename" : prefs.conflict }));
     }

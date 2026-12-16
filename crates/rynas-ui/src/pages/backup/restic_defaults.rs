@@ -135,6 +135,8 @@ pub(super) fn mark(own: bool) -> AnyView {
 pub fn defaults_drawer(close: Callback<()>) -> AnyView {
     let remote = Remote::<BackupDefaults>::new(DEFAULTS);
     let fields = RwSignal::new(None::<(Fields, SpaceFields)>);
+    // the SMB share of the versions: saved first, applied with the defaults (key `backup`)
+    let share = super::versions_share::VersionsShareForm::new();
     Effect::new(move |_| {
         if let Some(d) = remote.data.get()
             && fields.get_untracked().is_none()
@@ -155,6 +157,11 @@ pub fn defaults_drawer(close: Callback<()>) -> AnyView {
         busy.set(true);
         error.set(None);
         spawn_local(async move {
+            if let Err(e) = share.save().await {
+                let _ = error.try_set(Some(e));
+                let _ = busy.try_set(false);
+                return;
+            }
             match api::put::<_, BackupDefaults>(DEFAULTS, &d).await {
                 Ok(_) => {
                     if crate::config::apply_now(&[crate::config::keys::BACKUP], error).await {
@@ -184,6 +191,7 @@ pub fn defaults_drawer(close: Callback<()>) -> AnyView {
                 <h3 class="form-section">{tr("bk.rt.title")}</h3>
                 {retry_fields(f)}
                 {super::restic_space::defaults_section(sf)}
+                {share.view()}
                 <button type="submit" hidden=true></button>
             </form>
         }

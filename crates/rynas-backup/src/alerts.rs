@@ -430,7 +430,7 @@ mod tests {
         let r = run(5, 10_000, 1, 0, 0, 200_000_000);
         assert!(evaluate(&r, &[], &d.alerts).is_empty());
         assert_eq!(evaluate(&r, &[], &d.with(&o).alerts)[0].threshold, 100_000_000);
-        let c = BackupConfig { jobs: vec![job("a", o), job("b", JobOverrides::default())], defaults: d };
+        let c = BackupConfig { jobs: vec![job("a", o), job("b", JobOverrides::default())], defaults: d, ..Default::default() };
         assert_eq!(effective_retry(&c, "a").map(|r| r.attempts), Some(5));
         assert_eq!(effective_retry(&c, "b"), Some(Retry::TRANSFER));
         assert_eq!(effective_retry(&c, "c"), None);

@@ -3908,6 +3908,18 @@ bk.rt.text.other	{n} nuovi tentativi, a {delay} di distanza
 bk.rt.doubling	raddoppiando fino a {max}
 bk.def.title	Valori predefiniti dei backup
 bk.def.help	Ogni job usa questi valori, a meno che non abbia i propri (nell'editor del job, in «Avvisi e nuovo tentativo automatico»).
+bk.vs.title	Cartella condivisa SMB delle versioni
+bk.vs.help	Apre le versioni dei job di backup del NAS come cartella condivisa in sola lettura: job, data e ora, poi le cartelle com'erano. Parte quando qualcuno la apre e si ferma dopo 10 minuti senza uso. Solo amministratori: mostra ogni file, chiunque potesse leggerlo.
+bk.vs.unavailable	Non disponibile su questo sistema:
+bk.vs.default_name	Versioni dei backup
+bk.vs.enabled	Condividi le versioni via SMB
+bk.vs.enabled_help	In sola lettura. Disattivata in partenza.
+bk.vs.name	Nome della condivisione
+bk.vs.name_help	Il nome che i computer vedono in rete. Non può essere il nome di una cartella condivisa.
+bk.vs.access	Chi può aprirla
+bk.vs.access_help	Solo amministratori. Se non scegli nessuno: il gruppo degli amministratori.
+bk.vs.admin_group	Gruppo degli amministratori
+bk.vs.mounted	Aperta ora: qualcuno sta sfogliando le versioni.
 bk.ovr.inherited	Ereditato
 bk.ovr.own	Personalizzato
 bk.ovr.override	Personalizza

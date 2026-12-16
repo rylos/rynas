@@ -38,6 +38,8 @@
 //! - `rynasctl crypt auto-unlock`: `rynas-crypt-unlock.service`, ordered before Docker at
 //!   boot; rynasd unlocks the encrypted folders set to unlock automatically, so containers
 //!   start on unlocked folders. Always exits 0.
+//! - `rynasctl backup-versions open <user>`: Samba's `root preexec` of the read-only share of
+//!   the backup versions; rynasd mounts them unless mounted (exit 1 refuses the connection).
 //!
 //! - `rynasctl ssh rollback`: `rynas-ssh-rollback.timer` of an unconfirmed SSH change; puts
 //!   the previous drop-in and units back without rynasd (under `/var/lib/rynas/ssh/lock`).
@@ -129,6 +131,11 @@ enum Command {
         #[command(subcommand)]
         action: CryptCmd,
     },
+    /// The read-only SMB share of the backup versions.
+    BackupVersions {
+        #[command(subcommand)]
+        action: BackupVersionsCmd,
+    },
     /// SSH service.
     Ssh {
         /// rynasd's state directory (the change under test in `ssh/trial.json`).
@@ -164,6 +171,13 @@ enum SshCmd {
     /// Put back the SSH settings an unconfirmed change replaced (rynas-ssh-rollback.timer);
     /// works without rynasd.
     Rollback,
+}
+
+#[derive(Subcommand, Debug)]
+enum BackupVersionsCmd {
+    /// Samba's `root preexec` of the share: rynasd mounts the versions unless mounted; a
+    /// failure (exit 1) makes Samba refuse the connection.
+    Open { user: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1162,6 +1176,9 @@ fn main() -> ExitCode {
         Command::Crypt {
             action: CryptCmd::AutoUnlock,
         } => crypt_auto_unlock(&args.socket),
+        Command::BackupVersions {
+            action: BackupVersionsCmd::Open { user },
+        } => backup_versions_open(&args.socket, &user),
         Command::Ssh {
             state_dir,
             action: SshCmd::Rollback,
@@ -1220,6 +1237,34 @@ fn crypt_auto_unlock(socket: &PathBuf) -> ExitCode {
         Err(e) => eprintln!("rynasctl: automatic unlock: {e}"),
     }
     ExitCode::SUCCESS
+}
+
+/// Samba's `root preexec` of the backup versions' share: rynasd mounts them (up to 40 s);
+/// exit 1 refuses the connection.
+fn backup_versions_open(socket: &PathBuf, user: &str) -> ExitCode {
+    let ok = !user.is_empty() && user.len() <= 64 && user.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@\\".contains(&b));
+    if !ok {
+        eprintln!("rynasctl: backup versions: invalid user name");
+        return ExitCode::FAILURE;
+    }
+    let path = format!("/v1/backup/versions-share/open?user={}", urlencode(user));
+    match request_waiting(socket, "POST", &path, None, Duration::from_secs(60)) {
+        Ok(a) if a.status / 100 == 2 => ExitCode::SUCCESS,
+        Ok(a) => {
+            eprintln!("rynasctl: backup versions: {}", a.error());
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("rynasctl: backup versions: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ import { pickIcon } from "./iconpick.js";
 import { isRemote, connId, isDevice, editConnection, renameConnection, parseAddress, serverAddress, startPath } from "./conns.js";
 import { APPS, APPS_PATH, setAppFolders, appFolders } from "./appdata.js";
 import { BACKUPS, BACKUPS_PATH, setBackupFolders, backupFolders, isBackupTop, pathLabel, backupsDisplay } from "./backups.js";
+import { VERSIONS_PATH, loadNasBackups, nasBackupsShown } from "./nasbackups.js";
 
 // a shared folder on a removable drive: `removable` from the server, or the
 // volume names of USB and eSATA drives on volumes migrated as they are
@@ -59,6 +60,9 @@ export const sidebarMethods = {
     setAppFolders(data.apps);
     // the PCs' backups (administrators, when PCs send btrfs snapshots)
     setBackupFolders(data.backups);
+    // the NAS backups' versions (every user shown a job): the entry comes when the answer does
+    const had = nasBackupsShown();
+    loadNasBackups().then((shown) => shown !== had && this.renderSidebar());
     this.user = data.user || this.user;
     this.volumeNames = data.volumes || {};
     this.hostname = data.hostname || "";
@@ -535,6 +539,12 @@ export const sidebarMethods = {
       html += `<div class="side-sep"></div>`;
       // the same icon as its tab
       html += item(BACKUPS_PATH, t("files.common.backups"), folderGlyphHTML(BACKUPS_PATH, t("files.common.backups"), glyph({ kind: "d", name: t("files.common.backups") })), `<span class="si-sub">${t("files.common.read_only")}</span>`);
+    }
+    // the versions of the NAS backup jobs (rynasd says whether this user is shown any)
+    if (nasBackupsShown()) {
+      if (!backups.length) html += `<div class="side-sep"></div>`;
+      const title = t("files.nasbackups.title");
+      html += item(VERSIONS_PATH, title, folderGlyphHTML(VERSIONS_PATH, title, svg("clock")), `<span class="si-sub">${t("files.common.read_only")}</span>`);
     }
     const devices = this.devices();
     const off = this.offDevices();

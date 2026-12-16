@@ -59,6 +59,8 @@ mod space;
 mod find;
 /// B6 (part 3): one path's versions (file history) and a restore test's sample.
 mod history;
+/// Browsing backups over SMB: the versions as a read-only FUSE filesystem.
+mod mount;
 
 use rynas_api_types::backup::{
     NodeEntry, RepoSpec, RepositoryKey, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
@@ -540,6 +542,16 @@ fn entry(s: &rustic_core::repofile::SnapshotFile) -> SnapshotEntry {
     }
 }
 
+/// The access ACL a node was backed up with, when it has one.
+fn access_acl(n: &rustic_core::repofile::Node) -> Option<Vec<rynas_api_types::backup_browse::AclEntry>> {
+    n.meta
+        .extended_attributes
+        .iter()
+        .find(|x| x.name == rynas_api_types::backup_browse::ACL_XATTR)
+        .and_then(|x| x.value.as_deref())
+        .and_then(rynas_api_types::backup_browse::parse_acl)
+}
+
 fn keep_options(r: &Retention) -> KeepOptions {
     let n = |v: u32| (v > 0).then_some(v as i32);
     KeepOptions::default()
@@ -815,6 +827,11 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                             .as_ref()
                             .map(|t| t.as_millisecond().max(0) as u64),
                         special: !n.is_dir() && !n.is_file(),
+                        uid: n.meta.uid,
+                        gid: n.meta.gid,
+                        // the repository keeps Go's file mode: its low 9 bits are the permissions
+                        mode: n.meta.mode.map(|m| m & 0o777),
+                        acl: access_acl(n),
                     }
                 })
                 .collect();
@@ -1061,6 +1078,15 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             max_bytes,
             scope,
         } => history::sample(&cx, &snapshots, n, max_bytes, scope.as_ref()),
+        // browsing backups over SMB
+        WorkerOp::Mount {
+            mountpoint,
+            jobs,
+            idle_s,
+            allow_uids,
+            allow_gids,
+            tz,
+        } => mount::run(private, mountpoint, jobs, idle_s, allow_uids, allow_gids, tz),
     }
 }
 
@@ -1195,6 +1221,7 @@ fn main() {
     match &req.op {
         WorkerOp::AddKey { password, .. } | WorkerOp::AddLabelledKey { password, .. } => secrets.push(password.clone()),
         WorkerOp::ListKeys { passwords } => secrets.extend(passwords.iter().cloned()),
+        WorkerOp::Mount { jobs, .. } => secrets.extend(jobs.iter().flat_map(|j| j.repo.secret_values())),
         _ => {}
     }
     secrets.retain(|s| !s.is_empty());

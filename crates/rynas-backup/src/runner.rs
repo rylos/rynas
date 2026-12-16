@@ -122,6 +122,66 @@ fn unit_path_word(p: &str) -> Result<String, String> {
     Ok(format!("\"-{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
+/// The unit of a [`WorkerOp::Mount`] (browsing backups over SMB): its FUSE mount must be in
+/// the system's mount namespace, where smbd sees it, so the unit gets no property that gives
+/// it a namespace of its own (`ProtectSystem`, `PrivateTmp`, `ReadWritePaths`,
+/// `PrivateDevices`, `ProtectKernel*`…); it keeps only `CAP_SYS_ADMIN` (the mount) and
+/// `CAP_DAC_READ_SEARCH` (a repository on a local folder), seccomp filters and its own
+/// runtime folder. Normal priority: someone is waiting for a folder to open.
+fn mount_argv(exe: &std::path::Path, unit: &str, memory_high: &str, memory_max: &str) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        "systemd-run".into(),
+        "--wait".into(),
+        "--pipe".into(),
+        "--collect".into(),
+        "--quiet".into(),
+        "--service-type=exec".into(),
+        format!("--unit={unit}"),
+        "--description=rynas backup versions (SMB)".into(),
+    ];
+    let props = [
+        format!("MemoryHigh={memory_high}"),
+        format!("MemoryMax={memory_max}"),
+        "KillSignal=SIGINT".into(),
+        "TimeoutStopSec=30".into(),
+        "BindsTo=rynasd.service".into(),
+        "After=rynasd.service".into(),
+        "NoNewPrivileges=yes".into(),
+        "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH".into(),
+        "LockPersonality=yes".into(),
+        "RestrictRealtime=yes".into(),
+        "RestrictSUIDSGID=yes".into(),
+        "RestrictNamespaces=yes".into(),
+        "SystemCallArchitectures=native".into(),
+        "SystemCallFilter=@system-service @mount".into(),
+        "SystemCallErrorNumber=EPERM".into(),
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".into(),
+        // its own (a mount stopping while the next starts never removes the next one's files)
+        format!("RuntimeDirectory={unit}"),
+        "RuntimeDirectoryMode=0700".into(),
+    ];
+    argv.extend(props.into_iter().map(|p| format!("--property={p}")));
+    argv.extend([
+        format!("--setenv=HOME=/run/{unit}"),
+        "--setenv=LANG=C.UTF-8".into(),
+        "--".into(),
+        exe.display().to_string(),
+    ]);
+    argv
+}
+
+/// What a worker's output never shows: its repository's secrets, and a mount's, those of
+/// every job it carries (its own `repo` is empty).
+pub fn worker_secrets(req: &WorkerRequest) -> Vec<String> {
+    let mut secrets = req.repo.secret_values();
+    if let WorkerOp::Mount { jobs, .. } = &req.op {
+        for j in jobs {
+            secrets.extend(j.repo.secret_values());
+        }
+    }
+    secrets
+}
+
 pub fn command(
     launch: &Launch,
     job: &str,
@@ -136,6 +196,9 @@ pub fn command(
             memory_max,
         } => {
             let unit = unit.unwrap_or_else(|| unit_name(job));
+            if matches!(req.op, WorkerOp::Mount { .. }) {
+                return Ok((mount_argv(exe, &unit, memory_high, memory_max), Some(format!("{unit}.service"))));
+            }
             let restore = matches!(req.op, WorkerOp::Restore { .. });
             let mut argv: Vec<String> = vec![
                 "systemd-run".into(),
@@ -218,7 +281,7 @@ pub async fn run_worker(
     limits: &Limits,
     mut on: impl FnMut(&WorkerEvent),
 ) -> Result<WorkerEvent, String> {
-    let secrets = req.repo.secret_values();
+    let secrets = worker_secrets(req);
     let hide = |t: &str| redact_secrets(t, &secrets);
     let (argv, unit) = command(launch, job, req, limits.unit.clone())?;
     let mut cmd = tokio::process::Command::new(&argv[0]);
@@ -371,6 +434,23 @@ mod tests {
             op: WorkerOp::Stats,
             cache_dir: None,
         }
+    }
+
+    #[test]
+    fn a_mounts_output_hides_the_passwords_of_its_jobs() {
+        let job = |pw: &str| rynas_api_types::backup::MountJob {
+            name: "j".into(),
+            repo: RepoSpec { repository: "/r".into(), password: pw.into(), ..Default::default() },
+            cache_dir: None,
+            scope: None,
+            names: Default::default(),
+        };
+        let mut r = req();
+        r.repo = RepoSpec::default();
+        r.op = WorkerOp::Mount { mountpoint: "/m".into(), jobs: vec![job("first-secret"), job("second-secret")], idle_s: 600, allow_uids: vec![], allow_gids: vec![], tz: String::new() };
+        let s = worker_secrets(&r);
+        let shown = rynas_api_types::backup::redact_secrets("open first-secret and second-secret", &s);
+        assert_eq!(shown, "open *** and ***");
     }
 
     #[tokio::test(flavor = "current_thread")]

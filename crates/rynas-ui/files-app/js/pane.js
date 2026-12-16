@@ -16,6 +16,7 @@ import { APPS_PATH } from "./appdata.js";
 import { BACKUPS_PATH, entryLabel, entryParts, entryTime, isBackupInternal, pathLabel, isPcFolder, compareSnapshots, isBackupTop, isWholeBackup } from "./backups.js";
 import { host, mount } from "./host.js";
 import { openVersions, hasVersions } from "./versions.js";
+import { atVersions, versionsEntryLabel, versionsPathLabel } from "./nasbackups.js";
 
 const COLS = {
   mode: { label: "files.common.permissions", width: "92px", cls: "mono pm" },
@@ -404,6 +405,8 @@ export class Pane {
         // the PCs' backup folders: like shared folders too
         if (data.backups) this.entries.forEach((e) => (e.share = { name: e.name, backup: true }));
         this.remote = data.remote || null;
+        // the NAS backups' versions: the job, version and snapshot of the folder, its path now
+        this.nasMeta = data.nas_backups || null;
         this.writable = data.writable;
         this.readOnly = !!data.read_only;
         this.space = data.space;
@@ -488,8 +491,12 @@ export class Pane {
       mode: (a, b) => a.mode - b.mode || collator.compare(a.name, b.name),
       dir: (a, b) => collator.compare(a.dir || "", b.dir || "") || collator.compare(a.name, b.name),
     }[key] || ((a, b) => collator.compare(a.name, b.name));
+    // the backups' place: a job's newest version always first
+    const pinned = (e) => (atVersions(e.path) && versionsPathLabel(e.path) ? 1 : 0);
     const sorted = (items) =>
       [...items].sort((a, b) => {
+        const p = pinned(b) - pinned(a);
+        if (p) return p;
         if (prefs.foldersFirst) {
           const d = (isDirLike(b) ? 1 : 0) - (isDirLike(a) ? 1 : 0);
           if (d) return d;
@@ -1343,7 +1350,9 @@ export class Pane {
         // a PC's snapshot: its subvolume, then its short date (the real name in the tooltip)
         const parts = !m && entryParts(e);
         if (parts) return `<div class="cell name-cell" title="${esc(e.name)}">${iconHTML(e)}<span class="nm ${colorClass(e)}"><strong>${esc(parts.what)}</strong> <span class="nm-when">${esc(parts.when)}</span></span></div>`;
-        return `<div class="cell name-cell">${this.twisty(e, i)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(e.name)}</span>${link}${share}</div>`;
+        // the backups' place: the newest version and a USB drive's job by their labels
+        const label = !m && atVersions(e.path) ? versionsEntryLabel(e) : null;
+        return `<div class="cell name-cell"${label ? ` title="${esc(e.name)}"` : ""}>${this.twisty(e, i)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(label || e.name)}</span>${link}${share}</div>`;
       }
       case "dir":
         return `<div class="cell" style="color:var(--muted)" title="${esc(e.dir)}">${esc(e.dir)}</div>`;
@@ -1472,7 +1481,8 @@ export class Pane {
     // a phone on USB answers one request at a time and has no thumbnails: each picture would
     // be read in full, every other request of the page waiting behind them; icons only there
     const device = this.remote?.kind === "mtp";
-    const imageMax = device ? 0 : slow ? GRID_IMAGE_MAX_SLOW : GRID_IMAGE_MAX;
+    // a backup's version: each picture would be read out of the repository, no thumbnails
+    const imageMax = device || atVersions(this.path) ? 0 : slow ? GRID_IMAGE_MAX_SLOW : GRID_IMAGE_MAX;
     let html = "";
     for (let r = firstRow; r < lastRow; r++) {
       for (let c = 0; c < this.perRow; c++) {

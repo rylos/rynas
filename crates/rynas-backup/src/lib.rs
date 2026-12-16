@@ -35,6 +35,7 @@ pub mod space;
 pub mod status;
 pub mod textdiff;
 pub mod verify;
+pub mod versions_share;
 
 pub use domain::{BackupDomain, normalize_job, valid_job_name};
 pub use repo::{JobSecrets, repo_key, repo_spec};

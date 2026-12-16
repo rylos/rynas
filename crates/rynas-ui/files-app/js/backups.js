@@ -10,6 +10,7 @@ import { toast } from "./ui.js";
 import { readOnlyToast } from "./archive.js";
 import { APPS_PATH } from "./appdata.js";
 import { isDevice } from "./conns.js";
+import { atVersions, versionsToast, versionsPathLabel, versionsEntryLabel, versionsDisplay } from "./nasbackups.js";
 
 export const BACKUPS = "@backups";
 export const BACKUPS_PATH = "/" + BACKUPS;
@@ -25,7 +26,7 @@ export const isPcFolder = (path) => atBackups(path) && path.split("/").filter(Bo
  * snapshot (summed up, mostly the same data again and again), never measured,
  * analysed or zipped from here.
  */
-export const isBackupTop = (path) => isBackupsRoot(path) || isPcFolder(path);
+export const isBackupTop = (path) => isBackupsRoot(path) || isPcFolder(path) || atVersions(path);
 /** The folder an entry's path lies in. */
 const parentPath = (path) => path.slice(0, path.lastIndexOf("/")) || "/";
 /** A PC's whole backup or a whole snapshot: an entry that [`isBackupTop`] holds, or such a folder itself. */
@@ -34,7 +35,7 @@ export const isWholeBackup = (path) => isBackupTop(path) || isBackupTop(parentPa
  * The apps' data and the PCs' backups are no SMB shares: they have no
  * network path (\\NAS\…) nor smb:// address.
  */
-export const hasNoSmbPath = (path) => atBackups(path) || path === APPS_PATH || (path || "").startsWith(APPS_PATH + "/");
+export const hasNoSmbPath = (path) => atBackups(path) || atVersions(path) || path === APPS_PATH || (path || "").startsWith(APPS_PATH + "/");
 
 // the `backups` of the shares answer: [{ name }]
 let folders = [];
@@ -56,11 +57,13 @@ const readOnlyDevice = (pane) => {
 };
 
 /** A pane where nothing may be written: an archive, a read-only folder (the listing says so), a read-only phone. */
-export const isReadOnly = (pane) => !!pane.archive || !!pane.readOnly || atBackups(pane.path) || readOnlyDevice(pane);
+export const isReadOnly = (pane) => !!pane.archive || !!pane.readOnly || atBackups(pane.path) || atVersions(pane.path) || readOnlyDevice(pane);
 
 /** Tells why nothing can be written here: an archive, a PC's backup, or any other read-only folder. */
 export function readOnlyHere(pane) {
   if (pane?.archive) return readOnlyToast();
+  // the NAS backups' versions: brought back with Restore to…
+  if (pane && atVersions(pane.path)) return versionsToast();
   if (!pane || atBackups(pane.path)) return backupsToast();
   // a shared folder that overlaps a PC's backup folder (its badge says why), a read-only phone
   toast(t("files.backups.folder_read_only"));
@@ -146,15 +149,17 @@ const INTERNAL = new Set([".btrbk_snapshots", "btrbk_snapshots", ".rynas", ".sna
 export const isBackupInternal = (e) => INTERNAL.has(e.name) && isSnapshotTop(parentPath(e.path || ""));
 
 /** A path as people read it: "/@backups/…" under its name ("PC backups/…"). */
-export const backupsDisplay = (path) => (atBackups(path) ? t("files.common.backups") + path.slice(BACKUPS_PATH.length) : path);
+export const backupsDisplay = (path) => (atVersions(path) ? versionsDisplay(path) : atBackups(path) ? t("files.common.backups") + path.slice(BACKUPS_PATH.length) : path);
 
 /** The label of a path when it is a snapshot in a PC's folder ("/@backups/<pc>/<snapshot>"), else null. */
 export function pathLabel(path) {
+  if (atVersions(path)) return versionsPathLabel(path);
   return entryLabel({ kind: "d", name: path.slice(path.lastIndexOf("/") + 1), path });
 }
 
 /** The label of an entry ({ name, path, kind }) when it is a snapshot in a PC's folder, else null. */
 export function entryLabel(e) {
+  if (e?.path && atVersions(e.path)) return versionsEntryLabel(e);
   if (e.kind !== "d" || !e.path) return null;
   return isPcFolder(parentPath(e.path)) ? snapshotLabel(e.name) : null;
 }

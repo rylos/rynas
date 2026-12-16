@@ -613,6 +613,110 @@ pub struct BackupConfig {
     /// Global defaults every job inherits (B1: alerts, retry).
     #[serde(default)]
     pub defaults: BackupDefaults,
+    /// The SMB share of the versions (off by default).
+    #[serde(default, skip_serializing_if = "VersionsShare::is_default")]
+    pub versions_share: VersionsShare,
+}
+
+/// The default name of the SMB share of the versions (the interface offers it translated).
+pub const VERSIONS_SHARE_NAME: &str = "Backup versions";
+
+/// The read-only SMB share "Backup versions" (docs/backup/plan.md "Browsing backups (File and
+/// SMB)"): `<job>/<YYYY-MM-DD HH.MM>/<source>/…` of every NAS job, mounted when a client
+/// opens it and unmounted after 10 minutes without use. **Administrators only**: `access`
+/// names administrators and `@group` only the administrators' group
+/// ([`crate::ADMIN_GROUP`]); empty: that group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsShare {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "versions_share_name")]
+    pub name: String,
+    #[serde(default)]
+    pub access: Vec<String>,
+}
+
+fn versions_share_name() -> String {
+    VERSIONS_SHARE_NAME.into()
+}
+
+impl Default for VersionsShare {
+    fn default() -> Self {
+        VersionsShare { enabled: false, name: versions_share_name(), access: Vec::new() }
+    }
+}
+
+impl VersionsShare {
+    pub fn is_default(&self) -> bool {
+        *self == VersionsShare::default()
+    }
+
+    /// The share's checks that need nothing but the document: a name Samba and Windows
+    /// take, access entries that are names.
+    pub fn check(&self) -> Result<(), (&'static str, String)> {
+        let n = self.name.trim();
+        if n.is_empty() || n.chars().count() > 80 || n != self.name {
+            return Err(("name", "the share name has 1 to 80 characters, no spaces around".into()));
+        }
+        if n.chars().any(|c| c.is_control() || "[]\\/:*?\"<>|%;,=+".contains(c)) {
+            return Err(("name", "the share name cannot hold [ ] \\ / : * ? \" < > | % ; , = +".into()));
+        }
+        if ["global", "homes", "printers", "print$", "ipc$"].contains(&n.to_ascii_lowercase().as_str()) {
+            return Err(("name", format!("{n} is a name Samba keeps for itself")));
+        }
+        if self.access.len() > 64 {
+            return Err(("access", "at most 64 users and groups".into()));
+        }
+        for a in &self.access {
+            let w = a.strip_prefix('@').unwrap_or(a);
+            let ok = !w.is_empty()
+                && w.len() <= 64
+                && w.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'));
+            if !ok {
+                return Err(("access", format!("{a:?} is not a user or @group name")));
+            }
+            // administrators only: the one group is theirs (users are checked by rynasd)
+            if a.starts_with('@') && w != crate::ADMIN_GROUP {
+                return Err(("access", format!("{a}: only the administrators' group (@{}) may open this share", crate::ADMIN_GROUP)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `GET /api/v1/backup/restic/versions-share`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsShareView {
+    pub settings: VersionsShare,
+    /// FUSE is there (`/dev/fuse`, the kernel's `fuse` filesystem) and Samba is installed.
+    pub available: bool,
+    /// Why not, when not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Mounted now (a client opened it in the last minutes).
+    #[serde(default)]
+    pub mounted: bool,
+    /// The administrators who may be given access.
+    #[serde(default)]
+    pub administrators: Vec<String>,
+}
+
+/// `POST /api/v1/files/backups/restore` → 202 [`crate::TaskStarted`] (task `backup.restore`,
+/// followed with `GET /api/v1/files/versions/task?id=`): items of one version of the file
+/// manager's "Backups" restored into a folder of a shared folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBackupRestore {
+    /// `/@versions/<job>/<version>/<source>/…`, all in one folder of one version.
+    pub paths: Vec<String>,
+    /// A folder of a shared folder the user may write.
+    pub dest: String,
+    #[serde(default = "keep_both")]
+    pub conflict: RestoreConflict,
+}
+
+fn keep_both() -> RestoreConflict {
+    RestoreConflict::KeepBoth
 }
 
 /// `POST /api/v1/backup/restic/jobs` and `PUT …/jobs/{name}`.
@@ -866,6 +970,17 @@ pub struct NodeEntry {
     /// downloadable on its own (B6 part 2).
     #[serde(default)]
     pub special: bool,
+    /// Browsing backups (File "Backups"): the owner, group, permission bits and access ACL
+    /// as backed up, which decide whether a user may read an item that is no longer on the
+    /// NAS ([`crate::backup_browse::may`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<Vec<crate::backup_browse::AclEntry>>,
 }
 
 /// Where a restore writes.
@@ -3581,6 +3696,41 @@ pub enum WorkerOp {
         #[serde(default)]
         scope: Option<SnapshotScope>,
     },
+    /// Browsing backups over SMB (docs/backup/plan.md "Browsing backups (File and SMB)"):
+    /// mounts the versions of `jobs` read-only at `mountpoint` (FUSE),
+    /// `<job>/<version>/<source>/…` ([`crate::backup_browse`]). Each repository is opened at
+    /// its first use. [`WorkerEvent::Mounted`] once mounted, [`WorkerEvent::Idle`] after
+    /// `idle_s` seconds without a request (rynasd then stops it; past twice that it unmounts
+    /// and ends by itself); SIGINT/SIGTERM unmount and end it. Only root, `allow_uids` and the
+    /// members of `allow_gids` may read. The request's own `repo` is not used.
+    Mount {
+        mountpoint: String,
+        jobs: Vec<MountJob>,
+        #[serde(default)]
+        idle_s: u64,
+        #[serde(default)]
+        allow_uids: Vec<u32>,
+        #[serde(default)]
+        allow_gids: Vec<u32>,
+        /// The NAS' time zone (IANA name) of the version names; empty: the system's.
+        #[serde(default)]
+        tz: String,
+    },
+}
+
+/// One job of [`WorkerOp::Mount`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountJob {
+    /// The job's folder name.
+    pub name: String,
+    pub repo: RepoSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
+    #[serde(default)]
+    pub scope: Option<SnapshotScope>,
+    /// Recorded path → folder name of a source (a share's name, a drive's label).
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
 }
 
 /// Standard input of the worker.
@@ -3695,6 +3845,10 @@ pub enum WorkerEvent {
     History { list: Vec<PathVersion> },
     /// Answer of [`WorkerOp::Sample`] (B6 part 3).
     Sampled { files: Vec<SampledFile> },
+    /// [`WorkerOp::Mount`]: the versions are mounted at `path`.
+    Mounted { path: String },
+    /// [`WorkerOp::Mount`]: no request for `seconds`.
+    Idle { seconds: u64 },
     /// The operation failed (the last line).
     Error { message: String },
 }

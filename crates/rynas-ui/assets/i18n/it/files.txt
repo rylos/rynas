@@ -710,6 +710,26 @@ files.backups.root	@ (radice)
 files.sidebar.overlaps_backup_folder_pc_pc	Si sovrappone alla cartella dei backup del PC {pc}: in sola lettura finché i backup non hanno una cartella propria
 files.backups.backups_read_only_change_file	I backup sono in sola lettura: per cambiare un file, copialo in una cartella condivisa
 files.backups.folder_read_only	Questa cartella è in sola lettura
+files.nasbackups.title	Backup
+files.nasbackups.latest	Più recente
+files.nasbackups.job_drive	{job} ({drive})
+files.nasbackups.read_only	I backup sono in sola lettura: usa Ripristina in… per recuperare gli elementi
+files.nasbackups.restore_n	Ripristina {n}
+files.nasbackups.when_exists	Se c'è già un elemento con lo stesso nome:
+files.nasbackups.keep_both	Mantieni entrambi
+files.nasbackups.skip	Salta
+files.nasbackups.overwrite	Sovrascrivi
+files.nasbackups.keep_both_hint	L'elemento ripristinato ha la data della versione nel nome
+files.nasbackups.skip_hint	Gli elementi già presenti restano come sono
+files.nasbackups.overwrite_hint	Gli elementi già presenti vengono sostituiti dalla versione del backup
+files.nasbackups.restore	Ripristina
+files.nasbackups.into_x	In {x}
+files.nasbackups.choose_shared_folder	Scegli una cartella di una cartella condivisa
+files.nasbackups.restored_into_x	Ripristinato in {x}
+files.nasbackups.restore_here	Ripristina qui
+files.nasbackups.restore_to	Ripristina in…
+files.nasbackups.restore_to_x	Ripristina in {x}
+files.nasbackups.compare_now	Confronta con il file attuale
 files.appdata.s_may_need_restart_see	L'app {s} potrebbe dover ripartire per vedere la modifica
 files.appdata.restart	Riavvia
 files.appdata.restarting_s	Riavvio di {s} avviato

@@ -1093,6 +1093,20 @@ fn share_view(s: &Services, owner: &str, name: &str) -> Res<ShareView> {
 /// Refuses a share whose folder `path` is, holds or lies inside a PC's backup folder: the
 /// file manager shows a backup read-only and a share writable, one folder cannot be both
 /// (an empty path, made from the subvolume on apply, is a new folder of its own).
+/// A new shared folder never takes the name of the SMB share of the backup versions (when
+/// that one is on, as saved by `owner` or applied): Samba would see two sections of one name.
+fn refuse_versions_share_name(s: &Services, owner: &str, name: &str) -> Res<()> {
+    use rynas_api_types::backup::{BACKUP_KEY, BackupConfig};
+    // no backup here (the key is not registered): nothing to collide with
+    let Ok((eff, applied, _)) = docs::<BackupConfig>(&s.ops.config, owner, BACKUP_KEY) else { return Ok(()) };
+    for v in [&eff.versions_share, &applied.versions_share] {
+        if v.enabled && v.name.eq_ignore_ascii_case(name) {
+            return Err(Error::invalid("name", format!("{} is the name of the share of the backup versions", v.name)));
+        }
+    }
+    Ok(())
+}
+
 fn refuse_pc_folder(s: &Services, name: &str, path: &str) -> Res<()> {
     if path.is_empty() {
         return Ok(());
@@ -1150,6 +1164,7 @@ async fn share_create(
                 ));
             }
             refuse_pc_folder(s, &sh.name, &sh.path)?;
+            refuse_versions_share_name(s, &owner, &sh.name)?;
             doc.shares.push(sh);
             Ok(())
         })?;

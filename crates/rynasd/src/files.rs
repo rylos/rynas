@@ -50,6 +50,9 @@ use crate::ops::{Error, Ops, Res};
 
 /// Largest body rynasd reads into memory for the routes it answers itself.
 const MAX_OWN_BODY: usize = 4 << 20;
+
+/// "Backups" in the file manager: the NAS backups' versions.
+mod backups;
 /// Largest response head a worker may write.
 const MAX_HEAD: usize = 64 << 10;
 /// How long a worker may take to start answering: the slowest reads (space analysis 40 s,
@@ -826,6 +829,10 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
             need_post(&parts.method)?;
             let body = own_body(body).await?;
             let job: rynas_files::api::NewJob = serde_json::from_slice(&body).map_err(|e| ApiError::new(400, format!("invalid request: {e}")).code(error_codes::INVALID_JSON))?;
+            // a backup's version is brought back with "Restore to…", never copied by the worker
+            if job.sources.iter().chain(&job.dest).any(|p| backups::at_versions(p)) {
+                return Err(ApiError::read_only("backups are read-only: use Restore to… to bring items back").into());
+            }
             let remote = job.sources.iter().chain(&job.dest).any(|p| rynas_files::conns::split(p).is_some());
             let f = files.clone();
             let answer = off_thread(move || -> Res<Value> {
@@ -878,6 +885,14 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
         }
         // B6 (part 3): file history
         r if r == "versions" || r.starts_with("versions/") => versions_route(&files, w, &route, &query, &parts.method, body).await,
+        // "Backups": the NAS backups' versions, read-only (docs/backup/plan.md "Browsing
+        // backups (File and SMB)")
+        r if r.starts_with("backups/") || backups::touches(&query) => {
+            if !backups::is_route(r) {
+                return Err(ApiError::read_only("backups are read-only: use Restore to… to bring items back").into());
+            }
+            backups::route(&files, w, r, &query, &parts.method, body).await
+        }
         _ => {
             let probe = wire::Request::in_memory(&method, &route, query.clone(), Vec::new());
             let wants = rynas_files::conn_routes::wants_conns(&probe);

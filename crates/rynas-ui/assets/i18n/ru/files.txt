@@ -726,6 +726,26 @@ files.backups.root	@ (корень)
 files.sidebar.overlaps_backup_folder_pc_pc	Пересекается с папкой резервных копий компьютера {pc}: только чтение, пока у резервных копий не будет своей папки
 files.backups.backups_read_only_change_file	Резервные копии доступны только для чтения: чтобы изменить файл, скопируйте его в общую папку
 files.backups.folder_read_only	Эта папка доступна только для чтения
+files.nasbackups.title	Резервные копии
+files.nasbackups.latest	Последняя
+files.nasbackups.job_drive	{job} ({drive})
+files.nasbackups.read_only	Резервные копии доступны только для чтения: используйте «Восстановить в…», чтобы вернуть элементы
+files.nasbackups.restore_n	Восстановить: {n}
+files.nasbackups.when_exists	Если элемент с таким именем уже есть:
+files.nasbackups.keep_both	Оставить оба
+files.nasbackups.skip	Пропустить
+files.nasbackups.overwrite	Заменить
+files.nasbackups.keep_both_hint	В имени восстановленного элемента будет дата версии
+files.nasbackups.skip_hint	Уже существующие элементы остаются без изменений
+files.nasbackups.overwrite_hint	Уже существующие элементы заменяются версией из резервной копии
+files.nasbackups.restore	Восстановить
+files.nasbackups.into_x	В {x}
+files.nasbackups.choose_shared_folder	Выберите папку в общей папке
+files.nasbackups.restored_into_x	Восстановлено в {x}
+files.nasbackups.restore_here	Восстановить сюда
+files.nasbackups.restore_to	Восстановить в…
+files.nasbackups.restore_to_x	Восстановить в {x}
+files.nasbackups.compare_now	Сравнить с текущим файлом
 files.appdata.s_may_need_restart_see	Чтобы изменение вступило в силу, может потребоваться перезапуск {s}
 files.appdata.restart	Перезапустить
 files.appdata.restarting_s	Перезапуск {s}

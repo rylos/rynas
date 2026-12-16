@@ -702,6 +702,26 @@ files.backups.root	@（根子卷）
 files.sidebar.overlaps_backup_folder_pc_pc	与电脑 {pc} 的备份文件夹重叠。在为备份指定独立文件夹前，此处为只读。
 files.backups.backups_read_only_change_file	备份为只读。请先将文件复制到共享文件夹，再编辑副本。
 files.backups.folder_read_only	此文件夹为只读。
+files.nasbackups.title	备份
+files.nasbackups.latest	最新
+files.nasbackups.job_drive	{job}（{drive}）
+files.nasbackups.read_only	备份为只读：使用“还原到…”取回项目
+files.nasbackups.restore_n	还原 {n}
+files.nasbackups.when_exists	当已存在同名项目时：
+files.nasbackups.keep_both	保留两者
+files.nasbackups.skip	跳过
+files.nasbackups.overwrite	覆盖
+files.nasbackups.keep_both_hint	还原的项目名称中会带有该版本的日期
+files.nasbackups.skip_hint	已存在的项目保持不变
+files.nasbackups.overwrite_hint	已存在的项目将被备份中的版本替换
+files.nasbackups.restore	还原
+files.nasbackups.into_x	到 {x}
+files.nasbackups.choose_shared_folder	请选择共享文件夹中的文件夹
+files.nasbackups.restored_into_x	已还原到 {x}
+files.nasbackups.restore_here	还原到此处
+files.nasbackups.restore_to	还原到…
+files.nasbackups.restore_to_x	还原到 {x}
+files.nasbackups.compare_now	与当前文件比较
 files.appdata.s_may_need_restart_see	可能需要重启 {s}，应用才能读取更改后的文件。
 files.appdata.restart	重启
 files.appdata.restarting_s	正在重启 {s}
