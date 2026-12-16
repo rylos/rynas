@@ -45,6 +45,9 @@ files.common.cancel	Отмена
 files.common.close	Закрыть
 files.settings.done	Готово
 files.actions.create	Создать
+files.actions.paste_image	Вставить изображение
+files.actions.pasted_image	Вставленное изображение
+files.actions.image_kind_size	Изображение {kind}, {size}
 files.common.open	Открыть
 files.transfers.details	Подробности
 files.common.name	Имя

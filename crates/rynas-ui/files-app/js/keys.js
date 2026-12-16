@@ -61,7 +61,12 @@ export const keyMethods = {
       if (ctrl && k.toLowerCase() === "c") return run(() => this.setClipboard("copy", pane));
       if (ctrl && k.toLowerCase() === "x") return run(() => this.setClipboard("cut", pane));
       if (ctrl && e.shiftKey && k.toLowerCase() === "v") return run(() => this.paste(pane, pane.path, true));
-      if (ctrl && k.toLowerCase() === "v") return run(() => this.paste(pane));
+      if (ctrl && k.toLowerCase() === "v") {
+        // the browser's paste event says what the system clipboard holds (an image, files):
+        // used when nothing was copied here, or when this copy is surely older
+        if (!this.clipboard || this.clipboard.synced) return this.awaitSystemPaste(pane);
+        return run(() => this.paste(pane));
+      }
       if (ctrl && k.toLowerCase() === "d") return run(() => this.toggleFavorite(pane.path));
       if (ctrl && k.toLowerCase() === "u") return run(() => this.pickUpload("files", pane));
       if (ctrl && k.toLowerCase() === "r") return run(() => pane.reload());

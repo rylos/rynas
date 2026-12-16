@@ -5,7 +5,7 @@
 import { api } from "./api.js";
 import { prefs } from "./prefs.js";
 import { t, count } from "./i18n.js";
-import { esc, int, baseName, parentOf, joinPath, isDirLike } from "./format.js";
+import { esc, int, size, baseName, parentOf, joinPath, isDirLike } from "./format.js";
 import { svg, glyph, previewKind, archiveStem, isProtectedFolder } from "./icons.js";
 import { isBrowsable, archiveOf, readOnlyToast } from "./archive.js";
 import { $, toast, errorToast, confirmBox, promptBox, pickFolder, copyText, dialog } from "./ui.js";
@@ -14,7 +14,7 @@ import { upload, fromInput } from "./uploads.js";
 import { quickLook } from "./preview.js";
 import { spaceAnalysis } from "./space.js";
 import { moveFolderIcons } from "./iconpick.js";
-import { mount } from "./host.js";
+import { mount, host } from "./host.js";
 import { serverAddress } from "./conns.js";
 import { changed as appChanged } from "./appdata.js";
 import { isReadOnly, readOnlyHere, atBackups, backupsToast, isBackupTop, isWholeBackup } from "./backups.js";
@@ -229,10 +229,84 @@ export const actionMethods = {
     // snapshots stay where they are: cutting one copies nothing away
     const list = pane.targets().filter((e) => !e.share && !(op === "cut" && (e.readonly || isProtectedFolder(e) || pane.writable === false)));
     if (!list.length) return;
-    this.clipboard = { op, paths: list.map((e) => e.path), from: pane.path };
+    const cb = { op, paths: list.map((e) => e.path), from: pane.path };
+    this.clipboard = cb;
+    // the paths go to the system clipboard too (as a desktop file manager does): an image
+    // copied before is gone from it, so Ctrl+V can tell which copy is the newer one
+    navigator.clipboard?.writeText(cb.paths.join("\n")).then(() => (cb.synced = true), () => {});
     toast(t(op === "cut" ? "files.actions.n_ready_move_paste_ctrl" : "files.actions.n_ready_copy_paste_ctrl", { n: count(list.length, "files.common.count.items", int) }), { timeout: 2200 });
     this.allPanes().forEach((p) => p.paint());
     pane.renderStatus();
+  },
+
+  /**
+   * Ctrl+V left to the browser: its paste event brings what the system clipboard holds. A
+   * browser that sends none (or nothing usable) gets this app's own paste a moment later.
+   */
+  awaitSystemPaste(pane) {
+    clearTimeout(this.systemPasteTimer);
+    const fallback = () => this.clipboard && this.paste(pane);
+    this.systemPasteTimer = setTimeout(fallback, 200);
+    const onPaste = (e) => {
+      clearTimeout(this.systemPasteTimer);
+      const target = e.composedPath()[0];
+      const typing = target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName);
+      if (typing || !this.pasteFromSystem(pane, e.clipboardData)) return fallback();
+      e.preventDefault();
+    };
+    host.root.addEventListener("paste", onPaste, { once: true, capture: true });
+    setTimeout(() => host.root.removeEventListener("paste", onPaste, { capture: true }), 250);
+  },
+
+  /**
+   * What a paste event carries: an image (a screenshot, an image copied in a browser) is
+   * saved as a file after asking its name; files (copied in a desktop file manager) are
+   * uploaded. True when it held either.
+   */
+  pasteFromSystem(pane, data) {
+    const files = [...(data?.items || [])].filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter(Boolean);
+    if (!files.length) return false;
+    const dest = pane.path;
+    if (dest === "/") {
+      toast(t("files.actions.open_shared_folder_first"));
+      return true;
+    }
+    if (isReadOnly(pane)) {
+      readOnlyHere(pane);
+      return true;
+    }
+    const done = () => {
+      this.refreshFolders([dest]);
+      appChanged(dest);
+    };
+    const image = pastedImage(files);
+    if (image) this.saveImage(dest, image, done);
+    else upload(dest, files.map((file) => ({ file, rel: file.name })), done);
+    return true;
+  },
+
+  /** Asks the name of a pasted image ("Pasted image.png", or (2)… when taken), then uploads it. */
+  async saveImage(dest, { blob, ext, kind }, done) {
+    const base = t("files.actions.pasted_image");
+    const names = Array.from({ length: 50 }, (_, i) => `${base}${i ? ` (${i + 1})` : ""}.${ext}`);
+    let taken = new Set();
+    try {
+      taken = new Set((await api.exists(dest, names)).taken.map((x) => x.name));
+    } catch (e) {
+      return errorToast(e);
+    }
+    const name = await promptBox({
+      title: t("files.actions.paste_image"),
+      label: t("files.common.name"),
+      value: names.find((n) => !taken.has(n)) || names[0],
+      note: t("files.actions.image_kind_size", { kind, size: size(blob.size) }),
+      icon: "paste",
+      ok: t("files.common.save"),
+      select: (v) => [0, v.lastIndexOf(".") > 0 ? v.lastIndexOf(".") : v.length],
+      validate: (v) => (!v.trim() || v.includes("/") ? t("files.common.invalid_name") : null),
+    });
+    if (!name) return;
+    upload(dest, [{ file: new File([blob], name.trim(), { type: blob.type }), rel: name.trim() }], done);
   },
 
   async paste(pane = this.pane, dest = pane.path, verify = false) {
@@ -456,3 +530,30 @@ export const actionMethods = {
     $(kind === "folder" ? "#upload-folder" : "#upload-files").click();
   },
 };
+
+/** Image types by preference, with their extension and the name shown. */
+const IMAGE_TYPES = [
+  ["image/png", "png", "PNG"],
+  ["image/jpeg", "jpg", "JPEG"],
+  ["image/webp", "webp", "WebP"],
+  ["image/avif", "avif", "AVIF"],
+  ["image/gif", "gif", "GIF"],
+  ["image/bmp", "bmp", "BMP"],
+  ["image/tiff", "tif", "TIFF"],
+  ["image/svg+xml", "svg", "SVG"],
+];
+
+/**
+ * The image of a paste, when the clipboard holds an image rather than files: browsers hand a
+ * screenshot or a copied image as one file with a made-up name ("image.png"). The best type
+ * offered wins.
+ */
+function pastedImage(files) {
+  const generic = (f) => !f.name || /^image\.\w+$/i.test(f.name);
+  if (!files.every((f) => f.type.startsWith("image/") && generic(f))) return null;
+  for (const [type, ext, kind] of IMAGE_TYPES) {
+    const blob = files.find((f) => f.type === type);
+    if (blob) return { blob, ext, kind };
+  }
+  return null;
+}

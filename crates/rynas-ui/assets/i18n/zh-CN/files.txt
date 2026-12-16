@@ -45,6 +45,9 @@ files.common.cancel	取消
 files.common.close	关闭
 files.settings.done	完成
 files.actions.create	创建
+files.actions.paste_image	粘贴图片
+files.actions.pasted_image	粘贴的图片
+files.actions.image_kind_size	{kind} 图片，{size}
 files.common.open	打开
 files.transfers.details	详细信息
 files.common.name	名称

@@ -45,6 +45,9 @@ files.common.cancel	Annulla
 files.common.close	Chiudi
 files.settings.done	Fatto
 files.actions.create	Crea
+files.actions.paste_image	Incolla immagine
+files.actions.pasted_image	Immagine incollata
+files.actions.image_kind_size	Immagine {kind}, {size}
 files.common.open	Apri
 files.transfers.details	Dettagli
 files.common.name	Nome
