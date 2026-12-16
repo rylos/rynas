@@ -270,6 +270,13 @@ pub fn normalize(c: BackupConfig) -> Result<BackupConfig, String> {
 /// The `backup` key.
 pub struct BackupDomain;
 
+/// A job's name and repository ([`crate::repo_key`]) in a stored `backup` value.
+fn identity(j: &Value) -> Option<(String, String)> {
+    let name = j.get("name")?.as_str()?.to_string();
+    let d: Destination = serde_json::from_value(j.get("destination")?.clone()).ok()?;
+    Some((name, crate::repo_key(&d)))
+}
+
 impl Applier for BackupDomain {
     fn key(&self) -> &str {
         BACKUP_KEY
@@ -285,6 +292,32 @@ impl Applier for BackupDomain {
             .map_err(|e| format!("invalid backup document: {e}"))?;
         let c = normalize(c)?;
         serde_json::to_value(c).map_err(|e| e.to_string().into())
+    }
+
+    /// Every job of the restored value that is applied too (same name, same repository)
+    /// takes the applied job's sealed secrets: a value from before the job's repository
+    /// password was changed would bring the old password back, whose key the change removed
+    /// (and a refreshed credential of the destination would go back to the stale one). A job
+    /// that is gone, or that wrote to another repository, keeps the restored secrets.
+    fn restored(&self, mut value: Value, applied: Option<&Value>) -> Value {
+        let jobs = |b: &Value| b.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
+        let current: std::collections::BTreeMap<(String, String), Value> = applied
+            .map(jobs)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|j| Some((identity(j)?, j.get("sealed").filter(|v| !v.is_null())?.clone())))
+            .collect();
+        if current.is_empty() {
+            return value;
+        }
+        let restored = value.get_mut("jobs").and_then(Value::as_array_mut);
+        for j in restored.into_iter().flatten() {
+            let Some(sealed) = identity(j).and_then(|id| current.get(&id)) else { continue };
+            if let Some(o) = j.as_object_mut() {
+                o.insert("sealed".into(), sealed.clone());
+            }
+        }
+        value
     }
 
     /// The Samba section of the share of the versions (docs/backup/plan.md "Browsing backups

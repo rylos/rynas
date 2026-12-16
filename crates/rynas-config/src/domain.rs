@@ -193,6 +193,14 @@ pub trait Applier: Send + Sync {
         Ok(())
     }
 
+    /// A value brought back from the past (a revision restored, an imported archive), before
+    /// it is compared with and staged over `applied`: a domain keeps here what must never go
+    /// back, such as a secret replaced since (whose old copy no longer opens anything).
+    /// Default: the value as it is.
+    fn restored(&self, value: Value, _applied: Option<&Value>) -> Value {
+        value
+    }
+
     /// Files for `value`.
     fn render(&self, value: &Value, ctx: &ApplyCtx) -> Result<Vec<ManagedFile>, String>;
 

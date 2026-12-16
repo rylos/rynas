@@ -235,7 +235,7 @@ pub fn inspect(cfg: &Config, a: &Archive) -> Result<ConfigArchiveView, ConfigErr
         g.keys.push(key.clone());
         if !known.contains(key) {
             g.unknown.push(key.clone());
-        } else if cfg.applied(key)?.as_ref() != Some(value) {
+        } else if cfg.applied(key)? != Some(cfg.restored_value(key, value.clone())?) {
             g.differs.push(key.clone());
         }
     }
@@ -381,6 +381,7 @@ fn write_new(path: &Path, data: &[u8]) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rynas_api_types::backup::BACKUP_KEY;
 
     fn store(path: &Path, row: &str) {
         let c = rusqlite::Connection::open(path).unwrap();
@@ -523,6 +524,91 @@ mod tests {
         assert!(r.staged.is_empty());
         assert_eq!(r.unchanged, ["shares"]);
         assert_eq!(r.skipped, ["qnap.hw"]);
+        assert!(cfg.pending("admin").unwrap().changes.is_empty());
+    }
+
+    /// The `backup` key alone, with its real domain.
+    fn backup_engine(dir: &Path) -> Config {
+        Config::open(
+            rynas_config::ConfigOptions::new(dir.join("state"), dir.join("root")),
+            std::sync::Arc::new(rynas_config::MemorySystem::new("nas")),
+            vec![std::sync::Arc::new(rynas_backup::BackupDomain)],
+        )
+        .unwrap()
+    }
+
+    fn backup_job(name: &str, path: &str, sealed: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "sources": [{ "kind": "folder", "path": "/srv/docs" }],
+            "destination": { "kind": "local", "path": path },
+            "sealed": sealed,
+        })
+    }
+
+    fn sealed_of(cfg: &Config) -> Vec<(String, String)> {
+        let b = cfg.applied(BACKUP_KEY).unwrap().unwrap();
+        b["jobs"].as_array().unwrap().iter().map(|j| (j["name"].as_str().unwrap().into(), j["sealed"].as_str().unwrap().into())).collect()
+    }
+
+    /// A configuration saved before a repository password change keeps the current sealed
+    /// secrets of a job that is still there (same name, same repository); a job whose
+    /// repository moved, or that is gone, takes the archived ones.
+    #[test]
+    fn a_restored_job_keeps_the_current_secrets_of_its_repository() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = backup_engine(tmp.path());
+        let state = tmp.path().join("state");
+        apply_now(&cfg, BACKUP_KEY, json!({ "jobs": [
+            backup_job("docs", "/mnt/usb/docs", "old-docs"),
+            backup_job("moved", "/mnt/usb/a", "old-moved"),
+            backup_job("gone", "/mnt/usb/gone", "old-gone"),
+        ] }));
+        let file = tmp.path().join("backup.rynasbak");
+        export(&cfg, &state, &file, "nas", None).unwrap();
+        let before = cfg.revisions(1).unwrap()[0].id;
+        // after the backup: docs' password changed, moved to another repository, gone deleted
+        let after = json!({ "jobs": [
+            backup_job("docs", "/mnt/usb/docs", "new-docs"),
+            backup_job("moved", "/mnt/usb/b", "new-moved"),
+        ] });
+        apply_now(&cfg, BACKUP_KEY, after.clone());
+        let want = [("docs", "new-docs"), ("moved", "old-moved"), ("gone", "old-gone")].map(|(a, b)| (a.to_string(), b.to_string()));
+
+        // the selective restore of the archive
+        let a = read_archive(&file, None, &state).unwrap();
+        let sel = ConfigSelection { keys: vec![BACKUP_KEY.into()], ..Default::default() };
+        let opts = ImportOptions { owner: "admin".into(), ..Default::default() };
+        let r = import_selected(&cfg, &state, &a, &sel, &opts).unwrap();
+        assert_eq!(r.staged, [BACKUP_KEY]);
+        cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+        assert_eq!(sealed_of(&cfg), want);
+
+        // the restore of the revision from before the change
+        apply_now(&cfg, BACKUP_KEY, after);
+        assert_eq!(cfg.restore("admin", before).unwrap(), 1);
+        cfg.apply("admin", "admin", "", &|_| {}, &|| false).unwrap();
+        assert_eq!(sealed_of(&cfg), want);
+    }
+
+    /// Only a sealed difference is no difference: the archive shows as the applied state, and
+    /// restoring it stages nothing.
+    #[test]
+    fn a_password_change_alone_is_not_a_difference() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = backup_engine(tmp.path());
+        let state = tmp.path().join("state");
+        apply_now(&cfg, BACKUP_KEY, json!({ "jobs": [backup_job("docs", "/mnt/usb/docs", "old")] }));
+        let file = tmp.path().join("backup.rynasbak");
+        export(&cfg, &state, &file, "nas", None).unwrap();
+        apply_now(&cfg, BACKUP_KEY, json!({ "jobs": [backup_job("docs", "/mnt/usb/docs", "new")] }));
+        let a = read_archive(&file, None, &state).unwrap();
+        assert!(inspect(&cfg, &a).unwrap().groups.iter().all(|g| g.differs.is_empty()));
+        let sel = ConfigSelection { keys: vec![BACKUP_KEY.into()], ..Default::default() };
+        let opts = ImportOptions { owner: "admin".into(), ..Default::default() };
+        assert_eq!(import_selected(&cfg, &state, &a, &sel, &opts).unwrap().unchanged, [BACKUP_KEY]);
         assert!(cfg.pending("admin").unwrap().changes.is_empty());
     }
 }
