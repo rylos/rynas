@@ -946,6 +946,14 @@ files.preview.audio_track	音轨
 files.preview.full_screen	全屏
 files.preview.no_subtitles	无字幕
 files.preview.track_n	音轨 {n}
+files.preview.technical_details	技术详情
+files.preview.container	封装格式
+files.preview.frame_rate	帧率
+files.preview.dropped_frames	丢帧
+files.preview.n_of_total	{n} / {total}
+files.preview.audio_tracks	音轨数
+files.preview.buffered_ahead	已缓冲
+files.preview.position	播放位置
 files.pane.play	播放
 files.pane.view	查看
 files.pane.resize_info_panel	调整信息面板宽度

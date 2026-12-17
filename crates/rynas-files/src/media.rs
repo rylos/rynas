@@ -294,7 +294,12 @@ fn parse_ffmpeg(text: &str) -> Map<String, Value> {
     let mut subtitles = 0u32;
     let mut audio_tracks = 0u32;
     for line in text.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("Duration:") {
+        // "Input #0, matroska,webm, from 'file:…'": the container, by its first name
+        if let Some(rest) = line.strip_prefix("Input #0, ") {
+            if let Some(name) = rest.split(", from ").next().and_then(|f| f.split(',').next()).map(str::trim).filter(|n| !n.is_empty()) {
+                out.insert("container".into(), json!(name));
+            }
+        } else if let Some(rest) = line.strip_prefix("Duration:") {
             let mut parts = rest.split(',').map(str::trim);
             if let Some(d) = parts.next().and_then(clock) {
                 out.insert("duration".into(), json!(round(d, 2)));
@@ -327,7 +332,8 @@ fn parse_ffmpeg(text: &str) -> Map<String, Value> {
                         }
                     }
                     if rest.contains("smpte2084") || rest.contains("arib-std-b67") {
-                        v.insert("hdr".into(), json!(if rest.contains("smpte2084") { "HDR10" } else { "HLG" }));
+                        // the color transfer: PQ (HDR10's) or hybrid log-gamma
+                        v.insert("hdr".into(), json!(if rest.contains("smpte2084") { "HDR10 (PQ)" } else { "HDR (HLG)" }));
                     }
                     out.insert("video".into(), Value::Object(v));
                 }
@@ -405,7 +411,8 @@ At least one output file must be specified";
         assert_eq!(m["bitrate"], json!(2752));
         assert_eq!(m["width"], json!(3840));
         assert_eq!(m["height"], json!(2160));
-        assert_eq!(m["video"], json!({"codec": "hevc", "fps": 29.97, "hdr": "HDR10"}));
+        assert_eq!(m["video"], json!({"codec": "hevc", "fps": 29.97, "hdr": "HDR10 (PQ)"}));
+        assert_eq!(m["container"], json!("mov"));
         assert_eq!(m["audio"], json!({"codec": "aac", "rate": 48000, "channels": "stereo"}));
         assert_eq!(m["audioTracks"], json!(2));
         assert_eq!(m["subtitles"], json!(1));
@@ -417,7 +424,7 @@ At least one output file must be specified";
     Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 320 kb/s
     Stream #0:1: Video: mjpeg (Baseline), yuvj420p(pc, bt470bg/unknown/unknown), 500x500 [SAR 1:1 DAR 1:1], 90k tbr, 90k tbn (attached pic)";
         let m = parse_ffmpeg(text);
-        assert!(m.get("video").is_none() && m.get("width").is_none());
+        assert!(m.get("video").is_none() && m.get("width").is_none() && m.get("container").is_none());
         assert_eq!(m["audio"]["codec"], json!("mp3"));
         assert_eq!(m["duration"], json!(201.05));
     }
@@ -435,6 +442,9 @@ At least one output file must be specified";
     Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 320 kb/s
     Metadata:
       title           : not the song";
+        assert_eq!(parse_ffmpeg(text)["container"], json!("mp3"));
+        let hlg = "    Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 1920x1080, 50 fps";
+        assert_eq!(parse_ffmpeg(hlg)["video"]["hdr"], json!("HDR (HLG)"));
         let m = parse_tags(text);
         assert_eq!(Value::Object(m), json!({"title": "Blue: in Green", "artist": "Someone", "album": "Kind", "track": 3}));
         assert!(parse_tags("  Duration: 00:00:01.00").is_empty());

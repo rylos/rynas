@@ -1,10 +1,10 @@
 // Video and audio in Quick Look: the browser's own player, with the keys of a
-// desktop player (Space/K, M, J/L, Shift+arrows, F, V), a real full screen of the
+// desktop player (Space/K, M, J/L, Shift+arrows, F, V, #, I), a real full screen of the
 // video and the subtitle files beside it (SRT turned into WebVTT here).
 
 import { api } from "./api.js";
 import { t, LANG } from "./i18n.js";
-import { esc } from "./format.js";
+import { esc, int, num, shortDuration } from "./format.js";
 import { svg } from "./icons.js";
 import { h } from "./ui.js";
 
@@ -86,6 +86,7 @@ export function mediaPlayer(body, e, kind, subs, fail, icon) {
   const wrap = h(`<div class="ql-media ${kind}">
     ${video ? `<video src="${src}" controls autoplay playsinline></video>` : `<div class="ql-audio">${icon}<audio src="${src}" controls autoplay></audio></div>`}
     <div class="ql-mtools">
+      <button class="icon-btn m-stats" title="${t("files.preview.technical_details")} (I)" aria-pressed="false">${svg("info")}</button>
       <button class="icon-btn m-audio" hidden title="${t("files.preview.audio_track")} (#)">${svg("audioTrack")}</button>
       <button class="icon-btn m-subs" hidden title="${t("files.pane.subtitles")} (V)">${svg("subtitles")}</button>
       ${video ? `<button class="icon-btn m-full" title="${t("files.preview.full_screen")} (F)">${svg("fullscreen")}</button>` : ""}
@@ -215,6 +216,67 @@ export function mediaPlayer(body, e, kind, subs, fail, icon) {
     if (tracks()) audioBtn.hidden = false;
   });
 
+  // the technical details (ⓘ or I): what the NAS reads of the file, once, and what the
+  // player does now, every half second. Whether the browser decodes with the graphics
+  // hardware is not something a page can know: not shown.
+  const statsBtn = wrap.querySelector(".m-stats");
+  let statsTimer = 0;
+  let described = null;
+  const stopStats = () => {
+    clearInterval(statsTimer);
+    statsTimer = 0;
+    wrap.querySelector(".ql-stats")?.remove();
+  };
+  const drawStats = (box, info) => {
+    const rows = [];
+    const add = (label, value) => value && rows.push(`<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`);
+    const ext = e.name.includes(".") ? e.name.split(".").pop().toUpperCase() : "";
+    add(t("files.preview.container"), [ext, info.container && info.container.toUpperCase() !== ext ? info.container : ""].filter(Boolean).join(" · "));
+    if (video) {
+      const v = info.video || {};
+      add(t("files.common.video"), [v.codec, v.hdr].filter(Boolean).join(" · "));
+      const w = el.videoWidth || info.width;
+      const hgt = el.videoHeight || info.height;
+      add(t("files.pane.resolution"), w && hgt ? `${int(w)} × ${int(hgt)}` : "");
+      add(t("files.preview.frame_rate"), v.fps ? t("files.pane.fps", { n: num(v.fps, 2) }) : "");
+      const q = el.getVideoPlaybackQuality?.();
+      if (q) add(t("files.preview.dropped_frames"), t("files.preview.n_of_total", { n: int(q.droppedVideoFrames), total: int(q.totalVideoFrames) }));
+    }
+    const a = info.audio;
+    if (a) add(t("files.common.audio"), [a.codec, a.rate && t("files.pane.khz", { n: num(a.rate / 1000, 1) }), a.channels].filter(Boolean).join(" · "));
+    if (info.audioTracks > 1) add(t("files.preview.audio_tracks"), int(info.audioTracks));
+    if (info.subtitles) add(t("files.pane.subtitles"), int(info.subtitles));
+    if (info.bitrate) add(t("files.pane.bitrate"), t("files.pane.kbps", { n: int(info.bitrate) }));
+    // how far ahead of the playing point the browser has read
+    let ahead = 0;
+    for (let i = 0; i < el.buffered.length; i++) {
+      if (el.buffered.start(i) <= el.currentTime && el.currentTime <= el.buffered.end(i)) ahead = el.buffered.end(i) - el.currentTime;
+    }
+    add(t("files.preview.buffered_ahead"), t("files.dur.s", { s: num(ahead, 1) }));
+    add(t("files.preview.position"), `${shortDuration(el.currentTime * 1000)} / ${Number.isFinite(el.duration) ? shortDuration(el.duration * 1000) : "—"}`);
+    box.innerHTML = `<dl>${rows.join("")}</dl>`;
+    // beside the player's tools when there is room, else below them
+    const tools = wrap.querySelector(".ql-mtools");
+    box.classList.toggle("below", box.offsetWidth + tools.offsetWidth + 24 > wrap.clientWidth);
+  };
+  const startStats = async () => {
+    stopStats();
+    const box = h(`<div class="ql-stats" role="status"></div>`);
+    wrap.append(box);
+    described ??= api.media(e.path).catch(() => ({}));
+    const info = (await described) || {};
+    if (!alive || !box.isConnected) return;
+    drawStats(box, info);
+    statsTimer = setInterval(() => (box.isConnected && alive ? drawStats(box, info) : stopStats()), 500);
+  };
+  const toggleStats = () => {
+    const on = !statsBtn.classList.contains("on");
+    statsBtn.classList.toggle("on", on);
+    statsBtn.setAttribute("aria-pressed", String(on));
+    on ? startStats() : stopStats();
+  };
+  statsBtn.onclick = (ev) => (ev.stopPropagation(), toggleStats());
+
   const seek = (d) => {
     if (!Number.isFinite(el.duration)) return;
     el.currentTime = Math.max(0, Math.min(el.duration, el.currentTime + d));
@@ -234,6 +296,7 @@ export function mediaPlayer(body, e, kind, subs, fail, icon) {
       else if (k === "f" && video) fullscreen();
       else if (k === "v" && subs.length) cycleSub();
       else if (k === "#" && tracks()) cycleAudio();
+      else if (k === "i") toggleStats();
       else return false;
       return true;
     },
@@ -248,6 +311,7 @@ export function mediaPlayer(body, e, kind, subs, fail, icon) {
     },
     destroy() {
       alive = false;
+      stopStats();
       document.removeEventListener("fullscreenchange", onFull);
       if (isFull()) document.exitFullscreen().catch(() => {});
       el.onerror = null;

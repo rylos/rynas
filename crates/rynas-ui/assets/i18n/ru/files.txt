@@ -1006,6 +1006,14 @@ files.preview.audio_track	Звуковая дорожка
 files.preview.full_screen	Во весь экран
 files.preview.no_subtitles	Без субтитров
 files.preview.track_n	Дорожка {n}
+files.preview.technical_details	Технические сведения
+files.preview.container	Контейнер
+files.preview.frame_rate	Частота кадров
+files.preview.dropped_frames	Пропущенные кадры
+files.preview.n_of_total	{n} из {total}
+files.preview.audio_tracks	Звуковые дорожки
+files.preview.buffered_ahead	Загружено вперёд
+files.preview.position	Позиция
 files.pane.play	Воспроизвести
 files.pane.view	Просмотр
 files.pane.resize_info_panel	Изменить ширину панели сведений
