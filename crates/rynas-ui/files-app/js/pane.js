@@ -9,6 +9,8 @@ import { svg, iconHTML, glyph, colorClass, kindLabel, previewKind, shareGlyph, i
 import { pickIcon } from "./iconpick.js";
 import { h, $, errorToast, toast, copyText, dialog, openMenu } from "./ui.js";
 import { fuzzy, highlight } from "./fuzzy.js";
+import { filterForm } from "./filterforms.js";
+import { marksHTML, starsHTML, labelOf } from "./marks.js";
 import { isHeic, HEIC_LIMIT, fillHeic } from "./heic.js";
 import { rememberArchive } from "./archive.js";
 import { isRemote } from "./conns.js";
@@ -309,9 +311,21 @@ export class Pane {
         e.preventDefault();
         this.clearFilter();
         this.focus();
+      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        // the items the filter or the search shows, selected
+        e.preventDefault();
+        this.focus();
+        this.selectAll();
       } else if (e.key === "Enter") {
         e.preventDefault();
-        if (this.searchMode) this.runSearch();
+        const form = this.searchMode ? null : filterForm(this.filterInput.value.trim());
+        if (form && "calc" in form) {
+          if (form.calc !== null) copyText(String(form.calc));
+        } else if (form?.jump) {
+          // "]name": into the first folder the filter shows
+          const dir = this.visible.find(isDirLike);
+          if (dir) this.go(dir.path);
+        } else if (this.searchMode) this.runSearch();
         else this.focus();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -361,6 +375,8 @@ export class Pane {
     }
     const previous = this.path;
     this.path = path;
+    // the navigation lock (Ctrl+Shift+L): the other pane makes the same move
+    this.app.followLock?.(this, previous, path);
     if (prefs.perFolder) {
       // the folder's own view and sort, else the last ones used
       const own = prefs.folderViews[path];
@@ -499,6 +515,11 @@ export class Pane {
     // a snapshot's own bookkeeping (local snapshots, the manifest) never shows
     let list = (prefs.showHidden ? src : src.filter((e) => !isHidden(e))).filter((e) => !isBackupInternal(e));
     const query = this.filter.trim();
+    // "]folder", "/regex/", "*.mkv", "=1+2", "tag:name" (filterforms.js); a sum or a broken
+    // regular expression filters nothing
+    const form = query && !this.searchMode ? filterForm(query) : null;
+    const inert = !!form && !form.match;
+    const match = form?.match || ((e) => fuzzy(query, e.name));
     this.groups = null;
     const tree = this.treeOn() && this.tree.size > 0;
     this.depth = null;
@@ -515,15 +536,15 @@ export class Pane {
         }
         if (positions.length) this.matches.set(e.path, { positions });
       }
-    } else if (query) {
-      // the filter: fuzzy, as you type, ranked by relevance
+    } else if (query && !inert) {
+      // the filter: fuzzy, as you type, ranked by relevance (or the filter's own forms)
       for (const e of list) {
-        const m = fuzzy(query, e.name);
+        const m = match(e);
         if (m) this.matches.set(e.path, m);
       }
       // with folders opened in place, a folder stays when something inside it matches
       if (!tree) list = list.filter((e) => this.matches.has(e.path));
-      if (!tree && this.sort.key === "name" && this.sort.dir === 1) {
+      if (!tree && !form && this.sort.key === "name" && this.sort.dir === 1) {
         // a click on a column header sorts the usual way instead
         this.visible = [...list].sort((a, b) => this.matches.get(b.path).score - this.matches.get(a.path).score || collator.compare(a.name, b.name));
         if (this.cursor >= this.visible.length) this.cursor = Math.max(0, this.visible.length - 1);
@@ -572,7 +593,7 @@ export class Pane {
     list = sorted(list);
     if (tree) {
       // each opened folder's items right under it, one level further in
-      const fuzzyFilter = query && !this.searchMode;
+      const fuzzyFilter = query && !this.searchMode && !inert;
       const depth = new Map();
       const out = [];
       const walk = (items, d) => {
@@ -585,7 +606,7 @@ export class Pane {
             const shown = (prefs.showHidden ? kids : kids.filter((k) => !isHidden(k))).filter((k) => !isBackupInternal(k));
             if (fuzzyFilter)
               for (const k of shown) {
-                const m = fuzzy(query, k.name);
+                const m = match(k);
                 if (m) this.matches.set(k.path, m);
               }
             walk(sorted(shown), d + 1);
@@ -777,7 +798,24 @@ export class Pane {
     this.ensureVisible();
   }
 
+  /** The filter box says what its text is: a regular expression that does not work, a sum's result. */
+  filterState() {
+    const q = this.filterInput.value.trim();
+    const form = q && !this.searchMode ? filterForm(q) : null;
+    const box = $(".filter-box", this.el);
+    box.classList.toggle("bad", !!form?.bad);
+    let out = $(".calc", box);
+    const shown = !!form && "calc" in form;
+    if (shown && !out) {
+      out = h(`<span class="calc" title="${t("files.pane.enter_copies_result")}"></span>`);
+      this.filterInput.after(out);
+    }
+    if (shown) out.textContent = form.calc === null ? "= …" : "= " + form.calc.toLocaleString(LOCALE, { maximumFractionDigits: 10 });
+    else out?.remove();
+  }
+
   onFilterInput() {
+    this.filterState();
     this.filter = this.filterInput.value;
     if (this.searchMode) {
       clearTimeout(this.searchTimer);
@@ -1022,6 +1060,7 @@ export class Pane {
     this.searchMode = false;
     this.renderFilterMode();
     this.filterInput.value = "";
+    this.filterState();
     this.filter = "";
     this.search?.controller?.abort();
     const controller = new AbortController();
@@ -1109,6 +1148,7 @@ export class Pane {
     if (this.flat && render) {
       if (this.filter) {
         this.filterInput.value = "";
+        this.filterState();
         this.filter = "";
         this.refilter();
         this.render();
@@ -1117,6 +1157,7 @@ export class Pane {
       return this.setFlat(false);
     }
     this.filterInput.value = "";
+    this.filterState();
     this.filter = "";
     this.search?.controller?.abort();
     this.search = null;
@@ -1253,6 +1294,7 @@ export class Pane {
     this.filterInput.placeholder = this.searchMode
       ? t("files.pane.search_in_p", { p: baseName(this.path) || t("files.pane.all_folders") })
       : t("files.pane.filter");
+    this.filterInput.title = this.searchMode ? "" : t("files.pane.filter_forms_tip");
   }
 
   renderFlatTitle(button) {
@@ -1613,7 +1655,7 @@ export class Pane {
         if (parts) return `<div class="cell name-cell" title="${esc(e.name)}">${iconHTML(e)}<span class="nm ${colorClass(e)}"><strong>${esc(parts.what)}</strong> <span class="nm-when">${esc(parts.when)}</span></span></div>`;
         // the backups' place: the newest version and a USB drive's job by their labels
         const label = !m && atVersions(e.path) ? versionsEntryLabel(e) : null;
-        return `<div class="cell name-cell"${label ? ` title="${esc(e.name)}"` : ""}>${this.twisty(e, i)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(label || e.name)}</span>${link}${share}</div>`;
+        return `<div class="cell name-cell"${label ? ` title="${esc(e.name)}"` : ""}>${this.twisty(e, i)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(label || e.name)}</span>${link}${marksHTML(e, !(this.nameRoom < NAME_ROOM_FOR_BADGE))}${share}</div>`;
       }
       case "dir":
         return `<div class="cell" style="color:var(--muted)" title="${esc(e.dir)}">${esc(e.dir)}</div>`;
@@ -1863,7 +1905,7 @@ export class Pane {
         else if (isHeic(e.name) && e.size < Math.min(HEIC_LIMIT, imageMax)) thumb += `<img data-heic alt="">`;
         const sub = isDirLike(e) ? "" : size(e.size);
         html += `<div class="${cls}" data-i="${i}" draggable="true" style="left:${8 + c * cw}px;top:${4 + r * this.tileH}px;width:${cw - 6}px;height:${this.tileH - 6}px">
-          <div class="thumb">${thumb}</div><div class="tname ${colorClass(e)}" title="${esc(e.name)}">${esc(entryLabel(e) || e.name)}</div>${sub ? `<div class="tsub">${sub}</div>` : ""}</div>`;
+          <div class="thumb">${thumb}</div><div class="tname ${colorClass(e)}" title="${esc(e.name)}">${marksHTML(e, false)}${esc(entryLabel(e) || e.name)}</div>${sub ? `<div class="tsub">${sub}</div>` : ""}</div>`;
       }
     }
     this.rowsEl.innerHTML = html;
@@ -1892,6 +1934,8 @@ export class Pane {
       html += `<span>${this.search.advanced ? t("files.find.advanced_search") + " · " : ""}${this.search.running ? t("files.pane.searching") : t("files.pane.n_items_scanned", { n: int(this.search.scanned || 0) })}${this.search.partial ? " · " + t("files.pane.partial_results") : ""}</span>`;
     }
     html += `<span class="grow"></span>`;
+    const tab = this.app.current;
+    if (tab?.lock && tab.panes.includes(this)) html += `<button class="lock-on" title="${t("files.tabs.unlock_navigation")} (Ctrl+Shift+L)">${svg("lock")} ${t("files.tabs.locked")}</button>`;
     const cb = this.app.clipboard;
     if (cb) html += `<span>${t(cb.op === "cut" ? "files.pane.n_move" : "files.pane.n_copy", { n: int(cb.paths.length) })}</span>`;
     if (this.space && this.space.total) {
@@ -1899,6 +1943,13 @@ export class Pane {
       html += `<span class="space">${t("files.common.f_free_t", { f: size(this.space.free), t: size(this.space.total) })}<span class="vol-bar ${used > 0.95 ? "full" : used > 0.85 ? "high" : ""}"><div style="width:${(used * 100).toFixed(1)}%"></div></span></span>`;
     }
     this.statusEl.innerHTML = html;
+    const lock = $(".lock-on", this.statusEl);
+    if (lock)
+      lock.onclick = () => {
+        this.app.toggleLock(tab);
+        // the button goes with the lock: the keys stay with the pane
+        this.focus();
+      };
   }
 
   /**
@@ -1973,6 +2024,7 @@ export class Pane {
         <dt>${t("files.common.permissions")}</dt><dd class="pm" style="font-family:var(--mono)">${this.modeHTML(e)}</dd>
         <dt>${t("files.pane.owner")}</dt><dd class="owner">…</dd>
         <dt>${t("files.pane.path")}</dt><dd style="font-family:var(--mono);font-size:11.5px">${esc(this.app.displayPath(e.path))}</dd>
+        ${this.app.markable(this, [e]) ? this.marksFacts(e) : ""}
       </dl>
       <div class="actions">
         ${isDirLike(e) ? "" : this.infoButtons(e, kind)}
@@ -1990,6 +2042,7 @@ export class Pane {
     $(".info-open", this.infoEl)?.addEventListener("click", () => open(api.view(e.path), "_blank", "noopener"));
     $(".info-edit", this.infoEl)?.addEventListener("click", () => this.app.edit(this, e));
     $(".cp", this.infoEl).onclick = () => this.app.copyPaths([e], "nas");
+    $(".marks-edit", this.infoEl)?.addEventListener("click", () => this.app.marksDialog(this, [e]));
     fillHeic(this.infoEl, () => e, 1024);
     if (e.share) {
       $(".owner", this.infoEl).textContent = e.share.comment || "—";
@@ -2016,6 +2069,15 @@ export class Pane {
     } finally {
       if (this.infoAbort === controller) this.infoAbort = null;
     }
+  }
+
+  /** The info panel's rows of an item's label and tags, rating and comment, with their Edit button. */
+  marksFacts(e) {
+    const m = e.marks || {};
+    const tags = m.tags?.length ? marksHTML(e, false) + (m.tags.filter((x) => labelOf(x) < 0).map((x) => `<span class="tag-chip">${esc(x)}</span>`).join("") || "") : `<span class="dash">—</span>`;
+    return `<dt>${t("files.marks.tags")}</dt><dd class="info-tags">${tags} <button class="btn small marks-edit" title="Ctrl+Alt+1…7">${svg("tag")} ${t("files.marks.edit")}</button></dd>
+      ${m.rating ? `<dt>${t("files.marks.rating")}</dt><dd>${starsHTML(m.rating)}</dd>` : ""}
+      ${m.comment ? `<dt>${t("files.marks.comment")}</dt><dd class="info-comment">${esc(m.comment)}</dd>` : ""}`;
   }
 
   /** A file the NAS can hash: on the NAS (not a remote server), not inside an archive. */

@@ -1035,3 +1035,49 @@ files.pane.grp_under	小于 {s}
 files.pane.grp_over	{s} 及以上
 files.pane.collapse_group	折叠分组
 files.pane.expand_group	展开分组
+files.tabs.pinned_cannot_close	此标签页已固定：取消固定后才能关闭
+files.tabs.recent_tabs	最近使用的标签页
+files.tabs.unpin_tab	取消固定标签页
+files.tabs.pin_tab	固定标签页
+files.tabs.close_other_tabs	关闭其他标签页
+files.tabs.lock_navigation	锁定两个窗格的导航
+files.tabs.layouts	布局
+files.tabs.save_layout	将标签页保存为布局…
+files.tabs.delete_layout	删除布局…
+files.tabs.only_pinned_tabs	只有已固定的标签页：没有可保存的内容
+files.tabs.save_layout_title	保存标签页为布局
+files.tabs.layout_name	布局名称
+files.tabs.count.layout_note.other	{n} 个打开的标签页（未固定）及其文件夹；同名布局将被替换。
+files.tabs.write_a_name	请填写布局名称
+files.tabs.layout_saved	布局“{s}”已保存
+files.tabs.delete_layout_title	删除一个布局
+files.tabs.delete_layout_ask	删除此布局？
+files.tabs.pinned	已固定
+files.tabs.lock_needs_two_panes	导航锁定需要双窗格 (F3)
+files.tabs.navigation_locked	导航已锁定：另一个窗格会跟随（Ctrl+Shift+L 解锁）
+files.tabs.navigation_unlocked	导航已解锁
+files.tabs.lock_no_folder	另一个窗格中没有文件夹 {p}：保持不动
+files.tabs.unlock_navigation	解锁导航
+files.tabs.locked	已锁定
+files.pane.enter_copies_result	按 Enter 复制结果
+files.pane.filter_forms_tip	筛选：按顺序的字母。]名称 进入子文件夹，/正则/，*.mkv，=1+2 计算，tag:名称；Ctrl+Enter 选中显示的项目
+files.settings.recent_tabs_keys	最近使用的标签页（按住 Alt）
+files.settings.next_previous_tab_bar	标签栏中的下一个 / 上一个标签页
+files.settings.select_filter_matches	在筛选框中：选中显示的项目
+files.settings.color_label_keys	颜色标签 / 无标签
+files.marks.label_orange	橙色
+files.marks.label_blue	蓝色
+files.marks.label_purple	紫色
+files.marks.not_supported	此文件系统不支持标签（没有扩展属性）
+files.marks.title	标签、标记和评分
+files.marks.color_label	颜色标签
+files.marks.no_label	无标签
+files.marks.tags	标记
+files.marks.add_tag	添加标记后按 Enter
+files.marks.remove_tag	移除标记
+files.marks.rating	评分
+files.marks.no_rating	无评分
+files.marks.comment	备注
+files.marks.different_values	值各不相同：保持不变
+files.marks.edit	编辑标记
+files.marks.menu	标签和标记…

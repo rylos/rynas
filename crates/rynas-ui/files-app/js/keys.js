@@ -31,7 +31,11 @@ export const keyMethods = {
       if (ctrl && e.shiftKey && k.toLowerCase() === "t") return run(() => this.reopenTab());
       if (ctrl && k.toLowerCase() === "w") return run(() => this.closeTab());
       if ((ctrl && k === "Tab") || (ctrl && k === "PageDown") || (ctrl && k === "PageUp")) return run(() => this.cycleTab(k === "PageUp" || e.shiftKey ? -1 : 1));
-      if (e.altKey && /^[1-9]$/.test(k)) return run(() => this.switchTab(this.tabs[Math.min(+k, this.tabs.length) - 1]));
+      // Alt+` (the key left of 1, whatever it prints): the tabs by last use, listed while Alt is
+      // held (browsers keep Ctrl+Tab for themselves); Alt+PageDown/PageUp: by the bar's order
+      if (e.altKey && !ctrl && e.code === "Backquote") return run(() => this.usedTab(e.shiftKey ? -1 : 1, "Alt"));
+      if (e.altKey && !ctrl && (k === "PageDown" || k === "PageUp")) return run(() => this.cycleTab(k === "PageUp" ? -1 : 1));
+      if (e.altKey && !ctrl && /^[1-9]$/.test(k)) return run(() => this.switchTab(this.tabs[Math.min(+k, this.tabs.length) - 1]));
       if (ctrl && k === ",") return run(() => openSettings());
       if (ctrl && k.toLowerCase() === "j") return run(() => transfers.showDrawer());
       if (ctrl && e.altKey && !e.shiftKey && e.code === "KeyF") return run(() => this.advancedSearch(pane));
@@ -40,6 +44,7 @@ export const keyMethods = {
         pane.setSearchMode(true);
         pane.filterInput.focus();
       });
+      if (ctrl && e.shiftKey && !e.altKey && k.toLowerCase() === "l") return run(() => this.toggleLock());
       if (ctrl && k.toLowerCase() === "l") return run(() => pane.editPath());
       if (ctrl && k.toLowerCase() === "h") return run(() => this.toggleHidden());
       if (ctrl && k.toLowerCase() === "b") return run(() => this.toggleSidebar());
@@ -54,6 +59,10 @@ export const keyMethods = {
       if (!ctrl && !e.altKey && (e.code === "NumpadSubtract" || (k === "-" && !typingName))) return run(() => selectByPattern(pane, "remove"));
       if (ctrl && !e.shiftKey && !e.altKey && k.toLowerCase() === "z") return run(() => undo());
       if (ctrl && k.toLowerCase() === "i") return run(() => this.toggleInfo());
+      // Ctrl+Alt+1…7: a color label, Ctrl+Alt+0: none (by the key, whatever it prints; never
+      // AltGr, which types characters on many layouts)
+      const digit = /^Digit([0-7])$/.exec(e.code);
+      if (ctrl && e.altKey && !e.shiftKey && digit && !e.getModifierState?.("AltGraph")) return run(() => (digit[1] === "0" ? this.clearLabels(pane) : this.toggleLabel(pane, +digit[1] - 1)));
       if (ctrl && k === "1") return run(() => pane.setView("list"));
       if (ctrl && k === "2") return run(() => pane.setView("grid"));
       if (ctrl && k === "3") return run(() => pane.setView("columns"));

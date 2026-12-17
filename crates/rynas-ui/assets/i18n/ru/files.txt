@@ -1098,3 +1098,52 @@ files.pane.grp_under	Меньше {s}
 files.pane.grp_over	{s} и больше
 files.pane.collapse_group	Свернуть группу
 files.pane.expand_group	Развернуть группу
+files.tabs.pinned_cannot_close	Вкладка закреплена: открепите её, чтобы закрыть
+files.tabs.recent_tabs	Недавно использованные вкладки
+files.tabs.unpin_tab	Открепить вкладку
+files.tabs.pin_tab	Закрепить вкладку
+files.tabs.close_other_tabs	Закрыть другие вкладки
+files.tabs.lock_navigation	Синхронная навигация панелей
+files.tabs.layouts	Макеты
+files.tabs.save_layout	Сохранить вкладки как макет…
+files.tabs.delete_layout	Удалить макет…
+files.tabs.only_pinned_tabs	Открыты только закреплённые вкладки: нечего сохранять
+files.tabs.save_layout_title	Сохранение вкладок как макета
+files.tabs.layout_name	Название макета
+files.tabs.count.layout_note.one	{n} открытая вкладка (не закреплённая) с её папками; макет с тем же названием будет заменён.
+files.tabs.count.layout_note.other	{n} открытые вкладки (не закреплённые) с их папками; макет с тем же названием будет заменён.
+files.tabs.count.layout_note.few	{n} открытые вкладки (не закреплённые) с их папками; макет с тем же названием будет заменён.
+files.tabs.count.layout_note.many	{n} открытых вкладок (не закреплённых) с их папками; макет с тем же названием будет заменён.
+files.tabs.write_a_name	Введите название
+files.tabs.layout_saved	Макет «{s}» сохранён
+files.tabs.delete_layout_title	Удаление макета
+files.tabs.delete_layout_ask	Удалить макет?
+files.tabs.pinned	закреплена
+files.tabs.lock_needs_two_panes	Синхронная навигация работает с двумя панелями (F3)
+files.tabs.navigation_locked	Навигация синхронизирована: другая панель следует за этой (Ctrl+Shift+L — отключить)
+files.tabs.navigation_unlocked	Синхронная навигация отключена
+files.tabs.lock_no_folder	В другой панели нет папки {p}: она остаётся на месте
+files.tabs.unlock_navigation	Отключить синхронную навигацию
+files.tabs.locked	Синхронно
+files.pane.enter_copies_result	Enter копирует результат
+files.pane.filter_forms_tip	Фильтр: буквы по порядку. ]имя — перейти в подпапку, /regex/, *.mkv, =1+2 — вычислить, tag:имя; Ctrl+Enter выделяет показанное
+files.settings.recent_tabs_keys	Недавние вкладки (удерживайте Alt)
+files.settings.next_previous_tab_bar	Следующая / предыдущая вкладка на панели
+files.settings.select_filter_matches	В фильтре: выделить показанные элементы
+files.settings.color_label_keys	Цветная метка / без метки
+files.marks.label_orange	Оранжевый
+files.marks.label_blue	Синий
+files.marks.label_purple	Фиолетовый
+files.marks.not_supported	Эта файловая система не хранит теги (нет расширенных атрибутов)
+files.marks.title	Метка, теги и оценка
+files.marks.color_label	Цветная метка
+files.marks.no_label	Без метки
+files.marks.tags	Теги
+files.marks.add_tag	Добавьте тег и нажмите Enter
+files.marks.remove_tag	Удалить тег
+files.marks.rating	Оценка
+files.marks.no_rating	Без оценки
+files.marks.comment	Комментарий
+files.marks.different_values	Разные значения: останутся как есть
+files.marks.edit	Изменить теги
+files.marks.menu	Метка и теги…

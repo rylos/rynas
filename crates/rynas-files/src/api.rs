@@ -64,7 +64,7 @@ fn method(req: &Request, want: &str) -> Result<(), ApiError> {
 
 /// Routes that change files (all POST); every other route only reads. rynasd decides the
 /// powers of a request's worker from this list too.
-pub const WRITING_ROUTES: &[&str] = &["mkdir", "rename", "renames", "edit/save", "upload", "upload/abort"];
+pub const WRITING_ROUTES: &[&str] = &["mkdir", "rename", "renames", "marks", "edit/save", "upload", "upload/abort"];
 
 /// Refuses a writing route ([`WRITING_ROUTES`]) whose `path` or `dir` lies in a read-only
 /// share ([`Share::read_only`]: a PC's backup, or a share that holds one). Paths that do not
@@ -99,7 +99,7 @@ fn guard_pc_writes(shares: &[Share], req: &Request) -> Result<(), ApiError> {
         match req.route.as_str() {
             "rename" => crate::confine::refuse_pc_write(&real, true)?,
             "edit/save" => crate::confine::refuse_pc_write(real.parent().unwrap_or(&real), false)?,
-            // mkdir, upload, upload/abort: the folder named
+            // mkdir, marks, upload, upload/abort: the folder named
             _ => crate::confine::refuse_pc_write(&real, false)?,
         }
     }
@@ -659,6 +659,24 @@ struct Renames {
     pairs: Vec<(String, String)>,
 }
 
+/// Applies a `marks` change to the item `name` of `dir`: its new marks, or the error and
+/// whether it is the file system keeping no user extended attributes.
+fn mark_item(dir: &Path, name: &str, change: &crate::marks::Change) -> Result<crate::marks::Marks, (ApiError, bool)> {
+    let plain = |e: ApiError| (e, false);
+    let xattr = |e: io::Error| {
+        let unsupported = crate::marks::unsupported(&e);
+        (ApiError::from(e), unsupported)
+    };
+    shares::valid_name(name).map_err(plain)?;
+    let item = dir.join(name);
+    fsops::refuse_snapshot(&item).map_err(plain)?;
+    crate::confine::refuse_pc_write(&item, false).map_err(|e| plain(e.into()))?;
+    let old = crate::marks::read(&item).map_err(xattr)?.unwrap_or_default();
+    let new = change.apply(&old);
+    crate::marks::write(&item, &old, &new).map_err(xattr)?;
+    Ok(new)
+}
+
 /// The files one `media/tags` request reads at most.
 const MAX_MEDIA_TAGS: usize = 2000;
 
@@ -869,6 +887,31 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
             let _ = writeln!(out, "{}", json!({ "results": results, "recovered": recovered }));
             let _ = out.flush();
             Ok(())
+        }
+        "marks" => {
+            // tags, rating and comment of items of the folder `path` (names only, as renames):
+            // `{results: [{name, marks} | {name, error, code}]}`, each item on its own
+            method(req, "POST")?;
+            let dir = path_param("path")?;
+            if archive::locate(&dir).is_some() {
+                return Err(ApiError::read_only(t!("inside an archive it is read-only")));
+            }
+            let change: crate::marks::Change = req.json()?;
+            if change.names.len() > fsops::MAX_RENAMES {
+                return Err(ApiError::new(413, t!("too many items at once ({} at most)", fsops::MAX_RENAMES)));
+            }
+            if !change.valid() {
+                return Err(ApiError::invalid("marks", t!("too many tags, or a rating past 10, or a comment too long")));
+            }
+            let results: Vec<Value> = change
+                .names
+                .iter()
+                .map(|name| match mark_item(&dir, name, &change) {
+                    Ok(m) => json!({ "name": name, "marks": m }),
+                    Err((e, unsupported)) => json!({ "name": name, "error": e.message, "code": e.code, "unsupported": unsupported }),
+                })
+                .collect();
+            reply(out, &json!({ "results": results }))
         }
         "search" => {
             let r = shares::resolve(shares, req.require("path")?)?;
@@ -1400,6 +1443,34 @@ mod tests {
         // hidden files shown: the folder of dot files has something to open
         let v = call_with(&ctx, "POST", "empties", &[("path", "/Docs")], ask(true)).unwrap();
         assert_eq!(v["empty"], json!(["empty", "thumbs"]));
+    }
+
+    #[test]
+    fn marks_are_written_and_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let ctx = with_backup(t.path());
+        let docs = t.path().join("Docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.txt"), "x").unwrap();
+        let body = serde_json::to_vec(&json!({ "names": ["a.txt", "../x"], "add": ["Red", "Trip"], "rating": 6 })).unwrap();
+        let v = call_with(&ctx, "POST", "marks", &[("path", "/Docs")], body).unwrap();
+        // the second name is no name of the folder: refused on its own
+        assert!(v["results"][1]["error"].is_string());
+        if v["results"][0]["unsupported"] == json!(true) {
+            // a temporary folder without user extended attributes: nothing more to check
+            return;
+        }
+        assert_eq!(v["results"][0]["marks"], json!({ "tags": ["Red", "Trip"], "rating": 6 }));
+        let list = call(&ctx, "GET", "list", &[("path", "/Docs")]).unwrap();
+        let a = list["entries"].as_array().unwrap().iter().find(|e| e["name"] == "a.txt").unwrap();
+        assert_eq!(a["marks"]["tags"], json!(["Red", "Trip"]));
+        // a new label replaces the old one
+        let body = serde_json::to_vec(&json!({ "names": ["a.txt"], "labels_off": true, "add": ["Blue"] })).unwrap();
+        let v = call_with(&ctx, "POST", "marks", &[("path", "/Docs")], body).unwrap();
+        assert_eq!(v["results"][0]["marks"]["tags"], json!(["Trip", "Blue"]));
+        // never in a PC's backup
+        let body = serde_json::to_vec(&json!({ "names": ["x"], "add": ["Red"] })).unwrap();
+        assert!(call_with(&ctx, "POST", "marks", &[("path", "/@backups/laptop/@home.20261113T1543/marco")], body).is_err());
     }
 
     #[test]

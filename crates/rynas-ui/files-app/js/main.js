@@ -21,6 +21,7 @@ import { dndMethods } from "./dnd.js";
 import { menuMethods } from "./menus.js";
 import { keyMethods } from "./keys.js";
 import { healthMethods } from "./health.js";
+import { markMethods } from "./marks.js";
 import { changed as appChanged } from "./appdata.js";
 
 // what each preference redraws when it changes (prefsChanged)
@@ -272,7 +273,7 @@ class App {
 }
 
 // the rest of App's methods, by subject
-Object.assign(App.prototype, tabMethods, sidebarMethods, actionMethods, dndMethods, menuMethods, keyMethods, healthMethods);
+Object.assign(App.prototype, tabMethods, sidebarMethods, actionMethods, dndMethods, menuMethods, keyMethods, healthMethods, markMethods);
 
 // The first request goes out with the translation file, not after it: the answer needs no text
 // (an error is put into words once the texts are in: loadInit, unavailable). The chain to the

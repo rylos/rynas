@@ -135,12 +135,13 @@ FOLDERS = {
     "/documents": [
         entry("#recycle", "d", full=True, uid=0, gid=0), entry("Contracts", "d", age=86400 * 3), entry("Invoices 2026", "d", age=7200),
         entry("Projects", "d", age=86400 * 40, uid=1500001, gid=1500513), entry("annual report.pdf", size=2_480_000, age=600, uid=4242),
-        entry("budget.xlsx", size=88_000, age=86400), entry("notes.md", size=4_200, age=120),
+        entry("budget.xlsx", size=88_000, age=86400, marks={"tags": ["Red", "Finance", "2026", "Quarterly review"]}),
+        entry("notes.md", size=4_200, age=120, marks={"tags": ["Blue"], "rating": 8, "comment": "To read again"}),
         entry("a very long file name that should be truncated with an ellipsis and never widen the pane.txt", size=12_000),
         entry("backup.zip", size=734_000_000, age=86400 * 9), entry("logo.svg", size=7_100, age=86400 * 2),
         entry(".hidden-config", size=310),
     ],
-    "/photos": [entry("2025", "d"), entry("2026", "d"), entry("beach.jpg", size=4_100_000, thumb=True), entry("IMG_0001.HEIC", size=2_900_000)],
+    "/photos": [entry("2025", "d"), entry("2026", "d"), entry("Contracts", "d"), entry("beach.jpg", size=4_100_000, thumb=True), entry("IMG_0001.HEIC", size=2_900_000)],
     # photos with a date taken and songs with tags (media/tags), for the batch rename's tokens
     "/photos/2025": [entry("DSC_0412.JPG", size=6_200_000), entry("DSC_0413.JPG", size=6_100_000), entry("01 intro_take (live).mp3", size=3_900_000),
                      entry("02 second_song.mp3", size=4_400_000), entry("   .txt", size=10)],
@@ -325,6 +326,43 @@ def route(name, q, body=None):
             lines.append(json.dumps({**(v or {}), "i": i}))
         lines.append(json.dumps({"done": True, "partial": False}))
         return ("\n".join(lines) + "\n").encode()
+    if name == "marks":
+        # tags, rating, comment (user xattrs on the NAS): /photos stands for a file system without them
+        change = json.loads(body or b"{}")
+        results = []
+        for n in change.get("names", []):
+            e = next((x for x in FOLDERS.get(path, []) if x["name"] == n), None)
+            if e is None or path.startswith("/photos"):
+                results.append({"name": n, "error": "this file system does not keep tags", "code": "not_supported", "unsupported": e is not None})
+                continue
+            m = dict(e.get("marks") or {})
+            tags = list(m.get("tags", []))
+            if change.get("tags") is not None:
+                tags = list(change["tags"])
+            if change.get("labels_off"):
+                tags = [x for x in tags if x.lower() not in ("red", "orange", "yellow", "green", "blue", "purple", "grey")]
+            tags = [x for x in tags if x.lower() not in [r.lower() for r in change.get("remove", [])]]
+            tags += [a for a in change.get("add", []) if a.lower() not in [x.lower() for x in tags]]
+            m["tags"] = tags
+            if "rating" in change:
+                m["rating"] = change["rating"]
+            if "comment" in change:
+                m["comment"] = change["comment"].strip()
+            m = {k: v for k, v in m.items() if v}
+            if m:
+                e["marks"] = m
+            else:
+                e.pop("marks", None)
+            results.append({"name": n, "marks": m})
+        return {"results": results}
+    if name == "exists" and MODE != "photos":
+        names = json.loads(body or b"[]")
+        taken = []
+        for n in names:
+            e = next((x for x in FOLDERS.get(path, []) if x["name"] == n), None)
+            if e is not None:
+                taken.append({"name": n, "size": e["size"], "mtime": e["mtime"], "dir": e["kind"] == "d", "ino": 1})
+        return {"taken": taken}
     if name == "git":
         return {"states": GIT_STATES.get(path, {})}
     if name == "media/tags":

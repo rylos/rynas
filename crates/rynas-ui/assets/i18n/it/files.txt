@@ -1056,3 +1056,50 @@ files.pane.grp_under	Meno di {s}
 files.pane.grp_over	{s} o più
 files.pane.collapse_group	Comprimi gruppo
 files.pane.expand_group	Espandi gruppo
+files.tabs.pinned_cannot_close	La scheda è fissata: sbloccala per chiuderla
+files.tabs.recent_tabs	Schede usate di recente
+files.tabs.unpin_tab	Sblocca la scheda
+files.tabs.pin_tab	Fissa la scheda
+files.tabs.close_other_tabs	Chiudi le altre schede
+files.tabs.lock_navigation	Blocca la navigazione dei pannelli
+files.tabs.layouts	Layout
+files.tabs.save_layout	Salva le schede come layout…
+files.tabs.delete_layout	Elimina un layout…
+files.tabs.only_pinned_tabs	Ci sono solo schede fissate: niente da salvare
+files.tabs.save_layout_title	Salva le schede come layout
+files.tabs.layout_name	Nome del layout
+files.tabs.count.layout_note.one	{n} scheda aperta (non fissata) con le sue cartelle; un layout con lo stesso nome viene sostituito.
+files.tabs.count.layout_note.other	{n} schede aperte (non fissate) con le loro cartelle; un layout con lo stesso nome viene sostituito.
+files.tabs.write_a_name	Scrivi un nome
+files.tabs.layout_saved	Layout «{s}» salvato
+files.tabs.delete_layout_title	Elimina un layout
+files.tabs.delete_layout_ask	Eliminare il layout?
+files.tabs.pinned	fissata
+files.tabs.lock_needs_two_panes	Il blocco della navigazione funziona con due pannelli (F3)
+files.tabs.navigation_locked	Navigazione bloccata: l'altro pannello segue (Ctrl+Shift+L per sbloccare)
+files.tabs.navigation_unlocked	Navigazione sbloccata
+files.tabs.lock_no_folder	Nell'altro pannello non c'è la cartella {p}: resta dov'è
+files.tabs.unlock_navigation	Sblocca la navigazione
+files.tabs.locked	Bloccata
+files.pane.enter_copies_result	Invio copia il risultato
+files.pane.filter_forms_tip	Filtro: lettere in ordine. ]nome entra in una sottocartella, /regex/, *.mkv, =1+2 calcola, tag:nome; Ctrl+Invio seleziona ciò che è mostrato
+files.settings.recent_tabs_keys	Schede usate di recente (tieni premuto Alt)
+files.settings.next_previous_tab_bar	Scheda successiva / precedente nella barra
+files.settings.select_filter_matches	Nel filtro: seleziona gli elementi mostrati
+files.settings.color_label_keys	Etichetta colorata / nessuna etichetta
+files.marks.label_orange	Arancione
+files.marks.label_blue	Blu
+files.marks.label_purple	Viola
+files.marks.not_supported	Questo file system non conserva i tag (niente attributi estesi)
+files.marks.title	Etichetta, tag e valutazione
+files.marks.color_label	Etichetta colorata
+files.marks.no_label	Nessuna etichetta
+files.marks.tags	Tag
+files.marks.add_tag	Aggiungi un tag e premi Invio
+files.marks.remove_tag	Togli il tag
+files.marks.rating	Valutazione
+files.marks.no_rating	Nessuna valutazione
+files.marks.comment	Commento
+files.marks.different_values	Valori diversi: restano come sono
+files.marks.edit	Modifica i tag
+files.marks.menu	Etichetta e tag…

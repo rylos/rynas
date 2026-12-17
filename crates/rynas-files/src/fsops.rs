@@ -72,6 +72,9 @@ pub struct Entry {
     pub atime: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub btime: Option<i64>,
+    /// tags, rating and comment in user extended attributes ([`crate::marks`]): listings only
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marks: Option<crate::marks::Marks>,
 }
 
 /// Most `id` commands run for one response ([`OwnerNames::of`]): a search over many unnamed ids stays quick.
@@ -139,7 +142,7 @@ fn kind(meta: &Metadata) -> char {
 pub fn entry(path: &Path, name: String, meta: &Metadata) -> Entry {
     let kind = kind(meta);
     let (link_dir, outside) = if kind == 'l' { link(path) } else { (false, false) };
-    Entry { name, kind, size: if kind == 'd' { 0 } else { meta.len() }, mtime: meta.mtime(), mode: meta.mode() & 0o7777, link_dir, outside, thumb: false, readonly: kind == 'd' && readonly_subvolume(path, meta), full: None, uid: Some(meta.uid()), gid: Some(meta.gid()), atime: Some(meta.atime()), btime: birth(meta) }
+    Entry { name, kind, size: if kind == 'd' { 0 } else { meta.len() }, mtime: meta.mtime(), mode: meta.mode() & 0o7777, link_dir, outside, thumb: false, readonly: kind == 'd' && readonly_subvolume(path, meta), full: None, uid: Some(meta.uid()), gid: Some(meta.gid()), atime: Some(meta.atime()), btime: birth(meta), marks: None }
 }
 
 /// When the item was created, from statx (Rust's metadata asks for it): None where the file
@@ -203,6 +206,7 @@ pub fn list(dir: &Path) -> Result<Listing, ApiError> {
     }
     // a set: a folder of photos has thousands of entries in both
     let thumbs = crate::thumbs::has_eadir(dir);
+    let mut marks = true;
     let mut entries = Vec::new();
     for item in crate::confine::read_dir(dir)?.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
@@ -216,6 +220,15 @@ pub fn list(dir: &Path) -> Result<Listing, ApiError> {
         e.thumb = e.kind == 'f' && (thumbs.contains(&item.file_name()) || crate::thumbs::can_make(&e.name));
         if e.kind == 'd' && e.name == crate::shares::RECYCLE {
             e.full = Some(bin_full(&path));
+        }
+        // tags, rating, comment: one more call per item (about a stat's cost), none at all
+        // once the file system says it keeps no extended attributes
+        if marks && matches!(e.kind, 'f' | 'd') {
+            match crate::marks::read(&path) {
+                Ok(m) => e.marks = m,
+                Err(err) if crate::marks::unsupported(&err) => marks = false,
+                Err(_) => {}
+            }
         }
         entries.push(e);
     }
@@ -842,7 +855,7 @@ mod tests {
 
     #[test]
     fn owner_names_once_each_and_unknown_ids_left_out() {
-        let e = |uid, gid| Entry { name: "x".into(), kind: 'f', size: 0, mtime: 0, mode: 0o644, link_dir: false, outside: false, thumb: false, readonly: false, full: None, uid, gid, atime: None, btime: None };
+        let e = |uid, gid| Entry { name: "x".into(), kind: 'f', size: 0, mtime: 0, mode: 0o644, link_dir: false, outside: false, thumb: false, readonly: false, full: None, uid, gid, atime: None, btime: None, marks: None };
         let entries = [e(Some(1026), Some(100)), e(Some(1026), Some(990)), e(Some(4242), Some(100)), e(None, None)];
         let asked = std::cell::Cell::new(0);
         let user = |id| {

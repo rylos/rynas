@@ -19,7 +19,7 @@ const BASE = new URL(".", import.meta.url);
 
 // what main.js imports at start, asked for at once instead of one level after another: every
 // module of its static import graph (host.js comes with this module)
-const PRELOAD = ["api", "prefs", "i18n", "format", "icons", "ui", "transfers", "settings", "iconpick", "icon-labels", "tabs", "sidebar", "appdata", "backups", "actions", "dnd", "menus", "keys", "select", "undo", "rename", "find", "dupes", "sync", "health", "eza", "pane", "perms", "conns", "archive", "uploads", "preview", "space", "fuzzy", "heic", "zoom", "lang/en"];
+const PRELOAD = ["api", "prefs", "i18n", "format", "icons", "ui", "transfers", "settings", "iconpick", "icon-labels", "tabs", "marks", "filterforms", "sidebar", "appdata", "backups", "actions", "dnd", "menus", "keys", "select", "undo", "rename", "find", "dupes", "sync", "health", "eza", "pane", "perms", "conns", "archive", "uploads", "preview", "space", "fuzzy", "heic", "zoom", "lang/en"];
 
 const CHROME = `
 <div class="app" id="app">

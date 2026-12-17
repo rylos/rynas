@@ -223,6 +223,8 @@ export const api = {
   mediaTags: (paths, signal) => call("media/tags", { body: { paths }, signal }),
   // the list's Resolution and Duration columns: JSON lines {i, w, h, d}, then {done, partial}
   mediaColumns: (paths, onLine, signal) => stream("media/columns", {}, onLine, signal, { paths }),
+  // tags, rating, comment of items of the folder `path`: {results: [{name, marks} | {name, error, code, unsupported}]}
+  marks: (path, change) => call("marks", { params: { path }, body: change }),
   // the list's Git column: {states: {name: letter}}, empty outside a work tree
   git: (path, signal) => call("git", { params: { path }, signal }),
   text: (path) => call("text", { params: { path } }),
