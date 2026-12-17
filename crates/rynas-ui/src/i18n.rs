@@ -3508,6 +3508,8 @@ dict! { BLOB, LENS;
     "dev.photos_app" => "RyNAS Photos for Android";
     "dev.photos_app_qr" => "QR code with the download link of the RyNAS Photos app for Android";
     "dev.manage_app" => "RyNAS for Android";
+    "dev.surveillance_app" => "RyNAS Surveillance for Android";
+    "dev.surveillance_app_qr" => "QR code with the download link of the RyNAS Surveillance app for Android";
     "dev.app_first" => "No app yet? Get it first";
     "dev.app_unreachable" => "The NAS cannot reach GitHub to check the published version; the download link still works.";
     "dev.app_invalid" => "The published app information is not valid, so the version cannot be checked; the NAS checks again in a few minutes. The download link still works.";

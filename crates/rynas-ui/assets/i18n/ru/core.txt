@@ -7493,6 +7493,8 @@ dev.app_signer	SHA-256 сертификата подписи
 dev.app_qr	QR-код со ссылкой на приложение для Android
 dev.photos_app	RyNAS Photos для Android
 dev.photos_app_qr	QR-код со ссылкой для загрузки приложения RyNAS Photos для Android
+dev.surveillance_app	RyNAS Surveillance для Android
+dev.surveillance_app_qr	QR-код со ссылкой для загрузки приложения RyNAS Surveillance для Android
 dev.manage_app	RyNAS для Android
 dev.app_first	Ещё нет приложения? Сначала установите его
 dev.app_unreachable	NAS не может связаться с GitHub, чтобы проверить опубликованную версию; ссылка для скачивания всё равно работает.

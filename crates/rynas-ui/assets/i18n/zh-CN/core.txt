@@ -2680,6 +2680,8 @@ dev.app_signer	签名证书 SHA-256
 dev.app_qr	Android 应用下载链接二维码
 dev.photos_app	RyNAS Photos Android 版
 dev.photos_app_qr	RyNAS Photos Android 应用下载链接的二维码
+dev.surveillance_app	RyNAS Surveillance Android 版
+dev.surveillance_app_qr	RyNAS Surveillance Android 应用下载链接的二维码
 dev.manage_app	RyNAS Android 版
 dev.app_first	还没有应用？请先下载
 dev.app_unreachable	NAS 无法连接 GitHub 检查已发布的版本；下载链接仍然可用。

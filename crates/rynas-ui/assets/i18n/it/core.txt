@@ -7323,6 +7323,8 @@ dev.app_signer	SHA-256 del certificato di firma
 dev.app_qr	Codice QR con il link per scaricare l'app Android
 dev.photos_app	RyNAS Photos per Android
 dev.photos_app_qr	Codice QR con il link per scaricare l'app RyNAS Photos per Android
+dev.surveillance_app	RyNAS Surveillance per Android
+dev.surveillance_app_qr	Codice QR con il link per scaricare l'app RyNAS Surveillance per Android
 dev.manage_app	RyNAS per Android
 dev.app_first	Non hai ancora l'app? Prima scaricala
 dev.app_unreachable	Il NAS non raggiunge GitHub per controllare la versione pubblicata; il link per scaricare funziona comunque.
