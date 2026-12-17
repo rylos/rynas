@@ -1683,6 +1683,9 @@ const CLEAN_INTERRUPTED_AFTER_MS: u64 = HOUR_MS;
 const STUCK_AFTER_MS: u64 = 24 * HOUR_MS;
 /// At most this many deletes per retention pass (the next pass goes on): bounded I/O.
 const PRUNE_MAX: usize = 50;
+/// How long an agent's receive waits for the folder held by a retention pass (or another
+/// receive of the same PC) before it is refused as busy.
+const RECEIVE_LOCK_WAIT: Duration = Duration::from_secs(120);
 /// A manifest written this long before the snapshot that carries it is stale.
 const MANIFEST_STALE_DAYS: u64 = 7;
 /// Low space without known sizes: less than this share of the volume free.
@@ -4935,11 +4938,17 @@ impl PcBackup {
             let busy = |why: String| Error::new(StatusCode::CONFLICT, error_codes::BUSY, why);
             let _slot = ReceiveSlot::take(&s.receives)
                 .ok_or_else(|| busy(format!("the NAS is receiving from {MAX_RECEIVES} PCs already: try again later")))?;
-            let lock = s
-                .host
-                .lock(&root)
-                .map_err(|e| Error::new(StatusCode::CONFLICT, error_codes::CONFLICT, e))?
-                .ok_or_else(|| busy(format!("a receive or a retention pass of {dev} is running")))?;
+            // the retention pass that follows each receive holds the folder for a moment: the
+            // agent's next subvolume (sent at once, a tiny one right after) waits for it
+            // instead of failing the run
+            let waited = std::time::Instant::now();
+            let lock = loop {
+                match s.host.lock(&root).map_err(|e| Error::new(StatusCode::CONFLICT, error_codes::CONFLICT, e))? {
+                    Some(l) => break l,
+                    None if waited.elapsed() < RECEIVE_LOCK_WAIT => std::thread::sleep(Duration::from_millis(250)),
+                    None => return Err(busy(format!("a receive or a retention pass of {dev} is running"))),
+                }
+            };
             // what an earlier receive may have left (rynasd stopped in the middle)
             s.host.clear_staging(&lock).map_err(Error::internal)?;
             let scan = |s: &PcBackup| -> Res<Vec<Entry>> {
