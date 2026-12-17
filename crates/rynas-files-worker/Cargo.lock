@@ -2286,6 +2286,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2572,7 +2578,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rynas-api-types"
-version = "0.9.96"
+version = "0.9.97"
 dependencies = [
  "rynas-schedule",
  "serde",
@@ -2581,12 +2587,13 @@ dependencies = [
 
 [[package]]
 name = "rynas-files"
-version = "0.9.96"
+version = "0.9.97"
 dependencies = [
  "aes-gcm 0.10.3",
  "libc",
  "md-5",
  "nom-exif",
+ "regex-lite",
  "rynas-api-types",
  "rynas-zip",
  "serde",
@@ -2625,14 +2632,14 @@ dependencies = [
 
 [[package]]
 name = "rynas-schedule"
-version = "0.9.96"
+version = "0.9.97"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "rynas-zip"
-version = "0.9.96"
+version = "0.9.97"
 dependencies = [
  "crc32fast",
  "flate2",
