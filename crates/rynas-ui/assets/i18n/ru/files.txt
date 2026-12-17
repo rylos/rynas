@@ -1002,3 +1002,66 @@ files.versions.restored_over	Версия восстановлена на мес
 files.versions.restore_failed	Восстановление не удалось
 files.versions.open_in_backup	Открыть в Backup
 files.versions.open_in_backup_hint	Открыть папку этой версии на странице Backup
+files.rename.preset	Предустановка
+files.rename.save_preset	Сохранить предустановку…
+files.rename.delete_preset	Удалить предустановку
+files.rename.builtin_presets	Встроенные
+files.rename.my_presets	Мои предустановки
+files.rename.preset_name	Название предустановки
+files.rename.preset_name_needed	Укажите название
+files.rename.pre_photo_date	Фото: дата и время съёмки
+files.rename.pre_photo_folder	Фото: папка и номер
+files.rename.pre_music	Музыка: трек - название
+files.rename.pre_date_front	Дата в начале
+files.rename.pre_number_front	Номер в начале
+files.rename.pre_spaces_underscores	Пробелы в подчёркивания
+files.rename.pre_underscores_spaces	Подчёркивания в пробелы
+files.rename.pre_no_parentheses	Убрать скобки и текст в них
+files.rename.pre_lowercase	Всё строчными
+files.rename.pre_initial_caps	Заглавные первые буквы
+files.rename.tok_exif_date	дата съёмки (фото)
+files.rename.tok_exif_time	время съёмки (фото)
+files.rename.tok_camera	камера
+files.rename.tok_width	ширина в пикселях
+files.rename.tok_height	высота в пикселях
+files.rename.tok_artist	исполнитель (трек)
+files.rename.tok_album	альбом (трек)
+files.rename.tok_title	название (трек)
+files.rename.tok_track	номер трека
+files.rename.regex_groups	В регулярном выражении $1, $2… в поле «Заменить на» вставляют то, что нашли скобки в поле «Найти»
+files.rename.reading_tags	чтение данных фото и треков…
+files.rename.tags_partial	часть данных не удалось прочитать вовремя
+files.rename.count.spaces.one	{n} пробел
+files.rename.count.spaces.few	{n} пробела
+files.rename.count.spaces.many	{n} пробелов
+files.rename.count.spaces.other	{n} пробела
+files.find.advanced_search	Расширенный поиск
+files.find.advanced_search_menu	Расширенный поиск…
+files.find.nas_folder_only	Расширенный поиск работает в папке NAS: не на верхнем уровне, не в архивах, не на удалённых серверах и не во всей резервной копии ПК
+files.find.below_p	В «{p}» и всех вложенных папках
+files.find.saved_searches	Сохранённые поиски
+files.find.save_search	Сохранить поиск…
+files.find.delete_search	Удалить поиск
+files.find.search_name	Название поиска
+files.find.match_by	Сравнивать по
+files.find.mode_words	слова
+files.find.mode_glob	шаблоны (* ?)
+files.find.text_inside	Текст внутри файлов
+files.find.max_file_mb	Наибольший читаемый файл (МБ)
+files.find.size_from	Размер от
+files.find.size_to	Размер до
+files.find.unit	Единица
+files.find.modified_from	Изменён с
+files.find.modified_to	Изменён по
+files.find.type_any	любой тип
+files.find.type_files	только файлы
+files.find.type_folders	только папки
+files.find.type_images	изображения
+files.find.type_videos	видео
+files.find.type_audio	аудио
+files.find.type_documents	документы
+files.find.type_archives	архивы
+files.find.skip_folders	Пропускать папки (имена через запятую, можно * и ?)
+files.find.skip_example	напр. node_modules, .git
+files.find.text_hint	Текст ищется только в небинарных файлах; латинские буквы A–Z сравниваются без учёта регистра.
+files.find.search	Искать

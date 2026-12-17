@@ -659,6 +659,14 @@ struct Renames {
     pairs: Vec<(String, String)>,
 }
 
+/// The files one `media/tags` request reads at most.
+const MAX_MEDIA_TAGS: usize = 2000;
+
+#[derive(serde::Deserialize)]
+struct MediaTags {
+    paths: Vec<String>,
+}
+
 fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remote) -> Result<(), ApiError> {
     let (shares, conns) = (&ctx.shares[..], &ctx.conns[..]);
     // the real path of a parameter, every link followed (inside its share)
@@ -875,6 +883,46 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 found.hits.iter_mut().for_each(|h| h.entry.readonly = true);
             }
             reply(out, &found)
+        }
+        "find" => {
+            // the advanced search: as the plain one, with more tests (crate::find)
+            let r = shares::resolve(shares, req.require("path")?)?;
+            let root = place(&r, true)?;
+            if archive::locate(&root).is_some() {
+                return Err(ApiError::read_only(t!("subfolder search does not work inside an archive")));
+            }
+            let find = crate::find::Find::from_request(req)?;
+            let limit = req.param("limit").and_then(|l| l.parse().ok()).unwrap_or(5000usize).min(10000);
+            let budget = req.param("budget").and_then(|b| b.parse().ok()).unwrap_or(30u64).clamp(1, 90);
+            let mut found = crate::find::run(&root, &find, limit, Duration::from_secs(budget));
+            if r.share.read_only {
+                found.hits.iter_mut().for_each(|h| h.entry.readonly = true);
+            }
+            reply(out, &found)
+        }
+        "media/tags" => {
+            // the batch rename's tokens: what each file says about itself, in the order asked;
+            // null for a path that cannot be read, nothing past the time budget (`partial`)
+            method(req, "POST")?;
+            let body: MediaTags = req.json()?;
+            if body.paths.len() > MAX_MEDIA_TAGS {
+                return Err(ApiError::new(413, t!("too many items at once ({} at most)", MAX_MEDIA_TAGS)));
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut tags = Vec::with_capacity(body.paths.len());
+            let mut partial = false;
+            for p in &body.paths {
+                if std::time::Instant::now() > deadline {
+                    partial = true;
+                    break;
+                }
+                let real = shares::resolve(shares, p).and_then(|r| place(&r, true));
+                tags.push(match real {
+                    Ok(real) if archive::locate(&real).is_none_or(|(_, inner)| inner.is_empty()) => crate::media::tags(&real),
+                    _ => Value::Null,
+                });
+            }
+            reply(out, &json!({ "tags": tags, "partial": partial }))
         }
         "download" => {
             if let Some(list) = req.param("paths") {

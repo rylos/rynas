@@ -21,6 +21,8 @@ sha2 = { version = "0.10.9", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
 md-5 = { version = "0.11.0", default-features = false }
 nom-exif = "3.8.0"
+# the advanced search's regular expressions (small, no Unicode tables)
+regex-lite = "0.1.9"
 
 [dev-dependencies]
 tempfile.workspace = true
