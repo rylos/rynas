@@ -949,3 +949,63 @@ files.preview.track_n	音轨 {n}
 files.pane.play	播放
 files.pane.view	查看
 files.pane.resize_info_panel	调整信息面板宽度
+files.rename.preset	预设
+files.rename.save_preset	保存预设…
+files.rename.delete_preset	删除预设
+files.rename.builtin_presets	内置
+files.rename.my_presets	我的预设
+files.rename.preset_name	预设名称
+files.rename.preset_name_needed	请输入名称
+files.rename.pre_photo_date	照片：拍摄日期和时间
+files.rename.pre_photo_folder	照片：文件夹和编号
+files.rename.pre_music	音乐：音轨 - 标题
+files.rename.pre_date_front	日期在前
+files.rename.pre_number_front	编号在前
+files.rename.pre_spaces_underscores	空格改为下划线
+files.rename.pre_underscores_spaces	下划线改为空格
+files.rename.pre_no_parentheses	删除括号及其内容
+files.rename.pre_lowercase	全部小写
+files.rename.pre_initial_caps	首字母大写
+files.rename.tok_exif_date	拍摄日期（照片）
+files.rename.tok_exif_time	拍摄时间（照片）
+files.rename.tok_camera	相机型号
+files.rename.tok_width	宽度（像素）
+files.rename.tok_height	高度（像素）
+files.rename.tok_artist	艺术家（歌曲）
+files.rename.tok_album	专辑（歌曲）
+files.rename.tok_title	标题（歌曲）
+files.rename.tok_track	音轨号（歌曲）
+files.rename.regex_groups	使用正则表达式时，“替换为”中的 $1、$2… 会填入“查找”中括号匹配到的内容
+files.rename.reading_tags	正在读取照片和歌曲信息…
+files.rename.tags_partial	部分信息未能及时读取
+files.rename.count.spaces.other	{n} 个空格
+files.find.advanced_search	高级搜索
+files.find.advanced_search_menu	高级搜索…
+files.find.nas_folder_only	高级搜索仅在 NAS 上的文件夹中进行。顶层目录、压缩包、远程服务器和整机备份不在范围内。
+files.find.below_p	在“{p}”及其所有子文件夹中
+files.find.saved_searches	已保存的搜索
+files.find.save_search	保存搜索…
+files.find.delete_search	删除搜索
+files.find.search_name	搜索名称
+files.find.match_by	匹配依据
+files.find.mode_words	词语
+files.find.mode_glob	通配符（* ?）
+files.find.text_inside	文件内的文本
+files.find.max_file_mb	读取的最大文件（MB）
+files.find.size_from	大小下限
+files.find.size_to	大小上限
+files.find.unit	单位
+files.find.modified_from	修改日期起
+files.find.modified_to	修改日期止
+files.find.type_any	任意类型
+files.find.type_files	仅文件
+files.find.type_folders	仅文件夹
+files.find.type_images	图像文件
+files.find.type_videos	视频文件
+files.find.type_audio	音频文件
+files.find.type_documents	文档文件
+files.find.type_archives	压缩文件
+files.find.skip_folders	跳过的文件夹（名称用逗号分隔，可用 * 和 ?）
+files.find.skip_example	例如 node_modules, .git
+files.find.text_hint	仅在非二进制文件中查找文本；字母 A 到 Z 不区分大小写。
+files.find.search	开始搜索

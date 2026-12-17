@@ -139,7 +139,32 @@ FOLDERS = {
         entry(".hidden-config", size=310),
     ],
     "/photos": [entry("2025", "d"), entry("2026", "d"), entry("beach.jpg", size=4_100_000, thumb=True), entry("IMG_0001.HEIC", size=2_900_000)],
+    # photos with a date taken and songs with tags (media/tags), for the batch rename's tokens
+    "/photos/2025": [entry("DSC_0412.JPG", size=6_200_000), entry("DSC_0413.JPG", size=6_100_000), entry("01 intro_take (live).mp3", size=3_900_000),
+                     entry("02 second_song.mp3", size=4_400_000), entry("   .txt", size=10)],
 }
+MEDIA_TAGS = {
+    "/photos/beach.jpg": {"taken": "2025-08-14 18:02:11", "camera": "Phone 13", "width": 4032, "height": 3024},
+    "/photos/2025/DSC_0412.JPG": {"taken": "2025-05-03 14:22:10", "camera": "Camera Z6", "width": 6048, "height": 4024},
+    "/photos/2025/DSC_0413.JPG": {"taken": "2025-05-03 14:22:41", "camera": "Camera Z6", "width": 4024, "height": 6048},
+    "/photos/2025/01 intro_take (live).mp3": {"title": "Intro", "artist": "The Band", "album": "Live", "track": 1},
+    "/photos/2025/02 second_song.mp3": {"title": "Second Song", "artist": "The Band", "album": "Live", "track": 2},
+}
+
+
+def find(path, q):
+    """The advanced search over the mock's folders: name words (or * for any), type, minimum size."""
+    name = q.get("name", [""])[0].lower()
+    kind = q.get("type", ["any"])[0]
+    least = int(q.get("min", ["0"])[0] or 0)
+    hits = []
+    for h in search(path, "*")["hits"] + [x for x in search(path, "")["hits"] if x["kind"] == "d"]:
+        if name and not all(w in h["name"].lower() for w in name.split()):
+            continue
+        if kind == "dir" and h["kind"] != "d" or kind == "file" and h["kind"] == "d" or h["size"] < least:
+            continue
+        hits.append(h)
+    return {"hits": hits, "scanned": 42, "partial": False, **owners(hits)}
 
 
 def listing(path):
@@ -269,6 +294,10 @@ def route(name, q, body=None):
         return listing(path)
     if name == "search":
         return search(path, q.get("q", [""])[0])
+    if name == "find":
+        return find(path, q)
+    if name == "media/tags":
+        return {"tags": [MEDIA_TAGS.get(p) for p in json.loads(body or b"{}").get("paths", [])], "partial": False}
     if name == "empties":
         # a folder the mock has no listing for is empty, but "Projects"; "Contracts" holds hidden files only
         ask = json.loads(body or b"{}")

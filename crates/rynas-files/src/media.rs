@@ -54,6 +54,81 @@ pub fn describe(path: &Path) -> Value {
     Value::Object(out)
 }
 
+/// What the batch rename's tokens need of a file ([exif_date], [camera], [width], [artist]…):
+/// a photo's date taken, camera and size from its EXIF, a song's tags and a video's size
+/// from ffmpeg. An empty object when nothing is known.
+pub fn tags(path: &Path) -> Value {
+    let mut out = Map::new();
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    if let Ok(ms) = crate::confine::open(path).map_err(nom_exif::Error::from).and_then(MediaSource::seekable)
+        && matches!(ms.kind(), MediaKind::Image)
+        && let Ok(iter) = MediaParser::new().parse_exif(ms)
+    {
+        let mut all = Map::new();
+        exif(&nom_exif::Exif::from(iter), &mut all);
+        for k in ["taken", "camera", "width", "height"] {
+            if let Some(v) = all.remove(k) {
+                out.insert(k.into(), v);
+            }
+        }
+    }
+    if crate::thumbs::is_heif(ext)
+        && let Some((w, h)) = crate::thumbs::heif_size(path)
+    {
+        out.insert("width".into(), json!(w));
+        out.insert("height".into(), json!(h));
+    }
+    if is_av(ext) && let Some(text) = ffmpeg(path) {
+        let described = parse_ffmpeg(&text);
+        for k in ["width", "height"] {
+            if let Some(v) = described.get(k) {
+                out.insert(k.into(), v.clone());
+            }
+        }
+        out.extend(parse_tags(&text));
+    }
+    Value::Object(out)
+}
+
+/// The tags of the input itself (title, artist, album, track) in what ffmpeg prints: the
+/// `Metadata:` block before `Duration:` (the streams' own blocks come after it).
+///   Input #0, mp3, from 'file:/x.mp3':
+///     Metadata:
+///       title           : Song
+///       track           : 3/12
+fn parse_tags(text: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("Duration:") || line.starts_with("Stream #") {
+            break;
+        }
+        if line == "Metadata:" {
+            inside = true;
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':').filter(|_| inside) else { continue };
+        let (k, v) = (k.trim().to_lowercase(), v.trim());
+        if v.is_empty() {
+            continue;
+        }
+        match k.as_str() {
+            "title" | "artist" | "album" => {
+                out.entry(k).or_insert_with(|| json!(v));
+            }
+            // "3/12": the song's number alone
+            "track" => {
+                if let Ok(n) = v.split('/').next().unwrap_or("").trim().parse::<u32>() {
+                    out.insert("track".into(), json!(n));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The EXIF Orientation (1 to 8) of a photo.
 pub(crate) fn exif_orientation(path: &Path) -> Option<u32> {
     let ms = crate::confine::open(path).map_err(nom_exif::Error::from).and_then(MediaSource::seekable).ok()?;
@@ -345,6 +420,24 @@ At least one output file must be specified";
         assert!(m.get("video").is_none() && m.get("width").is_none());
         assert_eq!(m["audio"]["codec"], json!("mp3"));
         assert_eq!(m["duration"], json!(201.05));
+    }
+
+    #[test]
+    fn a_songs_tags() {
+        let text = "Input #0, mp3, from 'file:/x.mp3':
+  Metadata:
+    title           : Blue: in Green
+    artist          : Someone
+    album           : Kind
+    track           : 3/12
+    encoder         : Lavf
+  Duration: 00:05:37.00, start: 0.025057, bitrate: 320 kb/s
+    Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 320 kb/s
+    Metadata:
+      title           : not the song";
+        let m = parse_tags(text);
+        assert_eq!(Value::Object(m), json!({"title": "Blue: in Green", "artist": "Someone", "album": "Kind", "track": 3}));
+        assert!(parse_tags("  Duration: 00:00:01.00").is_empty());
     }
 
     #[test]

@@ -217,6 +217,10 @@ export const api = {
   // JSON lines: {done, total} while it runs, then {results, recovered}
   renames: (path, pairs, onLine) => stream("renames", { path }, onLine, undefined, { pairs }),
   search: (path, q, signal, extra = {}) => call("search", { params: { path, q, ...extra }, signal }).then((r) => withOwners(r, r?.hits)),
+  // the advanced search (Ctrl+Alt+F): name, text inside, size, date, type, folders skipped
+  find: (path, spec, signal) => call("find", { params: { path, ...spec }, signal }).then((r) => withOwners(r, r?.hits)),
+  // the batch rename's tokens: {tags: [one object or null per path, in order], partial}
+  mediaTags: (paths, signal) => call("media/tags", { body: { paths }, signal }),
   text: (path) => call("text", { params: { path } }),
   editOpen: (path) => call("edit", { params: { path } }),
   editSave: (path, text, stamp, force) => call("edit/save", { params: { path, stamp, force: force ? 1 : undefined }, body: text, raw: true }),

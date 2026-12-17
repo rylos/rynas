@@ -14,6 +14,7 @@ import { isReadOnly, isBackupTop, hasNoSmbPath } from "./backups.js";
 import { selectByPattern, selectDifferences } from "./select.js";
 import { undo, undoLabel } from "./undo.js";
 import { findDuplicates } from "./dupes.js";
+import { openFind } from "./find.js";
 import { openVersions, hasVersions } from "./versions.js";
 import { syncFolders } from "./sync.js";
 import { atVersions, versionsMenu } from "./nasbackups.js";
@@ -160,6 +161,12 @@ export const menuMethods = {
     findDuplicates(this, path);
   },
 
+  /** The advanced search below the pane's folder, or why it does not look there. */
+  advancedSearch(pane) {
+    if (!pane.flatAllowed()) return toast(t("files.find.nas_folder_only"));
+    openFind(pane);
+  },
+
   /** The differences between the two panes, or how to get a second pane. */
   startDifferences() {
     if (!this.isSplit()) return toast(t("files.select.open_dual_pane"));
@@ -212,6 +219,7 @@ export const menuMethods = {
       })),
       { label: (prefs.foldersFirst ? "✓ " : "") + t("files.common.folders_first"), action: () => save({ foldersFirst: !prefs.foldersFirst }) },
       { label: t("files.dupes.find_duplicates"), icon: "copy", action: () => this.startDuplicates(pane) },
+      { label: t("files.find.advanced_search_menu"), icon: "search", key: "Ctrl+Alt+F", action: () => this.advancedSearch(pane) },
       "-",
       { label: (prefs.sidebar ? "✓ " : "") + t("files.common.sidebar"), icon: "sidebar", key: "Ctrl+B", action: () => this.toggleSidebar() },
       !isBackupTop(pane.path) && { label: t("files.menus.compute_folder_sizes"), icon: "drive", action: () => this.computeSizes(pane, pane.visible) },

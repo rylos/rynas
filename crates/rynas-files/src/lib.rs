@@ -31,6 +31,7 @@ pub mod conn_routes;
 pub mod conns;
 pub mod dupes;
 pub mod edit;
+pub mod find;
 pub mod fsops;
 pub mod identity;
 pub mod jobs;

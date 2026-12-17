@@ -375,6 +375,7 @@ export class Pane {
     // the pane went elsewhere (or was reloaded again) meanwhile: the old selection is not for it
     if (seq !== this.loadSeq || path !== this.path) return;
     if (this.flat) await this.runFlat();
+    else if (this.search?.advanced) await this.runAdvanced(this.search.advanced);
     await this.reloadTree();
     if (seq !== this.loadSeq || path !== this.path) return;
     const shown = new Set(this.visible.map((e) => e.path));
@@ -815,6 +816,44 @@ export class Pane {
     } finally {
       if (this.search === flat) {
         flat.running = false;
+        this.loading = false;
+        this.refilter();
+        this.render();
+      }
+    }
+  }
+
+  /** The advanced search's results (Ctrl+Alt+F, `spec`: the find route's parameters), shown like a search's; the filter stays fuzzy, on them. */
+  async runAdvanced(spec) {
+    this.flat = false;
+    this.searchMode = false;
+    this.renderFilterMode();
+    this.filterInput.value = "";
+    this.filter = "";
+    this.search?.controller?.abort();
+    const controller = new AbortController();
+    const found = { advanced: spec, query: "", results: [], partial: false, controller, running: true };
+    this.search = found;
+    this.sel.clear();
+    this.cursor = 0;
+    this.loading = true;
+    this.refilter();
+    this.render();
+    this.app.paneChanged(this);
+    try {
+      const r = await api.find(this.path, spec, controller.signal);
+      if (this.search !== found) return;
+      found.results = r.hits.map((hit) => {
+        const dir = hit.dir ? joinPath(this.path, hit.dir) : this.path;
+        return { ...hit, dir: hit.dir || ".", path: joinPath(dir, hit.name) };
+      });
+      found.partial = r.partial;
+      found.scanned = r.scanned;
+    } catch (e) {
+      if (e.name !== "AbortError") errorToast(e);
+    } finally {
+      if (this.search === found) {
+        found.running = false;
         this.loading = false;
         this.refilter();
         this.render();
@@ -1539,7 +1578,7 @@ export class Pane {
     if (this.search?.flat) {
       html += `<span>${this.search.running ? t("files.pane.reading_subfolders") : t("files.pane.flat_view")}${this.search.partial ? " · " + t("files.pane.partial_results") : ""}</span>`;
     } else if (this.search) {
-      html += `<span>${this.search.running ? t("files.pane.searching") : t("files.pane.n_items_scanned", { n: int(this.search.scanned || 0) })}${this.search.partial ? " · " + t("files.pane.partial_results") : ""}</span>`;
+      html += `<span>${this.search.advanced ? t("files.find.advanced_search") + " · " : ""}${this.search.running ? t("files.pane.searching") : t("files.pane.n_items_scanned", { n: int(this.search.scanned || 0) })}${this.search.partial ? " · " + t("files.pane.partial_results") : ""}</span>`;
     }
     html += `<span class="grow"></span>`;
     const cb = this.app.clipboard;

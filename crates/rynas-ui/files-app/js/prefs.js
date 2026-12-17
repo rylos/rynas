@@ -52,6 +52,8 @@ export const DEFAULTS = {
   showFavorites: true, // the Favourites section of the sidebar
   volumeNames: true, // the names given to the volumes, else "Volume 1"
   volumeOrder: [], // the sidebar's groups in the order chosen by dragging
+  renamePresets: [], // the batch rename's presets saved by the user: [{name, o}]
+  savedSearches: [], // the advanced search's saved searches: [{name, f}]
 };
 
 // the local copy is `${LOCAL}:<user>`; the plain key is the copy of older versions, one for

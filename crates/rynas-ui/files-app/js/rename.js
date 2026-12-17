@@ -6,7 +6,8 @@ import { api } from "./api.js";
 import { t, count, errText } from "./i18n.js";
 import { esc, int, baseName, parentOf, joinPath, isDirLike } from "./format.js";
 import { svg } from "./icons.js";
-import { dialog, toast, errorToast } from "./ui.js";
+import { dialog, toast, errorToast, promptBox } from "./ui.js";
+import { prefs, save } from "./prefs.js";
 import { isRemote } from "./conns.js";
 import { moveFolderIcons } from "./iconpick.js";
 import { changed as appChanged } from "./appdata.js";
@@ -19,6 +20,26 @@ let last = { ...DEFAULTS };
 const PREVIEW = 500;
 // items one folder renames at once at most (the NAS's own limit, fsops::MAX_RENAMES)
 const MAX_BATCH = 10000;
+// files whose tags one dialog asks for at most (the NAS's own limit, api::MAX_MEDIA_TAGS)
+const MAX_MEDIA = 2000;
+
+// the presets that come with the app: [key of their name, what they change]
+export const BUILTIN_PRESETS = [
+  ["files.rename.pre_photo_date", { name: "[exif_date] [exif_time]" }],
+  ["files.rename.pre_photo_folder", { name: "[P] [C]", digits: 3 }],
+  ["files.rename.pre_music", { name: "[track] - [title]" }],
+  ["files.rename.pre_date_front", { name: "[D] [N]" }],
+  ["files.rename.pre_number_front", { name: "[C] [N]" }],
+  ["files.rename.pre_spaces_underscores", { find: " ", repl: "_" }],
+  ["files.rename.pre_underscores_spaces", { find: "_", repl: " " }],
+  ["files.rename.pre_no_parentheses", { find: "\\s*\\([^)]*\\)", repl: "", regex: true }],
+  ["files.rename.pre_lowercase", { kase: "lower" }],
+  ["files.rename.pre_initial_caps", { kase: "title" }],
+];
+// the tokens read from inside the files (photos' EXIF, songs' tags), asked of the NAS
+const MEDIA_TOKENS = /\[(exif_date|exif_time|camera|width|height|artist|album|title|track)\]/gi;
+// names a token or a file's tag may not bring in
+const unsafe = (v) => String(v ?? "").replace(/[/\0]/g, "-").replace(/[\r\n\t]/g, " ").trim();
 
 const pad = (n, d) => String(n).padStart(d, "0");
 const bytes = (s) => new TextEncoder().encode(s).length;
@@ -51,6 +72,17 @@ function splitName(e) {
 function fill(mask, e, i, o) {
   const [stem, ext] = splitName(e);
   const d = new Date((e.mtime || 0) * 1000);
+  const m = o.media?.get(e.path) || {};
+  // "2026-05-03 14:22:10": the date taken, else the file's own date as [D] and [T] write it; any
+  // other token the file does not have is left empty
+  const [day, time] = (m.taken || "").split(" ");
+  mask = mask.replace(MEDIA_TOKENS, (all, k) => {
+    k = k.toLowerCase();
+    if (k === "exif_date") return day || `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}`;
+    if (k === "exif_time") return time ? time.replaceAll(":", ".") : `${pad(d.getHours(), 2)}.${pad(d.getMinutes(), 2)}.${pad(d.getSeconds(), 2)}`;
+    if (k === "track") return m.track ? pad(m.track, 2) : "";
+    return unsafe(m[k]);
+  });
   return mask.replace(/\[(N|E|C|D|T|P)(\d+)?(?:-(\d+))?\]/gi, (all, k, a, b) => {
     k = k.toUpperCase();
     let v;
@@ -152,20 +184,34 @@ export function batchRename(app, pane, list) {
     ["[N]", "files.rename.tok_name"], ["[N1-3]", "files.rename.tok_chars"], ["[E]", "files.rename.tok_ext"], ["[C]", "files.rename.tok_counter"],
     ["[D]", "files.rename.tok_date"], ["[T]", "files.rename.tok_time"], ["[P]", "files.rename.tok_folder"],
   ];
+  const mediaTokens = [
+    ["[exif_date]", "files.rename.tok_exif_date"], ["[exif_time]", "files.rename.tok_exif_time"], ["[camera]", "files.rename.tok_camera"],
+    ["[width]", "files.rename.tok_width"], ["[height]", "files.rename.tok_height"], ["[artist]", "files.rename.tok_artist"],
+    ["[album]", "files.rename.tok_album"], ["[title]", "files.rename.tok_title"], ["[track]", "files.rename.tok_track"],
+  ];
+  const chip = ([k, l]) => `<button type="button" class="chip-btn" data-k="${k}" title="${esc(t(l))}" aria-label="${esc(`${k} ${t(l)}`)}">${k}</button>`;
+  const labelled = (key, cls) => `<label class="field"><span>${esc(t(key))}<em class="sp-hint" aria-live="polite"></em></span><input type="text" class="${cls}" spellcheck="false" autocomplete="off"></label>`;
   const dlg = dialog(
     `
     <form method="dialog">
       <div class="dlg-head"><div class="dlg-icon">${svg("rename")}</div><h2>${esc(t("files.rename.rename_n", { n: count(list.length, "files.common.count.items", int) }))}</h2></div>
       <div class="dlg-body ren">
-        <div class="ren-grid">
-          <label class="field"><span>${esc(t("files.common.name"))}</span><input type="text" class="r-name" spellcheck="false" autocomplete="off"></label>
-          <label class="field"><span>${esc(t("files.rename.extension"))}</span><input type="text" class="r-ext" spellcheck="false" autocomplete="off"></label>
+        <div class="ren-presets">
+          <label class="field inline"><span>${esc(t("files.rename.preset"))}</span><select class="input r-preset"></select></label>
+          <button type="button" class="btn small r-save">${esc(t("files.rename.save_preset"))}</button>
+          <button type="button" class="btn small r-del" hidden>${esc(t("files.rename.delete_preset"))}</button>
         </div>
-        <div class="ren-tokens">${tokens.map(([k, l]) => `<button type="button" class="chip-btn" data-k="${k}" title="${esc(t(l))}" aria-label="${esc(`${k} ${t(l)}`)}">${k}</button>`).join("")}</div>
         <div class="ren-grid">
-          <label class="field"><span>${esc(t("files.rename.find"))}</span><input type="text" class="r-find" spellcheck="false" autocomplete="off"></label>
-          <label class="field"><span>${esc(t("files.rename.replace_with"))}</span><input type="text" class="r-repl" spellcheck="false" autocomplete="off"></label>
+          ${labelled("files.common.name", "r-name")}
+          ${labelled("files.rename.extension", "r-ext")}
         </div>
+        <div class="ren-tokens">${tokens.map(chip).join("")}</div>
+        <div class="ren-tokens media">${mediaTokens.map(chip).join("")}</div>
+        <div class="ren-grid">
+          ${labelled("files.rename.find", "r-find")}
+          ${labelled("files.rename.replace_with", "r-repl")}
+        </div>
+        <div class="hint r-groups" hidden>${esc(t("files.rename.regex_groups"))}</div>
         <div class="ren-row">
           <label class="check"><input type="checkbox" class="r-regex"> ${esc(t("files.select.regex"))}</label>
           <label class="check"><input type="checkbox" class="r-mcase"> ${esc(t("files.rename.match_case"))}</label>
@@ -204,6 +250,74 @@ export function batchRename(app, pane, list) {
     return o;
   };
   put(last);
+  // a field holding only spaces looks empty: its label says how many
+  const spaceHints = () => {
+    for (const el of [fields.name, fields.ext, fields.find, fields.repl]) {
+      const n = el.value.length;
+      el.closest(".field").querySelector(".sp-hint").textContent = n && !el.value.trim() ? ` · ${count(n, "files.rename.count.spaces", int)}` : "";
+    }
+    q(".r-groups").hidden = !fields.regex.checked;
+  };
+  // presets: the app's own, then the user's (kept with the preferences)
+  const presetSel = q(".r-preset");
+  const userPresets = () => (Array.isArray(prefs.renamePresets) ? prefs.renamePresets : []);
+  const fillPresets = (chosen = "") => {
+    presetSel.innerHTML =
+      `<option value="">—</option><optgroup label="${esc(t("files.rename.builtin_presets"))}">${BUILTIN_PRESETS.map(([k], i) => `<option value="b${i}">${esc(t(k))}</option>`).join("")}</optgroup>` +
+      (userPresets().length ? `<optgroup label="${esc(t("files.rename.my_presets"))}">${userPresets().map((p, i) => `<option value="u${i}">${esc(p.name)}</option>`).join("")}</optgroup>` : "");
+    presetSel.value = chosen;
+    q(".r-del").hidden = !chosen.startsWith("u");
+  };
+  fillPresets();
+  presetSel.onchange = () => {
+    const v = presetSel.value;
+    q(".r-del").hidden = !v.startsWith("u");
+    if (!v) return;
+    const o = v.startsWith("b") ? BUILTIN_PRESETS[+v.slice(1)][1] : userPresets()[+v.slice(1)]?.o;
+    put({ ...DEFAULTS, ...o });
+    update();
+  };
+  q(".r-save").onclick = async () => {
+    const name = await promptBox({ title: t("files.rename.save_preset"), label: t("files.rename.preset_name"), ok: t("files.common.save"), validate: (v) => (v.trim() ? "" : t("files.rename.preset_name_needed")) });
+    if (!name?.trim()) return;
+    const o = read();
+    delete o.media;
+    const list = userPresets().filter((p) => p.name !== name.trim());
+    list.push({ name: name.trim(), o });
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    save({ renamePresets: list });
+    fillPresets(`u${list.findIndex((p) => p.name === name.trim())}`);
+  };
+  q(".r-del").onclick = () => {
+    const i = +presetSel.value.slice(1);
+    save({ renamePresets: userPresets().filter((_, k) => k !== i) });
+    fillPresets();
+  };
+  // what the photos and songs say about themselves, asked once when a token needs it
+  const media = new Map();
+  let mediaState = "";
+  const wantMedia = () => {
+    if (mediaState) return;
+    const o = read();
+    MEDIA_TOKENS.lastIndex = 0;
+    const uses = MEDIA_TOKENS.test(o.name + o.ext);
+    MEDIA_TOKENS.lastIndex = 0;
+    if (!uses) return;
+    const files = list.filter((e) => !isDirLike(e) && !isRemote(e.path)).slice(0, MAX_MEDIA);
+    if (!files.length) return;
+    mediaState = "loading";
+    api
+      .mediaTags(files.map((e) => e.path))
+      .then((r) => {
+        (r.tags || []).forEach((tg, i) => tg && media.set(files[i].path, tg));
+        mediaState = r.partial || files.length < list.filter((e) => !isDirLike(e)).length ? "partial" : "done";
+      })
+      .catch((err) => {
+        mediaState = "failed";
+        errorToast(err);
+      })
+      .finally(() => dlg.open && update());
+  };
   // the token chips write into the name or the extension field last focused
   let focused = fields.name;
   for (const el of [fields.name, fields.ext]) el.addEventListener("focus", () => (focused = el));
@@ -214,8 +328,10 @@ export function batchRename(app, pane, list) {
   const update = () => {
     let names;
     sum.classList.remove("err");
+    spaceHints();
+    wantMedia();
     try {
-      names = newNames(list, read());
+      names = newNames(list, { ...read(), media });
     } catch {
       sum.textContent = t("files.select.invalid_regex");
       sum.classList.add("err");
@@ -268,8 +384,10 @@ export function batchRename(app, pane, list) {
     const bad = plan.filter((p) => p.problem).length;
     const changing = plan.filter((p) => !p.same && !p.problem).length;
     sum.textContent = bad ? t("files.rename.n_to_fix", { n: int(bad) }) : changing ? count(changing, "files.rename.count.changes", int) : t("files.rename.nothing_changes");
+    if (mediaState === "loading") sum.textContent += ` · ${t("files.rename.reading_tags")}`;
+    else if (mediaState === "partial") sum.textContent += ` · ${t("files.rename.tags_partial")}`;
     if (bad) sum.classList.add("err");
-    ok.disabled = !!bad || !changing;
+    ok.disabled = !!bad || !changing || mediaState === "loading";
   };
   dlg.querySelectorAll(".ren-tokens button").forEach(
     (b) =>
@@ -282,7 +400,13 @@ export function batchRename(app, pane, list) {
         update();
       }),
   );
-  dlg.querySelectorAll("input, select").forEach((el) => el.addEventListener("input", update));
+  dlg.querySelectorAll("input, select:not(.r-preset)").forEach((el) =>
+    el.addEventListener("input", () => {
+      // changed by hand: no longer the preset shown
+      fillPresets();
+      update();
+    }),
+  );
   q(".r-reset").onclick = () => {
     put(DEFAULTS);
     update();

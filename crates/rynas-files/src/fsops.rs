@@ -637,7 +637,7 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
-    fn new(hits: Vec<Hit>, scanned: u64, partial: bool) -> Self {
+    pub(crate) fn new(hits: Vec<Hit>, scanned: u64, partial: bool) -> Self {
         let owners = OwnerNames::of(hits.iter().map(|h| &h.entry));
         Self { hits, scanned, partial, owners }
     }
@@ -659,6 +659,11 @@ impl Pattern {
         } else {
             Self { glob: None, words: q.split_whitespace().map(String::from).collect() }
         }
+    }
+
+    /// A wildcard pattern even without * or ?: then the whole name, in either case.
+    pub fn glob(query: &str) -> Self {
+        Self { glob: Some(query.trim().to_lowercase().chars().collect()), words: Vec::new() }
     }
 
     pub fn matches(&self, name: &str) -> bool {

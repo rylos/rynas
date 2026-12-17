@@ -969,3 +969,64 @@ files.preview.track_n	Traccia {n}
 files.pane.play	Riproduci
 files.pane.view	Visualizza
 files.pane.resize_info_panel	Ridimensiona il pannello informazioni
+files.rename.preset	Preimpostazione
+files.rename.save_preset	Salva preimpostazione…
+files.rename.delete_preset	Elimina preimpostazione
+files.rename.builtin_presets	Incluse
+files.rename.my_presets	Le mie preimpostazioni
+files.rename.preset_name	Nome della preimpostazione
+files.rename.preset_name_needed	Dai un nome
+files.rename.pre_photo_date	Foto: data e ora di scatto
+files.rename.pre_photo_folder	Foto: cartella e numero
+files.rename.pre_music	Musica: traccia - titolo
+files.rename.pre_date_front	Data davanti
+files.rename.pre_number_front	Numero davanti
+files.rename.pre_spaces_underscores	Spazi in trattini bassi
+files.rename.pre_underscores_spaces	Trattini bassi in spazi
+files.rename.pre_no_parentheses	Togli le parentesi e il loro testo
+files.rename.pre_lowercase	Tutto minuscolo
+files.rename.pre_initial_caps	Iniziali maiuscole
+files.rename.tok_exif_date	data di scatto (foto)
+files.rename.tok_exif_time	ora di scatto (foto)
+files.rename.tok_camera	fotocamera
+files.rename.tok_width	larghezza in pixel
+files.rename.tok_height	altezza in pixel
+files.rename.tok_artist	artista (brano)
+files.rename.tok_album	album (brano)
+files.rename.tok_title	titolo (brano)
+files.rename.tok_track	numero di traccia (brano)
+files.rename.regex_groups	Con un'espressione regolare, $1, $2… in Sostituisci con rimettono ciò che hanno trovato le parentesi di Trova
+files.rename.reading_tags	lettura dei dati di foto e brani…
+files.rename.tags_partial	alcuni dati non sono stati letti in tempo
+files.rename.count.spaces.one	{n} spazio
+files.rename.count.spaces.other	{n} spazi
+files.find.advanced_search	Ricerca avanzata
+files.find.advanced_search_menu	Ricerca avanzata…
+files.find.nas_folder_only	La ricerca avanzata guarda in una cartella del NAS: non in cima, negli archivi, sui server remoti o nel backup intero di un PC
+files.find.below_p	In “{p}” e in tutte le sue sottocartelle
+files.find.saved_searches	Ricerche salvate
+files.find.save_search	Salva ricerca…
+files.find.delete_search	Elimina ricerca
+files.find.search_name	Nome della ricerca
+files.find.match_by	Confronta per
+files.find.mode_words	parole
+files.find.mode_glob	caratteri jolly (* ?)
+files.find.text_inside	Testo dentro i file
+files.find.max_file_mb	File più grande letto (MB)
+files.find.size_from	Dimensione da
+files.find.size_to	Dimensione fino a
+files.find.unit	Unità
+files.find.modified_from	Modificato dal
+files.find.modified_to	Modificato fino al
+files.find.type_any	qualsiasi tipo
+files.find.type_files	solo file
+files.find.type_folders	solo cartelle
+files.find.type_images	immagini
+files.find.type_videos	filmati
+files.find.type_audio	audio
+files.find.type_documents	documenti
+files.find.type_archives	archivi
+files.find.skip_folders	Cartelle da saltare (nomi separati da virgole, ammessi * e ?)
+files.find.skip_example	es. node_modules, .git
+files.find.text_hint	Il testo si cerca nei file non binari; le lettere dalla A alla Z valgono maiuscole o minuscole.
+files.find.search	Avvia ricerca
