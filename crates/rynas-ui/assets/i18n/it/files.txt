@@ -1030,3 +1030,29 @@ files.find.skip_folders	Cartelle da saltare (nomi separati da virgole, ammessi *
 files.find.skip_example	es. node_modules, .git
 files.find.text_hint	Il testo si cerca nei file non binari; le lettere dalla A alla Z valgono maiuscole o minuscole.
 files.find.search	Avvia ricerca
+files.pane.created	Creato
+files.pane.accessed	Ultimo accesso
+files.pane.git	Git
+files.settings.created_column	Colonna Creato
+files.settings.accessed_column	Colonna Ultimo accesso
+files.settings.resolution_column	Colonna Risoluzione
+files.settings.duration_column	Colonna Durata
+files.settings.git_column	Colonna Git
+files.settings.new_columns_hint	Risoluzione, Durata e Git vengono letti solo mentre la loro colonna è visibile
+files.pane.group_by	Raggruppa per
+files.pane.group_none	Nessun raggruppamento
+files.pane.group_type	Per tipo
+files.pane.group_date	Per data
+files.pane.group_size	Per dimensione
+files.pane.group_initial	Per iniziale
+files.pane.grp_today	Oggi
+files.pane.grp_yesterday	Ieri
+files.pane.grp_this_week	Questa settimana
+files.pane.grp_this_month	Questo mese
+files.pane.grp_this_year	Quest'anno
+files.pane.grp_no_date	Senza data
+files.pane.grp_empty	Vuoti
+files.pane.grp_under	Meno di {s}
+files.pane.grp_over	{s} o più
+files.pane.collapse_group	Comprimi gruppo
+files.pane.expand_group	Espandi gruppo

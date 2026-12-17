@@ -152,6 +152,11 @@ pub struct Root {
 }
 
 impl Root {
+    /// Its real path.
+    pub fn canon(&self) -> &Path {
+        &self.canon
+    }
+
     pub fn open(path: &Path) -> io::Result<Root> {
         // the share's own path is the administrator's: followed (a home below a link)
         let fd = openat(libc::AT_FDCWD, path.as_os_str(), libc::O_PATH | libc::O_DIRECTORY)?;

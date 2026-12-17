@@ -662,6 +662,9 @@ struct Renames {
 /// The files one `media/tags` request reads at most.
 const MAX_MEDIA_TAGS: usize = 2000;
 
+/// The files one `media/columns` request reads at most (the rows in view and a few more).
+const MAX_MEDIA_COLUMNS: usize = 300;
+
 #[derive(serde::Deserialize)]
 struct MediaTags {
     paths: Vec<String>,
@@ -899,6 +902,50 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 found.hits.iter_mut().for_each(|h| h.entry.readonly = true);
             }
             reply(out, &found)
+        }
+        "media/columns" => {
+            // the list's Resolution and Duration columns, for the rows in view: JSON lines
+            // `{i, w, h, d}` as each file is read, then `{done, partial}`; a client gone (it
+            // scrolled on) ends it
+            method(req, "POST")?;
+            let body: MediaTags = req.json()?;
+            if body.paths.len() > MAX_MEDIA_COLUMNS {
+                return Err(ApiError::new(413, t!("too many items at once ({} at most)", MAX_MEDIA_COLUMNS)));
+            }
+            cgi::head(out, 200, &[("Content-Type", "application/x-ndjson"), ("X-Accel-Buffering", "no")])?;
+            out.flush()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut partial = false;
+            for (i, p) in body.paths.iter().enumerate() {
+                if std::time::Instant::now() > deadline {
+                    partial = true;
+                    break;
+                }
+                let real = shares::resolve(shares, p).and_then(|r| place(&r, true));
+                let mut v = match real {
+                    Ok(real) if archive::locate(&real).is_none_or(|(_, inner)| inner.is_empty()) => crate::columns::basics(&real),
+                    _ => json!({}),
+                };
+                v["i"] = json!(i);
+                if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {
+                    return Ok(());
+                }
+            }
+            let _ = writeln!(out, "{}", json!({ "done": true, "partial": partial }));
+            let _ = out.flush();
+            Ok(())
+        }
+        "git" => {
+            // the list's Git column: the state of each item of the folder, by name ({} outside
+            // a work tree, without git, inside an archive)
+            let r = shares::resolve(shares, req.require("path")?)?;
+            let real = place(&r, true)?;
+            if archive::locate(&real).is_some() {
+                return reply(out, &json!({ "states": {} }));
+            }
+            let root = r.root()?;
+            let states = crate::git::status(&real, root.canon()).unwrap_or_default();
+            reply(out, &json!({ "states": states }))
         }
         "media/tags" => {
             // the batch rename's tokens: what each file says about itself, in the order asked;

@@ -218,6 +218,7 @@ export const menuMethods = {
         action: () => pane.setSort(k),
       })),
       { label: (prefs.foldersFirst ? "✓ " : "") + t("files.common.folders_first"), action: () => save({ foldersFirst: !prefs.foldersFirst }) },
+      ...(pane.view === "list" ? ["-", ...this.groupItems(pane), "-"] : []),
       { label: t("files.dupes.find_duplicates"), icon: "copy", action: () => this.startDuplicates(pane) },
       { label: t("files.find.advanced_search_menu"), icon: "search", key: "Ctrl+Alt+F", action: () => this.advancedSearch(pane) },
       "-",
@@ -231,18 +232,41 @@ export const menuMethods = {
     ]);
   },
 
-  columnsMenu(x, y) {
+  /** The list header's menu: the columns shown, their widths, and how this folder's items are grouped. */
+  columnsMenu(x, y, pane) {
     const c = prefs.columns;
     const toggle = (k) => save({ columns: { ...c, [k]: !c[k] } });
+    const col = (k, label) => ({ label: (c[k] ? "✓ " : "") + t(label), action: () => toggle(k) });
     openMenu(x, y, [
       { title: t("files.common.columns") },
-      { label: (c.mode ? "✓ " : "") + t("files.common.permissions"), action: () => toggle("mode") },
-      { label: (c.owner ? "✓ " : "") + t("files.pane.owner"), action: () => toggle("owner") },
-      { label: (c.size ? "✓ " : "") + t("files.common.size"), action: () => toggle("size") },
-      { label: (c.mtime ? "✓ " : "") + t("files.common.modified"), action: () => toggle("mtime") },
-      { label: (c.kind ? "✓ " : "") + t("files.common.type"), action: () => toggle("kind") },
+      col("mode", "files.common.permissions"),
+      col("owner", "files.pane.owner"),
+      col("size", "files.common.size"),
+      col("mtime", "files.common.modified"),
+      col("btime", "files.pane.created"),
+      col("atime", "files.pane.accessed"),
+      col("res", "files.pane.resolution"),
+      col("dur", "files.pane.duration"),
+      col("git", "files.pane.git"),
+      col("kind", "files.common.type"),
       "-",
       { label: t("files.common.reset_widths"), disabled: !Object.keys(prefs.colWidths || {}).length, action: () => save({ colWidths: {} }) },
+      ...(pane ? ["-", ...this.groupItems(pane)] : []),
     ]);
+  },
+
+  /** "Group by" for the folder of `pane` (details view): none, type, date, size, initial. */
+  groupItems(pane) {
+    const now = pane.groupKey();
+    return [
+      { title: t("files.pane.group_by") },
+      ...[
+        ["", "files.pane.group_none"],
+        ["type", "files.pane.group_type"],
+        ["date", "files.pane.group_date"],
+        ["size", "files.pane.group_size"],
+        ["initial", "files.pane.group_initial"],
+      ].map(([k, l]) => ({ label: (now === k ? "✓ " : "") + t(l), action: () => pane.setGroup(k) })),
+    ];
   },
 };

@@ -121,7 +121,9 @@ GROUPS = {0: "root", 100: "users", 1500513: "domain users"}
 
 
 def entry(name, kind="f", size=0, age=3600, uid=1026, gid=100, **extra):
-    return {"name": name, "kind": kind, "size": size, "mtime": NOW - age, "mode": 0o40755 if kind == "d" else 0o100644, "uid": uid, "gid": gid, **extra}
+    # read since (atime) and created before (btime, statx) its last change
+    return {"name": name, "kind": kind, "size": size, "mtime": NOW - age, "atime": NOW - age // 2, "btime": NOW - age * 2,
+            "mode": 0o40755 if kind == "d" else 0o100644, "uid": uid, "gid": gid, **extra}
 
 
 def owners(entries):
@@ -143,6 +145,23 @@ FOLDERS = {
     "/photos/2025": [entry("DSC_0412.JPG", size=6_200_000), entry("DSC_0413.JPG", size=6_100_000), entry("01 intro_take (live).mp3", size=3_900_000),
                      entry("02 second_song.mp3", size=4_400_000), entry("   .txt", size=10)],
 }
+# a folder of many items of every kind, size and age: the list's groups and its scrolling
+FOLDERS["/documents/Invoices 2026"] = [
+    entry(f"{'abcdefghijklmnopqrstuvwxyz0_'[i % 28]}{i:03d} invoice.{('pdf', 'jpg', 'mp4', 'txt', 'flac')[i % 5]}",
+          size=(0, 900, 40_000, 3_000_000, 300_000_000, 2_000_000_000)[i % 6], age=(i * 7919) % (86400 * 800))
+    for i in range(300)
+] + [entry(f"Folder {i}", "d", age=i * 86400 * 20) for i in range(6)]
+# the Resolution and Duration columns (media/columns): {w, h, d} by path
+MEDIA_COLS = {
+    "/photos/beach.jpg": {"w": 4032, "h": 3024},
+    "/photos/IMG_0001.HEIC": {"w": 4284, "h": 5712},
+    "/photos/2025/DSC_0412.JPG": {"w": 6048, "h": 4024},
+    "/photos/2025/DSC_0413.JPG": {"w": 4024, "h": 6048},
+    "/photos/2025/01 intro_take (live).mp3": {"d": 245.3},
+    "/photos/2025/02 second_song.mp3": {"d": 3725.9},
+}
+# the Git column: a work tree in /documents
+GIT_STATES = {"/documents": {"notes.md": "M", "budget.xlsx": "?", "Projects": "A", "backup.zip": "I", "Contracts": "U", "logo.svg": "R"}}
 MEDIA_TAGS = {
     "/photos/beach.jpg": {"taken": "2025-08-14 18:02:11", "camera": "Phone 13", "width": 4032, "height": 3024},
     "/photos/2025/DSC_0412.JPG": {"taken": "2025-05-03 14:22:10", "camera": "Camera Z6", "width": 6048, "height": 4024},
@@ -296,6 +315,18 @@ def route(name, q, body=None):
         return search(path, q.get("q", [""])[0])
     if name == "find":
         return find(path, q)
+    if name == "media/columns":
+        paths = json.loads(body or b"{}").get("paths", [])
+        lines = []
+        for i, p in enumerate(paths):
+            v = MEDIA_COLS.get(p)
+            if v is None and p.startswith("/documents/Invoices 2026/"):
+                v = {"w": 1920, "h": 1080, "d": 61.5} if p.endswith(".mp4") else {"w": 800, "h": 600} if p.endswith(".jpg") else {"d": 200.0} if p.endswith(".flac") else {}
+            lines.append(json.dumps({**(v or {}), "i": i}))
+        lines.append(json.dumps({"done": True, "partial": False}))
+        return ("\n".join(lines) + "\n").encode()
+    if name == "git":
+        return {"states": GIT_STATES.get(path, {})}
     if name == "media/tags":
         return {"tags": [MEDIA_TAGS.get(p) for p in json.loads(body or b"{}").get("paths", [])], "partial": False}
     if name == "empties":
@@ -348,6 +379,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             out = route(name, q, body)
             if out is None:
                 return self.answer(404, {"code": "not_found", "message": "not in the mock"})
+            if isinstance(out, bytes):
+                return self.answer(200, out, "application/x-ndjson")
             return self.answer(200, out)
         c = http.client.HTTPConnection("127.0.0.1", UPSTREAM, timeout=30)
         headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}

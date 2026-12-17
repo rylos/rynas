@@ -1072,3 +1072,29 @@ files.find.skip_folders	Пропускать папки (имена через �
 files.find.skip_example	напр. node_modules, .git
 files.find.text_hint	Текст ищется только в небинарных файлах; латинские буквы A–Z сравниваются без учёта регистра.
 files.find.search	Искать
+files.pane.created	Создан
+files.pane.accessed	Открыт
+files.pane.git	Git
+files.settings.created_column	Столбец «Создан»
+files.settings.accessed_column	Столбец «Открыт»
+files.settings.resolution_column	Столбец «Разрешение»
+files.settings.duration_column	Столбец «Длительность»
+files.settings.git_column	Столбец «Git»
+files.settings.new_columns_hint	Разрешение, длительность и Git читаются, только пока их столбец показан
+files.pane.group_by	Группировать
+files.pane.group_none	Без группировки
+files.pane.group_type	По типу
+files.pane.group_date	По дате
+files.pane.group_size	По размеру
+files.pane.group_initial	По первой букве
+files.pane.grp_today	Сегодня
+files.pane.grp_yesterday	Вчера
+files.pane.grp_this_week	На этой неделе
+files.pane.grp_this_month	В этом месяце
+files.pane.grp_this_year	В этом году
+files.pane.grp_no_date	Без даты
+files.pane.grp_empty	Пустые
+files.pane.grp_under	Меньше {s}
+files.pane.grp_over	{s} и больше
+files.pane.collapse_group	Свернуть группу
+files.pane.expand_group	Развернуть группу

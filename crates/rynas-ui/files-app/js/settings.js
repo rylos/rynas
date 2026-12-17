@@ -75,6 +75,11 @@ function body(section) {
         row("files.settings.owner_column", "", sw("columns.owner")) +
         row("files.settings.size_column", "", sw("columns.size")) +
         row("files.settings.modified_column", "", sw("columns.mtime")) +
+        row("files.settings.created_column", "", sw("columns.btime")) +
+        row("files.settings.accessed_column", "", sw("columns.atime")) +
+        row("files.settings.resolution_column", "files.settings.new_columns_hint", sw("columns.res")) +
+        row("files.settings.duration_column", "files.settings.new_columns_hint", sw("columns.dur")) +
+        row("files.settings.git_column", "files.settings.new_columns_hint", sw("columns.git")) +
         row("files.settings.type_column", "", sw("columns.kind"))
       );
     case "behaviour":

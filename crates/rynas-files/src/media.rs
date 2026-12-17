@@ -54,6 +54,26 @@ pub fn describe(path: &Path) -> Value {
     Value::Object(out)
 }
 
+/// The list's Resolution and Duration columns for a file the quick readers of
+/// [`crate::columns`] do not know: ffmpeg's width, height and duration, when it is installed.
+pub(crate) fn ffmpeg_basics(path: &Path) -> Map<String, Value> {
+    let Some(text) = ffmpeg(path) else { return Map::new() };
+    parse_ffmpeg(&text).into_iter().filter(|(k, _)| matches!(k.as_str(), "width" | "height" | "duration")).collect()
+}
+
+/// A video's width, height and duration from its tracks (MP4, MOV, MKV, WebM), read in Rust.
+pub(crate) fn track_basics(path: &Path) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Ok(ms) = crate::confine::open(path).map_err(nom_exif::Error::from).and_then(MediaSource::seekable)
+        && matches!(ms.kind(), MediaKind::Track)
+        && let Ok(track) = MediaParser::new().parse_track(ms)
+    {
+        track_info(&track, &mut out);
+    }
+    out.retain(|k, _| matches!(k.as_str(), "width" | "height" | "duration"));
+    out
+}
+
 /// What the batch rename's tokens need of a file ([exif_date], [camera], [width], [artist]…):
 /// a photo's date taken, camera and size from its EXIF, a song's tags and a video's size
 /// from ffmpeg. An empty object when nothing is known.

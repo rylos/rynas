@@ -221,6 +221,10 @@ export const api = {
   find: (path, spec, signal) => call("find", { params: { path, ...spec }, signal }).then((r) => withOwners(r, r?.hits)),
   // the batch rename's tokens: {tags: [one object or null per path, in order], partial}
   mediaTags: (paths, signal) => call("media/tags", { body: { paths }, signal }),
+  // the list's Resolution and Duration columns: JSON lines {i, w, h, d}, then {done, partial}
+  mediaColumns: (paths, onLine, signal) => stream("media/columns", {}, onLine, signal, { paths }),
+  // the list's Git column: {states: {name: letter}}, empty outside a work tree
+  git: (path, signal) => call("git", { params: { path }, signal }),
   text: (path) => call("text", { params: { path } }),
   editOpen: (path) => call("edit", { params: { path } }),
   editSave: (path, text, stamp, force) => call("edit/save", { params: { path, stamp, force: force ? 1 : undefined }, body: text, raw: true }),

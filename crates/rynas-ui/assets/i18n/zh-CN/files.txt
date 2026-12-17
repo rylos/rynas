@@ -1009,3 +1009,29 @@ files.find.skip_folders	跳过的文件夹（名称用逗号分隔，可用 * �
 files.find.skip_example	例如 node_modules, .git
 files.find.text_hint	仅在非二进制文件中查找文本；字母 A 到 Z 不区分大小写。
 files.find.search	开始搜索
+files.pane.created	创建时间
+files.pane.accessed	访问时间
+files.pane.git	Git
+files.settings.created_column	创建时间列
+files.settings.accessed_column	访问时间列
+files.settings.resolution_column	分辨率列
+files.settings.duration_column	时长列
+files.settings.git_column	Git 列
+files.settings.new_columns_hint	仅在显示对应列时才读取分辨率、时长和 Git 状态
+files.pane.group_by	分组方式
+files.pane.group_none	不分组
+files.pane.group_type	按类型
+files.pane.group_date	按日期
+files.pane.group_size	按大小
+files.pane.group_initial	按首字母
+files.pane.grp_today	今天
+files.pane.grp_yesterday	昨天
+files.pane.grp_this_week	本周早些时候
+files.pane.grp_this_month	本月早些时候
+files.pane.grp_this_year	今年早些时候
+files.pane.grp_no_date	无日期
+files.pane.grp_empty	空文件
+files.pane.grp_under	小于 {s}
+files.pane.grp_over	{s} 及以上
+files.pane.collapse_group	折叠分组
+files.pane.expand_group	展开分组

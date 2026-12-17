@@ -24,7 +24,7 @@ export const DEFAULTS = {
   relativeDates: false,
   // the Modified column: day, month, year and time for every item
   fullDates: false,
-  columns: { mode: true, owner: false, size: true, mtime: true, kind: false },
+  columns: { mode: true, owner: false, size: true, mtime: true, btime: false, atime: false, res: false, dur: false, git: false, kind: false },
   colWidths: {}, // key → px, set by dragging a column's left edge in the list header
   singleClick: false,
   vimKeys: false,
@@ -44,6 +44,7 @@ export const DEFAULTS = {
   tabs: null,
   perFolder: false, // view and sort remembered for each folder
   folderViews: {}, // path → { view, sort }
+  groupBy: {}, // details view: path → how its items are grouped (type, date, size, initial)
   hiddenLast: false,
   todayHighlight: false,
   startIn: "last", // last, shares, folder

@@ -66,6 +66,12 @@ pub struct Entry {
     pub uid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gid: Option<u32>,
+    /// last read, and created (statx's birth time, where the file system keeps one): the
+    /// list's optional Accessed and Created columns
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub atime: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub btime: Option<i64>,
 }
 
 /// Most `id` commands run for one response ([`OwnerNames::of`]): a search over many unnamed ids stays quick.
@@ -133,7 +139,14 @@ fn kind(meta: &Metadata) -> char {
 pub fn entry(path: &Path, name: String, meta: &Metadata) -> Entry {
     let kind = kind(meta);
     let (link_dir, outside) = if kind == 'l' { link(path) } else { (false, false) };
-    Entry { name, kind, size: if kind == 'd' { 0 } else { meta.len() }, mtime: meta.mtime(), mode: meta.mode() & 0o7777, link_dir, outside, thumb: false, readonly: kind == 'd' && readonly_subvolume(path, meta), full: None, uid: Some(meta.uid()), gid: Some(meta.gid()) }
+    Entry { name, kind, size: if kind == 'd' { 0 } else { meta.len() }, mtime: meta.mtime(), mode: meta.mode() & 0o7777, link_dir, outside, thumb: false, readonly: kind == 'd' && readonly_subvolume(path, meta), full: None, uid: Some(meta.uid()), gid: Some(meta.gid()), atime: Some(meta.atime()), btime: birth(meta) }
+}
+
+/// When the item was created, from statx (Rust's metadata asks for it): None where the file
+/// system keeps no birth time.
+fn birth(meta: &Metadata) -> Option<i64> {
+    let t = meta.created().ok()?;
+    t.duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok())
 }
 
 /// For a symbolic link: whether it leads to a folder, and whether out of its share (then it
@@ -829,7 +842,7 @@ mod tests {
 
     #[test]
     fn owner_names_once_each_and_unknown_ids_left_out() {
-        let e = |uid, gid| Entry { name: "x".into(), kind: 'f', size: 0, mtime: 0, mode: 0o644, link_dir: false, outside: false, thumb: false, readonly: false, full: None, uid, gid };
+        let e = |uid, gid| Entry { name: "x".into(), kind: 'f', size: 0, mtime: 0, mode: 0o644, link_dir: false, outside: false, thumb: false, readonly: false, full: None, uid, gid, atime: None, btime: None };
         let entries = [e(Some(1026), Some(100)), e(Some(1026), Some(990)), e(Some(4242), Some(100)), e(None, None)];
         let asked = std::cell::Cell::new(0);
         let user = |id| {
