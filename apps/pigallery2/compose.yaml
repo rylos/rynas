@@ -6,7 +6,7 @@
 # bound at Shared, and rynas mounts each chosen user's Photos folder as /app/data/images/<user>.
 services:
   pigallery2:
-    image: bpatrik/pigallery2:3.8.0@sha256:290de6eb5216218b0be7561ec04d719260e551a213257300abeaba7d72c4a5f5
+    image: bpatrik/pigallery2:3.8.0@sha256:dfb9bd5f63c0fbaf8e27166619e2a8fe24d62466346a15f02085528bbc71b45b
     restart: unless-stopped
     user: "${PUID}:${PGID}"
     ports:
