@@ -1833,7 +1833,7 @@ async fn run_job(
     let usb = match removable::binding_of(job) {
         Some(b) => {
             let c = removable::usb().ok_or("removable drives are not enabled in this rynasd")?;
-            Some((c.clone(), c.prepare(&job.name, b, ctx, warnings).await?))
+            Some((c.clone(), c.prepare(&job.name, b, ctx).await?))
         }
         None => None,
     };
@@ -2358,6 +2358,17 @@ async fn snapshots_in(
     sec: &JobSecrets,
     scope: Option<SnapshotScope>,
 ) -> Res<Vec<SnapshotEntry>> {
+    // issue #114: a local destination without a repository yet (a job that never ran there:
+    // new, or its destination changed) has no versions, not an error, and needs no worker;
+    // the first run creates it. A disk that is not mounted is an error, never "no versions".
+    if let Destination::Local { path } = &job.destination
+        && matches!(FsPath::new(path).join("config").try_exists(), Ok(false))
+    {
+        if !s.dry {
+            check_local_destination(path, &mountinfo()).map_err(|e| conflict(error_codes::CONFLICT, e))?;
+        }
+        return Ok(Vec::new());
+    }
     let key = format!("snapshots:{}", serde_json::to_string(&scope).unwrap_or_default());
     match read_op_cached_in(s, job, sec, WorkerOp::Snapshots { scope }, &key).await? {
         WorkerEvent::Snapshots { list } => Ok(list),

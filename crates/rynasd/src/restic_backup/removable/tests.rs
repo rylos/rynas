@@ -30,6 +30,13 @@ struct Fake {
     bindings: Mutex<Vec<(String, RemovableBinding)>>,
     busy: Mutex<BTreeSet<String>>,
     eject_fails: Mutex<Option<String>>,
+    /// The remount fails with this text.
+    remount_fails: Mutex<Option<String>>,
+    /// The remount says it changed nothing (as when the last reading was stale) and leaves
+    /// the mount as it is.
+    remount_noop: Mutex<bool>,
+    /// Volume → mounted read-only now (the mount itself, as `statvfs` tells).
+    ro: Mutex<HashMap<String, bool>>,
     calls: Mutex<Calls>,
     /// job → the verdict its run waits for
     gates: Mutex<HashMap<String, tokio::sync::oneshot::Sender<JobEnd>>>,
@@ -48,6 +55,9 @@ impl Fake {
             bindings: Mutex::default(),
             busy: Mutex::default(),
             eject_fails: Mutex::default(),
+            remount_fails: Mutex::default(),
+            remount_noop: Mutex::default(),
+            ro: Mutex::default(),
             calls: Mutex::default(),
             gates: Mutex::default(),
             usb: OnceLock::new(),
@@ -77,8 +87,7 @@ impl Fake {
         let (usb, job) = (self.usb(), job.to_string());
         self.tasks
             .spawn("backup.run", "rynas", move |ctx| async move {
-                let mut w = Vec::new();
-                let res = match usb.prepare(&job, &b, &ctx, &mut w).await {
+                let res = match usb.prepare(&job, &b, &ctx).await {
                     Err(e) => Err(e),
                     Ok(p) => {
                         let how = tokio::select! {
@@ -134,8 +143,25 @@ impl PlugIo for Fake {
         self.calls.lock().unwrap().held.remove(drive);
     }
     fn remount(&self, _ctx: TaskCtx, volume: String, read_only: bool) -> BoxFut<Result<bool, String>> {
-        self.calls.lock().unwrap().remounts.push((volume, read_only));
-        Box::pin(async { Ok(true) })
+        self.calls.lock().unwrap().remounts.push((volume.clone(), read_only));
+        let r = match self.remount_fails.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None if *self.remount_noop.lock().unwrap() => Ok(false),
+            None => {
+                self.ro.lock().unwrap().insert(volume, read_only);
+                Ok(true)
+            }
+        };
+        Box::pin(async move { r })
+    }
+    fn mounted_read_only(&self, mount_point: &str) -> Result<bool, String> {
+        let drives = self.drives.lock().unwrap();
+        let v = drives
+            .iter()
+            .flat_map(|d| &d.volumes)
+            .find(|v| v.mount_point.as_deref() == Some(mount_point))
+            .ok_or_else(|| format!("{mount_point}: not mounted"))?;
+        Ok(self.ro.lock().unwrap().get(&v.name).copied().unwrap_or(v.read_only))
     }
     fn eject(&self, _ctx: TaskCtx, drive: String) -> BoxFut<Result<RemoveMethod, String>> {
         self.calls.lock().unwrap().ejects.push(drive);
@@ -383,4 +409,100 @@ async fn a_run_without_the_drive_fails_before_reading() {
     let (fake, usb) = setup(vec![("photos", binding("1A2B-3C4D"))]);
     plug(&fake, &usb, vec![stick(&fake, "sdc", "1A2B-3C4D", true)], &[], &[]);
     assert!(fake.calls(|c| c.started.is_empty()));
+}
+
+/// A run of `job` on the plugged `sdc` (a Run now), to its end: its error and log.
+async fn run_to_end(fake: &Arc<Fake>, job: &str) -> (Option<String>, String) {
+    let id = fake.run(job);
+    let info = fake.tasks.wait(&id).await.unwrap();
+    (info.error, fake.tasks.read_log(&id, 0, 1 << 20).unwrap().text)
+}
+
+#[tokio::test]
+async fn a_source_that_stays_writable_fails_the_run_before_reading() {
+    // the remount fails (a file open for writing): the run fails, nothing is read, the drive
+    // is given back as it was (not ejected, not remounted)
+    let (fake, _usb) = setup(vec![("photos", binding("1A2B-3C4D"))]);
+    *fake.drives.lock().unwrap() = vec![stick(&fake, "sdc", "1A2B-3C4D", true)];
+    *fake.remount_fails.lock().unwrap() = Some("cannot make /media/sdc read-only: target is busy".into());
+    let (err, _) = run_to_end(&fake, "photos").await;
+    let err = err.expect("the run fails");
+    assert!(err.contains("could not be made read-only") && err.contains("target is busy") && err.contains("backup not started"), "{err}");
+    assert!(!fake.gates.lock().unwrap().is_empty(), "never past prepare");
+    fake.calls(|c| {
+        assert_eq!(c.remounts, [("sdc1".to_string(), true)], "nothing to put back");
+        assert!(c.ejects.is_empty() && c.held.is_empty(), "released, not ejected");
+        assert_eq!(c.signals, [DeviceSignal::Failed], "never the start signal");
+        assert_eq!(c.events, ["backup.usb_failed"]);
+    });
+    let st = read_state(&fake.state_dir(), "photos");
+    assert_eq!(st.last_outcome, Some(DriveOutcome::Failed));
+    assert!(st.note.contains("could not be made read-only"), "{}", st.note);
+
+    // the remount says there was nothing to do (a stale reading) but the mount is still
+    // writable: checked on the mount itself, the run fails the same way
+    let (fake, _usb) = setup(vec![("photos", binding("1A2B-3C4D"))]);
+    *fake.drives.lock().unwrap() = vec![stick(&fake, "sdc", "1A2B-3C4D", true)];
+    *fake.remount_noop.lock().unwrap() = true;
+    let (err, _) = run_to_end(&fake, "photos").await;
+    assert!(err.as_deref().is_some_and(|e| e.contains("still mounted read-write")), "{err:?}");
+    fake.calls(|c| {
+        assert_eq!(c.remounts.len(), 1, "not made writable: it was not changed");
+        assert!(c.ejects.is_empty() && c.held.is_empty());
+    });
+}
+
+#[tokio::test]
+async fn a_read_only_source_is_said_in_the_log() {
+    // already read-only (nothing to change): checked, read, said
+    let (fake, _usb) = setup(vec![("photos", binding("1A2B-3C4D"))]);
+    let mut d = stick(&fake, "sdc", "1A2B-3C4D", true);
+    d.volumes[0].read_only = true;
+    *fake.drives.lock().unwrap() = vec![d];
+    *fake.remount_noop.lock().unwrap() = true;
+    let id = fake.run("photos");
+    until("the run prepared", || fake.calls(|c| !c.signals.is_empty())).await;
+    fake.finish("photos", JobEnd::Ok);
+    let info = fake.tasks.wait(&id).await.unwrap();
+    assert!(info.error.is_none(), "{:?}", info.error);
+    let log = fake.tasks.read_log(&id, 0, 1 << 20).unwrap().text;
+    assert!(log.contains("is read-only during the backup"), "{log}");
+
+    // remounted: said too; a binding that does not ask for it: no remount, nothing said
+    let (fake, _usb) = setup(vec![("photos", binding("1A2B-3C4D"))]);
+    *fake.drives.lock().unwrap() = vec![stick(&fake, "sdc", "1A2B-3C4D", true)];
+    let id = fake.run("photos");
+    until("the run prepared", || fake.calls(|c| !c.signals.is_empty())).await;
+    assert!(fake.tasks.read_log(&id, 0, 1 << 20).unwrap().text.contains("is read-only during the backup"));
+    fake.finish("photos", JobEnd::Ok);
+    fake.tasks.wait(&id).await.unwrap();
+    let mut rw = binding("1A2B-3C4D");
+    rw.read_only = false;
+    let (fake, _usb) = setup(vec![("photos", rw)]);
+    *fake.drives.lock().unwrap() = vec![stick(&fake, "sdc", "1A2B-3C4D", true)];
+    *fake.remount_fails.lock().unwrap() = Some("never asked".into());
+    let id = fake.run("photos");
+    until("the run prepared", || fake.calls(|c| !c.signals.is_empty())).await;
+    fake.finish("photos", JobEnd::Ok);
+    let info = fake.tasks.wait(&id).await.unwrap();
+    assert!(info.error.is_none(), "{:?}", info.error);
+    assert!(fake.calls(|c| c.remounts.is_empty()));
+    assert!(!fake.tasks.read_log(&id, 0, 1 << 20).unwrap().text.contains("is read-only"));
+}
+
+#[test]
+fn the_superblock_says_whether_a_mount_is_read_only() {
+    let t = "22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/md0 rw\n\
+             101 22 8:33 / /media/My\\040Disk rw,nosuid shared:101 - ntfs3 /dev/sdc1 rw,uid=0,windows_names\n\
+             102 22 8:49 / /media/S ro,nosuid shared:102 - vfat /dev/sdd1 rw\n\
+             103 22 8:65 / /media/T rw,nosuid shared:103 - exfat /dev/sde1 ro\n";
+    assert_eq!(superblock_read_only(t, "/media/My Disk"), Some(false));
+    // only this namespace's copy is read-only: the filesystem is still written elsewhere
+    assert_eq!(superblock_read_only(t, "/media/S"), Some(false));
+    // remounted in the host's namespace: the filesystem is read-only for everyone
+    assert_eq!(superblock_read_only(t, "/media/T"), Some(true));
+    assert_eq!(superblock_read_only(t, "/media/U"), None);
+    // the last mount over a mount point is the one seen
+    let over = format!("{t}104 22 8:66 / /media/T rw shared:104 - ext4 /dev/sde2 rw\n");
+    assert_eq!(superblock_read_only(&over, "/media/T"), Some(false));
 }

@@ -597,7 +597,10 @@ fn remount_read_only_and_back() {
     let (log, hook) = (|_: &str| {}, |_: &str| {});
     let drives = scan(&f);
     assert!(r.remount(&drives, "sdc1", true, &ctx(&log, &hook)).unwrap());
-    assert_eq!(host.commands(), ["mount -o remount,ro /media/SANDISK"]);
+    // in the host's mount namespace (a transient unit), as the mounts are: never in rynasd's
+    let cmds = host.commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(cmds[0].starts_with("systemd-run --wait --pipe ") && cmds[0].ends_with(" -- mount -o remount,ro /media/SANDISK"), "{cmds:?}");
     f.remount("/media/SANDISK", true);
     let drives = scan(&f);
     let v = &drives.iter().find(|d| d.name == "sdc").unwrap().volumes[0];
@@ -605,7 +608,7 @@ fn remount_read_only_and_back() {
     // already read-only: nothing to do; then writable again
     assert!(!r.remount(&drives, "sdc1", true, &ctx(&log, &hook)).unwrap());
     assert!(r.remount(&drives, "sdc1", false, &ctx(&log, &hook)).unwrap());
-    assert_eq!(host.commands().last().map(String::as_str), Some("mount -o remount,rw /media/SANDISK"));
+    assert!(host.commands().last().is_some_and(|c| c.ends_with(" -- mount -o remount,rw /media/SANDISK")));
     // not mounted, unknown
     assert!(matches!(r.remount(&drives, "mmcblk0p1", true, &ctx(&log, &hook)), Err(RemovableError::Conflict(_))));
     assert!(matches!(r.remount(&drives, "nope1", true, &ctx(&log, &hook)), Err(RemovableError::NotFound(_))));

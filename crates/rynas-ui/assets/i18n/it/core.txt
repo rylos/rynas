@@ -3576,7 +3576,7 @@ bk.pw.generate	Generane una robusta
 bk.pw.own	Usa la mia
 bk.pw.generate_help	rynas crea una password casuale e la mostra una sola volta dopo il salvataggio.
 bk.pw.kept	Conservata cifrata su questo NAS. Non si può cambiare: è la chiave delle versioni già nel repository (per un'altra password crea un nuovo job).
-bk.f.dest_change	Cambiare destinazione richiede di nuovo i suoi segreti (password, chiavi, configurazione rclone): quelli salvati appartengono alla destinazione precedente.
+bk.f.dest_change	Cambiare destinazione richiede di nuovo i suoi segreti (password, chiavi, configurazione rclone): quelli salvati appartengono alla destinazione precedente. Le versioni già scritte restano nella destinazione precedente e qui non compaiono più. Nella nuova, un repository già presente si apre con la password di questo job; altrimenti la prossima esecuzione ne crea uno nuovo, vuoto.
 bk.f.ssh_replace	Esiste già una coppia di chiavi. Una nuova la sostituisce: in authorized_keys del server va poi messa la nuova chiave pubblica.
 bk.f.ssh_replace_go	Sostituisci la chiave
 bk.delete_password	Senza la password del repository le versioni rimaste nella destinazione non si possono leggere. Tienine una copia se potrebbero servirti.
@@ -3630,7 +3630,7 @@ bk.v.thin_cap	Lo sfoltimento richiede un massimo: senza, nessuna versione viene 
 bk.v.password	La password del repository richiede almeno 8 caratteri.
 bk.v.restore_folder	Inserisci il percorso assoluto di una cartella.
 bk.no_versions	Ancora nessuna versione
-bk.no_versions_text	La prima esecuzione del job crea la prima versione.
+bk.no_versions_text	La prossima esecuzione del job crea il repository nella destinazione e la prima versione.
 bk.all_versions	Tutte le versioni
 bk.up	Su
 bk.pick	Seleziona

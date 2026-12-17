@@ -3773,7 +3773,7 @@ bk.pw.generate	生成强密码
 bk.pw.own	使用自定密码
 bk.pw.generate_help	保存后，rynas 会显示随机生成的密码一次。
 bk.pw.kept	密码已在此 NAS 上加密保存，用于解密现有备份版本。此任务的存储库密码无法修改。如需使用其他密码，请创建新任务。
-bk.f.dest_change	更改目标后，请重新填写访问凭据，如密码、密钥或 rclone 配置。已保存的凭据属于旧目标。
+bk.f.dest_change	更改目标后，请重新填写访问凭据，如密码、密钥或 rclone 配置。已保存的凭据属于旧目标。已写入的版本保留在旧目标中，此处不再显示。如果新目标中已有存储库，将使用此任务的密码打开；否则下次运行时会创建一个新的空存储库。
 bk.f.ssh_replace	已有 SSH 密钥对。生成新的密钥对后，请更新目标服务器 authorized_keys 中的公钥。
 bk.f.ssh_replace_go	替换密钥
 bk.delete_password	恢复目标端已有的备份版本仍需存储库密码。如有恢复需要，请保留一份密码。
@@ -3827,7 +3827,7 @@ bk.v.thin_cap	逐步精简需要设置上限：否则永远不会删除任何版
 bk.v.password	存储库密码至少需要 8 个字符。
 bk.v.restore_folder	请输入文件夹的绝对路径。
 bk.no_versions	暂无备份版本
-bk.no_versions_text	首次运行备份任务后，此处会显示第一个备份版本。
+bk.no_versions_text	下次运行备份任务时，会在目标中创建存储库和第一个备份版本。
 bk.all_versions	所有版本
 bk.up	上级目录
 bk.pick	选择

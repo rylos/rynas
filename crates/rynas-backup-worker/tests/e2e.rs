@@ -90,6 +90,11 @@ fn backup_restore_forget_prune_check() {
     // an empty folder: reachable, no repository
     let r = run(&s, WorkerOp::Test);
     assert!(matches!(last(&r), WorkerEvent::Test { outcome: TestOutcome::Empty, .. }), "{}", r.2);
+    // issue #114: no repository yet (a folder not made yet too): no versions, not an error
+    for s in [&s, &spec(&t.path().join("not-made"), PW)] {
+        let r = run(s, WorkerOp::Snapshots { scope: docs() });
+        assert!(r.1 && matches!(last(&r), WorkerEvent::Snapshots { list } if list.is_empty()), "{}", r.2);
+    }
 
     let r = run(&s, WorkerOp::Init);
     assert!(matches!(last(&r), WorkerEvent::Initialized { created: true }), "{}", r.2);

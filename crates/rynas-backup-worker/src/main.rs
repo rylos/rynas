@@ -785,7 +785,15 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             Ok(WorkerEvent::Checked { errors, warnings, read_bytes })
         }
         WorkerOp::Snapshots { scope } => {
-            let repo = open(&cx)?;
+            // issue #114: a destination without a repository yet (a job that never ran
+            // there: a new job, or one whose destination changed) has no versions, which is
+            // not an error; its first run creates the repository. A repository there must
+            // open (a wrong password stays an error), an unreachable one too.
+            let repo = repository(spec, private, cx.cache)?;
+            if repo.config_id().map_err(err)?.is_none() {
+                return Ok(WorkerEvent::Snapshots { list: Vec::new() });
+            }
+            let repo = repo.open(&credentials(spec)).map_err(err)?;
             let mut list: Vec<SnapshotEntry> = repo
                 .get_all_snapshots()
                 .map_err(err)?

@@ -171,6 +171,10 @@ async fn recovery_kit_keys_and_a_new_password() {
     let created = json_ok(app, "POST", "/v1/backup/restic/jobs", Some(json!({"job": job("docs", &src, &repo)})), false, StatusCode::CREATED).await;
     let generated = created["repository_password"].as_str().unwrap().to_string();
     nas.apply();
+    // issue #114: before its first run there is no repository: no versions, not an error
+    let none = json_ok(app, "GET", "/v1/backup/restic/jobs/docs/snapshots", None, false, StatusCode::OK).await;
+    assert_eq!(none, json!([]));
+    assert!(!repo.join("config").exists());
     nas.run("docs").await;
 
     // the kit: only after a recent sign-in

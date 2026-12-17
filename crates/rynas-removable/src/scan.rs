@@ -169,7 +169,10 @@ pub fn parse_mounts(text: &str) -> HashMap<String, Vec<MountEntry>> {
             path: decode_mount(l[4]),
             fs_type: r[0].to_string(),
             source: r.get(1).map(|s| decode_mount(s)).unwrap_or_default(),
-            read_only: l[5].split(',').any(|o| o == "ro"),
+            // the mount's flag or its filesystem's: a remount made in the host's mount
+            // namespace (issue #114) changes only the latter in rynasd's copy of the mount
+            read_only: l[5].split(',').any(|o| o == "ro")
+                || r.get(2).is_some_and(|o| o.split(',').any(|o| o == "ro")),
         };
         if e.majmin.starts_with("0:") && e.source.starts_with("/dev/") {
             out.entry(e.source.clone()).or_default().push(e.clone());
@@ -936,6 +939,9 @@ mod tests {
         assert_eq!(m["8:33"][0].path, "/media/My Stick");
         assert!(!m["8:33"][0].read_only);
         assert!(m["254:3"][0].read_only);
+        // read-only by its filesystem only (remounted from another mount namespace)
+        let m = parse_mounts("40 1 8:65 / /media/T rw,nosuid shared:4 - ntfs3 /dev/sde1 ro,uid=0\n");
+        assert!(m["8:65"][0].read_only);
         // btrfs: an anonymous device number, found by its source too
         let m = parse_mounts(
             "22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/md0 rw\n\

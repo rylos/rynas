@@ -597,8 +597,11 @@ several drives wait their turn (one drive read at a time); "Back up now" works w
 plugged. The job's schedule is `manual` (the editor shows "When plugged in").
 
 **Run.** Before the repository is touched: the drive is held (manual unmount/eject/lock answer
-409 while it is read), each mounted volume is remounted read-only (`mount -o remount,ro`; failure
-= a warning, the run reads it as mounted), start signal + `backup.usb_started`. After the backup
+409 while it is read), each mounted volume is remounted read-only (`mount -o remount,ro`, in a transient
+unit in the host's mount namespace as the mounts are), then checked on the kernel's mount table
+(the filesystem's `ro`): a volume that is not read-only fails the run before anything is read
+("… could not be made read-only: …; backup not started", outcome `failed`, the drive released,
+never ejected), one that is says so in the run's log (issue #114), start signal + `backup.usb_started`. After the backup
 step (before prune/check, which do not read the drive) the drive is released: the session of the
 drive ends when all its runs ended. Success → safe removal (unmount + power off, the same path as
 Removable drives) → outcome `ejected`, success signal, `backup.usb_done`; the eject failing (in

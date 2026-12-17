@@ -279,13 +279,37 @@ pub fn mount_argv(systemd: bool, dev: &str, dir: &str, spec: &MountSpec) -> Vec<
 
 /// The command that makes the volume mounted at `dir` read-only or read-write again, every
 /// other option kept (`mount -o remount,ro`; a systemd mount unit stays as it is).
-pub fn remount_argv(dir: &str, read_only: bool) -> Vec<String> {
-    vec![
+///
+/// With systemd as PID 1 it runs in a transient unit (`systemd-run --wait --pipe`), in the
+/// host's mount namespace, as the mounts do (`systemd-mount`): rynasd's sandbox has a mount
+/// namespace of its own and a seccomp filter without the mount calls, so a `mount` run
+/// there fails (`EPERM`), and could at most change rynasd's own copy of the mount, never
+/// the one the backup worker and the file sharing see (issue #114).
+pub fn remount_argv(systemd: bool, dir: &str, read_only: bool) -> Vec<String> {
+    let mut v: Vec<String> = if systemd {
+        [
+            "systemd-run",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--quiet",
+            "--service-type=exec",
+            "--description=rynas: remount a removable drive",
+            "--property=RuntimeMaxSec=300",
+            "--",
+        ]
+        .map(String::from)
+        .to_vec()
+    } else {
+        Vec::new()
+    };
+    v.extend([
         "mount".into(),
         "-o".into(),
         if read_only { "remount,ro" } else { "remount,rw" }.into(),
         dir.into(),
-    ]
+    ]);
+    v
 }
 
 /// The command that unmounts `dir` (never lazy: a busy volume stays mounted).
@@ -400,5 +424,10 @@ mod tests {
             ["systemd-mount", "--umount", "/media/S"]
         );
         assert_eq!(umount_argv(false, "/media/S"), ["umount", "/media/S"]);
+        // issue #114: a remount outside rynasd's mount namespace and seccomp filter
+        let r = remount_argv(true, "/media/S", true);
+        assert_eq!(r[0], "systemd-run");
+        assert_eq!(&r[r.len() - 5..], ["--", "mount", "-o", "remount,ro", "/media/S"]);
+        assert_eq!(remount_argv(false, "/media/S", false), ["mount", "-o", "remount,rw", "/media/S"]);
     }
 }

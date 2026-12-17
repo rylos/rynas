@@ -405,7 +405,7 @@ impl Removable {
         if v.read_only == read_only || (!read_only && (d.read_only || mount::always_read_only(v.mounted_fs()))) {
             return Ok(false);
         }
-        let o = self.run(ctx, &mount::remount_argv(&mp, read_only), None, MOUNT_TIMEOUT)?;
+        let o = self.run(ctx, &mount::remount_argv(self.host.systemd(), &mp, read_only), None, MOUNT_TIMEOUT)?;
         if !o.ok() {
             return Err(RemovableError::Failed(format!(
                 "cannot make {mp} {}: {}",

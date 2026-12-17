@@ -76,6 +76,10 @@ pub trait PlugIo: Send + Sync + 'static {
     fn hold(&self, drive: &str) -> bool;
     fn release(&self, drive: &str);
     fn remount(&self, ctx: TaskCtx, volume: String, read_only: bool) -> BoxFut<Result<bool, String>>;
+    /// Whether the volume mounted at `mount_point` is read-only now (its filesystem, for
+    /// every process), read from the kernel's mount table, never the last reading of the
+    /// drives.
+    fn mounted_read_only(&self, mount_point: &str) -> Result<bool, String>;
     fn eject(&self, ctx: TaskCtx, drive: String) -> BoxFut<Result<RemoveMethod, String>>;
     /// Runs `f` as a task of its own (the end of a session no run of which can carry it).
     fn spawn(&self, f: Box<dyn FnOnce(TaskCtx) -> BoxFut<Result<(), String>> + Send>);
@@ -358,14 +362,9 @@ impl UsbJobs {
 
     /// Before a run of `job` reads its drive (inside the run's task): joins the drive's
     /// session (a Run now, a scheduled run), waits for its turn, makes the volume read-only,
-    /// signals the start. An error fails the run before anything is read.
-    pub async fn prepare(
-        self: &Arc<Self>,
-        job: &str,
-        b: &RemovableBinding,
-        ctx: &TaskCtx,
-        warnings: &mut Vec<String>,
-    ) -> Result<Prepared, String> {
+    /// signals the start. An error fails the run before anything is read (also a volume that
+    /// the binding wants read-only and that is not).
+    pub async fn prepare(self: &Arc<Self>, job: &str, b: &RemovableBinding, ctx: &TaskCtx) -> Result<Prepared, String> {
         let name = b.display_name().to_string();
         let drive = {
             let mut st = self.lock();
@@ -423,18 +422,22 @@ impl UsbJobs {
         }
         self.io.hold(&drive);
         if b.read_only {
-            match self.io.remount(ctx.clone(), volume.clone(), true).await {
-                Ok(true) => {
-                    if let Some(s) = self.lock().sessions.get_mut(&drive) {
-                        s.remounted.insert(volume.clone());
-                    }
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    let w = format!("{name} could not be made read-only ({e}): read as it is mounted");
-                    ctx.log(&format!("warning: {w}"));
-                    warnings.push(w);
-                }
+            let asked = self.io.remount(ctx.clone(), volume.clone(), true).await;
+            if let Ok(true) = asked
+                && let Some(s) = self.lock().sessions.get_mut(&drive)
+            {
+                s.remounted.insert(volume.clone());
+            }
+            // a job that asks for a read-only source never reads a writable one: the mount
+            // itself is checked (the kernel's answer, not the last reading of the drives,
+            // which can be stale, nor the remount's word); otherwise the run fails here,
+            // before anything is read, and its end puts the drive back as it was
+            let fail = |why: &str| format!("{name} could not be made read-only: {why}; backup not started");
+            match (asked, self.io.mounted_read_only(&mp)) {
+                (_, Ok(true)) => ctx.log(&format!("{name} is read-only during the backup ({mp} checked)")),
+                (Err(e), _) => return Err(fail(&e)),
+                (Ok(_), Err(e)) => return Err(fail(&format!("its mount could not be checked ({e})"))),
+                (Ok(_), Ok(false)) => return Err(fail("it is still mounted read-write")),
             }
         }
         let first = self.lock().sessions.get_mut(&drive).map(|s| (s.begin(), s.signals, s.title.clone()));
@@ -667,6 +670,20 @@ fn feedback() -> Option<Arc<dyn DeviceFeedback>> {
     FEEDBACK.get().cloned().flatten()
 }
 
+/// Whether the filesystem mounted at `mount_point` is read-only, from a mount table
+/// (`/proc/self/mountinfo`): its superblock options, which every mount namespace shares, not
+/// the per-mount flag (rynasd's namespace has a copy of its own of every mount; a remount in
+/// the host's namespace does not change it). The last mount at that point is the visible
+/// one. `None`: nothing is mounted there.
+fn superblock_read_only(mountinfo: &str, mount_point: &str) -> Option<bool> {
+    mountinfo.lines().rev().find_map(|line| {
+        let (left, right) = line.split_once(" - ")?;
+        let path = left.split(' ').nth(4)?;
+        let opts = right.split(' ').nth(2)?;
+        (rynas_removable::scan::decode_mount(path) == mount_point).then(|| opts.split(',').any(|o| o == "ro"))
+    })
+}
+
 /// The real [`PlugIo`]: the backup and removable drives services.
 pub struct SystemIo {
     removable: Arc<RemovableSvc>,
@@ -738,6 +755,15 @@ impl PlugIo for SystemIo {
     fn remount(&self, ctx: TaskCtx, volume: String, read_only: bool) -> BoxFut<Result<bool, String>> {
         let r = self.removable.clone();
         Box::pin(async move { crate::removable::remount_for(&r, ctx, &volume, read_only).await })
+    }
+
+    fn mounted_read_only(&self, mount_point: &str) -> Result<bool, String> {
+        // --dry-system only logs the remount: the fake tree's mounts stay as they were
+        if self.restic.dry {
+            return Ok(true);
+        }
+        let table = std::fs::read_to_string(self.root().join("proc/self/mountinfo")).map_err(|e| format!("the mount table: {e}"))?;
+        superblock_read_only(&table, mount_point).ok_or_else(|| format!("{mount_point} is not mounted"))
     }
 
     fn eject(&self, ctx: TaskCtx, drive: String) -> BoxFut<Result<RemoveMethod, String>> {
