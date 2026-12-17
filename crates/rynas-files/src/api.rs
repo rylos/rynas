@@ -693,7 +693,8 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 read_only_listing(&mut listing);
             }
             let space = fsops::space(&real).map(|(free, total)| json!({"free": free, "total": total}));
-            let mut v = json!({ "entries": listing.entries, "writable": listing.writable, "space": space, "recycle": r.share.recycle });
+            let owners = fsops::OwnerNames::of(&listing.entries);
+            let mut v = json!({ "entries": listing.entries, "writable": listing.writable, "space": space, "recycle": r.share.recycle, "users": owners.users, "groups": owners.groups });
             if r.share.read_only {
                 v["read_only"] = json!(true);
             }
@@ -1341,6 +1342,8 @@ mod tests {
         // a normal share is untouched
         let docs = call(&ctx, "GET", "list", &[("path", "/Docs")]).unwrap();
         assert!(docs.get("read_only").is_none());
+        // the names of the entries' owners and groups, once beside them
+        assert!(docs["users"].is_object() && docs["groups"].is_object());
     }
 
     #[test]

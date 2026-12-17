@@ -399,6 +399,7 @@ files.settings.relative_dates_hint	«3 ч назад» вместо «29 окт 
 files.settings.full_dates	Всегда полные даты
 files.settings.full_dates_hint	День, месяц, год и время для каждого файла, а не время для последних шести месяцев и год для более старых
 files.settings.permissions_column	Столбец «Права доступа»
+files.settings.owner_column	Столбец «Владелец»
 files.settings.size_column	Столбец «Размер»
 files.settings.modified_column	Столбец «Изменён»
 files.settings.type_column	Столбец «Тип»

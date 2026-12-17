@@ -389,6 +389,7 @@ export default {
   "files.settings.full_dates": "Always full dates",
   "files.settings.full_dates_hint": "Day, month, year and time for every file, instead of the time for the last six months and the year for older ones",
   "files.settings.permissions_column": "Permissions column",
+  "files.settings.owner_column": "Owner column",
   "files.settings.size_column": "Size column",
   "files.settings.modified_column": "Modified column",
   "files.settings.type_column": "Type column",

@@ -113,14 +113,24 @@ SHARES = [{"name": "Foto", "volume": "volume1", "comment": "", "recycle": True, 
 ]
 
 
-def entry(name, kind="f", size=0, age=3600, **extra):
-    return {"name": name, "kind": kind, "size": size, "mtime": NOW - age, "mode": 0o40755 if kind == "d" else 0o100644, **extra}
+# the owners' names, sent once beside the entries (uid 4242 has none: the column shows the number)
+USERS = {0: "root", 1026: "tester", 1500001: "maria.longsurname-example"}
+GROUPS = {0: "root", 100: "users", 1500513: "domain users"}
+
+
+def entry(name, kind="f", size=0, age=3600, uid=1026, gid=100, **extra):
+    return {"name": name, "kind": kind, "size": size, "mtime": NOW - age, "mode": 0o40755 if kind == "d" else 0o100644, "uid": uid, "gid": gid, **extra}
+
+
+def owners(entries):
+    return {"users": {str(e["uid"]): USERS[e["uid"]] for e in entries if e["uid"] in USERS},
+            "groups": {str(e["gid"]): GROUPS[e["gid"]] for e in entries if e["gid"] in GROUPS}}
 
 
 FOLDERS = {
     "/documents": [
-        entry("#recycle", "d", full=True), entry("Contracts", "d", age=86400 * 3), entry("Invoices 2026", "d", age=7200),
-        entry("Projects", "d", age=86400 * 40), entry("annual report.pdf", size=2_480_000, age=600),
+        entry("#recycle", "d", full=True, uid=0, gid=0), entry("Contracts", "d", age=86400 * 3), entry("Invoices 2026", "d", age=7200),
+        entry("Projects", "d", age=86400 * 40, uid=1500001, gid=1500513), entry("annual report.pdf", size=2_480_000, age=600, uid=4242),
         entry("budget.xlsx", size=88_000, age=86400), entry("notes.md", size=4_200, age=120),
         entry("a very long file name that should be truncated with an ellipsis and never widen the pane.txt", size=12_000),
         entry("backup.zip", size=734_000_000, age=86400 * 9), entry("logo.svg", size=7_100, age=86400 * 2),
@@ -132,8 +142,19 @@ FOLDERS = {
 
 def listing(path):
     if path in FOLDERS:
-        return {"entries": FOLDERS[path], "writable": True, "space": {"free": 1_600_000_000_000, "total": 3_900_000_000_000}, "recycle": True}
-    return {"entries": [], "writable": True, "space": None, "recycle": True}
+        return {"entries": FOLDERS[path], "writable": True, "space": {"free": 1_600_000_000_000, "total": 3_900_000_000_000}, "recycle": True, **owners(FOLDERS[path])}
+    return {"entries": [], "writable": True, "space": None, "recycle": True, "users": {}, "groups": {}}
+
+
+def search(path, q):
+    """Every item of the mock's folders below `path` whose name holds `q` ("*": all files)."""
+    hits = []
+    for folder, items in FOLDERS.items():
+        if folder != path and not folder.startswith(path.rstrip("/") + "/"):
+            continue
+        rel = folder[len(path):].strip("/")
+        hits += [{**e, "dir": rel} for e in items if q == "*" and e["kind"] != "d" or q != "*" and q.lower() in e["name"].lower()]
+    return {"hits": hits, "scanned": len(hits), "partial": False, **owners(hits)}
 
 
 def shares_info():
@@ -212,6 +233,8 @@ def route(name, q, body=None):
         return shares_info()
     if name == "list":
         return listing(path)
+    if name == "search":
+        return search(path, q.get("q", [""])[0])
     if name == "empties":
         # a folder the mock has no listing for is empty, but "Projects"; "Contracts" holds hidden files only
         ask = json.loads(body or b"{}")

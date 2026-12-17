@@ -24,7 +24,7 @@ export const DEFAULTS = {
   relativeDates: false,
   // the Modified column: day, month, year and time for every item
   fullDates: false,
-  columns: { mode: true, size: true, mtime: true, kind: false },
+  columns: { mode: true, owner: false, size: true, mtime: true, kind: false },
   colWidths: {}, // key → px, set by dragging a column's left edge in the list header
   singleClick: false,
   vimKeys: false,

@@ -72,6 +72,7 @@ function body(section) {
         row("files.settings.relative_dates", "files.settings.relative_dates_hint", sw("relativeDates")) +
         row("files.settings.full_dates", "files.settings.full_dates_hint", sw("fullDates")) +
         row("files.settings.permissions_column", "", sw("columns.mode")) +
+        row("files.settings.owner_column", "", sw("columns.owner")) +
         row("files.settings.size_column", "", sw("columns.size")) +
         row("files.settings.modified_column", "", sw("columns.mtime")) +
         row("files.settings.type_column", "", sw("columns.kind"))

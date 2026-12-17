@@ -186,11 +186,25 @@ export async function stream(route, params, onLine, signal, body) {
   return true;
 }
 
+// Each entry's owner and group by name, from the maps the NAS sends once beside the entries (the
+// number when it has no name for it). Nothing where nobody owns anything: in an archive, on a
+// remote server, on a phone.
+function withOwners(r, items) {
+  if (!Array.isArray(items)) return r;
+  const users = r.users || {};
+  const groups = r.groups || {};
+  for (const e of items) {
+    if (e.uid != null) e.owner = users[e.uid] ?? String(e.uid);
+    if (e.gid != null) e.group = groups[e.gid] ?? String(e.gid);
+  }
+  return r;
+}
+
 export const api = {
   init: () => call("init"),
   whoami: () => call("whoami"),
   shares: () => call("shares"),
-  list: (path) => call("list", { params: { path } }),
+  list: (path) => call("list", { params: { path } }).then((r) => withOwners(r, r?.entries)),
   stat: (path, signal) => call("stat", { params: { path }, signal }),
   media: (path, signal) => call("media", { params: { path }, signal }),
   checksum: (path, algo, onLine, signal) => stream("checksum", { path, algo }, onLine, signal),
@@ -202,7 +216,7 @@ export const api = {
   rename: (path, name) => call("rename", { params: { path, name }, body: {} }),
   // JSON lines: {done, total} while it runs, then {results, recovered}
   renames: (path, pairs, onLine) => stream("renames", { path }, onLine, undefined, { pairs }),
-  search: (path, q, signal, extra = {}) => call("search", { params: { path, q, ...extra }, signal }),
+  search: (path, q, signal, extra = {}) => call("search", { params: { path, q, ...extra }, signal }).then((r) => withOwners(r, r?.hits)),
   text: (path) => call("text", { params: { path } }),
   editOpen: (path) => call("edit", { params: { path } }),
   editSave: (path, text, stamp, force) => call("edit/save", { params: { path, stamp, force: force ? 1 : undefined }, body: text, raw: true }),

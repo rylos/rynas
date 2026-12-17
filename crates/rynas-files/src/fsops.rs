@@ -1,6 +1,7 @@
 //! What the interface reads and the quick changes it makes, run in the CGI
 //! process after it became the user.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, Metadata};
 use std::io;
@@ -60,6 +61,60 @@ pub struct Entry {
     /// for a recycle bin: whether something is in it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full: Option<bool>,
+    /// the owner and the group, by id (their names in [`OwnerNames`]); none inside an archive
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+}
+
+/// Most `id` commands run for one response ([`OwnerNames::of`]): a search over many unnamed ids stays quick.
+const ID_COMMANDS: usize = 16;
+
+/// The names of the owners and the groups of a listing's entries, once each beside them:
+/// `{uid: name}` and `{gid: name}`. An id nobody has stays out (the interface shows the number).
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub struct OwnerNames {
+    pub users: BTreeMap<u32, String>,
+    pub groups: BTreeMap<u32, String>,
+}
+
+impl OwnerNames {
+    /// Asked where the worker runs: rynasd's sandbox and the worker's own (Landlock fences
+    /// writes only, no seccomp of its own) leave the name service its sockets and caches
+    /// (winbind, sssd) as for any process of the user. An id it does not name is asked to
+    /// `id` (its groups' names kept for the gids), at most [`ID_COMMANDS`] times a response;
+    /// past that the interface shows the number.
+    pub fn of<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Self {
+        let from_id = std::cell::RefCell::new(BTreeMap::new());
+        let runs = std::cell::Cell::new(0);
+        let user = |uid| {
+            crate::identity::user_name(uid).or_else(|| {
+                if runs.get() >= ID_COMMANDS {
+                    return None;
+                }
+                runs.set(runs.get() + 1);
+                let (name, groups) = crate::identity::id_command(uid)?;
+                from_id.borrow_mut().extend(groups);
+                Some(name)
+            })
+        };
+        let group = |gid| crate::identity::group_name(gid).or_else(|| from_id.borrow().get(&gid).cloned());
+        Self::with(entries, user, group)
+    }
+
+    /// Each id asked once, however many entries share it.
+    fn with<'a>(entries: impl IntoIterator<Item = &'a Entry>, user: impl Fn(u32) -> Option<String>, group: impl Fn(u32) -> Option<String>) -> Self {
+        let (mut uids, mut gids) = (BTreeSet::new(), BTreeSet::new());
+        for e in entries {
+            uids.extend(e.uid);
+            gids.extend(e.gid);
+        }
+        // the users first: what `id` told of their groups names the gids the name service does not
+        let users = uids.into_iter().filter_map(|id| Some((id, user(id)?))).collect();
+        let groups = gids.into_iter().filter_map(|id| Some((id, group(id)?))).collect();
+        Self { users, groups }
+    }
 }
 
 fn kind(meta: &Metadata) -> char {
@@ -78,7 +133,7 @@ fn kind(meta: &Metadata) -> char {
 pub fn entry(path: &Path, name: String, meta: &Metadata) -> Entry {
     let kind = kind(meta);
     let (link_dir, outside) = if kind == 'l' { link(path) } else { (false, false) };
-    Entry { name, kind, size: if kind == 'd' { 0 } else { meta.len() }, mtime: meta.mtime(), mode: meta.mode() & 0o7777, link_dir, outside, thumb: false, readonly: kind == 'd' && readonly_subvolume(path, meta), full: None }
+    Entry { name, kind, size: if kind == 'd' { 0 } else { meta.len() }, mtime: meta.mtime(), mode: meta.mode() & 0o7777, link_dir, outside, thumb: false, readonly: kind == 'd' && readonly_subvolume(path, meta), full: None, uid: Some(meta.uid()), gid: Some(meta.gid()) }
 }
 
 /// For a symbolic link: whether it leads to a folder, and whether out of its share (then it
@@ -252,8 +307,8 @@ pub fn details(path: &Path) -> Result<Details, ApiError> {
         atime: meta.atime(),
         ctime: meta.ctime(),
         mode: meta.permissions().mode() & 0o7777,
-        owner: crate::identity::names("/etc/passwd", meta.uid()).unwrap_or_else(|| meta.uid().to_string()),
-        group: crate::identity::names("/etc/group", meta.gid()).unwrap_or_else(|| meta.gid().to_string()),
+        owner: crate::identity::user_name(meta.uid()).unwrap_or_else(|| meta.uid().to_string()),
+        group: crate::identity::group_name(meta.gid()).unwrap_or_else(|| meta.gid().to_string()),
         inode: meta.ino(),
         links: meta.nlink(),
         target,
@@ -577,6 +632,15 @@ pub struct SearchResult {
     pub hits: Vec<Hit>,
     pub scanned: u64,
     pub partial: bool,
+    #[serde(flatten)]
+    pub owners: OwnerNames,
+}
+
+impl SearchResult {
+    fn new(hits: Vec<Hit>, scanned: u64, partial: bool) -> Self {
+        let owners = OwnerNames::of(hits.iter().map(|h| &h.entry));
+        Self { hits, scanned, partial, owners }
+    }
 }
 
 /// What the search below a folder looks for: words that must all appear
@@ -639,7 +703,7 @@ pub fn search(root: &Path, pattern: &Pattern, limit: usize, budget: Duration, fi
         let Ok(rd) = crate::confine::read_dir(&root.join(&rel)) else { continue };
         for item in rd.flatten() {
             if (scanned.is_multiple_of(256) && Instant::now() > deadline) || hits.len() >= limit {
-                return SearchResult { hits, scanned, partial: true };
+                return SearchResult::new(hits, scanned, true);
             }
             let name = item.file_name().to_string_lossy().into_owned();
             if is_system_name(&name) || name == crate::shares::RECYCLE || name == "#snapshot" {
@@ -656,7 +720,7 @@ pub fn search(root: &Path, pattern: &Pattern, limit: usize, budget: Duration, fi
             }
         }
     }
-    SearchResult { hits, scanned, partial: false }
+    SearchResult::new(hits, scanned, false)
 }
 
 /// Space on the filesystem holding `path`: (free for the user, total).
@@ -756,6 +820,52 @@ mod tests {
         assert!(!g.matches("IMG_0001.jpeg"));
         assert!(Pattern::new("img_00??.*").matches("IMG_0042.heic"));
         assert!(!Pattern::new("  ").matches("x"));
+    }
+
+    #[test]
+    fn owner_names_once_each_and_unknown_ids_left_out() {
+        let e = |uid, gid| Entry { name: "x".into(), kind: 'f', size: 0, mtime: 0, mode: 0o644, link_dir: false, outside: false, thumb: false, readonly: false, full: None, uid, gid };
+        let entries = [e(Some(1026), Some(100)), e(Some(1026), Some(990)), e(Some(4242), Some(100)), e(None, None)];
+        let asked = std::cell::Cell::new(0);
+        let user = |id| {
+            asked.set(asked.get() + 1);
+            (id == 1026).then(|| "alice".to_string())
+        };
+        let group = |id| match id {
+            100 => Some("users".to_string()),
+            990 => Some("rynas-admin".to_string()),
+            _ => None,
+        };
+        let names = OwnerNames::with(&entries, user, group);
+        // 1026 and 4242: each asked once; 4242 has no name and stays out
+        assert_eq!(asked.get(), 2);
+        assert_eq!(names.users, BTreeMap::from([(1026, "alice".to_string())]));
+        assert_eq!(names.groups, BTreeMap::from([(100, "users".to_string()), (990, "rynas-admin".to_string())]));
+        // in JSON: maps of ids as strings, beside the entries
+        let v = serde_json::to_value(&names).unwrap();
+        assert_eq!(v, serde_json::json!({ "users": { "1026": "alice" }, "groups": { "100": "users", "990": "rynas-admin" } }));
+        // an entry without an owner (an archive's) sends no uid nor gid
+        let none = serde_json::to_value(&entries[3]).unwrap();
+        assert!(none.get("uid").is_none() && none.get("gid").is_none());
+    }
+
+    #[test]
+    fn listings_and_searches_carry_the_owners() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("report.txt"), "x").unwrap();
+        let meta = fs::metadata(t.path().join("report.txt")).unwrap();
+        let listing = list(t.path()).unwrap();
+        let e = &listing.entries[0];
+        assert_eq!((e.uid, e.gid), (Some(meta.uid()), Some(meta.gid())));
+        let names = OwnerNames::of(&listing.entries);
+        assert_eq!(names.users.get(&meta.uid()), crate::identity::user_name(meta.uid()).as_ref());
+        let found = serde_json::to_value(search(t.path(), &Pattern::new("report"), 10, Duration::from_secs(5), false)).unwrap();
+        assert_eq!(found["hits"][0]["uid"], meta.uid());
+        assert_eq!(found["hits"][0]["gid"], meta.gid());
+        assert!(found["users"].is_object() && found["groups"].is_object());
+        if let Some(name) = crate::identity::user_name(meta.uid()) {
+            assert_eq!(found["users"][meta.uid().to_string()], name);
+        }
     }
 
     #[test]

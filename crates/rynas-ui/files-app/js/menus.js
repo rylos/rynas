@@ -229,6 +229,7 @@ export const menuMethods = {
     openMenu(x, y, [
       { title: t("files.common.columns") },
       { label: (c.mode ? "✓ " : "") + t("files.common.permissions"), action: () => toggle("mode") },
+      { label: (c.owner ? "✓ " : "") + t("files.pane.owner"), action: () => toggle("owner") },
       { label: (c.size ? "✓ " : "") + t("files.common.size"), action: () => toggle("size") },
       { label: (c.mtime ? "✓ " : "") + t("files.common.modified"), action: () => toggle("mtime") },
       { label: (c.kind ? "✓ " : "") + t("files.common.type"), action: () => toggle("kind") },

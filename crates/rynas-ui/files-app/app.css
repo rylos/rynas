@@ -297,6 +297,11 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .cell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .cell.r { text-align: right; font-variant-numeric: tabular-nums; }
 .cell.mono { font-family: var(--mono); font-size: .93em; }
+/* Owner: user and ":group" on one line of fixed height; narrower, the group wraps out of sight
+   first, then the user is cut with "…" */
+.cell.ow { display: flex; flex-wrap: wrap; height: 1.5em; line-height: 1.5em; }
+.cell.ow .u { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cell.ow .g { color: var(--muted); }
 .name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .gi { font-family: "eza-icons"; font-style: normal; display: inline-block; width: 1.25em; text-align: center; flex: none; --lh: 1; }
 .no-icons .gi:not(.keep) { display: none; }

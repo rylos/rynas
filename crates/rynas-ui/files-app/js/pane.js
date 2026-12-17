@@ -13,13 +13,14 @@ import { isHeic, HEIC_LIMIT, fillHeic } from "./heic.js";
 import { rememberArchive } from "./archive.js";
 import { isRemote } from "./conns.js";
 import { APPS_PATH } from "./appdata.js";
-import { BACKUPS_PATH, entryLabel, entryParts, entryTime, isBackupInternal, pathLabel, isPcFolder, compareSnapshots, isBackupTop, isWholeBackup } from "./backups.js";
+import { BACKUPS_PATH, atBackups, entryLabel, entryParts, entryTime, isBackupInternal, pathLabel, isPcFolder, compareSnapshots, isBackupTop, isWholeBackup } from "./backups.js";
 import { host, mount } from "./host.js";
 import { openVersions, hasVersions } from "./versions.js";
 import { atVersions, versionsEntryLabel, versionsPathLabel } from "./nasbackups.js";
 
 const COLS = {
   mode: { label: "files.common.permissions", width: "92px", cls: "mono pm" },
+  owner: { label: "files.pane.owner", width: "120px", cls: "ow" },
   size: { label: "files.common.size", width: "84px", cls: "r sz" },
   mtime: { label: "files.common.modified", width: "128px", cls: "mono dt" },
   kind: { label: "files.common.type", width: "130px", cls: "" },
@@ -77,6 +78,11 @@ function titleWidth(key, pane) {
   if (w && document.fonts.status === "loaded") titleWidths.set(text, w);
   return w;
 }
+// The narrowest each column gets before it gives way, in px: on a narrow pane the columns shrink
+// to these, then go one by one in DROP_ORDER (Type first, Size last) while Name keeps its minimum.
+const COL_MIN = { mode: 84, owner: 48, size: 60, mtime: 100, kind: 48 };
+const DROP_ORDER = ["kind", "mode", "owner", "mtime", "size"];
+const colMin = (key) => (key === "mtime" && prefs.fullDates ? 150 : COL_MIN[key]);
 /** A column's default width in px (before a saved one): never less than its title with the sort arrow. */
 const colDefault = (key, pane) =>
   Math.max(key === "mtime" && prefs.fullDates ? fullDateWidth(pane) : parseInt(COLS[key].width, 10), titleWidth(key, pane));
@@ -489,6 +495,7 @@ export class Pane {
       mtime: (a, b) => a.mtime - b.mtime || collator.compare(a.name, b.name),
       kind: (a, b) => collator.compare(kindLabel(a), kindLabel(b)) || collator.compare(a.name, b.name),
       mode: (a, b) => a.mode - b.mode || collator.compare(a.name, b.name),
+      owner: (a, b) => collator.compare(a.owner || "", b.owner || "") || collator.compare(a.group || "", b.group || "") || collator.compare(a.name, b.name),
       dir: (a, b) => collator.compare(a.dir || "", b.dir || "") || collator.compare(a.name, b.name),
     }[key] || ((a, b) => collator.compare(a.name, b.name));
     // the backups' place: a job's newest version always first
@@ -1142,21 +1149,17 @@ export class Pane {
     const nameMin = (this.search ? 120 : 160) - (width && width < 480 ? 40 : 0);
     const cols = [{ key: "name", label: "files.common.name", width: `minmax(${nameMin}px, 1fr)` }];
     if (this.search) cols.push({ key: "dir", label: "files.common.folder", width: "minmax(70px, .6fr)", cls: "" });
-    // a PC's snapshots on a narrow screen: the room goes to their names, not to permissions
-    const narrowPc = isPcFolder(this.path) && this.el.clientWidth > 0 && this.el.clientWidth < 600;
-    const wanted = Object.keys(COLS).filter((key) => prefs.columns[key] && !(narrowPc && key === "mode"));
-    // Every column shown whole, never cut nor scrolled sideways: what the list has room for
-    // once Name (and Folder) have their minimum, at the columns' default widths, the Modified
-    // column first, then Size, Type and Permissions.
-    let left = width ? width - nameMin - (this.search ? 70 + 12 : 0) : Infinity;
+    const wanted = Object.keys(COLS).filter((key) => prefs.columns[key]);
+    // Every column shown whole, never scrolled sideways. Beside Name (and Folder) at their
+    // minimum, each column narrows down to its own (colMin); when those no longer fit, the
+    // columns give way one at a time, Type first and Size last (DROP_ORDER).
+    const room = width ? width - nameMin - (this.search ? 70 + 12 : 0) : Infinity;
+    const shown = new Set(wanted);
+    const need = () => [...shown].reduce((n, key) => n + colMin(key) + 12, 0);
+    for (const key of DROP_ORDER) if (need() > room) shown.delete(key);
     // a column narrowed by hand keeps its width; one widened by hand takes what is left
     const base = (key) => Math.min(prefs.colWidths?.[key] || Infinity, colDefault(key, this));
-    const shown = new Set();
-    for (const key of ["mtime", "size", "kind", "mode"]) {
-      if (!wanted.includes(key) || base(key) + 12 > left) continue;
-      shown.add(key);
-      left -= base(key) + 12;
-    }
+    let left = room - [...shown].reduce((n, key) => n + base(key) + 12, 0);
     for (const key of wanted) {
       if (!shown.has(key)) continue;
       let w = base(key);
@@ -1166,8 +1169,9 @@ export class Pane {
         w += more;
         left -= more;
       }
-      // minmax(0, …): should the sums be off by a pixel, a cell is ellipsized, the row never wider
-      cols.push({ key, ...COLS[key], width: `minmax(0, ${w}px)`, resizable: true });
+      // from its minimum to its width: the grid gives the columns their width first, then
+      // Name the rest; short of room they shrink together, Name staying at its minimum
+      cols.push({ key, ...COLS[key], width: `minmax(${Math.min(colMin(key), w)}px, ${w}px)`, resizable: true });
     }
     this.colLeft = left;
     // the Name column's room: its minimum plus its share of what is left (Folder takes .6 of it)
@@ -1373,6 +1377,13 @@ export class Pane {
       }
       case "kind":
         return `<div class="cell" style="color:var(--muted)">${esc(kindLabel(e))}</div>`;
+      case "owner": {
+        // user and group on one line: narrower, the group drops out first, then the user is cut;
+        // nobody in particular owns a backup's or an archive's items
+        if (e.owner == null || atBackups(this.path) || atVersions(this.path)) return `<div class="cell ${c.cls}"></div>`;
+        const group = e.group != null ? `<span class="g">:${esc(e.group)}</span>` : "";
+        return `<div class="cell ${c.cls}" title="${esc(e.owner)}${e.group != null ? `:${esc(e.group)}` : ""}"><span class="u">${esc(e.owner)}</span>${group}</div>`;
+      }
     }
     return "";
   }

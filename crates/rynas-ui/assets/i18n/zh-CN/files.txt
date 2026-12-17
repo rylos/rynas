@@ -375,6 +375,7 @@ files.settings.relative_dates_hint	例如将「10 月 29 日 21:45」显示为�
 files.settings.full_dates	始终显示完整日期和时间
 files.settings.full_dates_hint	对所有文件显示年月日和时间。默认格式对最近六个月的文件显示时间，对更早的文件显示年份。
 files.settings.permissions_column	权限列
+files.settings.owner_column	所有者列
 files.settings.size_column	大小列
 files.settings.modified_column	修改时间列
 files.settings.type_column	类型列
