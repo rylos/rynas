@@ -80,7 +80,7 @@ depends = "$auto, adduser, libpam-runtime"
 # which must work without a shell: upstream's from rynas' apt repository when it is
 # configured, newer than Debian's and preferred by version, else Debian's), the firewall
 # (nftables)
-recommends = "rsync, samba, nfs-kernel-server, acl, avahi-daemon, wsdd2, btrbk, btrfs-progs, mdadm, lvm2, cryptsetup-bin, systemd-cryptsetup, smartmontools, hdparm, gdisk, iputils-arping, iputils-ping, 7zip, zstd, ffmpeg, unattended-upgrades, ntfs-3g, exfatprogs, dosfstools, restic, openssh-client, rclone, nftables"
+recommends = "rsync, samba, nfs-kernel-server, acl, avahi-daemon, wsdd2, btrbk, btrfs-progs, mdadm, lvm2, cryptsetup-bin, systemd-cryptsetup, smartmontools, hdparm, gdisk, iputils-arping, iputils-ping, 7zip, zstd, ffmpeg, poppler-utils, unattended-upgrades, ntfs-3g, exfatprogs, dosfstools, restic, openssh-client, rclone, nftables"
 # mtr-tiny: traceroute diagnostics as JSON; restic-rest-server: receiving backups of another
 # NAS
 suggests = "fail2ban, mtr-tiny, unrar, restic-rest-server"

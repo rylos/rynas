@@ -6,8 +6,9 @@
 //!    changed file gets a new thumbnail, nobody else's cache is ever read;
 //! 2. on volumes that come from another NAS, the thumbnails its photo app left in `@eaDir`
 //!    (only read, never written; only when they exist);
-//! 3. made now with ffmpeg (optional: `Recommends`), for photos and videos, and kept in the
-//!    cache. Without ffmpeg there is simply no thumbnail and the interface shows the icon.
+//! 3. made now with ffmpeg (optional: `Recommends`), for photos and videos, or with pdftoppm
+//!    (poppler-utils, optional too) for the first page of a PDF, and kept in the cache.
+//!    Without them there is simply no thumbnail and the interface shows the icon.
 //!
 //! The worker runs as the user: it can only make a thumbnail of a file it can read.
 
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 const FFMPEG: &str = "/usr/bin/ffmpeg";
+/// The first page of a PDF (poppler-utils): it turns a page marked as turned by itself.
+const PDFTOPPM: &str = "/usr/bin/pdftoppm";
 /// A sleeping disk spins up, a big photo decodes: then it gives up.
 const FFMPEG_WAIT: Duration = Duration::from_secs(15);
 /// A thumbnail bigger than this is not a thumbnail.
@@ -73,10 +76,14 @@ pub fn get(file: &Path, big: bool, cache: Option<&Path>) -> Option<Vec<u8>> {
     }
     let name = file.file_name()?.to_string_lossy().to_lowercase();
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-    if !makes_thumbnail(ext) {
+    let width = if big { BIG } else { SMALL };
+    let data = if ext == "pdf" {
+        pdf_page(file, width)?
+    } else if makes_thumbnail(ext) {
+        ffmpeg(file, width, ext)?
+    } else {
         return None;
-    }
-    let data = ffmpeg(file, if big { BIG } else { SMALL }, ext)?;
+    };
     if let Some(p) = cached {
         store(&p, &data);
     }
@@ -128,9 +135,30 @@ fn eadir(file: &Path, big: bool) -> Option<PathBuf> {
 /// is a photo or a video): the list marks those, so the interface asks for them.
 pub fn can_make(name: &str) -> bool {
     static FFMPEG_THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static PDFTOPPM_THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let lower = name.to_lowercase();
     let ext = lower.rsplit_once('.').map_or("", |(_, e)| e);
+    if ext == "pdf" {
+        return *PDFTOPPM_THERE.get_or_init(|| Path::new(PDFTOPPM).exists());
+    }
     makes_thumbnail(ext) && *FFMPEG_THERE.get_or_init(|| Path::new(FFMPEG).exists())
+}
+
+/// The first page of a PDF as a JPEG whose longer side is `width` pixels. Not `-scale-to-x`:
+/// pdftoppm applies it before a page's /Rotate, so a page turned by 90 degrees would come out
+/// half as wide (the long side does not care which way the page is turned).
+fn pdf_page(file: &Path, width: u32) -> Option<Vec<u8>> {
+    if !Path::new(PDFTOPPM).exists() {
+        return None;
+    }
+    let (ok, data) = run(PDFTOPPM, file, MAX_BYTES, |cmd, input| {
+        // pdftoppm takes a plain path, not ffmpeg's `file:` URL
+        let input = input.to_string_lossy().trim_start_matches("file:").to_string();
+        cmd.args(["-f", "1", "-l", "1", "-singlefile", "-jpeg", "-jpegopt", "quality=80"]);
+        cmd.args(["-scale-to", &width.to_string()]);
+        cmd.arg(input);
+    })?;
+    (ok && !data.is_empty() && data.len() as u64 <= MAX_BYTES && data.starts_with(&[0xff, 0xd8])).then_some(data)
 }
 
 /// The files of a folder that have a thumbnail in `@eaDir` already.
@@ -604,6 +632,40 @@ mod tests {
         store(&p, b"\xff\xd8cached");
         assert_eq!(get(&f, false, Some(&cache)).unwrap(), b"\xff\xd8cached");
         assert!(has_eadir(dir.path()).contains(std::ffi::OsStr::new("p.jpg")));
+    }
+
+    /// The width and height of a baseline JPEG (its SOF0 segment).
+    fn jpeg_size(d: &[u8]) -> (u16, u16) {
+        let mut i = 2;
+        while i + 9 < d.len() {
+            let (marker, len) = (d[i + 1], usize::from(u16::from_be_bytes([d[i + 2], d[i + 3]])));
+            if marker == 0xc0 {
+                return (u16::from_be_bytes([d[i + 7], d[i + 8]]), u16::from_be_bytes([d[i + 5], d[i + 6]]));
+            }
+            i += 2 + len;
+        }
+        (0, 0)
+    }
+
+    #[test]
+    fn a_pdf_thumbnail_is_its_first_page_turned_as_marked() {
+        if !Path::new(PDFTOPPM).exists() {
+            return; // poppler-utils is optional
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let page = |rotate: &str| format!("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]{rotate}>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");
+        let flat = dir.path().join("flat.pdf");
+        let turned = dir.path().join("turned.pdf");
+        std::fs::write(&flat, page("")).unwrap();
+        std::fs::write(&turned, page("/Rotate 90")).unwrap();
+        assert!(can_make("Report.PDF"));
+        assert_eq!(jpeg_size(&get(&flat, false, None).unwrap()), (SMALL as u16, SMALL as u16 / 2));
+        // turned: portrait, the long side still the size asked
+        assert_eq!(jpeg_size(&get(&turned, false, None).unwrap()), (SMALL as u16 / 2, SMALL as u16));
+        // not a PDF: nothing
+        let fake = dir.path().join("fake.pdf");
+        std::fs::write(&fake, b"hello").unwrap();
+        assert!(get(&fake, false, None).is_none());
     }
 
     /// A phone's HEIC (4000×2252 in 8×5 tiles of 512, with a 512×288 preview), as ffprobe

@@ -962,3 +962,10 @@ files.versions.restored_over	Versione ripristinata al posto dell'elemento
 files.versions.restore_failed	Il ripristino non è riuscito
 files.versions.open_in_backup	Apri in Backup
 files.versions.open_in_backup_hint	Apri la cartella di questa versione nella pagina Backup
+files.preview.audio_track	Traccia audio
+files.preview.full_screen	Schermo intero
+files.preview.no_subtitles	Senza sottotitoli
+files.preview.track_n	Traccia {n}
+files.pane.play	Riproduci
+files.pane.view	Visualizza
+files.pane.resize_info_panel	Ridimensiona il pannello informazioni

@@ -10,6 +10,7 @@ import { mount } from "./host.js";
 import { isHeic, heicURL } from "./heic.js";
 import { imageViewer } from "./zoom.js";
 import { isBrowsable } from "./archive.js";
+import { mediaPlayer, sidecars } from "./media.js";
 
 export function quickLook(pane, onDownload) {
   const files = pane.visible.filter((e) => e.kind !== "d" && !e.link_dir);
@@ -34,6 +35,8 @@ export function quickLook(pane, onDownload) {
   const body = $(".ql-body", dlg);
   const zoomBar = $(".ql-zoom", dlg);
   let viewer = null;
+  // the video or audio player of the file shown (media.js)
+  let player = null;
   // Images go on a stage the viewer can zoom and pan.
   const stage = (url) => {
     const el = h(`<div class="ql-stage"><img alt=""${url ? ` src="${url}"` : ""}></div>`);
@@ -54,6 +57,8 @@ export function quickLook(pane, onDownload) {
     const kind = previewKind(e);
     viewer?.destroy();
     viewer = null;
+    player?.destroy();
+    player = null;
     zoomBar.hidden = true;
     body.innerHTML = "";
     if (kind === "image" && isHeic(e.name)) {
@@ -78,11 +83,11 @@ export function quickLook(pane, onDownload) {
           img.src = api.thumb(e.path, true);
         } else nothing(e);
       };
-    } else if (kind === "video") {
-      body.append(h(`<video src="${src}" controls autoplay></video>`));
-      body.querySelector("video").onerror = () => nothing(e, t("files.preview.browser_cannot_play_format"));
-    } else if (kind === "audio") {
-      body.append(h(`<div style="text-align:center">${iconHTML(e, "keep").replace('class="gi', 'style="font-size:96px;display:block;margin-bottom:20px" class="gi')}<audio src="${src}" controls autoplay></audio></div>`));
+    } else if (kind === "video" || kind === "audio") {
+      // subtitle files beside it, from the folder shown (or the search results)
+      const subs = kind === "video" ? sidecars(e, pane.search ? pane.search.results : pane.entries || []) : [];
+      player = mediaPlayer(body, e, kind, subs, (why) => nothing(e, why), iconHTML(e, "keep"));
+      body.querySelector("video, audio").focus({ preventScroll: true });
     } else if (isBrowsable(e) && !pane.archive) {
       // like flea: what is inside, at a glance; Enter opens it as a folder
       body.append(h(`<div class="ql-wait">${t("files.common.loading")}</div>`));
@@ -130,6 +135,8 @@ export function quickLook(pane, onDownload) {
     if (files[index] !== e) return;
     viewer?.destroy();
     viewer = null;
+    player?.destroy();
+    player = null;
     zoomBar.hidden = true;
     body.innerHTML = `<div class="nopreview">${iconHTML(e, "keep")}<div>${esc(why || t("files.preview.no_preview_kind_file"))}</div></div>`;
   };
@@ -151,6 +158,10 @@ export function quickLook(pane, onDownload) {
   $(".open", dlg).onclick = () => open(api.view(files[index].path), "_blank");
   dlg.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    if (e.key === "Escape" && player?.escape()) return e.preventDefault();
+    // a menu of the player (subtitles) takes its own arrows and Enter
+    if (e.target.closest?.(".ql-mmenu")) return;
+    if (player?.key(e)) return e.preventDefault();
     if (e.key === "ArrowRight" || e.key === "ArrowDown") move(1), e.preventDefault();
     else if (e.key === "ArrowLeft" || e.key === "ArrowUp") move(-1), e.preventDefault();
     else if (viewer && (e.key === "+" || e.key === "=")) viewer.zoomIn(), e.preventDefault();
@@ -159,11 +170,17 @@ export function quickLook(pane, onDownload) {
     else if (viewer && e.key === "1") viewer.actual(), e.preventDefault();
     else if (e.key === " " && e.target.tagName !== "VIDEO" && e.target.tagName !== "AUDIO") dlg.close(), e.preventDefault();
   });
+  // Esc in full screen leaves it (the browser may handle the key itself): Quick Look stays
+  dlg.addEventListener("cancel", (e) => {
+    if (player?.escape()) e.preventDefault();
+  });
   dlg.addEventListener("click", (e) => {
-    if (e.target === body || (e.target.classList.contains("ql-stage") && !e.target.classList.contains("pannable"))) dlg.close();
+    if (e.target === body || (e.target.classList.contains("ql-media") && !e.target.classList.contains("full")) || (e.target.classList.contains("ql-stage") && !e.target.classList.contains("pannable"))) dlg.close();
   });
   dlg.addEventListener("close", () => {
     viewer?.destroy();
+    player?.destroy();
+    player = null;
     body.innerHTML = "";
     dlg.remove();
     pane.focus();

@@ -33,7 +33,7 @@ SynoFile is MIT and by the same author; its Rust code was moved, not rewritten.
 | Space analysis (rings), folder usage | `space`, `usage` |
 | Text editor: load/save with an mtime+size stamp guard (409 `conflict`), permissions, owner and group kept, symlinks saved on their target, hard links written in place | `edit`, `edit/save` |
 | Search below a folder (words or a glob) | `search` |
-| Thumbnails | own cache per user, `@eaDir` of migrated volumes read when present, ffmpeg (optional) |
+| Thumbnails | own cache per user, `@eaDir` of migrated volumes read when present, ffmpeg (optional), first page of a PDF with pdftoppm (optional) |
 | Resumable chunked uploads (chunks in any order, idempotent last chunk, completeness checked with `SEEK_HOLE`, abandoned parts swept after 24 h, 507 on a full volume) | `upload`, `upload/abort`, `exists` |
 | SMB 2/3 and SFTP connections, encrypted stored credentials (AES-256-GCM), own SSH key per user, SFTP host key pinned on first use, browse/preview/edit/upload/download/copy both ways | `conns*`, any route with a `/:<id>/…` path |
 | Favourites, preferences, per-folder view and sort, folder icon and colour | `prefs` (a JSON document the interface owns, ≤ 256 KiB) |
@@ -633,7 +633,8 @@ answer head, 610 s for `upload` and `edit/save`.
   `TasksMax=256`; capabilities unchanged (`CAP_SETUID`, `CAP_SETGID`, `CAP_DAC_READ_SEARCH`
   were already there).
 - Recommends `7zip`, `zstd` (opening `.tar.zst`: GNU tar runs it; creating one needs no
-  program, the worker links the system libzstd), `ffmpeg`; suggests `unrar`.
+  program, the worker links the system libzstd), `ffmpeg`, `poppler-utils` (PDF thumbnails);
+  suggests `unrar`.
 - rynasd options: `--files-worker` (default: next to rynasd), `--files-cache`.
 
 ### Tests

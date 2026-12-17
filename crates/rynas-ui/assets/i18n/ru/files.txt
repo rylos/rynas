@@ -1002,3 +1002,10 @@ files.versions.restored_over	Версия восстановлена на мес
 files.versions.restore_failed	Восстановление не удалось
 files.versions.open_in_backup	Открыть в Backup
 files.versions.open_in_backup_hint	Открыть папку этой версии на странице Backup
+files.preview.audio_track	Звуковая дорожка
+files.preview.full_screen	Во весь экран
+files.preview.no_subtitles	Без субтитров
+files.preview.track_n	Дорожка {n}
+files.pane.play	Воспроизвести
+files.pane.view	Просмотр
+files.pane.resize_info_panel	Изменить ширину панели сведений

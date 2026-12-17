@@ -942,3 +942,10 @@ files.versions.restored_over	版本已替换项目
 files.versions.restore_failed	恢复失败
 files.versions.open_in_backup	在备份中打开
 files.versions.open_in_backup_hint	在备份页面打开此版本的文件夹
+files.preview.audio_track	音轨
+files.preview.full_screen	全屏
+files.preview.no_subtitles	无字幕
+files.preview.track_n	音轨 {n}
+files.pane.play	播放
+files.pane.view	查看
+files.pane.resize_info_panel	调整信息面板宽度

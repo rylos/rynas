@@ -31,6 +31,7 @@ export const DEFAULTS = {
   confirmDelete: true,
   sidebar: true,
   info: false,
+  infoWidth: 0, // px, set by dragging the info panel's left edge (0: its default)
   view: "list",
   sort: { key: "name", dir: 1 },
   conflict: "ask",

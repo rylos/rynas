@@ -95,6 +95,9 @@ const GRID_IMAGE_MAX = 8 * 1024 * 1024;
 const GRID_IMAGE_MAX_SLOW = 2 * 1024 * 1024;
 // the info panel waits for the selection to settle before reading the item
 const INFO_DELAY = 120;
+// the info panel's width when dragged: from its default (290 px) up to a big preview
+const INFO_MIN = 220;
+const INFO_MAX = 720;
 // [value, label]: the names of the algorithms are not translated
 const SUM_ALGOS = [["sha256", "SHA-256"], ["sha1", "SHA-1"], ["md5", "MD5"], ["xxh128", "XXH128"]];
 // the algorithm last chosen, for the next file
@@ -227,6 +230,7 @@ export class Pane {
           <div class="scroller" tabindex="0"><div class="rows"></div></div>
           <div class="mnext"></div>
         </div>
+        <div class="info-grip" role="separator" aria-orientation="vertical" tabindex="0" aria-valuemin="${INFO_MIN}" aria-label="${t("files.pane.resize_info_panel")}"></div>
         <aside class="info" hidden></aside>
       </div>
       <footer class="statusbar"></footer>
@@ -237,6 +241,7 @@ export class Pane {
     this.scroller = $(".scroller", this.el);
     this.rowsEl = $(".rows", this.el);
     this.infoEl = $(".info", this.el);
+    this.gripInfo($(".info-grip", this.el));
     this.viewEl = $(".view", this.el);
     this.mcolsEl = $(".mcols", this.el);
     this.mnextEl = $(".mnext", this.el);
@@ -1601,7 +1606,10 @@ export class Pane {
     const e = list[0];
     const kind = previewKind(e);
     let preview = iconHTML(e, "keep");
-    if (e.thumb) preview = `<img src="${api.thumb(e.path, true)}" alt="">`;
+    // the panel's box grows with the panel: the big thumbnail once the small one would blur
+    const box = this.infoEl.clientWidth - 32;
+    const big = this.infoEl.clientWidth > 300 || box * (window.devicePixelRatio || 1) > 320;
+    if (e.thumb) preview = `<img src="${api.thumb(e.path, big)}" alt="">`;
     else if (kind === "image" && e.size < 15 * 1024 * 1024 && !/\.(heic|heif|tiff?)$/i.test(e.name)) preview = `<img src="${api.view(e.path)}" alt="">`;
     else if (isHeic(e.name) && e.size < HEIC_LIMIT) preview += `<img data-heic alt="">`;
     const u = this.dirSizes.get(e.path);
@@ -1617,8 +1625,7 @@ export class Pane {
         <dt>${t("files.pane.path")}</dt><dd style="font-family:var(--mono);font-size:11.5px">${esc(this.app.displayPath(e.path))}</dd>
       </dl>
       <div class="actions">
-        ${isDirLike(e) ? "" : `<button class="btn small dl">${svg("download")} ${t("files.common.download")}</button><button class="btn small info-preview">${svg("eye")} ${t("files.common.preview")}</button>`}
-        ${this.app.editable(this, e) ? `<button class="btn small info-edit">${svg("rename")} ${t("files.common.edit")}</button>` : ""}
+        ${isDirLike(e) ? "" : this.infoButtons(e, kind)}
         <button class="btn small cp">${svg("link")} ${t("files.common.copy_path")}</button>
         ${hasVersions(e, this) && !isWholeBackup(e.path) ? `<button class="btn small info-versions">${svg("clock")} ${t("files.versions.versions_button")}</button>` : ""}
       </div>
@@ -1629,6 +1636,8 @@ export class Pane {
     if (pickable) $(".preview-box", this.infoEl).onclick = (ev) => pickIcon(ev.currentTarget, e.path);
     $(".dl", this.infoEl)?.addEventListener("click", () => this.app.download([e]));
     $(".info-preview", this.infoEl)?.addEventListener("click", () => this.app.quickLook(this));
+    $(".info-play", this.infoEl)?.addEventListener("click", () => this.playInInfo(e, kind));
+    $(".info-open", this.infoEl)?.addEventListener("click", () => open(api.view(e.path), "_blank", "noopener"));
     $(".info-edit", this.infoEl)?.addEventListener("click", () => this.app.edit(this, e));
     $(".cp", this.infoEl).onclick = () => this.app.copyPaths([e], "nas");
     fillHeic(this.infoEl, () => e, 1024);
@@ -1693,6 +1702,94 @@ export class Pane {
    * big file takes a while, with a bar), kept for the file as long as it does not change,
    * copied with a click, compared with a pasted one.
    */
+  /**
+   * The info panel's left edge: drag it (or focus it and press Left/Right) to widen the panel,
+   * and its preview with it; a double click gives back the default width. The CSS keeps the
+   * files at least 420 px wide whatever was saved.
+   */
+  gripInfo(grip) {
+    const main = this.el;
+    const apply = (w) => (w ? main.style.setProperty("--info-w", `${w}px`) : main.style.removeProperty("--info-w"));
+    apply(prefs.infoWidth);
+    const now = () => Math.round(this.infoEl.getBoundingClientRect().width);
+    const max = () => Math.max(INFO_MIN, Math.min(INFO_MAX, Math.round(main.getBoundingClientRect().width) - 420));
+    let w = 0;
+    const resize = (nw) => {
+      w = Math.round(Math.min(max(), Math.max(INFO_MIN, nw)));
+      grip.setAttribute("aria-valuenow", w);
+      apply(w);
+    };
+    const store = () => {
+      if (w && w !== prefs.infoWidth) {
+        save({ infoWidth: w });
+        for (const p of this.app.allPanes()) if (p !== this) p.el.style.setProperty("--info-w", `${w}px`);
+      }
+      // a picture now too small (or bigger than needed) is asked again
+      this.renderInfo();
+    };
+    grip.ondblclick = () => {
+      w = 0;
+      save({ infoWidth: 0 });
+      for (const p of this.app.allPanes()) p.el.style.removeProperty("--info-w");
+      this.renderInfo();
+    };
+    let timer = 0;
+    grip.onkeydown = (e) => {
+      const step = e.shiftKey ? 32 : 8;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      grip.setAttribute("aria-valuemax", max());
+      resize(now() + (e.key === "ArrowLeft" ? step : -step));
+      e.preventDefault();
+      e.stopPropagation();
+      clearTimeout(timer);
+      timer = setTimeout(store, 600);
+    };
+    grip.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      const x0 = e.clientX;
+      const w0 = now();
+      w = w0;
+      grip.setAttribute("aria-valuemax", max());
+      grip.classList.add("drag");
+      // the panel is on the right: dragging its left edge to the left widens it
+      grip.onpointermove = (ev) => resize(w0 + x0 - ev.clientX);
+      grip.onpointerup = grip.onpointercancel = () => {
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+        grip.classList.remove("drag");
+        if (w !== w0) store();
+      };
+    };
+  }
+
+  /** The info panel's buttons for a file: what shows it (by kind), Open, Edit (text), Download. */
+  infoButtons(e, kind) {
+    const media = kind === "video" || kind === "audio";
+    const show = media
+      ? `<button class="btn small info-play">${svg("play")} ${t("files.pane.play")}</button>`
+      : `<button class="btn small info-preview" title="${t("files.common.preview")} (${keyText("Space")})">${svg("eye")} ${t(kind === "image" ? "files.pane.view" : "files.common.preview")}</button>`;
+    // a browser tab shows what the browser can show; the rest it downloads (the Download button)
+    const opens = kind !== "other" && kind !== "dir" && !this.archive;
+    return `${show}
+      ${opens ? `<button class="btn small info-open" title="${t("files.preview.open_in_new_browser_tab")}">${svg("external")} ${t("files.common.open")}</button>` : ""}
+      ${this.app.editable(this, e) ? `<button class="btn small info-edit">${svg("rename")} ${t("files.common.edit")}</button>` : ""}
+      <button class="btn small dl">${svg("download")} ${t("files.common.download")}</button>`;
+  }
+
+  /** A video or a song played in the info panel's box, where its picture was. */
+  playInInfo(e, kind) {
+    const box = $(".preview-box", this.infoEl);
+    if (!box) return;
+    const src = api.view(e.path);
+    const poster = e.thumb ? ` poster="${api.thumb(e.path, true)}"` : "";
+    box.classList.add("playing");
+    box.innerHTML = kind === "video" ? `<video src="${src}"${poster} controls autoplay playsinline></video>` : `${iconHTML(e, "keep")}<audio src="${src}" controls autoplay></audio>`;
+    const el = box.querySelector("video, audio");
+    el.onerror = () => toast(t("files.preview.browser_cannot_play_format"), { kind: "error" });
+    $(".info-play", this.infoEl)?.remove();
+  }
+
   bindChecksum(e, root = this.infoEl) {
     const box = $(".checksum", root);
     const inDialog = root !== this.infoEl;

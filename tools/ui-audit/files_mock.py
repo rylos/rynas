@@ -15,7 +15,9 @@ whose only item was refused (`permission_denied`), for the error list and summar
 with a recycle bin, the Photos test library's folder, where `exists` and the jobs `delete`
 (into `#recycle/<folders>/<name>`, `Copy #n of <name>` when taken, or for good) and `move`
 (a name taken keeps both: `<stem> (2).<ext>`) and `upload` (one chunk, over the file) really
-happen, for the Photos Trash and sidecars.
+happen, for the Photos Trash and sidecars; there `list`, `stat` and `text` read the folder, `view`
+serves its files (with byte ranges: a video seeks) and `thumb` makes a picture of a video (ffmpeg)
+or of a PDF's first page (pdftoppm), for Quick Look and the info panel.
 Test only: no file is read or written, except in mode `photos` inside the folder given.
 """
 import http.client
@@ -212,8 +214,40 @@ def photos_exists(path, body):
     return {"taken": out}
 
 
+def photos_list(path):
+    import os
+    folder = real(path)
+    out = []
+    for n in sorted(os.listdir(folder)):
+        m = os.lstat(os.path.join(folder, n))
+        d = os.path.isdir(os.path.join(folder, n))
+        ext = n.rsplit(".", 1)[-1].lower()
+        out.append({**entry(n, "d" if d else "f", 0 if d else m.st_size, int(NOW - m.st_mtime)),
+                    **({"thumb": True} if ext in ("pdf", "mp4", "webm", "jpg", "png") else {})})
+    return {"entries": out, "writable": True, "space": {"free": 1_600_000_000_000, "total": 3_900_000_000_000}, "recycle": True, **owners(out)}
+
+
+def photos_thumb(path, big):
+    import subprocess
+    f = real(path)
+    w = "1280" if big else "320"
+    if f.lower().endswith(".pdf"):
+        cmd = ["pdftoppm", "-f", "1", "-l", "1", "-singlefile", "-jpeg", "-scale-to", w, f]
+    else:
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", f, "-frames:v", "1", "-vf", f"scale='min({w},iw)':-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1"]
+    r = subprocess.run(cmd, capture_output=True, timeout=20)
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
 def route(name, q, body=None):
     path = q.get("path", [""])[0]
+    if MODE == "photos" and name == "list" and path.startswith("/Foto"):
+        return photos_list(path)
+    if MODE == "photos" and name == "text":
+        with open(real(path), "rb") as f:
+            data = f.read(512 * 1024)
+        import os
+        return {"text": data.decode("utf-8", "replace"), "binary": b"\0" in data[:8192], "size": os.path.getsize(real(path)), "truncated": False}
     if MODE == "photos" and name == "jobs/new":
         return photos_job(body)
     if MODE == "photos" and name == "exists":
@@ -276,7 +310,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.answer(401, {"code": "unauthenticated", "message": "no session"})
             if MODE == "error":
                 return self.answer(503, {"code": "backend_unavailable", "message": "files worker down (mock)"})
-            out = route(u.path[len("/api/v1/files/"):], urllib.parse.parse_qs(u.query), body)
+            name, q = u.path[len("/api/v1/files/"):], urllib.parse.parse_qs(u.query)
+            if MODE == "photos" and name == "view":
+                return self.serve_file(real(q["path"][0]))
+            if MODE == "photos" and name == "thumb":
+                data = photos_thumb(q["path"][0], q.get("size", [""])[0] == "big")
+                return self.answer(200, data, "image/jpeg") if data else self.answer(404, {"code": "not_found", "message": "no thumbnail"})
+            out = route(name, q, body)
             if out is None:
                 return self.answer(404, {"code": "not_found", "message": "not in the mock"})
             return self.answer(200, out)
@@ -292,6 +332,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def serve_file(self, f):
+        import mimetypes
+        import os
+        size = os.path.getsize(f)
+        start, end, status = 0, size - 1, 200
+        rng = self.headers.get("Range") or ""
+        if rng.startswith("bytes="):
+            a, _, b = rng[6:].split(",")[0].partition("-")
+            start = int(a) if a else max(0, size - int(b))
+            end = min(size - 1, int(b)) if a and b else size - 1
+            status = 206
+        with open(f, "rb") as fh:
+            fh.seek(start)
+            data = fh.read(end - start + 1)
+        ctype = {".srt": "application/x-subrip", ".vtt": "text/vtt"}.get(os.path.splitext(f)[1].lower()) or mimetypes.guess_type(f)[0] or "application/octet-stream"
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = handle_any
 
