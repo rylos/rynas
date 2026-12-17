@@ -720,6 +720,16 @@ img[data-heic]:not([src]) { display: none; }
 .ql-mtools .icon-btn { color: #e4e7ec; background: rgba(12, 14, 18, .62); }
 .ql-mtools .icon-btn:hover { background: rgba(12, 14, 18, .86); }
 .ql-mtools .icon-btn.on { color: #7cb4ff; }
+/* the technical details (ⓘ or I) at the top left, over the picture, never taking a click */
+.ql-stats {
+  position: absolute; top: 8px; left: 8px; z-index: 1; max-width: calc(100% - 16px); padding: 8px 12px; border-radius: 8px;
+  background: rgba(8, 10, 14, .78); color: #e4e7ec; font-size: 12px; line-height: 1.45; pointer-events: none;
+}
+.ql-stats dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1px 12px; margin: 0; }
+.ql-stats dt { color: #98a2b3; white-space: nowrap; }
+.ql-stats dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+/* a narrow video: below the player's tools, which it would cover (media.js) */
+.ql-stats.below { top: 48px; }
 .ql-mtools .icon-btn[hidden] { display: none; }
 .ql-mmenu {
   position: absolute; top: calc(100% + 4px); right: 0; z-index: 2; min-width: 180px; max-width: min(320px, 80vw); max-height: 60vh;

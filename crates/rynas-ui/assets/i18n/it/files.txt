@@ -966,6 +966,14 @@ files.preview.audio_track	Traccia audio
 files.preview.full_screen	Schermo intero
 files.preview.no_subtitles	Senza sottotitoli
 files.preview.track_n	Traccia {n}
+files.preview.technical_details	Dettagli tecnici
+files.preview.container	Contenitore
+files.preview.frame_rate	Fotogrammi al secondo
+files.preview.dropped_frames	Fotogrammi persi
+files.preview.n_of_total	{n} su {total}
+files.preview.audio_tracks	Tracce audio
+files.preview.buffered_ahead	Caricato in anticipo
+files.preview.position	Punto di riproduzione
 files.pane.play	Riproduci
 files.pane.view	Visualizza
 files.pane.resize_info_panel	Ridimensiona il pannello informazioni

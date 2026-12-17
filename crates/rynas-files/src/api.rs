@@ -486,6 +486,11 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
             if body.op == Op::Sync && !body.permanent && r.share.recycle {
                 recycle.push(RecycleRoot { name: r.share.name.clone(), path: r.share.path.clone() });
             }
+            // without a bin a replaced file is lost: only when the user was told and said so
+            // (`permanent`), never because the bin was turned off since
+            if body.op == Op::Sync && !body.permanent && !r.share.recycle {
+                return Err(ApiError::invalid("permanent", t!("the destination has no recycle bin: the files it would replace would be lost")));
+            }
             add_root(r.share);
             writes_in(r.share);
             if r.share.app.is_some() {
@@ -1262,7 +1267,7 @@ mod tests {
         let mut shares = with_apps();
         shares.push(Share { name: "Docs".into(), path: "/srv/vol2/Docs".into(), ..Default::default() });
         let sync = |sources: &[&str], dest: &str, members: &[&str]| {
-            let body: NewJob = serde_json::from_value(json!({ "op": "sync", "sources": sources, "dest": dest, "members": members, "conflict": "overwrite" })).unwrap();
+            let body: NewJob = serde_json::from_value(json!({ "op": "sync", "sources": sources, "dest": dest, "members": members, "conflict": "overwrite", "permanent": true })).unwrap();
             job_spec(&shares, &[], &body)
         };
         // a whole shared folder may be the source; it writes in the destination only
@@ -1281,14 +1286,21 @@ mod tests {
         assert!(sync(&["/Photos"], "/Photos/sub", &["a"]).is_err());
         assert!(sync(&["/Photos/sub"], "/Photos", &["a"]).is_err());
         assert!(sync(&["/Photos"], "/:abc/share", &["a"]).is_err());
+        // replacing for good only when asked: a destination without a bin needs `permanent`
+        let body = |dest: &str, permanent: bool| serde_json::from_value::<NewJob>(json!({ "op": "sync", "sources": ["/Docs"], "dest": dest, "members": ["a"], "conflict": "overwrite", "permanent": permanent })).unwrap();
+        assert!(job_spec(&shares, &[], &body("/Photos", false)).unwrap().recycle.iter().any(|r| r.name == "Photos"));
+        assert!(job_spec(&shares, &[], &body("/Photos", true)).unwrap().recycle.is_empty());
+        let mut back = body("/Docs/x", false);
+        back.sources = vec!["/Photos".into()];
+        assert!(job_spec(&shares, &[], &back).is_err());
         // the checks: members for a synchronization, the job's own sources for a deletion,
         // groups resolved in the user's shares
         let with = |v: serde_json::Value| job_spec(&shares, &[], &serde_json::from_value::<NewJob>(v).unwrap());
         let seen = json!({ "size": 1, "mtime": 2 });
-        let spec = with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "expect": [{ "path": "a", "seen": seen }], "expect_dest": [{ "path": "a" }] })).unwrap();
+        let spec = with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "permanent": true, "expect": [{ "path": "a", "seen": seen }], "expect_dest": [{ "path": "a" }] })).unwrap();
         assert_eq!(spec.expect[0].path, PathBuf::from("a"));
         assert_eq!(spec.expect_dest[0].seen, None);
-        assert!(with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "expect": [{ "path": "../a", "seen": seen }] })).is_err());
+        assert!(with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "permanent": true, "expect": [{ "path": "../a", "seen": seen }] })).is_err());
         let spec = with(json!({ "op": "delete", "sources": ["/Photos/a"], "expect": [{ "path": "/Photos/a", "seen": seen }], "keep": [[{ "path": "/Photos/a", "seen": seen }, { "path": "/Docs/b", "seen": seen }]] })).unwrap();
         assert_eq!(spec.keep[0][1].path, PathBuf::from("/srv/vol2/Docs/b"));
         assert!(with(json!({ "op": "delete", "sources": ["/Photos/a"], "expect": [{ "path": "/Photos/other", "seen": seen }] })).is_err());

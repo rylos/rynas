@@ -24,6 +24,7 @@ import http.client
 import http.server
 import json
 import random
+import re
 import sys
 import time
 import urllib.parse
@@ -379,6 +380,10 @@ def route(name, q, body=None):
         return {"jobs": [xfer_job()] if MODE in ("xfer", "xferdone", "xfererr") else [denied_job()] if MODE == "denied" else [], "now": int(time.time() * 1000)}
     if name in ("prefs", "conns"):
         return {} if name == "prefs" else {"conns": [], "key": None}
+    if MODE == "photos" and name == "media" and re.search(r"\.(mp4|mkv|mov|webm)$", path, re.I):
+        # what the NAS's probe answers for a film (Quick Look's technical details)
+        return {"container": "mov", "duration": 30.0, "bitrate": 2752, "width": 3840, "height": 2160, "audioTracks": 2, "subtitles": 1,
+                "video": {"codec": "hevc", "fps": 29.97, "hdr": "HDR10 (PQ)"}, "audio": {"codec": "aac", "rate": 48000, "channels": "stereo"}}
     if name in ("usage", "media"):
         return {}
     return None
