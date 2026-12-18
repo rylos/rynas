@@ -7317,6 +7317,8 @@ dev.again	Ricomincia
 dev.sec_text	I telefoni abbinati all'app accedono con una chiave propria; revocane uno qui se lo perdi.
 dev.app	App Android
 dev.app_scan	Inquadra con il telefono
+dev.app_qr_show	Mostra codice QR
+dev.app_qr_hide	Nascondi codice QR
 dev.app_download	Scarica l'APK
 dev.app_signer	SHA-256 del certificato di firma
 dev.app_qr	Codice QR con il link per scaricare l'app Android

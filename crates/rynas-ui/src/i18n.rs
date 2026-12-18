@@ -3502,6 +3502,8 @@ dict! { BLOB, LENS;
     "dev.sec_text" => "Phones paired with the app sign in with a key of their own; revoke one here if it is lost.";
     "dev.app" => "Android app";
     "dev.app_scan" => "Scan with your phone";
+    "dev.app_qr_show" => "Show QR code";
+    "dev.app_qr_hide" => "Hide QR code";
     "dev.app_download" => "Download APK";
     "dev.app_signer" => "Signing certificate SHA-256";
     "dev.app_qr" => "QR code with the download link of the Android app";

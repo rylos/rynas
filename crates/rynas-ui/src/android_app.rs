@@ -28,7 +28,18 @@ fn fingerprint(hex: &str) -> String {
         .join(":")
 }
 
-/// The QR code, the download link and what the NAS knows of the published app.
+/// Which app's QR code is shown, shared by the boxes of one page or dialog: one code at a
+/// time, so the phone's camera never picks the wrong one.
+#[derive(Clone, Copy)]
+struct ShownQr(RwSignal<Option<&'static str>>);
+
+/// Shares one [`ShownQr`] among the boxes below, none shown (or `first` shown).
+fn provide_shown(first: Option<&'static str>) {
+    provide_context(ShownQr(RwSignal::new(first)));
+}
+
+/// What the NAS knows of the published app, the download link and, on request, its QR code
+/// (large, one at a time among the boxes sharing a [`ShownQr`]).
 #[component]
 pub fn AndroidAppBox(
     /// The RyNAS Photos app instead of the management app.
@@ -45,6 +56,8 @@ pub fn AndroidAppBox(
     } else {
         (URL, ANDROID_APK_URL, "dev.app_qr")
     };
+    let shown = use_context::<ShownQr>().unwrap_or_else(|| ShownQr(RwSignal::new(None))).0;
+    let open = move || shown.get() == Some(apk);
     let app = Remote::<AndroidApp>::new(url);
     let release = move || match app.data.get() {
         Some(AndroidApp::Available(r)) => Some(r),
@@ -52,9 +65,7 @@ pub fn AndroidAppBox(
     };
     view! {
         <div class="apk">
-            <QrSvg text=apk label=qr_label />
             <div class="apk-body">
-                <strong>{tr("dev.app_scan")}</strong>
                 {move || release().map(|r| view! {
                     <p class="muted small tnum">{tf("about.version", &[("version", &r.version)])}" · "{i18n::bytes_si(r.size)}</p>
                 })}
@@ -66,9 +77,22 @@ pub fn AndroidAppBox(
                     };
                     Some(view! { <p class="muted small">{tr(key)}</p> })
                 }}
-                <a class="btn" href=apk rel="noopener noreferrer">
-                    <Icon icon=icons::DOWNLOAD size=16 /><span class="btn-label">{tr("dev.app_download")}</span>
-                </a>
+                <div class="apk-actions">
+                    <button type="button" class=move || if open() { "btn" } else { "btn primary" } aria-expanded=move || open().to_string()
+                        on:click=move |_| shown.update(|s| *s = if *s == Some(apk) { None } else { Some(apk) })>
+                        <Icon icon=icons::QR_CODE size=16 />
+                        <span class="btn-label">{move || tr(if open() { "dev.app_qr_hide" } else { "dev.app_qr_show" })}</span>
+                    </button>
+                    <a class="btn ghost" href=apk rel="noopener noreferrer">
+                        <Icon icon=icons::DOWNLOAD size=16 /><span class="btn-label">{tr("dev.app_download")}</span>
+                    </a>
+                </div>
+                <Show when=open>
+                    <div class="apk-qr">
+                        <QrSvg text=apk label=qr_label />
+                        <strong>{tr("dev.app_scan")}</strong>
+                    </div>
+                </Show>
                 {move || release().map(|r| view! {
                     <details class="fold sub">
                         <summary><Icon icon=icons::CHEVRON_RIGHT size=14 />{tr("dev.app_signer")}</summary>
@@ -84,6 +108,7 @@ pub fn AndroidAppBox(
 /// Surveillance only for a user with Surveillance).
 #[component]
 pub fn AndroidAppCard() -> impl IntoView {
+    provide_shown(None);
     view! {
         <section class="card widget" style="--i:0">
             <WidgetHead icon=icons::SMARTPHONE title="dev.app" />
@@ -113,6 +138,8 @@ pub fn AndroidAppDialog(
     #[prop(optional)]
     photos_only: bool,
 ) -> impl IntoView {
+    // a single app shows its code at once; several wait for the one asked
+    provide_shown(photos_only.then_some(ANDROID_PHOTOS_APK_URL));
     let both = move || !photos_only && photos_on();
     let cams = move || !photos_only && surveillance_on();
     let several = move || both() || cams();
