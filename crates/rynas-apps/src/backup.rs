@@ -200,7 +200,7 @@ mod tests {
     fn the_catalogue_presets_load_and_map_to_dumps() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
         let mut with = Vec::new();
-        for id in ["immich", "nextcloud", "paperless-ngx", "vaultwarden", "mealie"] {
+        for id in ["immich", "nextcloud", "paperless-ngx", "vaultwarden"] {
             let m: AppManifest = toml::from_str(&std::fs::read_to_string(dir.join(id).join("app.toml")).unwrap()).unwrap();
             let p = presets(&m);
             assert!(!p.is_empty(), "{id} has dump presets");

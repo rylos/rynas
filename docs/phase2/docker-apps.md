@@ -25,6 +25,8 @@ D-APPCAT, adopted after D-DOCKER, moves the catalogue into **phase 2**. That sup
   - Dockge: last release v1.5.0, March 2025.
   - Portainer must be at least 2.33.5 LTS or 2.36 STS to work with Docker 29.
   - The one-click managers are offered in this order: **Arcane, Dockhand, Portainer CE, Dockge**.
+    (2026-12-18: only Arcane is left in the catalogue; the others are still detected as
+    managers of stacks they made.)
   - Sources: https://www.bitdoze.com/arcane-vs-dockhand/ · https://www.bitdoze.com/portainer-alternatives/
 - **Test target.** The DS920+ has no Docker today: `/volume1` is 3.7 TB on md + btrfs, with 4 GB of RAM. The catalogue's RAM gates matter there.
 
@@ -2222,7 +2224,7 @@ Any other file is an error. `<id>` is `[a-z0-9][a-z0-9-]*`, at most 40 character
 | `id`, `name` | identifier (= folder), display name |
 | `version` | package version `MAJOR.MINOR.PATCH`, bumped on every change of the entry; drives migrations and updates |
 | `app_version` | upstream version; the main service's image tag must equal it or start with `<app_version>-` |
-| `update_policy` | optional: which jumps of the main image an automatic update may take, `patch` · `minor` · `calver-patch` · `notify` (§5.8); absent = by the tag (calendar versions `calver-patch`, other versions `minor`). Every entry of the catalogue sets it (Home Assistant and cloudflared `calver-patch`; 0.x apps, Immich, Frigate, Jellyfin, Actual `patch`; the rest `minor`) |
+| `update_policy` | optional: which jumps of the main image an automatic update may take, `patch` · `minor` · `calver-patch` · `notify` (§5.8); absent = by the tag (calendar versions `calver-patch`, other versions `minor`). Every entry of the catalogue sets it (Home Assistant `calver-patch`; 0.x apps, Immich, Frigate `patch`; the rest `minor`) |
 | `description` | one line (≤ 140 characters) for the card |
 | `homepage`, `source`, `changelog_url` | `https://` URLs (`source` optional) |
 | `license` | SPDX expression of upstream |
@@ -2232,8 +2234,9 @@ Any other file is an error. `<id>` is `[a-z0-9][a-z0-9-]*`, at most 40 character
 | `main_service` | the service that is "the app" |
 | `host_network` | all services use `network_mode: host`; ports are then fixed and only informative |
 | `manager` | Docker manager: the main service mounts the Docker socket and `${RYNAS_STACKS_DIR}:${RYNAS_STACKS_DIR}` (same path); `web.public = "never"` |
-| `reverse_proxy` | a reverse proxy app (Nginx Proxy Manager, Traefik) that publishes host ports 80 and 443 itself: it must declare tcp ports with defaults 80 and 443, `relocatable = false`, not `proxied`, on a bridged network. The web access proxy owns 80/443, so the app installs only in external proxy mode (or without web access): the port check refuses it otherwise, and the card shows `reverse_proxy` so the UI can say so first. No other bridged entry may default to 80/443 tcp; reverse proxies are exempt from the unique-default rule for those two ports |
+| `reverse_proxy` | a reverse proxy app (no entry of the catalogue is one since 2026-12-18) that publishes host ports 80 and 443 itself: it must declare tcp ports with defaults 80 and 443, `relocatable = false`, not `proxied`, on a bridged network. The web access proxy owns 80/443, so the app installs only in external proxy mode (or without web access): the port check refuses it otherwise, and the card shows `reverse_proxy` so the UI can say so first. No other bridged entry may default to 80/443 tcp; reverse proxies are exempt from the unique-default rule for those two ports |
 | `featured` | listed in the catalogue's Featured section (a small curated pick; the UI shows it, it does not compute it). Catalogue presentation only: changing it alone does not bump `version`, since nothing installed changes |
+| `retired` | taken out of the catalogue: the card is shown only where the entry is installed, a new install (or plan) answers 409, and installed stacks keep their updates, web access and share sets. Needs `min_rynas` ≥ 0.9.64 (`RETIRED_MIN_RYNAS`). Deleting the entry from `apps/` later ends that: its stacks keep running, marked "No longer in the catalog" (`in_catalog: false`), with no updates (`/update` answers 404) until converted to a custom stack |
 | `[resources]` | `ram_min_mb` (install refused below), `ram_recommended_mb` (warning below) |
 | `[[ports]]` | `name`, `env` (host-port variable), `service`, `container`, `default`, `protocol` (`tcp`/`udp`), `purpose`, `relocatable` (default true; false for discovery and protocol ports and with `host_network`), `proxied` (HTTP port fronted by the web access proxy) |
 | `[web]` | see 6.3 |
@@ -2241,14 +2244,14 @@ Any other file is an error. `<id>` is `[a-z0-9][a-z0-9-]*`, at most 40 character
 | `[[shares]]` | user shared folders: `env`, `label`, `description`, `access` (`ro`/`rw`, must match `:ro` in compose), `required`, `fallback` (stack folder used when an optional share is not chosen). The install lets the apps' account in (`AppInstallPlan.share_grants`, shown in the review step): a rynas share with a permission matrix gets the group `docker-apps` with the entry's access (added, or read raised to read and write; an explicit deny of the group or the user is respected and warned about) through an apply of `shares`; then every file and folder already there gets the group in its ACL (`idremap::grant`: only adds bits, the mask gains only the group's bits, a missing default ACL on a folder starts from its access ACL so new files inherit it; no links followed, one file system, read-only snapshots skipped). A plain folder, or a share whose matrix is empty (permissions left to the folder, where an entry would shut the others out), gets only the file ACLs. Like the reference NAS OS's "apply to this folder, sub-folders and files" and TrueNAS's host-path ACL for its apps user |
 | `run_as` | `"user"` (2026-11-24, Syncthing): the installer may choose a NAS user the app runs as instead of the `docker-apps` account, for apps whose files belong to a person. `AppInstallRequest.run_as` names the user (a regular account, uid 1000-59999: never root, a system account or `docker-apps`; the plan lists the choices in `run_as_choices`); the render takes `PUID`/`PGID` from that user's uid and primary gid, so the app's own folders are made for them, and keeps the name in `.env` as `RYNAS_RUN_AS` (updates and share set changes look the user up again). The share grants then name the user (a `User` entry in the share's matrix, an `ACL_USER` entry on the files) instead of the apps' group; `PlannedShareGrant.user` says so. Refused (`unknown_value` on `run_as`) for entries without it, and not allowed with the Docker socket. It cannot change after install (uninstall and install again) |
 | `[share_set]` | a variable list of shares under one container folder (Syncthing, 2026-11-24): `env` (the `.env` variable of the list, never referenced by compose), `service`, `target` (absolute container folder), `label`, `description`, `access`. The install request carries `share_set` [{share, follow?}] (share names; rynasd resolves the paths); the render appends to the service's `volumes` one long-syntax bind per item, `{type: bind, source: <path>, target: <target>/<name>}`, plus `read_only: true` for `ro` and `bind: {propagation: rslave}` when the item follows host mounts (encrypted shares, whose plaintext mount comes and goes while the container runs). `.env` keeps the list as `name=path` items joined by `;`, `!` after an item that follows (`photos=/vol1/photos;vault=/vol1/vault!`); names never contain `/ ; = ! $`, quotes or spaces, paths never contain `;` nor end with `!`, so the line splits back unambiguously. An item without a name (`/vol1/sync`, `./sync`: a single-share variable renamed by a migration) is named after its folder; `./<folder>` is a folder of the stack. Each item is planned like a fixed share (share grants, existence check); an empty list mounts nothing. The list changes with `PUT /apps/installed/{stack}/share-set`. Compose lint accepts long-syntax volumes with `type` bind or volume, `source`, `target`, `read_only` and `bind.propagation` `rslave`/`slave`/`rprivate`/`private` only (never a propagation that sends mounts back to the host) |
-| `[user_photos]` | the `Photos` folder of the NAS users an administrator chose (where the RyNAS app backs up phones), at `<target>/<user>` of `service`: the render binds one root-owned staging folder read-only with `bind.propagation: rslave`, and rynasd mounts each chosen user's folder in it from a descriptor opened without following links (never a path a user can change, never a whole home). `env` (the `.env` variable keeping the staging folder, never referenced by compose), `service`, `target`, `description`, `key_env` (optional `.env` variable keeping an API key the administrator gives rynas), `mountpoints` (folders kept there for other binds below `target`). Immich and PiGallery2 (2026-11-26); see `photos.md` |
+| `[user_photos]` | the `Photos` folder of the NAS users an administrator chose (where the RyNAS app backs up phones), at `<target>/<user>` of `service`: the render binds one root-owned staging folder read-only with `bind.propagation: rslave`, and rynasd mounts each chosen user's folder in it from a descriptor opened without following links (never a path a user can change, never a whole home). `env` (the `.env` variable keeping the staging folder, never referenced by compose), `service`, `target`, `description`, `key_env` (optional `.env` variable keeping an API key the administrator gives rynas), `mountpoints` (folders kept there for other binds below `target`). Immich (2026-11-26; PiGallery2, the entry without an API that used `mountpoints`, left the catalogue on 2026-12-18); see `photos.md` |
 | `[[secrets]]` | `env`, `length` (16-256), `encoding` (`alnum` characters, or `hex` / `base64` of `length` random bytes), `description`, `show` (the install answer shows the value once: an initial administrator password); generated once, kept on update |
 | `[hardware]` | `gpu` (`none`, `optional`, `required`), `gpu_kinds` (`intel-qsv`, `vaapi`, `nvidia`), `cpu_features` (`x86-64-v2`, `avx`, `avx2`) |
 | `[security]` | `privileged`, `docker_socket` (services allowed), `cap_add` (capabilities allowed), `devices` (services allowed to map host devices that are not a GPU, such as a USB Zigbee adapter; GPU devices only need `hardware.gpu`) |
 | `[[overlays]]` | `file` (`overlays/<name>.yaml`), `when` (a boolean form field or `RYNAS_CPU_AVX2`, optionally `!`-negated), `description` |
 | `[[named_volumes]]` | `name`, `description`; only for disposable content (caches, models, queues): named volumes live in the data-root, outside snapshots and backups |
 | `[[notes]]` | `level` (`info`/`warning`), `text`: shown in the wizard before confirming |
-| `[[backup.dump]]` | optional database dump presets the backup job editor proposes for the app (B2, `docs/backup/plan.md` "B2 API", `rynas_apps::backup`): `engine` (`postgres`, `mariadb`, `sqlite`), `service` (the compose service running the database, or for SQLite the one whose folder holds the file), `user` (optional; the image's own when empty), `password_env` (the *name* of a variable the service sets, never a value), `databases` (optional; empty: every database, plus the roles for PostgreSQL), `path` (SQLite only: the file as the container sees it, inside one of the service's binds). Checked with the entry (service exists, variable set in it, file inside a bind; at most 16). Presets change nothing installed, so adding or changing them alone does not bump `version`. Entries with presets: Immich, Paperless-ngx (PostgreSQL), Nextcloud (MariaDB), Forgejo, Mealie, Nginx Proxy Manager, PiGallery2, Pocket ID, Vaultwarden, Navidrome, Audiobookshelf, Arcane (SQLite) |
+| `[[backup.dump]]` | optional database dump presets the backup job editor proposes for the app (B2, `docs/backup/plan.md` "B2 API", `rynas_apps::backup`): `engine` (`postgres`, `mariadb`, `sqlite`), `service` (the compose service running the database, or for SQLite the one whose folder holds the file), `user` (optional; the image's own when empty), `password_env` (the *name* of a variable the service sets, never a value), `databases` (optional; empty: every database, plus the roles for PostgreSQL), `path` (SQLite only: the file as the container sees it, inside one of the service's binds). Checked with the entry (service exists, variable set in it, file inside a bind; at most 16). Presets change nothing installed, so adding or changing them alone does not bump `version`. Entries with presets: Immich, Paperless-ngx (PostgreSQL), Nextcloud (MariaDB), Vaultwarden, Navidrome, Audiobookshelf, Arcane (SQLite) |
 
 All `env` names are `[A-Z][A-Z0-9_]*`, unique across ports, folders, shares, secrets and form
 properties, and never one of the provided variables (6.5).
@@ -2393,6 +2396,15 @@ skips, digests and sources in `../research/app-catalog-format.md` § 4.
 its web login page (`WEB_AUTHENTICATION` needs `SECURE_CONNECTION`), user `admin` with a
 generated password shown once, VNC not published, the MyJDownloader direct-connection port.
 
+2026-12-04: 13 entries marked `retired` (§ 6.2), the managers but Arcane among them; Frigate
+came back on 2026-12-13. 2026-12-18: the 12 retired entries (Actual Budget, cloudflared,
+Dockge, Dockhand, Forgejo, JDownloader, Mealie, Nginx Proxy Manager, PiGallery2, Pocket ID,
+Portainer CE, Stirling-PDF) were deleted from `apps/`. The catalogue now has 15 entries:
+AdGuard Home, Arcane, Audiobookshelf, Frigate, Home Assistant, Immich, Jellyfin, Mosquitto,
+Navidrome, Nextcloud, Paperless-ngx, Syncthing, Uptime Kuma, Vaultwarden, Zigbee2MQTT. A stack
+installed from a deleted entry keeps running as an app that left the catalogue (no updates,
+"Convert to custom stack"); the `retired` mechanism stays for future entries.
+
 ### 6.12 Online catalogue updates (signed, 2026-11-10)
 
 The catalogue changes faster than rynas: new entries, image bumps, fixes. Until there is an apt
@@ -2511,8 +2523,8 @@ tested, but a bot keeps them current, so a new upstream image reaches the NAS wi
   `.github/renovate-config.js`: the `docker-compose` manager on `apps/*/compose.yaml`,
   digests pinned, patch/minor/digest pull requests merged by themselves once
   `.github/workflows/apps.yml` passes (`cargo test -p rynas-apps`, `apps-render-test.sh`),
-  majors labelled `catalogue-major` for a person. Calendar versions (Home Assistant,
-  cloudflared: `YYYY.M.patch`) count a new month as a major. Immich server and machine
+  majors labelled `catalogue-major` for a person. Calendar versions (Home Assistant:
+  `YYYY.M.patch`) count a new month as a major. Immich server and machine
   learning move together; quay.io images are never pinned (quay drops untagged manifests).
 - `packaging/renovate-bump.sh` (post-upgrade, once per branch) keeps `app_version` on the
   main service's tag and bumps the entry's `version` patch over the base branch, so NAS see
@@ -2529,9 +2541,10 @@ tested, but a bot keeps them current, so a new upstream image reaches the NAS wi
 
 Review fixes (2026-11-10): the publish run reads the serial from the clone of
 `rynas-catalog` (never through the Pages CDN, which lags, and a failed read stops the run, so
-the serial never goes down); the index tool is built before the step that holds the key;
-automerge waits `minimumReleaseAge: 3 days`, so a hijacked or broken tag is usually pulled
-upstream before it reaches a NAS. GitHub disables scheduled workflows after 60 days without
+the serial never goes down); the index tool is built before the step that holds the key.
+Automerge waited `minimumReleaseAge: 3 days` until 2026-12-18; now a pull request is merged as
+soon as its tests pass (the per-stack update policy and the snapshot before each update stay
+the guard on the NAS). GitHub disables scheduled workflows after 60 days without
 activity in the repository: the weekly publish would stop and NAS would warn when the index
 expires (30 days); re-enable the workflow (or push) when GitHub says so.
 

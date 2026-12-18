@@ -5295,7 +5295,6 @@ apps.ph.lib.linked	libreria pronta
 apps.ph.lib.missing	nessuna libreria: sincronizza
 apps.ph.lib.no-account	l'account confermato non esiste più
 apps.ph.lib.other-owner	la libreria di un altro account legge questa cartella: risolvi nell'app
-apps.ph.allow	Ogni account della galleria vede tutte le cartelle finché non ha un elenco di cartelle consentite. Nelle impostazioni della galleria (Users) dai a ogni account un elenco di cartelle consentite con corrispondenza glob sulla sua cartella, per esempio {value}.
 apps.ph.key_hint	Per creare la libreria di ogni utente, dai a rynas una chiave API di un amministratore di Immich (Impostazioni account, Chiavi API) con i permessi adminUser.read, library.read, library.create e library.update.
 apps.ph.key_set	rynas ha una chiave API. Inseriscine una nuova per sostituirla.
 apps.ph.key_save	Salva chiave

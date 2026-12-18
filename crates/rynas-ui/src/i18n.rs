@@ -7395,7 +7395,6 @@ dict! { BLOB, LENS;
     "apps.ph.include" => "Show in the app";
     "apps.ph.leave_out" => "Leave out";
     "apps.ph.confirm" => "Confirm this account";
-    "apps.ph.allow" => "Every gallery account sees every folder until it has a directory allow list. In the gallery's settings (Users), give each account a directory allow list with a glob match on its own folder, such as {value}.";
     "apps.ph.key_hint" => "To make each user's library, give rynas an API key of an Immich administrator (Account settings, API keys) with the permissions adminUser.read, library.read, library.create and library.update.";
     "apps.ph.key_set" => "rynas has an API key. Enter a new one to replace it.";
     "apps.ph.key_save" => "Save key";

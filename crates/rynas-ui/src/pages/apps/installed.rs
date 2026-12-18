@@ -590,10 +590,6 @@ fn photos_section(stack: String) -> AnyView {
         view! {
             <p class="small">{tf("apps.ph.wired", &[("n", &wired.to_string()), ("total", &st.users.len().to_string())])}</p>
             <ul class="small app-list">{rows}</ul>
-            {st.allow_list.map(|v| {
-                let v = v.replace("{user}", st.users.first().map_or("ann", |u| u.user.as_str()));
-                ui::note(Tone::Info, icons::INFO, ui::text(tf("apps.ph.allow", &[("value", &v)])))
-            })}
             {st.api.map(|a| view! {
                 {a.error.map(|e| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {tr(api_error_key(a.error_code))}{ui::tech_detail(e)} }.into_any()))}
                 <p class="small muted">{tr(if a.key { "apps.ph.key_set" } else { "apps.ph.key_hint" })}</p>

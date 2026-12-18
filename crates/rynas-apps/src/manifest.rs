@@ -82,7 +82,7 @@ pub struct AppManifest {
     /// and outside the container (`${RYNAS_STACKS_DIR}:${RYNAS_STACKS_DIR}`).
     #[serde(default)]
     pub manager: bool,
-    /// A reverse proxy (Nginx Proxy Manager, Traefik): publishes host ports 80 and 443
+    /// A reverse proxy app: publishes host ports 80 and 443
     /// itself, so it installs only while the rynas web access runs in external proxy mode
     /// (the built-in proxy owns 80/443 otherwise). Its 80/443 ports are exempt from the
     /// catalogue-wide unique-default rule: two proxies exclude each other anyway.
@@ -91,9 +91,10 @@ pub struct AppManifest {
     /// Listed in the catalogue's Featured section (a curated pick of the catalogue).
     #[serde(default)]
     pub featured: bool,
-    /// Taken out of the curated catalogue (2026-12-04): no new installs and hidden from the
-    /// catalogue, while stacks already installed keep their updates, web access and share
-    /// sets. The entry stays in `apps/` for them.
+    /// Taken out of the curated catalogue: no new installs and hidden from the catalogue,
+    /// while stacks already installed keep their updates, web access and share sets as long
+    /// as the entry stays in `apps/` for them. Once the entry is deleted, its stacks keep
+    /// running as apps that left the catalogue (no updates; convert to a custom stack).
     #[serde(default)]
     pub retired: bool,
     pub resources: Resources,
