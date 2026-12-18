@@ -107,7 +107,7 @@ fn check(ctx: &Ctx, r: &mut AlertRuleInput) -> Result<(), Fail> {
         return Err(bad("a rule needs push or notify"));
     }
     if r.problems.iter().any(|p| !AlertProblem::RULE.contains(p)) {
-        return Err(bad("problems may name offline, disk_full, rotation and limit_reached"));
+        return Err(bad("problems may name offline, disk_full, rotation, limit_reached and camera_restarted"));
     }
     r.problems.sort_by_key(|p| p.as_str());
     r.problems.dedup();

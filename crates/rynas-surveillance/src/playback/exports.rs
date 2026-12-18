@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use rynas_api_types::surveillance::{AuditAction, ExportFile, ExportInfo, ExportInput, ExportList};
 
 use super::plan::{self, Plan, PlanReader};
-use super::view::{RANGE_MAX_MS, plan_of, serve_plan};
+use super::view::{RANGE_MAX_MS, plan_for, plan_of, serve_plan, summary_of};
 use crate::camera::rights;
 use crate::drivers::now_ms;
 use crate::server::{Ctx, Fail, user_of, with_db};
@@ -120,9 +120,9 @@ fn camera_name(ctx: &Ctx, id: u64) -> String {
     ctx.registry.get(id).map(|e| e.camera.name).or_else(|| ctx.registry.removed(id)).unwrap_or_else(|| format!("camera {id}"))
 }
 
-/// The files of an export (bytes from the plans) as `user` sees it: only cameras the user may
-/// still export (an administrator: every camera), so an export never names a camera the user
-/// may not see (rights taken away after it was made).
+/// The files of an export (bytes from the plans' summaries: [`summary_of`]) as `user` sees
+/// it: only cameras the user may still export (an administrator: every camera), so an export
+/// never names a camera the user may not see (rights taken away after it was made).
 async fn info(ctx: &Ctx, user: &str, r: &Row) -> Result<ExportInfo, Fail> {
     let all = admin(ctx, user);
     let mut files = Vec::new();
@@ -131,7 +131,7 @@ async fn info(ctx: &Ctx, user: &str, r: &Row) -> Result<ExportInfo, Fail> {
             continue;
         }
         let name = camera_name(ctx, cam);
-        let plan = if ctx.registry.playable(cam) { plan_of(ctx, cam, r.from_ms, r.to_ms).await?.1 } else { None };
+        let plan = if ctx.registry.playable(cam) { summary_of(ctx, cam, r.from_ms, r.to_ms).await? } else { None };
         files.push(ExportFile {
             camera_id: cam,
             name: crate::api::recordings::download_name(&name, plan.as_ref().map_or(r.from_ms, |p| p.start_ms)),
@@ -283,7 +283,7 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): Url
         let hd = r.headers_mut();
         hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
         hd.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"export_{id}.zip\"")) {
+        if let Ok(v) = HeaderValue::from_str(&crate::api::recordings::attachment(&format!("export_{id}.zip"))) {
             hd.insert(header::CONTENT_DISPOSITION, v);
         }
         return Ok(r);
@@ -293,7 +293,7 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): Url
         return Err(super::not_found("export file"));
     }
     let c = super::may_export(&ctx, &user, cam)?;
-    let plan = plan_of(&ctx, cam, row.from_ms, row.to_ms).await?.1.ok_or_else(|| super::not_found("footage in this export"))?;
+    let plan = plan_for(&ctx, &h, cam, row.from_ms, row.to_ms).await?.1.ok_or_else(|| super::not_found("footage in this export"))?;
     // a range request after the first is the same download going on
     if h.get(header::RANGE).is_none() {
         super::audit(&ctx, &user, AuditAction::Download, Some(cam), Some(row.from_ms), Some(row.to_ms), format!("export {id}"));

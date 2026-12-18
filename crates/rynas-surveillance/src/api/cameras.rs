@@ -27,8 +27,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rynas_api_types::error_codes;
 use rynas_api_types::surveillance::{
-    Camera, CameraAddress, CameraCreated, CameraDriver, CameraHealth, CameraInput, CameraList, CameraRights, CameraSummary, HealthList, ProbeResult, RemoveCameraQuery,
-    RemoveRecordings, RemovedCamera, SetupChecks, StreamRole, WalkTest, WalkTestStart,
+    AuditAction, Camera, CameraAddress, CameraCreated, CameraDriver, CameraHealth, CameraInput, CameraList, CameraRestart, CameraRights, CameraSummary, HealthList,
+    ProbeResult, RemoveCameraQuery, RemoveRecordings, RemovedCamera, SetupChecks, StreamRole, WalkTest, WalkTestStart,
 };
 
 use super::path;
@@ -398,6 +398,38 @@ async fn checks(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Re
     Ok(Json(SetupChecks { camera_id: id, checked_ms, findings }))
 }
 
+/// `POST cameras/{id}/restart` (`manage`): restarts the camera with its control protocol and
+/// the stored credentials (`crate::restart`); answers the restart (outcome `waiting`). 409 when
+/// the camera cannot be restarted (no protocol with a restart, disabled, no credentials, one
+/// being sent), 502 when the camera refused or did not answer. Audited either way.
+async fn restart(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<Json<CameraRestart>, Fail> {
+    use crate::restart::RestartError;
+    let user = user_of(&h)?;
+    managed(&ctx, &user, id, "restarting this camera")?;
+    let r = crate::restart::run(&ctx, id, Some(&user)).await;
+    let conflict = |m: &str| Fail(StatusCode::CONFLICT, error_codes::CONFLICT, m.to_string());
+    let detail = match &r {
+        Ok(_) => "sent".to_string(),
+        Err(RestartError::Camera(e)) => format!("failed: {e}"),
+        Err(_) => String::new(),
+    };
+    if !detail.is_empty() {
+        let who = user.clone();
+        with_db(&ctx, move |c| crate::audit::record(c, now_ms(), &who, AuditAction::Restart, Some(id), None, None, &detail)).await?;
+    }
+    match r {
+        Ok(rec) => {
+            tracing::info!("camera {id}: restart sent by {user}");
+            Ok(Json(rec))
+        }
+        Err(RestartError::NoCamera) => Err(no_camera()),
+        Err(RestartError::NotPossible(m)) => Err(conflict(m)),
+        Err(RestartError::Busy) => Err(conflict("a restart of this camera is being sent")),
+        Err(RestartError::Camera(e)) => Err(camera_failed(&e)),
+        Err(RestartError::Index(m)) => Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, m)),
+    }
+}
+
 /// `GET cameras/{id}/snapshot.jpg` (`live`): the camera's snapshot, `image/jpeg`, not cached.
 async fn snapshot(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<Response, Fail> {
     let user = user_of(&h)?;
@@ -486,6 +518,7 @@ pub(crate) fn routes() -> Router<Ctx> {
         .route(&path("status/cameras"), get(status_all))
         .route(&path("cameras/{id}/probe"), post(probe))
         .route(&path("cameras/{id}/checks"), get(checks))
+        .route(&path("cameras/{id}/restart"), post(restart))
         .route(&path("cameras/{id}/snapshot.jpg"), get(snapshot))
         .route(&path("cameras/{id}/walk-test"), get(walk_get).post(walk_start).delete(walk_stop))
 }

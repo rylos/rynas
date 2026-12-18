@@ -295,6 +295,26 @@ impl Fixture {
         None
     }
 
+    /// The mount at `path` read-only or read-write (`mount -o remount,ro`).
+    pub fn remount(&mut self, path: &str, read_only: bool) {
+        let esc = path.replace(' ', "\\040");
+        let (from, to) = if read_only { ("rw", "ro") } else { ("ro", "rw") };
+        for l in &mut self.mountinfo {
+            let mut f: Vec<String> = l.split(' ').map(str::to_string).collect();
+            if f.get(4).map(String::as_str) != Some(esc.as_str()) {
+                continue;
+            }
+            if let Some(o) = f.get_mut(5) {
+                *o = o.split(',').map(|x| if x == from { to } else { x }).collect::<Vec<_>>().join(",");
+            }
+            if let Some(last) = f.last_mut() {
+                *last = last.split(',').map(|x| if x == from { to } else { x }).collect::<Vec<_>>().join(",");
+            }
+            *l = f.join(" ");
+        }
+        self.flush_mounts();
+    }
+
     /// Drops the mount at `path`.
     pub fn unmount_path(&mut self, path: &str) {
         let esc = path.replace(' ', "\\040");

@@ -371,6 +371,13 @@ pub const ANDROID_PHOTOS_APK_URL: &str = "https://github.com/rylos/rynas/release
 /// The metadata of the RyNAS Photos app (`GET /v1/devices/android-app?app=photos`), the same
 /// shape at its own fixed release `android-photos`.
 pub const ANDROID_PHOTOS_METADATA_URL: &str = "https://github.com/rylos/rynas/releases/download/android-photos/android-photos.json";
+/// The newest RyNAS Surveillance app, always at this address (release tag `android-surveillance`).
+pub const ANDROID_SURVEILLANCE_APK_URL: &str =
+    "https://github.com/rylos/rynas/releases/download/android-surveillance/rynas-surveillance-android.apk";
+/// The metadata of the RyNAS Surveillance app (`GET /v1/devices/android-app?app=surveillance`),
+/// the same shape at its own fixed release `android-surveillance`.
+pub const ANDROID_SURVEILLANCE_METADATA_URL: &str =
+    "https://github.com/rylos/rynas/releases/download/android-surveillance/android-surveillance.json";
 
 /// `GET /api/v1/devices/android-app` (any signed-in user): the Android app published on
 /// GitHub, `{"state":"available", ...}`, `{"state":"unavailable"}` when the NAS could not

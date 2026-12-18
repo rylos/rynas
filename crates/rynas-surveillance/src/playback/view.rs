@@ -53,20 +53,58 @@ pub(crate) async fn plan_of(ctx: &Ctx, camera: u64, from: u64, to: u64) -> Resul
     let root = super::root(ctx)?;
     let rows = super::rows_range(ctx, root.clone(), camera, from, to, ROWS_MAX).await?;
     let etag = plan::etag(camera, from, to, &rows);
-    if let Some(p) = ctx.playback.plans.get(&etag) {
-        return Ok((etag, Some(p)));
+    let open = rows.iter().any(|r| r.open);
+    let p = match ctx.playback.plans.get(&etag) {
+        Some(p) => Some(p),
+        None => {
+            let e = etag.clone();
+            let p = tokio::task::spawn_blocking(move || plan::build(&root, &rows, from, to, e))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+                .map_err(|e| super::internal("the recordings", e))?
+                .map(Arc::new);
+            if let Some(p) = &p {
+                ctx.playback.plans.put(p.clone());
+            }
+            p
+        }
+    };
+    ctx.playback.plans.set_open((camera, from, to), p.clone().filter(|_| open));
+    Ok((etag, p))
+}
+
+/// [`plan_of`] for a request: a `Range` request that goes on with a body already begun
+/// (a download resumed, a seek) of a range with a file still being written reads the plan
+/// the body began with (same bytes, same length), not one built again from the grown file.
+pub(crate) async fn plan_for(ctx: &Ctx, h: &HeaderMap, camera: u64, from: u64, to: u64) -> Result<(String, Option<Arc<Plan>>), Fail> {
+    if plan::continues(h.get(header::RANGE).and_then(|v| v.to_str().ok()))
+        && let Some(p) = ctx.playback.plans.open_plan((camera, from, to))
+    {
+        return Ok((p.etag.clone(), Some(p)));
+    }
+    plan_of(ctx, camera, from, to).await
+}
+
+/// The size and footage of a camera's range for a listing: the rows are read (for the
+/// ETag) but a plan is built only the first time (its summary is kept), and not kept itself
+/// (a listing does not push out the plans being played).
+pub(crate) async fn summary_of(ctx: &Ctx, camera: u64, from: u64, to: u64) -> Result<Option<plan::Summary>, Fail> {
+    let root = super::root(ctx)?;
+    let rows = super::rows_range(ctx, root.clone(), camera, from, to, ROWS_MAX).await?;
+    let etag = plan::etag(camera, from, to, &rows);
+    if let Some(s) = ctx.playback.plans.summary(&etag) {
+        return Ok(s);
     }
     let e = etag.clone();
-    let p = tokio::task::spawn_blocking(move || plan::build(&root, &rows, from, to, e))
+    let s = tokio::task::spawn_blocking(move || plan::build(&root, &rows, from, to, e))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r)
         .map_err(|e| super::internal("the recordings", e))?
-        .map(Arc::new);
-    if let Some(p) = &p {
-        ctx.playback.plans.put(p.clone());
-    }
-    Ok((etag, p))
+        .map(|p| plan::Summary::from(&p));
+    ctx.playback.plans.put_summary(etag, s);
+    Ok(s)
 }
 
 fn put(r: &mut Response, k: header::HeaderName, v: &str) {
@@ -112,7 +150,7 @@ fn head(mut r: Response, status: StatusCode, a: u64, b: u64, total: u64, etag: &
         put(&mut r, header::CONTENT_RANGE, &format!("bytes {a}-{b}/{total}"));
     }
     if let Some(name) = attachment {
-        put(&mut r, header::CONTENT_DISPOSITION, &format!("attachment; filename=\"{name}\""));
+        put(&mut r, header::CONTENT_DISPOSITION, &crate::api::recordings::attachment(name));
     }
     r
 }
@@ -136,7 +174,7 @@ async fn view(State(ctx): State<Ctx>, h: HeaderMap, uri: Uri) -> Result<Response
     let download = super::query(&uri, "download").as_deref() == Some("1");
     let camera = if download { super::may_export(&ctx, &user, id)? } else { super::may_play(&ctx, &user, id)? };
     let (from, to) = range_of(&uri)?;
-    let (etag, plan) = plan_of(&ctx, id, from, to).await?;
+    let (etag, plan) = plan_for(&ctx, &h, id, from, to).await?;
     if let Some(r) = not_modified(&h, &etag) {
         return Ok(r);
     }
@@ -289,7 +327,7 @@ mod tests {
     use super::*;
     use crate::playback::fixture::{Fx, T0};
 
-    fn plan_for(fx: &Fx, from: u64, to: u64) -> Arc<Plan> {
+    fn plan_at(fx: &Fx, from: u64, to: u64) -> Arc<Plan> {
         let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, from * 90, to * 90, 100).unwrap();
         let e = plan::etag(1, from, to, &rows);
         Arc::new(plan::build(&fx.root.clone().into(), &rows, from, to, e).unwrap().unwrap())
@@ -305,7 +343,7 @@ mod tests {
     fn a_view_plan_is_one_playable_mp4_and_ranges_read_its_bytes() {
         let fx = Fx::new();
         // 3 s .. 21 s: from the key frame at 2 s to clip B's first fragment
-        let plan = plan_for(&fx, T0 + 3000, T0 + 21_000);
+        let plan = plan_at(&fx, T0 + 3000, T0 + 21_000);
         assert_eq!((plan.start_ms, plan.end_ms, plan.frags.len()), (T0 + 2000, T0 + 22_000, 4));
         let whole = read(&plan, 0, plan.total - 1);
         assert_eq!(whole.len() as u64, plan.total);
@@ -341,7 +379,7 @@ mod tests {
         assert_eq!(not_modified(&inm, &plan.etag).unwrap().status(), StatusCode::NOT_MODIFIED);
         assert!(not_modified(&HeaderMap::new(), &plan.etag).is_none());
         fx.add_file(4, 11, "1/main/b2.mp4", T0 + 20_500, 0, 1, false);
-        assert_ne!(plan_for(&fx, T0 + 3000, T0 + 21_000).etag, plan.etag);
+        assert_ne!(plan_at(&fx, T0 + 3000, T0 + 21_000).etag, plan.etag);
         // no footage in a range
         let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, (T0 + 90_000) * 90, (T0 + 99_000) * 90, 100).unwrap();
         assert!(plan::build(&fx.root.clone().into(), &rows, T0 + 90_000, T0 + 99_000, String::new()).unwrap().is_none());

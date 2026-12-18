@@ -110,7 +110,7 @@ pub(super) fn section(add: RwSignal<bool>, new_job: RwSignal<Option<RepositoryVi
         ))}
         {move || open.get().map(|id| repo_drawer(id, repos, Drawers { versions, removing, adopting, new_job }, Callback::new(move |_| open.set(None))))}
         {move || versions.get().map(|r| restic::versions_drawer(
-            VersionsOf { base: repo_url(&r.id, ""), title: tf("bk.versions_of", &[("name", &repo_title(&r))]), job: None },
+            VersionsOf { base: repo_url(&r.id, ""), title: tf("bk.versions_of", &[("name", &repo_title(&r))]), job: None, at: None },
             diff,
             Callback::new(move |_| versions.set(None)),
         ))}

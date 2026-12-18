@@ -1110,10 +1110,6 @@ pub struct PhotosState {
     /// folders are only mounted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<PhotosApi>,
-    /// The folder in the app's own view of each user (PiGallery2: the value of the user's
-    /// directory allow list, `/<user>/*`), for apps whose per-user access is set by hand.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allow_list: Option<String>,
 }
 
 /// The API wiring of a photo app.

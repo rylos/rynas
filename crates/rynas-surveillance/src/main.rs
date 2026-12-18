@@ -32,6 +32,10 @@ struct Args {
     /// rynasd running as an ordinary user). Never set by the package's unit.
     #[arg(long, hide = true)]
     trust_uid: Option<u32>,
+    /// Test bench only (with `--trust-uid`): the automatic camera restart's timers,
+    /// `missing_s,every_s,verify_s,tick_s` instead of 600,21600,600,30.
+    #[arg(long, hide = true)]
+    test_restart_timers: Option<String>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -81,6 +85,13 @@ fn run(args: Args) -> Result<(), String> {
         let system_uid = nix::unistd::User::from_name(SYSTEM_USER).ok().flatten().map(|u| u.uid.as_raw());
         check_trust_uid(nix::unistd::getuid().as_raw(), system_uid)?;
         check_trust_uid(nix::unistd::geteuid().as_raw(), system_uid)?;
+    }
+    if let Some(spec) = &args.test_restart_timers {
+        if args.trust_uid.is_none() {
+            return Err("--test-restart-timers is for the test bench only: it needs --trust-uid".into());
+        }
+        let t = rynas_surveillance::restart::set_test_timers(spec)?;
+        tracing::warn!("test bench: camera restart timers {t:?}");
     }
     let listener = match activation::from_systemd()? {
         Some(l) => l,

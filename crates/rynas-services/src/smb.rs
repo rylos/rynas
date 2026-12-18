@@ -45,7 +45,12 @@ pub const SMB_CONF_TEMPLATE: &str = "\
 # Shares of mounted removable drives, written by rynasd (setting \"removable\"); last, so
 # the sections it adds start after every share above. A missing file is skipped.
 include = /etc/samba/rynas-removable.conf
+# The read-only share of the backup versions, written by the backup key (Backup settings).
+include = /etc/samba/rynas-backup-versions.conf
 ";
+
+/// The include of the backup versions' share (`rynas_backup::versions_share::INCLUDE`).
+pub const VERSIONS_INCLUDE: &str = "/etc/samba/rynas-backup-versions.conf";
 
 /// The include of the removable drive shares (`rynas_removable::smb::INCLUDE`).
 pub const REMOVABLE_INCLUDE: &str = "/etc/samba/rynas-removable.conf";

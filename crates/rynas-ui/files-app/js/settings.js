@@ -17,14 +17,15 @@ const SECTIONS = [
 export const KEYS = [
   ["Ctrl+T", "files.common.new_tab"], ["Ctrl+W", "files.common.close_tab"], ["Ctrl+Tab / Ctrl+PgDn", "files.settings.next_tab"],
   ["Ctrl+Shift+Tab / Ctrl+PgUp", "files.settings.previous_tab"], ["Alt+1…9", "files.settings.go_tab"], ["Ctrl+Shift+T", "files.settings.reopen_closed_tab"],
+  ["Alt+` / Alt+Shift+`", "files.settings.recent_tabs_keys"], ["Alt+PgDn / Alt+PgUp", "files.settings.next_previous_tab_bar"], ["Ctrl+Shift+L", "files.tabs.lock_navigation"],
   ["F3", "files.common.dual_pane"], ["Tab", "files.settings.other_pane_dual_pane"], ["F5 / F6", "files.settings.copy_move_other_pane"], ["Shift+F5 / Shift+F6", "files.settings.copy_move_verification"], ["Ctrl+Shift+V", "files.common.paste_verification"],
   ["Enter", "files.common.open"], ["Backspace / Alt+↑", "files.common.parent_folder"], ["Alt+← / Alt+→", "files.settings.back_forward"],
   ["Space", "files.settings.quick_look"], ["Ctrl+I", "files.common.info_panel"], ["Ctrl+H", "files.settings.show_hide_hidden_files"],
-  ["Ctrl+L", "files.settings.type_path"], ["/", "files.settings.fuzzy_filter_folder"], ["Ctrl+F", "files.settings.search_subfolders"], ["Ctrl+Shift+F", "files.settings.flat_view_keys"],
+  ["Ctrl+L", "files.settings.type_path"], ["/", "files.settings.fuzzy_filter_folder"], ["Ctrl+F", "files.settings.search_subfolders"], ["Ctrl+Enter", "files.settings.select_filter_matches"], ["Ctrl+Shift+F", "files.settings.flat_view_keys"], ["Ctrl+Alt+F", "files.find.advanced_search"],
   ["Ctrl+1 / Ctrl+2 / Ctrl+3", "files.settings.list_grid_columns"], ["Ctrl+B", "files.common.sidebar"], ["Ctrl+R", "files.common.refresh"],
   ["Ctrl+C / Ctrl+X / Ctrl+V", "files.settings.copy_cut_paste"], ["Ctrl+A", "files.common.select_all"], ["Ctrl+Shift+I", "files.common.invert_selection"],
   ["+ / −", "files.select.select_deselect_pattern"], ["Ctrl+Shift+D", "files.select.select_differences_panes"], ["Ctrl+Z", "files.undo.undo_last"],
-  ["Insert", "files.settings.select_move_on"], ["F2", "files.common.rename"], ["Ctrl+Shift+N", "files.common.new_folder"],
+  ["Ctrl+Alt+1…7 / Ctrl+Alt+0", "files.settings.color_label_keys"], ["Insert", "files.settings.select_move_on"], ["F2", "files.common.rename"], ["Ctrl+Shift+N", "files.common.new_folder"],
   ["Del", "files.settings.delete_selection"], ["Shift+Del", "files.common.delete_permanently"], ["Ctrl+D", "files.common.add_favorites"],
   ["Ctrl+Shift+C", "files.common.copy_path"], ["Ctrl+U", "files.settings.upload_files"], ["Ctrl+J", "files.common.transfers"], ["Ctrl+,", "files.common.settings"],
   ["Letters", "files.settings.jump_name_starting_like"], ["j k h l, gg, G", "files.settings.vim_keys_on"],
@@ -72,8 +73,14 @@ function body(section) {
         row("files.settings.relative_dates", "files.settings.relative_dates_hint", sw("relativeDates")) +
         row("files.settings.full_dates", "files.settings.full_dates_hint", sw("fullDates")) +
         row("files.settings.permissions_column", "", sw("columns.mode")) +
+        row("files.settings.owner_column", "", sw("columns.owner")) +
         row("files.settings.size_column", "", sw("columns.size")) +
         row("files.settings.modified_column", "", sw("columns.mtime")) +
+        row("files.settings.created_column", "", sw("columns.btime")) +
+        row("files.settings.accessed_column", "", sw("columns.atime")) +
+        row("files.settings.resolution_column", "files.settings.new_columns_hint", sw("columns.res")) +
+        row("files.settings.duration_column", "files.settings.new_columns_hint", sw("columns.dur")) +
+        row("files.settings.git_column", "files.settings.new_columns_hint", sw("columns.git")) +
         row("files.settings.type_column", "", sw("columns.kind"))
       );
     case "behaviour":

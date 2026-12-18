@@ -57,6 +57,10 @@ mod verify;
 mod space;
 /// B6 (part 2): search by name across the versions of a job.
 mod find;
+/// B6 (part 3): one path's versions (file history) and a restore test's sample.
+mod history;
+/// Browsing backups over SMB: the versions as a read-only FUSE filesystem.
+mod mount;
 
 use rynas_api_types::backup::{
     NodeEntry, RepoSpec, RepositoryKey, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
@@ -538,6 +542,16 @@ fn entry(s: &rustic_core::repofile::SnapshotFile) -> SnapshotEntry {
     }
 }
 
+/// The access ACL a node was backed up with, when it has one.
+fn access_acl(n: &rustic_core::repofile::Node) -> Option<Vec<rynas_api_types::backup_browse::AclEntry>> {
+    n.meta
+        .extended_attributes
+        .iter()
+        .find(|x| x.name == rynas_api_types::backup_browse::ACL_XATTR)
+        .and_then(|x| x.value.as_deref())
+        .and_then(rynas_api_types::backup_browse::parse_acl)
+}
+
 fn keep_options(r: &Retention) -> KeepOptions {
     let n = |v: u32| (v > 0).then_some(v as i32);
     KeepOptions::default()
@@ -660,7 +674,14 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 let mut opts = backup_options(src, &excludes);
                 if let Some(sc) = &scope {
                     opts = opts.parent_opts(match parent_in(&all, sc, &src.as_path) {
-                        Some(p) => ParentOptions::default().parents(vec![p.id.to_string()]),
+                        // a removable FAT/exFAT/NTFS source (issue #114): its ctime is no
+                        // change time, so type + size + mtime decide. Inode numbers (new at
+                        // each mount there) never count: rustic_core 0.13 compares them only
+                        // when `ignore_inode` is set (the flag works the other way round), so
+                        // it stays off.
+                        Some(p) => ParentOptions::default()
+                            .parents(vec![p.id.to_string()])
+                            .ignore_ctime(src.ignore_ctime),
                         None => ParentOptions::default().force(true),
                     });
                 }
@@ -764,7 +785,15 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             Ok(WorkerEvent::Checked { errors, warnings, read_bytes })
         }
         WorkerOp::Snapshots { scope } => {
-            let repo = open(&cx)?;
+            // issue #114: a destination without a repository yet (a job that never ran
+            // there: a new job, or one whose destination changed) has no versions, which is
+            // not an error; its first run creates the repository. A repository there must
+            // open (a wrong password stays an error), an unreachable one too.
+            let repo = repository(spec, private, cx.cache)?;
+            if repo.config_id().map_err(err)?.is_none() {
+                return Ok(WorkerEvent::Snapshots { list: Vec::new() });
+            }
+            let repo = repo.open(&credentials(spec)).map_err(err)?;
             let mut list: Vec<SnapshotEntry> = repo
                 .get_all_snapshots()
                 .map_err(err)?
@@ -806,6 +835,11 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                             .as_ref()
                             .map(|t| t.as_millisecond().max(0) as u64),
                         special: !n.is_dir() && !n.is_file(),
+                        uid: n.meta.uid,
+                        gid: n.meta.gid,
+                        // the repository keeps Go's file mode: its low 9 bits are the permissions
+                        mode: n.meta.mode.map(|m| m & 0o777),
+                        acl: access_acl(n),
                     }
                 })
                 .collect();
@@ -1044,6 +1078,23 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             time_limit_s,
             scope,
         } => find::find(&cx, &pattern, max, time_limit_s, scope.as_ref()),
+        // B6 (part 3)
+        WorkerOp::History { path, scope } => history::history(&cx, &path, scope.as_ref()),
+        WorkerOp::Sample {
+            snapshots,
+            n,
+            max_bytes,
+            scope,
+        } => history::sample(&cx, &snapshots, n, max_bytes, scope.as_ref()),
+        // browsing backups over SMB
+        WorkerOp::Mount {
+            mountpoint,
+            jobs,
+            idle_s,
+            allow_uids,
+            allow_gids,
+            tz,
+        } => mount::run(private, mountpoint, jobs, idle_s, allow_uids, allow_gids, tz),
     }
 }
 
@@ -1178,6 +1229,7 @@ fn main() {
     match &req.op {
         WorkerOp::AddKey { password, .. } | WorkerOp::AddLabelledKey { password, .. } => secrets.push(password.clone()),
         WorkerOp::ListKeys { passwords } => secrets.extend(passwords.iter().cloned()),
+        WorkerOp::Mount { jobs, .. } => secrets.extend(jobs.iter().flat_map(|j| j.repo.secret_values())),
         _ => {}
     }
     secrets.retain(|s| !s.is_empty());

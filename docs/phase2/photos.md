@@ -2,7 +2,9 @@
 
 Status: implemented 2026-11-26, revised the same day after a review (staging folder and
 mounts from descriptors, administrator's choice, confirmed accounts). Not yet tried against a live Immich or PiGallery2: the API client is tested
-against a fake server built from Immich's OpenAPI document.
+against a fake server built from Immich's OpenAPI document. 2026-12-18: PiGallery2 left the
+catalogue; Immich is the only entry with `[user_photos]`. The wiring of an app without an API
+(mounts only, `mountpoints`) stays generic and is tested with a fixture entry.
 
 ## 1. Decision
 
@@ -46,7 +48,7 @@ at <https://api.immich.app/endpoints/libraries>) and the external library guide
   watching is **experimental** and does not work on network file systems, so rynas leaves it
   off and asks for a scan itself.
 
-PiGallery2 (3.8.0), from its configuration classes
+PiGallery2 (3.8.0; no longer in the catalogue since 2026-12-18), from its configuration classes
 (<https://github.com/bpatrik/pigallery2/blob/3.8.0/src/common/config/private/PrivateConfig.ts>),
 user model (<https://github.com/bpatrik/pigallery2/blob/3.8.0/src/common/entities/UserDTO.ts>)
 and routes (<https://github.com/bpatrik/pigallery2/blob/3.8.0/src/backend/routes/UserRouter.ts>):
@@ -158,11 +160,14 @@ update keeps it (`request_from_env`); "Sync" binds it when it is missing.
 Entries:
 - **Immich 1.1.0**: `target = "/mnt/photos"`, `key_env = "PHOTOS_API_KEY"`, service
   `immich-server`. The optional `EXTERNAL_LIBRARY` share stays at `/mnt/external`.
-- **PiGallery2 2.0.0**: the images folder is the staging folder; the shared folder is bound at
-  `/app/data/images/Shared` (`mountpoints = ["Shared"]`: a read-only bind cannot get a new
-  mount point, so rynasd keeps the folder there), each chosen user is
-  `/app/data/images/<user>`. The 2.0.0 migration says that the gallery indexes again and
-  shared links must be made again. The install note points phones to the RyNAS app's backup.
+- **PiGallery2 2.0.0** (until 2026-12-18, when the entry was deleted): the images folder was
+  the staging folder; the shared folder was bound at `/app/data/images/Shared`
+  (`mountpoints = ["Shared"]`: a read-only bind cannot get a new mount point, so rynasd keeps
+  the folder there), each chosen user at `/app/data/images/<user>`. A stack installed from it
+  keeps running as an app that left the catalogue: its photos routes answer 404 (no choice, no
+  Sync) and rynasd no longer mounts missing folders at its start or on mount table changes; the
+  boot unit (`photos-restore`, which reads only the kept choices) still mounts the chosen users
+  at boot, and an uninstall still takes the mounts and the staging folder away.
 
 ## 5. Who: chosen by an administrator
 
@@ -179,9 +184,8 @@ whose photos the app then moves to its trash, and write the empty choices over t
 The choices, the mount table and the users' homes (a home may sit on a disk that has to spin
 up) are read off rynasd's runtime thread.
 
-- PiGallery2 (no API): the administrator shows a user in the app or leaves them out
-  (`POST …/photos/users/{user}` `{include}`); the page says that every gallery account sees
-  every chosen folder until it has a directory allow list.
+- An app without an API (no `key_env`): the administrator shows a user in the app or leaves
+  them out (`POST …/photos/users/{user}` `{include}`).
 - Immich: a user is mounted only with an account an administrator **confirmed** once
   (`{include: true, account: <Immich user id>}`, checked against `GET /api/admin/users`).
   rynas proposes one (the account with the user's email in rynas, else the only account with
@@ -225,12 +229,12 @@ then it sleeps only until the next batch is due (no periodic timer).
 Admin only, under `/api/v1/apps/installed/{stack}/photos` (409 for an app without
 `[user_photos]`):
 - `GET` → `PhotosState { users: [{user, folder, included, mounted, problem?, library?,
-  account?, proposed?}], api?: {key, error_code?, error?, accounts}, allow_list? }` (`library`: `linked`, `missing`,
+  account?, proposed?}], api?: {key, error_code?, error?, accounts} }` (`library`: `linked`, `missing`,
   `unconfirmed`, `no-account`, `other-owner`; `error_code`: `unreachable`, `timeout`,
   `key_refused`, `forbidden`, `unexpected`, which the page translates, `error` its English
   detail; `accounts`: the app's accounts without the deleted ones, so the page can confirm
-  another account than the proposed one, or one for a user without a proposal; `allow_list`
-  is PiGallery2's per-user value, `/{user}/*`). A user kept unmounted by the last sync (another account's library on the
+  another account than the proposed one, or one for a user without a proposal; the
+  `allow_list` hint of PiGallery2 went with it on 2026-12-18). A user kept unmounted by the last sync (another account's library on the
   path) is `library: other-owner` even while the app does not answer; `problem` is no longer
   filled (the page translates the state, never rynasd's English).
 - `POST …/users/{user}` `{include, account?}` → task `apps.photos-sync` (400 for a user who is
@@ -249,16 +253,13 @@ to the trash. A file that cannot be read at all is 500 `internal`.
 
 `InstalledApp.user_photos` tells the UI to show the section ("Photos from the RyNAS app" in
 the installed app's drawer: users wired, one line per user with its state and a button to
-show, confirm or leave out, the key field for Immich, the allow-list hint for PiGallery2,
-Sync).
+show, confirm or leave out, the key field for Immich, Sync).
 
 ## 9. Open points
 
 - A home on a volume mounted after Docker starts is empty in the app until that mount shows
   in the mount table and rynasd mounts the folder (a few seconds). Immich only trashes photos it finds missing during a scan (its daily scan runs at
   midnight by default) and takes them back when they return.
-- After updating PiGallery2 from 1.x the staging folder is bound at the first Sync.
-- Per-user allow lists in PiGallery2 stay manual (no API key there).
 - The mount itself is not exercised by the tests (it needs root and a mount namespace); the
   checks it depends on (`open_photos`, the link swapped after the check, the target, the
   mount table) are.

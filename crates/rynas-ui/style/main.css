@@ -1183,6 +1183,7 @@ kbd {
 .field-label { font-size: var(--fs-13); font-weight: 500; color: var(--text-muted); }
 .field-note { display: inline-flex; align-items: center; gap: var(--s-1); font-size: var(--fs-12); }
 .warn-text { color: var(--warning); }
+.err-text { color: var(--danger); }
 .input {
   width: 100%; height: 40px; padding: 0 var(--s-3);
   font: inherit; font-size: var(--fs-14); color: var(--text);

@@ -18,7 +18,7 @@ use rynas_api_types::network::ResetButton;
 use rynas_api_types::synology::{ResetButtonAction, SynologySettings};
 use rynas_config::{Applier, Config};
 use rynas_hw::HardwareControl;
-use rynas_module::{BootLayer, EventForward, Feedback, Module, Signal, UpsLayer, WakeClock};
+use rynas_module::{BootLayer, DeviceFeedback, DeviceSignal, EventForward, Feedback, Module, Signal, UpsLayer, WakeClock};
 
 use crate::Synology;
 
@@ -112,6 +112,32 @@ impl Feedback for Beeps {
     }
 }
 
+/// Bound removable drives (issue #114): synohwd's beeps are single, so a failure is three
+/// short ones half a second apart (a thread of its own: the caller never waits).
+impl DeviceFeedback for Beeps {
+    fn device_signal(&self, s: DeviceSignal) {
+        let (cmd, times) = match s {
+            DeviceSignal::Started => (crate::cmd::BEEP_SHORT, 1),
+            DeviceSignal::Done => (crate::cmd::BEEP_LONG, 1),
+            DeviceSignal::Failed => (crate::cmd::BEEP_SHORT, 3),
+        };
+        let fifo = self.fifo.clone();
+        let beep = move || {
+            for i in 0..times {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                let _ = crate::cmd::send(&fifo, cmd);
+            }
+        };
+        if times == 1 {
+            beep();
+        } else if let Err(e) = std::thread::Builder::new().name("syno-beeps".into()).stack_size(64 << 10).spawn(beep) {
+            tracing::warn!("synology: beep thread: {e}");
+        }
+    }
+}
+
 /// Status LED green (synohwd's normal state).
 const GREEN: &str = "8";
 
@@ -176,6 +202,15 @@ pub struct SynologyModule {
 }
 
 impl SynologyModule {
+    /// synohwd's FIFO, on Synology hardware.
+    fn beeps(&self) -> Option<Beeps> {
+        self.hardware.as_ref().map(|_| Beeps {
+            fifo: rynas_hw::under(&self.hw_root, crate::cmd::FIFO),
+            status: rynas_hw::under(&self.hw_root, crate::status::STATUS),
+            mdstat: rynas_hw::under(&self.hw_root, "/proc/mdstat"),
+        })
+    }
+
     /// The module when this machine is a Synology or runs synodeb; `None` elsewhere.
     pub fn detect(hw_root: &Path, root: &Path, dry: bool) -> Option<Self> {
         let hardware = Synology::detect(hw_root).map(Arc::new);
@@ -269,13 +304,11 @@ impl Module for SynologyModule {
     }
 
     fn rescue_feedback(&self) -> Option<Arc<dyn Feedback>> {
-        self.hardware.as_ref().map(|_| {
-            Arc::new(Beeps {
-                fifo: rynas_hw::under(&self.hw_root, crate::cmd::FIFO),
-                status: rynas_hw::under(&self.hw_root, crate::status::STATUS),
-                mdstat: rynas_hw::under(&self.hw_root, "/proc/mdstat"),
-            }) as Arc<dyn Feedback>
-        })
+        self.beeps().map(|b| Arc::new(b) as Arc<dyn Feedback>)
+    }
+
+    fn device_feedback(&self) -> Option<Arc<dyn DeviceFeedback>> {
+        self.beeps().map(|b| Arc::new(b) as Arc<dyn DeviceFeedback>)
     }
 
     /// The reset button is a `synology.hw` setting (the only writer of `/etc/synohwd.toml`):

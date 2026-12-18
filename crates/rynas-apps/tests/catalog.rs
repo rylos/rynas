@@ -27,8 +27,7 @@ fn catalog() -> Catalog {
 fn catalogue_validates_and_has_the_wave_a1_entries() {
     let c = catalog();
     for id in [
-        "arcane", "dockhand", "portainer-ce", "dockge", "immich", "jellyfin", "vaultwarden", "nextcloud", "syncthing", "home-assistant",
-        "uptime-kuma", "paperless-ngx",
+        "arcane", "immich", "jellyfin", "vaultwarden", "nextcloud", "syncthing", "home-assistant", "uptime-kuma", "paperless-ngx",
     ] {
         assert!(c.get(id).is_some(), "missing entry {id}");
     }
@@ -67,20 +66,18 @@ fn a_repository_s_entries_are_named_after_it_and_follow_only_it() {
 #[test]
 fn catalogue_has_the_wave_a3_entries_and_a_featured_pick() {
     let c = catalog();
-    for id in [
-        "nginx-proxy-manager", "pocket-id", "cloudflared", "adguard-home", "navidrome", "audiobookshelf", "stirling-pdf", "actual-budget",
-        "mosquitto", "zigbee2mqtt", "frigate", "forgejo", "mealie",
-    ] {
+    for id in ["adguard-home", "navidrome", "audiobookshelf", "mosquitto", "zigbee2mqtt", "frigate"] {
         assert!(c.get(id).is_some(), "missing entry {id}");
     }
-    // + JDownloader (2026-11-10)
-    assert_eq!(c.apps.len(), 27);
+    // the curated 15: the retired entries left the catalogue on 2026-12-18
+    assert_eq!(c.apps.len(), 15);
+    assert!(c.apps.values().all(|a| !a.manifest.retired), "a retired entry is removed, not kept");
     let featured: Vec<&str> = c.apps.values().filter(|a| a.manifest.featured).map(|a| a.manifest.id.as_str()).collect();
     assert!((5..=10).contains(&featured.len()), "featured is a small pick: {featured:?}");
     assert!(featured.contains(&"immich"));
-    // only the reverse proxies default to 80/443
+    // no reverse proxy entry (the built-in web access is the proxy): none defaults to 80/443
     let proxies: Vec<&str> = c.apps.values().filter(|a| a.manifest.reverse_proxy).map(|a| a.manifest.id.as_str()).collect();
-    assert_eq!(proxies, ["nginx-proxy-manager"]);
+    assert!(proxies.is_empty(), "{proxies:?}");
 }
 
 #[test]
@@ -132,8 +129,9 @@ fn lint_checks_reverse_proxies_and_devices() {
     assert!(text.contains("belongs to the web access proxy"), "{text}");
 
     // a reverse proxy's 80/443 are fixed
-    let dst = tmp.path().join("nginx-proxy-manager");
-    copy_dir(&apps_dir().join("nginx-proxy-manager"), &dst);
+    let dst = tmp.path().join("proxy/navidrome");
+    reverse_proxy_fixture(&dst);
+    CatalogApp::load(&dst).unwrap_or_else(|e| panic!("{e}"));
     let t = fs::read_to_string(dst.join("app.toml")).unwrap().replacen("relocatable = false\n", "", 1);
     fs::write(dst.join("app.toml"), t).unwrap();
     let text = CatalogApp::load(&dst).unwrap_err().to_string();
@@ -146,6 +144,21 @@ fn lint_checks_reverse_proxies_and_devices() {
     fs::write(dst.join("app.toml"), t).unwrap();
     let text = CatalogApp::load(&dst).unwrap_err().to_string();
     assert!(text.contains("devices need hardware.gpu or security.devices"), "{text}");
+}
+
+/// A reverse proxy entry (none is in the catalogue): Navidrome with 80 and 443 published, fixed.
+fn reverse_proxy_fixture(dst: &Path) {
+    copy_dir(&apps_dir().join("navidrome"), dst);
+    let t = fs::read_to_string(dst.join("app.toml")).unwrap();
+    let ports = "[[ports]]\nname = \"http\"\nenv = \"HTTP_PORT\"\nservice = \"navidrome\"\ncontainer = 80\ndefault = 80\nprotocol = \"tcp\"\npurpose = \"HTTP\"\nrelocatable = false\n\n\
+                 [[ports]]\nname = \"https\"\nenv = \"HTTPS_PORT\"\nservice = \"navidrome\"\ncontainer = 443\ndefault = 443\nprotocol = \"tcp\"\npurpose = \"HTTPS\"\nrelocatable = false\n\n[web]\n";
+    let fixed = t.replacen("main_service = \"navidrome\"\n", "main_service = \"navidrome\"\nreverse_proxy = true\n", 1).replacen("[web]\n", ports, 1);
+    assert!(fixed.contains("reverse_proxy = true") && fixed.contains("default = 443"));
+    fs::write(dst.join("app.toml"), fixed).unwrap();
+    let c = fs::read_to_string(dst.join("compose.yaml")).unwrap();
+    let line = "      - \"${RYNAS_BIND}:${WEB_PORT}:4533\"\n";
+    assert!(c.contains(line));
+    fs::write(dst.join("compose.yaml"), c.replacen(line, &format!("{line}      - \"${{HTTP_PORT}}:80\"\n      - \"${{HTTPS_PORT}}:443\"\n"), 1)).unwrap();
 }
 
 fn check_rendered(app: &CatalogApp, rendered: &render::RenderedStack) {
@@ -615,8 +628,11 @@ fn syncthing_1x_migrates_to_the_share_set() {
     let mut req = st.test_request();
     req.share_set.clear();
     let now = render::render(st, "rynas", &p, &req).unwrap();
-    let compose_text = String::from_utf8(now.file("compose.yaml").unwrap().contents.clone()).unwrap().replace("version: 2.0.0", "version: 1.0.0");
-    assert!(compose_text.contains("version: 1.0.0"));
+    // installed as 1.0.0, whatever the entry's version now is
+    let current = format!("version: {}", st.manifest.version);
+    let compose_text = String::from_utf8(now.file("compose.yaml").unwrap().contents.clone()).unwrap();
+    assert!(compose_text.contains(&current), "{compose_text}");
+    let compose_text = compose_text.replace(&current, "version: 1.0.0");
     let env_now = String::from_utf8(now.file(".env").unwrap().contents.clone()).unwrap();
     for (old, want_set, share) in [("/volume1/sync", "sync=/volume1/sync", true), ("./sync", "sync=./sync", false)] {
         let env_text: String = env_now
@@ -674,8 +690,10 @@ fn lint_checks_share_sets_and_long_binds() {
 #[test]
 fn user_photos_bind_the_staging_folder_read_only() {
     let c = catalog();
-    for (id, service, target) in [("immich", "immich-server", "/mnt/photos"), ("pigallery2", "pigallery2", "/app/data/images")] {
-        let app = c.get(id).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let gallery = mount_only_photos_fixture(&tmp.path().join("jellyfin"));
+    for (app, service, target) in [(c.get("immich").unwrap(), "immich-server", "/mnt/photos"), (&gallery, "jellyfin", "/photos")] {
+        let id = app.manifest.id.as_str();
         let up = app.manifest.user_photos.as_ref().expect("user_photos");
         assert_eq!((up.env.as_str(), up.service.as_str(), up.target.as_str()), ("USER_PHOTOS", service, target));
         let p = Provided::example(id);
@@ -717,7 +735,7 @@ fn user_photos_bind_the_staging_folder_read_only() {
             assert!(matches!(render::render(app, "rynas", &p, &req), Err(RenderError::InvalidValue { field, .. }) if field == "USER_PHOTOS"), "{bad:?}");
         }
     }
-    assert_eq!(c.get("pigallery2").unwrap().manifest.user_photos.as_ref().unwrap().mountpoints, ["Shared"]);
+    assert_eq!(gallery.manifest.user_photos.as_ref().unwrap().mountpoints, ["Shared"]);
     // the Immich key: kept unquoted, never anything that could break the line
     let im = c.get("immich").unwrap();
     let r = render::render(im, "rynas", &Provided::example("immich"), &im.test_request()).unwrap();
@@ -734,27 +752,17 @@ fn user_photos_bind_the_staging_folder_read_only() {
     assert_eq!(render::render(vw, "rynas", &Provided::example("vaultwarden"), &req), Err(RenderError::UnknownValue("user_photos".into())));
 }
 
-/// PiGallery2 1.x showed the shared folder as the whole gallery; 2.0.0 moves it to Shared,
-/// next to the users' Photos folders, and says so in the update dialog.
-#[test]
-fn pigallery2_2_moves_the_shared_folder() {
-    let c = catalog();
-    let pg = c.get("pigallery2").unwrap();
-    let p = Provided::example("pigallery2");
-    let mut req = pg.test_request();
-    req.user_photos = None;
-    let now = render::render(pg, "rynas", &p, &req).unwrap();
-    let text = String::from_utf8(now.file("compose.yaml").unwrap().contents.clone()).unwrap();
-    assert!(text.contains("${PHOTOS}:/app/data/images/Shared:ro"), "{text}");
-    let old_compose = text.replace("version: 2.0.0", "version: 1.0.1");
-    let old_env: String = String::from_utf8(now.file(".env").unwrap().contents.clone()).unwrap().lines().filter(|l| !l.starts_with("USER_PHOTOS=")).map(|l| format!("{l}\n")).collect();
-    let plan = plan::update_plan(pg, &old_compose, &old_env).unwrap();
-    assert_eq!(plan.migrations.iter().map(|v| v.to_string()).collect::<Vec<_>>(), ["2.0.0"]);
-    assert!(pg.migrations.iter().any(|m| m.description.contains("indexes the photos again")));
-    let up = plan::prepare_update(pg, "rynas", &p, "pigallery2", &old_compose, &old_env, &BTreeMap::new()).unwrap();
-    check_rendered(pg, &up);
-    assert_eq!(up.env["PHOTOS"], "/volume1/photos");
-    assert_eq!(up.env["USER_PHOTOS"], "");
+/// A photo app without an API (none is in the catalogue): Jellyfin reading the users' Photos
+/// folders at /photos, keeping a `Shared` mount point for another bind.
+fn mount_only_photos_fixture(dst: &Path) -> CatalogApp {
+    copy_dir(&apps_dir().join("jellyfin"), dst);
+    let t = fs::read_to_string(dst.join("app.toml")).unwrap();
+    let section = "\n[user_photos]\nenv = \"USER_PHOTOS\"\nservice = \"jellyfin\"\ntarget = \"/photos\"\nmountpoints = [\"Shared\"]\n\
+                   description = \"The Photos folder of each NAS user an administrator chose, read-only as the folder named after the user\"\n";
+    fs::write(dst.join("app.toml"), format!("{t}{section}")).unwrap();
+    let values = fs::read_to_string(dst.join("tests/values.toml")).unwrap();
+    fs::write(dst.join("tests/values.toml"), format!("user_photos = \"/var/lib/rynas/docker/photos/jellyfin\"\n\n{values}")).unwrap();
+    CatalogApp::load(dst).unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[test]

@@ -430,6 +430,7 @@ mod tests {
                 overrides: JobOverrides { check_space, min_free_bytes: Some(1_000_000), ..Default::default() },
                 definition: Default::default(),
                 adoption: None,
+                restore_test: Default::default(),
             }
         }
 

@@ -9,17 +9,29 @@ import { svg, iconHTML, glyph, colorClass, kindLabel, previewKind, shareGlyph, i
 import { pickIcon } from "./iconpick.js";
 import { h, $, errorToast, toast, copyText, dialog, openMenu } from "./ui.js";
 import { fuzzy, highlight } from "./fuzzy.js";
+import { filterForm } from "./filterforms.js";
+import { marksHTML, starsHTML, labelOf } from "./marks.js";
 import { isHeic, HEIC_LIMIT, fillHeic } from "./heic.js";
 import { rememberArchive } from "./archive.js";
 import { isRemote } from "./conns.js";
 import { APPS_PATH } from "./appdata.js";
-import { BACKUPS_PATH, entryLabel, entryParts, entryTime, isBackupInternal, pathLabel, isPcFolder, compareSnapshots, isBackupTop, isWholeBackup } from "./backups.js";
+import { BACKUPS_PATH, atBackups, entryLabel, entryParts, entryTime, isBackupInternal, pathLabel, isPcFolder, compareSnapshots, isBackupTop, isWholeBackup } from "./backups.js";
 import { host, mount } from "./host.js";
+import { openVersions, hasVersions } from "./versions.js";
+import { atVersions, versionsEntryLabel, versionsPathLabel } from "./nasbackups.js";
 
 const COLS = {
   mode: { label: "files.common.permissions", width: "92px", cls: "mono pm" },
+  owner: { label: "files.pane.owner", width: "120px", cls: "ow" },
   size: { label: "files.common.size", width: "84px", cls: "r sz" },
   mtime: { label: "files.common.modified", width: "128px", cls: "mono dt" },
+  // off by default: Created (statx birth time), Accessed, a picture's or video's Resolution, a
+  // song's or video's Duration (read only while shown, for the rows in view), the Git state
+  btime: { label: "files.pane.created", width: "128px", cls: "mono dt" },
+  atime: { label: "files.pane.accessed", width: "128px", cls: "mono dt" },
+  res: { label: "files.pane.resolution", width: "104px", cls: "r mono rs" },
+  dur: { label: "files.pane.duration", width: "80px", cls: "r mono du" },
+  git: { label: "files.pane.git", width: "44px", cls: "gt" },
   kind: { label: "files.common.type", width: "130px", cls: "" },
 };
 
@@ -75,9 +87,41 @@ function titleWidth(key, pane) {
   if (w && document.fonts.status === "loaded") titleWidths.set(text, w);
   return w;
 }
+// The narrowest each column gets before it gives way, in px: on a narrow pane the columns shrink
+// to these, then go one by one in DROP_ORDER (Type first, Size last) while Name keeps its minimum.
+// The optional columns give way before the usual ones.
+const COL_MIN = { mode: 84, owner: 48, size: 60, mtime: 100, btime: 100, atime: 100, res: 72, dur: 56, git: 32, kind: 48 };
+const DROP_ORDER = ["git", "dur", "res", "atime", "btime", "kind", "mode", "owner", "mtime", "size"];
+const DATE_COLS = new Set(["mtime", "btime", "atime"]);
+// The Resolution and Duration columns: what each file told, by path, date and size ({w, h, d},
+// {} when nothing), for every pane; the oldest go past MEDIA_CACHE_MAX
+const mediaCols = new Map();
+const MEDIA_CACHE_MAX = 20000;
+// the most files asked at once: the rows in view and a few around them
+const MEDIA_ASK_MAX = 200;
+const mediaKey = (e) => `${e.path}|${e.mtime}|${e.size}`;
+const MEDIA_COL_EXT = /\.(png|apng|gif|bmp|webp|jpe?g|jpe|jfif|heic|heif|avif|wav|flac|mp4|m4v|mov|3gp|mkv|webm|m4a|mp3|ogg|oga|opus|aac|wma|aiff?|ape|wv|avi|wmv|flv|mpe?g|ts|mts|m2ts|vob|ogv)$/i;
+const mediaOf = (e) => (e.kind === "f" ? mediaCols.get(mediaKey(e)) : undefined);
+function rememberMedia(e, v) {
+  const key = mediaKey(e);
+  mediaCols.delete(key);
+  mediaCols.set(key, v);
+  if (mediaCols.size > MEDIA_CACHE_MAX) mediaCols.delete(mediaCols.keys().next().value);
+}
+/** A duration in seconds as a clock: 4:05, 1:02:03. */
+function clock(sec) {
+  let s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  s %= 60;
+  const two = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
+}
+const GIT_ORDER = "I?RAMU";
+const colMin = (key) => (DATE_COLS.has(key) && prefs.fullDates ? 150 : COL_MIN[key]);
 /** A column's default width in px (before a saved one): never less than its title with the sort arrow. */
 const colDefault = (key, pane) =>
-  Math.max(key === "mtime" && prefs.fullDates ? fullDateWidth(pane) : parseInt(COLS[key].width, 10), titleWidth(key, pane));
+  Math.max(DATE_COLS.has(key) && prefs.fullDates ? fullDateWidth(pane) : parseInt(COLS[key].width, 10), titleWidth(key, pane));
 
 const isHidden = (e) => e.name.startsWith(".");
 const isToday = (sec) => sec > 0 && new Date(sec * 1000).toDateString() === new Date().toDateString();
@@ -87,6 +131,9 @@ const GRID_IMAGE_MAX = 8 * 1024 * 1024;
 const GRID_IMAGE_MAX_SLOW = 2 * 1024 * 1024;
 // the info panel waits for the selection to settle before reading the item
 const INFO_DELAY = 120;
+// the info panel's width when dragged: from its default (290 px) up to a big preview
+const INFO_MIN = 220;
+const INFO_MAX = 720;
 // [value, label]: the names of the algorithms are not translated
 const SUM_ALGOS = [["sha256", "SHA-256"], ["sha1", "SHA-1"], ["md5", "MD5"], ["xxh128", "XXH128"]];
 // the algorithm last chosen, for the next file
@@ -179,6 +226,9 @@ export class Pane {
     this.infoTimer = 0;
     this.infoAbort = null;
     this.colCache = new Map(); // listings of the other columns, path → entries
+    // "Group by" (details view): the list's rows, {slots, slotOf} (refilter), and the groups closed in this folder
+    this.groups = null;
+    this.closedGroups = new Set();
     this.colSeq = 0;
     this.nextSeq = 0;
     this.nextTimer = 0;
@@ -219,6 +269,7 @@ export class Pane {
           <div class="scroller" tabindex="0"><div class="rows"></div></div>
           <div class="mnext"></div>
         </div>
+        <div class="info-grip" role="separator" aria-orientation="vertical" tabindex="0" aria-valuemin="${INFO_MIN}" aria-label="${t("files.pane.resize_info_panel")}"></div>
         <aside class="info" hidden></aside>
       </div>
       <footer class="statusbar"></footer>
@@ -229,6 +280,7 @@ export class Pane {
     this.scroller = $(".scroller", this.el);
     this.rowsEl = $(".rows", this.el);
     this.infoEl = $(".info", this.el);
+    this.gripInfo($(".info-grip", this.el));
     this.viewEl = $(".view", this.el);
     this.mcolsEl = $(".mcols", this.el);
     this.mnextEl = $(".mnext", this.el);
@@ -259,9 +311,21 @@ export class Pane {
         e.preventDefault();
         this.clearFilter();
         this.focus();
+      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        // the items the filter or the search shows, selected
+        e.preventDefault();
+        this.focus();
+        this.selectAll();
       } else if (e.key === "Enter") {
         e.preventDefault();
-        if (this.searchMode) this.runSearch();
+        const form = this.searchMode ? null : filterForm(this.filterInput.value.trim());
+        if (form && "calc" in form) {
+          if (form.calc !== null) copyText(String(form.calc));
+        } else if (form?.jump) {
+          // "]name": into the first folder the filter shows
+          const dir = this.visible.find(isDirLike);
+          if (dir) this.go(dir.path);
+        } else if (this.searchMode) this.runSearch();
         else this.focus();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -311,6 +375,8 @@ export class Pane {
     }
     const previous = this.path;
     this.path = path;
+    // the navigation lock (Ctrl+Shift+L): the other pane makes the same move
+    this.app.followLock?.(this, previous, path);
     if (prefs.perFolder) {
       // the folder's own view and sort, else the last ones used
       const own = prefs.folderViews[path];
@@ -319,6 +385,7 @@ export class Pane {
     }
     this.flat = false;
     this.tree.clear();
+    this.closedGroups.clear();
     this.clearFilter(false);
     this.sel.clear();
     this.cursor = 0;
@@ -362,6 +429,7 @@ export class Pane {
     // the pane went elsewhere (or was reloaded again) meanwhile: the old selection is not for it
     if (seq !== this.loadSeq || path !== this.path) return;
     if (this.flat) await this.runFlat();
+    else if (this.search?.advanced) await this.runAdvanced(this.search.advanced);
     await this.reloadTree();
     if (seq !== this.loadSeq || path !== this.path) return;
     const shown = new Set(this.visible.map((e) => e.path));
@@ -403,6 +471,8 @@ export class Pane {
         // the PCs' backup folders: like shared folders too
         if (data.backups) this.entries.forEach((e) => (e.share = { name: e.name, backup: true }));
         this.remote = data.remote || null;
+        // the NAS backups' versions: the job, version and snapshot of the folder, its path now
+        this.nasMeta = data.nas_backups || null;
         this.writable = data.writable;
         this.readOnly = !!data.read_only;
         this.space = data.space;
@@ -445,6 +515,12 @@ export class Pane {
     // a snapshot's own bookkeeping (local snapshots, the manifest) never shows
     let list = (prefs.showHidden ? src : src.filter((e) => !isHidden(e))).filter((e) => !isBackupInternal(e));
     const query = this.filter.trim();
+    // "]folder", "/regex/", "*.mkv", "=1+2", "tag:name" (filterforms.js); a sum or a broken
+    // regular expression filters nothing
+    const form = query && !this.searchMode ? filterForm(query) : null;
+    const inert = !!form && !form.match;
+    const match = form?.match || ((e) => fuzzy(query, e.name));
+    this.groups = null;
     const tree = this.treeOn() && this.tree.size > 0;
     this.depth = null;
     this.matches = new Map();
@@ -460,15 +536,15 @@ export class Pane {
         }
         if (positions.length) this.matches.set(e.path, { positions });
       }
-    } else if (query) {
-      // the filter: fuzzy, as you type, ranked by relevance
+    } else if (query && !inert) {
+      // the filter: fuzzy, as you type, ranked by relevance (or the filter's own forms)
       for (const e of list) {
-        const m = fuzzy(query, e.name);
+        const m = match(e);
         if (m) this.matches.set(e.path, m);
       }
       // with folders opened in place, a folder stays when something inside it matches
       if (!tree) list = list.filter((e) => this.matches.has(e.path));
-      if (!tree && this.sort.key === "name" && this.sort.dir === 1) {
+      if (!tree && !form && this.sort.key === "name" && this.sort.dir === 1) {
         // a click on a column header sorts the usual way instead
         this.visible = [...list].sort((a, b) => this.matches.get(b.path).score - this.matches.get(a.path).score || collator.compare(a.name, b.name));
         if (this.cursor >= this.visible.length) this.cursor = Math.max(0, this.visible.length - 1);
@@ -478,6 +554,10 @@ export class Pane {
     const { key, dir } = this.sort;
     const sizeOf = (e) => (isDirLike(e) ? this.dirSizes.get(e.path)?.bytes ?? -1 : e.size);
     const byName = (a, b) => collator.compare(a.name, b.name);
+    const pixels = (e) => {
+      const m = mediaOf(e);
+      return m?.w ? m.w * m.h : -1;
+    };
     const cmp = {
       // a PC's snapshots by their time, newest first
       name: isPcFolder(this.path) ? (a, b) => compareSnapshots(a, b, byName) : byName,
@@ -485,10 +565,21 @@ export class Pane {
       mtime: (a, b) => a.mtime - b.mtime || collator.compare(a.name, b.name),
       kind: (a, b) => collator.compare(kindLabel(a), kindLabel(b)) || collator.compare(a.name, b.name),
       mode: (a, b) => a.mode - b.mode || collator.compare(a.name, b.name),
+      owner: (a, b) => collator.compare(a.owner || "", b.owner || "") || collator.compare(a.group || "", b.group || "") || collator.compare(a.name, b.name),
       dir: (a, b) => collator.compare(a.dir || "", b.dir || "") || collator.compare(a.name, b.name),
+      btime: (a, b) => (a.btime ?? -1) - (b.btime ?? -1) || collator.compare(a.name, b.name),
+      atime: (a, b) => (a.atime ?? -1) - (b.atime ?? -1) || collator.compare(a.name, b.name),
+      // what is known so far: the rows read later are not sorted again until asked
+      res: (a, b) => pixels(a) - pixels(b) || collator.compare(a.name, b.name),
+      dur: (a, b) => (mediaOf(a)?.d ?? -1) - (mediaOf(b)?.d ?? -1) || collator.compare(a.name, b.name),
+      git: (a, b) => GIT_ORDER.indexOf(this.gitOf(a) || "") - GIT_ORDER.indexOf(this.gitOf(b) || "") || collator.compare(a.name, b.name),
     }[key] || ((a, b) => collator.compare(a.name, b.name));
+    // the backups' place: a job's newest version always first
+    const pinned = (e) => (atVersions(e.path) && versionsPathLabel(e.path) ? 1 : 0);
     const sorted = (items) =>
       [...items].sort((a, b) => {
+        const p = pinned(b) - pinned(a);
+        if (p) return p;
         if (prefs.foldersFirst) {
           const d = (isDirLike(b) ? 1 : 0) - (isDirLike(a) ? 1 : 0);
           if (d) return d;
@@ -502,7 +593,7 @@ export class Pane {
     list = sorted(list);
     if (tree) {
       // each opened folder's items right under it, one level further in
-      const fuzzyFilter = query && !this.searchMode;
+      const fuzzyFilter = query && !this.searchMode && !inert;
       const depth = new Map();
       const out = [];
       const walk = (items, d) => {
@@ -515,7 +606,7 @@ export class Pane {
             const shown = (prefs.showHidden ? kids : kids.filter((k) => !isHidden(k))).filter((k) => !isBackupInternal(k));
             if (fuzzyFilter)
               for (const k of shown) {
-                const m = fuzzy(query, k.name);
+                const m = match(k);
                 if (m) this.matches.set(k.path, m);
               }
             walk(sorted(shown), d + 1);
@@ -531,13 +622,157 @@ export class Pane {
       list = out;
       this.depth = depth;
     }
+    const by = this.groupKey();
+    if (by) list = this.group(list, by);
     this.visible = list;
     if (this.cursor >= list.length) this.cursor = Math.max(0, list.length - 1);
   }
 
+  /** How the details view groups this folder's items ("" for not at all), saved for each folder. */
+  groupKey() {
+    return (this.view === "list" && prefs.groupBy?.[this.path]) || "";
+  }
+
+  /** Groups this folder's items by `by` (type, date, size, initial; "" for none), remembered for the folder. */
+  setGroup(by) {
+    const cur = this.visible[this.cursor]?.path;
+    const all = { ...prefs.groupBy };
+    delete all[this.path];
+    if (by) all[this.path] = by;
+    const keys = Object.keys(all);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 500))) delete all[k];
+    this.closedGroups.clear();
+    save({ groupBy: all });
+    this.refilter();
+    const i = this.visible.findIndex((e) => e.path === cur);
+    if (i >= 0) this.cursor = i;
+    this.render();
+    this.ensureVisible();
+  }
+
+  /** Opens or closes a group: the items of a closed one are out of the list (and of the selection's reach). */
+  toggleGroup(id) {
+    const cur = this.visible[this.cursor]?.path;
+    if (this.closedGroups.has(id)) this.closedGroups.delete(id);
+    else this.closedGroups.add(id);
+    this.refilter();
+    const i = this.visible.findIndex((e) => e.path === cur);
+    this.cursor = i >= 0 ? i : Math.min(this.cursor, Math.max(0, this.visible.length - 1));
+    this.anchor = Math.min(this.anchor, Math.max(0, this.visible.length - 1));
+    this.render();
+    this.renderStatus();
+  }
+
+  /** The group of a (top level) item: {id, label, order}; groups come by order, then label. */
+  groupOf(e, by) {
+    const folders = { id: "d", label: t("files.pane.folders"), order: 0 };
+    if (by === "type") return isDirLike(e) ? folders : { id: `k:${kindLabel(e)}`, label: kindLabel(e), order: 1 };
+    if (by === "size") {
+      if (isDirLike(e)) return folders;
+      if (!e.size) return { id: "s0", label: t("files.pane.grp_empty"), order: 1 };
+      const limits = [16 * 1024, 1024 * 1024, 128 * 1024 * 1024, 1024 * 1024 * 1024];
+      const k = limits.findIndex((l) => e.size < l);
+      if (k < 0) return { id: "s5", label: t("files.pane.grp_over", { s: size(limits[3]) }), order: 6 };
+      return { id: `s${k + 1}`, label: t("files.pane.grp_under", { s: size(limits[k]) }), order: k + 2 };
+    }
+    if (by === "date") {
+      if (!(e.mtime > 0)) return { id: "t-", label: t("files.pane.grp_no_date"), order: 9999 };
+      const now = new Date();
+      const day = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
+      // the week starts on Monday
+      const week = day - ((now.getDay() + 6) % 7) * 86400;
+      const month = new Date(now.getFullYear(), now.getMonth(), 1).getTime() / 1000;
+      const year = new Date(now.getFullYear(), 0, 1).getTime() / 1000;
+      const sec = e.mtime;
+      if (sec >= day) return { id: "t0", label: t("files.pane.grp_today"), order: 0 };
+      if (sec >= day - 86400) return { id: "t1", label: t("files.pane.grp_yesterday"), order: 1 };
+      if (sec >= week) return { id: "t2", label: t("files.pane.grp_this_week"), order: 2 };
+      if (sec >= month) return { id: "t3", label: t("files.pane.grp_this_month"), order: 3 };
+      if (sec >= year) return { id: "t4", label: t("files.pane.grp_this_year"), order: 4 };
+      const y = new Date(sec * 1000).getFullYear();
+      // older years one by one, the latest first
+      return { id: `y${y}`, label: String(y), order: 10 + Math.max(0, now.getFullYear() - y) };
+    }
+    // by initial: the first letter (a leading dot skipped), digits together, the rest under #
+    const ch = [...e.name.replace(/^\.+/, "")][0] || "";
+    if (/\p{L}/u.test(ch)) {
+      const up = ch.toLocaleUpperCase(LOCALE);
+      return { id: `i:${up}`, label: up, order: 1 };
+    }
+    if (/\p{N}/u.test(ch)) return { id: "i0", label: "0–9", order: 0 };
+    return { id: "i#", label: "#", order: 2 };
+  }
+
+  /**
+   * The list in groups: each top-level item with what is opened in place under it, the groups
+   * by their order. Sets `this.groups`: `slots`, the rows top to bottom (a group's header
+   * `{group, closed, count}`, or the index of an item in the list returned), and `slotOf`,
+   * each item's row.
+   */
+  group(list, by) {
+    const buckets = new Map();
+    let current = null;
+    for (const e of list) {
+      if (!current || !this.depthOf(e)) {
+        const g = this.groupOf(e, by);
+        current = buckets.get(g.id);
+        if (!current) buckets.set(g.id, (current = { ...g, items: [], count: 0 }));
+        current.count++;
+      }
+      current.items.push(e);
+    }
+    const groups = [...buckets.values()].sort((a, b) => a.order - b.order || collator.compare(a.label, b.label));
+    const out = [];
+    const slots = [];
+    const slotOf = [];
+    for (const g of groups) {
+      const closed = this.closedGroups.has(g.id);
+      slots.push({ group: g, closed, count: g.count });
+      if (closed) continue;
+      for (const e of g.items) {
+        slotOf.push(slots.length);
+        slots.push(out.length);
+        out.push(e);
+      }
+    }
+    this.groups = { slots, slotOf };
+    return out;
+  }
+
+  /** Whether item `i` comes right under a group's header. */
+  firstOfGroup(i) {
+    return !!this.groups && typeof this.groups.slots[this.groups.slotOf[i] - 1] === "object";
+  }
+
+  /** The top of item `i`'s row in the details view, in px. */
+  rowTop(i) {
+    return (this.groups ? (this.groups.slotOf[i] ?? i) : i) * this.rowHeight();
+  }
+
+  /** The rows of the details view, group headers included. */
+  slotCount() {
+    return this.groups ? this.groups.slots.length : this.visible.length;
+  }
+
+  /** The item whose row is at `y` px in the details view, -1 for a group's header or nothing. */
+  rowAt(y) {
+    const k = Math.floor(y / this.rowHeight());
+    if (k < 0 || k >= this.slotCount()) return -1;
+    if (!this.groups) return k;
+    const v = this.groups.slots[k];
+    return typeof v === "number" ? v : -1;
+  }
+
+  /** A group's header row: its arrow, its name and how many items it holds. */
+  groupHTML(slot, top) {
+    const label = t(slot.closed ? "files.pane.expand_group" : "files.pane.collapse_group");
+    const g = slot.group;
+    return `<div class="grp-row${slot.closed ? " closed" : ""}" data-g="${esc(g.id)}" role="button" tabindex="-1" aria-expanded="${!slot.closed}" aria-label="${esc(`${label}: ${g.label}`)}" title="${esc(label)}" style="top:${top}px"><span class="gchev">${svg("chev")}</span><span class="glabel">${esc(g.label)}</span><span class="gcount">${int(slot.count)}</span></div>`;
+  }
+
   setSort(key) {
     if (this.sort.key === key) this.sort.dir = -this.sort.dir;
-    else this.sort = { key, dir: key === "mtime" || key === "size" ? -1 : 1 };
+    else this.sort = { key, dir: ["mtime", "size", "btime", "atime", "res", "dur", "git"].includes(key) ? -1 : 1 };
     this.app.rememberSort(this.sort, this);
     const cur = this.visible[this.cursor]?.path;
     this.refilter();
@@ -552,7 +787,7 @@ export class Pane {
     const cur = this.visible[this.cursor]?.path;
     this.view = view;
     // the folders opened in place show in the details view only
-    if (this.tree.size) {
+    if (this.tree.size || this.groups || prefs.groupBy?.[this.path]) {
       this.refilter();
       const i = this.visible.findIndex((e) => e.path === cur);
       this.cursor = i >= 0 ? i : Math.min(this.cursor, Math.max(0, this.visible.length - 1));
@@ -563,7 +798,24 @@ export class Pane {
     this.ensureVisible();
   }
 
+  /** The filter box says what its text is: a regular expression that does not work, a sum's result. */
+  filterState() {
+    const q = this.filterInput.value.trim();
+    const form = q && !this.searchMode ? filterForm(q) : null;
+    const box = $(".filter-box", this.el);
+    box.classList.toggle("bad", !!form?.bad);
+    let out = $(".calc", box);
+    const shown = !!form && "calc" in form;
+    if (shown && !out) {
+      out = h(`<span class="calc" title="${t("files.pane.enter_copies_result")}"></span>`);
+      this.filterInput.after(out);
+    }
+    if (shown) out.textContent = form.calc === null ? "= …" : "= " + form.calc.toLocaleString(LOCALE, { maximumFractionDigits: 10 });
+    else out?.remove();
+  }
+
   onFilterInput() {
+    this.filterState();
     this.filter = this.filterInput.value;
     if (this.searchMode) {
       clearTimeout(this.searchTimer);
@@ -802,6 +1054,45 @@ export class Pane {
     }
   }
 
+  /** The advanced search's results (Ctrl+Alt+F, `spec`: the find route's parameters), shown like a search's; the filter stays fuzzy, on them. */
+  async runAdvanced(spec) {
+    this.flat = false;
+    this.searchMode = false;
+    this.renderFilterMode();
+    this.filterInput.value = "";
+    this.filterState();
+    this.filter = "";
+    this.search?.controller?.abort();
+    const controller = new AbortController();
+    const found = { advanced: spec, query: "", results: [], partial: false, controller, running: true };
+    this.search = found;
+    this.sel.clear();
+    this.cursor = 0;
+    this.loading = true;
+    this.refilter();
+    this.render();
+    this.app.paneChanged(this);
+    try {
+      const r = await api.find(this.path, spec, controller.signal);
+      if (this.search !== found) return;
+      found.results = r.hits.map((hit) => {
+        const dir = hit.dir ? joinPath(this.path, hit.dir) : this.path;
+        return { ...hit, dir: hit.dir || ".", path: joinPath(dir, hit.name) };
+      });
+      found.partial = r.partial;
+      found.scanned = r.scanned;
+    } catch (e) {
+      if (e.name !== "AbortError") errorToast(e);
+    } finally {
+      if (this.search === found) {
+        found.running = false;
+        this.loading = false;
+        this.refilter();
+        this.render();
+      }
+    }
+  }
+
   setSearchMode(on) {
     if (on) this.flat = false;
     if (on && isRemote(this.path)) {
@@ -857,6 +1148,7 @@ export class Pane {
     if (this.flat && render) {
       if (this.filter) {
         this.filterInput.value = "";
+        this.filterState();
         this.filter = "";
         this.refilter();
         this.render();
@@ -865,6 +1157,7 @@ export class Pane {
       return this.setFlat(false);
     }
     this.filterInput.value = "";
+    this.filterState();
     this.filter = "";
     this.search?.controller?.abort();
     this.search = null;
@@ -955,7 +1248,12 @@ export class Pane {
       hgt = this.tileH;
     } else {
       hgt = this.rowHeight();
-      top = i * hgt;
+      top = this.rowTop(i);
+      // the first item of a group brings its header into view too
+      if (this.firstOfGroup(i)) {
+        top -= hgt;
+        hgt *= 2;
+      }
     }
     const s = this.scroller;
     if (top < s.scrollTop) s.scrollTop = top;
@@ -996,6 +1294,7 @@ export class Pane {
     this.filterInput.placeholder = this.searchMode
       ? t("files.pane.search_in_p", { p: baseName(this.path) || t("files.pane.all_folders") })
       : t("files.pane.filter");
+    this.filterInput.title = this.searchMode ? "" : t("files.pane.filter_forms_tip");
   }
 
   renderFlatTitle(button) {
@@ -1134,21 +1433,17 @@ export class Pane {
     const nameMin = (this.search ? 120 : 160) - (width && width < 480 ? 40 : 0);
     const cols = [{ key: "name", label: "files.common.name", width: `minmax(${nameMin}px, 1fr)` }];
     if (this.search) cols.push({ key: "dir", label: "files.common.folder", width: "minmax(70px, .6fr)", cls: "" });
-    // a PC's snapshots on a narrow screen: the room goes to their names, not to permissions
-    const narrowPc = isPcFolder(this.path) && this.el.clientWidth > 0 && this.el.clientWidth < 600;
-    const wanted = Object.keys(COLS).filter((key) => prefs.columns[key] && !(narrowPc && key === "mode"));
-    // Every column shown whole, never cut nor scrolled sideways: what the list has room for
-    // once Name (and Folder) have their minimum, at the columns' default widths, the Modified
-    // column first, then Size, Type and Permissions.
-    let left = width ? width - nameMin - (this.search ? 70 + 12 : 0) : Infinity;
+    const wanted = Object.keys(COLS).filter((key) => prefs.columns[key]);
+    // Every column shown whole, never scrolled sideways. Beside Name (and Folder) at their
+    // minimum, each column narrows down to its own (colMin); when those no longer fit, the
+    // columns give way one at a time, Type first and Size last (DROP_ORDER).
+    const room = width ? width - nameMin - (this.search ? 70 + 12 : 0) : Infinity;
+    const shown = new Set(wanted);
+    const need = () => [...shown].reduce((n, key) => n + colMin(key) + 12, 0);
+    for (const key of DROP_ORDER) if (need() > room) shown.delete(key);
     // a column narrowed by hand keeps its width; one widened by hand takes what is left
     const base = (key) => Math.min(prefs.colWidths?.[key] || Infinity, colDefault(key, this));
-    const shown = new Set();
-    for (const key of ["mtime", "size", "kind", "mode"]) {
-      if (!wanted.includes(key) || base(key) + 12 > left) continue;
-      shown.add(key);
-      left -= base(key) + 12;
-    }
+    let left = room - [...shown].reduce((n, key) => n + base(key) + 12, 0);
     for (const key of wanted) {
       if (!shown.has(key)) continue;
       let w = base(key);
@@ -1158,8 +1453,9 @@ export class Pane {
         w += more;
         left -= more;
       }
-      // minmax(0, …): should the sums be off by a pixel, a cell is ellipsized, the row never wider
-      cols.push({ key, ...COLS[key], width: `minmax(0, ${w}px)`, resizable: true });
+      // from its minimum to its width: the grid gives the columns their width first, then
+      // Name the rest; short of room they shrink together, Name staying at its minimum
+      cols.push({ key, ...COLS[key], width: `minmax(${Math.min(colMin(key), w)}px, ${w}px)`, resizable: true });
     }
     this.colLeft = left;
     // the Name column's room: its minimum plus its share of what is left (Folder takes .6 of it)
@@ -1200,14 +1496,14 @@ export class Pane {
         const grip = c.resizable
           ? `<span class="col-grip" data-r="${c.key}" role="separator" aria-orientation="vertical" tabindex="0" aria-valuemin="48" aria-label="${esc(t("files.pane.resize_column", { column: t(c.label) }))}"></span>`
           : "";
-        return `<div data-k="${c.key}" class="${c.key === "size" ? "r" : ""}">${grip}<span class="lbl">${t(c.label)}</span>${arrow}</div>`;
+        return `<div data-k="${c.key}" class="${/(^| )r( |$)/.test(c.cls || "") ? "r" : ""}">${grip}<span class="lbl">${t(c.label)}</span>${arrow}</div>`;
       })
       .join("");
     this.headEl.querySelectorAll("div").forEach((d) => (d.onclick = () => this.setSort(d.dataset.k)));
     this.headEl.querySelectorAll(".col-grip").forEach((g) => this.gripColumn(g, cols));
     this.headEl.oncontextmenu = (e) => {
       e.preventDefault();
-      this.app.columnsMenu(e.clientX, e.clientY);
+      this.app.columnsMenu(e.clientX, e.clientY, this);
     };
   }
 
@@ -1305,29 +1601,44 @@ export class Pane {
     }
     const rh = this.rowHeight();
     this.rowsEl.className = "rows";
-    this.rowsEl.style.height = list.length * rh + "px";
+    // the rows: the items, and the groups' headers between them (groups)
+    const n = this.slotCount();
+    const slots = this.groups?.slots;
+    this.rowsEl.style.height = n * rh + "px";
     const first = Math.max(0, Math.floor(s.scrollTop / rh) - 8);
-    const last = Math.min(list.length, Math.ceil((s.scrollTop + s.clientHeight) / rh) + 8);
+    const last = Math.min(n, Math.ceil((s.scrollTop + s.clientHeight) / rh) + 8);
     // the same rows as last time: only selection, cursor and cut change, so the
     // nodes stay (rebuilding them under the mouse breaks double clicks)
-    const key = `l:${first}:${last}:${list.length}:${this.template}:${rh}`;
+    const key = `l:${first}:${last}:${n}:${this.template}:${rh}`;
     if (!full && key === this.paintKey && list === this.paintList) return this.refreshMarks();
     this.paintKey = key;
     this.paintList = list;
-    this.paintFirst = first;
-    this.paintLast = last;
     const cols = this.cols || this.columns();
     const cut = this.app.cutPaths();
     let html = "";
-    for (let i = first; i < last; i++) {
+    // the items drawn, first…last
+    let from = -1;
+    let to = -1;
+    for (let k = first; k < last; k++) {
+      const i = slots ? slots[k] : k;
+      if (typeof i !== "number") {
+        html += this.groupHTML(i, k * rh);
+        continue;
+      }
+      if (from < 0) from = i;
+      to = i + 1;
       const e = list[i];
       const cls = ["row", isHidden(e) ? "hidden-file" : "", this.sel.has(e.path) ? "sel" : "", i === this.cursor ? "cursor" : "", cut.has(e.path) ? "cut" : ""].join(" ");
-      html += `<div class="${cls}" data-i="${i}" draggable="true" style="top:${i * rh}px;grid-template-columns:${this.template}">`;
+      html += `<div class="${cls}" data-i="${i}" draggable="true" style="top:${k * rh}px;grid-template-columns:${this.template}">`;
       for (const c of cols) html += this.cell(e, c, i);
       html += `</div>`;
     }
     this.rowsEl.innerHTML = html;
-    this.askKids(list, first, last);
+    this.paintFirst = Math.max(0, from);
+    this.paintLast = Math.max(0, to);
+    this.askKids(list, this.paintFirst, this.paintLast);
+    this.askMedia(list, this.paintFirst, this.paintLast);
+    this.askGit();
   }
 
   cell(e, c, i) {
@@ -1342,7 +1653,9 @@ export class Pane {
         // a PC's snapshot: its subvolume, then its short date (the real name in the tooltip)
         const parts = !m && entryParts(e);
         if (parts) return `<div class="cell name-cell" title="${esc(e.name)}">${iconHTML(e)}<span class="nm ${colorClass(e)}"><strong>${esc(parts.what)}</strong> <span class="nm-when">${esc(parts.when)}</span></span></div>`;
-        return `<div class="cell name-cell">${this.twisty(e, i)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(e.name)}</span>${link}${share}</div>`;
+        // the backups' place: the newest version and a USB drive's job by their labels
+        const label = !m && atVersions(e.path) ? versionsEntryLabel(e) : null;
+        return `<div class="cell name-cell"${label ? ` title="${esc(e.name)}"` : ""}>${this.twisty(e, i)}${iconHTML(e)}<span class="nm ${colorClass(e)}">${m ? highlight(e.name, m.positions, esc) : esc(label || e.name)}</span>${link}${marksHTML(e, !(this.nameRoom < NAME_ROOM_FOR_BADGE))}${share}</div>`;
       }
       case "dir":
         return `<div class="cell" style="color:var(--muted)" title="${esc(e.dir)}">${esc(e.dir)}</div>`;
@@ -1363,8 +1676,111 @@ export class Pane {
       }
       case "kind":
         return `<div class="cell" style="color:var(--muted)">${esc(kindLabel(e))}</div>`;
+      case "btime":
+      case "atime": {
+        const sec = e[c.key];
+        if (!sec || atBackups(this.path) || atVersions(this.path)) return `<div class="cell ${c.cls}"></div>`;
+        return `<div class="cell ${c.cls}" title="${esc(dateTime(sec))}">${esc(prefs.relativeDates ? relative(sec, prefs.fullDates) : ezaDate(sec, prefs.fullDates))}</div>`;
+      }
+      case "res":
+      case "dur":
+        return `<div class="cell ${c.cls}">${this.mediaText(e, c.key)}</div>`;
+      case "git": {
+        const g = this.gitOf(e);
+        return `<div class="cell ${c.cls}">${g ? `<span class="g-${GIT_ORDER.indexOf(g)}">${esc(g)}</span>` : ""}</div>`;
+      }
+      case "owner": {
+        // user and group on one line: narrower, the group drops out first, then the user is cut;
+        // nobody in particular owns a backup's or an archive's items
+        if (e.owner == null || atBackups(this.path) || atVersions(this.path)) return `<div class="cell ${c.cls}"></div>`;
+        const group = e.group != null ? `<span class="g">:${esc(e.group)}</span>` : "";
+        return `<div class="cell ${c.cls}" title="${esc(e.owner)}${e.group != null ? `:${esc(e.group)}` : ""}"><span class="u">${esc(e.owner)}</span>${group}</div>`;
+      }
     }
     return "";
+  }
+
+  /** The Resolution (w×h) or Duration (a clock) of a file, as far as known. */
+  mediaText(e, key) {
+    const m = mediaOf(e);
+    if (key === "res") return m?.w ? `${m.w}×${m.h}` : "";
+    return m?.d ? esc(clock(m.d)) : "";
+  }
+
+  /** The Git state of an item of the folder shown (the letter of `git status --short`), or "". */
+  gitOf(e) {
+    return (this.gitStates && parentOf(e.path) === this.path && this.gitStates.get(e.name)) || "";
+  }
+
+  /**
+   * The Resolution and Duration of the files in rows first…last, while one of those columns is
+   * shown: asked once each (then kept by path, date and size), a batch at a time; scrolling on
+   * cancels the batch that has not answered yet.
+   */
+  askMedia(list, first, last) {
+    if (!this.cols?.some((c) => c.key === "res" || c.key === "dur")) return;
+    if (this.archive || isRemote(this.path) || atBackups(this.path) || atVersions(this.path)) return;
+    clearTimeout(this.mediaTimer);
+    this.mediaTimer = setTimeout(() => {
+      const want = [];
+      for (let i = first; i < last && want.length < MEDIA_ASK_MAX; i++) {
+        const e = list[i];
+        if (e && e.kind === "f" && MEDIA_COL_EXT.test(e.name) && !mediaCols.has(mediaKey(e))) want.push(e);
+      }
+      const keys = want.map(mediaKey).join("\n");
+      if (this.mediaRun?.keys === keys) return;
+      this.mediaRun?.controller.abort();
+      this.mediaRun = null;
+      if (!want.length) return;
+      const run = (this.mediaRun = { keys, controller: new AbortController() });
+      const onLine = (line) => {
+        const e = line.i == null ? null : want[line.i];
+        if (!e) return;
+        const { i, ...v } = line;
+        rememberMedia(e, v);
+        this.fillMedia(e);
+      };
+      api
+        .mediaColumns(want.map((e) => e.path), onLine, run.controller.signal)
+        .catch(() => {})
+        .finally(() => {
+          if (this.mediaRun === run) this.mediaRun = null;
+        });
+    }, 120);
+  }
+
+  /** A file's Resolution and Duration cells, already drawn, filled in once known. */
+  fillMedia(e) {
+    if (this.view !== "list") return;
+    for (const row of this.rowsEl.children) {
+      if (this.visible[+row.dataset.i] !== e) continue;
+      const rs = row.querySelector(".cell.rs");
+      if (rs) rs.innerHTML = this.mediaText(e, "res");
+      const du = row.querySelector(".cell.du");
+      if (du) du.innerHTML = this.mediaText(e, "dur");
+    }
+  }
+
+  /** The Git states of the folder's items, once for each listing, while the Git column is shown. */
+  askGit() {
+    if (!this.cols?.some((c) => c.key === "git")) return;
+    if (this.gitFor === this.entries) return;
+    this.gitFor = this.entries;
+    this.gitStates = null;
+    this.gitAbort?.abort();
+    if (this.search || this.archive || this.path === "/" || isRemote(this.path) || atBackups(this.path) || atVersions(this.path)) return;
+    const controller = (this.gitAbort = new AbortController());
+    const asked = this.entries;
+    api
+      .git(this.path, controller.signal)
+      .then((r) => {
+        if (this.gitFor !== asked) return;
+        const states = new Map(Object.entries(r?.states || {}));
+        if (!states.size) return;
+        this.gitStates = states;
+        this.paint(true);
+      })
+      .catch(() => {});
   }
 
   /**
@@ -1381,6 +1797,8 @@ export class Pane {
       // what is further in below this row belongs to it, or to a row after it
       bits[i] = below & (own | (own - 1));
       below = bits[i] | own;
+      // a group's lines stop at its header
+      if (this.firstOfGroup(i)) below = 0;
     }
     this.branchList = list;
     this.branchBits = bits;
@@ -1396,7 +1814,7 @@ export class Pane {
     const x = (level) => level * 16 + 8.5;
     let d = "";
     for (let level = 0; level < own; level++) if (below & (1 << level)) d += `M${x(level)} 0V${rh}`;
-    if (i > 0) d += `M${x(own)} 0V${mid - (arrow ? 6 : 0)}`;
+    if (i > 0 && !this.firstOfGroup(i)) d += `M${x(own)} 0V${mid - (arrow ? 6 : 0)}`;
     if (below & (1 << own)) d += `M${x(own)} ${mid + (arrow ? 6 : 0)}V${rh}`;
     d += `M${x(own) + (arrow ? 3 : 0)} ${mid}H${x(own) + 8}`;
     return `<svg class="branch" width="${own * 16 + 20}" height="${rh}" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -1471,7 +1889,8 @@ export class Pane {
     // a phone on USB answers one request at a time and has no thumbnails: each picture would
     // be read in full, every other request of the page waiting behind them; icons only there
     const device = this.remote?.kind === "mtp";
-    const imageMax = device ? 0 : slow ? GRID_IMAGE_MAX_SLOW : GRID_IMAGE_MAX;
+    // a backup's version: each picture would be read out of the repository, no thumbnails
+    const imageMax = device || atVersions(this.path) ? 0 : slow ? GRID_IMAGE_MAX_SLOW : GRID_IMAGE_MAX;
     let html = "";
     for (let r = firstRow; r < lastRow; r++) {
       for (let c = 0; c < this.perRow; c++) {
@@ -1486,7 +1905,7 @@ export class Pane {
         else if (isHeic(e.name) && e.size < Math.min(HEIC_LIMIT, imageMax)) thumb += `<img data-heic alt="">`;
         const sub = isDirLike(e) ? "" : size(e.size);
         html += `<div class="${cls}" data-i="${i}" draggable="true" style="left:${8 + c * cw}px;top:${4 + r * this.tileH}px;width:${cw - 6}px;height:${this.tileH - 6}px">
-          <div class="thumb">${thumb}</div><div class="tname ${colorClass(e)}" title="${esc(e.name)}">${esc(entryLabel(e) || e.name)}</div>${sub ? `<div class="tsub">${sub}</div>` : ""}</div>`;
+          <div class="thumb">${thumb}</div><div class="tname ${colorClass(e)}" title="${esc(e.name)}">${marksHTML(e, false)}${esc(entryLabel(e) || e.name)}</div>${sub ? `<div class="tsub">${sub}</div>` : ""}</div>`;
       }
     }
     this.rowsEl.innerHTML = html;
@@ -1512,9 +1931,11 @@ export class Pane {
     if (this.search?.flat) {
       html += `<span>${this.search.running ? t("files.pane.reading_subfolders") : t("files.pane.flat_view")}${this.search.partial ? " · " + t("files.pane.partial_results") : ""}</span>`;
     } else if (this.search) {
-      html += `<span>${this.search.running ? t("files.pane.searching") : t("files.pane.n_items_scanned", { n: int(this.search.scanned || 0) })}${this.search.partial ? " · " + t("files.pane.partial_results") : ""}</span>`;
+      html += `<span>${this.search.advanced ? t("files.find.advanced_search") + " · " : ""}${this.search.running ? t("files.pane.searching") : t("files.pane.n_items_scanned", { n: int(this.search.scanned || 0) })}${this.search.partial ? " · " + t("files.pane.partial_results") : ""}</span>`;
     }
     html += `<span class="grow"></span>`;
+    const tab = this.app.current;
+    if (tab?.lock && tab.panes.includes(this)) html += `<button class="lock-on" title="${t("files.tabs.unlock_navigation")} (Ctrl+Shift+L)">${svg("lock")} ${t("files.tabs.locked")}</button>`;
     const cb = this.app.clipboard;
     if (cb) html += `<span>${t(cb.op === "cut" ? "files.pane.n_move" : "files.pane.n_copy", { n: int(cb.paths.length) })}</span>`;
     if (this.space && this.space.total) {
@@ -1522,6 +1943,13 @@ export class Pane {
       html += `<span class="space">${t("files.common.f_free_t", { f: size(this.space.free), t: size(this.space.total) })}<span class="vol-bar ${used > 0.95 ? "full" : used > 0.85 ? "high" : ""}"><div style="width:${(used * 100).toFixed(1)}%"></div></span></span>`;
     }
     this.statusEl.innerHTML = html;
+    const lock = $(".lock-on", this.statusEl);
+    if (lock)
+      lock.onclick = () => {
+        this.app.toggleLock(tab);
+        // the button goes with the lock: the keys stay with the pane
+        this.focus();
+      };
   }
 
   /**
@@ -1579,7 +2007,10 @@ export class Pane {
     const e = list[0];
     const kind = previewKind(e);
     let preview = iconHTML(e, "keep");
-    if (e.thumb) preview = `<img src="${api.thumb(e.path, true)}" alt="">`;
+    // the panel's box grows with the panel: the big thumbnail once the small one would blur
+    const box = this.infoEl.clientWidth - 32;
+    const big = this.infoEl.clientWidth > 300 || box * (window.devicePixelRatio || 1) > 320;
+    if (e.thumb) preview = `<img src="${api.thumb(e.path, big)}" alt="">`;
     else if (kind === "image" && e.size < 15 * 1024 * 1024 && !/\.(heic|heif|tiff?)$/i.test(e.name)) preview = `<img src="${api.view(e.path)}" alt="">`;
     else if (isHeic(e.name) && e.size < HEIC_LIMIT) preview += `<img data-heic alt="">`;
     const u = this.dirSizes.get(e.path);
@@ -1593,20 +2024,25 @@ export class Pane {
         <dt>${t("files.common.permissions")}</dt><dd class="pm" style="font-family:var(--mono)">${this.modeHTML(e)}</dd>
         <dt>${t("files.pane.owner")}</dt><dd class="owner">…</dd>
         <dt>${t("files.pane.path")}</dt><dd style="font-family:var(--mono);font-size:11.5px">${esc(this.app.displayPath(e.path))}</dd>
+        ${this.app.markable(this, [e]) ? this.marksFacts(e) : ""}
       </dl>
       <div class="actions">
-        ${isDirLike(e) ? "" : `<button class="btn small dl">${svg("download")} ${t("files.common.download")}</button><button class="btn small info-preview">${svg("eye")} ${t("files.common.preview")}</button>`}
-        ${this.app.editable(this, e) ? `<button class="btn small info-edit">${svg("rename")} ${t("files.common.edit")}</button>` : ""}
+        ${isDirLike(e) ? "" : this.infoButtons(e, kind)}
         <button class="btn small cp">${svg("link")} ${t("files.common.copy_path")}</button>
+        ${hasVersions(e, this) && !isWholeBackup(e.path) ? `<button class="btn small info-versions">${svg("clock")} ${t("files.versions.versions_button")}</button>` : ""}
       </div>
       ${this.summable(e) ? this.checksumHTML() : ""}`;
+    $(".info-versions", this.infoEl)?.addEventListener("click", () => openVersions(this.app, e));
     $(".calc", this.infoEl)?.addEventListener("click", () => this.app.computeSizes(this, [e]));
     if ($(".checksum", this.infoEl)) this.bindChecksum(e);
     if (pickable) $(".preview-box", this.infoEl).onclick = (ev) => pickIcon(ev.currentTarget, e.path);
     $(".dl", this.infoEl)?.addEventListener("click", () => this.app.download([e]));
     $(".info-preview", this.infoEl)?.addEventListener("click", () => this.app.quickLook(this));
+    $(".info-play", this.infoEl)?.addEventListener("click", () => this.playInInfo(e, kind));
+    $(".info-open", this.infoEl)?.addEventListener("click", () => open(api.view(e.path), "_blank", "noopener"));
     $(".info-edit", this.infoEl)?.addEventListener("click", () => this.app.edit(this, e));
     $(".cp", this.infoEl).onclick = () => this.app.copyPaths([e], "nas");
+    $(".marks-edit", this.infoEl)?.addEventListener("click", () => this.app.marksDialog(this, [e]));
     fillHeic(this.infoEl, () => e, 1024);
     if (e.share) {
       $(".owner", this.infoEl).textContent = e.share.comment || "—";
@@ -1633,6 +2069,15 @@ export class Pane {
     } finally {
       if (this.infoAbort === controller) this.infoAbort = null;
     }
+  }
+
+  /** The info panel's rows of an item's label and tags, rating and comment, with their Edit button. */
+  marksFacts(e) {
+    const m = e.marks || {};
+    const tags = m.tags?.length ? marksHTML(e, false) + (m.tags.filter((x) => labelOf(x) < 0).map((x) => `<span class="tag-chip">${esc(x)}</span>`).join("") || "") : `<span class="dash">—</span>`;
+    return `<dt>${t("files.marks.tags")}</dt><dd class="info-tags">${tags} <button class="btn small marks-edit" title="Ctrl+Alt+1…7">${svg("tag")} ${t("files.marks.edit")}</button></dd>
+      ${m.rating ? `<dt>${t("files.marks.rating")}</dt><dd>${starsHTML(m.rating)}</dd>` : ""}
+      ${m.comment ? `<dt>${t("files.marks.comment")}</dt><dd class="info-comment">${esc(m.comment)}</dd>` : ""}`;
   }
 
   /** A file the NAS can hash: on the NAS (not a remote server), not inside an archive. */
@@ -1669,6 +2114,94 @@ export class Pane {
    * big file takes a while, with a bar), kept for the file as long as it does not change,
    * copied with a click, compared with a pasted one.
    */
+  /**
+   * The info panel's left edge: drag it (or focus it and press Left/Right) to widen the panel,
+   * and its preview with it; a double click gives back the default width. The CSS keeps the
+   * files at least 420 px wide whatever was saved.
+   */
+  gripInfo(grip) {
+    const main = this.el;
+    const apply = (w) => (w ? main.style.setProperty("--info-w", `${w}px`) : main.style.removeProperty("--info-w"));
+    apply(prefs.infoWidth);
+    const now = () => Math.round(this.infoEl.getBoundingClientRect().width);
+    const max = () => Math.max(INFO_MIN, Math.min(INFO_MAX, Math.round(main.getBoundingClientRect().width) - 420));
+    let w = 0;
+    const resize = (nw) => {
+      w = Math.round(Math.min(max(), Math.max(INFO_MIN, nw)));
+      grip.setAttribute("aria-valuenow", w);
+      apply(w);
+    };
+    const store = () => {
+      if (w && w !== prefs.infoWidth) {
+        save({ infoWidth: w });
+        for (const p of this.app.allPanes()) if (p !== this) p.el.style.setProperty("--info-w", `${w}px`);
+      }
+      // a picture now too small (or bigger than needed) is asked again
+      this.renderInfo();
+    };
+    grip.ondblclick = () => {
+      w = 0;
+      save({ infoWidth: 0 });
+      for (const p of this.app.allPanes()) p.el.style.removeProperty("--info-w");
+      this.renderInfo();
+    };
+    let timer = 0;
+    grip.onkeydown = (e) => {
+      const step = e.shiftKey ? 32 : 8;
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      grip.setAttribute("aria-valuemax", max());
+      resize(now() + (e.key === "ArrowLeft" ? step : -step));
+      e.preventDefault();
+      e.stopPropagation();
+      clearTimeout(timer);
+      timer = setTimeout(store, 600);
+    };
+    grip.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      const x0 = e.clientX;
+      const w0 = now();
+      w = w0;
+      grip.setAttribute("aria-valuemax", max());
+      grip.classList.add("drag");
+      // the panel is on the right: dragging its left edge to the left widens it
+      grip.onpointermove = (ev) => resize(w0 + x0 - ev.clientX);
+      grip.onpointerup = grip.onpointercancel = () => {
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+        grip.classList.remove("drag");
+        if (w !== w0) store();
+      };
+    };
+  }
+
+  /** The info panel's buttons for a file: what shows it (by kind), Open, Edit (text), Download. */
+  infoButtons(e, kind) {
+    const media = kind === "video" || kind === "audio";
+    const show = media
+      ? `<button class="btn small info-play">${svg("play")} ${t("files.pane.play")}</button>`
+      : `<button class="btn small info-preview" title="${t("files.common.preview")} (${keyText("Space")})">${svg("eye")} ${t(kind === "image" ? "files.pane.view" : "files.common.preview")}</button>`;
+    // a browser tab shows what the browser can show; the rest it downloads (the Download button)
+    const opens = kind !== "other" && kind !== "dir" && !this.archive;
+    return `${show}
+      ${opens ? `<button class="btn small info-open" title="${t("files.preview.open_in_new_browser_tab")}">${svg("external")} ${t("files.common.open")}</button>` : ""}
+      ${this.app.editable(this, e) ? `<button class="btn small info-edit">${svg("rename")} ${t("files.common.edit")}</button>` : ""}
+      <button class="btn small dl">${svg("download")} ${t("files.common.download")}</button>`;
+  }
+
+  /** A video or a song played in the info panel's box, where its picture was. */
+  playInInfo(e, kind) {
+    const box = $(".preview-box", this.infoEl);
+    if (!box) return;
+    const src = api.view(e.path);
+    const poster = e.thumb ? ` poster="${api.thumb(e.path, true)}"` : "";
+    box.classList.add("playing");
+    box.innerHTML = kind === "video" ? `<video src="${src}"${poster} controls autoplay playsinline></video>` : `${iconHTML(e, "keep")}<audio src="${src}" controls autoplay></audio>`;
+    const el = box.querySelector("video, audio");
+    el.onerror = () => toast(t("files.preview.browser_cannot_play_format"), { kind: "error" });
+    $(".info-play", this.infoEl)?.remove();
+  }
+
   bindChecksum(e, root = this.infoEl) {
     const box = $(".checksum", root);
     const inDialog = root !== this.infoEl;
@@ -1892,6 +2425,8 @@ export class Pane {
   bindPointer() {
     const s = this.scroller;
     s.addEventListener("click", (ev) => {
+      const head = ev.target.closest(".grp-row");
+      if (head) return this.toggleGroup(head.dataset.g);
       const i = this.indexAt(ev.target);
       if (i < 0) return;
       // the arrow opens or closes the folder in place, the selection stays as it is
@@ -1933,7 +2468,7 @@ export class Pane {
     });
     // rubber band selection from the empty space
     s.addEventListener("mousedown", (ev) => {
-      if (ev.button !== 0 || this.indexAt(ev.target) >= 0 || ev.target.closest(".rename-input")) return;
+      if (ev.button !== 0 || this.indexAt(ev.target) >= 0 || ev.target.closest(".rename-input, .grp-row")) return;
       if (ev.offsetX > s.clientWidth) return; // the scrollbar
       const box = s.getBoundingClientRect();
       const x0 = ev.clientX - box.left + s.scrollLeft;
@@ -1968,11 +2503,16 @@ export class Pane {
             }
           }
         } else {
+          // the rows the band crosses, the groups' headers skipped
           const rh = this.rowHeight();
           const a = Math.max(0, Math.floor(tp / rh));
-          const z = Math.min(this.visible.length - 1, Math.floor(b / rh));
+          const z = Math.min(this.slotCount() - 1, Math.floor(b / rh));
           // a band still inside the strip beside the rows touches none of them
-          if (r > strip && l < s.clientWidth - strip) for (let i = a; i <= z; i++) hit.add(this.visible[i].path);
+          if (r > strip && l < s.clientWidth - strip)
+            for (let k = a; k <= z; k++) {
+              const i = this.rowAt(k * rh);
+              if (i >= 0) hit.add(this.visible[i].path);
+            }
         }
         this.sel = hit;
         this.paint();

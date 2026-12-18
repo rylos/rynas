@@ -163,6 +163,7 @@ fn src(p: &Path) -> WorkerSource {
         read: p.display().to_string(),
         as_path: p.display().to_string(),
         excludes: vec![],
+        ignore_ctime: false,
     }
 }
 
@@ -229,6 +230,7 @@ async fn old_nas(exe: &Path, base: &Path, repo: &Path, stay: &Path, moved: &Path
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         },
         schedule: Some(TaskTrigger::Calendar {
             on_calendar: "*-*-* 03:00:00".into(),
@@ -257,6 +259,7 @@ async fn old_nas(exe: &Path, base: &Path, repo: &Path, stay: &Path, moved: &Path
                 read: s(&staging),
                 as_path: definition_path("docs"),
                 excludes: vec![],
+                ignore_ctime: false,
             }],
             tags: vec!["rynas".into(), DEFINITION_TAG.into(), definition_tag("docs"), OLD_MACHINE.into()],
             host: "oldnas".into(),

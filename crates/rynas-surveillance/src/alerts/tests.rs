@@ -337,7 +337,7 @@ async fn rules_are_checked_and_the_default_one_is_made_once() {
     // with the first camera
     assert_eq!(rules.len(), 2);
     let p = &rules[0];
-    assert_eq!((p["default"].as_bool(), p["events"].as_bool(), p["problems"].clone(), p["offline_min"].as_u64()), (Some(true), Some(false), serde_json::json!(["offline", "disk_full", "rotation", "limit_reached"]), Some(10)));
+    assert_eq!((p["default"].as_bool(), p["events"].as_bool(), p["problems"].clone(), p["offline_min"].as_u64()), (Some(true), Some(false), serde_json::json!(["offline", "disk_full", "rotation", "limit_reached", "camera_restarted"]), Some(10)));
     let r = &rules[1];
     assert_eq!((r["default"].as_bool(), r["cooldown_s"].as_u64(), r["count"].as_u64(), r["audience"]["admins"].as_bool(), r["push"].as_bool(), r["notify"].as_bool()), (Some(true), Some(60), Some(1), Some(true), Some(true), Some(false)));
     assert_eq!((r["events"].as_bool(), r["problems"].as_array().map(Vec::len)), (Some(true), Some(0)));

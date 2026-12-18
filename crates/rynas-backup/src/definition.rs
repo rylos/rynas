@@ -202,6 +202,7 @@ mod tests {
                 include_secrets,
             },
             adoption: Some("adopt-0123456789abcdef".into()),
+            restore_test: Default::default(),
         }
     }
 

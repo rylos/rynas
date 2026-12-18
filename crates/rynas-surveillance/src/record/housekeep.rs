@@ -4,6 +4,7 @@
 //! start, once a day and after a settings or storage change: every camera with recordings
 //! (stopped, offline, disabled and removed ones too), every camera stopped at its limit, every
 //! folder's free-space margin and size cap, then the removed cameras left without recordings.
+//! First, the rows of folders rynasd removed (it removes only empty ones) leave the index.
 //!
 //! Cheap when nothing is due: index queries and one `statvfs` per folder; files are deleted
 //! (the only disk writes) only when something expired or a folder is over its limits. A
@@ -63,6 +64,11 @@ pub(crate) fn folders(db: &Mutex<Connection>, storage: &Storage, common: &Common
 
 /// The whole cleanup (see the module's documentation).
 pub(crate) fn run(db: &Mutex<Connection>, storage: &Storage, common: &Common, now_ms: u64, space: &dyn Fn(&std::path::Path) -> Option<(u64, u64)>) -> Cleanup {
+    // rows of folders rynasd removed (it removes only empty ones): first, so a removed camera
+    // left without recordings goes below
+    if let Err(e) = files::drop_removed_folders(db, &storage.folders().iter().map(|f| f.id).collect::<Vec<_>>()) {
+        tracing::warn!("cleanup: removed folders: {e}");
+    }
     let mut cams = files::cameras_with_files(&db.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or_else(|e| {
         tracing::warn!("cleanup: {e}");
         Vec::new()

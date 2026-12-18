@@ -157,12 +157,12 @@ export function confirmBox({ title, message, items = [], ok = t("files.ui.ok"), 
   });
 }
 
-export function promptBox({ title, label, value = "", ok = t("files.ui.ok"), select, icon = "rename", validate }) {
+export function promptBox({ title, label, value = "", ok = t("files.ui.ok"), select, icon = "rename", validate, note = "" }) {
   return new Promise((resolve) => {
     const dlg = dialog(`
       <form method="dialog">
         <div class="dlg-head"><div class="dlg-icon">${svg(icon)}</div><h2>${esc(title)}</h2></div>
-        <div class="dlg-body"><label class="field"><span>${esc(label)}</span><input type="text" value="${esc(value)}" spellcheck="false" autocomplete="off"></label><div class="hint err"></div></div>
+        <div class="dlg-body">${note ? `<p class="hint">${esc(note)}</p>` : ""}<label class="field"><span>${esc(label)}</span><input type="text" value="${esc(value)}" spellcheck="false" autocomplete="off"></label><div class="hint err"></div></div>
         <div class="dlg-foot"><button type="button" class="btn cancel">${t("files.common.cancel")}</button><button class="btn primary">${esc(ok)}</button></div>
       </form>`);
     const input = dlg.querySelector("input");

@@ -64,7 +64,7 @@ fn method(req: &Request, want: &str) -> Result<(), ApiError> {
 
 /// Routes that change files (all POST); every other route only reads. rynasd decides the
 /// powers of a request's worker from this list too.
-pub const WRITING_ROUTES: &[&str] = &["mkdir", "rename", "renames", "edit/save", "upload", "upload/abort"];
+pub const WRITING_ROUTES: &[&str] = &["mkdir", "rename", "renames", "marks", "edit/save", "upload", "upload/abort"];
 
 /// Refuses a writing route ([`WRITING_ROUTES`]) whose `path` or `dir` lies in a read-only
 /// share ([`Share::read_only`]: a PC's backup, or a share that holds one). Paths that do not
@@ -99,7 +99,7 @@ fn guard_pc_writes(shares: &[Share], req: &Request) -> Result<(), ApiError> {
         match req.route.as_str() {
             "rename" => crate::confine::refuse_pc_write(&real, true)?,
             "edit/save" => crate::confine::refuse_pc_write(real.parent().unwrap_or(&real), false)?,
-            // mkdir, upload, upload/abort: the folder named
+            // mkdir, marks, upload, upload/abort: the folder named
             _ => crate::confine::refuse_pc_write(&real, false)?,
         }
     }
@@ -486,6 +486,11 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
             if body.op == Op::Sync && !body.permanent && r.share.recycle {
                 recycle.push(RecycleRoot { name: r.share.name.clone(), path: r.share.path.clone() });
             }
+            // without a bin a replaced file is lost: only when the user was told and said so
+            // (`permanent`), never because the bin was turned off since
+            if body.op == Op::Sync && !body.permanent && !r.share.recycle {
+                return Err(ApiError::invalid("permanent", t!("the destination has no recycle bin: the files it would replace would be lost")));
+            }
             add_root(r.share);
             writes_in(r.share);
             if r.share.app.is_some() {
@@ -659,6 +664,35 @@ struct Renames {
     pairs: Vec<(String, String)>,
 }
 
+/// Applies a `marks` change to the item `name` of `dir`: its new marks, or the error and
+/// whether it is the file system keeping no user extended attributes.
+fn mark_item(dir: &Path, name: &str, change: &crate::marks::Change) -> Result<crate::marks::Marks, (ApiError, bool)> {
+    let plain = |e: ApiError| (e, false);
+    let xattr = |e: io::Error| {
+        let unsupported = crate::marks::unsupported(&e);
+        (ApiError::from(e), unsupported)
+    };
+    shares::valid_name(name).map_err(plain)?;
+    let item = dir.join(name);
+    fsops::refuse_snapshot(&item).map_err(plain)?;
+    crate::confine::refuse_pc_write(&item, false).map_err(|e| plain(e.into()))?;
+    let old = crate::marks::read(&item).map_err(xattr)?.unwrap_or_default();
+    let new = change.apply(&old);
+    crate::marks::write(&item, &old, &new).map_err(xattr)?;
+    Ok(new)
+}
+
+/// The files one `media/tags` request reads at most.
+const MAX_MEDIA_TAGS: usize = 2000;
+
+/// The files one `media/columns` request reads at most (the rows in view and a few more).
+const MAX_MEDIA_COLUMNS: usize = 300;
+
+#[derive(serde::Deserialize)]
+struct MediaTags {
+    paths: Vec<String>,
+}
+
 fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remote) -> Result<(), ApiError> {
     let (shares, conns) = (&ctx.shares[..], &ctx.conns[..]);
     // the real path of a parameter, every link followed (inside its share)
@@ -693,7 +727,8 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 read_only_listing(&mut listing);
             }
             let space = fsops::space(&real).map(|(free, total)| json!({"free": free, "total": total}));
-            let mut v = json!({ "entries": listing.entries, "writable": listing.writable, "space": space, "recycle": r.share.recycle });
+            let owners = fsops::OwnerNames::of(&listing.entries);
+            let mut v = json!({ "entries": listing.entries, "writable": listing.writable, "space": space, "recycle": r.share.recycle, "users": owners.users, "groups": owners.groups });
             if r.share.read_only {
                 v["read_only"] = json!(true);
             }
@@ -858,6 +893,31 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
             let _ = out.flush();
             Ok(())
         }
+        "marks" => {
+            // tags, rating and comment of items of the folder `path` (names only, as renames):
+            // `{results: [{name, marks} | {name, error, code}]}`, each item on its own
+            method(req, "POST")?;
+            let dir = path_param("path")?;
+            if archive::locate(&dir).is_some() {
+                return Err(ApiError::read_only(t!("inside an archive it is read-only")));
+            }
+            let change: crate::marks::Change = req.json()?;
+            if change.names.len() > fsops::MAX_RENAMES {
+                return Err(ApiError::new(413, t!("too many items at once ({} at most)", fsops::MAX_RENAMES)));
+            }
+            if !change.valid() {
+                return Err(ApiError::invalid("marks", t!("too many tags, or a rating past 10, or a comment too long")));
+            }
+            let results: Vec<Value> = change
+                .names
+                .iter()
+                .map(|name| match mark_item(&dir, name, &change) {
+                    Ok(m) => json!({ "name": name, "marks": m }),
+                    Err((e, unsupported)) => json!({ "name": name, "error": e.message, "code": e.code, "unsupported": unsupported }),
+                })
+                .collect();
+            reply(out, &json!({ "results": results }))
+        }
         "search" => {
             let r = shares::resolve(shares, req.require("path")?)?;
             let root = place(&r, true)?;
@@ -874,6 +934,90 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 found.hits.iter_mut().for_each(|h| h.entry.readonly = true);
             }
             reply(out, &found)
+        }
+        "find" => {
+            // the advanced search: as the plain one, with more tests (crate::find)
+            let r = shares::resolve(shares, req.require("path")?)?;
+            let root = place(&r, true)?;
+            if archive::locate(&root).is_some() {
+                return Err(ApiError::read_only(t!("subfolder search does not work inside an archive")));
+            }
+            let find = crate::find::Find::from_request(req)?;
+            let limit = req.param("limit").and_then(|l| l.parse().ok()).unwrap_or(5000usize).min(10000);
+            let budget = req.param("budget").and_then(|b| b.parse().ok()).unwrap_or(30u64).clamp(1, 90);
+            let mut found = crate::find::run(&root, &find, limit, Duration::from_secs(budget));
+            if r.share.read_only {
+                found.hits.iter_mut().for_each(|h| h.entry.readonly = true);
+            }
+            reply(out, &found)
+        }
+        "media/columns" => {
+            // the list's Resolution and Duration columns, for the rows in view: JSON lines
+            // `{i, w, h, d}` as each file is read, then `{done, partial}`; a client gone (it
+            // scrolled on) ends it
+            method(req, "POST")?;
+            let body: MediaTags = req.json()?;
+            if body.paths.len() > MAX_MEDIA_COLUMNS {
+                return Err(ApiError::new(413, t!("too many items at once ({} at most)", MAX_MEDIA_COLUMNS)));
+            }
+            cgi::head(out, 200, &[("Content-Type", "application/x-ndjson"), ("X-Accel-Buffering", "no")])?;
+            out.flush()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut partial = false;
+            for (i, p) in body.paths.iter().enumerate() {
+                if std::time::Instant::now() > deadline {
+                    partial = true;
+                    break;
+                }
+                let real = shares::resolve(shares, p).and_then(|r| place(&r, true));
+                let mut v = match real {
+                    Ok(real) if archive::locate(&real).is_none_or(|(_, inner)| inner.is_empty()) => crate::columns::basics(&real),
+                    _ => json!({}),
+                };
+                v["i"] = json!(i);
+                if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {
+                    return Ok(());
+                }
+            }
+            let _ = writeln!(out, "{}", json!({ "done": true, "partial": partial }));
+            let _ = out.flush();
+            Ok(())
+        }
+        "git" => {
+            // the list's Git column: the state of each item of the folder, by name ({} outside
+            // a work tree, without git, inside an archive)
+            let r = shares::resolve(shares, req.require("path")?)?;
+            let real = place(&r, true)?;
+            if archive::locate(&real).is_some() {
+                return reply(out, &json!({ "states": {} }));
+            }
+            let root = r.root()?;
+            let states = crate::git::status(&real, root.canon()).unwrap_or_default();
+            reply(out, &json!({ "states": states }))
+        }
+        "media/tags" => {
+            // the batch rename's tokens: what each file says about itself, in the order asked;
+            // null for a path that cannot be read, nothing past the time budget (`partial`)
+            method(req, "POST")?;
+            let body: MediaTags = req.json()?;
+            if body.paths.len() > MAX_MEDIA_TAGS {
+                return Err(ApiError::new(413, t!("too many items at once ({} at most)", MAX_MEDIA_TAGS)));
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut tags = Vec::with_capacity(body.paths.len());
+            let mut partial = false;
+            for p in &body.paths {
+                if std::time::Instant::now() > deadline {
+                    partial = true;
+                    break;
+                }
+                let real = shares::resolve(shares, p).and_then(|r| place(&r, true));
+                tags.push(match real {
+                    Ok(real) if archive::locate(&real).is_none_or(|(_, inner)| inner.is_empty()) => crate::media::tags(&real),
+                    _ => Value::Null,
+                });
+            }
+            reply(out, &json!({ "tags": tags, "partial": partial }))
         }
         "download" => {
             if let Some(list) = req.param("paths") {
@@ -1123,7 +1267,7 @@ mod tests {
         let mut shares = with_apps();
         shares.push(Share { name: "Docs".into(), path: "/srv/vol2/Docs".into(), ..Default::default() });
         let sync = |sources: &[&str], dest: &str, members: &[&str]| {
-            let body: NewJob = serde_json::from_value(json!({ "op": "sync", "sources": sources, "dest": dest, "members": members, "conflict": "overwrite" })).unwrap();
+            let body: NewJob = serde_json::from_value(json!({ "op": "sync", "sources": sources, "dest": dest, "members": members, "conflict": "overwrite", "permanent": true })).unwrap();
             job_spec(&shares, &[], &body)
         };
         // a whole shared folder may be the source; it writes in the destination only
@@ -1142,14 +1286,21 @@ mod tests {
         assert!(sync(&["/Photos"], "/Photos/sub", &["a"]).is_err());
         assert!(sync(&["/Photos/sub"], "/Photos", &["a"]).is_err());
         assert!(sync(&["/Photos"], "/:abc/share", &["a"]).is_err());
+        // replacing for good only when asked: a destination without a bin needs `permanent`
+        let body = |dest: &str, permanent: bool| serde_json::from_value::<NewJob>(json!({ "op": "sync", "sources": ["/Docs"], "dest": dest, "members": ["a"], "conflict": "overwrite", "permanent": permanent })).unwrap();
+        assert!(job_spec(&shares, &[], &body("/Photos", false)).unwrap().recycle.iter().any(|r| r.name == "Photos"));
+        assert!(job_spec(&shares, &[], &body("/Photos", true)).unwrap().recycle.is_empty());
+        let mut back = body("/Docs/x", false);
+        back.sources = vec!["/Photos".into()];
+        assert!(job_spec(&shares, &[], &back).is_err());
         // the checks: members for a synchronization, the job's own sources for a deletion,
         // groups resolved in the user's shares
         let with = |v: serde_json::Value| job_spec(&shares, &[], &serde_json::from_value::<NewJob>(v).unwrap());
         let seen = json!({ "size": 1, "mtime": 2 });
-        let spec = with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "expect": [{ "path": "a", "seen": seen }], "expect_dest": [{ "path": "a" }] })).unwrap();
+        let spec = with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "permanent": true, "expect": [{ "path": "a", "seen": seen }], "expect_dest": [{ "path": "a" }] })).unwrap();
         assert_eq!(spec.expect[0].path, PathBuf::from("a"));
         assert_eq!(spec.expect_dest[0].seen, None);
-        assert!(with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "expect": [{ "path": "../a", "seen": seen }] })).is_err());
+        assert!(with(json!({ "op": "sync", "sources": ["/Photos"], "dest": "/Docs", "members": ["a"], "permanent": true, "expect": [{ "path": "../a", "seen": seen }] })).is_err());
         let spec = with(json!({ "op": "delete", "sources": ["/Photos/a"], "expect": [{ "path": "/Photos/a", "seen": seen }], "keep": [[{ "path": "/Photos/a", "seen": seen }, { "path": "/Docs/b", "seen": seen }]] })).unwrap();
         assert_eq!(spec.keep[0][1].path, PathBuf::from("/srv/vol2/Docs/b"));
         assert!(with(json!({ "op": "delete", "sources": ["/Photos/a"], "expect": [{ "path": "/Photos/other", "seen": seen }] })).is_err());
@@ -1307,6 +1458,34 @@ mod tests {
     }
 
     #[test]
+    fn marks_are_written_and_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let ctx = with_backup(t.path());
+        let docs = t.path().join("Docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.txt"), "x").unwrap();
+        let body = serde_json::to_vec(&json!({ "names": ["a.txt", "../x"], "add": ["Red", "Trip"], "rating": 6 })).unwrap();
+        let v = call_with(&ctx, "POST", "marks", &[("path", "/Docs")], body).unwrap();
+        // the second name is no name of the folder: refused on its own
+        assert!(v["results"][1]["error"].is_string());
+        if v["results"][0]["unsupported"] == json!(true) {
+            // a temporary folder without user extended attributes: nothing more to check
+            return;
+        }
+        assert_eq!(v["results"][0]["marks"], json!({ "tags": ["Red", "Trip"], "rating": 6 }));
+        let list = call(&ctx, "GET", "list", &[("path", "/Docs")]).unwrap();
+        let a = list["entries"].as_array().unwrap().iter().find(|e| e["name"] == "a.txt").unwrap();
+        assert_eq!(a["marks"]["tags"], json!(["Red", "Trip"]));
+        // a new label replaces the old one
+        let body = serde_json::to_vec(&json!({ "names": ["a.txt"], "labels_off": true, "add": ["Blue"] })).unwrap();
+        let v = call_with(&ctx, "POST", "marks", &[("path", "/Docs")], body).unwrap();
+        assert_eq!(v["results"][0]["marks"]["tags"], json!(["Trip", "Blue"]));
+        // never in a PC's backup
+        let body = serde_json::to_vec(&json!({ "names": ["x"], "add": ["Red"] })).unwrap();
+        assert!(call_with(&ctx, "POST", "marks", &[("path", "/@backups/laptop/@home.20261113T1543/marco")], body).is_err());
+    }
+
+    #[test]
     fn backups_are_listed_apart_and_read_only() {
         let t = tempfile::tempdir().unwrap();
         let ctx = with_backup(t.path());
@@ -1341,6 +1520,8 @@ mod tests {
         // a normal share is untouched
         let docs = call(&ctx, "GET", "list", &[("path", "/Docs")]).unwrap();
         assert!(docs.get("read_only").is_none());
+        // the names of the entries' owners and groups, once beside them
+        assert!(docs["users"].is_object() && docs["groups"].is_object());
     }
 
     #[test]

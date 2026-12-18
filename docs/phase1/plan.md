@@ -1132,6 +1132,11 @@ at 2, so an older rynasd still opens the db. No text is ever parsed afterwards.
 | `config.apply_failed` / `config.apply_ok` | `type`, `task_id`, `user` | Configuration apply failed / succeeded |
 | `sched.task_failed` / `sched.task_ok` / `sched.task_finished` | `task`, `name`, `result`, `exit_code`, `signal` | Task {name} failed / succeeded / finished (body: output as `log`, or "Result: …") |
 | `snapshot.job_failed` / `snapshot.job_ok` / `snapshot.job_finished` | same, `name` = job | Snapshot job {name} failed / succeeded / finished |
+| `backup.usb_started` | `name` (job), `drive` | Backing up {drive} (issue #114: a run that reads a USB drive started) |
+| `backup.usb_done` / `backup.usb_done_mounted` | `drive`, `jobs`, `error` (empty) | {drive} backed up: it can be unplugged (removed safely) / backed up, left mounted (eject off) |
+| `backup.usb_not_ejected` / `backup.usb_failed` | `drive`, `jobs`, `error` | {drive} backed up but not removed safely / backup of {drive} failed: the drive stays mounted |
+| `backup.usb_interrupted` | `drive`, `jobs` | {drive} was unplugged during its backup |
+| `backup.usb_ignored` / `backup.usb_skipped` | `name` (job), `drive`, `reason` (English) | {drive} not backed up by {name}: plugged in while the job ran / not run (clone, folder missing, not mounted…) |
 | `replication.failed` / `replication.ok` | `job`, `target`, `name`, `hint` (failed) | Replication {name} failed / works again (body: btrbk's or ssh's error, not translated) |
 | `replication.removed` | `job`, `target`, `name` | Replication {name} removed (resolves an open `replication.failed` after an apply that removed the target or its job; its status file goes too) |
 | `dedup.ok` / `dedup.partial` / `dedup.failed` | `volume`, `reclaimed`, `shares` | Deduplication of {volume} done: {reclaimed} freed (info, oneshot) / covered only part of its folders (warning; body: the roots not covered) / failed (error; body: the error, not translated) |

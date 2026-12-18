@@ -62,13 +62,122 @@ fn parse(passwd: &str, groups: &str, name: &str) -> Option<User> {
     Some(User { name: fields[0].to_string(), uid, gid, groups: list, home: PathBuf::from(fields[5]) })
 }
 
-/// The names behind uids and gids, for the properties dialog.
+/// The names behind uids and gids, read in `file` (/etc/passwd, /etc/group).
 pub fn names(file: &str, id: u32) -> Option<String> {
     let text = fs::read_to_string(file).ok()?;
+    names_in(&text, id)
+}
+
+/// The name of `id` (the third field) in the text of a passwd or group file.
+fn names_in(text: &str, id: u32) -> Option<String> {
     text.lines().find_map(|line| {
         let f: Vec<&str> = line.split(':').collect();
         (f.len() > 2 && f[2].parse() == Ok(id)).then(|| f[0].to_string())
     })
+}
+
+/// The buffer of the `get*_r` calls grows up to this much for a long entry (a group of many members).
+const NSS_BUF_MAX: usize = 1 << 20;
+
+/// The name of user `uid`: asked to the name service (local, LDAP and domain users alike),
+/// else read in /etc/passwd. `None` for a uid nobody has.
+pub fn user_name(uid: u32) -> Option<String> {
+    nss_user(uid).or_else(|| names("/etc/passwd", uid))
+}
+
+/// The name of group `gid`: from the name service, else from /etc/group.
+pub fn group_name(gid: u32) -> Option<String> {
+    nss_group(gid).or_else(|| names("/etc/group", gid))
+}
+
+/// What `id <uid>` says, for an id the name service and the files did not name: the user's
+/// name and the names of its groups (primary and supplementary), by id. Its output is
+/// `uid=N(name) gid=N(name) groups=N(name),N(name)…`; a domain's names hold spaces, commas
+/// and backslashes (`DOMAIN\Domain Users`), so it is read by its `N(…)` pairs, never split
+/// at the commas.
+pub fn id_command(uid: u32) -> Option<(String, Vec<Named>)> {
+    let out = std::process::Command::new("/usr/bin/id")
+        .arg(uid.to_string())
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let (user, groups) = parse_id(&String::from_utf8_lossy(&out.stdout))?;
+    (user.0 == uid).then_some((user.1, groups))
+}
+
+/// An id and its name.
+type Named = (u32, String);
+
+/// The `N(name)` pairs of `id`'s output: the user's, then its groups' (see [`id_command`]).
+fn parse_id(text: &str) -> Option<(Named, Vec<Named>)> {
+    let text = text.trim_end();
+    let mut pairs = Vec::new();
+    let mut rest = text.strip_prefix("uid=")?;
+    loop {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let id: u32 = rest[..digits].parse().ok()?;
+        rest = rest[digits..].strip_prefix('(')?;
+        // the name ends at a ")" that ends the text, starts the next field or the next pair
+        let end = rest.match_indices(')').map(|(i, _)| i).find(|&i| {
+            let after = &rest[i + 1..];
+            after.is_empty() || after.starts_with(" gid=") || after.starts_with(" groups=") || after.starts_with(" context=") || after.strip_prefix(',').is_some_and(|a| a.bytes().take_while(u8::is_ascii_digit).count() > 0 && a.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('('))
+        })?;
+        pairs.push((id, rest[..end].to_string()));
+        rest = &rest[end + 1..];
+        rest = match rest {
+            "" => break,
+            _ if rest.starts_with(" context=") => break,
+            _ => rest.strip_prefix(" gid=").or_else(|| rest.strip_prefix(" groups=")).or_else(|| rest.strip_prefix(','))?,
+        };
+    }
+    let mut pairs = pairs.into_iter();
+    let user = pairs.next()?;
+    Some((user, pairs.collect()))
+}
+
+fn nss_user(uid: u32) -> Option<String> {
+    let mut buf = vec![0 as libc::c_char; 4 << 10];
+    loop {
+        // SAFETY: a plain C struct, all zeroes is a valid value
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: getpwuid_r writes into the struct and the buffer we own, of the length given
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut out) };
+        if rc == libc::ERANGE && buf.len() < NSS_BUF_MAX {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        if rc != 0 || out.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside `buf`, set by getpwuid_r
+        return Some(unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned());
+    }
+}
+
+fn nss_group(gid: u32) -> Option<String> {
+    let mut buf = vec![0 as libc::c_char; 4 << 10];
+    loop {
+        // SAFETY: a plain C struct, all zeroes is a valid value
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut out: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: getgrgid_r writes into the struct and the buffer we own, of the length given
+        let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut out) };
+        if rc == libc::ERANGE && buf.len() < NSS_BUF_MAX {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        if rc != 0 || out.is_null() || grp.gr_name.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside `buf`, set by getgrgid_r
+        return Some(unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }.to_string_lossy().into_owned());
+    }
 }
 
 /// Becomes `uid`/`gid`/`groups` for good: from root (rynasd, between fork and exec) or
@@ -129,6 +238,59 @@ mod tests {
         assert!(parse(passwd, groups, "nobody").is_none());
         // Linux user names are case-sensitive
         assert!(parse(passwd, groups, "Alice").is_none());
+    }
+
+    #[test]
+    fn names_of_ids() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nalice:x:1026:100:Alice R:/home/alice:/usr/sbin/nologin\nbroken\n";
+        assert_eq!(names_in(passwd, 1026).as_deref(), Some("alice"));
+        assert_eq!(names_in(passwd, 0).as_deref(), Some("root"));
+        assert_eq!(names_in(passwd, 4242), None);
+        let groups = "users:x:100:\nrynas-admin:x:990:admin,alice\n";
+        assert_eq!(names_in(groups, 990).as_deref(), Some("rynas-admin"));
+    }
+
+    #[test]
+    fn reads_the_id_command() {
+        let (user, groups) = parse_id("uid=1026(alice) gid=100(users) groups=100(users),990(rynas-admin)\n").unwrap();
+        assert_eq!(user, (1026, "alice".to_string()));
+        assert_eq!(groups, vec![(100, "users".to_string()), (100, "users".to_string()), (990, "rynas-admin".to_string())]);
+        // a domain's names: backslashes, spaces, commas and brackets inside
+        let text = r"uid=1500001(EXAMPLE\maria rossi) gid=1500513(EXAMPLE\Domain Users) groups=1500513(EXAMPLE\Domain Users),1500600(EXAMPLE\sales, north (old)),1500601(EXAMPLE\it)";
+        let (user, groups) = parse_id(text).unwrap();
+        assert_eq!(user, (1500001, r"EXAMPLE\maria rossi".to_string()));
+        assert_eq!(groups[0], (1500513, r"EXAMPLE\Domain Users".to_string()));
+        assert_eq!(groups[2], (1500600, r"EXAMPLE\sales, north (old)".to_string()));
+        assert_eq!(groups[3], (1500601, r"EXAMPLE\it".to_string()));
+        // no supplementary groups, an SELinux context after them
+        let (user, groups) = parse_id("uid=5(sync) gid=65534(nogroup) context=unconfined_u:unconfined_r").unwrap();
+        assert_eq!((user, groups), ((5, "sync".to_string()), vec![(65534, "nogroup".to_string())]));
+        // what is not id's output
+        assert!(parse_id("id: '4242': no such user").is_none());
+        assert!(parse_id("uid=12 gid=3").is_none());
+        assert!(parse_id("").is_none());
+    }
+
+    #[test]
+    fn names_from_the_system() {
+        // root (uid and gid 0) is on every system, by NSS or by the files
+        assert_eq!(user_name(0).as_deref(), Some("root"));
+        assert!(group_name(0).is_some_and(|g| !g.is_empty()));
+        // the user running the tests has a name too
+        // SAFETY: plain getters
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        assert!(user_name(uid).is_some() || names("/etc/passwd", uid).is_none());
+        assert!(group_name(gid).is_some() || names("/etc/group", gid).is_none());
+        // `id` names root and its group too; an id nobody has, it does not
+        if std::path::Path::new("/usr/bin/id").exists() {
+            let (name, groups) = id_command(0).unwrap();
+            assert_eq!(name, "root");
+            assert!(groups.iter().any(|(gid, _)| *gid == 0));
+            assert!(id_command(3_999_999_999).is_none());
+        }
+        // an id nobody has
+        assert_eq!(user_name(3_999_999_999), None);
+        assert_eq!(group_name(3_999_999_999), None);
     }
 
     #[test]

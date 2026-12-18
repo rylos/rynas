@@ -586,6 +586,34 @@ fn lock_unmounts_then_closes() {
     assert_eq!(*hooked.lock().unwrap(), ["/media/Secret"]);
 }
 
+/// Issue #114: a bound drive is read through a read-only remount, put back afterwards; the
+/// fixture's mount table follows (`Fixture::remount`).
+#[test]
+fn remount_read_only_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::demo(dir.path());
+    let host = Arc::new(FakeHost::new(f.root()));
+    let r = Removable::new(host.clone(), None);
+    let (log, hook) = (|_: &str| {}, |_: &str| {});
+    let drives = scan(&f);
+    assert!(r.remount(&drives, "sdc1", true, &ctx(&log, &hook)).unwrap());
+    // in the host's mount namespace (a transient unit), as the mounts are: never in rynasd's
+    let cmds = host.commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(cmds[0].starts_with("systemd-run --wait --pipe ") && cmds[0].ends_with(" -- mount -o remount,ro /media/SANDISK"), "{cmds:?}");
+    f.remount("/media/SANDISK", true);
+    let drives = scan(&f);
+    let v = &drives.iter().find(|d| d.name == "sdc").unwrap().volumes[0];
+    assert!(v.read_only);
+    // already read-only: nothing to do; then writable again
+    assert!(!r.remount(&drives, "sdc1", true, &ctx(&log, &hook)).unwrap());
+    assert!(r.remount(&drives, "sdc1", false, &ctx(&log, &hook)).unwrap());
+    assert!(host.commands().last().is_some_and(|c| c.ends_with(" -- mount -o remount,rw /media/SANDISK")));
+    // not mounted, unknown
+    assert!(matches!(r.remount(&drives, "mmcblk0p1", true, &ctx(&log, &hook)), Err(RemovableError::Conflict(_))));
+    assert!(matches!(r.remount(&drives, "nope1", true, &ctx(&log, &hook)), Err(RemovableError::NotFound(_))));
+}
+
 #[test]
 fn safe_removal_per_drive_type() {
     let dir = tempfile::tempdir().unwrap();

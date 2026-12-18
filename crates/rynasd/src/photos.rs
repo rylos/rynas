@@ -26,8 +26,7 @@
 //!   queues that user; after [`QUIET`] without another upload (at most [`MAX_WAIT`] after the
 //!   first) rynas asks Immich to scan the library of the confirmed account on the user's
 //!   path, and no other.
-//! - **PiGallery2** has no API key: the chosen users' folders are mounted; per-user directory
-//!   allow lists are set in the gallery by hand (the page shows the values, [`ALLOW_LIST`]).
+//! - **An app without an API** (no `key_env`): the chosen users' folders are only mounted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -62,8 +61,6 @@ pub const QUIET: Duration = Duration::from_secs(45);
 pub const MAX_WAIT: Duration = Duration::from_secs(600);
 /// Name of the libraries rynas creates.
 pub const LIBRARY_NAME: &str = "Photos from the RyNAS app";
-/// PiGallery2's directory allow list of a user (`{user}` replaced by the UI).
-pub const ALLOW_LIST: &str = "/{user}/*";
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1023,7 +1020,7 @@ async fn state_get(State(st): State<AppsState>, hd: HeaderMap, UrlPath(stack): U
     .await
     .map_err(Error::internal)?
     .map_err(StoreError::api)?;
-    let mut out = PhotosState { users: rows, api: None, allow_list: (d.meta.app == "pigallery2").then(|| ALLOW_LIST.to_string()) };
+    let mut out = PhotosState { users: rows, api: None };
     if up.key_env.is_some() {
         let mut api = PhotosApi::default();
         if let Some(c) = client_of(app, &env) {
@@ -1487,24 +1484,24 @@ mod tests {
         std::fs::create_dir_all(t.path().join("etc")).unwrap();
         std::fs::create_dir_all(t.path().join("home/ann")).unwrap();
         std::fs::write(t.path().join("etc/passwd"), "ann:x:1000:100::/home/ann:/bin/sh\n").unwrap();
-        let choices = t.path().join("state/docker/photos/pigallery2.json");
+        let choices = t.path().join("state/docker/photos/gallery.json");
         let mut s = store(&[("ann", None)]);
         save_store(&choices, &s).unwrap();
         // a stack that is not installed (no compose file where it was): nothing for it
         let log = boot_restore(&t.path().join("state/docker"), t.path());
-        assert_eq!(log, ["pigallery2: not installed: nothing mounted"]);
+        assert_eq!(log, ["gallery: not installed: nothing mounted"]);
         let users = users_checked("ann:x:1000:100::/home/ann:/bin/sh\n").unwrap();
         let none = Failures::new();
         assert!(!missing_anywhere(&t.path().join("state/docker/photos"), t.path(), &users, &none));
-        std::fs::create_dir_all(t.path().join("vol1/docker/stacks/pigallery2")).unwrap();
-        std::fs::write(t.path().join("vol1/docker/stacks/pigallery2/compose.yaml"), "services: {}\n").unwrap();
-        s.stack_dir = Some("/vol1/docker/stacks/pigallery2".into());
+        std::fs::create_dir_all(t.path().join("vol1/docker/stacks/gallery")).unwrap();
+        std::fs::write(t.path().join("vol1/docker/stacks/gallery/compose.yaml"), "services: {}\n").unwrap();
+        s.stack_dir = Some("/vol1/docker/stacks/gallery".into());
         save_store(&choices, &s).unwrap();
         let photos = t.path().join("state/docker/photos");
         assert!(missing_anywhere(&photos, t.path(), &users, &none), "ann is chosen and not mounted");
         // a failed mount is not tried again on mount table changes while the source is the same
         let mut failures = Failures::new();
-        failures.failed("pigallery2", "ann", source_id(t.path(), &users[0]));
+        failures.failed("gallery", "ann", source_id(t.path(), &users[0]));
         assert_eq!(source_id(t.path(), &users[0]), "absent");
         assert!(!missing_anywhere(&photos, t.path(), &users, &failures), "nothing changed: no helper");
         // the user's phone made the folder: worth a try again
@@ -1513,29 +1510,29 @@ mod tests {
         assert!(missing_anywhere(&photos, t.path(), &users, &failures));
         // replaced by another folder: another identity
         let id = source_id(t.path(), &users[0]);
-        failures.failed("pigallery2", "ann", id.clone());
+        failures.failed("gallery", "ann", id.clone());
         assert!(!missing_anywhere(&photos, t.path(), &users, &failures));
         std::fs::rename(t.path().join("home/ann/Photos"), t.path().join("home/ann/Old")).unwrap();
         std::fs::create_dir_all(t.path().join("home/ann/Photos")).unwrap();
         assert_ne!(source_id(t.path(), &users[0]), id);
         assert!(missing_anywhere(&photos, t.path(), &users, &failures));
         // a success or a start forgets it
-        failures.ok("pigallery2", "ann");
-        assert!(!failures.skip("pigallery2", "ann", &id));
-        failures.failed("pigallery2", "ann", id.clone());
+        failures.ok("gallery", "ann");
+        assert!(!failures.skip("gallery", "ann", &id));
+        failures.failed("gallery", "ann", id.clone());
         failures.clear();
-        assert!(!failures.skip("pigallery2", "ann", &id));
+        assert!(!failures.skip("gallery", "ann", &id));
         std::fs::remove_dir(t.path().join("home/ann/Photos")).unwrap();
         std::fs::remove_dir(t.path().join("home/ann/Old")).unwrap();
         let log = boot_restore(&t.path().join("state/docker"), t.path());
         assert_eq!(log.len(), 1, "{log:?}");
-        assert!(log[0].starts_with("pigallery2: ann: ") && !log[0].ends_with("mounted"), "{log:?}");
+        assert!(log[0].starts_with("gallery: ann: ") && !log[0].ends_with("mounted"), "{log:?}");
     }
 
     #[test]
     fn staging_folders_are_made_and_never_links() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().join("photos/pigallery2");
+        let root = t.path().join("photos/gallery");
         ensure_staging(&root, ["Shared", "ann"]).unwrap();
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::metadata(root.join("ann")).unwrap().mode() & 0o777, 0o755);

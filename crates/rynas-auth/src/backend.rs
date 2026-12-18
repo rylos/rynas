@@ -159,7 +159,7 @@ pub struct RolePolicy {
 impl Default for RolePolicy {
     fn default() -> Self {
         Self {
-            admin_groups: vec!["rynas-admin".into(), "sudo".into()],
+            admin_groups: rynas_api_types::ADMIN_GROUPS.iter().map(|g| g.to_string()).collect(),
         }
     }
 }

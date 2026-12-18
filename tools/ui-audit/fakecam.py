@@ -48,8 +48,16 @@ Control API (no auth, on every camera port; GET works too):
          detection disabled (motionDetectAlarm 0, isEnable 0); motionalarm: ONVIF topic
          tns1:VideoSource/MotionAlarm (State) instead of CellMotionDetector (IsMotion);
          wronghost: XAddrs and URIs name 192.0.2.10; rtsphttp: the Foscam's getPortInfo names
-         its web port as mediaPort and no rtspPort, as the FI98xx firmwares do
+         its web port as mediaPort and no rtspPort, as the FI98xx firmwares do; rtspdead (Foscam,
+         with rtsphttp): RTSP on the web port is closed at once while the CGI answers, until the
+         camera is restarted (what a real FI98xx did on 2026-12-15)
     POST /_ctl/<cam>/heartbeat?secs=5           ISAPI heartbeat interval
+    POST /_ctl/<cam>/rebootsecs?secs=3          how long a restart command takes the camera down
+
+Restart commands (counted in the state's "reboots"): Foscam CGI rebootSystem, ISAPI
+PUT /ISAPI/System/reboot, ONVIF SystemReboot. The camera answers, then every connection is
+reset for rebootsecs (default 3) seconds; the restart clears the rtspdead quirk, drops the
+streams and forgets the pull points.
 
 Faults: `wrongpass` (the camera's password was changed: bench-pass is refused everywhere),
 `slow` (every answer waits `delay` s), `reset` (every connection is reset without an answer).
@@ -103,7 +111,7 @@ USER, PASSWORD = "bench", "bench-pass"   # test-only credentials of the fake cam
 CHANGED_PASSWORD = "changed-on-the-camera"  # fault wrongpass: what the camera expects instead
 NAT_HOST = "192.0.2.10"                  # quirk wronghost (TEST-NET-1, never routed)
 MAX_PULLPOINTS = 10
-QUIRKS = {"noinactive", "stall", "xmixed", "ns10", "nocenter", "motionoff", "motionalarm", "wronghost", "rtsphttp"}
+QUIRKS = {"noinactive", "stall", "xmixed", "ns10", "nocenter", "motionoff", "motionalarm", "wronghost", "rtsphttp", "rtspdead"}
 
 # 64x36 testsrc2 frame, the snapshot when ffmpeg is missing
 TINY_JPEG = base64.b64decode(
@@ -250,6 +258,8 @@ class Cam:
         self.requests = 0
         self.nonces = Nonces()
         self.timers = {}
+        self.reboots, self.down_until, self.reboot_secs = 0, 0.0, 3.0
+        self.relays = set()  # RTSP relayed from the web port (rtsphttp): closed by drop
         self.uuid = uuid.uuid5(uuid.NAMESPACE_DNS, f"fakecam-{name}.bench")
 
     def now(self):
@@ -283,6 +293,23 @@ class Cam:
                 self.subs.clear()
                 self.state = {"vmd": False, "pir": False}
             self.cond.notify_all()
+            relays = list(self.relays)
+        for r in relays:
+            try:
+                r.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def reboot(self):
+        """A restart command: answered, then down for reboot_secs; the RTSP fault goes."""
+        with self.cond:
+            self.reboots += 1
+            self.quirks.discard("rtspdead")
+            self.down_until = time.time() + self.reboot_secs
+        self.drop(forget=True)
+
+    def down(self):
+        return time.time() < self.down_until
 
     def info(self):
         with self.cond:
@@ -291,7 +318,8 @@ class Cam:
                     "motion": self.state["vmd"], "pir": self.state["pir"], "fault": self.fault,
                     "delay": self.delay, "clock_offset": self.clock, "quirks": sorted(self.quirks),
                     "heartbeat": self.heartbeat, "events": self.seq, "requests": self.requests,
-                    "streams_open": self.streams_open,
+                    "streams_open": self.streams_open, "reboots": self.reboots,
+                    "down": round(max(0.0, self.down_until - now), 1),
                     "pullpoints": {k: round(v["until"] - now, 1) for k, v in self.subs.items()}}
 
 
@@ -360,6 +388,9 @@ def onvif_answer(cam, h, root, path):
                               check_digest(cam.nonces, "POST", h.headers.get("Authorization", ""), cam.realm, cam.password())):
         return 400, fault("Sender", "ter:NotAuthorized", "Sender not Authorized")
     base = f"http://{h.xhost()}:{cam.port}"
+    if op == "SystemReboot":
+        cam.reboot()
+        return 200, envelope("<tds:SystemRebootResponse><tds:Message>Rebooting in 30 seconds</tds:Message></tds:SystemRebootResponse>")
     if op == "GetSystemDateAndTime":
         t = time.gmtime(cam.now())
         return 200, envelope(
@@ -546,6 +577,9 @@ def foscam_answer(cam, qs):
                        ("triggerInterval", 5)] + sched + area)
     if cmd == "snapPicture2":
         return None  # the caller sends a JPEG
+    if cmd == "rebootSystem":
+        cam.reboot()
+        return res(0)
     return res(-3)
 
 
@@ -645,6 +679,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         if not head.split(b"\r\n", 1)[0].rstrip().endswith(b"RTSP/1.0"):
             return False
+        if self.cam.down() or "rtspdead" in self.cam.quirks:
+            return True  # closed without an answer: RTSP refuses until a restart
         host = self.server.server_address[0]
         host = "127.0.0.1" if host in ("0.0.0.0", "") else host
         try:
@@ -652,6 +688,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             return True  # nothing behind: the connection closes, as a camera without RTSP would
         up.settimeout(None)
+        with self.cam.cond:
+            self.cam.relays.add(up)
 
         def pump(src, dst):
             try:
@@ -672,6 +710,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         t.start()
         pump(self.connection, up)
         t.join()
+        with self.cam.cond:
+            self.cam.relays.discard(up)
         up.close()
         return True
 
@@ -736,7 +776,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with cam.cond:
             cam.requests += 1
             mode, delay = cam.fault, cam.delay
-        if mode == "reset":
+        if mode == "reset" or cam.down():
             return self.reset()
         if mode == "slow":
             time.sleep(delay)
@@ -766,6 +806,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if path == "/ISAPI/Event/notification/alertStream":
                 return self.alert_stream()
+            if path == "/ISAPI/System/reboot":
+                if self.command != "PUT":
+                    return self.send(405, "PUT only\n")
+                cam.reboot()
+                return self.send(200, f'<?xml version="1.0" encoding="UTF-8"?>\n<ResponseStatus {isapi_ns(cam)}><requestURL>/ISAPI/System/reboot</requestURL>'
+                                      "<statusCode>1</statusCode><statusString>OK</statusString><subStatusCode>ok</subStatusCode></ResponseStatus>\n",
+                                 "application/xml")
             if re.fullmatch(r"/ISAPI/Streaming/channels/\d+/picture", path, re.I):
                 return self.send(200, snapshot(cam), "image/jpeg")
             doc = isapi_doc(cam, self, path)
@@ -905,6 +952,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     cam.cond.notify_all()
             elif op == "heartbeat":
                 cam.heartbeat = max(0.1, float(arg("secs", "5")))
+            elif op == "rebootsecs":
+                cam.reboot_secs = max(0.0, float(arg("secs", "3")))
             elif op:
                 raise ValueError(f"unknown control {op}")
         except ValueError as e:
@@ -1316,7 +1365,15 @@ def selftest():
         check(f"foscam: {cmd}", result(body) == 0 and needle in body, body)
     st, body, hd = cgi("snapPicture2")
     check("foscam: snapPicture2 JPEG", body[:2] == b"\xff\xd8" and hd.get("Content-Type") == "image/jpeg")
-    check("foscam: unknown cmd -> -3", result(cgi("rebootSystem")[1]) == -3)
+    check("foscam: unknown cmd -> -3", result(cgi("noSuchCommand")[1]) == -3)
+    ctl(fos, "rebootsecs", secs=0.3)
+    ctl(fos, "quirk", set="rtsphttp,rtspdead")
+    check("foscam: rebootSystem -> 0, counted, rtspdead cleared",
+          result(cgi("rebootSystem")[1]) == 0 and fos.info()["reboots"] == 1 and "rtspdead" not in fos.quirks)
+    check("foscam: down right after the restart", fos.down())
+    time.sleep(0.4)
+    check("foscam: back after rebootsecs", not fos.down() and result(cgi("getDevInfo")[1]) == 0)
+    ctl(fos, "rebootsecs", secs=3)
     ctl(fos, "quirk", set="rtsphttp")
     body = cgi("getPortInfo")[1]
     check("foscam: quirk rtsphttp -> mediaPort is the web port", f"<mediaPort>{fos.port}</mediaPort>".encode() in body and b"rtspPort" not in body, body)

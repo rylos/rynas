@@ -45,6 +45,9 @@ files.common.cancel	Отмена
 files.common.close	Закрыть
 files.settings.done	Готово
 files.actions.create	Создать
+files.actions.paste_image	Вставить изображение
+files.actions.pasted_image	Вставленное изображение
+files.actions.image_kind_size	Изображение {kind}, {size}
 files.common.open	Открыть
 files.transfers.details	Подробности
 files.common.name	Имя
@@ -396,6 +399,7 @@ files.settings.relative_dates_hint	«3 ч назад» вместо «29 окт 
 files.settings.full_dates	Всегда полные даты
 files.settings.full_dates_hint	День, месяц, год и время для каждого файла, а не время для последних шести месяцев и год для более старых
 files.settings.permissions_column	Столбец «Права доступа»
+files.settings.owner_column	Столбец «Владелец»
 files.settings.size_column	Столбец «Размер»
 files.settings.modified_column	Столбец «Изменён»
 files.settings.type_column	Столбец «Тип»
@@ -726,6 +730,26 @@ files.backups.root	@ (корень)
 files.sidebar.overlaps_backup_folder_pc_pc	Пересекается с папкой резервных копий компьютера {pc}: только чтение, пока у резервных копий не будет своей папки
 files.backups.backups_read_only_change_file	Резервные копии доступны только для чтения: чтобы изменить файл, скопируйте его в общую папку
 files.backups.folder_read_only	Эта папка доступна только для чтения
+files.nasbackups.title	Резервные копии
+files.nasbackups.latest	Последняя
+files.nasbackups.job_drive	{job} ({drive})
+files.nasbackups.read_only	Резервные копии доступны только для чтения: используйте «Восстановить в…», чтобы вернуть элементы
+files.nasbackups.restore_n	Восстановить: {n}
+files.nasbackups.when_exists	Если элемент с таким именем уже есть:
+files.nasbackups.keep_both	Оставить оба
+files.nasbackups.skip	Пропустить
+files.nasbackups.overwrite	Заменить
+files.nasbackups.keep_both_hint	В имени восстановленного элемента будет дата версии
+files.nasbackups.skip_hint	Уже существующие элементы остаются без изменений
+files.nasbackups.overwrite_hint	Уже существующие элементы заменяются версией из резервной копии
+files.nasbackups.restore	Восстановить
+files.nasbackups.into_x	В {x}
+files.nasbackups.choose_shared_folder	Выберите папку в общей папке
+files.nasbackups.restored_into_x	Восстановлено в {x}
+files.nasbackups.restore_here	Восстановить сюда
+files.nasbackups.restore_to	Восстановить в…
+files.nasbackups.restore_to_x	Восстановить в {x}
+files.nasbackups.compare_now	Сравнить с текущим файлом
 files.appdata.s_may_need_restart_see	Чтобы изменение вступило в силу, может потребоваться перезапуск {s}
 files.appdata.restart	Перезапустить
 files.appdata.restarting_s	Перезапуск {s}
@@ -938,3 +962,196 @@ files.sidebar.device_timeout	Не отвечает
 files.sidebar.device_permission_denied	Нет прав на открытие
 files.sidebar.device_unreachable	Не удалось открыть
 files.sidebar.connect_device_again	Подключить снова
+files.versions.versions_menu	Версии…
+files.versions.versions_button	Версии
+files.versions.versions_of_x	Версии {x}
+files.versions.looking	Поиск версий в резервных копиях и снимках…
+files.versions.count.versions.one	{n} версия
+files.versions.count.versions.few	{n} версии
+files.versions.count.versions.many	{n} версий
+files.versions.count.versions.other	{n} версии
+files.versions.none_found	Ни одна резервная копия или снимок пока не содержит этот элемент
+files.versions.not_covered	Ни одно задание резервного копирования или снимков NAS не охватывает этот элемент
+files.versions.backup_x	Резервная копия {x}
+files.versions.snapshot_x	Снимок {x}
+files.versions.modified_x	изменён {x}
+files.versions.changed	изменён
+files.versions.unchanged	без изменений
+files.versions.same_as_now	как сейчас
+files.versions.select_to_compare	Выбрать для сравнения
+files.versions.pick_to_compare	Выберите одну версию для сравнения с текущим файлом или две
+files.versions.compare_with_current	Сравнить с текущим файлом
+files.versions.compare_two	Сравнить две версии
+files.versions.compare	Сравнить
+files.versions.compare_x	Сравнение {x}
+files.versions.comparing	Сравнение…
+files.versions.now	Сейчас
+files.versions.identical	Они идентичны
+files.versions.files_differ	Файлы различаются ({s}); это не текст, построчное сравнение невозможно
+files.versions.too_large	Слишком большой для сравнения ({s}): текст сравнивается до {max} с каждой стороны
+files.versions.approximate	Много изменений: сравнение показано целыми блоками
+files.versions.restore_copy	Восстановить копию
+files.versions.restore_next_to_hint	Восстановить эту версию рядом с элементом, с датой в имени
+files.versions.restore_over	Заменить
+files.versions.restore_over_hint	Поставить эту версию на место элемента
+files.versions.restore_over_title	Заменить более старой версией?
+files.versions.restore_over_message	{x} будет заменён версией от {d}. Текущее содержимое будет перезаписано.
+files.versions.restoring	Восстановление…
+files.versions.restored_next_to	Версия восстановлена рядом с элементом
+files.versions.restored_over	Версия восстановлена на место элемента
+files.versions.restore_failed	Восстановление не удалось
+files.versions.open_in_backup	Открыть в Backup
+files.versions.open_in_backup_hint	Открыть папку этой версии на странице Backup
+files.preview.audio_track	Звуковая дорожка
+files.preview.full_screen	Во весь экран
+files.preview.no_subtitles	Без субтитров
+files.preview.track_n	Дорожка {n}
+files.preview.technical_details	Технические сведения
+files.preview.container	Контейнер
+files.preview.frame_rate	Частота кадров
+files.preview.dropped_frames	Пропущенные кадры
+files.preview.n_of_total	{n} из {total}
+files.preview.audio_tracks	Звуковые дорожки
+files.preview.buffered_ahead	Загружено вперёд
+files.preview.position	Позиция
+files.pane.play	Воспроизвести
+files.pane.view	Просмотр
+files.pane.resize_info_panel	Изменить ширину панели сведений
+files.rename.preset	Предустановка
+files.rename.save_preset	Сохранить предустановку…
+files.rename.delete_preset	Удалить предустановку
+files.rename.builtin_presets	Встроенные
+files.rename.my_presets	Мои предустановки
+files.rename.preset_name	Название предустановки
+files.rename.preset_name_needed	Укажите название
+files.rename.pre_photo_date	Фото: дата и время съёмки
+files.rename.pre_photo_folder	Фото: папка и номер
+files.rename.pre_music	Музыка: трек - название
+files.rename.pre_date_front	Дата в начале
+files.rename.pre_number_front	Номер в начале
+files.rename.pre_spaces_underscores	Пробелы в подчёркивания
+files.rename.pre_underscores_spaces	Подчёркивания в пробелы
+files.rename.pre_no_parentheses	Убрать скобки и текст в них
+files.rename.pre_lowercase	Всё строчными
+files.rename.pre_initial_caps	Заглавные первые буквы
+files.rename.tok_exif_date	дата съёмки (фото)
+files.rename.tok_exif_time	время съёмки (фото)
+files.rename.tok_camera	камера
+files.rename.tok_width	ширина в пикселях
+files.rename.tok_height	высота в пикселях
+files.rename.tok_artist	исполнитель (трек)
+files.rename.tok_album	альбом (трек)
+files.rename.tok_title	название (трек)
+files.rename.tok_track	номер трека
+files.rename.regex_groups	В регулярном выражении $1, $2… в поле «Заменить на» вставляют то, что нашли скобки в поле «Найти»
+files.rename.reading_tags	чтение данных фото и треков…
+files.rename.tags_partial	часть данных не удалось прочитать вовремя
+files.rename.count.spaces.one	{n} пробел
+files.rename.count.spaces.few	{n} пробела
+files.rename.count.spaces.many	{n} пробелов
+files.rename.count.spaces.other	{n} пробела
+files.find.advanced_search	Расширенный поиск
+files.find.advanced_search_menu	Расширенный поиск…
+files.find.nas_folder_only	Расширенный поиск работает в папке NAS: не на верхнем уровне, не в архивах, не на удалённых серверах и не во всей резервной копии ПК
+files.find.below_p	В «{p}» и всех вложенных папках
+files.find.saved_searches	Сохранённые поиски
+files.find.save_search	Сохранить поиск…
+files.find.delete_search	Удалить поиск
+files.find.search_name	Название поиска
+files.find.match_by	Сравнивать по
+files.find.mode_words	слова
+files.find.mode_glob	шаблоны (* ?)
+files.find.text_inside	Текст внутри файлов
+files.find.max_file_mb	Наибольший читаемый файл (МБ)
+files.find.size_from	Размер от
+files.find.size_to	Размер до
+files.find.unit	Единица
+files.find.modified_from	Изменён с
+files.find.modified_to	Изменён по
+files.find.type_any	любой тип
+files.find.type_files	только файлы
+files.find.type_folders	только папки
+files.find.type_images	изображения
+files.find.type_videos	видео
+files.find.type_audio	аудио
+files.find.type_documents	документы
+files.find.type_archives	архивы
+files.find.skip_folders	Пропускать папки (имена через запятую, можно * и ?)
+files.find.skip_example	напр. node_modules, .git
+files.find.text_hint	Текст ищется только в небинарных файлах; латинские буквы A–Z сравниваются без учёта регистра.
+files.find.search	Искать
+files.pane.created	Создан
+files.pane.accessed	Открыт
+files.pane.git	Git
+files.settings.created_column	Столбец «Создан»
+files.settings.accessed_column	Столбец «Открыт»
+files.settings.resolution_column	Столбец «Разрешение»
+files.settings.duration_column	Столбец «Длительность»
+files.settings.git_column	Столбец «Git»
+files.settings.new_columns_hint	Разрешение, длительность и Git читаются, только пока их столбец показан
+files.pane.group_by	Группировать
+files.pane.group_none	Без группировки
+files.pane.group_type	По типу
+files.pane.group_date	По дате
+files.pane.group_size	По размеру
+files.pane.group_initial	По первой букве
+files.pane.grp_today	Сегодня
+files.pane.grp_yesterday	Вчера
+files.pane.grp_this_week	На этой неделе
+files.pane.grp_this_month	В этом месяце
+files.pane.grp_this_year	В этом году
+files.pane.grp_no_date	Без даты
+files.pane.grp_empty	Пустые
+files.pane.grp_under	Меньше {s}
+files.pane.grp_over	{s} и больше
+files.pane.collapse_group	Свернуть группу
+files.pane.expand_group	Развернуть группу
+files.tabs.pinned_cannot_close	Вкладка закреплена: открепите её, чтобы закрыть
+files.tabs.recent_tabs	Недавно использованные вкладки
+files.tabs.unpin_tab	Открепить вкладку
+files.tabs.pin_tab	Закрепить вкладку
+files.tabs.close_other_tabs	Закрыть другие вкладки
+files.tabs.lock_navigation	Синхронная навигация панелей
+files.tabs.layouts	Макеты
+files.tabs.save_layout	Сохранить вкладки как макет…
+files.tabs.delete_layout	Удалить макет…
+files.tabs.only_pinned_tabs	Открыты только закреплённые вкладки: нечего сохранять
+files.tabs.save_layout_title	Сохранение вкладок как макета
+files.tabs.layout_name	Название макета
+files.tabs.count.layout_note.one	{n} открытая вкладка (не закреплённая) с её папками; макет с тем же названием будет заменён.
+files.tabs.count.layout_note.other	{n} открытые вкладки (не закреплённые) с их папками; макет с тем же названием будет заменён.
+files.tabs.count.layout_note.few	{n} открытые вкладки (не закреплённые) с их папками; макет с тем же названием будет заменён.
+files.tabs.count.layout_note.many	{n} открытых вкладок (не закреплённых) с их папками; макет с тем же названием будет заменён.
+files.tabs.write_a_name	Введите название
+files.tabs.layout_saved	Макет «{s}» сохранён
+files.tabs.delete_layout_title	Удаление макета
+files.tabs.delete_layout_ask	Удалить макет?
+files.tabs.pinned	закреплена
+files.tabs.lock_needs_two_panes	Синхронная навигация работает с двумя панелями (F3)
+files.tabs.navigation_locked	Навигация синхронизирована: другая панель следует за этой (Ctrl+Shift+L — отключить)
+files.tabs.navigation_unlocked	Синхронная навигация отключена
+files.tabs.lock_no_folder	В другой панели нет папки {p}: она остаётся на месте
+files.tabs.unlock_navigation	Отключить синхронную навигацию
+files.tabs.locked	Синхронно
+files.pane.enter_copies_result	Enter копирует результат
+files.pane.filter_forms_tip	Фильтр: буквы по порядку. ]имя — перейти в подпапку, /regex/, *.mkv, =1+2 — вычислить, tag:имя; Ctrl+Enter выделяет показанное
+files.settings.recent_tabs_keys	Недавние вкладки (удерживайте Alt)
+files.settings.next_previous_tab_bar	Следующая / предыдущая вкладка на панели
+files.settings.select_filter_matches	В фильтре: выделить показанные элементы
+files.settings.color_label_keys	Цветная метка / без метки
+files.marks.label_orange	Оранжевый
+files.marks.label_blue	Синий
+files.marks.label_purple	Фиолетовый
+files.marks.not_supported	Эта файловая система не хранит теги (нет расширенных атрибутов)
+files.marks.title	Метка, теги и оценка
+files.marks.color_label	Цветная метка
+files.marks.no_label	Без метки
+files.marks.tags	Теги
+files.marks.add_tag	Добавьте тег и нажмите Enter
+files.marks.remove_tag	Удалить тег
+files.marks.rating	Оценка
+files.marks.no_rating	Без оценки
+files.marks.comment	Комментарий
+files.marks.different_values	Разные значения: останутся как есть
+files.marks.edit	Изменить теги
+files.marks.menu	Метка и теги…

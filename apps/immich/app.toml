@@ -1,8 +1,8 @@
 schema = 1
 id = "immich"
 name = "Immich"
-version = "1.1.3"
-app_version = "v3.4.2"
+version = "1.1.4"
+app_version = "v3.4.3"
 update_policy = "patch"
 description = "Photo and video library with mobile backup, faces, maps and smart search."
 homepage = "https://immich.app"

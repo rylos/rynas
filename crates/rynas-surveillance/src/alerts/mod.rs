@@ -349,7 +349,9 @@ async fn fire(ctx: Ctx, rule: AlertRule, slot: Arc<Slot>, what: What) {
 async fn watch_problems(ctx: Ctx, mut stop: tokio::sync::watch::Receiver<bool>) {
     let saved = with_db(&ctx, store::problems).await.unwrap_or_default();
     let mut w = watch::Watch::restore(&saved);
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + watch::TICK, watch::TICK);
+    // the test bench's shorter timers shorten the tick too (`crate::restart::timers`)
+    let every = crate::restart::timers().tick;
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -361,6 +363,8 @@ async fn watch_problems(ctx: Ctx, mut stop: tokio::sync::watch::Receiver<bool>) 
                 continue;
             }
         }
+        // automatic camera restarts, on the same look at the cameras' health (RAM)
+        crate::restart::tick(&ctx, now_ms()).await;
         let rules = ctx.alerts.rules_now(&ctx);
         if w.is_empty() && !rules.iter().any(|r| r.rule.enabled && !r.rule.problems.is_empty()) {
             continue;
@@ -389,6 +393,21 @@ async fn watch_problems(ctx: Ctx, mut stop: tokio::sync::watch::Receiver<bool>) 
             tracing::info!("camera {}: {} (rule {})", d.camera, d.problem.as_str(), d.rule.id);
             let what = What { camera: d.camera, kind: EventKind::Other, at_ms: d.since_ms, problem: Some(d.problem) };
             tokio::spawn(fire(ctx.clone(), d.rule, Arc::new(Slot::default()), what));
+        }
+    }
+}
+
+impl Alerts {
+    /// A camera problem that is its own episode (`crate::restart`: a restart, a restart that
+    /// did not help): one alert per rule that names it, now; `since_ms` opens the timeline.
+    pub(crate) fn problem(&self, camera: u64, problem: AlertProblem, since_ms: u64) {
+        let Some(ctx) = self.ctx.get() else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let rules = self.rules_now(ctx);
+        for r in rules.iter().filter(|r| watch::applies(r, problem, camera)) {
+            tracing::info!("camera {camera}: {} (rule {})", problem.as_str(), r.id);
+            let what = What { camera, kind: EventKind::Other, at_ms: since_ms, problem: Some(problem) };
+            rt.spawn(fire(ctx.clone(), r.clone(), Arc::new(Slot::default()), what));
         }
     }
 }

@@ -22,9 +22,6 @@ module.exports = {
   // rebase only on conflicts: rebasing every PR after each push to main restarted their
   // tests at every run, and nothing was ever merged
   rebaseWhen: "conflicted",
-  // ghcr.io gives no release date: without this its images would never pass minimumReleaseAge
-  // and their PRs would stay pending for good (Docker Hub dates still count)
-  minimumReleaseAgeBehaviour: "timestamp-optional",
   allowedCommands: ["^packaging/renovate-bump\\.sh$"],
   packageRules: [
     {
@@ -38,12 +35,9 @@ module.exports = {
       commitMessagePrefix: "Apps:",
     },
     {
-      // three days before a release can be merged by itself: a broken or hijacked tag is
-      // usually pulled or fixed upstream within that time, before it reaches any NAS
       matchUpdateTypes: ["patch", "minor", "digest", "pinDigest"],
       automerge: true,
       automergeType: "pr",
-      minimumReleaseAge: "3 days",
     },
     {
       matchUpdateTypes: ["major"],
@@ -54,14 +48,12 @@ module.exports = {
       // calendar versions (YYYY.M.patch): a new month can break things, like a major
       matchPackageNames: [
         "ghcr.io/home-assistant/home-assistant",
-        "cloudflare/cloudflared",
       ],
       versioning: "regex:^(?<major>\\d{4})\\.(?<minor>\\d{1,2})\\.(?<patch>\\d+)$",
     },
     {
       matchPackageNames: [
         "ghcr.io/home-assistant/home-assistant",
-        "cloudflare/cloudflared",
       ],
       matchUpdateTypes: ["minor"],
       automerge: false,

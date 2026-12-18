@@ -29,7 +29,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::backup::{
     APP_ROOT, AppBackup, BackupJob, BackupJobCreated, BackupJobRequest, CONFIG_ARCHIVE_PATH, BackupJobView, BackupSource, CheckRequest, CloudProviderId, CloudProviders, DefinitionPolicy,
-    Destination, DestinationSecrets, Maintenance, NodeEntry, OwnClient, RepositoryView, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome,
+    Destination, DestinationSecrets, Maintenance, NodeEntry, OwnClient, RepositoryView, RestoreTestSettings, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome,
     TestRequest, TestResult, valid_label,
 };
 
@@ -37,7 +37,8 @@ use super::cloud_signin::{self, SignedIn};
 use super::restic_defaults::{self, OverrideDraft};
 use super::restic_retention::{self, RetentionDraft};
 use super::restic_space::{self, SpaceOverrides};
-use super::{repositories, restic_keys, restic_runs, restic_verify};
+use super::{repositories, restic_keys, restic_runs, restic_usb, restic_verify};
+use rynas_api_types::backup::RemovableBinding;
 use rynas_api_types::scheduler::TaskTrigger;
 use rynas_api_types::{ShareView, TaskStatus};
 
@@ -93,6 +94,7 @@ pub(super) fn source_text(s: &BackupSource) -> String {
         BackupSource::Folder { path } => path.clone(),
         BackupSource::Config => t("bk.src.config").to_string(),
         BackupSource::App(a) => a.stack.clone(),
+        BackupSource::Removable(b) => tf("bk.usb.source", &[("drive", b.display_name()), ("folder", &format!("/{}", b.folder))]),
     }
 }
 
@@ -120,6 +122,22 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<b
     let confirming = RwSignal::new(None::<BackupJobView>);
     let from_repo = RwSignal::new(None::<RepositoryView>);
     let ctx = Ctx { jobs, edit, del, versions, check, detail, diff, confirming };
+    restic_usb::follow_drives(jobs);
+    // B6 (part 3): `?job=…&snapshot=…&path=…` (the file manager's "Open in Backup") opens the
+    // job's versions at that version's folder, once
+    let query = leptos_router::hooks::use_query_map();
+    let at = RwSignal::new(None::<(String, String)>);
+    let asked = StoredValue::new(false);
+    Effect::new(move |_| {
+        let (job, snap, path) = query.with(|q| (q.get("job"), q.get("snapshot"), q.get("path")));
+        let Some(job) = job else { return };
+        if asked.get_value() {
+            return;
+        }
+        asked.set_value(true);
+        at.set(snap.map(|s| (s, path.unwrap_or_else(|| "/".into()))));
+        versions.set(Some(job));
+    });
     let table = move || {
         if let Some(v) = jobs.gate(4) {
             return v;
@@ -186,7 +204,10 @@ pub fn panel(edit: RwSignal<Option<Option<BackupJobView>>>, defaults: RwSignal<b
         {move || confirming.get().map(|v| confirm_dialog(v, jobs, Callback::new(move |_| confirming.set(None))))}
         {move || edit.get().map(|v| job_editor(v, None, shown_password, Callback::new(move |_| edit.set(None))))}
         {move || from_repo.get().map(|r| job_editor(None, Some(r), shown_password, Callback::new(move |_| from_repo.set(None))))}
-        {move || versions.get().map(|n| versions_drawer(VersionsOf::job(&n), diff, Callback::new(move |_| versions.set(None))))}
+        {move || versions.get().map(|n| {
+            let of = VersionsOf { at: at.get_untracked(), ..VersionsOf::job(&n) };
+            versions_drawer(of, diff, Callback::new(move |_| { at.set(None); versions.set(None); }))
+        })}
         {move || check.get().map(|v| check_dialog(v, jobs, Callback::new(move |_| check.set(None))))}
         {move || diff.get().map(|(n, list)| restic_runs::diff_dialog(n, list, Callback::new(move |_| diff.set(None))))}
         {move || defaults.get().then(|| restic_defaults::defaults_drawer(Callback::new(move |_| defaults.set(false))))}
@@ -429,6 +450,7 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
             {space}
             {space_rules}
             {restic_verify::section(&v, check, Signal::derive(move || running.get() || not_applied))}
+            {restic_verify::restore_test_section(&v, Signal::derive(move || running.get() || not_applied || restore_only), Callback::new(move |_| ctx.jobs.reload()))}
             <div class="sec-head"><h3 class="mini-title">{tr("bk.sec.versions")}</h3></div>
             <ul class="bkr-say">{sentences.into_iter().map(|s| view! { <li>{s}</li> }).collect_view()}<li>{tr("bk.ret.say.floor")}</li></ul>
             {stored}
@@ -469,6 +491,8 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
         tf(if ok { "wa.test.at" } else { "bk.check.bad_at" }, &[("when", &i18n::short_when(ms))])
     });
     let alerts = st.last_run_stats.as_ref().map(|r| r.alerts.len()).unwrap_or(0);
+    // B6: the last restore test
+    let rt_line = restic_verify::restore_test_line(st.restore_test.as_ref());
     let sources = v.job.sources.iter().map(source_text).collect::<Vec<_>>().join(", ");
     let size = st.repository_bytes.map(i18n::bytes).unwrap_or_else(|| ui::DASH.into());
     let v_edit = v.clone();
@@ -494,13 +518,14 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
                 </div>
             }
             .into_any()),
-            ui::cell("sch.col.schedule", "", view! {
+            // issue #114: a USB job's "schedule" is its drive
+            ui::cell("sch.col.schedule", "", restic_usb::drive_cell(&v).unwrap_or_else(|| view! {
                 <div class="cell-main">
                     <span>{if v.enabled { v.schedule.as_ref().map(trigger_text).unwrap_or_else(|| ui::DASH.into()) } else { t("bk.paused").to_string() }}</span>
                     <span class="cell-sub tnum">{v.next_run_ms.filter(|_| v.enabled).map(|m| tf("sch.next", &[("when", &i18n::short_when(m))]))}</span>
                 </div>
             }
-            .into_any()),
+            .into_any())),
             ui::cell("sch.col.last", "", view! {
                 <div class="cell-main">
                     <div class="chips">{last}{restore_only.then(|| ui::status(Tone::Err, t("bk.ro.title").to_string()))}{ui::pending_status(v.pending)}</div>
@@ -526,6 +551,7 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
                     <span class="cell-sub tnum">{tf("bk.versions_n", &[("n", &st.snapshots.to_string())])}</span>
                     <span class="cell-sub tnum">{restic_retention::short_text(&v.job.retention)}</span>
                     {check_line.map(|c| view! { <span class="cell-sub">{c}</span> })}
+                    {rt_line.map(|(tone, c)| view! { <span class=if tone == Tone::Err { "cell-sub err-text bk-wrap" } else { "cell-sub bk-wrap" }>{c}</span> })}
                 </div>
             }
             .into_any()),
@@ -567,7 +593,7 @@ const DESTS: &[(&str, &str)] = &[
     ("rclone", "bk.dest.rclone"),
 ];
 const PW_MODES: &[(&str, &str)] = &[("generate", "bk.pw.generate"), ("own", "bk.pw.own")];
-const PRESETS: &[(&str, &str)] = &[("custom", "bk.preset.custom"), ("settings", "bk.preset.settings")];
+const PRESETS: &[(&str, &str)] = &[("custom", "bk.preset.custom"), ("settings", "bk.preset.settings"), ("usb", "bk.preset.usb")];
 
 /// The editor's fields, one signal each.
 #[derive(Clone, Copy)]
@@ -601,6 +627,10 @@ pub(super) struct Form {
     retention: RetentionDraft,
     verify_months: RwSignal<String>,
     limit_min: RwSignal<String>,
+    /// B6: the monthly restore test (on, files, MiB).
+    rt_on: RwSignal<bool>,
+    rt_files: RwSignal<String>,
+    rt_mib: RwSignal<String>,
     overrides: OverrideDraft,
     /// The job as loaded: what the editor does not show (B1 fields of a newer client) is
     /// kept from it.
@@ -625,6 +655,9 @@ pub(super) struct Form {
     client_id: RwSignal<String>,
     client_secret: RwSignal<String>,
     whole_drive: RwSignal<bool>,
+    /// Issue #114: the job backs up a USB drive (its only source), and the drive bound.
+    usb_mode: RwSignal<bool>,
+    usb: RwSignal<Option<RemovableBinding>>,
     /// The form adds a repository that exists (B3): its cloud folder is read, not created.
     existing: StoredValue<bool>,
     /// B3: an added repository whose secrets the job takes (`secrets.from_repository`).
@@ -682,6 +715,9 @@ impl Form {
             retention: RetentionDraft::new(&r),
             verify_months: s(m.verify_months.to_string()),
             limit_min: s((m.check_time_limit_s / 60).to_string()),
+            rt_on: RwSignal::new(j.as_ref().is_none_or(|j| j.restore_test.enabled)),
+            rt_files: s(j.as_ref().map(|j| j.restore_test.files).unwrap_or(RestoreTestSettings::default().files).to_string()),
+            rt_mib: s(j.as_ref().map(|j| j.restore_test.max_mib).unwrap_or(RestoreTestSettings::default().max_mib).to_string()),
             overrides: OverrideDraft::new(&j.as_ref().map(|j| j.overrides).unwrap_or_default(), &v.map(|v| v.effective).unwrap_or_default()),
             base: StoredValue::new(j.clone()),
             use_snapshot: RwSignal::new(j.as_ref().is_none_or(|j| j.use_snapshot)),
@@ -701,6 +737,8 @@ impl Form {
             client_secret: s(""),
             // a repository another program made on Google Drive needs the whole drive
             whole_drive: RwSignal::new(repo.is_some()),
+            usb_mode: RwSignal::new(j.as_ref().is_some_and(|j| j.sources.iter().any(|s| matches!(s, BackupSource::Removable(_))))),
+            usb: RwSignal::new(j.as_ref().and_then(|j| j.sources.iter().find_map(|s| if let BackupSource::Removable(b) = s { Some(b.clone()) } else { None }))),
             existing: StoredValue::new(false),
             from_repository: StoredValue::new(repo.map(|r| r.id.clone())),
             def_store: RwSignal::new(j.as_ref().is_none_or(|j| j.definition.store)),
@@ -857,18 +895,35 @@ impl Form {
             return Err("bk.v.name");
         }
         self.check_destination()?;
-        let mut sources: Vec<BackupSource> = self.shares.get_untracked().into_iter().map(|name| BackupSource::Share { name }).collect();
-        for l in self.folders.get_untracked().lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if !l.starts_with('/') {
-                return Err("bk.v.folder");
+        // issue #114: a USB drive is the job's only source
+        let usb = self.usb_mode.get_untracked().then(|| self.usb.get_untracked());
+        let mut sources: Vec<BackupSource> = match usb.clone() {
+            Some(None) => return Err("bk.v.usb"),
+            Some(Some(b)) => {
+                if b.fs_uuid.is_empty() {
+                    return Err("bk.v.usb");
+                }
+                if b.folder.split('/').any(|c| c == "..") {
+                    return Err("bk.v.usb_folder");
+                }
+                vec![BackupSource::Removable(b)]
             }
-            sources.push(BackupSource::Folder { path: l.to_string() });
+            None => Vec::new(),
+        };
+        if usb.is_none() {
+            sources.extend(self.shares.get_untracked().into_iter().map(|name| BackupSource::Share { name }));
+            for l in self.folders.get_untracked().lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if !l.starts_with('/') {
+                    return Err("bk.v.folder");
+                }
+                sources.push(BackupSource::Folder { path: l.to_string() });
+            }
+            if self.config.get_untracked() {
+                sources.push(BackupSource::Config);
+            }
+            // B2: the chosen apps, each with every field it was loaded with
+            sources.extend(self.apps.get_untracked().into_iter().map(BackupSource::App));
         }
-        if self.config.get_untracked() {
-            sources.push(BackupSource::Config);
-        }
-        // B2: the chosen apps, each with every field it was loaded with
-        sources.extend(self.apps.get_untracked().into_iter().map(BackupSource::App));
         if sources.is_empty() {
             return Err("bk.v.sources");
         }
@@ -914,6 +969,7 @@ impl Form {
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         });
         job.name = name;
         job.description = self.description.get_untracked().trim().to_string();
@@ -925,6 +981,10 @@ impl Form {
         job.use_snapshot = self.use_snapshot.get_untracked();
         job.stop_stacks = list(self.stop_stacks, ',');
         job.bandwidth_kib = n(self.bandwidth);
+        job.restore_test = RestoreTestSettings { enabled: self.rt_on.get_untracked(), files: n(self.rt_files), max_mib: n(self.rt_mib) };
+        if job.restore_test.invalid().is_some() {
+            return Err("bk.rtest.v.limits");
+        }
         job.sealed = None;
         job.ssh_public_key = self.public_key.get_untracked().trim().to_string();
         job.overrides = self.overrides.value();
@@ -1306,7 +1366,9 @@ fn job_editor(init: Option<BackupJobView>, repo: Option<RepositoryView>, shown_p
                 return;
             }
         };
+        // issue #114: a USB job runs when its drive is plugged in (or by hand), no timer
         let schedule = match trig.trigger() {
+            _ if f.usb_mode.get_untracked() => TaskTrigger::Manual,
             Ok(s) => s,
             Err(k) => {
                 error.set(Some(t(k).to_string()));
@@ -1388,6 +1450,16 @@ fn job_editor(init: Option<BackupJobView>, repo: Option<RepositoryView>, shown_p
             <h3 class="form-section">{tr("bk.sec.what")}</h3>
             {is_new.then(|| view! {
                 {segmented("bk.preset", PRESETS, preset.into(), Callback::new(move |v: String| {
+                    // issue #114: "A USB drive": the drive is the only source
+                    f.usb_mode.set(v == "usb");
+                    if v == "usb" {
+                        f.config.set(false);
+                        if f.name.with_untracked(String::is_empty) {
+                            f.name.set("usb".into());
+                        }
+                    } else {
+                        f.usb.set(None);
+                    }
                     // "Settings": the configuration only, daily (the schedule's default)
                     if v == "settings" {
                         f.shares.set(Vec::new());
@@ -1403,13 +1475,16 @@ fn job_editor(init: Option<BackupJobView>, repo: Option<RepositoryView>, shown_p
                     }
                     preset.set(v);
                 }))}
-                <p class="field-help">{move || t(if preset.get() == "settings" { "bk.preset.settings_help" } else { "bk.preset.custom_help" })}</p>
+                <p class="field-help">{move || t(match preset.get().as_str() { "settings" => "bk.preset.settings_help", "usb" => "bk.preset.usb_help", _ => "bk.preset.custom_help" })}</p>
             })}
             {is_new.then(|| field("snap.f.name", f.name, In { mono: true, help: Some("bk.f.name_help"), maxlength: 32, ..In::default() }))}
             {field("bk.f.description", f.description, In { maxlength: 200, ..In::default() })}
-            <Show when=move || preset.get() != "settings">{share_list}</Show>
-            {switch("bk.src.config", Some("bk.src.config_help"), f.config.into(), Callback::new(move |v| f.config.set(v)))}
-            <Show when=move || preset.get() != "settings">
+            <Show when=move || f.usb_mode.get()>{restic_usb::usb_section(f.usb)}</Show>
+            <Show when=move || preset.get() != "settings" && !f.usb_mode.get()>{share_list}</Show>
+            <Show when=move || !f.usb_mode.get()>
+                {switch("bk.src.config", Some("bk.src.config_help"), f.config.into(), Callback::new(move |v| f.config.set(v)))}
+            </Show>
+            <Show when=move || preset.get() != "settings" && !f.usb_mode.get()>
                 {super::restic_apps::apps_section(f.apps, orig_name.clone())}
                 {area_field("bk.f.folders", f.folders.into(), Callback::new(move |v| f.folders.set(v)), Some("bk.f.folders_help"), "/volume1/docker")}
             </Show>
@@ -1446,13 +1521,14 @@ fn job_editor(init: Option<BackupJobView>, repo: Option<RepositoryView>, shown_p
 
             <h3 class="form-section">{tr("sch.sec.schedule")}</h3>
             {switch("bk.f.enabled", Some("bk.f.enabled_help"), f.enabled.into(), Callback::new(move |v| f.enabled.set(v)))}
-            {trig.view(true)}
+            <Show when=move || f.usb_mode.get() fallback=move || trig.view(true)>{restic_usb::when_plugged()}</Show>
 
             <h3 class="form-section">{tr("bk.sec.versions")}</h3>
             {restic_retention::editor(f.retention, plan_job, interval)}
 
             <h3 class="form-section">{tr("bk.vf.title")}</h3>
             {restic_verify::settings_fields(f.verify_months, f.limit_min, estimate)}
+            {restic_verify::restore_test_fields(f.rt_on, f.rt_files, f.rt_mib)}
 
             {ui::fold(None, "bk.al.title_retry", false, None, restic_defaults::overrides_editor(f.overrides))}
 
@@ -1590,16 +1666,20 @@ pub(super) struct VersionsOf {
     /// The job: its versions can be protected, labelled, compared, and restore apps and
     /// settings.
     pub job: Option<String>,
+    /// B6 (part 3): the version (id or its first 8+ characters) and the folder to open at
+    /// (the file manager's "Open in Backup").
+    pub at: Option<(String, String)>,
 }
 
 impl VersionsOf {
     pub(super) fn job(name: &str) -> Self {
-        VersionsOf { base: job_url(name, ""), title: tf("bk.versions_of", &[("name", name)]), job: Some(name.to_string()) }
+        VersionsOf { base: job_url(name, ""), title: tf("bk.versions_of", &[("name", name)]), job: Some(name.to_string()), at: None }
     }
 }
 
 pub(super) fn versions_drawer(of: VersionsOf, diff: RwSignal<Option<(String, Vec<String>)>>, close: Callback<()>) -> AnyView {
-    let VersionsOf { base, title, job } = of;
+    let VersionsOf { base, title, job, at } = of;
+    let at = StoredValue::new(at);
     let is_job = job.is_some();
     let name = job.unwrap_or_default();
     // only this NAS' versions unless asked (?all_hosts=true: a repository shared with
@@ -1627,6 +1707,19 @@ pub(super) fn versions_drawer(of: VersionsOf, diff: RwSignal<Option<(String, Vec
         let url = format!("{b0}/snapshots{}", if all && is_job { "?all_hosts=true" } else { "" });
         let snaps = Remote::<Vec<SnapshotEntry>>::new(url);
         let n1 = n0.clone();
+        // B6 (part 3): opened at a version's folder (from the file manager): once the list is in
+        Effect::new(move |_| {
+            let Some((id, folder)) = at.get_value() else { return };
+            let found = snaps.data.with(|d| d.as_ref().map(|l| l.iter().find(|s| s.id == id || (id.len() >= 8 && s.id.starts_with(&id))).cloned()));
+            if let Some(found) = found {
+                at.set_value(None);
+                if let Some(s) = found {
+                    picked.set(Vec::new());
+                    start.set(Some(folder));
+                    open.set(Some(s));
+                }
+            }
+        });
         let rows = move || {
             if let Some(v) = snaps.gate(5) {
                 return v;

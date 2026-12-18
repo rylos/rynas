@@ -14,7 +14,7 @@ services:
       retries: 5
 
   db:
-    image: docker.io/library/postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    image: docker.io/library/postgres:18.7@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
     restart: unless-stopped
     environment:
       POSTGRES_DB: paperless
@@ -30,7 +30,7 @@ services:
       retries: 5
 
   webserver:
-    image: ghcr.io/paperless-ngx/paperless-ngx:3.5.1@sha256:8508853b8a0f8394074260957d0be186c8c64f346973b24a7583de4580f306b9
+    image: ghcr.io/paperless-ngx/paperless-ngx:3.6.2@sha256:c73251886e7a45378371a3995a8dd29868e2e0473b02caf8c1da40f24df52628
     restart: unless-stopped
     depends_on:
       db:

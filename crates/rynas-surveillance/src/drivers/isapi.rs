@@ -52,6 +52,8 @@ const ALERT_STREAM: &str = "/ISAPI/Event/notification/alertStream";
 /// The ports the camera serves each protocol on (`AdminAccessProtocolList`: one
 /// `AdminAccessProtocol` per protocol, `protocol` HTTP/HTTPS/DEV_MANAGE/RTSP/…, `portNo`).
 const ADMIN_ACCESSES: &str = "/ISAPI/Security/adminAccesses";
+/// The camera's restart (`PUT`).
+const REBOOT: &str = "/ISAPI/System/reboot";
 /// No byte from the event stream for this long: reconnect (heartbeats come every few seconds).
 pub const WATCHDOG: Duration = Duration::from_secs(30);
 /// A camera clock further off than this is reported (events use the NAS time anyway).
@@ -161,6 +163,22 @@ pub async fn rtsp_port(http: &HttpClient, target: &CameraTarget) -> Result<Optio
         return Ok(Some(p));
     }
     Ok(optional(http, target, CHANNELS).await?.as_ref().and_then(channels_rtsp_port))
+}
+
+/// Restarts the camera: `PUT /ISAPI/System/reboot` without a body (ISAPI core protocol, the
+/// `System/reboot` resource; Home Assistant's hikvision library `pyhik` has no restart, the
+/// camera's own web page sends this). The camera answers 200 with a `ResponseStatus` and
+/// leaves the network for a minute or two.
+pub async fn reboot(http: &HttpClient, target: &CameraTarget) -> Result<(), DriverError> {
+    let url = format!("{}{}", target.http_base(), isapi_path(target, REBOOT));
+    let req = HttpRequest { method: reqwest::Method::PUT, url, content_type: None, body: Some(Vec::new()), auth: AuthMode::Challenge };
+    let a = http.send(target, req).await?;
+    match a.status {
+        200 => Ok(()),
+        403 => Err(DriverError::Protocol("the camera user may not restart the camera (HTTP 403): it needs an administrator account".into())),
+        404 | 405 | 501 => Err(DriverError::Unsupported("restart over ISAPI".into())),
+        s => Err(DriverError::Protocol(format!("the restart request answered HTTP {s}"))),
+    }
 }
 
 impl Reading {

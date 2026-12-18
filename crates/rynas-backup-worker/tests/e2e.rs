@@ -90,6 +90,11 @@ fn backup_restore_forget_prune_check() {
     // an empty folder: reachable, no repository
     let r = run(&s, WorkerOp::Test);
     assert!(matches!(last(&r), WorkerEvent::Test { outcome: TestOutcome::Empty, .. }), "{}", r.2);
+    // issue #114: no repository yet (a folder not made yet too): no versions, not an error
+    for s in [&s, &spec(&t.path().join("not-made"), PW)] {
+        let r = run(s, WorkerOp::Snapshots { scope: docs() });
+        assert!(r.1 && matches!(last(&r), WorkerEvent::Snapshots { list } if list.is_empty()), "{}", r.2);
+    }
 
     let r = run(&s, WorkerOp::Init);
     assert!(matches!(last(&r), WorkerEvent::Initialized { created: true }), "{}", r.2);
@@ -103,6 +108,7 @@ fn backup_restore_forget_prune_check() {
             as_path: "/volume1/docs".into(),
             // an anchored exclude, already rewritten to the read path by rynasd
             excludes: vec![format!("{}/anchored/*", data.display())],
+            ignore_ctime: false,
         }],
         tags: vec!["rynas".into(), "rynas-job:docs".into()],
         host: host.into(),
@@ -342,6 +348,7 @@ fn machine_tags_keep_namesakes_apart() {
                 read: data.display().to_string(),
                 as_path: "/volume1/docs".into(),
                 excludes: vec![],
+                ignore_ctime: false,
             }],
             tags: tags.iter().map(|t| t.to_string()).collect(),
             host: "nas1".into(),
@@ -414,7 +421,7 @@ fn pc_repository_keys_stream_and_min_age() {
     let WorkerEvent::KeyAdded { id } = last(&r).clone() else { panic!("{}", r.2) };
     let pc = spec(&repo, "pc-password");
     let backup = WorkerOp::Backup {
-        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/".into(), excludes: vec![] }],
+        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/".into(), excludes: vec![], ignore_ctime: false }],
         tags: vec!["rynas-pc".into(), "pc-laptop".into()],
         host: "laptop".into(),
         excludes: vec![],
@@ -568,7 +575,7 @@ fn retain_removes_what_the_preview_shows() {
     let r = run(&s, WorkerOp::Init);
     assert!(r.1, "{}", r.2);
     let backup = |host: &str, job: &str| WorkerOp::Backup {
-        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![] }],
+        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![], ignore_ctime: false }],
         tags: vec!["rynas".into(), format!("rynas-job:{job}")],
         host: host.into(),
         excludes: vec![],
@@ -670,7 +677,7 @@ fn retain_keeps_a_delete_never_snapshot() {
         let r = run(
             &s,
             WorkerOp::Backup {
-                sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![] }],
+                sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![], ignore_ctime: false }],
                 tags: vec!["rynas".into(), "rynas-job:docs".into()],
                 host: "nas".into(),
                 excludes: vec![],
@@ -724,6 +731,60 @@ fn retain_keeps_a_delete_never_snapshot() {
     assert!(left.iter().any(|e| e.id == held.id));
 }
 
+/// Issue #114: a FAT/exFAT/NTFS volume on a removable drive gives new inode numbers at each
+/// mount and no real change time. Seen again "through a new mount" (the same files copied
+/// with their modification times: new inodes, new ctimes), a source with `ignore_ctime`
+/// reads nothing again; one without would hash every file again.
+#[test]
+fn removable_source_is_not_read_again_after_a_remount() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let mount1 = t.path().join("mount1");
+    std::fs::create_dir_all(mount1.join("DCIM")).unwrap();
+    let names = ["a.jpg", "b.jpg", "DCIM/c.jpg", "DCIM/d.mov"];
+    for (i, f) in names.iter().enumerate() {
+        std::fs::write(mount1.join(f), vec![i as u8; 50_000 + i * 1000]).unwrap();
+    }
+    // the same volume mounted again: every file a new inode and a new ctime, same mtime
+    let remount = |to: &Path| {
+        std::fs::create_dir_all(to.join("DCIM")).unwrap();
+        for f in names {
+            std::fs::copy(mount1.join(f), to.join(f)).unwrap();
+            let m = std::fs::metadata(mount1.join(f)).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(to.join(f)).unwrap().set_modified(m).unwrap();
+        }
+    };
+    let s = spec(&repo, PW);
+    assert!(run(&s, WorkerOp::Init).1);
+    let backup = |read: &Path, ignore_ctime: bool| WorkerOp::Backup {
+        sources: vec![WorkerSource {
+            read: read.display().to_string(),
+            as_path: "/removable/1A2B-3C4D".into(),
+            excludes: vec![],
+            ignore_ctime,
+        }],
+        tags: vec!["rynas-job:usb".into()],
+        host: "nas".into(),
+        excludes: vec![],
+        scope: Some(scope("rynas-job:usb", "nas")),
+    };
+    let summary = |r: &(Vec<WorkerEvent>, bool, String)| {
+        let WorkerEvent::BackedUp { snapshot } = last(r).clone() else { panic!("{}", r.2) };
+        snapshot.summary.unwrap()
+    };
+    let first = summary(&run(&s, backup(&mount1, true)));
+    assert_eq!(first.files_new, 4, "{first:?}");
+    let mount2 = t.path().join("mount2");
+    remount(&mount2);
+    let again = summary(&run(&s, backup(&mount2, true)));
+    assert_eq!((again.files_unmodified, again.files_changed, again.files_new), (4, 0, 0), "{again:?}");
+    // the contrast: with ctime compared, the same remount reads every file again
+    let mount3 = t.path().join("mount3");
+    remount(&mount3);
+    let strict = summary(&run(&s, backup(&mount3, false)));
+    assert_eq!(strict.files_unmodified, 0, "{strict:?}");
+}
+
 /// B1 change list: a known set of changes between two versions (added, removed, changed,
 /// metadata only, a file that became a folder, a removed folder with its files), pages,
 /// filters, the reverse direction, the first version (all added) and the CSV on stdout;
@@ -742,7 +803,7 @@ fn change_list_between_versions() {
     let s = spec(&repo, PW);
     assert!(run(&s, WorkerOp::Init).1);
     let backup = || WorkerOp::Backup {
-        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![] }],
+        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![], ignore_ctime: false }],
         tags: vec!["rynas-job:docs".into()],
         host: "nas".into(),
         excludes: vec![],
@@ -872,7 +933,7 @@ fn rotating_verification_finds_a_corrupted_pack() {
     let s = spec(&repo, PW);
     assert!(run(&s, WorkerOp::Init).1);
     let backup = WorkerOp::Backup {
-        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![] }],
+        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![], ignore_ctime: false }],
         tags: vec!["rynas-job:docs".into()],
         host: "nas".into(),
         excludes: vec![],
@@ -1026,6 +1087,7 @@ fn a_job_definition_is_an_ordinary_version() {
                 read: data.display().to_string(),
                 as_path: "/volume1/docs".into(),
                 excludes: vec![],
+                ignore_ctime: false,
             }],
             tags: vec!["rynas".into(), "rynas-job:docs".into(), machine.into()],
             host: "nas".into(),
@@ -1044,6 +1106,7 @@ fn a_job_definition_is_an_ordinary_version() {
                     read: staging.display().to_string(),
                     as_path: "/rynas-definition/docs".into(),
                     excludes: vec![],
+                    ignore_ctime: false,
                 }],
                 tags: vec![
                     "rynas".into(),
@@ -1124,4 +1187,67 @@ fn a_job_definition_is_an_ordinary_version() {
     assert_eq!(remove.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), vec![defs[0].clone()]);
     assert_eq!(ids(Some(def_scope)).len(), 2);
     assert_eq!(ids(None).len(), 3);
+}
+
+/// B6 (part 3): a path's versions with a changed / unchanged fingerprint, and the restore
+/// test's sample (never below `#snapshot` or `#recycle`, within its budget).
+#[test]
+fn file_history_and_restore_test_sample() {
+    use rynas_api_types::backup::{PathVersion, SampledFile};
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let data = t.path().join("snap");
+    std::fs::create_dir_all(data.join("sub")).unwrap();
+    std::fs::create_dir_all(data.join("#snapshot/old")).unwrap();
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    std::fs::write(data.join("sub/b.txt"), "same").unwrap();
+    std::fs::write(data.join("#snapshot/old/c.txt"), "never sampled").unwrap();
+    let s = spec(&repo, PW);
+    assert!(run(&s, WorkerOp::Init).1);
+    let backup = || WorkerOp::Backup {
+        sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![], ignore_ctime: false }],
+        tags: vec!["rynas".into(), "rynas-job:docs".into()],
+        host: "nas".into(),
+        excludes: vec![],
+        scope: None,
+    };
+    assert!(run(&s, backup()).1);
+    std::fs::write(data.join("a.txt"), "two, longer").unwrap();
+    let r = run(&s, backup());
+    assert!(r.1, "{}", r.2);
+    let WorkerEvent::BackedUp { snapshot: newest } = last(&r) else { panic!("{}", r.2) };
+
+    let history = |path: &str| {
+        let r = run(&s, WorkerOp::History { path: path.into(), scope: docs() });
+        assert!(r.1, "{}", r.2);
+        let WorkerEvent::History { list } = last(&r).clone() else { panic!("{}", r.2) };
+        list
+    };
+    let a: Vec<PathVersion> = history("/volume1/docs/a.txt");
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[0].snapshot, newest.id, "newest first");
+    assert_eq!((a[0].size, a[1].size), (11, 3));
+    assert_ne!(a[0].fingerprint, a[1].fingerprint);
+    let b = history("/volume1/docs/sub/b.txt");
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].fingerprint, b[1].fingerprint, "unchanged");
+    let sub = history("/volume1/docs/sub");
+    assert!(sub.iter().all(|v| v.dir) && sub[0].fingerprint == sub[1].fingerprint);
+    // a path no version holds, another job's versions
+    assert!(history("/volume1/docs/missing.txt").is_empty());
+    assert!(history("/volume2/x").is_empty());
+    let r = run(&s, WorkerOp::History { path: "/volume1/docs/a.txt".into(), scope: Some(scope("rynas-job:other", "")) });
+    assert!(matches!(last(&r), WorkerEvent::History { list } if list.is_empty()), "{}", r.2);
+    let r = run(&s, WorkerOp::History { path: "/".into(), scope: docs() });
+    assert!(!r.1);
+
+    let r = run(&s, WorkerOp::Sample { snapshots: vec![newest.id.clone()], n: 20, max_bytes: 1 << 20, scope: docs() });
+    assert!(r.1, "{}", r.2);
+    let WorkerEvent::Sampled { files } = last(&r).clone() else { panic!("{}", r.2) };
+    let paths: Vec<&str> = files.iter().map(|f: &SampledFile| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["/volume1/docs/a.txt", "/volume1/docs/sub/b.txt"]);
+    assert!(files.iter().all(|f| f.snapshot == newest.id && f.mtime_ms.is_some()));
+    // the budget: 5 bytes leave room for b.txt (4) only
+    let r = run(&s, WorkerOp::Sample { snapshots: vec![newest.id.clone()], n: 2, max_bytes: 5, scope: docs() });
+    assert!(matches!(last(&r), WorkerEvent::Sampled { files } if files.len() == 1 && files[0].size == 4), "{}", r.2);
 }

@@ -14,7 +14,10 @@ import { isReadOnly, isBackupTop, hasNoSmbPath } from "./backups.js";
 import { selectByPattern, selectDifferences } from "./select.js";
 import { undo, undoLabel } from "./undo.js";
 import { findDuplicates } from "./dupes.js";
+import { openFind } from "./find.js";
+import { openVersions, hasVersions } from "./versions.js";
 import { syncFolders } from "./sync.js";
+import { atVersions, versionsMenu } from "./nasbackups.js";
 
 export const menuMethods = {
   contextMenu(pane, entry, x, y) {
@@ -39,7 +42,7 @@ export const menuMethods = {
         { label: prefs.showHidden ? t("files.menus.hide_hidden_files") : t("files.common.show_hidden_files"), icon: prefs.showHidden ? "eyeOff" : "eye", key: "Ctrl+H", action: () => this.toggleHidden() },
         !isBackupTop(pane.path) && { label: t("files.menus.compute_folder_sizes"), icon: "drive", action: () => this.computeSizes(pane, pane.visible) },
       pane.flatAllowed() && { label: t("files.dupes.find_duplicates"), icon: "copy", action: () => findDuplicates(this, pane.path) },
-      this.isSplit() && { label: t("files.sync.sync_folders_menu"), icon: "refresh", action: () => this.startSync() },
+      { label: t("files.sync.sync_folders_menu"), icon: "refresh", action: () => this.startSync() },
       pane.path !== "/" && !pane.archive && !remote && !isBackupTop(pane.path) && { label: t("files.common.space_analysis"), icon: "pie", action: () => this.analyseSpace(pane.path) },
         "-",
         !atRoot && { label: t("files.menus.copy_folder_path"), icon: "link", action: () => copyText(this.copyPath(pane.path)) },
@@ -49,6 +52,8 @@ export const menuMethods = {
         baseName(pane.path) === "#recycle" && !remote && !isReadOnly(pane) && { label: t("files.common.empty_recycle_bin"), icon: "trash", danger: true, action: () => this.emptyBin(pane.path) },
       ]);
     }
+    // the NAS backups' versions: read-only, their own actions
+    if (atVersions(pane.path)) return versionsMenu(this, pane, entry, x, y);
     const dir = isDirLike(entry);
     const share = !!entry.share;
     // a recycle bin is emptied, not thrown away
@@ -93,10 +98,12 @@ export const menuMethods = {
       !many && !ro && !remote && isArchive(entry) && { label: t("files.common.extract_here"), icon: "archive", action: () => this.extract(pane, entry, "here") },
       !many && !arch && !remote && isArchive(entry) && { label: t("files.menus.extract"), icon: "archive", action: () => this.extract(pane, entry, "pick") },
       !many && dir && { label: t("files.common.add_favorites"), icon: "star", action: () => this.toggleFavorite(entry.path) },
+      !ro && !fixed && this.markable(pane, list) && { label: t("files.marks.menu"), icon: "tag", key: "Ctrl+Alt+1…7", action: () => this.marksDialog(pane, list) },
       "-",
       dir && !whole && { label: t("files.menus.compute_size"), icon: "drive", action: () => this.computeSizes(pane, list) },
       !many && dir && !arch && !remote && !whole && { label: t("files.common.space_analysis"), icon: "pie", action: () => this.analyseSpace(entry.path) },
       !many && dir && !arch && !remote && !whole && !isBackupTop(entry.path) && { label: t("files.dupes.find_duplicates"), icon: "copy", action: () => findDuplicates(this, entry.path) },
+      !many && !bin && hasVersions(entry, pane) && { label: t("files.versions.versions_menu"), icon: "clock", action: () => openVersions(this, entry) },
       !many && pane.summable(entry) && { label: t("files.menus.checksum"), icon: "hash", action: () => pane.checksumDialog(entry) },
       !remote && { label: t("files.common.copy_path"), icon: "link", key: "Ctrl+Shift+C", action: () => this.copyPaths(list, "nas") },
       !remote && !noSmb && { label: t("files.menus.copy_network_path_nas"), icon: "link", action: () => this.copyPaths(list, "smb") },
@@ -155,6 +162,12 @@ export const menuMethods = {
     findDuplicates(this, path);
   },
 
+  /** The advanced search below the pane's folder, or why it does not look there. */
+  advancedSearch(pane) {
+    if (!pane.flatAllowed()) return toast(t("files.find.nas_folder_only"));
+    openFind(pane);
+  },
+
   /** The differences between the two panes, or how to get a second pane. */
   startDifferences() {
     if (!this.isSplit()) return toast(t("files.select.open_dual_pane"));
@@ -196,6 +209,7 @@ export const menuMethods = {
       { label: t("files.select.select_pattern_menu"), icon: "filter", key: "+", action: () => selectByPattern(pane, "add") },
       { label: t("files.select.deselect_pattern_menu"), key: "−", action: () => selectByPattern(pane, "remove") },
       { label: t("files.select.select_differences"), icon: "split", key: "Ctrl+Shift+D", action: () => this.startDifferences() },
+      this.isSplit() && { label: (this.current.lock ? "✓ " : "") + t("files.tabs.lock_navigation"), icon: "lock", key: "Ctrl+Shift+L", action: () => this.toggleLock() },
       { label: t("files.sync.sync_folders_menu"), icon: "refresh", action: () => this.startSync() },
       this.clipboard && !isReadOnly(pane) && { label: t("files.common.paste"), icon: "paste", key: "Ctrl+V", action: () => this.paste(pane) },
       this.clipboard && !isReadOnly(pane) && { label: t("files.common.paste_verification"), icon: "shield", key: "Ctrl+Shift+V", action: () => this.paste(pane, pane.path, true) },
@@ -206,7 +220,9 @@ export const menuMethods = {
         action: () => pane.setSort(k),
       })),
       { label: (prefs.foldersFirst ? "✓ " : "") + t("files.common.folders_first"), action: () => save({ foldersFirst: !prefs.foldersFirst }) },
+      ...(pane.view === "list" ? ["-", ...this.groupItems(pane), "-"] : []),
       { label: t("files.dupes.find_duplicates"), icon: "copy", action: () => this.startDuplicates(pane) },
+      { label: t("files.find.advanced_search_menu"), icon: "search", key: "Ctrl+Alt+F", action: () => this.advancedSearch(pane) },
       "-",
       { label: (prefs.sidebar ? "✓ " : "") + t("files.common.sidebar"), icon: "sidebar", key: "Ctrl+B", action: () => this.toggleSidebar() },
       !isBackupTop(pane.path) && { label: t("files.menus.compute_folder_sizes"), icon: "drive", action: () => this.computeSizes(pane, pane.visible) },
@@ -218,17 +234,41 @@ export const menuMethods = {
     ]);
   },
 
-  columnsMenu(x, y) {
+  /** The list header's menu: the columns shown, their widths, and how this folder's items are grouped. */
+  columnsMenu(x, y, pane) {
     const c = prefs.columns;
     const toggle = (k) => save({ columns: { ...c, [k]: !c[k] } });
+    const col = (k, label) => ({ label: (c[k] ? "✓ " : "") + t(label), action: () => toggle(k) });
     openMenu(x, y, [
       { title: t("files.common.columns") },
-      { label: (c.mode ? "✓ " : "") + t("files.common.permissions"), action: () => toggle("mode") },
-      { label: (c.size ? "✓ " : "") + t("files.common.size"), action: () => toggle("size") },
-      { label: (c.mtime ? "✓ " : "") + t("files.common.modified"), action: () => toggle("mtime") },
-      { label: (c.kind ? "✓ " : "") + t("files.common.type"), action: () => toggle("kind") },
+      col("mode", "files.common.permissions"),
+      col("owner", "files.pane.owner"),
+      col("size", "files.common.size"),
+      col("mtime", "files.common.modified"),
+      col("btime", "files.pane.created"),
+      col("atime", "files.pane.accessed"),
+      col("res", "files.pane.resolution"),
+      col("dur", "files.pane.duration"),
+      col("git", "files.pane.git"),
+      col("kind", "files.common.type"),
       "-",
       { label: t("files.common.reset_widths"), disabled: !Object.keys(prefs.colWidths || {}).length, action: () => save({ colWidths: {} }) },
+      ...(pane ? ["-", ...this.groupItems(pane)] : []),
     ]);
+  },
+
+  /** "Group by" for the folder of `pane` (details view): none, type, date, size, initial. */
+  groupItems(pane) {
+    const now = pane.groupKey();
+    return [
+      { title: t("files.pane.group_by") },
+      ...[
+        ["", "files.pane.group_none"],
+        ["type", "files.pane.group_type"],
+        ["date", "files.pane.group_date"],
+        ["size", "files.pane.group_size"],
+        ["initial", "files.pane.group_initial"],
+      ].map(([k, l]) => ({ label: (now === k ? "✓ " : "") + t(l), action: () => pane.setGroup(k) })),
+    ];
   },
 };

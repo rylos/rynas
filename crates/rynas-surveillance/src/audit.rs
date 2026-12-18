@@ -25,6 +25,7 @@ fn action_str(a: AuditAction) -> &'static str {
         AuditAction::Lock => "lock",
         AuditAction::Unlock => "unlock",
         AuditAction::Delete => "delete",
+        AuditAction::Restart => "restart",
         AuditAction::Other => "other",
     }
 }

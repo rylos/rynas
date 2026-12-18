@@ -45,6 +45,9 @@ files.common.cancel	取消
 files.common.close	关闭
 files.settings.done	完成
 files.actions.create	创建
+files.actions.paste_image	粘贴图片
+files.actions.pasted_image	粘贴的图片
+files.actions.image_kind_size	{kind} 图片，{size}
 files.common.open	打开
 files.transfers.details	详细信息
 files.common.name	名称
@@ -372,6 +375,7 @@ files.settings.relative_dates_hint	例如将「10 月 29 日 21:45」显示为�
 files.settings.full_dates	始终显示完整日期和时间
 files.settings.full_dates_hint	对所有文件显示年月日和时间。默认格式对最近六个月的文件显示时间，对更早的文件显示年份。
 files.settings.permissions_column	权限列
+files.settings.owner_column	所有者列
 files.settings.size_column	大小列
 files.settings.modified_column	修改时间列
 files.settings.type_column	类型列
@@ -702,6 +706,26 @@ files.backups.root	@（根子卷）
 files.sidebar.overlaps_backup_folder_pc_pc	与电脑 {pc} 的备份文件夹重叠。在为备份指定独立文件夹前，此处为只读。
 files.backups.backups_read_only_change_file	备份为只读。请先将文件复制到共享文件夹，再编辑副本。
 files.backups.folder_read_only	此文件夹为只读。
+files.nasbackups.title	备份
+files.nasbackups.latest	最新
+files.nasbackups.job_drive	{job}（{drive}）
+files.nasbackups.read_only	备份为只读：使用“还原到…”取回项目
+files.nasbackups.restore_n	还原 {n}
+files.nasbackups.when_exists	当已存在同名项目时：
+files.nasbackups.keep_both	保留两者
+files.nasbackups.skip	跳过
+files.nasbackups.overwrite	覆盖
+files.nasbackups.keep_both_hint	还原的项目名称中会带有该版本的日期
+files.nasbackups.skip_hint	已存在的项目保持不变
+files.nasbackups.overwrite_hint	已存在的项目将被备份中的版本替换
+files.nasbackups.restore	还原
+files.nasbackups.into_x	到 {x}
+files.nasbackups.choose_shared_folder	请选择共享文件夹中的文件夹
+files.nasbackups.restored_into_x	已还原到 {x}
+files.nasbackups.restore_here	还原到此处
+files.nasbackups.restore_to	还原到…
+files.nasbackups.restore_to_x	还原到 {x}
+files.nasbackups.compare_now	与当前文件比较
 files.appdata.s_may_need_restart_see	可能需要重启 {s}，应用才能读取更改后的文件。
 files.appdata.restart	重启
 files.appdata.restarting_s	正在重启 {s}
@@ -881,3 +905,187 @@ files.sidebar.device_timeout	未响应
 files.sidebar.device_permission_denied	没有打开权限
 files.sidebar.device_unreachable	无法打开
 files.sidebar.connect_device_again	重新连接
+files.versions.versions_menu	版本…
+files.versions.versions_button	版本
+files.versions.versions_of_x	{x} 的版本
+files.versions.looking	正在备份和快照中查找版本…
+files.versions.count.versions.other	{n} 个版本
+files.versions.none_found	还没有备份或快照包含此项目
+files.versions.not_covered	NAS 的备份任务或快照均未覆盖此项目
+files.versions.backup_x	备份 {x}
+files.versions.snapshot_x	快照 {x}
+files.versions.modified_x	修改于 {x}
+files.versions.changed	已更改
+files.versions.unchanged	未更改
+files.versions.same_as_now	与当前相同
+files.versions.select_to_compare	选择以比较
+files.versions.pick_to_compare	选择一个版本与当前文件比较，或选择两个
+files.versions.compare_with_current	与当前文件比较
+files.versions.compare_two	比较两个版本
+files.versions.compare	比较
+files.versions.compare_x	比较 {x}
+files.versions.comparing	正在比较…
+files.versions.now	当前
+files.versions.identical	两者完全相同
+files.versions.files_differ	文件不同（{s}）；不是文本，无法逐行比较
+files.versions.too_large	太大，无法比较（{s}）：文本比较每侧最多 {max}
+files.versions.approximate	更改很多：比较以整块显示
+files.versions.restore_copy	恢复副本
+files.versions.restore_next_to_hint	将此版本恢复到项目旁边，名称中带日期
+files.versions.restore_over	替换
+files.versions.restore_over_hint	用此版本替换项目
+files.versions.restore_over_title	用旧版本替换？
+files.versions.restore_over_message	{x} 将被替换为 {d} 的版本。当前内容将被覆盖。
+files.versions.restoring	正在恢复…
+files.versions.restored_next_to	版本已恢复到项目旁边
+files.versions.restored_over	版本已替换项目
+files.versions.restore_failed	恢复失败
+files.versions.open_in_backup	在备份中打开
+files.versions.open_in_backup_hint	在备份页面打开此版本的文件夹
+files.preview.audio_track	音轨
+files.preview.full_screen	全屏
+files.preview.no_subtitles	无字幕
+files.preview.track_n	音轨 {n}
+files.preview.technical_details	技术详情
+files.preview.container	封装格式
+files.preview.frame_rate	帧率
+files.preview.dropped_frames	丢帧
+files.preview.n_of_total	{n} / {total}
+files.preview.audio_tracks	音轨数
+files.preview.buffered_ahead	已缓冲
+files.preview.position	播放位置
+files.pane.play	播放
+files.pane.view	查看
+files.pane.resize_info_panel	调整信息面板宽度
+files.rename.preset	预设
+files.rename.save_preset	保存预设…
+files.rename.delete_preset	删除预设
+files.rename.builtin_presets	内置
+files.rename.my_presets	我的预设
+files.rename.preset_name	预设名称
+files.rename.preset_name_needed	请输入名称
+files.rename.pre_photo_date	照片：拍摄日期和时间
+files.rename.pre_photo_folder	照片：文件夹和编号
+files.rename.pre_music	音乐：音轨 - 标题
+files.rename.pre_date_front	日期在前
+files.rename.pre_number_front	编号在前
+files.rename.pre_spaces_underscores	空格改为下划线
+files.rename.pre_underscores_spaces	下划线改为空格
+files.rename.pre_no_parentheses	删除括号及其内容
+files.rename.pre_lowercase	全部小写
+files.rename.pre_initial_caps	首字母大写
+files.rename.tok_exif_date	拍摄日期（照片）
+files.rename.tok_exif_time	拍摄时间（照片）
+files.rename.tok_camera	相机型号
+files.rename.tok_width	宽度（像素）
+files.rename.tok_height	高度（像素）
+files.rename.tok_artist	艺术家（歌曲）
+files.rename.tok_album	专辑（歌曲）
+files.rename.tok_title	标题（歌曲）
+files.rename.tok_track	音轨号（歌曲）
+files.rename.regex_groups	使用正则表达式时，“替换为”中的 $1、$2… 会填入“查找”中括号匹配到的内容
+files.rename.reading_tags	正在读取照片和歌曲信息…
+files.rename.tags_partial	部分信息未能及时读取
+files.rename.count.spaces.other	{n} 个空格
+files.find.advanced_search	高级搜索
+files.find.advanced_search_menu	高级搜索…
+files.find.nas_folder_only	高级搜索仅在 NAS 上的文件夹中进行。顶层目录、压缩包、远程服务器和整机备份不在范围内。
+files.find.below_p	在“{p}”及其所有子文件夹中
+files.find.saved_searches	已保存的搜索
+files.find.save_search	保存搜索…
+files.find.delete_search	删除搜索
+files.find.search_name	搜索名称
+files.find.match_by	匹配依据
+files.find.mode_words	词语
+files.find.mode_glob	通配符（* ?）
+files.find.text_inside	文件内的文本
+files.find.max_file_mb	读取的最大文件（MB）
+files.find.size_from	大小下限
+files.find.size_to	大小上限
+files.find.unit	单位
+files.find.modified_from	修改日期起
+files.find.modified_to	修改日期止
+files.find.type_any	任意类型
+files.find.type_files	仅文件
+files.find.type_folders	仅文件夹
+files.find.type_images	图像文件
+files.find.type_videos	视频文件
+files.find.type_audio	音频文件
+files.find.type_documents	文档文件
+files.find.type_archives	压缩文件
+files.find.skip_folders	跳过的文件夹（名称用逗号分隔，可用 * 和 ?）
+files.find.skip_example	例如 node_modules, .git
+files.find.text_hint	仅在非二进制文件中查找文本；字母 A 到 Z 不区分大小写。
+files.find.search	开始搜索
+files.pane.created	创建时间
+files.pane.accessed	访问时间
+files.pane.git	Git
+files.settings.created_column	创建时间列
+files.settings.accessed_column	访问时间列
+files.settings.resolution_column	分辨率列
+files.settings.duration_column	时长列
+files.settings.git_column	Git 列
+files.settings.new_columns_hint	仅在显示对应列时才读取分辨率、时长和 Git 状态
+files.pane.group_by	分组方式
+files.pane.group_none	不分组
+files.pane.group_type	按类型
+files.pane.group_date	按日期
+files.pane.group_size	按大小
+files.pane.group_initial	按首字母
+files.pane.grp_today	今天
+files.pane.grp_yesterday	昨天
+files.pane.grp_this_week	本周早些时候
+files.pane.grp_this_month	本月早些时候
+files.pane.grp_this_year	今年早些时候
+files.pane.grp_no_date	无日期
+files.pane.grp_empty	空文件
+files.pane.grp_under	小于 {s}
+files.pane.grp_over	{s} 及以上
+files.pane.collapse_group	折叠分组
+files.pane.expand_group	展开分组
+files.tabs.pinned_cannot_close	此标签页已固定：取消固定后才能关闭
+files.tabs.recent_tabs	最近使用的标签页
+files.tabs.unpin_tab	取消固定标签页
+files.tabs.pin_tab	固定标签页
+files.tabs.close_other_tabs	关闭其他标签页
+files.tabs.lock_navigation	锁定两个窗格的导航
+files.tabs.layouts	布局
+files.tabs.save_layout	将标签页保存为布局…
+files.tabs.delete_layout	删除布局…
+files.tabs.only_pinned_tabs	只有已固定的标签页：没有可保存的内容
+files.tabs.save_layout_title	保存标签页为布局
+files.tabs.layout_name	布局名称
+files.tabs.count.layout_note.other	{n} 个打开的标签页（未固定）及其文件夹；同名布局将被替换。
+files.tabs.write_a_name	请填写布局名称
+files.tabs.layout_saved	布局“{s}”已保存
+files.tabs.delete_layout_title	删除一个布局
+files.tabs.delete_layout_ask	删除此布局？
+files.tabs.pinned	已固定
+files.tabs.lock_needs_two_panes	导航锁定需要双窗格 (F3)
+files.tabs.navigation_locked	导航已锁定：另一个窗格会跟随（Ctrl+Shift+L 解锁）
+files.tabs.navigation_unlocked	导航已解锁
+files.tabs.lock_no_folder	另一个窗格中没有文件夹 {p}：保持不动
+files.tabs.unlock_navigation	解锁导航
+files.tabs.locked	已锁定
+files.pane.enter_copies_result	按 Enter 复制结果
+files.pane.filter_forms_tip	筛选：按顺序的字母。]名称 进入子文件夹，/正则/，*.mkv，=1+2 计算，tag:名称；Ctrl+Enter 选中显示的项目
+files.settings.recent_tabs_keys	最近使用的标签页（按住 Alt）
+files.settings.next_previous_tab_bar	标签栏中的下一个 / 上一个标签页
+files.settings.select_filter_matches	在筛选框中：选中显示的项目
+files.settings.color_label_keys	颜色标签 / 无标签
+files.marks.label_orange	橙色
+files.marks.label_blue	蓝色
+files.marks.label_purple	紫色
+files.marks.not_supported	此文件系统不支持标签（没有扩展属性）
+files.marks.title	标签、标记和评分
+files.marks.color_label	颜色标签
+files.marks.no_label	无标签
+files.marks.tags	标记
+files.marks.add_tag	添加标记后按 Enter
+files.marks.remove_tag	移除标记
+files.marks.rating	评分
+files.marks.no_rating	无评分
+files.marks.comment	备注
+files.marks.different_values	值各不相同：保持不变
+files.marks.edit	编辑标记
+files.marks.menu	标签和标记…

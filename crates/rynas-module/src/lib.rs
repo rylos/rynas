@@ -35,6 +35,8 @@
 //!   the distribution's kernel metapackage is the only series.
 //! - [`Module::rescue_feedback`]: how the machine signals the network rescue paths (beeps,
 //!   LEDs; `rynas_net::rescue::Feedback`). Without one they are silent.
+//! - [`Module::device_feedback`]: how the machine signals the work on a removable drive bound
+//!   to a job ([`DeviceSignal`]). Without one only the notifications say it.
 //! - [`Module::reset_button`]: the machine's reset button and whether a double press restores
 //!   the factory network (a setting of the module's own), shown read-only on Network › Rescue.
 //! - [`Module::wake_clock`]: the real-time clock that powers the machine on and the unit that
@@ -61,6 +63,22 @@ pub use boot::{BootLayer, BootSync};
 pub use kernel::{KernelChannel, KernelSeries};
 pub use notify::EventForward;
 pub use ups::UpsLayer;
+
+/// What the machine signals for a removable drive bound to a job (issue #114). Three
+/// distinct patterns: a short one when the work starts, one when it ended well (after the
+/// drive was removed safely, when it is), another on a failure (never the success one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSignal {
+    Started,
+    Done,
+    Failed,
+}
+
+/// How the machine signals [`DeviceSignal`]s (beeps, a USB LED). Fire and forget, never
+/// blocking the caller: a missing buzzer is not an error.
+pub trait DeviceFeedback: Send + Sync {
+    fn device_signal(&self, s: DeviceSignal);
+}
 
 /// A hardware module, built in today (a plugin process later, D-PLUG): every method has an
 /// empty default, so a module implements only what its hardware has.
@@ -134,6 +152,12 @@ pub trait Module: Send + Sync {
 
     /// How the machine signals the network rescue paths.
     fn rescue_feedback(&self) -> Option<Arc<dyn Feedback>> {
+        None
+    }
+
+    /// How the machine signals the work on a removable drive bound to a job (issue #114:
+    /// a backup started, done and the drive removed safely, failed).
+    fn device_feedback(&self) -> Option<Arc<dyn DeviceFeedback>> {
         None
     }
 
@@ -268,6 +292,11 @@ impl Modules {
     /// The first module's rescue feedback.
     pub fn rescue_feedback(&self) -> Option<Arc<dyn Feedback>> {
         self.0.iter().find_map(|m| m.rescue_feedback())
+    }
+
+    /// The first module's signals for bound removable drives.
+    pub fn device_feedback(&self) -> Option<Arc<dyn DeviceFeedback>> {
+        self.0.iter().find_map(|m| m.device_feedback())
     }
 
     /// The first module's reset button.

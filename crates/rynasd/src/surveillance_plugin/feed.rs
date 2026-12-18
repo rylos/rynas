@@ -41,6 +41,10 @@ pub const CODE_DISK_FULL: &str = "surveillance.disk_full";
 pub const CODE_ROTATION: &str = "surveillance.rotation";
 /// The camera stopped recording at its own limit.
 pub const CODE_LIMIT_REACHED: &str = "surveillance.limit_reached";
+/// rynas restarted the camera: it answered but its video was missing.
+pub const CODE_CAMERA_RESTARTED: &str = "surveillance.camera_restarted";
+/// A camera restart did not bring its video back.
+pub const CODE_RESTART_FAILED: &str = "surveillance.restart_failed";
 
 /// Where alerts go (once).
 pub fn set_engine(e: Engine) {
@@ -260,6 +264,8 @@ pub fn event_of(a: &AlertNotice) -> NewEvent {
         Some(AlertProblem::DiskFull) => (CODE_DISK_FULL, NotifySeverity::Error, format!("Recording stopped, the volume is full: {}", a.camera)),
         Some(AlertProblem::Rotation) => (CODE_ROTATION, NotifySeverity::Warning, format!("Oldest recordings deleted to free space: {}", a.camera)),
         Some(AlertProblem::LimitReached) => (CODE_LIMIT_REACHED, NotifySeverity::Error, format!("Recording stopped at the camera's limit: {}", a.camera)),
+        Some(AlertProblem::CameraRestarted) => (CODE_CAMERA_RESTARTED, NotifySeverity::Warning, format!("Camera restarted, its video was missing: {}", a.camera)),
+        Some(AlertProblem::RestartFailed) => (CODE_RESTART_FAILED, NotifySeverity::Error, format!("Camera restart did not bring the video back: {}", a.camera)),
     };
     let mut ev = rynas_notify::event::oneshot(NotifyCategory::Surveillance, severity, "surveillance", format!("surveillance:alert:{}", a.alert_id), title);
     ev.code = code.into();
@@ -394,6 +400,10 @@ mod tests {
         assert_eq!((rot.code.as_str(), rot.severity, rot.fields["problem"].as_str()), (CODE_ROTATION, NotifySeverity::Warning, "rotation"));
         let lim = event_of(&AlertNotice { problem: Some(AlertProblem::LimitReached), ..down.clone() });
         assert_eq!((lim.code.as_str(), lim.fields["problem"].as_str()), (CODE_LIMIT_REACHED, "limit_reached"));
+        let rs = event_of(&AlertNotice { problem: Some(AlertProblem::CameraRestarted), ..down.clone() });
+        assert_eq!((rs.code.as_str(), rs.severity, rs.fields["problem"].as_str()), (CODE_CAMERA_RESTARTED, NotifySeverity::Warning, "camera_restarted"));
+        let rf = event_of(&AlertNotice { problem: Some(AlertProblem::RestartFailed), ..down.clone() });
+        assert_eq!((rf.code.as_str(), rf.severity), (CODE_RESTART_FAILED, NotifySeverity::Error));
         assert_eq!(push_of(&down).problem, Some(AlertProblem::Offline));
     }
 

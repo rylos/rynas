@@ -57,6 +57,7 @@ pub mod playback;
 pub mod probe;
 pub mod rtsp_port;
 pub mod record;
+pub mod restart;
 pub mod secrets;
 pub mod server;
 pub mod storage;

@@ -93,9 +93,18 @@ fn catalogue() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps")
 }
 
+/// The catalogue entry's own version (`app.toml`), never written into a test: Renovate bumps
+/// it with each image update.
+fn entry_version(id: &str) -> String {
+    let text = std::fs::read_to_string(catalogue().join(id).join("app.toml")).unwrap();
+    let line = text.lines().find(|l| l.starts_with("version = ")).expect("version");
+    line.trim_start_matches("version = ").trim_matches('"').to_string()
+}
+
 thread_local! {
-    /// A retired entry the next [`env`] on this thread installs as if it were not retired.
-    static UNRETIRED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// A change the next [`env`] on this thread makes to its own copy of the catalogue (an
+    /// entry the catalogue does not have: a retired one, a photo app without an API).
+    static CATALOGUE_EDIT: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 fn env() -> Env {
@@ -209,18 +218,11 @@ fn env_full(web: Option<bool>, auto: rynasd::docker_auto::AutoState) -> Env {
     ));
     let mut st = DaemonState::new(Arc::new(NoAuth), totp, clock);
     st.ops = Some(ops.clone());
-    let cat = match UNRETIRED.get() {
-        Some(id) => {
-            // a copy of the catalogue with this retired entry back, to test what it does
+    let cat = match CATALOGUE_EDIT.take() {
+        Some(edit) => {
             let c = dir.path().join("catalogue");
             copy_dir(&catalogue(), &c);
-            let t = c.join(id).join("app.toml");
-            // (and the minimum that only a retired entry needs, newer than this build)
-            let text = std::fs::read_to_string(&t)
-                .unwrap()
-                .replace("\nretired = true\n", "\n")
-                .replace("min_rynas = \"0.9.64\"", "min_rynas = \"0.9.21\"");
-            std::fs::write(&t, text).unwrap();
+            edit(&c);
             c
         }
         None => catalogue(),
@@ -399,6 +401,49 @@ async fn downloaded_catalogue_is_merged() {
     assert_eq!(s, StatusCode::OK);
 }
 
+/// Uptime Kuma taken out of the catalogue the way an entry is retired (`retired = true`, with
+/// the minimum rynas that reads it).
+fn retire_uptime_kuma(c: &Path) {
+    let t = c.join("uptime-kuma/app.toml");
+    let text = std::fs::read_to_string(&t).unwrap();
+    let min = format!("min_rynas = \"{}\"", rynas_apps::catalog::RETIRED_MIN_RYNAS);
+    let retired = text.replacen("min_rynas = \"0.9.21\"", &min, 1).replacen("main_service = ", "retired = true\nmain_service = ", 1);
+    assert!(retired.contains("retired = true") && retired.contains(&min));
+    std::fs::write(&t, retired).unwrap();
+}
+
+/// A retired entry leaves the cards and is never installed again; where it is installed it
+/// stays listed, marked, and keeps its updates.
+#[tokio::test]
+async fn a_retired_entry_is_listed_only_where_installed() {
+    CATALOGUE_EDIT.set(Some(retire_uptime_kuma));
+    let e = env();
+    let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
+    let c: AppCatalog = json_of(s, &b);
+    assert!(c.issues.is_empty(), "{:?}", c.issues);
+    assert_eq!(c.apps.len(), 14);
+    assert!(!c.apps.iter().any(|a| a.retired || a.id == "uptime-kuma"));
+    let (s, b) = call(&e, "POST", "/v1/apps/catalog/uptime-kuma/plan", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+    assert!(String::from_utf8_lossy(&b).contains("taken out of the catalog"));
+
+    // installed first, retired afterwards
+    CATALOGUE_EDIT.set(Some(|_| {}));
+    let e = env();
+    install(&e, "uptime-kuma", json!({})).await;
+    retire_uptime_kuma(&e.dir.path().join("catalogue"));
+    e.apps.forget_catalog();
+    let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
+    let c: AppCatalog = json_of(s, &b);
+    let uk = c.apps.iter().find(|a| a.id == "uptime-kuma").expect("listed where installed");
+    assert!(uk.retired && !uk.featured);
+    assert_eq!(uk.installed, ["uptime-kuma"]);
+    let (s, b) = call(&e, "GET", "/v1/apps/installed/uptime-kuma/update", None).await;
+    assert!(json_of::<AppUpdatePlan>(s, &b).up_to_date);
+    let (s, b) = call(&e, "POST", "/v1/apps/catalog/uptime-kuma/plan", Some(json!({"stack": "kuma2"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+}
+
 #[tokio::test]
 async fn catalogue_cards_detail_and_images() {
     let e = env();
@@ -407,13 +452,10 @@ async fn catalogue_cards_detail_and_images() {
     let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
     let c: AppCatalog = json_of(s, &b);
     assert!(c.issues.is_empty(), "{:?}", c.issues);
-    // the curated 15 (14 of 2026-12-04, Frigate back on 2026-12-13): retired entries are
-    // listed only where installed, never installed again
+    // the curated 15 (14 of 2026-12-04, Frigate back on 2026-12-13)
     assert_eq!(c.apps.len(), 15);
     assert!(c.apps.iter().any(|a| a.id == "frigate"));
-    assert!(!c.apps.iter().any(|a| a.retired || a.id == "portainer-ce"));
-    let (s, b) = call(&e, "POST", "/v1/apps/catalog/portainer-ce/plan", Some(json!({}))).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
+    assert!(!c.apps.iter().any(|a| a.retired));
     assert_eq!(c.installed_ram_mb, Some(3808));
     assert!(c.docker_installed);
     assert_eq!(c.stacks_dir.as_deref(), Some("/vol1/docker/stacks"));
@@ -649,6 +691,7 @@ async fn plan_errors_by_field_port_conflict_and_masked_secrets() {
 #[tokio::test]
 async fn install_update_convert_and_uninstall_as_dry_runs() {
     let e = env();
+    let vw_v = entry_version("vaultwarden");
     let (started, log) = install(
         &e,
         "vaultwarden",
@@ -705,7 +748,7 @@ async fn install_update_convert_and_uninstall_as_dry_runs() {
             i.web_port,
             i.bind.as_deref()
         ),
-        ("vaultwarden", "1.0.0", Some(8223), Some("127.0.0.1"))
+        ("vaultwarden", vw_v.as_str(), Some(8223), Some("127.0.0.1"))
     );
     assert!(i.in_catalog && !i.update_available && i.state.is_none() && !i.snapshots);
     let (s, b) = call(&e, "GET", "/v1/apps/catalog", None).await;
@@ -734,7 +777,7 @@ async fn install_update_convert_and_uninstall_as_dry_runs() {
     };
     let old = without_digest(
         &format!("{}{flip}{}", &compose[..at], &compose[at + 1..])
-            .replace("version: 1.0.0", "version: 0.9.0"),
+            .replace(&format!("version: {vw_v}"), "version: 0.9.0"),
     );
     std::fs::write(dir.join("compose.yaml"), &old).unwrap();
     let (s, b) = call(&e, "GET", "/v1/apps/installed/vaultwarden/update", None).await;
@@ -742,7 +785,7 @@ async fn install_update_convert_and_uninstall_as_dry_runs() {
     assert!(!u.up_to_date && !u.downgrade, "{u:?}");
     assert_eq!(
         (u.from_version.as_str(), u.to_version.as_str()),
-        ("0.9.0", "1.0.0")
+        ("0.9.0", vw_v.as_str())
     );
     assert_eq!(u.image_changes.len(), 1);
     assert_eq!(u.image_changes[0].kind, ImageChangeKind::Digest);
@@ -763,7 +806,7 @@ async fn install_update_convert_and_uninstall_as_dry_runs() {
         "{log}"
     );
     let now = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
-    assert!(now.contains("version: 1.0.0"));
+    assert!(now.contains(&format!("version: {vw_v}")));
     assert_eq!(
         std::fs::read_to_string(dir.join(".env"))
             .unwrap()
@@ -851,7 +894,9 @@ fn app_stacks(r: &rynas_api_types::docker::UpdateReport) -> Vec<String> {
     r.stacks.iter().filter(|u| u.app.is_some()).map(|u| u.stack.clone()).collect()
 }
 
-fn make_older(e: &Env, stack: &str, version: &str) {
+/// `stack`'s compose file as an older install of its entry (same id as the stack).
+fn make_older(e: &Env, stack: &str) {
+    let version = entry_version(stack);
     let path = e.stack(stack).join("compose.yaml");
     let compose = std::fs::read_to_string(&path).unwrap();
     let at = compose.find("@sha256:").unwrap() + 8;
@@ -878,14 +923,14 @@ async fn apps_updated_by_hand_leave_the_automatic_list() {
     let e = env_full(
         None,
         rynasd::docker_auto::AutoState {
-            apps: vec![candidate("vaultwarden", "0.0.1", "1.0.0"), candidate("uptime-kuma", "0.0.1", "1.0.2")],
+            apps: vec![candidate("vaultwarden", "0.0.1", &entry_version("vaultwarden")), candidate("uptime-kuma", "0.0.1", &entry_version("uptime-kuma"))],
             ..Default::default()
         },
     );
     install(&e, "vaultwarden", vw()).await;
     install(&e, "uptime-kuma", json!({})).await;
-    make_older(&e, "vaultwarden", "1.0.0");
-    make_older(&e, "uptime-kuma", "1.0.2");
+    make_older(&e, "vaultwarden");
+    make_older(&e, "uptime-kuma");
     assert_eq!(app_stacks(&app_updates(&e).await), ["uptime-kuma", "vaultwarden"]);
 
     let (s, b) = call(&e, "POST", "/v1/apps/installed/vaultwarden/update", Some(json!({}))).await;
@@ -908,12 +953,13 @@ async fn apps_updated_by_hand_leave_the_automatic_list() {
 #[tokio::test]
 async fn an_app_already_at_the_catalog_version_is_not_a_failed_automatic_update() {
     use rynas_api_types::docker::{AutoOutcome, AutoResult, HoldReason};
-    let failed = AutoResult { stack: "vaultwarden".into(), at_ms: 1, outcome: AutoOutcome::Failed, task_id: None, detail: Some("vaultwarden is up to date (1.0.0)".into()) };
-    let held = rynasd::docker_auto::Held { digests: ["app:0.9.0 → 1.0.0".to_string()].into(), reason: Some(HoldReason::Failed) };
+    let vw_v = entry_version("vaultwarden");
+    let failed = AutoResult { stack: "vaultwarden".into(), at_ms: 1, outcome: AutoOutcome::Failed, task_id: None, detail: Some(format!("vaultwarden is up to date ({vw_v})")) };
+    let held = rynasd::docker_auto::Held { digests: [format!("app:0.9.0 → {vw_v}")].into(), reason: Some(HoldReason::Failed) };
     let e = env_full(
         None,
         rynasd::docker_auto::AutoState {
-            apps: vec![candidate("vaultwarden", "0.9.0", "1.0.0")],
+            apps: vec![candidate("vaultwarden", "0.9.0", &vw_v)],
             results: [("vaultwarden".to_string(), failed)].into(),
             held: [("vaultwarden".to_string(), held)].into(),
             ..Default::default()
@@ -926,7 +972,7 @@ async fn an_app_already_at_the_catalog_version_is_not_a_failed_automatic_update(
     let id = rynasd::docker_auto::start_auto(&e.apps.docker, &u, "rynas").unwrap();
     let (info, log) = wait_task(&e, &id).await;
     assert_eq!(info.status, TaskStatus::Ok, "{log}");
-    assert!(log.contains("already at 1.0.0") && log.contains("nothing to do"), "{log}");
+    assert!(log.contains(&format!("already at {vw_v}")) && log.contains("nothing to do"), "{log}");
     assert!(!log.contains("updating stack"), "{log}");
     let notified: Vec<String> = e.notes.take().into_iter().map(|n| n.code).filter(|c| c.starts_with("docker.auto")).collect();
     assert!(notified.is_empty(), "{notified:?}");
@@ -1056,60 +1102,68 @@ async fn move_behind_the_proxy() {
     assert_eq!((s, err(&b).code.as_str()), (StatusCode::CONFLICT, error_codes::CONFLICT));
 }
 
+/// Jellyfin reading the users' Photos folders at /photos without an API, with a `Shared`
+/// mount point kept for another bind: the photo app the catalogue no longer has.
+fn mount_only_photos(c: &Path) {
+    let t = c.join("jellyfin/app.toml");
+    let text = std::fs::read_to_string(&t).unwrap();
+    let section = "\n[user_photos]\nenv = \"USER_PHOTOS\"\nservice = \"jellyfin\"\ntarget = \"/photos\"\nmountpoints = [\"Shared\"]\n\
+                   description = \"The Photos folder of each NAS user an administrator chose, read-only as the folder named after the user\"\n";
+    std::fs::write(&t, format!("{text}{section}")).unwrap();
+}
+
 /// Photos from the RyNAS app: an install binds the root-owned staging folder and mounts
 /// nobody; an administrator chooses users (with an API: confirms the account), the choice is
 /// kept, and the key is only for apps with an API.
 #[tokio::test]
 async fn user_photos_are_chosen_by_an_administrator() {
     use std::os::unix::fs::MetadataExt;
-    // PiGallery2 left the catalogue (2026-12-04): its photos code still serves the stacks
-    // installed before
-    UNRETIRED.set(Some("pigallery2"));
+    // a photo app without an API (none is in the catalogue)
+    CATALOGUE_EDIT.set(Some(mount_only_photos));
     let e = env();
-    UNRETIRED.set(None);
     let root = e.root();
     for d in ["etc", "home/ann/Photos/2026/11", "home/bob"] {
         std::fs::create_dir_all(root.join(d)).unwrap();
     }
     let me = std::fs::metadata(root.join("home/ann")).unwrap().uid();
     std::fs::write(root.join("etc/passwd"), format!("root:x:0:0::/root:/bin/sh\nann:x:{me}:100::/home/ann:/bin/sh\nbob:x:{me}:100::/home/bob:/bin/sh\n")).unwrap();
-    let (_, log) = install(&e, "pigallery2", json!({})).await;
+    let (_, log) = install(&e, "jellyfin", json!({})).await;
     assert!(log.contains("Photos folders: none yet"), "{log}");
-    let staging = e.dir.path().join("state/docker/photos/pigallery2");
-    assert!(staging.join("Shared").is_dir(), "the mount point of the shared folder");
-    let dir = e.stack("pigallery2");
+    let staging = e.dir.path().join("state/docker/photos/jellyfin");
+    assert!(staging.join("Shared").is_dir(), "the mount point of another bind");
+    let dir = e.stack("jellyfin");
     let envf = std::fs::read_to_string(dir.join(".env")).unwrap();
     assert!(envf.contains(&format!("USER_PHOTOS={}\n", staging.display())), "{envf}");
     let compose = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
-    assert!(compose.contains("target: /app/data/images\n") && compose.contains("propagation: rslave") && !compose.contains("/home/"), "{compose}");
-    let (s, b) = call(&e, "GET", "/v1/apps/installed/pigallery2", None).await;
+    assert!(compose.contains("target: /photos\n") && compose.contains("propagation: rslave") && !compose.contains("/home/"), "{compose}");
+    let (s, b) = call(&e, "GET", "/v1/apps/installed/jellyfin", None).await;
     assert!(json_of::<InstalledAppDetail>(s, &b).app.user_photos);
-    let (s, b) = call(&e, "GET", "/v1/apps/installed/pigallery2/photos", None).await;
+    let (s, b) = call(&e, "GET", "/v1/apps/installed/jellyfin/photos", None).await;
     let st: PhotosState = json_of(s, &b);
     let rows: Vec<(&str, bool, bool)> = st.users.iter().map(|u| (u.user.as_str(), u.included, u.mounted)).collect();
     assert_eq!(rows, [("ann", false, false), ("bob", false, false)], "nobody at install");
-    assert_eq!((st.api, st.allow_list.as_deref()), (None, Some("/{user}/*")));
+    assert_eq!(st.api, None);
     // choose ann: kept, then synced (a dry system mounts nothing)
-    let (s, b) = call(&e, "POST", "/v1/apps/installed/pigallery2/photos/users/ann", Some(json!({"include": true}))).await;
+    let (s, b) = call(&e, "POST", "/v1/apps/installed/jellyfin/photos/users/ann", Some(json!({"include": true}))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
     let t: TaskStarted = serde_json::from_slice(&b).unwrap();
     let (info, log) = wait_task(&e, &t.task_id).await;
     assert_eq!(info.status, TaskStatus::Ok, "{log}");
     assert!(log.contains("ann: dry system: not mounted") && !log.contains("bob"), "{log}");
-    let kept = std::fs::read_to_string(e.dir.path().join("state/docker/photos/pigallery2.json")).unwrap();
+    let kept = std::fs::read_to_string(e.dir.path().join("state/docker/photos/jellyfin.json")).unwrap();
     assert!(kept.contains("\"ann\"") && !kept.contains("bob"), "{kept}");
-    let (_, b) = call(&e, "GET", "/v1/apps/installed/pigallery2/photos", None).await;
+    let (_, b) = call(&e, "GET", "/v1/apps/installed/jellyfin/photos", None).await;
     let st: PhotosState = json_of(StatusCode::OK, &b);
     assert!(st.users[0].included && !st.users[1].included);
     // not a NAS user; leave ann out again
-    let (s, b) = call(&e, "POST", "/v1/apps/installed/pigallery2/photos/users/zed", Some(json!({"include": true}))).await;
+    let (s, b) = call(&e, "POST", "/v1/apps/installed/jellyfin/photos/users/zed", Some(json!({"include": true}))).await;
     assert_eq!((s, err(&b).field.as_deref()), (StatusCode::BAD_REQUEST, Some("user")));
-    let (_, b) = call(&e, "POST", "/v1/apps/installed/pigallery2/photos/users/ann", Some(json!({"include": false}))).await;
+    let (_, b) = call(&e, "POST", "/v1/apps/installed/jellyfin/photos/users/ann", Some(json!({"include": false}))).await;
     let t: TaskStarted = serde_json::from_slice(&b).unwrap();
     assert_eq!(wait_task(&e, &t.task_id).await.0.status, TaskStatus::Ok);
-    assert!(!std::fs::read_to_string(e.dir.path().join("state/docker/photos/pigallery2.json")).unwrap().contains("ann"));
+    assert!(!std::fs::read_to_string(e.dir.path().join("state/docker/photos/jellyfin.json")).unwrap().contains("ann"));
     // no key for an app without an API
-    let (s, _) = call(&e, "POST", "/v1/apps/installed/pigallery2/photos/key", Some(json!({"key": "abc"}))).await;
+    let (s, _) = call(&e, "POST", "/v1/apps/installed/jellyfin/photos/key", Some(json!({"key": "abc"}))).await;
     assert_eq!(s, StatusCode::CONFLICT);
     // Immich: a user needs a confirmed account, which needs the app's API
     install(&e, "immich", json!({})).await;
@@ -1121,12 +1175,12 @@ async fn user_photos_are_chosen_by_an_administrator() {
     let st: PhotosState = json_of(s, &b);
     assert_eq!(st.api, Some(PhotosApi { key: false, ..Default::default() }));
     // uninstall with the data: the staging folder and the choices go
-    let (s, b) = call(&e, "POST", "/v1/apps/installed/pigallery2/uninstall", Some(json!({"delete_data": true, "confirm": "pigallery2"}))).await;
+    let (s, b) = call(&e, "POST", "/v1/apps/installed/jellyfin/uninstall", Some(json!({"delete_data": true, "confirm": "jellyfin"}))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
     let t: TaskStarted = serde_json::from_slice(&b).unwrap();
     let (info, log) = wait_task(&e, &t.task_id).await;
     assert_eq!(info.status, TaskStatus::Ok, "{log}");
-    assert!(!staging.exists() && !e.dir.path().join("state/docker/photos/pigallery2.json").exists());
+    assert!(!staging.exists() && !e.dir.path().join("state/docker/photos/jellyfin.json").exists());
     // an app that does not read the folders
     let (s, _) = call(&e, "GET", "/v1/apps/installed/nope/photos", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -1209,7 +1263,9 @@ async fn share_set_and_syncthing_adoption_of_the_older_layout() {
     assert!(log.contains("shared folders none") && log.contains("up --detach"), "{log}");
 
     // make it look like the older layout: version 1.0.0, one share at /data (the fallback)
-    let compose = compose.replace("version: 2.0.0", "version: 1.0.0");
+    let st_v = entry_version("syncthing");
+    assert!(compose.contains(&format!("version: {st_v}")), "{compose}");
+    let compose = compose.replace(&format!("version: {st_v}"), "version: 1.0.0");
     std::fs::write(dir.join("compose.yaml"), compose).unwrap();
     let old_env: String = envf
         .lines()
@@ -1262,7 +1318,7 @@ async fn share_set_and_syncthing_adoption_of_the_older_layout() {
     let t: TaskStarted = serde_json::from_slice(&b).unwrap();
     let (info, log) = wait_task(&e, &t.task_id).await;
     assert_eq!(info.status, TaskStatus::Ok, "{log}");
-    assert!(log.contains("from 1.0.0 to 2.0.0") && log.contains("dry system: not done"), "{log}");
+    assert!(log.contains(&format!("from 1.0.0 to {st_v}")) && log.contains("dry system: not done"), "{log}");
     assert!(!log.contains("SECRETKEY"), "{log}");
     let envf = std::fs::read_to_string(dir.join(".env")).unwrap();
     assert!(envf.contains("SYNC_SHARES=sync=./sync\n") && !envf.contains("SYNC_SHARE="), "{envf}");

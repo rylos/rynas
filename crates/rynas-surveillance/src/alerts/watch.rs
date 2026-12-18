@@ -124,8 +124,10 @@ pub struct Watch {
     s: Saved,
 }
 
-fn applies(r: &AlertRule, p: AlertProblem, camera: u64) -> bool {
-    r.rule.enabled && r.rule.problems.contains(&p) && (r.rule.cameras.is_empty() || r.rule.cameras.contains(&camera))
+pub(crate) fn applies(r: &AlertRule, p: AlertProblem, camera: u64) -> bool {
+    // a failed restart goes to the rules that name the restart
+    let named = r.rule.problems.contains(&p) || (p == AlertProblem::RestartFailed && r.rule.problems.contains(&AlertProblem::CameraRestarted));
+    r.rule.enabled && named && (r.rule.cameras.is_empty() || r.rule.cameras.contains(&camera))
 }
 
 impl Watch {

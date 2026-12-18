@@ -58,6 +58,8 @@ pub struct Ctx {
     pub alerts: Arc<crate::alerts::Alerts>,
     /// The MQTT client (V5, `crate::mqtt`).
     pub mqtt: Arc<crate::mqtt::Mqtt>,
+    /// Camera restarts, by hand and automatic (`crate::restart`).
+    pub restarts: Arc<crate::restart::Restarts>,
 }
 
 impl Ctx {
@@ -81,6 +83,7 @@ impl Ctx {
             views: Arc::default(),
             alerts: Arc::default(),
             mqtt: Arc::default(),
+            restarts: Arc::default(),
         })
     }
 }

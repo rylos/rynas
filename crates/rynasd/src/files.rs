@@ -50,6 +50,9 @@ use crate::ops::{Error, Ops, Res};
 
 /// Largest body rynasd reads into memory for the routes it answers itself.
 const MAX_OWN_BODY: usize = 4 << 20;
+
+/// "Backups" in the file manager: the NAS backups' versions.
+mod backups;
 /// Largest response head a worker may write.
 const MAX_HEAD: usize = 64 << 10;
 /// How long a worker may take to start answering: the slowest reads (space analysis 40 s,
@@ -826,6 +829,10 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
             need_post(&parts.method)?;
             let body = own_body(body).await?;
             let job: rynas_files::api::NewJob = serde_json::from_slice(&body).map_err(|e| ApiError::new(400, format!("invalid request: {e}")).code(error_codes::INVALID_JSON))?;
+            // a backup's version is brought back with "Restore to…", never copied by the worker
+            if job.sources.iter().chain(&job.dest).any(|p| backups::at_versions(p)) {
+                return Err(ApiError::read_only("backups are read-only: use Restore to… to bring items back").into());
+            }
             let remote = job.sources.iter().chain(&job.dest).any(|p| rynas_files::conns::split(p).is_some());
             let f = files.clone();
             let answer = off_thread(move || -> Res<Value> {
@@ -876,6 +883,16 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
             let wr = WorkerRequest { method: "POST".into(), route: "conns/test".into(), query: HashMap::new(), length: 0, range: None, ctx };
             run_worker(&files, wr, Body::empty(), HEAD_DEADLINE, &[], None).await
         }
+        // B6 (part 3): file history
+        r if r == "versions" || r.starts_with("versions/") => versions_route(&files, w, &route, &query, &parts.method, body).await,
+        // "Backups": the NAS backups' versions, read-only (docs/backup/plan.md "Browsing
+        // backups (File and SMB)")
+        r if r.starts_with("backups/") || backups::touches(&query) => {
+            if !backups::is_route(r) {
+                return Err(ApiError::read_only("backups are read-only: use Restore to… to bring items back").into());
+            }
+            backups::route(&files, w, r, &query, &parts.method, body).await
+        }
         _ => {
             let probe = wire::Request::in_memory(&method, &route, query.clone(), Vec::new());
             let wants = rynas_files::conn_routes::wants_conns(&probe);
@@ -920,6 +937,175 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
             }
             r
         }
+    }
+}
+
+/// The file manager's `stat` of `vpath` run as the user (what the kernel lets them see):
+/// its JSON, or the worker's refusal as an error.
+async fn stat_as(files: &Arc<Files>, w: &Who, vpath: &str) -> Res<Value> {
+    let (f, who) = (files.clone(), Who { user: w.user.clone(), admin: w.admin });
+    let ctx = off_thread(move || context(&f, &who, false)).await??;
+    let query: HashMap<String, String> = [("path".to_string(), vpath.to_string())].into();
+    let app_roots = app_roots_of(&ctx, "GET", "stat", &query)?;
+    let share_roots = share_roots_of(&ctx, "GET", "stat", &query, &app_roots);
+    let wr = WorkerRequest { method: "GET".into(), route: "stat".into(), query, length: 0, range: None, ctx };
+    let resp = run_worker(files, wr, Body::empty(), HEAD_DEADLINE, &app_roots, share_roots.as_deref()).await?;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.map_err(Error::internal)?;
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = match status {
+            StatusCode::NOT_FOUND => error_codes::NOT_FOUND,
+            StatusCode::FORBIDDEN => error_codes::FORBIDDEN,
+            _ => error_codes::BAD_REQUEST,
+        };
+        let msg = v["message"].as_str().or(v["error"].as_str()).unwrap_or("not readable").to_string();
+        return Err(Error::new(status, code, msg));
+    }
+    Ok(v)
+}
+
+/// The item of a `versions…` route checked for the user: a file or folder of a shared
+/// folder (not the share itself, an app's folder, a PC's backup, an archive's inside or a
+/// remote connection) the user can read now, reached from its shared folder without a
+/// symbolic link (the versions are looked up by that path as root). Also whether the user
+/// may write the item.
+async fn version_item(files: &Arc<Files>, w: &Who, vpath: &str) -> Res<(crate::restic_backup::history::Item, bool)> {
+    versions_path_ok(vpath)?;
+    let st = stat_as(files, w, vpath).await?;
+    version_stat_ok(&st)?;
+    let (f, who, vp) = (files.clone(), Who { user: w.user.clone(), admin: w.admin }, vpath.to_string());
+    let (real, share_root) = off_thread(move || -> Res<(PathBuf, PathBuf)> {
+        let ctx = context(&f, &who, false)?;
+        let r = rynas_files::shares::resolve(&ctx.shares, &vp)?;
+        if r.is_root() {
+            return Err(Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, "choose a file or folder inside the shared folder".into()));
+        }
+        no_link_on_the_way(&r.share.path, &r.rel)?;
+        Ok((r.real, r.share.path.clone()))
+    })
+    .await??;
+    let item = crate::restic_backup::history::Item {
+        vpath: vpath.to_string(),
+        real,
+        share_root,
+        dir: st["kind"].as_str() == Some("d"),
+        size: st["size"].as_u64().unwrap_or(0),
+        mtime_s: st["mtime"].as_i64().unwrap_or(0),
+        admin: w.admin,
+        user: w.user.name.clone(),
+    };
+    Ok((item, st["writable"].as_bool() == Some(true)))
+}
+
+/// A path whose versions may be asked for: of the NAS' shared folders (not a remote
+/// connection, `/@apps`, `/@backups`), no NUL, not huge.
+fn versions_path_ok(vpath: &str) -> Res<()> {
+    let refuse = |m: &str| Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, m.to_string());
+    if vpath.is_empty() || vpath.contains('\0') || vpath.len() > 4096 || !vpath.starts_with('/') {
+        return Err(refuse("invalid path"));
+    }
+    if rynas_files::conns::split(vpath).is_some() || vpath.trim_start_matches('/').starts_with('@') {
+        return Err(refuse("no versions are kept here"));
+    }
+    Ok(())
+}
+
+/// The user's own `stat` of the item: a file or folder (not a link, not inside an archive)
+/// they can read now.
+fn version_stat_ok(st: &Value) -> Res<()> {
+    let kind = st["kind"].as_str().unwrap_or_default();
+    if !matches!(kind, "f" | "d") || st["archive"].as_bool() == Some(true) || !st["target"].is_null() {
+        return Err(Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, "versions are kept for files and folders, not links".into()));
+    }
+    if st["readable"].as_bool() != Some(true) {
+        return Err(Error::new(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, "you cannot read this item".into()));
+    }
+    Ok(())
+}
+
+/// Refuses an item reached through a symbolic link below its shared folder `root`: the
+/// versions hold the literal path, so only that one is looked up.
+fn no_link_on_the_way(root: &Path, rel: &Path) -> Res<()> {
+    let mut p = root.to_path_buf();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(_) => p.push(c),
+            std::path::Component::CurDir => continue,
+            _ => return Err(Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, "invalid path".into())),
+        }
+        let m = std::fs::symlink_metadata(&p).map_err(|e| Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, e.to_string()))?;
+        if m.file_type().is_symlink() {
+            return Err(Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, "versions are not shown for an item reached through a link".into()));
+        }
+    }
+    Ok(())
+}
+
+/// A restore of a version by a user: they write the folder the item lies in (a copy next to
+/// it, or the replace), and the item itself to replace it.
+fn may_restore(parent_writable: bool, item_writable: bool, overwrite: bool) -> Res<()> {
+    if !parent_writable || (overwrite && !item_writable) {
+        return Err(Error::new(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, "you cannot write here".into()));
+    }
+    Ok(())
+}
+
+/// `versions…` (B6 part 3, [`crate::restic_backup::history`]): the versions of an item,
+/// one downloaded, two compared, one restored next to it or over it, and the restore's task.
+async fn versions_route(files: &Arc<Files>, w: Who, route: &str, query: &HashMap<String, String>, method: &Method, body: Body) -> Res<Response> {
+    use crate::restic_backup::history;
+    use rynas_api_types::backup::{VersionRef, VersionRestoreMode, VersionRestoreRequest, VersionSource};
+    let bad = |m: &str| Error::new(StatusCode::BAD_REQUEST, error_codes::INVALID_VALUE, m.to_string());
+    if route == "versions/task" {
+        let id = query.get("id").cloned().unwrap_or_default();
+        return Ok(json_response(&history::task(&files.ops, &w.user.name, &id)?));
+    }
+    let restore: Option<VersionRestoreRequest> = if route == "versions/restore" {
+        need_post(method)?;
+        let b = own_body(body).await?;
+        Some(serde_json::from_slice(&b).map_err(|e| ApiError::new(400, format!("invalid request: {e}")).code(error_codes::INVALID_JSON))?)
+    } else {
+        None
+    };
+    let vpath = match &restore {
+        Some(r) => r.path.clone(),
+        None => query.get("path").cloned().unwrap_or_default(),
+    };
+    let (item, writable) = version_item(files, &w, &vpath).await?;
+    let q = |k: &str| query.get(k).cloned().unwrap_or_default();
+    match route {
+        "versions" => Ok(json_response(&history::versions(&item).await?)),
+        "versions/download" => {
+            let source = match q("source").as_str() {
+                "backup" => VersionSource::Backup,
+                "snapshot" => VersionSource::Snapshot,
+                _ => return Err(bad("source: backup or snapshot")),
+            };
+            history::download(&item, source, &q("job"), &q("version")).await
+        }
+        "versions/diff" => {
+            let a = VersionRef::parse(&q("a")).ok_or_else(|| bad("a: current, backup:<job>:<version> or snapshot:<name>"))?;
+            let b = VersionRef::parse(&q("b")).ok_or_else(|| bad("b: current, backup:<job>:<version> or snapshot:<name>"))?;
+            Ok(json_response(&history::diff(&item, a, b).await?))
+        }
+        "versions/restore" => {
+            let req = restore.ok_or_else(|| bad("no request"))?;
+            // the user must be able to write where the restore writes: the folder it lies in
+            // (a copy next to it, or the replace), and the item itself to replace it
+            let parent = match vpath.trim_end_matches('/').rsplit_once('/') {
+                Some((p, _)) if !p.is_empty() => p.to_string(),
+                _ => return Err(bad("invalid path")),
+            };
+            let pst = stat_as(files, &w, &parent).await?;
+            may_restore(pst["writable"].as_bool() == Some(true), writable, req.mode == VersionRestoreMode::Overwrite)?;
+            let id = history::restore(&item, &req).await?;
+            tracing::info!(target: "rynas::audit", "{} restored {} from {:?} {} {} ({:?})", w.user.name, vpath, req.source, req.job, req.version, req.mode);
+            let mut r = json_response(&rynas_api_types::TaskStarted { task_id: id });
+            *r.status_mut() = StatusCode::ACCEPTED;
+            Ok(r)
+        }
+        _ => Err(Error::new(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, format!("no route {route}"))),
     }
 }
 
@@ -1477,5 +1663,52 @@ mod tests {
             assert_eq!(e.code, error_codes::READ_ONLY, "{path}");
         }
         assert!(rynas_files::api::refuse_read_only(&ctx.shares, "mkdir", |k| (k == "path").then(|| "/Docs".to_string())).is_ok());
+    }
+
+
+    /// B6 (part 3): who sees and restores the versions of an item.
+    #[test]
+    fn versions_only_of_items_the_user_reads_now() {
+        // not a path of the NAS' shares
+        for p in ["", "docs/a", "/:sftp1/a", "/@apps/web/a", "/@backups/pc/a", "/a\0b"] {
+            assert!(versions_path_ok(p).is_err(), "{p:?}");
+        }
+        assert!(versions_path_ok("/docs/report.odt").is_ok());
+        // the user's own stat decides
+        let ok = json!({ "kind": "f", "readable": true, "writable": false, "target": null });
+        assert!(version_stat_ok(&ok).is_ok());
+        assert!(version_stat_ok(&json!({ "kind": "d", "readable": true })).is_ok());
+        let unreadable = version_stat_ok(&json!({ "kind": "f", "readable": false })).unwrap_err();
+        assert_eq!(unreadable.0, StatusCode::FORBIDDEN);
+        assert!(version_stat_ok(&json!({ "kind": "f" })).is_err(), "no answer is no access");
+        assert!(version_stat_ok(&json!({ "kind": "l", "readable": true, "target": "/etc" })).is_err());
+        assert!(version_stat_ok(&json!({ "kind": "f", "readable": true, "target": "/etc/shadow" })).is_err());
+        assert!(version_stat_ok(&json!({ "kind": "f", "readable": true, "archive": true })).is_err());
+    }
+
+    #[test]
+    fn versions_never_through_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let share = t.path().join("docs");
+        std::fs::create_dir_all(share.join("real/sub")).unwrap();
+        std::fs::write(share.join("real/sub/a.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(share.join("real"), share.join("link")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", share.join("real/host")).unwrap();
+        assert!(no_link_on_the_way(&share, Path::new("real/sub/a.txt")).is_ok());
+        assert!(no_link_on_the_way(&share, Path::new("link/sub/a.txt")).is_err());
+        assert!(no_link_on_the_way(&share, Path::new("real/host")).is_err());
+        assert!(no_link_on_the_way(&share, Path::new("real/../link/sub/a.txt")).is_err());
+        assert_eq!(no_link_on_the_way(&share, Path::new("real/none")).unwrap_err().0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn restoring_a_version_needs_write_access() {
+        // a copy next to it: the folder it lies in
+        assert!(may_restore(true, false, false).is_ok());
+        assert_eq!(may_restore(false, true, false).unwrap_err().0, StatusCode::FORBIDDEN);
+        // over it: the folder and the item
+        assert!(may_restore(true, true, true).is_ok());
+        assert!(may_restore(true, false, true).is_err());
+        assert!(may_restore(false, true, true).is_err());
     }
 }

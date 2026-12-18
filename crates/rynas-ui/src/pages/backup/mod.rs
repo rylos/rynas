@@ -18,11 +18,14 @@ pub mod restore_requests;
 mod restic;
 mod restic_apps;
 mod restic_defaults;
+/// The read-only SMB share of the backup versions (a section of the defaults drawer).
+mod versions_share;
 mod restic_keys;
 mod restic_restore;
 mod restic_retention;
 mod restic_runs;
 mod restic_space;
+mod restic_usb;
 mod restic_verify;
 pub mod settings_file;
 

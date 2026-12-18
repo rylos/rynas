@@ -54,6 +54,101 @@ pub fn describe(path: &Path) -> Value {
     Value::Object(out)
 }
 
+/// The list's Resolution and Duration columns for a file the quick readers of
+/// [`crate::columns`] do not know: ffmpeg's width, height and duration, when it is installed.
+pub(crate) fn ffmpeg_basics(path: &Path) -> Map<String, Value> {
+    let Some(text) = ffmpeg(path) else { return Map::new() };
+    parse_ffmpeg(&text).into_iter().filter(|(k, _)| matches!(k.as_str(), "width" | "height" | "duration")).collect()
+}
+
+/// A video's width, height and duration from its tracks (MP4, MOV, MKV, WebM), read in Rust.
+pub(crate) fn track_basics(path: &Path) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Ok(ms) = crate::confine::open(path).map_err(nom_exif::Error::from).and_then(MediaSource::seekable)
+        && matches!(ms.kind(), MediaKind::Track)
+        && let Ok(track) = MediaParser::new().parse_track(ms)
+    {
+        track_info(&track, &mut out);
+    }
+    out.retain(|k, _| matches!(k.as_str(), "width" | "height" | "duration"));
+    out
+}
+
+/// What the batch rename's tokens need of a file ([exif_date], [camera], [width], [artist]…):
+/// a photo's date taken, camera and size from its EXIF, a song's tags and a video's size
+/// from ffmpeg. An empty object when nothing is known.
+pub fn tags(path: &Path) -> Value {
+    let mut out = Map::new();
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    if let Ok(ms) = crate::confine::open(path).map_err(nom_exif::Error::from).and_then(MediaSource::seekable)
+        && matches!(ms.kind(), MediaKind::Image)
+        && let Ok(iter) = MediaParser::new().parse_exif(ms)
+    {
+        let mut all = Map::new();
+        exif(&nom_exif::Exif::from(iter), &mut all);
+        for k in ["taken", "camera", "width", "height"] {
+            if let Some(v) = all.remove(k) {
+                out.insert(k.into(), v);
+            }
+        }
+    }
+    if crate::thumbs::is_heif(ext)
+        && let Some((w, h)) = crate::thumbs::heif_size(path)
+    {
+        out.insert("width".into(), json!(w));
+        out.insert("height".into(), json!(h));
+    }
+    if is_av(ext) && let Some(text) = ffmpeg(path) {
+        let described = parse_ffmpeg(&text);
+        for k in ["width", "height"] {
+            if let Some(v) = described.get(k) {
+                out.insert(k.into(), v.clone());
+            }
+        }
+        out.extend(parse_tags(&text));
+    }
+    Value::Object(out)
+}
+
+/// The tags of the input itself (title, artist, album, track) in what ffmpeg prints: the
+/// `Metadata:` block before `Duration:` (the streams' own blocks come after it).
+///   Input #0, mp3, from 'file:/x.mp3':
+///     Metadata:
+///       title           : Song
+///       track           : 3/12
+fn parse_tags(text: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("Duration:") || line.starts_with("Stream #") {
+            break;
+        }
+        if line == "Metadata:" {
+            inside = true;
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':').filter(|_| inside) else { continue };
+        let (k, v) = (k.trim().to_lowercase(), v.trim());
+        if v.is_empty() {
+            continue;
+        }
+        match k.as_str() {
+            "title" | "artist" | "album" => {
+                out.entry(k).or_insert_with(|| json!(v));
+            }
+            // "3/12": the song's number alone
+            "track" => {
+                if let Ok(n) = v.split('/').next().unwrap_or("").trim().parse::<u32>() {
+                    out.insert("track".into(), json!(n));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The EXIF Orientation (1 to 8) of a photo.
 pub(crate) fn exif_orientation(path: &Path) -> Option<u32> {
     let ms = crate::confine::open(path).map_err(nom_exif::Error::from).and_then(MediaSource::seekable).ok()?;
@@ -219,7 +314,12 @@ fn parse_ffmpeg(text: &str) -> Map<String, Value> {
     let mut subtitles = 0u32;
     let mut audio_tracks = 0u32;
     for line in text.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("Duration:") {
+        // "Input #0, matroska,webm, from 'file:…'": the container, by its first name
+        if let Some(rest) = line.strip_prefix("Input #0, ") {
+            if let Some(name) = rest.split(", from ").next().and_then(|f| f.split(',').next()).map(str::trim).filter(|n| !n.is_empty()) {
+                out.insert("container".into(), json!(name));
+            }
+        } else if let Some(rest) = line.strip_prefix("Duration:") {
             let mut parts = rest.split(',').map(str::trim);
             if let Some(d) = parts.next().and_then(clock) {
                 out.insert("duration".into(), json!(round(d, 2)));
@@ -252,7 +352,8 @@ fn parse_ffmpeg(text: &str) -> Map<String, Value> {
                         }
                     }
                     if rest.contains("smpte2084") || rest.contains("arib-std-b67") {
-                        v.insert("hdr".into(), json!(if rest.contains("smpte2084") { "HDR10" } else { "HLG" }));
+                        // the color transfer: PQ (HDR10's) or hybrid log-gamma
+                        v.insert("hdr".into(), json!(if rest.contains("smpte2084") { "HDR10 (PQ)" } else { "HDR (HLG)" }));
                     }
                     out.insert("video".into(), Value::Object(v));
                 }
@@ -330,7 +431,8 @@ At least one output file must be specified";
         assert_eq!(m["bitrate"], json!(2752));
         assert_eq!(m["width"], json!(3840));
         assert_eq!(m["height"], json!(2160));
-        assert_eq!(m["video"], json!({"codec": "hevc", "fps": 29.97, "hdr": "HDR10"}));
+        assert_eq!(m["video"], json!({"codec": "hevc", "fps": 29.97, "hdr": "HDR10 (PQ)"}));
+        assert_eq!(m["container"], json!("mov"));
         assert_eq!(m["audio"], json!({"codec": "aac", "rate": 48000, "channels": "stereo"}));
         assert_eq!(m["audioTracks"], json!(2));
         assert_eq!(m["subtitles"], json!(1));
@@ -342,9 +444,30 @@ At least one output file must be specified";
     Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 320 kb/s
     Stream #0:1: Video: mjpeg (Baseline), yuvj420p(pc, bt470bg/unknown/unknown), 500x500 [SAR 1:1 DAR 1:1], 90k tbr, 90k tbn (attached pic)";
         let m = parse_ffmpeg(text);
-        assert!(m.get("video").is_none() && m.get("width").is_none());
+        assert!(m.get("video").is_none() && m.get("width").is_none() && m.get("container").is_none());
         assert_eq!(m["audio"]["codec"], json!("mp3"));
         assert_eq!(m["duration"], json!(201.05));
+    }
+
+    #[test]
+    fn a_songs_tags() {
+        let text = "Input #0, mp3, from 'file:/x.mp3':
+  Metadata:
+    title           : Blue: in Green
+    artist          : Someone
+    album           : Kind
+    track           : 3/12
+    encoder         : Lavf
+  Duration: 00:05:37.00, start: 0.025057, bitrate: 320 kb/s
+    Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 320 kb/s
+    Metadata:
+      title           : not the song";
+        assert_eq!(parse_ffmpeg(text)["container"], json!("mp3"));
+        let hlg = "    Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67), 1920x1080, 50 fps";
+        assert_eq!(parse_ffmpeg(hlg)["video"]["hdr"], json!("HDR (HLG)"));
+        let m = parse_tags(text);
+        assert_eq!(Value::Object(m), json!({"title": "Blue: in Green", "artist": "Someone", "album": "Kind", "track": 3}));
+        assert!(parse_tags("  Duration: 00:00:01.00").is_empty());
     }
 
     #[test]

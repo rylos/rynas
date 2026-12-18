@@ -202,6 +202,7 @@ fn synthetic(e: &Entry) -> BackupJob {
         overrides: Default::default(),
         definition: Default::default(),
         adoption: None,
+        restore_test: Default::default(),
     }
 }
 
@@ -703,7 +704,7 @@ pub(super) async fn restore(
     let req = json_body(body)?;
     super::restore_target(&q, &req)?;
     let (_, job, sec) = find_async(&s, &id).await?;
-    let task = super::restore_in(&s, &owner, job, sec, None, q, req)?;
+    let task = super::restore_in(&s, &owner, job, sec, None, q, req, None)?;
     audit(&owner, &format!("restore from repository {id} started"));
     Ok(super::started(task))
 }

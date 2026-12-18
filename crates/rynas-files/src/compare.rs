@@ -73,22 +73,28 @@ fn children(dir: &Path, skipped: &mut u64) -> io::Result<BTreeMap<String, Option
 }
 
 /// Whether `path` is on a filesystem that keeps local times (FAT, exFAT, and FUSE ones such
-/// as exfat-fuse): there a whole hour of difference is the daylight saving time or the time
-/// zone of whoever wrote it, not a newer file.
+/// as exfat-fuse) or may stand on one (a Windows share mounted over SMB/CIFS, often a FAT or
+/// exFAT disk behind it): there a whole hour of difference is the daylight saving time or the
+/// time zone of whoever wrote it, not a newer file.
 fn local_time_fs(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     const MSDOS: i64 = 0x4d44;
     const EXFAT: i64 = 0x2011_bab0;
     const FUSE: i64 = 0x6573_5546;
+    // the kernel's cifs client (CIFS_SUPER_MAGIC, SMB2_SUPER_MAGIC) and the old smbfs
+    const CIFS: i64 = 0xff53_4d42;
+    const SMB2: i64 = 0xfe53_4d42;
+    const SMB: i64 = 0x517b;
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
     // SAFETY: zeroed out-parameter, valid C string
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
         return false;
     }
+    // f_type is signed on some targets: the magic numbers compared as 32-bit values
     #[allow(clippy::unnecessary_cast)]
-    let kind = st.f_type as i64;
-    matches!(kind, MSDOS | EXFAT | FUSE)
+    let kind = (st.f_type as i64) & 0xffff_ffff;
+    matches!(kind, MSDOS | EXFAT | FUSE | CIFS | SMB2 | SMB)
 }
 
 /// How two files of both sides differ: `None` when alike (two seconds of slack; on a

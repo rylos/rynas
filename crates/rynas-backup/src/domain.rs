@@ -165,7 +165,15 @@ pub fn normalize_job(mut j: BackupJob) -> Result<BackupJob, String> {
             BackupSource::Config => {}
             // B2 (package A; dumps and hooks: package B)
             BackupSource::App(a) => crate::apps::validate(a).map_err(|e| format!("job {n}: {e}"))?,
+            // issue #114
+            BackupSource::Removable(b) => {
+                crate::removable::check_binding(b).map_err(|e| format!("job {n}: {e}"))?
+            }
         }
+    }
+    // a drive is plugged in now and then: a job that also read the NAS would fail without it
+    if j.sources.iter().any(|s| matches!(s, BackupSource::Removable(_))) && j.sources.len() > 1 {
+        return Err(format!("job {n}: a removable drive must be the job's only source"));
     }
     crate::apps::validate_sources(&j.sources).map_err(|e| format!("job {n}: {e}"))?;
     let mut seen = Vec::new();
@@ -222,6 +230,9 @@ pub fn normalize_job(mut j: BackupJob) -> Result<BackupJob, String> {
     if j.bandwidth_kib > 10_000_000 {
         return Err(format!("job {n}: invalid bandwidth limit"));
     }
+    if let Some(e) = j.restore_test.invalid() {
+        return Err(format!("job {n}: {e}"));
+    }
     if !matches!(j.destination, Destination::Sftp { .. }) {
         j.ssh_public_key.clear();
     }
@@ -252,11 +263,19 @@ pub fn normalize(c: BackupConfig) -> Result<BackupConfig, String> {
         return Err("at most 64 backup jobs".into());
     }
     crate::alerts::validate_defaults(&c.defaults)?;
-    Ok(BackupConfig { jobs, defaults: c.defaults })
+    c.versions_share.check().map_err(|(_, e)| e)?;
+    Ok(BackupConfig { jobs, defaults: c.defaults, versions_share: c.versions_share })
 }
 
 /// The `backup` key.
 pub struct BackupDomain;
+
+/// A job's name and repository ([`crate::repo_key`]) in a stored `backup` value.
+fn identity(j: &Value) -> Option<(String, String)> {
+    let name = j.get("name")?.as_str()?.to_string();
+    let d: Destination = serde_json::from_value(j.get("destination")?.clone()).ok()?;
+    Some((name, crate::repo_key(&d)))
+}
 
 impl Applier for BackupDomain {
     fn key(&self) -> &str {
@@ -275,8 +294,50 @@ impl Applier for BackupDomain {
         serde_json::to_value(c).map_err(|e| e.to_string().into())
     }
 
-    fn render(&self, _value: &Value, _ctx: &ApplyCtx) -> Result<Vec<ManagedFile>, String> {
-        Ok(Vec::new())
+    /// Every job of the restored value that is applied too (same name, same repository)
+    /// takes the applied job's sealed secrets: a value from before the job's repository
+    /// password was changed would bring the old password back, whose key the change removed
+    /// (and a refreshed credential of the destination would go back to the stale one). A job
+    /// that is gone, or that wrote to another repository, keeps the restored secrets.
+    fn restored(&self, mut value: Value, applied: Option<&Value>) -> Value {
+        let jobs = |b: &Value| b.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
+        let current: std::collections::BTreeMap<(String, String), Value> = applied
+            .map(jobs)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|j| Some((identity(j)?, j.get("sealed").filter(|v| !v.is_null())?.clone())))
+            .collect();
+        if current.is_empty() {
+            return value;
+        }
+        let restored = value.get_mut("jobs").and_then(Value::as_array_mut);
+        for j in restored.into_iter().flatten() {
+            let Some(sealed) = identity(j).and_then(|id| current.get(&id)) else { continue };
+            if let Some(o) = j.as_object_mut() {
+                o.insert("sealed".into(), sealed.clone());
+            }
+        }
+        value
+    }
+
+    /// The Samba section of the share of the versions (docs/backup/plan.md "Browsing backups
+    /// (File and SMB)"), included by `smb.conf`; the jobs themselves render nothing.
+    fn render(&self, value: &Value, _ctx: &ApplyCtx) -> Result<Vec<ManagedFile>, String> {
+        let c: BackupConfig = serde_json::from_value(value.clone()).map_err(|e| format!("invalid backup document: {e}"))?;
+        Ok(vec![ManagedFile::whole(
+            crate::versions_share::INCLUDE,
+            crate::versions_share::render(&c.versions_share),
+            false,
+        )])
+    }
+
+    /// smbd reads its configuration again when the include changed; nothing when it does
+    /// not run.
+    fn reload(&self, _value: Option<&Value>, ctx: &ApplyCtx) -> Result<(), String> {
+        if ctx.replaced(std::path::Path::new(crate::versions_share::INCLUDE)) && ctx.system.unit_active("smbd.service").unwrap_or(false) {
+            ctx.system.reload_or_restart_unit("smbd.service")?;
+        }
+        Ok(())
     }
 }
 
@@ -304,6 +365,7 @@ mod tests {
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         }
     }
 
@@ -385,6 +447,31 @@ mod tests {
         for d in bad {
             assert!(normalize_job(job("x", d.clone())).is_err(), "{d:?}");
         }
+    }
+
+    #[test]
+    fn a_removable_drive_is_the_only_source() {
+        use rynas_api_types::backup::RemovableBinding;
+        let usb = BackupSource::Removable(RemovableBinding {
+            fs_uuid: "1A2B-3C4D".into(),
+            folder: "/DCIM/".into(),
+            ..Default::default()
+        });
+        let mut j = job("usb", Destination::Local { path: "/volume1/backup".into() });
+        j.sources = vec![usb.clone()];
+        let n = normalize_job(j.clone()).unwrap();
+        let BackupSource::Removable(b) = &n.sources[0] else { panic!() };
+        assert_eq!(b.folder, "DCIM");
+        j.sources.push(BackupSource::Config);
+        assert!(normalize_job(j).unwrap_err().contains("only source"));
+        // an old document (no removable source) reads the same
+        let old = r#"{"kind":"share","name":"docs"}"#;
+        assert_eq!(serde_json::from_str::<BackupSource>(old).unwrap(), BackupSource::Share { name: "docs".into() });
+        let v = serde_json::to_value(&usb).unwrap();
+        assert_eq!((v["kind"].as_str(), v["fs_uuid"].as_str()), (Some("removable"), Some("1A2B-3C4D")));
+        let back: BackupSource = serde_json::from_str(r#"{"kind":"removable","fs_uuid":"X"}"#).unwrap();
+        let BackupSource::Removable(b) = back else { panic!() };
+        assert!(b.run_on_plug && b.read_only && b.signals && b.eject == rynas_api_types::backup::EjectPolicy::OnSuccess);
     }
 
     #[test]

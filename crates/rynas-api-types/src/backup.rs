@@ -193,6 +193,181 @@ pub enum BackupSource {
     /// A Docker compose stack with its folders, named volumes and database dumps, kept
     /// consistent as [`AppBackup`] says (B2). Restorable on its own ("B2 API").
     App(AppBackup),
+    /// A folder on a removable drive (issue #114): run when the drive is plugged in, read
+    /// through a read-only mount, the drive ejected after a successful run. The job's only
+    /// source. Recorded in the versions as [`RemovableBinding::as_path`].
+    Removable(RemovableBinding),
+}
+
+/// What to do with a bound drive after a run of its jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EjectPolicy {
+    /// Unmount and power off after a successful run (never after a failure: the drive stays
+    /// mounted and the failure is signalled).
+    #[default]
+    OnSuccess,
+    /// Leave the drive mounted (it must still be removed safely before unplugging).
+    Never,
+}
+
+/// A removable drive bound to a job (issue #114), independent of the direction: today the
+/// source of a backup job; the copies of NAS backups to rotating USB disks (B4) are to bind
+/// their destination the same way.
+///
+/// The drive is recognised by its filesystem UUID (the LUKS header's for an encrypted
+/// volume); a reformatted drive has a new one and must be bound again. When
+/// [`Self::drive_serial`] is set, a drive with that UUID but another serial number (a clone
+/// made with `dd`, a card in another reader) is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemovableBinding {
+    /// Filesystem UUID of the volume (`1A2B-3C4D`, `6A1C2F3E1C2F0A7B`, an ext4/LUKS UUID).
+    pub fs_uuid: String,
+    /// Serial number of the drive that must carry the volume; empty: any drive.
+    #[serde(default)]
+    pub drive_serial: String,
+    /// Filesystem label when bound: shown only, never trusted.
+    #[serde(default)]
+    pub label: String,
+    /// The drive's vendor and model when bound: shown only.
+    #[serde(default)]
+    pub drive_title: String,
+    /// Filesystem type when bound (`vfat`, `exfat`, `ntfs`, `ext4`…): shown only.
+    #[serde(default)]
+    pub fs_type: String,
+    /// Volume size when bound: shown only.
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// The folder on the drive, relative to its root (`DCIM/100CANON`); empty: the whole
+    /// volume. A missing folder means "wrong drive or reformatted": no run.
+    #[serde(default)]
+    pub folder: String,
+    /// Run the job when the drive is plugged in (and mounted).
+    #[serde(default = "yes")]
+    pub run_on_plug: bool,
+    /// Read through a read-only mount during the run (the drive is never written).
+    #[serde(default = "yes")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub eject: EjectPolicy,
+    /// Buzzer and LED signals at the start, at the end and on a failure, where the hardware
+    /// has them (notifications are always sent).
+    #[serde(default = "yes")]
+    pub signals: bool,
+}
+
+impl RemovableBinding {
+    /// The path recorded in the versions: stable whatever the mount point
+    /// (`/removable/<uuid>[/<folder>]`), so that each run's parent is the previous one.
+    pub fn as_path(&self) -> String {
+        let f = self.folder.trim_matches('/');
+        if f.is_empty() {
+            format!("/removable/{}", self.fs_uuid)
+        } else {
+            format!("/removable/{}/{f}", self.fs_uuid)
+        }
+    }
+
+    /// The name shown for the drive: its label, else the drive's title, else the UUID.
+    pub fn display_name(&self) -> &str {
+        [&self.label, &self.drive_title, &self.fs_uuid]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+/// How the last plug-in (or run) of a bound drive ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveOutcome {
+    /// Backed up and removed safely: it can be unplugged.
+    Ejected,
+    /// Backed up; left mounted by the job's eject policy.
+    Done,
+    /// Backed up, but the safe removal failed (in use): it must not be unplugged yet.
+    NotEjected,
+    /// The run failed: the drive stays mounted.
+    Failed,
+    /// Unplugged during the run.
+    Interrupted,
+    /// Plugged in while the job was already running: nothing started.
+    Ignored,
+    /// Not run: another drive with the same UUID, the serial number or the folder did not
+    /// match ([`DriveRunState::note`] says which).
+    Skipped,
+}
+
+/// What rynasd keeps of a bound drive (`<state>/backup/<job>.drive.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DriveRunState {
+    /// The drive was last seen plugged in.
+    #[serde(default)]
+    pub last_seen_ms: Option<u64>,
+    #[serde(default)]
+    pub last_outcome: Option<DriveOutcome>,
+    #[serde(default)]
+    pub last_outcome_ms: Option<u64>,
+    /// English detail of the outcome (the error, the reason of a skip).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// The bound drive of a job as the job list shows it ([`BackupJobView::drive`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DriveView {
+    /// Plugged in now (and recognised).
+    pub plugged: bool,
+    /// Where it is mounted now.
+    #[serde(default)]
+    pub mount_point: Option<String>,
+    /// Kernel name of the drive now (`sdc`).
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(flatten)]
+    pub state: DriveRunState,
+}
+
+/// A volume of a plugged drive that a job can bind (`GET /api/v1/backup/restic/removable`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemovableCandidate {
+    /// Kernel name of the drive (`sdc`) and of the volume (`sdc1`).
+    pub drive: String,
+    pub volume: String,
+    pub drive_title: String,
+    pub serial: String,
+    pub label: String,
+    pub fs_type: String,
+    pub size_bytes: u64,
+    /// `None`: no UUID, cannot be bound.
+    pub fs_uuid: Option<String>,
+    pub mount_point: Option<String>,
+    /// A locked LUKS volume (bindable; its runs wait for an unlock).
+    #[serde(default)]
+    pub luks: bool,
+    /// Jobs bound to this volume already.
+    #[serde(default)]
+    pub jobs: Vec<String>,
+}
+
+/// `GET /api/v1/backup/restic/removable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RemovableSources {
+    pub volumes: Vec<RemovableCandidate>,
+    /// The machine can beep or light an LED for a bound drive.
+    pub signals_available: bool,
+}
+
+/// `GET /api/v1/backup/restic/removable/{volume}/folders?path=`: the sub-folders of a
+/// folder of a mounted volume, relative to its root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DriveFolders {
+    /// The folder listed (relative, empty: the root).
+    pub path: String,
+    /// Relative paths.
+    pub folders: Vec<String>,
+    pub truncated: bool,
 }
 
 /// Snapshots to keep (0: that rule is off). At least one rule must be on.
@@ -417,6 +592,9 @@ pub struct BackupJob {
     /// job that carries the same id, never onto another job of that name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<String>,
+    /// B6 (part 3): the monthly restore test (on by default).
+    #[serde(default, skip_serializing_if = "RestoreTestSettings::is_default")]
+    pub restore_test: RestoreTestSettings,
 }
 
 fn yes() -> bool {
@@ -435,6 +613,110 @@ pub struct BackupConfig {
     /// Global defaults every job inherits (B1: alerts, retry).
     #[serde(default)]
     pub defaults: BackupDefaults,
+    /// The SMB share of the versions (off by default).
+    #[serde(default, skip_serializing_if = "VersionsShare::is_default")]
+    pub versions_share: VersionsShare,
+}
+
+/// The default name of the SMB share of the versions (the interface offers it translated).
+pub const VERSIONS_SHARE_NAME: &str = "Backup versions";
+
+/// The read-only SMB share "Backup versions" (docs/backup/plan.md "Browsing backups (File and
+/// SMB)"): `<job>/<YYYY-MM-DD HH.MM>/<source>/…` of every NAS job, mounted when a client
+/// opens it and unmounted after 10 minutes without use. **Administrators only**: `access`
+/// names administrators and `@group` only the administrators' group
+/// ([`crate::ADMIN_GROUP`]); empty: that group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsShare {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "versions_share_name")]
+    pub name: String,
+    #[serde(default)]
+    pub access: Vec<String>,
+}
+
+fn versions_share_name() -> String {
+    VERSIONS_SHARE_NAME.into()
+}
+
+impl Default for VersionsShare {
+    fn default() -> Self {
+        VersionsShare { enabled: false, name: versions_share_name(), access: Vec::new() }
+    }
+}
+
+impl VersionsShare {
+    pub fn is_default(&self) -> bool {
+        *self == VersionsShare::default()
+    }
+
+    /// The share's checks that need nothing but the document: a name Samba and Windows
+    /// take, access entries that are names.
+    pub fn check(&self) -> Result<(), (&'static str, String)> {
+        let n = self.name.trim();
+        if n.is_empty() || n.chars().count() > 80 || n != self.name {
+            return Err(("name", "the share name has 1 to 80 characters, no spaces around".into()));
+        }
+        if n.chars().any(|c| c.is_control() || "[]\\/:*?\"<>|%;,=+".contains(c)) {
+            return Err(("name", "the share name cannot hold [ ] \\ / : * ? \" < > | % ; , = +".into()));
+        }
+        if ["global", "homes", "printers", "print$", "ipc$"].contains(&n.to_ascii_lowercase().as_str()) {
+            return Err(("name", format!("{n} is a name Samba keeps for itself")));
+        }
+        if self.access.len() > 64 {
+            return Err(("access", "at most 64 users and groups".into()));
+        }
+        for a in &self.access {
+            let w = a.strip_prefix('@').unwrap_or(a);
+            let ok = !w.is_empty()
+                && w.len() <= 64
+                && w.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'));
+            if !ok {
+                return Err(("access", format!("{a:?} is not a user or @group name")));
+            }
+            // administrators only: their groups (users are checked by rynasd)
+            if a.starts_with('@') && !crate::ADMIN_GROUPS.contains(&w) {
+                return Err(("access", format!("{a}: only the administrators' groups (@{}) may open this share", crate::ADMIN_GROUPS.join(", @"))));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `GET /api/v1/backup/restic/versions-share`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsShareView {
+    pub settings: VersionsShare,
+    /// FUSE is there (`/dev/fuse`, the kernel's `fuse` filesystem) and Samba is installed.
+    pub available: bool,
+    /// Why not, when not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Mounted now (a client opened it in the last minutes).
+    #[serde(default)]
+    pub mounted: bool,
+    /// The administrators who may be given access.
+    #[serde(default)]
+    pub administrators: Vec<String>,
+}
+
+/// `POST /api/v1/files/backups/restore` → 202 [`crate::TaskStarted`] (task `backup.restore`,
+/// followed with `GET /api/v1/files/versions/task?id=`): items of one version of the file
+/// manager's "Backups" restored into a folder of a shared folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBackupRestore {
+    /// `/@versions/<job>/<version>/<source>/…`, all in one folder of one version.
+    pub paths: Vec<String>,
+    /// A folder of a shared folder the user may write.
+    pub dest: String,
+    #[serde(default = "keep_both")]
+    pub conflict: RestoreConflict,
+}
+
+fn keep_both() -> RestoreConflict {
+    RestoreConflict::KeepBoth
 }
 
 /// `POST /api/v1/backup/restic/jobs` and `PUT …/jobs/{name}`.
@@ -528,6 +810,9 @@ pub struct BackupStatus {
     /// B6: the recovery kit last shown, the last change of rynas' own password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryState>,
+    /// B6 (part 3): the last restore test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_test: Option<RestoreTestResult>,
 }
 
 /// The system changes of a run in progress ([`BackupStatus::run`]).
@@ -593,6 +878,9 @@ pub struct BackupJobView {
     /// sealed configuration), `None` for other rclone backends and other destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_provider: Option<CloudProviderId>,
+    /// Issue #114: the bound drive of a job whose source is a removable drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveView>,
 }
 
 /// `POST /api/v1/backup/restic/test`: can rynas reach the destination with these settings?
@@ -682,6 +970,17 @@ pub struct NodeEntry {
     /// downloadable on its own (B6 part 2).
     #[serde(default)]
     pub special: bool,
+    /// Browsing backups (File "Backups"): the owner, group, permission bits and access ACL
+    /// as backed up, which decide whether a user may read an item that is no longer on the
+    /// NAS ([`crate::backup_browse::may`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<Vec<crate::backup_browse::AclEntry>>,
 }
 
 /// Where a restore writes.
@@ -2735,6 +3034,325 @@ pub struct RestoreFolders {
 /// The most folders one [`RestoreFolders`] lists.
 pub const RESTORE_FOLDERS_MAX: usize = 2000;
 
+// ---- B6 (part 3): file history, diff and the monthly restore test (docs/backup/plan.md
+// "B6 (part 3) API") ----
+
+/// Where a version of an item of the file manager comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionSource {
+    /// A version in the repository of a NAS backup job whose sources cover the item.
+    Backup,
+    /// A btrfs snapshot of the shared folder (Snapshots).
+    Snapshot,
+}
+
+/// One version of a file or folder (`GET /api/v1/files/versions?path=`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    pub source: VersionSource,
+    /// The backup job, or the snapshot job.
+    pub job: String,
+    /// The backup version's id, or the snapshot's name.
+    pub version: String,
+    /// When the version was made.
+    pub time_ms: u64,
+    #[serde(default)]
+    pub dir: bool,
+    /// The file's size in that version (0 for a folder).
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+    /// Differs from the next older version of the same job (the oldest one is `true`): a
+    /// file's contents, a folder's tree (backups) or its modification time (snapshots).
+    #[serde(default)]
+    pub changed: bool,
+    /// A file with the size and modification time it has now.
+    #[serde(default)]
+    pub same_as_current: bool,
+}
+
+/// A job whose versions could not be read (the others are still listed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VersionsProblem {
+    pub job: String,
+    /// English, as the engine said it.
+    pub message: String,
+}
+
+/// `GET /api/v1/files/versions?path=`: every version of an item the user may read now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FileVersions {
+    /// The file manager's path asked for.
+    pub path: String,
+    #[serde(default)]
+    pub dir: bool,
+    /// Newest first.
+    #[serde(default)]
+    pub versions: Vec<FileVersion>,
+    /// The backup jobs and snapshot jobs that cover the item (looked at).
+    #[serde(default)]
+    pub jobs: Vec<String>,
+    #[serde(default)]
+    pub problems: Vec<VersionsProblem>,
+    /// The item's path in the backups (`/volume1/docs/report.odt`), for "Open in Backup":
+    /// only for administrators (the Backup page is theirs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+}
+
+/// What a restore from the file manager does with the version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionRestoreMode {
+    /// Next to the item, named after the version's date (`report (restored 2026-11-03).odt`,
+    /// [`restored_name`]); nothing is replaced.
+    #[default]
+    NextTo,
+    /// In place of the item (needs `confirm`): a backup version replaces the files it holds
+    /// (a folder merges), a snapshot keeps the current item renamed aside.
+    Overwrite,
+}
+
+/// `POST /api/v1/files/versions/restore` → 202 [`crate::TaskStarted`] (task `backup.restore`
+/// or `snapshot.restore`, followed with `GET …/versions/task?id=`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionRestoreRequest {
+    /// The file manager's path of the item.
+    pub path: String,
+    pub source: VersionSource,
+    pub job: String,
+    pub version: String,
+    #[serde(default)]
+    pub mode: VersionRestoreMode,
+    /// Required for [`VersionRestoreMode::Overwrite`] (409 `confirmation_required`).
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// One side of a diff, as `GET …/versions/diff?a=&b=` names it: `current`,
+/// `backup:<job>:<version id>` or `snapshot:<snapshot name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionRef {
+    Current,
+    Backup { job: String, version: String },
+    Snapshot { name: String },
+}
+
+impl VersionRef {
+    /// Parses a side; `None` for anything else (an empty job or version, a `/` in a name,
+    /// control characters).
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.len() > 200 || s.chars().any(char::is_control) {
+            return None;
+        }
+        if s == "current" {
+            return Some(VersionRef::Current);
+        }
+        if let Some(rest) = s.strip_prefix("backup:") {
+            let (job, version) = rest.split_once(':')?;
+            let ok = !job.is_empty()
+                && (1..=64).contains(&version.len())
+                && version.bytes().all(|b| b.is_ascii_hexdigit())
+                && job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            return ok.then(|| VersionRef::Backup { job: job.into(), version: version.into() });
+        }
+        let name = s.strip_prefix("snapshot:")?;
+        (!name.is_empty() && !name.contains('/') && name != "." && name != "..")
+            .then(|| VersionRef::Snapshot { name: name.into() })
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            VersionRef::Current => "current".into(),
+            VersionRef::Backup { job, version } => format!("backup:{job}:{version}"),
+            VersionRef::Snapshot { name } => format!("snapshot:{name}"),
+        }
+    }
+}
+
+/// The largest side a diff reads (each); larger: sizes only, `too_large`.
+pub const DIFF_MAX_BYTES: u64 = 1 << 20;
+
+/// One side of a [`FileDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiffSide {
+    pub size: u64,
+    /// SHA-256 (hex) of the contents; `None` past [`DIFF_MAX_BYTES`].
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// `GET /api/v1/files/versions/diff?path=&a=&b=`: two versions of a text file compared
+/// (`a` the older, as the interface sends it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FileDiff {
+    pub a: DiffSide,
+    pub b: DiffSide,
+    /// Byte for byte the same.
+    pub same: bool,
+    /// Not text (a NUL byte, or not UTF-8): only "the files differ" with sizes and hashes.
+    #[serde(default)]
+    pub binary: bool,
+    /// A side is larger than [`DIFF_MAX_BYTES`]: sizes only.
+    #[serde(default)]
+    pub too_large: bool,
+    /// The unified diff (`--- a`, `+++ b`, `@@` hunks with 3 lines of context) of two texts.
+    #[serde(default)]
+    pub unified: Option<String>,
+    /// Too many differences to find the shortest edit: the changed region is shown removed
+    /// and added whole.
+    #[serde(default)]
+    pub approximate: bool,
+}
+
+/// A restore test runs after a regular run of the job once this many days passed since the
+/// last test that completed.
+pub const RESTORE_TEST_EVERY_DAYS: u32 = 30;
+/// The most files one restore test samples.
+pub const RESTORE_TEST_FILES_MAX: u32 = 200;
+/// The most data one restore test restores, in MiB.
+pub const RESTORE_TEST_MIB_MAX: u32 = 4096;
+/// The most paths a [`RestoreTestResult`] lists (mismatches, skipped).
+pub const RESTORE_TEST_LISTED: usize = 50;
+
+/// A job's monthly restore test (B6): a sample of its files restored from the latest
+/// version into a private folder and compared byte for byte with the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreTestSettings {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Files sampled (1–[`RESTORE_TEST_FILES_MAX`]).
+    #[serde(default = "restore_test_files")]
+    pub files: u32,
+    /// The most data restored, in MiB (1–[`RESTORE_TEST_MIB_MAX`]).
+    #[serde(default = "restore_test_mib")]
+    pub max_mib: u32,
+}
+
+fn restore_test_files() -> u32 {
+    20
+}
+
+fn restore_test_mib() -> u32 {
+    200
+}
+
+impl Default for RestoreTestSettings {
+    fn default() -> Self {
+        RestoreTestSettings { enabled: true, files: restore_test_files(), max_mib: restore_test_mib() }
+    }
+}
+
+impl RestoreTestSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The settings' error in English, if any.
+    pub fn invalid(&self) -> Option<String> {
+        if !(1..=RESTORE_TEST_FILES_MAX).contains(&self.files) {
+            return Some(format!("a restore test samples 1 to {RESTORE_TEST_FILES_MAX} files"));
+        }
+        if !(1..=RESTORE_TEST_MIB_MAX).contains(&self.max_mib) {
+            return Some(format!("a restore test restores 1 to {RESTORE_TEST_MIB_MAX} MiB"));
+        }
+        None
+    }
+}
+
+/// The last restore test of a job ([`BackupStatus::restore_test`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RestoreTestResult {
+    /// When it ended.
+    pub ms: u64,
+    /// Started with "Test now" (else after a regular run).
+    #[serde(default)]
+    pub manual: bool,
+    /// The versions sampled (one per source of the run).
+    #[serde(default)]
+    pub versions: Vec<String>,
+    /// Files restored and compared.
+    #[serde(default)]
+    pub checked: u32,
+    /// Files restored whose bytes differ from the source (or that did not restore).
+    #[serde(default)]
+    pub mismatched: u32,
+    /// Files not compared: changed (or gone) since the version was made, and no snapshot of
+    /// that time left to compare with.
+    #[serde(default)]
+    pub skipped: u32,
+    /// The data restored.
+    #[serde(default)]
+    pub bytes: u64,
+    /// The paths that differ, with why (at most [`RESTORE_TEST_LISTED`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatches: Vec<String>,
+    /// The paths skipped (at most [`RESTORE_TEST_LISTED`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_paths: Vec<String>,
+    /// Compared with the btrfs snapshot the version was read from (else with the live files).
+    #[serde(default)]
+    pub against_snapshot: bool,
+    /// The test could not run to the end (English): no comparison was possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RestoreTestResult {
+    /// Ran to the end with every compared file equal.
+    pub fn passed(&self) -> bool {
+        self.error.is_none() && self.mismatched == 0
+    }
+}
+
+/// Whether a regular run that just ended should be followed by a restore test: on, and
+/// [`RESTORE_TEST_EVERY_DAYS`] since the last test that ran to the end (a test that failed
+/// to run is tried again after the next run).
+pub fn restore_test_due(settings: &RestoreTestSettings, last: Option<&RestoreTestResult>, now_ms: u64) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    match last {
+        Some(r) if r.error.is_none() => now_ms.saturating_sub(r.ms) >= u64::from(RESTORE_TEST_EVERY_DAYS) * 86_400_000,
+        _ => true,
+    }
+}
+
+/// A folder a restore test never samples from: the NAS' own folders (`#snapshot`,
+/// `#recycle`, `@eaDir`) and rynas' temporary ones.
+pub fn sample_excluded(name: &str) -> bool {
+    matches!(name, "#snapshot" | "#recycle" | "@eaDir" | ".snapshots" | ".rynas-backup") || name.starts_with(".rynas-restore-")
+}
+
+/// One version of a path in a repository ([`WorkerEvent::History`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PathVersion {
+    pub snapshot: String,
+    pub time_ms: u64,
+    #[serde(default)]
+    pub dir: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+    /// Equal in two versions when the contents are (a file's data blobs, a folder's tree).
+    #[serde(default)]
+    pub fingerprint: String,
+}
+
+/// A file a restore test sampled ([`WorkerEvent::Sampled`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SampledFile {
+    pub snapshot: String,
+    /// Its path in the version (the source's path on the NAS).
+    pub path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+}
+
 // ---- the worker protocol ----
 
 /// How the worker reaches a repository: a rustic backend string and its options, plus the
@@ -2816,6 +3434,12 @@ pub struct WorkerSource {
     /// Exclude globs of this source only (anchored ones rewritten to `read`).
     #[serde(default)]
     pub excludes: Vec<String>,
+    /// A file is unchanged when its type, size and modification time match the parent's,
+    /// whatever its ctime: filesystems without Unix metadata (FAT, exFAT, NTFS on a removable
+    /// drive) give no stable ctime (nor inode numbers, which the comparison never uses), and
+    /// every run would read every file again (issue #114).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_ctime: bool,
 }
 
 /// Which snapshots an operation may see: the job's tag, and (for `latest`, lists and
@@ -3054,6 +3678,59 @@ pub enum WorkerOp {
         #[serde(default)]
         scope: Option<SnapshotScope>,
     },
+    /// B6 (part 3): every version in `scope` that holds `path` (absolute), newest first,
+    /// with the item's facts there ([`WorkerEvent::History`]). A folder tree shared by
+    /// several versions is read once.
+    History {
+        path: String,
+        #[serde(default)]
+        scope: Option<SnapshotScope>,
+    },
+    /// B6 (part 3): up to `n` random regular files of the versions `snapshots` (non-empty,
+    /// together at most `max_bytes`), never below a folder [`sample_excluded`] names
+    /// ([`WorkerEvent::Sampled`]).
+    Sample {
+        snapshots: Vec<String>,
+        n: u32,
+        max_bytes: u64,
+        #[serde(default)]
+        scope: Option<SnapshotScope>,
+    },
+    /// Browsing backups over SMB (docs/backup/plan.md "Browsing backups (File and SMB)"):
+    /// mounts the versions of `jobs` read-only at `mountpoint` (FUSE),
+    /// `<job>/<version>/<source>/…` ([`crate::backup_browse`]). Each repository is opened at
+    /// its first use. [`WorkerEvent::Mounted`] once mounted, [`WorkerEvent::Idle`] after
+    /// `idle_s` seconds without a request (rynasd then stops it; past twice that it unmounts
+    /// and ends by itself); SIGINT/SIGTERM unmount and end it. Only root, `allow_uids` and the
+    /// members of `allow_gids` may read. The request's own `repo` is not used.
+    Mount {
+        mountpoint: String,
+        jobs: Vec<MountJob>,
+        #[serde(default)]
+        idle_s: u64,
+        #[serde(default)]
+        allow_uids: Vec<u32>,
+        #[serde(default)]
+        allow_gids: Vec<u32>,
+        /// The NAS' time zone (IANA name) of the version names; empty: the system's.
+        #[serde(default)]
+        tz: String,
+    },
+}
+
+/// One job of [`WorkerOp::Mount`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountJob {
+    /// The job's folder name.
+    pub name: String,
+    pub repo: RepoSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
+    #[serde(default)]
+    pub scope: Option<SnapshotScope>,
+    /// Recorded path → folder name of a source (a share's name, a drive's label).
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
 }
 
 /// Standard input of the worker.
@@ -3164,6 +3841,14 @@ pub enum WorkerEvent {
     },
     /// Answer of [`WorkerOp::Find`] (B6 part 2).
     Found { result: FindResult },
+    /// Answer of [`WorkerOp::History`] (B6 part 3), newest first.
+    History { list: Vec<PathVersion> },
+    /// Answer of [`WorkerOp::Sample`] (B6 part 3).
+    Sampled { files: Vec<SampledFile> },
+    /// [`WorkerOp::Mount`]: the versions are mounted at `path`.
+    Mounted { path: String },
+    /// [`WorkerOp::Mount`]: no request for `seconds`.
+    Idle { seconds: u64 },
     /// The operation failed (the last line).
     Error { message: String },
 }
@@ -3338,5 +4023,66 @@ mod b6_restore_tests {
         assert!(name_matches("*", ""));
         let op: WorkerOp = serde_json::from_str(r#"{"op":"find","pattern":"*.pdf"}"#).unwrap();
         assert!(matches!(op, WorkerOp::Find { max: 0, time_limit_s: 0, scope: None, .. }));
+    }
+}
+
+#[cfg(test)]
+mod b6_history_tests {
+    use super::*;
+
+    #[test]
+    fn version_refs_parse_only_safe_sides() {
+        assert_eq!(VersionRef::parse("current"), Some(VersionRef::Current));
+        let b = VersionRef::parse("backup:docs:0a1b2c3d").unwrap();
+        assert_eq!(b, VersionRef::Backup { job: "docs".into(), version: "0a1b2c3d".into() });
+        assert_eq!(VersionRef::parse(&b.text()), Some(b));
+        let s = VersionRef::parse("snapshot:docs.20261105T1200").unwrap();
+        assert_eq!(s, VersionRef::Snapshot { name: "docs.20261105T1200".into() });
+        for bad in ["", "backup:", "backup:docs", "backup::abc", "backup:docs:xyz", "backup:../x:ab", "snapshot:", "snapshot:../x", "snapshot:a/b", "snapshot:..", "other:x", "snapshot:a\nb"] {
+            assert_eq!(VersionRef::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn restore_tests_run_once_per_thirty_days() {
+        let on = RestoreTestSettings::default();
+        assert!(on.enabled && on.files == 20 && on.max_mib == 200 && on.invalid().is_none());
+        let day = 86_400_000u64;
+        let now = 100 * day;
+        // never tested: due
+        assert!(restore_test_due(&on, None, now));
+        // tested 29 days ago: not yet; 30 days: due
+        let last = RestoreTestResult { ms: now - 29 * day, ..Default::default() };
+        assert!(!restore_test_due(&on, Some(&last), now));
+        let last = RestoreTestResult { ms: now - 30 * day, ..Default::default() };
+        assert!(restore_test_due(&on, Some(&last), now));
+        // a mismatch counts as a test that ran: not again before 30 days
+        let found = RestoreTestResult { ms: now - day, mismatched: 2, ..Default::default() };
+        assert!(!restore_test_due(&on, Some(&found), now) && !found.passed());
+        // a test that could not run: tried again after the next run
+        let failed = RestoreTestResult { ms: now - day, error: Some("x".into()), ..Default::default() };
+        assert!(restore_test_due(&on, Some(&failed), now));
+        // off: never
+        let off = RestoreTestSettings { enabled: false, ..on };
+        assert!(!restore_test_due(&off, None, now));
+        assert!(RestoreTestSettings { files: 0, ..on }.invalid().is_some());
+        assert!(RestoreTestSettings { max_mib: RESTORE_TEST_MIB_MAX + 1, ..on }.invalid().is_some());
+        // a job saved before B6 part 3 has the test on; the default is not written
+        let j: RestoreTestSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(j, on);
+    }
+
+    #[test]
+    fn samples_leave_out_the_nas_own_folders() {
+        for n in ["#snapshot", "#recycle", "@eaDir", ".rynas-restore-x"] {
+            assert!(sample_excluded(n), "{n}");
+        }
+        for n in ["docs", "snapshot", "recycle", ".hidden"] {
+            assert!(!sample_excluded(n), "{n}");
+        }
+        let op: WorkerOp = serde_json::from_str(r#"{"op":"history","path":"/volume1/docs/a.txt"}"#).unwrap();
+        assert!(matches!(op, WorkerOp::History { scope: None, .. }));
+        let op: WorkerOp = serde_json::from_str(r#"{"op":"sample","snapshots":["ab"],"n":20,"max_bytes":1}"#).unwrap();
+        assert!(matches!(op, WorkerOp::Sample { n: 20, .. }));
     }
 }

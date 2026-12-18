@@ -490,6 +490,8 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/jobs/{name}/runs", get(forward))
         .route("/backup/restic/jobs/{name}/diff", get(forward))
         .route("/backup/restic/defaults", get(forward).put(forward))
+        // the SMB share "Backup versions" (docs/backup/plan.md "Browsing backups (File and SMB)")
+        .route("/backup/restic/versions-share", get(forward).put(forward))
         // B2 (docs/backup/plan.md "B2 API"): apps (candidates, preset test, versions,
         // manifest, restore plan and restore), the configuration of a version restored by
         // setting group, `.rynasbak` export (with secrets: a recent sign-in) and import (the
@@ -539,6 +541,11 @@ pub fn routes() -> Router<AppState> {
         .route("/backup/restic/repositories/{id}/find", get(forward))
         .route("/backup/restic/find/cancel", post(forward))
         .route("/backup/restic/folders", get(forward))
+        // B6 (part 3): the restore test now
+        .route("/backup/restic/jobs/{name}/restore-test", post(forward))
+        // issue #114: the drives a job can bind, the folders on one
+        .route("/backup/restic/removable", get(forward))
+        .route("/backup/restic/removable/{volume}/folders", get(forward))
         // PC backup, file method (D-PCBACKUP): groups, PCs, pairing codes, versions,
         // browse, streamed downloads and zips, recovery kits, restore codes; the agents'
         // own routes are in crate::pc_agent

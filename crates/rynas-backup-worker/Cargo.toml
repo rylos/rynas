@@ -28,6 +28,9 @@ serde_json = "1"
 libc = "0.2"
 crc32fast = "1"
 bytesize = "2.3.1"
+# browsing backups over SMB: the versions as a FUSE filesystem (pure Rust, no libfuse; root
+# mounts with the mount system call)
+fuser = { version = "0.19", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

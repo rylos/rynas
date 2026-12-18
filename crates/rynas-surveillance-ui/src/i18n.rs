@@ -236,8 +236,38 @@ fn v1(ix: usize, key: &str) -> Option<&'static str> {
 
 /// Every row of the tables.
 fn rows() -> impl Iterator<Item = &'static (&'static str, [&'static str; 4])> {
-    V1.iter().chain(V4.iter()).chain(V5.iter()).chain(SPACE.iter()).chain(APP.iter())
+    V1.iter().chain(V4.iter()).chain(V5.iter()).chain(SPACE.iter()).chain(APP.iter()).chain(RESTART.iter())
 }
+
+/// Camera restart (maintainer's decision of 2026-12-15): the button, its dialog, the last
+/// restart, the automatic restart's setting and its alerts.
+pub const RESTART: &[(&str, [&str; 4])] = &[
+    ("rs.title", ["Restart", "Riavvio", "Перезапуск", "重启"]),
+    ("rs.button", ["Restart camera", "Riavvia la telecamera", "Перезапустить камеру", "重启摄像头"]),
+    ("rs.lead", ["Restarting the camera helps when it answers but sends no video.", "Riavviare la telecamera aiuta quando risponde ma non invia il video.", "Перезапуск помогает, когда камера отвечает, но не передаёт видео.", "当摄像头有响应但不发送视频时，重启会有帮助。"]),
+    ("rs.confirm.title", ["Restart {name}?", "Riavviare {name}?", "Перезапустить {name}?", "重启 {name}？"]),
+    ("rs.confirm.text", ["The camera will be unavailable for about 2 minutes: no live view and no recording meanwhile.", "La telecamera non sarà disponibile per circa 2 minuti: niente visione dal vivo né registrazione nel frattempo.", "Камера будет недоступна примерно 2 минуты: в это время нет ни онлайн-просмотра, ни записи.", "摄像头将在约 2 分钟内不可用：期间没有实时画面，也不会录像。"]),
+    ("rs.do", ["Restart", "Riavvia", "Перезапустить", "重启"]),
+    ("rs.sending", ["Restarting…", "Riavvio…", "Перезапуск…", "正在重启…"]),
+    ("rs.sent", ["The camera is restarting. It will be back in about 2 minutes.", "La telecamera si sta riavviando. Tornerà tra circa 2 minuti.", "Камера перезапускается. Она вернётся примерно через 2 минуты.", "摄像头正在重启，约 2 分钟后恢复。"]),
+    ("rs.none", ["Not restarted by rynas yet.", "Non ancora riavviata da rynas.", "rynas её ещё не перезапускал.", "rynas 尚未重启过此摄像头。"]),
+    ("rs.at.auto", ["Restarted at {time} (automatic)", "Riavviata alle {time} (automatico)", "Перезапущена в {time} (автоматически)", "已于 {time} 重启（自动）"]),
+    ("rs.at.user", ["Restarted at {time} by {user}", "Riavviata alle {time} da {user}", "Перезапущена в {time} пользователем {user}", "已于 {time} 由 {user} 重启"]),
+    ("rs.o.waiting", ["Waiting for the video…", "In attesa del video…", "Ожидание видео…", "正在等待视频…"]),
+    ("rs.o.video_back", ["The video came back.", "Il video è tornato.", "Видео вернулось.", "视频已恢复。"]),
+    ("rs.o.no_video", ["The camera answered again but its video did not come back.", "La telecamera ha risposto di nuovo ma il video non è tornato.", "Камера снова отвечает, но видео не вернулось.", "摄像头已重新响应，但视频没有恢复。"]),
+    ("rs.o.failed", ["The camera did not take the restart.", "La telecamera non ha accettato il riavvio.", "Камера не приняла перезапуск.", "摄像头未接受重启命令。"]),
+    ("rs.paused", ["Automatic restarts are paused until the video comes back or you restart the camera.", "I riavvii automatici sono sospesi finché il video non torna o finché non riavvii la telecamera.", "Автоматические перезапуски приостановлены, пока видео не вернётся или пока вы не перезапустите камеру.", "自动重启已暂停，直到视频恢复或你手动重启摄像头。"]),
+    ("rs.no.protocol", ["This camera cannot be restarted from rynas: its streams were typed by hand, without a control protocol (ONVIF, ISAPI or the camera's CGI).", "Questa telecamera non si può riavviare da rynas: i suoi flussi sono stati inseriti a mano, senza un protocollo di controllo (ONVIF, ISAPI o la CGI della telecamera).", "Эту камеру нельзя перезапустить из rynas: её потоки заданы вручную, без протокола управления (ONVIF, ISAPI или CGI камеры).", "无法从 rynas 重启此摄像头：其视频流是手动输入的，没有控制协议（ONVIF、ISAPI 或摄像头 CGI）。"]),
+    ("rs.no.creds", ["Set the camera's user name and password to restart it.", "Imposta nome utente e password della telecamera per poterla riavviare.", "Чтобы перезапустить камеру, задайте её имя пользователя и пароль.", "设置摄像头的用户名和密码后才能重启。"]),
+    ("rs.no.disabled", ["Enable the camera to restart it.", "Attiva la telecamera per poterla riavviare.", "Чтобы перезапустить камеру, включите её.", "启用摄像头后才能重启。"]),
+    ("rs.auto", ["Restart automatically when the video is missing", "Riavvia automaticamente quando manca il video", "Перезапускать автоматически, когда нет видео", "视频中断时自动重启"]),
+    ("rs.auto.help", ["When the camera answers but its video has been missing for 10 minutes, rynas restarts it, at most once every 6 hours, and sends an alert.", "Quando la telecamera risponde ma il video manca da 10 minuti, rynas la riavvia, al massimo una volta ogni 6 ore, e invia un avviso.", "Если камера отвечает, но видео нет 10 минут, rynas перезапускает её не чаще раза в 6 часов и отправляет оповещение.", "当摄像头有响应但视频已中断 10 分钟时，rynas 会重启它（每 6 小时最多一次）并发送警报。"]),
+    ("rs.auto.none", ["Not available: this camera's protocol cannot restart it.", "Non disponibile: il protocollo di questa telecamera non permette di riavviarla.", "Недоступно: протокол этой камеры не позволяет её перезапустить.", "不可用：此摄像头的协议无法重启它。"]),
+    ("al.f.restarted", ["rynas restarted the camera because its video was missing (and when that did not help)", "rynas ha riavviato la telecamera perché mancava il video (e quando non è servito)", "rynas перезапустил камеру, потому что не было видео (и если это не помогло)", "rynas 因视频中断重启了摄像头（以及重启无效时）"]),
+    ("al.pb.camera_restarted", ["Restarted, the video was missing", "Riavviata, mancava il video", "Перезапущена: не было видео", "已重启：视频中断"]),
+    ("al.pb.restart_failed", ["Restart did not bring the video back", "Il riavvio non ha riportato il video", "Перезапуск не вернул видео", "重启未能恢复视频"]),
+];
 
 /// V6: the Android app dialog.
 pub const APP: &[(&str, [&str; 4])] = &[
@@ -245,6 +275,7 @@ pub const APP: &[(&str, [&str; 4])] = &[
     ("app.title", ["RyNAS Surveillance for Android", "RyNAS Surveillance per Android", "RyNAS Surveillance для Android", "RyNAS Surveillance Android 版"]),
     ("app.lead", ["Watch the cameras live, browse the recordings and get motion alerts that open the clip, on your phone.", "Guarda le telecamere dal vivo, sfoglia le registrazioni e ricevi gli avvisi di movimento che aprono la clip, sul telefono.", "Смотрите камеры в реальном времени, просматривайте записи и получайте оповещения о движении, которые открывают нужный фрагмент, прямо на телефоне.", "在手机上实时查看摄像头、浏览录像，并接收可直接打开片段的移动提醒。"]),
     ("app.scan", ["Scan the code with the phone to download the app, then pair it with this NAS from the app.", "Inquadra il codice col telefono per scaricare l'app, poi abbinala a questo NAS dall'app.", "Отсканируйте код телефоном, чтобы скачать приложение, затем свяжите его с этим NAS в приложении.", "用手机扫描二维码下载应用，然后在应用中将其与此 NAS 配对。"]),
+    ("app.version", ["Version {version} · {size}", "Versione {version} · {size}", "Версия {version} · {size}", "版本 {version} · {size}"]),
     ("app.download", ["Download the app", "Scarica l'app", "Скачать приложение", "下载应用"]),
     ("app.requires", ["Android 12 or later.", "Android 12 o successivo.", "Android 12 или новее.", "需要 Android 12 或更高版本。"]),
     ("app.qr", ["QR code of the app's download address", "Codice QR dell'indirizzo per scaricare l'app", "QR-код адреса для скачивания приложения", "应用下载地址的二维码"]),
@@ -525,7 +556,6 @@ pub const V1: &[(&str, [&str; 4])] = &[
     ("cam.reprobe", ["Read the camera again", "Rileggi la telecamera", "Прочитать камеру заново", "重新读取摄像头"]),
     ("cam.snapshot", ["Still image from {name}", "Fermo immagine di {name}", "Снимок с камеры {name}", "{name} 的抓图"]),
     ("cam.remove.title", ["Remove camera {name}?", "Rimuovere la telecamera {name}?", "Убрать камеру {name}?", "移除摄像头 {name}？"]),
-    ("cam.remove.text", ["Its settings, events and stored credentials go; recordings stay until retention removes them.", "Spariscono impostazioni, eventi e credenziali memorizzate; le registrazioni restano finché la conservazione non le elimina.", "Её настройки, события и сохранённые учётные данные удаляются; записи остаются, пока их не удалит политика хранения.", "其设置、事件和保存的凭据将被删除；录像会保留，直到按保留策略删除。"]),
     ("cam.remove.do", ["Remove", "Rimuovi", "Убрать", "移除"]),
     // walk test
     ("walk.title", ["Walk test", "Prova di passaggio", "Тест прохода", "走动测试"]),
@@ -1291,5 +1321,20 @@ mod space_tests {
             assert!(known(k), "{k}");
         }
         assert_eq!(text("it", "set.limit.stop"), "Ferma la registrazione");
+        let mut seen = std::collections::HashSet::new();
+        for (k, l) in RESTART {
+            assert!(seen.insert(*k), "twice: {k}");
+            assert!(!V1.iter().chain(V4.iter()).chain(V5.iter()).chain(SPACE.iter()).any(|(x, _)| x == k) && en(k).is_none(), "already listed: {k}");
+            let marks = |s: &str| {
+                let mut v: Vec<String> = s.match_indices('{').map(|(i, _)| s[i..].split('}').next().unwrap_or("").to_string()).collect();
+                v.sort();
+                v
+            };
+            for s in l {
+                assert!(!s.is_empty(), "{k}");
+                assert_eq!(marks(s), marks(l[0]), "{k}");
+            }
+        }
+        assert_eq!(text("it", "rs.button"), "Riavvia la telecamera");
     }
 }

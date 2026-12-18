@@ -27,12 +27,15 @@ pub mod domain;
 pub mod dumps;
 pub mod history;
 pub mod recovery;
+pub mod removable;
 pub mod repo;
 pub mod retention;
 pub mod runner;
 pub mod space;
 pub mod status;
+pub mod textdiff;
 pub mod verify;
+pub mod versions_share;
 
 pub use domain::{BackupDomain, normalize_job, valid_job_name};
 pub use repo::{JobSecrets, repo_key, repo_spec};

@@ -24,13 +24,14 @@ export const DEFAULTS = {
   relativeDates: false,
   // the Modified column: day, month, year and time for every item
   fullDates: false,
-  columns: { mode: true, size: true, mtime: true, kind: false },
+  columns: { mode: true, owner: false, size: true, mtime: true, btime: false, atime: false, res: false, dur: false, git: false, kind: false },
   colWidths: {}, // key → px, set by dragging a column's left edge in the list header
   singleClick: false,
   vimKeys: false,
   confirmDelete: true,
   sidebar: true,
   info: false,
+  infoWidth: 0, // px, set by dragging the info panel's left edge (0: its default)
   view: "list",
   sort: { key: "name", dir: 1 },
   conflict: "ask",
@@ -43,6 +44,7 @@ export const DEFAULTS = {
   tabs: null,
   perFolder: false, // view and sort remembered for each folder
   folderViews: {}, // path → { view, sort }
+  groupBy: {}, // details view: path → how its items are grouped (type, date, size, initial)
   hiddenLast: false,
   todayHighlight: false,
   startIn: "last", // last, shares, folder
@@ -51,6 +53,8 @@ export const DEFAULTS = {
   showFavorites: true, // the Favourites section of the sidebar
   volumeNames: true, // the names given to the volumes, else "Volume 1"
   volumeOrder: [], // the sidebar's groups in the order chosen by dragging
+  renamePresets: [], // the batch rename's presets saved by the user: [{name, o}]
+  savedSearches: [], // the advanced search's saved searches: [{name, f}]
 };
 
 // the local copy is `${LOCAL}:<user>`; the plain key is the copy of older versions, one for

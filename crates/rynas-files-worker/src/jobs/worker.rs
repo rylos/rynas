@@ -1142,14 +1142,16 @@ impl Engine {
         let output = OpenOptions::new().write(true).create_new(true).mode(0o666).open(&part)?;
         confine::check_made(&output, &part)?;
         hold(&output);
+        // a cancel that cannot wait for the copy to notice (a clone or a copy the filesystem
+        // does on its own, which a large file keeps busy past the grace) removes it
+        // (`watch_cancel`): never left behind
+        *self.shared.part.lock().unwrap() = Some(part.clone());
         // out of a private place (a PC's backup): before a byte is written, no more mode bits
         // than the source has, but the owner's reading and writing while it fills and is read
         // back (a verified copy of a 0000 file), narrowed fully once it is whole
         let private = self.private(src);
-        if private {
-            keep_private(&output, meta.mode(), Some(meta.gid()), 0o600)?;
-        }
-        let result = self.fill(&input, &output, meta.len(), &part);
+        let result = if private { keep_private(&output, meta.mode(), Some(meta.gid()), 0o600) } else { Ok(()) };
+        let result = result.and_then(|()| self.fill(&input, &output, meta.len(), &part));
         let result = result.and_then(|()| {
             if private {
                 keep_private(&output, meta.mode(), Some(meta.gid()), 0)?;
@@ -1161,6 +1163,7 @@ impl Engine {
         if result.is_err() {
             let _ = fs::remove_file(&part);
         }
+        *self.shared.part.lock().unwrap() = None;
         result
     }
 

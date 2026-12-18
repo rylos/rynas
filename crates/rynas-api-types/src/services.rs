@@ -630,6 +630,10 @@ fn share_yes() -> bool {
 /// members may log in to rynas. A new shared folder gives it read and write by default.
 pub const ADMIN_GROUP: &str = "rynas-admin";
 
+/// Every group whose members are rynas administrators: [`ADMIN_GROUP`] and `sudo` (the
+/// default role policy of rynas-auth).
+pub const ADMIN_GROUPS: &[&str] = &[ADMIN_GROUP, "sudo"];
+
 /// A shared folder, exported over SMB and/or NFS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Share {

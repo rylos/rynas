@@ -93,6 +93,17 @@ mod keys;
 // B6 (part 2, docs/backup/plan.md "B6 (part 2) API").
 /// Streamed downloads and zips, search by name across versions, the restore folder picker.
 mod files;
+// B6 (part 3, docs/backup/plan.md "B6 (part 3) API").
+/// The monthly restore test of a job.
+mod restore_test;
+/// File history for the file manager: the versions of a path, their download, diff, restore.
+pub mod history;
+// issue #114: a removable drive as a job's source
+pub mod removable;
+/// Browsing backups in the file manager and over SMB: jobs, versions, folders, files.
+pub mod browse;
+/// The read-only SMB share of the versions and its FUSE mount.
+pub mod versions_share;
 
 /// Reads (test, snapshots, browse, preview) give up after this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(110);
@@ -295,6 +306,21 @@ pub fn router(st: RsState) -> Router {
         .route("/v1/backup/restic/repositories/{id}/zip", get(files::zip_repo))
         .route("/v1/backup/restic/repositories/{id}/find", get(files::find_repo))
         .route("/v1/backup/restic/folders", get(files::folders))
+        // B6 (part 3): the restore test now
+        .route("/v1/backup/restic/jobs/{name}/restore-test", post(restore_test::test_now))
+        // issue #114: the drives a job can bind, the folders on one
+        .route("/v1/backup/restic/removable", get(removable::candidates))
+        .route("/v1/backup/restic/removable/{volume}/folders", get(removable::folders))
+        // browsing backups over SMB (docs/backup/plan.md "Browsing backups (File and SMB)")
+        .route(
+            "/v1/backup/restic/versions-share",
+            get(versions_share::get_share).put(versions_share::put_share),
+        )
+        .merge(
+            Router::new()
+                .route("/v1/backup/versions-share/open", post(versions_share::open))
+                .route_layer(axum::middleware::from_fn(crate::server::require_root_peer)),
+        )
         .with_state(st)
 }
 
@@ -689,6 +715,11 @@ fn job_views(
             has_rclone_config: !sec.rclone_config.is_empty(),
             // B3 (package A): the cloud drive of the sealed rclone configuration
             cloud_provider: cloud::provider_of(&sec),
+            // issue #114: the bound drive (plugged now, the last plug-in's outcome)
+            drive: removable::binding_of(j).map(|b| match removable::usb() {
+                Some(u) => u.view(&j.name, b),
+                None => DriveView { state: removable::read_state(&p.state_dir, &j.name), ..Default::default() },
+            }),
             job: strip(j.clone()),
         }
     };
@@ -983,6 +1014,7 @@ async fn test(
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         };
         let dest = normalize_job(shape).map_err(invalid)?.destination;
         let mut sec = JobSecrets::default();
@@ -1563,11 +1595,25 @@ pub fn spawn_run(who: &str, job: &str) -> Res<String> {
         let started_ms = rynas_tasks::now_ms();
         let mut written = Vec::new();
         let res = run_job(&s2, &j, &sec, &ctx, &mut warnings, &mut written).await;
+        // issue #114: a run that failed before its drive was given back gives it back now
+        // (the session's end: signal, notification, no eject after a failure)
+        let unplugged = match removable::binding_of(&j).and(removable::usb()) {
+            Some(usb) => {
+                usb.end(&j.name, removable::job_end(&res, &ctx), &ctx).await;
+                usb.take_unplugged(&j.name)
+            }
+            None => false,
+        };
         // the run's own fields were set as it went
         let mut cur = status::read(&s2.prot.state_dir, &j.name);
         cur.last_end_ms = Some(rynas_tasks::now_ms());
         cur.last_warnings = warnings;
         match &res {
+            // issue #114: the drive went away during the run (which was cancelled for it)
+            Err(_) if unplugged => {
+                cur.last_error = Some("interrupted: the drive was unplugged during the run".into());
+                cur.interrupted = false;
+            }
             Ok(()) => {
                 cur.last_ok_ms = cur.last_end_ms;
                 cur.last_error = None;
@@ -1669,6 +1715,13 @@ fn source_paths(s: &ResticSvc, job: &BackupJob) -> Result<Vec<(String, Option<Ba
             BackupSource::Config => out.push((String::new(), Some(BackupSource::Config))),
             // B2: an app's folders come from its plan (`apps::AppRun::paths`)
             BackupSource::App(_) => {}
+            // issue #114: where the drive is mounted now (a run reads what it prepared)
+            BackupSource::Removable(b) => {
+                let p = removable::usb()
+                    .ok_or("removable drives are not enabled in this rynasd")?
+                    .current_path(b)?;
+                out.push((p, Some(src.clone())));
+            }
         }
     }
     Ok(out)
@@ -1775,6 +1828,15 @@ async fn run_job(
         job.destination.summary(),
         job.destination.kind()
     ));
+    // issue #114: the bound drive first (its turn, read-only, the start signal): a drive
+    // that is not there fails the run before anything else
+    let usb = match removable::binding_of(job) {
+        Some(b) => {
+            let c = removable::usb().ok_or("removable drives are not enabled in this rynasd")?;
+            Some((c.clone(), c.prepare(&job.name, b, ctx).await?))
+        }
+        None => None,
+    };
     if let Destination::Local { path } = &job.destination
         && !s.dry
     {
@@ -1865,6 +1927,18 @@ async fn run_job(
     let prepared: Result<(), String> = async {
         before.clone()?;
         for (path, special) in &paths {
+            // issue #114: the drive's folder as prepared, recorded under its stable path
+            if let Some(BackupSource::Removable(b)) = special {
+                let (_, p) = usb.as_ref().ok_or("the removable drive was not prepared")?;
+                let as_path = b.as_path();
+                sources.push(WorkerSource {
+                    excludes: anchored_to(&job.excludes, &as_path, &p.read),
+                    read: p.read.clone(),
+                    as_path,
+                    ignore_ctime: p.ignore_ctime,
+                });
+                continue;
+            }
             if special.is_some() {
                 let _ = std::fs::remove_dir_all(&cfg_dir);
                 std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
@@ -1886,6 +1960,7 @@ async fn run_job(
                     read: cfg_dir.display().to_string(),
                     as_path: "/rynas-config".into(),
                     excludes: vec![],
+                    ignore_ctime: false,
                 });
                 continue;
             }
@@ -1897,6 +1972,7 @@ async fn run_job(
                     read: path.clone(),
                     as_path: path.clone(),
                     excludes,
+                    ignore_ctime: false,
                 });
                 continue;
             }
@@ -1944,6 +2020,7 @@ async fn run_job(
                     excludes: anchored_to(&excludes, &sub, &read),
                     read,
                     as_path: sub,
+                    ignore_ctime: false,
                 });
             }
         }
@@ -2025,11 +2102,22 @@ async fn run_job(
         ctx.log("starting the stacks again");
         docker(&["start"], &stopped, ctx).await;
     }
+    // B6 (part 3): the monthly restore test, while the run's snapshots are still there
+    if result.is_ok() {
+        let read: Vec<PathBuf> = snaps.iter().map(|t| t.parent.join(&t.name)).collect();
+        restore_test::after_run(s, job, &spec, &sources, &read, written, ctx).await;
+    }
     drop_snapshots(&snaps, ctx);
     // B2: the apps' after-backup hooks (the stacks run again), their staging folders removed
     let result = app_run.after(s, job, result, ctx, warnings).await;
     let _ = std::fs::remove_dir_all(&cfg_dir);
     clear_run(&state_dir, &job.name);
+    // issue #114: the drive is no longer needed (the maintenance below does not read it):
+    // given back now, ejected after a success, its turn passed on
+    if let Some((c, prepared)) = usb {
+        c.end(&job.name, removable::job_end(&result, ctx), ctx).await;
+        drop(prepared);
+    }
     result?;
     maintenance(s, job, &spec, ctx).await?;
     // B3: the job's definition into its repository when it changed (package C; a failure
@@ -2270,6 +2358,17 @@ async fn snapshots_in(
     sec: &JobSecrets,
     scope: Option<SnapshotScope>,
 ) -> Res<Vec<SnapshotEntry>> {
+    // issue #114: a local destination without a repository yet (a job that never ran there:
+    // new, or its destination changed) has no versions, not an error, and needs no worker;
+    // the first run creates it. A disk that is not mounted is an error, never "no versions".
+    if let Destination::Local { path } = &job.destination
+        && matches!(FsPath::new(path).join("config").try_exists(), Ok(false))
+    {
+        if !s.dry {
+            check_local_destination(path, &mountinfo()).map_err(|e| conflict(error_codes::CONFLICT, e))?;
+        }
+        return Ok(Vec::new());
+    }
     let key = format!("snapshots:{}", serde_json::to_string(&scope).unwrap_or_default());
     match read_op_cached_in(s, job, sec, WorkerOp::Snapshots { scope }, &key).await? {
         WorkerEvent::Snapshots { list } => Ok(list),
@@ -2289,6 +2388,8 @@ fn repo_cache_key(job: &BackupJob) -> String {
 /// Something may change the job's repository: its kept read answers go.
 fn repo_changed(job: &BackupJob) {
     crate::read_cache::global().invalidate(&repo_cache_key(job));
+    // the SMB share's mount shows the old versions: it goes, the next visit mounts again
+    versions_share::repository_changed();
 }
 
 /// [`read_op`] whose answer is kept per repository under `key` until a task changes the
@@ -2386,8 +2487,15 @@ async fn restore(
     let req = json_body(body)?;
     restore_target(&q, &req)?;
     let (job, sec) = applied_job(&s, &name)?;
+    // issue #114: the versions of a drive are recorded under `/removable/<uuid>`, which is
+    // no place on this NAS
+    if removable::binding_of(&job).is_some() && matches!(req.target, RestoreTarget::Original) {
+        return Err(invalid(
+            "the versions of a removable drive are restored into a folder (a share, or the drive under /media)",
+        ));
+    }
     let scope = scope_of(&s, &name).await;
-    let id = restore_in(&s, &owner, job, sec, Some(scope), q, req)?;
+    let id = restore_in(&s, &owner, job, sec, Some(scope), q, req, None)?;
     audit(&owner, &format!("restore from {name} started"));
     Ok(started(id))
 }
@@ -2415,9 +2523,35 @@ fn restore_target(q: &RestoreQuery, req: &RestoreRequest) -> Res<Option<String>>
     }
 }
 
+/// B6 (part 3): a restore the file manager's file history starts for one item.
+pub(super) struct FromFiles {
+    /// The date in the name of a kept-both copy (the version's, not today's).
+    pub label: String,
+    /// The item's shared folder, checked by the file manager: a restore root too (a share of
+    /// a generic system may lie outside the volumes).
+    pub share_root: String,
+}
+
+/// The folders a restore may write below, with the file history's share.
+fn roots_with(from: Option<&FromFiles>) -> Vec<String> {
+    let mut roots = restore_roots(&mountinfo());
+    // the folder holding the share: a target is strictly below a root, and the item's folder
+    // may be the share itself (the target is always the item's folder or its original place)
+    if let Some(f) = from
+        && let Some(parent) = FsPath::new(&f.share_root).parent().map(|p| p.display().to_string())
+        && parent != "/"
+        && root_of(&f.share_root, &roots).is_none()
+        && !roots.contains(&parent)
+    {
+        roots.push(parent);
+    }
+    roots
+}
+
 /// Starts the restore task `backup.restore` from `job`'s repository (an applied job, or an
 /// added repository's synthetic job) with versions in `scope` (`None`: any): staged, then
 /// moved in place with the request's conflict choice, a summary line at the end (B6 part 2).
+#[allow(clippy::too_many_arguments)]
 fn restore_in(
     s: &Arc<ResticSvc>,
     owner: &str,
@@ -2426,8 +2560,19 @@ fn restore_in(
     scope: Option<SnapshotScope>,
     q: RestoreQuery,
     req: RestoreRequest,
+    // B6 (part 3): from the file manager's file history (default: the Backup page)
+    from: Option<FromFiles>,
 ) -> Res<String> {
-    let target = restore_target(&q, &req)?;
+    let target = match (&from, &req.target) {
+        (Some(f), RestoreTarget::Folder { path }) => {
+            check_snapshot_id(&req.snapshot)?;
+            for p in &req.paths {
+                check_inner_path(p)?;
+            }
+            Some(check_target(path.trim_end_matches('/'), &roots_with(Some(f))).map_err(invalid)?)
+        }
+        _ => restore_target(&q, &req)?,
+    };
     let s2 = s.clone();
     let who = owner.to_string();
     let (snap, paths, conflict, keep_paths) = (req.snapshot.clone(), req.paths.clone(), req.conflict, req.keep_paths);
@@ -2463,8 +2608,11 @@ fn restore_in(
             .iter()
             .map(|p| p.trim_end_matches('/').to_string())
             .collect();
-        let roots = restore_roots(&mountinfo());
+        let roots = roots_with(from.as_ref());
         let mut m = Moved::for_restore(conflict);
+        if let Some(f) = from {
+            m.date = f.label;
+        }
         match target {
             Some(t) => {
                 let t = check_target(&t, &roots).map_err(|e| format!("{t}: not restored: {e}"))?;
@@ -3532,13 +3680,19 @@ pub async fn recover(s: Arc<ResticSvc>) {
     }
     // B3: a staged re-attach goes with its change as soon as it is discarded, and settles
     // when applied (package D): looked at with every change of a changeset
+    // the SMB share of the versions: its mount never outlives the settings it was made from
     let mut pending = s.prot.ops.subscribe_pending();
     let s2 = s.clone();
+    versions_share::settings_changed(&s2);
     tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         while let Ok(_) | Err(RecvError::Lagged(_)) = pending.recv().await {
             let s3 = s2.clone();
-            let _ = tokio::task::spawn_blocking(move || sweep(&s3)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                sweep(&s3);
+                versions_share::settings_changed(&s3);
+            })
+            .await;
         }
     });
     // an upgraded NAS: the host each job's snapshots carry, before any job uses it
@@ -3796,6 +3950,36 @@ mod tests {
         assert!(!is_temp_snapshot(FsPath::new("/v/.rynas-backup/docs-a"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/x/docs-1"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/.rynas-backup/docsx-1"), "docs"));
+    }
+
+    /// "Backups" in File and the SMB share read folders from the read cache: a run or a
+    /// prune of the repository (every task through `spawn_locked`, a forget) drops them, so
+    /// the next visit sees the new versions and never a removed one.
+    #[tokio::test]
+    async fn listings_are_read_again_after_a_run_or_a_prune() {
+        let job: BackupJob = serde_json::from_value(serde_json::json!({
+            "name": "browse-cache", "sources": [], "destination": {"kind": "local", "path": "/volume1/bk"}
+        }))
+        .unwrap();
+        let repo = repo_cache_key(&job);
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let read = || async { Ok::<u32, Error>(reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) };
+        let key = "ls:abcd:/volume1/docs";
+        assert_eq!(crate::read_cache::cached(&repo, key, read()).await.unwrap(), 1);
+        // the same folder again: from the cache
+        assert_eq!(crate::read_cache::cached(&repo, key, read()).await.unwrap(), 1);
+        // a run (or a prune) changed the repository
+        repo_changed(&job);
+        assert_eq!(crate::read_cache::cached(&repo, key, read()).await.unwrap(), 2);
+        // another job's repository keeps its answers
+        let other: BackupJob = serde_json::from_value(serde_json::json!({
+            "name": "browse-other", "sources": [], "destination": {"kind": "local", "path": "/volume1/bk2"}
+        }))
+        .unwrap();
+        let orepo = repo_cache_key(&other);
+        assert_eq!(crate::read_cache::cached(&orepo, key, read()).await.unwrap(), 3);
+        repo_changed(&job);
+        assert_eq!(crate::read_cache::cached(&orepo, key, read()).await.unwrap(), 3);
     }
 
     #[test]
@@ -4076,6 +4260,7 @@ mod tests {
             overrides: Default::default(),
             definition: Default::default(),
             adoption: None,
+            restore_test: Default::default(),
         };
         let sec = JobSecrets {
             repository_password: "repo".into(),

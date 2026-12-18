@@ -450,6 +450,16 @@ impl Ingest {
         self.hubs.lock().unwrap_or_else(|e| e.into_inner()).get(&(camera_id, role)).cloned()
     }
 
+    /// Whether camera `camera_id`'s video arrives: `None` when no stream of it runs (nothing
+    /// records or watches it), else whether one of its streams is connected (the automatic
+    /// restart's "video missing", `crate::restart`).
+    pub fn video(&self, camera_id: u64) -> Option<bool> {
+        let hubs = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut it = hubs.iter().filter(|(k, _)| k.0 == camera_id).peekable();
+        it.peek()?;
+        Some(it.any(|(_, h)| h.health().connected))
+    }
+
     /// What is told the camera id when a stream's connection fails (refused, unreachable);
     /// set once by the pipeline.
     pub fn on_connect_failure(&self, f: rtsp::ConnectFailed) {

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use axum::{Json, Router, routing::get};
 use rynas_api_types::devices::{
-    ANDROID_METADATA_URL, ANDROID_PHOTOS_METADATA_URL, ANDROID_RELEASE_PREFIX, AndroidApp, AndroidRelease,
+    ANDROID_METADATA_URL, ANDROID_PHOTOS_METADATA_URL, ANDROID_RELEASE_PREFIX, ANDROID_SURVEILLANCE_METADATA_URL,
+    AndroidApp, AndroidRelease,
 };
 use serde::Deserialize;
 
@@ -106,6 +107,44 @@ impl Cache {
 static CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(Default::default);
 /// The same for the RyNAS Photos app ([`ANDROID_PHOTOS_METADATA_URL`]).
 static PHOTOS_CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(Default::default);
+/// The same for the RyNAS Surveillance app ([`ANDROID_SURVEILLANCE_METADATA_URL`]).
+static SURVEILLANCE_CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(Default::default);
+
+/// Which of the published apps (`?app=`): the management app unless named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    Manage,
+    Photos,
+    Surveillance,
+}
+
+impl Which {
+    /// `?app=photos` or `?app=surveillance`; anything else is the management app.
+    pub fn from_query(app: Option<&str>) -> Self {
+        match app {
+            Some("photos") => Self::Photos,
+            Some("surveillance") => Self::Surveillance,
+            _ => Self::Manage,
+        }
+    }
+
+    /// Where its metadata is published.
+    pub fn metadata_url(self) -> &'static str {
+        match self {
+            Self::Manage => ANDROID_METADATA_URL,
+            Self::Photos => ANDROID_PHOTOS_METADATA_URL,
+            Self::Surveillance => ANDROID_SURVEILLANCE_METADATA_URL,
+        }
+    }
+
+    fn cache(self) -> &'static tokio::sync::Mutex<Cache> {
+        match self {
+            Self::Manage => &CACHE,
+            Self::Photos => &PHOTOS_CACHE,
+            Self::Surveillance => &SURVEILLANCE_CACHE,
+        }
+    }
+}
 
 /// The metadata file as downloaded, or why it could not be read.
 async fn download(url: &str) -> Result<Vec<u8>, String> {
@@ -150,20 +189,19 @@ fn answer(body: Result<Vec<u8>, String>) -> AndroidApp {
     }
 }
 
-/// The app as last read (the management app, or RyNAS Photos with `photos`), read again when
-/// the kept answer is stale.
-pub async fn current(photos: bool) -> AndroidApp {
-    let (cache, url) = if photos { (&*PHOTOS_CACHE, ANDROID_PHOTOS_METADATA_URL) } else { (&*CACHE, ANDROID_METADATA_URL) };
-    let mut cache = cache.lock().await;
+/// The app as last read (the management app, RyNAS Photos or RyNAS Surveillance), read again
+/// when the kept answer is stale.
+pub async fn current(app: Which) -> AndroidApp {
+    let mut cache = app.cache().lock().await;
     if let Some(v) = cache.fresh(Instant::now()) {
         return v;
     }
-    let v = answer(download(url).await);
+    let v = answer(download(app.metadata_url()).await);
     cache.store(Instant::now(), v.clone());
     v
 }
 
-/// `?app=photos`: the RyNAS Photos app.
+/// `?app=photos`: the RyNAS Photos app; `?app=surveillance`: the RyNAS Surveillance app.
 #[derive(Deserialize, Default)]
 struct AppQuery {
     #[serde(default)]
@@ -171,7 +209,7 @@ struct AppQuery {
 }
 
 async fn app_get(axum::extract::Query(q): axum::extract::Query<AppQuery>) -> Json<AndroidApp> {
-    Json(current(q.app.as_deref() == Some("photos")).await)
+    Json(current(Which::from_query(q.app.as_deref())).await)
 }
 
 pub fn router() -> Router {
@@ -278,5 +316,27 @@ mod tests {
         assert_eq!(v["state"], "available");
         assert_eq!(v["version"], "0.2.0");
         assert_eq!(serde_json::from_value::<AndroidApp>(v).unwrap(), ok);
+    }
+
+    #[test]
+    fn each_app_reads_its_own_release() {
+        assert_eq!(Which::from_query(None), Which::Manage);
+        assert_eq!(Which::from_query(Some("other")), Which::Manage);
+        assert_eq!(Which::from_query(Some("photos")), Which::Photos);
+        assert_eq!(Which::from_query(Some("surveillance")), Which::Surveillance);
+        assert!(Which::Manage.metadata_url().ends_with("/android/android.json"));
+        assert!(Which::Photos.metadata_url().ends_with("/android-photos/android-photos.json"));
+        assert!(Which::Surveillance.metadata_url().ends_with("/android-surveillance/android-surveillance.json"));
+        for w in [Which::Manage, Which::Photos, Which::Surveillance] {
+            assert!(w.metadata_url().starts_with(ANDROID_RELEASE_PREFIX), "{w:?}");
+        }
+        assert!(!std::ptr::eq(Which::Photos.cache(), Which::Surveillance.cache()), "one cache per app");
+    }
+
+    #[test]
+    fn a_surveillance_release_is_read() {
+        let url = rynas_api_types::devices::ANDROID_SURVEILLANCE_APK_URL;
+        let r = parse(&json("0.1.0", 9_000_000, SHA, SHA, url)).unwrap();
+        assert_eq!(r.url, url);
     }
 }

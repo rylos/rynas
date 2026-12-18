@@ -184,8 +184,26 @@ nev.backup.job_ok.title	Job di backup {name} riuscito
 nev.backup.job_ok.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
 nev.backup.job_finished.title	Job di backup {name} completato
 nev.backup.job_finished.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
+nev.backup.usb_started.title	Backup di {drive} in corso
+nev.backup.usb_started.body	Job {name}: non scollegare l'unità finché il backup non è finito.
+nev.backup.usb_done.title	{drive} salvata: si può scollegare
+nev.backup.usb_done.body	Salvata da {jobs} e rimossa in sicurezza.
+nev.backup.usb_done_mounted.title	{drive} salvata
+nev.backup.usb_done_mounted.body	Salvata da {jobs}. Resta montata: rimuovila in sicurezza prima di scollegarla.
+nev.backup.usb_not_ejected.title	{drive} salvata ma non rimossa in sicurezza
+nev.backup.usb_not_ejected.body	Non scollegarla ancora: {error}. Rimuovila in sicurezza da Unità rimovibili.
+nev.backup.usb_failed.title	Backup di {drive} non riuscito
+nev.backup.usb_failed.body	L'unità resta montata; non è ancora sicuro scollegarla. {error}
+nev.backup.usb_interrupted.title	{drive} è stata scollegata durante il backup
+nev.backup.usb_interrupted.body	Il backup non è finito; ripartirà al prossimo collegamento dell'unità.
+nev.backup.usb_ignored.title	{drive} non salvata da {name}
+nev.backup.usb_ignored.body	{reason}
+nev.backup.usb_skipped.title	{drive} non salvata da {name}
+nev.backup.usb_skipped.body	{reason}
 nev.backup.growth.title	Il job di backup {name} ha aggiunto {added}
 nev.backup.growth.body	L'esecuzione ha aggiunto {added} al repository, più della soglia di avviso di {threshold}.
+nev.backup.restore_test_failed.title	Job di backup {name}: il test di ripristino ha trovato {count} file diversi
+nev.backup.restore_test_failed.body	I file ripristinati non corrispondono all'origine: {paths}. Esegui un controllo del repository.
 nev.backup.file_changes.title	Job di backup {name}: molti file modificati
 nev.backup.file_changes.body	File aggiunti, modificati o rimossi: {changes}, su {previous} nella versione precedente (l'avviso scatta oltre il {pct}%).
 nev.backup.change_spike.title	Job di backup {name}: molte più modifiche del solito
@@ -3558,7 +3576,7 @@ bk.pw.generate	Generane una robusta
 bk.pw.own	Usa la mia
 bk.pw.generate_help	rynas crea una password casuale e la mostra una sola volta dopo il salvataggio.
 bk.pw.kept	Conservata cifrata su questo NAS. Non si può cambiare: è la chiave delle versioni già nel repository (per un'altra password crea un nuovo job).
-bk.f.dest_change	Cambiare destinazione richiede di nuovo i suoi segreti (password, chiavi, configurazione rclone): quelli salvati appartengono alla destinazione precedente.
+bk.f.dest_change	Cambiare destinazione richiede di nuovo i suoi segreti (password, chiavi, configurazione rclone): quelli salvati appartengono alla destinazione precedente. Le versioni già scritte restano nella destinazione precedente e qui non compaiono più. Nella nuova, un repository già presente si apre con la password di questo job; altrimenti la prossima esecuzione ne crea uno nuovo, vuoto.
 bk.f.ssh_replace	Esiste già una coppia di chiavi. Una nuova la sostituisce: in authorized_keys del server va poi messa la nuova chiave pubblica.
 bk.f.ssh_replace_go	Sostituisci la chiave
 bk.delete_password	Senza la password del repository le versioni rimaste nella destinazione non si possono leggere. Tienine una copia se potrebbero servirti.
@@ -3612,7 +3630,7 @@ bk.v.thin_cap	Lo sfoltimento richiede un massimo: senza, nessuna versione viene 
 bk.v.password	La password del repository richiede almeno 8 caratteri.
 bk.v.restore_folder	Inserisci il percorso assoluto di una cartella.
 bk.no_versions	Ancora nessuna versione
-bk.no_versions_text	La prima esecuzione del job crea la prima versione.
+bk.no_versions_text	La prossima esecuzione del job crea il repository nella destinazione e la prima versione.
 bk.all_versions	Tutte le versioni
 bk.up	Su
 bk.pick	Seleziona
@@ -3800,6 +3818,32 @@ bk.diff.csv	Scarica CSV
 bk.diff.first	La prima versione della sua sorgente: è tutto nuovo.
 bk.diff.busy	Sono già in corso due download di elenchi delle modifiche. Riprova quando uno è finito.
 bk.vf.title	Verifica
+bk.rtest.title	Test di ripristino
+bk.rtest.enabled	Test di ripristino mensile
+bk.rtest.enabled_help	Subito dopo un'esecuzione, al massimo una volta ogni 30 giorni: un campione di file viene ripristinato dalla nuova versione in una cartella privata e confrontato byte per byte con l'origine.
+bk.rtest.files	File per test
+bk.rtest.mib	Dati massimi per test (MiB)
+bk.rtest.v.limits	Test di ripristino: da 1 a 200 file e da 1 a 4096 MiB
+bk.rtest.line_error	Test di ripristino non eseguito · {when}
+bk.rtest.line_bad.one	Test di ripristino: {n} file diverso · {when}
+bk.rtest.line_bad.other	Test di ripristino: {n} file diversi · {when}
+bk.rtest.line_ok.one	Test di ripristino superato, {n} file · {when}
+bk.rtest.line_ok.other	Test di ripristino superato, {n} file · {when}
+bk.rtest.passed	Test di ripristino superato
+bk.rtest.schedule	Ogni 30 giorni, subito dopo un'esecuzione: fino a {files} file, al massimo {size}
+bk.rtest.off	Disattivato: nessun test di ripristino automatico
+bk.rtest.manual	Avviato con Prova ora
+bk.rtest.against_snapshot	Lo snapshot da cui è stata letta la versione
+bk.rtest.against_live	I file attuali (quelli cambiati nel frattempo sono saltati)
+bk.rtest.figures	{checked} confrontati, {bad} diversi, {skipped} saltati ({size} ripristinati)
+bk.rtest.compared	File
+bk.rtest.against	Confrontati con
+bk.rtest.problem	Problema
+bk.rtest.bad_title	File ripristinati con contenuto diverso
+bk.rtest.bad_text	Questi file non sono tornati come erano stati salvati. Esegui un controllo del repository e verifica il disco della destinazione.
+bk.rtest.skipped_help	Saltati: cambiati o spariti da quando è stata creata la versione
+bk.rtest.test_now	Prova ora
+bk.rtest.last	Ultimo test
 bk.vf.months	Leggi tutti i dati ogni (mesi, 0 disattivato)
 bk.vf.months_help	Ogni verifica pianificata legge le porzioni successive, così tutti i dati vengono riletti una volta in questi mesi. Disattivato: ogni verifica legge a caso la quota di dati impostata nelle opzioni avanzate.
 bk.vf.limit	Limite di tempo per verifica (minuti, 0 nessuno)
@@ -3864,6 +3908,18 @@ bk.rt.text.other	{n} nuovi tentativi, a {delay} di distanza
 bk.rt.doubling	raddoppiando fino a {max}
 bk.def.title	Valori predefiniti dei backup
 bk.def.help	Ogni job usa questi valori, a meno che non abbia i propri (nell'editor del job, in «Avvisi e nuovo tentativo automatico»).
+bk.vs.title	Cartella condivisa SMB delle versioni
+bk.vs.help	Apre le versioni dei job di backup del NAS come cartella condivisa in sola lettura: job, data e ora, poi le cartelle com'erano. Parte quando qualcuno la apre e si ferma dopo 10 minuti senza uso. Solo amministratori: mostra ogni file, chiunque potesse leggerlo.
+bk.vs.unavailable	Non disponibile su questo sistema:
+bk.vs.default_name	Versioni dei backup
+bk.vs.enabled	Condividi le versioni via SMB
+bk.vs.enabled_help	In sola lettura. Disattivata in partenza.
+bk.vs.name	Nome della condivisione
+bk.vs.name_help	Il nome che i computer vedono in rete. Non può essere il nome di una cartella condivisa.
+bk.vs.access	Chi può aprirla
+bk.vs.access_help	Solo amministratori. Se non scegli nessuno: il gruppo degli amministratori.
+bk.vs.admin_group	Gruppo degli amministratori
+bk.vs.mounted	Aperta ora: qualcuno sta sfogliando le versioni.
 bk.ovr.inherited	Ereditato
 bk.ovr.own	Personalizzato
 bk.ovr.override	Personalizza
@@ -5239,7 +5295,6 @@ apps.ph.lib.linked	libreria pronta
 apps.ph.lib.missing	nessuna libreria: sincronizza
 apps.ph.lib.no-account	l'account confermato non esiste più
 apps.ph.lib.other-owner	la libreria di un altro account legge questa cartella: risolvi nell'app
-apps.ph.allow	Ogni account della galleria vede tutte le cartelle finché non ha un elenco di cartelle consentite. Nelle impostazioni della galleria (Users) dai a ogni account un elenco di cartelle consentite con corrispondenza glob sulla sua cartella, per esempio {value}.
 apps.ph.key_hint	Per creare la libreria di ogni utente, dai a rynas una chiave API di un amministratore di Immich (Impostazioni account, Chiavi API) con i permessi adminUser.read, library.read, library.create e library.update.
 apps.ph.key_set	rynas ha una chiave API. Inseriscine una nuova per sostituirla.
 apps.ph.key_save	Salva chiave
@@ -7267,6 +7322,8 @@ dev.app_signer	SHA-256 del certificato di firma
 dev.app_qr	Codice QR con il link per scaricare l'app Android
 dev.photos_app	RyNAS Photos per Android
 dev.photos_app_qr	Codice QR con il link per scaricare l'app RyNAS Photos per Android
+dev.surveillance_app	RyNAS Surveillance per Android
+dev.surveillance_app_qr	Codice QR con il link per scaricare l'app RyNAS Surveillance per Android
 dev.manage_app	RyNAS per Android
 dev.app_first	Non hai ancora l'app? Prima scaricala
 dev.app_unreachable	Il NAS non raggiunge GitHub per controllare la versione pubblicata; il link per scaricare funziona comunque.
@@ -7330,6 +7387,8 @@ nev.surveillance.offline.title	Telecamera non raggiungibile: {camera}
 nev.surveillance.online.title	Telecamera di nuovo raggiungibile: {camera}
 nev.surveillance.disk_full.title	Registrazione ferma, il volume è pieno: {camera}
 nev.surveillance.rotation.title	Registrazioni più vecchie cancellate per liberare spazio: {camera}
+nev.surveillance.camera_restarted.title	Telecamera riavviata, mancava il video: {camera}
+nev.surveillance.restart_failed.title	Telecamera riavviata ma il video non è tornato: {camera}
 nev.surveillance.limit_reached.title	Registrazione ferma al limite della telecamera: {camera}
 nev.files.job_failed.error_code.permission_denied	Non hai il permesso per questa operazione
 nev.files.job_failed.error_code.not_found	Non trovato: forse è stato spostato o eliminato
@@ -7823,6 +7882,43 @@ bk.preset.custom	Scelta mia
 bk.preset.settings	Solo impostazioni
 bk.preset.custom_help	Scegli qui sotto cartelle condivise, app e cartelle.
 bk.preset.settings_help	Solo la configurazione di rynas, ogni giorno: piccola, ed è la prima cosa da ripristinare su un NAS nuovo.
+bk.preset.usb	Un'unità USB
+bk.preset.usb_help	Un'unità USB o una scheda di memoria, salvata quando viene collegata e poi rimossa in sicurezza.
+bk.v.usb	Scegli l'unità USB da salvare.
+bk.v.usb_folder	La cartella sull'unità non può contenere "..".
+bk.usb.source	{drive} ({folder})
+bk.usb.none	Nessuna unità USB collegata. Collegala, poi scegli Aggiorna.
+bk.usb.drive	Unità
+bk.usb.drive_help	L'unità è riconosciuta dall'UUID del filesystem: va bene qualsiasi porta USB.
+bk.usb.bound_to	Già salvata da {jobs}
+bk.usb.uuid	UUID {uuid}
+bk.usb.no_uuid	Nessun UUID del filesystem: non si può scegliere.
+bk.usb.locked	Cifrata: sbloccala prima in Unità rimovibili.
+bk.usb.not_plugged	Non collegata ora
+bk.usb.refresh	Aggiorna
+bk.usb.folder	Cartella sull'unità
+bk.usb.folder_help	Vuota: tutta l'unità.
+bk.usb.serial	Solo questa unità
+bk.usb.serial_help	Controlla anche il numero di serie: una copia dell'unità con lo stesso UUID non viene salvata.
+bk.usb.read_only	In sola lettura durante il backup
+bk.usb.read_only_help	Niente può modificare l'unità mentre viene letta; dopo torna scrivibile.
+bk.usb.eject	Rimuovi in sicurezza dopo un backup riuscito
+bk.usb.eject_help	Dopo un errore l'unità resta sempre montata.
+bk.usb.signals	Segnale acustico all'inizio, alla fine e in caso di errore
+bk.usb.signals_help	Le notifiche vengono sempre inviate.
+bk.usb.signals_none	Questo NAS non ha un cicalino utilizzabile da rynas: solo notifiche.
+bk.usb.when	Quando l'unità viene collegata
+bk.usb.when_help	Anche con Salva ora mentre è collegata. Un collegamento mentre il job è in corso viene ignorato; più unità collegate insieme vengono salvate una dopo l'altra.
+bk.usb.trigger	Al collegamento
+bk.usb.plugged	Collegata
+bk.usb.not_plugged_short	Non collegata
+bk.usb.o.ejected	Salvata, rimossa in sicurezza
+bk.usb.o.done	Salvata
+bk.usb.o.not_ejected	Salvata, non rimossa
+bk.usb.o.failed	Non riuscito, ancora montata
+bk.usb.o.interrupted	Scollegata durante il backup
+bk.usb.o.ignored	Collegata durante un'esecuzione: ignorata
+bk.usb.o.skipped	Non salvata
 bk.preset.settings_desc	Impostazioni di rynas
 bk.ar.open	Ripristina l'app
 bk.ar.title	Ripristina l'app {name}

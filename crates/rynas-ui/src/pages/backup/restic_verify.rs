@@ -4,10 +4,12 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use rynas_api_types::backup::{BackupJobView, CheckReadEstimate, RestoreOnly, RestoreOnlyCause, VERIFY_SLICES};
+use rynas_api_types::backup::{
+    BackupJobView, CheckReadEstimate, RESTORE_TEST_FILES_MAX, RESTORE_TEST_MIB_MAX, RestoreOnly, RestoreOnlyCause, RestoreTestResult, VERIFY_SLICES,
+};
 
 use crate::api;
-use crate::form::number_field;
+use crate::form::{number_field, switch};
 use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::toast::toast;
@@ -185,6 +187,119 @@ fn last_text(vs: &rynas_api_types::backup::VerifyState) -> String {
         return tf("bk.vf.last_text_empty", &[("slices", &slices), ("time", &time)]);
     }
     tf("bk.vf.last_text", &[("slices", &slices), ("size", &i18n::bytes(vs.last_read_bytes)), ("time", &time)])
+}
+
+// ---- B6 (part 3): the monthly restore test ----
+
+/// The editor's restore test fields: on (default), files sampled, MiB at most.
+pub fn restore_test_fields(on: RwSignal<bool>, files: RwSignal<String>, mib: RwSignal<String>) -> AnyView {
+    view! {
+        {switch("bk.rtest.enabled", Some("bk.rtest.enabled_help"), on.into(), Callback::new(move |v| on.set(v)))}
+        <Show when=move || on.get()>
+            <div class="form-row">
+                {number_field("bk.rtest.files", None, files.into(), Callback::new(move |v| files.set(v)), 1, i64::from(RESTORE_TEST_FILES_MAX))}
+                {number_field("bk.rtest.mib", None, mib.into(), Callback::new(move |v| mib.set(v)), 1, i64::from(RESTORE_TEST_MIB_MAX))}
+            </div>
+        </Show>
+    }
+    .into_any()
+}
+
+/// The last restore test in a few words, and its tone (`None`: never run).
+pub fn restore_test_line(r: Option<&RestoreTestResult>) -> Option<(Tone, String)> {
+    let r = r?;
+    let when = i18n::short_when(r.ms);
+    Some(if r.error.is_some() {
+        (Tone::Warn, tf("bk.rtest.line_error", &[("when", &when)]))
+    } else if r.mismatched > 0 {
+        (Tone::Err, tn("bk.rtest.line_bad", u64::from(r.mismatched), &[("when", &when)]))
+    } else {
+        (Tone::Ok, tn("bk.rtest.line_ok", u64::from(r.checked), &[("when", &when)]))
+    })
+}
+
+/// The restore test section of the job drawer: the last test (files compared, differing,
+/// skipped, the paths) and Test now (task `backup.restore-test`; `done` reloads the jobs).
+pub fn restore_test_section(v: &BackupJobView, running: Signal<bool>, done: Callback<()>) -> AnyView {
+    let settings = v.job.restore_test;
+    let last = v.status.restore_test.clone();
+    let testing = RwSignal::new(false);
+    let name = v.job.name.clone();
+    let n1 = name.clone();
+    let test_now = move |_| {
+        testing.set(true);
+        let n = n1.clone();
+        spawn_local(async move {
+            let url = format!("/api/v1/backup/restic/jobs/{}/restore-test", api::encode(&n));
+            match api::start_task(&url, None).await {
+                Ok(task) => match crate::tasks::follow(&task).await {
+                    Ok(t2) if t2.status == rynas_api_types::TaskStatus::Ok => toast(Tone::Ok, t("bk.rtest.passed").to_string()),
+                    Ok(t2) => toast(Tone::Err, crate::tasks::task_error(&t2)),
+                    Err(_) => {}
+                },
+                Err(e) => toast(Tone::Err, e.text()),
+            }
+            let _ = testing.try_set(false);
+            done.try_run(());
+        });
+    };
+    let schedule = if settings.enabled {
+        tf("bk.rtest.schedule", &[("files", &i18n::count(u64::from(settings.files))), ("size", &i18n::bytes(u64::from(settings.max_mib) << 20))])
+    } else {
+        t("bk.rtest.off").to_string()
+    };
+    let result = match &last {
+        None => view! { <span class="muted">{tr("bk.never")}</span> }.into_any(),
+        Some(r) => {
+            let (tone, text) = restore_test_line(Some(r)).unwrap_or((Tone::Ok, String::new()));
+            view! { <span class="cell-main">{ui::status(tone, text)}{r.manual.then(|| view! { <span class="cell-sub">{tr("bk.rtest.manual")}</span> })}</span> }.into_any()
+        }
+    };
+    let details = last.as_ref().filter(|r| r.error.is_none()).map(|r| {
+        let against = t(if r.against_snapshot { "bk.rtest.against_snapshot" } else { "bk.rtest.against_live" });
+        let figures = tf("bk.rtest.figures", &[
+            ("checked", &i18n::count(u64::from(r.checked))),
+            ("bad", &i18n::count(u64::from(r.mismatched))),
+            ("skipped", &i18n::count(u64::from(r.skipped))),
+            ("size", &i18n::bytes(r.bytes)),
+        ]);
+        view! {
+            {ui::kv_text("bk.rtest.compared", figures, "tnum")}
+            {ui::kv_text("bk.rtest.against", against.to_string(), "")}
+        }
+    });
+    let error = last.as_ref().and_then(|r| r.error.clone()).map(|e| ui::kv("bk.rtest.problem", ui::tech_detail(e)));
+    let bad = last.as_ref().filter(|r| !r.mismatches.is_empty()).map(|r| {
+        ui::note(Tone::Err, icons::TRIANGLE_ALERT, view! {
+            <div class="cell-main">
+                <span class="strong">{tr("bk.rtest.bad_title")}</span>
+                <span class="bk-wrap">{tr("bk.rtest.bad_text")}</span>
+                {ui::tech_detail(r.mismatches.join("\n"))}
+            </div>
+        }.into_any())
+    });
+    let skipped = last.as_ref().filter(|r| !r.skipped_paths.is_empty()).map(|r| {
+        view! { <p class="small muted bk-wrap">{tr("bk.rtest.skipped_help")}</p>{ui::tech_detail(r.skipped_paths.join("\n"))} }
+    });
+    view! {
+        <div class="sec-head">
+            <h3 class="mini-title">{tr("bk.rtest.title")}</h3>
+            <div class="sec-head-actions">
+                <button type="button" class="btn ghost sm" disabled=move || running.get() || testing.get() on:click=test_now aria-label=ui::verb_name("bk.rtest.test_now", &name)>
+                    {crate::form::spinner_icon(testing.into(), icons::SHIELD_CHECK)}{tr("bk.rtest.test_now")}
+                </button>
+            </div>
+        </div>
+        <p class="small muted">{schedule}</p>
+        {bad}
+        <dl class="kvs">
+            {ui::kv("bk.rtest.last", result)}
+            {details}
+            {error}
+        </dl>
+        {skipped}
+    }
+    .into_any()
 }
 
 #[cfg(test)]

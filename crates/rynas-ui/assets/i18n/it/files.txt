@@ -45,6 +45,9 @@ files.common.cancel	Annulla
 files.common.close	Chiudi
 files.settings.done	Fatto
 files.actions.create	Crea
+files.actions.paste_image	Incolla immagine
+files.actions.pasted_image	Immagine incollata
+files.actions.image_kind_size	Immagine {kind}, {size}
 files.common.open	Apri
 files.transfers.details	Dettagli
 files.common.name	Nome
@@ -380,6 +383,7 @@ files.settings.relative_dates_hint	«3 h fa» invece di «29 ott 21:45»
 files.settings.full_dates	Date sempre complete
 files.settings.full_dates_hint	Giorno, mese, anno e ora per ogni file, invece dell'ora per gli ultimi sei mesi e dell'anno per quelli più vecchi
 files.settings.permissions_column	Colonna Permessi
+files.settings.owner_column	Colonna Proprietario
 files.settings.size_column	Colonna Dimensione
 files.settings.modified_column	Colonna Modificato
 files.settings.type_column	Colonna Tipo
@@ -710,6 +714,26 @@ files.backups.root	@ (radice)
 files.sidebar.overlaps_backup_folder_pc_pc	Si sovrappone alla cartella dei backup del PC {pc}: in sola lettura finché i backup non hanno una cartella propria
 files.backups.backups_read_only_change_file	I backup sono in sola lettura: per cambiare un file, copialo in una cartella condivisa
 files.backups.folder_read_only	Questa cartella è in sola lettura
+files.nasbackups.title	Backup
+files.nasbackups.latest	Più recente
+files.nasbackups.job_drive	{job} ({drive})
+files.nasbackups.read_only	I backup sono in sola lettura: usa Ripristina in… per recuperare gli elementi
+files.nasbackups.restore_n	Ripristina {n}
+files.nasbackups.when_exists	Se c'è già un elemento con lo stesso nome:
+files.nasbackups.keep_both	Mantieni entrambi
+files.nasbackups.skip	Salta
+files.nasbackups.overwrite	Sovrascrivi
+files.nasbackups.keep_both_hint	L'elemento ripristinato ha la data della versione nel nome
+files.nasbackups.skip_hint	Gli elementi già presenti restano come sono
+files.nasbackups.overwrite_hint	Gli elementi già presenti vengono sostituiti dalla versione del backup
+files.nasbackups.restore	Ripristina
+files.nasbackups.into_x	In {x}
+files.nasbackups.choose_shared_folder	Scegli una cartella di una cartella condivisa
+files.nasbackups.restored_into_x	Ripristinato in {x}
+files.nasbackups.restore_here	Ripristina qui
+files.nasbackups.restore_to	Ripristina in…
+files.nasbackups.restore_to_x	Ripristina in {x}
+files.nasbackups.compare_now	Confronta con il file attuale
 files.appdata.s_may_need_restart_see	L'app {s} potrebbe dover ripartire per vedere la modifica
 files.appdata.restart	Riavvia
 files.appdata.restarting_s	Riavvio di {s} avviato
@@ -900,3 +924,190 @@ files.sidebar.device_timeout	Non ha risposto
 files.sidebar.device_permission_denied	Nessun permesso per aprirlo
 files.sidebar.device_unreachable	Impossibile aprirlo
 files.sidebar.connect_device_again	Ricollega
+files.versions.versions_menu	Versioni…
+files.versions.versions_button	Versioni
+files.versions.versions_of_x	Versioni di {x}
+files.versions.looking	Ricerca delle versioni nei backup e negli snapshot…
+files.versions.count.versions.one	{n} versione
+files.versions.count.versions.other	{n} versioni
+files.versions.none_found	Nessun backup o snapshot contiene ancora questo elemento
+files.versions.not_covered	Nessun job di backup o snapshot del NAS copre questo elemento
+files.versions.backup_x	Backup {x}
+files.versions.snapshot_x	Snapshot {x}
+files.versions.modified_x	modificato {x}
+files.versions.changed	cambiato
+files.versions.unchanged	invariato
+files.versions.same_as_now	uguale ad ora
+files.versions.select_to_compare	Seleziona per confrontare
+files.versions.pick_to_compare	Seleziona una versione da confrontare con il file attuale, oppure due
+files.versions.compare_with_current	Confronta con il file attuale
+files.versions.compare_two	Confronta le due versioni
+files.versions.compare	Confronta
+files.versions.compare_x	Confronta {x}
+files.versions.comparing	Confronto in corso…
+files.versions.now	Adesso
+files.versions.identical	Le due sono identiche
+files.versions.files_differ	I file sono diversi ({s}); non sono testo, quindi niente confronto per righe
+files.versions.too_large	Troppo grande da confrontare ({s}): il confronto di testo arriva a {max} per lato
+files.versions.approximate	Molte modifiche: il confronto è mostrato a blocchi interi
+files.versions.restore_copy	Ripristina una copia
+files.versions.restore_next_to_hint	Ripristina questa versione accanto all'elemento, con la data nel nome
+files.versions.restore_over	Sostituisci
+files.versions.restore_over_hint	Metti questa versione al posto dell'elemento
+files.versions.restore_over_title	Sostituire con una versione precedente?
+files.versions.restore_over_message	{x} sarà sostituito dalla sua versione del {d}. Quello che c'è ora viene sovrascritto.
+files.versions.restoring	Ripristino in corso…
+files.versions.restored_next_to	Versione ripristinata accanto all'elemento
+files.versions.restored_over	Versione ripristinata al posto dell'elemento
+files.versions.restore_failed	Il ripristino non è riuscito
+files.versions.open_in_backup	Apri in Backup
+files.versions.open_in_backup_hint	Apri la cartella di questa versione nella pagina Backup
+files.preview.audio_track	Traccia audio
+files.preview.full_screen	Schermo intero
+files.preview.no_subtitles	Senza sottotitoli
+files.preview.track_n	Traccia {n}
+files.preview.technical_details	Dettagli tecnici
+files.preview.container	Contenitore
+files.preview.frame_rate	Fotogrammi al secondo
+files.preview.dropped_frames	Fotogrammi persi
+files.preview.n_of_total	{n} su {total}
+files.preview.audio_tracks	Tracce audio
+files.preview.buffered_ahead	Caricato in anticipo
+files.preview.position	Punto di riproduzione
+files.pane.play	Riproduci
+files.pane.view	Visualizza
+files.pane.resize_info_panel	Ridimensiona il pannello informazioni
+files.rename.preset	Preimpostazione
+files.rename.save_preset	Salva preimpostazione…
+files.rename.delete_preset	Elimina preimpostazione
+files.rename.builtin_presets	Incluse
+files.rename.my_presets	Le mie preimpostazioni
+files.rename.preset_name	Nome della preimpostazione
+files.rename.preset_name_needed	Dai un nome
+files.rename.pre_photo_date	Foto: data e ora di scatto
+files.rename.pre_photo_folder	Foto: cartella e numero
+files.rename.pre_music	Musica: traccia - titolo
+files.rename.pre_date_front	Data davanti
+files.rename.pre_number_front	Numero davanti
+files.rename.pre_spaces_underscores	Spazi in trattini bassi
+files.rename.pre_underscores_spaces	Trattini bassi in spazi
+files.rename.pre_no_parentheses	Togli le parentesi e il loro testo
+files.rename.pre_lowercase	Tutto minuscolo
+files.rename.pre_initial_caps	Iniziali maiuscole
+files.rename.tok_exif_date	data di scatto (foto)
+files.rename.tok_exif_time	ora di scatto (foto)
+files.rename.tok_camera	fotocamera
+files.rename.tok_width	larghezza in pixel
+files.rename.tok_height	altezza in pixel
+files.rename.tok_artist	artista (brano)
+files.rename.tok_album	album (brano)
+files.rename.tok_title	titolo (brano)
+files.rename.tok_track	numero di traccia (brano)
+files.rename.regex_groups	Con un'espressione regolare, $1, $2… in Sostituisci con rimettono ciò che hanno trovato le parentesi di Trova
+files.rename.reading_tags	lettura dei dati di foto e brani…
+files.rename.tags_partial	alcuni dati non sono stati letti in tempo
+files.rename.count.spaces.one	{n} spazio
+files.rename.count.spaces.other	{n} spazi
+files.find.advanced_search	Ricerca avanzata
+files.find.advanced_search_menu	Ricerca avanzata…
+files.find.nas_folder_only	La ricerca avanzata guarda in una cartella del NAS: non in cima, negli archivi, sui server remoti o nel backup intero di un PC
+files.find.below_p	In “{p}” e in tutte le sue sottocartelle
+files.find.saved_searches	Ricerche salvate
+files.find.save_search	Salva ricerca…
+files.find.delete_search	Elimina ricerca
+files.find.search_name	Nome della ricerca
+files.find.match_by	Confronta per
+files.find.mode_words	parole
+files.find.mode_glob	caratteri jolly (* ?)
+files.find.text_inside	Testo dentro i file
+files.find.max_file_mb	File più grande letto (MB)
+files.find.size_from	Dimensione da
+files.find.size_to	Dimensione fino a
+files.find.unit	Unità
+files.find.modified_from	Modificato dal
+files.find.modified_to	Modificato fino al
+files.find.type_any	qualsiasi tipo
+files.find.type_files	solo file
+files.find.type_folders	solo cartelle
+files.find.type_images	immagini
+files.find.type_videos	filmati
+files.find.type_audio	audio
+files.find.type_documents	documenti
+files.find.type_archives	archivi
+files.find.skip_folders	Cartelle da saltare (nomi separati da virgole, ammessi * e ?)
+files.find.skip_example	es. node_modules, .git
+files.find.text_hint	Il testo si cerca nei file non binari; le lettere dalla A alla Z valgono maiuscole o minuscole.
+files.find.search	Avvia ricerca
+files.pane.created	Creato
+files.pane.accessed	Ultimo accesso
+files.pane.git	Git
+files.settings.created_column	Colonna Creato
+files.settings.accessed_column	Colonna Ultimo accesso
+files.settings.resolution_column	Colonna Risoluzione
+files.settings.duration_column	Colonna Durata
+files.settings.git_column	Colonna Git
+files.settings.new_columns_hint	Risoluzione, Durata e Git vengono letti solo mentre la loro colonna è visibile
+files.pane.group_by	Raggruppa per
+files.pane.group_none	Nessun raggruppamento
+files.pane.group_type	Per tipo
+files.pane.group_date	Per data
+files.pane.group_size	Per dimensione
+files.pane.group_initial	Per iniziale
+files.pane.grp_today	Oggi
+files.pane.grp_yesterday	Ieri
+files.pane.grp_this_week	Questa settimana
+files.pane.grp_this_month	Questo mese
+files.pane.grp_this_year	Quest'anno
+files.pane.grp_no_date	Senza data
+files.pane.grp_empty	Vuoti
+files.pane.grp_under	Meno di {s}
+files.pane.grp_over	{s} o più
+files.pane.collapse_group	Comprimi gruppo
+files.pane.expand_group	Espandi gruppo
+files.tabs.pinned_cannot_close	La scheda è fissata: sbloccala per chiuderla
+files.tabs.recent_tabs	Schede usate di recente
+files.tabs.unpin_tab	Sblocca la scheda
+files.tabs.pin_tab	Fissa la scheda
+files.tabs.close_other_tabs	Chiudi le altre schede
+files.tabs.lock_navigation	Blocca la navigazione dei pannelli
+files.tabs.layouts	Layout
+files.tabs.save_layout	Salva le schede come layout…
+files.tabs.delete_layout	Elimina un layout…
+files.tabs.only_pinned_tabs	Ci sono solo schede fissate: niente da salvare
+files.tabs.save_layout_title	Salva le schede come layout
+files.tabs.layout_name	Nome del layout
+files.tabs.count.layout_note.one	{n} scheda aperta (non fissata) con le sue cartelle; un layout con lo stesso nome viene sostituito.
+files.tabs.count.layout_note.other	{n} schede aperte (non fissate) con le loro cartelle; un layout con lo stesso nome viene sostituito.
+files.tabs.write_a_name	Scrivi un nome
+files.tabs.layout_saved	Layout «{s}» salvato
+files.tabs.delete_layout_title	Elimina un layout
+files.tabs.delete_layout_ask	Eliminare il layout?
+files.tabs.pinned	fissata
+files.tabs.lock_needs_two_panes	Il blocco della navigazione funziona con due pannelli (F3)
+files.tabs.navigation_locked	Navigazione bloccata: l'altro pannello segue (Ctrl+Shift+L per sbloccare)
+files.tabs.navigation_unlocked	Navigazione sbloccata
+files.tabs.lock_no_folder	Nell'altro pannello non c'è la cartella {p}: resta dov'è
+files.tabs.unlock_navigation	Sblocca la navigazione
+files.tabs.locked	Bloccata
+files.pane.enter_copies_result	Invio copia il risultato
+files.pane.filter_forms_tip	Filtro: lettere in ordine. ]nome entra in una sottocartella, /regex/, *.mkv, =1+2 calcola, tag:nome; Ctrl+Invio seleziona ciò che è mostrato
+files.settings.recent_tabs_keys	Schede usate di recente (tieni premuto Alt)
+files.settings.next_previous_tab_bar	Scheda successiva / precedente nella barra
+files.settings.select_filter_matches	Nel filtro: seleziona gli elementi mostrati
+files.settings.color_label_keys	Etichetta colorata / nessuna etichetta
+files.marks.label_orange	Arancione
+files.marks.label_blue	Blu
+files.marks.label_purple	Viola
+files.marks.not_supported	Questo file system non conserva i tag (niente attributi estesi)
+files.marks.title	Etichetta, tag e valutazione
+files.marks.color_label	Etichetta colorata
+files.marks.no_label	Nessuna etichetta
+files.marks.tags	Tag
+files.marks.add_tag	Aggiungi un tag e premi Invio
+files.marks.remove_tag	Togli il tag
+files.marks.rating	Valutazione
+files.marks.no_rating	Nessuna valutazione
+files.marks.comment	Commento
+files.marks.different_values	Valori diversi: restano come sono
+files.marks.edit	Modifica i tag
+files.marks.menu	Etichetta e tag…

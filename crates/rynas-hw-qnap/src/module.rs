@@ -406,6 +406,30 @@ impl Module for QnapModule {
     fn router(&self, ctx: &rynas_module::http::Ctx) -> Option<axum::Router> {
         Some(crate::http::router(ctx.clone(), self.shared.clone(), self.runner.clone()))
     }
+
+    fn device_feedback(&self) -> Option<Arc<dyn rynas_module::DeviceFeedback>> {
+        Some(Arc::new(UsbSignals(self.shared.clone())))
+    }
+}
+
+/// Bound removable drives (issue #114) on the buzzer: one short beep at the start, one long
+/// beep when done, three short beeps on a failure. Silent until the controller runs and
+/// without a speaker (`beep_async` checks); never waits.
+struct UsbSignals(Cell);
+
+impl rynas_module::DeviceFeedback for UsbSignals {
+    fn device_signal(&self, s: rynas_module::DeviceSignal) {
+        use crate::api::BeepKind;
+        use rynas_module::DeviceSignal;
+        let kind = match s {
+            DeviceSignal::Started => BeepKind::Short,
+            DeviceSignal::Done => BeepKind::Long,
+            DeviceSignal::Failed => BeepKind::ThreeShort,
+        };
+        if let Some(ctl) = self.0.ctl.get() {
+            ctl.beep_async(kind);
+        }
+    }
 }
 
 /// `rynasd --dry-system`: the banks in memory (the host's GPIO is never opened).

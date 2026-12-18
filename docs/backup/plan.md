@@ -420,7 +420,7 @@ interface asks for the password (and TOTP code) again. Every call is audited.
 | GET | `/api/v1/backup/restic/jobs/{name}/keys` | → `[RepositoryKey]` | worker `list_keys`: id, label (the key file's host), who made it, created; `current` (rynas opens with it for this job), `in_use` (another applied job or added repository on the same repository opens with it: their passwords are tried against each key). A read, as restic's `key list`: no repository lock, so it answers during a long backup |
 | POST | `/api/v1/backup/restic/jobs/{name}/keys` | `KeyAddRequest` → 201 `KeyCreated` | recent sign-in; repository lock. A generated password (shown once), the label as the key's host (1–`KEY_LABEL_MAX` characters), the administrator as its user, with the creation time (worker `add_labelled_key`). One per administrator, an offline copy… |
 | DELETE | `/api/v1/backup/restic/jobs/{name}/keys/{id}` | → 204 | repository lock. 409 `backup_key_in_use` for a `current` or `in_use` key or the last one; 404 for an unknown id |
-| POST | `/api/v1/backup/restic/jobs/{name}/keys/rotate` | → `JobRecoveryKit` | recent sign-in; repository lock. A new password for rynas' own key, crash-safe: (1) the key rynas opens with is noted, (2) a new key is added and (3) opened with the new password (else removed again), (4) one apply (`Config::apply_update`, author the administrator) seals the new password into every applied job on that repository that used the old one, and the added repositories that did, (5) only then the old key is removed (kept, with a warning, when something of this NAS still opens with it). Stopped between two steps, every job still opens the repository; at worst an extra key is listed. The steps run to the end even when the caller goes away; when the apply's outcome is unclear, both keys stay. Staged changes of the `backup` key made before become conflicts (their base changed): discarded and staged again, never applied over the new password. A configuration revision from before the change, restored, brings back the old password, whose key is gone: the job then needs its password again (open point). The answer is the new kit (without the destination's secrets); `recovery.password_changed_ms` is set on every job switched, `kit_ms` on this one and cleared on the others |
+| POST | `/api/v1/backup/restic/jobs/{name}/keys/rotate` | → `JobRecoveryKit` | recent sign-in; repository lock. A new password for rynas' own key, crash-safe: (1) the key rynas opens with is noted, (2) a new key is added and (3) opened with the new password (else removed again), (4) one apply (`Config::apply_update`, author the administrator) seals the new password into every applied job on that repository that used the old one, and the added repositories that did, (5) only then the old key is removed (kept, with a warning, when something of this NAS still opens with it). Stopped between two steps, every job still opens the repository; at worst an extra key is listed. The steps run to the end even when the caller goes away; when the apply's outcome is unclear, both keys stay. Staged changes of the `backup` key made before become conflicts (their base changed): discarded and staged again, never applied over the new password. A configuration from before the change, restored (a revision of the history, a `.rynasbak` imported or restored by groups: `Applier::restored`), keeps the current sealed secrets of every job still applied with the same name and repository, so the old password never comes back; a job that is gone or moved to another repository takes the archived secrets. The answer is the new kit (without the destination's secrets); `recovery.password_changed_ms` is set on every job switched, `kit_ms` on this one and cleared on the others |
 
 Changed documents (additive): `BackupStatus` + `recovery: RecoveryState { kit_ms,
 password_changed_ms }`. Worker protocol: ops `list_keys { passwords }` → event `keys`,
@@ -507,4 +507,261 @@ chooses a folder; the path stays editable and a missing folder is made), "If an 
 there": Keep both (default) / Skip / Overwrite (to the original place, Overwrite asks for the
 confirmation checkbox and turns the button red); once started the dialog shows the task with its
 progress, live log, the summary line and Stop. Out of this part: file history in the file
-manager, the monthly restore test.
+manager, the monthly restore test (part 3).
+
+## B6 (part 3) API
+
+File history in the file manager, diff between two versions, the monthly restore test (types in
+`crates/rynas-api-types/src/backup.rs`, section "B6 (part 3)"; rynasd
+`restic_backup/history.rs`, `restic_backup/restore_test.rs`, the file manager's routes in
+`files.rs` (`versions_route`) and the snapshot side in `snapshots.rs` (`file_versions`,
+`open_in_snapshot`, `restore_for_files`); worker `src/history.rs`; text diff
+`rynas-backup/src/textdiff.rs`; UI `files-app/js/versions.js`, `pages/backup/restic_verify.rs`).
+
+**File history** routes are the file manager's (`/api/v1/files/versions…`, forwarded by
+rynas-web with the session's user like every file route), so **any user** may use them, not
+only administrators. Who may see what is decided before any version is read: the item must be a
+file or folder inside a shared folder (not the share itself, `/@apps`, `/@backups`, an archive's
+inside, a remote connection), the file manager's `stat` **run as the user** (their own worker,
+the kernel's permissions) must find it readable, and every component from the share's root down
+is checked with `lstat` as root: an item reached through a symbolic link is refused (the versions
+are looked up by its literal path). A restore also needs the user's write access to the folder
+it lies in, and for Overwrite to the item itself (`stat` as the user again).
+
+| Method | Path | Body → answer | Notes |
+|---|---|---|---|
+| GET | `/api/v1/files/versions?path=` | → `FileVersions` | every version of the item, newest first: from each **applied NAS job whose folder sources cover it** (a share or a folder; never the configuration, an app or a USB source) worker `history` on this NAS' versions (read cache until the repository changes), and from the **btrfs snapshots** of the snapshot jobs of its shared folder (each reached name by name without following a link, `browse::resolve`). Each: `source` (`backup` · `snapshot`), `job`, `version` (snapshot id or snapshot name), `time_ms`, `dir`, `size`, `mtime_ms`, `changed` (differs from the next older version of the same job: content fingerprint for backups, size + time to the ns for snapshots), `same_as_current` (size and second equal the item now). `jobs` (what covers it), `problems` (a repository that cannot be read: the others still list), `backup_path` (the item's NAS path, **administrators only**: the "Open in Backup" link) |
+| GET | `/api/v1/files/versions/download?path=&source=&job=&version=` | → the file / a zip | a backup's file streamed (no cap), a backup's folder as a zip (`stream_in`, at most 3 at once); a snapshot's file read through the descriptor reached without links. The version must be one the history lists for this path |
+| GET | `/api/v1/files/versions/diff?path=&a=&b=` | → `FileDiff` | `a`/`b`: `current` · `backup:<job>:<version>` · `snapshot:<name>` (`VersionRef::parse`: no `/`, `..` or control characters in names). Each side read up to `DIFF_MAX_BYTES` (1 MiB) + 1: a larger side → `too_large` with both sizes, nothing compared. Backup sides dumped by the worker into a private 0700 folder of rynasd (`<state>/backup/dl/diff-…`, removed after, and emptied at every start). Equal → `same`; not UTF-8 or with a NUL → `binary` with sizes and SHA-256; else `unified` (3 lines of context, Myers bounded at 4000 edits; beyond that whole blocks and `approximate`) |
+| POST | `/api/v1/files/versions/restore` | `VersionRestoreRequest {path, source, job, version, mode, confirm}` → 202 `TaskStarted` | `next_to` (default): a copy next to the item, named with the version's date: `name (restored YYYY-MM-DD).ext` for a backup (`restore_in` with `keep_both` into the item's folder), `name (restored YYYY-MM-DD HHMM)` for a snapshot (`rynas_btrfs::restore` `Copy`, the snapshot's time). `overwrite`: needs `confirm: true` (else 409 `confirmation_required`): a backup restores to the original place with `overwrite`; a snapshot puts the version in place and keeps the current one aside (`Replace`). Tasks `backup.restore` / `snapshot.restore` owned by the user; audited. The folder holding the item's share counts as a restore root for this restore (`FromFiles`), so a share of a generic system outside the volumes restores too |
+| GET | `/api/v1/files/versions/task?id=` | → `TaskInfo` | the user's own restore tasks only (404 otherwise) |
+
+The interface: the item menu and the details panel of the file manager have **Versions** (right
+click → Versions → Download / Restore a copy: three clicks). The panel lists every version with
+date, source, size, modification time and a changed / unchanged / same as now marker; actions
+Download, Restore a copy, Replace (confirmation), and for administrators Open in Backup
+(`/backup?job=&snapshot=&path=` opens the job's versions drawer at that version's folder). Two
+checkboxes (or one: against the file now) and Compare open the diff: unified lines coloured,
+wrapped (no horizontal scroll at 390 px), or "the files differ" with sizes and hashes.
+
+**Monthly restore test** (per NAS job, `BackupJob::restore_test: RestoreTestSettings { enabled
+(default on), files (20, 1–200), max_mib (200, 1–4096) }`). Never a run of its own: it runs
+**right after a regular run that succeeded** when `restore_test_due` (never tested, last test
+failed to run, or 30 days since), inside that run, so under its scheduler gate lease and volume
+claims, while the disks are awake anyway (nothing periodic). Worker `sample` picks up to `files`
+random regular files (reservoir, never below `#snapshot`, `#recycle`, `@eaDir`, `.snapshots`,
+`.rynas-backup`, `.rynas-restore-*`; each at most `max / ceil(files/4)`, total within
+`max_mib`) from the versions the run wrote for folder sources; worker `restore` writes them into
+`<state>/backup/dl/.rynas-restore-test-<job>-<ms>` (0700 root, removed after; the configuration,
+apps and USB sources are never sampled). Each is compared byte for byte (1 MiB at a time) with
+the **read-only btrfs snapshot the run read** (still there: the run deletes it after the test);
+a source backed up live is compared only when size and modification time still match, else
+**skipped**. "Test now" (`POST /api/v1/backup/restic/jobs/{name}/restore-test` → 202 task
+`backup.restore-test`, administrators, the repository reserved like a manual check) tests the latest
+version of each folder source against the live files the same way. The result goes to
+`BackupStatus::restore_test: RestoreTestResult { ms, manual, versions, checked, mismatched,
+skipped, bytes, mismatches (≤ 50 "path: why"), skipped_paths, against_snapshot, error }`; a
+mismatch raises the notification `backup.restore_test_failed` (Backup, error) with the paths. The
+job card shows the last test in a line, the drawer a "Restore test" section (figures, what it
+compared with, the differing and skipped paths, Test now), the editor its three fields.
+
+Changed documents (additive): `BackupJob` + `restore_test`, `BackupStatus` + `restore_test`.
+Worker protocol: op `history { path, scope }` → event `history { list: [PathVersion] }`; op
+`sample { snapshots, n, max_bytes, scope }` → event `sampled { files: [SampledFile] }`.
+
+Status (2026-12-15): B6 complete (parts 1–3).
+
+## USB drive as a source (issue #114)
+
+A removable drive (USB stick, disk, memory card) is the source of a normal job: every run is a
+version in the job's restic repository, with the job's retention, alerts, verification and
+restore. Only administrators configure it (all of `/api/v1/backup/` needs an administrator).
+
+**Binding.** `BackupSource::Removable(RemovableBinding)` is the job's only source:
+`fs_uuid` (required; the filesystem UUID, compared case-insensitively), `drive_serial` (optional:
+a clone with the same UUID and another serial is skipped), `label`/`drive_title`/`fs_type`/
+`size_bytes` (shown), `folder` (relative, empty = the whole drive), `run_on_plug` (default on),
+`read_only` (default on), `eject` (`on_success` default, `never`), `signals` (default on). The
+versions record the drive as `/removable/<uuid>[/<folder>]` whatever its mount point, so the
+history stays one across ports and mount names; such versions are restored into a folder only
+(`target: original` is refused with 400). Older documents read the same (all fields additive).
+Shared helpers (validation, locating a drive, plug plan, per-drive session) are in
+`rynas-backup/src/removable.rs`, the controller in `rynasd/src/restic_backup/removable.rs`: the
+reverse direction (B4) can reuse both.
+
+**Trigger.** Event driven: the removable watcher (`RemovableSvc::process`, uevents) tells the
+controller which drives arrived and went. A drive that arrived and is mounted (auto-mount) starts
+every enabled job bound to it with `run_on_plug`; drives present when rynasd starts start
+nothing. A plug-in while the job runs is ignored (outcome `ignored`, notification); runs of
+several drives wait their turn (one drive read at a time); "Back up now" works while it is
+plugged. The job's schedule is `manual` (the editor shows "When plugged in").
+
+**Run.** Before the repository is touched: the drive is held (manual unmount/eject/lock answer
+409 while it is read), each mounted volume is remounted read-only (`mount -o remount,ro`, in a transient
+unit in the host's mount namespace as the mounts are), then checked on the kernel's mount table
+(the filesystem's `ro`): a volume that is not read-only fails the run before anything is read
+("… could not be made read-only: …; backup not started", outcome `failed`, the drive released,
+never ejected), one that is says so in the run's log (issue #114), start signal + `backup.usb_started`. After the backup
+step (before prune/check, which do not read the drive) the drive is released: the session of the
+drive ends when all its runs ended. Success → safe removal (unmount + power off, the same path as
+Removable drives) → outcome `ejected`, success signal, `backup.usb_done`; the eject failing (in
+use) → made writable again, `not_ejected`, failure signal, `backup.usb_not_ejected`. Failure → the
+drive stays mounted and writable again, `failed`, failure signal, `backup.usb_failed`; never "safe
+to remove". Unplugged during the run → the run is cancelled, the job's last error says
+"interrupted", outcome `interrupted`, `backup.usb_interrupted`; no retry until the next plug-in;
+the partial packs go at the next prune. `eject: never` → `done`, `backup.usb_done_mounted`.
+
+**Change detection.** FAT, exFAT, NTFS (also via FUSE), HFS+, ISO 9660 and UDF have no stable
+ctime: the worker gets `WorkerSource.ignore_ctime` and passes `ParentOptions::ignore_ctime` to
+the backup, so a remount does not read everything again (size + mtime decide). The inode check
+stays as rustic does it (in rustic_core 0.13 `ignore_inode: false` already skips it).
+Test: `rynas-backup-worker/tests/e2e.rs` `removable_source_is_not_read_again_after_a_remount`.
+
+**Signals.** `rynas_module::DeviceFeedback` (`Started`, `Done`, `Failed`): Synology one short
+beep / one long / three short (synohwd); QNAP short / long / three short (the buzzer).
+Notifications are always sent; `signals: false` silences the buzzer only. The QNAP front copy
+button and USB LED are not wired (a separate change: the button's event comes from another
+input device and the LED needs its own state machine).
+
+**State.** `<state>/backup/<job>.drive.json` (`DriveRunState`: `last_seen_ms`, `last_outcome`,
+`last_outcome_ms`, `note`), written only at a plug-in and at an outcome. The job list returns
+`drive: DriveView` (`plugged`, `mount_point`, `device` + the state).
+
+API (administrators):
+
+- `GET /api/v1/backup/restic/removable` → `RemovableSources { volumes: [RemovableCandidate {
+  drive, volume, drive_title, serial, label, fs_type, size_bytes, fs_uuid, mount_point, luks,
+  jobs }], signals_available }`.
+- `GET /api/v1/backup/restic/removable/{volume}/folders?path=` → `DriveFolders { path, folders,
+  truncated }` (relative to the volume, never through a symlink, system folders and hidden ones
+  left out, at most 500).
+- Jobs: the usual `POST/PUT /api/v1/backup/restic/jobs…` with `sources: [{kind: "removable",
+  fs_uuid, …}]`; `normalize_job` refuses another source beside it, a folder with `..` or an
+  absolute one, an empty UUID.
+
+## Browsing backups (File and SMB)
+
+Decisions (maintainer, 2026-12-16, after the feedback on issue #114): the versions of the NAS
+backups must be as easy to browse as the folders of versions people used to open over SMB. Two
+ways in, both read-only: **"Backups" in File** for everyone (each user sees what they could
+read), and an **SMB share "Backup versions"** for administrators.
+
+Where things live: layout and permission checks `crates/rynas-api-types/src/backup_browse.rs`
+(pure, tested); rynasd `restic_backup/browse.rs` (jobs, versions, folders, files, restores read
+as root), `files/backups.rs` (the file manager's routes and who sees what),
+`restic_backup/versions_share.rs` (the share's settings and its mount); the Samba section
+`rynas-backup/src/versions_share.rs`; the mount `rynas-backup-worker/src/mount.rs`; UI
+`files-app/js/nasbackups.js`, `pages/backup/versions_share.rs`.
+
+**Layout** (both ways in): `<job>/<version>/<source>/<original path…>`. A version is one run of
+the job (its snapshots grouped by the run tag `rynas-run:<ms>`), named by the minute it started in
+the NAS' time zone: `YYYY-MM-DD HH.MM`, ` (2)` for another run of the same minute; `latest` is the
+newest. With more than 40 versions the file manager groups them by month (`YYYY-MM/`). A source
+is a shared folder by its name (an encrypted one as `name (encrypted)`), a USB drive's folder by
+the drive's label, an app as `<stack> (app)`, a folder by its last component; a source nested in
+another (a subvolume inside a share) appears where it lies, read from its own snapshot (the one
+with the longest recorded path). Only this NAS' versions are shown.
+
+**Speed.** A click reads one folder: worker `ls` of that folder of that snapshot, kept in
+rynasd's read cache per repository (`ls:<snapshot>:<path>`, `snapshots:…`) until a task changes
+the repository (`repo_changed`: a run, a prune, a forget, a key change) — the next visit after a
+run or a prune reads again. Nothing walks a whole version.
+
+### File: "Backups" (`/@versions`)
+
+The sidebar shows **Backups** (read only) when the user is shown at least one job. Routes are the
+file manager's (`/api/v1/files/…`, forwarded by rynas-web with the session's user):
+
+| Method | Path | Answer | Notes |
+|---|---|---|---|
+| GET | `/api/v1/files/backups/info` | `{jobs, path}` | how many jobs the user is shown (the sidebar entry) |
+| GET | `/api/v1/files/list?path=/@versions/…` | the usual listing + `read_only: true`, `writable: false`, `nas_backups {level, job, version, time_ms, snapshot, live}` | `level`: `root` · `job` · `month` · `version` · `inside`; a job's entry has `label` (a USB drive's name); `live`: the same folder's path in the user's shared folders now (Versions and Compare) |
+| GET | `stat`, `view`, `text`, `download` with a `/@versions/…` path | as for any file | `view` streams with a type from the name (images, PDF, audio, video, plain text; anything else downloads), `Content-Security-Policy: sandbox`; `text` reads the first 512 KiB; `download`: one file as itself, else a zip (a folder in it: **administrators only**) |
+| POST | `/api/v1/files/backups/restore` | `FileBackupRestore {paths, dest, conflict}` → 202 `TaskStarted` | items of one folder of one version into `dest`, a folder of a shared folder the user may write (`stat` as the user, no link on the way); `conflict`: `skip` · `overwrite` · `keep_both` (default); each item directly inside `dest` with its own name. Task `backup.restore` owned by the user (followed with `versions/task`), audited |
+
+Every other route on a `/@versions` path (write, rename, delete, upload, search, checksum, a
+transfer job from or to it) is refused (`read_only`).
+
+**Who sees what.** Administrators: every job and everything in it. Another user:
+
+- a job, when they can read now one of its shared folders (the file manager's `stat` run as
+  them);
+- an item, when they could read it both now and when it was saved: the nearest folder on its
+  way that is still on the NAS (reached without a symbolic link) is checked as the user (`stat`
+  as them); and every folder from the shared folder down to the item, the item included, by the
+  owner, group, mode and POSIX access ACL **recorded in the backup** (folders on the way need
+  search, the item read, a folder read and search: the kernel's rules, `backup_browse::may`), so
+  a file private when it was saved stays private even if it is open now. Folders with nothing
+  recorded (those above a source) pass only where the live check covered them. Items without
+  recorded permissions are not shown. A folder's entries are shown when the recorded permissions
+  let the user read them. A job, version or item the user may not see answers 404, like one that
+  does not exist;
+- sources outside their shared folders (a folder source, the configuration, an app, a USB drive,
+  an encrypted share's storage) are not shown.
+
+**Interface.** Preview (images, text, PDF), Download, **Restore to…** (folder picker of the
+user's writable folders, then the conflict choice: skip, overwrite, keep both; users who are not
+administrators restore files, not folders — a folder restored as root would be merged into
+folders of others and bring back entries recorded as private — and overwrite only a file they
+may write now, never a folder or a link), **Versions** and
+**Compare** (the file history panel of the same item in the shared folder, when it is still
+there). The place works at 390 px like the rest of the file manager.
+
+### SMB: the share "Backup versions"
+
+**Research.** Three ways were weighed: (1) a FUSE file system of the repositories (what restic's
+and rustic's `mount` do: a tree of snapshots read on demand); (2) restoring versions into a
+folder (copies the data, needs space, goes stale); (3) a Samba VFS module (C, tied to Samba's
+version). (1) was chosen: the worker already reads the repositories with `rustic_core`, and the
+`fuser` crate (pure Rust, no libfuse; the mount syscall as root) serves a read-only tree. Kept
+running only while used: Samba's `root preexec` (runs as root before the connection is accepted;
+`root preexec close = yes` refuses the connection when it fails) is the trigger, so nothing runs
+or reads the disks until someone opens the share — a systemd automount would not do: smbd opens
+the share's folder itself and would keep it mounted.
+
+- **Settings** (key `backup`, `versions_share`): `enabled` (default off), `name` (default
+  `Backup versions`, translatable in the interface; 1–80 characters, no `[]\/:*?"<>|%;,=+`, not a
+  share's name), `access` (users and `@groups`; empty: every administrators' group, `@rynas-admin @sudo`). **Administrators
+  only**: per-user filtering inside one mount would need a check on every lookup against recorded
+  and live permissions with no way to hide entries per user in Samba's cache; the access list
+  takes only administrators and their groups `@rynas-admin` and `@sudo` (checked with the document, wherever it
+  comes from; users when saved, and again at every connect and mount start: the mount answers
+  only those still administrators), and the interface says so. A shared folder cannot take the
+  share's name, nor the share a shared folder's (case ignored).
+- **Samba**: `smb.conf` includes `/etc/samba/rynas-backup-versions.conf` (written by the `backup`
+  key's apply, smbd reloaded): `path = /run/rynas/backup-versions`, `read only = yes`,
+  `guest ok = no`, `valid users = <access>`, `root preexec = rynasctl backup-versions open '%u'`,
+  `root preexec close = yes`, `vfs objects = catia`, `ea support = no`,
+  `store dos attributes = no`, `nt acl support = no`, `oplocks = no`, `level2 oplocks = no`,
+  `strict locking = no` (a FUSE tree that never changes: nothing to lock or store).
+- **Mount**: `rynasctl backup-versions open <user>` → `POST /v1/backup/versions-share/open`
+  (root only, `SO_PEERCRED`): rynasd checks the share is on and the user an administrator, then
+  starts the worker (`WorkerOp::Mount`) in a transient unit **without a mount namespace of its
+  own** (so smbd sees the mount: no `ProtectSystem`, `PrivateTmp`, `ReadWritePaths`), with only
+  `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH`, seccomp `@system-service @mount`, bound to
+  rynasd, with its own runtime folder. Repository passwords go through the worker's stdin like every other operation, never on
+  disk or in arguments, and are hidden from its output. The mount is read-only, `nodev,nosuid,noexec`, every file root's and
+  `0444`/folders `0555`; the worker answers only the allowed uids and members of the allowed
+  groups (`/proc/<pid>/status`), whatever Samba does.
+- **Idle**: after 10 minutes without a request the worker says so; rynasd closes the share's
+  connections (`smbcontrol smbd close-share`) and stops the unit (SIGINT: the worker unmounts,
+  lazily when busy). A client that opens the share again mounts it again. The mount also goes
+  when a repository changes (a run, a prune: so it never shows a pack a prune removed), when the
+  applied `backup` settings change (jobs, passwords, the share; also a restored revision or an
+  import), and with rynasd. A new mount starts only after the last worker ended (a client waits
+  up to 40 s, then is refused), and a worker unmounts only the mount it made (same device), so a
+  worker still stopping never takes the next one's mount. A mount left by a worker that died is
+  removed (`umount -l` in the system's namespace) before the next one.
+- **Availability**: needs `/dev/fuse` and Samba; otherwise the option is shown off with the reason.
+
+| Method | Path | Body → answer | Notes |
+|---|---|---|---|
+| GET | `/api/v1/backup/restic/versions-share` | → `VersionsShareView {settings, available, reason, mounted, administrators}` | administrators |
+| PUT | `/api/v1/backup/restic/versions-share` | `VersionsShare` → `VersionsShare` | staged (key `backup`), applied with the other changes; turning it off unmounts now |
+| POST | `/v1/backup/versions-share/open?user=` | → 204 | rynasd's socket, root only (`rynasctl`) |
+
+Tests: permissions (`files/backups.rs`, `backup_browse.rs`: a user sees only what they could
+read), the listing cache dropped after a run or a prune (`restic_backup.rs`), the mount's
+lifecycle with a fake (`restic_backup/versions_share.rs`: started on demand, idle → connections
+closed and unmounted, again on the next visit), the FUSE tree with a fake repository
+(`rynas-backup-worker/src/mount.rs`), the Samba section (`rynas-backup/src/versions_share.rs`).

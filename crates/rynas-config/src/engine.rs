@@ -1428,8 +1428,12 @@ impl Config {
         let snapshot = self.revision_snapshot(id)?;
         let mut staged = 0;
         for key in self.appliers.keys() {
-            let target = snapshot.get(key).cloned().map(|v| self.history_value(key, v));
             let applied = self.applied(key)?;
+            let target = snapshot
+                .get(key)
+                .cloned()
+                .map(|v| self.history_value(key, v))
+                .map(|v| self.appliers[key].restored(v, applied.as_ref()));
             // (an applied value that differs only by a request that already ran is the same)
             if target == applied || target == applied.map(|v| self.history_value(key, v)) {
                 continue;
@@ -1441,8 +1445,15 @@ impl Config {
         Ok(staged)
     }
 
-    /// Stages a whole set of values (e.g. from an imported archive). Keys without a
-    /// registered domain are skipped.
+    /// `v` brought back from the past for `key` as it would be staged
+    /// ([`Applier::restored`] against the applied value); unknown keys as they are.
+    pub fn restored_value(&self, key: &str, v: Value) -> Result<Value> {
+        let Some(a) = self.appliers.get(key) else { return Ok(v) };
+        Ok(a.restored(self.history_value(key, v), self.applied(key)?.as_ref()))
+    }
+
+    /// Stages a whole set of values (e.g. from an imported archive), each through
+    /// [`Applier::restored`]. Keys without a registered domain are skipped.
     pub fn stage_values(&self, owner: &str, values: &BTreeMap<String, Value>) -> Result<u32> {
         let mut staged = 0;
         for (key, v) in values {
@@ -1450,8 +1461,8 @@ impl Config {
                 tracing::warn!("import: no domain for {key}, skipped");
                 continue;
             }
-            let v = self.history_value(key, v.clone());
             let applied = self.applied(key)?;
+            let v = self.appliers[key].restored(self.history_value(key, v.clone()), applied.as_ref());
             if applied.as_ref() == Some(&v) || applied.map(|a| self.history_value(key, a)).as_ref() == Some(&v) {
                 continue;
             }
