@@ -16,9 +16,14 @@ Written in Rust. Built for power users, usable by anyone.
 </p>
 
 <p align="center">
-  <a href="#install"><b>Install</b></a> ·
+  <a href="#light-measured"><b>Light</b></a> ·
+  <a href="#why-rynas"><b>Why</b></a> ·
+  <a href="#flexible-raid"><b>Flexible RAID</b></a> ·
+  <a href="#file-manager"><b>File manager</b></a> ·
   <a href="#features"><b>Features</b></a> ·
-  <a href="#synology-and-qnap-hardware"><b>Synology</b></a> ·
+  <a href="#install"><b>Install</b></a> ·
+  <a href="#synology-and-qnap-hardware"><b>Synology &amp; QNAP</b></a> ·
+  <a href="#more"><b>More</b></a> ·
   <a href="docs/"><b>Docs</b></a>
 </p>
 
@@ -77,12 +82,42 @@ LUKS-encrypted): the same drives give **12 TB**, and any one can fail. Two-drive
 there too. Add a drive or swap one for a larger one and the new space is usable; a growth cut
 short by a power failure continues where it stopped. Classic levels (0, 1, 5, 6, 10) stay available.
 
+<p align="center">
+  <img src="docs/screenshots/calculator.png" alt="The capacity calculator" width="80%"><br>
+  <sub><b>Calculator</b>: every RAID level for any set of drives</sub>
+</p>
+
+## File manager
+
+A file manager in the browser that works like a desktop one, on the NAS's own files.
+
+- **Tabs and two panes**: pinned tabs, saved tab layouts, a split view, list, grid and column views.
+- **Details at a glance**: a large preview with the photo and video details (resolution, camera,
+  exposure, codecs, subtitles); colour labels, tags, ratings and comments stored with the file;
+  optional columns for resolution, duration and Git status.
+- **Advanced search**: names by words, wildcards or regular expression, text inside files, size,
+  dates, type and folders to skip; searches can be saved.
+- **Batch rename**: counters, dates, folder names and values read from the files (EXIF date and
+  camera, image size, song tags), presets of your own, and a live preview of every new name.
+- **And more**: compare and sync the two panes, a duplicate finder, earlier versions from backups
+  and snapshots, archives opened like folders, a text editor, SMB and SFTP connections.
+
+<p align="center">
+  <img src="docs/screenshots/files.png" alt="The file manager with tabs, colour labels and the info panel" width="100%">
+</p>
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/files-search.png" alt="Advanced search with a regular expression and a saved search"><br><sub><b>Advanced search</b>: regular expressions, size, dates, saved searches</sub></td>
+    <td width="50%"><img src="docs/screenshots/files-rename.png" alt="Batch rename with EXIF date and camera tokens"><br><sub><b>Batch rename</b>: EXIF date and camera, with a live preview</sub></td>
+  </tr>
+</table>
+
 ## Features
 
 | | |
 |---|---|
 | **Storage** | mdadm arrays, btrfs/ext4 volumes, LUKS2, flexible RAID, chassis view, SMART, spin-down, zram |
-| **Files** | a full web file manager: upload, preview, text editor, search, batch rename, space analysis, SMB/SFTP connections |
+| **Files** | a full web file manager: upload, tabs and two panes, preview, labels and tags, advanced search, batch rename, folder sync, space analysis, SMB/SFTP connections ([more](#file-manager)) |
 | **Shares** | SMB (with Time Machine), NFS, per-user and per-group permissions, quotas, recycle bin |
 | **Snapshots** | scheduled btrfs snapshots, file restore, rollback, system restore points, replication |
 | **Backup** | encrypted, deduplicated (restic format) to a NAS, USB disk or cloud, from the NAS or a USB drive; bare-metal backups of Linux PCs |
@@ -98,12 +133,12 @@ short by a power failure continues where it stopped. Classic levels (0, 1, 5, 6,
     <td width="50%"><img src="docs/screenshots/flexraid.png" alt="A flexible RAID volume and its tiers"><br><sub><b>Flexible RAID</b>: 4 + 8 + 8 TB drives give 12 TB</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/files.png" alt="The file manager"><br><sub><b>Files</b>: a full file manager in the browser</sub></td>
     <td width="50%"><img src="docs/screenshots/apps.png" alt="The app catalogue"><br><sub><b>Apps</b>: a signed catalogue, installed in a few clicks</sub></td>
+    <td width="50%"><img src="docs/screenshots/docker.png" alt="Docker compose stacks"><br><sub><b>Docker</b>: your stacks, whoever made them</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/docker.png" alt="Docker compose stacks"><br><sub><b>Docker</b>: your stacks, whoever made them</sub></td>
-    <td width="50%"><img src="docs/screenshots/calculator.png" alt="The capacity calculator"><br><sub><b>Calculator</b>: every RAID level for any set of drives</sub></td>
+    <td width="50%"><img src="docs/screenshots/photos.png" alt="The Photos timeline"><br><sub><b>Photos</b>: a library per user, with timeline, map and people</sub></td>
+    <td width="50%"><img src="docs/screenshots/surveillance.png" alt="Surveillance events and recordings"><br><sub><b>Surveillance</b>: live cameras, recordings and alerts</sub></td>
   </tr>
 </table>
 

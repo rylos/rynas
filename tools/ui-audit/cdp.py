@@ -1,4 +1,9 @@
-"""Minimal CDP driver for the rynas login/session checks (chromium headless)."""
+"""Minimal CDP driver for the rynas login/session checks (chromium headless).
+
+CHROMIUM_ARGS: more chromium flags, space separated. Headless chromium has no mouse, so
+`(hover: none)` matches; for screenshots of the desktop look pass
+`--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4`.
+"""
 import asyncio, json, subprocess, sys, time, urllib.request, base64, os
 
 import websockets
@@ -114,7 +119,7 @@ def start_browser():
     p = subprocess.Popen(
         ["chromium", "--headless=new", f"--remote-debugging-port={PORT}", f"--user-data-dir={prof}",
          "--window-size=1280,860", "--no-first-run", "--no-default-browser-check", "--lang=en-US",
-         "--disable-gpu", "about:blank"],
+         "--disable-gpu", *os.environ.get("CHROMIUM_ARGS", "").split(), "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
         try:

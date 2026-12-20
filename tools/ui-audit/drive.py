@@ -106,8 +106,9 @@ class D:
             await self.p.shot(tag)
         return r
 
-    async def width(self, w, h=860):
-        await self.p.send("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=w < 600)
+    async def width(self, w, h=860, scale=1):
+        """Viewport of w×h CSS pixels; `scale` is the device pixel ratio (2: shots twice as sharp)."""
+        await self.p.send("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=scale, mobile=w < 600)
         await asyncio.sleep(0.6)
 
     async def lang(self, lang, theme="light"):
