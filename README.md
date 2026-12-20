@@ -39,8 +39,8 @@ browser. Underneath it is all plain Debian: mdadm, LVM, btrfs, Samba, NFS, syste
 |---|---|
 | **Idle memory** | **~16 MB** of its own memory for the whole manager: daemon 10 MB + web server 6 MB (~51 MB resident with the program code: 40 + 11) |
 | **API answers** | **0.5 ms** for the full storage tree (median of 20 requests) |
-| **Download** | one **33 MB** `.deb`; the whole interface loads as **~2 MB** of compressed WebAssembly |
-| **Runs daily on** | a 2014 dual-core Celeron J1800 with **2 GB of RAM**, daily, with room to spare |
+| **Download** | one **39 MB** `.deb`; the whole interface loads as **~2 MB** of compressed WebAssembly |
+| **Runs daily on** | a 2014 dual-core Celeron J1800 with **2 GB of RAM**, with room to spare |
 
 <sub>Measured on rynas 0.9.26, idle: a DS920+ (Celeron J4125, 4 GB) running Debian 13 through
 synodeb, and a QNAP HS-251 (Celeron J1800, 2 GB). Own memory is the anonymous memory in `smaps_rollup`; the
@@ -62,8 +62,9 @@ reload. The optional HTTPS proxy, rynas-caddy, adds 17 MB of its own (61 MB resi
   arrays, subvolumes, units and logs one click away. Nothing dumbed down.
 - **In your pocket.** The [Android app](https://github.com/rylos/rynas/releases/download/android/rynas-android.apk)
   browses and manages the shares, uploads and downloads in the background, shows the NAS in
-  Android's file picker and keeps alerts and status on the home screen. Paired by QR code,
-  certificate pinned, no Google services.
+  Android's file picker and keeps alerts and status on the home screen. RyNAS Photos backs up
+  the phone's camera and browses the library; RyNAS Surveillance shows the cameras live, the
+  recordings and the motion alerts. Paired by QR code, certificate pinned, no Google services.
 - **Yours.** No cloud account, no telemetry, every feature free. Apps come from a
   [signed catalogue](https://github.com/rylos/rynas-catalog); Linux PCs get bare-metal
   backups to the NAS.
@@ -81,10 +82,12 @@ short by a power failure continues where it stopped. Classic levels (0, 1, 5, 6,
 | | |
 |---|---|
 | **Storage** | mdadm arrays, btrfs/ext4 volumes, LUKS2, flexible RAID, chassis view, SMART, spin-down, zram |
-| **Files** | a full web file manager: upload, preview, text editor, space analysis, SMB/SFTP connections |
+| **Files** | a full web file manager: upload, preview, text editor, search, batch rename, space analysis, SMB/SFTP connections |
 | **Shares** | SMB (with Time Machine), NFS, per-user and per-group permissions, quotas, recycle bin |
 | **Snapshots** | scheduled btrfs snapshots, file restore, rollback, system restore points, replication |
-| **Backup** | encrypted, deduplicated (restic format) to a NAS, USB disk or cloud; bare-metal backups of Linux PCs |
+| **Backup** | encrypted, deduplicated (restic format) to a NAS, USB disk or cloud, from the NAS or a USB drive; bare-metal backups of Linux PCs |
+| **Photos** | plugin: a photo and video library per user, timeline, albums, map, people, phone backup |
+| **Surveillance** | plugin: IP cameras, continuous and motion recording, timeline, alerts, retention by space and time |
 | **Docker & apps** | compose stacks with an editor, image update checks, and a curated app catalogue installed in a few clicks |
 | **Web access** | HTTPS for the interface and every app: `.local` names, Let's Encrypt via DNS, LAN/VPN rules, Tailscale |
 | **System** | users and groups, 2FA, network with safe rollback, apt repositories, scheduler, notifications, UPS |
@@ -108,22 +111,39 @@ short by a power failure continues where it stopped. Classic levels (0, 1, 5, 6,
 
 ## Install
 
-Debian 13 (trixie), amd64. Each [release](https://github.com/rylos/rynas/releases/latest) has
-the package, built by GitHub Actions, with its `SHA256SUMS`:
+Debian 13 (trixie), amd64. rynas has its own signed apt repository: add its key and source,
+then install it like any Debian package.
 
 ```sh
-curl -fLO https://github.com/rylos/rynas/releases/latest/download/rynas_<version>-1_amd64.deb
-sudo apt install ./rynas_<version>-1_amd64.deb
+sudo curl -fsSL -o /usr/share/keyrings/rynas-archive-keyring.asc \
+  https://raw.githubusercontent.com/rylos/rynas/main/packaging/apt/rynas-archive-keyring.asc
+sudo curl -fsSL -o /etc/apt/sources.list.d/rynas.sources \
+  https://raw.githubusercontent.com/rylos/rynas/main/packaging/apt/rynas.sources
+sudo apt update
+sudo apt install rynas
 ```
 
 Then open `https://<your-server>.local/` (or `http://<your-server>:8080/`) and sign in with an
-administrator account of the server. The PC backup agent ships in the same release.
+administrator account of the server. New versions show up in **System > Updates** and come
+with `apt full-upgrade`, like the rest of Debian. The plugins (`rynas-photos`,
+`rynas-surveillance`) install the same way, or from **Apps and plugins**.
 
-From 0.9.70 the package also adds rynas's signed apt repository
-(`/etc/apt/sources.list.d/rynas.sources`): new versions show up in **System > Updates** and
-come with `apt full-upgrade`, like the rest of Debian. Its index is the release
-[`apt`](https://github.com/rylos/rynas/releases/tag/apt), the packages are the releases'
-own. Set `Enabled: no` in that file to keep updating by hand.
+The repository's index is the release [`apt`](https://github.com/rylos/rynas/releases/tag/apt),
+the packages are the releases' own. Set `Enabled: no` in
+`/etc/apt/sources.list.d/rynas.sources` to keep updating by hand.
+
+**By hand.** Each [release](https://github.com/rylos/rynas/releases/latest) has the packages,
+built by GitHub Actions, with their `SHA256SUMS`. With the version without the `v`, for
+example `0.9.103`:
+
+```sh
+V=0.9.103
+curl -fLO https://github.com/rylos/rynas/releases/download/v$V/rynas_$V-1_amd64.deb
+sudo apt install ./rynas_$V-1_amd64.deb
+```
+
+The package adds the apt repository above, so later versions come from it. The PC backup
+agent ships in the same releases.
 
 ## Synology and QNAP hardware
 
