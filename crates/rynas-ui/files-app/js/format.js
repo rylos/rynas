@@ -148,7 +148,15 @@ function month(i) {
 /** How wide a recent date is (every one is, once padded). */
 function recentWidth() {
   const m = intl();
-  m.recentWidth ??= [...ezaParts(new Date(2001, 0, 15, 23, 58), RECENT)].length;
+  if (m.recentWidth == null) {
+    // to the end of the minutes: on a 12-hour clock the year lines up with the time's digits,
+    // not with "PM" (which would leave a wide gap before every older year)
+    const d = new Date(2001, 0, 15, 23, 58);
+    const parts = dateFormat(RECENT).formatToParts(d);
+    const last = parts.findLastIndex((p) => p.type === "minute");
+    const tail = last >= 0 ? parts.slice(last + 1).map((p) => p.value).join("") : "";
+    m.recentWidth = [...ezaParts(d, RECENT)].length - [...tail.trimEnd()].length;
+  }
   return m.recentWidth;
 }
 
