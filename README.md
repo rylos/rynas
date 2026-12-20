@@ -91,7 +91,8 @@ short by a power failure continues where it stopped. Classic levels (0, 1, 5, 6,
 
 A file manager in the browser that works like a desktop one, on the NAS's own files.
 
-- **Tabs and two panes**: pinned tabs, saved tab layouts, a split view, list, grid and column views.
+- **Tabs and two panes**: pinned tabs, saved tab layouts, a split view, list, grid and column views;
+  in the list, folders expand in place as a tree.
 - **Details at a glance**: a large preview with the photo and video details (resolution, camera,
   exposure, codecs, subtitles); colour labels, tags, ratings and comments stored with the file;
   optional columns for resolution, duration and Git status.
@@ -102,10 +103,11 @@ A file manager in the browser that works like a desktop one, on the NAS's own fi
 - **And more**: compare and sync the two panes, a duplicate finder, earlier versions from backups
   and snapshots, archives opened like folders, a text editor, SMB and SFTP connections.
 
-<p align="center">
-  <img src="docs/screenshots/files.png" alt="The file manager with tabs, colour labels and the info panel" width="100%">
-</p>
 <table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/files.png" alt="The file manager with tabs, colour labels and the info panel"><br><sub><b>Info panel</b>: large preview, labels, rating and photo details</sub></td>
+    <td width="50%"><img src="docs/screenshots/files-tree.png" alt="The details view with folders expanded as a tree"><br><sub><b>Details view</b>: folders expand in place as a tree</sub></td>
+  </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/files-search.png" alt="Advanced search with a regular expression and a saved search"><br><sub><b>Advanced search</b>: regular expressions, size, dates, saved searches</sub></td>
     <td width="50%"><img src="docs/screenshots/files-rename.png" alt="Batch rename with EXIF date and camera tokens"><br><sub><b>Batch rename</b>: EXIF date and camera, with a live preview</sub></td>
