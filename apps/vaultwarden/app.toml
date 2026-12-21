@@ -1,8 +1,8 @@
 schema = 1
 id = "vaultwarden"
 name = "Vaultwarden"
-version = "1.0.0"
-app_version = "1.37.5"
+version = "1.0.1"
+app_version = "1.38.0"
 update_policy = "minor"
 description = "Lightweight password manager server compatible with the Bitwarden clients."
 homepage = "https://github.com/dani-garcia/vaultwarden"
