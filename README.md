@@ -103,6 +103,9 @@ A file manager in the browser that works like a desktop one, on the NAS's own fi
 - **And more**: compare and sync the two panes, a duplicate finder, earlier versions from backups
   and snapshots, archives opened like folders, a text editor, SMB and SFTP connections.
 
+For the Linux desktop there is its sibling [**ryfile**](https://github.com/rylos/ryfile), a native
+file manager in pure Rust with the same tabs and two panes, a transfer window, trash and archives.
+
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/files.png" alt="The file manager with tabs, colour labels and the info panel"><br><sub><b>Info panel</b>: large preview, labels, rating and photo details</sub></td>
