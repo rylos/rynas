@@ -4,7 +4,7 @@
 import { api } from "./api.js";
 import { prefs, save } from "./prefs.js";
 import { t, count, LOCALE, errText, keyText } from "./i18n.js";
-import { esc, size, sizeParts, ezaDate, relative, dateTime, duration, modeString, collator, joinPath, parentOf, baseName, int, isDirLike } from "./format.js";
+import { esc, size, sizeParts, ezaDate, relative, dateTime, duration, modeString, collator, joinPath, parentOf, baseName, int, isDirLike, codecName } from "./format.js";
 import { svg, iconHTML, glyph, colorClass, kindLabel, previewKind, shareGlyph, isProtectedFolder, connGlyph } from "./icons.js";
 import { pickIcon } from "./iconpick.js";
 import { h, $, errorToast, toast, copyText, dialog, openMenu } from "./ui.js";
@@ -153,10 +153,10 @@ function mediaFacts(m) {
     add(t(m.duration ? "files.pane.resolution" : "files.pane.dimensions"), `${int(m.width)} × ${int(m.height)}${!m.duration && mp >= 1 ? ` <span style="color:var(--faint)">(${num(mp, 1)} MP)</span>` : ""}`);
   }
   if (m.duration) add(t("files.pane.duration"), esc(duration(m.duration * 1000)));
-  if (m.video) add(t("files.common.video"), esc([m.video.codec, m.video.fps && t("files.pane.fps", { n: num(m.video.fps, 2) }), m.video.hdr].filter(Boolean).join(" · ")));
+  if (m.video) add(t("files.common.video"), esc([codecName(m.video.codec), m.video.fps && t("files.pane.fps", { n: num(m.video.fps, 2) }), m.video.hdr].filter(Boolean).join(" · ")));
   if (m.audio) {
     const tracks = m.audioTracks > 1 ? t("files.pane.n_tracks", { n: m.audioTracks }) : "";
-    add(t("files.common.audio"), esc([m.audio.codec, m.audio.rate && t("files.pane.khz", { n: num(m.audio.rate / 1000, 1) }), m.audio.channels, tracks].filter(Boolean).join(" · ")));
+    add(t("files.common.audio"), esc([codecName(m.audio.codec), m.audio.rate && t("files.pane.khz", { n: num(m.audio.rate / 1000, 1) }), m.audio.channels, tracks].filter(Boolean).join(" · ")));
   }
   if (m.subtitles) add(t("files.pane.subtitles"), int(m.subtitles));
   if (m.bitrate) add(t("files.pane.bitrate"), esc(t("files.pane.kbps", { n: int(m.bitrate) })));

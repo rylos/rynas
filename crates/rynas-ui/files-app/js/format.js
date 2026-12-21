@@ -260,3 +260,24 @@ export const isDirLike = (e) => e.kind === "d" || !!e.link_dir;
 
 /** Natural order: "file2" before "file10", accents and case folded. */
 export const collator = { compare: (a, b) => intl().collator.compare(a, b) };
+
+/** ffmpeg's codec ids as people know them ("h264" → "H.264"); an unknown one in capitals. */
+const CODECS = {
+  h264: "H.264", hevc: "HEVC", h265: "HEVC", av1: "AV1", vp8: "VP8", vp9: "VP9", mpeg4: "MPEG-4", mpeg2video: "MPEG-2",
+  mpeg1video: "MPEG-1", prores: "ProRes", mjpeg: "Motion JPEG", theora: "Theora", wmv3: "WMV", vc1: "VC-1",
+  aac: "AAC", mp3: "MP3", mp2: "MP2", opus: "Opus", vorbis: "Vorbis", flac: "FLAC", alac: "ALAC", ac3: "AC-3",
+  eac3: "E-AC-3", dts: "DTS", truehd: "TrueHD", wmav2: "WMA", amr_nb: "AMR", pcm_s16le: "PCM", pcm_s24le: "PCM",
+  pcm_s32le: "PCM", pcm_f32le: "PCM", pcm_mulaw: "PCM µ-law", pcm_alaw: "PCM A-law",
+};
+export const codecName = (c) => (c ? CODECS[c.toLowerCase()] || c.toUpperCase() : "");
+
+/** ffmpeg's container ids ("matroska" → "MKV"); "" when the file's extension already says it
+ * (ffmpeg calls MP4, M4V, MOV and 3GP all "mov"). */
+const CONTAINERS = { matroska: "MKV", mpegts: "TS", mpeg: "MPEG-PS", asf: "WMV", ogg: "Ogg", flv: "FLV", avi: "AVI" };
+const SAME = { mov: ["MP4", "M4V", "M4A", "MOV", "3GP", "3G2"], matroska: ["MKV", "MKA", "WEBM"], mpegts: ["TS", "M2TS", "MTS"], asf: ["WMV", "WMA", "ASF"], ogg: ["OGG", "OGV", "OGA", "OPUS"] };
+export const containerName = (c, ext = "") => {
+  if (!c) return "";
+  const id = c.toLowerCase();
+  const name = CONTAINERS[id] || c.toUpperCase();
+  return (SAME[id] || [name]).includes(ext) || name === ext ? "" : name;
+};

@@ -4,7 +4,7 @@
 
 import { api } from "./api.js";
 import { t, LANG } from "./i18n.js";
-import { esc, int, num, shortDuration } from "./format.js";
+import { esc, int, num, shortDuration, codecName, containerName } from "./format.js";
 import { svg } from "./icons.js";
 import { h } from "./ui.js";
 
@@ -231,10 +231,10 @@ export function mediaPlayer(body, e, kind, subs, fail, icon) {
     const rows = [];
     const add = (label, value) => value && rows.push(`<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`);
     const ext = e.name.includes(".") ? e.name.split(".").pop().toUpperCase() : "";
-    add(t("files.preview.container"), [ext, info.container && info.container.toUpperCase() !== ext ? info.container : ""].filter(Boolean).join(" · "));
+    add(t("files.preview.container"), [ext, containerName(info.container, ext)].filter(Boolean).join(" · "));
     if (video) {
       const v = info.video || {};
-      add(t("files.common.video"), [v.codec, v.hdr].filter(Boolean).join(" · "));
+      add(t("files.common.video"), [codecName(v.codec), v.hdr].filter(Boolean).join(" · "));
       const w = el.videoWidth || info.width;
       const hgt = el.videoHeight || info.height;
       add(t("files.pane.resolution"), w && hgt ? `${int(w)} × ${int(hgt)}` : "");
@@ -243,7 +243,7 @@ export function mediaPlayer(body, e, kind, subs, fail, icon) {
       if (q) add(t("files.preview.dropped_frames"), t("files.preview.n_of_total", { n: int(q.droppedVideoFrames), total: int(q.totalVideoFrames) }));
     }
     const a = info.audio;
-    if (a) add(t("files.common.audio"), [a.codec, a.rate && t("files.pane.khz", { n: num(a.rate / 1000, 1) }), a.channels].filter(Boolean).join(" · "));
+    if (a) add(t("files.common.audio"), [codecName(a.codec), a.rate && t("files.pane.khz", { n: num(a.rate / 1000, 1) }), a.channels].filter(Boolean).join(" · "));
     if (info.audioTracks > 1) add(t("files.preview.audio_tracks"), int(info.audioTracks));
     if (info.subtitles) add(t("files.pane.subtitles"), int(info.subtitles));
     if (info.bitrate) add(t("files.pane.bitrate"), t("files.pane.kbps", { n: int(info.bitrate) }));
