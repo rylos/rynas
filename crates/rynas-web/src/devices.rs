@@ -156,10 +156,11 @@ impl DeviceHub {
         Some(token)
     }
 
-    /// A request of the device `id` from `ip`.
-    pub fn seen(&self, id: &str, ip: IpAddr, now_ms: u64) {
+    /// A request of the device `id` from `ip`. `true` for its first request since rynas-web
+    /// started (the caller tells rynasd the tokens reached the phone: [`mark_delivered`]).
+    pub fn seen(&self, id: &str, ip: IpAddr, now_ms: u64) -> bool {
         let mut m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        m.insert(id.to_string(), (now_ms, ip.to_string()));
+        m.insert(id.to_string(), (now_ms, ip.to_string())).is_none()
     }
 
     fn merge(&self, d: &mut Device) {
@@ -178,6 +179,23 @@ impl DeviceHub {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
     }
+}
+
+/// Tells rynasd that the phone of `id` has its tokens (picked up at the poll, or used in a
+/// request): it stays paired however long it waits for its first refresh, instead of being
+/// revoked as `unclaimed` after the first access token's lifetime. In the background; a
+/// failure is logged and the next pickup or rynas-web start tries again.
+pub fn mark_delivered(st: &AppState, id: &str) {
+    let rynasd = st.rynasd.clone();
+    let id = id.to_string();
+    tokio::spawn(async move {
+        let r: Result<(), _> = rynasd
+            .call(Method::POST, &format!("/v1/devices/{}/delivered", enc(&id)), None, None::<&()>)
+            .await;
+        if let Err(e) = r {
+            tracing::warn!("devices: pickup of {id} not recorded: {e:?}");
+        }
+    });
 }
 
 fn err(status: StatusCode, code: &str, msg: &str) -> Response {
@@ -383,7 +401,10 @@ async fn poll(
             PollOutcome::Expired => {
                 return err(StatusCode::GONE, error_codes::PAIRING_EXPIRED, "the pairing expired");
             }
-            PollOutcome::Approved(a) => return Json(*a).into_response(),
+            PollOutcome::Approved(a) => {
+                mark_delivered(&st, &a.device_id);
+                return Json(*a).into_response();
+            }
             PollOutcome::Pending => {}
         }
         if tokio::time::timeout_at(deadline, changed).await.is_err() {

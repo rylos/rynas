@@ -112,11 +112,15 @@ Details of the implementation:
   account gets the role back. Devices belong to system (PAM) accounts.
 - Approved but never picked up: the tokens wait in rynas-web's memory until the phone's poll
   takes them (once), at most 2 minutes past the pairing's expiry; then the device is revoked
-  (`unclaimed`). rynasd backs this up: a device never refreshed (`last_ts` 0) 22 minutes after
-  its approval (code lifetime 300 s + delivery grace 120 s + first access token 900 s:
-  `UNCLAIMED_AFTER_MS`) is revoked `unclaimed` by rynasd's expiry watch when that time comes (a restart of rynas-web
-  loses the waiting tokens). **The app refreshes once right after pairing**, before its first
-  access token runs out.
+  (`unclaimed`). rynasd backs this up: a device whose tokens never reached the phone 22 minutes
+  after its approval (code lifetime 300 s + delivery grace 120 s + first access token 900 s:
+  `UNCLAIMED_AFTER_MS`) is revoked `unclaimed` by rynasd's expiry watch when that time comes (a
+  restart of rynas-web loses the waiting tokens). "Reached" is any of: the poll handed them over,
+  the device made a request with them (its first since rynas-web started), or it refreshed;
+  rynas-web reports the first two with `POST /v1/devices/{id}/delivered` (stored as `delivered`).
+  So a phone paired, used once and then left closed for days is still paired at its next
+  start (until 0.9.104 such a device was revoked 22 minutes after the pairing unless the app
+  had refreshed by then, which stopped a camera backup on 2026-12-03).
 - Revocation reason: whenever rynasd revokes a device it keeps a tombstone `{id, reason,
   revoked_ms}` in `devices.json` for 30 days (`REVOKED_KEPT_DAYS`; dropped by the expiry watch
   when due; no key, no token hash). A refresh of that id, or a call of the app that rynasd

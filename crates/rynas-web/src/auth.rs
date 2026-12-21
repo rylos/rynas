@@ -210,7 +210,9 @@ async fn device_request(st: AppState, token: &str, mut req: Request, next: Next)
         .get::<Client>()
         .map(|c| c.ip)
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    st.devices.seen(&device.id, ip, st.auth.pairings().now_ms());
+    if st.devices.seen(&device.id, ip, st.auth.pairings().now_ms()) {
+        crate::devices::mark_delivered(&st, &device.id);
+    }
     let write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
     let mut power = None;
     if write {

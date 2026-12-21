@@ -10,7 +10,8 @@
 //! - The refresh check: the device's signature, the account (it exists, is not locked, PAM
 //!   account management accepts it, it may sign in), rotation with reuse detection.
 //! - When due, never on a fixed timer ([`spawn_watch`]): devices without a refresh for 180
-//!   days expire, devices never refreshed after their pairing (`unclaimed`) are revoked,
+//!   days expire, devices whose tokens never reached the phone (`unclaimed`: no pickup, no
+//!   request, no refresh after the pairing) are revoked,
 //!   tombstones older than 30 days go; the watch sleeps until the earliest of these (without
 //!   a timer when there is no device and no tombstone) and wakes when a device is registered.
 //! - At the start and after the users' configuration is applied ([`users_changed`]), and at
@@ -29,6 +30,7 @@
 //! | GET | `/v1/devices` | | `Vec<Device>`: the user's; administrators everyone's |
 //! | PATCH | `/v1/devices/{id}` | `DeviceRename` | `Device` (owner or administrator) |
 //! | DELETE | `/v1/devices/{id}?reason=user\|self` | | 204 (owner or administrator) |
+//! | POST | `/v1/devices/{id}/delivered` | | 204: the phone picked up its tokens or made a request with them, so it is never `unclaimed` (no user needed; idempotent) |
 //! | GET | `/v1/devices/{id}/self` | | `DeviceSelf` (the owner: `devices/self` of the app) |
 //! | PUT | `/v1/devices/{id}/push` | `PushSubscription` | `Device` (the owner); creates the `device` notification target and its rule (warning and above) |
 //! | DELETE | `/v1/devices/{id}/push` | | 204 (the owner); removes the target |
@@ -84,10 +86,12 @@ type Res<T> = Result<T, Error>;
 const DAY_MS: u64 = 86_400_000;
 /// Devices kept at most (a registration beyond is refused).
 pub const MAX_DEVICES: usize = 500;
-/// A device never refreshed this long after its approval is revoked (`unclaimed`): the
-/// code's lifetime, the tokens' wait for the phone's poll, and the first access token's
-/// lifetime are over, so nobody can hold a working token of it (rynas-web restarted before
-/// the phone picked them up, say).
+/// A device whose tokens never reached the phone (not picked up, never used, never
+/// refreshed) is revoked this long after its approval (`unclaimed`): the code's lifetime, the
+/// tokens' wait for the phone's poll, and the first access token's lifetime are over, so
+/// nobody can hold a working token of it (rynas-web restarted before the phone picked them
+/// up, say). A phone that got them stays paired however long it waits for its first refresh
+/// (an app opened once at the pairing, then not again for days).
 pub const UNCLAIMED_AFTER_MS: u64 = (PAIRING_TTL_S + ACCESS_TTL_S) * 1000 + DELIVERY_GRACE_MS;
 
 /// What the account behind a device is now.
@@ -162,6 +166,10 @@ struct Record {
     /// device stays; only an older token is a reuse.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     last_replaced: String,
+    /// The phone picked up its tokens, or made a request with them (rynas-web's
+    /// `/v1/devices/{id}/delivered`): never revoked as `unclaimed`, refreshed or not.
+    #[serde(default)]
+    delivered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -884,6 +892,7 @@ impl DevicesSvc {
             uid,
             files_rule_added: false,
             last_replaced: String::new(),
+            delivered: false,
         };
         let view = Self::view(&rec);
         {
@@ -1214,6 +1223,24 @@ impl DevicesSvc {
 
     /// Both checks: [`DevicesSvc::check_times`] and [`DevicesSvc::check_accounts`] (rynasd's
     /// start and every wake of [`spawn_watch`]; blocking: PAM, NSS). Returns the revoked ids.
+    /// The phone of `id` picked up its tokens or used them: it is no longer a candidate for
+    /// `unclaimed`. Saved once; an unknown or revoked device is `not_found`/`device_revoked`.
+    pub fn delivered(&self, id: &str) -> Res<()> {
+        let mut reg = self.lock();
+        let Some(i) = reg.devices.iter().position(|d| d.id == id) else {
+            return Err(reg.missing(id));
+        };
+        if reg.devices[i].delivered {
+            return Ok(());
+        }
+        reg.devices[i].delivered = true;
+        if let Err(e) = self.save(&reg) {
+            reg.devices[i].delivered = false;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn check(&self) -> Vec<String> {
         let mut out = self.check_times();
         out.extend(self.check_accounts());
@@ -1233,7 +1260,7 @@ impl DevicesSvc {
         let unclaimed = reg
             .devices
             .iter()
-            .filter(|d| d.last_ts == 0)
+            .filter(|d| d.last_ts == 0 && !d.delivered)
             .map(|d| d.created_ms.saturating_add(UNCLAIMED_AFTER_MS));
         let tombstones = reg
             .revoked
@@ -1242,8 +1269,8 @@ impl DevicesSvc {
         inactive.chain(unclaimed).chain(tombstones).min()
     }
 
-    /// Expires devices without a refresh for [`INACTIVE_EXPIRY_DAYS`], revokes devices never
-    /// refreshed [`UNCLAIMED_AFTER_MS`] after their approval, and drops tombstones older than
+    /// Expires devices without a refresh for [`INACTIVE_EXPIRY_DAYS`], revokes devices whose
+    /// tokens never reached the phone [`UNCLAIMED_AFTER_MS`] after their approval, and drops tombstones older than
     /// [`REVOKED_KEPT_DAYS`] (the store only). Returns the revoked ids.
     pub fn check_times(&self) -> Vec<String> {
         let now = self.clock.now_ms();
@@ -1263,7 +1290,7 @@ impl DevicesSvc {
             now.saturating_sub(d.last_refresh_ms) >= limit
         });
         out.extend(self.revoke_where(revoke_reason::UNCLAIMED, |d| {
-            d.last_ts == 0 && now.saturating_sub(d.created_ms) >= UNCLAIMED_AFTER_MS
+            d.last_ts == 0 && !d.delivered && now.saturating_sub(d.created_ms) >= UNCLAIMED_AFTER_MS
         }));
         out
     }
@@ -1413,6 +1440,7 @@ pub fn router(st: DevState) -> Router {
         .route("/v1/devices", get(list_get))
         .route("/v1/devices/{id}", patch(rename_patch).delete(revoke_delete))
         .route("/v1/devices/{id}/self", get(self_get))
+        .route("/v1/devices/{id}/delivered", post(delivered_post))
         .route("/v1/devices/{id}/push", put(push_put).delete(push_delete))
         .with_state(st)
 }
@@ -1516,6 +1544,12 @@ async fn revoke_delete(
             .ok_or_else(|| Error::bad_request("reason: user, self or unclaimed"))?,
     };
     blocking(move || s.revoke(&who, &id, reason)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delivered_post(State(st): State<DevState>, UrlPath(id): UrlPath<String>) -> Res<StatusCode> {
+    let s = svc(&st)?;
+    blocking(move || s.delivered(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2202,6 +2236,29 @@ mod tests {
         let ev = r.events.take();
         assert_eq!(ev[0].code, "device.revoked");
         assert_eq!(ev[0].fields["reason"], "unclaimed");
+    }
+
+    /// A phone that picked up its tokens (or used them) and then stays closed past the first
+    /// access token's lifetime is still paired: its first refresh may come days later.
+    #[test]
+    fn a_delivered_device_is_never_unclaimed() {
+        let r = rig();
+        let key = Key::new();
+        let used = register(&r, "alice", &key, "U1");
+        let lost = register(&r, "alice", &Key::new(), "L1");
+        r.svc.delivered(&used.id).unwrap();
+        r.svc.delivered(&used.id).unwrap();
+        assert_eq!(r.svc.next_due_ms(), Some(r.clock.now_ms() + UNCLAIMED_AFTER_MS), "only the lost one is due");
+        r.clock.advance_ms(UNCLAIMED_AFTER_MS);
+        assert_eq!(r.svc.check(), vec![lost.id.clone()]);
+        r.clock.advance_ms(7 * DAY_MS);
+        assert!(r.svc.check().is_empty(), "a week later it is still there");
+        check(&r, &key, &used.id, "U1", "U2").unwrap();
+        // kept across a restart of rynasd
+        let text = std::fs::read_to_string(r._dir.path().join("devices/devices.json")).unwrap();
+        assert!(text.contains("\"delivered\": true"));
+        let e = r.svc.delivered(&lost.id).unwrap_err();
+        assert_eq!(e.1, error_codes::DEVICE_REVOKED);
     }
 
     #[test]
