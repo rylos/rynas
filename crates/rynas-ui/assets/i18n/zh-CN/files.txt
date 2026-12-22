@@ -297,6 +297,33 @@ files.transfers.limit	限速
 files.transfers.close_at_end	完成后关闭
 files.transfers.none	无
 files.transfers.start_now	立即开始
+files.transfers.from	来源
+files.transfers.to	目标
+files.transfers.time_left	剩余 {d}
+files.transfers.ends_at	预计 {time} 完成
+files.transfers.held_by_limit	受速度限制影响
+files.transfers.if_exists	如果已存在
+files.transfers.ask_each	询问
+files.transfers.files_list	传输的文件
+files.transfers.to_skip	将跳过
+files.transfers.was_skipped	已跳过
+files.transfers.was_there	已存在
+files.transfers.was_failed	失败
+files.transfers.not_done	未完成
+files.transfers.skip_file	跳过此文件
+files.transfers.put_back	取消跳过
+files.transfers.more_files	还有 {n} 个
+files.transfers.waits_for	正在等待：{x}
+files.transfers.drag_order	拖动以更改顺序（或使用方向键）
+files.transfers.cancel_queue	清空队列
+files.transfers.cancel_this	仅此项
+files.transfers.cancel_all	连同队列
+files.transfers.keep_going	继续传输
+files.transfers.save_text	保存为文本
+files.transfers.save_csv	保存为 CSV
+files.transfers.first_of	前 {n} 个，共 {total} 个
+files.transfers.cancel_with_queue.other	还有 {n} 项传输在排队。仅取消此项？
+files.transfers.retry_failed.other	重试失败的 {n} 项
 files.transfers.open_destination	打开目标文件夹
 files.transfers.scanning_f_files_b_found	正在扫描，已找到 {f} 个文件，共 {b}…
 files.transfers.b_files	已处理 {a} / {b} 个文件
@@ -311,9 +338,6 @@ files.transfers.speed	速度
 files.transfers.average	平均速度
 files.transfers.peak	峰值速度
 files.transfers.elapsed	已用时间
-files.transfers.remaining	剩余时间
-files.transfers.expected_end	预计完成时间
-files.transfers.estimating	正在估算…
 files.transfers.n_s	{n}/s
 files.transfers.method_verify	校验
 files.transfers.writing_disks	正在写入磁盘

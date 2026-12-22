@@ -14,7 +14,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use crate::jobs::writeback::WriteBehind;
 use std::path::{Path, PathBuf};
 
-use super::{CHUNK, Cancelled, ConflictInfo, Decision, Engine, Op, Policy, Side, Step, part_name};
+use super::{CHUNK, Cancelled, ConflictInfo, Decision, Engine, FileState, Op, Policy, Side, Step, part_name};
 use crate::fsops::describe;
 use crate::remote::{self, Connect, Fs};
 use rynas_api_types::error_codes as c;
@@ -502,6 +502,9 @@ impl Engine {
             }
         }
 
+        if !self.spec.retry.is_empty() {
+            return self.r_transfer_failed(&ends, &dest, moving);
+        }
         // a move inside one server is a rename where the server can
         let same_server = remote::split_path(&sources[0]).map(|x| x.0) == remote::split_path(&dest).map(|x| x.0) && remote::is_remote(&dest);
         let mut slow = Vec::new();
@@ -531,11 +534,9 @@ impl Engine {
         }
 
         self.r_scan(&ends, &slow)?;
-        if let Some((free, _)) = ends.dst.space(&dest)
-            && free < self.p.bytes_total {
-                self.fail(c::INSUFFICIENT_STORAGE, t!("not enough space: {} needed, {} free", super::human(self.p.bytes_total), super::human(free)));
-                return Ok(());
-            }
+        if !self.r_room_for(&ends, &dest) {
+            return Ok(());
+        }
         self.p.phase = if moving { "move" } else { "copy" }.into();
         self.p.method = "copy".into();
         let result = (|| {
@@ -557,12 +558,86 @@ impl Engine {
         result
     }
 
+    fn r_room_for(&mut self, ends: &Ends, dest: &Path) -> bool {
+        match ends.dst.space(dest) {
+            Some((free, _)) if free < self.p.bytes_total => {
+                self.fail(c::INSUFFICIENT_STORAGE, t!("not enough space: {} needed, {} free", super::human(self.p.bytes_total), super::human(free)));
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// [`Engine::transfer_failed`] with a server at one end or both.
+    fn r_transfer_failed(&mut self, ends: &Ends, dest: &Path, moving: bool) -> Step<()> {
+        let items = self.spec.retry.clone();
+        let mut todo = Vec::new();
+        for item in &items {
+            let (src, target) = (&item.rel, dest.join(&item.target));
+            // copied already: only the original is left to remove
+            let same = |a: Meta, b: Meta| a.file && b.file && a.size == b.size && (a.mtime - b.mtime).abs() <= 2;
+            if moving && item.copied && ends.src.stat(src).and_then(|a| Ok(same(a, ends.dst.stat(&target)?))).unwrap_or(false) {
+                self.checkpoint()?;
+                self.p.files_total += 1;
+                self.p.files_done += 1;
+                if let Err(e) = ends.src.remove(src, false) {
+                    self.error_msg(src, t!("copied, but the original cannot be deleted: {}", describe(&e)));
+                    self.failed(src, &target, true);
+                }
+                continue;
+            }
+            todo.push((src.clone(), target));
+        }
+        let sources: Vec<PathBuf> = todo.iter().map(|(s, _)| s.clone()).collect();
+        self.r_scan(ends, &sources)?;
+        if !self.r_room_for(ends, dest) {
+            return Ok(());
+        }
+        self.p.phase = if moving { "move" } else { "copy" }.into();
+        self.p.method = "copy".into();
+        for (src, target) in todo {
+            let (Some(name), Some(dir)) = (target.file_name().and_then(|n| n.to_str()), target.parent()) else { continue };
+            // the folders on the way, made as needed
+            let mut missing: Vec<&Path> = dir.ancestors().take_while(|d| *d != dest && ends.dst.stat(d).is_err()).collect();
+            missing.reverse();
+            match missing.iter().try_for_each(|d| ends.dst.mkdir(d)) {
+                Ok(()) => self.r_item(ends, &src, None, dir, name, moving, false)?,
+                Err(e) => {
+                    self.error(&src, &e);
+                    self.failed(&src, &target, false);
+                }
+            }
+        }
+        if moving {
+            for item in &items {
+                let Some(top) = self.top_of(&item.rel).map(|i| self.spec.sources[i].clone()) else { continue };
+                // the folders kept for what had failed go once empty
+                for dir in item.rel.ancestors().skip(1).take_while(|d| d.starts_with(&top)) {
+                    if ends.src.remove(dir, true).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.p.current.clear();
+        self.p.current_size = 0;
+        self.p.current_done = 0;
+        Ok(())
+    }
+
     fn r_scan(&mut self, ends: &Ends, sources: &[PathBuf]) -> Step<()> {
         self.p.phase = "scan".into();
         self.p.scanning = true;
-        let mut stack: Vec<(PathBuf, Option<Meta>)> = sources.iter().map(|s| (s.clone(), None)).collect();
+        // in the order `r_item` does them
+        let mut stack: Vec<(PathBuf, Option<Meta>)> = sources.iter().rev().map(|s| (s.clone(), None)).collect();
+        // the folders it is in: how long the stack and the list were when it entered them
+        let mut within: Vec<(PathBuf, usize, u32)> = Vec::new();
         let mut seen = 0u64;
-        while let Some((path, meta)) = stack.pop() {
+        loop {
+            while let Some((dir, _, start)) = within.pop_if(|(_, depth, _)| stack.len() <= *depth) {
+                self.files.leave(&dir, start);
+            }
+            let Some((path, meta)) = stack.pop() else { break };
             seen += 1;
             if seen.is_multiple_of(64) {
                 self.checkpoint()?;
@@ -572,14 +647,20 @@ impl Engine {
             if linked(&ends.src, &path, meta, top, self.spec.op == Op::Move) {
                 // not gone into: one item, refused when its turn comes (`r_item`)
                 self.p.files_total += 1;
+                let shown = self.display(&path);
+                self.files.add(&path, 0, || shown);
             } else if meta.dir {
                 self.p.dirs += 1;
-                if let Ok(items) = ends.src.list(&path) {
-                    stack.extend(items.into_iter().map(|(n, m)| (path.join(n), Some(m))));
+                if let Ok(mut items) = ends.src.list(&path) {
+                    rynas_files::names::sort_natural(&mut items, |(n, _)| n.as_ref());
+                    within.push((path.clone(), stack.len(), self.files.count()));
+                    stack.extend(items.into_iter().rev().map(|(n, m)| (path.join(n), Some(m))));
                 }
             } else {
                 self.p.files_total += 1;
                 self.p.bytes_total += meta.size;
+                let shown = self.display(&path);
+                self.files.add(&path, meta.size, || shown);
             }
         }
         self.p.scanning = false;
@@ -595,6 +676,7 @@ impl Engine {
             Err(e) if ends.src.is_remote() && remote::retryable(&e) => return Err(self.lost(&e)),
             Err(e) => {
                 self.error(src, &e);
+                self.failed(src, &dest_dir.join(name), false);
                 return Ok(());
             }
         };
@@ -612,7 +694,7 @@ impl Engine {
             // folder the link leads to. A link picked itself is copied as the folder it shows
             if linked(&ends.src, src, meta, top, moving) {
                 self.error_msg(src, t!("a link to a folder is not followed: copy or move the folder it leads to"));
-                self.p.skipped += 1;
+                self.failed(src, &target, false);
                 self.p.files_done += 1;
                 return Ok(());
             }
@@ -620,13 +702,21 @@ impl Engine {
         }
         if !meta.file {
             self.error_msg(src, t!("link or special file: skipped"));
+            self.failed(src, &target, false);
+            self.r_pass(meta);
+            return Ok(());
+        }
+        if self.taken_out(src) {
+            self.files.set(src, FileState::Skipped);
             self.r_skip(meta);
             return Ok(());
         }
         let mut replace = false;
         if let Some(old) = existing {
+            let asked = self.answers;
             match self.r_decide(ends, src, meta, &target, old)? {
                 Decision::Skip => {
+                    self.files.set(src, self.skipped_state(asked));
                     self.r_skip(meta);
                     return Ok(());
                 }
@@ -634,7 +724,8 @@ impl Engine {
                 Decision::Overwrite => {
                     if old.dir {
                         self.error_msg(src, t!("a folder with the same name is in its place"));
-                        self.r_skip(meta);
+                        self.failed(src, &target, false);
+                        self.r_pass(meta);
                         return Ok(());
                     }
                     replace = true;
@@ -643,12 +734,15 @@ impl Engine {
         }
         let start = (self.p.bytes_done, self.p.verify_bytes);
         let phase = self.p.phase.clone();
+        self.files.set(src, FileState::Running);
         match self.r_file(ends, src, meta, &target, replace) {
             Ok(()) => {
                 self.p.files_done += 1;
+                self.files.set(src, FileState::Done);
                 if moving
                     && let Err(e) = ends.src.remove(src, false) {
                         self.error_msg(src, t!("copied, but the original cannot be deleted: {}", describe(&e)));
+                        self.failed(src, &target, true);
                     }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Cancelled),
@@ -657,6 +751,7 @@ impl Engine {
             Err(e) if (ends.src.is_remote() || ends.dst.is_remote()) && remote::retryable(&e) => return Err(self.lost(&e)),
             Err(e) => {
                 self.error(src, &e);
+                self.failed(src, &target, false);
                 self.p.files_done += 1;
                 self.file_failed(start, meta.size, phase);
             }
@@ -666,6 +761,11 @@ impl Engine {
 
     fn r_skip(&mut self, meta: Meta) {
         self.p.skipped += 1;
+        self.r_pass(meta);
+    }
+
+    /// An item over without a copy: skipped, or failed.
+    fn r_pass(&mut self, meta: Meta) {
         self.p.files_done += 1;
         self.p.bytes_done += meta.size;
         self.p.bytes_free += meta.size;
@@ -673,17 +773,22 @@ impl Engine {
     }
 
     fn r_skip_tree(&mut self, ends: &Ends, root: &Path) {
+        let before = self.p.files_done;
+        self.r_pass_tree(ends, root);
+        self.p.skipped += self.p.files_done - before;
+    }
+
+    fn r_pass_tree(&mut self, ends: &Ends, root: &Path) {
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for (n, m) in ends.src.list(&dir).unwrap_or_default() {
                 if m.dir && m.link {
                     // counted as one item by the scan, never gone into
-                    self.p.skipped += 1;
                     self.p.files_done += 1;
                 } else if m.dir {
                     stack.push(dir.join(n));
                 } else {
-                    self.r_skip(m);
+                    self.r_pass(m);
                 }
             }
         }
@@ -691,10 +796,12 @@ impl Engine {
 
     fn r_dir(&mut self, ends: &Ends, src: &Path, meta: Meta, target: &Path, existing: Option<Meta>, moving: bool) -> Step<()> {
         let mut target = target.to_path_buf();
+        let asked = self.answers;
         match existing {
             Some(old) if old.dir => {} // merge into it
             Some(old) => match self.r_decide(ends, src, meta, &target, old)? {
                 Decision::Skip => {
+                    self.files.set(src, self.skipped_state(asked));
                     self.r_skip_tree(ends, src);
                     return Ok(());
                 }
@@ -702,7 +809,8 @@ impl Engine {
                 Decision::Overwrite => {
                     if let Err(e) = ends.dst.remove(&target, false) {
                         self.error(src, &e);
-                        self.r_skip_tree(ends, src);
+                        self.failed(src, &target, false);
+                        self.r_pass_tree(ends, src);
                         return Ok(());
                     }
                 }
@@ -713,7 +821,8 @@ impl Engine {
         if created {
             if let Err(e) = ends.dst.mkdir(&target) {
                 self.error(src, &e);
-                self.r_skip_tree(ends, src);
+                self.failed(src, &target, false);
+                self.r_pass_tree(ends, src);
                 return Ok(());
             }
             self.made_dirs.push(target.clone());
@@ -721,13 +830,15 @@ impl Engine {
                 self.shared.remote.lock().unwrap().dirs.push(parts(&target));
             }
         }
-        let children = match ends.src.list(src) {
+        let mut children = match ends.src.list(src) {
             Ok(c) => c,
             Err(e) => {
                 self.error(src, &e);
+                self.failed(src, &target, false);
                 return Ok(());
             }
         };
+        rynas_files::names::sort_natural(&mut children, |(n, _)| n.as_ref());
         for (name, m) in children {
             self.r_item(ends, &src.join(&name), Some(m), &target, &name, moving, false)?;
         }
@@ -744,7 +855,7 @@ impl Engine {
     fn r_decide(&mut self, ends: &Ends, src: &Path, meta: Meta, target: &Path, old: Meta) -> Step<Decision> {
         let dir = target.parent().unwrap_or(Path::new("/")).to_path_buf();
         let name = target.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-        let policy = match self.apply_all.unwrap_or(self.spec.conflict) {
+        let policy = match self.policy() {
             Policy::Ask => {
                 self.conflicts += 1;
                 let info = ConflictInfo {

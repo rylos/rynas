@@ -24,7 +24,7 @@ fn spec(dest: &Path, sources: Vec<PathBuf>) -> Spec {
 }
 
 fn control(id: u64, action: &str) -> Control {
-    Control { id, action: action.into(), policy: None, all: false, bps: None, conflict: None, password: None }
+    Control { id, action: action.into(), ..Default::default() }
 }
 
 fn wait(m: &Manager, user: &str, want: &str) -> serde_json::Value {
@@ -317,4 +317,143 @@ fn the_recycle_bin_is_never_a_link() {
     assert_eq!(job["errors"].as_array().unwrap().len(), 1, "{job}");
     assert!(docs.join("src/a.txt").exists(), "kept when the bin cannot take it");
     assert_eq!(std::fs::read_dir(&sys).unwrap().count(), 1);
+}
+
+struct Bench {
+    dir: tempfile::TempDir,
+    m: Manager,
+    user: User,
+}
+
+impl Bench {
+    fn new() -> Bench {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["src/d", "dest"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let m = Manager::new(Config { worker: worker(), journal: dir.path().join("journal"), hooks: Arc::new(NoHooks) });
+        Bench { dir, m, user: me() }
+    }
+
+    fn at(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+
+    fn write(&self, p: &str, data: &str) {
+        std::fs::write(self.at(p), data).unwrap();
+    }
+
+    fn start(&self, op: &str, more: serde_json::Value) -> u64 {
+        let mut v = json!({ "op": op, "sources": [self.at("src/d")], "dest": self.at("dest"), "roots": [self.dir.path()] });
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let info = Info { sources: vec!["/s/d".into()], dest: Some("/dest".into()), permanent: false };
+        self.m.submit(self.user.clone(), false, serde_json::from_value(v).unwrap(), info).unwrap()["id"].as_u64().unwrap()
+    }
+
+    fn until(&self, id: u64, what: &dyn Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let v = self.m.list(&self.user.name, 0);
+            let job = v["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).cloned().unwrap_or_default();
+            if what(&job) {
+                return job;
+            }
+            assert!(Instant::now() < deadline, "{job}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn files(&self, id: u64) -> Vec<(String, String)> {
+        let v = self.m.files(&self.user.name, id, 0, 0).unwrap();
+        v["rows"].as_array().unwrap().iter().map(|r| (r[0].as_str().unwrap().into(), r[2].as_str().unwrap().into())).collect()
+    }
+}
+
+fn rows(want: &[(&str, &str)]) -> Vec<(String, String)> {
+    want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// The files in the order they are done, one taken out before its turn, those already there
+/// passed over once the rule changes under way.
+#[test]
+fn files_are_listed_taken_out_and_passed_over() {
+    let b = Bench::new();
+    for n in ["f1", "f2", "f10", "f11"] {
+        b.write(&format!("src/d/{n}"), "new");
+    }
+    std::fs::create_dir_all(b.at("dest/d")).unwrap();
+    b.write("dest/d/f1", "old");
+    b.write("dest/d/f11", "old");
+    let id = b.start("move", json!({ "conflict": "ask" }));
+    b.until(id, &|j| j["state"] == "conflict");
+    assert_eq!(b.files(id), rows(&[("d/f1", "waiting"), ("d/f2", "waiting"), ("d/f10", "waiting"), ("d/f11", "waiting")]));
+    let ok = |c: Control| b.m.control(&b.user.name, c).unwrap()["ok"] == true;
+    assert!(ok(Control { file: Some(2), out: true, ..control(id, "skip") }));
+    assert!(b.m.files("someone-else", id, 0, 0).is_err());
+    // the rule for all answers the question waiting too
+    assert!(ok(Control { policy: Some(Policy::Skip), ..control(id, "policy") }));
+    let job = b.until(id, &|j| j["state"] == "done");
+    assert_eq!(b.files(id), rows(&[("d/f1", "exists"), ("d/f2", "done"), ("d/f10", "skipped"), ("d/f11", "exists")]));
+    assert_eq!(job["progress"]["skipped"], 3);
+    assert!(b.at("src/d/f10").exists() && !b.at("dest/d/f10").exists() && !b.at("src/d/f2").exists());
+}
+
+/// Only what failed is tried again, to its own place, and a move then leaves no empty folder.
+#[test]
+fn only_what_failed_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    if me().uid == 0 {
+        return;
+    }
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for op in ["copy", "move"] {
+        let b = Bench::new();
+        std::fs::create_dir_all(b.at("src/d/in")).unwrap();
+        std::fs::create_dir_all(b.at("dest/d/in")).unwrap();
+        b.write("src/d/in/bad", "bad");
+        b.write("src/d/good", "good");
+        // nothing can be written there yet
+        mode(&b.at("dest/d/in"), 0o500);
+        let id = b.start(op, json!({}));
+        let job = b.until(id, &|j| j["state"] == "done");
+        assert_eq!((&job["progress"]["errors"], &job["failed"]), (&json!(1), &json!(1)), "{job}");
+        assert_eq!(b.files(id), rows(&[("d/good", "done"), ("d/in/bad", "failed")]));
+        mode(&b.at("dest/d/in"), 0o700);
+        // a new item meanwhile is not part of it
+        b.write("dest/d/good", "changed");
+        let next = b.m.control(&b.user.name, Control { failed: true, ..control(id, "retry") }).unwrap()["id"].as_u64().unwrap();
+        let job = b.until(next, &|j| j["state"] == "done" || j["state"] == "conflict");
+        assert_eq!((&job["state"], &job["progress"]["files_total"], &job["progress"]["errors"]), (&json!("done"), &json!(1), &json!(0)), "{job}");
+        assert_eq!(b.files(next), rows(&[("d/in/bad", "done")]));
+        assert_eq!(std::fs::read_to_string(b.at("dest/d/in/bad")).unwrap(), "bad");
+        assert_eq!(std::fs::read_to_string(b.at("dest/d/good")).unwrap(), "changed");
+        assert_eq!(b.at("src/d").exists(), op == "copy");
+    }
+}
+
+/// A copy whose original stayed (its folder is read-only): the next try only removes it.
+#[test]
+fn an_original_left_behind_is_only_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    if me().uid == 0 {
+        return;
+    }
+    let b = Bench::new();
+    // on another filesystem, or the move would be a rename
+    let other = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    if std::os::unix::fs::MetadataExt::dev(&other.path().metadata().unwrap()) == std::os::unix::fs::MetadataExt::dev(&b.dir.path().metadata().unwrap()) {
+        eprintln!("one filesystem: not tested");
+        return;
+    }
+    b.write("src/d/f", "data");
+    let ro = |m: u32| std::fs::set_permissions(b.at("src/d"), std::fs::Permissions::from_mode(m)).unwrap();
+    ro(0o500);
+    let id = b.start("move", json!({ "dest": other.path(), "roots": [b.dir.path(), other.path()] }));
+    let job = b.until(id, &|j| j["state"] == "done");
+    assert_eq!(job["failed"], 1, "{job}");
+    ro(0o700);
+    let next = b.m.control(&b.user.name, Control { failed: true, ..control(id, "retry") }).unwrap()["id"].as_u64().unwrap();
+    let job = b.until(next, &|j| j["state"] == "done" || j["state"] == "conflict");
+    assert_eq!((&job["state"], &job["progress"]["bytes_done"]), (&json!("done"), &json!(0)), "{job}");
+    assert!(!b.at("src/d").exists() && other.path().join("d/f").exists());
 }

@@ -236,6 +236,7 @@ export const api = {
   prefs: () => call("prefs"),
   savePrefs: (p, keepalive) => call("prefs", { body: p, keepalive }),
   jobs: (since) => call("jobs", { params: { since } }),
+  jobFiles: (id, have, rev) => call("jobs/files", { params: { id, have, rev } }),
   newJob: (job) => call("jobs/new", { body: job }),
   control: (id, action, extra = {}) => call("jobs/control", { body: { id, action, ...extra } }),
   view: (path) => url("view", { path }),

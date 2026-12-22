@@ -305,6 +305,35 @@ files.transfers.limit	Limite
 files.transfers.close_at_end	Chiudi alla fine
 files.transfers.none	nessuno
 files.transfers.start_now	Avvia ora
+files.transfers.from	Da
+files.transfers.to	A
+files.transfers.time_left	mancano {d}
+files.transfers.ends_at	fine alle {time}
+files.transfers.held_by_limit	Rallentato dal limite di velocità
+files.transfers.if_exists	Se esiste già
+files.transfers.ask_each	Chiedi
+files.transfers.files_list	File del trasferimento
+files.transfers.to_skip	da saltare
+files.transfers.was_skipped	saltato
+files.transfers.was_there	c'è già
+files.transfers.was_failed	non riuscito
+files.transfers.not_done	non fatto
+files.transfers.skip_file	Salta questo file
+files.transfers.put_back	Non saltarlo più
+files.transfers.more_files	e altri {n}
+files.transfers.waits_for	In attesa di: {x}
+files.transfers.drag_order	Trascina per cambiare l'ordine (o usa le frecce)
+files.transfers.cancel_queue	Svuota la coda
+files.transfers.cancel_this	Solo questo
+files.transfers.cancel_all	Anche la coda
+files.transfers.keep_going	Continua
+files.transfers.save_text	Salva come testo
+files.transfers.save_csv	Salva come CSV
+files.transfers.first_of	i primi {n} di {total}
+files.transfers.cancel_with_queue.one	C'è un altro trasferimento in coda. Annullare solo questo?
+files.transfers.cancel_with_queue.other	Ci sono altri {n} trasferimenti in coda. Annullare solo questo?
+files.transfers.retry_failed.one	Riprova quello non riuscito
+files.transfers.retry_failed.other	Riprova i {n} non riusciti
 files.transfers.open_destination	Apri destinazione
 files.transfers.scanning_f_files_b_found	Analisi: {f} file, {b} trovati…
 files.transfers.b_files	{a} di {b} file
@@ -319,9 +348,6 @@ files.transfers.speed	Velocità
 files.transfers.average	Media
 files.transfers.peak	Picco
 files.transfers.elapsed	Trascorso
-files.transfers.remaining	Rimanente
-files.transfers.expected_end	Fine prevista
-files.transfers.estimating	calcolo…
 files.transfers.n_s	{n}/s
 files.transfers.method_verify	verifica
 files.transfers.writing_disks	Scrittura sui dischi

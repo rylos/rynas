@@ -12,7 +12,7 @@
 //!
 //! rynasd answers itself what belongs to the user's stores and to the transfer jobs:
 //! `whoami`, `prefs`, `conns`, `conns/save|delete|order|key`, `jobs`, `jobs/new`,
-//! `jobs/control`, `eject`, `mtp/disconnect`, `mtp/connect`, `devices/stream`, `health`.
+//! `jobs/control`, `jobs/files`, `eject`, `mtp/disconnect`, `mtp/connect`, `devices/stream`, `health`.
 //! Phones on USB are connections of
 //! kind `mtp` ([`crate::mtp`]). Transfer jobs are rynas tasks (`files.copy`…), see
 //! [`rynas_files::jobs::manager`]. A fork and exec per request costs about a millisecond
@@ -824,6 +824,13 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
             let m = files.manager.clone();
             let name = w.user.name.clone();
             Ok(json_response(&off_thread(move || m.list(&name, since)).await?))
+        }
+        "jobs/files" => {
+            let num = |k: &str| query.get(k).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let (id, have, rev) = (num("id"), num("have") as usize, num("rev") as u32);
+            let m = files.manager.clone();
+            let name = w.user.name.clone();
+            Ok(json_response(&off_thread(move || m.files(&name, id, have, rev)).await??))
         }
         "jobs/new" => {
             need_post(&parts.method)?;

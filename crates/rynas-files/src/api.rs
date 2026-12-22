@@ -558,6 +558,7 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
         expect_dest,
         keep,
         cleanup_of: None,
+        retry: Vec::new(),
     })
 }
 

@@ -124,6 +124,42 @@ pub struct Spec {
     /// tell where it wrote; nothing else uses them)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_of: Option<Op>,
+    /// copy, move: only these items of `sources`, the ones that failed the time before, each
+    /// to its own place below `dest`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry: Vec<RetryItem>,
+}
+
+/// An item that failed, and where it was going. Relative paths: another try resolves them
+/// inside the shares again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetryItem {
+    /// the source it is, or is under: its place in [`Spec::sources`]
+    pub top: u32,
+    /// its path below that source; empty for the source itself
+    #[serde(default)]
+    pub rel: PathBuf,
+    /// its path below the destination; empty for a deletion
+    #[serde(default)]
+    pub target: PathBuf,
+    /// of a move: it was copied, only its original could not be removed
+    #[serde(default)]
+    pub copied: bool,
+}
+
+/// What one file of a job has come to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileState {
+    Waiting,
+    /// taken out by the user, its turn not come yet
+    Out,
+    Running,
+    Done,
+    Skipped,
+    /// skipped without asking: the name was there already
+    Exists,
+    Failed,
 }
 
 /// An item as the interface saw it: its path and its kind, size and date (`None`: not
@@ -198,6 +234,18 @@ pub struct RecycleRoot {
 pub enum Event {
     Progress(Progress),
     Conflict(ConflictInfo),
+    /// The files found (display path, size), in the order they are done, and what those told
+    /// before (by their place in the list) have come to; `more`: files past the end of it.
+    Files {
+        #[serde(default)]
+        add: Vec<(String, u64)>,
+        #[serde(default)]
+        set: Vec<(u32, FileState)>,
+        #[serde(default)]
+        more: u64,
+    },
+    /// An item that failed, to try it again: one for every [`Event::Error`] that has one.
+    Failed { item: RetryItem },
     /// `code`: an `error_codes` constant for the interface to translate; `msg` the English
     /// detail.
     Error {
@@ -288,6 +336,10 @@ pub enum Command {
     Cancel,
     Limit { bps: u64 },
     Answer { id: u64, action: Policy, all: bool },
+    /// what to do from now on with names already there
+    Policy { policy: Policy },
+    /// a file of the list taken out before its turn (`out`), or put back
+    Skip { file: u32, out: bool },
 }
 
 #[cfg(test)]
@@ -330,6 +382,7 @@ mod tests {
             expect_dest: Vec::new(),
             keep: Vec::new(),
             cleanup_of: None,
+            retry: Vec::new(),
         };
         let clean = spec.without_secrets();
         let text = serde_json::to_string(&clean).unwrap();

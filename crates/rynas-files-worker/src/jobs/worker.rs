@@ -19,8 +19,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rynas_files::confine::{self, Jail};
-use rynas_files::jobs::protocol::{Command, ConflictInfo, Event, Expected, Op, Policy, Progress, RecycleRoot, Seen, Side, Spec, Status};
+use rynas_files::jobs::protocol::{Command, ConflictInfo, Event, Expected, FileState, Op, Policy, Progress, RecycleRoot, RetryItem, Seen, Side, Spec, Status};
 use crate::fsops::{describe, rename_noreplace};
+use crate::jobs::files::Files;
 use crate::jobs::writeback::WriteBehind;
 use rynas_api_types::error_codes as c;
 
@@ -43,6 +44,10 @@ struct Control {
     limit: u64,
     answer: Option<(u64, Policy, bool)>,
     limit_changed: bool,
+    /// a new rule for the names already there, not taken yet
+    policy: Option<Policy>,
+    /// files of the list taken out before their turn
+    out: std::collections::HashSet<u32>,
 }
 
 struct Shared {
@@ -129,7 +134,7 @@ pub fn run() -> std::process::ExitCode {
     let _jail = Jail::enter();
     // an administrator's job never writes in a PC's backup folder (confine::refuse_pc_write)
     confine::set_guard(spec.pc_roots.clone());
-    let (spec, refused) = match confine_spec(spec) {
+    let Confined { spec, tops, refused } = match confine_spec(spec) {
         Ok(confined) => confined,
         Err(e) => {
             emit(&Event::Done { status: Status::Failed, msg: describe(&e), code: crate::fsops::io_code(&e).into(), path: String::new() });
@@ -161,6 +166,13 @@ pub fn run() -> std::process::ExitCode {
                     s.limit_changed = true;
                 }
                 Command::Answer { id, action, all } => s.answer = Some((id, action, all)),
+                Command::Policy { policy } => s.policy = Some(policy),
+                Command::Skip { file, out: true } => {
+                    s.out.insert(file);
+                }
+                Command::Skip { file, out: false } => {
+                    s.out.remove(&file);
+                }
             }
             reader.wake.notify_all();
         }
@@ -174,8 +186,11 @@ pub fn run() -> std::process::ExitCode {
     });
 
     let mut engine = Engine::new(spec, Arc::clone(&shared));
-    for (path, e) in refused {
+    engine.tops = tops;
+    for (top, path, e) in refused {
         engine.error(&path, &e);
+        let target = path.file_name().map(PathBuf::from).unwrap_or_default();
+        emit(&Event::Failed { item: RetryItem { top, rel: PathBuf::new(), target, copied: false } });
     }
     let outcome = engine.run();
     // a cancel watchdog that already reported the end is ending the process
@@ -209,7 +224,16 @@ pub fn run() -> std::process::ExitCode {
 /// the item itself (a link stays a link: copied, moved, deleted as one), the destination is
 /// followed. Sources a link leads out of the share are left out, each with its error; a
 /// destination out of the share fails the job. Remote paths stay as they are.
-fn confine_spec(mut spec: Spec) -> io::Result<(Spec, Vec<(PathBuf, io::Error)>)> {
+struct Confined {
+    /// its `retry` items are real paths too ([`RetryItem::rel`])
+    spec: Spec,
+    /// the place each source had in the job's list
+    tops: Vec<u32>,
+    refused: Vec<(u32, PathBuf, io::Error)>,
+}
+
+/// See [`Confined`].
+fn confine_spec(mut spec: Spec) -> io::Result<Confined> {
     let roots: Vec<_> = spec.roots.iter().filter_map(|p| Jail::admit(p).ok()).collect();
     let resolve = |path: &Path, follow: bool| -> io::Result<PathBuf> {
         let (root, rel) = roots
@@ -221,19 +245,39 @@ fn confine_spec(mut spec: Spec) -> io::Result<(Spec, Vec<(PathBuf, io::Error)>)>
     };
     let mut refused = Vec::new();
     let mut sources = Vec::new();
-    for src in std::mem::take(&mut spec.sources) {
+    let mut tops = Vec::new();
+    let given = std::mem::take(&mut spec.sources);
+    for (top, src) in (0u32..).zip(given.iter().cloned()) {
         // a clean-up only takes the sources' names, below the destination
         if crate::remote::is_remote(&src) || spec.op == Op::Cleanup {
             sources.push(src);
+            tops.push(top);
             continue;
         }
         // a synchronization's source is the folder it reads from: followed, as a destination
         match resolve(&src, spec.op == Op::Sync) {
-            Ok(real) => sources.push(real),
-            Err(e) => refused.push((src, e)),
+            Ok(real) => {
+                sources.push(real);
+                tops.push(top);
+            }
+            Err(e) => refused.push((top, src, e)),
         }
     }
     spec.sources = sources;
+    for mut item in std::mem::take(&mut spec.retry) {
+        // under a source refused above, which said so
+        if !tops.contains(&item.top) {
+            continue;
+        }
+        let below = |p: &Path| p.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        let top = &given[item.top as usize];
+        if !below(&item.rel) || !below(&item.target) || item.target.as_os_str().is_empty() {
+            return Err(confine::outside());
+        }
+        let path = if item.rel.as_os_str().is_empty() { top.clone() } else { top.join(&item.rel) };
+        item.rel = if crate::remote::is_remote(&path) { path } else { resolve(&path, false)? };
+        spec.retry.push(item);
+    }
     // a deletion's checks name its sources and their groups: resolved the same way, so they
     // match (one that does not resolve matches nothing, and its source stays)
     if spec.op == Op::Delete {
@@ -246,7 +290,7 @@ fn confine_spec(mut spec: Spec) -> io::Result<(Spec, Vec<(PathBuf, io::Error)>)>
     if let Some(dest) = spec.dest.take() {
         spec.dest = Some(if crate::remote::is_remote(&dest) { dest } else { resolve(&dest, true)? });
     }
-    Ok((spec, refused))
+    Ok(Confined { spec, tops, refused })
 }
 
 fn emit(event: &Event) {
@@ -263,6 +307,8 @@ struct Engine {
     last_emit: Instant,
     apply_all: Option<Policy>,
     conflicts: u64,
+    /// conflicts the user settled one by one
+    answers: u64,
     /// folder the first source lives in: names of paths under no source are relative to it
     base: PathBuf,
     /// index of the source the last named path was under: jobs walk the sources in order,
@@ -277,18 +323,24 @@ struct Engine {
     fatal_path: String,
     /// folders this job made: on cancel the ones left empty go
     made_dirs: Vec<PathBuf>,
+    files: Files,
+    /// [`Confined::tops`]
+    tops: Vec<u32>,
 }
 
 impl Engine {
     fn new(spec: Spec, shared: Arc<Shared>) -> Self {
         let base = spec.sources.first().and_then(|s| s.parent()).map(Path::to_path_buf).unwrap_or_default();
         Self {
+            files: Files::new(matches!(spec.op, Op::Copy | Op::Move | Op::Sync)),
+            tops: (0..spec.sources.len() as u32).collect(),
             spec,
             shared,
             p: Progress::default(),
             last_emit: Instant::now() - EMIT_EVERY,
             apply_all: None,
             conflicts: 0,
+            answers: 0,
             base,
             top: std::cell::Cell::new(0),
             window: (Instant::now(), 0),
@@ -304,24 +356,59 @@ impl Engine {
     /// under, so a job over items of several folders (flat view, search hits) never shows a
     /// real path of the NAS.
     fn display(&self, path: &Path) -> String {
-        let sources = &self.spec.sources;
-        let n = sources.len();
-        let hint = self.top.get();
-        // from the last source onwards: one or two comparisons per path, not one per source
-        let found = (0..n).map(|k| (hint + k) % n).find(|&i| path.starts_with(&sources[i]));
-        let rel = match found {
-            Some(i) => {
-                self.top.set(i);
-                under_top(&sources[i], path)
-            }
+        let rel = match self.top_of(path) {
+            Some(i) => under_top(&self.spec.sources[i], path),
             None => path.strip_prefix(&self.base).unwrap_or(path),
         };
         rel.to_string_lossy().into_owned()
     }
 
+    /// The source `path` is, or is under.
+    fn top_of(&self, path: &Path) -> Option<usize> {
+        let sources = &self.spec.sources;
+        let n = sources.len();
+        let hint = self.top.get();
+        // from the last source onwards: one or two comparisons per path, not one per source
+        let found = (0..n).map(|k| (hint + k) % n).find(|&i| path.starts_with(&sources[i]));
+        if let Some(i) = found {
+            self.top.set(i);
+        }
+        found
+    }
+
+    /// After the error that said why: `src`, a file or a folder with all in it, is not at
+    /// `target`; told apart so that it can be tried again on its own. `copied`: it is, but
+    /// its original could not be removed.
+    fn failed(&mut self, src: &Path, target: &Path, copied: bool) {
+        self.files.set(src, FileState::Failed);
+        if !matches!(self.spec.op, Op::Copy | Op::Move) {
+            return;
+        }
+        let Some(i) = self.top_of(src) else { return };
+        let rel = src.strip_prefix(&self.spec.sources[i]).unwrap_or(Path::new("")).to_path_buf();
+        let Some(target) = self.spec.dest.as_ref().and_then(|d| target.strip_prefix(d).ok()).map(Path::to_path_buf) else { return };
+        emit(&Event::Failed { item: RetryItem { top: self.tops[i], rel, target, copied } });
+    }
+
+    /// Whether the user took out `src`, or a file in it.
+    fn taken_out(&self, src: &Path) -> bool {
+        let mut range = self.files.under(src);
+        let s = self.shared.state.lock().unwrap();
+        !s.out.is_empty() && range.any(|i| s.out.contains(&i))
+    }
+
+    /// The state of an item skipped because of its name: without an answer of its own (they
+    /// were `asked` before it), it was there already.
+    fn skipped_state(&self, asked: u64) -> FileState {
+        if self.answers == asked { FileState::Exists } else { FileState::Skipped }
+    }
+
     fn emit_progress(&mut self, force: bool) {
         if force || self.last_emit.elapsed() >= EMIT_EVERY {
             self.last_emit = Instant::now();
+            if let Some(news) = self.files.news() {
+                emit(&news);
+            }
             emit(&Event::Progress(self.p.clone()));
         }
     }
@@ -337,6 +424,12 @@ impl Engine {
     fn error_code(&mut self, path: &Path, code: &'static str, msg: String) {
         self.p.errors += 1;
         emit(&Event::Error { path: self.display(path), msg, code: code.into() });
+        // a deletion is tried again from the item picked
+        if self.spec.op == Op::Delete
+            && let Some(i) = self.top_of(path)
+        {
+            emit(&Event::Failed { item: RetryItem { top: self.tops[i], rel: PathBuf::new(), target: PathBuf::new(), copied: false } });
+        }
     }
 
     /// Whether `src` is the top of a read-only snapshot, which is never moved nor deleted
@@ -603,6 +696,9 @@ impl Engine {
             }
         }
 
+        if !self.spec.retry.is_empty() {
+            return self.transfer_failed(&dest, moving);
+        }
         // moves inside one subvolume are renames: no scan, no data
         let mut slow = Vec::new();
         if moving {
@@ -621,10 +717,12 @@ impl Engine {
                 // a PC's backup folder, or one that holds it, never moves away
                 if let Err(e) = confine::refuse_pc_write(&src, true) {
                     self.error(&src, &e);
+                    self.failed(&src, &target, false);
                     self.p.files_done += 1;
                     continue;
                 }
                 if self.snapshot_refused(&src) {
+                    self.failed(&src, &target, false);
                     continue;
                 }
                 self.p.current = self.display(&src);
@@ -638,6 +736,7 @@ impl Engine {
                     }
                     Err(e) => {
                         self.write_error(&src, &target, &e);
+                        self.failed(&src, &target, false);
                         self.p.files_done += 1;
                     }
                 }
@@ -659,6 +758,66 @@ impl Engine {
         for src in slow {
             let Some(name) = src.file_name().map(OsStr::to_os_string) else { continue };
             self.item(&src, &dest, &name, moving, true)?;
+        }
+        self.p.current.clear();
+        self.p.current_size = 0;
+        self.p.current_done = 0;
+        Ok(())
+    }
+
+    /// Only the items that failed the time before ([`Spec::retry`]), each to its own place.
+    fn transfer_failed(&mut self, dest: &Path, moving: bool) -> Step<()> {
+        let items = self.spec.retry.clone();
+        let mut todo = Vec::new();
+        for item in &items {
+            let (src, target) = (&item.rel, dest.join(&item.target));
+            if moving && self.snapshot_refused(src) {
+                self.failed(src, &target, false);
+                continue;
+            }
+            // copied already: only the original is left to remove
+            let same = |a: Metadata, b: Metadata| a.is_file() && b.is_file() && a.len() == b.len() && (a.mtime() - b.mtime()).abs() <= 2;
+            if moving && item.copied && fs::symlink_metadata(src).and_then(|a| Ok(same(a, fs::symlink_metadata(&target)?))).unwrap_or(false) {
+                self.checkpoint()?;
+                self.p.files_total += 1;
+                self.p.files_done += 1;
+                if let Err(e) = confine::refuse_pc_write(src, true).and_then(|()| fs::remove_file(src)) {
+                    self.error_msg(src, t!("copied, but the original cannot be deleted: {}", describe(&e)));
+                    self.failed(src, &target, true);
+                }
+                continue;
+            }
+            todo.push((src.clone(), target));
+        }
+        let sources: Vec<PathBuf> = todo.iter().map(|(s, _)| s.clone()).collect();
+        self.scan(&sources)?;
+        if !self.room_for(&sources, dest) {
+            return Ok(());
+        }
+        self.p.phase = if moving { "move" } else { "copy" }.into();
+        for (src, target) in todo {
+            let (Some(name), Some(dir)) = (target.file_name(), target.parent().and_then(|d| d.strip_prefix(dest).ok())) else { continue };
+            // a private folder is made only by its own copy, closed from the start
+            let made = if self.private(&src) { Ok(dest.join(dir)) } else { sync_dir(dest, dir) };
+            match made {
+                Ok(dir) => self.item(&src, &dir, name, moving, false)?,
+                Err(e) => {
+                    self.write_error(&src, &target, &e);
+                    self.failed(&src, &target, false);
+                    self.pass_tree(&src);
+                }
+            }
+        }
+        if moving {
+            for item in &items {
+                let Some(top) = self.top_of(&item.rel).map(|i| self.spec.sources[i].clone()) else { continue };
+                // the folders kept for what had failed go once empty
+                for dir in item.rel.ancestors().skip(1).take_while(|d| d.starts_with(&top)) {
+                    if confine::refuse_pc_write(dir, true).and_then(|()| fs::remove_dir(dir)).is_err() {
+                        break;
+                    }
+                }
+            }
         }
         self.p.current.clear();
         self.p.current_size = 0;
@@ -727,6 +886,7 @@ impl Engine {
                 let dest_ok = seen_dest.get(&rel).is_none_or(|was| Seen::still(was.as_ref(), &dest.join(&rel)));
                 if !src_ok || !dest_ok {
                     self.error_msg(&src, t!("changed since the comparison: not synchronized"));
+                    self.files.set(&src, FileState::Failed);
                     match fs::symlink_metadata(&src) {
                         Ok(meta) if meta.is_dir() => self.skip_tree(&src),
                         Ok(meta) => self.skip(&meta),
@@ -743,6 +903,7 @@ impl Engine {
                 Ok(d) => d,
                 Err(e) => {
                     self.error(&dest.join(rel.parent().unwrap_or(Path::new(""))), &e);
+                    self.files.set(&src, FileState::Failed);
                     match fs::symlink_metadata(&src) {
                         Ok(meta) if meta.is_dir() => self.skip_tree(&src),
                         Ok(meta) => self.skip(&meta),
@@ -762,6 +923,7 @@ impl Engine {
                 };
                 if let Err(why) = binned {
                     self.error_msg(&src, why);
+                    self.files.set(&src, FileState::Failed);
                     match fs::symlink_metadata(&src) {
                         Ok(meta) if meta.is_dir() => self.skip_tree(&src),
                         Ok(meta) => self.skip(&meta),
@@ -782,17 +944,27 @@ impl Engine {
         self.p.phase = "scan".into();
         self.p.scanning = true;
         let mut seen = 0u64;
-        walk(sources, |_, meta| {
+        // the folders the walk is in: how long the list was when it entered them
+        let mut within = Vec::new();
+        walk_in_order(sources, |path, meta| {
+            let Some(meta) = meta else {
+                self.files.leave(path, within.pop().unwrap_or_default());
+                return Ok(());
+            };
             seen += 1;
             if seen.is_multiple_of(512) {
                 self.checkpoint()?;
             }
             if meta.is_dir() {
                 self.p.dirs += 1;
+                within.push(self.files.count());
             } else {
+                let size = if meta.is_file() { meta.len() } else { 0 };
                 self.p.files_total += 1;
-                if meta.is_file() {
-                    self.p.bytes_total += meta.len();
+                self.p.bytes_total += size;
+                if self.files.on {
+                    let shown = self.display(path);
+                    self.files.add(path, size, || shown);
                 }
             }
             Ok(())
@@ -848,6 +1020,7 @@ impl Engine {
             Ok(meta) => meta,
             Err(e) => {
                 self.error(src, &e);
+                self.failed(src, &dest_dir.join(name), false);
                 return Ok(());
             }
         };
@@ -855,7 +1028,8 @@ impl Engine {
         // mount elsewhere) is never a PC's backup, and a move never takes one away
         if let Err(e) = confine::refuse_pc_write(dest_dir, false).and_then(|()| if moving { confine::refuse_pc_write(src, true) } else { Ok(()) }) {
             self.error(src, &e);
-            self.skip_tree(src);
+            self.failed(src, &dest_dir.join(name), false);
+            self.pass_tree(src);
             return Ok(());
         }
         let mut target = dest_dir.join(name);
@@ -871,10 +1045,17 @@ impl Engine {
         if meta.is_dir() {
             return self.dir(src, &meta, &target, existing, moving);
         }
+        if self.taken_out(src) {
+            self.files.set(src, FileState::Skipped);
+            self.skip(&meta);
+            return Ok(());
+        }
         let mut replace = false;
         if let Some(old) = existing {
+            let asked = self.answers;
             match self.decide(src, &meta, &target, &old)? {
                 Decision::Skip => {
+                    self.files.set(src, self.skipped_state(asked));
                     self.skip(&meta);
                     return Ok(());
                 }
@@ -882,7 +1063,8 @@ impl Engine {
                 Decision::Overwrite => {
                     if old.is_dir() {
                         self.error_msg(src, t!("a folder with the same name is in its place"));
-                        self.skip(&meta);
+                        self.failed(src, &target, false);
+                        self.pass(&meta);
                         return Ok(());
                     }
                     replace = true;
@@ -898,16 +1080,19 @@ impl Engine {
                     let len = if meta.is_file() { meta.len() } else { 0 };
                     self.free(len);
                     self.unverified(len);
+                    self.files.set(src, FileState::Done);
                     return Ok(());
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
                 Err(e) => {
                     self.write_error(src, &target, &e);
-                    self.skip(&meta);
+                    self.failed(src, &target, false);
+                    self.pass(&meta);
                     return Ok(());
                 }
             }
         }
+        self.files.set(src, FileState::Running);
         let t = meta.file_type();
         let start = (self.p.bytes_done, self.p.verify_bytes);
         let phase = self.p.phase.clone();
@@ -926,14 +1111,17 @@ impl Engine {
         match result {
             Ok(()) => {
                 self.p.files_done += 1;
+                self.files.set(src, FileState::Done);
                 if moving
                     && let Err(e) = fs::remove_file(src) {
                         self.error_msg(src, t!("copied, but the original cannot be deleted: {}", describe(&e)));
+                        self.failed(src, &target, true);
                     }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Cancelled),
             Err(e) => {
                 self.write_error(src, &target, &e);
+                self.failed(src, &target, false);
                 self.p.files_done += 1;
                 self.file_failed(start, if t.is_file() { meta.len() } else { 0 }, phase);
             }
@@ -943,6 +1131,11 @@ impl Engine {
 
     fn skip(&mut self, meta: &Metadata) {
         self.p.skipped += 1;
+        self.pass(meta);
+    }
+
+    /// An item over without a copy: skipped, or failed.
+    fn pass(&mut self, meta: &Metadata) {
         self.p.files_done += 1;
         if meta.is_file() {
             // skipped bytes count as handled, so the bar and the time left stay true
@@ -954,10 +1147,12 @@ impl Engine {
 
     fn dir(&mut self, src: &Path, meta: &Metadata, target: &Path, existing: Option<Metadata>, moving: bool) -> Step<()> {
         let mut target = target.to_path_buf();
+        let asked = self.answers;
         match existing {
             Some(old) if old.is_dir() => {} // merge into it
             Some(old) => match self.decide(src, meta, &target, &old)? {
                 Decision::Skip => {
+                    self.files.set(src, self.skipped_state(asked));
                     self.skip_tree(src);
                     return Ok(());
                 }
@@ -965,24 +1160,28 @@ impl Engine {
                 Decision::Overwrite => {
                     if let Err(e) = fs::remove_file(&target) {
                         self.write_error(src, &target, &e);
-                        self.skip_tree(src);
+                        self.failed(src, &target, false);
+                        self.pass_tree(src);
                         return Ok(());
                     }
                 }
             },
             None => {
-                if moving {
+                // whole, unless a file in it is to stay
+                if moving && !self.taken_out(src) {
                     match fs::rename(src, &target) {
                         Ok(()) => {
                             // the scan counted it: credit the whole tree at once
                             self.p.method = "rename".into();
                             self.credit_tree(&target);
+                            self.files.set(src, FileState::Done);
                             return Ok(());
                         }
                         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
                         Err(e) => {
                             self.write_error(src, &target, &e);
-                            self.skip_tree(src);
+                            self.failed(src, &target, false);
+                            self.pass_tree(src);
                             return Ok(());
                         }
                     }
@@ -999,7 +1198,8 @@ impl Engine {
             });
             if let Err(e) = made {
                 self.write_error(src, &target, &e);
-                self.skip_tree(src);
+                self.failed(src, &target, false);
+                self.pass_tree(src);
                 return Ok(());
             }
             self.made_dirs.push(target.clone());
@@ -1008,10 +1208,11 @@ impl Engine {
             Ok(rd) => rd.flatten().map(|e| e.file_name()).collect(),
             Err(e) => {
                 self.error(src, &e);
+                self.failed(src, &target, false);
                 return Ok(());
             }
         };
-        children.sort();
+        rynas_files::names::sort_natural(&mut children, |c| c);
         for child in children {
             self.item(&src.join(&child), &target, &child, moving, false)?;
         }
@@ -1059,18 +1260,31 @@ impl Engine {
     }
 
     fn skip_tree(&mut self, path: &Path) {
+        self.p.skipped += self.pass_tree(path);
+    }
+
+    /// [`Engine::pass`] for all the files under `path`: how many they are.
+    fn pass_tree(&mut self, path: &Path) -> u64 {
         let (files, bytes) = Self::walk_counts(path);
         self.p.files_done += files;
-        self.p.skipped += files;
         self.p.bytes_done += bytes;
         self.p.bytes_free += bytes;
         self.unverified(bytes);
+        files
+    }
+
+    /// The rule for the names already there, as it is now.
+    fn policy(&mut self) -> Policy {
+        if let Some(new) = self.shared.state.lock().unwrap().policy.take() {
+            self.apply_all = Some(new);
+        }
+        self.apply_all.unwrap_or(self.spec.conflict)
     }
 
     fn decide(&mut self, src: &Path, meta: &Metadata, target: &Path, old: &Metadata) -> Step<Decision> {
         let dir = target.parent().unwrap_or(Path::new("/"));
         let name = target.file_name().unwrap_or_default();
-        let policy = match self.apply_all.unwrap_or(self.spec.conflict) {
+        let policy = match self.policy() {
             Policy::Ask => self.ask(src, meta, target, old)?,
             p => p,
         };
@@ -1115,9 +1329,19 @@ impl Engine {
             if s.cancel {
                 return Err(Cancelled);
             }
+            // a rule for all of them answers this one too
+            if let Some(policy) = s.policy.take() {
+                self.apply_all = Some(policy);
+                if policy != Policy::Ask {
+                    drop(s);
+                    self.window = (Instant::now(), 0);
+                    return Ok(policy);
+                }
+            }
             if let Some((answer_id, action, all)) = s.answer.take()
                 && answer_id == id {
                     drop(s);
+                    self.answers += 1;
                     if all {
                         self.apply_all = Some(action);
                     }
@@ -2165,6 +2389,28 @@ fn walk<E>(roots: &[PathBuf], mut visit: impl FnMut(&Path, &Metadata) -> Result<
             && let Ok(rd) = confine::read_dir(&path) {
                 stack.extend(rd.flatten().map(|e| e.path()));
             }
+    }
+    Ok(())
+}
+
+/// Every item of the trees under `roots` in the order [`Engine::item`] does them; a folder
+/// again, without its metadata, once all in it was visited.
+fn walk_in_order<E>(roots: &[PathBuf], mut visit: impl FnMut(&Path, Option<&Metadata>) -> Result<(), E>) -> Result<(), E> {
+    let mut stack: Vec<(PathBuf, bool)> = roots.iter().rev().map(|r| (r.clone(), false)).collect();
+    while let Some((path, over)) = stack.pop() {
+        if over {
+            visit(&path, None)?;
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        visit(&path, Some(&meta))?;
+        if meta.is_dir() {
+            let mut names: Vec<OsString> = confine::read_dir(&path).map(|rd| rd.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+            rynas_files::names::sort_natural(&mut names, |n| n);
+            let inside: Vec<(PathBuf, bool)> = names.iter().rev().map(|n| (path.join(n), false)).collect();
+            stack.push((path, true));
+            stack.extend(inside);
+        }
     }
     Ok(())
 }

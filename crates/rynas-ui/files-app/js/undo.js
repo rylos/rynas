@@ -102,7 +102,7 @@ export function recordTransfer(id, op, sources, dest, fresh) {
         () => null,
       )),
     run: async () => {
-      const running = transfers.all().find((j) => j.id === id);
+      const running = transfers.latest(id);
       if (running && !transfers.finished(running)) throw notYet(t("files.undo.transfer_still_running"));
       const made = await (step.made || Promise.resolve(null));
       if (!made) throw new Error(t("files.undo.not_recorded"));
@@ -149,13 +149,18 @@ export function recordTransfer(id, op, sources, dest, fresh) {
   };
   push(step);
   // a quick job may have ended already, before its step was kept
-  const ended = transfers.all().find((j) => j.id === id);
+  const ended = transfers.latest(id);
   if (ended && transfers.finished(ended)) step.record();
 }
 
 /** A transfer job ended (main.js refreshAfter): its step records what it left, once. */
 export function jobFinished(job) {
-  for (const step of stack) if (step.job === job.id && step.record) step.record();
+  for (const step of stack) {
+    if (!step.record || transfers.latest(step.job)?.id !== job.id) continue;
+    // run again: what it left is more than the first time
+    if (step.job !== job.id) Object.assign(step, { job: job.id, made: null });
+    step.record();
+  }
 }
 
 /** Undoes the last step. */

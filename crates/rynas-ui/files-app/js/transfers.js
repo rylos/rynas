@@ -21,6 +21,7 @@ let unauth = false; // the session is gone: no polling until the page is back in
 let app = null;
 let firstPoll = true;
 const dialogs = new Map(); // id -> dialog view
+const became = new Map(); // a job run again -> its new id
 const seenFinished = new Set();
 const seenConflict = new Set();
 // failed jobs the user has seen in the drawer (the job objects are replaced at every poll)
@@ -48,11 +49,21 @@ const PHASES = {
   extract: [["extract", "files.transfers.extraction"], ["end", "files.transfers.done"]],
   sync: [["scan", "files.transfers.scan"], ["copy", "files.common.copy"], ["verify", "files.transfers.phase.verify"], ["end", "files.transfers.done"]],
 };
+// what to do with the names already there, as the NAS calls it
+const POLICIES = {
+  ask: "files.transfers.ask_each", skip: "files.common.skip", overwrite: "files.common.overwrite", rename: "files.common.keep_both", newer: "files.common.overwrite_newer",
+};
 const LIMITS = [0, 5, 10, 25, 50, 100, 200, 500];
 // speed samples kept per job: past this the older ones are thinned out (the NAS keeps as many)
 const MAX_SAMPLES = 2400;
 // the most recent samples are never thinned: the speed shown reads them
 const KEEP_RECENT = 240;
+
+/** Job `id`, or the one that took its place when it was run again. */
+export function latest(id) {
+  while (became.has(id)) id = became.get(id);
+  return jobs.get(id);
+}
 
 export const finished = (j) => ["done", "failed", "cancelled"].includes(j.state);
 // "done" where every item failed reads as a failure, with the first reason
@@ -199,7 +210,9 @@ export function stats(job) {
     const dt = (last[0] - s[k][0]) / 1000;
     return dt > 0 ? Math.max(0, (work(last) - work(s[k])) / dt) : 0;
   };
-  const now = job.state === "running" ? windowSpeed(2500) : 0;
+  // no data coming: the last speed says nothing any more, nor how long it will take
+  const flowing = job.state === "running" && !job.stalled_s;
+  const now = flowing ? windowSpeed(2500) : 0;
   const smooth = windowSpeed(10000);
   // the average leaves the free bytes out too; the percentage and the time left keep them
   const free = byBytes ? p.bytes_free || 0 : 0;
@@ -213,7 +226,7 @@ export function stats(job) {
   }
   const rate = smooth || avg;
   const remaining = Math.max(0, totalWork - doneWork);
-  const eta = job.state === "running" && rate > 0 && !p.scanning ? (remaining / rate) * 1000 : null;
+  const eta = flowing && rate > 0 && !p.scanning ? (remaining / rate) * 1000 : null;
   return { pct, now, avg, peak, eta, elapsed, byBytes, verify, verified, totalWork, doneWork };
 }
 
@@ -487,10 +500,43 @@ async function retryAndOpen(old, extra = {}) {
   } catch (e) {
     return errorToast(e);
   }
+  if (next?.id != null) became.set(old.id, next.id);
   nudgeTray();
   since = 0;
   await poll();
   if (next?.id != null && jobs.has(next.id)) openDialog(next.id);
+}
+
+/** The transfers waiting their turn, in their order. */
+function queued() {
+  const waiting = [...jobs.values()].filter((j) => j.state === "queued");
+  return waiting.sort((a, b) => (a.place ?? 1e9) - (b.place ?? 1e9) || (a.created || 0) - (b.created || 0));
+}
+
+/** What a queued transfer waits for. */
+function waitText(job) {
+  const other = job.waits_for && jobs.get(job.waits_for);
+  return other ? t("files.transfers.waits_for", { x: title(other) }) : t("files.transfers.waiting_another_transfer_finish");
+}
+
+/** Calls off every queued transfer, and `job` with them. */
+async function cancelAll(job) {
+  // the queue first: none of it starts in the place of the one that ends
+  for (const j of queued()) if (j.id !== job?.id) await control(j, "cancel");
+  if (job) control(job, "cancel", { all: true });
+}
+
+/** The errors of a job as a file: a text to read, or a table. */
+function saveErrors(job, as) {
+  const quote = (s) => `"${String(s).replace(/"/g, '""')}"`;
+  const rows = (job.errors || []).map((e) => [e.path, errorText(e)]);
+  // the mark tells spreadsheets it is UTF-8
+  const text = as === "csv" ? "\ufeff" + rows.map((r) => r.map(quote).join(",") + "\r\n").join("") : rows.map(([p, e]) => `${p}\n    ${e}\n`).join("");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: as === "csv" ? "text/csv" : "text/plain" }));
+  a.download = `${title(job).replace(/[\\/:*?"<>|“”]/g, "").trim()}.${as}`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
 function clearFinished() {
@@ -667,14 +713,15 @@ class JobDialog {
     const ttl = `xf-ttl-${job.id}`;
     this.dlg = h(`<dialog class="dlg xfer" tabindex="-1" aria-labelledby="${ttl}">
       <div class="xf-head"><div class="op">${svg(op.icon)}</div>
-        <div class="tt"><h2><span class="ttl" id="${ttl}"></span><span class="chip"></span></h2>
-          <div class="route"><span class="from"></span>${svg("forward")}<span class="to"></span></div></div>
+        <div class="tt"><h2><span class="ttl" id="${ttl}"></span><span class="chip"></span></h2></div>
         <button class="icon-btn b-min" title="${t("files.transfers.minimize_keeps_running")}" aria-label="${t("files.transfers.minimize_keeps_running")}">${svg("minimize")}</button>
       </div>
       <div class="xf-body">
+        <dl class="xf-ends"><dt>${t("files.transfers.from")}</dt><dd class="from"></dd><dt>${t("files.transfers.to")}</dt><dd class="to"></dd></dl>
         <div class="xf-steps"></div>
         <div class="xf-pct">
           <div class="big"><span class="pct">0</span><small>%</small></div>
+          <div class="eta"></div>
           <div class="side"><div class="bytes"></div><div class="files"></div></div>
         </div>
         <div class="pbar big main glide" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-labelledby="${ttl}"><div class="fill"></div><div class="verify"></div></div>
@@ -685,16 +732,26 @@ class JobDialog {
         <div class="xf-stats"></div>
         <div class="xf-current"></div>
         <div class="xf-conflict" hidden></div>
-        <details class="xf-errors" hidden><summary></summary><ul></ul></details>
-        <details class="xf-queue" hidden><summary></summary><ul></ul></details>
+        <details class="xf-errors" hidden><summary></summary><ul></ul>
+          <div class="save"><span></span><button type="button" class="btn" data-as="txt">${t("files.transfers.save_text")}</button><button type="button" class="btn" data-as="csv">${t("files.transfers.save_csv")}</button></div></details>
+        <details class="xf-files" hidden><summary></summary><div class="list" tabindex="0" aria-label="${t("files.transfers.files_list")}"><div class="room"></div></div></details>
+        <details class="xf-queue" hidden><summary></summary><ul></ul><div class="save"><button type="button" class="btn b-allcancel">${t("files.transfers.cancel_queue")}</button></div></details>
         <div class="xf-summary" role="status" hidden></div>
       </div>
+      <div class="xf-ask" hidden><b></b><div class="acts">
+        <button class="btn" data-a="one">${t("files.transfers.cancel_this")}</button>
+        <button class="btn" data-a="all">${t("files.transfers.cancel_all")}</button>
+        <button class="btn primary" data-a="none">${t("files.transfers.keep_going")}</button></div></div>
+      <div class="xf-opts">
+        <label class="lim">${svg("zap")}<span>${t("files.transfers.limit")}</span> <select class="limit" aria-label="${t("files.common.speed_limit")}">${LIMITS.map((l) => `<option value="${l}">${l ? speed(l * 1024 * 1024) : t("files.transfers.none")}</option>`).join("")}</select></label>
+        <label class="exist"><span>${t("files.transfers.if_exists")}</span> <select class="policy">${Object.entries(POLICIES).map(([k, v]) => `<option value="${k}">${t(v)}</option>`).join("")}</select></label>
+        <label class="close-end"><input type="checkbox" class="b-endclose">${t("files.transfers.close_at_end")}</label></div>
       <div class="xf-foot">
-        <div class="left"><span class="lim">${svg("zap")}<span>${t("files.transfers.limit")}</span></span><select class="limit" aria-label="${t("files.common.speed_limit")}">${LIMITS.map((l) => `<option value="${l}">${l ? speed(l * 1024 * 1024) : t("files.transfers.none")}</option>`).join("")}</select><label class="close-end"><input type="checkbox" class="b-endclose">${t("files.transfers.close_at_end")}</label></div>
         <button class="btn b-start" hidden>${t("files.transfers.start_now")}</button>
         <button class="btn b-pause"></button>
         <button class="btn b-cancel">${svg("stop")} ${t("files.common.cancel")}</button>
         <button class="btn b-retry" hidden>${svg("refresh")} ${t("files.common.retry")}</button>
+        <button class="btn b-failed" hidden></button>
         <button class="btn b-open" hidden>${svg("external")} ${t("files.transfers.open_destination")}</button>
         <button class="btn primary b-close" hidden>${t("files.common.close")}</button>
       </div></dialog>`);
@@ -711,13 +768,44 @@ class JobDialog {
     this.sawRunning = false;
     $(".b-endclose", this.dlg).onchange = (e) => (this.closeAtEnd = e.target.checked);
     $(".b-close", this.dlg).onclick = () => this.dlg.close();
-    $(".b-cancel", this.dlg).onclick = () => control(this.job, "cancel");
+    const askBox = $(".xf-ask", this.dlg);
+    $(".b-cancel", this.dlg).onclick = () => {
+      const n = this.job.state === "queued" ? 0 : queued().filter((j) => j.id !== this.job.id).length;
+      if (!n) return control(this.job, "cancel");
+      // others wait behind it: only this one, or all of them?
+      $("b", askBox).textContent = count(n, "files.transfers.cancel_with_queue", int);
+      askBox.hidden = false;
+      $("[data-a=none]", askBox).focus();
+    };
+    askBox.onclick = (e) => {
+      const a = e.target.closest("button")?.dataset.a;
+      if (!a) return;
+      askBox.hidden = true;
+      this.dlg.focus();
+      if (a === "one") control(this.job, "cancel");
+      if (a === "all") cancelAll(this.job);
+    };
+    $(".b-allcancel", this.dlg).onclick = () => cancelAll();
+    this.queueOrder();
+    this.fileList();
+    $(".xf-errors .save", this.dlg).onclick = (e) => {
+      const as = e.target.closest("button")?.dataset.as;
+      if (as) saveErrors(this.job, as);
+    };
+    $(".b-failed", this.dlg).onclick = () => {
+      this.dlg.close();
+      retryAndOpen(this.job, { failed: true });
+    };
+    $(".policy", this.dlg).onchange = async (e) => {
+      const sel = e.target;
+      if (!(await control(this.job, "policy", { policy: sel.value }))) sel.value = this.job.policy;
+    };
     $(".b-start", this.dlg).onclick = () => control(this.job, "start");
     // the jobs waiting for this one: started at once, or called off
     $(".xf-queue ul", this.dlg).onclick = (e) => {
       const b = e.target.closest("button[data-a]");
-      const other = b && jobs.get(+b.dataset.id);
-      if (other) control(other, b.dataset.a);
+      const other = b && (jobs.get(+b.dataset.id) || jobs.get(b.dataset.id));
+      if (other && b.dataset.a !== "grip") control(other, b.dataset.a);
     };
     $(".b-pause", this.dlg).onclick = () => control(this.job, this.job.state === "paused" ? "resume" : "pause");
     $(".b-retry", this.dlg).onclick = () => {
@@ -916,14 +1004,14 @@ class JobDialog {
     const op = OP[job.op] || OP.copy;
     const r = route(job);
     const state = shownState(job);
-    $(".ttl", d).textContent = finished(job) ? (state === "done" ? doneLabel(job, op) : title(job)) : t(op.running);
+    $(".ttl", d).textContent = finished(job) ? (state === "done" ? doneLabel(job, op) : title(job)) : state === "queued" ? title(job) : t(op.running);
     $(".ttl", d).title = title(job);
     const chip = $(".chip", d);
     chip.className = "chip " + state;
     chip.textContent = t(STATE[state]);
     $(".from", d).textContent = r.from;
     $(".from", d).title = job.info.sources.join("\n");
-    $(".to", d).textContent = r.to || "";
+    $(".to", d).textContent = $(".to", d).title = r.to || "";
 
     // phases
     const phases = PHASES[job.op] || PHASES.copy;
@@ -965,7 +1053,8 @@ class JobDialog {
     if (p.scanning) bar.removeAttribute("aria-valuenow");
     else bar.setAttribute("aria-valuenow", String(Math.min(100, Math.floor(st.pct * 100))));
 
-    const subL = job.cancelling ? t("files.transfers.canceling") : job.state === "queued" ? t("files.transfers.waiting_another_transfer_finish") : job.state === "paused" ? t("files.transfers.paused") : job.state === "conflict" ? t("files.transfers.waiting_choice") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : p.scanning ? t("files.transfers.counting_files_folders") : "";
+    const held = job.limit > 0 && st.byBytes && st.now >= job.limit * 0.85;
+    const subL = job.cancelling ? t("files.transfers.canceling") : job.state === "queued" ? waitText(job) : job.state === "paused" ? t("files.transfers.paused") : job.state === "conflict" ? t("files.transfers.waiting_choice") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : p.scanning ? t("files.transfers.counting_files_folders") : held ? t("files.transfers.held_by_limit") : "";
     $(".sub-l", d).textContent = subL;
     const notes = [];
     // what no verification will read (skipped, renamed) is left out of both numbers
@@ -976,14 +1065,12 @@ class JobDialog {
 
     // stats
     const running = job.state === "running";
-    const end = st.eta != null ? Date.now() + st.eta : null;
+    $(".eta", d).textContent = st.eta != null ? `~ ${t("files.transfers.time_left", { d: duration(st.eta) })} · ${t("files.transfers.ends_at", { time: clock(Date.now() + st.eta) })}` : "";
     const cells = [
       [t("files.transfers.speed"), !running ? "—" : st.byBytes ? speed(st.now) : t("files.transfers.n_s", { n: perSecond(st.now) }), true],
       [t("files.transfers.average"), st.byBytes ? speed(st.avg) : "—"],
       [t("files.transfers.peak"), st.byBytes ? speed(st.peak) : "—"],
       [t("files.transfers.elapsed"), duration(st.elapsed)],
-      [t("files.transfers.remaining"), finished(job) ? "—" : st.eta != null ? "~ " + duration(st.eta) : p.scanning ? t("files.transfers.estimating") : "—", true],
-      [t("files.transfers.expected_end"), end ? clock(end) : finished(job) && job.finished ? clock(job.finished) : "—"],
     ];
     setHTML($(".xf-stats", d), cells.map(([k, v, hl]) => `<div class="stat ${hl ? "hl" : ""}"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join(""));
 
@@ -1002,7 +1089,8 @@ class JobDialog {
     if (!tickOnly) {
       this.renderConflict(job);
       this.renderErrors(job);
-      this.renderQueue(job);
+      this.renderFiles(job);
+      this.renderQueue();
     }
 
     // the end
@@ -1053,6 +1141,10 @@ class JobDialog {
     $(".b-close", d).hidden = !finished(job);
     $(".b-endclose", d).checked = this.closeAtEnd;
     $(".b-open", d).hidden = !finished(job) || !job.info.dest;
+    if (finished(job)) $(".xf-ask", d).hidden = true;
+    const failed = $(".b-failed", d);
+    failed.hidden = !finished(job) || !job.failed;
+    if (job.failed) setHTML(failed, `${svg("refresh")} ${esc(count(job.failed, "files.transfers.retry_failed", int))}`);
     $(".b-retry", d).hidden = !job.interrupted;
     // its temporary files are still being removed: Retry once that is over
     $(".b-retry", d).disabled = !!job.cleaning;
@@ -1068,10 +1160,11 @@ class JobDialog {
     }
     // no speed limit for uploads from this computer: the browser sends as fast as it can
     // a finished job has no speed limit: the place goes to its buttons (a phone is narrow)
-    $(".xf-foot .left", d).style.display = finished(job) ? "none" : "";
-    // (the box "Close at the end" stays: it is in .left, shown while the transfer runs)
-    const noLimit = job.op === "delete" || job.source === "local";
-    for (const el of [$(".xf-foot .lim", d), $(".limit", d)]) el.style.visibility = noLimit ? "hidden" : "visible";
+    $(".xf-opts", d).hidden = finished(job);
+    $(".xf-opts .lim", d).hidden = job.op === "delete" || job.source === "local";
+    const exist = $(".policy", d);
+    exist.parentElement.hidden = job.source === "local" || (job.op !== "copy" && job.op !== "move");
+    if (activeElement() !== exist) exist.value = job.policy || "ask";
     const sel = $(".limit", d);
     const mb = Math.round((job.limit || 0) / 1024 / 1024);
     if (activeElement() !== sel) {
@@ -1132,25 +1225,177 @@ class JobDialog {
     const key = `${errs.length}/${job.progress.errors}`;
     if (this.errorsKey === key) return;
     this.errorsKey = key;
-    $("summary", box).textContent = count(job.progress.errors || errs.length, "files.transfers.count.errors", int);
+    const all = job.progress.errors || errs.length;
+    $("summary", box).textContent = count(all, "files.transfers.count.errors", int);
+    // the NAS keeps the first ones only
+    $(".save span", box).textContent = all > errs.length ? t("files.transfers.first_of", { n: int(errs.length), total: int(all) }) : "";
     $("ul", box).innerHTML = errs.map((e) => `<li><span title="${esc(e.path)}">${esc(e.path)}</span><span title="${esc(e.msg || "")}">${esc(errorText(e))}</span></li>`).join("");
   }
 
-  /** The other transfers waiting their turn, folded away until asked for. */
-  renderQueue(job) {
+  /** The list of the files: its rows are asked for only while it is open, and only the ones in view are drawn. */
+  fileList() {
+    const list = $(".xf-files .list", this.dlg);
+    this.fl = { rows: [], rev: 0, more: 0, total: 0, asked: 0, busy: false, last: false, running: -1, follow: true };
+    $(".xf-files", this.dlg).addEventListener("toggle", () => this.renderFiles(this.job));
+    list.addEventListener("scroll", () => this.drawFiles());
+    // looking around stops it from following the file being copied, until that is in view again
+    for (const ev of ["wheel", "pointerdown", "touchmove", "keydown"]) list.addEventListener(ev, () => (this.fl.follow = false), { passive: true });
+    list.onclick = async (e) => {
+      const b = e.target.closest("button[data-i]");
+      const row = b && this.fl.rows[+b.dataset.i];
+      if (!row) return;
+      const out = row[2] === "waiting";
+      if (await control(this.job, "skip", { file: +b.dataset.i, out })) row[2] = out ? "out" : "waiting";
+      this.drawFiles();
+    };
+  }
+
+  async renderFiles(job) {
+    const box = $(".xf-files", this.dlg);
+    const fl = this.fl;
+    box.hidden = !job.listed || job.listed < 2;
+    if (box.hidden) return;
+    $("summary", box).textContent = count(Math.max(job.listed, job.progress.files_total || 0), "files.common.count.files", int);
+    if (!box.open) return;
+    const over = finished(job);
+    // once more after the end, then there is nothing new to ask
+    if (!fl.busy && !fl.last && (Date.now() - fl.asked > 600 || fl.rows.length < fl.total)) {
+      fl.busy = true;
+      fl.asked = Date.now();
+      try {
+        const v = await api.jobFiles(job.id, fl.rows.length, fl.rev);
+        for (const [i, state] of v.set) fl.rows[i][2] = state;
+        fl.rows.push(...v.rows);
+        // rows still to come were not in this answer: their changes come with them
+        fl.rev = v.rev;
+        fl.more = v.more;
+        fl.total = v.total;
+        fl.running = fl.rows.findIndex((r) => r[2] === "running");
+        fl.last = over && fl.rows.length >= fl.total;
+      } catch {
+        // the job is gone, or the NAS away: the next update asks again
+      }
+      fl.busy = false;
+      if (!this.dlg.isConnected) return;
+      if (fl.rows.length < fl.total) setTimeout(() => this.renderFiles(this.job));
+    }
+    this.drawFiles();
+  }
+
+  drawFiles() {
+    const ROW = 24;
+    const { fl, job } = this;
+    const list = $(".xf-files .list", this.dlg);
+    const room = $(".room", list);
+    const n = fl.rows.length + (fl.more ? 1 : 0);
+    room.style.height = n * ROW + "px";
+    list.style.height = Math.min(n, 8) * ROW + "px";
+    const at = fl.running * ROW;
+    if (fl.running >= 0) {
+      if (fl.follow) list.scrollTop = Math.max(0, at - ROW);
+      else if (at >= list.scrollTop && at + ROW <= list.scrollTop + list.clientHeight) fl.follow = true;
+    }
+    const over = finished(job);
+    // the folder picked is named above already
+    const base = job.info.sources.length === 1 ? baseName(job.info.sources[0]) + "/" : "";
+    const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 4);
+    const end = Math.min(n, first + 18);
+    const word = { out: t("files.transfers.to_skip"), skipped: t("files.transfers.was_skipped"), exists: t("files.transfers.was_there"), failed: t("files.transfers.was_failed") };
+    const mark = { done: svg("check"), failed: svg("alert"), running: "●", waiting: "○" };
+    let html = "";
+    for (let i = first; i < end; i++) {
+      const row = fl.rows[i];
+      const style = `style="top:${i * ROW}px"`;
+      if (!row) {
+        html += `<div class="f more" ${style}>${esc(t("files.transfers.more_files", { n: int(fl.more) }))}</div>`;
+        continue;
+      }
+      const [path, bytes, state] = row;
+      const name = base && path.startsWith(base) ? path.slice(base.length) : path;
+      const cut = name.lastIndexOf("/") + 1;
+      const undone = over && ["waiting", "out", "running"].includes(state);
+      const note = undone ? t("files.transfers.not_done") : word[state] || (state === "running" ? `${pctText(fileShare(job.progress), false)}%` : size(bytes));
+      const tip = t(state === "out" ? "files.transfers.put_back" : "files.transfers.skip_file");
+      const act = !over && (state === "waiting" || state === "out") ? `<button type="button" class="icon-btn" data-i="${i}" title="${esc(tip)}" aria-label="${esc(tip)}">${svg(state === "out" ? "refresh" : "close")}</button>` : "";
+      html += `<div class="f ${undone ? "undone" : state}" ${style} title="${esc(path)}"><i>${(!undone && mark[state]) || "–"}</i><span class="p"><span>${esc(name.slice(0, cut))}</span><b>${esc(name.slice(cut))}</b></span><span class="n">${esc(note)}</span>${act}</div>`;
+    }
+    const focused = activeElement()?.dataset?.i;
+    const mine = focused !== undefined && room.contains(activeElement());
+    setHTML(room, html);
+    if (mine && !room.contains(activeElement())) ($(`button[data-i="${focused}"]`, room) || list).focus({ preventScroll: true });
+  }
+
+  /** The transfers waiting their turn, folded away until asked for. */
+  renderQueue() {
     const box = $(".xf-queue", this.dlg);
-    const waiting = [...jobs.values()].filter((j) => j.id !== job.id && j.state === "queued").sort((a, b) => (a.created || 0) - (b.created || 0) || a.id - b.id);
-    box.hidden = !waiting.length;
-    if (!waiting.length) return;
+    if (this.dragging) return;
+    const waiting = queued();
+    box.hidden = !waiting.some((j) => j.id !== this.job.id);
+    if (box.hidden) return;
     $("summary", box).textContent = count(waiting.length, "files.transfers.count.queued", int);
-    const startNow = esc(t("files.transfers.start_now"));
-    const cancel = esc(t("files.common.cancel"));
+    const [startNow, cancel, order] = ["files.transfers.start_now", "files.common.cancel", "files.transfers.drag_order"].map((k) => esc(t(k)));
+    const sortable = waiting.filter((j) => j.source !== "local").length > 1;
+    const focused = activeElement();
+    const back = focused?.dataset?.id && box.contains(focused) ? `button[data-a="${focused.dataset.a}"][data-id="${focused.dataset.id}"]` : "";
     setHTML($("ul", box), waiting.map((j) => {
       const r = route(j);
       const op = OP[j.op] || OP.copy;
-      const start = j.source === "local" ? "" : `<button type="button" class="icon-btn" data-a="start" data-id="${j.id}" title="${startNow}" aria-label="${startNow}">${svg("play")}</button>`;
-      return `<li>${svg(op.icon)}<div class="tt"><b title="${esc(title(j))}">${esc(title(j))}</b><small>${esc(r.from)} → ${esc(r.to || "")}</small></div>${start}<button type="button" class="icon-btn" data-a="cancel" data-id="${j.id}" title="${cancel}" aria-label="${cancel}">${svg("stop")}</button></li>`;
+      const remote = j.source !== "local";
+      const start = remote ? `<button type="button" class="icon-btn" data-a="start" data-id="${j.id}" title="${startNow}" aria-label="${startNow}">${svg("play")}</button>` : "";
+      const grip = remote && sortable ? `<button type="button" class="grip" data-a="grip" data-id="${j.id}" title="${order}" aria-label="${order}">⠿</button>` : "";
+      return `<li class="${j.id === this.job.id ? "me" : ""}" data-id="${remote ? j.id : ""}">${grip}${svg(op.icon)}<div class="tt" title="${esc(waitText(j))}"><b>${esc(title(j))}</b><small>${esc(r.from)} → ${esc(r.to || "")}</small></div>${start}<button type="button" class="icon-btn" data-a="cancel" data-id="${j.id}" title="${cancel}" aria-label="${cancel}">${svg("stop")}</button></li>`;
     }).join(""));
+    if (back && !box.contains(activeElement())) $(back, box)?.focus();
+  }
+
+  /** The order of the queue: a row dragged by its handle, or moved with the arrows. */
+  queueOrder() {
+    const ul = $(".xf-queue ul", this.dlg);
+    const rows = () => [...ul.children].filter((li) => li.dataset.id);
+    const put = async (id, slot) => {
+      const ids = rows().map((li) => +li.dataset.id);
+      const from = ids.indexOf(id);
+      if (slot === from || slot === from + 1 || slot < 0 || slot > ids.length) return;
+      await control(jobs.get(id), "move", { before: ids[slot] });
+      await poll();
+    };
+    ul.addEventListener("keydown", (e) => {
+      const id = e.target.dataset?.a === "grip" && +e.target.dataset.id;
+      const step = { ArrowUp: -1, ArrowDown: 2 }[e.key];
+      if (!id || !step) return;
+      e.preventDefault();
+      put(id, rows().findIndex((li) => +li.dataset.id === id) + step);
+    });
+    ul.addEventListener("pointerdown", (e) => {
+      const grip = e.target.closest(".grip");
+      if (!grip || e.button) return;
+      e.preventDefault();
+      const id = +grip.dataset.id;
+      let slot = null;
+      this.dragging = true;
+      grip.setPointerCapture(e.pointerId);
+      grip.closest("li").classList.add("drag");
+      const clear = () => rows().forEach((li) => li.classList.remove("before", "after"));
+      grip.onpointermove = (m) => {
+        const all = rows();
+        slot = all.filter((li) => {
+          const b = li.getBoundingClientRect();
+          return m.clientY > b.top + b.height / 2;
+        }).length;
+        clear();
+        if (slot < all.length) all[slot].classList.add("before");
+        else all[all.length - 1].classList.add("after");
+      };
+      const drop = (ok) => {
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+        clear();
+        grip.closest("li").classList.remove("drag");
+        this.dragging = false;
+        if (ok && slot !== null) put(id, slot);
+      };
+      grip.onpointerup = () => drop(true);
+      grip.onpointercancel = () => drop(false);
+    });
   }
 
   /** The speed chart: throughput against progress (or time), with the average. */

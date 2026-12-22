@@ -22,11 +22,15 @@ use rynas_api_types::error_codes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::filelist::{FileList, MAX_KEPT};
 use super::protocol::{Command, ConflictInfo, Event, Op, Policy, Progress, Spec, Status};
+use super::queue::Needs;
 use crate::identity::User;
 use crate::wire::ApiError;
 
-const MAX_PARALLEL: usize = 2;
+/// Jobs moving data at once, whatever disks they use ([`super::queue`] keeps those of one
+/// disk apart).
+const MAX_PARALLEL: usize = 8;
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 /// Speed series cap per job (M1): past it the older samples are thinned ([`thin_samples`]).
 const MAX_SAMPLES: usize = 2400;
@@ -118,6 +122,22 @@ pub struct JobView {
     /// cancel asked, the worker not stopped yet (it is made to within seconds)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelling: bool,
+    /// queued: its place among the user's queued jobs
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<usize>,
+    /// queued: the user's job it waits for; 0 for someone else's, or for too many at once
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<u64>,
+    /// files in its list (`jobs/files`)
+    #[serde(skip_serializing_if = "is_none")]
+    pub listed: usize,
+    /// ended: the items that failed and can be tried again on their own
+    #[serde(skip_serializing_if = "is_none")]
+    pub failed: usize,
+}
+
+fn is_none(n: &usize) -> bool {
+    *n == 0
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -276,6 +296,11 @@ struct Job {
     proc: Proc,
     /// Set when the job starts: its end is told through [`Hooks::job_finished`].
     hooks: Option<Arc<dyn Hooks>>,
+    needs: Needs,
+    /// queued: the job it waits for and its owner, as [`Manager::schedule`] last found; none
+    /// for the limit on jobs at once
+    blocked: Option<(u64, String)>,
+    files: FileList,
 }
 
 impl Job {
@@ -296,6 +321,7 @@ impl Job {
         }
         self.view.state = state;
         if state.finished() {
+            self.view.cancelling = false;
             self.finished_at = Some(Instant::now());
             self.view.finished = Some(now_ms());
             self.stdin = None;
@@ -449,7 +475,7 @@ pub struct Manager {
 }
 
 /// `jobs/control`
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct Control {
     pub id: u64,
     pub action: String,
@@ -463,6 +489,18 @@ pub struct Control {
     pub conflict: Option<u64>,
     #[serde(default)]
     pub password: Option<String>,
+    /// retry: only the items that failed
+    #[serde(default)]
+    pub failed: bool,
+    /// skip: the file's place in the list…
+    #[serde(default)]
+    pub file: Option<u32>,
+    /// …taken out (true) or put back
+    #[serde(default)]
+    pub out: bool,
+    /// move: the queued job it goes before; none for the end of the queue
+    #[serde(default)]
+    pub before: Option<u64>,
 }
 
 fn kind_of(op: Op) -> &'static str {
@@ -562,10 +600,13 @@ impl Manager {
             task_id: None,
             stalled_s: 0,
             cancelling: false,
+            place: None,
+            waits_for: None,
+            listed: 0,
+            failed: 0,
         };
         journal(self.journal(), &JournalEntry { id, user: user.clone(), admin, spec: spec.without_secrets(), info: view.info.clone(), created: view.created, cleanup_only: false });
-        // deletions are quick and should not wait behind a big copy
-        let force = spec.op == Op::Delete;
+        let needs = Needs::of(&spec);
         let job = Job {
             view,
             owner: user.name.clone(),
@@ -578,12 +619,15 @@ impl Manager {
             last_sample: None,
             start_instant: None,
             finished_at: None,
-            force,
+            force: false,
             cleaning: false,
             task: None,
             last_pct: None,
             proc: Proc::default(),
             hooks: None,
+            needs,
+            blocked: None,
+            files: FileList::default(),
         };
         {
             let mut list = self.inner.jobs.lock().unwrap();
@@ -597,11 +641,19 @@ impl Manager {
     /// `jobs`: the user's jobs, with only the samples taken after `since` (ms).
     pub fn list(&self, user: &str, since: u64) -> Value {
         let list = self.inner.jobs.lock().unwrap();
+        let mut queued = 0;
         let views: Vec<JobView> = list
             .iter()
             .filter(|j| j.owner == user)
             .map(|j| {
                 let mut v = j.view.clone();
+                if v.state == State::Queued {
+                    v.place = Some(queued);
+                    queued += 1;
+                    v.waits_for = Some(j.blocked.as_ref().filter(|(_, owner)| owner == user).map_or(0, |(id, _)| *id));
+                }
+                v.listed = j.files.len();
+                v.failed = if v.state == State::Done { j.files.failed(v.progress.errors).len() } else { 0 };
                 v.active_ms = j.active_ms();
                 v.stalled_s = j.stalled().map_or(0, |d| d.as_secs());
                 v.cleaning = j.cleaning;
@@ -611,6 +663,14 @@ impl Manager {
             })
             .collect();
         json!({ "jobs": views, "now": now_ms() })
+    }
+
+    /// `jobs/files`: what changed in the list of a job's files for an interface that has the
+    /// first `have` of them as of `rev` ([`FileList::since`]).
+    pub fn files(&self, user: &str, id: u64, have: usize, rev: u32) -> Result<Value, ApiError> {
+        let list = self.inner.jobs.lock().unwrap();
+        let job = list.iter().find(|j| j.view.id == id && j.owner == user).ok_or_else(|| ApiError::not_found(t!("no such transfer")))?;
+        Ok(job.files.since(have, rev))
     }
 
     /// Whether `user` has a job that is not finished (queued, running, paused, waiting for
@@ -635,7 +695,7 @@ impl Manager {
             list.iter().find(|j| j.view.task_id.as_deref() == Some(task_id)).map(|j| (j.owner.clone(), j.view.id))
         };
         if let Some((owner, id)) = found {
-            let _ = self.control(&owner, Control { id, action: "cancel".into(), policy: None, all: false, bps: None, conflict: None, password: None });
+            let _ = self.control(&owner, Control { id, action: "cancel".into(), ..Default::default() });
         }
     }
 
@@ -655,13 +715,28 @@ impl Manager {
         }
     }
 
-    /// `jobs/control`: pause, resume, cancel, answer, limit, start, retry, dismiss.
+    /// `jobs/control`: pause, resume, cancel (`all`: the user's queued jobs too), answer,
+    /// limit, policy, skip, start, move, retry (`failed`: only what failed), dismiss.
     pub fn control(&self, user: &str, c: Control) -> Result<Value, ApiError> {
         let journal = self.journal().to_path_buf();
         let mut list = self.inner.jobs.lock().unwrap();
         let Some(index) = list.iter().position(|j| j.view.id == c.id && j.owner == user) else {
             return Err(ApiError::not_found(t!("no such transfer")));
         };
+        // the queue first: none of it starts in the place of the job that ends
+        if c.action == "cancel" && c.all {
+            for job in list.iter_mut().filter(|j| j.owner == user && j.view.state == State::Queued && j.view.id != c.id) {
+                job.view.msg = t!("cancelled");
+                job.view.code = CODE_CANCELLED.into();
+                job.set_state(State::Cancelled, &journal);
+            }
+        }
+        if c.action == "move" {
+            let ok = reorder(&mut list, user, c.id, c.before)?;
+            drop(list);
+            self.schedule();
+            return Ok(json!({ "ok": ok }));
+        }
         let job = &mut list[index];
         let ok = match c.action.as_str() {
             "pause" if job.view.state == State::Running => {
@@ -723,11 +798,27 @@ impl Manager {
                 job.spec.limit = bps;
                 job.view.state == State::Queued || job.send(&Command::Limit { bps })
             }
+            // from now on, for the names already there
+            "policy" if !job.view.state.finished() => {
+                let policy = c.policy.unwrap_or_default();
+                let ok = job.view.state == State::Queued || job.send(&Command::Policy { policy });
+                if ok {
+                    job.view.policy = policy;
+                    job.spec.conflict = policy;
+                    // it answers the question waiting as well
+                    if policy != Policy::Ask && job.view.conflict.take().is_some() && job.view.state == State::Conflict {
+                        job.set_state(State::Running, &journal);
+                    }
+                }
+                ok
+            }
+            // a file whose turn comes meanwhile is done all the same: its state says so
+            "skip" if !job.view.state.finished() => {
+                c.file.is_some_and(|file| job.files.take_out(file, c.out) && job.send(&Command::Skip { file, out: c.out }))
+            }
             "start" if job.view.state == State::Queued => {
                 job.force = true;
-                drop(list);
-                self.schedule();
-                return Ok(json!({ "ok": true }));
+                true
             }
             "retry" | "dismiss" if job.cleaning => {
                 return Err(ApiError::new(409, t!("the temporary files are still being cleaned up: try again shortly")).code(error_codes::BUSY));
@@ -743,11 +834,15 @@ impl Manager {
                 }
                 let job = &list[index];
                 // the same job again, with the archive's password
-                let mut spec = job.spec.clone();
+                let (mut spec, info) = if c.failed {
+                    only_failed(job).ok_or_else(|| ApiError::conflict(t!("nothing that failed can be tried again on its own")))?
+                } else {
+                    (job.spec.clone(), job.view.info.clone())
+                };
                 if c.password.is_some() {
                     spec.password = c.password;
                 }
-                let (user, admin, info) = (job.user.clone(), job.admin, job.view.info.clone());
+                let (user, admin) = (job.user.clone(), job.admin);
                 list.remove(index);
                 drop(list);
                 // the connections as saved now: a job back from the journal has no
@@ -763,32 +858,37 @@ impl Manager {
             }
             _ => false,
         };
+        // a job out of the queue, started by hand, or paused leaves its place to others
+        drop(list);
+        self.schedule();
         Ok(json!({ "ok": ok }))
     }
 
-    /// Starts queued jobs while there is room, and forced ones at once.
+    /// Starts the queued jobs that wait for nothing ([`plan`]).
     fn schedule(&self) {
         let journal = self.journal().to_path_buf();
         let mut list = self.inner.jobs.lock().unwrap();
-        let mut running = list.iter().filter(|j| !j.view.state.finished() && j.view.state != State::Queued).count();
-        let ids: Vec<u64> = list.iter().filter(|j| j.view.state == State::Queued && !j.cleaning).map(|j| j.view.id).collect();
-        for id in ids {
-            let job = list.iter_mut().find(|j| j.view.id == id).expect("listed above");
-            if running >= MAX_PARALLEL && !job.force {
-                continue;
+        // again when one could not start: the ones behind it may
+        loop {
+            let due = plan(&mut list);
+            let mut refused = false;
+            for id in due {
+                let job = list.iter_mut().find(|j| j.view.id == id).expect("listed above");
+                match self.spawn(job) {
+                    Ok(stdout) => {
+                        let m = self.clone();
+                        std::thread::spawn(move || m.follow(id, stdout));
+                    }
+                    Err(e) => {
+                        job.view.msg = t!("the copy cannot start: {}", e);
+                        job.view.code = error_codes::INTERNAL.into();
+                        job.set_state(State::Failed, &journal);
+                        refused = true;
+                    }
+                }
             }
-            running += 1;
-            match self.spawn(job) {
-                Ok(stdout) => {
-                    let m = self.clone();
-                    std::thread::spawn(move || m.follow(id, stdout));
-                }
-                Err(e) => {
-                    job.view.msg = t!("the copy cannot start: {}", e);
-                    job.view.code = error_codes::INTERNAL.into();
-                    job.set_state(State::Failed, &journal);
-                    running -= 1;
-                }
+            if !refused {
+                return;
             }
         }
     }
@@ -839,7 +939,18 @@ impl Manager {
                     if job.view.state == State::Running {
                         job.set_state(State::Conflict, &journal);
                     }
+                    // its disks are free until the answer
+                    drop(list);
+                    self.schedule();
                 }
+                Event::Files { add, set, more } => {
+                    let grew = !add.is_empty();
+                    job.files.update(add, set, more);
+                    if grew {
+                        trim_lists(&mut list);
+                    }
+                }
+                Event::Failed { item } => job.files.fail(item),
                 Event::Error { path, msg, code } => {
                     if let Some(t) = &job.task {
                         t.log(&format!("{path}: {msg}"));
@@ -913,7 +1024,6 @@ impl Manager {
             }
         }
         if let Some(job) = self.inner.jobs.lock().unwrap().iter_mut().find(|j| j.view.id == id) {
-            job.view.cancelling = false;
             job.proc.pidfd = None;
         }
         if let Some(c) = cleanup {
@@ -1052,6 +1162,103 @@ impl Manager {
         if !due.is_empty() {
             self.clean_up(due);
         }
+    }
+}
+
+/// The queued jobs to start now, in their order; each of the others is told what it waits
+/// for (`Job::blocked`): a job before it, running or queued, that [`Needs::waits_for`] names.
+/// One started by hand waits only for those that touch the same items.
+fn plan(list: &mut VecDeque<Job>) -> Vec<u64> {
+    let idle = |s: State| matches!(s, State::Paused | State::Conflict);
+    let mut moving = list.iter().filter(|j| j.view.state == State::Running).count();
+    let mut due = Vec::new();
+    for i in 0..list.len() {
+        let job = &list[i];
+        if job.view.state != State::Queued || job.cleaning {
+            continue;
+        }
+        let before = |(k, b): &(usize, &Job)| {
+            let s = b.view.state;
+            *k != i && !s.finished() && (s != State::Queued || *k < i) && job.needs.waits_for(&b.needs, !job.force && !idle(s))
+        };
+        let blocker = list.iter().enumerate().find(before).map(|(_, b)| (b.view.id, b.owner.clone()));
+        if blocker.is_none() && (job.force || moving < MAX_PARALLEL) {
+            moving += 1;
+            due.push(job.view.id);
+        }
+        list[i].blocked = blocker;
+    }
+    due
+}
+
+/// Moves the user's queued job `id` before their queued job `before`, or after all of them.
+/// Only the user's own places change hands, and two jobs on the same items keep their order
+/// ([`Needs::tied`]): a deletion never goes past the copy of what it deletes.
+fn reorder(list: &mut VecDeque<Job>, user: &str, id: u64, before: Option<u64>) -> Result<bool, ApiError> {
+    let slots: Vec<usize> = (0..list.len()).filter(|&i| list[i].owner == user && list[i].view.state == State::Queued).collect();
+    let mut ids: Vec<u64> = slots.iter().map(|&i| list[i].view.id).collect();
+    let Some(from) = ids.iter().position(|x| *x == id) else { return Ok(false) };
+    if before == Some(id) {
+        return Ok(true);
+    }
+    ids.remove(from);
+    let to = match before {
+        Some(b) => match ids.iter().position(|x| *x == b) {
+            Some(i) => i,
+            None => return Ok(false),
+        },
+        None => ids.len(),
+    };
+    let needs = |id: u64| &list.iter().find(|j| j.view.id == id).expect("listed above").needs;
+    // the ones it would go past
+    if ids[from.min(to)..from.max(to)].iter().any(|&other| needs(id).tied(needs(other))) {
+        return Err(ApiError::conflict(t!("these transfers use the same items: their order stays as it is")));
+    }
+    ids.insert(to, id);
+    for (&slot, id) in slots.iter().zip(ids) {
+        let at = list.iter().position(|j| j.view.id == id).expect("listed above");
+        list.swap(slot, at);
+    }
+    Ok(true)
+}
+
+/// The job that tries again only what failed in `job`: the sources those items are under
+/// (the shown ones too), each item with where it was going. `None` when there is nothing to
+/// try, or not all of it is known.
+fn only_failed(job: &Job) -> Option<(Spec, Info)> {
+    let failed = job.files.failed(job.view.progress.errors);
+    if job.view.state != State::Done || failed.is_empty() {
+        return None;
+    }
+    let (mut spec, mut info) = (job.spec.clone(), job.view.info.clone());
+    let mut tops: Vec<u32> = failed.iter().map(|f| f.top).collect();
+    tops.sort_unstable();
+    tops.dedup();
+    if tops.last().is_some_and(|t| *t as usize >= job.spec.sources.len()) {
+        return None;
+    }
+    spec.sources = tops.iter().map(|&t| job.spec.sources[t as usize].clone()).collect();
+    if info.sources.len() == job.spec.sources.len() {
+        info.sources = tops.iter().map(|&t| job.view.info.sources[t as usize].clone()).collect();
+    }
+    spec.retry = Vec::new();
+    if spec.op != Op::Delete {
+        for f in failed {
+            let mut f = f.clone();
+            f.top = tops.binary_search(&f.top).ok()? as u32;
+            spec.retry.push(f);
+        }
+    }
+    Some((spec, info))
+}
+
+/// Past [`MAX_KEPT`] files over all jobs, the oldest finished ones lose their list.
+fn trim_lists(list: &mut VecDeque<Job>) {
+    let mut kept: usize = list.iter().map(|j| j.files.len()).sum();
+    while kept > MAX_KEPT {
+        let Some(job) = list.iter_mut().filter(|j| j.view.state.finished() && !j.files.is_empty()).min_by_key(|j| j.view.finished) else { return };
+        kept -= job.files.len();
+        job.files.drop_rows();
     }
 }
 
@@ -1304,6 +1511,10 @@ fn interrupted(e: JournalEntry, cleaning: bool, journal: &Path) -> Job {
         task_id: None,
         stalled_s: 0,
         cancelling: false,
+        place: None,
+        waits_for: None,
+        listed: 0,
+        failed: 0,
     };
     let mut job = Job {
         view,
@@ -1323,6 +1534,9 @@ fn interrupted(e: JournalEntry, cleaning: bool, journal: &Path) -> Job {
         last_pct: None,
         proc: Proc::default(),
         hooks: None,
+        needs: Needs::default(),
+        blocked: None,
+        files: FileList::default(),
     };
     job.set_state(State::Failed, journal);
     job
@@ -1398,7 +1612,7 @@ mod tests {
         let info = Info { sources: vec!["/s/a".into()], dest: Some("/d".into()), permanent: false };
         let id = m.submit(user.clone(), false, spec, info).unwrap()["id"].as_u64().unwrap();
         assert_eq!(m.list(&user.name, 0)["jobs"][0]["state"], "running");
-        let control = |action: &str| Control { id, action: action.into(), policy: None, all: false, bps: None, conflict: None, password: None };
+        let control = |action: &str| Control { id, action: action.into(), ..Default::default() };
         // pausing a worker that does not listen answers at once all the same
         assert_eq!(m.control(&user.name, control("pause")).unwrap()["ok"], true);
         let asked = Instant::now();
@@ -1568,7 +1782,7 @@ mod tests {
         assert_eq!(job(id)["code"], CODE_DEST_GONE, "{}", job(id));
         assert!(job(id)["cleaning"].is_null());
         std::fs::rename(&away, &dest).unwrap();
-        let control = Control { id, action: "retry".into(), policy: None, all: false, bps: None, conflict: None, password: None };
+        let control = Control { id, action: "retry".into(), ..Default::default() };
         let next = m.control(&user.name, control).unwrap()["id"].as_u64().unwrap();
         wait(&|| job(next)["state"] == "done");
         assert_eq!(std::fs::read(dest.join("big")).unwrap(), data, "copied again, whole");
@@ -1620,6 +1834,62 @@ mod tests {
         if let Ok(out) = std::env::var("RYNAS_TEST_OUT") {
             std::fs::write(out, job.to_string()).unwrap();
         }
+    }
+
+    /// The queue: what each job waits for, its order changed by hand, started at once, taken
+    /// out; other users' jobs count but are not named.
+    #[test]
+    fn jobs_wait_their_turn_and_change_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("worker");
+        std::fs::write(&worker, "#!/bin/sh\nwhile read x; do case \"$x\" in *cancel*) exit 0;; esac; done\n").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = Manager::new(Config { worker, journal: dir.path().join("journal"), hooks: Arc::new(NoHooks) });
+        let user = crate::identity::current().expect("the test user has a passwd entry");
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        let add = |who: &User, op: &str, n: u32| {
+            // all from one server
+            let spec: Spec = serde_json::from_value(json!({
+                "op": op, "sources": [format!("/:ab/in/{n}")], "dest": dir.path().join("out"),
+                "remotes": [{ "id": "ab", "name": "ab", "kind": "sftp", "host": "127.0.0.1" }],
+            }))
+            .unwrap();
+            let info = Info { sources: vec![format!("/s/{n}")], dest: Some("/d".into()), permanent: false };
+            m.submit(who.clone(), false, spec, info).unwrap()["id"].as_u64().unwrap()
+        };
+        let view = |id: u64| m.list(&user.name, 0)["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).cloned().unwrap();
+        // 0 runs; 1, 2 and 3 wait
+        let ids: Vec<u64> = (0..4).map(|n| add(&user, "copy", n)).collect();
+        let act = |id: u64, action: &str, before: Option<u64>| m.control(&user.name, Control { id, action: action.into(), before, ..Default::default() }).unwrap()["ok"] == true;
+        assert_eq!(view(ids[0])["state"], "running");
+        assert_eq!((&view(ids[1])["state"], &view(ids[1])["waits_for"], &view(ids[3])["place"]), (&json!("queued"), &json!(ids[0]), &json!(2)));
+        assert!(act(ids[3], "move", Some(ids[1])));
+        assert_eq!((&view(ids[3])["place"], &view(ids[1])["place"], &view(ids[2])["place"]), (&json!(0), &json!(1), &json!(2)));
+        assert!(act(ids[3], "move", None) && !act(ids[3], "move", Some(ids[0])));
+        assert_eq!(view(ids[3])["place"], 2);
+        // a move of what 1 copies: never before it, not even started by hand
+        let taking = add(&user, "move", 1);
+        assert!(m.control(&user.name, Control { id: taking, action: "move".into(), before: Some(ids[1]), ..Default::default() }).is_err());
+        assert!(act(taking, "start", None));
+        assert_eq!((&view(taking)["state"], &view(taking)["waits_for"]), (&json!("queued"), &json!(ids[1])));
+        assert!(act(ids[2], "start", None));
+        assert_eq!(view(ids[2])["state"], "running");
+        // somebody else's: it counts, unnamed
+        let mut other = user.clone();
+        other.name = "someone-else".into();
+        let theirs = add(&other, "copy", 9);
+        assert_eq!(m.list(&other.name, 0)["jobs"][0]["waits_for"], 0);
+        // the job and the user's whole queue
+        assert!(m.control(&user.name, Control { id: ids[0], action: "cancel".into(), all: true, ..Default::default() }).is_ok());
+        assert_eq!((&view(ids[1])["state"], &view(ids[3])["state"]), (&json!("cancelled"), &json!("cancelled")));
+        // the other user's goes on once the way is free
+        assert!(act(ids[2], "cancel", None));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while m.list(&other.name, 0)["jobs"][0]["state"] != "running" {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = m.control(&other.name, Control { id: theirs, action: "cancel".into(), ..Default::default() });
     }
 
     /// The PCs' folders as they are when a job starts: an administrator's job always gets

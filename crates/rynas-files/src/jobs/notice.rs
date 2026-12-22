@@ -195,6 +195,10 @@ mod tests {
             task_id: None,
             stalled_s: 0,
             cancelling: false,
+            place: None,
+            waits_for: None,
+            listed: 0,
+            failed: 0,
         }
     }
 

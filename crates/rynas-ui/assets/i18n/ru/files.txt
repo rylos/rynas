@@ -321,6 +321,39 @@ files.transfers.limit	Ограничение
 files.transfers.close_at_end	Закрыть по завершении
 files.transfers.none	нет
 files.transfers.start_now	Начать сейчас
+files.transfers.from	Откуда
+files.transfers.to	Куда
+files.transfers.time_left	осталось {d}
+files.transfers.ends_at	окончание в {time}
+files.transfers.held_by_limit	Скорость сдерживает заданный предел
+files.transfers.if_exists	Если уже есть
+files.transfers.ask_each	Спросить
+files.transfers.files_list	Файлы передачи
+files.transfers.to_skip	будет пропущен
+files.transfers.was_skipped	пропущен
+files.transfers.was_there	уже есть
+files.transfers.was_failed	ошибка
+files.transfers.not_done	не выполнено
+files.transfers.skip_file	Пропустить этот файл
+files.transfers.put_back	Не пропускать
+files.transfers.more_files	и ещё {n}
+files.transfers.waits_for	Ожидает: {x}
+files.transfers.drag_order	Перетащите, чтобы изменить порядок (или используйте стрелки)
+files.transfers.cancel_queue	Очистить очередь
+files.transfers.cancel_this	Только эту
+files.transfers.cancel_all	И очередь тоже
+files.transfers.keep_going	Продолжить
+files.transfers.save_text	Сохранить как текст
+files.transfers.save_csv	Сохранить как CSV
+files.transfers.first_of	первые {n} из {total}
+files.transfers.cancel_with_queue.one	В очереди ещё {n} передача. Отменить только эту?
+files.transfers.cancel_with_queue.few	В очереди ещё {n} передачи. Отменить только эту?
+files.transfers.cancel_with_queue.many	В очереди ещё {n} передач. Отменить только эту?
+files.transfers.cancel_with_queue.other	В очереди ещё {n} передачи. Отменить только эту?
+files.transfers.retry_failed.one	Повторить {n} неудачный
+files.transfers.retry_failed.few	Повторить {n} неудачных
+files.transfers.retry_failed.many	Повторить {n} неудачных
+files.transfers.retry_failed.other	Повторить {n} неудачных
 files.transfers.open_destination	Открыть папку назначения
 files.transfers.scanning_f_files_b_found	Сканирование: файлов — {f}, найдено — {b}…
 files.transfers.b_files	Файлов: {a} из {b}
@@ -335,9 +368,6 @@ files.transfers.speed	Скорость
 files.transfers.average	Средняя
 files.transfers.peak	Пиковая
 files.transfers.elapsed	Прошло
-files.transfers.remaining	Осталось
-files.transfers.expected_end	Ожидаемое завершение
-files.transfers.estimating	оценка…
 files.transfers.n_s	{n}/с
 files.transfers.method_verify	проверка
 files.transfers.writing_disks	Запись на диски
