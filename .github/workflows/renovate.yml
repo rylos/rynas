@@ -4,7 +4,7 @@ on:
   schedule:
     # every 3 hours: Renovate merges one update per run (the others rebase and test again),
     # so a once-a-day run would take a week over a batch of updates
-    - cron: "17 */3 * * *"
+    - cron: "38 */3 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: renovatebot/github-action@v46.3.10
+      - uses: renovatebot/github-action@v48.0.4
         with:
           configurationFile: .github/renovate-config.js
           # a fine-grained token (contents, pull requests, workflows read): pull requests
