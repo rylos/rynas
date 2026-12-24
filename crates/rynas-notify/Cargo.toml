@@ -35,7 +35,7 @@ rynas-tz = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 regex-lite = { version = "0.1.9", optional = true }
 # OpenSSL through native-tls, like the system libsqlite3/libzstd: Debian security updates
-lettre = { version = "0.11.23", optional = true, default-features = false, features = [
+lettre = { version = "0.11.26", optional = true, default-features = false, features = [
     "builder", "smtp-transport", "tokio1", "tokio1-native-tls", "hostname",
 ] }
 reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
