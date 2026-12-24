@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 # No rustic here: the engine lives in rynas-backup-worker (its own workspace); this crate
 # only speaks its JSON protocol.
 [dependencies]

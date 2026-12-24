@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # The engine (SQLite, SMTP, HTTP channels, templates) runs in rynasd only. Without it the
 # crate is the `Notifier` trait, the event helpers and the stateful checks, which rynas-web

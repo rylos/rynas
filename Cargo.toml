@@ -147,6 +147,17 @@ js-sys = "0.3"
 web-sys = "0.3"
 console_error_panic_hook = "0.1.7"
 
+# Lints shared by every crate (`[lints] workspace = true`); clippy runs with `-D warnings`
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+rc_mutex = "warn"
+large_futures = "warn"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

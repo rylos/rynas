@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = []
 # signed online catalogue updates (`online` module, rynasd only): minisign verification,

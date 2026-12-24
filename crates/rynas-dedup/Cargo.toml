@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 # oans (GPL-2.0-only) is only ever executed as a separate program: nothing of it is linked,
 # vendored or ported here; the parsers follow its documented output formats.
 [dependencies]

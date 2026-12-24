@@ -7,6 +7,9 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 rynas-api-types.workspace = true
 rynas-hw-qnap.workspace = true

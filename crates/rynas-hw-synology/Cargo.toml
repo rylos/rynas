@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # The daemon side of the module (the `synology.hw` configuration domain, synodeb's UPS layer
 # and notification forward, the `rynas_module::Module`) runs in rynasd only. Without it the

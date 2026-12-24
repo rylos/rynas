@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # `next_runs` (time zone arithmetic with jiff); the web interface builds without it
 default = ["next"]

@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # No feature: the API types only (the web interface links them; serde and nothing else).
 # `identify`: read-only identification and the web provider (rynas-web, not root).
