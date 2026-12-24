@@ -17,6 +17,17 @@ rust-version = "1.91"
 name = "rynas-agent"
 path = "src/main.rs"
 
+# the lints of the main workspace (see the root Cargo.toml)
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+rc_mutex = "warn"
+large_futures = "warn"
+
 [dependencies]
 rynas-api-types = { path = "../rynas-api-types" }
 # the schedule rules the NAS uses too (interval, allowed window, DST): S6 of

@@ -18,6 +18,17 @@ rust-version = "1.91"
 name = "rynas-backup-worker"
 path = "src/main.rs"
 
+# the lints of the main workspace (see the root Cargo.toml)
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+rc_mutex = "warn"
+large_futures = "warn"
+
 [dependencies]
 rynas-api-types = { path = "../rynas-api-types" }
 # exact versions, updated by hand after the test suite (D-BACKUP)

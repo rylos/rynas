@@ -34,6 +34,17 @@ smb-transport = { path = "vendor/smb-transport" }
 name = "rynas-files-worker"
 path = "src/main.rs"
 
+# the lints of the main workspace (see the root Cargo.toml)
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+rc_mutex = "warn"
+large_futures = "warn"
+
 [dependencies]
 rynas-files = { path = "../rynas-files" }
 rynas-api-types = { path = "../rynas-api-types" }
