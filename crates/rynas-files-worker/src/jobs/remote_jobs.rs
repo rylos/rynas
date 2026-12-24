@@ -1303,7 +1303,7 @@ mod tests {
 
     impl Seek for FlakyReader {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            let SeekFrom::Start(n) = pos else { unimplemented!() };
+            let SeekFrom::Start(n) = pos else { panic!("the test only seeks from the start") };
             self.pos = n;
             Ok(n)
         }
