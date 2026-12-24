@@ -462,7 +462,9 @@ for the UI crate and its dependencies (profile `wasm-release`; "s" for the UI cr
 `wasm-opt -O2 --low-memory-unused` (`index.html`). `-Oz` was the largest after brotli (its shrinking
 passes leave less for the compressor): `-O2` is 1–2 % smaller and runs the optimizations meant for
 speed. `--low-memory-unused` is safe because rustc lays the stack out first (stack pointer and
-data at 1 MiB): the low KiB is reached only by a stack overflow. JSON goes through `api::decode`
+data at 1 MiB): the low KiB is reached only by a stack overflow. The `--enable-*` parameters name
+the wasm features rustc emits by default: with Rust 1.101 `wasm-opt` no longer works them out by
+itself and refuses the module (all three interfaces list them). JSON goes through `api::decode`
 only (never `serde_json::from_str` in the UI): one reader frame for every type, and structs read
 as objects only (`json::Objects`), which drops the array path serde derives for each struct.
 
