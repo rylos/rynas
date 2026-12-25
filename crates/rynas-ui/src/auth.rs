@@ -36,6 +36,9 @@ pub enum Reason {
     None,
     Expired,
     SignedOut,
+    /// Signed out here, but the NAS did not say that it ended the session: whoever loads the
+    /// page again while the session lasts is back in.
+    SignedOutHere,
     /// The user asked to sign in again before the session ends: they can go back.
     Renew,
 }
@@ -48,6 +51,8 @@ pub struct Auth {
     /// The shell has been shown once: from then on the login screen covers it instead of
     /// replacing it, so the current page (and route) survive an expired session.
     pub shell_mounted: RwSignal<bool>,
+    /// Who the shell was made for.
+    shell_user: StoredValue<Option<String>>,
     /// Local clock minus server clock (ms), from the `Date` header of the auth answers.
     skew_ms: RwSignal<f64>,
     /// Local time, refreshed every 15 s (expiry notice).
@@ -97,6 +102,14 @@ pub fn session_lost() {
     }
 }
 
+/// The answer to a sign-out: the NAS ended the session, or knew it no more.
+fn ended(r: &Result<(), api::ApiErr>) -> bool {
+    match r {
+        Ok(()) => true,
+        Err(e) => e.status() == 401,
+    }
+}
+
 fn now() -> f64 {
     js_sys::Date::now()
 }
@@ -108,6 +121,7 @@ impl Auth {
             session: RwSignal::new(None),
             reason: RwSignal::new(Reason::None),
             shell_mounted: RwSignal::new(false),
+            shell_user: StoredValue::new(None),
             skew_ms: RwSignal::new(0.0),
             now_ms: RwSignal::new(now()),
             unreachable: RwSignal::new(false),
@@ -140,6 +154,10 @@ impl Auth {
         self.note_skew();
         storage_set("rynas.user", &s.user.username);
         storage_set("rynas.sess", "1"); // the next load asks for the first screen's data at once (index.html)
+        if self.other_user(&s) {
+            return;
+        }
+        self.shell_user.set_value(Some(s.user.username.clone()));
         // before the shell draws: its navigation shows the right entries from the first frame
         crate::sections::from_session(&s);
         self.session.set(Some(s));
@@ -150,10 +168,24 @@ impl Auth {
         self.phase.set(Phase::Ready);
     }
 
+    /// `s` belongs to another account than the one the shell was made for (signed in here after
+    /// that one's session ended, or in another tab): the open page holds the first one's data,
+    /// drafts and preferences, so everything is loaded anew. `true`: nothing more to do.
+    pub fn other_user(self, s: &Session) -> bool {
+        let other = self.shell_user.with_value(|u| u.as_ref().is_some_and(|u| *u != s.user.username));
+        if other {
+            let _ = window().location().reload();
+        }
+        other
+    }
+
     /// Refresh the session (e.g. after enabling TOTP); a 401 locks the app by itself.
     pub fn refresh(self) {
         spawn_local(async move {
             if let Ok(s) = api::get::<Session>("/api/v1/auth/session").await {
+                if self.other_user(&s) {
+                    return;
+                }
                 self.note_skew();
                 crate::sections::from_session(&s);
                 self.session.set(Some(s));
@@ -166,11 +198,11 @@ impl Auth {
             // a sidebar change not saved yet goes first, while the session still exists
             crate::sidebar::flush().await;
             // whatever the answer, the session is over for this tab
-            let _ = api::post_empty::<()>("/api/v1/auth/logout", None).await;
+            let r = api::post_empty::<()>("/api/v1/auth/logout", None).await;
             storage_set("rynas.sess", "");
             crate::sidebar::forget_local();
             self.session.set(None);
-            self.reason.set(Reason::SignedOut);
+            self.reason.set(if ended(&r) { Reason::SignedOut } else { Reason::SignedOutHere });
             self.phase.set(Phase::Locked);
         });
     }
@@ -395,6 +427,7 @@ pub fn LoginScreen() -> impl IntoView {
     let hint = move || match a.reason.get() {
         Reason::Expired => Some(("login.expired", icons::HISTORY)),
         Reason::SignedOut => Some(("login.signed_out", icons::CIRCLE_CHECK)),
+        Reason::SignedOutHere => Some(("login.signed_out_here", icons::TRIANGLE_ALERT)),
         Reason::Renew => Some(("login.renew", icons::REFRESH_CW)),
         Reason::None => None,
     };

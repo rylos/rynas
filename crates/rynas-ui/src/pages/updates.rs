@@ -155,7 +155,7 @@ fn summary_card(st: Remote<UpdatesStatus>, selected: RwSignal<Vec<String>>, ask:
         let pill = if n == 0 {
             status(Tone::Ok, t("upd.uptodate").to_string())
         } else {
-            status(if sec > 0 { Tone::Warn } else { Tone::Info }, tf("upd.available", &[("n", &n.to_string())]))
+            status(if sec > 0 { Tone::Warn } else { Tone::Info }, tn("upd.available", n as u64, &[]))
         };
         let sec_pill = (sec > 0).then(|| status(Tone::Err, tf("upd.security_n", &[("n", &sec.to_string())])));
         let reboot = s.reboot_required.then(|| {
@@ -340,7 +340,7 @@ fn ask_dialog(a: Ask, ask: RwSignal<Option<Ask>>, start: impl Fn(String, Option<
     let (title, textv, action, danger, extra, url, body, task) = match a {
         Ask::Install { packages, removals } => {
             let all = packages.is_empty();
-            let title = if all { t("upd.confirm_all").to_string() } else { tf("upd.confirm_some", &[("n", &packages.len().to_string())]) };
+            let title = if all { t("upd.confirm_all").to_string() } else { tn("upd.confirm_some", packages.len() as u64, &[]) };
             let textv = if removals.is_empty() { t("upd.confirm_text").to_string() } else { t("upd.confirm_text_rm").to_string() };
             let extra = view! {
                 {(!packages.is_empty()).then(|| pkg_list(&packages))}

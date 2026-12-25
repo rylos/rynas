@@ -61,6 +61,7 @@ fn usage_text(u: &FolderUsage) -> String {
         FolderUsageKind::NfsExport => "shares.use.nfs_export",
         FolderUsageKind::Share => "shares.use.share",
         FolderUsageKind::SnapshotJob => "shares.use.snapshot_job",
+        FolderUsageKind::Backup => "shares.use.backup",
         FolderUsageKind::ScheduledTask => "shares.use.task",
         FolderUsageKind::Container => "shares.use.container",
         FolderUsageKind::NotOnVolume => "shares.use.not_on_volume",

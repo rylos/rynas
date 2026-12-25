@@ -491,7 +491,7 @@ fn logins() -> AnyView {
                 <ul class="plain-list ssh-events">
                     {group_logins(&l.events).into_iter().map(|g| {
                         let ok = g.kind == SshLoginKind::Accepted;
-                        let times = if g.count == 1 { t("ssh.logins_once").to_string() } else { tf("nt.times", &[("n", &g.count.to_string())]) };
+                        let times = if g.count == 1 { t("ssh.logins_once").to_string() } else { crate::i18n::tn("nt.times", u64::from(g.count), &[]) };
                         let method = if g.method.is_empty() { String::new() } else { format!(" · {}", g.method) };
                         let sub = format!("{times}{method} · {}", tf("ssh.logins_last", &[("when", &crate::i18n::datetime(g.last_ms))]));
                         let main = if ok { format!("{} · {}", g.user, g.address) } else { format!("{} · {} — {}", g.user, g.address, t(kind_key(g.kind))) };
@@ -508,7 +508,7 @@ fn logins() -> AnyView {
         };
         view! {
             <div class="ssh-login-stats">
-                {ui::status(Tone::Ok, tf("ssh.logins_ok", &[("n", &l.accepted.to_string())]))}
+                {ui::status(Tone::Ok, crate::i18n::tn("ssh.logins_ok", u64::from(l.accepted), &[]))}
                 {ui::status(if l.failed == 0 { Tone::Unknown } else { Tone::Warn }, tf("ssh.logins_failed", &[("n", &l.failed.to_string())]))}
             </div>
             {(!top.is_empty()).then(|| view! { <p class="muted small">{tf("ssh.logins_top", &[("list", &top)])}</p> })}
@@ -651,7 +651,7 @@ fn keys_card(pg: Page, names: Vec<String>) -> AnyView {
                 None => view! { <Skeleton lines=2 /> }.into_any(),
                 Some(Err(e)) => ui::error_box_text(e, Callback::new(move |_| { list.set(None); load(); })),
                 Some(Ok(l)) => {
-                    let others = (l.other_lines > 0).then(|| ui::note(Tone::Info, icons::INFO, ui::text(tf("ssh.other_lines", &[("n", &l.other_lines.to_string())]))));
+                    let others = (l.other_lines > 0).then(|| ui::note(Tone::Info, icons::INFO, ui::text(crate::i18n::tn("ssh.other_lines", u64::from(l.other_lines), &[]))));
                     let keys = if l.keys.is_empty() {
                         ui::empty_line("ssh.no_keys")
                     } else {

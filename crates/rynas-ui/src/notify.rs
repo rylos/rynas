@@ -210,7 +210,7 @@ impl Server {
                     self.list.set(Vec::new());
                     self.unacked.set(0);
                     self.generation.update(|g| *g += 1);
-                    toast(Tone::Ok, tf("nt.acked_n", &[("n", &r.acked.to_string())]));
+                    toast(Tone::Ok, i18n::tn("nt.acked_n", r.acked, &[]));
                 }
                 Err(e) => toast(Tone::Err, e.text()),
             }

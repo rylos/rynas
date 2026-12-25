@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::api;
 use crate::auth::auth;
 use crate::form::spinner;
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tr};
 use crate::icons::{self, Icon};
 use crate::tasks::{self, task_error, tasks};
 use crate::ui::{self, Confirm, DlgKind, Skeleton, Status, Tone, cell, confirm, dialog, row, status, table, text};
@@ -175,6 +175,11 @@ impl Config {
 
     pub fn conflicts(self) -> bool {
         self.pending.with(|p| p.as_ref().is_some_and(|p| p.changes.iter().any(|c| c.conflict)))
+    }
+
+    /// The changes would leave no administrator besides root.
+    pub fn no_admins(self) -> bool {
+        self.pending.with(|p| p.as_ref().is_some_and(|p| p.no_admins))
     }
 
     /// Run `config.apply` with the review comment; the bar follows the task.
@@ -451,6 +456,7 @@ pub fn PendingBar() -> impl IntoView {
                     <span class="pending-keys">{keys}</span>
                 </span>
                 {move || c.conflicts().then(|| view! { <Status tone=Tone::Warn text=t("pending.conflict").to_string() /> })}
+                {move || c.no_admins().then(|| view! { <Status tone=Tone::Warn text=t("pending.no_admins").to_string() /> })}
                 {move || (c.failures.get() >= 2).then(|| view! {
                     <span class="tone-text warn" title=tr("pending.stale") role="img" aria-label=tr("pending.stale")>
                         <Icon icon=icons::TRIANGLE_ALERT size=16 />
@@ -488,7 +494,7 @@ pub fn PendingBar() -> impl IntoView {
         {move || c.review_open.get().then(review_dialog)}
         {move || c.discard_open.get().then(|| confirm(Confirm::new(
             t("pending.discard_title").to_string(),
-            tf("pending.discard_text", &[("n", &n.get_untracked().to_string())]),
+            i18n::tn("pending.discard_text", n.get_untracked() as u64, &[]),
             "pending.discard",
             true,
             Callback::new(move |_| {
@@ -536,6 +542,9 @@ fn review_dialog() -> AnyView {
         }}
         <Show when=move || c.conflicts()>
             {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {tr("pending.conflict_text")} }.into_any())}
+        </Show>
+        <Show when=move || c.no_admins()>
+            {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {tr("pending.no_admins_text")} }.into_any())}
         </Show>
     }
     .into_any();

@@ -397,7 +397,11 @@ fn plan_view(ov: Remote<SchedulerOverview>, f: Filters, open: Callback<String>, 
             .conflicts
             .iter()
             .filter(|c| ids.contains(&c.first.as_str()) || c.second.as_deref().is_some_and(|s| ids.contains(&s)))
-            .filter(|c| week || c.first_ms < from_now() + DAY_MS)
+            // the next 24 hours: not the conflicts of earlier today either
+            .filter(|c| {
+                let now = from_now();
+                week || (c.first_ms < now + DAY_MS && c.opens_ms.or(c.second_ms).unwrap_or(c.first_ms) >= now)
+            })
             .collect();
         let conflicts_part = conflicts_list(&conflicts, &o.jobs);
         let main = if week { week_part(&o, &shown, open) } else { next_part(&o, &shown, open) };
@@ -651,7 +655,9 @@ fn run_item(r: &OverviewRun, j: &OverviewJob, o: &SchedulerOverview, open: Callb
 /// The next 24 hours as a timeline list.
 fn next_part(o: &SchedulerOverview, shown: &[OverviewJob], open: Callback<String>) -> AnyView {
     let now = from_now();
-    let items = listed(o, shown, |r| r.end_ms > now && r.start_ms < now + DAY_MS, open);
+    // also a start whose time has passed and that waits for the maintenance window
+    let waits = |r: &OverviewRun| !r.merged && r.deferred_to_ms.is_some_and(|d| d > now);
+    let items = listed(o, shown, |r| (r.end_ms > now || waits(r)) && r.start_ms < now + DAY_MS, open);
     if items.is_empty() {
         return view! { <p class="muted table-none">{tr("sv.nothing_24h")}</p> }.into_any();
     }
@@ -698,12 +704,12 @@ fn history_panel(tasks: Remote<Vec<TaskView>>, show: Callback<String>) -> AnyVie
         if let Some(b) = before {
             url.push_str(&format!("&before={b}"));
         }
-        // a first page starts a new list: answers still on their way for the one before (a
-        // filter changed twice in a row, its next page) are dropped when they come, and the
-        // rows of the previous filter go (a skeleton, or the error, never them under the new
-        // filter)
+        // answers still on their way for an earlier question (a filter changed twice in a row,
+        // Load more pressed twice: the same rows again) are dropped when they come
+        seq.update_value(|s| *s += 1);
+        // a first page starts a new list: the rows of the previous filter go (a skeleton, or
+        // the error, never them under the new filter)
         if before.is_none() {
-            seq.update_value(|s| *s += 1);
             let _ = page.try_set(None);
             let _ = err.try_set(None);
         }

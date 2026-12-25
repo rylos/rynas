@@ -274,6 +274,31 @@ fn bind(e: ScheduleEditor, get: fn(&Draft) -> String, set: fn(&mut Draft, String
     (Signal::derive(move || e.draft.with(get)), Callback::new(move |v| e.draft.update(|d| set(d, v))))
 }
 
+/// A number of the draft. The field keeps what is typed (cleared to write another number, it
+/// does not fill itself again under the next digit), the draft takes every number between
+/// `min` and `max`; leaving the field shows the draft's number.
+fn number(e: ScheduleEditor, label: &'static str, help: Option<&'static str>, get: fn(&Draft) -> u8, set: fn(&mut Draft, u8), min: u8, max: u8) -> AnyView {
+    let shown = move || e.draft.with_untracked(get).to_string();
+    let text = RwSignal::new(shown());
+    let id = crate::form::fid();
+    let hid = help.map(|_| format!("{id}h"));
+    let typed = move |v: String| {
+        if let Some(n) = v.trim().parse::<u8>().ok().filter(|n| (min..=max).contains(n)) {
+            e.draft.update(|d| set(d, n));
+        }
+        text.set(v);
+    };
+    view! {
+        <div class="field">
+            <label class="field-label" for=id.clone()>{tr(label)}</label>
+            <input id=id class="input tnum" type="number" inputmode="numeric" min=i64::from(min) max=i64::from(max) aria-describedby=hid.clone()
+                prop:value=move || text.get() on:input=move |ev| typed(event_target_value(&ev)) on:blur=move |_| text.set(shown()) />
+            {help.zip(hid).map(|(h, id)| view! { <span class="field-help" id=id>{tr(h)}</span> })}
+        </div>
+    }
+    .into_any()
+}
+
 fn hours(e: ScheduleEditor) -> AnyView {
     let opts = || (0..24u32).map(|h| (h.to_string(), i18n::hm(h, 0))).collect::<Vec<_>>();
     let (fv, fs) = bind(e, |d| d.from.to_string(), |d, v| d.from = v.parse().unwrap_or(0));
@@ -331,19 +356,15 @@ fn fields(e: ScheduleEditor) -> impl IntoView {
             let (v, s) = bind(e, |d| d.every_min.to_string(), |d, v| d.every_min = v.parse().unwrap_or(15));
             view! { {pick("sch.f.every_min", None, steps, v, s)}{hours(e)}{weekday_chips(e, Some("sch.f.days_any"))} }.into_any()
         }
-        Preset::Hours => {
-            let (v, s) = bind(e, |d| d.every_h.to_string(), |d, v| d.every_h = v.parse().unwrap_or(6));
-            let (mv, ms) = bind(e, |d| d.minute.to_string(), |d, v| d.minute = v.parse().unwrap_or(0));
-            view! {
-                <div class="form-row">
-                    {number_field("sch.f.every_hours", None, v, s, 1, 23)}
-                    {number_field("sch.f.minute", Some("sch.f.minute_help"), mv, ms, 0, 59)}
-                </div>
-                {hours(e)}
-                {weekday_chips(e, Some("sch.f.days_any"))}
-            }
-            .into_any()
+        Preset::Hours => view! {
+            <div class="form-row">
+                {number(e, "sch.f.every_hours", None, |d| d.every_h, |d, n| d.every_h = n, 1, 23)}
+                {number(e, "sch.f.minute", Some("sch.f.minute_help"), |d| d.minute, |d, n| d.minute = n, 0, 59)}
+            </div>
+            {hours(e)}
+            {weekday_chips(e, Some("sch.f.days_any"))}
         }
+        .into_any(),
         Preset::Daily => times(e),
         Preset::Weekly => view! { {weekday_chips(e, None)}{times(e)} }.into_any(),
         Preset::Monthly => {
@@ -376,11 +397,10 @@ fn fields(e: ScheduleEditor) -> impl IntoView {
         Preset::Yearly => {
             let months = (1..=12u32).map(|m| (m.to_string(), i18n::month_name(m))).collect();
             let (mv, ms) = bind(e, |d| d.month.to_string(), |d, v| d.month = v.parse().unwrap_or(1));
-            let (dv, ds) = bind(e, |d| d.day.to_string(), |d, v| d.day = v.parse().unwrap_or(1));
             view! {
                 <div class="form-row">
                     {pick("sch.f.month", None, months, mv, ms)}
-                    {number_field("sch.f.day", None, dv, ds, 1, 31)}
+                    {number(e, "sch.f.day", None, |d| d.day, |d, n| d.day = n, 1, 31)}
                 </div>
                 {times(e)}
             }

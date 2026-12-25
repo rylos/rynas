@@ -819,7 +819,7 @@ fn HealthWidget() -> impl IntoView {
     view! {
         <section class="card widget health-widget">
             <WidgetHead icon=icons::SHIELD_CHECK title="w.health" />
-            <Show when=move || health.get().is_some() fallback=|| view! { <Skeleton lines=4 /> }>
+            <Show when=move || health.get().is_some() fallback=|| view! { <Pending lines=4 res=Res::Storage /> }>
                 {move || {
                     let (tone, key) = health.get().unwrap_or((Tone::Unknown, "health.unknown"));
                     let icon = if matches!(tone, Tone::Ok | Tone::Info) { icons::SHIELD_CHECK } else { icons::SHIELD_ALERT };
@@ -980,8 +980,8 @@ fn VolumesWidget() -> impl IntoView {
                         {(more > 0 || remote_n > 0 || removable_n > 0).then(|| view! {
                             <a class="vol-more" href="/storage">
                                 {(more > 0).then(|| view! { <span>{tf("v.more", &[("n", &more.to_string())])}</span> })}
-                                {(remote_n > 0).then(|| view! { <span class="chip"><Icon icon=icons::NETWORK size=12 />{tf("v.network", &[("n", &remote_n.to_string())])}</span> })}
-                                {(removable_n > 0).then(|| view! { <span class="chip" title=t("v.removable_hint")><Icon icon=icons::USB size=12 />{tf("v.removable", &[("n", &removable_n.to_string())])}</span> })}
+                                {(remote_n > 0).then(|| view! { <span class="chip"><Icon icon=icons::NETWORK size=12 />{i18n::tn("v.network", remote_n as u64, &[])}</span> })}
+                                {(removable_n > 0).then(|| view! { <span class="chip" title=t("v.removable_hint")><Icon icon=icons::USB size=12 />{i18n::tn("v.removable", removable_n as u64, &[])}</span> })}
                                 <Icon icon=icons::CHEVRON_RIGHT size=14 />
                             </a>
                         })}

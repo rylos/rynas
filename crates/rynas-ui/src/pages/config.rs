@@ -7,7 +7,7 @@ use rynas_api_types::{DriftReport, DriftStatus, RevisionDetail, RevisionSummary,
 
 use crate::api::{self, ApiErr};
 use crate::config::{changed, diff_table, key_label};
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::tasks::{run_task, task_error};
 use crate::ui::{self, Confirm, Notice, PageHeader, Remote, Tone, cell, confirm, row, row_flag, status, table, text};
@@ -55,7 +55,7 @@ fn refusal(e: &ApiErr, forbidden_key: &'static str) -> String {
 }
 
 fn staged_text(n: u32) -> String {
-    if n == 1 { t("cfg.staged_1").to_string() } else { tf("cfg.staged_n", &[("n", &n.to_string())]) }
+    tn("cfg.staged", u64::from(n), &[])
 }
 
 #[component]

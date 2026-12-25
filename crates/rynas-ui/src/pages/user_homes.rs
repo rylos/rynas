@@ -378,9 +378,10 @@ fn batch_view(v: &[HomeMovePlan]) -> Option<(AnyView, bool)> {
     let partial = ok.iter().any(|p| p.size_partial);
     let size = size_text(total, partial);
     let fits = space_needed(total) <= avail;
-    let text = tf(
+    let text = i18n::tn(
         if fits { "homes.batch_total" } else { "homes.batch_no_space" },
-        &[("n", &ok.len().to_string()), ("size", &size), ("free", &i18n::bytes(avail))],
+        ok.len() as u64,
+        &[("size", &size), ("free", &i18n::bytes(avail))],
     );
     let view = view! {
         {ui::note(if fits { Tone::Info } else { Tone::Err }, if fits { icons::INFO } else { icons::CIRCLE_X }, view! { <span>{text}</span> }.into_any())}

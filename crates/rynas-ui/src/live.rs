@@ -26,6 +26,8 @@ pub const HISTORY_CAP: usize = 600;
 const STORAGE_LEVELS: Duration = Duration::from_secs(300);
 /// Tasks and pending changes read again while the event stream is not live.
 const NO_STREAM_POLL: Duration = Duration::from_secs(15);
+/// A live sample older than the last one by more than this: the NAS's clock was set back.
+const CLOCK_SET_BACK_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Conn {
@@ -102,6 +104,8 @@ thread_local! {
     static POLLING: Cell<bool> = const { Cell::new(false) };
     /// When the last sample arrived (browser clock, ms).
     static LAST_SAMPLE: Cell<f64> = const { Cell::new(0.0) };
+    /// The open stream has delivered samples: no proxy holds it back.
+    static FED: Cell<bool> = const { Cell::new(false) };
     /// When the system info arrived (browser clock, ms): the uptime counts on from there.
     static SYSTEM_AT: Cell<f64> = const { Cell::new(0.0) };
     /// The pending session check of the offline screen (at most one: Retry replaces it).
@@ -418,6 +422,15 @@ impl Live {
                 // "live" but silent: the server sends a sample every second while a stream
                 // listens, so a quiet live stream is one a proxy holds back
                 let held = conn == Conn::Live && js_sys::Date::now() - LAST_SAMPLE.with(Cell::get) > 20_000.0;
+                // samples did come on this very stream: its connection died without a word (the
+                // NAS lost power, the computer slept, a phone changed network) and the browser
+                // may take minutes to notice. A new one tells which, and reads the gap again
+                if held && should_poll() && FED.with(Cell::get) {
+                    close_stream();
+                    self.conn.set(Conn::Offline);
+                    self.open_stream(true);
+                    return;
+                }
                 if should_poll() && conn != Conn::Demo && (conn != Conn::Live || held) {
                     crate::tasks::tasks().reload();
                     crate::config::config().refresh();
@@ -520,10 +533,18 @@ impl Live {
             self.conn.set(Conn::Offline);
             return;
         };
+        FED.with(|c| c.set(false));
         let on_sample = Closure::<dyn Fn(MessageEvent)>::new(move |ev: MessageEvent| {
             if let Some(txt) = ev.data().as_string()
                 && let Ok(s) = crate::api::decode::<MetricsSample>(&txt)
             {
+                FED.with(|c| c.set(true));
+                // the stream sends samples in order: a much older one means the NAS's clock was
+                // set back, and every sample would be ignored until it catches up
+                if self.history.with_value(|h| h.back().is_some_and(|l| s.ts_ms + CLOCK_SET_BACK_MS < l.ts_ms)) {
+                    self.history.update_value(VecDeque::clear);
+                    crate::chart::forget_clock();
+                }
                 self.push(s);
             }
         });
@@ -684,6 +705,9 @@ impl Live {
                 spawn_local(async move {
                     match api::get::<Session>("/api/v1/auth/session").await {
                         Ok(s) => {
+                            if auth().other_user(&s) {
+                                return;
+                            }
                             crate::sections::from_session(&s);
                             auth().session.set(Some(s));
                             if !stream_open() {

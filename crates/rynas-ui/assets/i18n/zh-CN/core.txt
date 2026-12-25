@@ -177,6 +177,7 @@ nev.backup.job_failed.body	运行结果为{result}。可在任务历史中查看
 nev.backup.job_ok.title	备份任务「{name}」已成功
 nev.backup.job_ok.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.backup.job_finished.title	备份任务「{name}」已完成
+nev.backup.job_deleted.title	备份任务「{name}」已删除
 nev.backup.job_finished.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.backup.usb_started.title	正在备份 {drive}
 nev.backup.usb_started.body	任务 {name}：备份完成前请勿拔出驱动器。
@@ -209,10 +210,14 @@ nev.backup.restore_only.cause.check	存储库检查
 nev.backup.restore_only.cause.verify	数据校验
 nev.backup.hooks_owed.title	备份任务 {name}：备份后钩子未运行
 nev.backup.hooks_owed.body	rynasd 在任务运行期间、{apps} 的备份前钩子开始后停止；启动时标记为始终运行的备份后钩子未全部运行。请检查这些应用：它们可能仍处于备份状态。
+nev.backup.unread.title	备份任务 {name}：部分文件无法读取
+nev.backup.unread.body	无法读取、因此新版本中缺少的文件和文件夹：{count} 个。第一个：{first}。原因可能是磁盘故障：请检查磁盘。旧版本中可能仍有这些文件，因此会一直保留，直到某次运行重新读取全部内容。
 nev.backup.destination_low.title	备份任务 {name}：目标位置即将用满
-nev.backup.destination_low.body	{total} 中可用 {free}（{pct}）。请在运行被拒绝前释放空间或迁移备份。
+nev.backup.destination_low.body	{total} 中可用 {free}，低于 {pct}% 的警戒线。旧版本未被删除，因为最新版本缺少无法读取的项目：{held} 个。第一个：{first}。请修复这些项目，或将其从任务中排除。
+nev.backup.destination_low.body_2	{total} 中可用 {free}，低于 {pct}% 的警戒线。请在运行被拒绝前释放空间或迁移备份。
 nev.backup.destination_full.title	备份任务 {name} 被拒绝：目标位置已满
-nev.backup.destination_full.body	可用 {free}，运行需要 {needs}。请释放目标位置的空间，或为此任务关闭检查。
+nev.backup.destination_full.body	可用 {free}，运行需要 {needs}。旧版本未被删除，因为最新版本缺少无法读取的项目：{held} 个。第一个：{first}。请修复这些项目或将其从任务中排除，然后释放空间，或在一次运行中关闭检查。
+nev.backup.destination_full.body_2	可用 {free}，运行需要 {needs}。请释放目标位置的空间，或为此任务关闭检查。
 nev.backup.adopt_waiting.title	备份任务 {name} 等待确认
 nev.backup.adopt_waiting.body	已跳过一次计划运行：该任务是从现有备份重新接入的，只有管理员在“备份”中确认后才会运行。
 nev.sched.task_failed.title	计划任务「{name}」失败
@@ -221,12 +226,15 @@ nev.sched.task_ok.title	计划任务「{name}」已成功
 nev.sched.task_ok.body	运行结果为 {result}。可在任务历史中查看详细输出。
 nev.sched.task_finished.title	计划任务「{name}」已完成
 nev.sched.task_finished.body	运行结果为 {result}。可在任务历史中查看详细输出。
+nev.sched.task_deleted.title	计划任务「{name}」已删除
+nev.sched.notify_off.title	{name}：通知已关闭
 nev.sched.task_missed.title	计划任务「{name}」错过了执行时间
 nev.sched.task_missed.body	计划运行时 NAS 未开机，恢复运行时已超过补跑期限。
 nev.snapshot.job_failed.title	快照任务「{name}」失败
 nev.snapshot.job_failed.body	结果为 {result}。可在任务运行历史中查看完整输出。
 nev.snapshot.job_ok.title	快照任务「{name}」已成功
 nev.snapshot.job_ok.body	结果为 {result}。可在任务运行历史中查看详细输出。
+nev.snapshot.job_deleted.title	快照任务「{name}」已删除
 nev.snapshot.job_finished.title	快照任务「{name}」已结束
 nev.snapshot.job_finished.body	结果为 {result}。可在任务运行历史中查看详细输出。
 nev.auth.lockout.title	多次登录失败，用户「{user}」已被暂时锁定
@@ -638,6 +646,7 @@ task.config.overwrite	恢复管理的文件
 task.storage.volume-create	创建存储卷
 task.storage.volume-grow	扩展存储卷
 task.storage.volume-replace	更换硬盘
+task.storage.volume-complete	完成存储卷更改
 task.storage.scrub	数据校验
 task.storage.scrub-stop	停止数据校验
 task.storage.unlock	解锁存储卷
@@ -675,9 +684,11 @@ pending.failed	应用失败，原配置已保留
 pending.show_log	显示日志
 pending.conflict	冲突
 pending.conflict_text	标为「冲突」的设置在你修改之后已被其他人更新。请放弃本次更改后重新修改。
+pending.no_admins	没有管理员
+pending.no_admins_text	应用这些更改后，只有 root 是管理员，其他账户都无法管理此 NAS。请在应用前检查用户。
 pending.discard	丢弃更改
 pending.discard_title	放弃待生效更改？
-pending.discard_text	将放弃你的 {n} 项待生效更改。当前生效的配置会保留。
+pending.discard_text.other	将放弃你的 {n} 项待生效更改。当前生效的配置会保留。
 pending.review_title	待生效更改
 pending.staged	修改于 {when}
 pending.comment	变更备注（可选）
@@ -734,8 +745,7 @@ cfg.overwritten	已将 {key} 恢复为已应用的配置。
 cfg.forbidden_import	只有管理员才能导入此设置。
 cfg.forbidden_overwrite	只有管理员才能恢复此设置。
 cfg.forbidden_restore	此版本涉及特权设置，只有管理员可以恢复。
-cfg.staged_1	有 1 项更改等待应用。
-cfg.staged_n	有 {n} 项更改等待应用。
+cfg.staged.other	有 {n} 项更改等待应用。
 cfg.revisions	配置版本
 cfg.no_revisions	暂无已应用的配置版本。
 cfg.col_rev	版本
@@ -880,9 +890,9 @@ v.free	可用
 v.unresponsive	无响应
 v.none	暂无存储卷
 v.none_text	未检测到已挂载的文件系统。
-v.network	{n} 个网络挂载
+v.network.other	{n} 个网络挂载
 v.more	还有 {n} 个存储卷
-v.removable	{n} 个卷位于可移动设备
+v.removable.other	{n} 个卷位于可移动设备
 v.removable_hint	NAS 存储状态仅统计本地固定存储卷。
 h.sub_ok	未发现问题
 h.sub_sync	RAID 阵列正在同步、重建、校验或调整布局。
@@ -1450,13 +1460,13 @@ sto.complete_text	以下扩容或更换硬盘的步骤尚未完成。计划仅�
 sto.pend.reshape_interrupted	{subject} 的阵列重整中途停止。
 sto.pend.resize_pv	{subject} 的 LVM 物理卷小于阵列容量
 sto.pend.extend_lv	逻辑卷尚未使用全部空闲空间
-sto.pend.resize_luks	加密设备比逻辑卷小
+sto.pend.resize_luks	加密设备小于其底层设备
 sto.pend.resize_filesystem	文件系统小于其设备
 sto.pend.tier_not_in_vg	{subject} 对应的层级阵列尚未加入卷组。
 sto.pend.tier_not_recorded	系统尚未记录 {subject} 对应的层级阵列，开机时将无法组装该阵列。
 sto.pend.partition_not_member	分区 {subject} 尚未加入所属的层级阵列。
 sto.pend.change_interrupted	{subject} 上次扩容或更换硬盘中途停止。可从中断处继续完成操作。
-sto.pend.bitmap_off	{subject} 对应的层级阵列缺少写入意图位图。
+sto.pend.bitmap_off	阵列 {subject} 缺少写入意图位图。
 sto.pend.other	其他未完成的步骤
 sto.block.uneven_slices	{subject} 的分区在不同硬盘上的起始位置或大小不一致。
 sto.block.tiers_overlap	{subject} 与 {other} 的空间重叠。
@@ -1873,6 +1883,7 @@ login.use_recovery	使用恢复码
 login.use_app	使用身份验证器
 login.expired	会话已结束。重新登录即可继续。
 login.signed_out	已退出登录。
+login.signed_out_here	NAS 没有响应，您的会话可能仍处于打开状态。待其恢复响应后，请重新加载此页面并再次退出登录。
 login.renew	请重新登录以开始新会话。
 login.foot	请使用具有管理员权限的系统账号登录。
 login.empty	请输入用户名和密码。
@@ -2070,8 +2081,8 @@ homes.blocked	暂时无法迁移
 homes.move_btn	开始迁移
 homes.moved	主目录已迁移。验证使用正常后，请逐一确认迁移。
 homes.none	暂无可迁移的主目录。
-homes.batch_total	共 {n} 个主目录，占用 {size}。目标位置可用 {free}。
-homes.batch_no_space	{n} 个主目录共占用 {size}，目标位置仅剩 {free}。请减少本次迁移的目录数量或释放空间。
+homes.batch_total.other	共 {n} 个主目录，占用 {size}。目标位置可用 {free}。
+homes.batch_no_space.other	{n} 个主目录共占用 {size}，目标位置仅剩 {free}。请减少本次迁移的目录数量或释放空间。
 homes.batch_partial	部分主目录的大小尚未统计完毕。系统会在复制前重新统计所有主目录，空间不足时将停止迁移。
 homes.finish	确认迁移
 homes.finish_title	删除「{name}」的旧主目录？
@@ -2332,6 +2343,7 @@ shares.size_min	至少 {size}
 shares.use.nfs_export	{name} 的 NFS 导出（随共享一并移除）
 shares.use.share	共享文件夹 {name}
 shares.use.snapshot_job	快照任务 {name}
+shares.use.backup	{name} 的备份保存在此处（请先删除该任务或更改其目标位置）
 shares.use.task	计划任务 {name}
 shares.use.container	容器 {name}
 shares.use.not_on_volume	{name} 不在存储卷根目录下。这里仅可删除存储卷根目录中的文件夹。
@@ -2518,7 +2530,7 @@ ssh.host_keys	SSH 主机密钥
 ssh.host_keys_help	首次连接时，SSH 客户端会显示一个主机密钥指纹。请核对指纹后再确认连接。
 ssh.no_host_keys	暂无主机密钥。安装 openssh-server 时会自动生成。
 ssh.logins	最近 24 小时的登录记录
-ssh.logins_ok	成功 {n} 次
+ssh.logins_ok.other	成功 {n} 次
 ssh.logins_failed	失败 {n} 次
 ssh.logins_once	1 次
 ssh.logins_recent	取自最近 {n} 条日志
@@ -2545,7 +2557,7 @@ ssh.key_added	公钥已添加
 ssh.key_removed	公钥已删除
 ssh.key_remove_title	删除公钥「{name}」？
 ssh.key_remove_text	与此公钥对应的私钥将无法用于登录「{user}」账号。
-ssh.other_lines	公钥文件还包含 {n} 行注释或其他条目。这些内容将原样保留。
+ssh.other_lines.other	公钥文件还包含 {n} 行注释或其他条目。这些内容将原样保留。
 ssh.p.not_installed	SSH 服务器尚未安装。请执行 `apt install openssh-server`。
 ssh.p.not_included	`/etc/ssh/sshd_config` 缺少引入 `sshd_config.d/*.conf` 的配置行。请恢复该行，以便加载此处的设置。
 ssh.p.overridden	`{file}` 中的 `{key}` 设置优先于本页设置。
@@ -2755,7 +2767,7 @@ nt.view_all	所有通知
 nt.load_failed	无法加载通知。
 nt.ack	确认
 nt.ack_all	全部标为已确认
-nt.acked_n	已确认 {n} 条通知
+nt.acked_n.other	已确认 {n} 条通知
 nt.acked	已确认
 nt.resolved	已恢复
 nt.resolved_at	已于 {when} 恢复
@@ -2764,7 +2776,7 @@ nt.silenced	已静默
 nt.silence	静默
 nt.unsilence	取消静默
 nt.details	详细信息
-nt.times	{n} 次
+nt.times.other	{n} 次
 nt.load_more	加载更多
 nt.none	暂无通知
 nt.none_text	暂无符合筛选条件的通知。rynas 记录的新事件会显示在这里。
@@ -3359,7 +3371,7 @@ dd.stop	停止
 dd.history	运行历史
 dd.history_title	「{name}」的数据去重历史
 dd.by	任务 {task}
-dd.skipped_files	有 {n} 个文件无法读取
+dd.skipped_files.other	有 {n} 个文件无法读取
 dd.settings	设置
 dd.settings_title	「{name}」的数据去重设置
 dd.enabled	按计划运行
@@ -3706,7 +3718,6 @@ bk.src.config_help	备份设置、用户、共享和任务配置，并使用存�
 bk.failed	失败
 bk.never	从未运行
 bk.paused	已暂停
-bk.versions_n	{n} 个备份版本
 bk.check.bad_at	{when} 检查失败
 bk.run.started	已开始备份「{name}」
 bk.run.ok	备份「{name}」已完成
@@ -3767,7 +3778,7 @@ bk.f.rclone_help	填入 rclone.conf 中对应远程存储的配置段，包括�
 bk.f.rclone_kept	已保存 rclone 配置。留空会继续使用原配置。
 bk.test	测试连接
 bk.test.empty	连接成功。首次运行备份时将创建存储库。
-bk.test.opens	连接成功。已用此密码打开现有存储库，其中有 {n} 个备份版本。
+bk.test.opens.other	连接成功。已用此密码打开现有存储库，其中有 {n} 个备份版本。
 bk.test.locked	目标已有备份存储库，请输入该存储库的密码。
 bk.test.failed	无法连接目标
 bk.test.host_key	服务器的 SSH 主机密钥指纹为 {fingerprints}。请与服务器上显示的指纹核对。保存任务后将固定这些主机密钥。
@@ -4048,6 +4059,10 @@ bk.vf.no_errors	无错误
 bk.vf.errors	校验发现错误
 bk.check.rotate	继续轮换校验
 bk.check.limit_help	达到时限后停止读取；0 表示读完为止。
+bk.hold.title	保留策略已暂停
+bk.hold.text.other	保留策略自 {when} 起暂停：最新版本缺少 {n} 个无法读取的项目，第一个：{first}
+bk.hold.waiting.other	有 {n} 个旧版本超出规则后仍被保留。
+bk.hold.help	旧版本可能是唯一仍包含这些文件的版本，因此不会删除任何版本，目标位置会继续占用更多空间。请修复这些文件或将其从任务中排除：首次读取全部内容的运行会恢复保留策略。
 bk.ro.title	仅可恢复
 bk.ro.text	自 {when} 起存储库存在错误（{cause}）。在你确认之前，备份、清理和保留策略都会暂停；恢复和校验仍可使用。
 bk.ro.cause.check	由校验发现
@@ -4259,7 +4274,7 @@ net.read_only	只读
 net.this_connection	当前连接
 net.this_connection_help	当前通过此接口连接到 rynas。更改该接口会执行限时测试，需在时限内确认。
 net.show_virtual	显示虚拟接口
-net.hidden_virtual	已隐藏 {n} 个虚拟接口
+net.hidden_virtual.other	已隐藏 {n} 个虚拟接口
 net.none_text	系统未报告 rynas 可显示的网络接口。
 net.details_title	接口「{name}」的详情
 net.read_only_text	此接口在 rynas 中仅可查看。
@@ -4342,7 +4357,7 @@ net.member_of	属于 {master}
 net.member_active	工作中
 net.member_standby	备用
 net.member_down	链路断开
-net.member_failures	链路故障 {n} 次
+net.member_failures.other	链路故障 {n} 次
 net.lacp_partner	LACP 对端
 net.lacp_none	未收到交换机响应
 net.lacp_bad	未发现 LACP 对端
@@ -4506,7 +4521,7 @@ sp.never_scanned	尚未测量。首次测量会扫描快照的文件元数据，
 sp.pending	{volumes} 上的快照已变化：其磁盘下次唤醒时更新数字。
 sp.measure_title	测量空间？
 sp.measure_text	此次测量会读取从未测量过的快照：在这台 NAS 上约需 {time}，以最低优先级运行，可在任务面板中停止。之后的测量，以及创建或删除快照后的更新，只比较变化部分。
-sp.measure_walks	有 {n} 个来源无法逐个快照比较，需要逐个扫描文件的元数据，耗时会增加。
+sp.measure_walks.other	有 {n} 个来源无法逐个快照比较，需要逐个扫描文件的元数据，耗时会增加。
 sp.volumes	存储卷
 sp.used_of	已用 {size}
 sp.free	可用
@@ -4670,7 +4685,7 @@ upd.no_apt	暂无可用的软件包管理器
 upd.no_apt_text	此设备未安装 apt。
 upd.status	状态
 upd.uptodate	已是最新版本
-upd.available	有 {n} 项可用更新
+upd.available.other	有 {n} 项可用更新
 upd.security_n	{n} 项安全更新
 upd.reboot_required	需要重启。
 upd.reboot_pkgs	以下软件包要求重启（{p}）。
@@ -4697,7 +4712,7 @@ upd.col_new	新版本
 upd.col_origin	来源
 upd.changelog_of	「{name}」的变更日志
 upd.confirm_all	安装所有更新吗？
-upd.confirm_some	安装 {n} 项更新？
+upd.confirm_some.other	安装 {n} 项更新？
 upd.confirm_text	apt 会以非交互方式安装更新，并保留对配置文件的本地修改。
 upd.confirm_text_rm	apt 会以非交互方式安装更新，并保留对配置文件的本地修改。部分软件包将被移除。
 upd.will_remove	将移除的软件包
@@ -5142,6 +5157,12 @@ nev.apps.catalog_updates.body	应用目录已更新。请前往「应用和插�
 nev.apps.catalog_refused.title	在线应用目录验证失败
 nev.apps.catalog_refused.body	下载的应用目录未通过验证，rynas 将继续使用当前目录。失败原因是 {reason}
 nev.apps.catalog_ok.title	在线应用目录已重新通过验证
+nev.apps.repo_updates.title	{name} 中的以下应用可以更新：{apps}
+nev.apps.repo_updates.body	应用仓库已更新。其中的应用不会自动更新：请前往「应用和插件」查看并更新。支持快照的应用可在更新前创建快照。
+nev.apps.repo_refused.title	应用仓库 {name} 验证失败
+nev.apps.repo_refused.body	下载的应用目录未通过验证，rynas 将继续使用此仓库的当前目录。失败原因是 {reason}
+nev.apps.repo_ok.title	应用仓库 {name} 已重新通过验证
+nev.apps.repo_removed.title	应用仓库 {name} 已移除
 nev.wol.wake_failed.title	未能唤醒「{device}」
 nev.wol.wake_failed.body	NAS 为执行计划备份尝试唤醒设备，但没有收到响应。请在「网络唤醒」页面检查该设备。
 nev.wol.wake_resumed.title	已能再次唤醒「{device}」
@@ -5253,7 +5274,7 @@ dk.mig.title	迁移数据到存储卷
 dk.mig.ask	迁移 Docker 数据？
 dk.mig.text	将镜像、容器和 containerd 数据复制到 <volume>/docker，再从该目录启动 Docker。旧目录会保留，直到你手动删除。
 dk.mig.volume	目标存储卷
-dk.mig.running	还有 {n} 个容器正在运行，请停止后再迁移 Docker 数据。
+dk.mig.running.other	还有 {n} 个容器正在运行，请停止后再迁移 Docker 数据。
 dk.mig.go	迁移数据
 dk.copy_unmeasured	不检查空间直接复制（仅在上次尝试无法测量所需空间之后使用）
 dk.mig.confirm	复制期间会停止 Docker，完成后将在 {vol} 上重新启动。
@@ -5356,8 +5377,10 @@ dk.au.r_downgrade	旧版本
 dk.au.r_unknown	版本不可读
 dk.au.r_policy	更新策略设为仅通知
 dk.au.r_review	新条目需要答案或是一个重大改变
+dk.au.r_access	新版本要求更多的 NAS 访问权限：请手动更新
 dk.au.r_managed	rynas 不管理此堆栈的文件
 dk.au.r_failed	此版本在上次更新时失败：等待更新的版本
+dk.au.r_stopped	堆栈已停止，因此保持原样。它将在运行时的第一个更新窗口中更新。
 dk.au.o_updated	自动更新 {when}.
 dk.au.o_rolled_back	自动更新回滚 {when} :
 dk.au.o_held	未安装的 {when} 自动更新：
@@ -5490,7 +5513,7 @@ dk.img.query	镜像
 dk.img.search	搜索
 dk.img.none	未找到镜像。
 dk.img.official	官方
-dk.img.stars	{n} 星
+dk.img.stars.other	{n} 星
 dk.img.tag	版本（标签）
 dk.img.tag_help	版本号按堆栈的更新策略更新；latest 会在不说明改动的情况下变化。
 dk.img.use	使用此镜像
@@ -5762,6 +5785,34 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09109.backup.title	备份会说明哪些文件无法读取
+news.09109.backup.text	包含无法读取的文件的 NAS 或电脑备份不再显示为完整：会列出这些文件，旧版本会保留到下一次完整备份。请同时更新电脑上的代理程序。
+news.09109.firewall.title	手动创建的网桥遵循防火墙规则
+news.09109.firewall.text	名为 br-… 且不属于 Docker 的网桥以前是开放的。现在它会显示在网卡列表中，并像网卡一样被过滤：请检查其位置。
+news.09109.photos.title	照片：正确的日期
+news.09109.photos.text	共享图库中的新照片会立即显示，拥有个人图库的用户也不例外。1990 年之前的日期会从照片中读取，视频显示本地时间。更新后，照片应用会重新读取一次所有照片的信息，因此硬盘会工作一段时间。
+news.09106.transfers.title	全新的传输窗口
+news.09106.transfers.text	窗口列出每个文件：可以排除部分文件、跳过当前文件、更改对已有项目的处理方式，并只重试失败的文件。不同磁盘上的传输不再互相等待。
+news.0998.list.title	按您的方式显示文件列表
+news.0998.list.text	从列表标题中选择列，按类型、日期或大小对项目分组，为它们添加颜色标签和星级，并固定常用的标签页。
+news.0990.versions.title	文件的早期版本
+news.0990.versions.text	在文件管理器中，项目菜单里的“版本…”会列出备份和快照中保存的版本：可以下载某个版本、将其恢复，或比较两个版本。
+news.0990.test.title	自动检验的备份
+news.0990.test.text	每个备份任务每月恢复少量文件并与原文件比较。如有不同，您会收到提醒。
+news.0989.usb.title	插入 USB 硬盘即可备份
+news.0989.usb.text	备份任务可以将 USB 硬盘作为来源：插入后任务自动运行，完成后安全移除硬盘。
+news.0988.cameras.title	在 NAS 上管理摄像头
+news.0988.cameras.text	“视频监控”插件可实时查看摄像头、录像，并在有动静时发出提醒。所有内容都保存在 NAS 上。请在 应用和插件 › 插件 中安装。
+news.0987.restore.title	恢复更轻松
+news.0987.restore.text	可按名称在备份的所有版本中搜索文件，一次恢复多个项目并选择如何处理已有项目，或将文件夹下载为 zip。
+news.0985.cloud.title	备份到云盘
+news.0985.cloud.text	在备份目标中登录您的云盘：数据会先在 NAS 上加密再上传。重新安装后，再次添加同一目标即可找回备份。
+news.0981.remember.title	登录时少输验证码
+news.0981.remember.text	启用双重验证后，勾选“记住此浏览器”：在 30 天内（或管理员设定的天数内）只需输入密码。
+news.0979.app.title	手机上的照片
+news.0979.app.text	Android 应用 RyNAS Photos 可显示您的图库，并将手机上的新照片复制到 NAS。在“照片”中点击“Android 应用”即可看到二维码。
+news.0962.firewall.title	NAS 防火墙
+news.0962.firewall.text	网络 › 防火墙 可设置每个服务和容器的访问来源：本地网络、VPN 或互联网。如果某项更改让您无法访问，它会自动撤销。
 news.0957.map.title	地图上的照片
 news.0957.map.text	地点 › 地图 在保存在 NAS 上的世界地图上显示照片的拍摄地点：管理员下载一次即可。
 news.0957.faces.title	照片中的人物
@@ -6187,7 +6238,7 @@ tls.names	证书包含的名称
 tls.addresses	地址
 tls.valid_from	生效时间
 tls.valid_until	到期时间
-tls.days_left	剩余 {n} 天
+tls.days_left.other	剩余 {n} 天
 tls.fingerprint	SHA-256 指纹
 tls.key_type	密钥
 tls.chain	中间证书
@@ -6445,6 +6496,7 @@ wa.import.intro	可导入由路由器的 ACME 客户端、企业证书颁发机�
 wa.import.empty	暂无导入的证书。现有地址使用 Let's Encrypt 证书或本地证书。
 wa.import.id	名称（短标识）
 wa.import.id_help	最多 32 个字符，可用小写英文字母、数字和连字符。监控文件夹也会使用此名称。
+wa.import.id_taken	另一个导入的证书已使用此名称：请换一个名称，或在其详情中替换文件。
 wa.import.label	说明
 wa.import.source	证书文件来源
 wa.import.source.upload	上传文件
@@ -6516,6 +6568,7 @@ nev.web_access.ddns_failed.body	{error}。请在「网络 → 网页访问 → �
 nev.web_access.ddns_mismatch.title	动态 DNS 域名 {name} 指向其他地址
 nev.web_access.ddns_mismatch.body	公共 DNS 返回 {published}，当前公网地址为 {wanted}。负责更新此域名的设备可能已停止运行。
 nev.web_access.ddns_ok.title	动态 DNS 域名 {name} 已指向正确地址
+nev.web_access.ddns_removed.title	动态 DNS 域名 {name} 已移除
 cert.staging	测试证书
 cert.st.ok	有效
 cert.st.expires_soon	即将到期
@@ -6532,7 +6585,7 @@ nev.web_access.cert_failed.body	请在「网络 → 网页访问 → 域名」�
 nev.web_access.cert_expired.title	「{name}」的证书已过期
 nev.web_access.cert_expired.body	浏览器会拒绝使用此证书的地址。请在「网络 → 网页访问 → 域名」中检查并修复。
 nev.web_access.cert_ok.title	「{name}」的证书已恢复有效
-docker.install_incomplete	Docker 上次安装未完成，有 {n} 个软件包处于未完整安装状态。
+docker.install_incomplete.other	Docker 上次安装未完成，有 {n} 个软件包处于未完整安装状态。
 docker.install_incomplete_hint	继续安装会修复这些软件包并完成配置。
 docker.install_unfinished	rynas 启动的 Docker 安装还有配置步骤未完成，包括版本锁定或创建 docker-apps 账号。
 docker.install_finish	完成 Docker 安装
@@ -6572,7 +6625,7 @@ apps.upd.count	有 {n} 个应用可以更新
 apps.src.title	应用目录来源
 apps.src.checked	已检查应用目录
 apps.src.source	当前来源
-apps.src.online	在线目录 {serial}（{n} 个较新的条目）
+apps.src.online.other	在线目录 {serial}（{n} 个较新的条目）
 apps.src.shipped_only	随 rynas 提供
 apps.src.shipped	内置目录序列号
 apps.src.published	发布时间
@@ -6588,7 +6641,7 @@ apps.repo.add	添加仓库
 apps.repo.none	未添加仓库。上面的应用只来自 rynas 目录。
 apps.repo.manual	在线目录更新已关闭，因此不会每天检查仓库：请使用“立即检查”。
 apps.repo.waiting	尚未检查
-apps.repo.serial	目录 {serial}（{n} 个应用）
+apps.repo.serial.other	目录 {serial}（{n} 个应用）
 apps.repo.expired	此仓库的目录未按时更新：其应用保持原样。
 apps.repo.error	上次检查此仓库失败。其应用保持原样。
 apps.repo.url	仓库地址
@@ -6611,6 +6664,7 @@ apps.repo.confirm_text	{app} 来自 {name}，这是 rynas 不检查的仓库。�
 apps.repo.confirm_power	它要求：
 apps.repo.confirm_none	它不要求对 NAS 的特殊访问。
 apps.repo.confirm_ok	仍然安装
+apps.repo.devices	{service} 获得 NAS 的设备。
 apps.repo.chip	来自 {name}
 apps.repo.detail_note	此应用来自仓库 {name}。rynas 不检查仓库中的应用。
 apps.repo.missing	仓库已移除：无更新
@@ -6620,8 +6674,13 @@ apps.upd.selected	更新所选应用
 apps.upd.selected_title	更新所选应用？
 apps.upd.many_text	将依次更新 {names}。支持快照的应用会在更新前创建快照。
 apps.upd.running	正在更新所选应用…
-apps.upd.partly	部分应用已跳过：其新版本需要填写配置，请逐一更新。
+apps.upd.partly	部分应用已跳过：其新版本需要填写配置或确认，请逐一更新。
 apps.upd.all_done	所选应用已更新
+apps.upd.access	此版本要求比已安装版本更多的 NAS 访问权限：
+apps.upd.access_title	更新并授予更多权限？
+apps.upd.access_text	{app} 的新版本要求比已安装版本更多的 NAS 访问权限，并且来自 {name}，这是 rynas 不检查的仓库。只有信任其发布者时才更新。
+apps.upd.access_ok	仍然更新
+apps.upd.access_alone	要求更多的 NAS 访问权限：请单独更新
 apps.chg.added	已添加
 apps.chg.removed	已移除
 apps.chg.digest	镜像已重新构建
@@ -6685,7 +6744,7 @@ bk.f.min_age	最短保留天数
 bk.f.min_age_help	快照未满此天数时，即使电脑请求删除，NAS 也会继续保留。
 bk.f.rules_note	这些规则可防止电脑故障或失控时误删备份。被拒绝的删除会在电脑端的 btrbk 日志中显示为错误。可设置电脑端的 target_preserve_min，使其覆盖 NAS 要求的保留期限。
 bk.adopt.check	检查文件夹
-bk.adopt.found	找到 {n} 个已接收的快照。
+bk.adopt.found.other	找到 {n} 个已接收的快照。
 bk.adopt.none	此目录中暂无 btrbk 快照。仍可接管，电脑将从首次全量传输开始。
 bk.adopt.incomplete	有 {n} 个快照接收中断。btrbk 会先删除这些不完整的快照，再重新发送。
 bk.adopt.other	另有 {n} 个项目会保留。
@@ -6716,7 +6775,7 @@ bk.rules.on_keep_one	由电脑清理。始终保留最新快照。
 bk.rules.on_days	由电脑清理。未满 {days} 天的快照会保留。
 bk.rules.on_free	由电脑端 btrbk 的保留策略决定。
 bk.alert_off	关闭
-bk.alert_days	{n} 天后
+bk.alert_days.other	{n} 天后
 bk.incomplete	接收中断
 bk.key	密钥
 bk.adopted	来源
@@ -6891,7 +6950,7 @@ bkpc.f.alert_hours	多久未收到备份时通知（小时）
 bkpc.f.alert_hours_help	NAS 无法区分电脑已关机还是备份已停止。超过设定时间未收到备份会发出通知，单个子卷停止备份时会发出警告。填 0 可关闭。
 bkpc.f.alert_hours_agent	多久未收到备份时警告（小时）
 bkpc.f.alert_hours_agent_help	到了计划备份时间，电脑处于开机状态但 NAS 未收到备份时发出警告。单个子卷停止备份也会触发警告。电脑关机时只显示离线时长。填 0 可关闭警告。
-bkpc.alert_hours	{n} 小时后
+bkpc.alert_hours.other	{n} 小时后
 bkpc.alert	未收到备份时通知
 bkpc.alert_ssh_text	NAS 无法区分电脑已关机还是备份已停止，所以只发送通知。
 bkpc.alert_agent	未收到备份时警告
@@ -6978,6 +7037,8 @@ nev.pcbackup.resumed.title	已恢复接收 {device} 的备份
 nev.pcbackup.revoked.title	已撤销 {device} 的备份授权
 nev.pcbackup.removed.title	已移除电脑 {device}
 nev.pcbackup.resumed.body	已收到 {device} 发来的新快照。
+nev.pcbackup.late_closed.title	不再等待 {device} 的备份
+nev.pcbackup.late_closed.body	该电脑的备份已暂停，或逾期警告已关闭。没有收到新的备份。
 sysp.restart	重启
 sysp.shutdown	关机
 sysp.restart_now	立即重启
@@ -7148,9 +7209,11 @@ pca.note.mount_missing	父文件系统中缺少此挂载点
 pca.note.freeze_refused	无法冻结文件系统（{error}）
 pca.last_error	上次错误
 pca.changed	读取期间发生变更的文件
-pca.changed_n	{n} 个文件
 pca.changed_note	备份读取这些文件时仍有写入，副本可能混合不同时间点的内容。可通过冻结文件系统、创建 Btrfs 或 LVM 快照，或在备份前转储相关数据来避免。
 pca.changed_more	共 {total} 个文件，此处列出前 {n} 个。
+pca.unread	无法读取的文件
+pca.unread_note	这些文件和文件夹无法读取，最新版本中缺少它们。原因可能是磁盘故障：请检查电脑的磁盘。旧版本中可能仍有这些文件。
+pca.hold.help	旧版本可能是唯一仍包含这些文件的版本，因此不会删除任何版本，仓库会继续增大。请修复这些文件，或在设置中排除永远无法读取的文件：首次读取全部内容的备份会恢复保留策略。
 pca.how_read	各文件系统的读取方式
 pca.m.btrfs	Btrfs 快照
 pca.m.lvm	LVM 快照
@@ -7262,7 +7325,13 @@ nev.pcbackup.agent_critical.body.hours.other	{device} 在计划备份时处于�
 nev.pcbackup.agent_resumed.title	已恢复接收 {device} 的备份
 nev.pcbackup.agent_resumed.body	{device} 已生成新的有效备份版本。
 nev.pcbackup.agent_failed.title	{device} 备份失败
-nev.pcbackup.agent_failed.body	请到「备份」页面查看此电脑的备份详情。
+nev.pcbackup.agent_failed.body	{cause} {holder} 的旧版本未被删除，因为其最新版本缺少无法读取的文件：{held} 个。第一个：{first}。请修复这些文件，或在该电脑的设置中将其排除。
+nev.pcbackup.agent_failed.body_2	{cause}
+nev.pcbackup.agent_failed.body_3	请到「备份」页面查看此电脑的备份详情。
+nev.pcbackup.agent_failed.cause.no_room	NAS 上没有空间存放此备份：组配额已用完，或存储卷已满。
+nev.pcbackup.agent_failed.cause.snapshot_backdated	新备份的日期比 NAS 上最近一次备份早一天以上：电脑的时钟可能不正确。请在电脑上设置日期和时间，开启自动校时，然后重新开始备份。
+nev.pcbackup.agent_unread.title	{device} 的部分文件无法读取
+nev.pcbackup.agent_unread.body	新版本中缺少的文件和文件夹：{count} 个。第一个：{first}。原因可能是磁盘故障：请检查电脑的磁盘。旧版本中可能仍有这些文件，因此会一直保留，直到某次备份重新读取全部内容：请在该电脑的设置中排除永远无法读取的文件。
 dur.dhm	{d} 天 {h} 小时 {m} 分钟
 dur.hm	{h} 小时 {m} 分钟
 dur.ms	{m} 分钟 {s} 秒
@@ -7519,11 +7588,12 @@ nev.pcbackup.restore_approved.title	{device} 的恢复已由 {user} 批准
 nev.pcbackup.restore_approved.body	来自 {from_ip} 的裸机恢复（以 {pc} 名义请求）可在一小时内以只读方式读取 {device} 的备份。
 rr.type_code	请输入电脑屏幕上显示的六位数字。
 rr.suggested	根据请求方输入的名称推荐：这只是声明，并未经过验证。
-rr.same_pc	此电脑还有 {n} 个其他请求在等待：其中只有一个可能来自您认识的人。请拒绝不是您发起的请求。
+rr.same_pc.other	此电脑还有 {n} 个其他请求在等待：其中只有一个可能来自您认识的人。请拒绝不是您发起的请求。
 rr.http	此请求通过明文 HTTP 发出：其代码未绑定证书，网络中可能有人居中拦截。
 rr.deny_block	拒绝并封锁该地址
 rr.denied_blocked	恢复请求已拒绝；该地址在一小时内无法发起新请求。
 err.code_mismatch	这不是对方显示的代码。
+err.snapshot_backdated	新备份的日期比 NAS 上最近一次备份早一天以上：电脑的时钟可能不正确。请在电脑上设置日期和时间，开启自动校时，然后重新开始备份。
 nev.pcbackup.restore_request_http.title	{pc} 的恢复正在等待批准（明文 HTTP）
 nev.pcbackup.restore_request_http.body	来自 {from_ip} 的裸机恢复通过明文 HTTP 请求读取 {pc} 的备份：其代码未绑定证书。仅当恢复由您本人发起时才批准，并输入电脑屏幕上显示的代码。
 pca.f.restore_sources	接受恢复请求的来源
@@ -8042,6 +8112,7 @@ bk.sp.trend	趋势
 bk.sp.refused_text	可用空间少于下次运行所需（{need}）：在释放空间或扩容目标位置之前，运行将被拒绝。
 bk.sp.full_text	可用空间少于下次运行所需（{need}）。此任务已关闭检查：运行仍会开始，并可能占满目标位置。
 bk.sp.low_text	目标位置的可用空间不足 {pct}。
+bk.sp.held_text	旧版本未被删除，因为最新版本缺少文件：{first}。请修复这些文件，或将其从任务中排除。
 bk.sp.rule_on	每次运行前都会测量：低于运行所需时，将拒绝运行并通知您。
 bk.sp.rule_off	此任务已关闭运行前检查：即使目标位置已满也会开始运行。
 bk.sp.rule_unknown	此目标位置不报告可用空间：不会因此拒绝运行，只跟踪存储库的增长。

@@ -64,12 +64,12 @@ pub fn day_chips_group(
 /// A time of day (`HH:MM`, local time of the NAS).
 pub fn time_field(label: &'static str, help: Option<&'static str>, value: Signal<String>, set: Callback<String>) -> AnyView {
     let id = crate::form::fid();
-    let hid = format!("{id}-h");
+    let hid = help.map(|_| format!("{id}h"));
     view! {
         <div class="field">
             <label class="field-label" for=id.clone()>{tr(label)}</label>
             <input id=id class="input tnum" type="time" required aria-describedby=hid.clone() prop:value=move || value.get() on:input=move |ev| set.run(event_target_value(&ev)) />
-            {help.map(|h| view! { <span class="field-help" id=hid>{tr(h)}</span> })}
+            {help.zip(hid).map(|(h, id)| view! { <span class="field-help" id=id>{tr(h)}</span> })}
         </div>
     }
     .into_any()

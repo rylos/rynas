@@ -54,6 +54,57 @@ pub struct Release {
 /// Newest first. A release with nothing worth telling has no entry.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.9.109",
+        items: &[
+            Item { kind: Kind::Fix, admin: true, title: "news.09109.backup.title", text: "news.09109.backup.text", href: Some("/backup"), section: None },
+            Item { kind: Kind::Fix, admin: true, title: "news.09109.firewall.title", text: "news.09109.firewall.text", href: Some("/network/firewall"), section: None },
+            Item { kind: Kind::Fix, admin: false, title: "news.09109.photos.title", text: "news.09109.photos.text", href: Some("/photos"), section: Some("photos") },
+        ],
+    },
+    Release {
+        version: "0.9.106",
+        items: &[Item { kind: Kind::New, admin: false, title: "news.09106.transfers.title", text: "news.09106.transfers.text", href: Some("/files"), section: None }],
+    },
+    Release {
+        version: "0.9.98",
+        items: &[Item { kind: Kind::New, admin: false, title: "news.0998.list.title", text: "news.0998.list.text", href: Some("/files"), section: None }],
+    },
+    Release {
+        version: "0.9.90",
+        items: &[
+            Item { kind: Kind::New, admin: false, title: "news.0990.versions.title", text: "news.0990.versions.text", href: Some("/files"), section: None },
+            Item { kind: Kind::New, admin: true, title: "news.0990.test.title", text: "news.0990.test.text", href: Some("/backup"), section: None },
+        ],
+    },
+    Release {
+        version: "0.9.89",
+        items: &[Item { kind: Kind::New, admin: true, title: "news.0989.usb.title", text: "news.0989.usb.text", href: Some("/backup"), section: None }],
+    },
+    Release {
+        version: "0.9.88",
+        items: &[Item { kind: Kind::New, admin: true, title: "news.0988.cameras.title", text: "news.0988.cameras.text", href: Some("/plugins"), section: None }],
+    },
+    Release {
+        version: "0.9.87",
+        items: &[Item { kind: Kind::New, admin: true, title: "news.0987.restore.title", text: "news.0987.restore.text", href: Some("/backup"), section: None }],
+    },
+    Release {
+        version: "0.9.85",
+        items: &[Item { kind: Kind::New, admin: true, title: "news.0985.cloud.title", text: "news.0985.cloud.text", href: Some("/backup"), section: None }],
+    },
+    Release {
+        version: "0.9.81",
+        items: &[Item { kind: Kind::New, admin: false, title: "news.0981.remember.title", text: "news.0981.remember.text", href: None, section: None }],
+    },
+    Release {
+        version: "0.9.79",
+        items: &[Item { kind: Kind::New, admin: false, title: "news.0979.app.title", text: "news.0979.app.text", href: Some("/photos"), section: Some(rynas_api_types::sections::PHOTOS) }],
+    },
+    Release {
+        version: "0.9.62",
+        items: &[Item { kind: Kind::New, admin: true, title: "news.0962.firewall.title", text: "news.0962.firewall.text", href: Some("/network/firewall"), section: None }],
+    },
+    Release {
         version: "0.9.57",
         items: &[
             Item { kind: Kind::New, admin: false, title: "news.0957.map.title", text: "news.0957.map.text", href: Some("/photos/places"), section: Some(rynas_api_types::sections::PHOTOS) },

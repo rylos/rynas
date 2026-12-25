@@ -183,6 +183,7 @@ nev.backup.job_failed.body	Risultato: {result}. Consulta la cronologia delle att
 nev.backup.job_ok.title	Job di backup {name} riuscito
 nev.backup.job_ok.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
 nev.backup.job_finished.title	Job di backup {name} completato
+nev.backup.job_deleted.title	Job di backup {name} eliminato
 nev.backup.job_finished.body	Risultato: {result}. Consulta la cronologia delle attività per l'output.
 nev.backup.usb_started.title	Backup di {drive} in corso
 nev.backup.usb_started.body	Job {name}: non scollegare l'unità finché il backup non è finito.
@@ -215,10 +216,14 @@ nev.backup.restore_only.cause.check	verifica del repository
 nev.backup.restore_only.cause.verify	verifica dei dati
 nev.backup.hooks_owed.title	Job di backup {name}: gli hook dopo il backup non sono stati eseguiti
 nev.backup.hooks_owed.body	rynasd si è fermato durante un'esecuzione del job dopo l'avvio degli hook prima del backup di {apps}; al riavvio gli hook dopo il backup marcati sempre non sono stati eseguiti tutti. Controlla queste app: potrebbero essere ancora nello stato di backup.
+nev.backup.unread.title	Job di backup {name}: alcuni file non sono stati letti
+nev.backup.unread.body	File e cartelle che non è stato possibile leggere e che mancano dalla nuova versione: {count}. Il primo: {first}. La causa può essere un disco che si sta guastando: controlla i dischi. Le versioni precedenti, che possono avere ancora questi file, vengono conservate finché un'esecuzione non rilegge tutto.
 nev.backup.destination_low.title	Job di backup {name}: destinazione quasi piena
-nev.backup.destination_low.body	{free} liberi su {total} ({pct}). Libera spazio o sposta il backup prima che le esecuzioni vengano rifiutate.
+nev.backup.destination_low.body	{free} liberi su {total}, sotto la soglia del {pct}%. Le versioni vecchie non vengono rimosse, perché alla più recente mancano elementi che non è stato possibile leggere: {held}. Il primo: {first}. Riparali o escludili dal job.
+nev.backup.destination_low.body_2	{free} liberi su {total}, sotto la soglia del {pct}%. Libera spazio o sposta il backup prima che le esecuzioni vengano rifiutate.
 nev.backup.destination_full.title	Job di backup {name} rifiutato: destinazione piena
-nev.backup.destination_full.body	{free} liberi, l'esecuzione ne richiede {needs}. Libera spazio nella destinazione o disattiva il controllo per questo job.
+nev.backup.destination_full.body	{free} liberi, l'esecuzione ne richiede {needs}. Le versioni vecchie non vengono rimosse, perché alla più recente mancano elementi che non è stato possibile leggere: {held}. Il primo: {first}. Riparali o escludili dal job, poi libera spazio o disattiva il controllo per un'esecuzione.
+nev.backup.destination_full.body_2	{free} liberi, l'esecuzione ne richiede {needs}. Libera spazio nella destinazione o disattiva il controllo per questo job.
 nev.backup.adopt_waiting.title	Il job di backup {name} attende conferma
 nev.backup.adopt_waiting.body	Un'esecuzione pianificata è stata saltata: il job è stato ripreso da un backup esistente e viene eseguito solo dopo che un amministratore lo conferma in Backup.
 nev.sched.task_failed.title	Attività {name} non riuscita
@@ -227,12 +232,15 @@ nev.sched.task_ok.title	Attività {name} riuscita
 nev.sched.task_ok.body	Esito: {result}. L'output è nella cronologia dell'attività.
 nev.sched.task_finished.title	Attività {name} completata
 nev.sched.task_finished.body	Esito: {result}. L'output è nella cronologia dell'attività.
+nev.sched.task_deleted.title	Attività {name} eliminata
+nev.sched.notify_off.title	{name}: notifiche disattivate
 nev.sched.task_missed.title	Attività {name}: esecuzione persa non recuperata
 nev.sched.task_missed.body	Il NAS era spento all'ora pianificata ed è tornato dopo la scadenza del recupero.
 nev.snapshot.job_failed.title	Job di snapshot {name} non riuscito
 nev.snapshot.job_failed.body	Esito: {result}. L'output è nella cronologia dell'attività.
 nev.snapshot.job_ok.title	Job di snapshot {name} riuscito
 nev.snapshot.job_ok.body	Esito: {result}. L'output è nella cronologia dell'attività.
+nev.snapshot.job_deleted.title	Job di snapshot {name} eliminato
 nev.snapshot.job_finished.title	Job di snapshot {name} completato
 nev.snapshot.job_finished.body	Esito: {result}. L'output è nella cronologia dell'attività.
 nev.auth.lockout.title	Accesso bloccato per {user} dopo tentativi falliti
@@ -553,6 +561,7 @@ task.config.overwrite	Ripristino file gestiti
 task.storage.volume-create	Creazione volume
 task.storage.volume-grow	Espansione volume
 task.storage.volume-replace	Sostituzione disco
+task.storage.volume-complete	Completamento di una modifica al volume
 task.storage.scrub	Pulizia dati
 task.storage.scrub-stop	Arresto della pulizia dati
 task.storage.unlock	Sblocco volume
@@ -590,9 +599,12 @@ pending.failed	Applicazione non riuscita, non è stato cambiato nulla
 pending.show_log	Mostra log
 pending.conflict	Conflitto
 pending.conflict_text	Qualcuno ha applicato un valore più recente dopo che hai fatto una modifica segnata come «Conflitto». Scarta le modifiche e rifalle.
+pending.no_admins	Nessun amministratore
+pending.no_admins_text	Dopo queste modifiche solo root è amministratore: nessun altro account può gestire questo NAS. Controlla gli utenti prima di applicare.
 pending.discard	Scarta le modifiche
 pending.discard_title	Scartare le modifiche in sospeso?
-pending.discard_text	Le {n} modifiche in sospeso verranno scartate. La configurazione in uso non viene toccata.
+pending.discard_text.one	{n} modifica in sospeso verrà scartata. La configurazione in uso non viene toccata.
+pending.discard_text.other	Le {n} modifiche in sospeso verranno scartate. La configurazione in uso non viene toccata.
 pending.review_title	Modifiche in sospeso
 pending.staged	Modificata il {when}
 pending.comment	Commento (facoltativo)
@@ -649,8 +661,8 @@ cfg.overwritten	{key} riportato alla configurazione applicata.
 cfg.forbidden_import	Solo gli amministratori possono importare questa impostazione.
 cfg.forbidden_overwrite	Solo gli amministratori possono ripristinare questa impostazione.
 cfg.forbidden_restore	Solo gli amministratori possono ripristinare questa revisione: cambia impostazioni riservate.
-cfg.staged_1	1 modifica attende nella barra delle modifiche in sospeso.
-cfg.staged_n	{n} modifiche attendono nella barra delle modifiche in sospeso.
+cfg.staged.one	{n} modifica attende nella barra delle modifiche in sospeso.
+cfg.staged.other	{n} modifiche attendono nella barra delle modifiche in sospeso.
 cfg.revisions	Revisioni
 cfg.no_revisions	Non è stato ancora applicato nulla.
 cfg.col_rev	Revisione
@@ -797,9 +809,11 @@ v.free	liberi
 v.unresponsive	Non risponde
 v.none	Nessun volume
 v.none_text	Non è stato trovato alcun file system montato.
-v.network	{n} mount di rete
+v.network.one	{n} mount di rete
+v.network.other	{n} mount di rete
 v.more	Altri {n} in Archiviazione
-v.removable	{n} su dischi USB o rimovibili
+v.removable.one	{n} su un disco USB o rimovibile
+v.removable.other	{n} su dischi USB o rimovibili
 v.removable_hint	Non sono volumi del NAS: non contano per lo stato dello storage.
 h.sub_ok	Nessun problema rilevato
 h.sub_sync	Ridondanza in ricostruzione
@@ -1715,6 +1729,7 @@ login.use_recovery	Usa un codice di recupero
 login.use_app	Usa l'app di autenticazione
 login.expired	La sessione è scaduta. Accedi di nuovo per riprendere da dove eri rimasto.
 login.signed_out	Sei uscito.
+login.signed_out_here	Il NAS non ha risposto, quindi la tua sessione potrebbe essere ancora aperta. Quando torna a rispondere, ricarica la pagina ed esci di nuovo.
 login.renew	Accedi di nuovo per aprire una nuova sessione.
 login.foot	Usa il tuo account di sistema (solo amministratori).
 login.empty	Inserisci nome utente e password.
@@ -1912,8 +1927,10 @@ homes.blocked	Non si può spostare ora:
 homes.move_btn	Avvia spostamento
 homes.moved	Cartelle home spostate: conferma ogni spostamento quando tutto funziona.
 homes.none	Nessuna home da spostare.
-homes.batch_total	{n} home, {size} in tutto; {free} liberi nella destinazione.
-homes.batch_no_space	{n} home, {size} in tutto: insieme non entrano nei {free} liberi della destinazione. Spostane meno alla volta o libera spazio.
+homes.batch_total.one	{n} home, {size} in tutto; {free} liberi nella destinazione.
+homes.batch_total.other	{n} home, {size} in tutto; {free} liberi nella destinazione.
+homes.batch_no_space.one	{n} home, {size} in tutto: non entra nei {free} liberi della destinazione. Libera spazio.
+homes.batch_no_space.other	{n} home, {size} in tutto: insieme non entrano nei {free} liberi della destinazione. Spostane meno alla volta o libera spazio.
 homes.batch_partial	Alcune dimensioni sono misurate solo in parte: prima di copiare, lo spostamento misura per intero ogni home e si ferma se non entrano.
 homes.finish	Conferma spostamento
 homes.finish_title	Eliminare la vecchia cartella home di {name}?
@@ -2176,6 +2193,7 @@ shares.size_min	almeno {size}
 shares.use.nfs_export	l'esportazione NFS di {name} (rimossa con la condivisione)
 shares.use.share	la cartella condivisa {name}
 shares.use.snapshot_job	il job di snapshot {name}
+shares.use.backup	i backup di {name}, conservati qui (prima elimina il job o cambia la sua destinazione)
 shares.use.task	l'attività pianificata {name}
 shares.use.container	il container {name}
 shares.use.not_on_volume	{name} non è direttamente su un volume: qui si possono eliminare solo le cartelle al primo livello di un volume
@@ -2362,7 +2380,8 @@ ssh.host_keys	Chiavi dell'host
 ssh.host_keys_help	Alla prima connessione il computer ne mostra una: controlla che corrisponda prima di rispondere sì.
 ssh.no_host_keys	Ancora nessuna chiave dell'host: vengono create all'installazione di openssh-server.
 ssh.logins	Accessi, ultime 24 ore
-ssh.logins_ok	{n} accessi
+ssh.logins_ok.one	{n} accesso
+ssh.logins_ok.other	{n} accessi
 ssh.logins_failed	{n} falliti
 ssh.logins_once	una volta
 ssh.logins_recent	Dagli ultimi {n} eventi
@@ -2389,7 +2408,8 @@ ssh.key_added	Chiave aggiunta
 ssh.key_removed	Chiave rimossa
 ssh.key_remove_title	Rimuovere la chiave {name}?
 ssh.key_remove_text	Chi usa questa chiave non potrà più entrare come {user}.
-ssh.other_lines	Il file ha anche {n} righe che non sono chiavi (commenti o altre voci): restano come sono e non si gestiscono da qui.
+ssh.other_lines.one	Il file ha anche {n} riga che non è una chiave (un commento o un'altra voce): resta com'è e non si gestisce da qui.
+ssh.other_lines.other	Il file ha anche {n} righe che non sono chiavi (commenti o altre voci): restano come sono e non si gestiscono da qui.
 ssh.p.not_installed	Il server SSH non è installato: `apt install openssh-server`.
 ssh.p.not_included	`/etc/ssh/sshd_config` non include `sshd_config.d/*.conf`: queste impostazioni non vengono lette. Rimetti quella riga.
 ssh.p.overridden	Anche `{file}` imposta `{key}`: vale il suo valore invece di quello di questa pagina.
@@ -2554,7 +2574,8 @@ nt.view_all	Tutte le notifiche
 nt.load_failed	Impossibile caricare le notifiche.
 nt.ack	Presa visione
 nt.ack_all	Presa visione di tutte
-nt.acked_n	Presa visione di {n} notifiche
+nt.acked_n.one	Presa visione di {n} notifica
+nt.acked_n.other	Presa visione di {n} notifiche
 nt.acked	Vista
 nt.resolved	Risolta
 nt.resolved_at	Risolto {when}
@@ -2563,7 +2584,8 @@ nt.silenced	Silenziata
 nt.silence	Silenzia
 nt.unsilence	Rimuovi silenziamento
 nt.details	Dettagli
-nt.times	{n} volte
+nt.times.one	{n} volta
+nt.times.other	{n} volte
 nt.load_more	Carica altri
 nt.none	Nessuna notifica
 nt.none_text	Nessuna corrispondenza con questi filtri. Gli eventi compaiono qui appena rynas li registra.
@@ -3156,7 +3178,8 @@ dd.stop	Ferma
 dd.history	Cronologia
 dd.history_title	Cronologia della deduplicazione di {name}
 dd.by	per {task}
-dd.skipped_files	{n} file non leggibili
+dd.skipped_files.one	{n} file non leggibile
+dd.skipped_files.other	{n} file non leggibili
 dd.settings	Impostazioni
 dd.settings_title	Deduplicazione di {name}
 dd.enabled	Esecuzioni pianificate
@@ -3505,7 +3528,6 @@ bk.src.config_help	Impostazioni, utenti, cartelle condivise e job, cifrati con l
 bk.failed	Non riuscito
 bk.never	Mai eseguito
 bk.paused	In pausa
-bk.versions_n	{n} versioni
 bk.check.bad_at	Verifica non riuscita {when}
 bk.run.started	Backup {name} avviato
 bk.run.ok	Backup {name} completato
@@ -3566,7 +3588,8 @@ bk.f.rclone_help	La sezione del remote di rclone.conf, con il suo token: creala 
 bk.f.rclone_kept	C'è una configurazione salvata: lascia vuoto per mantenerla.
 bk.test	Prova connessione
 bk.test.empty	Raggiungibile: il repository verrà creato alla prima esecuzione.
-bk.test.opens	Raggiungibile: un repository esistente si apre con questa password ({n} versioni).
+bk.test.opens.one	Raggiungibile: un repository esistente si apre con questa password ({n} versione).
+bk.test.opens.other	Raggiungibile: un repository esistente si apre con questa password ({n} versioni).
 bk.test.locked	C'è già un repository: indica la sua password per usarlo.
 bk.test.failed	Non raggiungibile
 bk.test.host_key	Impronte digitali delle chiavi host SSH del server: {fingerprints}. Confrontale con quelle mostrate sul server. Salvando il job, queste chiavi verranno registrate.
@@ -3866,6 +3889,12 @@ bk.vf.no_errors	Nessun errore
 bk.vf.errors	La verifica ha trovato errori
 bk.check.rotate	Continua la verifica a rotazione
 bk.check.limit_help	La lettura si ferma al limite; 0 legge fino alla fine.
+bk.hold.title	Conservazione sospesa
+bk.hold.text.one	Conservazione sospesa dal {when}: alla versione più recente manca {n} elemento che non è stato possibile leggere: {first}
+bk.hold.text.other	Conservazione sospesa dal {when}: alla versione più recente mancano {n} elementi che non è stato possibile leggere, il primo: {first}
+bk.hold.waiting.one	{n} versione vecchia resta oltre le sue regole.
+bk.hold.waiting.other	{n} versioni vecchie restano oltre le loro regole.
+bk.hold.help	Le versioni vecchie possono essere le uniche ad avere ancora quei file: nessuna viene rimossa e la destinazione continua a riempirsi. Ripara i file o escludili dal job: la prima esecuzione che legge tutto riattiva la conservazione.
 bk.ro.title	Solo ripristino
 bk.ro.text	Dal {when} il repository ha errori, {cause}. Backup, pulizie e conservazione restano fermi finché non confermi; ripristini e verifiche funzionano ancora.
 bk.ro.cause.check	trovati da una verifica
@@ -4081,7 +4110,8 @@ net.read_only	Sola lettura
 net.this_connection	Questa connessione
 net.this_connection_help	Raggiungi rynas tramite questa interfaccia: le sue modifiche vengono sempre provate con conferma a tempo.
 net.show_virtual	Mostra interfacce virtuali
-net.hidden_virtual	{n} interfacce virtuali nascoste
+net.hidden_virtual.one	{n} interfaccia virtuale nascosta
+net.hidden_virtual.other	{n} interfacce virtuali nascoste
 net.none_text	Il sistema non segnala interfacce di rete da mostrare.
 net.details_title	Dettagli di {name}
 net.read_only_text	Questa interfaccia è in sola lettura in rynas.
@@ -4164,7 +4194,8 @@ net.member_of	Membro di {master}
 net.member_active	attiva
 net.member_standby	in riserva
 net.member_down	senza link
-net.member_failures	{n} interruzioni del link
+net.member_failures.one	{n} interruzione del link
+net.member_failures.other	{n} interruzioni del link
 net.lacp_partner	Partner LACP
 net.lacp_none	Nessuno: lo switch non risponde
 net.lacp_bad	Nessun partner LACP
@@ -4335,7 +4366,8 @@ upd.no_apt	Nessun gestore di pacchetti
 upd.no_apt_text	apt non è installato su questa macchina.
 upd.status	Stato
 upd.uptodate	Aggiornato
-upd.available	{n} aggiornamenti disponibili
+upd.available.one	{n} aggiornamento disponibile
+upd.available.other	{n} aggiornamenti disponibili
 upd.security_n	{n} di sicurezza
 upd.reboot_required	Riavvio necessario.
 upd.reboot_pkgs	Richiesto da: {p}.
@@ -4362,7 +4394,8 @@ upd.col_new	Nuova versione
 upd.col_origin	Origine
 upd.changelog_of	Changelog di {name}
 upd.confirm_all	Installare tutti gli aggiornamenti?
-upd.confirm_some	Installare {n} aggiornamenti?
+upd.confirm_some.one	Installare {n} aggiornamento?
+upd.confirm_some.other	Installare {n} aggiornamenti?
 upd.confirm_text	apt viene eseguito senza domande e mantiene le tue modifiche ai file di configurazione.
 upd.confirm_text_rm	apt viene eseguito senza domande e mantiene le tue modifiche ai file di configurazione. Alcuni pacchetti verranno rimossi.
 upd.will_remove	Questi pacchetti verranno rimossi:
@@ -4603,6 +4636,12 @@ nev.apps.catalog_updates.body	Il catalogo delle app è stato aggiornato. Control
 nev.apps.catalog_refused.title	Catalogo online delle app rifiutato
 nev.apps.catalog_refused.body	rynas tiene il catalogo che ha. Il catalogo scaricato non ha superato la verifica: {reason}
 nev.apps.catalog_ok.title	Catalogo online delle app di nuovo verificato
+nev.apps.repo_updates.title	Aggiornamenti disponibili per le app da {name}: {apps}
+nev.apps.repo_updates.body	Il repository di app è stato aggiornato. Le sue app non si aggiornano mai da sole: controllale e aggiornale nella pagina App e plugin (prima viene fatto uno snapshot).
+nev.apps.repo_refused.title	Repository di app {name} rifiutato
+nev.apps.repo_refused.body	rynas tiene il catalogo che ha di questo repository. Il catalogo scaricato non ha superato la verifica: {reason}
+nev.apps.repo_ok.title	Repository di app {name} di nuovo verificato
+nev.apps.repo_removed.title	Repository di app {name} rimosso
 nev.wol.wake_failed.title	{device} non si è acceso
 nev.wol.wake_failed.body	Il NAS ha provato ad accenderlo per un backup programmato e non ha avuto risposta. Controlla il dispositivo nella pagina Wake-on-LAN.
 nev.wol.wake_resumed.title	{device} risponde di nuovo all'accensione
@@ -4652,7 +4691,7 @@ dk.eng.cgroup	Driver cgroup
 dk.eng.logging	Driver dei log
 dk.eng.live_restore	I container sopravvivono al riavvio del motore
 dk.eng.counts	Contenuto
-dk.eng.counts_v	{n} container ({run} in esecuzione, {stop} fermi) · {img} immagini
+dk.eng.counts_v	Container: {n} ({run} in esecuzione, {stop} fermi) · immagini: {img}
 dk.warn.daemon_down	Docker è installato ma il suo servizio non risponde. Avvia docker.service o guarda il suo journal.
 dk.warn.compose_missing	Manca il plugin docker compose: gli stack non si possono avviare né controllare.
 dk.warn.data_root_on_system	Docker tiene i suoi dati nella sua cartella predefinita, fuori dai volumi. Scegli un volume nelle impostazioni qui sotto (anche quello di sistema) o sposta i dati.
@@ -4714,7 +4753,8 @@ dk.mig.title	Sposta i dati su un volume
 dk.mig.ask	Spostare i dati di Docker?
 dk.mig.text	Copia immagini, container e dati di containerd in <volume>/docker e avvia Docker lì. Le vecchie cartelle restano finché non le elimini.
 dk.mig.volume	Volume di destinazione
-dk.mig.running	{n} container sono in esecuzione: fermali prima, lo spostamento richiede Docker fermo.
+dk.mig.running.one	{n} container è in esecuzione: fermalo prima, lo spostamento richiede Docker fermo.
+dk.mig.running.other	{n} container sono in esecuzione: fermali prima, lo spostamento richiede Docker fermo.
 dk.mig.go	Sposta i dati
 dk.copy_unmeasured	Copia senza il controllo dello spazio (solo dopo un tentativo che non ha potuto misurare lo spazio necessario)
 dk.mig.confirm	Docker si ferma durante la copia e riparte su {vol}.
@@ -4817,8 +4857,10 @@ dk.au.r_downgrade	versione più vecchia
 dk.au.r_unknown	versione non leggibile
 dk.au.r_policy	la regola è solo notifica
 dk.au.r_review	la nuova voce chiede risposte o è un cambio importante
+dk.au.r_access	la nuova versione chiede più accesso al NAS: aggiornala a mano
 dk.au.r_managed	rynas non gestisce i file di questo stack
 dk.au.r_failed	questa versione è fallita all'ultimo aggiornamento: si attende una più recente
+dk.au.r_stopped	lo stack è fermo, quindi è rimasto com'era. Verrà aggiornato nella prima finestra che lo trova in funzione.
 dk.au.o_updated	Aggiornato automaticamente {when}.
 dk.au.o_rolled_back	Aggiornamento automatico di {when} non riuscito, stack tornato alla versione precedente:
 dk.au.o_held	Aggiornamento automatico di {when} non installato:
@@ -4951,7 +4993,8 @@ dk.img.query	Immagine
 dk.img.search	Cerca
 dk.img.none	Nessuna immagine trovata.
 dk.img.official	Ufficiale
-dk.img.stars	{n} stelle
+dk.img.stars.one	{n} stella
+dk.img.stars.other	{n} stelle
 dk.img.tag	Versione (tag)
 dk.img.tag_help	Un numero di versione viene aggiornato secondo la politica di aggiornamento dello stack; latest cambia senza dire cosa è cambiato.
 dk.img.use	Usa questa immagine
@@ -5030,6 +5073,34 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09109.backup.title	I backup dicono cosa non hanno potuto leggere
+news.09109.backup.text	Un backup del NAS o di un PC con file illeggibili non risulta più completo: indica i file, e le versioni precedenti restano fino alla prossima esecuzione completa. Aggiorna anche l'agente sui PC.
+news.09109.firewall.title	I bridge creati a mano seguono il firewall
+news.09109.firewall.text	Un bridge con nome br-… che non appartiene a Docker prima restava aperto. Ora compare fra le schede di rete ed è filtrato come le altre: controlla la sua posizione.
+news.09109.photos.title	Foto: date giuste
+news.09109.photos.text	Le foto nuove di una libreria condivisa compaiono subito, anche per chi ha una libreria personale. Le date prima del 1990 vengono lette dalla foto e i video mostrano l'ora locale. Dopo l'aggiornamento Foto rilegge una volta i dati di ogni foto, quindi i dischi lavorano per un po'.
+news.09106.transfers.title	Una nuova finestra dei trasferimenti
+news.09106.transfers.text	Elenca ogni file: puoi escluderne alcuni, saltare quello in corso, cambiare cosa fare con gli elementi già presenti e riprovare solo quelli non riusciti. I trasferimenti su dischi diversi non si aspettano più.
+news.0998.list.title	L'elenco dei file come vuoi tu
+news.0998.list.text	Scegli le colonne dall'intestazione dell'elenco, raggruppa gli elementi per tipo, data o dimensione, dai loro etichette colorate e stelle e fissa le schede che usi sempre.
+news.0990.versions.title	Le versioni precedenti di un file
+news.0990.versions.text	In File, Versioni… nel menu di un elemento elenca quelle conservate nei backup e negli snapshot: scarica una versione, rimettila al suo posto o confrontane due.
+news.0990.test.title	Backup che si verificano da soli
+news.0990.test.text	Una volta al mese ogni job di backup ripristina alcuni file e li confronta con gli originali. Se uno è diverso, ricevi un avviso.
+news.0989.usb.title	Collega un disco USB e il backup parte
+news.0989.usb.text	Un job di backup può avere come origine un disco USB: lo colleghi, il job parte e alla fine il disco viene rimosso in sicurezza.
+news.0988.cameras.title	Le tue telecamere sul NAS
+news.0988.cameras.text	Il plugin Videosorveglianza mostra le telecamere in diretta, le registra e ti avvisa quando qualcosa si muove. Tutto resta sul NAS. Installalo in App e plugin › Plugin.
+news.0987.restore.title	Ripristini più semplici
+news.0987.restore.text	Cerca un file per nome in tutte le versioni di un backup, ripristina più elementi insieme scegliendo cosa fare con quelli già presenti, oppure scarica una cartella in un file zip.
+news.0985.cloud.title	Backup su un disco nel cloud
+news.0985.cloud.text	Accedi al tuo disco nel cloud dalla destinazione del backup: quello che ci va è prima cifrato sul NAS. Dopo una reinstallazione, aggiungi di nuovo la stessa destinazione per ritrovare i backup.
+news.0981.remember.title	Meno codici all'accesso
+news.0981.remember.text	Con l'autenticazione a due fattori, spunta Ricorda questo browser: per 30 giorni, o per quanto ha scelto un amministratore, chiede solo la password.
+news.0979.app.title	Le foto sul telefono
+news.0979.app.text	L'app RyNAS Photos per Android mostra la tua libreria e copia sul NAS le nuove foto del telefono. In Foto, App Android ne mostra il codice QR.
+news.0962.firewall.title	Un firewall per il NAS
+news.0962.firewall.text	Rete › Firewall decide da dove si raggiunge ogni servizio e container: dalla rete locale, dalle VPN o da internet. Una modifica che ti chiude fuori si annulla da sola.
 news.0957.map.title	Le tue foto sulla mappa
 news.0957.map.text	Luoghi › Mappa mostra dove sono state scattate le foto, su una mappa del mondo che resta sul NAS: un amministratore la scarica una volta.
 news.0957.faces.title	Le persone nelle tue foto
@@ -5482,7 +5553,8 @@ tls.names	Nomi coperti
 tls.addresses	Indirizzi coperti
 tls.valid_from	Valido dal
 tls.valid_until	Valido fino al
-tls.days_left	mancano {n} giorni
+tls.days_left.one	manca {n} giorno
+tls.days_left.other	mancano {n} giorni
 tls.fingerprint	Impronta SHA-256
 tls.key_type	Chiave
 tls.chain	Certificati intermedi
@@ -5740,6 +5812,7 @@ wa.import.intro	Un certificato creato altrove (il client ACME di un router, un'a
 wa.import.empty	Nessun certificato importato. Gli indirizzi usano il certificato Let's Encrypt o quello locale.
 wa.import.id	Nome (id breve)
 wa.import.id_help	Lettere minuscole, cifre e trattini, al massimo 32. Dà il nome anche alla cartella controllata.
+wa.import.id_taken	Un altro certificato importato ha già questo nome: scegline un altro, oppure sostituisci i suoi file dai suoi dettagli.
 wa.import.label	Descrizione
 wa.import.source	Come arrivano i file
 wa.import.source.upload	Carica i file
@@ -5811,6 +5884,7 @@ nev.web_access.ddns_failed.body	{error}. Controlla il nome in Rete › Accesso w
 nev.web_access.ddns_mismatch.title	Il nome DNS dinamico {name} punta altrove
 nev.web_access.ddns_mismatch.body	I resolver pubblici rispondono {published}, l'indirizzo pubblico è {wanted}. Il dispositivo che aggiorna il nome potrebbe essersi fermato.
 nev.web_access.ddns_ok.title	Il nome DNS dinamico {name} è di nuovo corretto
+nev.web_access.ddns_removed.title	Nome DNS dinamico {name} rimosso
 cert.staging	Prova
 cert.st.ok	Valido
 cert.st.expires_soon	Scade presto
@@ -5827,7 +5901,8 @@ nev.web_access.cert_failed.body	Apri il dominio in Rete › Accesso web › Domi
 nev.web_access.cert_expired.title	Il certificato per {name} è scaduto
 nev.web_access.cert_expired.body	I browser rifiutano i nomi che copre. Apri Rete › Accesso web › Domini per correggerlo.
 nev.web_access.cert_ok.title	Il certificato per {name} è di nuovo a posto
-docker.install_incomplete	Un'installazione precedente di Docker non è terminata: {n} pacchetti sono installati a metà.
+docker.install_incomplete.one	Un'installazione precedente di Docker non è terminata: {n} pacchetto è installato a metà.
+docker.install_incomplete.other	Un'installazione precedente di Docker non è terminata: {n} pacchetti sono installati a metà.
 docker.install_incomplete_hint	Il completamento li ripara e termina l'installazione.
 docker.install_unfinished	All'installazione di Docker avviata da rynas mancano gli ultimi passi (il blocco della versione o l'account docker-apps).
 docker.install_finish	Completa l'installazione di Docker
@@ -5867,7 +5942,8 @@ apps.upd.count	Aggiornamenti disponibili: {n}
 apps.src.title	Origine del catalogo
 apps.src.checked	Catalogo delle app controllato
 apps.src.source	In uso
-apps.src.online	Catalogo online {serial} ({n} voci più recenti)
+apps.src.online.one	Catalogo online {serial} ({n} voce più recente)
+apps.src.online.other	Catalogo online {serial} ({n} voci più recenti)
 apps.src.shipped_only	Fornito con rynas
 apps.src.shipped	Numero del catalogo fornito
 apps.src.published	Pubblicato
@@ -5883,7 +5959,8 @@ apps.repo.add	Aggiungi un repository
 apps.repo.none	Nessun repository aggiunto. Le app qui sopra vengono solo dal catalogo rynas.
 apps.repo.manual	Gli aggiornamenti online del catalogo sono spenti, quindi i repository non vengono controllati ogni giorno: usa Controlla ora.
 apps.repo.waiting	Non ancora controllato
-apps.repo.serial	Catalogo {serial} ({n} app)
+apps.repo.serial.one	Catalogo {serial} ({n} app)
+apps.repo.serial.other	Catalogo {serial} ({n} app)
 apps.repo.expired	Il catalogo di questo repository non è stato rinnovato in tempo: le sue app restano come erano.
 apps.repo.error	L'ultimo controllo di questo repository non è riuscito. Le sue app restano come erano.
 apps.repo.url	Indirizzo del repository
@@ -5906,6 +5983,7 @@ apps.repo.confirm_text	{app} viene da {name}, un repository che rynas non contro
 apps.repo.confirm_power	Chiede:
 apps.repo.confirm_none	Non chiede accessi speciali al NAS.
 apps.repo.confirm_ok	Installa comunque
+apps.repo.devices	{service} riceve dispositivi del NAS.
 apps.repo.chip	Da {name}
 apps.repo.detail_note	Questa app viene dal repository {name}. rynas non controlla le app dei repository.
 apps.repo.missing	Repository rimosso: niente aggiornamenti
@@ -5915,8 +5993,13 @@ apps.upd.selected	Aggiorna le selezionate
 apps.upd.selected_title	Aggiornare le app selezionate?
 apps.upd.many_text	Una dopo l'altra, ciascuna con uno snapshot prima quando la sua cartella lo consente: {names}.
 apps.upd.running	Aggiornamento delle app selezionate…
-apps.upd.partly	Alcune app sono state saltate: la nuova versione richiede risposte, aggiornale una per una.
+apps.upd.partly	Alcune app sono state saltate: la nuova versione richiede risposte o una conferma, aggiornale una per una.
 apps.upd.all_done	Le app selezionate sono aggiornate
+apps.upd.access	Questa versione chiede più accesso al NAS di quella installata:
+apps.upd.access_title	Aggiornare e dare più accesso?
+apps.upd.access_text	La nuova versione di {app} chiede più accesso al NAS di quella installata e viene da {name}, un repository che rynas non controlla. Aggiornala solo se ti fidi di chi la pubblica.
+apps.upd.access_ok	Aggiorna comunque
+apps.upd.access_alone	Chiede più accesso al NAS: aggiornala da sola
 apps.chg.added	Aggiunta
 apps.chg.removed	Rimossa
 apps.chg.digest	Immagine ricostruita
@@ -5980,7 +6063,8 @@ bk.f.min_age	Non eliminare prima di (giorni)
 bk.f.min_age_help	Uno snapshot più giovane di così resta anche se il PC chiede di eliminarlo.
 bk.f.rules_note	Queste regole proteggono i backup da un PC guasto o in mani sbagliate: un'eliminazione rifiutata compare come errore nel log di btrbk sul PC. Tienile sotto il target_preserve_min del PC per evitare quegli errori.
 bk.adopt.check	Controlla la cartella
-bk.adopt.found	Trovati {n} snapshot ricevuti.
+bk.adopt.found.one	Trovato {n} snapshot ricevuto.
+bk.adopt.found.other	Trovati {n} snapshot ricevuti.
 bk.adopt.none	Nessuno snapshot di btrbk in questa cartella. Si può adottare lo stesso e il PC parte con un invio completo.
 bk.adopt.incomplete	Ricezioni interrotte: {n}. btrbk le elimina prima di inviare di nuovo quegli snapshot.
 bk.adopt.other	Altri elementi lasciati come sono: {n}.
@@ -6011,7 +6095,8 @@ bk.rules.on_keep_one	Gestita dal PC: il più recente resta sempre
 bk.rules.on_days	Gestita dal PC: nessuno più giovane di {days} giorni
 bk.rules.on_free	Gestita dal PC, come decide il suo btrbk
 bk.alert_off	Disattivato
-bk.alert_days	Dopo {n} giorni
+bk.alert_days.one	Dopo {n} giorno
+bk.alert_days.other	Dopo {n} giorni
 bk.incomplete	Ricezioni interrotte
 bk.key	Chiave
 bk.adopted	Origine
@@ -6187,7 +6272,8 @@ bkpc.f.alert_hours	Avviso informativo dopo ore senza backup
 bkpc.f.alert_hours_help	Il NAS non distingue un PC spento da uno i cui backup si sono fermati: un avviso informativo quando non arriva niente per queste ore, un avvertimento quando si ferma un solo sottovolume. 0 lo disattiva.
 bkpc.f.alert_hours_agent	Avvisa dopo ore senza backup
 bkpc.f.alert_hours_agent_help	Solo se il PC era acceso quando un backup era dovuto e non è arrivato niente, anche quando si ferma un solo sottovolume. Un PC spento mostra solo «Non visto da…». 0 lo disattiva.
-bkpc.alert_hours	Dopo {n} ore
+bkpc.alert_hours.one	Dopo {n} ora
+bkpc.alert_hours.other	Dopo {n} ore
 bkpc.alert	Avviso informativo se non arriva niente
 bkpc.alert_ssh_text	Un avviso informativo, non un avvertimento: il NAS non distingue un PC spento da uno i cui backup si sono fermati.
 bkpc.alert_agent	Avvertimento se non arriva niente
@@ -6278,6 +6364,8 @@ nev.pcbackup.resumed.title	I backup da {device} arrivano di nuovo
 nev.pcbackup.revoked.title	{device} revocato
 nev.pcbackup.removed.title	{device} rimosso
 nev.pcbackup.resumed.body	{device} ha inviato un nuovo snapshot.
+nev.pcbackup.late_closed.title	Non si attendono più backup da {device}
+nev.pcbackup.late_closed.body	I suoi backup sono in pausa o il suo avviso di ritardo è disattivato. Non è arrivato nulla di nuovo.
 sysp.restart	Riavvia
 sysp.shutdown	Spegni
 sysp.restart_now	Riavvia ora
@@ -6448,9 +6536,11 @@ pca.note.mount_missing	il suo punto di montaggio manca nel filesystem che lo con
 pca.note.freeze_refused	congelamento rifiutato: {error}
 pca.last_error	Ultimo errore
 pca.changed	File cambiati durante la lettura
-pca.changed_n	{n} file
 pca.changed_note	Questi file sono stati scritti mentre il backup li leggeva: la loro copia può mescolare contenuto vecchio e nuovo. Il congelamento del filesystem, uno snapshot (btrfs, LVM) o un dump prima del backup lo evitano.
 pca.changed_more	Sono elencati i primi {n} su {total}.
+pca.unread	File non letti
+pca.unread_note	Non è stato possibile leggere questi file e cartelle, che mancano dall'ultima versione. La causa può essere un disco che si sta guastando: controlla il disco del PC. Le versioni precedenti possono averli ancora.
+pca.hold.help	Le versioni vecchie possono essere le uniche ad avere ancora quei file: nessuna viene rimossa e il repository continua a crescere. Ripara i file, oppure escludi nelle impostazioni quelli che non si potranno mai leggere: il primo backup che legge tutto riattiva la conservazione.
 pca.how_read	Come è stato letto ogni filesystem
 pca.m.btrfs	snapshot btrfs
 pca.m.lvm	snapshot LVM
@@ -6568,7 +6658,13 @@ nev.pcbackup.agent_critical.body.hours.other	Un backup era dovuto mentre {device
 nev.pcbackup.agent_resumed.title	I backup da {device} arrivano di nuovo
 nev.pcbackup.agent_resumed.body	{device} ha una nuova versione riuscita.
 nev.pcbackup.agent_failed.title	Il backup di {device} non è riuscito
-nev.pcbackup.agent_failed.body	Vedi il PC nella pagina Backup.
+nev.pcbackup.agent_failed.body	{cause} Le versioni vecchie di {holder} non vengono rimosse, perché alla più recente mancano file che non è stato possibile leggere: {held}. Il primo: {first}. Riparali o escludili nelle impostazioni del PC.
+nev.pcbackup.agent_failed.body_2	{cause}
+nev.pcbackup.agent_failed.body_3	Vedi il PC nella pagina Backup.
+nev.pcbackup.agent_failed.cause.no_room	Sul NAS non c'è più spazio per questo backup: la quota del gruppo è esaurita o il volume è pieno.
+nev.pcbackup.agent_failed.cause.snapshot_backdated	Il nuovo backup ha una data di oltre un giorno prima dell'ultimo presente sul NAS: l'orologio del PC potrebbe essere sbagliato. Imposta data e ora sul PC, attiva l'ora automatica, poi avvia di nuovo il backup.
+nev.pcbackup.agent_unread.title	Alcuni file di {device} non sono stati letti
+nev.pcbackup.agent_unread.body	File e cartelle che mancano dalla nuova versione: {count}. Il primo: {first}. La causa può essere un disco che si sta guastando: controlla il disco del PC. Le versioni precedenti, che possono avere ancora questi file, vengono conservate finché un backup non rilegge tutto: escludi nelle impostazioni del PC i file che non si potranno mai leggere.
 dur.dhm	{d} g {h} h {m} min
 dur.hm	{h} h {m} min
 dur.ms	{m} min {s} s
@@ -6625,13 +6721,13 @@ sto.complete_text	Queste parti dell'ultima espansione o sostituzione di un disco
 sto.pend.reshape_interrupted	{subject}: il rimodellamento si è fermato a metà
 sto.pend.resize_pv	{subject}: il volume fisico LVM è più piccolo dell'array
 sto.pend.extend_lv	Il volume logico non usa ancora tutto lo spazio libero
-sto.pend.resize_luks	Il dispositivo cifrato è più piccolo del volume logico
+sto.pend.resize_luks	Il dispositivo cifrato è più piccolo di quello su cui si trova
 sto.pend.resize_filesystem	Il file system è più piccolo del suo dispositivo
 sto.pend.tier_not_in_vg	{subject}: l'array della fascia non è nel gruppo di volumi
 sto.pend.tier_not_recorded	{subject}: l'array della fascia non è registrato, quindi non verrebbe assemblato all'avvio
 sto.pend.partition_not_member	{subject}: la partizione non è un membro dell'array della sua fascia
 sto.pend.change_interrupted	{subject}: l'ultima espansione o sostituzione di un disco si è fermata prima della fine; completarla riprende da dove si è fermata
-sto.pend.bitmap_off	{subject}: l'array della fascia non ha la bitmap write-intent
+sto.pend.bitmap_off	{subject}: l'array non ha la bitmap write-intent
 sto.pend.other	Altro lavoro non finito
 sto.block.uneven_slices	le partizioni di {subject} non hanno la stessa posizione e dimensione su tutti i dischi
 sto.block.tiers_overlap	{subject} e {other} si sovrappongono
@@ -7422,7 +7518,8 @@ sp.never_scanned	Non ancora misurato: Misura legge gli snapshot una volta, poi s
 sp.pending	Snapshot cambiati su {volumes}: i numeri si aggiornano quando i suoi dischi sono di nuovo attivi.
 sp.measure_title	Misurare lo spazio?
 sp.measure_text	Questa misura legge snapshot mai misurati prima: circa {time} su questo NAS, alla priorità più bassa, e si può fermare dal pannello attività. Le misure successive, e gli aggiornamenti dopo che gli snapshot vengono creati o eliminati, confrontano solo ciò che è cambiato.
-sp.measure_walks	{n} origini non si possono confrontare snapshot per snapshot e vengono lette file per file: il tempo aumenta.
+sp.measure_walks.one	{n} origine non si può confrontare snapshot per snapshot e viene letta file per file: il tempo aumenta.
+sp.measure_walks.other	{n} origini non si possono confrontare snapshot per snapshot e vengono lette file per file: il tempo aumenta.
 sp.volumes	Volumi
 sp.used_of	Usato {size}
 sp.free	Libero
@@ -7614,11 +7711,13 @@ nev.pcbackup.restore_approved.title	Ripristino di {device} approvato da {user}
 nev.pcbackup.restore_approved.body	Un ripristino bare metal da {from_ip} (richiesto come {pc}) può leggere i backup di {device}, in sola lettura, per un'ora.
 rr.type_code	Digita le sei cifre mostrate sullo schermo del PC.
 rr.suggested	Suggerito dal nome digitato da chi chiede: una dichiarazione, non una verifica.
-rr.same_pc	Attendono anche altre {n} richieste per questo PC: solo una può essere la persona che conosci. Rifiuta quelle che non hai avviato tu.
+rr.same_pc.one	Attende anche {n} altra richiesta per questo PC: solo una può essere la persona che conosci. Rifiuta quella che non hai avviato tu.
+rr.same_pc.other	Attendono anche altre {n} richieste per questo PC: solo una può essere la persona che conosci. Rifiuta quelle che non hai avviato tu.
 rr.http	Questa richiesta è arrivata in HTTP semplice: nessun certificato lega il suo codice, qualcuno in rete potrebbe stare in mezzo.
 rr.deny_block	Rifiuta e blocca l'indirizzo
 rr.denied_blocked	Richiesta di ripristino rifiutata; il suo indirizzo non può farne di nuove per un'ora.
 err.code_mismatch	Non è il codice mostrato dall'altra parte.
+err.snapshot_backdated	Il nuovo backup ha una data di oltre un giorno prima dell'ultimo presente sul NAS: l'orologio del PC potrebbe essere sbagliato. Imposta data e ora sul PC, attiva l'ora automatica, poi avvia di nuovo il backup.
 nev.pcbackup.restore_request_http.title	Il ripristino di {pc} attende l'approvazione (HTTP semplice)
 nev.pcbackup.restore_request_http.body	Un ripristino bare metal da {from_ip} chiede di leggere i backup di {pc} in HTTP semplice: nessun certificato lega il suo codice. Approva solo se l'hai avviato tu, digitando il codice mostrato sullo schermo del PC.
 pca.f.restore_sources	Richieste di ripristino accettate da
@@ -8143,6 +8242,7 @@ bk.sp.trend	Andamento
 bk.sp.refused_text	Meno spazio libero di quello che serve alla prossima esecuzione ({need}): l'esecuzione verrà rifiutata finché non si libera spazio o la destinazione non viene ampliata.
 bk.sp.full_text	Meno spazio libero di quello che serve alla prossima esecuzione ({need}). Per questo job il controllo è disattivato: l'esecuzione parte comunque e può riempire la destinazione.
 bk.sp.low_text	È libero meno del {pct} della destinazione.
+bk.sp.held_text	Le versioni vecchie non vengono rimosse, perché alla più recente mancano dei file: {first}. Riparali o escludili dal job.
 bk.sp.rule_on	Misurato prima di ogni esecuzione: sotto ciò che serve, l'esecuzione viene rifiutata e ricevi una notifica.
 bk.sp.rule_off	Per questo job il controllo prima di ogni esecuzione è disattivato: le esecuzioni partono anche con la destinazione piena.
 bk.sp.rule_unknown	Questa destinazione non indica lo spazio libero: le esecuzioni non vengono mai rifiutate per questo, e si segue solo la crescita del repository.

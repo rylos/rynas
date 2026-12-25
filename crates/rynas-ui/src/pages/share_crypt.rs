@@ -474,7 +474,8 @@ fn LockDialog(name: String, on_close: Callback<()>, on_done: Callback<Option<Sha
         error.set(None);
         spawn_local(async move {
             let name = n.get_value();
-            let r = api::post::<(), ShareView>(&share_url(&name, "lock"), None).await;
+            // containers may be stopped and started around it
+            let r = api::post_long::<(), ShareView>(&share_url(&name, "lock"), None).await;
             let _ = busy.try_set(false);
             match r {
                 Ok(v) => {

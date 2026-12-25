@@ -95,6 +95,7 @@
   /* file manager rows (files-app/app.css): selection and eza's colours, light = the rynas palette */
   --row-sel: color-mix(in oklch, var(--accent) 24%, var(--surface));
   --surface-3: var(--bg-sunken); /* raised controls, hovered crumbs and buttons */
+  --field: var(--surface); /* what can be typed in (the plugins too) */
   --eza-text: var(--text); --eza-red: var(--danger); --eza-green: var(--success);
   --eza-yellow: var(--warning); --eza-blue: var(--accent); --eza-purple: var(--accent-2);
   --eza-cyan: var(--info); --eza-white: var(--text-muted); --eza-gray: var(--text-disabled);
@@ -171,6 +172,7 @@
      (system folders and the grey of empty permission bits lifted to 4.5:1 on a selected row) */
   --row-sel: #203253;
   --surface-3: #2a303c;
+  --field: var(--bg-sunken);
   --eza-text: #e4e7ec;
   --eza-red: #da8199;
   --eza-green: #a6e3a1;
@@ -1187,10 +1189,9 @@ kbd {
 .input {
   width: 100%; height: 40px; padding: 0 var(--s-3);
   font: inherit; font-size: var(--fs-14); color: var(--text);
-  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-md);
+  background: var(--field); border: 1px solid var(--border-strong); border-radius: var(--r-md);
   transition: border-color var(--t-fast), box-shadow var(--t-fast);
 }
-:root[data-theme="dark"] .input { background: var(--bg-sunken); }
 .input:hover { border-color: var(--text-subtle); }
 .input:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in oklch, var(--accent) 25%, transparent); }
 .input:disabled { color: var(--text-subtle); background: var(--surface-2); cursor: not-allowed; }

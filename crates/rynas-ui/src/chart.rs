@@ -123,6 +123,11 @@ pub fn note_sample(ts_ms: u64) {
     });
 }
 
+/// The server's clock was set back: the offset is learned anew from the next sample.
+pub fn forget_clock() {
+    CLOCK.with(|c| c.set(None));
+}
+
 /// Current server time as estimated from the samples.
 fn server_now() -> f64 {
     js_sys::Date::now() - CLOCK.with(|c| c.get()).unwrap_or(0.0)

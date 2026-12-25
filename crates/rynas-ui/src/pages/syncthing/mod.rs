@@ -53,6 +53,9 @@ struct Page {
     app: RwSignal<Option<InstalledApp>>,
     /// Bumped to read the app again (after a share set change).
     app_gen: RwSignal<u32>,
+    /// The minute of the last read: "scanned 2 minutes ago" moves on although the folder
+    /// itself has not changed (its card is not drawn again then).
+    minute: Memo<u64>,
 }
 
 impl Page {
@@ -107,6 +110,10 @@ pub fn SyncthingPage() -> impl IntoView {
         settings: RwSignal::new(false),
         app: RwSignal::new(None),
         app_gen: RwSignal::new(0),
+        minute: Memo::new(move |_| {
+            st.data.track();
+            (js_sys::Date::now() / 60_000.0) as u64
+        }),
     };
     // the app's address and share set, read again only when the installed stack changes
     // (or after a change of the share set)
@@ -182,7 +189,7 @@ fn content(pg: Page) -> AnyView {
         let card = move || head_m.with(|s| s.as_ref().map(|s| view! { {stack_picker(pg, s)}{app_card(s, read_m)} }.into_any()));
         let notes = up.then(|| (move || notes_m.with(|n| share_notes(n))).into_any());
         let folders = up.then(|| (move || folders_m.with(|f| folders_card(pg, f))).into_any());
-        let devices = up.then(|| (move || devices_m.with(|d| devices_card(d))).into_any());
+        let devices = up.then(|| (move || devices_m.with(|d| devices_card(d, pg.minute))).into_any());
         let set_card = move || set_m.with(|a| a.as_ref().filter(|(s, _)| *s == stack).map(|(s, items)| shares::card(s.clone(), items.clone(), set_changed)));
         let settings = move || settings_m.with(|set| settings_card(pg, set));
         view! {
@@ -375,7 +382,7 @@ fn folder_state(f: &SyncthingFolder) -> (Tone, String) {
         "syncing" | "sync-preparing" => (Tone::Info, tf("stg.st.syncing", &[("pct", &i18n::pct(local_pct(f)))])),
         "scanning" | "scan-waiting" => (Tone::Info, t("stg.st.scanning").to_string()),
         "sync-waiting" => (Tone::Info, t("stg.st.waiting").to_string()),
-        "cleaning" => (Tone::Info, t("stg.st.cleaning").to_string()),
+        "cleaning" | "clean-waiting" => (Tone::Info, t("stg.st.cleaning").to_string()),
         "idle" if f.need_bytes > 0 => (Tone::Warn, t("stg.st.behind").to_string()),
         "idle" => (Tone::Ok, t("stg.st.idle").to_string()),
         _ => (Tone::Unknown, t("stg.st.unknown").to_string()),
@@ -428,7 +435,13 @@ fn folders_card(pg: Page, folders: &[SyncthingFolder]) -> AnyView {
 fn folder_view(pg: Page, f: SyncthingFolder) -> AnyView {
     let (tone, state) = folder_state(&f);
     let id = f.id.clone();
-    let meta_scan = f.last_scan_ms.map(|ms| tf("stg.last_scan", &[("when", &ago_ms(ms))]));
+    let minute = pg.minute;
+    let meta_scan = f.last_scan_ms.map(|ms| {
+        move || {
+            minute.track();
+            tf("stg.last_scan", &[("when", &ago_ms(ms))])
+        }
+    });
     let meta_file = f.last_file.clone().map(|p| tf("stg.last_file", &[("file", &p)]));
     let error = f.error.clone().map(|e| ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::breakable(&e, "small")));
     let errors = (!f.errors.is_empty()).then(|| {
@@ -518,7 +531,7 @@ fn folder_view(pg: Page, f: SyncthingFolder) -> AnyView {
 
 // ------------------------------------------------------------------ devices
 
-fn device_connection(d: &SyncthingDevice) -> AnyView {
+fn device_connection(d: &SyncthingDevice, minute: Memo<u64>) -> AnyView {
     if d.paused {
         return ui::status(Tone::Unknown, t("stg.dev_paused").to_string());
     }
@@ -531,8 +544,12 @@ fn device_connection(d: &SyncthingDevice) -> AnyView {
         .into_any();
     }
     let seen = match d.last_seen_ms {
-        Some(ms) => tf("stg.last_seen", &[("when", &ago_ms(ms))]),
-        None => t("stg.never_seen").to_string(),
+        Some(ms) => (move || {
+            minute.track();
+            tf("stg.last_seen", &[("when", &ago_ms(ms))])
+        })
+        .into_any(),
+        None => ui::text(t("stg.never_seen").to_string()),
     };
     view! {
         {ui::status(Tone::Unknown, t("stg.disconnected").to_string())}
@@ -541,7 +558,7 @@ fn device_connection(d: &SyncthingDevice) -> AnyView {
     .into_any()
 }
 
-fn devices_card(devices: &[SyncthingDevice]) -> AnyView {
+fn devices_card(devices: &[SyncthingDevice], minute: Memo<u64>) -> AnyView {
     let body = if devices.is_empty() {
         ui::empty_line("stg.no_devices")
     } else {
@@ -550,7 +567,7 @@ fn devices_card(devices: &[SyncthingDevice]) -> AnyView {
             .map(|d| {
                 ui::row(vec![
                     ui::cell("stg.col.device", "", ui::two_lines(ui::text(d.name.clone()), Some(d.id_short.clone()), "cell-sub mono")),
-                    ui::cell("stg.col.connection", "", view! { <div class="stg-conn">{device_connection(d)}</div> }.into_any()),
+                    ui::cell("stg.col.connection", "", view! { <div class="stg-conn">{device_connection(d, minute)}</div> }.into_any()),
                     ui::cell("stg.col.folders", "wrap", ui::text(if d.folders.is_empty() { ui::DASH.to_string() } else { d.folders.join(", ") })),
                 ])
             })

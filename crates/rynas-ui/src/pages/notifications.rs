@@ -299,7 +299,7 @@ fn center_row(n: Notification, detail: RwSignal<Option<Notification>>, silence: 
             ui::cell("nt.col.when", "tnum", view! {
                 <div class="cell-main">
                     <span>{i18n::short_when(n.last_ms)}</span>
-                    {(n.count > 1).then(|| view! { <span class="cell-sub">{tf("nt.times", &[("n", &n.count.to_string())])}</span> })}
+                    {(n.count > 1).then(|| view! { <span class="cell-sub">{i18n::tn("nt.times", u64::from(n.count), &[])}</span> })}
                 </div>
             }
             .into_any()),
@@ -343,7 +343,7 @@ fn detail_drawer(n: Notification, close: Callback<()>, silence: RwSignal<Option<
         ui::kv_text("nt.first", i18n::datetime(n.ts_ms), "tnum"),
     ];
     if n.count > 1 {
-        kvs.push(ui::kv_text("nt.last", format!("{} · {}", i18n::datetime(n.last_ms), tf("nt.times", &[("n", &n.count.to_string())])), "tnum"));
+        kvs.push(ui::kv_text("nt.last", format!("{} · {}", i18n::datetime(n.last_ms), i18n::tn("nt.times", u64::from(n.count), &[])), "tnum"));
     }
     if let Some(r) = n.resolved_ms {
         kvs.push(ui::kv_text("nt.resolved", i18n::datetime(r), "tnum"));
