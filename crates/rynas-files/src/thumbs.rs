@@ -66,6 +66,8 @@ pub fn get(file: &Path, big: bool, cache: Option<&Path>) -> Option<Vec<u8>> {
     let cached = cache.map(|dir| cache_path(dir, &meta, big));
     if let Some(p) = &cached
         && let Ok(data) = std::fs::read(p)
+        // an empty one is a crash's (the name reached the disk, the data did not): made again
+        && !data.is_empty()
     {
         return Some(data);
     }
@@ -631,6 +633,9 @@ mod tests {
         let p = cache_path(&cache, &std::fs::metadata(&f).unwrap(), false);
         store(&p, b"\xff\xd8cached");
         assert_eq!(get(&f, false, Some(&cache)).unwrap(), b"\xff\xd8cached");
+        // not an empty one, left by a crash
+        std::fs::write(&p, b"").unwrap();
+        assert_eq!(get(&f, false, Some(&cache)).unwrap(), b"\xff\xd8thumb");
         assert!(has_eadir(dir.path()).contains(std::ffi::OsStr::new("p.jpg")));
     }
 

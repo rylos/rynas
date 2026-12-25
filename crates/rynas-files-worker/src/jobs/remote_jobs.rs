@@ -6,15 +6,15 @@
 //! Paths stay `PathBuf`s; a remote one is `/:<id>/…` and goes to its
 //! connection.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-use crate::jobs::writeback::WriteBehind;
+use crate::jobs::writeback::{self, WriteBehind};
 use std::path::{Path, PathBuf};
 
-use super::{CHUNK, Cancelled, ConflictInfo, Decision, Engine, FileState, Op, Policy, Side, Step, part_name};
+use super::{CHUNK, Cancelled, ConflictInfo, Decision, Engine, FileState, Leaving, Op, Policy, Side, Step, part_name};
 use crate::fsops::describe;
 use crate::remote::{self, Connect, Fs};
 use rynas_api_types::error_codes as c;
@@ -361,7 +361,9 @@ impl Write for LocalWriter {
 
 impl remote::Writer for LocalWriter {
     fn finish(self: Box<Self>) -> io::Result<()> {
-        self.behind.finish(&self.file)
+        self.behind.finish(&self.file)?;
+        writeback::start(&self.file);
+        Ok(())
     }
 }
 
@@ -369,6 +371,29 @@ impl remote::Writer for LocalWriter {
 struct Ends {
     src: End,
     dst: End,
+    /// a move inside one server, which renamed so far
+    renames: Cell<bool>,
+}
+
+/// The original of `item` goes ([`super::leave`]), on either side; one on a server that changed
+/// since it was copied stays too. It is opened again to tell: a folder's listing may lag behind
+/// the file (SMB), and says the times in other units.
+fn r_leave(ends: &Ends, item: &Leaving) -> io::Result<()> {
+    match ends.src {
+        End::Local => local_guard(&item.src, true).and_then(|()| super::leave(item)),
+        End::Remote(_) => {
+            if let Some((size, mtime, _)) = item.was {
+                let now = match ends.src.reader(&item.src) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    found => found?.ident(),
+                };
+                if now.is_some_and(|now| (now.size, now.mtime) != (size, mtime)) {
+                    return Err(super::changed_meanwhile());
+                }
+            }
+            ends.src.remove(&item.src, item.dir)
+        }
+    }
 }
 
 /// What a copy to a server has left there so far: the temporary file being written and the
@@ -475,7 +500,9 @@ impl Engine {
         let Some(first) = sources.first() else { return Ok(()) };
         let Some(src) = self.connect(first) else { return Ok(()) };
         let Some(dst) = self.connect(&dest) else { return Ok(()) };
-        let ends = Ends { src, dst };
+        // a move inside one server is a rename where the server can
+        let same_server = moving && remote::is_remote(&dest) && remote::split_path(first).map(|x| x.0) == remote::split_path(&dest).map(|x| x.0);
+        let ends = Ends { src, dst, renames: Cell::new(same_server) };
         // what a cancel removes from the server when the engine cannot (`watch_cancel`)
         self.shared.remote.lock().unwrap().connect = ends.dst.connector();
 
@@ -505,10 +532,8 @@ impl Engine {
         if !self.spec.retry.is_empty() {
             return self.r_transfer_failed(&ends, &dest, moving);
         }
-        // a move inside one server is a rename where the server can
-        let same_server = remote::split_path(&sources[0]).map(|x| x.0) == remote::split_path(&dest).map(|x| x.0) && remote::is_remote(&dest);
         let mut slow = Vec::new();
-        if moving && same_server {
+        if same_server {
             self.p.phase = "move".into();
             self.p.method = "rename".into();
             self.p.files_total = sources.len() as u64;
@@ -516,12 +541,19 @@ impl Engine {
                 self.checkpoint()?;
                 let Some(name) = s.file_name() else { continue };
                 let target = dest.join(name);
+                // there already: "overwrite" would remove the only copy
+                if s == target {
+                    self.p.skipped += 1;
+                    self.p.files_done += 1;
+                    continue;
+                }
                 self.p.current = self.display(&s);
                 match ends.dst.rename(&s, &target) {
                     Ok(()) => {
                         self.p.files_done += 1;
                         self.p.instant += 1;
                     }
+                    Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
                     Err(_) => slow.push(s),
                 }
             }
@@ -546,10 +578,14 @@ impl Engine {
             }
             Ok(())
         })();
+        self.settle(&|item| r_leave(&ends, item));
         if result.is_err() {
             // the folders this job made and left empty go; remove_dir keeps the others
             for d in std::mem::take(&mut self.made_dirs).iter().rev() {
-                let _ = ends.dst.remove(d, true);
+                // a server out of reach is not asked for each of them
+                if ends.dst.remove(d, true).is_err_and(|e| remote::retryable(&e)) {
+                    break;
+                }
             }
         }
         self.p.current.clear();
@@ -559,6 +595,11 @@ impl Engine {
     }
 
     fn r_room_for(&mut self, ends: &Ends, dest: &Path) -> bool {
+        // renamed inside one share: no data to make room for
+        let top = |p: &Path| parts(p).into_iter().next();
+        if ends.renames.get() && self.spec.sources.iter().all(|s| top(s) == top(dest)) {
+            return true;
+        }
         match ends.dst.space(dest) {
             Some((free, _)) if free < self.p.bytes_total => {
                 self.fail(c::INSUFFICIENT_STORAGE, t!("not enough space: {} needed, {} free", super::human(self.p.bytes_total), super::human(free)));
@@ -595,19 +636,23 @@ impl Engine {
         }
         self.p.phase = if moving { "move" } else { "copy" }.into();
         self.p.method = "copy".into();
-        for (src, target) in todo {
-            let (Some(name), Some(dir)) = (target.file_name().and_then(|n| n.to_str()), target.parent()) else { continue };
+        let result: Step<()> = todo.iter().try_for_each(|(src, target)| {
+            let (Some(name), Some(dir)) = (target.file_name().and_then(|n| n.to_str()), target.parent()) else { return Ok(()) };
             // the folders on the way, made as needed
             let mut missing: Vec<&Path> = dir.ancestors().take_while(|d| *d != dest && ends.dst.stat(d).is_err()).collect();
             missing.reverse();
             match missing.iter().try_for_each(|d| ends.dst.mkdir(d)) {
-                Ok(()) => self.r_item(ends, &src, None, dir, name, moving, false)?,
+                Ok(()) => self.r_item(ends, src, None, dir, name, moving, false)?,
+                Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
                 Err(e) => {
-                    self.error(&src, &e);
-                    self.failed(&src, &target, false);
+                    self.error(src, &e);
+                    self.failed(src, target, false);
                 }
             }
-        }
+            Ok(())
+        });
+        self.settle(&|item| r_leave(ends, item));
+        result?;
         if moving {
             for item in &items {
                 let Some(top) = self.top_of(&item.rel).map(|i| self.spec.sources[i].clone()) else { continue };
@@ -651,10 +696,15 @@ impl Engine {
                 self.files.add(&path, 0, || shown);
             } else if meta.dir {
                 self.p.dirs += 1;
-                if let Ok(mut items) = ends.src.list(&path) {
-                    rynas_files::names::sort_natural(&mut items, |(n, _)| n.as_ref());
-                    within.push((path.clone(), stack.len(), self.files.count()));
-                    stack.extend(items.into_iter().rev().map(|(n, m)| (path.join(n), Some(m))));
+                match ends.src.list(&path) {
+                    Ok(mut items) => {
+                        rynas_files::names::sort_natural(&mut items, |(n, _)| n.as_ref());
+                        within.push((path.clone(), stack.len(), self.files.count()));
+                        stack.extend(items.into_iter().rev().map(|(n, m)| (path.join(n), Some(m))));
+                    }
+                    Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
+                    // said when its turn comes (`r_dir`)
+                    Err(_) => {}
                 }
             } else {
                 self.p.files_total += 1;
@@ -713,6 +763,10 @@ impl Engine {
         }
         let mut replace = false;
         if let Some(old) = existing {
+            // the answer may take hours: what moved so far is over with first
+            if self.policy() == Policy::Ask {
+                self.settle(&|item| r_leave(ends, item));
+            }
             let asked = self.answers;
             match self.r_decide(ends, src, meta, &target, old)? {
                 Decision::Skip => {
@@ -732,18 +786,47 @@ impl Engine {
                 }
             }
         }
+        // inside one server, into a folder already there: a rename too, no data back and forth
+        if moving && !replace && ends.renames.get() {
+            match ends.dst.rename(src, &target) {
+                Ok(()) => {
+                    self.p.method = "rename".into();
+                    self.p.instant += 1;
+                    self.p.files_done += 1;
+                    self.free(meta.size);
+                    self.unverified(meta.size);
+                    self.files.set(src, FileState::Done);
+                    return Ok(());
+                }
+                Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
+                // not between these two places (another share, another disk): copied
+                Err(_) => {
+                    ends.renames.set(false);
+                    self.p.method = "copy".into();
+                }
+            }
+        }
         let start = (self.p.bytes_done, self.p.verify_bytes);
         let phase = self.p.phase.clone();
+        let was = if moving && !ends.src.is_remote() { fs::symlink_metadata(src).ok().map(|m| (m.len(), m.mtime(), m.mtime_nsec())) } else { None };
         self.files.set(src, FileState::Running);
         match self.r_file(ends, src, meta, &target, replace) {
-            Ok(()) => {
+            Ok(opened) => {
                 self.p.files_done += 1;
                 self.files.set(src, FileState::Done);
-                if moving
-                    && let Err(e) = ends.src.remove(src, false) {
-                        self.error_msg(src, t!("copied, but the original cannot be deleted: {}", describe(&e)));
-                        self.failed(src, &target, true);
+                if moving {
+                    // on a server it goes seconds later: what it was when it was opened
+                    let later = opened.filter(|_| ends.src.is_remote() && !ends.dst.is_remote());
+                    let was = was.or(later.map(|i| (i.size, i.mtime, 0)));
+                    let item = Leaving { src: src.to_path_buf(), target, dir: false, was };
+                    if ends.dst.is_remote() {
+                        // the server confirmed the file (`r_finish`)
+                        let result = r_leave(ends, &item);
+                        self.left(&item, result);
+                    } else if self.leave_later(item) {
+                        self.settle(&|item| r_leave(ends, item));
                     }
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Cancelled),
             // the connection is gone even after new tries: the next items would only wait
@@ -820,6 +903,9 @@ impl Engine {
         let created = ends.dst.stat(&target).is_err();
         if created {
             if let Err(e) = ends.dst.mkdir(&target) {
+                if remote::retryable(&e) {
+                    return Err(self.lost(&e));
+                }
                 self.error(src, &e);
                 self.failed(src, &target, false);
                 self.r_pass_tree(ends, src);
@@ -832,12 +918,21 @@ impl Engine {
         }
         let mut children = match ends.src.list(src) {
             Ok(c) => c,
+            Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
             Err(e) => {
                 self.error(src, &e);
                 self.failed(src, &target, false);
                 return Ok(());
             }
         };
+        // what cannot be named on a server is said, not dropped
+        if !ends.src.is_remote()
+            && let Ok(items) = rynas_files::confine::read_dir(src)
+        {
+            for name in items.flatten().map(|i| i.file_name()).filter(|n| n.to_str().is_none()) {
+                self.error_msg(&src.join(name), t!("the name is not valid text (UTF-8): it cannot be copied to a server"));
+            }
+        }
         rynas_files::names::sort_natural(&mut children, |(n, _)| n.as_ref());
         for (name, m) in children {
             self.r_item(ends, &src.join(&name), Some(m), &target, &name, moving, false)?;
@@ -846,8 +941,14 @@ impl Engine {
             ends.dst.set_mtime(&target, meta.mtime);
         }
         if moving {
-            // a skipped or failed child keeps the source folder: that is right
-            let _ = ends.src.remove(src, true);
+            let item = Leaving { src: src.to_path_buf(), target, dir: true, was: None };
+            if self.leaving.is_empty() {
+                let result = r_leave(ends, &item);
+                self.left(&item, result);
+            } else {
+                // after the files in it
+                self.leaving.push(item);
+            }
         }
         Ok(())
     }
@@ -884,15 +985,23 @@ impl Engine {
         })
     }
 
-    fn r_file(&mut self, ends: &Ends, src: &Path, meta: Meta, target: &Path, replace: bool) -> io::Result<()> {
+    /// One file copied under a temporary name, then in its place; what the original was when it
+    /// was opened.
+    fn r_file(&mut self, ends: &Ends, src: &Path, meta: Meta, target: &Path, replace: bool) -> io::Result<Option<remote::Ident>> {
         let dir = target.parent().unwrap_or(Path::new("/"));
         let part = dir.join(part_name(target.file_name().unwrap_or_default()));
         let mut input = ends.src.reader(src)?;
+        let opened = input.ident();
         // the temporary file another live job holds is that job's, never taken away
         if !ends.dst.is_remote() && super::in_use(&part, part.file_name().unwrap_or_default()) {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
         let _ = ends.dst.remove(&part, false);
+        // whether the two folders are one, reached by two ways (two connections to a server,
+        // the NAS's own share): the part then shows up beside the original, and to replace
+        // the original and then remove it would leave nothing
+        let twin = src.with_file_name(part.file_name().unwrap_or_default());
+        let look = replace && self.spec.op == Op::Move && src.file_name() == target.file_name() && ends.src.stat(&twin).is_err();
         // a cancel that cannot wait for the copy to notice removes it (`watch_cancel`): a
         // local file directly, a remote one over a connection of the watchdog's own (known
         // before it is made: the request that makes it may be the one that hangs)
@@ -918,6 +1027,16 @@ impl Engine {
                 self.r_verify(ends, &part, meta.size, hash)?;
             }
             ends.dst.set_mtime(&part, meta.mtime);
+            if look {
+                match ends.src.stat(&twin) {
+                    Ok(_) => {
+                        let why = t!("it is in this folder already, reached by another way: not moved");
+                        return Err(rynas_files::fsops::coded(io::ErrorKind::AlreadyExists, c::ALREADY_EXISTS, why));
+                    }
+                    Err(e) if remote::retryable(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
             if replace { self.r_replace(ends, &part, target, &mut keep_part) } else { ends.dst.rename(&part, target) }
         });
         if result.is_err() && !keep_part {
@@ -925,7 +1044,7 @@ impl Engine {
         }
         *self.shared.part.lock().unwrap() = None;
         self.shared.remote.lock().unwrap().part = None;
-        result
+        result.map(|()| opened)
     }
 
     /// Waits for a server to finish the file (for SFTP an `fsync` that may take long) on a
@@ -1164,13 +1283,21 @@ impl Engine {
                 self.checkpoint()?;
             }
             let top = meta.is_none();
-            let Some(meta) = meta.or_else(|| end.stat(&path).ok()) else { continue };
+            let meta = match meta.map_or_else(|| end.stat(&path), Ok) {
+                Ok(meta) => meta,
+                Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
+                Err(e) => {
+                    self.error(&path, &e);
+                    continue;
+                }
+            };
             // a link to a folder goes as the link it is: what it leads to is not this job's
             let folder = meta.dir && !linked(&end, &path, meta, top, true);
             todo.push((path.clone(), folder, false));
             if folder {
                 match end.list(&path) {
                     Ok(items) => stack.extend(items.into_iter().map(|(n, m)| (path.join(n), Some(m)))),
+                    Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
                     Err(e) => self.error(&path, &e),
                 }
             }
@@ -1181,10 +1308,11 @@ impl Engine {
         while let Some((path, dir, _)) = todo.pop() {
             self.checkpoint()?;
             self.p.current = self.display(&path);
-            if let Err(e) = end.remove(&path, dir)
-                && !(dir && e.raw_os_error() == Some(libc::ENOTEMPTY)) {
-                    self.error(&path, &e);
-                }
+            match end.remove(&path, dir) {
+                Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
+                Err(e) if !(dir && e.raw_os_error() == Some(libc::ENOTEMPTY)) => self.error(&path, &e),
+                _ => {}
+            }
             self.p.files_done += 1;
         }
         Ok(())
@@ -1511,11 +1639,11 @@ mod tests {
     }
 
     fn from_server(s: &Server) -> Ends {
-        Ends { src: End::Remote(RemoteEnd::new(Arc::clone(&s.connect)).unwrap()), dst: End::Local }
+        Ends { src: End::Remote(RemoteEnd::new(Arc::clone(&s.connect)).unwrap()), dst: End::Local, renames: Cell::new(false) }
     }
 
     fn to_server(s: &Server) -> Ends {
-        Ends { src: End::Local, dst: End::Remote(RemoteEnd::new(Arc::clone(&s.connect)).unwrap()) }
+        Ends { src: End::Local, dst: End::Remote(RemoteEnd::new(Arc::clone(&s.connect)).unwrap()), renames: Cell::new(false) }
     }
 
     fn engine(dest: &Path) -> Engine {
@@ -1525,6 +1653,65 @@ mod tests {
 
     fn meta(size: usize) -> Meta {
         Meta { dir: false, file: true, size: size as u64, mtime: 0, link: false }
+    }
+
+    /// A move of `src` into `dest` between two connections to the fake server.
+    fn moving(s: &Server, src: &str, dest: &str, renames: bool) -> (Engine, Step<()>) {
+        let connect = || End::Remote(RemoteEnd::new(Arc::clone(&s.connect)).unwrap());
+        let ends = Ends { src: connect(), dst: connect(), renames: Cell::new(renames) };
+        let spec = serde_json::from_value(serde_json::json!({ "op": "move", "sources": [src], "dest": dest, "conflict": "overwrite" })).unwrap();
+        let mut e = Engine::new(spec, Arc::new(Shared::new(0)));
+        let result = e.r_item(&ends, Path::new(src), Some(meta(s.data.len())), Path::new(dest), "a.txt", true, false);
+        (e, result)
+    }
+
+    /// One folder through two connections: "overwrite" must not replace the file with its own
+    /// copy and then remove it as the original.
+    #[test]
+    fn a_move_onto_itself_through_another_connection_removes_nothing() {
+        let s = server(|_| Faults::default());
+        let file = vec!["share".to_string(), "a.txt".to_string()];
+        s.disk.lock().unwrap().insert(file.clone(), b"only".to_vec());
+        let (e, result) = moving(&s, "/:a/share/a.txt", "/:b/share", false);
+        assert!(result.is_ok());
+        assert_eq!(e.p.errors, 1);
+        assert_eq!(*s.disk.lock().unwrap(), BTreeMap::from([(file, b"only".to_vec())]));
+    }
+
+    /// The originals on a server go a few seconds after their copies: one written again in the
+    /// meantime stays, and is said.
+    #[test]
+    fn an_original_on_a_server_changed_meanwhile_stays() {
+        for changed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            // the first connection copies; the one that removes sees the file as it is then
+            let s = server(if changed {
+                |nth| Faults { ident: remote::Ident { size: 0, mtime: if nth == 1 { 7 } else { 8 }, change: 0 }, ..Default::default() }
+            } else {
+                |_| Faults::default()
+            });
+            let ends = from_server(&s);
+            let src = Path::new("/:c/share/big.iso");
+            let spec = serde_json::from_value(serde_json::json!({ "op": "move", "sources": [src], "dest": dir.path() })).unwrap();
+            let mut e = Engine::new(spec, Arc::new(Shared::new(0)));
+            assert!(e.r_item(&ends, src, Some(meta(s.data.len())), dir.path(), "big.iso", true, false).is_ok());
+            assert!(s.removed.lock().unwrap().is_empty(), "not before its copy is on the disk");
+            let later = from_server(&s);
+            e.settle(&|item| r_leave(&later, item));
+            assert_eq!((e.p.errors, s.removed.lock().unwrap().len()), if changed { (1, 0) } else { (0, 1) });
+            assert_eq!(fs::read(dir.path().join("big.iso")).unwrap().len(), s.data.len());
+        }
+    }
+
+    #[test]
+    fn a_move_inside_a_server_into_a_folder_already_there_renames() {
+        let s = server(|_| Faults::default());
+        let at = |p: &[&str]| p.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        s.disk.lock().unwrap().insert(at(&["share", "a.txt"]), b"only".to_vec());
+        let (e, result) = moving(&s, "/:a/share/a.txt", "/:a/share/d", true);
+        assert!(result.is_ok());
+        assert_eq!((e.p.errors, e.p.instant, e.p.bytes_free), (0, 1, s.data.len() as u64));
+        assert_eq!(*s.disk.lock().unwrap(), BTreeMap::from([(at(&["share", "d", "a.txt"]), b"only".to_vec())]));
     }
 
     #[test]
@@ -1870,7 +2057,7 @@ mod tests {
         let mut e = Engine::new(spec, Arc::clone(&shared));
         let connect = Arc::clone(&s.connect);
         std::thread::spawn(move || {
-            let ends = Ends { src: End::Local, dst: End::Remote(RemoteEnd::new(connect).unwrap()) };
+            let ends = Ends { src: End::Local, dst: End::Remote(RemoteEnd::new(connect).unwrap()), renames: Cell::new(false) };
             shared_setup(&mut e, &ends);
             let _ = e.r_file(&ends, &local, meta(4), Path::new("/:c/share/new/big.iso"), false);
         });

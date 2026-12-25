@@ -10,7 +10,7 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -22,7 +22,7 @@ use rynas_files::confine::{self, Jail};
 use rynas_files::jobs::protocol::{Command, ConflictInfo, Event, Expected, FileState, Op, Policy, Progress, RecycleRoot, RetryItem, Seen, Side, Spec, Status};
 use crate::fsops::{describe, rename_noreplace};
 use crate::jobs::files::Files;
-use crate::jobs::writeback::WriteBehind;
+use crate::jobs::writeback::{self, WriteBehind};
 use rynas_api_types::error_codes as c;
 
 #[path = "remote_jobs.rs"]
@@ -143,8 +143,14 @@ pub fn run() -> std::process::ExitCode {
     };
     let shared = Arc::new(Shared::new(spec.limit));
     let reader = Arc::clone(&shared);
+    // an extraction stopped removes what came out before it ends, maybe for a while: rynasd
+    // ends it if it takes too long, and its clean-up run removes the rest
+    let extracting = spec.op == Op::Extract;
     std::thread::spawn(move || {
         let watch = |shared: &Arc<Shared>| {
+            if extracting {
+                return;
+            }
             let shared = Arc::clone(shared);
             std::thread::spawn(move || watch_cancel(shared));
         };
@@ -300,6 +306,81 @@ fn emit(event: &Event) {
     let _ = out.flush();
 }
 
+/// How a whole copy gets its name: over what is there ([`rename_over`]) or never over
+/// anything (`rename_noreplace`).
+type Place = fn(&Path, &Path) -> io::Result<()>;
+
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// How long the originals of what a move to another disk copied may wait for the copies to be
+/// written down ([`Engine::settle`]): one wait for the disk serves all the files of that time.
+const LEAVE_AFTER: Duration = Duration::from_secs(5);
+/// The same where the wait itself is long (a disk others are writing to): a move must not spend
+/// most of its time waiting.
+const LEAVE_AFTER_MAX: Duration = Duration::from_secs(60);
+
+/// An item a move copied, its original still there.
+struct Leaving {
+    src: PathBuf,
+    target: PathBuf,
+    dir: bool,
+    /// what a file was when it was copied: size, modification time (of a server: as its
+    /// [`crate::remote::Ident`] says them)
+    was: Option<(u64, i64, i64)>,
+}
+
+/// The original of `item` goes, on this NAS; a file that changed since it was copied stays.
+fn leave(item: &Leaving) -> io::Result<()> {
+    if item.dir {
+        return fs::remove_dir(&item.src);
+    }
+    let now = match fs::symlink_metadata(&item.src) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        found => found?,
+    };
+    if item.was.is_some_and(|was| was != (now.len(), now.mtime(), now.mtime_nsec())) {
+        return Err(changed_meanwhile());
+    }
+    fs::remove_file(&item.src)
+}
+
+/// The error of an original that is no longer the file that was copied.
+fn changed_meanwhile() -> io::Error {
+    rynas_files::fsops::coded(io::ErrorKind::Other, c::CONFLICT, t!("the original changed while it was being moved: it stays, copy it again"))
+}
+
+/// All that was written where `items` went is on its disk, the names too.
+fn sync_disks(items: &[Leaving]) -> io::Result<()> {
+    let mut synced: Vec<u64> = Vec::new();
+    let mut last = None;
+    for item in items {
+        let Some(dir) = item.target.parent() else { continue };
+        if last == Some(dir) {
+            continue;
+        }
+        last = Some(dir);
+        let dev = fs::metadata(dir)?.dev();
+        if synced.contains(&dev) {
+            continue;
+        }
+        synced.push(dev);
+        // a folder that can be written in and not read: through what was made there
+        match confine::open(dir).or_else(|_| File::open(&item.target)) {
+            Ok(f) => {
+                // SAFETY: an open descriptor
+                if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            // SAFETY: no arguments, no errors
+            Err(_) => unsafe { libc::sync() },
+        }
+    }
+    Ok(())
+}
+
 struct Engine {
     spec: Spec,
     shared: Arc<Shared>,
@@ -323,6 +404,13 @@ struct Engine {
     fatal_path: String,
     /// folders this job made: on cancel the ones left empty go
     made_dirs: Vec<PathBuf>,
+    /// of the bytes to do, the holes of the files ([`has_holes`]): a local copy keeps them
+    holes: u64,
+    /// what a move copied, the originals still there ([`Engine::settle`]), and since when
+    leaving: Vec<Leaving>,
+    leaving_since: Instant,
+    /// how long they may wait: [`LEAVE_AFTER`], more after a long wait for the disk
+    leave_after: Duration,
     files: Files,
     /// [`Confined::tops`]
     tops: Vec<u32>,
@@ -349,6 +437,10 @@ impl Engine {
             fatal: None,
             fatal_path: String::new(),
             made_dirs: Vec::new(),
+            holes: 0,
+            leaving: Vec::new(),
+            leaving_since: Instant::now(),
+            leave_after: LEAVE_AFTER,
         }
     }
 
@@ -639,6 +731,19 @@ impl Engine {
                 stack.push(dest.join(name));
             }
         }
+        // an extraction into a folder made for it: one of the names it could get, known by
+        // what was left in it, gone too when nothing else is there
+        if self.spec.cleanup_of == Some(Op::Extract) && self.spec.into_folder {
+            for name in self.spec.sources.iter().filter_map(|s| s.file_name()) {
+                let name = name.to_string_lossy();
+                for dir in names_tried(&dest, OsStr::new(archive_stem(&name)), "").take_while(|d| fs::symlink_metadata(d).is_ok()) {
+                    if confine::read_dir(&dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().as_bytes().starts_with(b".rynas-x-"))) {
+                        clean(&dir, false, &mut stack, &mut seen);
+                        let _ = fs::remove_dir(&dir);
+                    }
+                }
+            }
+        }
         // the clean-up of a synchronization (its members kept, `cleanup_of` says it was one;
         // an extraction's members are paths inside its archive, never walked here): it wrote
         // at its members' paths, deep in dest — their folders at their top level, the
@@ -755,10 +860,14 @@ impl Engine {
             return Ok(());
         }
         self.p.phase = if moving { "move" } else { "copy" }.into();
-        for src in slow {
-            let Some(name) = src.file_name().map(OsStr::to_os_string) else { continue };
-            self.item(&src, &dest, &name, moving, true)?;
-        }
+        let result: Step<()> = slow.iter().try_for_each(|src| match src.file_name() {
+            Some(name) => self.item(src, &dest, name, moving, true),
+            None => Ok(()),
+        });
+        // after a cancel too: what was copied whole has moved (or, when the disk takes longer than
+        // `CANCEL_GRACE`, is in both places)
+        self.settle(&leave);
+        result?;
         self.p.current.clear();
         self.p.current_size = 0;
         self.p.current_done = 0;
@@ -795,19 +904,22 @@ impl Engine {
             return Ok(());
         }
         self.p.phase = if moving { "move" } else { "copy" }.into();
-        for (src, target) in todo {
-            let (Some(name), Some(dir)) = (target.file_name(), target.parent().and_then(|d| d.strip_prefix(dest).ok())) else { continue };
+        let result: Step<()> = todo.iter().try_for_each(|(src, target)| {
+            let (Some(name), Some(dir)) = (target.file_name(), target.parent().and_then(|d| d.strip_prefix(dest).ok())) else { return Ok(()) };
             // a private folder is made only by its own copy, closed from the start
-            let made = if self.private(&src) { Ok(dest.join(dir)) } else { sync_dir(dest, dir) };
+            let made = if self.private(src) { Ok(dest.join(dir)) } else { sync_dir(dest, dir) };
             match made {
-                Ok(dir) => self.item(&src, &dir, name, moving, false)?,
+                Ok(dir) => self.item(src, &dir, name, moving, false)?,
                 Err(e) => {
-                    self.write_error(&src, &target, &e);
-                    self.failed(&src, &target, false);
-                    self.pass_tree(&src);
+                    self.write_error(src, target, &e);
+                    self.failed(src, target, false);
+                    self.pass_tree(src);
                 }
             }
-        }
+            Ok(())
+        });
+        self.settle(&leave);
+        result?;
         if moving {
             for item in &items {
                 let Some(top) = self.top_of(&item.rel).map(|i| self.spec.sources[i].clone()) else { continue };
@@ -823,6 +935,80 @@ impl Engine {
         self.p.current_size = 0;
         self.p.current_done = 0;
         Ok(())
+    }
+
+    /// Keeps `item` for the next [`Engine::settle`]: true when that is due.
+    fn leave_later(&mut self, item: Leaving) -> bool {
+        if self.leaving.is_empty() {
+            self.leaving_since = Instant::now();
+        }
+        self.leaving.push(item);
+        self.leaving_since.elapsed() >= self.leave_after
+    }
+
+    /// The originals of what a move copied go, once the copies and their names are on the
+    /// disk: a power cut or a disk pulled out right after must not leave neither. `leave`
+    /// removes one of them.
+    fn settle(&mut self, leave: &dyn Fn(&Leaving) -> io::Result<()>) {
+        let items = std::mem::take(&mut self.leaving);
+        if items.is_empty() {
+            return;
+        }
+        let method = std::mem::replace(&mut self.p.method, "flush".into());
+        self.emit_progress(true);
+        let started = Instant::now();
+        let synced = sync_disks(&items);
+        self.leave_after = (started.elapsed() * 4).clamp(LEAVE_AFTER, LEAVE_AFTER_MAX);
+        self.p.method = method;
+        let mut lost: Option<String> = None;
+        for item in &items {
+            if let Err(e) = &synced {
+                // not surely there: every original stays
+                if !item.dir {
+                    self.error(&item.src, e);
+                    self.failed(&item.src, &item.target, false);
+                }
+                continue;
+            }
+            // a server that stopped answering is not asked again for each of them
+            let result = match &lost {
+                Some(why) => Err(io::Error::other(why.clone())),
+                None => leave(item),
+            };
+            if let Err(e) = &result
+                && crate::remote::retryable(e)
+            {
+                lost = Some(describe(e));
+            }
+            self.left(item, result);
+        }
+    }
+
+    /// What became of the original of `item`.
+    fn left(&mut self, item: &Leaving, result: io::Result<()>) {
+        match result {
+            Ok(()) if item.dir => {
+                // the folder itself moved: a cancel takes away only those made for what was
+                // not copied, never the only one left
+                if let Some(i) = self.made_dirs.iter().rposition(|d| *d == item.target) {
+                    self.made_dirs.remove(i);
+                }
+                if let Some((_, parts)) = crate::remote::split_path(&item.target) {
+                    self.shared.remote.lock().unwrap().dirs.retain(|d| *d != parts);
+                }
+            }
+            Ok(()) => {}
+            // a skipped or failed child keeps the source folder: that is right
+            Err(_) if item.dir => {}
+            Err(e) if crate::fsops::io_code(&e) == c::CONFLICT => {
+                self.error(&item.src, &e);
+                self.failed(&item.src, &item.target, false);
+            }
+            Err(e) => {
+                self.error_msg(&item.src, t!("copied, but the original cannot be deleted: {}", describe(&e)));
+                self.failed(&item.src, &item.target, true);
+            }
+        }
     }
 
     /// Folder synchronization: each of `members`, a path below the one source, copied to
@@ -962,6 +1148,7 @@ impl Engine {
                 let size = if meta.is_file() { meta.len() } else { 0 };
                 self.p.files_total += 1;
                 self.p.bytes_total += size;
+                self.holes += size.saturating_sub(meta.blocks().saturating_mul(512));
                 if self.files.on {
                     let shown = self.display(path);
                     self.files.add(path, size, || shown);
@@ -997,8 +1184,18 @@ impl Engine {
         if free >= self.p.bytes_total {
             return true;
         }
+        // a move inside one filesystem renames, into folders already there too
+        let dev = |p: &Path| fs::symlink_metadata(p).ok().map(|m| m.dev());
+        if self.spec.op == Op::Move && dev(dest).is_some_and(|d| sources.iter().all(|s| dev(s) == Some(d))) {
+            return true;
+        }
         let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
         let target = mount_of(&mounts, dest);
+        // holes take no room where the filesystem has them (an archive stores them as zeros)
+        let keeps_holes = target.as_ref().is_some_and(|t| !matches!(t.1.as_str(), "vfat" | "msdos" | "exfat"));
+        if self.spec.op != Op::Compress && keeps_holes && free >= self.p.bytes_total.saturating_sub(self.holes) {
+            return true;
+        }
         let all_clonable = sources.iter().all(|s| {
             let m = mount_of(&mounts, s);
             m.is_some() && m == target && target.as_ref().is_some_and(|t| t.1 == "btrfs")
@@ -1052,6 +1249,10 @@ impl Engine {
         }
         let mut replace = false;
         if let Some(old) = existing {
+            // the answer may take hours: what moved so far is over with first
+            if self.policy() == Policy::Ask {
+                self.settle(&leave);
+            }
             let asked = self.answers;
             match self.decide(src, &meta, &target, &old)? {
                 Decision::Skip => {
@@ -1067,12 +1268,21 @@ impl Engine {
                         self.pass(&meta);
                         return Ok(());
                     }
+                    // the item itself, reached by another way (a folder mounted twice, a hard
+                    // link): replaced, then removed as the original, nothing would be left
+                    if moving && (old.dev(), old.ino()) == (meta.dev(), meta.ino()) {
+                        self.files.set(src, FileState::Exists);
+                        self.skip(&meta);
+                        return Ok(());
+                    }
                     replace = true;
                 }
             }
         }
+        // nothing was there: what appeared meanwhile is not replaced
+        let place: Place = if replace { rename_over } else { rename_noreplace };
         if moving {
-            match fs::rename(src, &target) {
+            match place(src, &target) {
                 Ok(()) => {
                     self.p.method = "rename".into();
                     self.p.instant += 1;
@@ -1096,14 +1306,25 @@ impl Engine {
         let t = meta.file_type();
         let start = (self.p.bytes_done, self.p.verify_bytes);
         let phase = self.p.phase.clone();
+        let instant = self.p.instant;
         let result = if t.is_file() {
-            self.file(src, &meta, &target)
+            self.file(src, &meta, &target, place)
         } else if t.is_symlink() {
             fs::read_link(src).and_then(|link| {
+                // beside the file it replaces first: that one goes only once the link is made
+                // (a file system without links refuses it)
+                let made = if replace { dest_dir.join(part_name(name)) } else { target.clone() };
                 if replace {
-                    let _ = fs::remove_file(&target);
+                    let _ = fs::remove_file(&made);
                 }
-                std::os::unix::fs::symlink(link, &target).and_then(|()| confine::adopt_link(&target))
+                let mut done = std::os::unix::fs::symlink(link, &made).and_then(|()| confine::adopt_link(&made));
+                if replace {
+                    done = done.and_then(|()| fs::rename(&made, &target));
+                    if done.is_err() {
+                        let _ = fs::remove_file(&made);
+                    }
+                }
+                done
             })
         } else {
             Err(io::Error::other(t!("special file (device, socket or pipe): skipped")))
@@ -1112,11 +1333,17 @@ impl Engine {
             Ok(()) => {
                 self.p.files_done += 1;
                 self.files.set(src, FileState::Done);
-                if moving
-                    && let Err(e) = fs::remove_file(src) {
-                        self.error_msg(src, t!("copied, but the original cannot be deleted: {}", describe(&e)));
-                        self.failed(src, &target, true);
+                if moving {
+                    let item = Leaving { src: src.to_path_buf(), target, dir: false, was: Some((meta.len(), meta.mtime(), meta.mtime_nsec())) };
+                    if self.p.instant > instant {
+                        // cloned: both are in one filesystem, which writes the copy down with
+                        // the removal or before it
+                        let result = leave(&item);
+                        self.left(&item, result);
+                    } else if self.leave_later(item) {
+                        self.settle(&leave);
                     }
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Cancelled),
             Err(e) => {
@@ -1149,6 +1376,12 @@ impl Engine {
         let mut target = target.to_path_buf();
         let asked = self.answers;
         match existing {
+            // the folder itself, reached by another way (see `item`): it stays where it is
+            Some(old) if moving && (old.dev(), old.ino()) == (meta.dev(), meta.ino()) => {
+                self.files.set(src, FileState::Exists);
+                self.skip_tree(src);
+                return Ok(());
+            }
             Some(old) if old.is_dir() => {} // merge into it
             Some(old) => match self.decide(src, meta, &target, &old)? {
                 Decision::Skip => {
@@ -1204,14 +1437,27 @@ impl Engine {
             }
             self.made_dirs.push(target.clone());
         }
-        let mut children: Vec<OsString> = match confine::read_dir(src) {
-            Ok(rd) => rd.flatten().map(|e| e.file_name()).collect(),
+        let list = match confine::read_dir(src) {
+            Ok(rd) => rd,
             Err(e) => {
                 self.error(src, &e);
                 self.failed(src, &target, false);
                 return Ok(());
             }
         };
+        let mut children: Vec<OsString> = Vec::new();
+        for item in list {
+            match item {
+                Ok(item) => children.push(item.file_name()),
+                // a list cut short (a bad disk): what it told is copied, the folder is not
+                // whole
+                Err(e) => {
+                    self.error(src, &e);
+                    self.failed(src, &target, false);
+                    break;
+                }
+            }
+        }
         rynas_files::names::sort_natural(&mut children, |c| c);
         for child in children {
             self.item(&src.join(&child), &target, &child, moving, false)?;
@@ -1222,11 +1468,20 @@ impl Engine {
             {
                 self.write_error(src, &target, &e);
             }
+            if let (Ok(old), Ok(new)) = (confine::open(src), confine::open(&target)) {
+                rynas_files::marks::copy_user(&old, &new);
+            }
             set_times(&target, meta);
         }
         if moving {
-            // a skipped or failed child keeps the source folder: that is right
-            let _ = fs::remove_dir(src);
+            let item = Leaving { src: src.to_path_buf(), target, dir: true, was: None };
+            if self.leaving.is_empty() {
+                let result = leave(&item);
+                self.left(&item, result);
+            } else {
+                // after the files in it
+                self.leaving.push(item);
+            }
         }
         Ok(())
     }
@@ -1353,7 +1608,7 @@ impl Engine {
         }
     }
 
-    fn file(&mut self, src: &Path, meta: &Metadata, target: &Path) -> io::Result<()> {
+    fn file(&mut self, src: &Path, meta: &Metadata, target: &Path, place: Place) -> io::Result<()> {
         let dir = target.parent().unwrap_or(Path::new("/"));
         let part = dir.join(part_name(target.file_name().unwrap_or_default()));
         let input = confine::open(src)?;
@@ -1380,9 +1635,13 @@ impl Engine {
             if private {
                 keep_private(&output, meta.mode(), Some(meta.gid()), 0)?;
             }
+            rynas_files::marks::copy_user(&input, &output);
             set_file_times(&output, meta);
+            if self.spec.op == Op::Move {
+                writeback::start(&output);
+            }
             drop(output);
-            fs::rename(&part, target)
+            place(&part, target)
         });
         if result.is_err() {
             let _ = fs::remove_file(&part);
@@ -1391,7 +1650,7 @@ impl Engine {
         result
     }
 
-    fn fill(&mut self, input: &File, output: &File, size: u64, part: &Path) -> io::Result<()> {
+    fn fill(&mut self, input: &File, mut output: &File, size: u64, part: &Path) -> io::Result<()> {
         if self.clone_works != Some(false) && !self.spec.verify {
             // SAFETY: two open descriptors
             let rc = unsafe { libc::ioctl(output.as_raw_fd(), FICLONE as _, input.as_raw_fd()) };
@@ -1404,9 +1663,11 @@ impl Engine {
             }
             let e = io::Error::last_os_error();
             match e.raw_os_error() {
-                Some(libc::EXDEV) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) | Some(libc::ENOTTY) | Some(libc::EPERM) => {
-                    // other volume, or a filesystem without reflinks: stream the bytes
-                    if self.clone_works.is_none() {
+                Some(err @ (libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY | libc::EPERM)) => {
+                    // other volume, or a filesystem without reflinks: stream the bytes. EINVAL
+                    // is about this file alone (one without checksums on btrfs): the next may
+                    // be cloned
+                    if self.clone_works.is_none() && err != libc::EINVAL {
                         self.clone_works = Some(false);
                     }
                 }
@@ -1421,14 +1682,28 @@ impl Engine {
         }
         let mut left = size;
         let mut behind = WriteBehind::new();
+        // a file with holes keeps them (a virtual machine's disk): only its data is copied
+        let sparse = input.metadata().is_ok_and(|m| has_holes(&m));
+        let mut data_end = if sparse { 0 } else { size };
+        let mut sent = false;
         while left > 0 {
-            let want = left.min(CHUNK as u64) as usize;
+            let at = size - left;
+            if at >= data_end {
+                let (start, end) = next_data(input, at, size)?;
+                output.seek(io::SeekFrom::Start(start))?;
+                behind.hole(output, start - at)?;
+                self.free(start - at);
+                left = size - start;
+                data_end = end;
+                continue;
+            }
+            let want = (data_end - at).min(CHUNK as u64) as usize;
             // SAFETY: two open descriptors, offset taken from the input
             let n = unsafe { libc::sendfile(output.as_raw_fd(), input.as_raw_fd(), std::ptr::null_mut(), want) };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) && left == size {
-                    return self.fill_plain(input, output, size);
+                if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) && !sent {
+                    return self.fill_plain(input, output, at, size, behind);
                 }
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -1439,6 +1714,7 @@ impl Engine {
                 // the file shrank while we copied it
                 break;
             }
+            sent = true;
             left -= n as u64;
             behind.wrote(output, n as usize)?;
             self.advance(n as u64);
@@ -1454,17 +1730,19 @@ impl Engine {
         if now != size {
             return Err(remote_jobs::size_changed(now, size));
         }
+        if sparse {
+            // the hole at its end
+            output.set_len(size)?;
+        }
         behind.finish(output)
     }
 
-    /// Like the stream of [`Engine::fill`], with read and write: copied until the end of
-    /// the file, which must be where it was when the copy started.
-    fn fill_plain(&mut self, mut input: &File, mut output: &File, size: u64) -> io::Result<()> {
+    /// Like the stream of [`Engine::fill`], with read and write, from where it got (`copied`):
+    /// until the end of the file, which must be where it was when the copy started.
+    fn fill_plain(&mut self, mut input: &File, mut output: &File, mut copied: u64, size: u64, mut behind: WriteBehind) -> io::Result<()> {
         if self.buf.len() != CHUNK {
             self.buf = vec![0; CHUNK];
         }
-        let mut behind = WriteBehind::new();
-        let mut copied = 0u64;
         loop {
             let n = input.read(&mut self.buf)?;
             if n == 0 {
@@ -1491,6 +1769,8 @@ impl Engine {
         let mut hash = xxhash_rust::xxh3::Xxh3::new();
         let mut behind = WriteBehind::new();
         let mut copied = 0u64;
+        // its holes are read as the zeros they are, checked like the rest, and not written
+        let sparse = input.metadata().is_ok_and(|m| has_holes(&m));
         loop {
             let n = input.read(&mut self.buf)?;
             if n == 0 {
@@ -1498,7 +1778,17 @@ impl Engine {
             }
             copied += n as u64;
             hash.update(&self.buf[..n]);
-            output.write_all(&self.buf[..n])?;
+            if sparse {
+                for piece in self.buf[..n].chunks(ZEROS.len()) {
+                    if *piece == ZEROS[..piece.len()] {
+                        output.seek(io::SeekFrom::Current(piece.len() as i64))?;
+                    } else {
+                        output.write_all(piece)?;
+                    }
+                }
+            } else {
+                output.write_all(&self.buf[..n])?;
+            }
             behind.wrote(output, n)?;
             self.advance(n as u64);
             if self.checkpoint().is_err() {
@@ -1508,6 +1798,10 @@ impl Engine {
         // the hash of a file that shrank or grew meanwhile matches the short read: never a copy of it
         if copied != size {
             return Err(remote_jobs::size_changed(copied, size));
+        }
+        if sparse {
+            // the hole at its end
+            output.set_len(size)?;
         }
         output.sync_data()?;
         // SAFETY: drop the copy from the page cache, so the check reads the disk
@@ -1569,6 +1863,13 @@ impl Engine {
             target = unique_name(&dest, OsStr::new(&name), "");
         }
         let part = dest.join(part_name(target.file_name().unwrap_or_default()));
+        // a leftover of an archive cut short goes, another live job's does not (as in `file`)
+        if in_use(&part, part.file_name().unwrap_or_default()) {
+            let e = io::Error::from_raw_os_error(libc::EBUSY);
+            self.fail(crate::fsops::io_code(&e), describe(&e));
+            return Ok(());
+        }
+        let _ = fs::remove_file(&part);
         // an archive of private files (out of a PC's backup) is the owner's alone
         let private = sources.iter().any(|s| self.private(s));
         let file = match OpenOptions::new()
@@ -1587,7 +1888,10 @@ impl Engine {
             }
         };
         let out = io::BufWriter::with_capacity(1 << 20, file);
+        // removed by a cancel that cannot wait as well (`watch_cancel`)
+        *self.shared.part.lock().unwrap() = Some(part.clone());
         let result = if tar { self.write_tar_zstd(out, &sources, zstd_level(&level), &target) } else { self.write_zip(out, &sources, zip_level, &target) };
+        *self.shared.part.lock().unwrap() = None;
         match result {
             Ok(()) => {
                 if let Err(e) = fs::rename(&part, &target) {
@@ -1642,7 +1946,14 @@ impl Engine {
             if path == target {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                // left out: said, not dropped
+                Err(e) => {
+                    self.error(&path, &e);
+                    continue;
+                }
+            };
             let rel = under_top(&sources[top], &path).to_path_buf();
             self.p.current = rel.to_string_lossy().into_owned();
             self.p.current_size = if meta.is_file() { meta.len() } else { 0 };
@@ -1722,7 +2033,14 @@ impl Engine {
             if path == target {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                // left out: said, not dropped
+                Err(e) => {
+                    self.error(&path, &e);
+                    continue;
+                }
+            };
             let name = under_top(&sources[top], &path).to_string_lossy().into_owned();
             self.p.current = name.clone();
             self.p.current_size = if meta.is_file() { meta.len() } else { 0 };
@@ -1916,10 +2234,13 @@ impl Engine {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // Without a controlling terminal unrar's getpass() reads the
         // password from stdin instead of a tty.
-        // SAFETY: setsid is async-signal-safe; a fresh child is never a group leader
+        // And the tool ends with this worker, however that ends: paused, it would stay
+        // stopped for good; running, it would write under the clean-up.
+        // SAFETY: only system calls; a fresh child is never a group leader
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
                 Ok(())
             });
         }
@@ -2490,6 +2811,16 @@ pub fn to_recycle(root: &RecycleRoot, rel: &Path, src: &Path) -> Result<(), Stri
         let times = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW }, libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }];
         // SAFETY: a valid C string and two timespecs
         unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        // what is in a folder keeps its old ctime, and the folder's own no longer tells once
+        // something is restored from it: the time stays on it for the cleanup task
+        // (rynas-services, `recycle::DELETED_XATTR`). Best effort: not every filesystem has them
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && meta.is_dir()
+        {
+            let at = meta.ctime().to_string();
+            // SAFETY: valid C strings and a value of the length given
+            unsafe { libc::lsetxattr(c.as_ptr(), c"user.rynas.deleted".as_ptr(), at.as_ptr().cast(), at.len(), 0) };
+        }
     }
     Ok(())
 }
@@ -2591,7 +2922,6 @@ pub fn archive_stem(name: &str) -> &str {
     }
 }
 
-/// Hidden name a copy is written under before the rename into place.
 /// The sources a deletion leaves alone, with the reason: with checks (`expect`), every
 /// source must still be what the interface saw (a source without a check, or changed since,
 /// stays); with groups of copies alike (`keep`, the duplicate finder), the last copy of a
@@ -2702,12 +3032,11 @@ fn under_top<'a>(top: &Path, path: &'a Path) -> &'a Path {
     top.parent().and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path)
 }
 
+/// Hidden name a copy is written under before the rename into place.
 fn part_name(name: &OsStr) -> OsString {
     crate::names::part_os(name, PART_TAG)
 }
 
-/// "name.ext" if free, else "name (1).ext", "name (2).ext"... With a `tag`,
-/// "name - Copia.ext", then "name - Copia (1).ext".
 /// Moves an extracted item into place: folders are merged, a clash is
 /// settled by the conflict rule (asking is not possible here: "ask" keeps
 /// both, like the NAS does).
@@ -2747,20 +3076,20 @@ fn merge(from: &Path, to: &Path, policy: Policy) -> io::Result<()> {
     fs::rename(from, unique_name(parent, to.file_name().unwrap_or_default(), ""))
 }
 
+/// "name.ext" if free, else "name (1).ext", "name (2).ext"... With a `tag`,
+/// "name - Copia.ext", then "name - Copia (1).ext".
 pub fn unique_name(dir: &Path, name: &OsStr, tag: &str) -> PathBuf {
+    names_tried(dir, name, tag).find(|p| fs::symlink_metadata(p).is_err()).unwrap()
+}
+
+/// The names [`unique_name`] tries, in their order.
+fn names_tried(dir: &Path, name: &OsStr, tag: &str) -> impl Iterator<Item = PathBuf> {
     let text = name.to_string_lossy();
     // "a.tar.zst" → "a (1).tar.zst": a compressed tar's extension is one
     let stem = archive_stem(&text);
-    let ext = &text[stem.len()..];
+    let (dir, start, ext) = (dir.to_path_buf(), format!("{stem}{tag}"), text[stem.len()..].to_string());
     // the plain name first, when it is free
-    let candidate = dir.join(format!("{stem}{tag}{ext}"));
-    if fs::symlink_metadata(&candidate).is_err() {
-        return candidate;
-    }
-    (1..)
-        .map(|n| dir.join(format!("{stem}{tag} ({n}){ext}")))
-        .find(|p| fs::symlink_metadata(p).is_err())
-        .unwrap()
+    std::iter::once(dir.join(format!("{start}{ext}"))).chain((1u64..).map(move |n| dir.join(format!("{start} ({n}){ext}"))))
 }
 
 fn timespec(sec: i64, nsec: i64) -> libc::timespec {
@@ -2805,6 +3134,33 @@ fn keep_private(made: &File, source_mode: u32, source_gid: Option<u32>, keep: u3
         made.set_permissions(fs::Permissions::from_mode(mode))?;
     }
     Ok(())
+}
+
+/// What a hole reads as, compared a piece at a time.
+static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+
+/// Whether a file has holes: fewer blocks on the disk than its length asks for.
+fn has_holes(meta: &Metadata) -> bool {
+    meta.blocks().saturating_mul(512) < meta.len()
+}
+
+/// The next stretch of data of a file with holes, from `at` on: its start, where the
+/// descriptor is left, and its end; both `size` when only a hole is left. Where the
+/// filesystem cannot tell, all of it is data.
+fn next_data(file: &File, at: u64, size: u64) -> io::Result<(u64, u64)> {
+    let seek = |to: u64, whence: libc::c_int| {
+        // SAFETY: an open descriptor
+        let found = unsafe { libc::lseek(file.as_raw_fd(), to as libc::off_t, whence) };
+        u64::try_from(found).map_err(|_| io::Error::last_os_error())
+    };
+    let (start, end) = match seek(at, libc::SEEK_DATA) {
+        Ok(start) if start < size => (start, seek(start, libc::SEEK_HOLE).ok().filter(|end| *end > start).unwrap_or(size).min(size)),
+        Ok(_) => (size, size),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => (size, size),
+        Err(_) => (at, size),
+    };
+    seek(start, libc::SEEK_SET)?;
+    Ok((start, end))
 }
 
 /// The mount a path lives on: (mount point, filesystem type), longest match.
@@ -3035,6 +3391,71 @@ mod tests {
         assert!(!in_use(&part, OsStr::new(".a.rynas-part")));
         assert!(in_use(&dir, OsStr::new(&format!(".rynas-x-{}", std::process::id()))));
         assert!(!in_use(&dir, OsStr::new(".rynas-x-999999999")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Moved onto itself through another way (a hard link stands for a folder mounted twice):
+    /// "overwrite" replaces nothing and removes nothing.
+    #[test]
+    fn a_move_onto_the_same_file_removes_nothing() {
+        let dir = scratch("same");
+        let (src, dest) = (dir.join("src"), dir.join("dest"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(src.join("a"), "only").unwrap();
+        fs::hard_link(src.join("a"), dest.join("a")).unwrap();
+        let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "move", "sources": [src.join("a")], "dest": &dest, "conflict": "overwrite" })).unwrap();
+        let mut e = engine(spec);
+        assert!(e.transfer().is_ok());
+        assert_eq!((e.p.skipped, e.p.errors), (1, 0));
+        assert!(src.join("a").exists() && dest.join("a").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The originals of a move go after their copies are on the disk: one that changed
+    /// meanwhile stays, with its folder; a folder that moved is no longer one to clean up.
+    #[test]
+    fn originals_go_once_their_copies_are_safe() {
+        let dir = scratch("settle");
+        let (src, dest) = (dir.join("src"), dir.join("dest"));
+        for d in ["d", "e"] {
+            fs::create_dir_all(src.join(d)).unwrap();
+            fs::create_dir_all(dest.join(d)).unwrap();
+        }
+        for f in ["d/f", "d/g"] {
+            fs::write(src.join(f), "1").unwrap();
+            fs::write(dest.join(f), "1").unwrap();
+        }
+        let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "move", "sources": [src.join("d"), src.join("e")], "dest": &dest })).unwrap();
+        let mut e = engine(spec);
+        e.made_dirs = vec![dest.join("d"), dest.join("e")];
+        for item in ["d/f", "d/g", "d", "e"] {
+            let meta = fs::symlink_metadata(src.join(item)).unwrap();
+            let was = meta.is_file().then(|| (meta.len(), meta.mtime(), meta.mtime_nsec()));
+            e.leaving.push(Leaving { src: src.join(item), target: dest.join(item), dir: meta.is_dir(), was });
+        }
+        fs::write(src.join("d/g"), "edited").unwrap();
+        e.settle(&leave);
+        assert!(!src.join("d/f").exists() && src.join("d/g").exists() && !src.join("e").exists());
+        assert_eq!(e.p.errors, 1);
+        assert_eq!(e.made_dirs, [dest.join("d")]);
+        assert!(e.leaving.is_empty());
+        assert!((LEAVE_AFTER..=LEAVE_AFTER_MAX).contains(&e.leave_after));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An extraction ended hard in the folder made for it: what came out goes, and that
+    /// folder; the one of the same name that was there stays.
+    #[test]
+    fn the_folder_of_a_killed_extraction_goes() {
+        let dir = scratch("unpacked");
+        fs::create_dir_all(dir.join("photos")).unwrap();
+        fs::create_dir_all(dir.join("photos (1)/.rynas-x-999999999/in")).unwrap();
+        fs::write(dir.join("photos (1)/.rynas-x-999999999/in/a"), "a").unwrap();
+        fs::write(dir.join("photos (1)/.rynas-x-999999999.list"), "a").unwrap();
+        let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "cleanup", "cleanup_of": "extract", "into_folder": true, "sources": ["/x/photos.zip"], "dest": &dir })).unwrap();
+        engine(spec).cleanup();
+        assert!(dir.join("photos").exists() && !dir.join("photos (1)").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3288,7 +3709,24 @@ mod tests {
         let mut e = engine(delete_spec(vec![share.join("docs")], vec![root]));
         assert!(e.delete().is_ok());
         assert!(!share.join("docs").exists());
-        assert_eq!(fs::read_to_string(share.join("#recycle/Copy #1 of docs/sub/b.txt")).unwrap(), "b");
+        let binned = share.join("#recycle/Copy #1 of docs");
+        assert_eq!(fs::read_to_string(binned.join("sub/b.txt")).unwrap(), "b");
+        // it says when it was deleted, for the cleanup (where the test folder has attributes)
+        let mark = |p: &Path| {
+            let (p, mut b) = (CString::new(p.as_os_str().as_bytes()).unwrap(), [0u8; 32]);
+            // SAFETY: valid C strings and a buffer of the length given
+            let n = unsafe { libc::lgetxattr(p.as_ptr(), c"user.rynas.deleted".as_ptr(), b.as_mut_ptr().cast(), b.len()) };
+            usize::try_from(n).map(|n| String::from_utf8_lossy(&b[..n]).into_owned()).map_err(|_| io::Error::last_os_error())
+        };
+        match mark(&binned) {
+            Ok(at) => {
+                let ctime = fs::metadata(&binned).unwrap().ctime();
+                assert!((ctime - 60..=ctime).contains(&at.parse::<i64>().unwrap()), "{at}, ctime {ctime}");
+                // a folder made for the items that went there on their own does not
+                assert!(mark(&share.join("#recycle/docs")).is_err());
+            }
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EOPNOTSUPP), "{e}"),
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3497,6 +3935,8 @@ mod tests {
         let src = dir.join("dati");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("grande.bin"), vec![7u8; 4 << 20]).unwrap();
+        // left by one that was killed: in nobody's way
+        fs::write(dir.join(".dati.tar.zst.rynas-part"), "x").unwrap();
         // slow enough (1 KB/s) to be cancelled while the file is being written
         let mut e = engine(compress_spec(vec![src], &dir, "dati"));
         e.shared.state.lock().unwrap().limit = 1024;
@@ -3537,6 +3977,39 @@ mod tests {
                     let err = result.unwrap_err();
                     assert_eq!(crate::fsops::io_code(&err), c::CONFLICT, "verify {verify}, size {size}: {err}");
                 }
+                fs::remove_file(&part).unwrap();
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn holes_stay_holes() {
+        use std::os::unix::fs::FileExt;
+        const MIB: u64 = 1 << 20;
+        let dir = scratch("holes");
+        let (src, part) = (dir.join("disk.img"), dir.join(".disk.img.rynas-part"));
+        // data between holes, then a hole to the end; and data to the end
+        for (tag, at, size) in [("hole last", [9 * MIB, 30 * MIB], 40 * MIB), ("data last", [0, 20 * MIB], 20 * MIB + 3)] {
+            let made = File::create(&src).unwrap();
+            made.write_all_at(&[7u8; 5000], at[0]).unwrap();
+            made.write_all_at(&[8u8; 3], at[1]).unwrap();
+            made.set_len(size).unwrap();
+            made.sync_all().unwrap();
+            if !has_holes(&made.metadata().unwrap()) {
+                break; // a test folder without holes
+            }
+            let whole = fs::read(&src).unwrap();
+            for verify in [false, true] {
+                let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "copy", "sources": [src], "dest": dir, "verify": verify })).unwrap();
+                let mut e = engine(spec);
+                e.clone_works = Some(false);
+                let output = File::create(&part).unwrap();
+                e.fill(&File::open(&src).unwrap(), &output, size, &part).unwrap();
+                assert!(fs::read(&part).unwrap() == whole, "{tag}, verify {verify}: other contents");
+                assert_eq!(e.p.bytes_done, size, "{tag}, verify {verify}");
+                output.sync_all().unwrap();
+                assert!(output.metadata().unwrap().blocks() * 512 < 2 * MIB, "{tag}, verify {verify}: written in full");
                 fs::remove_file(&part).unwrap();
             }
         }

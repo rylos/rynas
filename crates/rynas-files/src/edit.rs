@@ -105,6 +105,11 @@ fn write(path: &Path, text: &[u8], expected: &str, force: bool) -> Result<String
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&tmp)?;
             crate::confine::check_made(&f, &tmp)?;
             f.write_all(text)?;
+            // the marks and the access list of the file it replaces
+            if let Ok(old) = crate::confine::open(path) {
+                crate::marks::copy_user(&old, &f);
+                crate::marks::copy_acl(&old, &f);
+            }
             f.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
             // the file's own owner and group (check_made gave it the folder's in the apps'
             // data; an ordinary user can only set the group)
@@ -163,6 +168,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "three");
         // only the file is left in the folder
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_keeps_the_marks() {
+        use crate::marks::{self, Marks};
+        let dir = tempdir("marks");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "one").unwrap();
+        let red = Marks { tags: vec!["Red".into()], ..Default::default() };
+        // a file system without user attributes: nothing to keep
+        if marks::write(&f, &Marks::default(), &red).is_ok() {
+            write(&f, b"second", &stamp_of(&f), false).unwrap();
+            assert_eq!(marks::read(&f).unwrap(), Some(red));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1145,7 +1145,9 @@ class JobDialog {
     const failed = $(".b-failed", d);
     failed.hidden = !finished(job) || !job.failed;
     if (job.failed) setHTML(failed, `${svg("refresh")} ${esc(count(job.failed, "files.transfers.retry_failed", int))}`);
-    $(".b-retry", d).hidden = !job.interrupted;
+    // stopped as a whole (a server or a disk gone, a restart of the NAS): the same job again;
+    // with a password missing its own form does it
+    $(".b-retry", d).hidden = job.source === "local" || job.msg === "need_password" || !(job.interrupted || job.state === "failed");
     // its temporary files are still being removed: Retry once that is over
     $(".b-retry", d).disabled = !!job.cleaning;
     $(".b-retry", d).title = job.cleaning ? t("files.transfers.cleaning_up") : "";

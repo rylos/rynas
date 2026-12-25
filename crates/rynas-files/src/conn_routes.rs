@@ -118,39 +118,43 @@ fn public_list(user: &str, list: &[Conn]) -> Value {
 /// The routes `conns`, `conns/save`, `conns/delete`, `conns/order`, `conns/key`: run by
 /// rynasd in its own process (it owns the store).
 pub fn conns(req: &Request, out: &mut impl Write, user: &str) -> Result<(), ApiError> {
-    let mut list = remote::load(user);
     match req.route.as_str() {
-        "conns" => reply(out, &public_list(user, &list)),
+        "conns" => reply(out, &public_list(user, &remote::load(user))),
         "conns/save" => {
             post(req)?;
             let edit: Edit = req.json()?;
-            let saved = list.iter().position(|c| c.id == edit.id && !edit.id.is_empty());
-            let mut c = edit.apply(user, saved.map(|i| &list[i]))?;
+            let list = remote::load(user);
+            let saved = list.iter().find(|c| c.id == edit.id && !edit.id.is_empty());
+            let mut c = edit.apply(user, saved)?;
             // an SFTP server's key is remembered now (learnt without logging in), so a
             // later change shows
-            if c.kind == Kind::Sftp && c.host_key.is_empty() {
-                let _ = remote::pin_host_key(user, &mut c);
-            }
-            match saved {
-                Some(i) => list[i] = c.clone(),
-                None => list.push(c.clone()),
-            }
-            remote::store(user, &list)?;
+            let _ = remote::learn_host_key(user, &mut c);
+            remote::change(user, |list| {
+                match list.iter_mut().find(|s| s.id == c.id) {
+                    Some(s) => *s = c.clone(),
+                    None => list.push(c.clone()),
+                }
+                true
+            })?;
             reply(out, &json!({ "conn": c.public() }))
         }
         "conns/delete" => {
             post(req)?;
             let body: Value = req.json()?;
             let id = body["id"].as_str().unwrap_or_default();
-            list.retain(|c| c.id != id);
-            remote::store(user, &list)?;
+            remote::change(user, |list| {
+                list.retain(|c| c.id != id);
+                true
+            })?;
             reply(out, &json!({ "ok": true }))
         }
         "conns/order" => {
             post(req)?;
             let ids: Vec<String> = req.json()?;
-            list.sort_by_key(|c| ids.iter().position(|i| *i == c.id).unwrap_or(usize::MAX));
-            remote::store(user, &list)?;
+            remote::change(user, |list| {
+                list.sort_by_key(|c| ids.iter().position(|i| *i == c.id).unwrap_or(usize::MAX));
+                true
+            })?;
             reply(out, &json!({ "ok": true }))
         }
         "conns/key" => {
@@ -171,9 +175,13 @@ pub fn test_conn(req: &Request, user: &str) -> Result<Conn, ApiError> {
     let edit: Edit = req.json()?;
     let saved = list.iter().find(|c| c.id == edit.id && !edit.id.is_empty()).cloned();
     let mut c = with_key(user, edit.apply(user, saved.as_ref())?);
-    if list.iter().any(|s| s.id == c.id && !c.id.is_empty() && s.host_key.is_empty()) {
-        let _ = remote::pin_host_key(user, &mut c);
-    }
+    let _ = if saved.is_some_and(|s| s.host_key.is_empty()) {
+        remote::pin_host_key(user, &mut c)
+    } else {
+        // a new connection, another server, a key to forget: learnt as saving it will, or the
+        // worker would refuse a server never seen as one whose key changed
+        remote::learn_host_key(user, &mut c)
+    };
     Ok(c)
 }
 

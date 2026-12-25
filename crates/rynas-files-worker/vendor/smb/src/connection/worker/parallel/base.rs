@@ -121,6 +121,13 @@ where
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// rynas patch: a loop of the backend ended, nothing will be sent or answered any more: a
+    /// request that comes later is refused at once instead of waiting for the timeout.
+    /// Before the waiters are woken, as in [`Self::fail_connection`].
+    pub fn set_stopped(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
     /// rynas patch: what a caller gets once the worker stopped: the reason, when an encrypted
     /// frame failed authentication, so it is the same for a waiter woken by the failure and
     /// for a request that comes after it.

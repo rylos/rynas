@@ -4,12 +4,12 @@
 
 import { api } from "./api.js";
 import { t, count, errText } from "./i18n.js";
-import { esc, int, baseName, parentOf, joinPath, isDirLike } from "./format.js";
+import { esc, int, baseName, parentOf, joinPath, isDirLike, noDate } from "./format.js";
 import { svg } from "./icons.js";
 import { dialog, toast, errorToast, promptBox } from "./ui.js";
 import { prefs, save } from "./prefs.js";
 import { isRemote } from "./conns.js";
-import { moveFolderIcons } from "./iconpick.js";
+import { renameFolderIcons } from "./iconpick.js";
 import { changed as appChanged } from "./appdata.js";
 import { recordRename } from "./undo.js";
 
@@ -72,14 +72,18 @@ function splitName(e) {
 function fill(mask, e, i, o) {
   const [stem, ext] = splitName(e);
   const d = new Date((e.mtime || 0) * 1000);
+  // a date past what a Date holds (damaged on the disk) is left empty, as a missing token
+  const lost = !!e.mtime && noDate(e.mtime);
+  const date = lost ? "" : `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}`;
+  const hour = lost ? "" : `${pad(d.getHours(), 2)}.${pad(d.getMinutes(), 2)}.${pad(d.getSeconds(), 2)}`;
   const m = o.media?.get(e.path) || {};
   // "2026-05-03 14:22:10": the date taken, else the file's own date as [D] and [T] write it; any
   // other token the file does not have is left empty
   const [day, time] = (m.taken || "").split(" ");
   mask = mask.replace(MEDIA_TOKENS, (all, k) => {
     k = k.toLowerCase();
-    if (k === "exif_date") return day || `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}`;
-    if (k === "exif_time") return time ? time.replaceAll(":", ".") : `${pad(d.getHours(), 2)}.${pad(d.getMinutes(), 2)}.${pad(d.getSeconds(), 2)}`;
+    if (k === "exif_date") return day || date;
+    if (k === "exif_time") return time ? time.replaceAll(":", ".") : hour;
     if (k === "track") return m.track ? pad(m.track, 2) : "";
     return unsafe(m[k]);
   });
@@ -89,8 +93,8 @@ function fill(mask, e, i, o) {
     if (k === "N") v = stem;
     else if (k === "E") v = ext;
     else if (k === "C") v = pad(o.start + i * o.step, o.digits);
-    else if (k === "D") v = `${d.getFullYear()}-${pad(d.getMonth() + 1, 2)}-${pad(d.getDate(), 2)}`;
-    else if (k === "T") v = `${pad(d.getHours(), 2)}.${pad(d.getMinutes(), 2)}.${pad(d.getSeconds(), 2)}`;
+    else if (k === "D") v = date;
+    else if (k === "T") v = hour;
     else v = baseName(parentOf(e.path));
     if (a && (k === "N" || k === "E" || k === "P")) v = [...v].slice(Math.max(0, +a - 1), b ? +b : +a).join("");
     return v;
@@ -170,10 +174,8 @@ export async function renameMany(pairs, { shallowFirst = false } = {}) {
       errors.push(err.message);
     }
   }
-  for (const [path, name] of done) {
-    moveFolderIcons(path, joinPath(parentOf(path), name));
-    appChanged(path);
-  }
+  renameFolderIcons(done);
+  for (const [path] of done) appChanged(path);
   if (recovered.length) toast(t("files.rename.recovered_n", { n: recovered.slice(0, 3).join(", ") + (recovered.length > 3 ? "…" : "") }), { timeout: 8000 });
   return { done, errors };
 }

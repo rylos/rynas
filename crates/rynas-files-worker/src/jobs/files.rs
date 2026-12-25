@@ -2,6 +2,7 @@
 //! in the order they are done, and what each has come to.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -36,8 +37,13 @@ impl Files {
         }
         if self.at.len() >= MAX_FILES {
             self.more += 1;
-        } else if self.at.insert(path.to_path_buf(), self.count()).is_none() {
-            self.add.push((shown(), size));
+        } else {
+            let place = self.count();
+            // one met twice keeps its place: the next would be another file's
+            if let Entry::Vacant(e) = self.at.entry(path.to_path_buf()) {
+                e.insert(place);
+                self.add.push((shown(), size));
+            }
         }
     }
 
@@ -87,5 +93,9 @@ mod tests {
         f.set(Path::new("/d"), FileState::Done);
         assert!(matches!(f.news(), Some(Event::Files { add, set, more: 0 }) if add.len() == 3 && set.len() == 2));
         assert!(f.news().is_none());
+        // met twice: its place stays its own
+        f.add(Path::new("/a"), 1, || "a".into());
+        f.add(Path::new("/e"), 1, || "e".into());
+        assert_eq!((f.under(Path::new("/a")), f.under(Path::new("/e"))), (0..1, 3..4));
     }
 }

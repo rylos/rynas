@@ -196,20 +196,43 @@ struct Stored {
 }
 
 pub fn load(user: &str) -> Vec<Conn> {
-    let Some(Ok(bytes)) = user_file(user).map(std::fs::read) else { return Vec::new() };
-    let stored: Vec<Stored> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let Some(Ok(stored)) = user_file(user).map(|f| read(&f)) else { return Vec::new() };
     let key = key().ok();
-    stored
-        .into_iter()
-        .map(|s| {
-            let mut c = s.conn;
-            c.password = key.as_ref().and_then(|k| open(k, &s.secret)).unwrap_or_default();
-            if c.auth == "own" {
-                c.ssh_key = key.as_ref().and_then(|k| open(k, &s.key_secret)).unwrap_or_default();
-            }
-            c
-        })
-        .collect()
+    stored.into_iter().map(|s| s.opened(key.as_ref())).collect()
+}
+
+/// The file as it is; no file yet is an empty list, one that cannot be read an error.
+fn read(file: &Path) -> io::Result<Vec<Stored>> {
+    match std::fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+impl Stored {
+    /// The connection with its secrets; without the key that seals them, with none.
+    fn opened(self, key: Option<&[u8; 32]>) -> Conn {
+        let mut c = self.conn;
+        c.password = key.and_then(|k| open(k, &self.secret)).unwrap_or_default();
+        if c.auth == "own" {
+            c.ssh_key = key.and_then(|k| open(k, &self.key_secret)).unwrap_or_default();
+        }
+        c
+    }
+}
+
+/// Changes the user's connections, one change at a time, on the list as it is now: each
+/// writes the whole file, and learning a server's key takes seconds in between. What cannot
+/// be read is an error, never an empty list written over it. `f` says whether it changed
+/// anything.
+pub fn change(user: &str, f: impl FnOnce(&mut Vec<Conn>) -> bool) -> io::Result<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let file = user_file(user).ok_or_else(|| io::Error::other("no connection store in this process"))?;
+    let key = key()?;
+    let mut list: Vec<Conn> = read(&file)?.into_iter().map(|s| s.opened(Some(&key))).collect();
+    if f(&mut list) { store(user, &list) } else { Ok(()) }
 }
 
 pub fn store(user: &str, conns: &[Conn]) -> io::Result<()> {
@@ -249,6 +272,16 @@ pub fn may_pin() -> bool {
     crate::store::base().is_some()
 }
 
+/// Learns the key of an SFTP server none is known for, without logging in, for a connection
+/// being saved: what the store still has under its id is the key of before the edit (another
+/// server's, or one the user had forgotten) and never counts.
+pub fn learn_host_key(user: &str, conn: &mut Conn) -> io::Result<()> {
+    if conn.kind == Kind::Sftp && conn.host_key.is_empty() {
+        conn.host_key = ssh()?.server_key(user, conn)?;
+    }
+    Ok(())
+}
+
 /// Pins the key of an SFTP server none is known for yet (the server was
 /// out of reach when the connection was saved): learnt now, without
 /// logging in, and saved with the user's connections, so from then on
@@ -260,19 +293,20 @@ pub fn pin_host_key(user: &str, conn: &mut Conn) -> io::Result<()> {
     if !may_pin() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
-    let key = ssh()?.server_key(user, conn)?;
-    let mut saved = load(user);
-    if let Some(s) = saved.iter_mut().find(|s| s.id == conn.id) {
+    let mut key = ssh()?.server_key(user, conn)?;
+    change(user, |saved| {
+        let Some(s) = saved.iter_mut().find(|s| s.id == conn.id) else { return false };
         if !s.host_key.is_empty() {
             // pinned by someone else meanwhile: that one counts
-            conn.host_key = s.host_key.clone();
-            return Ok(());
+            key = s.host_key.clone();
+            return false;
         }
-        if s.kind == conn.kind && s.host.eq_ignore_ascii_case(&conn.host) && s.port == conn.port {
+        let same = s.kind == conn.kind && s.host.eq_ignore_ascii_case(&conn.host) && s.port == conn.port;
+        if same {
             s.host_key = key.clone();
-            store(user, &saved)?;
         }
-    }
+        same
+    })?;
     conn.host_key = key;
     Ok(())
 }

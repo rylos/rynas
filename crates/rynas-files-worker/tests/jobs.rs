@@ -92,6 +92,9 @@ fn copies_through_a_worker_and_answers_conflicts() {
     let job = wait(&m, &user.name, "conflict");
     assert_eq!(job["state"], "conflict", "{job}");
     assert_eq!(job["conflict"]["name"], "a.txt");
+    // the folders it reads and writes in are in use until it ends, no others
+    let used = |p: &str| m.uses_folders(&[dir.path().join(p)]);
+    assert_eq!((used("src"), used("dest"), used("de")), (true, true, false));
     let conflict = job["conflict"]["id"].as_u64().unwrap();
     // another user cannot touch it
     assert!(m.control("someone-else", control(id, "cancel")).is_err());
@@ -104,7 +107,7 @@ fn copies_through_a_worker_and_answers_conflicts() {
     // nothing left in the journal once done, and no temporary file in the destination
     assert_eq!(std::fs::read_dir(dir.path().join("journal")).unwrap().count(), 0);
     assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
-    assert!(!m.busy(&user.name));
+    assert_eq!((used("src"), used("dest")), (false, false));
 }
 
 /// A verified copy with a file skipped: what the verification read plus what it never will

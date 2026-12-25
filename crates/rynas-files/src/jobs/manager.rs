@@ -501,6 +501,10 @@ pub struct Control {
     /// move: the queued job it goes before; none for the end of the queue
     #[serde(default)]
     pub before: Option<u64>,
+    /// retry: the user as they are now and whether still an administrator (set by rynasd,
+    /// never read from the request); the job's own, kept in the journal, when not told
+    #[serde(skip)]
+    pub who: Option<(User, bool)>,
 }
 
 fn kind_of(op: Op) -> &'static str {
@@ -673,15 +677,18 @@ impl Manager {
         Ok(job.files.since(have, rev))
     }
 
-    /// Whether `user` has a job that is not finished (queued, running, paused, waiting for
-    /// an answer).
-    pub fn busy(&self, user: &str) -> bool {
-        self.inner.jobs.lock().unwrap().iter().any(|j| j.owner == user && !j.view.state.finished())
+    /// Whether a job that is not finished (queued, running, paused, waiting for an answer),
+    /// whoever's, or the clean-up of one a restart cut short, reads or writes in one of
+    /// `folders`: rynasd's Eject asks this for the shared folders of a drive.
+    pub fn uses_folders(&self, folders: &[PathBuf]) -> bool {
+        let inside = |p: &PathBuf| folders.iter().any(|f| p.starts_with(f));
+        let jobs = self.inner.jobs.lock().unwrap();
+        jobs.iter().any(|j| (j.cleaning || !j.view.state.finished()) && j.spec.sources.iter().chain(&j.spec.dest).any(inside))
     }
 
     /// Whether a job that is not finished, whoever's, or the clean-up of one a restart cut
     /// short, goes through the connection `id` (a phone's broker serves every user allowed to
-    /// use it: rynasd's Disconnect asks this, not [`Manager::busy`]).
+    /// use it: rynasd's Disconnect asks this).
     pub fn uses_conn(&self, id: &str) -> bool {
         // one lock at a time: `devices_ready` takes the waiting clean-ups' before the jobs'
         let jobs = self.inner.jobs.lock().unwrap().iter().any(|j| (j.cleaning || !j.view.state.finished()) && j.spec.remotes.iter().any(|c| c.id == id));
@@ -842,15 +849,27 @@ impl Manager {
                 if c.password.is_some() {
                     spec.password = c.password;
                 }
-                let (user, admin) = (job.user.clone(), job.admin);
-                list.remove(index);
+                // with the groups and the powers of now: the job may be weeks old
+                let (user, admin) = match c.who {
+                    Some((user, admin)) => (user, admin && job.admin),
+                    None => (job.user.clone(), job.admin),
+                };
+                let old = list.remove(index);
                 drop(list);
                 // the connections as saved now: a job back from the journal has no
                 // secrets, and a password may have changed
                 if !spec.remotes.is_empty() {
                     spec.remotes = crate::conns::with_secrets(&user.name, &spec.remotes);
                 }
-                return self.submit(user, admin, spec, info);
+                return self.submit(user, admin, spec, info).inspect_err(|_| {
+                    // refused (too many transfers, a clean-up on its phone): still there for
+                    // another Retry
+                    if let Some(old) = old {
+                        let mut list = self.inner.jobs.lock().unwrap();
+                        let at = index.min(list.len());
+                        list.insert(at, old);
+                    }
+                });
             }
             "dismiss" if job.view.state.finished() => {
                 list.remove(index);
@@ -934,6 +953,9 @@ impl Manager {
                     job.view.progress = p;
                     job.sample(false);
                 }
+                // asked while a rule for all of them was on its way: the worker takes the rule
+                // and goes on, nobody will ever answer this one
+                Event::Conflict(_) if job.view.policy != Policy::Ask => {}
                 Event::Conflict(c) => {
                     job.view.conflict = Some(c);
                     if job.view.state == State::Running {
@@ -980,6 +1002,9 @@ impl Manager {
         }
         let mut cleanup = None;
         if !done {
+            // looked at with the table free: a stat may wait on a mount that hangs
+            let places = self.inner.jobs.lock().unwrap().iter_mut().find(|j| j.view.id == id && j.proc.cancel_at.is_none()).map(|j| std::mem::take(&mut j.proc.places)).unwrap_or_default();
+            let (dest_gone, sources_gone) = (places.dest_gone(), places.sources_gone());
             let mut list = self.inner.jobs.lock().unwrap();
             if let Some(job) = list.iter_mut().find(|j| j.view.id == id) {
                 job.sample(true);
@@ -999,11 +1024,9 @@ impl Manager {
                 } else {
                     // ended without a word (killed, a disk unplugged under it): why, if the
                     // places tell, and Retry as after a restart
-                    let places = std::mem::take(&mut job.proc.places);
-                    let dest_gone = places.dest_gone();
                     (job.view.msg, job.view.code) = if dest_gone {
                         (t!("the destination is no longer available: disk unplugged or network down?"), CODE_DEST_GONE.into())
-                    } else if places.sources_gone() {
+                    } else if sources_gone {
                         (t!("the source is no longer available: disk unplugged or network down?"), CODE_SOURCE_GONE.into())
                     } else {
                         (t!("the copy process stopped unexpectedly"), CODE_STOPPED.into())
@@ -1087,6 +1110,8 @@ impl Manager {
                 job.cleaning = false;
             }
             drop(list);
+            // the queued jobs that waited for it (`plan`)
+            self.schedule();
             // its phone not there (unplugged, not ready): kept until the phone is ready, not
             // dropped with its temporary files left on it; Retry and Dismiss stay possible
             if let Some(device) = phone.filter(|_| unreachable) {
@@ -1166,26 +1191,34 @@ impl Manager {
 }
 
 /// The queued jobs to start now, in their order; each of the others is told what it waits
-/// for (`Job::blocked`): a job before it, running or queued, that [`Needs::waits_for`] names.
+/// for (`Job::blocked`): a job before it, running or queued, that [`Needs::waits_for`] names,
+/// or one whose clean-up works in its destination (as [`Manager::submit`] refuses a new one).
 /// One started by hand waits only for those that touch the same items.
 fn plan(list: &mut VecDeque<Job>) -> Vec<u64> {
     let idle = |s: State| matches!(s, State::Paused | State::Conflict);
     let mut moving = list.iter().filter(|j| j.view.state == State::Running).count();
     let mut due = Vec::new();
+    // moving no data until the user acts: paused, asking, or queued behind the items of one
+    // that is (those behind it for its disks alone go ahead)
+    let mut halted: Vec<bool> = list.iter().map(|j| idle(j.view.state)).collect();
     for i in 0..list.len() {
         let job = &list[i];
         if job.view.state != State::Queued || job.cleaning {
             continue;
         }
-        let before = |(k, b): &(usize, &Job)| {
+        let earlier = |k: usize, b: &Job| {
             let s = b.view.state;
-            *k != i && !s.finished() && (s != State::Queued || *k < i) && job.needs.waits_for(&b.needs, !job.force && !idle(s))
+            k != i && !s.finished() && (s != State::Queued || k < i)
         };
+        let swept = |b: &Job| b.cleaning && matches!((&b.view.info.dest, &job.view.info.dest), (Some(a), Some(d)) if overlaps(a, d));
+        let before = |(k, b): &(usize, &Job)| swept(b) || (earlier(*k, b) && job.needs.waits_for(&b.needs, !job.force && !halted[*k]));
         let blocker = list.iter().enumerate().find(before).map(|(_, b)| (b.view.id, b.owner.clone()));
+        let stuck = blocker.is_some() && list.iter().enumerate().any(|(k, b)| halted[k] && earlier(k, b) && job.needs.waits_for(&b.needs, false));
         if blocker.is_none() && (job.force || moving < MAX_PARALLEL) {
             moving += 1;
             due.push(job.view.id);
         }
+        halted[i] = stuck;
         list[i].blocked = blocker;
     }
     due
@@ -1890,6 +1923,85 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = m.control(&other.name, Control { id: theirs, action: "cancel".into(), ..Default::default() });
+    }
+
+    /// A job that waits for the items of a paused one moves no data either: those behind it
+    /// for their disks alone go ahead, as they go past the paused one.
+    #[test]
+    fn jobs_go_past_one_that_waits_for_a_paused_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("worker");
+        std::fs::write(&worker, "#!/bin/sh\nwhile read x; do case \"$x\" in *cancel*) exit 0;; esac; done\n").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = Manager::new(Config { worker, journal: dir.path().join("journal"), hooks: Arc::new(NoHooks) });
+        let user = crate::identity::current().expect("the test user has a passwd entry");
+        std::fs::create_dir_all(dir.path().join("out")).unwrap();
+        let add = |op: &str, n: u32| {
+            let spec: Spec = serde_json::from_value(json!({
+                "op": op, "sources": [format!("/:ab/in/{n}")], "dest": dir.path().join("out"),
+                "remotes": [{ "id": "ab", "name": "ab", "kind": "sftp", "host": "127.0.0.1" }],
+            }))
+            .unwrap();
+            let info = Info { sources: vec![format!("/s/{n}")], dest: Some("/d".into()), permanent: false };
+            m.submit(user.clone(), false, spec, info).unwrap()["id"].as_u64().unwrap()
+        };
+        let view = |id: u64| m.list(&user.name, 0)["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id).cloned().unwrap();
+        let (paused, behind, free) = (add("copy", 0), add("move", 0), add("copy", 1));
+        assert_eq!((&view(behind)["state"], &view(free)["state"]), (&json!("queued"), &json!("queued")));
+        let act = |id: u64, action: &str| m.control(&user.name, Control { id, action: action.into(), ..Default::default() }).unwrap()["ok"] == true;
+        assert!(act(paused, "pause"));
+        assert_eq!((&view(behind)["state"], &view(behind)["waits_for"]), (&json!("queued"), &json!(paused)));
+        assert_eq!(view(free)["state"], "running");
+        // nothing starts in the destination of a job whose temporary files are being removed
+        assert!(act(free, "cancel") && act(behind, "cancel"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while view(free)["state"] != "cancelled" || !view(free)["cleaning"].is_null() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        m.inner.jobs.lock().unwrap().iter_mut().find(|j| j.view.id == behind).unwrap().cleaning = true;
+        let mut list = m.inner.jobs.lock().unwrap();
+        let last = list.iter_mut().find(|j| j.view.id == free).unwrap();
+        last.view.state = State::Queued;
+        assert!(plan(&mut list).is_empty());
+        assert_eq!(list.iter().find(|j| j.view.id == free).unwrap().blocked.as_ref().map(|b| b.0), Some(behind));
+        drop(list);
+        assert!(act(paused, "cancel"));
+    }
+
+    /// A question asked while the user's rule for all of them was on its way is answered by
+    /// it: the job shows as running. And a Retry refused leaves the job in the list.
+    #[test]
+    fn a_question_the_rule_answers_and_a_retry_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("worker");
+        let asks = r#"{"t":"conflict","id":1,"name":"a","path":"a","source":{"size":1,"mtime":1,"dir":false},"target":{"size":1,"mtime":1,"dir":false},"rename_to":"a (1)"}"#;
+        let moves = serde_json::to_string(&Event::Progress(Progress { files_done: 7, ..Default::default() })).unwrap();
+        std::fs::write(&worker, format!("#!/bin/sh\nread spec\nread policy\necho '{asks}'\necho '{moves}'\nread cancel\n")).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = Manager::new(Config { worker, journal: dir.path().join("journal"), hooks: Arc::new(NoHooks) });
+        let user = crate::identity::current().expect("the test user has a passwd entry");
+        let spec: Spec = serde_json::from_value(json!({ "op": "copy", "sources": [dir.path().join("a")], "dest": dir.path().join("d") })).unwrap();
+        let info = Info { sources: vec!["/s/a".into()], dest: Some("/d".into()), permanent: false };
+        let id = m.submit(user.clone(), false, spec.clone(), info).unwrap()["id"].as_u64().unwrap();
+        let view = || m.list(&user.name, 0)["jobs"][0].clone();
+        let until = |what: &dyn Fn(&Value) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !what(&view()) {
+                assert!(Instant::now() < deadline, "{}", view());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_eq!(m.control(&user.name, Control { id, action: "policy".into(), policy: Some(Policy::Skip), ..Default::default() }).unwrap()["ok"], true);
+        until(&|j| j["progress"]["files_done"] == 7);
+        assert_eq!((&view()["state"], view()["conflict"].is_null()), (&json!("running"), true));
+        m.control(&user.name, Control { id, action: "cancel".into(), ..Default::default() }).unwrap();
+        until(&|j| j["state"] == "cancelled" && j["cleaning"].is_null());
+        // a clean-up that runs in its destination: refused, and still there
+        m.inner.waiting.lock().unwrap().push(Waiting { id: 1, user: user.clone(), admin: false, clean: Spec { dest: Some("/d".into()), ..spec }, device: "mtp-x".into(), running: true });
+        m.inner.jobs.lock().unwrap()[0].spec.dest = Some("/d".into());
+        assert!(m.control(&user.name, Control { id, action: "retry".into(), ..Default::default() }).is_err());
+        assert_eq!((&view()["id"], &view()["state"]), (&json!(id), &json!("cancelled")));
     }
 
     /// The PCs' folders as they are when a job starts: an administrator's job always gets

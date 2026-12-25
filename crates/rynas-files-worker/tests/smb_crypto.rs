@@ -507,6 +507,24 @@ fn assert_authentication_failure<T: std::fmt::Debug>(res: smb::Result<T>, what: 
     }
 }
 
+/// The server closed the connection while nothing was asked: the next request fails at once,
+/// it does not wait for an answer until the timeout (the worker's 30 s here).
+#[test]
+fn a_request_after_the_server_closed_fails_at_once() {
+    let (worker, frames_tx) = worker_with_encrypted_session();
+    drop(frames_tx);
+    let start = std::time::Instant::now();
+    // the receive loop may still be on its way out: that request is woken by its clean-up
+    for id in 0..3 {
+        let _ = worker.send(OutgoingMessage::new(LogoffRequest {}.into()));
+        let res = worker.receive_next(&ReceiveOptions::new().with_msg_id_filter(id));
+        assert!(matches!(res, Err(Error::ConnectionStopped)), "{res:?}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert!(matches!(worker.send(OutgoingMessage::new(LogoffRequest {}.into())), Err(Error::ConnectionStopped)));
+    worker.stop().expect("a clean stop");
+}
+
 /// Stopping after the send thread has already exited (a write found the connection gone) is
 /// a normal close: with `panic = "abort"` a panic here would end the worker and its jobs.
 #[test]

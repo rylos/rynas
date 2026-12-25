@@ -6,8 +6,10 @@
 //! without any of them) and written by the `marks` route.
 
 use serde::{Deserialize, Serialize};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -242,6 +244,60 @@ pub fn write(path: &Path, old: &Marks, new: &Marks) -> io::Result<()> {
     Ok(())
 }
 
+/// Copies one attribute between two open files; false when `from` has none of that name.
+fn copy_one(from: RawFd, to: RawFd, name: &CStr) -> bool {
+    let mut value = vec![0u8; 4096];
+    let len = loop {
+        // SAFETY: a valid C string, a buffer of the length given
+        let n = unsafe { libc::fgetxattr(from, name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        if n >= 0 {
+            break n as usize;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) || value.len() > 1 << 20 {
+            return false;
+        }
+        value.resize(value.len() * 4, 0);
+    };
+    // SAFETY: a valid C string, a value of the length given; a file system that keeps none
+    // refuses it, and the copy goes on without
+    unsafe { libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), len, 0) };
+    true
+}
+
+/// Gives a copy the user extended attributes of its original: the marks, and what other
+/// programs keep there (Samba, macOS). Never an error: the contents matter more, and not
+/// every file system keeps them.
+pub fn copy_user(from: &File, to: &File) {
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    let mut list = vec![0u8; 512];
+    let len = loop {
+        // SAFETY: a buffer of the length given
+        let n = unsafe { libc::flistxattr(from, list.as_mut_ptr().cast(), list.len()) };
+        if n >= 0 {
+            break n as usize;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) || list.len() > 1 << 20 {
+            return;
+        }
+        list.resize(list.len() * 4, 0);
+    };
+    for name in list[..len].split(|&b| b == 0).filter(|n| n.starts_with(b"user.")) {
+        if let Ok(name) = CString::new(name) {
+            copy_one(from, to, &name);
+        }
+    }
+}
+
+/// Gives a file that takes the place of another its access list: the same one, or none
+/// (its folder may have given it one). To do before the mode bits, which are part of it.
+pub fn copy_acl(from: &File, to: &File) {
+    let name = c"system.posix_acl_access";
+    if !copy_one(from.as_raw_fd(), to.as_raw_fd(), name) {
+        // SAFETY: a valid C string and descriptor
+        unsafe { libc::fremovexattr(to.as_raw_fd(), name.as_ptr()) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +338,24 @@ mod tests {
         assert_eq!(read(&f).unwrap(), Some(new.clone()));
         write(&f, &new, &Marks::default()).unwrap();
         assert_eq!(read(&f).unwrap(), None);
+    }
+
+    #[test]
+    fn a_copy_gets_the_marks_and_other_user_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let marks = Marks { tags: vec!["Red".into()], rating: 8, comment: "ok".into() };
+        match write(&a, &Marks::default(), &marks) {
+            Err(e) if unsupported(&e) => return,
+            r => r.unwrap(),
+        }
+        // longer than the first buffer
+        let long = "y".repeat(3000);
+        set(&cpath(&a).unwrap(), "user.other", &long).unwrap();
+        copy_user(&File::open(&a).unwrap(), &File::open(&b).unwrap());
+        assert_eq!(read(&b).unwrap(), Some(marks));
+        assert_eq!(get(&cpath(&b).unwrap(), "user.other").unwrap(), Some(long.into_bytes()));
     }
 }

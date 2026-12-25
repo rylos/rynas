@@ -68,7 +68,11 @@ async def at_pointer(p, tag, x, y):
     if not m:
         check(False, f"{tag}: a menu opened at ({x},{y})")
         return
-    check(abs(m[0] - x) <= 2 and abs(m[1] - y) <= 2, f"{tag}: menu top-left at the pointer ({x},{y}) -> ({m[0]:.0f},{m[1]:.0f})")
+    # a menu taller than the room below it is pushed up, as far as the app's edge and no more
+    b = await p.js(f"(() => {{ const r = {SR}.querySelector('.sf').getBoundingClientRect();"
+                   " return [Math.max(0, r.left), Math.max(0, r.top), Math.min(innerWidth, r.right), Math.min(innerHeight, r.bottom)]; })()")
+    top_ok = abs(m[1] - y) <= 2 or (m[1] < y and m[3] >= b[3] - 8)
+    check(abs(m[0] - x) <= 2 and top_ok, f"{tag}: menu top-left at the pointer ({x},{y}) -> ({m[0]:.0f},{m[1]:.0f})")
     if tag.endswith(" row"):
         await p.shot("files-menu-" + tag.split()[0].strip("?"))
     await close(p)

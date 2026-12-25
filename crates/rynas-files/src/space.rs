@@ -121,7 +121,8 @@ pub fn analyse(root: &Path, share: &Path, budget: Duration) -> Analysis {
                 q = wake.wait(q).unwrap();
             }
         };
-        let mut subdirs = Vec::new();
+        // the name as shown, and the path (a name that is not UTF-8 opens only as it is)
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
         let mut files: Vec<(String, u64)> = Vec::new();
         if Instant::now() > deadline {
             partial.store(true, Ordering::Relaxed);
@@ -134,9 +135,9 @@ pub fn analyse(root: &Path, share: &Path, budget: Duration) -> Analysis {
                 }
                 let Ok(ft) = e.file_type() else { continue };
                 if ft.is_dir() {
-                    let full = path.join(&name);
+                    let full = e.path();
                     if (mounts.is_empty() || !mounts.contains(&full)) && !snapshot(&e, &full) {
-                        subdirs.push(name);
+                        subdirs.push((name, full));
                     }
                     continue;
                 }
@@ -158,8 +159,8 @@ pub fn analyse(root: &Path, share: &Path, budget: Duration) -> Analysis {
         {
             let mut d = dirs.lock().unwrap();
             let first = d.len() as u32;
-            for (i, name) in subdirs.into_iter().enumerate() {
-                more.push((path.join(&name), first + i as u32));
+            for (i, (name, full)) in subdirs.into_iter().enumerate() {
+                more.push((full, first + i as u32));
                 d.push(Dir { parent: id, name, ..Default::default() });
             }
             let me = &mut d[id as usize];
@@ -279,6 +280,7 @@ fn prune(dirs: &[Dir], id: usize, floor: u64, depth: usize) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn unescapes_mountinfo() {
@@ -301,9 +303,13 @@ mod tests {
         fs::write(root.join("@eaDir/thumb"), vec![0u8; 50_000]).unwrap();
         fs::create_dir_all(root.join("a/@scope")).unwrap();
         fs::write(root.join("a/@scope/pkg"), vec![0u8; 7]).unwrap();
+        // a folder whose name is not UTF-8 is read all the same
+        let odd = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("f"), vec![0u8; 100]).unwrap();
         let a = analyse(&root, &root, Duration::from_secs(10));
-        assert_eq!(a.root.s, 10_510);
-        assert_eq!(a.root.f, 4);
+        assert_eq!(a.root.s, 10_610);
+        assert_eq!((a.root.f, a.unreadable), (5, 0));
         assert_eq!(a.root.c[0].n, "a");
         assert_eq!(a.root.c[0].s, 10_010);
         assert_eq!(a.root.c[0].c[0].c[0].n, "big");

@@ -87,12 +87,16 @@ export function speed(bps) {
 /** "X of Y": a part of a whole (core: i18n::of). */
 export const of = (part, total) => t("files.fmt.of", { part, total });
 
+// no date, or one past what a Date holds (a damaged timestamp on the disk): formatting it
+// would throw, and the folder would not show at all
+export const noDate = (sec) => !sec || Math.abs(sec) > 8.64e12;
+
 /**
  * The date column: day, month and time this half year, day, month and year before;
  * with `full`, day, month, year and time for every date.
  */
 export function ezaDate(sec, full = false) {
-  if (!sec) return "-";
+  if (noDate(sec)) return "-";
   const d = new Date(sec * 1000);
   // in columns, as eza lines them up: the day padded to two places, the month name to the
   // longest one ("Sept"), an older date's year to the end of a recent date's time; the cell
@@ -162,7 +166,7 @@ function recentWidth() {
 
 /** Date and time with seconds: "13 nov 2026, 17:05:09" / "Nov 13, 2026, 5:05:09 PM". */
 export function dateTime(sec) {
-  if (!sec) return "-";
+  if (noDate(sec)) return "-";
   return dateFormat({ dateStyle: "medium", timeStyle: "medium" }).format(new Date(sec * 1000));
 }
 
@@ -185,7 +189,7 @@ export const ago = (secs) => t("files.fmt.ago", { time: approx(secs) });
 
 /** "just now", "5 min ago" this week, the date column's date (ezaDate) before. */
 export function relative(sec, full = false) {
-  if (!sec) return "-";
+  if (noDate(sec)) return "-";
   const diff = Date.now() / 1000 - sec;
   if (diff < 60) return t("files.format.just_now");
   if (diff < 86400 * 7) return ago(diff);

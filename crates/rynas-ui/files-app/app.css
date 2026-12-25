@@ -487,7 +487,7 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .menu .mlabel { padding: 4px 10px; font-size: 11px; color: var(--faint); text-transform: uppercase; letter-spacing: .05em; }
 
 /* ---------- dialogs ---------- */
-dialog.dlg { max-height: 94vh; overflow: hidden auto;
+dialog.dlg { max-height: 94dvh; overflow: hidden auto;
   border: 1px solid var(--border-strong); border-radius: 14px; padding: 0;
   background: var(--surface); color: var(--text); box-shadow: var(--shadow);
   max-width: min(92vw, 560px); width: 100%;
@@ -672,7 +672,7 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 1px 5px; border-radius
 
 /* ---------- preview (quick look) ---------- */
 dialog.quick {
-  border: 0; padding: 0; background: transparent; width: 100vw; height: 100vh; max-width: 100vw; max-height: 100vh;
+  border: 0; padding: 0; background: transparent; width: 100vw; height: 100dvh; max-width: 100vw; max-height: 100dvh;
 }
 dialog.quick::backdrop { background: rgba(4, 5, 8, .82); }
 .ql { position: absolute; inset: 0; display: flex; flex-direction: column; }
@@ -709,7 +709,7 @@ img[data-heic]:not([src]) { display: none; }
 .ql-media { position: relative; min-width: 0; max-width: 100%; }
 .ql-media.audio { width: min(560px, 100%); }
 /* the head above and the body's bottom padding: the video fits the window, its tools on it */
-.ql-media video { display: block; max-width: 100%; max-height: calc(100vh - 96px); }
+.ql-media video { display: block; max-width: 100%; max-height: calc(100dvh - 96px); }
 .ql-audio { width: 100%; text-align: center; }
 .ql-audio .gi { font-size: 96px; width: auto; display: block; margin-bottom: 20px; }
 .ql-audio audio { width: 100%; }
@@ -1039,6 +1039,11 @@ dialog.xfer > .xf-body { flex: 0 1 auto; min-height: 0; overflow: hidden auto; }
   .toolbar .b-fwd, .toolbar .b-split, .toolbar .b-info, .toolbar .sep { display: none; }
   .xf-stats { grid-template-columns: repeat(2, 1fr); }
   .xfer-drawer { width: calc(100% - 20px); }
+  /* the settings' sections above, not beside: next to them the controls were cut off */
+  .settings { flex-direction: column; min-height: 0; }
+  .settings nav { width: auto; flex-flow: row wrap; border-right: 0; border-bottom: 1px solid var(--border); }
+  .settings nav button { width: auto; }
+  .settings .credits { flex: 1 0 100%; padding-top: 6px; }
 }
 
 mark { background: transparent; color: var(--warn); font-weight: 800; text-decoration: underline; text-underline-offset: 2px; }
@@ -1244,6 +1249,7 @@ dialog.dlg.space { max-width: min(96vw, 940px); }
 .ed-status .l { overflow: hidden; text-overflow: ellipsis; }
 .ed-info { min-height: 1.6em; display: flex; align-items: center; white-space: pre; font-family: var(--mono); font-size: 13px; --lh: 1.6; color: var(--ed-msg); padding: 0 1ch; outline: none; overflow: hidden; }
 .ed-info.err { color: var(--ed-err); }
+.ed-info.ask { flex-wrap: wrap; gap: 4px 1ch; white-space: normal; }
 .ed-info input { flex: 1; border: 0; outline: none; background: transparent; color: inherit; font: inherit; padding: 0; }
 .ed-bar { display: flex; align-items: center; gap: 2px; padding: 4px 8px; background: var(--ed-status-bg); border-bottom: 1px solid var(--ed-indent); font-family: var(--font, inherit); }
 .ed-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; min-width: 28px; justify-content: center; padding: 0 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ed-fg); cursor: pointer; font-size: 12.5px; }

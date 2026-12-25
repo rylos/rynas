@@ -25,7 +25,7 @@ SynoFile is MIT and by the same author; its Rust code was moved, not rewritten.
 | Expandable folders in the list view (setting, on by default): an arrow on each folder opens it in place (→ opens or enters, ← closes or goes up; a click on the arrow leaves the selection alone), its items read with `list` as the user; the fuzzy filter keeps a folder when something inside matches; actions, the selection's size and copies take the outermost items only (a folder carries its content); two items with one name from different branches are refused for a copy, a move or an archive; a folder and items inside it rename together (the deepest first; the undo the other way round). Not in searches or the flat view; never on a PC's whole backup or a recycle bin; the indent stops at 6 levels, deeper names ellipsize | interface only (`list`) |
 | Find duplicates (⋯, background and folder menus): by content (size, then xxh3-128 of the first and last 64 KiB, then of the whole file for those still alike) or by name and size; minimum size; hard links counted once; quick picks (all but the oldest / newest / shortest path), one copy of each group always stays; Show in folder; to the recycle bin, or a permanent-deletion warning when the share's bin is off | `duplicates` (JSON lines) |
 | Synchronize folders (dual pane, both panes on writable folders of the NAS, neither inside the other): the two trees compared on the NAS, each difference with its own arrow and checkbox; Update → (new or newer on the left), Mirror → (extras on the right to the recycle bin, or a permanent-deletion warning when the bin is off), Both ↔ (newer wins; same date and another size left to the user); up to three jobs: sync A→B, sync B→A, delete | `compare` (JSON lines), job `files.sync` (task kind `files.copy`), `delete` |
-| Copy / move / delete with `.name.rynas-part` + rename, btrfs reflink in one filesystem, rename for moves, xxHash3 verify on request (no global setting since 2026-11-12: "Copy / Move with verification to…", Shift+F5 / Shift+F6, "Paste with verification" Ctrl+Shift+V, the Alt-drop menu; plain copy and move do not verify; a verified move deletes the originals only after the check), conflicts (ask / overwrite / skip / keep both / newer), pause, cancel, live speed limit, speed series, current file, the list of files (waiting ones can be left out, the current one skipped), what to do with existing items changed while it runs, error list (saved as text or CSV), a queue to reorder, Retry of only what failed | transfer jobs = rynas tasks (`files.copy`, `files.move`, `files.delete`, `files.compress`, `files.extract`) |
+| Copy / move / delete with `.name.rynas-part` + rename, btrfs reflink in one filesystem, rename for moves, holes kept (a virtual machine's disk copied on the NAS takes no more room than the original), xxHash3 verify on request (no global setting since 2026-11-12: "Copy / Move with verification to…", Shift+F5 / Shift+F6, "Paste with verification" Ctrl+Shift+V, the Alt-drop menu; plain copy and move do not verify; a verified move deletes the originals only after the check), conflicts (ask / overwrite / skip / keep both / newer), pause, cancel, live speed limit, speed series, current file, the list of files (waiting ones can be left out, the current one skipped), what to do with existing items changed while it runs, error list (saved as text or CSV), a queue to reorder, Retry of only what failed | transfer jobs = rynas tasks (`files.copy`, `files.move`, `files.delete`, `files.compress`, `files.extract`) |
 | Transfers that survive the browser; after a rynasd restart the partial files are cleaned and the job comes back interrupted with Retry | journal in `/var/lib/rynas/files/journal/` (no secrets) |
 | A worker that ends without a word (killed, a USB disk unplugged, a network share lost) | the job says why when its places tell (`destination_gone`: the destination missing or another device at its path; `source_gone`: every source folder so; else `stopped`), comes back interrupted with Retry, and, while its destination is still there, its temporary files are cleaned as after a restart (members only after a sync; "removing the temporary files…", Retry waits; the journal goes after). A destination gone is not cleaned then: on Retry each file copied again replaces its own leftover `.rynas-part` |
 | Recycle bin | own `#recycle` per share, Samba `vfs_recycle` layout (see below) |
@@ -433,7 +433,7 @@ its `task_id`.
 (partitions, md, LVM, dm-crypt and all the devices of a btrfs resolved to disks) or the same
 server; different disks run together. What moves no data (a deletion, a rename, an unverified
 reflink) needs no disk, and a job paused or waiting for an answer leaves its disks to the
-others. Whatever the disks, a job never reads or changes what an earlier one is changing, nor
+others (as does one that waits for the items of such a job). Whatever the disks, a job never reads or changes what an earlier one is changing, nor
 replaces what an earlier one reads: "Start now" does not go past that, and two such jobs cannot
 change places. Users reorder only their own jobs, in the places they already have.
 
@@ -442,6 +442,15 @@ them and tells each change of state; the browser asks only for what changed. "Re
 failed is a new job with those items alone (`Spec.retry`, paths relative to the job's own
 places). For a move, an original already copied is removed only while it still has the copy's
 size and date; otherwise it is copied again under the conflict rule.
+
+**A move to another filesystem** (`Engine::settle`): the originals go only once the copies are
+written down (`syncfs` of the destination, one for all the files of about 5 seconds, up to a minute
+when the disk is slow to answer; each copy of 256 KiB or more starts reaching the disk as soon as it
+is made), so a power cut or a disk pulled out right after never leaves neither; a worker killed
+meanwhile, or a cancel the disk makes wait more than 3 seconds, leaves the files of that time in
+both places. An original that changed since it was copied stays (`conflict`). Copies keep the user
+extended attributes (`user.*`: marks, Samba and macOS metadata) where the destination has them, and
+so does a file saved in the editor, with its access list.
 
 After a rynasd restart: rynas-tasks marks the running task failed ("interrupted"); the files
 journal shows the job as `failed` with `interrupted: true`, `code: interrupted`, runs a `cleanup`
@@ -488,7 +497,9 @@ A share whose SMB recycle bin is on (`smb.enabled && smb.recycle.enabled`, the s
 `<share>/#recycle/<folders of the item>/<name>`, exactly as Samba's `vfs_recycle` does with
 rynas's settings (`repository = #recycle`, `keeptree`, `versions`, `touch`, `directory_mode =
 0770`): a taken name becomes `Copy #1 of <name>`, `Copy #2 of <name>`…, the access time is the
-deletion time and the rename sets the ctime the cleanup reads. Items already in a bin or in
+deletion time and the rename sets the ctime the cleanup reads (a folder moved whole has the age
+of its move, whatever the ctimes of the files in it; the time is also kept on the folder, in the
+extended attribute `user.rynas.deleted`). Items already in a bin or in
 `@eaDir` are deleted for good. When the bin was asked for and cannot take an item (another
 filesystem, a link out of the share), the item is left alone with an error — never deleted for
 good. `permanent: true` deletes for good.
@@ -558,7 +569,7 @@ administrators sign in). Route names, query parameters and JSON bodies are SynoF
 | | `jobs/new` `op: sync` | one source (a whole shared folder allowed), `dest`, `members` = plain relative paths below the source (`valid_member`: no `..`, `.`, NUL), `conflict: overwrite` | each member copied to the same path below `dest`, folders made as needed; members resolved in the source's share and folders made or entered in the destination's share (`confine`: a link out of either is an error for that item); folders nested in each other and remote paths refused; deletions are a separate `delete` job; a clean-up after a restart also cleans the members' folders | rynasd + worker |
 | | `jobs/new` checks | `expect: [{path, seen: {size, mtime, dir}\|null}]` (delete: the job's own sources; sync: its members, source side), `expect_dest` (sync: destination side, `null` = absent), `keep: [[{path, seen}]]` (delete: the duplicate groups) | the worker re-checks right before acting: an item changed since is left alone and reported; with `expect`, a source without a check stays; the last copy of a `keep` group still as seen never goes. Sync: a file it replaces goes to the destination share's recycle bin first (`permanent: false` and the bin on), never replaced for good then. A clean-up (`cleanup_of`) walks the members' folders only after a sync, and never takes a temporary file another live job holds (an exclusive `flock` while it is written) nor the `.rynas-x-<pid>` folder of a live worker | worker |
 | POST | `jobs/control` | `{id, action: pause\|resume\|cancel\|answer\|policy\|skip\|move\|limit\|start\|retry\|dismiss, policy, all, bps, conflict, password, failed, file, out, before}` | `{ok}` | rynasd |
-| POST | `eject` | `{share}` (or `?path=/share`) | `{ok}`; administrators only; 409 `busy` while in use or transfers run; 501 `not_available` without the removable-drives module | rynasd |
+| POST | `eject` | `{share}` (or `?path=/share`) | `{ok}`; administrators only; 409 `busy` while in use or while a transfer, whoever's, reads or writes on that drive; 501 `not_available` without the removable-drives module | rynasd |
 
 Shapes added to SynoFile's (optional fields, nothing removed): `Share.removable`, `device`
 (disk, `sdc`), `device_name` (vendor + model); `JobView.code`, `JobView.task_id`, `JobView.stalled_s`, `JobView.cancelling`;

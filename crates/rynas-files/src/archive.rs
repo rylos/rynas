@@ -287,7 +287,9 @@ fn read_members(archive: &Path, fmt: Format) -> Result<Vec<Member>, ApiError> {
         let _ = std::io::Read::read_to_string(&mut std::io::Read::take(stderr, 64 * 1024), &mut s);
         s
     });
-    let lines = stdout.lines().map_while(Result::ok);
+    // a name that is not UTF-8 (an old archive's) shows with those bytes replaced: stopping at
+    // it would leave out everything after it
+    let lines = stdout.split(b'\n').map_while(Result::ok).map(|l| String::from_utf8_lossy(l.strip_suffix(b"\r").unwrap_or(&l)).into_owned());
     let list = match fmt {
         Format::SevenZip => parse_7z(lines),
         Format::Rar => parse_rar(lines),
@@ -604,6 +606,19 @@ mod tests {
         assert_eq!(Input::open(&p("old.rar")).unwrap().name(), p("old.rar"));
         // a compressed file 7z extracts under its own name minus the extension
         assert_eq!(Input::open(&p("note.txt.xz")).unwrap().name(), p("note.txt.xz"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_hides_nothing_after_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        std::fs::write(t.path().join(odd), "1").unwrap();
+        std::fs::write(t.path().join("z.txt"), "2").unwrap();
+        let tar = t.path().join("a.tar");
+        assert!(Command::new("tar").arg("-cf").arg(&tar).arg("-C").arg(t.path()).arg(odd).arg("z.txt").status().unwrap().success());
+        let list = read_members(&tar, Format::Tar(None)).unwrap();
+        assert_eq!(list.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), ["caf\u{fffd}.txt", "z.txt"]);
     }
 
     #[test]

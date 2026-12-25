@@ -860,9 +860,10 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
         "jobs/control" => {
             need_post(&parts.method)?;
             let body = own_body(body).await?;
-            let c: Control = serde_json::from_slice(&body).map_err(|e| ApiError::new(400, format!("invalid request: {e}")).code(error_codes::INVALID_JSON))?;
+            let mut c: Control = serde_json::from_slice(&body).map_err(|e| ApiError::new(400, format!("invalid request: {e}")).code(error_codes::INVALID_JSON))?;
             let m = files.manager.clone();
             let name = w.user.name.clone();
+            c.who = Some((w.user, w.admin));
             Ok(json_response(&off_thread(move || m.control(&name, c)).await??))
         }
         "eject" => {
@@ -1322,7 +1323,7 @@ async fn read_head(reader: &mut BufReader<ChildStdout>) -> std::io::Result<Strin
 }
 
 /// `eject {share}`: safe removal of the removable drive a share is on, through
-/// [`RemovableDrives`]. Administrators only; refused while the user's transfers run.
+/// [`RemovableDrives`]. Administrators only; refused while a transfer, whoever's, uses the drive.
 fn eject(files: &Files, w: &Who, vpath: &str) -> Res<()> {
     if !w.admin {
         return Err(Error::new(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, "eject: administrators only".into()));
@@ -1332,8 +1333,10 @@ fn eject(files: &Files, w: &Who, vpath: &str) -> Res<()> {
     let Some(drive) = r.share.device.clone() else {
         return Err(Error::new(StatusCode::NOT_IMPLEMENTED, error_codes::NOT_AVAILABLE, "eject: not on a removable drive rynas manages".into()));
     };
-    if files.manager.busy(&w.user.name) {
-        return Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, "transfers are still running".into()));
+    // its shared folders go with it
+    let folders: Vec<PathBuf> = shares.iter().filter(|s| s.device.as_ref() == Some(&drive)).map(|s| s.path.clone()).collect();
+    if files.manager.uses_folders(&folders) {
+        return Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, "transfers on this drive are still running".into()));
     }
     files.drives.safely_remove(&w.user.name, &drive)?;
     tracing::info!("{} ejected drive {drive} ({vpath})", w.user.name);

@@ -68,6 +68,10 @@ fn top<'a>(dir: &'a Path, root: &Path) -> Option<&'a Path> {
 /// Whether a repository's own configuration is safe to let git read: nothing included from
 /// elsewhere, no filter drivers.
 fn config_safe(git_dir: &Path) -> bool {
+    // a `commondir` file sends git to another folder's configuration, not the one read here
+    if std::fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
+        return false;
+    }
     let Ok(file) = crate::confine::open(&git_dir.join("config")) else { return true };
     let mut text = Vec::new();
     if file.take(MAX_CONFIG + 1).read_to_end(&mut text).is_err() || text.len() as u64 > MAX_CONFIG {
@@ -104,6 +108,10 @@ pub fn status(dir: &Path, root: &Path) -> Option<HashMap<String, &'static str>> 
         // a status in the background takes no lock on the index
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // objects missing in a partial clone are not fetched: its remote may name a program to
+        // run (`ext::`, `uploadpack`); an older git without the first refuses every transport
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -193,6 +201,10 @@ mod tests {
         std::fs::write(dir.path().join("config"), "[filter \"x\"]\n\tclean = touch /tmp/owned\n").unwrap();
         assert!(!config_safe(dir.path()));
         std::fs::write(dir.path().join("config"), "[includeIf \"gitdir:/\"]\n\tpath = /etc/x\n").unwrap();
+        assert!(!config_safe(dir.path()));
+        // a harmless configuration here, git's own elsewhere
+        std::fs::write(dir.path().join("config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(dir.path().join("commondir"), "../elsewhere\n").unwrap();
         assert!(!config_safe(dir.path()));
     }
 }

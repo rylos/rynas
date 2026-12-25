@@ -83,6 +83,7 @@ export const markMethods = {
       byDir.get(dir).push(e);
     }
     let unsupported = false;
+    let stopped = false;
     let failed = null;
     let nFailed = 0;
     for (const [dir, items] of byDir) {
@@ -90,8 +91,10 @@ export const markMethods = {
       try {
         r = await api.marks(dir, { names: items.map((e) => baseName(e.path)), ...change });
       } catch (err) {
+        // the folders before it have their marks already: they show below
         errorToast(err);
-        return false;
+        stopped = true;
+        break;
       }
       for (const res of r.results || []) {
         const path = dir.replace(/\/$/, "") + "/" + res.name;
@@ -110,7 +113,7 @@ export const markMethods = {
     }
     if (unsupported) toast(t("files.marks.not_supported"), { kind: "error", timeout: 6500 });
     else if (failed) toast(nFailed > 1 ? `${failed} (${count(nFailed, "files.common.count.items", int)})` : failed, { kind: "error", timeout: 6500 });
-    return !failed;
+    return !failed && !stopped;
   },
 
   /** The marks of an item, wherever a pane shows it. */
@@ -152,7 +155,8 @@ export const markMethods = {
     const tagsOf = (e) => e.marks?.tags || [];
     const label0 = (e) => tagsOf(e).map(labelOf).find((i) => i >= 0) ?? -1;
     const same = (f) => list.every((e) => f(e) === f(list[0]));
-    let label = same(label0) ? label0(list[0]) : null;
+    const startLabel = same(label0) ? label0(list[0]) : null;
+    let label = startLabel;
     const plain = (e) => tagsOf(e).filter((x) => labelOf(x) < 0);
     // the tags every item has; with several items, tags only some have stay as they are
     let tags = plain(list[0]).filter((x) => list.every((e) => plain(e).some((y) => y.toLowerCase() === x.toLowerCase())));
@@ -228,7 +232,8 @@ export const markMethods = {
       const lower = (v) => v.map((x) => x.toLowerCase());
       const add = tags.filter((x) => !lower(startTags).includes(x.toLowerCase()));
       const remove = startTags.filter((x) => !lower(tags).includes(x.toLowerCase()));
-      if (label !== null) {
+      // untouched, it is not written: an item can have more labels than the one shown
+      if (label !== startLabel) {
         change.labels_off = true;
         if (label >= 0) add.push(LABELS[label]);
       }

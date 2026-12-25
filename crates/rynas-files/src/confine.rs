@@ -757,10 +757,13 @@ pub fn give_input(cmd: &mut std::process::Command, file: File) -> PathBuf {
     PathBuf::from("/proc/self/fd/3")
 }
 
-/// Between fork and exec: `fd` becomes descriptor 3, left open across exec.
+/// Between fork and exec: `fd` becomes descriptor 3, left open across exec, and the program
+/// ends with the thread that starts it (which waits for it): a worker killed because the
+/// client went away would else leave ffmpeg decoding on its own, past any time limit.
 fn as_fd3(fd: RawFd) -> io::Result<()> {
     // SAFETY: plain system calls on descriptors of this process
     unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
         if fd == 3 {
             // dup2 onto itself keeps close-on-exec: clear it
             if libc::fcntl(3, libc::F_SETFD, 0) < 0 {

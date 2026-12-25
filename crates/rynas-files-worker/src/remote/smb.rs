@@ -1016,9 +1016,11 @@ impl Writer for SmbWriter {
     }
 
     fn unconfirmed(&mut self) -> Vec<(u64, Arc<[u8]>)> {
+        // the queue first (its blocks are among the unconfirmed): the threads end at the first
+        // error, and with none left to empty it the wait below would never end
+        self.shared.state.lock().unwrap().queue.clear();
         let _ = self.drain();
         let mut s = self.shared.state.lock().unwrap();
-        s.queue.clear();
         let mut out: Vec<_> = std::mem::take(&mut s.unconfirmed).into_iter().collect();
         out.extend(self.held.take());
         out.sort_by_key(|(at, _)| *at);

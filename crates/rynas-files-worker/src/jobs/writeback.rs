@@ -96,6 +96,19 @@ impl WriteBehind {
         Ok(())
     }
 
+    /// `n` more bytes are a hole: the data before it is sent and waited for, then its windows
+    /// are passed over (a hole can be larger than any disk).
+    pub fn hole(&mut self, file: &File, n: u64) -> io::Result<()> {
+        self.written += n;
+        for _ in 0..2 {
+            if !self.off && self.written - self.sent >= self.window {
+                self.send(file)?;
+            }
+        }
+        self.sent += (self.written - self.sent) / self.window * self.window;
+        Ok(())
+    }
+
     /// The file is complete: what was sent is confirmed on the disk, with the last windows.
     /// Nothing to do for a file smaller than a window, which stays with the kernel.
     pub fn finish(&self, file: &File) -> io::Result<()> {
@@ -134,6 +147,20 @@ impl WriteBehind {
             }
             _ => Err(e),
         }
+    }
+}
+
+/// Smaller files are left to the kernel, which writes many of them together.
+const MIN_START: u64 = 256 << 10;
+
+/// Starts writing the whole of `file` to the disk, without waiting. What removes the originals of
+/// a move waits for all its copies at once (`Engine::settle`): files smaller than a window would
+/// begin to reach the disk only then, and the disk that is read would stand still meanwhile.
+pub fn start(file: &File) {
+    if file.metadata().is_ok_and(|m| m.len() >= MIN_START) {
+        // SAFETY: a plain call on a descriptor that `file` keeps open. Best effort: an error of
+        // the disk is reported by the wait
+        unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
     }
 }
 

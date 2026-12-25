@@ -4,9 +4,9 @@
 import { api } from "./api.js";
 import { prefs, save } from "./prefs.js";
 import { t, count, LOCALE, errText, keyText } from "./i18n.js";
-import { esc, size, sizeParts, ezaDate, relative, dateTime, duration, modeString, collator, joinPath, parentOf, baseName, int, isDirLike, codecName } from "./format.js";
+import { esc, size, sizeParts, ezaDate, relative, dateTime, noDate, duration, modeString, collator, joinPath, parentOf, baseName, int, isDirLike, codecName } from "./format.js";
 import { svg, iconHTML, glyph, colorClass, kindLabel, previewKind, shareGlyph, isProtectedFolder, connGlyph } from "./icons.js";
-import { pickIcon } from "./iconpick.js";
+import { pickIcon, renamer } from "./iconpick.js";
 import { h, $, errorToast, toast, copyText, dialog, openMenu } from "./ui.js";
 import { fuzzy, highlight } from "./fuzzy.js";
 import { filterForm } from "./filterforms.js";
@@ -388,7 +388,8 @@ export class Pane {
     this.closedGroups.clear();
     this.clearFilter(false);
     this.sel.clear();
-    this.cursor = 0;
+    // Shift+click and Shift+arrows start from the top, not from a row of the folder left
+    this.cursor = this.anchor = 0;
     this.cursorShown = false;
     this.scroller.scrollTop = 0;
     await this.load();
@@ -676,7 +677,7 @@ export class Pane {
       return { id: `s${k + 1}`, label: t("files.pane.grp_under", { s: size(limits[k]) }), order: k + 2 };
     }
     if (by === "date") {
-      if (!(e.mtime > 0)) return { id: "t-", label: t("files.pane.grp_no_date"), order: 9999 };
+      if (!(e.mtime > 0) || noDate(e.mtime)) return { id: "t-", label: t("files.pane.grp_no_date"), order: 9999 };
       const now = new Date();
       const day = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
       // the week starts on Monday
@@ -823,7 +824,7 @@ export class Pane {
       return;
     }
     this.refilter();
-    this.cursor = 0;
+    this.cursor = this.anchor = 0;
     this.sel.clear();
     this.render();
   }
@@ -967,14 +968,7 @@ export class Pane {
   /** After renames ([old path, new name], in the order done): the opened folders and the
    * selection follow the new paths, those under a renamed folder too. */
   renamedPaths(done) {
-    const move = (p) => {
-      for (const [from, name] of done) {
-        const to = joinPath(parentOf(from), name);
-        if (p === from) p = to;
-        else if (p.startsWith(from + "/")) p = to + p.slice(from.length);
-      }
-      return p;
-    };
+    const move = renamer(done);
     if (this.tree.size) this.tree = new Map([...this.tree].map(([p, v]) => [move(p), v]));
     this.sel = new Set([...this.sel].map(move));
   }
@@ -1015,7 +1009,7 @@ export class Pane {
     this.search?.controller?.abort();
     this.search = null;
     this.sel.clear();
-    this.cursor = 0;
+    this.cursor = this.anchor = 0;
     if (on) this.runFlat();
     else {
       this.refilter();
@@ -1067,7 +1061,7 @@ export class Pane {
     const found = { advanced: spec, query: "", results: [], partial: false, controller, running: true };
     this.search = found;
     this.sel.clear();
-    this.cursor = 0;
+    this.cursor = this.anchor = 0;
     this.loading = true;
     this.refilter();
     this.render();
@@ -1136,7 +1130,7 @@ export class Pane {
       if (this.search?.controller === controller) {
         this.search.running = false;
         this.loading = false;
-        this.cursor = 0;
+        this.cursor = this.anchor = 0;
         this.refilter();
         this.render();
       }

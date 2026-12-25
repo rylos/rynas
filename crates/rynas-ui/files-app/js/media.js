@@ -9,8 +9,6 @@ import { svg } from "./icons.js";
 import { h } from "./ui.js";
 
 const SUB_EXT = /\.(srt|vtt)$/i;
-// the languages tried first, in this order; then a file of the video's very name
-const PREFERRED = [["it", "ita"], ["en", "eng"]];
 const ISO3 = { ita: "it", eng: "en", fre: "fr", fra: "fr", ger: "de", deu: "de", spa: "es", por: "pt", rus: "ru", chi: "zh", zho: "zh", jpn: "ja", dut: "nl", nld: "nl", pol: "pl" };
 // a subtitle file bigger than this is not a subtitle file
 const MAX_SUB_BYTES = 8 * 1024 * 1024;
@@ -48,10 +46,10 @@ export function sidecars(video, entries) {
   return out;
 }
 
-/** The subtitle shown at first: Italian, then English, then the one of the video's very name. */
+/** The subtitle shown at first: the interface's language, then English, then the one of the video's very name. */
 export function preferredSub(subs) {
-  for (const codes of PREFERRED) {
-    const i = subs.findIndex((s) => codes.includes(s.lang));
+  for (const lang of [LANG.split("-")[0], "en"]) {
+    const i = subs.findIndex((s) => s.lang.split("-")[0] === lang);
     if (i >= 0) return i;
   }
   return subs.findIndex((s) => s.plain);
@@ -111,6 +109,7 @@ export function mediaPlayer(body, e, kind, subs, fail, icon) {
     const r = await fetch(api.view(s.entry.path), { credentials: "same-origin" });
     if (!r.ok) throw new Error(r.statusText);
     const text = decode(await r.arrayBuffer());
+    if (!alive) throw new Error("closed");
     const vtt = /\.srt$/i.test(s.entry.name) ? srtToVtt(text) : text;
     const url = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
     blobs.push(url);
