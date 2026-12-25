@@ -955,6 +955,10 @@ async fn a_retry_chain_notifies_its_failure_exactly_once() {
         assert_eq!(failures(&ev, id), 1, "{id}: {ev:?}");
         assert!(e.prot.history.retry(id).unwrap().is_none(), "{id}");
     }
+    // nothing will ever succeed under the deleted task's key: its failure is closed, quietly
+    let of_gone: Vec<_> = ev.iter().filter(|x| x.key.as_deref() == Some("scheduler:task:gone")).collect();
+    assert_eq!(of_gone.len(), 2, "{ev:?}");
+    assert_eq!((of_gone[1].state, of_gone[1].quiet, of_gone[1].code.as_str()), (EventState::Resolved, true, "sched.task_deleted"));
     let quiet = e.prot.history.list("quiet", 1, None).unwrap();
     assert_eq!((quiet[0].trigger, quiet[0].skipped), (Some(RunTrigger::Retry), Some(rynas_api_types::scheduler::SkipReason::Paused)));
     let (_, b) = call(&e, "GET", "/v1/scheduler/pause", None).await;

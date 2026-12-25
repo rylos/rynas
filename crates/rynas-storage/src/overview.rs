@@ -299,7 +299,6 @@ fn tier_number(name: &str) -> Option<(&str, u32)> {
     Some((label, n.parse().ok()?))
 }
 
-/// How bad an overview state is, to pick the worst tier.
 /// The health of an overview state ([`overview_state`], the btrfs and flexible entries):
 /// what the interface shows, so that it never reads the words.
 pub fn status_of(state: &str) -> ArrayStatus {
@@ -320,6 +319,7 @@ pub fn status_of(state: &str) -> ArrayStatus {
     }
 }
 
+/// How bad an overview state is, to pick the worst tier.
 fn state_rank(s: &str) -> u8 {
     match s {
         "inactive" | "broken" => 5,

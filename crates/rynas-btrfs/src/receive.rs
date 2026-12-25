@@ -81,6 +81,27 @@ pub fn future_dated(name: &str, now_ms: u64) -> bool {
     name_ms(name).is_some_and(|ms| ms > now_ms.saturating_add(DAY_MS))
 }
 
+/// The newest complete snapshot of the same subvolume when `name` is dated more than a day
+/// before it: the PC's clock is wrong, and the retention, which counts by the names, would
+/// take the snapshot for an old one. `None`: in order, or nothing to compare with (the first
+/// send, a new subvolume, one whose snapshots are all gone).
+///
+/// Names dated ahead of the NAS count as made now at most ([`future_dated`] ones not at all),
+/// so a PC whose clock was ahead once is not refused after it was set right. Only for senders
+/// whose snapshot is always a new one (`rynas-agent`): btrbk also sends again the older
+/// snapshots the NAS no longer has.
+pub fn backdated<'a>(name: &str, all: &'a [Entry], now_ms: u64) -> Option<&'a str> {
+    let (group, _) = split_snapshot_name(name)?;
+    let made = name_ms(name)?;
+    let (newest, last) = all
+        .iter()
+        .filter(|e| e.info.is_some() && !e.incomplete() && !future_dated(&e.name, now_ms))
+        .filter(|e| split_snapshot_name(&e.name).is_some_and(|(g, _)| g == group))
+        .filter_map(|e| Some((name_ms(&e.name)?, e.name.as_str())))
+        .max()?;
+    (made.saturating_add(DAY_MS) < newest.min(now_ms)).then_some(last)
+}
+
 /// Why the NAS refuses to delete `name` now (`None`: allowed). `all` is the folder's content.
 ///
 /// Ages and order come from the NAS side (the subvolume's `otime`, the name only when that
@@ -606,6 +627,46 @@ mod tests {
         assert_eq!(delete_refusal("home.20261101T0100", &all, &p, now), None);
         // the junk itself can go
         assert_eq!(delete_refusal("home.20991231T0000", &all, &p, now), None);
+    }
+
+    #[test]
+    fn a_snapshot_dated_before_the_last_one_is_told_apart() {
+        let now = ms("@home.20261108T0300");
+        let last = "@home.20261107T0300";
+        let all = vec![at("@home.20261101T0300", 0), at(last, 0), at("@.20261108T0200", 0)];
+        // a clock back at some old date
+        assert_eq!(backdated("@home.20200101T0000", &all, now), Some(last));
+        assert_eq!(backdated("@home.20261106T0259", &all, now), Some(last));
+        assert_eq!(backdated("@home.20261106T0259_1", &all, now), Some(last));
+        // up to a day: a time zone, the end of daylight saving time, a clock a little off
+        assert_eq!(backdated("@home.20261106T0300", &all, now), None);
+        assert_eq!(backdated("@home.20261107T0200", &all, now), None);
+        // a run that comes late, after days without the NAS: newer than the last all the same
+        assert_eq!(backdated("@home.20261107T0301", &all, now), None);
+        // nothing of this subvolume to compare with: the first send, or all of them deleted
+        assert_eq!(backdated("@home.20200101T0000", &[], now), None);
+        assert_eq!(backdated("@srv.20200101T0000", &all, now), None);
+        // an interrupted receive and a folder that is no subvolume say nothing
+        let junk = vec![snap(last, false, false), Entry { name: "@home.20261108T0100".into(), info: None }];
+        assert_eq!(backdated("@home.20200101T0000", &junk, now), None);
+        // a copy btrbk sent with `long-iso` names, before the switch to the agent
+        let iso = vec![at("@home.20261107T030000+0000", 0)];
+        assert_eq!(backdated("@home.20261101T0300", &iso, now), Some("@home.20261107T030000+0000"));
+        // not a snapshot name
+        assert_eq!(backdated("@home", &all, now), None);
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_does_not_stop_the_backups() {
+        let now = ms("@home.20261108T0300");
+        // dated years ahead: not counted; dated up to a day ahead: as if made now
+        let all = vec![at("@home.20991231T0000", 0), at("@home.20261109T0200", 0), at("@home.20261101T0300", 0)];
+        assert_eq!(backdated("@home.20261108T0300", &all, now), None);
+        // the last subvolume of a run that has been sending for hours
+        assert_eq!(backdated("@home.20261107T1200", &all, now), None);
+        assert_eq!(backdated("@home.20261105T0300", &all, now), Some("@home.20261109T0200"));
+        let future = vec![at("@home.20991231T0000", 0)];
+        assert_eq!(backdated("@home.20261105T0300", &future, now), None);
     }
 
     #[test]

@@ -600,6 +600,16 @@ async fn send_test(u: &Ups, ctx: &TaskCtx, kind: BatteryTest) -> Result<(), Stri
     Ok(())
 }
 
+/// Stops the test of a cancelled task, whose own context would kill the command at once and
+/// leave the UPS discharging.
+async fn stop_cancelled_test(u: &Ups, ctx: &TaskCtx) {
+    ctx.log("cancelled: stopping the battery test");
+    let ctx = ctx.recovery();
+    if let Err(e) = send_test(u, &ctx, BatteryTest::Stop).await {
+        ctx.log(&format!("the battery test may still run: {e}"));
+    }
+}
+
 async fn run_test(u: Arc<Ups>, ctx: TaskCtx, kind: BatteryTest) -> Result<(), String> {
     if u.dry && (u.layer.is_some() || !u.talk_to_upsd) {
         let how = match &u.layer {
@@ -611,7 +621,13 @@ async fn run_test(u: Arc<Ups>, ctx: TaskCtx, kind: BatteryTest) -> Result<(), St
     }
     let before = current_result(&u).await?;
     ctx.log(&format!("last result: {}", before.as_deref().unwrap_or("none reported")));
-    send_test(&u, &ctx, kind).await?;
+    if let Err(e) = send_test(&u, &ctx, kind).await {
+        // cancelled while it was sent: it may have started
+        if ctx.is_cancelled() && kind != BatteryTest::Stop {
+            stop_cancelled_test(&u, &ctx).await;
+        }
+        return Err(e);
+    }
     if kind == BatteryTest::Stop {
         ctx.log("battery test stopped");
         return Ok(());
@@ -628,8 +644,7 @@ async fn run_test(u: Arc<Ups>, ctx: TaskCtx, kind: BatteryTest) -> Result<(), St
         tokio::select! {
             _ = tokio::time::sleep(RESULT_EVERY) => {}
             _ = ctx.token().cancelled() => {
-                ctx.log("cancelled: stopping the battery test");
-                let _ = send_test(&u, &ctx, BatteryTest::Stop).await;
+                stop_cancelled_test(&u, &ctx).await;
                 return Err("cancelled".into());
             }
         }
@@ -746,6 +761,7 @@ async fn install(State(st): State<UpsState>, hd: HeaderMap) -> Res<Response> {
             dry_install(&u2.root).map_err(|e| format!("dry root: {e}"))?;
         } else {
             ctx.log(&format!("installing {NUT_PACKAGE} from the Debian archive"));
+            crate::updates::finish_interrupted_dpkg(&ctx, u2.dry).await;
             let cmd = crate::updates::apt(&["install", "--", NUT_PACKAGE], Duration::from_secs(1800));
             ctx.run(&cmd).await.map_err(|e| e.to_string())?;
             if crate::ups_setup::installed_drivers(&u2.root).is_empty() {
@@ -905,6 +921,14 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// The time on battery counts from `now`: what ran until here was a battery test, whose
+    /// last reading can still say "on battery" after its end.
+    pub fn restart_count(&mut self, now: tokio::time::Instant) {
+        if let Some(since) = &mut self.on_battery_since {
+            *since = now;
+        }
+    }
+
     /// The actions after reading `s`; `after`: the configured time on battery.
     pub fn step(
         &mut self,
@@ -917,19 +941,23 @@ impl Watch {
         if s.link != UpsLink::Connected {
             return out;
         }
-        let ob = s.on_battery();
+        // calibrating: the UPS drains its battery on purpose with mains present, which upsmon
+        // does not take for critical either (a forced shutdown still is)
+        let cal = s.has("CAL") && !s.has("FSD");
+        let ob = s.on_battery() && !cal;
+        let critical = s.critical() && !cal;
         if ob && self.on_battery_since.is_none() {
             self.on_battery_since = Some(now);
             out.push(WatchAction::OnBattery);
         }
-        if !ob && !s.critical() {
+        if !ob && !critical {
             // also after a forced shutdown that never was on battery: the next outage stops again
             self.fired = false;
             if self.on_battery_since.take().is_some() {
                 out.push(WatchAction::PowerBack);
             }
         }
-        if s.critical() && !self.fired {
+        if critical && !self.fired {
             self.fired = true;
             let reason = if s.has("FSD") { "fsd" } else { "lowbatt" };
             out.push(WatchAction::Stop {
@@ -1099,6 +1127,8 @@ async fn shutdown(u: &Ups) {
 /// Follows the UPS on the NUT backend (see the module documentation). Runs for the life of
 /// rynasd; one upsd conversation every 5 s (30 s while no UPS answers).
 pub async fn watch(u: Arc<Ups>) {
+    let u2 = u.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::ups_setup::resume_drivers(&u2.root, u2.setup.runner.as_ref())).await;
     let mut w = Watch::default();
     let mut lw = LinkWatch::default();
     loop {
@@ -1106,7 +1136,7 @@ pub async fn watch(u: Arc<Ups>) {
         if let Some(a) = lw.step(&s, tokio::time::Instant::now()) {
             link_notice(&u, a);
         }
-        let policy = if s.on_battery() || s.critical() {
+        let mut policy = if s.on_battery() || s.critical() {
             let u2 = u.clone();
             tokio::task::spawn_blocking(move || u2.policy())
                 .await
@@ -1114,6 +1144,14 @@ pub async fn watch(u: Arc<Ups>) {
         } else {
             UpsSettings::default()
         };
+        // a battery test started here runs on battery on purpose, longer than the time set
+        // for a power cut: only low battery shuts down meanwhile
+        if policy.safemode_after_s.is_some()
+            && u.ops.tasks.list(500).iter().any(|t| t.kind == "ups.test" && t.status == TaskStatus::Running)
+        {
+            policy.safemode_after_s = None;
+            w.restart_count(tokio::time::Instant::now());
+        }
         let after = policy
             .safemode_after_s
             .map(|a| Duration::from_secs(a.into()));
@@ -1387,6 +1425,44 @@ mod tests {
         );
         assert_eq!(
             w.step(&reading(&["OB"]), after, t0 + 7 * min),
+            [WatchAction::Stop {
+                reason: "waittimeup",
+                shutdown: true
+            }]
+        );
+    }
+
+    #[test]
+    fn a_calibration_is_no_outage() {
+        let t0 = tokio::time::Instant::now();
+        let min = Duration::from_secs(60);
+        let mut w = Watch::default();
+        assert!(w.step(&reading(&["OB", "CAL", "DISCHRG"]), Some(min), t0).is_empty());
+        assert!(w.step(&reading(&["OB", "CAL", "LB"]), Some(min), t0 + 90 * min).is_empty());
+        assert!(w.step(&reading(&["OL", "CHRG"]), Some(min), t0 + 91 * min).is_empty());
+        // a forced shutdown counts also then
+        assert_eq!(
+            w.step(&reading(&["OB", "CAL", "FSD"]), None, t0 + 92 * min).last(),
+            Some(&WatchAction::Stop {
+                reason: "fsd",
+                shutdown: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_battery_test_is_not_counted() {
+        let t0 = tokio::time::Instant::now();
+        let min = Duration::from_secs(60);
+        let mut w = Watch::default();
+        assert_eq!(w.step(&reading(&["OB"]), None, t0), [WatchAction::OnBattery]);
+        w.restart_count(t0 + 30 * min);
+        assert!(w.step(&reading(&["OB"]), None, t0 + 30 * min).is_empty());
+        // the test ended, the flag is still there: no shutdown at once
+        assert!(w.step(&reading(&["OB"]), Some(5 * min), t0 + 31 * min).is_empty());
+        // mains really gone since: the time runs from the end of the test
+        assert_eq!(
+            w.step(&reading(&["OB"]), Some(5 * min), t0 + 35 * min),
             [WatchAction::Stop {
                 reason: "waittimeup",
                 shutdown: true

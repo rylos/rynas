@@ -423,6 +423,44 @@ pub fn running_drivers(runner: &dyn Runner) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The drivers a running detection stops, noted before it does: rynasd may end in the middle
+/// (an update, a crash), and systemd never starts again what was stopped on purpose. In `/run`:
+/// a restart of the NAS starts them by itself.
+const STOPPED_DRIVERS: &str = "/run/rynas/ups-drivers-stopped";
+
+/// Notes the drivers that run now, before a detection that stops them.
+fn note_drivers(root: &Path, runner: &dyn Runner) -> std::io::Result<()> {
+    let running = running_drivers(runner);
+    if running.is_empty() {
+        return Ok(());
+    }
+    let f = files::under_root(root, Path::new(STOPPED_DRIVERS));
+    if let Some(dir) = f.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(f, running.join("\n"))
+}
+
+/// The detection ended by itself and started them again.
+fn forget_drivers(root: &Path) {
+    let _ = std::fs::remove_file(files::under_root(root, Path::new(STOPPED_DRIVERS)));
+}
+
+/// At the start of rynasd: starts the drivers left stopped by a detection it did not finish, or
+/// nothing would follow the UPS until somebody noticed.
+pub fn resume_drivers(root: &Path, runner: &dyn Runner) {
+    let Ok(text) = std::fs::read_to_string(files::under_root(root, Path::new(STOPPED_DRIVERS))) else { return };
+    let units: Vec<String> = text.lines().filter(|l| l.starts_with("nut-driver")).map(str::to_string).collect();
+    if !units.is_empty() {
+        tracing::warn!("UPS: a detection was cut short: starting {} again", units.join(", "));
+        let start = cmd("systemctl").arg("start").args(&units).timeout(UNITS);
+        if let Err(e) = runner.run(&start).and_then(ok) {
+            tracing::warn!("UPS: starting the driver again: {e}");
+        }
+    }
+    forget_drivers(root);
+}
+
 /// USB UPSes `nut-scanner -U` finds.
 pub fn scan_usb(runner: &dyn Runner, log: &dyn Fn(&str)) -> Vec<UpsUsbDevice> {
     match runner.run(&cmd("nut-scanner").args(["-U", "-q"]).timeout(SCAN_TIMEOUT)) {
@@ -1168,7 +1206,10 @@ async fn detect_post(
                 let log = |l: &str| ctx2.log(l);
                 let progress = |p: u8| ctx2.progress(p);
                 let cancelled = || ctx2.is_cancelled();
-                detect(
+                if req.stop_drivers && let Err(e) = note_drivers(&u3.root, u3.setup.runner.as_ref()) {
+                    log(&format!("warning: the running UPS drivers could not be noted: {e}"));
+                }
+                let r = detect(
                     u3.setup_backend().as_ref(),
                     u3.setup.runner.as_ref(),
                     &req,
@@ -1177,7 +1218,9 @@ async fn detect_post(
                     &progress,
                     &cancelled,
                     rynas_tasks::now_ms(),
-                )
+                );
+                forget_drivers(&u3.root);
+                r
             })
             .await
             .map_err(|e| e.to_string());
@@ -1427,6 +1470,32 @@ mod tests {
         };
         assert!(pos("systemctl stop nut-driver@ups.service") < pos("usbhid-ups -s"));
         assert!(pos("usbhid-ups -s") < pos("systemctl start nut-driver@ups.service"));
+    }
+
+    /// rynasd ended while a detection had the drivers stopped: the next start brings them back,
+    /// once.
+    #[test]
+    fn drivers_left_stopped_by_a_cut_detection_start_again() {
+        let root = nut_root(&["usbhid-ups"]);
+        let fake = Fake {
+            rules: vec![
+                ("systemctl", "list-units", 0, "nut-driver@ups.service loaded active running UPS\n", ""),
+                ("systemctl", "start", 0, "", ""),
+            ],
+            calls: Mutex::new(Vec::new()),
+        };
+        let starts = |f: &Fake| f.calls.lock().unwrap().iter().filter(|c| c.contains("start nut-driver@ups.service")).count();
+        resume_drivers(root.path(), &fake);
+        assert_eq!(starts(&fake), 0, "nothing was stopped");
+        note_drivers(root.path(), &fake).unwrap();
+        resume_drivers(root.path(), &fake);
+        resume_drivers(root.path(), &fake);
+        assert_eq!(starts(&fake), 1);
+        // a detection that ended by itself leaves nothing to start
+        note_drivers(root.path(), &fake).unwrap();
+        forget_drivers(root.path());
+        resume_drivers(root.path(), &fake);
+        assert_eq!(starts(&fake), 1);
     }
 
     #[test]

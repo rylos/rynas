@@ -25,9 +25,9 @@ use crate::lvm::split_dm_name;
 use crate::md;
 use crate::plan::{MIB, valid_label};
 
-/// LUKS2 header and slack: a mapping smaller than its logical volume by more than this was
+/// LUKS2 header and slack: a mapping smaller than the device below it by more than this was
 /// not resized after a growth.
-const LUKS_SLACK: u64 = 32 * MIB;
+pub(crate) const LUKS_SLACK: u64 = 32 * MIB;
 
 /// Natural disk order (sda, sdb, ..., sdaa, nvme0n1), as [`crate::lsblk::BlockGraph::disks`].
 fn disk_order(v: &mut [String]) {

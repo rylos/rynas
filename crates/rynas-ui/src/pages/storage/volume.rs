@@ -461,7 +461,7 @@ enum Open {
     Scrub,
     Grow,
     Replace,
-    /// Complete the interrupted growth of a flexible RAID.
+    /// Complete the interrupted growth.
     Complete,
     Unlock,
     Lock,
@@ -499,7 +499,7 @@ fn volume_view(vol: Vol, modal: RwSignal<Open>, selected: RwSignal<Option<String
         view! { <button class="btn ghost" type="button" on:click=move |_| modal.set(m)><Icon icon=icon size=16 /><span class="btn-label">{tr(key)}</span></button> }
     };
     let flex = vol.flex.clone().filter(|_| !vol.locked);
-    let pending = flex.as_ref().is_some_and(|f| !f.pending.is_empty()) && actions;
+    let pending = !vol.pending.is_empty() && actions;
     let blockers = flex.as_ref().map(blocker_texts).unwrap_or_default();
     // a btrfs volume left unmounted by a missing device: no usage, no scrub
     let waiting = vol.fs.as_ref().and_then(|f| f.repair.as_ref()).is_some_and(|r| !r.mounted);
@@ -1229,7 +1229,10 @@ pub fn data_acked(s: Sto, chosen: &[String], acked: RwSignal<Vec<String>>) -> bo
     chosen.iter().all(|n| acked.with(|a| a.contains(n)) || s.disk(n).is_none_or(|d| d.contents.is_empty()))
 }
 
-fn serials_for(s: Sto, names: &[String]) -> Vec<String> {
+/// The serial numbers (or names) of `names` as the drive list has them now. Taken once, when the
+/// drives are chosen: the list refreshes under an open dialog, and a drive that took the name of
+/// one unplugged meanwhile must not be confirmed in its place.
+pub fn serials_for(s: Sto, names: &[String]) -> Vec<String> {
     names.iter().map(|n| s.disk(n).map(|d| serial_of(&d)).unwrap_or_else(|| n.clone())).collect()
 }
 
@@ -1272,10 +1275,12 @@ fn GrowDialog(vol: Vol, on_close: Callback<()>) -> impl IntoView {
     let exec_url = StoredValue::new(vol_url(&vol.id, "grow"));
     let id = StoredValue::new(vol.id.clone());
     let lvl = move || level_of(&level.get_untracked());
+    // the serials of the drives the plan was asked for ([`serials_for`])
+    let picked = StoredValue::new(Vec::<String>::new());
     let exec = move |(pass, others): (String, Vec<String>)| {
         let disks = chosen.get_untracked();
         // the new disks' serials, then those of any other disk the plan erases
-        let mut serials = serials_for(s, &disks);
+        let mut serials = picked.get_value();
         serials.extend(others);
         let mut body = json!({
             "disks": disks, "confirm": id.get_value(), "serials": serials, "dry_run": false,
@@ -1291,6 +1296,7 @@ fn GrowDialog(vol: Vol, on_close: Callback<()>) -> impl IntoView {
     // a flexible RAID keeps its tolerance: the drives join its tiers, no level to choose
     let flex = vol.flex.is_some();
     let review = move |_| {
+        picked.set_value(untrack(|| serials_for(s, &chosen.get_untracked())));
         let mut body = if flex {
             json!({ "array": "", "volume": id.get_value(), "disks": chosen.get_untracked() })
         } else {
@@ -1401,10 +1407,12 @@ fn ReplaceDialog(vol: Vol, on_close: Callback<()>) -> impl IntoView {
     if let Some(d) = free.first() {
         new_disk.set(d.name.clone());
     }
+    // the serial of the new drive the plan was asked for ([`serials_for`])
+    let picked = StoredValue::new(Vec::<String>::new());
     let exec = move |(pass, others): (String, Vec<String>)| {
         let nd = new_disk.get_untracked();
         // the new disk's serial, then the old disk's when the plan clears it
-        let mut serials = serials_for(s, std::slice::from_ref(&nd));
+        let mut serials = picked.get_value();
         serials.extend(others);
         let mut body = json!({"old": old.get_untracked(), "new_disk": nd, "confirm": id.get_value(), "serials": serials, "dry_run": false});
         // an encrypted flexible RAID: a bigger drive grows the encrypted device too
@@ -1414,6 +1422,7 @@ fn ReplaceDialog(vol: Vol, on_close: Callback<()>) -> impl IntoView {
         start_task(exec_url.get_value(), Some(body), false, stage, busy, error);
     };
     let review = move |_| {
+        picked.set_value(untrack(|| serials_for(s, &[new_disk.get_untracked()])));
         let body = if flex {
             json!({"array": "", "volume": id.get_value(), "old": old.get_untracked(), "new_disk": new_disk.get_untracked()})
         } else {
@@ -1470,14 +1479,14 @@ fn pending_text(p: &FlexPending) -> String {
     text.replace("{subject}", p.subject.as_deref().unwrap_or(ui::DASH))
 }
 
-/// Complete the interrupted growth of a flexible RAID: what is left, the plan, the task.
+/// Complete the interrupted growth of a volume: what is left, the plan, the task.
 #[component]
 fn CompleteDialog(vol: Vol, on_close: Callback<()>) -> impl IntoView {
     let stage = RwSignal::new(Stage::Form);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let id = StoredValue::new(vol.id.clone());
-    let pending = vol.flex.as_ref().map(|f| f.pending.clone()).unwrap_or_default();
+    let pending = vol.pending.clone();
     let exec = move |(pass, _): (String, Vec<String>)| {
         let mut body = json!({"dry_run": false});
         if !pass.is_empty() {

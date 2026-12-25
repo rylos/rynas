@@ -271,16 +271,21 @@ impl Copier<'_> {
             )?;
             let dst = ioctl::open_dir_at(dst_dir, name)?;
             let src = File::open(fd_path(handle))?;
-            let mut children: Vec<_> = std::fs::read_dir(fd_path(handle))?
-                .flatten()
-                .map(|e| e.file_name())
-                .collect();
+            // nothing changes inside a snapshot: an entry that cannot be read is a damaged one,
+            // or the snapshot was deleted meanwhile; never left out without a word
+            let mut children = std::fs::read_dir(fd_path(handle))?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
             children.sort();
             for child in children {
-                let Ok(h) = handle_in(handle, &child) else {
-                    continue;
-                };
-                let Ok(m) = h.metadata() else { continue };
+                let (h, m) = handle_in(handle, &child)
+                    .and_then(|h| h.metadata().map(|m| (h, m)))
+                    .map_err(|e| {
+                        SnapError::Failed(format!(
+                            "{} in the snapshot cannot be read: {e}",
+                            child.to_string_lossy()
+                        ))
+                    })?;
                 let child_name = child.to_string_lossy().into_owned();
                 if child.as_bytes() != child_name.as_bytes() {
                     // names that are not UTF-8 are kept as they are

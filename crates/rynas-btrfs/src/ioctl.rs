@@ -247,12 +247,13 @@ pub fn clone_file(src: &File, dst: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// `RENAME_NOREPLACE` of `renameat2(2)`.
+/// `RENAME_NOREPLACE` and `RENAME_EXCHANGE` of `renameat2(2)`.
 const RENAME_NOREPLACE: libc::c_uint = 1;
+const RENAME_EXCHANGE: libc::c_uint = 2;
 
-/// `renameat2(from_dir, from, to_dir, to, RENAME_NOREPLACE)` as a raw system call: musl (the
-/// agent's static build shares this file) has no `renameat2` wrapper.
-fn renameat2_noreplace(from_dir: &File, from: &CString, to_dir: &File, to: &CString) -> io::Result<()> {
+/// `renameat2(from_dir, from, to_dir, to, flags)` as a raw system call: musl (the agent's
+/// static build shares this file) has no `renameat2` wrapper.
+fn renameat2(from_dir: &File, from: &CString, to_dir: &File, to: &CString, flags: libc::c_uint) -> io::Result<()> {
     // SAFETY: valid descriptors and C strings; the kernel reads only these arguments
     let rc = unsafe {
         libc::syscall(
@@ -261,7 +262,7 @@ fn renameat2_noreplace(from_dir: &File, from: &CString, to_dir: &File, to: &CStr
             from.as_ptr(),
             to_dir.as_raw_fd(),
             to.as_ptr(),
-            RENAME_NOREPLACE,
+            flags,
         )
     };
     if rc != 0 {
@@ -276,7 +277,19 @@ pub fn rename_noreplace(dir: &File, from: &str, to: &str) -> io::Result<()> {
         CString::new(from).map_err(io::Error::other)?,
         CString::new(to).map_err(io::Error::other)?,
     );
-    renameat2_noreplace(dir, &f, dir, &t)
+    renameat2(dir, &f, dir, &t, RENAME_NOREPLACE)
+}
+
+/// Swaps the entries `a` and `b` of `dir` in one step (`RENAME_EXCHANGE`): both must exist,
+/// and there is no moment without either. On btrfs also between two subvolumes.
+pub fn rename_exchange(dir: &File, a: &str, b: &str) -> io::Result<()> {
+    check_name(a, 4088)?;
+    check_name(b, 4088)?;
+    let (a, b) = (
+        CString::new(a).map_err(io::Error::other)?,
+        CString::new(b).map_err(io::Error::other)?,
+    );
+    renameat2(dir, &a, dir, &b, RENAME_EXCHANGE)
 }
 
 /// `renameat2(from_dir, from, to_dir, to, RENAME_NOREPLACE)`: never replaces `to`, follows
@@ -288,7 +301,7 @@ pub fn rename_noreplace_at(from_dir: &File, from: &str, to_dir: &File, to: &str)
         CString::new(from).map_err(io::Error::other)?,
         CString::new(to).map_err(io::Error::other)?,
     );
-    renameat2_noreplace(from_dir, &f, to_dir, &t)
+    renameat2(from_dir, &f, to_dir, &t, RENAME_NOREPLACE)
 }
 
 /// Sets or clears the read-only flag of the subvolume whose top folder is `f`
@@ -401,5 +414,20 @@ mod tests {
         rename_noreplace_at(&f, "c", &sub, "c").unwrap();
         assert_eq!(std::fs::read(d.path().join("sub/c")).unwrap(), b"a");
         assert!(rename_noreplace_at(&f, "b", &sub, "c").is_err());
+    }
+
+    #[test]
+    fn an_exchange_swaps_both_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let f = open_dir(d.path()).unwrap();
+        for n in ["a", "b"] {
+            std::fs::create_dir(d.path().join(n)).unwrap();
+            std::fs::write(d.path().join(n).join("was"), n).unwrap();
+        }
+        rename_exchange(&f, "a", "b").unwrap();
+        assert_eq!(std::fs::read(d.path().join("a/was")).unwrap(), b"b");
+        assert_eq!(std::fs::read(d.path().join("b/was")).unwrap(), b"a");
+        assert!(rename_exchange(&f, "a", "missing").is_err());
+        assert!(d.path().join("a").exists());
     }
 }

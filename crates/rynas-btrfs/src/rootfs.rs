@@ -677,6 +677,15 @@ impl RootOps for HostRoot {
                 .map_err(|e| e.to_string())
         };
         let (f, t) = (c(from)?, c(to)?);
+        // a read-only subvolume cannot change parent folder (EROFS): the flag is lifted for
+        // the moment of the move and set again on the same subvolume, wherever it is then
+        let sub = ioctl::open_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        let readonly = ioctl::subvol_info(&sub)
+            .map_err(|e| format!("{}: {e}", from.display()))?
+            .readonly;
+        if readonly {
+            ioctl::set_readonly(&sub, false).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
         // SAFETY: two valid C strings; AT_FDCWD with absolute paths
         let rc = unsafe {
             libc::renameat2(
@@ -687,10 +696,11 @@ impl RootOps for HostRoot {
                 libc::RENAME_NOREPLACE,
             )
         };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+        let moved = if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) };
+        if readonly && let Err(e) = ioctl::set_readonly(&sub, true) {
+            tracing::warn!("{}: left writable after the move: {e}", from.display());
         }
-        Ok(())
+        moved
     }
 
     fn rename(&self, dir: &Path, from: &str, to: &str) -> Result<(), String> {

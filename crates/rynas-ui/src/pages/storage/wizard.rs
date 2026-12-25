@@ -15,8 +15,8 @@ use rynas_api_types::capacity::MIN_TIER;
 
 use super::calc::CapacityCalculator;
 use super::plan::{cap_bar, plan_errors, plan_view, plan_warnings, tier_preview, tolerance_text};
-use super::volume::{RevealDialog, Stage, data_acked, data_acks, disk_checklist, erase_box, level_json, start_task};
-use super::{free_disks, level_key, loading, serial_of, use_refresh, valid_label, volumes};
+use super::volume::{RevealDialog, Stage, data_acked, data_acks, disk_checklist, erase_box, level_json, serials_for, start_task};
+use super::{free_disks, level_key, loading, use_refresh, valid_label, volumes};
 use crate::api;
 use crate::form::{form_error, spinner};
 use crate::i18n::{self, t, tf, tr};
@@ -137,6 +137,8 @@ pub fn CreateVolume() -> impl IntoView {
     let chosen = RwSignal::new(Vec::<String>::new());
     // the chosen drives that hold something, ticked as known to be erased
     let acked = RwSignal::new(Vec::<String>::new());
+    // the serials of the drives as they were chosen ([`serials_for`])
+    let picked = StoredValue::new(Vec::<String>::new());
     let level = RwSignal::new(RaidLevel::Single);
     let label = RwSignal::new(String::new());
     let encrypt = RwSignal::new(false);
@@ -264,7 +266,10 @@ pub fn CreateVolume() -> impl IntoView {
         }
         let n = step.get_untracked() + 1;
         match n {
-            2 => plan_levels(),
+            2 => {
+                picked.set_value(untrack(|| serials_for(s, &chosen.get_untracked())));
+                plan_levels();
+            }
             4 => plan_final(),
             _ => {}
         }
@@ -273,9 +278,8 @@ pub fn CreateVolume() -> impl IntoView {
     let back = move |_| step.update(|s| *s = s.saturating_sub(1).max(1));
     let create = move |_| {
         let mut b = body(level.get_untracked(), true);
-        let disks = chosen.get_untracked();
         b["confirm"] = json!(label.get_untracked());
-        b["serials"] = json!(disks.iter().map(|n| s.disk(n).map(|d| serial_of(&d)).unwrap_or_else(|| n.clone())).collect::<Vec<_>>());
+        b["serials"] = json!(picked.get_value());
         b["dry_run"] = json!(false);
         if encrypt.get_untracked() {
             b["passphrase"] = json!(pass1.get_untracked());

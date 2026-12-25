@@ -22,6 +22,7 @@ use rynas_api_types::storage::{
 };
 
 use crate::Inventory;
+use crate::mounts::Superblock;
 use crate::plan::{COMPRESSION, mount_unit};
 
 /// How to run one command.
@@ -101,6 +102,8 @@ pub trait Machine: Send + Sync {
     fn claim_free(&self, dev: &str) -> Result<(), String>;
     /// Sleeps, returning early when the task is cancelled.
     fn sleep(&self, d: Duration) -> impl Future<Output = ()> + Send;
+    /// Sleeps the whole time, also after a cancel: the steps that put things back wait too.
+    fn pause(&self, d: Duration) -> impl Future<Output = ()> + Send;
     /// systemd is PID 1: mounts go through mount units.
     fn systemd(&self) -> bool;
     /// Applies a change of the `storage.volumes` configuration (a new revision).
@@ -553,7 +556,13 @@ async fn run_cmd<M: Machine>(
                     ));
                 }
                 m.log("another LVM command holds the lock: trying again in a few seconds");
-                m.sleep(LVM_LOCK_PAUSE).await;
+                if cancellable {
+                    m.sleep(LVM_LOCK_PAUSE).await;
+                } else {
+                    // a rollback after a cancel: a sleep the cancel cuts would use up the
+                    // tries at once and leave the volume group behind
+                    m.pause(LVM_LOCK_PAUSE).await;
+                }
                 waited += LVM_LOCK_PAUSE;
             }
             r => return r,
@@ -1492,11 +1501,7 @@ pub async fn unlock<M: Machine>(m: &M, v: &LuksVolume, secrets: &Secrets) -> Res
         return Err(format!("mounting {} failed: {e}", v.mountpoint));
     }
     if m.systemd() {
-        let mut argv = strs(&["systemctl", "try-reload-or-restart"]);
-        argv.extend(SHARE_UNITS.iter().map(|s| s.to_string()));
-        if let Err(e) = run_cmd(m, argv, None, false, false).await {
-            m.log(&format!("reloading the file services: {e}"));
-        }
+        reload_shares(m).await;
     }
     m.log(&format!(
         "volume {} unlocked and mounted at {}",
@@ -1505,14 +1510,18 @@ pub async fn unlock<M: Machine>(m: &M, v: &LuksVolume, secrets: &Secrets) -> Res
     Ok(())
 }
 
-/// Unmounts the volume (its mount unit, so units that need it stop first) and closes LUKS.
+/// Unmounts the volume (its mount unit, so units that need it stop first), then what else of it
+/// is mounted (binds of its folders, as the Photos plugin and the photo apps make), and closes
+/// LUKS. Its own mount goes first: it is the one that is refused while files are open, and
+/// nothing can bind its folders after it. When the rest cannot go it is mounted again: never
+/// left unmounted with its key still in the kernel.
 pub async fn lock<M: Machine>(m: &M, v: &LuksVolume) -> Result<(), String> {
     let unit = mount_unit(&v.mountpoint);
+    let mapper_dev = format!("/dev/mapper/{}", v.mapper);
+    let fs = Superblock::find(&mount_table(m), &v.mountpoint, &mapper_dev);
     if m.systemd() {
         // file services let go of the volume's files
-        let mut argv = strs(&["systemctl", "try-reload-or-restart"]);
-        argv.extend(SHARE_UNITS.iter().map(|s| s.to_string()));
-        let _ = run_cmd(m, argv, None, false, false).await;
+        reload_shares(m).await;
     }
     let argv = mount_argv(m, &strs(&["systemctl", "stop", &unit]), &v.mountpoint);
     run_cmd(m, argv, None, false, false).await.map_err(|e| {
@@ -1521,18 +1530,51 @@ pub async fn lock<M: Machine>(m: &M, v: &LuksVolume) -> Result<(), String> {
             v.mountpoint
         )
     })?;
-    if m.exists(&format!("/dev/mapper/{}", v.mapper)) {
-        run_cmd(
-            m,
-            strs(&["cryptsetup", "close", &v.mapper]),
-            None,
-            false,
-            false,
-        )
-        .await?;
+    if let Err(e) = close_rest(m, v, fs.as_ref(), &mapper_dev).await {
+        if fs.is_none() {
+            return Err(e);
+        }
+        let argv = mount_argv(m, &strs(&["systemctl", "start", &unit]), &v.mountpoint);
+        if let Err(again) = run_cmd(m, argv, None, false, false).await {
+            return Err(format!("{e}; mounting {} again failed too: {again}", v.mountpoint));
+        }
+        if m.systemd() {
+            reload_shares(m).await;
+        }
+        return Err(format!("{e}; the volume was mounted again"));
     }
     m.log(&format!("volume {} locked", v.label));
     Ok(())
+}
+
+/// The rest of [`lock`] after the volume's own unmount: its other mounts, then LUKS.
+async fn close_rest<M: Machine>(m: &M, v: &LuksVolume, fs: Option<&Superblock>, mapper_dev: &str) -> Result<(), String> {
+    // read again: the binds below the volume went with its unit
+    let others = fs.map(|fs| fs.other_mounts(&mount_table(m), &v.mountpoint)).unwrap_or_default();
+    for p in others {
+        let argv = mount_argv(m, &strs(&["systemctl", "stop", &mount_unit(&p)]), &p);
+        run_cmd(m, argv, None, false, false)
+            .await
+            .map_err(|e| format!("unmounting {p}, a folder of the volume, failed (files still open?): {e}"))?;
+    }
+    if m.exists(mapper_dev) {
+        run_cmd(m, strs(&["cryptsetup", "close", &v.mapper]), None, false, false).await?;
+    }
+    Ok(())
+}
+
+/// The mount table of the host (rynasd has one of its own), as `m` reads it.
+fn mount_table<M: Machine>(m: &M) -> String {
+    crate::mounts::read_host_mountinfo(|p| m.read_file(p))
+}
+
+/// The file services follow the volumes mounted now; a failure is only logged.
+async fn reload_shares<M: Machine>(m: &M) {
+    let mut argv = strs(&["systemctl", "try-reload-or-restart"]);
+    argv.extend(SHARE_UNITS.iter().map(|s| s.to_string()));
+    if let Err(e) = run_cmd(m, argv, None, false, false).await {
+        m.log(&format!("reloading the file services: {e}"));
+    }
 }
 
 /// Runs a list of commands in order (subvolume operations); stops at the first failure.
@@ -1570,6 +1612,8 @@ pub struct FakeMachine {
     /// Answers given once each, in order, before `outputs` (a status that changes between
     /// two runs of the same command).
     pub queued: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
+    /// How long [`Machine::pause`] waited in all.
+    pub paused: std::sync::Mutex<Duration>,
 }
 
 impl FakeMachine {
@@ -1682,6 +1726,11 @@ impl Machine for FakeMachine {
     }
 
     fn sleep(&self, _d: Duration) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn pause(&self, d: Duration) -> impl Future<Output = ()> + Send {
+        *self.paused.lock().unwrap() += d;
         std::future::ready(())
     }
 

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use rynas_api_types::storage::{
     ArrayHealth, BtrfsDevice, BtrfsDeviceErrors, BtrfsFilesystem, DiskContent, DiskKind, DiskSummary, DiskUse,
-    HealthVerdict, NodeKind, Partition, PowerState, QuotaMode, ScrubStatus, StorageTree, Subvolume,
+    FlexPending, HealthVerdict, NodeKind, Partition, PowerState, QuotaMode, ScrubStatus, StorageTree, Subvolume,
     TreeNode, VolumeTree,
 };
 
@@ -503,6 +503,16 @@ fn flex_under<'a>(
     None
 }
 
+/// What the last growth of a volume left to do: in the layout of a flexible RAID, else what a
+/// classic volume shows ([`crate::plan::classic_pending`]).
+fn pending(inv: &Inventory, v: &VolumeTree) -> Vec<FlexPending> {
+    match (&v.flexible, &v.label) {
+        (Some(f), _) => f.pending.clone(),
+        (None, Some(label)) => crate::plan::classic_pending(inv, label),
+        (None, None) => Vec::new(),
+    }
+}
+
 pub fn tree(inv: &Inventory) -> StorageTree {
     let mut t = StorageTree::default();
     let mut covered: HashSet<String> = HashSet::new();
@@ -538,6 +548,7 @@ pub fn tree(inv: &Inventory) -> StorageTree {
         }
         v.encrypted = v.layers.iter().any(|l| l.kind == NodeKind::Crypt);
         flex_health(&mut v);
+        v.pending = pending(inv, &v);
         v.subvolumes = f
             .subvolumes
             .iter()
@@ -596,6 +607,7 @@ pub fn tree(inv: &Inventory) -> StorageTree {
         }
         v.encrypted = v.layers.iter().any(|l| l.kind == NodeKind::Crypt);
         flex_health(&mut v);
+        v.pending = pending(inv, &v);
         t.volumes.push(v);
     }
     for c in crate::luks::containers(&inv.graph) {

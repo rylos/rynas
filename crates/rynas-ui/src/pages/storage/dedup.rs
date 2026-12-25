@@ -579,7 +579,7 @@ fn history_dialog(key: String, modal: RwSignal<Open>) -> AnyView {
                             let detail = [
                                 r.by.as_ref().map(|b| tf("dd.by", &[("task", &crate::tasks::task_label(b))])),
                                 (!r.message.is_empty()).then(|| r.message.clone()),
-                                (r.skipped_files > 0).then(|| tf("dd.skipped_files", &[("n", &r.skipped_files.to_string())])),
+                                (r.skipped_files > 0).then(|| i18n::tn("dd.skipped_files", r.skipped_files, &[])),
                             ]
                             .into_iter()
                             .flatten()

@@ -450,7 +450,7 @@ pub fn SpacePage() -> impl IntoView {
             {move || scan_ask.get().map(|p| {
                 let mut text = tf("sp.measure_text", &[("time", &i18n::approx(p.estimate_s.max(60)))]);
                 if p.full_walks > 0 {
-                    text = format!("{text} {}", tf("sp.measure_walks", &[("n", &p.full_walks.to_string())]));
+                    text = format!("{text} {}", i18n::tn("sp.measure_walks", u64::from(p.full_walks), &[]));
                 }
                 confirm(Confirm::new(t("sp.measure_title").to_string(), text, "sp.scan_now", false, start_scan, Callback::new(move |_| scan_ask.set(None))))
             })}

@@ -139,9 +139,6 @@ impl FsLocks {
         *s
     }
 
-    /// Registers heavy work `what` (a task type) on the filesystems `keys` at once, asks a
-    /// deduplication run there to stop and waits until it has ended (at most `grace`; the
-    /// work goes on after it either way).
     /// Nothing takes the lock until [`FsLocks::release`] (at start, while runs a previous
     /// rynasd left are stopped).
     pub fn hold(&self) {
@@ -159,6 +156,9 @@ impl FsLocks {
         }
     }
 
+    /// Registers heavy work `what` (a task type) on the filesystems `keys` at once, asks a
+    /// deduplication run there to stop and waits until it has ended (at most `grace`; the
+    /// work goes on after it either way).
     pub async fn heavy_with(self: &Arc<Self>, keys: &[String], what: &str, grace: Duration) -> HeavyGuard {
         self.wait_ready().await;
         let id = self.next_id();

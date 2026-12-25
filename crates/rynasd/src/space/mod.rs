@@ -127,6 +127,9 @@ pub const PREVIEW_BUDGET: Duration = Duration::from_secs(5 * 60);
 pub const THIN_MAX: usize = 50;
 /// Most time one pass of the automatic thinning takes (it goes on at the next check).
 pub const THIN_TIME_CAP: Duration = Duration::from_secs(15 * 60);
+/// Why a review item stays after the task was cancelled: a person who stops a deletion wants
+/// the rest kept.
+const NOT_REMOVED_CANCELLED: &str = "not removed: the task was cancelled";
 
 /// What holds a volume for one deletion of the automatic thinning (dropped right after it).
 pub type Claim = Box<dyn Send>;
@@ -1306,7 +1309,8 @@ impl Space {
         let now_s = (now / 1000) as i64;
         let mut live_ids = BTreeSet::new();
         let read_prev = |label: &str| -> Option<VolumeSpace> { std::fs::read(self.dir.join(format!("{label}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()) };
-        let prev_global: Global = std::fs::read(self.dir.join("_global.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let read_global = || -> Global { std::fs::read(self.dir.join("_global.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
+        let prev_global = read_global();
         for (label, mount, _base) in &d.volumes {
             if only.is_some_and(|o| o != label) {
                 continue;
@@ -1434,7 +1438,10 @@ impl Space {
             if full {
                 bins = 0;
                 let mut bin_paths: Vec<(String, u32)> = shares.shares.iter().filter(|sh| sh.smb.recycle.enabled).map(|sh| (sh.path.clone(), sh.smb.recycle.retention_days)).collect();
-                bin_paths.extend(homes.iter().map(|h| (h.clone(), shares.smb.homes.recycle.retention_days)));
+                // the homes' bins only while they are on: the action empties no other
+                if shares.smb.homes.enabled && shares.smb.homes.recycle.enabled {
+                    bin_paths.extend(homes.iter().map(|h| (h.clone(), shares.smb.homes.recycle.retention_days)));
+                }
                 let mounts: Vec<(String, PathBuf)> = d.volumes.iter().map(|(l, m, _)| (l.clone(), m.clone())).collect();
                 for (path, days) in bin_paths {
                     if discover::volume_of(Path::new(&path), &mounts) != Some(label.as_str()) || stop() {
@@ -1562,7 +1569,8 @@ impl Space {
             // after a change only the volume's review entries and the history move
             self.save_history();
             if let Some(o) = only {
-                let mut g = prev_global;
+                // read again: items removed while this scan ran must not come back
+                let mut g = read_global();
                 g.review.retain(|r| r.volume.as_deref() != Some(o) || matches!(r.kind, ReviewKind::OldKernel | ReviewKind::UnusedImage | ReviewKind::UnusedVolume));
                 g.review.extend(review);
                 self.refresh_system_review(&mut g.review, docker.present_images.as_ref());
@@ -1580,7 +1588,7 @@ impl Space {
         let serial_bytes: u64 = serials.iter().filter_map(|p| self.env.tree_bytes(p, &|| false)).sum();
         let dangling: u64 = docker.dangling.iter().map(|x| x.1).sum::<u64>() + docker.usage.build_cache_bytes;
         let act = |kind, bytes: u64, items: u32| SafeAction { kind, bytes, items, available: bytes > 0 || items > 0 };
-        let safe_actions = vec![
+        let mut safe_actions = vec![
             act(SafeActionKind::JournalVacuum, actions::journal_excess(journal, cap), 0),
             act(SafeActionKind::AptClean, apt_bytes, apt_n),
             act(SafeActionKind::DockerDangling, dangling, docker.dangling.len() as u32),
@@ -1602,10 +1610,18 @@ impl Space {
         }
         self.save_history();
         // a scan of one volume keeps the other volumes' review entries
-        let mut g: Global = std::fs::read(self.dir.join("_global.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut g = read_global();
         if let Some(o) = only {
             g.review.retain(|r| r.volume.as_deref() != Some(o) && !matches!(r.kind, ReviewKind::OldKernel | ReviewKind::UnusedImage | ReviewKind::UnusedVolume));
             g.review.extend(review);
+            // counted on this volume only: the numbers of all the volumes stay as last measured
+            for a in &mut safe_actions {
+                if matches!(a.kind, SafeActionKind::RecycleBins | SafeActionKind::IdenticalAppSnapshots)
+                    && let Some(all) = g.safe_actions.iter().find(|x| x.kind == a.kind)
+                {
+                    *a = all.clone();
+                }
+            }
         } else {
             g.review = review;
             g.scanned_at_ms = Some(now_ms());
@@ -2048,13 +2064,14 @@ impl Space {
     /// Task `space.review-delete` (all but Docker): each id must still be in a fresh review
     /// list. Each item on its own: one refused never stops the others. The ids done (removed,
     /// or already gone) and the failures (`id: why`); `Err` only when nothing could be read.
-    pub fn run_review_delete(&self, ids: &[String], log: &dyn Fn(&str)) -> Result<(Vec<String>, Vec<String>), String> {
+    pub fn run_review_delete(&self, ids: &[String], log: &dyn Fn(&str), cancelled: &dyn Fn() -> bool) -> Result<(Vec<String>, Vec<String>), String> {
         let d = self.discover()?;
         let mut touched = BTreeSet::new();
         let mut done = Vec::new();
         let mut failed = Vec::new();
         for id in ids {
-            match self.review_one(&d, id, log) {
+            let r = if cancelled() { Err(NOT_REMOVED_CANCELLED.to_string()) } else { self.review_one(&d, id, log) };
+            match r {
                 Ok(v) => {
                     touched.extend(v);
                     done.push(id.clone());
@@ -2143,6 +2160,12 @@ impl Space {
                     actions::KernelNow::Old => {}
                 }
                 log(&format!("removing {rest}"));
+                if let Some(repair) = crate::updates::interrupted_dpkg_repair(&self.env.root()) {
+                    log("dpkg was interrupted: finishing the packages it had unpacked first");
+                    if let Err(e) = self.env.run(repair) {
+                        log(&format!("dpkg --configure -a: {e}"));
+                    }
+                }
                 self.env.run(crate::updates::apt(&["purge", rest], Duration::from_secs(1800)))?;
                 Ok(None)
             }
@@ -2653,6 +2676,9 @@ async fn remove_images(d: &crate::docker::DkState, which: Option<&BTreeSet<Strin
         None => i.dangling,
         Some(ids) => ids.contains(&i.id),
     }) {
+        if ctx.is_cancelled() {
+            break;
+        }
         let id = i.id.clone();
         match s.call(move |e| async move { e.remove_image(&id).await }).await {
             Ok(()) => ctx.log(&format!("removed image {} ({})", i.tags.first().unwrap_or(&i.id), rynas_api_types::units::human_bytes(i.size_bytes))),
@@ -2688,6 +2714,10 @@ async fn remove_review_images(d: &crate::docker::DkState, ids: &BTreeSet<String>
     };
     let present = present_images(d).await;
     for id in ids {
+        if ctx.is_cancelled() {
+            fail(id, NOT_REMOVED_CANCELLED);
+            continue;
+        }
         match removable.iter().find(|i| &i.id == id) {
             Some(i) => {
                 let id2 = id.clone();
@@ -3218,6 +3248,10 @@ async fn review_delete(State(st): State<SpaceState>, h: HeaderMap, body: Result<
                     ctx.log(&m);
                     failed.push(m);
                 };
+                if ctx.is_cancelled() {
+                    fail(NOT_REMOVED_CANCELLED.into());
+                    continue;
+                }
                 let Some(d) = s2.docker.as_ref() else {
                     fail("Docker is not installed".into());
                     continue;
@@ -3253,7 +3287,7 @@ async fn review_delete(State(st): State<SpaceState>, h: HeaderMap, body: Result<
                     Ok(claim) => {
                         let (s3, c) = (s2.clone(), ctx.clone());
                         let rest2 = rest.clone();
-                        let r = in_thread(move || s3.run_review_delete(&rest2, &|m| c.log(m))).await.and_then(|r| r);
+                        let r = in_thread(move || s3.run_review_delete(&rest2, &|m| c.log(m), &|| c.is_cancelled())).await.and_then(|r| r);
                         drop(claim);
                         r
                     }

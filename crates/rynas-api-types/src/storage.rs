@@ -1287,8 +1287,9 @@ pub struct FlexTier {
     pub missing: Vec<String>,
 }
 
-/// Unfinished work on a flexible RAID, found from the system state (an interrupted growth),
-/// so that "complete" can plan only what is left.
+/// Unfinished work on a volume, found from the system state (an interrupted growth), so that
+/// "complete" can plan only what is left. A classic volume has only the reshape, bitmap, LUKS
+/// and filesystem ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlexPendingKind {
@@ -1298,7 +1299,7 @@ pub enum FlexPendingKind {
     ResizePv,
     /// The volume group has free space the logical volume does not use (`lvextend`).
     ExtendLv,
-    /// The LUKS mapping is smaller than the logical volume (`cryptsetup resize`).
+    /// The LUKS mapping is smaller than the device below it (`cryptsetup resize`).
     ResizeLuks,
     /// The filesystem is smaller than its device (`btrfs filesystem resize max`).
     ResizeFilesystem,
@@ -1311,14 +1312,14 @@ pub enum FlexPendingKind {
     /// A growth or replace recorded as under way did not end (`subject`: its new disks):
     /// completing it, or requesting it again, goes on with it.
     ChangeInterrupted,
-    /// The tier array has no write-intent bitmap (a growth stopped after turning it off).
+    /// The array has no write-intent bitmap (a growth stopped after turning it off).
     BitmapOff,
     /// A kind this client does not know (newer server).
     #[serde(other)]
     Other,
 }
 
-/// One item of [`FlexLayout::pending`].
+/// One item of [`FlexLayout::pending`] and [`VolumeTree::pending`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlexPending {
     pub kind: FlexPendingKind,
@@ -1473,6 +1474,10 @@ pub struct VolumeTree {
     /// children too).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flexible: Option<FlexLayout>,
+    /// What the last growth or replace of the volume, classic or flexible, left to do. Empty
+    /// while a storage operation works on the volume: its steps left are still to come.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<FlexPending>,
 }
 
 /// `GET /api/v1/storage/tree`.
@@ -1667,10 +1672,10 @@ pub struct ReplacePlanRequest {
 }
 
 /// `POST /api/v1/storage/plan/complete` (and `POST /storage/volumes/{name}/complete` to run
-/// it): what is left of an interrupted growth of a flexible volume (`FlexLayout.pending`).
+/// it): what is left of an interrupted growth of a volume (`VolumeTree.pending`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CompletePlanRequest {
-    /// The flexible volume's label.
+    /// The volume's label.
     pub volume: String,
 }
 
@@ -2107,8 +2112,8 @@ pub struct VolumeReplaceRequest {
     pub dry_run: bool,
 }
 
-/// `POST /api/v1/storage/volumes/{name}/complete`: finish an interrupted growth of a
-/// flexible volume (the plan of [`CompletePlanRequest`]).
+/// `POST /api/v1/storage/volumes/{name}/complete`: finish an interrupted growth of
+/// a volume (the plan of [`CompletePlanRequest`]).
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct VolumeCompleteRequest {
     /// Needed when the volume is encrypted and the LUKS mapping is grown.

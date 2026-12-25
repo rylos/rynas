@@ -33,7 +33,7 @@ BIN=$ROOT/target/deb-build/debug
 
 if [ "${1:-}" != "--inside" ] && [ "${1:-}" != "--cleanup" ]; then
     if [ "${1:-}" != "--no-build" ]; then
-        docker build -q -t rynas-deb-builder:trixie --build-arg RUST_IMAGE=rust:1.98-trixie \
+        docker build -q -t rynas-deb-builder:trixie --build-arg RUST_IMAGE=rust:1.99-trixie \
             -f "$ROOT/packaging/deb/builder.Dockerfile" "$ROOT/packaging/deb" >/dev/null
         mkdir -p "$ROOT/target/deb-build"
         docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \

@@ -480,6 +480,7 @@ impl Zram {
             match step {
                 Step::Install => {
                     ctx.log(&format!("installing {PACKAGE} from the Debian archive"));
+                    crate::updates::finish_interrupted_dpkg(ctx, self.dry).await;
                     let cmd = crate::updates::apt(&["install", "--", PACKAGE], APT_TIMEOUT);
                     if let Err(e) = self.run(ctx, cmd).await {
                         // dpkg may still finish after a cancel: without a drop-in the
@@ -501,13 +502,20 @@ impl Zram {
                             Some(t) => self.write_file(DROPIN, t)?,
                             None => self.remove_file(DROPIN),
                         }
+                        // a cancel ends systemctl, not the stop it asked for: the device comes
+                        // back as it was (nothing happens when it never went)
+                        ctx.log("starting the zram device again");
+                        if let Err(again) = self.run(&ctx.recovery(), sys(&["start", SWAP_UNIT], STOP_TIMEOUT)).await {
+                            ctx.log(&format!("starting zram again: {again}"));
+                        }
                         return Err(e);
                     }
                 }
-                Step::Reload => self.run(ctx, sys(&["daemon-reload"], Duration::from_secs(60))).await?,
+                // from here on short, and not cut by a cancel: the old device may be gone
+                Step::Reload => self.run(&ctx.recovery(), sys(&["daemon-reload"], Duration::from_secs(60))).await?,
                 Step::Start => {
                     ctx.log(&format!("starting zram: {} MiB, {}", s.size_mib, s.algorithm));
-                    self.run(ctx, sys(&["start", SWAP_UNIT], Duration::from_secs(60))).await?;
+                    self.run(&ctx.recovery(), sys(&["start", SWAP_UNIT], Duration::from_secs(60))).await?;
                 }
             }
         }

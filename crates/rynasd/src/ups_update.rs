@@ -521,8 +521,10 @@ pub fn offer_for(
 /// the `nut` group) applied to a UPS already plugged in, otherwise its device stays
 /// root-only and the drivers fail with "insufficient permissions"; then failed driver units
 /// reset (the package may have started NUT with the old setting). Failures are logged: a
-/// replug of the UPS does the same as the trigger.
+/// replug of the UPS does the same as the trigger. Short and not cut by a cancel: the packages
+/// are in by then.
 pub async fn after_packages(ctx: &TaskCtx) {
+    let ctx = &ctx.recovery();
     for c in [
         Cmd::new("udevadm").args(["control", "--reload-rules"]),
         Cmd::new("udevadm").args(["trigger", "--subsystem-match=usb", "--action=change"]),
@@ -665,6 +667,7 @@ async fn run(u: Arc<Ups>, ctx: TaskCtx, version: String, source: Source) -> Resu
         let f = files::under_root(&u.root, Path::new(DRY_NUT_VERSION_FILE));
         std::fs::write(&f, format!("{version}\n")).map_err(|e| format!("dry root: {e}"))?;
     } else {
+        crate::updates::finish_interrupted_dpkg(&ctx, u.dry).await;
         let source = if source == Source::Release {
             let dir = files::under_root(&u.root, Path::new(LOCAL_PACKAGES));
             let log = |l: &str| ctx.log(l);

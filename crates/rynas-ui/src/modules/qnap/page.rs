@@ -266,12 +266,13 @@ fn mapping_card(st: Remote<QnapStatus>) -> AnyView {
                     </div>
                 }.into_any()
             } else {
+                let id = crate::form::fid();
                 view! {
                     <div class="form">
                         <p class="muted small">{tr("qnap.mapping_text")}</p>
                         <div class="field">
-                            <label class="field-label">{move || tf("qnap.mapping_type", &[("model", &short.get())])}</label>
-                            <input class="input" autocomplete="off" prop:value=move || typed.get() on:input=move |ev| typed.set(event_target_value(&ev)) />
+                            <label class="field-label" for=id.clone()>{move || tf("qnap.mapping_type", &[("model", &short.get())])}</label>
+                            <input id=id class="input" autocomplete="off" prop:value=move || typed.get() on:input=move |ev| typed.set(event_target_value(&ev)) />
                         </div>
                         <div class="row">
                             <button type="button" class="btn primary" disabled=move || busy.get() || typed.with(|t| t.trim() != short.get().as_str()) on:click=confirm>

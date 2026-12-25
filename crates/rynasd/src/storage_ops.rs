@@ -154,6 +154,11 @@ impl StorageOps {
         r.iter().any(|k| k.starts_with("disk:") || k.starts_with("volume:"))
     }
 
+    /// Whether a storage operation works on volume `label` now.
+    pub(crate) fn working_on(&self, label: &str) -> bool {
+        self.reserved.lock().unwrap().contains(&format!("volume:{label}"))
+    }
+
     /// The reservation the start of degraded volume `label` holds while it runs, taken in one
     /// step with the check: `None` while an operation works on any disk (it may stop or
     /// assemble arrays) or on that volume ([`recovery_blocked`]). Operations started
@@ -365,6 +370,10 @@ impl Machine for TaskMachine {
                 _ = token.cancelled() => {}
             }
         }
+    }
+
+    fn pause(&self, d: Duration) -> impl std::future::Future<Output = ()> + Send {
+        tokio::time::sleep(d)
     }
 
     fn systemd(&self) -> bool {
@@ -1183,8 +1192,9 @@ async fn volume_complete(
     let (s, user) = (sto(&st)?, user(&h)?);
     let mut req = json_body(body)?;
     let (inv, v) = volume(&s, &name, true).await?;
-    if !v.flex {
-        return Err(conflict(format!("volume {name} is not a flexible RAID")));
+    // a classic volume: only what its interrupted growth left
+    if !v.flex && plan::classic_pending(&inv, &name).is_empty() {
+        return Err(conflict(format!("volume {name} has nothing left to complete")));
     }
     let preq = CompletePlanRequest {
         volume: name.clone(),
@@ -1456,9 +1466,68 @@ async fn volume_lock(
     let id = spawn(&s, "storage.lock", &user, held, move |m| async move {
         // a deduplication run would keep the volume busy: it stops first (D-DEDUP)
         let _fs = heavy_on(mnt.as_deref(), "storage.lock").await;
-        exec::lock(&m, &lv).await
+        // what would keep LUKS in use after the unmount is known before anything is touched
+        let v = lv.clone();
+        let keepers = tokio::task::spawn_blocking(move || mount_keepers(&v)).await.map_err(|e| e.to_string())?;
+        if !keepers.is_empty() {
+            return Err(format!(
+                "volume {} is in use by {}: stop them, then lock it again; nothing was changed",
+                lv.label,
+                keepers.join(", ")
+            ));
+        }
+        let r = exec::lock(&m, &lv).await;
+        if r.is_err() {
+            // mounted again: the Photos plugin's folders that went before the failure come back
+            crate::photos_plugin::config_changed(&[rynas_services::SHARES_KEY.to_string()]);
+        }
+        r
     })?;
     Ok(started(id))
+}
+
+/// Who would keep the volume's filesystem after the host unmounted it everywhere: a mount
+/// namespace with a copy of its own ([`rynas_storage::mounts::Superblock::kept_by`]). The
+/// running containers by name, the units that bind one of its folders by theirs. Reads
+/// `/proc` only (Docker is asked for names when a container is among them).
+fn mount_keepers(v: &LuksVolume) -> Vec<String> {
+    let host = rynas_storage::mounts::host_mountinfo();
+    let Some(fs) = rynas_storage::mounts::Superblock::find(&host, &v.mountpoint, &format!("/dev/mapper/{}", v.mapper)) else {
+        return Vec::new();
+    };
+    let ns_of = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok();
+    let mut seen: HashSet<std::path::PathBuf> = ns_of("1").into_iter().collect();
+    let mut found = Vec::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().filter(|n| n.bytes().all(|b| b.is_ascii_digit())) else { continue };
+        let Some(ns) = ns_of(pid).filter(|ns| !seen.contains(ns)) else { continue };
+        let read = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}"));
+        let Ok(table) = read("mountinfo") else { continue };
+        if fs.kept_by(&host, &table) {
+            let cgroup = read("cgroup").unwrap_or_default();
+            let path = cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or_default();
+            found.push((ns.clone(), crate::processes::classify(path, false)));
+        }
+        seen.insert(ns);
+    }
+    let container = rynas_api_types::processes::GroupKind::Container;
+    let names: HashMap<std::path::PathBuf, String> = if found.iter().any(|(_, (kind, _))| *kind == container) {
+        crate::services::inspect_containers(true)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|c| {
+                let pid = c.pointer("/State/Pid").and_then(serde_json::Value::as_u64)?;
+                Some((ns_of(&pid.to_string())?, crate::services::container_name(c)?))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut out: Vec<String> = found.into_iter().map(|(ns, (_, key))| names.get(&ns).cloned().unwrap_or(key)).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 async fn reveal_recovery_key(
@@ -2028,21 +2097,20 @@ async fn subvolume_delete(
     // subvolume again)
     let c = s.config().clone();
     let p = path.clone();
-    let used_by: Option<String> = tokio::task::spawn_blocking(move || {
-        let shares: SharesConfig = c
-            .current(rynas_services::SHARES_KEY)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        shares
+    let used_by: Option<String> = tokio::task::spawn_blocking(move || -> Res<Option<String>> {
+        // shares that cannot be read refuse the deletion: they are not "no shares"
+        let shares: SharesConfig = match c.current(rynas_services::SHARES_KEY).map_err(Error::internal)? {
+            Some(v) => serde_json::from_value(v).map_err(Error::internal)?,
+            None => SharesConfig::default(),
+        };
+        Ok(shares
             .shares
             .iter()
             .find(|sh| sh.path == p || sh.path.starts_with(&format!("{p}/")))
-            .map(|sh| sh.name.clone())
+            .map(|sh| sh.name.clone()))
     })
     .await
-    .map_err(Error::internal)?;
+    .map_err(Error::internal)??;
     if let Some(share) = used_by {
         return Err(conflict(format!(
             "share {share} uses {path}: delete the share first"

@@ -230,6 +230,18 @@ impl HostDedup {
         c.uuids.as_ref()?.1.iter().find(|(d, _)| *d == dev).map(|(_, u)| u.clone())
     }
 
+    /// The UUID of the filesystem of `m`. `/dev/disk/by-uuid` names one device of a btrfs of
+    /// several devices, not always the one it is mounted from: then the filesystem says it.
+    fn uuid_of_mount(&self, m: &rynas_storage::mounts::Mount) -> Option<String> {
+        self.uuid_of(&m.source).or_else(|| {
+            if m.fstype != "btrfs" {
+                return None;
+            }
+            let dir = rynas_btrfs::ioctl::open_dir(Path::new(&m.mountpoint)).ok()?;
+            rynas_btrfs::ioctl::fs_uuid(&dir).ok()
+        })
+    }
+
     fn reflink(&self, m: &rynas_storage::mounts::Mount) -> Option<bool> {
         let k = format!("{} {}", m.majmin, m.mountpoint);
         if let Some(r) = self.cache.lock().unwrap().reflink.get(&k) {
@@ -274,7 +286,7 @@ impl DedupHost for HostDedup {
         let reflink = if m.fstype == "xfs" { self.reflink(m) } else { None };
         Some(FsFacts {
             key: m.majmin.clone(),
-            uuid: self.uuid_of(&m.source),
+            uuid: self.uuid_of_mount(m),
             fs_type: m.fstype.clone(),
             mountpoint: m.mountpoint.clone(),
             reflink,
@@ -300,7 +312,7 @@ impl DedupHost for HostDedup {
         let Some(m) = mounts.iter().rfind(|m| m.mountpoint == mountpoint && m.fstype == "btrfs") else {
             return false;
         };
-        let Some(uuid) = self.uuid_of(&m.source) else { return false };
+        let Some(uuid) = self.uuid_of_mount(m) else { return false };
         let q = Path::new("/sys/fs/btrfs").join(&uuid).join("qgroups");
         // simple quotas (squota) count extents to their first owner: no slow commits
         let simple = std::fs::read_to_string(q.join("mode")).is_ok_and(|s| s.trim() == "squota");

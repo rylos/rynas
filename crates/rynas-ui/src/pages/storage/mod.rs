@@ -26,7 +26,7 @@ use leptos::task::spawn_local;
 use rynas_api_types::{Bay, M2Slot};
 use rynas_api_types::storage::{
     ScrubState,
-    ArrayHealth, BtrfsFilesystem, DiskKind, DiskSummary, FlexLayout, HealthVerdict, MdArray, NodeKind, PowerState, RaidLevel, StorageTree,
+    ArrayHealth, BtrfsFilesystem, DiskKind, DiskSummary, FlexLayout, FlexPending, HealthVerdict, MdArray, NodeKind, PowerState, RaidLevel, StorageTree,
     TreeNode, VolumeTree,
 };
 
@@ -269,8 +269,10 @@ pub struct Vol {
     pub fs: Option<BtrfsFilesystem>,
     /// Whole disks below, by kernel name.
     pub disks: Vec<String>,
-    /// A flexible RAID: its tiers, unused space, unfinished growth.
+    /// A flexible RAID: its tiers, unused space.
     pub flex: Option<FlexLayout>,
+    /// What an interrupted growth or replacement left to do.
+    pub pending: Vec<FlexPending>,
     /// md arrays under an LVM volume: a flexible RAID, also while locked (no layout then).
     pub tiered: bool,
 }
@@ -385,6 +387,7 @@ fn vol_of_tree(v: &VolumeTree, arrays: &[MdArray], fss: &[BtrfsFilesystem]) -> V
         fs,
         disks,
         flex: v.flexible.clone(),
+        pending: v.pending.clone(),
         tiered: tiered || v.flexible.is_some(),
     }
 }

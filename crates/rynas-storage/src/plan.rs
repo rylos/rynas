@@ -9,13 +9,14 @@
 //! `.snapshots` and `@rynas-cache` subvolumes.
 
 use rynas_api_types::storage::{
-    ArrayHealth, DiskKind, DiskSummary, GrowPlanRequest, HealthVerdict, MdArray, MemberRole,
-    PlanAction, PlanArgs, PlanIssue, PlanIssueCode, PlanStep, PlanStepKind, PlanWarning,
-    PlanWarningCode, RaidLevel, ReplacePlanRequest, ScrubPlanRequest, StoragePlan,
-    VolumePlanRequest,
+    ArrayHealth, DiskKind, DiskSummary, FlexPending, FlexPendingKind, GrowPlanRequest,
+    HealthVerdict, MdArray, MemberRole, PlanAction, PlanArgs, PlanIssue, PlanIssueCode, PlanStep,
+    PlanStepKind, PlanWarning, PlanWarningCode, RaidLevel, ReplacePlanRequest, ScrubPlanRequest,
+    StoragePlan, VolumePlanRequest,
 };
 
 use crate::Inventory;
+use crate::flex::detect::LUKS_SLACK;
 
 // disk layout constants and capacity arithmetic, shared with the web interface's calculator
 pub use rynas_api_types::capacity::{END_RESERVE, capacity_factor};
@@ -1210,7 +1211,7 @@ pub fn plan_grow(inv: &Inventory, req: &GrowPlanRequest) -> StoragePlan {
         new.iter()
             .map(|(d, _)| format!("/dev/{}", part_name(&d.name, 1))),
     );
-    let backup = format!("--backup-file=/var/lib/rynas/md-reshape-{}.bak", a.name);
+    let backup = reshape_backup(&a.name);
     let raid_devices = format!("--raid-devices={new_n}");
     let reshape = to != RaidLevel::Raid1;
     // a write-intent bitmap can block a level change or a reshape: off first, back on after
@@ -1288,6 +1289,151 @@ pub fn plan_grow(inv: &Inventory, req: &GrowPlanRequest) -> StoragePlan {
     ];
     p.steps = steps;
     finish(p)
+}
+
+/// The option that names the file array `name` is reshaped through from RAID5 to RAID6.
+fn reshape_backup(name: &str) -> String {
+    format!("--backup-file=/var/lib/rynas/md-reshape-{name}.bak")
+}
+
+/// The array of classic volume `label`, when rynas recorded the volume.
+fn recorded_array<'a>(inv: &'a Inventory, label: &str) -> Option<&'a MdArray> {
+    let r = inv.record(label)?;
+    if !r.tiers.is_empty() || r.md_uuid.is_empty() {
+        return None;
+    }
+    inv.arrays
+        .iter()
+        .find(|a| a.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&r.md_uuid)))
+}
+
+/// Every classic array rynas makes has a write-intent bitmap (RAID0 cannot): a growth turns it
+/// off for the reshape and back on after.
+fn bitmap_off(a: &MdArray) -> bool {
+    a.level != "raid0" && a.bitmap.as_deref() == Some("none")
+}
+
+/// What an interrupted growth of classic volume `label` left to do. md goes on with a reshape
+/// by itself, also after a reboot, but the task that would then turn the bitmap back on and
+/// grow LUKS and the filesystem is gone (power loss, rynasd restarted in the days a reshape
+/// takes): the state shows what is missing. Nothing while md works on the array, nor for a
+/// volume rynas did not record.
+pub fn classic_pending(inv: &Inventory, label: &str) -> Vec<FlexPending> {
+    use FlexPendingKind as K;
+    let Some(a) = recorded_array(inv, label) else {
+        return Vec::new();
+    };
+    if a.sync.is_some() || !matches!(a.health, ArrayHealth::Healthy | ArrayHealth::Degraded) {
+        return Vec::new();
+    }
+    let item = |kind, subject: &str| FlexPending {
+        kind,
+        subject: Some(subject.to_string()),
+    };
+    if a.reshape_position.is_some() {
+        return vec![item(K::ReshapeInterrupted, &a.name)];
+    }
+    let mut out = Vec::new();
+    if bitmap_off(a) {
+        out.push(item(K::BitmapOff, &a.name));
+    }
+    let above = inv.graph.above(&a.name);
+    if let Some(c) = above.iter().find(|d| d.kind == "crypt")
+        && a.size.saturating_sub(c.size) > LUKS_SLACK
+    {
+        out.push(item(K::ResizeLuks, &c.name));
+    }
+    let fs_dev = above
+        .iter()
+        .copied()
+        .chain(inv.graph.get(&a.name))
+        .find(|d| d.fstype.as_deref() == Some("btrfs"));
+    if let Some(d) = fs_dev
+        && let Some(f) = inv
+            .filesystems
+            .iter()
+            .find(|f| d.uuid.as_deref() == Some(f.uuid.as_str()))
+        && let Some(m) = &f.mountpoint
+        && f.devices.iter().any(|x| {
+            // a size of 0 is one that was not read
+            x.size > 0
+                && inv.graph.find(&x.path).is_some_and(|b| b.kname == d.kname)
+                && d.size.saturating_sub(x.size) > MIB
+        })
+    {
+        out.push(item(K::ResizeFilesystem, m));
+    }
+    out
+}
+
+/// The steps that finish the interrupted growth of classic volume `label`
+/// ([`classic_pending`]); `None` when nothing is left.
+pub(crate) fn complete_classic(inv: &Inventory, label: &str) -> Option<StoragePlan> {
+    use FlexPendingKind as K;
+    let a = recorded_array(inv, label)?;
+    let left: Vec<K> = classic_pending(inv, label).into_iter().map(|p| p.kind).collect();
+    if left.is_empty() {
+        return None;
+    }
+    let mut p = StoragePlan {
+        operation: "complete_growth".into(),
+        usable_bytes: a.size,
+        fault_tolerance: crate::md::tolerance(&a.level, a.raid_disks),
+        ..Default::default()
+    };
+    let md = a.path.clone();
+    let mut steps = Vec::new();
+    let reshape = left.contains(&K::ReshapeInterrupted);
+    // RAID5 to RAID6 restripes through a file, and mdadm wants it again to go on (for a RAID6
+    // that only got more disks the file is not needed and does no harm)
+    let backup = reshape_backup(&a.name);
+    if reshape {
+        let mut go_on = vec!["mdadm", "--grow", "--continue", &md];
+        if a.level == "raid6" {
+            go_on.push(&backup);
+        }
+        steps.push(cmd(d(PlanStepKind::Reshape), &go_on));
+        steps.push(wait(
+            d(PlanStepKind::WaitReshape),
+            &format!("/sys/block/{}/md/sync_action == idle", a.name),
+        ));
+    }
+    if bitmap_off(a) {
+        steps.push(cmd(
+            d_on(PlanStepKind::BitmapOn, &a.name),
+            &["mdadm", "--grow", &md, "--bitmap=internal"],
+        ));
+    }
+    // the size a reshape ends with shows only then: the layers above take all of it
+    let luks = reshape || left.contains(&K::ResizeLuks);
+    let (mapper, mnt) = stack_above(inv, &a.name);
+    if luks && let Some(m) = &mapper {
+        steps.push(cmd_secret(
+            d(PlanStepKind::GrowLuks),
+            &["cryptsetup", "resize", "--key-file", "-", m],
+            "passphrase",
+        ));
+    }
+    if luks || left.contains(&K::ResizeFilesystem) {
+        match &mnt {
+            Some(m) => steps.push(cmd(
+                d(PlanStepKind::GrowFilesystem),
+                &["btrfs", "filesystem", "resize", "max", m],
+            )),
+            None => warn(
+                &mut p,
+                PlanWarningCode::GrowFilesystemByHand,
+                PlanArgs::default(),
+            ),
+        }
+    }
+    p.summary = vec![
+        ("array".into(), md),
+        ("level".into(), a.level.clone()),
+        ("raid_devices".into(), a.raid_disks.to_string()),
+    ];
+    p.steps = steps;
+    Some(finish(p))
 }
 
 /// `POST /api/v1/storage/plan/replace`
@@ -2429,6 +2575,103 @@ mod tests {
                 volume: None,
             },
         )
+    }
+
+    /// rynasd restarted or the power cut during the reshape: md ends it alone, the bitmap,
+    /// LUKS and the filesystem stay behind until the volume is completed.
+    #[test]
+    fn a_classic_growth_cut_short_is_completed() {
+        use rynas_api_types::storage::{CompletePlanRequest, SyncProgress, VolumeRecord};
+        fn md2(inv: &mut Inventory) -> &mut MdArray {
+            inv.arrays.iter_mut().find(|a| a.name == "md2").unwrap()
+        }
+        let kinds = |inv: &Inventory| -> Vec<FlexPendingKind> {
+            classic_pending(inv, "vol1").into_iter().map(|p| p.kind).collect()
+        };
+        let complete = |inv: &Inventory| {
+            crate::flex::plan::plan_complete(inv, &CompletePlanRequest { volume: "vol1".into() })
+        };
+        let mut inv = nas_inventory();
+        let size = inv.graph.get("md2").unwrap().size;
+        let a = md2(&mut inv);
+        a.sync = None;
+        a.health = ArrayHealth::Healthy;
+        a.degraded = 0;
+        a.bitmap = Some("internal".into());
+        a.size = size;
+        let uuid = a.uuid.clone().unwrap();
+        inv.records = Some(vec![VolumeRecord {
+            label: "vol1".into(),
+            md_uuid: uuid.to_uppercase(),
+            ..Default::default()
+        }]);
+        assert!(kinds(&inv).is_empty(), "{:?}", kinds(&inv));
+        assert!(!complete(&inv).valid);
+
+        // one more disk: nothing to do while md reshapes, then what the task did not reach
+        let grown = size + (8 << 40);
+        inv.graph.devs.get_mut("md2").unwrap().size = grown;
+        let a = md2(&mut inv);
+        a.size = grown;
+        a.sync = Some(SyncProgress { action: "reshape".into(), ..Default::default() });
+        assert!(kinds(&inv).is_empty());
+        md2(&mut inv).sync = None;
+        assert_eq!(kinds(&inv), [FlexPendingKind::ResizeLuks]);
+        let p = complete(&inv);
+        assert!(p.valid, "{:?}", p.errors);
+        assert_eq!(p.operation, "complete_growth");
+        assert_eq!(
+            argvs(&p),
+            [
+                "cryptsetup resize --key-file - rynas-vol1",
+                "btrfs filesystem resize max /vol1",
+            ]
+        );
+        assert_codes_match(&p);
+        // the page has it on the volume
+        let t = crate::inventory::tree(&inv);
+        let v = t.volumes.iter().find(|v| v.label.as_deref() == Some("vol1")).unwrap();
+        assert_eq!(v.pending.len(), 1);
+
+        // LUKS grown, the filesystem not; the bitmap still off
+        inv.graph.devs.get_mut("dm-0").unwrap().size = grown - (16 << 20);
+        md2(&mut inv).bitmap = Some("none".into());
+        assert_eq!(
+            kinds(&inv),
+            [FlexPendingKind::BitmapOff, FlexPendingKind::ResizeFilesystem]
+        );
+        assert_eq!(
+            argvs(&complete(&inv)),
+            [
+                "mdadm --grow /dev/md2 --bitmap=internal",
+                "btrfs filesystem resize max /vol1",
+            ]
+        );
+
+        // a reshape nothing goes on with: everything after it too
+        md2(&mut inv).reshape_position = Some(4096);
+        assert_eq!(kinds(&inv), [FlexPendingKind::ReshapeInterrupted]);
+        assert_eq!(
+            argvs(&complete(&inv)),
+            [
+                "mdadm --grow --continue /dev/md2",
+                "mdadm --grow /dev/md2 --bitmap=internal",
+                "cryptsetup resize --key-file - rynas-vol1",
+                "btrfs filesystem resize max /vol1",
+            ]
+        );
+
+        // from RAID5 to RAID6: with the file the growth started with
+        md2(&mut inv).level = "raid6".into();
+        assert_eq!(
+            argvs(&complete(&inv))[0],
+            "mdadm --grow --continue /dev/md2 --backup-file=/var/lib/rynas/md-reshape-md2.bak"
+        );
+
+        // a volume rynas did not record is left alone
+        inv.records = Some(Vec::new());
+        assert!(kinds(&inv).is_empty());
+        assert!(!complete(&inv).valid);
     }
 
     /// RAID5 on 4 + 4 + 8: md uses 4 TB of each member, so a fourth 4 TB joins and the

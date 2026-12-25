@@ -121,7 +121,6 @@ pub fn startup_value(
     Ok(Some((v, comment)))
 }
 
-/// `command:` button actions in the current file that rynas does not manage.
 /// The configuration key that held the reset button before `synology.hw` owned it.
 const LEGACY_RESCUE_KEY: &str = "network.rescue";
 
@@ -148,6 +147,7 @@ pub fn adopt(cfg: &Config) -> Result<Option<u64>, String> {
     .map_err(|e| e.to_string())
 }
 
+/// `command:` button actions in the current file that rynas does not manage.
 pub fn foreign_commands(root: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(rynas_hw::under(root, CONF_PATH)).ok();
     conf::effective(text.as_deref()).1

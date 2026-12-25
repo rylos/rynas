@@ -1444,6 +1444,7 @@ async fn install_post(State(st): State<DedupState>, h: HeaderMap) -> Res<Respons
             };
             let target = if source == "apt" { ENGINE_PACKAGE.to_string() } else { source };
             ctx.log(&format!("installing {target}"));
+            crate::updates::finish_interrupted_dpkg(&ctx, false).await;
             let cmd = crate::updates::apt(&["install", "--", &target], Duration::from_secs(1800));
             ctx.run(&cmd).await.map_err(|e| e.to_string())?;
         }

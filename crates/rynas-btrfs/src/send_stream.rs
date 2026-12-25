@@ -95,6 +95,8 @@ enum State {
     First,
     Rest,
     Ended,
+    /// Something was refused or the input broke: nothing more goes out.
+    Failed,
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -304,6 +306,7 @@ impl<R: Read> Guard<R> {
         self.buf.clear();
         self.pos = 0;
         match self.state {
+            State::Failed => Err(bad("the stream was refused")),
             State::Header => {
                 self.buf.resize(MAGIC.len() + 4, 0);
                 if !read_exact_or_end(&mut self.inner, &mut self.buf)? {
@@ -374,8 +377,18 @@ impl<R: Read> Guard<R> {
 
 impl<R: Read> Read for Guard<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.buf.len() && !self.fill()? {
-            return Ok(0);
+        if self.pos >= self.buf.len() {
+            match self.fill() {
+                Ok(true) => {}
+                Ok(false) => return Ok(0),
+                Err(e) => {
+                    // the refused command is in the buffer: a reader that reads on after the
+                    // error must not get it, nor what follows it
+                    self.buf.clear();
+                    self.state = State::Failed;
+                    return Err(e);
+                }
+            }
         }
         let n = out.len().min(self.buf.len() - self.pos);
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
@@ -629,6 +642,22 @@ mod tests {
         assert!(refused(&[cmd(CLONE, &[(PATH, b"b"), (CLONE_PATH, b"a")])], None));
         // and the clone path stays inside the source
         assert!(refused(&[cmd(CLONE, &[(PATH, b"b"), (CLONE_UUID, &uuid_bytes(U)), (CLONE_PATH, b"../x/a")])], None));
+    }
+
+    #[test]
+    fn nothing_goes_out_after_a_refusal() {
+        let good = cmd(MKFILE, &[(PATH, b"a")]);
+        let s = fake::with(N, U, None, &[cmd(MKFILE, &[(PATH, b"../a")]), good]);
+        let mut g = Guard::new(&s[..], Expect { name: N.into(), parent_uuid: None });
+        let mut out = Vec::new();
+        assert!(g.read_to_end(&mut out).is_err());
+        let before = out.len();
+        // a reader that tries again gets the refusal, not the command or the ones after it
+        for _ in 0..3 {
+            assert!(g.read_to_end(&mut out).is_err());
+        }
+        assert_eq!(out.len(), before);
+        assert!(!g.seen.ended);
     }
 
     #[test]

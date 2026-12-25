@@ -2460,7 +2460,8 @@ pub fn plan_replace_at(inv: &Inventory, req: &ReplacePlanRequest, now: u64) -> S
     finish_growth(p, v, &goal, &g, &label)
 }
 
-/// `POST /api/v1/storage/plan/complete`: what is left of an interrupted growth.
+/// `POST /api/v1/storage/plan/complete`: what is left of an interrupted growth, of a classic
+/// volume too ([`crate::plan::classic_pending`]).
 pub fn plan_complete(inv: &Inventory, req: &CompletePlanRequest) -> StoragePlan {
     plan_complete_at(inv, req, now_s())
 }
@@ -2470,6 +2471,9 @@ pub fn plan_complete(inv: &Inventory, req: &CompletePlanRequest) -> StoragePlan 
 /// unfinished is done (and no disk outside the tiers is taken).
 pub fn plan_complete_at(inv: &Inventory, req: &CompletePlanRequest, now: u64) -> StoragePlan {
     let label = req.volume.as_str();
+    if let Some(p) = crate::plan::complete_classic(inv, label) {
+        return p;
+    }
     if let Some(c) = recorded_change(inv, label) {
         let mut p = match &c.old {
             Some(old) => plan_replace_at(

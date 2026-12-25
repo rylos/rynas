@@ -580,6 +580,57 @@ async fn unlock_and_lock() {
     assert_eq!(m.ran(), ["umount /vol2", "cryptsetup close rynas-vol2"]);
 }
 
+/// The folders of the volume bound elsewhere (the users' Photos) go after its own mount and
+/// before LUKS closes; when one cannot go, or the mapping stays in use, the volume is mounted
+/// again instead of staying unmounted with its key in the kernel.
+#[tokio::test]
+async fn a_lock_takes_the_binds_down_or_mounts_the_volume_again() {
+    let v = LuksVolume {
+        label: "vol2".into(),
+        device: "/dev/md/vol2".into(),
+        mapper: "rynas-vol2".into(),
+        mountpoint: "/vol2".into(),
+    };
+    let bound = || {
+        let m = machine();
+        let table = "\
+24 1 0:23 / / rw shared:1 - ext4 /dev/md0 rw
+61 24 0:47 / /vol2 rw shared:31 - btrfs /dev/mapper/rynas-vol2 rw
+62 24 0:46 / /vol1 rw shared:30 - btrfs /dev/mapper/rynas-vol1 rw
+70 24 0:47 /homes/ann/Photos /run/rynas/photos/roots/ann ro shared:40 - btrfs /dev/mapper/rynas-vol2 rw
+";
+        let mut f = m.files.lock().unwrap();
+        f.insert(crate::mounts::HOST_MOUNTINFO.into(), table.into());
+        f.insert("/dev/mapper/rynas-vol2".into(), String::new());
+        drop(f);
+        m
+    };
+    let reload = "systemctl try-reload-or-restart smbd.service nfs-server.service";
+    let m = bound();
+    lock(&m, &v).await.unwrap();
+    assert_eq!(
+        m.ran(),
+        [reload, "systemctl stop vol2.mount", "systemctl stop run-rynas-photos-roots-ann.mount", "cryptsetup close rynas-vol2"]
+    );
+    // files open in the volume itself: nothing else is touched
+    let mut m = bound();
+    m.fail.insert("systemctl stop vol2.mount".into(), "exit code 1: target is busy".into());
+    assert!(lock(&m, &v).await.unwrap_err().contains("files still open?"));
+    assert_eq!(m.ran(), [reload, "systemctl stop vol2.mount"]);
+    // a bind in use
+    let mut m = bound();
+    m.fail.insert("systemctl stop run-rynas".into(), "exit code 1: target is busy".into());
+    let e = lock(&m, &v).await.unwrap_err();
+    assert!(e.contains("/run/rynas/photos/roots/ann") && e.ends_with("the volume was mounted again"), "{e}");
+    assert_eq!(m.ran()[3..], ["systemctl start vol2.mount", reload]);
+    // the mapping still in use (a container holds a copy of the mount)
+    let mut m = bound();
+    m.fail.insert("cryptsetup close".into(), "exit code 5: Device rynas-vol2 is still in use.".into());
+    let e = lock(&m, &v).await.unwrap_err();
+    assert!(e.contains("still in use") && e.ends_with("the volume was mounted again"), "{e}");
+    assert_eq!(m.ran()[4..], ["systemctl start vol2.mount", reload]);
+}
+
 #[test]
 fn recovery_key_and_md_uuid_parsing() {
     assert_eq!(
@@ -693,6 +744,21 @@ async fn flexible_create_rolls_back_lvm_before_the_arrays() {
         ]
     );
     assert!(m.commits.lock().unwrap().is_empty());
+}
+
+/// The rollback of a cancelled creation waits for a busy LVM lock in earnest: the cancel does
+/// not cut its pauses.
+#[tokio::test]
+async fn a_cancelled_creation_still_waits_for_the_lvm_lock() {
+    let (inv, p, mut m) = flex_create();
+    m.cancel_at = Some("mkfs.btrfs".into());
+    m.fail.insert("vgremove".into(), "vgremove: Can't get lock for rynas_flex".into());
+    let disks: Vec<String> = ["sdd", "sdf", "sdg"].iter().map(|s| s.to_string()).collect();
+    let e = create_volume(&m, &inv, &p, RaidLevel::Flex1, &disks, &Secrets::default(), 7)
+        .await
+        .unwrap_err();
+    assert!(e.contains("NOT rolled back"), "{e}");
+    assert!(*m.paused.lock().unwrap() >= LVM_LOCK_RETRY);
 }
 
 /// A growth that makes a new top tier commits the updated record (the new tier's UUID read
@@ -1179,6 +1245,7 @@ async fn lvm_commands_never_wait_for_a_lock_without_limit() {
     assert!(e.contains("still holds the lock"), "{e}");
     let tries = m.ran().len() as u64;
     assert_eq!(tries, LVM_LOCK_RETRY.as_secs() / 3 + 1);
+    assert!(m.paused.lock().unwrap().is_zero(), "a cancel ends this wait");
     // another failure is not retried
     let mut m = machine();
     m.fail.insert("lvextend".into(), "lvextend: Insufficient free space".into());
