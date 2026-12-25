@@ -30,6 +30,11 @@ concurrency:
 env:
   TAG: ${{ github.event.inputs.ref || github.ref_name }}
   CARGO_TERM_COLOR: never
+  # the Rust of the machine the code is checked on, never "stable": a new one came out between
+  # the checks and a tag, and its wasm did not pass wasm-opt (2026-12-24). Raised by hand on
+  # both, with a test build (workflow_dispatch) first; the binaries of the NAS package have
+  # their own pin (RUST_IMAGE in packaging/build-deb.sh)
+  RUST_VERSION: "1.99.1"
 
 jobs:
   check:
@@ -60,8 +65,9 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # the action's "stable" branch
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: wasm32-unknown-unknown
       # trunk from its own release, pinned by SHA-256 (checked 2026-11-12)
       - name: Install trunk
@@ -112,8 +118,9 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # the action's "stable" branch
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ env.T }}
       # musl-gcc for ring and zstd (native on each runner, no cross compiler)
       - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends musl-tools

@@ -11,6 +11,11 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     fi
     # PC backup: without the filter the account must not keep its sudo rights
     rm -f /etc/sudoers.d/rynas-pcbackup /etc/sudoers.d/rynas-pcbackup.rynas-new
+    # the firewall: nothing loads its rules at the next boot any more, and until then nobody
+    # could change them (a port they close would stay closed without a reason to be seen)
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet rynas >/dev/null 2>&1 || true
+    fi
 fi
 
 if [ "$1" = "purge" ]; then

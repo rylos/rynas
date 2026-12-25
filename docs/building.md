@@ -1,6 +1,7 @@
 # Building rynas
 
-Requirements: Rust 1.90+ (edition 2024), the `wasm32-unknown-unknown` target and
+Requirements: Rust 1.93+ (edition 2024; the releases use the version in
+`.github/workflows/release.yml`), the `wasm32-unknown-unknown` target and
 [trunk](https://trunkrs.dev) 0.22 for the interface.
 
 ```sh
@@ -11,7 +12,10 @@ cargo build --release                           # rynasd, rynas-web, …
 
 The Debian package: `packaging/build-deb.sh --build-ui` writes `target/debian/rynas_*.deb`,
 built in a trixie container. Releases are built by
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) from a `vX.Y.Z` tag.
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) from a `vX.Y.Z` tag, with
+the Rust version named there (`RUST_VERSION`; the package's binaries: `RUST_IMAGE` in
+`packaging/build-deb.sh`). To raise it, start the workflow by hand on a branch first: it only
+builds.
 
 Development without root (`trunk serve` for the interface, rynasd with a private socket) is
 described in [`phase1/plan.md`](phase1/plan.md). A local instance with fake NAS hardware, for

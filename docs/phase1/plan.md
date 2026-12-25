@@ -176,7 +176,11 @@ Rules:
   memory. Idle timeout 30 min (`--session-idle-timeout`), absolute 12 h (`--session-max-age`).
   A restart of `rynas-web` (an update) keeps them: a clean stop writes them, token hashes only,
   to `/run/rynas-web/sessions.json` (0600, `--session-state`), read back once at the next start
-  of the same boot; a reboot ends them all.
+  of the same boot; a reboot ends them all. Sessions of a system account also end within a minute
+  of the account being removed, disabled or losing the administrator role, inside or outside rynas
+  (rynas-web asks rynasd's internal `GET /v1/accounts/{user}/state` every 60 s while such a session
+  exists; a check that fails ends nothing), and, except the one asking, when the account's password
+  is changed through rynas.
 - **Idle timeout = user inactivity**: only user-initiated requests renew it. Event
   streams (`/events`, `*/stream`) and requests with `X-Rynas-Background: 1`
   (`rynas_api_types::BACKGROUND_HEADER`) are checked but do not renew it; the UI sets the header
@@ -239,7 +243,8 @@ Rules:
   setting counts, so lowering the setting shortens what was remembered before, and turning it off
   refuses every remembered browser and forgets those of the system accounts. Forgotten too: all of
   a user's when TOTP is turned off or set up again, when the password is changed through rynas
-  (`POST /users/{name}/password`), when the account is removed or locked (the users' apply);
+  (`POST /users/{name}/password`), when the account is removed or locked (the users' apply; an account rynas deletes loses its
+  TOTP record too, so a new one with the same name starts clean);
   one or all from the user's Security page or by an administrator in the user editor. A password
   changed outside rynas (`passwd`) does not forget them: revoke them by hand. Audit log
   (`rynas::audit`): remembered, revoked (by whom), forgotten (why), the setting changed. Logout
@@ -487,7 +492,7 @@ Configuration lives in `rynasd` (`/var/lib/rynas/config.db`, crate `rynas-config
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/v1/config/pending` | `?detail=1` | `PendingChanges` {owner, changes: [`PendingChange` {key, staged_ms, conflict, diff_count}]}: compact by default (what the pending-changes bar reads); with `detail=1` each change also has `base`, `value` (whole documents) and `diff` (the review dialog). Strong `ETag` (hash of the body); `If-None-Match` with the same tag → `304` without a body. API answers stay `no-store`, so the client keeps the tag and the last body itself |
+| GET | `/api/v1/config/pending` | `?detail=1` | `PendingChanges` {owner, changes: [`PendingChange` {key, staged_ms, conflict, diff_count}]}: compact by default (what the pending-changes bar reads); with `detail=1` each change also has `base`, `value` (whole documents) and `diff` (the review dialog). `no_admins: true` when the changes would leave no administrator besides `root` (a restored revision, an imported archive): the bar and the review dialog warn. Strong `ETag` (hash of the body); `If-None-Match` with the same tag → `304` without a body. API answers stay `no-store`, so the client keeps the tag and the last body itself |
 | POST | `/api/v1/config/apply` | `ApplyRequest` {comment, keys?} | 202 `TaskStarted` {task_id}; 409 `nothing_pending` / `conflict` / `apply_group_split`. `keys` applies only those staged keys (the Save of a dialog, guidelines A19b), the rest stays pending; keys staged together by one operation (a snapshot job and its scheduler task, a backup job and its schedule) are applied together: selecting one of them applies the others too; a destructive staging (delete a share with its folder) is applied only without `keys` (the pending bar's full apply, after review): a `keys` apply that selects any key of it is 409 `apply_group_split`, so a dialog's Save never commits it on the side |
 | POST | `/api/v1/config/discard` | — | 204 |
 | GET | `/api/v1/config/revisions?limit=N` (default 50, max 500) | — | `Vec<RevisionSummary>` {id, author, ts_ms, comment, keys, restored_from?}, newest first |
@@ -577,6 +582,7 @@ Types in `rynas_api_types::storage`. Nothing here changes the system: plans only
 | POST | `/api/v1/storage/plan/volume` | `VolumePlanRequest` {disks, level, encrypt, compress, label} | `StoragePlan` |
 | POST | `/api/v1/storage/plan/grow` | `GrowPlanRequest` {array, disks, level?} | `StoragePlan` |
 | POST | `/api/v1/storage/plan/replace` | `ReplacePlanRequest` {array, old, new_disk} | `StoragePlan` |
+| POST | `/api/v1/storage/plan/complete` | `CompletePlanRequest` {volume} | `StoragePlan`: what an interrupted growth left (`VolumeTree.pending`) |
 | POST | `/api/v1/storage/plan/scrub` | `ScrubPlanRequest` {filesystem, md_check} | `StoragePlan` |
 
 Drives a new volume, a grow or a replace may take: not `in_use` (mounted, an assembled array, an
@@ -643,6 +649,7 @@ like every configuration key (A19). Types in `rynas_api_types::storage`.
 | POST | `/api/v1/storage/volumes` | `VolumeCreateRequest` {disks, level, encrypt, compress, label, confirm, serials, passphrase?, dry_run} | 202 (task `storage.volume-create`); 200 `StoragePlan` with `dry_run` |
 | POST | `/api/v1/storage/volumes/{name}/grow` | `VolumeGrowRequest` {disks, level?, confirm, serials, passphrase?, dry_run} | 202 (`storage.volume-grow`) / 200 |
 | POST | `/api/v1/storage/volumes/{name}/replace` | `VolumeReplaceRequest` {old, new_disk, confirm, serials, dry_run} | 202 (`storage.volume-replace`) / 200 |
+| POST | `/api/v1/storage/volumes/{name}/complete` | `VolumeCompleteRequest` {passphrase?, dry_run} | 202 (`storage.volume-complete`) / 200 |
 | POST | `/api/v1/storage/volumes/{name}/scrub` | `VolumeScrubRequest` {action: start\|stop, md_check, dry_run} | 202 (`storage.scrub`, `storage.scrub-stop`) / 200 |
 | POST | `/api/v1/storage/volumes/{name}/unlock` | `UnlockRequest` {passphrase} (passphrase or recovery key) | 202 (`storage.unlock`) |
 | POST | `/api/v1/storage/volumes/{name}/lock` | — | 202 (`storage.lock`) |
@@ -692,6 +699,10 @@ Rules:
   partitions written on the new disks; after it nothing is undone (the kernel owns the
   reshape/rebuild) and the report says so. Waits follow `sync_action`/`degraded`/
   `sync_completed` in sysfs with progress; cancelling stops the wait, not the md operation.
+  A growth cut short (power, a restart of rynasd, a cancel) goes on in the kernel, but nothing
+  grows LUKS and btrfs or turns the bitmap back on after it: `VolumeTree.pending` says what is
+  left, read from the sizes (`plan::classic_pending`; `FlexLayout.pending` for a flexible RAID),
+  and the volume page offers to complete it. Empty while an operation works on the volume.
 - **Scrub**: `btrfs scrub start -B -d` then the md `check` with its `mismatch_cnt` in the
   log; cancel or stop runs `btrfs scrub cancel` and writes `idle` to `sync_action`. While the
   scrub command runs, `btrfs scrub status --raw` is read every 4 s (not logged) and the bytes
@@ -706,8 +717,12 @@ Rules:
   counters that cannot be reset.
 - **Unlock/lock**: `cryptsetup open --key-file -` (exit 2 → "wrong passphrase or recovery
   key"), the mount unit (units that need the mount follow), `systemctl
-  try-reload-or-restart smbd nfs-server`; lock stops the mount unit and closes LUKS. Only
-  volumes with a `storage.volumes` record (an fstab entry) can be unlocked.
+  try-reload-or-restart smbd nfs-server`; lock stops the mount unit, unmounts the folders of
+  the volume bound elsewhere (the users' `Photos` of the Photos plugin and of the photo apps)
+  and closes LUKS. Refused before anything is touched while a container or a unit holds a copy
+  of the mount of its own (named in the error); when something else keeps it in use the volume
+  is mounted again. Only volumes with a `storage.volumes` record (an fstab entry) can be
+  unlocked.
 - **Configuration** (rynas-config, revisions, drift, rollback like every key):
   `storage.volumes` (`StorageVolumes` {volumes: [`VolumeRecord`]}, written only by
   operations through `Config::apply_value`) → `# BEGIN rynas storage` blocks in `/etc/fstab`
@@ -1201,12 +1216,16 @@ at 2, so an older rynasd still opens the db. No text is ever parsed afterwards.
 | `docker.auto_failed` | `stack`, `reason` | Automatic update of {stack} failed |
 | `apps.catalog_updates` | `apps`, `serial` | App updates available: {apps} (a new online catalogue, `../phase2/docker-apps.md` §6.12) |
 | `apps.catalog_refused` / `apps.catalog_ok` | `reason`, `code` (refused) | Online app catalogue refused / verified again |
+| `apps.repo_refused` / `apps.repo_ok` / `apps.repo_removed` | `repo`, `name`, `reason`, `code` (refused) | Catalogue of an added app repository refused / verified again / repository removed |
+| `apps.repo_updates` | `repo`, `name`, `apps`, `serial` | Newer versions of apps installed from an added repository |
 | `web_access.cert_expires_soon` / `web_access.cert_renewal_overdue` / `web_access.cert_failed` / `web_access.cert_expired` / `web_access.cert_ok` | `name`, `cert` | The certificate for {name} expires soon / is not being renewed / could not be obtained / has expired / is fine again (`../phase2/docker-apps.md` §5.4) |
 | `wol.wake_failed` / `wol.wake_resumed` | `device` (name), `id` | {device} did not wake up (a wake nobody watched: wake for backups; category backup, warning) / {device} wakes up again (`../research/wake-on-lan.md`) |
 | `pcbackup.restore_request` / `pcbackup.restore_request_http` | `request`, `pc` (claimed), `from_ip` | Restore of {pc} waits for approval (backup, info, firing, **quiet**: stored and shown, no channel copy; resolved quietly when decided, expired or withdrawn; pushed to the administrators' phones with `action`, `../phase2/pc-restore-approval.md`; the `_http` variant over plain HTTP) |
 | `pcbackup.restore_approved` | `device`, `user`, `from_ip`, `pc` | Restore of {device} approved by {user} (security, warning) |
 | `pcbackup.quiet` | `device`, `hours`, `alert_hours` | Nothing received from {device} for {hours} hours (btrbk folders, info: the NAS cannot tell a PC that is off) |
 | `pcbackup.late` / `pcbackup.resumed` | `device`, `days` (empty under 48 h), `hours`, `alert_hours`, `alert_days` (late) | No backup from {device} for {days} days (or {hours} hours) / Backups from {device} arrive again (`../research/pc-backup.md` §10, §11.8) |
+| `pcbackup.agent_failed` / `pcbackup.agent_resumed` | `device`, `cause` (`snapshot_backdated`, `no_room`; absent for any other), `holder`, `held`, `first` (`no_room` with a retention on hold) | The backup of {device} failed / {device} backs up again |
+| `pcbackup.late_closed` | `device` | No longer waiting for backups from {device} (resolved): the late notification of either method closed by a pause, or by its alert turned off, with nothing new received |
 | `pcbackup.subvolume_late` / `pcbackup.subvolume_resumed` | `device`, `subject` (btrbk name) | {subject} of {device} is not backed up any more / is backed up again (§11.8) |
 | `pcbackup.receive_failed` / `pcbackup.receive_stuck` / `pcbackup.receive_ok` | `device`, `subject` (snapshot) | A backup from {device} was interrupted / has been running for over a day / is received normally again (§11.8) |
 | `pcbackup.low_space` / `pcbackup.space_ok` | `device`, `free_gib`, `needed_gib` | Little space left for the backups of {device}: less than the recent backups plus the receive reserve, the next one would be refused (error) / enough again (§11.8) |
@@ -1315,7 +1334,7 @@ Task Scheduler (key `scheduler`, `SchedulerConfig` {tasks}):
 - History (`/var/lib/rynas/scheduler.db`): one row per run from `$SERVICE_RESULT`, `$EXIT_CODE`,
   `$EXIT_STATUS`, `$INVOCATION_ID` and `ExecMainStartTimestamp`; the output (last 256 KiB of
   `journalctl -o cat _SYSTEMD_INVOCATION_ID=…`, read after `journalctl --sync`) is copied because
-  the journal rotates. Caps: 100 runs per task, 5000 in all.
+  the journal rotates. Caps: 100 runs and 100 skipped starts per task, 5000 rows in all.
 - Notifications per task (`never`, `on_failure` (default), `always`; `notify_output` attaches
   the last 3500 characters of the output) through `rynas_notify::Notifier` (the engine): a failed
   run fires the condition (error), a success resolves it (the engine ignores resolutions of
@@ -2047,7 +2066,11 @@ worker (`init_pc`, then `add_key` for each PC and for the recovery kit).
 
 **Maintenance** (daily at `maintenance_hour`, or on demand): forget per PC (its retention and
 minimum age), prune, check with a rotating twelfth of the data read back, sizes again; in the
-worker's unit with `MemoryMax` = `maintenance_memory_pct` of the RAM. The need is estimated
+worker's unit with `MemoryMax` = `maintenance_memory_pct` of the RAM. The retention of a PC is
+on hold (`PcDevice.retention_hold`, a `RetentionHold` as for the NAS backups) while its newest
+version misses files that could not be read: a dry run only counts the versions past the
+rules (`waiting`), and the first run that reads everything, the files repaired or excluded,
+ends it. The need is estimated
 from the size of the index files (40 bytes per blob on disk, 250 in memory, 32 MiB base); over
 the budget, prune and check are postponed and `PcMaintenance.postponed` says why. A
 maintenance starts only when no PC of the group uploaded in the last ten minutes or reports
@@ -2068,7 +2091,7 @@ takes the repository from the day's PC backups; past 6 hours it waits for the ne
 | PUT | `/api/v1/pcbackup/groups/{group}` | `PcGroupSettings` {description, quota_gib} | `PcGroup` |
 | DELETE | `/api/v1/pcbackup/groups/{group}` | — | 202 (`pcbackup.delete-group`: the repository and every version deleted); 409 while a PC of the group is not revoked, 409 `busy` while the group is maintained or uploaded to (it is taken like a maintenance); the pending pairings that would join it are removed |
 | POST | `/api/v1/pcbackup/groups/{group}/maintenance` | — | 202 (`pcbackup.maintenance`); 409 `busy` while a PC of the group uploads |
-| POST | `/api/v1/pcbackup/groups/{group}/recovery-kit` | — | `RecoveryKit` {group, description, devices, repository, password, created_ms, fingerprint?}: a new recovery key file each time (the previous one is removed); the password is answered only here |
+| POST | `/api/v1/pcbackup/groups/{group}/recovery-kit` | — | recent sign-in (403 `reauth_required`), not for paired devices. `RecoveryKit` {group, description, devices, repository, password, created_ms, fingerprint?}: a new recovery key file each time (the previous one is removed); the password is answered only here |
 | GET | `/api/v1/pcbackup/devices/{device}` | — | `PcDeviceDetail` {device `PcDevice`, history: [`PcRun`] newest first, manifest? `Manifest`} |
 | PUT | `/api/v1/pcbackup/devices/{device}` | `PcDeviceSettings` {description, plan `PcPlan` {interval_hours 1–168, start_delay_min ≤ 1440, excludes ≤ 200, freeze hot\|freeze, freeze_max_secs 5–3600, paused, window (optional allowed start window: 168 cells `0`/`1`, Sunday first, NAS local time; agents ≥ 0.8.20), calendar (optional set times: a systemd calendar expression in the NAS's zone, a missed time caught up once after the start delay; agents ≥ 0.8.21, older ones get the calendar's spacing as `interval_hours`), at_boot (also one backup at every start of the PC; agents ≥ 0.8.21), home_networks (≤ 16 router MACs, lower case `aa:bb:cc:dd:ee:ff`: scheduled backups only on those networks; agents ≥ 0.9.86), skip_on_battery, battery_min_pct 0–100 (on battery only from that charge; 0 never; agents ≥ 0.9.86)}, retention `Retention`, min_age_days, alert_hours, critical_hours, method files\|btrfs} | `PcDevice`; the plan reaches the agent at once (its long poll answers); 400 field `method` for btrfs without an agent folder of the PC's name, or files for a PC paired for btrfs only |
 | DELETE | `/api/v1/pcbackup/devices/{device}` | — | 202 (`pcbackup.revoke`): the token stops at once, the PC's key file is removed; the versions stay readable in the group until the group is deleted |
@@ -2091,10 +2114,17 @@ last_seen_ms?, state waiting\|ok\|running\|late\|critical\|failed (late and crit
 repository, created_ms, devices, used_bytes, maintenance `PcMaintenance` {last_ms?, ok,
 running, error?, freed_bytes, removed_versions, estimate_bytes, blobs, postponed?},
 recovery_kit_ms?}. Notifications `pcbackup.agent_late` (warning) / `pcbackup.agent_critical`
-(critical) close with `pcbackup.agent_resumed`; a failed run raises `pcbackup.agent_failed`
-once per failure streak.
+(critical) close with `pcbackup.agent_resumed` once a good version arrives (not when the PC
+merely restarts), or with `pcbackup.late_closed` when the PC's backups are paused or its alert
+is turned off; a failed run raises `pcbackup.agent_failed` once per failure streak, with
+`cause` when it has words of its own: `snapshot_backdated` (the PC's clock is behind) or
+`no_room` (the group's quota or the volume is full, with `holder`, `held` and `first` when the
+retention on hold of a PC of the group keeps old versions there). A good
+run that could not read some files (`PcRun.unread`, the first ones as `<path>: <cause>`, and
+`unread_count`) raises `pcbackup.agent_unread` (warning), again only when more files are
+missing or after a run that read everything; an LVM snapshot that runs out of room during the run fails it, no version is written.
 
-**Late means online while due** (both methods with rynas-agent): the NAS keeps, per PC, the start of its current stretch online (`online_since_ms`: the first contact after more than 5 min without one). A backup is missed when the agent would have started it (`rynas_schedule::window::agent_due` from the last good run, at least the plan's delay after the stretch began, then the allowed window) and the PC was still seen 30 min (`LATE_MARGIN_MS`) after that; the schedule is the one the agent's version follows (before 0.8.20 the interval only, 0.8.20 no set times). "Also at every start" is never judged (a boot cannot be told from a resume). Then the state is late, critical once the last good version is older than `critical_hours`; `agent_late` fires once it is older than `alert_hours`. A due backup the agent held back for the plan's conditions (not at home, on battery) is never missed while its report speaks for the PC's last contact (see Conditions below). A PC that is off keeps its state: the console shows how long it has been off, "catches up at start" or the next backup, and a neutral "Not seen for…" after `critical_hours`, with no notification. A btrfs folder fed by rynas-agent follows its agent the same way (`pcbackup.late`, warning); a btrbk folder cannot tell a PC that is off, so it is never late and raises `pcbackup.quiet` (info) after its alert time instead.
+**Late means online while due** (both methods with rynas-agent): the NAS keeps, per PC, the start of its current stretch online (`online_since_ms`: the first contact after more than 5 min without one). A backup is missed when the agent would have started it (`rynas_schedule::window::agent_due` from the last good run, at least the plan's delay after the stretch began, then the allowed window) and the PC was still seen 30 min (`LATE_MARGIN_MS`) after that; the schedule is the one the agent's version follows (before 0.8.20 the interval only, 0.8.20 no set times). "Also at every start" is never judged (a boot cannot be told from a resume). Then the state is late, critical once the last good version is older than `critical_hours`; `agent_late` fires once it is older than `alert_hours`. A due backup the agent held back for the plan's conditions (not at home, on battery) is never missed while its report speaks for the PC's last contact (see Conditions below). A PC that is off keeps its state: the console shows how long it has been off, "catches up at start" or the next backup, and a neutral "Not seen for…" after `critical_hours`, with no notification. A btrfs folder fed by rynas-agent follows its agent the same way (`pcbackup.late`, warning; once open it stays until a snapshot arrives or the PC's backups are paused); a btrbk folder cannot tell a PC that is off, so it is never late and raises `pcbackup.quiet` (info) after its alert time instead. A folder that cannot be read (its volume locked, a disk missing) follows the same rules, counted from the last receive its record keeps.
 
 **Conditions: only at home, not on battery** (`PcPlan.home_networks`, `skip_on_battery`,
 `battery_min_pct`; both off by default, per PC, in the PC's settings for both methods; design
@@ -2114,7 +2144,7 @@ speaks for the PC's last contact the PC is never missed/late (`held_now`), the c
 "Backup waiting for …: not on the home network" and, past the critical hours, "Not seen at
 home for …" (also for a PC with home networks that is off); one warning
 `pcbackup.agent_away` / `pcbackup.agent_on_battery` fires once the last good version is older
-than `critical_hours` (files method; an alert already open stays as it is; a btrfs folder's `pcbackup.late` follows the same missed rule and stays quiet). The UI adds the PC's current
+than `critical_hours` (files method; an alert already open stays as it is; a btrfs folder's `pcbackup.late` follows the same missed rule: it does not open, and one already open stays). The UI adds the PC's current
 network in one click from `PcDevice.gateways`; older agents ignore the conditions (the form
 says so).
 
@@ -2128,7 +2158,7 @@ says so).
 | POST | `/api/v1/pcbackup/agent/status` | device token | `AgentStatus` {run_id, phase preparing\|snapshot\|uploading\|finishing, bytes_done, bytes_total, files_done, files_total, message? (English, for older UIs), btrfs? `BtrfsStep` {subvolume, snapshot, parent? (none: full), error_code?, error?}} | 204 |
 | POST | `/api/v1/pcbackup/agent/report` | device token | `AgentReport` {`PcRun` fields (each `Capture` with note? in English and btrfs? `BtrfsStep`; error codes: `snapshot`, `transport`, `cancelled` or the NAS' code), manifest?, agent_version, root_btrfs?} | 204 |
 | GET | `/api/v1/pcbackup/agent/btrfs/snapshots` | device token, method btrfs | — | `AgentBtrfsListing` {snapshots: [{name, received_uuid?, complete}] newest first, receiving}; 409 when the PC uses the files method, its folder is fed by btrbk, or the folder is not the one the PC was bound to (removed and made again: choose the btrfs method again) |
-| POST | `/api/v1/pcbackup/agent/btrfs/receive?snapshot=<name.YYYYMMDDTHHMM[_N]>&parent=<name\|none>` | device token, method btrfs | `btrfs send --proto 1` stream (v1 only), zstd with a window ≤ 8 MiB, chunked (`Content-Type: application/zstd`), no size limit | `AgentBtrfsReceived` {name, received_uuid, bytes}; 400 `invalid_value` (`snapshot`, `parent`: btrbk `long` names, not more than a day ahead, parent of the same subvolume); 409 `busy` (a receive or a retention pass holds the folder's lock, or 2 PCs are being received already), `already_exists`, `parent_missing` (parent not complete on the NAS: send in full), `conflict` (folder not bound to this PC); 413 (free space below max(1 GiB, 2 %) before the receive); 422 (the stream is not the announced one or not allowed by the guard, would cross the reserve, runs below 64 KiB/s on average after 15 min, the receive failed, or it left anything but the announced subvolume: all of it is deleted). See `../research/pc-backup.md` §11.9 |
+| POST | `/api/v1/pcbackup/agent/btrfs/receive?snapshot=<name.YYYYMMDDTHHMM[_N]>&parent=<name\|none>` | device token, method btrfs | `btrfs send --proto 1` stream (v1 only), zstd with a window ≤ 8 MiB, chunked (`Content-Type: application/zstd`), no size limit | `AgentBtrfsReceived` {name, received_uuid, bytes}; 400 `invalid_value` (`snapshot`, `parent`: btrbk `long` names, not more than a day ahead, parent of the same subvolume); 409 `busy` (a receive or a retention pass holds the folder's lock, or 2 PCs are being received already), `already_exists`, `snapshot_backdated` (`snapshot`: dated more than a day before the newest complete one of its subvolume, the PC's clock is wrong), `parent_missing` (parent not complete on the NAS: send in full), `conflict` (folder not bound to this PC); 413 (free space below max(1 GiB, 2 %) before the receive); 422 (the stream is not the announced one or not allowed by the guard, would cross the reserve, runs below 64 KiB/s on average after 15 min, the receive failed, or it left anything but the announced subvolume: all of it is deleted). See `../research/pc-backup.md` §11.9 |
 | POST | `/api/v1/pcbackup/agent/restore/login` | restore code in the body | `RestoreLogin` {code} | `RestoreSession` {token, expires_ms, devices: [`RestoreDevice` {device, group (empty: no file backups), description, hostname, repo_password (empty without a group), btrfs (the PC has a folder of btrfs snapshots: agent or btrbk over SSH)}]} |
 | POST | `/api/v1/pcbackup/agent/restore-requests` | none (allowed addresses: `restore_request_sources`, default private/LAN, Tailscale, loopback; plain HTTP only with `restore_requests_over_http`; body ≤ 4 KiB; rate-limited) | `RestoreRequestCreate` {pc, fingerprint (required over TLS, the NAS' own), commit} | 201 `RestoreRequestCreated` {id, poll_token, nonce, sid, expires_ms}; 403, 409 `certificate_mismatch`, 429 `rate_limited` |
 | POST | `/api/v1/pcbackup/agent/restore-requests/{id}/reveal` | poll token (bearer) | `RestoreRequestReveal` {secret} | 204: shown to administrators now; 400 not the committed secret (request dropped), 409 revealed |

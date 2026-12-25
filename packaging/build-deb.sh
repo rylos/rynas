@@ -20,7 +20,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 IMAGE=${RYNAS_BUILDER_IMAGE:-rynas-deb-builder:trixie}
-RUST_IMAGE=${RUST_IMAGE:-rust:1.98-trixie}
+RUST_IMAGE=${RUST_IMAGE:-rust:1.99-trixie}
 CARGO_DEB_VERSION=${CARGO_DEB_VERSION:-3.8.0}
 BUILD_UI=0
 DOCKER=1

@@ -123,14 +123,14 @@ file manager in pure Rust with the same tabs and two panes, a transfer window, t
 |---|---|
 | **Storage** | mdadm arrays, btrfs/ext4 volumes, LUKS2, flexible RAID, chassis view, SMART, spin-down, zram |
 | **Files** | a full web file manager: upload, tabs and two panes, preview, labels and tags, advanced search, batch rename, folder sync, space analysis, SMB/SFTP connections ([more](#file-manager)) |
-| **Shares** | SMB (with Time Machine), NFS, per-user and per-group permissions, quotas, recycle bin |
+| **Shares** | SMB (with Time Machine), NFS, rsync, per-user and per-group permissions, quotas, recycle bin |
 | **Snapshots** | scheduled btrfs snapshots, file restore, rollback, system restore points, replication |
 | **Backup** | encrypted, deduplicated (restic format) to a NAS, USB disk or cloud, from the NAS or a USB drive; bare-metal backups of Linux PCs |
 | **Photos** | plugin: a photo and video library per user, timeline, albums, map, people, phone backup |
 | **Surveillance** | plugin: IP cameras, continuous and motion recording, timeline, alerts, retention by space and time |
 | **Docker & apps** | compose stacks with an editor, image update checks, and a curated app catalogue installed in a few clicks |
 | **Web access** | HTTPS for the interface and every app: `.local` names, Let's Encrypt via DNS, LAN/VPN rules, Tailscale |
-| **System** | users and groups, 2FA, network with safe rollback, apt repositories, scheduler, notifications, UPS |
+| **System** | users and groups, 2FA, network with safe rollback, firewall, apt repositories, scheduler, notifications, UPS |
 
 <table>
   <tr>
@@ -151,20 +151,19 @@ file manager in pure Rust with the same tabs and two panes, a transfer window, t
 
 ## Install
 
-Debian 13 (trixie), amd64. rynas has its own signed apt repository: add its key and source,
-then install it like any Debian package.
+Debian 13 (trixie), amd64. rynas has its own signed apt repository: add its source
+(it holds the key too), then install it like any Debian package.
 
 ```sh
-sudo curl -fsSL -o /usr/share/keyrings/rynas-archive-keyring.asc \
-  https://raw.githubusercontent.com/rylos/rynas/main/packaging/apt/rynas-archive-keyring.asc
 sudo curl -fsSL -o /etc/apt/sources.list.d/rynas.sources \
   https://raw.githubusercontent.com/rylos/rynas/main/packaging/apt/rynas.sources
 sudo apt update
 sudo apt install rynas
 ```
 
-Then open `https://<your-server>.local/` (or `http://<your-server>:8080/`) and sign in with an
-administrator account of the server. New versions show up in **System > Updates** and come
+Then open `https://<your-server>:8443/` (or `http://<your-server>:8080/`, which leads there; the
+browser warns once about the server's own certificate) and sign in with an administrator account
+of the server. New versions show up in **System > Updates** and come
 with `apt full-upgrade`, like the rest of Debian. The plugins (`rynas-photos`,
 `rynas-surveillance`) install the same way, or from **Apps and plugins**.
 

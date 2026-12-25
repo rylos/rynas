@@ -3,7 +3,7 @@
 # Native libraries linked by the workspace: PAM (rynasd), SQLite (config, notifications,
 # scheduler history), zstd (.rynasbak archives), OpenSSL through native-tls (notification
 # channels: SMTP, HTTPS webhooks); clang for bindgen.
-ARG RUST_IMAGE=rust:1.98-trixie
+ARG RUST_IMAGE=rust:1.99-trixie
 FROM ${RUST_IMAGE}
 ARG CARGO_DEB_VERSION=3.8.0
 RUN apt-get update \
