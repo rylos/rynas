@@ -29,6 +29,12 @@ pub fn held_by(driver: EventDriver) -> bool {
     matches!(driver, EventDriver::FoscamPoll | EventDriver::OnvifPull | EventDriver::OnvifPush)
 }
 
+/// Whether `ev` from `driver` lasts until the camera reports its end ([`held_by`], but for the
+/// events that never have one: an ONVIF line crossing ends with the quiet timeout).
+pub fn held(driver: EventDriver, ev: &NormalizedEvent) -> bool {
+    held_by(driver) && !ev.pulse
+}
+
 /// The streams and recorders of every camera.
 pub struct Pipeline {
     pub ingest: Arc<Ingest>,
@@ -133,14 +139,11 @@ impl Pipeline {
                 return (true, false);
             }
         };
-        let db = self.db.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            let c = db.lock().unwrap_or_else(|e| e.into_inner());
-            if store::set_rtsp_port(&c, id, port)? { store::one(&c, id) } else { Ok(None) }
-        })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
+        let (db, asked) = (self.db.clone(), e.camera.address.clone());
+        let saved = tokio::task::spawn_blocking(move || store::keep_rtsp_port(&db.lock().unwrap_or_else(|e| e.into_inner()), id, &asked, port))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
         match saved {
             Ok(Some(cam)) => {
                 let was = old.map_or_else(|| "none, 554 tried".to_string(), |p| p.to_string());
@@ -242,7 +245,7 @@ impl Pipeline {
         if let Some(a) = self.alerts.get() {
             a.on_event(id, driver, ev);
         }
-        if held_by(driver) {
+        if held(driver, ev) {
             self.recorder.event_held(id, ev);
         } else {
             self.recorder.event(id, ev);

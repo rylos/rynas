@@ -59,6 +59,10 @@ fn socket_url(id: u64, codecs: &str) -> Option<String> {
     Some(format!("{scheme}://{}{}/{path}?codecs={codecs}", loc.host().ok()?, api::BASE))
 }
 
+fn retry_s(lost: u32) -> u64 {
+    (1u64 << lost.clamp(1, 5)).min(30)
+}
+
 enum Op {
     /// Remove everything buffered (a new timeline on the same source buffer).
     Reset,
@@ -96,6 +100,12 @@ struct Inner {
     media_in: u32,
     /// The exact time to show once the first fragment is in.
     target: Option<u64>,
+    /// The newest seek asked for key frames only.
+    keyframes_only: bool,
+    /// The seek (its serial) already asked again on a connection of its own.
+    again: Option<u32>,
+    /// Sockets lost since the last `Hello`.
+    lost: u32,
     seek_at: f64,
     measuring: bool,
     frames: u32,
@@ -187,10 +197,15 @@ impl Inner {
         self.ws = Some(ws);
         self.ws_open = false;
         self.ws_cbs = vec![on_open, on_msg, on_close];
+        // a new connection knows nothing of the speed
+        if (self.rate - 1.0).abs() > 1e-3 {
+            self.send(&PlayClientMsg::Rate { x: self.rate as f32 });
+        }
     }
 
     fn socket_closed(&mut self) {
         self.drop_socket();
+        self.lost += 1;
         if !self.torn {
             self.emit(PEv::Closed);
         }
@@ -217,7 +232,22 @@ impl Inner {
                     self.emit(PEv::Jump { from_ms, to_ms });
                 }
                 Ok(PlayMsg::End { serial, at_ms }) if serial == self.serial => self.end_at = Some(at_ms),
-                Ok(PlayMsg::Error { code, .. }) => self.emit(PEv::Error(code)),
+                // the server ends the connection after it: left to its close, the same time
+                // would be asked again every two seconds for ever. A seek without an answer may
+                // have come behind the refused one (dragged past the last recording and back):
+                // asked once more, alone
+                Ok(PlayMsg::Error { code, .. }) => {
+                    self.drop_socket();
+                    match self.target {
+                        Some(t_ms) if !self.accept && self.again != Some(self.serial) => {
+                            self.again = Some(self.serial);
+                            self.connect();
+                            let (serial, keyframes_only) = (self.serial, self.keyframes_only);
+                            self.send(&PlayClientMsg::Seek { t_ms, serial, keyframes_only });
+                        }
+                        _ => self.emit(PEv::Error(code)),
+                    }
+                }
                 _ => {}
             }
         } else if let Ok(buf) = data.dyn_into::<ArrayBuffer>() {
@@ -234,6 +264,7 @@ impl Inner {
     /// A `Hello` of the newest serial: a new timeline on the same `<video>`.
     fn timeline(&mut self, h: PlayHello) {
         self.accept = true;
+        self.lost = 0;
         self.got_init = false;
         self.media_in = 0;
         self.ops.clear();
@@ -494,6 +525,9 @@ impl Tile {
                 appending_media: false,
                 media_in: 0,
                 target: None,
+                keyframes_only: false,
+                again: None,
+                lost: 0,
                 seek_at: 0.0,
                 measuring: false,
                 frames: 0,
@@ -527,6 +561,7 @@ impl Tile {
         i.end_at = None;
         i.ended = false;
         i.target = Some(t_ms);
+        i.keyframes_only = keyframes_only;
         i.media_in = 0;
         i.seek_at = now();
         i.measuring = true;
@@ -570,6 +605,12 @@ impl Tile {
 
     pub fn rate(&self) -> f64 {
         self.0.borrow().rate
+    }
+
+    /// Seconds before a lost connection is opened again (2, doubling up to 30 while nothing
+    /// answers).
+    pub fn retry_s(&self) -> u64 {
+        retry_s(self.0.borrow().lost)
     }
 
     /// The NAS time shown, once a timeline plays.
@@ -692,5 +733,15 @@ pub fn toggle_fullscreen(el: &web_sys::Element) {
         }
     } else {
         call(el, "requestFullscreen");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_connection_is_asked_again_ever_later() {
+        assert_eq!((0..8).map(retry_s).collect::<Vec<_>>(), [2, 2, 4, 8, 16, 30, 30, 30]);
     }
 }

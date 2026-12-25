@@ -57,8 +57,9 @@ fn may_alerts(ctx: &Ctx, user: &str, camera: u64) -> bool {
     ctx.registry.contains(camera) && rights::rights(&ctx.access, &ctx.registry.grants(), user, camera).alerts
 }
 
-/// Checks and tidies a rule.
-fn check(ctx: &Ctx, r: &mut AlertRuleInput) -> Result<(), Fail> {
+/// Checks and tidies a rule. `stored`: the rule it replaces; a camera or a user it already
+/// names passes though deleted since, or the rule could not even be switched off.
+fn check(ctx: &Ctx, r: &mut AlertRuleInput, stored: Option<&AlertRuleInput>) -> Result<(), Fail> {
     r.name = r.name.trim().to_string();
     let n = r.name.chars().count();
     if n == 0 || n > NAME_MAX || r.name.chars().any(char::is_control) {
@@ -80,7 +81,7 @@ fn check(ctx: &Ctx, r: &mut AlertRuleInput) -> Result<(), Fail> {
     r.kinds.dedup();
     r.cameras.sort_unstable();
     r.cameras.dedup();
-    if let Some(c) = r.cameras.iter().find(|c| !ctx.registry.contains(**c)) {
+    if let Some(c) = r.cameras.iter().find(|c| !ctx.registry.contains(**c) && !stored.is_some_and(|s| s.cameras.contains(c))) {
         return Err(bad(format!("no camera {c}")));
     }
     if let Some(s) = &mut r.schedule {
@@ -97,7 +98,7 @@ fn check(ctx: &Ctx, r: &mut AlertRuleInput) -> Result<(), Fail> {
     if a.users.len() > AUDIENCE_MAX || a.groups.len() > AUDIENCE_MAX {
         return Err(bad(format!("at most {AUDIENCE_MAX} users and groups")));
     }
-    if let Some(u) = a.users.iter().find(|u| ctx.access.user(u).is_none()) {
+    if let Some(u) = a.users.iter().find(|u| ctx.access.user(u).is_none() && !stored.is_some_and(|s| s.audience.users.contains(u))) {
         return Err(bad(format!("no user {u}")));
     }
     if a.groups.iter().any(|g| g.is_empty() || g.len() > 64 || g.chars().any(char::is_control)) {
@@ -122,8 +123,9 @@ fn check(ctx: &Ctx, r: &mut AlertRuleInput) -> Result<(), Fail> {
 
 /// The rules changed (`id`: this one): the evaluator follows.
 async fn reload(ctx: &Ctx, id: Option<u64>) -> Result<(), Fail> {
+    let generation = super::next_generation();
     let rules = with_db(ctx, store::rules).await?;
-    ctx.alerts.set_rules(rules, id);
+    ctx.alerts.set_rules(generation, rules, id);
     Ok(())
 }
 
@@ -136,7 +138,7 @@ async fn rules_list(State(ctx): State<Ctx>, h: HeaderMap) -> Result<Json<AlertRu
 async fn rule_create(State(ctx): State<Ctx>, h: HeaderMap, Json(mut body): Json<AlertRuleInput>) -> Result<Json<AlertRule>, Fail> {
     let user = user_of(&h)?;
     admin(&ctx, &user, "the alert rules")?;
-    check(&ctx, &mut body)?;
+    check(&ctx, &mut body, None)?;
     let now = now_ms();
     let r = with_db(&ctx, move |c| {
         let n: i64 = c.query_row("SELECT COUNT(*) FROM alert_rule", [], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -152,7 +154,8 @@ async fn rule_create(State(ctx): State<Ctx>, h: HeaderMap, Json(mut body): Json<
 async fn rule_update(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, Json(mut body): Json<AlertRuleInput>) -> Result<Json<AlertRule>, Fail> {
     let user = user_of(&h)?;
     admin(&ctx, &user, "the alert rules")?;
-    check(&ctx, &mut body)?;
+    let stored = with_db(&ctx, move |c| store::rule(c, id)).await?.ok_or_else(|| not_found("alert rule"))?;
+    check(&ctx, &mut body, Some(&stored.rule))?;
     let r = with_db(&ctx, move |c| store::update_rule(c, id, &body)).await?.ok_or_else(|| not_found("alert rule"))?;
     reload(&ctx, Some(id)).await?;
     tracing::info!("alert rule {id} changed by {user}");
@@ -307,7 +310,8 @@ async fn snapshot(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> 
     let user = user_of(&h)?;
     let row = with_db(&ctx, move |c| store::alert(c, id)).await?.ok_or_else(|| not_found("alert"))?;
     let cam = row.rec.camera_id;
-    let r = if ctx.registry.contains(cam) { rights::rights(&ctx.access, &ctx.registry.grants(), &user, cam) } else { Default::default() };
+    // a camera removed with its recordings kept still has its alerts' pictures
+    let r = if ctx.registry.playable(cam) { rights::rights(&ctx.access, &ctx.registry.grants(), &user, cam) } else { Default::default() };
     if !(r.alerts || r.live || r.playback) || !row.rec.snapshot {
         return Err(not_found("alert"));
     }

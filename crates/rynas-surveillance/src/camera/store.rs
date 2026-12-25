@@ -359,9 +359,9 @@ pub fn delete(c: &Connection, id: u64) -> Result<bool, String> {
 }
 
 /// Removes a camera but keeps its recordings (`DELETE cameras/{id}?recordings=keep`): the row
-/// stays, marked removed at `now_ms` and disabled, with its clips, recordings, locks,
-/// permissions and audit; its streams, own settings, alert rules' hooks, snoozes, webhooks and
-/// manual-recording choices go. Without any recording the camera is deleted outright.
+/// stays, marked removed at `now_ms` and disabled, with its streams, clips, recordings, locks,
+/// permissions and audit; its own settings, snoozes, webhooks and manual-recording choices go.
+/// Without any recording the camera is deleted outright.
 /// `false` when it did not exist (or was removed already).
 pub fn remove_keep(c: &Connection, id: u64, now_ms: u64) -> Result<bool, String> {
     let tx = c.unchecked_transaction().map_err(err)?;
@@ -462,6 +462,18 @@ pub fn set_probed(c: &Connection, id: u64, r: &ProbeResult) -> Result<bool, Stri
     Ok(true)
 }
 
+/// [`set_probed`] for what a probe of the camera at address `at` read, and the camera after it.
+/// `None` when the camera went or moved while the probe ran: another host's certificate and
+/// offers must not be kept for it.
+pub fn keep_probed(c: &Connection, id: u64, at: &CameraAddress, r: &ProbeResult) -> Result<Option<Camera>, String> {
+    // the RTSP port may have been read from the camera meanwhile
+    let probed_at = |a: &CameraAddress| CameraAddress { rtsp_port: None, ..a.clone() };
+    if one(c, id)?.is_none_or(|now| probed_at(&now.address) != probed_at(at)) || !set_probed(c, id, r)? {
+        return Ok(None);
+    }
+    one(c, id)
+}
+
 /// Sets the RTSP port read from the camera (`crate::rtsp_port`), marked as such; not a user's
 /// address change (the credentials stay). Writes nothing when the camera already has that port
 /// from the camera; `false` then, or when the camera does not exist.
@@ -473,6 +485,16 @@ pub fn set_rtsp_port(c: &Connection, id: u64, port: u16) -> Result<bool, String>
         )
         .map_err(err)?;
     Ok(n > 0)
+}
+
+/// [`set_rtsp_port`] for a port read from the camera at address `at`, and the camera after it.
+/// `None` when nothing was written: the camera had that port already, went, moved, or its port
+/// was changed while the camera was asked (a port the user typed stays).
+pub fn keep_rtsp_port(c: &Connection, id: u64, at: &CameraAddress, port: u16) -> Result<Option<Camera>, String> {
+    if one(c, id)?.is_none_or(|now| now.address != *at) || !set_rtsp_port(c, id, port)? {
+        return Ok(None);
+    }
+    one(c, id)
 }
 
 /// The driver that runs now (resolved by the supervisor).
@@ -727,6 +749,13 @@ mod tests {
         assert_eq!((cam.streams.len(), cam.event_driver), (1, EventDriver::Isapi));
         assert_eq!(offers(&c).unwrap()[&id], r.event_sources);
         assert!(!set_probed(&c, 99, &r).unwrap());
+        // a probe that ends after the camera moved keeps nothing
+        let later = ProbeResult { identity: ProbedIdentity { vendor: "Other".into(), ..Default::default() }, ..Default::default() };
+        let elsewhere = CameraAddress { host: "192.0.2.99".into(), ..cam.address.clone() };
+        assert!(keep_probed(&c, id, &elsewhere, &later).unwrap().is_none());
+        assert_eq!(one(&c, id).unwrap().unwrap().vendor, "ABUS");
+        let read = CameraAddress { rtsp_port: Some(8554), ..cam.address.clone() };
+        assert_eq!(keep_probed(&c, id, &read, &later).unwrap().unwrap().vendor, "Other");
     }
 
     /// A port read from the camera fills a missing one (marked), never a typed one; an edit
@@ -746,6 +775,13 @@ mod tests {
         assert!(!set_rtsp_port(&c, id, 88).unwrap());
         assert!(set_rtsp_port(&c, id, 8554).unwrap());
         assert!(!set_rtsp_port(&c, 99, 8554).unwrap());
+        // an answer of the camera kept only while its address is the one asked
+        let asked = one(&c, id).unwrap().unwrap().address;
+        let typed = CameraAddress { rtsp_port: Some(10554), ..asked.clone() };
+        assert!(keep_rtsp_port(&c, id, &typed, 554).unwrap().is_none());
+        assert!(keep_rtsp_port(&c, 99, &asked, 554).unwrap().is_none());
+        assert_eq!(keep_rtsp_port(&c, id, &asked, 554).unwrap().unwrap().address.rtsp_port, Some(554));
+        assert!(set_rtsp_port(&c, id, 8554).unwrap());
         // an edit that keeps the port keeps the mark
         let mut i = input();
         i.address.rtsp_port = Some(8554);

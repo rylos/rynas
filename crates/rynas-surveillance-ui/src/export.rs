@@ -233,6 +233,8 @@ pub fn LockDialog(tl: Tl) -> impl IntoView {
                 Ok(()) => {
                     tl.show_toast(t("tl.unlock.done").to_string());
                     tl.load(true);
+                    // the padlocks of the event cards
+                    tl.list_gen.update(|g| *g += 1);
                 }
                 Err(e) => {
                     err.try_set(Some(e));

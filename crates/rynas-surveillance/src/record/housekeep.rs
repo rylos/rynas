@@ -5,6 +5,7 @@
 //! (stopped, offline, disabled and removed ones too), every camera stopped at its limit, every
 //! folder's free-space margin and size cap, then the removed cameras left without recordings.
 //! First, the rows of folders rynasd removed (it removes only empty ones) leave the index.
+//! For a day after the wall clock jumped forward nothing goes by age ([`clock`]).
 //!
 //! Cheap when nothing is due: index queries and one `statvfs` per folder; files are deleted
 //! (the only disk writes) only when something expired or a folder is over its limits. A
@@ -14,7 +15,7 @@ use std::sync::Mutex;
 
 use rusqlite::Connection;
 
-use super::files;
+use super::{clock, files};
 use super::writer::Common;
 use crate::storage::Storage;
 
@@ -31,12 +32,21 @@ pub struct Cleanup {
     pub purged: Vec<u64>,
 }
 
+/// Looks at the wall clock before anything is deleted by age.
+fn look_at_clock(db: &Mutex<Connection>, now_ms: u64) {
+    if let Err(e) = clock::look(&db.lock().unwrap_or_else(|e| e.into_inner()), now_ms, clock::boot_ms()) {
+        tracing::warn!("retention: the clock's state: {e}");
+    }
+}
+
 /// Camera `cam`'s own limits now: deletes what they say and starts or ends its stop.
 pub(crate) fn camera(db: &Mutex<Connection>, storage: &Storage, common: &Common, cam: u64, now_ms: u64) -> usize {
+    look_at_clock(db, now_ms);
     match files::retention(db, &storage.ready_roots(), cam, now_ms) {
         Ok(r) => {
+            let n = r.deleted;
             common.note_retained(cam, r);
-            r.deleted
+            n
         }
         Err(e) => {
             tracing::warn!("camera {cam}: retention: {e}");
@@ -51,11 +61,8 @@ pub(crate) fn folders(db: &Mutex<Connection>, storage: &Storage, common: &Common
     let mut n = 0;
     for f in storage.folders() {
         let Ok(root) = f.check() else { continue };
-        match files::guard(db, &f, &root, 0, now_ms, space) {
-            Ok(g) => {
-                common.note_guard(f.id, &g);
-                n += g.deleted;
-            }
+        match common.rotate(db, &f, &root, 0, now_ms, space) {
+            Ok(g) => n += g.deleted,
             Err(e) => tracing::warn!("recordings folder {}: rotation: {e}", f.id),
         }
     }
@@ -64,6 +71,7 @@ pub(crate) fn folders(db: &Mutex<Connection>, storage: &Storage, common: &Common
 
 /// The whole cleanup (see the module's documentation).
 pub(crate) fn run(db: &Mutex<Connection>, storage: &Storage, common: &Common, now_ms: u64, space: &dyn Fn(&std::path::Path) -> Option<(u64, u64)>) -> Cleanup {
+    look_at_clock(db, now_ms);
     // rows of folders rynasd removed (it removes only empty ones): first, so a removed camera
     // left without recordings goes below
     if let Err(e) = files::drop_removed_folders(db, &storage.folders().iter().map(|f| f.id).collect::<Vec<_>>()) {
@@ -81,6 +89,9 @@ pub(crate) fn run(db: &Mutex<Connection>, storage: &Storage, common: &Common, no
         out.deleted += camera(db, storage, common, cam, now_ms);
     }
     out.rotated = folders(db, storage, common, now_ms, space);
+    if let Err(e) = files::drop_empty_clips(&db.lock().unwrap_or_else(|e| e.into_inner()), now_ms) {
+        tracing::warn!("cleanup: old clips without recordings: {e}");
+    }
     out.purged = crate::camera::store::purge_removed(&db.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or_else(|e| {
         tracing::warn!("cleanup: removed cameras: {e}");
         Vec::new()

@@ -123,9 +123,13 @@ impl Registry {
         Ok(())
     }
 
-    /// Replaces the removed cameras kept for their recordings.
+    /// Replaces the removed cameras kept for their recordings; the grants of cameras gone for
+    /// good go with them (the index cascades).
     pub fn set_removed(&self, v: BTreeMap<u64, (String, u64)>) {
+        let mut there: std::collections::BTreeSet<u64> = v.keys().copied().collect();
         *self.removed.write().unwrap_or_else(|e| e.into_inner()) = v;
+        there.extend(self.cameras.read().unwrap_or_else(|e| e.into_inner()).keys());
+        self.grants.write().unwrap_or_else(|e| e.into_inner()).retain(|g| g.camera_id.is_none_or(|c| there.contains(&c)));
     }
 
     /// A removed camera kept for its recordings: its last name.
@@ -179,9 +183,9 @@ impl Registry {
         self.cameras.write().unwrap_or_else(|e| e.into_inner()).get_mut(&id).map(f)
     }
 
-    /// Removes a camera; returns it. Its grants go too (the index cascades).
+    /// Removes a camera; returns it. Its grants stay until [`refresh_removed`] says whether its
+    /// recordings were kept: whoever could play them still can.
     pub fn remove(&self, id: u64) -> Option<Entry> {
-        self.grants.write().unwrap_or_else(|e| e.into_inner()).retain(|g| g.camera_id != Some(id));
         self.cameras.write().unwrap_or_else(|e| e.into_inner()).remove(&id)
     }
 
@@ -337,7 +341,7 @@ mod tests {
         e.camera.id = 1;
         r.put(e);
         let now = now_ms();
-        let ev = |kind| NormalizedEvent { camera: 1, kind, active: true, topic: "t".into(), raw: "<x/>".into(), received_at_ms: now, camera_time: None };
+        let ev = |kind| NormalizedEvent { camera: 1, kind, active: true, topic: "t".into(), raw: "<x/>".into(), received_at_ms: now, camera_time: None, pulse: false };
         r.on_event(1, EventDriver::Isapi, &ev(EventKind::Motion));
         assert_eq!(r.walk(1, now).unwrap().events.len(), 0, "no test running");
         r.update(1, |e| e.walk = Some(WalkTest { camera_id: 1, running: true, started_ms: now, until_ms: now + 60_000, ..Default::default() }));

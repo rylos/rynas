@@ -67,6 +67,8 @@ impl Sel<'_> {
                 let cams = if l.cameras.is_empty() { String::new() } else { format!("e.camera_id IN ({}) AND ", id_list(&l.cameras)) };
                 any.push(format!("({cams}{START} <= {} AND {end} >= {})", l.to_ms, l.from_ms));
             }
+            // in groups: SQLite refuses an expression 1000 levels deep (a lock is one level)
+            let any: Vec<String> = any.chunks(200).map(|c| format!("({})", c.join(" OR "))).collect();
             w.push(format!("({})", any.join(" OR ")));
         }
         Ok(w.join(" AND "))
@@ -272,6 +274,13 @@ pub(crate) mod tests {
         let locked = list(&c, &sel(&f(&[], false, true)), Page::default(), 50).unwrap();
         assert_eq!(ids(&locked), [11, 10], "the open manual clip reaches into the lock");
         assert!(locked.iter().all(|k| k.locked));
+        // thousands of locks
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+             INSERT INTO lock (camera_ids, from_ms, to_ms, by_user) SELECT '[1]', 100000 + i, 100000 + i, 'a' FROM n;",
+        )
+        .unwrap();
+        assert_eq!(ids(&list(&c, &sel(&f(&[], false, true)), Page::default(), 50).unwrap()), [11, 10]);
     }
 
     #[test]

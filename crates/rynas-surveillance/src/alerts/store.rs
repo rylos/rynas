@@ -92,6 +92,32 @@ pub fn delete_rule(c: &Connection, id: u64) -> Result<bool, String> {
     Ok(c.execute("DELETE FROM alert_rule WHERE id = ?1", [id as i64]).map_err(e)? > 0)
 }
 
+/// Takes the cameras that are no more (deleted, or removed with their recordings kept) out of
+/// the rules that name them; a rule left without any is switched off, since an empty list means
+/// every camera. The rules changed.
+pub fn drop_gone_cameras(c: &Connection) -> Result<Vec<AlertRule>, String> {
+    let named: Vec<AlertRule> = rules(c)?.into_iter().filter(|r| !r.rule.cameras.is_empty()).collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut st = c.prepare("SELECT id FROM camera WHERE removed_ms IS NULL").map_err(e)?;
+    let there: Vec<i64> = st.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+    let mut changed = Vec::new();
+    for mut r in named {
+        let before = r.rule.cameras.len();
+        r.rule.cameras.retain(|id| there.contains(&(*id as i64)));
+        if r.rule.cameras.len() == before {
+            continue;
+        }
+        if r.rule.cameras.is_empty() {
+            r.rule.enabled = false;
+        }
+        update_rule(c, r.id, &r.rule)?;
+        changed.push(r);
+    }
+    Ok(changed)
+}
+
 /// The default rules, once each (see [`super::ensure_default_rule`]): "Motion on any camera"
 /// and "Camera problems" (offline for [`rynas_api_types::surveillance::ALERT_OFFLINE_MIN`]
 /// minutes and back online, recording stopped on a full disk), both to the administrators'

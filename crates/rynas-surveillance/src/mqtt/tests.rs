@@ -141,7 +141,7 @@ async fn discovery_state_commands_and_will() {
 
     // motion: on, event, last event, snapshot; pulses keep it on; the quiet timeout ends it
     let snap_topic = format!("{base}/snapshot");
-    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Motion, active: true, at_ms: 1_700_000_000_000 }).unwrap();
+    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Motion, active: true, held: false, at_ms: 1_700_000_000_000 }).unwrap();
     broker.until(5, "motion on", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"ON") && br.retained(&snap_topic).is_some()).await;
     assert_eq!(broker.retained(&snap_topic).as_deref(), Some(JPEG));
     let ev = broker.log().into_iter().find(|l| l.topic == format!("{base}/event")).unwrap();
@@ -150,19 +150,40 @@ async fn discovery_state_commands_and_will() {
     assert_eq!((ev["active"].as_bool(), ev["kind"].as_str(), ev["camera_id"].as_u64()), (Some(true), Some("motion"), Some(id)));
     let last = json(&broker.retained(&format!("{base}/last_event")).unwrap());
     assert_eq!(last["time"], "2023-11-14T22:13:20Z");
-    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Motion, active: true, at_ms: 1_700_000_000_500 }).unwrap();
+    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Motion, active: true, held: false, at_ms: 1_700_000_000_500 }).unwrap();
     broker.until(5, "motion off after the quiet timeout", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"OFF")).await;
     broker.until(5, "the event's end", |br| br.count(&format!("{base}/event")) == 2).await;
     // a new start within 10 s: no new snapshot; an alert: one
-    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Line, active: true, at_ms: 1_700_000_010_000 }).unwrap();
+    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Line, active: true, held: false, at_ms: 1_700_000_010_000 }).unwrap();
     broker.until(5, "motion on again", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"ON")).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(broker.count(&snap_topic), 1);
     let rec = AlertRecord { id: 1, camera_id: id, camera: "Camera one".into(), kind: EventKind::Line, ..Default::default() };
     b.bus.send(Signal::Alert(Arc::new(rec))).unwrap();
     broker.until(5, "the alert's snapshot", |br| br.count(&snap_topic) == 2).await;
-    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Line, active: false, at_ms: 1_700_000_011_000 }).unwrap();
+    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Line, active: false, held: false, at_ms: 1_700_000_011_000 }).unwrap();
     broker.until(5, "motion off at the end", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"OFF")).await;
+
+    // events that report their end: a trigger's pulse and its quiet timeout do not end them,
+    // nor does another kind's end
+    let send = |kind, active, held| b.bus.send(Signal::Motion { camera: id, kind, active, held, at_ms: 1_700_000_020_000 }).unwrap();
+    send(EventKind::Motion, true, true);
+    send(EventKind::Pir, true, true);
+    send(EventKind::Manual, true, false);
+    broker.until(5, "a held motion on", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"ON")).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    send(EventKind::Motion, false, true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(broker.retained(&format!("{base}/motion")).as_deref(), Some(&b"ON"[..]), "the PIR still reports");
+    send(EventKind::Pir, false, true);
+    broker.until(5, "off at the last end", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"OFF")).await;
+    // a camera disabled during an event: nothing will report its end
+    send(EventKind::Motion, true, true);
+    broker.until(5, "on before it is disabled", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"ON")).await;
+    b.ctx.registry.update(id, |e| e.camera.enabled = false);
+    b.ctx.mqtt.cameras_changed();
+    broker.until(5, "off once disabled", |br| br.retained(&format!("{base}/motion")).as_deref() == Some(b"OFF")).await;
+    b.ctx.registry.update(id, |e| e.camera.enabled = true);
 
     // the record mode: a bad value is ignored, a good one saved, applied and its state retained
     broker.inject(&format!("{base}/record_mode/set"), b"always", false);
@@ -194,7 +215,8 @@ async fn discovery_state_commands_and_will() {
     let published = b.ctx.mqtt.status().published;
     assert!(published > 10, "{published}");
     b.ctx.mqtt.shutdown().await;
-    assert_eq!(broker.retained("rynas/surveillance/status").as_deref(), Some(&b"offline"[..]));
+    // sent before the stop ends, read by the broker a moment later
+    broker.until(5, "offline at the stop", |br| br.retained("rynas/surveillance/status").as_deref() == Some(b"offline")).await;
     broker.until(5, "the disconnect", |br| br.disconnects() >= 1).await;
     assert_eq!(b.ctx.mqtt.status().state, MqttState::Off);
 }
@@ -282,7 +304,7 @@ async fn real_broker() {
     let id = b.cam;
     let has = |t: &str, v: Option<&[u8]>| seen.lock().unwrap().get(t).is_some_and(|x| v.is_none_or(|v| x == v));
     until("discovery", || has(&format!("homeassistant/binary_sensor/rynas_{NAS}_{id}/motion/config"), None)).await;
-    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Motion, active: true, at_ms: now_ms() }).unwrap();
+    b.bus.send(Signal::Motion { camera: id, kind: EventKind::Motion, active: true, held: false, at_ms: now_ms() }).unwrap();
     until("motion on and the snapshot", || has(&format!("{base}/{id}/motion"), Some(b"ON")) && has(&format!("{base}/{id}/snapshot"), Some(JPEG))).await;
     watcher.publish(format!("{base}/{id}/record_mode/set"), rumqttc::QoS::AtLeastOnce, false, "off").await.unwrap();
     until("record mode off", || has(&format!("{base}/{id}/record_mode"), Some(b"off"))).await;

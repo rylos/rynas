@@ -139,7 +139,7 @@ impl Player {
 
     /// More can be sent now.
     pub fn wants_more(&self) -> bool {
-        self.started && !self.at_end && self.sent_90k < self.ack_90k + self.window_90k()
+        self.started && !self.at_end && self.sent_90k < self.ack_90k.saturating_add(self.window_90k())
     }
 
     pub fn at_end(&self) -> bool {
@@ -188,7 +188,7 @@ impl Player {
                 }
                 self.tail = Some((r.start_90k, r.id));
             } else {
-                let before = footage::rows_before(&locked(db), self.camera, t_90k).map_err(index_failed)?;
+                let before = footage::rows_before(&locked(db), self.camera, t_ms).map_err(index_failed)?;
                 let Some(r) = before.last() else { return Err((PlayErrorCode::NoFootage, "no recording at or after this time".into())) };
                 self.tail = Some((r.start_90k, r.id));
             }
@@ -267,6 +267,8 @@ impl Player {
                 self.pass(p);
                 continue;
             }
+            // what is announced here is taken back when the fragment cannot be read
+            let (mark, before) = (out.len(), (self.entry.clone(), self.origin_90k));
             if self.entry.is_some()
                 && let Some(e) = self.prev_end_90k
                 && frag.start_90k > e + HOLE_90K
@@ -304,9 +306,17 @@ impl Player {
                     return Ok(out);
                 }
                 Err(e) => {
-                    // a file deleted by retention meanwhile, or unreadable: go on after it
+                    // a file deleted by retention meanwhile, or unreadable: go on after it. The
+                    // hole it leaves is announced with the next one sent (`prev_end_90k` stays)
                     tracing::debug!("camera {} playback: {e}", self.camera);
-                    self.pass(p);
+                    out.truncate(mark);
+                    (self.entry, self.origin_90k) = before;
+                    let row = &self.rows[p.0];
+                    // a file that does not even open has nothing more to give
+                    let opened = self.file.as_ref().is_some_and(|f| f.0 == row.id);
+                    let at = if opened { p } else { (p.0, row.frags.len() - 1) };
+                    self.last = Some(at);
+                    self.pos = footage::next(&self.rows, at);
                 }
             }
         }
@@ -629,6 +639,25 @@ mod tests {
         assert_eq!(bins(&out).len(), 1);
     }
 
+    /// A file retention deleted while its rows were loaded: the client is told of the hole, and
+    /// a timeline never starts on footage that is not there.
+    #[test]
+    fn a_file_gone_meanwhile_is_a_hole() {
+        let fx = Fx::new();
+        let mut p = Player::new(1, fx.root.clone(), vec![VideoCodec::H264]);
+        p.seek(&fx.db, T0, 1, false).unwrap();
+        p.step(&fx.db).unwrap();
+        std::fs::remove_file(fx.root.join("1/main/a2.mp4")).unwrap();
+        let out = p.step(&fx.db).unwrap();
+        assert_eq!(texts(&out), [PlayMsg::Jump { serial: 1, from_ms: T0 + 4_000, to_ms: T0 + 20_000 }]);
+        assert_eq!(frag_info(&fx.init(), &bins(&out)[0]).0, 20 * 90_000);
+        let out = p.seek(&fx.db, T0 + 5_000, 2, false).unwrap();
+        let t = texts(&out);
+        let [PlayMsg::Hello(h)] = &t[..] else { panic!("one hello: {t:?}") };
+        assert_eq!((h.start_ms, h.origin_ms), (T0 + 20_000, T0 + 20_000));
+        assert_eq!(bins(&out).len(), 2, "one init and the first fragment");
+    }
+
     #[test]
     fn absurd_times_from_a_client_do_not_overflow() {
         let fx = Fx::new();
@@ -638,6 +667,9 @@ mod tests {
         p.ack(1, u64::MAX);
         p.rate(f32::INFINITY);
         assert!(!p.wants_more());
+        p.seek(&fx.db, T0, 2, false).unwrap();
+        p.ack(2, u64::MAX);
+        assert!(p.wants_more(), "a playhead past the end asks for all that follows");
         let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, u64::MAX, u64::MAX, 10).unwrap();
         assert!(rows.is_empty());
         assert_eq!(footage::locate(&rows, u64::MAX), None);

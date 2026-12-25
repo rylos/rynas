@@ -380,6 +380,12 @@ pub fn merge_top(shown: &mut Vec<AlertRecord>, page: Vec<AlertRecord>) {
     }
 }
 
+/// Whether a fresh first page meets what is shown. A tab hidden for a night asks nothing: more
+/// than a page of alerts later there is a hole between the two.
+pub fn joins(shown: &[AlertRecord], page: &[AlertRecord]) -> bool {
+    page.iter().any(|a| shown.iter().any(|s| s.id == a.id))
+}
+
 /// Appends an older page, skipping alerts already shown.
 pub fn append(shown: &mut Vec<AlertRecord>, page: Vec<AlertRecord>) {
     for a in page {
@@ -423,13 +429,18 @@ fn HistoryCard(cams: RwSignal<Vec<CameraSummary>>, admin: Signal<bool>) -> impl 
                 return;
             }
             match r {
-                Ok(h) if quiet => {
-                    items.try_update(|v| match v {
-                        Some(Ok(v)) => merge_top(v, h.alerts),
-                        other => *other = Some(Ok(h.alerts)),
+                Ok(h) if quiet && items.with_untracked(|v| matches!(v, Some(Ok(v)) if joins(v, &h.alerts))) => {
+                    items.try_update(|v| {
+                        if let Some(Ok(v)) = v {
+                            merge_top(v, h.alerts);
+                        }
                     });
                 }
+                // nothing changed: both are empty
+                Ok(h) if quiet && h.alerts.is_empty() && items.with_untracked(|v| matches!(v, Some(Ok(v)) if v.is_empty())) => {}
                 Ok(h) => {
+                    // an older page still on its way belongs to the list replaced here
+                    gen_.set_value(g + 1);
                     next.try_set(h.next_before);
                     items.try_set(Some(Ok(h.alerts)));
                 }
@@ -531,6 +542,15 @@ fn HistoryCard(cams: RwSignal<Vec<CameraSummary>>, admin: Signal<bool>) -> impl 
     }
 }
 
+/// A rule's name as shown: the two made with the plugin are stored in English until renamed.
+fn rule_name(name: &str) -> String {
+    match name {
+        "Motion on any camera" => t("al.rule_motion").to_string(),
+        "Camera problems" => t("al.rule_problems").to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// One alert of the history.
 #[component]
 fn AlertItem(rec: AlertRecord, admin: Signal<bool>, on_update: Callback<AlertRecord>) -> impl IntoView {
@@ -552,7 +572,7 @@ fn AlertItem(rec: AlertRecord, admin: Signal<bool>, on_update: Callback<AlertRec
         Some(p) => t(problem_key(p)),
         None => t(kind_key(rec.kind)),
     };
-    let rule = if rec.rule.is_empty() { t("al.rule_gone").to_string() } else { rec.rule.clone() };
+    let rule = if rec.rule.is_empty() { t("al.rule_gone").to_string() } else { rule_name(&rec.rule) };
     let open = crate::timeline::timeline_href(Some(cam), rec.start_ms, None);
     let thumb = rec.snapshot.then(|| format!("{}/alerts/{id}/snapshot.jpg", api::BASE));
     let camera = rec.camera.clone();
@@ -565,7 +585,8 @@ fn AlertItem(rec: AlertRecord, admin: Signal<bool>, on_update: Callback<AlertRec
             match api::send::<(), AlertRecord>("POST", &format!("{}/alerts/history/{id}/resend", api::BASE), None).await {
                 Ok(a) => {
                     resent.try_set(true);
-                    on_update.run(a);
+                    // the page may be gone
+                    on_update.try_run(a);
                 }
                 Err(e) => {
                     err.try_set(Some(e));
@@ -594,7 +615,7 @@ fn AlertItem(rec: AlertRecord, admin: Signal<bool>, on_update: Callback<AlertRec
                     <p class="sv-al-line sv-al-meta">
                         <span class="sv-al-time">{time}</span>
                         <span class="sv-al-rule">{rule}</span>
-                        {(rec.suppressed > 0).then(|| view! { <span class="sv-chip sv-al-more">{tf("al.more", &[("n", &rec.suppressed.to_string())])}</span> })}
+                        {(rec.suppressed > 0).then(|| view! { <span class="sv-chip sv-al-more">{if rec.suppressed == 1 { t("al.more_1").to_string() } else { tf("al.more", &[("n", &rec.suppressed.to_string())]) }}</span> })}
                         {(rec.resent > 0).then(|| view! { <span class="sv-al-resent">{tf("al.resent_n", &[("n", &rec.resent.to_string())])}</span> })}
                     </p>
                 </div>
@@ -678,7 +699,7 @@ impl RuleForm {
     pub fn of(r: &AlertRuleInput) -> RuleForm {
         let s = r.schedule.unwrap_or_default();
         RuleForm {
-            name: r.name.clone(),
+            name: rule_name(&r.name),
             enabled: r.enabled,
             kinds: r.kinds.clone(),
             cameras: r.cameras.clone(),
@@ -892,8 +913,11 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
             let _ = d.show_modal();
         }
     };
+    // cameras the edited rule names that are gone
+    let missing = Memo::new(move |_| cams.with(|l| form.with(|f| f.cameras.iter().copied().filter(|id| !l.iter().any(|c| c.id == *id)).collect::<Vec<_>>())));
     let close = move || {
-        if let Some(d) = dlg.get() {
+        // called after an answer too: the section may be gone
+        if let Some(Some(d)) = dlg.try_get_untracked() {
             d.close();
         }
     };
@@ -936,7 +960,8 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
             busy.try_set(false);
         });
     };
-    let toggle = move |r: AlertRule, on: bool| {
+    let toggle = move |r: AlertRule, switch: web_sys::HtmlInputElement| {
+        let on = switch.checked();
         row_err.set(None);
         let mut input = r.rule.clone();
         input.enabled = on;
@@ -945,8 +970,8 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
             match api::send::<_, AlertRule>("PUT", &format!("{}/alerts/rules/{id}", api::BASE), Some(&input)).await {
                 Ok(r) => replace(r),
                 Err(e) => {
-                    // the switch goes back
-                    replace(r);
+                    // the switch goes back (the rule did not change: its row is not drawn again)
+                    switch.set_checked(!on);
                     row_err.try_set(Some((id, e)));
                 }
             }
@@ -996,11 +1021,11 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
                         let enabled = r.rule.enabled;
                         let lines = cams.with_untracked(|c| names.with_value(|n| rule_lines(&r.rule, c, n)));
                         let (for_toggle, for_edit) = (r.clone(), r.clone());
-                        let switch_label = tf("al.rule.enabled_for", &[("name", &r.rule.name)]);
+                        let switch_label = tf("al.rule.enabled_for", &[("name", &rule_name(&r.rule.name))]);
                         view! {
                             <li class="sv-alr" class:sv-alr-off=!enabled>
                                 <div class="sv-alr-top">
-                                    <span class="sv-alr-name">{r.rule.name.clone()}</span>
+                                    <span class="sv-alr-name">{rule_name(&r.rule.name)}</span>
                                     {r.default.then(|| view! { <span class="sv-chip">{t("al.rule.default")}</span> })}
                                     <label class="sv-switch">
                                         <input
@@ -1008,7 +1033,7 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
                                             role="switch"
                                             aria-label=switch_label
                                             prop:checked=enabled
-                                            on:change=move |e| toggle(for_toggle.clone(), event_target_checked(&e))
+                                            on:change=move |e| toggle(for_toggle.clone(), event_target(&e))
                                         />
                                         <span>{if enabled { t("on") } else { t("off") }}</span>
                                     </label>
@@ -1142,10 +1167,15 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
                     <legend>{t("al.f.cameras")}</legend>
                     <div class="sv-al-checks">
                         {move || {
-                            cams.get()
+                            // a camera deleted since stays in the rule until it is unticked
+                            // (a rule left without cameras would mean all of them)
+                            let there = cams.get();
+                            let gone = missing.get().into_iter().map(|id| (id, format!("#{id}")));
+                            there
                                 .into_iter()
-                                .map(|c| {
-                                    let cid = c.id;
+                                .map(|c| (c.id, c.name))
+                                .chain(gone)
+                                .map(|(cid, name)| {
                                     view! {
                                         <label class="sv-check sv-check-inline">
                                             <input
@@ -1161,7 +1191,7 @@ fn RulesCard(cams: RwSignal<Vec<CameraSummary>>) -> impl IntoView {
                                                     })
                                                 }
                                             />
-                                            <span class="sv-wrap">{c.name}</span>
+                                            <span class="sv-wrap">{name}</span>
                                         </label>
                                     }
                                 })
@@ -1361,6 +1391,7 @@ mod tests {
         assert_eq!(v[2].state, AlertState::Sent);
         append(&mut v, vec![rec(4), rec(3)]);
         assert_eq!(v.iter().map(|a| a.id).collect::<Vec<_>>(), vec![7, 6, 5, 4, 3]);
+        assert!(joins(&v, &[rec(8), rec(7)]) && !joins(&v, &[rec(40), rec(39)]) && !joins(&[], &[rec(1)]) && !joins(&v, &[]));
     }
 
     #[test]

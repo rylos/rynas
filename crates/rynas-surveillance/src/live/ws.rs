@@ -533,6 +533,9 @@ impl Feed {
         let r = self.tl.lost(&mut out);
         self.send(out);
         self.held_from = None;
+        // the times may go back from here (the NAS clock was set back): no lag would show
+        // until they passed the old ones
+        self.newest = 0;
         r
     }
 

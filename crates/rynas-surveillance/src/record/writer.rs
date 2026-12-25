@@ -13,10 +13,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rusqlite::Connection;
@@ -66,6 +66,46 @@ pub(crate) struct Common {
     pub folder_rotated: Mutex<HashMap<u64, u64>>,
     /// When the daily cleanup last ran.
     pub cleanup_ms: Mutex<Option<u64>>,
+    /// Folder → what its deletions freed lately ([`Common::rotate`]).
+    pub freed: Mutex<HashMap<u64, Freed>>,
+    /// Folder → held while its rotation runs. One lock each: a slow volume, or one with a lot to
+    /// delete, must not hold back the recordings of the others.
+    pub rotating: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+}
+
+/// How long freed space is waited for: a btrfs commit interval (30 s) and the commit itself.
+const FREED_WAIT: Duration = Duration::from_secs(60);
+
+/// Space freed by deletions that the file system may not show yet: btrfs gives it back when it
+/// commits. Without it, every guard run until then would delete as much again.
+#[derive(Debug, Default)]
+pub(crate) struct Freed {
+    /// When, and the bytes still to be seen.
+    wait: Vec<(Instant, u64)>,
+    /// The free space at the last look (`None`: not looked at yet).
+    last: Option<u64>,
+}
+
+impl Freed {
+    fn add(&mut self, bytes: u64, now: Instant) {
+        self.wait.retain(|(at, b)| *b > 0 && now.saturating_duration_since(*at) < FREED_WAIT);
+        if bytes > 0 {
+            self.wait.push((now, bytes));
+        }
+    }
+
+    /// `free` as the file system says it, plus what it does not show yet.
+    fn credit(&mut self, free: u64, now: Instant) -> u64 {
+        let mut grown = self.last.map_or(0, |l| free.saturating_sub(l));
+        self.last = Some(free);
+        for (_, b) in &mut self.wait {
+            let n = grown.min(*b);
+            *b -= n;
+            grown -= n;
+        }
+        self.add(0, now);
+        self.wait.iter().fold(free, |f, (_, b)| f.saturating_add(*b))
+    }
 }
 
 fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -81,6 +121,12 @@ impl Common {
     /// A camera's retention outcome: stopped (with its error) while over its limit with
     /// `stop`, recording again once under it.
     pub(crate) fn note_retained(&self, cam: u64, r: files::Retained) {
+        if !r.freed.is_empty() {
+            let mut all = lk(&self.freed);
+            for (folder, bytes) in r.freed {
+                all.entry(folder).or_default().add(bytes, Instant::now());
+            }
+        }
         if r.over {
             let fresh = lk(&self.stopped).insert(cam, now_ms()).is_none();
             if fresh || lk(&self.errors).get(&cam).is_none_or(|e| e.code != CameraErrorCode::LimitReached) {
@@ -95,8 +141,44 @@ impl Common {
         }
     }
 
+    /// [`files::guard`] of `folder`, one run at a time (its writer and the cleanup may ask
+    /// together), counting the space of the last deletions the file system does not show yet.
+    pub(crate) fn rotate(&self, db: &Mutex<Connection>, folder: &Folder, root: &Path, bytes_per_s: u64, now_ms: u64, space: &dyn Fn(&Path) -> Option<(u64, u64)>) -> Result<files::Guarded, String> {
+        let one = self.rotation_of(folder.id);
+        let _run = lk(&one);
+        self.rotate_now(db, folder, root, bytes_per_s, now_ms, space)
+    }
+
+    /// [`Common::rotate`] for the folder's writer, which never waits: `None` while a run of the
+    /// cleanup is on, which does the same work.
+    pub(crate) fn try_rotate(&self, db: &Mutex<Connection>, folder: &Folder, root: &Path, bytes_per_s: u64, now_ms: u64, space: &dyn Fn(&Path) -> Option<(u64, u64)>) -> Option<Result<files::Guarded, String>> {
+        let one = self.rotation_of(folder.id);
+        let _run = match one.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(self.rotate_now(db, folder, root, bytes_per_s, now_ms, space))
+    }
+
+    fn rotation_of(&self, folder: u64) -> Arc<Mutex<()>> {
+        lk(&self.rotating).entry(folder).or_default().clone()
+    }
+
+    fn rotate_now(&self, db: &Mutex<Connection>, folder: &Folder, root: &Path, bytes_per_s: u64, now_ms: u64, space: &dyn Fn(&Path) -> Option<(u64, u64)>) -> Result<files::Guarded, String> {
+        let late = crate::storage::frees_late(root);
+        // `freed` only for a moment: the index thread and the other folders use it too
+        let seen = space(root).map(|(total, free)| (total, if late { lk(&self.freed).entry(folder.id).or_default().credit(free, Instant::now()) } else { free }));
+        let g = files::guard(db, folder, root, bytes_per_s, now_ms, |_| seen)?;
+        if late {
+            lk(&self.freed).entry(folder.id).or_default().add(g.bytes, Instant::now());
+        }
+        self.note_guard(folder.id, &g);
+        Ok(g)
+    }
+
     /// A folder's rotation outcome.
-    pub(crate) fn note_guard(&self, folder: u64, g: &files::Guarded) {
+    fn note_guard(&self, folder: u64, g: &files::Guarded) {
         if g.deleted == 0 {
             return;
         }
@@ -233,6 +315,8 @@ impl Writer {
                         drop(o.file);
                     }
                     self.clips.retain(|_, c| c.camera_id != camera_id);
+                    self.gop.remove(&camera_id);
+                    self.rate.remove(&camera_id);
                     let dir = self.root.join(camera_id.to_string());
                     match std::fs::remove_dir_all(&dir) {
                         Ok(()) => files::sync_dir(&self.root),
@@ -266,10 +350,10 @@ impl Writer {
             return;
         }
         if f.key {
+            // measured inside one file: between two clips it would be the time without footage
+            let same = !gap && self.files.get(&cam).is_some_and(|o| o.clip == clip);
             let g = self.gop.entry(cam).or_insert((f.time_90k, None));
-            if f.time_90k > g.0 {
-                *g = (f.time_90k, Some(f.time_90k - g.0));
-            }
+            *g = (f.time_90k, if same && f.time_90k > g.0 { Some(f.time_90k - g.0) } else { g.1 });
         }
         let cw = self.clips.entry(clip).or_insert(ClipW { camera_id: cam, origin: f.time_90k, next_seq: 1, last_90k: None, end_90k: None });
         if cw.last_90k.is_some_and(|l| f.time_90k <= l) {
@@ -319,6 +403,9 @@ impl Writer {
 
     /// A new file for `clip` starting with key frame `f`.
     fn open(&mut self, cam: u64, role: StreamRole, clip: u64, f: &Frame, gap: bool) -> Result<Open, (CameraErrorCode, String)> {
+        // frames are missing also after a failed write, a full disk or the camera's own limit:
+        // the timeline must not draw footage over that time
+        let gap = gap || self.clips.get(&clip).and_then(|c| c.end_90k).is_some_and(|end| f.time_90k > end + TICKS_PER_S);
         let cfg = video_config(&f.params).map_err(|e| (CameraErrorCode::StreamFailed, e))?;
         let init = rynas_mp4::init_segment(&[Track::video(1, cfg)]).map_err(|e| (CameraErrorCode::StreamFailed, e.to_string()))?;
         let room = self.run_guard(cam, true);
@@ -476,15 +563,15 @@ impl Writer {
         self.last_guard = Instant::now();
         let rate: u64 = self.rate.values().sum();
         let folder = self.storage.folder(self.folder_id).unwrap_or_else(|| Folder::plain(self.folder_id, &self.root, ""));
-        match files::guard(&self.db, &folder, &self.root, rate, now_ms(), crate::storage::space) {
-            Ok(g) => {
-                self.common.note_guard(self.folder_id, &g);
+        match self.common.try_rotate(&self.db, &folder, &self.root, rate, now_ms(), &crate::storage::space) {
+            None => true,
+            Some(Ok(g)) => {
                 if !g.ok {
                     self.common.set_error(cam, CameraErrorCode::DiskFull, "the recordings folder is full (free-space margin or size cap) and nothing more can be deleted".into());
                 }
                 g.ok
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 tracing::warn!("disk-full guard: {e}");
                 true
             }
@@ -497,5 +584,47 @@ fn code_of(e: &std::io::Error) -> CameraErrorCode {
         CameraErrorCode::DiskFull
     } else {
         CameraErrorCode::NoStorage
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rotation that takes long holds back only its own folder, and its writer does not wait.
+    #[test]
+    fn a_rotation_does_not_hold_back_the_other_folders() {
+        let c = Common::default();
+        let db = Mutex::new(Connection::open_in_memory().unwrap());
+        let room = |_: &Path| Some((1_000_000_000_000u64, 900_000_000_000u64));
+        let root = Path::new("/nonexistent");
+        let one = c.rotation_of(1);
+        let run = lk(&one);
+        assert!(c.try_rotate(&db, &Folder::plain(1, root, "a"), root, 0, 0, &room).is_none());
+        assert!(c.rotate(&db, &Folder::plain(2, root, "b"), root, 0, 0, &room).unwrap().ok);
+        drop(run);
+        assert!(c.try_rotate(&db, &Folder::plain(1, root, "a"), root, 0, 0, &room).unwrap().unwrap().ok);
+    }
+
+    /// btrfs shows the space of deleted files as free only when it commits: until then the
+    /// guard counts it, and no longer than [`FREED_WAIT`].
+    #[test]
+    fn space_freed_but_not_shown_yet_is_counted_once() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut f = Freed::default();
+        assert_eq!(f.credit(1000, at(0)), 1000, "nothing deleted: as the file system says");
+        f.add(500, at(0));
+        assert_eq!(f.credit(900, at(10)), 1400, "not shown yet (100 written meanwhile)");
+        f.add(200, at(10));
+        assert_eq!(f.credit(1300, at(20)), 1600, "400 shown: 100 and 200 to come");
+        assert_eq!(f.credit(1600, at(30)), 1600, "all shown");
+        f.add(300, at(30));
+        assert_eq!(f.credit(1500, at(89)), 1800);
+        assert_eq!(f.credit(1500, at(91)), 1500, "waited long enough: it is not coming back");
+        // a camera's own limit deleted before the first look at the folder
+        let mut f = Freed::default();
+        f.add(300, at(0));
+        assert_eq!(f.credit(1000, at(1)), 1300);
     }
 }

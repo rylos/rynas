@@ -269,7 +269,7 @@ pub fn parse_http_date(s: &str) -> Option<i64> {
     let year: i64 = p.next()?.parse().ok()?;
     let mut hms = p.next()?.split(':').map(|x| x.parse::<i64>().ok());
     let (h, m, sec) = (hms.next()??, hms.next()??, hms.next()??);
-    if p.next()? != "GMT" || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 {
+    if p.next()? != "GMT" || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..=60).contains(&sec) {
         return None;
     }
     // days from civil (H. Hinnant)
@@ -385,6 +385,8 @@ mod tests {
         assert_eq!(parse_http_date("Sat, 13 Dec 2026 00:00:00 GMT"), Some(1_797_120_000_000));
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(parse_http_date("06 Nov 1994 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 9223372036854775807 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 -8:49:37 GMT"), None);
         assert_eq!(parse_http_date("Sun, 06 Foo 1994 08:49:37 GMT"), None);
     }
 

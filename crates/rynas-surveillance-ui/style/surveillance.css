@@ -168,10 +168,10 @@ rynas-surveillance {
 .sv-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sv-field label { font-weight: 600; font-size: 0.9rem; }
 .sv-main input[type=text], .sv-main input[type=password], .sv-main input[type=number], .sv-main select {
-  font: inherit; color: inherit; background: var(--bg-sunken, transparent); border: 1px solid var(--border-strong, rgba(127, 127, 127, 0.5));
+  font: inherit; color: inherit; background: var(--field, var(--bg-sunken, transparent)); border: 1px solid var(--border-strong, rgba(127, 127, 127, 0.5));
   border-radius: 8px; padding: 6px 8px; min-height: 36px; width: 100%; min-width: 0;
 }
-.sv-main input:disabled, .sv-main select:disabled { opacity: 0.6; }
+.sv-main input:disabled, .sv-main select:disabled, .sv-al-dialog input:disabled { opacity: 0.6; background: var(--surface-2, transparent); }
 .sv-num { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .sv-num input { flex: 1 1 100px; width: auto !important; }
 .sv-unit { color: var(--text-muted, inherit); font-size: 0.9rem; }
@@ -379,7 +379,7 @@ rynas-surveillance {
 .sv-rec-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 8px; flex-basis: 100%; min-width: 0; }
 .sv-rec-field { display: flex; flex-direction: column; gap: 2px; font-size: 0.875rem; min-width: 0; }
 .sv-main .sv-rec-form input[type=time], .sv-main .sv-rec-form input[type=number], .sv-main .sv-rec-form select {
-  font: inherit; color: inherit; background: var(--bg-sunken, transparent); border: 1px solid var(--border-strong, rgba(127, 127, 127, 0.5));
+  font: inherit; color: inherit; background: var(--field, var(--bg-sunken, transparent)); border: 1px solid var(--border-strong, rgba(127, 127, 127, 0.5));
   border-radius: 8px; padding: 4px 8px; min-height: 32px; width: auto; max-width: 100%;
 }
 .sv-main .sv-rec-form input[type=number] { width: 7em; }
@@ -583,7 +583,7 @@ rynas-surveillance {
 .sv-snz-menu { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-basis: 100%; min-width: 0; }
 .sv-snz-all { flex-basis: 100%; }
 .sv-snz-open { flex-basis: 100%; }
-.sv-ltile .sv-snz { flex: 0 1 auto; }
+.sv-ltile .sv-snz { flex: 0 1 auto; margin-top: 0; }
 .sv-ltile .sv-snz.sv-snz-open { flex-basis: 100%; }
 .sv-cam-snooze { margin: 0 0 12px; max-width: 960px; }
 .sv-snz-list { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -637,7 +637,7 @@ rynas-surveillance {
 .sv-al-offline .sv-unit { overflow-wrap: anywhere; min-width: 0; }
 .sv-kdot.sv-al-pb { background: var(--danger, #f37575); border-radius: 2px; }
 .sv-al-dialog input[type=text], .sv-al-dialog input[type=number], .sv-al-dialog input[type=time], .sv-wh-dialog textarea {
-  font: inherit; color: inherit; background: var(--bg-sunken, transparent); border: 1px solid var(--border-strong, rgba(127, 127, 127, 0.5));
+  font: inherit; color: inherit; background: var(--field, var(--bg-sunken, transparent)); border: 1px solid var(--border-strong, rgba(127, 127, 127, 0.5));
   border-radius: 8px; padding: 6px 8px; min-height: 36px; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
 }
 .sv-al-dialog input[type=time] { width: auto; }
@@ -684,5 +684,5 @@ rynas-surveillance {
   .sv-al-thumb { width: 96px; height: 54px; }
   .sv-switch { margin-left: 0; }
   .sv-al-dialog, .sv-wh-dialog { padding: 12px 14px; }
-  .sv-al .sv-button, .sv-snz .sv-button, .sv-mq-form .sv-button, .sv-mq-pw .sv-button, .sv-wh .sv-button, .sv-wh-add .sv-button, .sv-al-dialog .sv-button, .sv-wh-dialog .sv-button { min-height: 40px; }
+  .sv-al .sv-button, .sv-snz .sv-button, .sv-ltile-actions .sv-button, .sv-mq-form .sv-button, .sv-mq-pw .sv-button, .sv-wh .sv-button, .sv-wh-add .sv-button, .sv-al-dialog .sv-button, .sv-wh-dialog .sv-button { min-height: 40px; }
 }

@@ -15,7 +15,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -24,7 +23,7 @@ use rynas_api_types::surveillance::AuditAction;
 
 use super::footage::{self, FileRow, HOLE_90K};
 use super::plan::{self, Plan, RangeAsk};
-use crate::server::{Activity, Ctx, Fail, user_of, with_db};
+use crate::server::{Ctx, Fail, user_of, with_db};
 
 /// Longest range of one `view.mp4`, export file or VOD playlist.
 pub const RANGE_MAX_MS: u64 = 7 * 86_400_000;
@@ -113,9 +112,12 @@ fn put(r: &mut Response, k: header::HeaderName, v: &str) {
     }
 }
 
-/// The head of a ranged answer of `total` bytes: status and the range to send.
+/// The head of a ranged answer of `total` bytes: status and the range to send. A client that
+/// goes on with another body than this one (`If-Range`: the footage grew or was partly deleted
+/// since) gets it whole: joined, the two would be a broken file.
 fn ranged(h: &HeaderMap, etag: &str, total: u64) -> Result<(StatusCode, u64, u64), Box<Response>> {
-    let ask = plan::parse_range(h.get(header::RANGE).and_then(|v| v.to_str().ok()), total);
+    let same = h.get(header::IF_RANGE).is_none_or(|v| v.to_str().is_ok_and(|v| v.trim() == etag));
+    let ask = plan::parse_range(h.get(header::RANGE).filter(|_| same).and_then(|v| v.to_str().ok()), total);
     match ask {
         RangeAsk::Unsatisfiable => {
             let mut r = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
@@ -257,35 +259,6 @@ async fn vod(State(ctx): State<Ctx>, h: HeaderMap, UrlPath(id): UrlPath<u64>, ur
     Ok(r)
 }
 
-/// A file's bytes `[a, b]`, read on a blocking thread.
-fn stream_file(path: PathBuf, a: u64, b: u64, activity: Arc<Activity>) -> Body {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
-    activity.begin();
-    tokio::task::spawn_blocking(move || {
-        let r = (|| {
-            let mut f = std::fs::File::open(&path)?;
-            f.seek(SeekFrom::Start(a))?;
-            let mut f = f.take(b + 1 - a);
-            loop {
-                let mut buf = vec![0u8; plan::CHUNK];
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                buf.truncate(n);
-                if tx.blocking_send(Ok(buf)).is_err() {
-                    return Ok(());
-                }
-            }
-        })();
-        if let Err(e) = r {
-            let _ = tx.blocking_send(Err(e));
-        }
-        activity.end();
-    });
-    Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) }))
-}
-
 /// `GET cameras/{id}/rec/{rec}.mp4`.
 async fn rec(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): UrlPath<(u64, String)>) -> Result<Response, Fail> {
     let user = user_of(&h)?;
@@ -318,7 +291,16 @@ async fn rec(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): UrlPath<
         Ok(v) => v,
         Err(r) => return Ok(*r),
     };
-    let body = stream_file(path, a, b, ctx.activity.clone());
+    let f = tokio::task::spawn_blocking(move || -> std::io::Result<std::io::Take<std::fs::File>> {
+        let mut f = std::fs::File::open(&path)?;
+        f.seek(SeekFrom::Start(a))?;
+        Ok(f.take(b + 1 - a))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r.map_err(|e| e.to_string()))
+    .map_err(|e| super::internal("the recording", e))?;
+    let body = plan::body(f, ctx.activity.clone());
     Ok(head(Response::new(body), status, a, b, len, &etag, "video/mp4", None))
 }
 
@@ -326,6 +308,7 @@ async fn rec(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): UrlPath<
 mod tests {
     use super::*;
     use crate::playback::fixture::{Fx, T0};
+    use axum::body::Body;
 
     fn plan_at(fx: &Fx, from: u64, to: u64) -> Arc<Plan> {
         let rows = footage::rows_from(&fx.db.lock().unwrap(), 1, from * 90, to * 90, 100).unwrap();
@@ -367,6 +350,13 @@ mod tests {
         assert_eq!(ranged(&hm("bytes=10-19"), "\"e\"", total).unwrap(), (StatusCode::PARTIAL_CONTENT, 10, 19));
         assert_eq!(ranged(&hm("bytes=10-"), "\"e\"", total).unwrap(), (StatusCode::PARTIAL_CONTENT, 10, total - 1));
         assert_eq!(ranged(&hm("bytes=-100"), "\"e\"", total).unwrap(), (StatusCode::PARTIAL_CONTENT, total - 100, total - 1));
+        let resumed = |e: &str| {
+            let mut h = hm("bytes=10-");
+            h.insert(header::IF_RANGE, HeaderValue::from_str(e).unwrap());
+            ranged(&h, "\"e\"", total).unwrap()
+        };
+        assert_eq!(resumed("\"e\""), (StatusCode::PARTIAL_CONTENT, 10, total - 1));
+        assert_eq!(resumed("\"old\""), (StatusCode::OK, 0, total - 1), "another body: whole");
         let r = ranged(&hm(&format!("bytes={total}-")), "\"e\"", total).unwrap_err();
         assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(r.headers()[header::CONTENT_RANGE], format!("bytes */{total}").as_str());
@@ -405,6 +395,20 @@ mod tests {
         let one = footage::Roots::of([(1, fx.root.clone())]);
         let plan = plan::build(&one, &rows, T0 + 3000, T0 + 21_000, String::new()).unwrap().unwrap();
         assert_eq!(plan.frags.len(), 3);
+    }
+
+    /// A camera changed from the main to the sub stream (or back) keeps its whole footage.
+    #[test]
+    fn footage_of_both_streams_is_found() {
+        let fx = Fx::new();
+        let c = fx.db.lock().unwrap();
+        let rows = || footage::rows_from(&c, 1, T0 * 90, (T0 + 60_000) * 90, 100).unwrap().iter().map(|r| r.id).collect::<Vec<_>>();
+        let all = rows();
+        assert!(all.contains(&3) && all.len() > 1, "{all:?}");
+        c.execute("UPDATE recording SET role = 'sub' WHERE id = 3", []).unwrap();
+        assert_eq!(rows(), all);
+        let last = footage::rows_before(&c, 1, T0 + 60_000).unwrap();
+        assert_eq!(last.last().map(|r| r.id), all.last().copied());
     }
 
     #[test]

@@ -492,8 +492,11 @@ async fn session(t: &Target, hub: &StreamHub, errors: &Errors, group: &Arc<Sessi
     let mut clock = Clock::default();
     let mut params: Option<Arc<VideoParams>> = None;
     let mut first = true;
+    // counted from the last frame handed on: a camera whose video stopped may go on sending
+    // RTCP reports, and frames without parameters are nothing to record
+    let mut last_frame = tokio::time::Instant::now();
     loop {
-        let item = match tokio::time::timeout(STALL_TIMEOUT, d.next()).await {
+        let item = match tokio::time::timeout_at(last_frame + STALL_TIMEOUT, d.next()).await {
             Err(_) => return error(CameraErrorCode::StreamFailed, format!("video stream: no frame for {} s", STALL_TIMEOUT.as_secs())),
             Ok(None) => return error(CameraErrorCode::StreamFailed, "video stream: the camera ended it"),
             Ok(Some(Err(e))) => return session_error(&e, t),
@@ -527,6 +530,10 @@ async fn session(t: &Target, hub: &StreamHub, errors: &Errors, group: &Arc<Sessi
             match Clock::drift(time_90k, now) {
                 Drift::Fine => {}
                 Drift::Behind => {
+                    if now - time_90k > u64::from(MAX_JUMP_S) * TICKS_PER_S {
+                        // the NAS clock was set forward: a hole, not one frame that long
+                        hub.push(HubItem::Lost { at_ms: time_90k / 90 });
+                    }
                     clock.reanchor(true);
                     time_90k = clock.time(ts.elapsed(), ts.clock_rate().get(), now);
                 }
@@ -539,6 +546,7 @@ async fn session(t: &Target, hub: &StreamHub, errors: &Errors, group: &Arc<Sessi
             }
         }
         hub.push(HubItem::Frame(Arc::new(Frame { time_90k, key, data: Bytes::from(f.into_data()), params: p })));
+        last_frame = tokio::time::Instant::now();
     }
 }
 

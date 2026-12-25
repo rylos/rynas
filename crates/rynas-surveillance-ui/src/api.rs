@@ -99,6 +99,7 @@ impl Err {
             c::BAD_REQUEST => "err.bad_request",
             c::CONFLICT => "err.conflict",
             c::BACKEND_UNAVAILABLE => "err.backend",
+            c::INTERNAL => "err.internal",
             _ if self.status == 401 => "err.unauth",
             _ => "err.other",
         }

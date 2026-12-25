@@ -671,7 +671,7 @@ impl Poller {
         let state = DevState::from_cgi(r);
         for (kind, topic, active) in edges(&self.prev, &state) {
             tracing::debug!(camera = self.camera, topic, active, "foscam event");
-            let ev = NormalizedEvent { camera: self.camera, kind, active, topic: topic.into(), raw: raw.to_string(), received_at_ms: now, camera_time: None };
+            let ev = NormalizedEvent { camera: self.camera, kind, active, topic: topic.into(), raw: raw.to_string(), received_at_ms: now, camera_time: None, pulse: false };
             match sink.events.try_send(ev) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => tracing::warn!(camera = self.camera, topic, active, "event channel full: event dropped"),

@@ -15,6 +15,8 @@ pub struct EvIn {
     pub camera: u64,
     pub kind: EventKind,
     pub active: bool,
+    /// The event still going on, told again ([`Evaluator::repeated`]): it is no other event.
+    pub repeat: bool,
     /// NAS receive time, Unix ms.
     pub at_ms: u64,
     /// Local weekday (0 Monday … 6 Sunday) and minute of the day of `at_ms`, NAS zone.
@@ -81,7 +83,13 @@ struct Track {
 #[derive(Debug, Default)]
 pub struct Evaluator {
     tracks: HashMap<(u64, u64), Track>,
+    /// The events going on, by camera and kind: when each was last told.
+    going: HashMap<(u64, EventKind), u64>,
 }
+
+/// A camera that tells an event again and again while it lasts, and maybe never its end
+/// (about once a second), tells of another one after a silence this long.
+const REPEAT_MS: u64 = 3_000;
 
 /// Whether `rule` takes the event (enabled, camera, kind, start, schedule); the count and the
 /// cooldown aside.
@@ -98,24 +106,43 @@ pub fn qualifies(rule: &AlertRule, ev: &EvIn) -> bool {
 }
 
 impl Evaluator {
-    /// The decisions of `ev` against `rules`.
+    /// Whether an event is one already going on, told again. `held`: the camera reports the
+    /// end, so it goes on until then; without, until a silence of [`REPEAT_MS`]. To be asked
+    /// once for every event, ends too; not for those that have no duration (each is another).
+    pub fn repeated(&mut self, camera: u64, kind: EventKind, active: bool, held: bool, at_ms: u64) -> bool {
+        if !active {
+            self.going.remove(&(camera, kind));
+            return false;
+        }
+        self.going.insert((camera, kind), at_ms).is_some_and(|last| held || at_ms.abs_diff(last) < REPEAT_MS)
+    }
+
+    /// The decisions of `ev` against `rules`. An event told again counts neither for "N in T"
+    /// nor among the folded ones; it does fire after the cooldown: something still goes on.
     pub fn evaluate(&mut self, rules: &[AlertRule], ev: &EvIn) -> Vec<Decision> {
         let mut out = Vec::new();
         for rule in rules.iter().filter(|r| qualifies(r, ev)) {
             let t = self.tracks.entry((rule.id, ev.camera)).or_default();
             let cooldown = u64::from(rule.rule.cooldown_s) * 1000;
+            // by distance: after the NAS clock stepped back the alerts must not wait for it to
+            // catch up
             if let (Some(last), Some(slot)) = (t.last_fire_ms, &t.slot)
-                && ev.at_ms < last.saturating_add(cooldown)
+                && ev.at_ms.abs_diff(last) < cooldown
             {
-                slot.suppressed.fetch_add(1, Ordering::SeqCst);
+                if !ev.repeat {
+                    slot.suppressed.fetch_add(1, Ordering::SeqCst);
+                }
                 out.push(Decision::Suppressed { rule_id: rule.id, slot: slot.clone() });
                 continue;
             }
             let count = rule.rule.count.max(1) as usize;
             if count > 1 {
+                if ev.repeat {
+                    continue;
+                }
                 let window = u64::from(rule.rule.window_s) * 1000;
                 t.times.push_back(ev.at_ms);
-                while t.times.front().is_some_and(|&f| f.saturating_add(window) < ev.at_ms) {
+                while t.times.front().is_some_and(|&f| f.abs_diff(ev.at_ms) > window) {
                     t.times.pop_front();
                 }
                 if t.times.len() < count {
@@ -159,11 +186,21 @@ mod tests {
     }
 
     fn ev(camera: u64, at_ms: u64) -> EvIn {
-        EvIn { camera, kind: EventKind::Motion, active: true, at_ms, weekday: 0, minute: 600 }
+        EvIn { camera, kind: EventKind::Motion, active: true, repeat: false, at_ms, weekday: 0, minute: 600 }
     }
 
     fn fires(d: &[Decision]) -> usize {
         d.iter().filter(|d| matches!(d, Decision::Fire { .. })).count()
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_silence_the_alerts() {
+        let rules = vec![rule(1, |r| r.cooldown_s = 60)];
+        let mut e = Evaluator::default();
+        assert_eq!(fires(&e.evaluate(&rules, &ev(1, 7_200_000))), 1);
+        assert_eq!(fires(&e.evaluate(&rules, &ev(1, 7_199_000))), 0, "a small step stays in the cooldown");
+        assert_eq!(fires(&e.evaluate(&rules, &ev(1, 3_600_000))), 1);
+        assert_eq!(fires(&e.evaluate(&rules, &ev(1, 3_630_000))), 0);
     }
 
     #[test]
@@ -185,6 +222,44 @@ mod tests {
         // after the cooldown: a new alert, the old one's folded events to write
         let d = e.evaluate(&rules, &ev(7, 1_000_000 + 61_000));
         assert!(matches!(&d[0], Decision::Fire { flush: Some(f), .. } if f.suppressed() == 19));
+    }
+
+    /// A camera that says "motion" every second while it lasts: one event.
+    #[test]
+    fn an_event_told_again_is_no_other_event() {
+        let rules = vec![rule(1, |_| {}), rule(2, |r| {
+            r.count = 3;
+            r.window_s = 10;
+        })];
+        let mut e = Evaluator::default();
+        let told = |e: &mut Evaluator, t: u64| {
+            let repeat = e.repeated(1, EventKind::Motion, true, false, t);
+            (repeat, e.evaluate(&rules, &EvIn { repeat, ..ev(1, t) }))
+        };
+        let (repeat, d) = told(&mut e, 100_000);
+        assert!(!repeat && fires(&d) == 1);
+        let Decision::Fire { slot, .. } = &d[0] else { panic!() };
+        for s in 1..=59 {
+            let (repeat, d) = told(&mut e, 100_000 + s * 1000);
+            assert!(repeat && fires(&d) == 0, "{s}");
+        }
+        assert_eq!(slot.suppressed(), 0);
+        let (repeat, d) = told(&mut e, 160_000);
+        assert!(repeat && fires(&d) == 1, "still going on after the cooldown");
+        // after a silence, or its end: another one
+        assert!(!told(&mut e, 163_000).0);
+        assert!(!e.repeated(1, EventKind::Motion, false, false, 163_100));
+        let (repeat, d) = told(&mut e, 163_200);
+        assert!(!repeat && fires(&d) == 0, "the second within 10 s");
+        assert!(!e.repeated(1, EventKind::Motion, false, false, 163_300));
+        let (repeat, d) = told(&mut e, 163_400);
+        assert!(!repeat && fires(&d) == 1, "the third within 10 s: rule 2");
+        // a camera that reports ends: until then, however long the silence
+        assert!(!e.repeated(2, EventKind::Pir, true, true, 1_000));
+        assert!(e.repeated(2, EventKind::Pir, true, true, 60_000));
+        assert!(!e.repeated(2, EventKind::Motion, true, true, 60_000), "another kind");
+        assert!(!e.repeated(2, EventKind::Pir, false, true, 61_000));
+        assert!(!e.repeated(2, EventKind::Pir, true, true, 61_001));
     }
 
     #[test]

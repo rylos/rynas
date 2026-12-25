@@ -15,7 +15,7 @@ use crate::media::TICKS_PER_MS;
 pub fn parse_month(s: &str) -> Option<(i16, i8)> {
     let (y, m) = s.split_once('-')?;
     let (y, m): (i16, i8) = (y.parse().ok()?, m.parse().ok()?);
-    (y.to_string().len() == 4 && m.to_string().len() <= 2 && (1..=12).contains(&m) && (1970..=9999).contains(&y)).then_some((y, m))
+    (y.to_string().len() == 4 && m.to_string().len() <= 2 && (1..=12).contains(&m) && (1970..9999).contains(&y)).then_some((y, m))
 }
 
 /// The month holding `t_ms` in `tz`.
@@ -101,6 +101,7 @@ mod tests {
     fn months_are_read() {
         assert_eq!(parse_month("2026-03"), Some((2026, 3)));
         assert_eq!(parse_month("2026-3"), Some((2026, 3)));
+        assert!(parse_month("9999-12").is_none(), "its end is no date");
         assert!(parse_month("2026-13").is_none() && parse_month("26-01").is_none() && parse_month("x").is_none());
         let rome = TimeZone::get("Europe/Rome").unwrap();
         // 2026-03-31T22:30Z is April 1st in Rome

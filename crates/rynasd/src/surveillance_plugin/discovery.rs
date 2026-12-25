@@ -130,14 +130,15 @@ fn parse_answer(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
     if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
         let (mut body, mut at) = (Vec::new(), 0);
         loop {
-            let line_end = rest[at..].windows(2).position(|w| w == b"\r\n").ok_or("cut chunked answer")? + at;
+            // past the end when the answer was cut right after a chunk
+            let line_end = rest.get(at..).and_then(|r| r.windows(2).position(|w| w == b"\r\n")).ok_or("cut chunked answer")? + at;
             let size_text = String::from_utf8_lossy(&rest[at..line_end]);
             let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16).map_err(|_| "bad chunk size")?;
             at = line_end + 2;
             if size == 0 {
                 break;
             }
-            let chunk = rest.get(at..at + size).ok_or("cut chunked answer")?;
+            let chunk = rest.get(at..at.saturating_add(size)).ok_or("cut chunked answer")?;
             body.extend_from_slice(chunk);
             at += size + 2;
         }
@@ -283,6 +284,9 @@ mod tests {
         assert_eq!(parse_answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n2\r\n\"}\r\n0\r\n\r\n"), Ok((200, b"{\"a\"}".to_vec())));
         assert_eq!(parse_answer(b"HTTP/1.1 501 Not Implemented\r\n\r\nx"), Ok((501, b"x".to_vec())));
         assert!(parse_answer(b"garbage").is_err());
+        // cut right after a chunk, and a chunk size near the largest number
+        assert!(parse_answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc").is_err());
+        assert!(parse_answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n").is_err());
     }
 
     /// A plugin on a socket that answers one request with `answer`; returns what it got.

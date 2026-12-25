@@ -154,6 +154,8 @@ enum Status {
 
 #[component]
 fn Root() -> impl IntoView {
+    // left on a camera and opened again from the shell: the address counts, not the last page
+    page_path().set(pathname());
     let section = RwSignal::new(Section::of_path(&pathname()));
     // back and forward buttons
     let listener = window_event_listener(leptos::ev::popstate, move |_| {

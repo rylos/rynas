@@ -244,12 +244,46 @@ impl Machine {
         out
     }
 
+    /// What holds the recording now: for a clip that could not be opened when it started, or
+    /// that ends because the clock was set back.
+    pub(crate) fn cause(&self) -> (ClipCause, EventKind, Option<String>) {
+        if self.cfg.continuous {
+            return (ClipCause::Continuous, EventKind::Other, None);
+        }
+        match &self.manual {
+            Some(m) => (ClipCause::Manual, EventKind::Other, Some(m.by_user.clone())),
+            None => {
+                let kind = self.active.first().copied().or_else(|| self.held_kinds.first().map(|(k, _)| *k));
+                (ClipCause::Event, kind.unwrap_or(EventKind::Other), None)
+            }
+        }
+    }
+
+    /// The caller opened a new clip in place of the current one (or of the one missing).
+    pub(crate) fn reopened(&mut self, now: u64) {
+        self.clip_since = now;
+        self.trig_end = None;
+    }
+
+    /// The clock was set by `step_ms`: the running timeouts move with it. The end of a manual
+    /// recording stays: it is a time of day the user chose.
+    pub(crate) fn shift(&mut self, step_ms: i64) {
+        let mv = |t: &mut u64| *t = t.saturating_add_signed(step_ms);
+        mv(&mut self.last_pulse);
+        mv(&mut self.clip_since);
+        for (_, at) in &mut self.held_kinds {
+            mv(at);
+        }
+        if let St::PostRoll { until } | St::Merge { until } = &mut self.st {
+            mv(until);
+        }
+    }
+
     /// A key frame arrived while writing: `true` when continuous mode rotates the clip here
     /// (the old clip closes, a new one starts with this frame; the caller does both).
     pub(crate) fn on_key(&mut self, now: u64) -> bool {
         if self.cfg.continuous && self.st == St::Recording && now.saturating_sub(self.clip_since) >= self.cfg.max_clip_ms {
-            self.clip_since = now;
-            self.trig_end = None;
+            self.reopened(now);
             true
         } else {
             false
@@ -548,5 +582,37 @@ mod tests {
         m.tick(T + 8000);
         assert_eq!(m.close_now(T + 9000), [Act::Close { end_ms: T + 3000 }]);
         assert_eq!(m.state(), RecorderState::Idle);
+    }
+
+    #[test]
+    fn a_clock_that_was_set_moves_the_timeouts() {
+        const H: i64 = 3_600_000;
+        let mut m = Machine::new(cfg());
+        m.start(T + H as u64);
+        m.event(T + H as u64, EventKind::Motion, true);
+        m.event(T + H as u64 + 1000, EventKind::Motion, false);
+        assert_eq!(m.deadline(), Some(T + H as u64 + 6000), "post 5 s");
+        // set back by an hour: still 5 s of post-roll, not an hour and 5 s
+        m.shift(-H);
+        assert_eq!(m.deadline(), Some(T + 6000));
+        assert_eq!(m.tick(T + 6000), [Act::Stop]);
+        // set forward in the merge gap: still 10 s of it
+        m.shift(H);
+        assert_eq!(m.deadline(), Some(T + H as u64 + 16_000));
+        // a manual recording ends at the time the user chose
+        m.manual_start(T, "alice", Some(T + 60_000));
+        m.shift(1000);
+        assert_eq!(m.deadline(), Some(T + 60_000));
+    }
+
+    #[test]
+    fn a_missing_clip_is_opened_for_what_holds_the_recording() {
+        let mut m = Machine::new(cfg());
+        m.event(T, EventKind::Pir, true);
+        assert_eq!(m.cause(), (ClipCause::Event, EventKind::Pir, None));
+        m.manual_start(T, "alice", None);
+        assert_eq!(m.cause(), (ClipCause::Manual, EventKind::Other, Some("alice".into())));
+        m.set_cfg(T, Cfg { continuous: true, ..cfg() });
+        assert_eq!(m.cause(), (ClipCause::Continuous, EventKind::Other, None));
     }
 }

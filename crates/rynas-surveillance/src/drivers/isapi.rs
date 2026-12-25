@@ -467,8 +467,12 @@ pub(crate) struct XmlNode {
     pub children: Vec<XmlNode>,
 }
 
+/// Deepest nesting read (a real answer has under ten levels): the tree is freed recursively, a
+/// hostile one must not run the daemon out of stack.
+const XML_DEPTH_MAX: usize = 64;
+
 impl XmlNode {
-    /// The root element; `None` when `xml` is not well formed.
+    /// The root element; `None` when `xml` is not well formed or too deep.
     pub fn parse(xml: &str) -> Option<XmlNode> {
         use quick_xml::events::Event;
         let mut reader = quick_xml::Reader::from_str(xml);
@@ -476,6 +480,7 @@ impl XmlNode {
         let name_of = |n: &str| n.to_string();
         loop {
             match reader.read_event().ok()? {
+                Event::Start(_) if stack.len() >= XML_DEPTH_MAX => return None,
                 Event::Start(e) => stack.push(XmlNode { name: name_of(e.local_name().as_ref()), ..Default::default() }),
                 Event::Empty(e) => {
                     let node = XmlNode { name: name_of(e.local_name().as_ref()), ..Default::default() };
@@ -617,6 +622,7 @@ impl Alert {
             raw: redact(&self.raw, creds),
             received_at_ms,
             camera_time: self.date_time.clone(),
+            pulse: false,
         })
     }
 }
@@ -904,6 +910,14 @@ mod tests {
     fn fixture(name: &str) -> String {
         let path = format!("{}/tests/fixtures/isapi/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    #[test]
+    fn a_too_deep_answer_is_refused() {
+        let nested = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert!(XmlNode::parse(&nested(XML_DEPTH_MAX)).is_some());
+        assert!(XmlNode::parse(&nested(XML_DEPTH_MAX + 1)).is_none());
+        assert!(XmlNode::parse(&nested(200_000)).is_none());
     }
 
     #[test]

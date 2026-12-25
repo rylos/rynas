@@ -29,6 +29,11 @@ pub fn check(i: &LockInput, now_ms: u64, range: bool) -> Result<(), String> {
     if range && i.to_ms <= i.from_ms {
         return Err("to_ms must be after from_ms".into());
     }
+    // the index keeps signed numbers: a larger one comes back negative, and the lock is listed
+    // nowhere while it still protects
+    if (range && i64::try_from(i.to_ms).is_err()) || i.expires_ms.is_some_and(|e| i64::try_from(e).is_err()) {
+        return Err("a time is out of range".into());
+    }
     if i.note.chars().count() > NOTE_MAX {
         return Err(format!("the note is longer than {NOTE_MAX} characters"));
     }
@@ -108,6 +113,9 @@ mod tests {
         assert!(check(&LockInput { note: "x".repeat(NOTE_MAX + 1), ..i.clone() }, now, true).is_err());
         assert!(check(&LockInput { note: "è".repeat(NOTE_MAX), ..i.clone() }, now, true).is_ok());
         assert!(check(&LockInput { expires_ms: Some(now), ..i.clone() }, now, true).is_err());
+        assert!(check(&LockInput { to_ms: u64::MAX, ..i.clone() }, now, true).is_err());
+        assert!(check(&LockInput { expires_ms: Some(u64::MAX), ..i.clone() }, now, false).is_err());
+        assert!(check(&LockInput { to_ms: i64::MAX as u64, ..i.clone() }, now, true).is_ok());
         let a = insert(&c, &i, "ann", now).unwrap();
         assert_eq!((a.cameras.clone(), a.by_user.as_str(), a.created_ms), (vec![1, 2], "ann", now));
         let b = insert(&c, &LockInput { cameras: vec![], from_ms: 500, to_ms: 600, note: String::new(), expires_ms: Some(now + 10) }, "bob", now).unwrap();

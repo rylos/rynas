@@ -190,13 +190,12 @@ fn parse_bool(v: &str) -> Option<bool> {
 }
 
 /// The state of a message: the topic's own data items first, then any boolean-looking item;
-/// none (line crossing, counters) is a pulse, `true`.
-fn active(data: &[(String, String)], wanted: &[&str]) -> bool {
+/// `None` (line crossing, counters) is a pulse.
+fn state(data: &[(String, String)], wanted: &[&str]) -> Option<bool> {
     wanted
         .iter()
         .find_map(|w| data.iter().find(|(k, _)| k.eq_ignore_ascii_case(w)).and_then(|(_, v)| parse_bool(v)))
         .or_else(|| data.iter().find_map(|(_, v)| parse_bool(v)))
-        .unwrap_or(true)
 }
 
 fn simple_items(n: Option<&Node>) -> Vec<(String, String)> {
@@ -228,7 +227,8 @@ pub(super) fn notifications(resp: &Node, camera: u64, received_at_ms: u64) -> Ve
             list(&source),
             list(&data)
         );
-        out.push(NormalizedEvent { camera, kind, active: active(&data, wanted), topic: topic.to_string(), raw, received_at_ms, camera_time });
+        let state = state(&data, wanted);
+        out.push(NormalizedEvent { camera, kind, active: state.unwrap_or(true), topic: topic.to_string(), raw, received_at_ms, camera_time, pulse: state.is_none() });
     }
     out
 }

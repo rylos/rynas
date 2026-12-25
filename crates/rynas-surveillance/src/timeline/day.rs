@@ -28,9 +28,12 @@ pub fn day_start(tz: &TimeZone, t_ms: u64) -> u64 {
         .map_or(t_ms - t_ms % 86_400_000, |z| z.timestamp().as_millisecond().max(0) as u64)
 }
 
-/// The local hour boundaries in `[from_ms, to_ms]`.
+/// The local hour boundaries in `[from_ms, to_ms]` (none past [`super::TIME_END_MS`]).
 pub fn hours(tz: &TimeZone, from_ms: u64, to_ms: u64) -> Vec<HourMark> {
     let mut out = Vec::new();
+    if to_ms >= super::TIME_END_MS {
+        return out;
+    }
     let mut t = day_start(tz, from_ms);
     while t <= to_ms {
         if t >= from_ms
@@ -191,6 +194,8 @@ mod tests {
         assert_eq!(zone_name(&rome()), "Europe/Rome");
         // a range starting mid-hour: the first mark is the next hour
         assert_eq!(hours(&utc, 1_800_000, 7_200_000).iter().map(|m| m.t_ms).collect::<Vec<_>>(), [3_600_000, 7_200_000]);
+        // no dates: answered, not searched for ever
+        assert!(hours(&tz, u64::MAX - 600, u64::MAX).is_empty());
     }
 
     #[test]

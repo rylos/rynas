@@ -263,8 +263,8 @@ pub fn events_line(enabled: bool, h: Option<&CameraHealth>, settle_until: f64) -
 
 // --- the list -----------------------------------------------------------------------------------
 
-/// One row as shown: rebuilt only when something in it changed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// One row as shown: drawn again only when something in it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     id: u64,
     name: String,
@@ -341,6 +341,8 @@ fn CameraListView() -> impl IntoView {
             })
             .collect::<Vec<_>>()
     });
+    let ids = Memo::new(move |_| rows.with(|r| r.iter().map(|r| r.id).collect::<Vec<_>>()));
+    let reload = Callback::new(move |_| load(true));
     view! {
         <div class="sv-head">
             <p class="sv-lead">{t("cams.lead")}</p>
@@ -363,38 +365,47 @@ fn CameraListView() -> impl IntoView {
             .into_any(),
             Some(Ok(_)) => view! {
                 <ul class="sv-cams">
-                    <For each=move || rows.get() key=|r| r.clone() let:r>
-                        <li class="sv-cam">
-                            <div class="sv-cam-top">
-                                {link(camera_href(r.id), "sv-cam-name", r.name.clone())}
-                                <span class="sv-cam-badges">
-                                    {r.rec.map(recording_badge)}
-                                    {if r.connecting { connecting_badge() } else { health_badge(r.level).into_any() }}
-                                </span>
-                            </div>
-                            <p class="sv-cam-meta">
-                                {(!r.what.is_empty()).then(|| view! { <span>{r.what.clone()}</span> })}
-                                <span>{t(r.state)}</span>
-                            </p>
-                            <p class="sv-cam-events" title=r.last_title.clone()>{r.events.clone()}</p>
-                            {r.rec_err.map(|c| view! { <p class="sv-warn-text sv-cam-rec-err" role="note"><span aria-hidden="true">"▲ "</span>{t(cam_err_key(c))}</p> })}
-                            {r.live.then(|| {
-                                let id = r.id;
-                                view! {
-                                    <RecordControl
-                                        id=id
-                                        manual=Signal::derive(move || health.with(|m| m.get(&id).and_then(|h| h.recording.manual.clone())))
-                                        open=rec_open
-                                        on_done=Callback::new(move |_| load(true))
-                                    />
-                                }
-                            })}
-                        </li>
+                    <For each=move || ids.get() key=|id| *id let:id>
+                        <CameraRow id=id rows=rows health=health rec_open=rec_open on_done=reload/>
                     </For>
                 </ul>
             }
             .into_any(),
         }}
+    }
+}
+
+/// One camera of the list. Its Record control stays while the texts follow the polls: a length
+/// being typed is not lost when "5 minutes ago" becomes "6 minutes ago".
+#[component]
+fn CameraRow(id: u64, rows: Memo<Vec<Row>>, health: RwSignal<HashMap<u64, CameraHealth>>, rec_open: RwSignal<Option<u64>>, on_done: Callback<()>) -> impl IntoView {
+    let row = Memo::new(move |_| rows.with(|rs| rs.iter().find(|r| r.id == id).cloned()));
+    let name = Memo::new(move |_| row.with(|r| r.as_ref().map(|r| r.name.clone()).unwrap_or_default()));
+    let live = Memo::new(move |_| row.with(|r| r.as_ref().is_some_and(|r| r.live)));
+    let manual = Signal::derive(move || health.with(|m| m.get(&id).and_then(|h| h.recording.manual.clone())));
+    view! {
+        <li class="sv-cam">
+            <div class="sv-cam-top">
+                {move || link(camera_href(id), "sv-cam-name", name.get())}
+                {move || row.get().map(|r| view! {
+                    <span class="sv-cam-badges">
+                        {r.rec.map(recording_badge)}
+                        {if r.connecting { connecting_badge() } else { health_badge(r.level).into_any() }}
+                    </span>
+                })}
+            </div>
+            {move || row.get().map(|r| view! {
+                <p class="sv-cam-meta">
+                    {(!r.what.is_empty()).then(|| view! { <span>{r.what.clone()}</span> })}
+                    <span>{t(r.state)}</span>
+                </p>
+                <p class="sv-cam-events" title=r.last_title.clone()>{r.events.clone()}</p>
+                {r.rec_err.map(|c| view! { <p class="sv-warn-text sv-cam-rec-err" role="note"><span aria-hidden="true">"▲ "</span>{t(cam_err_key(c))}</p> })}
+            })}
+            <Show when=move || live.get()>
+                <RecordControl id=id manual=manual open=rec_open on_done=on_done/>
+            </Show>
+        </li>
     }
 }
 
@@ -620,7 +631,8 @@ pub fn RecordControl(id: u64, #[prop(into)] manual: Signal<Option<ManualRecordin
                     if method == "POST" {
                         load_recent();
                     }
-                    on_done.run(());
+                    // the page may be gone
+                    on_done.try_run(());
                 }
                 Err(e) => {
                     err.try_set(Some(e));

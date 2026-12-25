@@ -6,7 +6,7 @@
 //! |---|---|---|---|
 //! | GET | `events?camera&before&limit` (V4: + `ClipFilter` keys, `from`, `to`, `cursor`) | [`ClipList`], newest first | `playback` (cameras without it are left out) |
 //! | GET | `events/{id}` | [`Clip`] | `playback` |
-//! | DELETE | `events/{id}` | 204; 409 while it records or when locked (V4, audit `delete`) | `manage` |
+//! | DELETE | `events/{id}` | 204; 409 while it records or when locked, 500 when a file could not be removed (V4, audit `delete`) | `manage` |
 //! | GET | `events/{id}/clip.mp4` | the clip as one fragmented MP4 (its files joined; V4: audit `download`) | `export` |
 //! | GET | `cameras/{id}/record` | [`ManualState`] (with the user's smart list, V3) | any |
 //! | POST | `cameras/{id}/record` | [`ManualRecordInput`] → [`ManualRecording`] (its `choice` counted, V3) | `live` |
@@ -26,7 +26,6 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::Response;
@@ -52,8 +51,6 @@ use crate::server::{Ctx, Fail, user_of, with_db};
 /// Clips per page unless asked otherwise, and at most.
 pub const LIST_DEFAULT: u32 = 50;
 pub const LIST_MAX: u32 = 200;
-/// Bytes per chunk of a download.
-const CHUNK: usize = 256 << 10;
 
 fn not_found(what: &str) -> Fail {
     Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, format!("no such {what}"))
@@ -61,6 +58,13 @@ fn not_found(what: &str) -> Fail {
 
 fn forbidden(what: &str) -> Fail {
     Fail(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, format!("{what} needs a right you do not have"))
+}
+
+/// Files that nothing protects and still could not be removed: not a conflict that goes away
+/// by itself, the log says why.
+fn not_removed(msg: String) -> Fail {
+    tracing::warn!("{msg}");
+    Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, msg)
 }
 
 /// The user's rights on camera `id`; 404 when it does not exist or the user has none.
@@ -208,6 +212,8 @@ pub(crate) enum Kept {
     Open,
     /// A file is flagged locked or the clip lies in a lock (also one taken meanwhile).
     Locked,
+    /// Nothing protects it, but a file could not be removed or its folder cannot be written.
+    Failed,
 }
 
 /// Deletes clip `id`'s files and row below `root` at `now_ms` (`Ok(Err(_))`: refused, nothing
@@ -224,10 +230,14 @@ pub(crate) fn delete_clip_now(db: &std::sync::Mutex<Connection>, root: &Roots, i
             Some(_) => files::clip_rows(&c, id)?,
         }
     };
-    if files::delete_files(db, root, &rows, now_ms)? < rows.len() {
-        return Ok(Err(Kept::Locked));
-    }
+    files::delete_files(db, root, &rows, now_ms)?;
     let c = db.lock().unwrap_or_else(|e| e.into_inner());
+    match files::left_of(&c, &rows, now_ms)? {
+        (0, 0) => {}
+        (0, _) => return Ok(Err(Kept::Failed)),
+        // locked meanwhile
+        _ => return Ok(Err(Kept::Locked)),
+    }
     c.execute("DELETE FROM event WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM recording WHERE event_id = ?1)", [id as i64]).map_err(|e| e.to_string())?;
     Ok(Ok(()))
 }
@@ -252,6 +262,7 @@ async fn delete_clip(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) 
     match r {
         Err(Kept::Open) => return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "the clip is still recording".into())),
         Err(Kept::Locked) => return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, "the clip is locked".into())),
+        Err(Kept::Failed) => return Err(not_removed(format!("clip {id}: its files could not be deleted"))),
         Ok(()) => {}
     }
     let who = user.clone();
@@ -290,6 +301,39 @@ fn plan_download(roots: &Roots, files: &[(u64, String)]) -> Result<Vec<(PathBuf,
         }
     }
     Ok(out)
+}
+
+/// The ranges of [`plan_download`] read one after the other.
+struct Ranges {
+    left: std::vec::IntoIter<(PathBuf, u64, u64)>,
+    cur: Option<std::io::Take<std::fs::File>>,
+}
+
+impl Ranges {
+    fn new(plan: Vec<(PathBuf, u64, u64)>) -> Self {
+        Self { left: plan.into_iter(), cur: None }
+    }
+}
+
+impl Read for Ranges {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(f) = &mut self.cur {
+                let n = f.read(buf)?;
+                if n > 0 || buf.is_empty() {
+                    return Ok(n);
+                }
+                if f.limit() > 0 {
+                    // the length is announced: a file cut meanwhile breaks the download off
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            let Some((p, from, to)) = self.left.next() else { return Ok(0) };
+            let mut f = std::fs::File::open(&p)?;
+            f.seek(SeekFrom::Start(from))?;
+            self.cur = Some(f.take(to - from));
+        }
+    }
 }
 
 /// The `Content-Disposition` of a download named `name` (RFC 6266): `filename` with every
@@ -347,42 +391,8 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> 
     let (who, cam, from, to) = (user.clone(), c.camera_id, c.start_ms, c.end_ms);
     with_db(&ctx, move |db| audit::record(db, now_ms(), &who, AuditAction::Download, Some(cam), Some(from), to, &format!("clip {id}"))).await?;
     let total: u64 = plan.iter().map(|(_, a, b)| b - a).sum();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
-    // read on a blocking thread, a chunk at a time (a long clip never sits in RAM)
-    let activity = ctx.activity.clone();
-    activity.begin();
-    tokio::task::spawn_blocking(move || {
-        let send = |r| tx.blocking_send(r).is_ok();
-        'files: for (p, from, to) in plan {
-            let mut f = match std::fs::File::open(&p).and_then(|mut f| f.seek(SeekFrom::Start(from)).map(|_| f)) {
-                Ok(f) => f.take(to - from),
-                Err(e) => {
-                    send(Err(e));
-                    break;
-                }
-            };
-            loop {
-                let mut buf = vec![0u8; CHUNK];
-                match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buf.truncate(n);
-                        if !send(Ok(buf)) {
-                            break 'files;
-                        }
-                    }
-                    Err(e) => {
-                        send(Err(e));
-                        break 'files;
-                    }
-                }
-            }
-        }
-        activity.end();
-    });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
     let name = download_name(&c.camera, c.start_ms);
-    let mut r = Response::new(Body::from_stream(stream));
+    let mut r = Response::new(crate::playback::plan::body(Ranges::new(plan), ctx.activity.clone()));
     let hd = r.headers_mut();
     hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
     hd.insert(header::CONTENT_LENGTH, HeaderValue::from(total));
@@ -537,7 +547,7 @@ async fn storage(State(ctx): State<Ctx>, h: HeaderMap) -> Result<Json<StorageSta
 
 /// `DELETE storage/folders/{id}/recordings` (administrators): every unlocked, closed
 /// recording of the folder goes (before rynasd removes the folder). 409 when locked or open
-/// ones are left (they are listed by count in the message).
+/// ones are left, 500 when files could not be removed (their count is in the message).
 async fn delete_folder_recordings(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Result<StatusCode, Fail> {
     let user = user_of(&h)?;
     if !rights::is_admin(&ctx.access, &user) {
@@ -547,7 +557,7 @@ async fn delete_folder_recordings(State(ctx): State<Ctx>, h: HeaderMap, Path(id)
         return Err(not_found("recordings folder"));
     }
     let rec = ctx.pipeline.recorder.clone();
-    let (n, left) = tokio::task::spawn_blocking(move || rec.delete_folder_recordings(id))
+    let (n, held, failed) = tokio::task::spawn_blocking(move || rec.delete_folder_recordings(id))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r)
@@ -559,8 +569,11 @@ async fn delete_folder_recordings(State(ctx): State<Ctx>, h: HeaderMap, Path(id)
     let rec = ctx.pipeline.recorder.clone();
     let _ = tokio::task::spawn_blocking(move || rec.cleanup()).await;
     crate::camera::refresh_removed(&ctx).await;
-    if left > 0 {
-        return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, format!("{left} recordings are locked or still being written: unlock them or wait, then try again")));
+    if failed > 0 {
+        return Err(not_removed(format!("recordings folder {id}: {failed} files could not be deleted ({held} more are locked or still being written)")));
+    }
+    if held > 0 {
+        return Err(Fail(StatusCode::CONFLICT, error_codes::CONFLICT, format!("{held} recordings are locked or still being written: unlock them or wait, then try again")));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -685,7 +698,32 @@ mod tests {
         assert_eq!(delete_clip_now(&db, &Roots::from(&root), 10, 10_000).unwrap(), Ok(()));
         assert!(!root.join("1/a.mp4").exists() && !root.join("1/b.mp4").exists());
         assert!(root.join("1/c.mp4").exists() && root.join("1/d.mp4").exists());
-        let c = db.lock().unwrap();
-        assert!(clip(&c, 10).unwrap().is_none() && clip(&c, 12).unwrap().is_some());
+        {
+            let c = db.lock().unwrap();
+            assert!(clip(&c, 10).unwrap().is_none() && clip(&c, 12).unwrap().is_some());
+            c.execute("DELETE FROM lock", []).unwrap();
+        }
+        // a file that cannot be removed (a folder in its place) is not a locked one
+        std::fs::remove_file(root.join("1/d.mp4")).unwrap();
+        std::fs::create_dir(root.join("1/d.mp4")).unwrap();
+        assert_eq!(delete_clip_now(&db, &Roots::from(&root), 12, 10_000).unwrap(), Err(Kept::Failed));
+        // neither is one whose folder cannot be written now
+        assert_eq!(delete_clip_now(&db, &Roots::default(), 12, 10_000).unwrap(), Err(Kept::Failed));
+        assert!(clip(&db.lock().unwrap(), 12).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_download_reads_its_ranges_in_order() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::write(&a, b"0123456789").unwrap();
+        std::fs::write(&b, b"abcdef").unwrap();
+        let read = |plan: Vec<(PathBuf, u64, u64)>| {
+            let mut out = Vec::new();
+            Ranges::new(plan).read_to_end(&mut out).map(|_| out)
+        };
+        assert_eq!(read(vec![(a.clone(), 0, 10), (b.clone(), 2, 5)]).unwrap(), b"0123456789cde");
+        assert!(read(vec![(b, 0, 9), (a, 0, 1)]).is_err(), "cut after it was planned");
+        assert!(read(vec![(d.path().join("gone"), 0, 1)]).is_err());
     }
 }

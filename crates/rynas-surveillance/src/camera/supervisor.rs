@@ -12,24 +12,26 @@
 //! again); never probed (no offers) → a probe first ([`crate::probe::probe_with`]), kept in
 //! the index, retried with back-off (1 s → 60 s) while nothing answers; then the picked
 //! source runs until told to stop. A source that returns an error (what retrying cannot fix)
-//! leaves the camera offline with that error until the next change. Events lost since: the
-//! source's own `down_since_ms`, or the moment a connected source ended.
+//! leaves the camera offline with that error until the next change; only "not offered" is
+//! asked again every [`UNSUPPORTED_RETRY`] (a camera still booting answers it too). Events
+//! lost since: the source's own `down_since_ms`, or the moment a connected source ended.
 //!
 //! The drivers come from [`crate::drivers::event_source`] and [`crate::drivers::probes`]
 //! unless [`Supervisor::attach_with`] gave others (tests).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rusqlite::Connection;
-use rynas_api_types::surveillance::{Camera, CameraDriver, EventDriver, EventSourceChoice, EventSourceOffer, ProbeResult};
+use rynas_api_types::surveillance::{Camera, CameraAddress, CameraDriver, EventDriver, EventKind, EventSourceChoice, EventSourceOffer, ProbeResult};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::camera::{Registry, store};
 use crate::drivers::http::HttpClient;
-use crate::drivers::{self, CameraProbe, CameraTarget, Credentials, DriverError, EventSink, EventSource, SourceStatus, now_ms};
+use crate::drivers::{self, CameraProbe, CameraTarget, Credentials, DriverError, EventSink, EventSource, NormalizedEvent, SourceStatus, now_ms};
 use crate::secrets::SecretStore;
 use crate::server::Ctx;
 
@@ -49,6 +51,10 @@ const EVENT_QUEUE: usize = 256;
 /// `frigate/video/ffmpeg.py`). Starting at 1 s reconnects fast after a blip; the 60 s cap
 /// matches HA and keeps a camera that is off from being hammered (and its login lock-out).
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// How long a source the camera offered in its probe but now calls unsupported waits before it
+/// is asked again: a camera whose web server is up before its API answers 404 for a moment
+/// after a restart, and its events must come back without anybody touching it.
+const UNSUPPORTED_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How long a restart waits for the old source to unsubscribe.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How long the daemon's stop waits for every source to unsubscribe and close its connections
@@ -71,6 +77,9 @@ struct Deps {
 struct Running {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+    /// The task only waits [`UNSUPPORTED_RETRY`]: no source runs ([`Supervisor::ensure`]
+    /// starts one at once).
+    waiting: Arc<AtomicBool>,
 }
 
 /// The driver to run: the user's choice when the camera offers it, otherwise (and for `Auto`)
@@ -110,7 +119,7 @@ pub struct Supervisor {
     deps: OnceLock<Deps>,
     running: Mutex<HashMap<u64, Running>>,
     /// The daemon is stopping ([`Supervisor::shutdown`]): nothing starts any more.
-    closed: std::sync::atomic::AtomicBool,
+    closed: AtomicBool,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -175,15 +184,19 @@ impl Supervisor {
         }
         let (tx, rx) = watch::channel(false);
         let deps = d.clone();
+        let waiting = Arc::new(AtomicBool::new(false));
+        let w = waiting.clone();
         let task = rt.spawn(async move {
-            if let Some(p) = prev
-                && tokio::time::timeout(STOP_WAIT, p.task).await.is_err()
+            if let Some(mut p) = prev
+                && tokio::time::timeout(STOP_WAIT, &mut p.task).await.is_err()
             {
                 tracing::warn!("camera {id}: the previous event source did not stop in time");
+                // never two sources on one camera (every event would count twice)
+                p.task.abort();
             }
-            run_camera(deps, id, rx).await;
+            run_camera(deps, id, rx, &w).await;
         });
-        running.insert(id, Running { stop: tx, task });
+        running.insert(id, Running { stop: tx, task, waiting });
     }
 
     /// Starts camera `id`'s source unless it runs already (a walk test on a running camera
@@ -194,9 +207,10 @@ impl Supervisor {
         }
     }
 
-    /// Whether camera `id`'s source task runs and was not told to stop.
+    /// Whether camera `id`'s source task runs, was not told to stop and does not only wait to
+    /// ask an unsupported source again.
     pub fn is_running(&self, id: u64) -> bool {
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|r| !r.task.is_finished() && !*r.stop.borrow())
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|r| !r.task.is_finished() && !*r.stop.borrow() && !r.waiting.load(Ordering::SeqCst))
     }
 
     /// Stops camera `id`'s source (it unsubscribes on its way out).
@@ -270,10 +284,10 @@ async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
     }
 }
 
-/// Keeps what a probe read (index first, then the registry).
-async fn keep_probe(d: &Deps, id: u64, r: &ProbeResult) {
+/// Keeps what a probe of the camera at `at` read (index first, then the registry).
+async fn keep_probe(d: &Deps, id: u64, at: CameraAddress, r: &ProbeResult) {
     let rr = r.clone();
-    match blocking(d, move |c| if store::set_probed(c, id, &rr)? { store::one(c, id) } else { Ok(None) }).await {
+    match blocking(d, move |c| store::keep_probed(c, id, &at, &rr)).await {
         Ok(Some(cam)) => {
             // the probe filled a missing RTSP port: the stream restarts on it
             let moved = d.registry.get(id).is_some_and(|e| e.camera.address != cam.address);
@@ -296,8 +310,10 @@ async fn keep_driver(d: &Deps, id: u64, driver: EventDriver) {
     d.registry.update(id, |e| e.camera.event_driver = driver);
 }
 
-async fn run_camera(d: Deps, id: u64, mut stop: watch::Receiver<bool>) {
+async fn run_camera(d: Deps, id: u64, mut stop: watch::Receiver<bool>, waiting: &AtomicBool) {
     let mut backoff = Duration::from_secs(1);
+    // the source's last answer was `Unsupported`: it is asked again for ever, but said once
+    let mut unsupported = false;
     loop {
         if *stop.borrow() {
             break;
@@ -339,8 +355,9 @@ async fn run_camera(d: Deps, id: u64, mut stop: watch::Receiver<bool>) {
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 continue;
             }
-            keep_probe(&d, id, &r).await;
+            keep_probe(&d, id, target.address, &r).await;
             offers = r.event_sources;
+            backoff = Duration::from_secs(1); // it answers again
         }
         let driver = pick(choice, &offers);
         if driver != e.camera.event_driver {
@@ -357,13 +374,16 @@ async fn run_camera(d: Deps, id: u64, mut stop: watch::Receiver<bool>) {
         let camera = d.registry.get(id).map_or(e.camera, |e| e.camera);
         d.registry.update(id, |e| e.tracker.start(driver));
         let target = target_of(&camera, Some(creds));
-        tracing::info!("camera {id}: {driver:?} event source starting");
+        if !unsupported {
+            tracing::info!("camera {id}: {driver:?} event source starting");
+        }
         let result = run_source(&d, id, driver, source.as_ref(), &target, &mut stop).await;
         let stopped = *stop.borrow();
         match result {
             Ok(()) if stopped => break,
             Ok(()) => {
                 // ended without being told: as a connection lost
+                unsupported = false;
                 d.registry.update(id, |e| e.tracker.stopped(None, now_ms()));
                 if !pause(&mut stop, backoff).await {
                     break;
@@ -371,9 +391,21 @@ async fn run_camera(d: Deps, id: u64, mut stop: watch::Receiver<bool>) {
                 backoff = (backoff * 2).min(BACKOFF_MAX);
             }
             Err(err) => {
-                tracing::warn!("camera {id}: {driver:?} event source stopped: {err}");
+                let again = matches!(err, DriverError::Unsupported(_));
+                if !(again && unsupported) {
+                    tracing::warn!("camera {id}: {driver:?} event source stopped: {err}");
+                }
                 d.registry.update(id, |e| e.tracker.stopped(Some(err.to_api()), now_ms()));
-                return;
+                if !again {
+                    return;
+                }
+                unsupported = true;
+                waiting.store(true, Ordering::SeqCst);
+                let go = pause(&mut stop, UNSUPPORTED_RETRY).await;
+                waiting.store(false, Ordering::SeqCst);
+                if !go {
+                    break;
+                }
             }
         }
     }
@@ -390,7 +422,8 @@ async fn run_camera(d: Deps, id: u64, mut stop: watch::Receiver<bool>) {
 }
 
 /// Runs one source until it returns: its events and status into the registry; a stop request,
-/// or the end of the walk test that alone wanted it, tells it to stop (it unsubscribes).
+/// or the end of the walk test that alone wanted it, tells it to stop (it unsubscribes). What
+/// it reported active and will not see end any more ends with it.
 async fn run_source(d: &Deps, id: u64, driver: EventDriver, source: &dyn EventSource, target: &CameraTarget, stop: &mut watch::Receiver<bool>) -> Result<(), DriverError> {
     let (etx, mut erx) = mpsc::channel(EVENT_QUEUE);
     let (stx, mut srx) = watch::channel(SourceStatus::default());
@@ -398,6 +431,19 @@ async fn run_source(d: &Deps, id: u64, driver: EventDriver, source: &dyn EventSo
     let (ltx, lrx) = watch::channel(false);
     let run = source.run(target, &sink, lrx);
     tokio::pin!(run);
+    // the kinds active until their end is reported (`pipeline::held`)
+    let mut held: Vec<EventKind> = Vec::new();
+    let mut take = |ev: NormalizedEvent| {
+        if crate::pipeline::held(driver, &ev) {
+            held.retain(|k| *k != ev.kind);
+            if ev.active {
+                held.push(ev.kind);
+            }
+        }
+        d.registry.on_event(id, driver, &ev);
+        // a disabled camera's walk test records nothing (the pipeline does not run it)
+        d.pipeline.event(id, driver, &ev);
+    };
     let result = loop {
         // a disabled camera runs only for its walk test
         let until = d.registry.get(id).and_then(|e| if e.camera.enabled { None } else { Some(e.walk.map_or(0, |w| if w.running { w.until_ms } else { 0 })) });
@@ -405,11 +451,7 @@ async fn run_source(d: &Deps, id: u64, driver: EventDriver, source: &dyn EventSo
         let stopping = *ltx.borrow();
         tokio::select! {
             r = &mut run => break r,
-            Some(ev) = erx.recv() => {
-                d.registry.on_event(id, driver, &ev);
-                // a disabled camera's walk test records nothing (the pipeline does not run it)
-                d.pipeline.event(id, driver, &ev);
-            }
+            Some(ev) = erx.recv() => take(ev),
             Ok(()) = srx.changed() => {
                 let s = srx.borrow_and_update().clone();
                 d.registry.update(id, |e| e.tracker.source_status(&s, now_ms()));
@@ -427,8 +469,14 @@ async fn run_source(d: &Deps, id: u64, driver: EventDriver, source: &dyn EventSo
         }
     };
     while let Ok(ev) = erx.try_recv() {
-        d.registry.on_event(id, driver, &ev);
-        d.pipeline.event(id, driver, &ev);
+        take(ev);
+    }
+    // nobody reports these ends any more: the clip and MQTT would hold the motion for minutes.
+    // Not into the registry: the camera sent nothing. A source started again reports what is
+    // still active as a new start.
+    for kind in held {
+        let end = NormalizedEvent { camera: id, kind, active: false, topic: "source stopped".into(), raw: String::new(), received_at_ms: now_ms(), camera_time: None, pulse: false };
+        d.pipeline.event(id, driver, &end);
     }
     result
 }
@@ -495,6 +543,94 @@ mod tests {
         assert!(!ctx.supervisor.is_running(a));
     }
 
+    /// "Not offered" from a source the probe offered (a camera still booting) is not the end:
+    /// the task waits to ask again, and a start asked meanwhile (a walk test) does not wait.
+    #[tokio::test]
+    async fn an_unsupported_source_is_asked_again_and_a_walk_test_does_not_wait_for_it() {
+        use std::sync::atomic::AtomicUsize;
+
+        use rynas_api_types::surveillance::internal::{CameraSecret, SecretsDelivery};
+        use rynas_api_types::surveillance::{CameraAddress, CameraErrorCode, CameraInput, CameraState};
+
+        struct Booting(Arc<AtomicUsize>);
+        impl EventSource for Booting {
+            fn driver(&self) -> EventDriver {
+                EventDriver::Isapi
+            }
+
+            fn run<'a>(&'a self, _: &'a CameraTarget, _: &'a EventSink, _: watch::Receiver<bool>) -> drivers::BoxFut<'a, Result<(), DriverError>> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(DriverError::Unsupported("the event stream (HTTP 404)".into()))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(crate::db::open(&dir.path().join(crate::db::FILE)).unwrap(), "t").unwrap();
+        let a = {
+            let c = ctx.db.lock().unwrap();
+            let i = CameraInput { name: "A".into(), enabled: true, address: CameraAddress { host: "192.0.2.10".into(), http_port: 80, ..Default::default() }, ..Default::default() };
+            store::insert(&c, &i).unwrap()
+        };
+        let secret = CameraSecret { camera_id: a, username: "admin".into(), password: "pw".into(), updated_ms: 0 };
+        ctx.secrets.apply(SecretsDelivery { full: true, secrets: vec![secret], removed: vec![] }, &|_| true);
+        let (_, probes, _stats) = fake::drivers(vec![EventDriver::Isapi]);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let sources: SourceFactory = Arc::new(move |_| Some(Box::new(Booting(r.clone())) as Box<dyn EventSource>));
+        ctx.supervisor.attach_with(&ctx, sources, probes);
+        crate::camera::init(&ctx).unwrap();
+        let waits = || ctx.supervisor.running.lock().unwrap().get(&a).is_some_and(|r| !r.task.is_finished() && r.waiting.load(Ordering::SeqCst));
+        until("the wait after the refusal", || runs.load(Ordering::SeqCst) == 1 && waits()).await;
+        let h = ctx.registry.health(a, now_ms()).unwrap();
+        assert_eq!((h.state, h.last_error.map(|e| e.code)), (CameraState::Offline, Some(CameraErrorCode::Unsupported)));
+        ctx.supervisor.ensure(a);
+        until("the source asked at once", || runs.load(Ordering::SeqCst) == 2 && waits()).await;
+        ctx.supervisor.shutdown(Duration::from_secs(2)).await;
+    }
+
+    /// A source that reports ends, stopped during motion: what it held active ends with it.
+    #[tokio::test]
+    async fn a_source_stopped_during_motion_ends_it() {
+        use crate::alerts::Signal;
+        use rynas_api_types::surveillance::internal::{CameraSecret, SecretsDelivery};
+        use rynas_api_types::surveillance::{CameraAddress, CameraInput};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(crate::db::open(&dir.path().join(crate::db::FILE)).unwrap(), "t").unwrap();
+        let a = {
+            let c = ctx.db.lock().unwrap();
+            let i = CameraInput { name: "A".into(), enabled: true, address: CameraAddress { host: "192.0.2.10".into(), http_port: 80, ..Default::default() }, ..Default::default() };
+            store::insert(&c, &i).unwrap()
+        };
+        let secret = CameraSecret { camera_id: a, username: "admin".into(), password: "pw".into(), updated_ms: 0 };
+        ctx.secrets.apply(SecretsDelivery { full: true, secrets: vec![secret], removed: vec![] }, &|_| true);
+        ctx.pipeline.set_alerts(ctx.alerts.clone());
+        // the fake reports motion and PIR as active, never their end
+        let (sources, probes, _stats) = fake::drivers(vec![EventDriver::FoscamPoll]);
+        ctx.supervisor.attach_with(&ctx, sources, probes);
+        crate::camera::init(&ctx).unwrap();
+        ctx.alerts.attach(&ctx);
+        let mut bus = ctx.alerts.subscribe();
+        let (mut started, mut ended) = (Vec::new(), Vec::new());
+        while ended.len() < 2 {
+            let s = tokio::time::timeout(Duration::from_secs(5), bus.recv()).await.expect("a signal in time").unwrap();
+            let Signal::Motion { kind, active, held, .. } = s else { continue };
+            assert!(held);
+            if active && !started.contains(&kind) {
+                started.push(kind);
+                if started.len() == 2 {
+                    ctx.supervisor.stop(a);
+                }
+            } else if !active {
+                ended.push(kind);
+            }
+        }
+        assert!(ended.contains(&EventKind::Motion) && ended.contains(&EventKind::Pir), "{ended:?}");
+        ctx.alerts.shutdown().await;
+        ctx.supervisor.shutdown(Duration::from_secs(2)).await;
+    }
+
     /// A start that reached the supervisor before its stop but got the lock only after the
     /// stop's flag leaves nothing running: it checks the flag under the lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -538,10 +674,10 @@ mod tests {
 pub(crate) mod fake {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use rynas_api_types::surveillance::{CameraDriver, EventKind, ProbedIdentity, SetupFinding, Settings, StreamInfo, StreamRole};
+    use rynas_api_types::surveillance::{CameraDriver, ProbedIdentity, SetupFinding, Settings, StreamInfo, StreamRole};
 
     use super::*;
-    use crate::drivers::{BoxFut, Capabilities, NormalizedEvent};
+    use crate::drivers::{BoxFut, Capabilities};
 
     /// What the fakes saw.
     #[derive(Default)]
@@ -583,6 +719,7 @@ pub(crate) mod fake {
                                 raw: format!("<event n=\"{n}\"/>"),
                                 received_at_ms: now_ms(),
                                 camera_time: None,
+                                pulse: false,
                             };
                             let _ = sink.events.try_send(e);
                         }

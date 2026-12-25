@@ -124,13 +124,17 @@ async fn permissions_put(State(ctx): State<Ctx>, h: HeaderMap, Json(p): Json<Per
     }
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
+    // the page sends the whole table back: a grant of a user deleted since passes as it is
+    // (it gives nothing), or it would refuse every later change
+    let table = ctx.registry.grants();
     for e in p.entries {
         check_principal(&e.name).map_err(invalid)?;
-        if e.kind == PrincipalKind::User && ctx.access.user(&e.name).is_none() {
+        if e.kind == PrincipalKind::User && ctx.access.user(&e.name).is_none() && !table.contains(&e) {
             return Err(invalid(format!("unknown user {:?}", e.name)));
         }
+        // a removed camera keeps its grants with its recordings
         if let Some(c) = e.camera_id
-            && !ctx.registry.contains(c)
+            && !ctx.registry.playable(c)
         {
             return Err(invalid(format!("unknown camera {c}")));
         }

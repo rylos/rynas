@@ -281,7 +281,10 @@ starts it; the camera page shows the health indicator, the setup findings and th
   no recycle bin (D-SV-SHARE, open).
 - **Crash recovery**: at start, the tail of each file left open is truncated to the last
   complete fragment and its row inserted; at most ~10 s lost. If `surv.db` is lost it is
-  rebuilt by scanning the files (`moov` → codec, `tfdt`/`trun` → times and fragment index).
+  rebuilt by scanning the files (`moov` → codec, `tfdt`/`trun` → times and fragment index);
+  a single file the index does not know (its row never reached the disk) is indexed again the
+  same way. A folder whose volume was missing at the start is recovered once it is back, before
+  anything is written there.
 - **Disk writes only during events** (event-only): nothing is written between events, not
   even status (kept in RAM). Logs only on state changes, rate-limited (the journal is on a disk
   too).
@@ -323,12 +326,18 @@ meta(key, value)
   raised: re-checked at file close, after a clip deletion, an unlock, a settings change and at
   every cleanup). "Over" means an unlocked file older than `keep_days`, or the camera's files
   at or above `quota_bytes`.
+- **A wall clock that jumps forward** by more than a day (dead battery, wrong time server)
+  would make every recording look too old: for 24 h nothing is deleted by age, and an old file
+  does not stop a camera with `stop`; quotas, margins and caps go on. The wall clock is compared
+  with the boot clock, both kept in `meta`, so a restart of the daemon changes nothing; a NAS
+  that was off for more than a day waits those 24 h too.
 - **Free-space margin and size cap per folder** (D-SV-SPACE-MARGIN, D-SV-SPACE-CAP): each
   folder keeps free max(margin, 1 hour of the current total bitrate written there); the
   margin is a percent of the volume (default 10 %, 1–90) or a fixed size. Below it, or when
   all recordings in the folder (locked and open ones included) reach its optional cap, the
   oldest unlocked closed files of every camera in that folder go, whatever the cameras' own
-  limits or limit behaviour. Each camera whose files went gets one `rotation` alert per
+  limits or limit behaviour; a file that cannot be removed keeps its row and the next ones go
+  in its place. Each camera whose files went gets one `rotation` alert per
   episode (an episode ends after 24 h without another rotation); `disk_full` (recording
   stopped) stays for when nothing more can be freed.
 - **When it runs** (D-SV-SPACE-RUN): a camera's own limits when one of its files closes; each
@@ -345,7 +354,8 @@ meta(key, value)
   webhooks go), its recordings, locks and permissions stay; `GET cameras` lists it in
   `removed` (name, when, bytes) for users with `playback` on it; timeline lanes say
   `removed`; its files follow the global `keep_days` (no quota, always `delete`) and count in
-  their folders' margins and caps; the camera row goes with its last recording.
+  their folders' margins and caps; the camera row goes with its last recording. Kept or not,
+  the camera leaves the alert rules that name it; a rule left without cameras is switched off.
 - Projected days per camera from the measured bitrate and event duty cycle shown on the
   storage page (later).
 - Later (not phase 1): tiered retention ("main stream N days, sub stream M days").
@@ -569,7 +579,7 @@ local hours from the zone).
 | POST | `events/review` | `{ids \| filter}` → counts | per user |
 | GET | `events/{id}/snapshot.jpg?w=` | JPEG, `Cache-Control: private, immutable` | 160/320/640 px variants cached on first request |
 | GET | `cameras/{id}/keyframes?from=&to=&step_ms=` | key frame index: time, recording id, byte offset, size (one per `step_ms` slot, nearest key frame) | from `recording.frag_index`, no disk read of the recordings |
-| GET | `cameras/{id}/keyframe?t=` | one key frame as a tiny fMP4 (init + one fragment with the IDR, parameter sets included), `immutable` | **client decodes** it (WebCodecs `VideoDecoder`, Android `MediaCodec`); a byte range of the stored file, no NAS CPU |
+| GET | `cameras/{id}/keyframe?t=` | one key frame as a tiny fMP4 (init + one fragment with the IDR, parameter sets included), `immutable` (but for a `t` of the last minute) | **client decodes** it (WebCodecs `VideoDecoder`, Android `MediaCodec`); a byte range of the stored file, no NAS CPU |
 | GET | `cameras/{id}/thumb.jpg?t=&w=` | JPEG of the nearest key frame | fallback when the client cannot decode (no WebCodecs, H.265 without a decoder); ffmpeg one-shot on the key frame, `nice 19`, cached in `/var/cache` (LRU, 256 MB default), generated only on request (the disk is awake because it is being read) |
 | GET (WS) | `cameras/{id}/{stream}/play` | MSE playback over WebSocket: JSON `seek {t}`, `rate {x}`, `keyframes_only`, `pause`; server answers init + fragments from the key frame ≤ t, **cancels the in-flight send on every seek** | web playback and scrubbing; same framing as live (§9) so the player code is shared |
 | GET | `cameras/{id}/vod.m3u8?from=&to=` | HLS VOD from byte ranges (§9), `EXT-X-PROGRAM-DATE-TIME` per segment, gaps as `EXT-X-GAP`/discontinuities | Android and Safari |

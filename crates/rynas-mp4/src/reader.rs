@@ -7,6 +7,9 @@ use crate::boxes::{BoxHeader, Fields, find_box, iter_boxes};
 use crate::error::{Error, Result, invalid};
 /// `sample_is_non_sync_sample` in `sample_flags`.
 const SAMPLE_IS_NON_SYNC: u32 = 0x0001_0000;
+/// Samples of one track in one fragment at most: a `trun` whose samples all have the default
+/// values takes no bytes for them, so a damaged count could ask for billions.
+const MAX_SAMPLES: usize = 1 << 20;
 
 /// A track as described by the init segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +408,9 @@ fn parse_traf(
         if (count as usize).saturating_mul(per_sample * 4) > f.rest().len() {
             return invalid("trun shorter than its sample count");
         }
+        if samples.len().saturating_add(count as usize) > MAX_SAMPLES {
+            return invalid("too many samples in a fragment");
+        }
         for i in 0..count {
             let duration = if tf & 0x100 != 0 { f.u32()? } else { def_dur };
             let size = if tf & 0x200 != 0 { f.u32()? } else { def_size };
@@ -512,7 +518,7 @@ impl FileIndex {
         let mut runs = self.fragments.iter().filter_map(|f| f.track(id));
         let first = runs.next()?;
         let last = self.fragments.iter().rev().find_map(|f| f.track(id))?;
-        Some((first.start, last.start + last.duration))
+        Some((first.start, last.start.saturating_add(last.duration)))
     }
 }
 
@@ -899,6 +905,25 @@ mod tests {
             }
         );
         assert_eq!((s[1].offset, s[1].decode_time), (1106, 3077));
+    }
+
+    #[test]
+    fn a_huge_sample_count_is_refused() {
+        let info = parse_init(&init_segment(&tracks()).unwrap()).unwrap();
+        let mut b = crate::boxes::BoxBuf::new();
+        let moof = b.start(b"moof");
+        let traf = b.start(b"traf");
+        let p = b.start_full(b"tfhd", 0, 0);
+        b.u32(1);
+        b.end(p);
+        // no per-sample fields: the count alone would fill the memory
+        let p = b.start_full(b"trun", 0, 0x001);
+        b.u32(u32::MAX);
+        b.i32(100);
+        b.end(p);
+        b.end(traf);
+        b.end(moof);
+        assert!(parse_moof(&b.buf, 1000, &info).is_err());
     }
 
     #[test]

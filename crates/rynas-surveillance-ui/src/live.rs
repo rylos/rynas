@@ -4,8 +4,7 @@
 //! large; the single view (`/surveillance/live/{id}`) shows one camera's main stream large with
 //! its name, Record control, viewers, picture size and a link to its settings. The tile that
 //! becomes the single view keeps its player, which switches from the sub to the main stream
-//! without a black frame. Disabled cameras show a placeholder and open no socket. Also the
-//! honest empty states of the sections that come later.
+//! without a black frame. Disabled cameras show a placeholder and open no socket.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -14,7 +13,6 @@ use leptos::prelude::*;
 use rynas_api_types::surveillance::{CameraHealth, CameraList, HealthLevel, HealthList, LiveFallback, LiveHello, ManualRecording, StreamRole};
 use wasm_bindgen::JsCast;
 
-use crate::Section;
 use crate::api;
 use crate::cameras::{LIST, RecordControl, camera_href, connecting_badge, err_note, health_badge, link, loading, poll, recording_badge, recording_now, settling};
 use crate::i18n::{t, tf};
@@ -301,21 +299,6 @@ fn LiveTile(id: u64, rows: Memo<Vec<TileRow>>, single: Memo<Option<u64>>, open: 
             </div>
         </li>
     }
-}
-
-/// Timeline and Events until their version: what comes, not "no cameras".
-pub fn soon(section: Section) -> AnyView {
-    let (title, text) = match section {
-        Section::Events => ("soon.events.title", "soon.events.text"),
-        _ => ("soon.timeline.title", "soon.timeline.text"),
-    };
-    view! {
-        <div class="sv-empty">
-            <p class="sv-empty-title">{t(title)}</p>
-            <p class="sv-empty-text">{t(text)}</p>
-        </div>
-    }
-    .into_any()
 }
 
 #[cfg(test)]

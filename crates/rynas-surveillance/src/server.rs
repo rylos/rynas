@@ -143,19 +143,29 @@ impl Activity {
             if self.running.load(Ordering::SeqCst) == 0 && quiet >= idle {
                 return;
             }
-            let wait = if self.running.load(Ordering::SeqCst) > 0 { idle } else { idle - quiet };
+            // the last request may end between the two reads: no time may be left then
+            let wait = if self.running.load(Ordering::SeqCst) > 0 { idle } else { idle.saturating_sub(quiet) };
             // a request ending wakes it early, to measure again from that end
             let _ = tokio::time::timeout(wait, self.changed.notified()).await;
         }
     }
 }
 
-/// Counts a request from its start to the end of its answer's head.
+/// A counted request; dropped, it ended.
+struct Counted(Arc<Activity>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// Counts a request from its start to the end of its answer's head, or to its client's leaving
+/// (a long poll cut by a closed page: its future is dropped here, never finished).
 async fn track(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
     ctx.activity.begin();
-    let r = next.run(req).await;
-    ctx.activity.end();
-    r
+    let _counted = Counted(ctx.activity.clone());
+    next.run(req).await
 }
 
 /// An error answer: status, `error_codes` code, English message.
@@ -485,6 +495,26 @@ mod tests {
             head.push(b[0]);
         }
         (s, String::from_utf8(head).unwrap())
+    }
+
+    /// A client that leaves in the middle of a request no longer counts: the daemon can leave.
+    #[tokio::test]
+    async fn a_request_given_up_by_its_client_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("surveillance.sock");
+        let ctx = ctx(d.path());
+        let activity = ctx.activity.clone();
+        let app: Router = Router::new()
+            .route("/poll", axum::routing::get(std::future::pending::<StatusCode>))
+            .layer(axum::middleware::from_fn_with_state(ctx.clone(), track))
+            .with_state(ctx);
+        let server = tokio::spawn(axum::serve(UnixListener::bind(&sock).unwrap(), app).into_future());
+        let mut s = UnixStream::connect(&sock).await.unwrap();
+        s.write_all(b"GET /poll HTTP/1.1\r\nhost: surveillance\r\n\r\n").await.unwrap();
+        wait_for("the request to run", async || activity.running.load(Ordering::SeqCst) == 1).await;
+        drop(s);
+        wait_for("the request given up", async || activity.running.load(Ordering::SeqCst) == 0).await;
+        server.abort();
     }
 
     #[tokio::test]

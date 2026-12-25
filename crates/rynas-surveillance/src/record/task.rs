@@ -6,9 +6,9 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rynas_api_types::surveillance::{CameraErrorCode, ClipCause, EventKind, Settings, StreamRole};
+use rynas_api_types::surveillance::{CameraErrorCode, ClipCause, EventKind, RecorderState, Settings, StreamRole};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::Shared;
@@ -119,13 +119,25 @@ struct Task {
     /// Frames wait for a key frame (after a loss, a resume without one in the ring).
     need_key: bool,
     gap_next: bool,
+    /// When a clip last could not be opened ([`OPEN_RETRY`]).
+    failed: Option<Instant>,
+    /// The last look at the clocks ([`Task::check_clock`]).
+    clocks: (Instant, u64),
     sh: Arc<Shared>,
 }
+
+/// While something holds the recording but its clip could not be opened (no folder yet, its
+/// volume missing, the camera at its own limit), it is tried again this often.
+const OPEN_RETRY: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(10) };
+
+/// A difference between the NAS clock and the time that passed above this is a clock that was
+/// set, not one being slewed (ms).
+const CLOCK_STEP_MS: u64 = 2000;
 
 /// The camera task's body.
 pub(crate) async fn run(cam: u64, hub: Arc<StreamHub>, settings: Settings, mut ctl: mpsc::UnboundedReceiver<Ctl>, sh: Arc<Shared>) {
     let (pre, mut rx) = hub.subscribe();
-    let mut t = Task { cam, role: hub.role, m: Machine::new(Cfg::of(&settings)), settings, ring: Ring::default(), clip: None, need_key: false, gap_next: false, sh };
+    let mut t = Task { cam, role: hub.role, m: Machine::new(Cfg::of(&settings)), settings, ring: Ring::default(), clip: None, need_key: false, gap_next: false, failed: None, clocks: (Instant::now(), now_ms()), sh };
     let keep = t.keep_90k();
     for f in pre {
         t.ring.push(f, keep);
@@ -160,6 +172,7 @@ pub(crate) async fn run(cam: u64, hub: Arc<StreamHub>, settings: Settings, mut c
                 Some(c) => t.control(c).await,
             },
             _ = async { match wait { Some(w) => tokio::time::sleep(w).await, None => std::future::pending().await } } => {
+                t.check_clock();
                 let now = now_ms();
                 let acts = t.m.tick(now);
                 t.apply(acts, now).await;
@@ -182,7 +195,7 @@ impl Task {
         let mut st = self.sh.status.lock().unwrap_or_else(|e| e.into_inner());
         let s = st.entry(self.cam).or_default();
         let state = self.m.state();
-        if state != s.state && state != rynas_api_types::surveillance::RecorderState::Idle && s.state == rynas_api_types::surveillance::RecorderState::Idle {
+        if state != RecorderState::Idle && s.state == RecorderState::Idle {
             s.since_ms = Some(now_ms());
         }
         if !self.m.writing() {
@@ -193,7 +206,19 @@ impl Task {
         s.manual = self.m.manual().cloned();
     }
 
+    /// When the NAS clock was set, the machine's times move with it: a post-roll or a quiet
+    /// timeout would last hours, or end at once.
+    fn check_clock(&mut self) {
+        let (at, ms) = std::mem::replace(&mut self.clocks, (Instant::now(), now_ms()));
+        let passed = self.clocks.0.saturating_duration_since(at).as_millis() as i64;
+        let step = self.clocks.1 as i64 - ms as i64 - passed;
+        if step.unsigned_abs() > CLOCK_STEP_MS {
+            self.m.shift(step);
+        }
+    }
+
     async fn control(&mut self, c: Ctl) {
+        self.check_clock();
         let now = now_ms();
         match c {
             Ctl::Event { kind, active, at_ms, held } => {
@@ -221,6 +246,12 @@ impl Task {
                     Some(c) => Ok((m, Some(c.key))),
                     None => Err(self.sh.common.errors.lock().unwrap_or_else(|e| e.into_inner()).get(&self.cam).map_or_else(|| "the recording could not start".to_string(), |e| e.message.clone())),
                 };
+                // refused: it must not start by itself later
+                if r.is_err()
+                    && let Some(acts) = self.m.manual_stop(now)
+                {
+                    self.apply(acts, now).await;
+                }
                 let _ = reply.send(r);
             }
             Ctl::ManualSet { until_ms } => {
@@ -244,6 +275,7 @@ impl Task {
     }
 
     async fn frame(&mut self, f: Arc<Frame>) {
+        self.check_clock();
         let keep = self.keep_90k();
         self.ring.push(f.clone(), keep);
         if !self.m.writing() {
@@ -258,6 +290,24 @@ impl Task {
             }
             self.open_clip(ClipCause::Continuous, EventKind::Other, None, now, vec![f.clone()]).await;
             return;
+        }
+        if f.key {
+            let back = self.clip.as_ref().and_then(|c| c.last_90k).filter(|l| f.time_90k + crate::ingest::rtsp::DRIFT_MAX_90K < *l);
+            let missing = self.clip.is_none() && self.m.state() == RecorderState::Recording && self.failed.is_none_or(|t| t.elapsed() >= OPEN_RETRY);
+            if let Some(last) = back
+                && let Some(c) = self.clip.take()
+            {
+                // the clock was set back: a clip never goes back in time, so this one ends (the
+                // frames would be dropped until the clock is there again)
+                let _ = c.writer.send(WCmd::EndClip { camera_id: self.cam, clip: c.key, end_ms: last / TICKS_PER_MS }).await;
+            }
+            if back.is_some() || missing {
+                let now = now_ms();
+                let (cause, kind, by_user) = self.m.cause();
+                self.m.reopened(now);
+                self.open_clip(cause, kind, by_user, now, vec![f.clone()]).await;
+                return;
+            }
         }
         self.send(f).await;
     }
@@ -297,6 +347,8 @@ impl Task {
     }
 
     async fn open_clip(&mut self, cause: ClipCause, kind: EventKind, by_user: Option<String>, trigger_ms: u64, frames: Vec<Arc<Frame>>) {
+        // until it is open
+        self.failed = Some(Instant::now());
         if self.sh.common.is_stopped(self.cam) {
             // at its own limit with `stop`: no clip (retention set the error)
             return;
@@ -328,6 +380,7 @@ impl Task {
             clip.pulse(&self.sh, trigger_ms, kind);
         }
         self.clip = Some(clip);
+        self.failed = None;
         self.need_key = frames.is_empty();
         self.gap_next = false;
         for f in frames {
@@ -376,11 +429,11 @@ impl Task {
                 Act::Close { end_ms } => {
                     if let Some(c) = self.clip.take() {
                         let _ = c.writer.send(WCmd::EndClip { camera_id: self.cam, clip: c.key, end_ms }).await;
+                        let mut st = self.sh.status.lock().unwrap_or_else(|e| e.into_inner());
+                        st.entry(self.cam).or_default().last_end_ms = Some(now);
                     }
                     self.need_key = false;
                     self.gap_next = false;
-                    let mut st = self.sh.status.lock().unwrap_or_else(|e| e.into_inner());
-                    st.entry(self.cam).or_default().last_end_ms = Some(now);
                 }
             }
         }

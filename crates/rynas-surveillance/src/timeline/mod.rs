@@ -36,6 +36,9 @@ use crate::server::{Ctx, Fail, user_of, with_db};
 
 /// Longest range of `timeline/day`.
 pub const DAY_RANGE_MAX_MS: u64 = 7 * 86_400_000;
+/// The first time past the year 9999 (Unix ms): later ones are no dates, and the time zone's
+/// calculations fail or wrap around on them.
+pub const TIME_END_MS: u64 = 253_402_300_800_000;
 /// Audit entries per page unless asked otherwise, and at most.
 pub const AUDIT_DEFAULT: u32 = 100;
 pub const AUDIT_MAX: u32 = 500;
@@ -141,7 +144,7 @@ async fn day_route(State(ctx): State<Ctx>, h: HeaderMap, uri: Uri) -> Result<Res
     let asked_day: Option<String> = q(&p, "day");
     let (from, to) = match (&asked_day, q::<u64>(&p, "from"), q::<u64>(&p, "to")) {
         (Some(d), _, _) => day::day_bounds(&tz, d).ok_or_else(|| bad("day must be YYYY-MM-DD"))?,
-        (None, Some(f), Some(t)) if t > f && t - f <= DAY_RANGE_MAX_MS => (f, t),
+        (None, Some(f), Some(t)) if t > f && t - f <= DAY_RANGE_MAX_MS && t < TIME_END_MS => (f, t),
         (None, None, None) => (now.saturating_sub(86_400_000), now),
         _ => return Err(bad("from and to (Unix ms) must make a range of at most 7 days")),
     };

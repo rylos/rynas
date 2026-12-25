@@ -28,6 +28,10 @@ const CAMERAS_MAX: usize = 32;
 const NOTE_MAX: usize = 500;
 const LIST_MAX: u32 = 50;
 
+/// Zips sent at once: each has a thread of its own, and the service's `TasksMax` is also for the
+/// recordings' threads. The next ones wait for their turn.
+static ZIPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
 pub(crate) fn routes() -> Router<Ctx> {
     Router::new()
         .route(&crate::api::path("exports"), get(list).post(create))
@@ -131,7 +135,13 @@ async fn info(ctx: &Ctx, user: &str, r: &Row) -> Result<ExportInfo, Fail> {
             continue;
         }
         let name = camera_name(ctx, cam);
-        let plan = if ctx.registry.playable(cam) { summary_of(ctx, cam, r.from_ms, r.to_ms).await? } else { None };
+        let plan = if ctx.registry.playable(cam) {
+            // one camera's unreadable file must not hide every other export of the list
+            // (logged where it failed)
+            summary_of(ctx, cam, r.from_ms, r.to_ms).await.unwrap_or_default()
+        } else {
+            None
+        };
         files.push(ExportFile {
             camera_id: cam,
             name: crate::api::recordings::download_name(&name, plan.as_ref().map_or(r.from_ms, |p| p.start_ms)),
@@ -262,11 +272,14 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): Url
             super::audit(&ctx, &user, AuditAction::Download, Some(cam), Some(row.from_ms), Some(row.to_ms), format!("export {id} zip"));
         }
         let entries: Vec<(String, Arc<Plan>)> = entry_names(&names).into_iter().zip(entries).collect();
+        let slot = ZIPS.acquire().await.map_err(|e| super::internal("the zip", e.to_string()))?;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(4);
-        let activity = ctx.activity.clone();
-        activity.begin();
+        let busy = plan::Busy::new(ctx.activity.clone());
         let mtime = (row.created_ms / 1000) as i64;
-        tokio::task::spawn_blocking(move || {
+        // a thread of its own: it waits for its client, and the few blocking threads are for
+        // the index queries of everybody
+        let zip = move || {
+            let (_busy, _slot) = (busy, slot);
             let pipe = Pipe { tx: tx.clone(), buf: Vec::with_capacity(plan::CHUNK) };
             match write_zip(entries, mtime, pipe) {
                 Ok(mut p) => {
@@ -277,8 +290,8 @@ async fn download(State(ctx): State<Ctx>, h: HeaderMap, UrlPath((id, file)): Url
                     let _ = tx.blocking_send(Err(e));
                 }
             }
-            activity.end();
-        });
+        };
+        std::thread::Builder::new().name("surv-zip".into()).spawn(zip).map_err(|e| super::internal("the zip", e.to_string()))?;
         let mut r = Response::new(Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) })));
         let hd = r.headers_mut();
         hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));

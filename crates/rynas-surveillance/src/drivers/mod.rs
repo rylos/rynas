@@ -183,6 +183,9 @@ pub struct NormalizedEvent {
     pub raw: String,
     pub received_at_ms: u64,
     pub camera_time: Option<String>,
+    /// From a source that reports ends, an event that has none (an ONVIF line crossing carries
+    /// no state): it must not be waited for.
+    pub pulse: bool,
 }
 
 impl NormalizedEvent {
@@ -366,7 +369,7 @@ mod tests {
 
     #[test]
     fn raw_payloads_are_cut_on_a_char_boundary() {
-        let e = NormalizedEvent { camera: 1, kind: EventKind::Pir, active: true, topic: "PIR".into(), raw: "é".repeat(RAW_MAX), received_at_ms: 5, camera_time: None };
+        let e = NormalizedEvent { camera: 1, kind: EventKind::Pir, active: true, topic: "PIR".into(), raw: "é".repeat(RAW_MAX), received_at_ms: 5, camera_time: None, pulse: false };
         let r = e.to_raw(EventDriver::Isapi);
         assert!(r.raw.len() <= RAW_MAX && r.raw.len() >= RAW_MAX - 1);
         assert_eq!((r.kind, r.received_ms, r.source), (EventKind::Pir, 5, EventDriver::Isapi));

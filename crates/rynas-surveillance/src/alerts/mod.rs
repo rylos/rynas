@@ -36,15 +36,16 @@ pub mod watch;
 
 use eval::{Decision, EvIn, Evaluator, Slot};
 
-/// Bumped when a rule is made outside the alerts' own routes ([`ensure_default_rule`], in
-/// the camera's insert): the evaluator reads the rules again at the next event.
+/// Bumped when the rules change, also outside the alerts' own routes ([`ensure_default_rule`]
+/// in the camera's insert, [`cameras_gone`]): the evaluator reads them again at the next event.
 static RULES_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// What other parts follow (MQTT): motion as it happens, alerts as they fire.
 #[derive(Debug, Clone)]
 pub enum Signal {
-    /// A camera event of an enabled camera (every kind but video loss), as received.
-    Motion { camera: u64, kind: EventKind, active: bool, at_ms: u64 },
+    /// A camera event of an enabled camera (every kind but video loss), as received; `held`:
+    /// it lasts until its end is reported (`pipeline::held`), else until the quiet timeout.
+    Motion { camera: u64, kind: EventKind, active: bool, held: bool, at_ms: u64 },
     /// An alert fired (after its snapshot was taken or given up on).
     Alert(Arc<AlertRecord>),
 }
@@ -117,6 +118,10 @@ impl Alerts {
             {
                 tracing::error!("alert rules: {e}");
             }
+            // cameras deleted by a version that left them in the rules
+            if let Err(e) = cameras_gone(&c) {
+                tracing::error!("alert rules: {e}");
+            }
             let generation = RULES_GEN.load(Ordering::SeqCst);
             match store::rules(&c) {
                 Ok(r) => *self.rules.write().unwrap_or_else(|e| e.into_inner()) = (generation, Arc::new(r)),
@@ -133,19 +138,20 @@ impl Alerts {
     /// A camera event (from `Pipeline::event`, on the runtime): rules evaluated at once, the
     /// alert's work spawned. Never blocks, never fails.
     pub fn on_event(&self, camera: u64, driver: EventDriver, ev: &NormalizedEvent) {
-        let _ = driver;
         let Some(ctx) = self.ctx.get() else { return };
         // a disabled camera's events (walk tests) alert nobody
         if !ctx.registry.get(camera).is_some_and(|e| e.camera.enabled) || ev.kind == EventKind::VideoLoss {
             return;
         }
-        let _ = self.bus.send(Signal::Motion { camera, kind: ev.kind, active: ev.active, at_ms: ev.received_at_ms });
+        let held = crate::pipeline::held(driver, ev);
+        let _ = self.bus.send(Signal::Motion { camera, kind: ev.kind, active: ev.active, held, at_ms: ev.received_at_ms });
+        let repeat = !ev.pulse && lock(&self.eval).repeated(camera, ev.kind, ev.active, held, ev.received_at_ms);
         if !ev.active {
             return;
         }
         let rules = self.rules_now(ctx);
         let (weekday, minute) = local(ev.received_at_ms);
-        let input = EvIn { camera, kind: ev.kind, active: ev.active, at_ms: ev.received_at_ms, weekday, minute };
+        let input = EvIn { camera, kind: ev.kind, active: ev.active, repeat, at_ms: ev.received_at_ms, weekday, minute };
         let decisions = lock(&self.eval).evaluate(&rules, &input);
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
         for d in decisions {
@@ -206,9 +212,9 @@ impl Alerts {
         }
     }
 
-    /// The rules after a change through the routes; `changed`: its windows start again.
-    pub(crate) fn set_rules(&self, rules: Vec<AlertRule>, changed: Option<u64>) {
-        let generation = RULES_GEN.load(Ordering::SeqCst);
+    /// The rules after a change through the routes, read after [`next_generation`] gave
+    /// `generation`; `changed`: its windows start again.
+    pub(crate) fn set_rules(&self, generation: u64, rules: Vec<AlertRule>, changed: Option<u64>) {
         *self.rules.write().unwrap_or_else(|e| e.into_inner()) = (generation, Arc::new(rules));
         if let Some(id) = changed {
             lock(&self.eval).forget_rule(id);
@@ -410,6 +416,26 @@ impl Alerts {
             rt.spawn(fire(ctx.clone(), r.clone(), Arc::new(Slot::default()), what));
         }
     }
+}
+
+/// The rules changed in the index: the number to read them under. Taken before the read, so
+/// rules read before a later change never pass for the newest.
+pub(crate) fn next_generation() -> u64 {
+    RULES_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Cameras were deleted: the rules that named them no longer do, and one left without cameras
+/// is switched off ([`store::drop_gone_cameras`]).
+pub fn cameras_gone(c: &Connection) -> Result<(), String> {
+    let changed = store::drop_gone_cameras(c)?;
+    for r in &changed {
+        let off = if r.rule.cameras.is_empty() { ", switched off: no camera left" } else { "" };
+        tracing::info!("alert rule {} ({}): deleted cameras taken out{off}", r.id, r.rule.name);
+    }
+    if !changed.is_empty() {
+        next_generation();
+    }
+    Ok(())
 }
 
 /// Makes the default rule ("motion on any camera → administrators' devices", cooldown

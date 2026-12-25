@@ -24,7 +24,8 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rusqlite.workspace = true
-nix.workspace = true
+# time: the boot clock, against which a step of the wall clock shows
+nix = { workspace = true, features = ["time"] }
 # camera HTTP (ONVIF SOAP, ISAPI, Foscam CGI) shared by every driver: the reqwest rynasd and
 # rynas-docker already use (same tree, native TLS; self-signed camera certificates are pinned
 # on first use through the response's TLS info)

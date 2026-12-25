@@ -220,7 +220,7 @@ async fn call(State(ctx): State<Ctx>, Path(token): Path<String>, body: Bytes) ->
     let id = hook.id;
     with_db(&ctx, move |c| c.execute("UPDATE webhook SET last_ms = ?2, uses = uses + 1 WHERE id = ?1", params![id as i64, at as i64]).map_err(|e| e.to_string())).await?;
     if ctx.registry.get(hook.camera_id).is_some_and(|e| e.camera.enabled) {
-        let ev = NormalizedEvent { camera: hook.camera_id, kind: hook.kind, active: call.active.unwrap_or(true), topic: "webhook".into(), raw: String::new(), received_at_ms: at, camera_time: None };
+        let ev = NormalizedEvent { camera: hook.camera_id, kind: hook.kind, active: call.active.unwrap_or(true), topic: "webhook".into(), raw: String::new(), received_at_ms: at, camera_time: None, pulse: false };
         ctx.pipeline.event(hook.camera_id, EventDriver::HttpPush, &ev);
     }
     tracing::debug!("webhook {id} called");

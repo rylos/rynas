@@ -98,7 +98,7 @@ impl FeedReader {
 }
 
 fn event(camera: u64, at_ms: u64, active: bool) -> NormalizedEvent {
-    NormalizedEvent { camera, kind: EventKind::Motion, active, topic: "t".into(), raw: String::new(), received_at_ms: at_ms, camera_time: None }
+    NormalizedEvent { camera, kind: EventKind::Motion, active, topic: "t".into(), raw: String::new(), received_at_ms: at_ms, camera_time: None, pulse: false }
 }
 
 async fn wait_for(what: &str, mut ok: impl AsyncFnMut() -> bool) {
@@ -136,11 +136,12 @@ async fn a_flood_is_one_alert_and_only_enabled_cameras_alert() {
     assert!(matches!(feed.next().await, Some(FeedMsg::Hello { version }) if version == "9.9.9"));
     let mut bus = b.ctx.alerts.subscribe();
     let t0 = now_ms();
-    // 20 events in 10 s, an end among them
+    // 20 events in 10 s, each told twice, then its end
     for i in 0..20u64 {
-        b.ctx.alerts.on_event(1, EventDriver::Isapi, &event(1, t0 + i * 500, true));
+        for (ms, active) in [(0, true), (200, true), (400, false)] {
+            b.ctx.alerts.on_event(1, EventDriver::Isapi, &event(1, t0 + i * 500 + ms, active));
+        }
     }
-    b.ctx.alerts.on_event(1, EventDriver::Isapi, &event(1, t0 + 10_000, false));
     // a disabled camera (walk test) alerts nobody and signals nothing
     b.ctx.alerts.on_event(3, EventDriver::Isapi, &event(3, t0, true));
     let n = feed.alert().await;
@@ -151,7 +152,7 @@ async fn a_flood_is_one_alert_and_only_enabled_cameras_alert() {
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!((h[0]["suppressed"].as_u64(), h[0]["state"].as_str(), h[0]["recipients"].as_u64()), (Some(19), Some("sent"), Some(1)));
     assert!(h[0]["sent_ms"].is_u64());
-    // signals: 21 motions of camera 1 (ends too), then the alert
+    // signals: all 60 of camera 1, then the alert
     let mut motions = 0;
     let mut alerts = 0;
     while let Ok(s) = bus.try_recv() {
@@ -166,7 +167,7 @@ async fn a_flood_is_one_alert_and_only_enabled_cameras_alert() {
             }
         }
     }
-    assert_eq!((motions, alerts), (21, 1));
+    assert_eq!((motions, alerts), (60, 1));
     // the folded events reach the index at the daemon's stop
     b.ctx.alerts.shutdown().await;
     assert_eq!(feed.next().await, Some(FeedMsg::Bye));
@@ -374,6 +375,39 @@ async fn rules_are_checked_and_the_default_one_is_made_once() {
     let made = v["rules"].as_array().unwrap().iter().find(|r| r["id"].as_u64() == Some(id)).unwrap().clone();
     assert_eq!((made["problems"].clone(), made["offline_min"].as_u64()), (serde_json::json!(["disk_full", "offline"]), Some(3)));
     assert_eq!(call(&b, "PUT", "alerts/rules/999", "admin", r#"{"name":"x","audience":{"admins":true}}"#).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_rule_naming_a_deleted_camera_or_user_can_still_be_changed() {
+    let b = bench().await;
+    let mut body = serde_json::json!({"name": "Shed", "cameras": [1, 3], "audience": {"users": ["ann", "bob"]}});
+    let id = rule(&b, body.clone()).await;
+    assert!(b.ctx.registry.remove(3).is_some());
+    let user = |n: &str, admin: bool| AccessUser { name: n.into(), groups: vec![], admin };
+    b.ctx.access.replace(AccessFile { revision: 2, users: vec![user("admin", true), user("ann", false)] });
+    assert_eq!(call(&b, "POST", "alerts/rules", "admin", &body.to_string()).await.0, StatusCode::BAD_REQUEST, "a new rule");
+    body["enabled"] = false.into();
+    let (st, v) = call(&b, "PUT", &format!("alerts/rules/{id}"), "admin", &body.to_string()).await;
+    assert_eq!((st, v["enabled"].as_bool()), (StatusCode::OK, Some(false)), "{v}");
+    // others that do not exist are still refused
+    body["cameras"] = serde_json::json!([1, 9]);
+    assert_eq!(call(&b, "PUT", &format!("alerts/rules/{id}"), "admin", &body.to_string()).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_evaluator_follows_a_deleted_camera() {
+    let b = bench().await;
+    let both = rule(&b, serde_json::json!({"name": "Both", "cameras": [1, 2], "audience": {"admins": true}})).await;
+    let one = rule(&b, serde_json::json!({"name": "Door", "cameras": [1], "audience": {"admins": true}})).await;
+    let seen = || b.ctx.alerts.rules_now(&b.ctx).iter().filter(|r| r.id == both || r.id == one).map(|r| (r.rule.cameras.clone(), r.rule.enabled)).collect::<Vec<_>>();
+    assert_eq!(seen(), [(vec![1, 2], true), (vec![1], true)]);
+    {
+        let c = b.ctx.db.lock().unwrap();
+        assert!(crate::camera::store::delete(&c, 1).unwrap());
+        cameras_gone(&c).unwrap();
+        assert!(store::drop_gone_cameras(&c).unwrap().is_empty(), "nothing left to take out");
+    }
+    assert_eq!(seen(), [(vec![2], true), (vec![], false)]);
 }
 
 #[tokio::test]

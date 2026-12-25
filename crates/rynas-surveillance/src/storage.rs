@@ -63,6 +63,12 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
     Some((s.blocks() as u64 * frag, s.blocks_available() as u64 * frag))
 }
 
+/// Whether the file system of `path` shows deleted files' space as free only later (btrfs: at
+/// its next commit).
+pub fn frees_late(path: &Path) -> bool {
+    nix::sys::statfs::statfs(path).is_ok_and(|s| s.filesystem_type() == nix::sys::statfs::BTRFS_SUPER_MAGIC)
+}
+
 /// Where each folder's files are: `recording.file` is relative to the folder of its
 /// `recording.folder_id`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

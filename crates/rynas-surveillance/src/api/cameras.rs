@@ -276,9 +276,10 @@ fn credentials_move(old: &CameraAddress, new: &CameraAddress) -> bool {
 /// rows nothing could list or expire them). `keep`: the camera stops being one, its recordings
 /// stay browsable as a removed camera under its last name, expire by the global `keep_days`
 /// and count in their folders' limits (the cleanup deletes the camera once its last recording
-/// went). Its credentials leave the plugin's RAM at once; rynasd drops its sealed entry at the
-/// next delivery (`SecretsAck::unknown`): the id is never given again (index migration 3), so
-/// it stays unknown and no new camera inherits them.
+/// went). Either way the alert rules that name it lose it, and one left without cameras is
+/// switched off. Its credentials leave the plugin's RAM at once; rynasd drops its sealed entry
+/// at the next delivery (`SecretsAck::unknown`): the id is never given again (index migration
+/// 3), so it stays unknown and no new camera inherits them.
 async fn delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, uri: Uri) -> Result<Response, Fail> {
     let user = user_of(&h)?;
     if !rights::is_admin(&ctx.access, &user) {
@@ -293,12 +294,24 @@ async fn delete(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>, uri: 
         return Err(no_camera());
     }
     ctx.supervisor.stop(id);
+    let now = now_ms();
+    let gone = with_db(&ctx, move |c| {
+        let gone = if keep { store::remove_keep(c, id, now) } else { store::delete(c, id) }?;
+        // the camera is gone already: a failure here is made good at the next deletion or start
+        if let Err(e) = crate::alerts::cameras_gone(c) {
+            tracing::error!("camera {id}: taking it out of the alert rules: {e}");
+        }
+        Ok(gone)
+    })
+    .await;
+    if let Err(e) = gone {
+        // nothing was removed (a full system disk): the camera goes on
+        ctx.supervisor.start(id);
+        return Err(e);
+    }
     if keep {
-        let now = now_ms();
-        with_db(&ctx, move |c| store::remove_keep(c, id, now)).await?;
         ctx.pipeline.forget_kept(id);
     } else {
-        with_db(&ctx, move |c| store::delete(c, id)).await?;
         ctx.pipeline.forget(id);
     }
     ctx.secrets.forget(id);
@@ -358,7 +371,8 @@ async fn probe(State(ctx): State<Ctx>, h: HeaderMap, Path(id): Path<u64>) -> Res
     let r = crate::probe::probe_with(&probes, &ctx.http, &target, None, &e.camera.effective, e.camera.control).await;
     if !r.drivers.is_empty() {
         let kept = r.clone();
-        let saved = with_db(&ctx, move |c| if store::set_probed(c, id, &kept)? { store::one(c, id) } else { Ok(None) }).await?;
+        let at = target.address.clone();
+        let saved = with_db(&ctx, move |c| store::keep_probed(c, id, &at, &kept)).await?;
         if let Some(cam) = saved {
             let changed = e.offers != r.event_sources;
             // a missing RTSP port filled from the probe
@@ -564,7 +578,7 @@ mod tests {
 
     use rynas_api_types::PrincipalKind;
     use rynas_api_types::surveillance::internal::{AccessFile, AccessUser, CameraSecret, SecretsAck, SecretsDelivery};
-    use rynas_api_types::surveillance::PermissionEntry;
+    use rynas_api_types::surveillance::{PermissionEntry, Permissions};
 
     fn ok<T>(r: Result<T, Fail>) -> T {
         match r {
@@ -630,6 +644,11 @@ mod tests {
         let (_d, ctx) = bench();
         let id = add(&ctx, "192.0.2.10").await;
         let bare = add(&ctx, "192.0.2.11").await;
+        let grant = |c| PermissionEntry { camera_id: Some(c), kind: PrincipalKind::User, name: "bob".into(), rights: CameraRights { live: true, playback: true, ..Default::default() } };
+        let table = Permissions { entries: vec![grant(id), grant(bare)] };
+        let put = table.clone();
+        let _ = with_db(&ctx, move |c| store::set_permissions(c, &put)).await;
+        ctx.registry.set_grants(table.entries);
         let _ = with_db(&ctx, move |c| {
             c.execute("INSERT INTO recording (camera_id, file, start_90k, end_90k, bytes) VALUES (?1, 'x/1.mp4', 0, 90000, 700)", [id as i64]).map_err(|e| e.to_string())
         })
@@ -645,9 +664,38 @@ mod tests {
         assert!(l.cameras.iter().all(|c| c.id != id));
         assert_eq!(l.removed.iter().map(|r| (r.id, r.bytes, r.rights.playback, r.rights.live)).collect::<Vec<_>>(), [(id, 700, true, false)]);
         assert!(crate::timeline::rights_on(&ctx, "admin", id).is_ok_and(|r| r.playback && !r.live));
+        // who could play it still can, the grants of the one deleted outright are gone
+        assert!(crate::timeline::rights_on(&ctx, "bob", id).is_ok_and(|r| r.playback && !r.live));
+        assert_eq!(ctx.registry.grants(), [grant(id)]);
         // removed again (the delete route on a removed camera): 404
         assert!(delete(State(ctx.clone()), as_user("admin"), Path(id), Uri::from_static("/x")).await.is_err());
         assert_eq!(remove_query("").unwrap().recordings, RemoveRecordings::Delete);
+    }
+
+    /// A deleted camera leaves the alert rules that name it, its recordings kept or not; a rule
+    /// left without cameras is switched off, never on with an empty list (every camera).
+    #[tokio::test]
+    async fn a_deleted_camera_leaves_the_alert_rules() {
+        use rynas_api_types::surveillance::AlertRuleInput;
+        let (_d, ctx) = bench();
+        let (door, yard, shed) = (add(&ctx, "192.0.2.10").await, add(&ctx, "192.0.2.11").await, add(&ctx, "192.0.2.12").await);
+        let ids = with_db(&ctx, move |c| {
+            c.execute("INSERT INTO recording (camera_id, file, start_90k, end_90k, bytes) VALUES (?1, 'x/1.mp4', 0, 90000, 700)", [yard as i64]).map_err(|e| e.to_string())?;
+            let rule = |cameras: Vec<u64>| crate::alerts::store::insert_rule(c, &AlertRuleInput { name: "R".into(), cameras, ..Default::default() }, 1, false).map(|r| r.id);
+            Ok([rule(vec![door, yard, shed])?, rule(vec![yard])?, rule(vec![])?])
+        })
+        .await;
+        let ids = ok(ids);
+        let rules = async || {
+            let all = ok(with_db(&ctx, crate::alerts::store::rules).await);
+            ids.map(|id| all.iter().find(|r| r.id == id).map(|r| (r.rule.cameras.clone(), r.rule.enabled)).unwrap())
+        };
+        ok(delete(State(ctx.clone()), as_user("admin"), Path(yard), Uri::from_static("/x?recordings=keep")).await);
+        assert_eq!(rules().await, [(vec![door, shed], true), (vec![], false), (vec![], true)]);
+        ok(delete(State(ctx.clone()), as_user("admin"), Path(door), Uri::from_static("/x")).await);
+        assert_eq!(rules().await, [(vec![shed], true), (vec![], false), (vec![], true)]);
+        ok(delete(State(ctx.clone()), as_user("admin"), Path(shed), Uri::from_static("/x")).await);
+        assert_eq!(rules().await, [(vec![], false), (vec![], false), (vec![], true)]);
     }
 
     /// Changing where the credentials go (host, any port, HTTPS) needs an administrator and

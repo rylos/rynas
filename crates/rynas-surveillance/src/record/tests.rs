@@ -336,7 +336,11 @@ fn an_empty_folder_and_no_storage_recover_without_writing() {
     let r = Recorder::new(db.clone(), Arc::new(Storage::fixed(&root, "v")));
     assert_eq!(r.recover().unwrap(), RecoveryReport::default());
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "no meta file");
-    assert_eq!(db.lock().unwrap().total_changes(), before);
+    // only the first reading of the clocks, by the cleanup that follows (`clock.rs`)
+    let c = db.lock().unwrap();
+    assert_eq!(c.total_changes(), before + 1);
+    assert!(files::db_meta(&c, "clock").is_some() && files::db_meta(&c, files::INDEX_UUID).is_none());
+    drop(c);
     let r = Recorder::new(db, Arc::new(Storage::default()));
     assert_eq!(r.recover().unwrap(), RecoveryReport::default());
 }
@@ -344,7 +348,7 @@ fn an_empty_folder_and_no_storage_recover_without_writing() {
 // --- the whole recorder on a hub ------------------------------------------------------------
 
 fn ev(kind: EventKind, active: bool) -> NormalizedEvent {
-    NormalizedEvent { camera: 1, kind, active, topic: String::new(), raw: String::new(), received_at_ms: now_ms(), camera_time: None }
+    NormalizedEvent { camera: 1, kind, active, topic: String::new(), raw: String::new(), received_at_ms: now_ms(), camera_time: None, pulse: false }
 }
 
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -522,4 +526,143 @@ async fn every_event_of_a_clip_leaves_a_pulse() {
     drop(st);
     c.execute("DELETE FROM event WHERE id = ?1", [ev_id]).unwrap();
     assert_eq!(c.query_row("SELECT count(*) FROM event_pulse", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "pulses go with their clip");
+}
+
+/// The NAS clock set back while a clip records (a wrong clock corrected after the boot): the
+/// recording goes on in a new clip instead of waiting until the clock is there again.
+#[tokio::test]
+async fn a_clock_set_back_starts_a_new_clip() {
+    let s = Settings { record_mode: rynas_api_types::surveillance::RecordMode::Continuous, ..quick() };
+    let mut l = Live::new(&s);
+    l.rec.attach(1, l.hub.clone(), s.clone());
+    until("recording", || l.rec.now(1).state == RecorderState::Recording).await;
+    l.push(50);
+    // what the session does (`Drift::Ahead`): a loss, then the times of the corrected clock
+    l.hub.push(HubItem::Lost { at_ms: now_ms() });
+    l.base -= 3600 * 90_000;
+    l.n = 0;
+    l.push(50);
+    until("the second clip", || l.clips().len() == 2).await;
+    l.rec.shutdown(Duration::from_secs(5)).await;
+    let clips = l.clips();
+    assert!(clips.iter().all(|c| c.0 == "continuous" && c.6.is_some()), "{clips:?}");
+    let rows = rows(&l.db);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, l.base, "recorded from the first key frame after the step");
+    assert_eq!(rows[0].2 - rows[0].1, 50 * 3600);
+}
+
+/// A recording whose folder is missing when it starts begins once the folder is there, not at
+/// the next clip.
+#[tokio::test]
+async fn a_clip_that_could_not_open_is_tried_again() {
+    let s = Settings { record_mode: rynas_api_types::surveillance::RecordMode::Continuous, ..quick() };
+    let mut l = Live::new(&s);
+    std::fs::remove_dir(&l.root).unwrap();
+    assert_eq!(l.rec.recover().unwrap(), RecoveryReport::default(), "nothing to read yet");
+    l.rec.attach(1, l.hub.clone(), s.clone());
+    until("the error", || l.rec.now(1).error.is_some()).await;
+    l.push(50);
+    assert!(matches!(l.rec.manual_start(1, "alice", None).await, Err(RecordError::NoStorage(_))));
+    assert!(l.clips().is_empty() && l.rec.now(1).manual.is_none());
+    std::fs::create_dir(&l.root).unwrap();
+    for _ in 0..100 {
+        l.push(25);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if !l.clips().is_empty() {
+            break;
+        }
+    }
+    l.rec.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(l.clips().len(), 1);
+    assert!(!rows(&l.db).is_empty());
+}
+
+/// A folder removed in rynasd and added again at the same place gets a new id: what is
+/// recorded from then on carries it (rows of the old id are dropped by the next cleanup).
+#[tokio::test]
+async fn a_folder_added_again_records_under_its_new_id() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("rec");
+    std::fs::create_dir(&root).unwrap();
+    let db = db_with_camera(d.path(), "surv.db");
+    let file = d.path().join("storage.json");
+    let set = |id: u64| {
+        let f = rynas_api_types::surveillance::StorageFolder { id, volume: "v".into(), path: root.display().to_string(), ..Default::default() };
+        let f = rynas_api_types::surveillance::internal::StorageFile { revision: id, path: f.path.clone(), volume: "v".into(), folders: vec![f] };
+        std::fs::write(&file, serde_json::to_vec(&f).unwrap()).unwrap();
+    };
+    let storage = Arc::new(Storage::default());
+    storage.set_path(file.clone());
+    set(1);
+    storage.reload().unwrap();
+    let rec = Recorder::new(db.clone(), storage.clone());
+    let p = params();
+    for (id, from) in [(1u64, 0u64), (2, 500)] {
+        set(id);
+        storage.reload().unwrap();
+        rec.cleanup();
+        let w = rec.sh.writer(0).unwrap();
+        for n in from..from + 100 {
+            w.send(WCmd::Frame { camera_id: 1, role: StreamRole::Main, clip: id, frame: frame(&p, ms_to_90k(BASE_MS), n, 50), gap: false, file_s: 600 }).await.unwrap();
+        }
+        let (tx, rx) = oneshot::channel();
+        w.send(WCmd::Flush { reply: tx }).await.unwrap();
+        rx.await.unwrap();
+        let last: i64 = db.lock().unwrap().query_row("SELECT folder_id FROM recording ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(last as u64, id);
+    }
+    rec.cleanup();
+    assert_eq!(rows(&db).len(), 1, "only the first folder's row went");
+}
+
+/// A file the index never heard of (its row was lost with the last seconds before a power
+/// cut) is indexed at the next start; without a row nothing would ever delete it.
+#[tokio::test]
+async fn a_file_without_its_row_is_indexed_again() {
+    let b = bench();
+    let p = params();
+    b.open_clip(1, BASE_MS);
+    b.frames(1, &p, 0..1700, None).await;
+    b.end_clip(1).await;
+    b.flush().await;
+    let before = b.rows();
+    let storage = Arc::new(Storage::fixed(&b.root, "volume1"));
+    Recorder::new(b.db.clone(), storage.clone()).recover().unwrap();
+    b.db.lock().unwrap().execute("DELETE FROM recording WHERE id = 2", []).unwrap();
+    let r = Recorder::new(b.db.clone(), storage);
+    let rep = r.recover().unwrap();
+    assert_eq!((rep.rebuilt, rep.dropped, rep.truncated), (1, 0, 0));
+    let after = b.rows();
+    assert_eq!(after.len(), 2);
+    assert_eq!((&after[1].0, after[1].1, after[1].2, after[1].3, after[1].4), (&before[1].0, before[1].1, before[1].2, before[1].3, false));
+    assert_eq!(r.recover().unwrap(), RecoveryReport::default(), "once");
+}
+
+/// What the index refuses while the system volume is full is written later: a close lost
+/// would leave a file that counts as open, which nothing deletes.
+#[tokio::test]
+async fn a_failed_commit_is_tried_again() {
+    let b = bench();
+    let p = params();
+    b.open_clip(1, BASE_MS);
+    b.frames(1, &p, 0..100, None).await;
+    b.flush().await;
+    b.db.lock().unwrap().execute_batch("PRAGMA query_only = ON").unwrap();
+    b.frames(1, &p, 100..200, None).await;
+    b.end_clip(1).await;
+    b.open_clip(2, BASE_MS + 60_000);
+    b.frames(2, &p, 1500..1600, None).await;
+    b.end_clip(2).await;
+    b.flush().await;
+    assert_eq!(b.rows().len(), 1, "nothing written");
+    b.db.lock().unwrap().execute_batch("PRAGMA query_only = OFF").unwrap();
+    b.flush().await;
+    let rows = b.rows();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| !r.4 && r.3 > 0), "all closed");
+    let ev: Vec<Option<i64>> = rows.iter().map(|r| r.6).collect();
+    assert!(ev[0].is_some() && ev[0] == ev[1] && ev[2].is_some() && ev[2] != ev[0], "{ev:?}");
+    let open: i64 = b.db.lock().unwrap().query_row("SELECT count(*) FROM event WHERE rec_end_ms IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(open, 0);
 }

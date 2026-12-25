@@ -106,6 +106,9 @@ fn event_topics_and_notifications_from_fixtures() {
         [(EventKind::Tamper, true), (EventKind::Io, false), (EventKind::Line, true), (EventKind::Field, true), (EventKind::Other, false)],
         "the Deleted property is skipped"
     );
+    // only the crossing carries no state: nothing will report its end
+    assert_eq!(mixed.iter().map(|e| e.pulse).collect::<Vec<_>>(), [false, false, true, false, false]);
+    assert!(!crate::pipeline::held(EventDriver::OnvifPull, &mixed[2]) && crate::pipeline::held(EventDriver::OnvifPull, &mixed[3]));
     assert_eq!(mixed[4].topic, "tnsvendor:RuleEngine/MyRuleDetector/PeopleDetect");
     assert_eq!(events::topic_path("tns1:RuleEngine/CellMotionDetector/Motion//."), "RuleEngine/CellMotionDetector/Motion");
     // Tapo names the kind in the data item, Hikvision's alarm input sits under its own prefix

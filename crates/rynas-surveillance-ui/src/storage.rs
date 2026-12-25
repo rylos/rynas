@@ -97,7 +97,10 @@ pub fn StoragePanel() -> impl IntoView {
         err.set(None);
         leptos::task::spawn_local(async move {
             match api::send_ignore("PUT", &choice_url(), &StorageSet { volume }).await {
-                Ok(()) => changed.run(()),
+                // the page may be gone
+                Ok(()) => {
+                    changed.try_run(());
+                }
                 Err(e) => {
                     err.try_set(Some(e));
                 }
@@ -287,7 +290,7 @@ fn FolderCard(
             match api::send_ignore("PUT", &format!("{}/folders/{id}", choice_url()), &l).await {
                 Ok(()) => {
                     editing.try_set(false);
-                    changed.run(());
+                    changed.try_run(());
                 }
                 Err(e) => {
                     err.try_set(Some(e));
@@ -310,10 +313,10 @@ fn FolderCard(
             }
             match r {
                 Ok(()) => {
-                    if let Some(d) = dlg.get_untracked() {
+                    if let Some(Some(d)) = dlg.try_get_untracked() {
                         d.close();
                     }
-                    changed.run(());
+                    changed.try_run(());
                 }
                 Err(e) => {
                     err.try_set(Some(e));
@@ -437,7 +440,7 @@ fn AddFolder(volumes: Vec<StorageVolume>, changed: Callback<()>) -> impl IntoVie
             match api::send_ignore("POST", &format!("{}/folders", choice_url()), &input).await {
                 Ok(()) => {
                     open.try_set(false);
-                    changed.run(());
+                    changed.try_run(());
                 }
                 Err(e) => {
                     err.try_set(Some(e));

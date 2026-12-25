@@ -131,7 +131,9 @@ impl PortFinder {
         if s.key != key {
             *s = State { key, ..Default::default() };
         }
-        if s.busy || now_ms < s.next_ms {
+        // a longer wait than the longest one: the wall clock went back meanwhile
+        let waits = now_ms < s.next_ms && s.next_ms - now_ms <= RETRY_MAX.as_millis() as u64;
+        if s.busy || waits {
             return false;
         }
         s.busy = true;
@@ -190,6 +192,8 @@ mod tests {
         f.end(7, true, false, 180_000);
         // another host: earlier look-ups no longer count
         assert!(f.begin(&camera(81, CameraDriver::Isapi, None), 180_001));
+        f.end(7, true, false, 10 * 365 * 86_400_000);
+        assert!(f.begin(&camera(81, CameraDriver::Isapi, None), 180_002), "the clock was put back");
         assert!(is_connect_failure("video stream: Unable to connect to RTSP server: Connection refused (os error 111)"));
         assert!(!is_connect_failure("the camera answered 404 to the video stream request"));
     }

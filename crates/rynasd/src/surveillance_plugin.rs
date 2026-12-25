@@ -390,7 +390,7 @@ fn dechunk(mut b: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
-        if b.len() < size + 2 {
+        if b.len().checked_sub(2).is_none_or(|n| n < size) {
             return Err(bad());
         }
         out.extend_from_slice(&b[..size]);
@@ -1225,6 +1225,8 @@ mod tests {
         assert_eq!((s, b.as_slice()), (202, b"abcde".as_slice()));
         assert!(parse_answer(b"garbage").is_err());
         assert!(parse_answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\nab").is_err());
+        // a chunk size near the largest number is a cut answer, not a crash
+        assert!(parse_answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n").is_err());
     }
 
     #[test]

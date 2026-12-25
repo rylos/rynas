@@ -17,7 +17,7 @@ use crate::api;
 use crate::cameras::{err_note, kind_key, loading};
 use crate::i18n::{t, tf, unit};
 use crate::lanes::{clip_kind, kind_class};
-use crate::timeline::{Filter, Tl};
+use crate::timeline::{Filter, Range, Tl};
 use crate::zone::{self, HOUR_MS};
 
 /// Where the rail's Events entry goes.
@@ -92,6 +92,16 @@ pub fn append(shown: &mut Vec<Clip>, page: Vec<Clip>) {
     shown.extend(page.into_iter().filter(|c| !ids.contains(&c.id)));
 }
 
+/// The first page asked again under a list already scrolled further: the older clips shown
+/// stay below it. `None`: the page covers the whole list, or does not reach it.
+pub fn refreshed(shown: &[Clip], page: &[Clip]) -> Option<Vec<Clip>> {
+    let last = page.last()?.id;
+    let rest = shown.get(shown.iter().position(|c| c.id == last)? + 1..).filter(|r| !r.is_empty())?;
+    let mut v = page.to_vec();
+    append(&mut v, rest.to_vec());
+    Some(v)
+}
+
 #[component]
 pub fn EventList(tl: Tl, new_count: Memo<usize>) -> impl IntoView {
     let items: RwSignal<Option<Result<Vec<Clip>, api::Err>>> = RwSignal::new(None);
@@ -99,6 +109,8 @@ pub fn EventList(tl: Tl, new_count: Memo<usize>) -> impl IntoView {
     let busy = RwSignal::new(false);
     let more_err: RwSignal<Option<api::Err>> = RwSignal::new(None);
     let gen_ = StoredValue::new(0u32);
+    // what the shown list was asked for: a new clip of the same keeps the pages loaded since
+    let asked: StoredValue<Option<(u32, Range)>> = StoredValue::new(None);
     let list = NodeRef::<Ul>::new();
 
     let load = move || {
@@ -106,6 +118,8 @@ pub fn EventList(tl: Tl, new_count: Memo<usize>) -> impl IntoView {
         let g = gen_.get_value() + 1;
         gen_.set_value(g);
         let path = list_path(d.from_ms, d.to_ms, &tl.filter.get_untracked(), None);
+        let what = (tl.list_gen.get_untracked(), tl.range.get_untracked());
+        let same = asked.with_value(|a| a.as_ref() == Some(&what));
         leptos::task::spawn_local(async move {
             let r = api::sv_get::<ClipList>(&path).await;
             if gen_.try_get_value() != Some(g) {
@@ -114,8 +128,15 @@ pub fn EventList(tl: Tl, new_count: Memo<usize>) -> impl IntoView {
             more_err.try_set(None);
             match r {
                 Ok(l) => {
-                    cursor.try_set(l.next_cursor);
-                    items.try_set(Some(Ok(l.clips)));
+                    asked.set_value(Some(what));
+                    let kept = if same { items.with_untracked(|v| v.as_ref().and_then(|v| v.as_ref().ok()).and_then(|v| refreshed(v, &l.clips))) } else { None };
+                    if let Some(v) = kept {
+                        // the cursor still names the end of the list
+                        items.set(Some(Ok(v)));
+                    } else {
+                        cursor.set(l.next_cursor);
+                        items.set(Some(Ok(l.clips)));
+                    }
                 }
                 Err(e) => {
                     items.try_set(Some(Err(e)));
@@ -255,6 +276,7 @@ fn card(tl: Tl, c: Clip, z: &zone::Zone, playing: Memo<Option<u64>>) -> impl Int
     let camera = if c.camera.is_empty() { tl.cam_name(cam) } else { c.camera.clone() };
     let kind = if c.cause == ClipCause::Manual { EventKind::Manual } else { clip_kind(&c) };
     let thumb = format!("{}/cameras/{cam}/thumb.jpg?t={start}&w=320", api::BASE);
+    let no_thumb = RwSignal::new(false);
     let label = tf("tl.card", &[("time", &time), ("what", &what), ("camera", &camera), ("length", &length)]);
     let mark_label = tf("tl.mark_one", &[("time", &time), ("camera", &camera)]);
     let manual = (c.cause == ClipCause::Manual).then(|| c.by_user.clone().unwrap_or_default());
@@ -285,7 +307,9 @@ fn card(tl: Tl, c: Clip, z: &zone::Zone, playing: Memo<Option<u64>>) -> impl Int
                     }
                 }
             >
-                <img class="sv-ev-thumb" loading="lazy" decoding="async" src=thumb alt="" width="160" height="90"/>
+                <Show when=move || !no_thumb.get() fallback=|| view! { <span class="sv-ev-thumb" aria-hidden="true"></span> }>
+                    <img class="sv-ev-thumb" loading="lazy" decoding="async" src=thumb.clone() alt="" width="160" height="90" on:error=move |_| no_thumb.set(true)/>
+                </Show>
                 <span class="sv-ev-info">
                     <span class="sv-ev-line">
                         <span class=format!("sv-kdot {}", kind_class(kind)) aria-hidden="true"></span>
@@ -335,5 +359,11 @@ mod tests {
         let mut v = vec![clip(5, 500), clip(4, 400)];
         append(&mut v, vec![clip(4, 400), clip(3, 300)]);
         assert_eq!(v.iter().map(|c| c.id).collect::<Vec<_>>(), vec![5, 4, 3]);
+        // a new clip while the list is scrolled further: the older ones stay
+        let r = refreshed(&v, &[clip(6, 600), clip(5, 500)]).unwrap();
+        assert_eq!(r.iter().map(|c| c.id).collect::<Vec<_>>(), vec![6, 5, 4, 3]);
+        assert!(refreshed(&v, &[clip(6, 600), clip(3, 300)]).is_none(), "the page covers the list");
+        assert!(refreshed(&v, &[clip(9, 900), clip(8, 800)]).is_none(), "clips missing in between");
+        assert!(refreshed(&v, &[]).is_none());
     }
 }

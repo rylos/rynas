@@ -348,39 +348,68 @@ impl Read for PlanReader {
     }
 }
 
-/// A plan's bytes `[a, b]` as a stream of chunks read on a blocking thread; the activity
-/// counts until the last chunk is read.
-pub fn stream(plan: Arc<Plan>, a: u64, b: u64, activity: Arc<crate::server::Activity>) -> axum::body::Body {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(4);
-    activity.begin();
-    tokio::task::spawn_blocking(move || {
-        let mut r = PlanReader::new(plan, a, b);
-        loop {
-            let mut buf = vec![0u8; CHUNK];
-            let mut n = 0;
-            // fill whole chunks (a read stops at each header/range edge)
-            while n < CHUNK {
-                match r.read(&mut buf[n..]) {
-                    Ok(0) => break,
-                    Ok(k) => n += k,
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(e));
-                        activity.end();
-                        return;
-                    }
-                }
-            }
-            if n == 0 {
-                break;
-            }
-            buf.truncate(n);
-            if tx.blocking_send(Ok(buf)).is_err() {
-                break;
-            }
+/// Counts as activity (no idle exit) until dropped.
+pub struct Busy(Arc<crate::server::Activity>);
+
+impl Busy {
+    pub fn new(activity: Arc<crate::server::Activity>) -> Self {
+        activity.begin();
+        Self(activity)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The next chunk of `r`, whole but for the last one (a read may stop at each header or range
+/// edge); empty: the end.
+fn chunk<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut n = 0;
+    while n < CHUNK {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
-        activity.end();
-    });
-    axum::body::Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) }))
+    }
+    buf.truncate(n);
+    Ok(buf)
+}
+
+type Reading<R> = tokio::task::JoinHandle<(R, io::Result<Vec<u8>>)>;
+
+fn read_next<R: Read + Send + 'static>(mut r: R) -> Reading<R> {
+    tokio::task::spawn_blocking(move || {
+        let c = chunk(&mut r);
+        (r, c)
+    })
+}
+
+/// The bytes of `r` as a body, one chunk read ahead of the client. Between two chunks no
+/// thread is held: the daemon has few blocking threads and every index query needs one, so a
+/// player left paused must not keep one. The activity counts until the body ends or its
+/// client leaves.
+pub fn body<R: Read + Send + 'static>(r: R, activity: Arc<crate::server::Activity>) -> axum::body::Body {
+    let start = Some((read_next(r), Busy::new(activity)));
+    axum::body::Body::from_stream(futures_util::stream::unfold(start, |st| async move {
+        let (reading, busy) = st?;
+        match reading.await {
+            Ok((_, Ok(c))) if c.is_empty() => None,
+            Ok((r, Ok(c))) => Some((Ok(c), Some((read_next(r), busy)))),
+            Ok((_, Err(e))) => Some((Err(e), None)),
+            Err(e) => Some((Err(io::Error::other(e)), None)),
+        }
+    }))
+}
+
+/// A plan's bytes `[a, b]`.
+pub fn stream(plan: Arc<Plan>, a: u64, b: u64, activity: Arc<crate::server::Activity>) -> axum::body::Body {
+    body(PlanReader::new(plan, a, b), activity)
 }
 
 #[cfg(test)]
@@ -405,6 +434,31 @@ mod tests {
         assert!(!matches(Some("\"ac\""), "\"ab\"") && !matches(None, "\"ab\""));
         assert!(continues(Some("bytes=500-")) && continues(Some("bytes=10-19")) && continues(Some("bytes=-100")));
         assert!(!continues(None) && !continues(Some("bytes=0-")) && !continues(Some("bytes=0-99")) && !continues(Some("bytes=x-")) && !continues(Some("items=5-")));
+    }
+
+    /// Paused clients hold no blocking thread: with a single one, several bodies and other
+    /// blocking work go on.
+    #[test]
+    fn a_body_nobody_reads_holds_no_thread() {
+        use futures_util::StreamExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        rt.block_on(async {
+            let activity = Arc::new(crate::server::Activity::default());
+            let data: Vec<u8> = (0..CHUNK * 5 + 7).map(|i| (i % 251) as u8).collect();
+            let mut bodies: Vec<_> = (0..6).map(|_| body(io::Cursor::new(data.clone()), activity.clone()).into_data_stream()).collect();
+            for b in &mut bodies {
+                assert_eq!(b.next().await.unwrap().unwrap().len(), CHUNK);
+            }
+            let other = tokio::time::timeout(std::time::Duration::from_secs(10), tokio::task::spawn_blocking(|| 1)).await;
+            assert_eq!(other.expect("a free thread").unwrap(), 1);
+            let mut last = bodies.pop().unwrap();
+            drop(bodies);
+            let mut got = data[..CHUNK].to_vec();
+            while let Some(c) = last.next().await {
+                got.extend_from_slice(&c.unwrap());
+            }
+            assert!(got == data);
+        });
     }
 
     fn plan(etag: &str, total: u64) -> Arc<Plan> {

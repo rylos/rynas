@@ -426,7 +426,7 @@ pub fn WebhooksCard() -> impl IntoView {
                     name.try_set(String::new());
                     copied.try_set(None);
                     created.try_set(Some(full_url(&c.path)));
-                    if let Some(d) = dlg.get_untracked() {
+                    if let Some(Some(d)) = dlg.try_get_untracked() {
                         let _ = d.show_modal();
                     }
                 }

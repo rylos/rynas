@@ -64,13 +64,13 @@ cameras, event list, export of a clip, phone access), "perfect, simple and funct
 | GET | `events?from&to&cursor&limit` + filter (V2's `camera`, `before` still read) | `ClipList` with `reviewed`, `next_cursor` | T |
 | GET | `events/next?t&dir=next\|prev` + filter | `NextClip` | T |
 | POST | `events/review` | `ReviewInput` → `ReviewResult` | T |
-| DELETE | `events/{id}` | 204; 409 when open or locked; right `manage`; audit `delete` | T |
+| DELETE | `events/{id}` | 204; 409 when open or locked, 500 when a file could not be removed; right `manage`; audit `delete` | T |
 | GET/POST | `locks?from&to` / `locks` | `LockList` / `LockInput` → `LockInfo`; audit `lock` | T |
 | PUT/DELETE | `locks/{id}` | note/expiry → `LockInfo` / 204; audit `unlock` | T |
 | GET | `audit?before&limit&user&camera` | `AuditList` (administrators) | T |
 | GET | `cameras/{id}/keyframes?from&to&step_ms` | `KeyframeList` (index only) | P |
-| GET | `cameras/{id}/keyframe?t` | fMP4: init + one fragment with the key frame at or before `t` (video only), `Cache-Control: private, max-age=31536000, immutable` | P |
-| GET | `cameras/{id}/thumb.jpg?t&w=160\|320\|640` | JPEG of that key frame (ffmpeg one-shot, `nice`, at most 2 at once), RAM LRU 32 MiB, immutable | P |
+| GET | `cameras/{id}/keyframe?t` | fMP4: init + one fragment with the key frame at or before `t` (video only), `Cache-Control: private, max-age=31536000, immutable` (a `t` of the last minute: `no-cache`) | P |
+| GET | `cameras/{id}/thumb.jpg?t&w=160\|320\|640` | JPEG of that key frame (ffmpeg one-shot, `nice`, at most 2 at once), RAM LRU 32 MiB, cached like `keyframe` | P |
 | GET (WS) | `cameras/{id}/play?codecs` | playback WebSocket (below) | P |
 | GET | `view.mp4?camera&from&to[&download=1]` | fragmented MP4 of the range (video), `Range` (206), `ETag`, `Accept-Ranges`; `download=1`: attachment, right `export`, audit `download`; else audit `view` (thinned) | P |
 | GET | `cameras/{id}/vod.m3u8?from&to` | HLS VOD (fMP4, `EXT-X-MAP` + `EXT-X-BYTERANGE` of the stored files, a discontinuity and new map per clip, `EXT-X-PROGRAM-DATE-TIME` per segment) | P |

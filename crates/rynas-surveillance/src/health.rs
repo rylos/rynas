@@ -22,7 +22,7 @@
 
 use std::collections::VecDeque;
 
-use rynas_api_types::surveillance::{CameraError, CameraHealth, CameraState, EventDriver, HealthLevel, SetupFinding};
+use rynas_api_types::surveillance::{CameraError, CameraHealth, CameraState, EventDriver, EventKind, HealthLevel, SetupFinding};
 
 use crate::drivers::{NormalizedEvent, SourceStatus};
 
@@ -70,6 +70,8 @@ pub fn level(h: &CameraHealth) -> HealthLevel {
 #[derive(Debug, Clone, Default)]
 pub struct Tracker {
     pub health: CameraHealth,
+    /// Kinds started and not ended (sources that never report an end leave theirs here).
+    active: Vec<EventKind>,
     /// Event starts (NAS ms), oldest first, for the learned gap.
     starts: VecDeque<u64>,
     /// When the source first subscribed (the "never produced an event" clock).
@@ -90,8 +92,19 @@ impl Tracker {
     /// An event arrived.
     pub fn event(&mut self, e: &NormalizedEvent) {
         let t = e.received_at_ms;
-        let h = &mut self.health;
-        h.last_event_ms = Some(h.last_event_ms.map_or(t, |l| l.max(t)));
+        // "no motion" without a start before it is no event: ONVIF cameras say it on every
+        // subscribe and renew, and a camera whose detection is off would never look quiet
+        let ends = self.active.iter().position(|k| *k == e.kind);
+        if e.active || ends.is_some() {
+            self.health.last_event_ms = self.health.last_event_ms.max(Some(t));
+        }
+        match (e.active, ends) {
+            (true, None) => self.active.push(e.kind),
+            (false, Some(i)) => {
+                self.active.swap_remove(i);
+            }
+            _ => {}
+        }
         self.last_alive_ms = Some(self.last_alive_ms.map_or(t, |l| l.max(t)));
         if e.active && self.starts.back().is_none_or(|&l| t.saturating_sub(l) >= SAME_EVENT_MS) {
             self.starts.push_back(t);
@@ -191,7 +204,9 @@ impl Tracker {
     pub fn refresh(&mut self, now_ms: u64, quiet_warn_h: u32) {
         let limit = self.quiet_limit_ms(quiet_warn_h);
         let usual = self.usual_gap_ms();
-        let since = self.health.last_event_ms.or(self.watching_since_ms);
+        // never from before the camera was watched (again): one enabled after a month off is
+        // not quiet at once
+        let since = self.health.last_event_ms.max(self.watching_since_ms);
         let alive = self.last_alive_ms.is_none_or(|a| now_ms.saturating_sub(a) <= ALIVE_MS);
         let h = &mut self.health;
         let watching = h.state != CameraState::Disabled && h.event_driver != EventDriver::None;
@@ -205,12 +220,12 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rynas_api_types::surveillance::{CameraErrorCode, EventKind};
+    use rynas_api_types::surveillance::CameraErrorCode;
 
     const H: u64 = 3_600_000;
 
     fn ev(t: u64, active: bool) -> NormalizedEvent {
-        NormalizedEvent { camera: 1, kind: EventKind::Motion, active, topic: "VMD".into(), raw: String::new(), received_at_ms: t, camera_time: None }
+        NormalizedEvent { camera: 1, kind: EventKind::Motion, active, topic: "VMD".into(), raw: String::new(), received_at_ms: t, camera_time: None, pulse: false }
     }
 
     fn online(t: &mut Tracker, at: u64) {
@@ -268,6 +283,10 @@ mod tests {
         assert!(!t.health.quiet_too_long);
         t.refresh(FIRST_DAY_MS + 1, 0);
         assert!(t.health.quiet_too_long && t.health.level == HealthLevel::Warning);
+        // "no motion" repeated by the camera is no event
+        t.event(&ev(FIRST_DAY_MS, false));
+        t.refresh(FIRST_DAY_MS + 1, 0);
+        assert!(t.health.quiet_too_long && t.health.last_event_ms.is_none());
         // a fixed threshold
         t.refresh(5 * H, 4);
         assert!(t.health.quiet_too_long);
@@ -293,5 +312,11 @@ mod tests {
         t.disabled();
         t.refresh(last + 100 * H, 0);
         assert!(!t.health.quiet_too_long);
+        // enabled again: the quiet time counts from then, not from the old last event
+        online(&mut t, last + 100 * H);
+        t.refresh(last + 104 * H, 0);
+        assert!(!t.health.quiet_too_long);
+        t.refresh(last + 104 * H + 1, 0);
+        assert!(t.health.quiet_too_long);
     }
 }

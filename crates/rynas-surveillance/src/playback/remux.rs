@@ -68,6 +68,12 @@ pub fn read_moof(f: &mut File, frag: &AbsFrag, init: &InitInfo) -> Result<(Track
     let moof = rynas_mp4::reader::parse_moof(&b[..size as usize], frag.offset, init).map_err(|e| e.to_string())?;
     let vid = init.video_track().map(|t| t.id).ok_or("no video track")?;
     let traf = moof.trafs.into_iter().find(|t| t.track_id == vid && !t.samples.is_empty()).ok_or("no video samples")?;
+    // the sizes are read from the file: a damaged one must not be allocated and read past its
+    // fragment
+    let end = frag.offset.saturating_add(frag.len);
+    if traf.samples.iter().any(|s| s.offset < frag.offset || s.offset.saturating_add(u64::from(s.size)) > end) {
+        return Err("samples outside their fragment".into());
+    }
     Ok((traf, size))
 }
 
@@ -213,6 +219,10 @@ pub(crate) mod tests {
             let a = AbsFrag { offset: fr.offset, len: fr.len, start_90k: origin + i as u64 * 36_000, duration: 36_000, key: true };
             out.extend(rebuild(&mut f, &init, &a, i as u32 + 1, origin, i == 2).unwrap());
         }
+        // samples past the end of their fragment (a damaged file) are not read
+        let fr = &idx.fragments[0];
+        let cut = AbsFrag { offset: fr.offset, len: fr.len - 1, start_90k: origin, duration: 36_000, key: true };
+        assert!(rebuild(&mut f, &init, &cut, 1, origin, false).unwrap_err().contains("outside"));
         let back = rynas_mp4::reader::scan(&mut std::io::Cursor::new(&out)).unwrap();
         assert_eq!(back.valid_len, out.len() as u64);
         assert_eq!(back.init.tracks.len(), 1);

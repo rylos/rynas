@@ -402,6 +402,10 @@ pub fn SettingsSection() -> impl IntoView {
         loaded.set(None);
         leptos::task::spawn_local(async move {
             let r = api::sv_get::<Settings>("/settings").await;
+            // the page may be gone
+            if loaded.try_get_untracked().is_none() {
+                return;
+            }
             if let Ok(s) = &r {
                 fill(s);
             }
@@ -431,6 +435,8 @@ pub fn SettingsSection() -> impl IntoView {
         saved.set(false);
         leptos::task::spawn_local(async move {
             match api::send::<_, Settings>("PUT", &format!("{}/settings", api::BASE), Some(&s)).await {
+                // the page is gone
+                Ok(_) if busy.try_get_untracked().is_none() => return,
                 Ok(s) => {
                     fill(&s);
                     loaded.set(Some(Ok(s)));
@@ -503,7 +509,9 @@ pub fn CameraPage(id: u64) -> impl IntoView {
     let load_health = move || {
         leptos::task::spawn_local(async move {
             let r = api::sv_get::<CameraHealth>(&format!("/cameras/{id}/status")).await;
-            if (r.is_ok() || !matches!(health.get_untracked(), Some(Ok(_)))) && health.get_untracked().as_ref() != Some(&r) {
+            // the page may be gone
+            let Some(old) = health.try_get_untracked() else { return };
+            if (r.is_ok() || !matches!(old, Some(Ok(_)))) && old.as_ref() != Some(&r) {
                 health.set(Some(r));
             }
         });
@@ -692,7 +700,7 @@ fn RestartCard(cam: Camera) -> impl IntoView {
     poll(Duration::from_secs(10), move || {
         leptos::task::spawn_local(async move {
             if let Ok(c) = api::sv_get::<Camera>(&format!("/cameras/{id}")).await
-                && last.get_untracked() != c.restart
+                && last.try_get_untracked().is_some_and(|l| l != c.restart)
             {
                 last.set(c.restart);
             }
@@ -878,7 +886,9 @@ fn WalkTestCard(id: u64) -> impl IntoView {
         leptos::task::spawn_local(async move {
             let r = api::sv_get::<WalkTest>(&format!("/cameras/{id}/walk-test")).await;
             let running = matches!(r, Ok(ref w) if w.running);
-            if wt.get_untracked().as_ref() != Some(&r) {
+            // the page may be gone
+            let Some(old) = wt.try_get_untracked() else { return };
+            if old.as_ref() != Some(&r) {
                 wt.set(Some(r));
             }
             if running {
@@ -1059,11 +1069,13 @@ fn CameraSettingsCard(cam: Camera, health: RwSignal<Option<Result<CameraHealth, 
         saved.set(false);
         leptos::task::spawn_local(async move {
             match api::send::<_, Camera>("PUT", &format!("{}/cameras/{}", api::BASE, c.id), Some(&input)).await {
+                // the page is gone
+                Ok(_) if busy.try_get_untracked().is_none() => return,
                 Ok(c) => {
                     fill(&c);
                     cam.set_value(c.clone());
                     saved.set(true);
-                    on_saved.run(c);
+                    on_saved.try_run(c);
                 }
                 Err(e) => err.set(Some(e)),
             }
@@ -1257,7 +1269,7 @@ fn AddressCard(cam: Camera, on_saved: Callback<Camera>) -> impl IntoView {
                     match half {
                         None => {
                             saved.set(true);
-                            on_saved.run(c);
+                            on_saved.try_run(c);
                         }
                         // the page stays as it is so the note stays; saving again sends both
                         Some(e) => {
@@ -1729,8 +1741,11 @@ fn RemoveCamera(id: u64, name: String) -> impl IntoView {
             let what = if k { "keep" } else { "delete" };
             match api::send_empty("DELETE", &format!("{}/cameras/{id}?recordings={what}", api::BASE)).await {
                 Ok(()) => {
-                    close();
-                    crate::navigate(LIST);
+                    // the page left meanwhile: nobody to take to the list
+                    if let Some(Some(d)) = dlg.try_get_untracked() {
+                        d.close();
+                        crate::navigate(LIST);
+                    }
                 }
                 Err(e) => err.set(Some(e)),
             }

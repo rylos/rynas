@@ -137,9 +137,6 @@ fn codec_of(s: &str) -> VideoCodec {
 const COLS: &str = "r.id, r.file, r.start_90k, r.end_90k, r.event_id, r.open, r.gap_before, r.bytes, r.frag_index, \
     r.sample_entry_id, s.codec, s.avcc_hvcc, s.width, s.height, r.folder_id";
 
-/// The recorded role of a camera: `main`, unless only `sub` is recorded.
-const ROLE: &str = "(CASE WHEN EXISTS (SELECT 1 FROM recording WHERE camera_id = ?1 AND role = 'main') THEN 'main' ELSE 'sub' END)";
-
 /// Rows read from the index; the sample entries shared by id.
 struct Rows {
     entries: Vec<Arc<Entry>>,
@@ -205,11 +202,12 @@ fn collect(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Fi
 }
 
 /// The rows of `camera` that end after `from_90k` (or are open) and start before `to_90k`,
-/// in time order, at most `limit`.
+/// in time order, at most `limit`. Whatever stream they are of: one is recorded at a time, and
+/// a camera changed from the main to the sub stream has both, one after the other.
 pub fn rows_from(c: &Connection, camera: u64, from_90k: u64, to_90k: u64, limit: usize) -> Result<Vec<FileRow>, String> {
     let sql = format!(
         "SELECT {COLS} FROM recording r LEFT JOIN sample_entry s ON s.id = r.sample_entry_id \
-         WHERE r.camera_id = ?1 AND r.role = {ROLE} AND r.start_90k >= ?2 AND r.start_90k < ?3 AND (r.end_90k > ?4 OR r.open = 1) \
+         WHERE r.camera_id = ?1 AND r.start_90k >= ?2 AND r.start_90k < ?3 AND (r.end_90k > ?4 OR r.open = 1) \
          ORDER BY r.start_90k, r.id LIMIT ?5"
     );
     let big = i64::MAX as u64;
@@ -221,17 +219,20 @@ pub fn rows_from(c: &Connection, camera: u64, from_90k: u64, to_90k: u64, limit:
 pub fn rows_after(c: &Connection, camera: u64, start_90k: u64, id: u64, limit: usize) -> Result<Vec<FileRow>, String> {
     let sql = format!(
         "SELECT {COLS} FROM recording r LEFT JOIN sample_entry s ON s.id = r.sample_entry_id \
-         WHERE r.camera_id = ?1 AND r.role = {ROLE} AND r.start_90k >= ?2 AND (r.start_90k > ?2 OR r.id > ?3) \
+         WHERE r.camera_id = ?1 AND r.start_90k >= ?2 AND (r.start_90k > ?2 OR r.id > ?3) \
          ORDER BY r.start_90k, r.id LIMIT ?4"
     );
     collect(c, &sql, params![camera as i64, start_90k as i64, id as i64, limit as i64])
 }
 
-/// The (at most two) last rows of `camera` starting at or before `t_90k`, in time order.
-pub fn rows_before(c: &Connection, camera: u64, t_90k: u64) -> Result<Vec<FileRow>, String> {
+/// The (at most two) last rows of `camera` starting at or before `t_ms`, in time order. Also
+/// one that starts within that millisecond: a clip's start is its first frame's time rounded
+/// down, and must find its own recording, not the one before.
+pub fn rows_before(c: &Connection, camera: u64, t_ms: u64) -> Result<Vec<FileRow>, String> {
+    let t_90k = t_ms.saturating_add(1).saturating_mul(TICKS_PER_MS) - 1;
     let sql = format!(
         "SELECT {COLS} FROM recording r LEFT JOIN sample_entry s ON s.id = r.sample_entry_id \
-         WHERE r.camera_id = ?1 AND r.role = {ROLE} AND r.start_90k <= ?2 ORDER BY r.start_90k DESC, r.id DESC LIMIT 2"
+         WHERE r.camera_id = ?1 AND r.start_90k <= ?2 ORDER BY r.start_90k DESC, r.id DESC LIMIT 2"
     );
     let mut v = collect(c, &sql, params![camera as i64, t_90k.min(i64::MAX as u64) as i64])?;
     v.reverse();

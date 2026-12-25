@@ -8,7 +8,7 @@
 
 use leptos::prelude::*;
 use rynas_api_types::surveillance::{
-    CameraAddress, CameraCreated, CameraDriver, CameraInput, CameraSecretInput, CameraSecretState, CameraTestRequest, DiscoveredCamera,
+    Camera, CameraAddress, CameraCreated, CameraDriver, CameraInput, CameraSecretInput, CameraSecretState, CameraTestRequest, DiscoveredCamera,
     DiscoveryRequest, DiscoveryResult, EventDriver, EventSourceChoice, ProbeResult, ProbedIdentity, StreamInfo, StreamRole, VideoCodec, is_factory_name,
 };
 
@@ -134,6 +134,8 @@ pub fn AddWizard() -> impl IntoView {
     let save_err: RwSignal<Option<api::Err>> = RwSignal::new(None);
     // saved, but the credentials did not reach rynasd: the camera's page sets them
     let half_saved: RwSignal<Option<(u64, api::Err)>> = RwSignal::new(None);
+    // the camera once it was added
+    let made: RwSignal<Option<u64>> = RwSignal::new(None);
     on_cleanup(move || {
         let _ = pass.try_set(String::new());
     });
@@ -161,8 +163,10 @@ pub fn AddWizard() -> impl IntoView {
         })
     };
     let field_err: RwSignal<Option<&'static str>> = RwSignal::new(None);
-    // anything typed after a test makes the test stale
+    // anything typed after a test makes the test stale, also one still running
+    let typed = StoredValue::new(0u32);
     let changed = move || {
+        typed.update_value(|n| *n += 1);
         if probe.get_untracked().is_some() {
             probe.set(None);
         }
@@ -209,8 +213,19 @@ pub fn AddWizard() -> impl IntoView {
         let u = user.get_untracked();
         let credentials = (!u.trim().is_empty()).then(|| CameraSecretInput { username: u.trim().to_string(), password: pass.get_untracked() });
         let body = CameraTestRequest { address: a, control: None, credentials, camera_id: None };
+        let at = typed.get_value();
         leptos::task::spawn_local(async move {
             let r = api::send::<_, ProbeResult>("POST", &format!("{}/cameras/test", api::RYNASD), Some(&body)).await;
+            match typed.try_get_value() {
+                // the page is gone
+                None => return,
+                // another address or password was typed meanwhile
+                Some(n) if n != at => {
+                    testing.set(false);
+                    return;
+                }
+                Some(_) => {}
+            }
             if let Ok(p) = &r {
                 let main = p.streams.iter().position(|s| s.role == StreamRole::Main).unwrap_or(0);
                 main_ix.set(main);
@@ -253,23 +268,32 @@ pub fn AddWizard() -> impl IntoView {
             auto_restart: None,
         };
         let u = user.get_untracked().trim().to_string();
+        let password = pass.get_untracked();
+        // added before without its password: the same camera again, never a second one
+        let before = made.get_untracked();
         saving.set(true);
         save_err.set(None);
+        half_saved.set(None);
         leptos::task::spawn_local(async move {
-            match api::send::<_, CameraCreated>("POST", &format!("{}/cameras", api::BASE), Some(&input)).await {
+            let r = match before {
+                Some(id) => api::send::<_, Camera>("PUT", &format!("{}/cameras/{id}", api::BASE), Some(&input)).await.map(|c| c.id),
+                None => api::send::<_, CameraCreated>("POST", &format!("{}/cameras", api::BASE), Some(&input)).await.map(|c| c.id),
+            };
+            match r {
                 Err(e) => save_err.set(Some(e)),
-                Ok(c) => {
+                Ok(id) => {
+                    made.set(Some(id));
                     let mut ok = true;
                     if !u.is_empty() {
-                        let body = CameraSecretInput { username: u, password: pass.get_untracked() };
-                        if let Err(e) = api::send::<_, CameraSecretState>("PUT", &format!("{}/cameras/{}/secret", api::RYNASD, c.id), Some(&body)).await {
-                            half_saved.set(Some((c.id, e)));
+                        let body = CameraSecretInput { username: u, password };
+                        if let Err(e) = api::send::<_, CameraSecretState>("PUT", &format!("{}/cameras/{id}/secret", api::RYNASD), Some(&body)).await {
+                            half_saved.set(Some((id, e)));
                             ok = false;
                         }
                     }
-                    if ok {
-                        pass.set(String::new());
-                        crate::navigate(&format!("{}?added=1", camera_href(c.id)));
+                    // not from another page the user went to meanwhile
+                    if ok && pass.try_set(String::new()).is_none() {
+                        crate::navigate(&format!("{}?added=1", camera_href(id)));
                     }
                 }
             }
@@ -461,7 +485,7 @@ pub fn AddWizard() -> impl IntoView {
                             })}
                             <div class="sv-foot">
                                 {link(LIST.to_string(), "sv-button sv-ghost", t("cancel"))}
-                                <button type="submit" class="sv-button sv-primary" disabled=move || saving.get() || half_saved.get().is_some()>
+                                <button type="submit" class="sv-button sv-primary" disabled=move || saving.get()>
                                     {move || if saving.get() { t("saving") } else { t("wiz.save") }}
                                 </button>
                             </div>

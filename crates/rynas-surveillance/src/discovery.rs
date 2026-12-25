@@ -145,7 +145,7 @@ pub async fn discover_with(req: &DiscoverRequest, known: &[Known], opt: &Options
             }
             v
         }
-        None => all.into_iter().filter(|i| lan_card(&i.name)).collect(),
+        None => all.into_iter().filter(|i| lan_card(&i.name, bridge_ports)).collect(),
     };
 
     // the listening time counts from the first probe; the answers wait in the socket's buffer
@@ -291,11 +291,22 @@ pub fn lan_interfaces(fd: RawFd) -> std::io::Result<Vec<Iface>> {
     Ok(out)
 }
 
-/// A card of the LAN: not a bridge of Docker, VMs or containers, not a VPN.
-pub fn lan_card(name: &str) -> bool {
-    const NOT: [&str; 16] =
-        ["docker", "br-", "veth", "virbr", "lxcbr", "lxdbr", "cni", "flannel", "cali", "vxlan", "kube", "tailscale", "wg", "tun", "zt", "tap"];
+/// A card of the LAN: not a bridge of Docker, VMs or containers, not a VPN. A `br-…` with a
+/// card of the NAS among its ports (`ports`, by bridge name) is one: people call the bridge of
+/// their LAN card that way too.
+pub fn lan_card(name: &str, ports: impl Fn(&str) -> Vec<String>) -> bool {
+    if name.starts_with("br-") {
+        return ports(name).iter().any(|p| !["veth", "dummy", "vnet", "tap"].iter().any(|g| p.starts_with(g)));
+    }
+    const NOT: [&str; 15] =
+        ["docker", "veth", "virbr", "lxcbr", "lxdbr", "cni", "flannel", "cali", "vxlan", "kube", "tailscale", "wg", "tun", "zt", "tap"];
     !NOT.iter().any(|p| name.starts_with(p))
+}
+
+/// The ports of a bridge, from sysfs (none for a name that is no bridge).
+fn bridge_ports(name: &str) -> Vec<String> {
+    let dir = std::path::Path::new("/sys/class/net").join(name).join("brif");
+    std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
 /// The SOAP Probe envelope with `message_id` (`urn:uuid:…`). Types and Scopes are left empty,
@@ -859,8 +870,14 @@ mod tests {
         let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let v = lan_interfaces(s.as_raw_fd()).unwrap();
         assert!(v.iter().all(|i| !i.addr.is_loopback()), "{v:?}");
-        assert!(lan_card("eth0") && lan_card("br0") && lan_card("enp3s0") && lan_card("bond0"));
-        assert!(!lan_card("docker0") && !lan_card("br-1a2b") && !lan_card("tailscale0") && !lan_card("veth12"));
+        let ports = |b: &str| match b {
+            "br-lan" => vec!["vnet0".to_string(), "enp3s0".into()],
+            "br-1a2b" => vec!["veth12".to_string()],
+            _ => Vec::new(),
+        };
+        let lan = |name| lan_card(name, ports);
+        assert!(lan("eth0") && lan("br0") && lan("enp3s0") && lan("bond0") && lan("br-lan"));
+        assert!(!lan("docker0") && !lan("br-1a2b") && !lan("br-empty") && !lan("tailscale0") && !lan("veth12"));
         assert_eq!(listen_time(0), Duration::from_millis(3000));
         assert_eq!(listen_time(60_000), Duration::from_millis(10_000));
     }
@@ -958,7 +975,7 @@ mod tests {
     #[tokio::test]
     async fn multicast_against_fakecam() {
         let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        if !lan_interfaces(s.as_raw_fd()).unwrap().iter().any(|i| lan_card(&i.name)) {
+        if !lan_interfaces(s.as_raw_fd()).unwrap().iter().any(|i| lan_card(&i.name, bridge_ports)) {
             eprintln!("skipped: no multicast card");
             return;
         }

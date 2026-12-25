@@ -33,6 +33,9 @@ const MAX_IN: usize = 1 << 20;
 const MAX_OUT: usize = 16 << 20;
 /// Commands from the broker (triggers, record modes) per camera and second.
 const COMMANDS_PER_S: u32 = 10;
+/// Longest an event whose end the camera reports keeps motion on without news (as the
+/// recorder's clips): its end may be lost with the connection.
+const HELD_MAX: Duration = Duration::from_secs(10 * 60);
 /// How long the stop waits for `offline` to leave.
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
@@ -82,7 +85,8 @@ pub(super) fn start(deps: Deps, s: MqttSettings, password: Option<Zeroizing<Stri
     if s.tls {
         o.set_transport(Transport::tls_with_config(TlsConfiguration::Native));
     }
-    let (client, mut eventloop) = AsyncClient::new(o, 256);
+    // room for every camera's discovery and state at once: what does not fit is lost
+    let (client, mut eventloop) = AsyncClient::new(o, 2048);
     let (net_tx, net_rx) = mpsc::channel(64);
     let (stop_tx, mut stop_rx) = watch::channel(false);
     shared.set(MqttState::Connecting, None);
@@ -129,11 +133,27 @@ pub(super) fn start(deps: Deps, s: MqttSettings, password: Option<Zeroizing<Stri
 struct Cam {
     on: bool,
     kind: EventKind,
-    /// The quiet timeout ends the motion then (no end from the camera).
-    deadline: Option<Instant>,
+    /// Kinds on until the camera reports their end, with when to give up on it ([`HELD_MAX`]).
+    held: Vec<(EventKind, Instant)>,
+    /// The quiet timeout of the pulses (no end from their source).
+    quiet: Option<Instant>,
     last_snapshot: Option<Instant>,
     /// Commands (triggers, record modes): the second's start and the count in it.
     commands: (Option<Instant>, u32),
+}
+
+impl Cam {
+    /// When something of it runs out.
+    fn ends_at(&self) -> Option<Instant> {
+        self.held.iter().map(|h| h.1).chain(self.quiet).min()
+    }
+
+    /// Drops what ran out by `now`; whether the motion ends with it.
+    fn ran_out(&mut self, now: Instant) -> bool {
+        self.held.retain(|h| h.1 > now);
+        self.quiet = self.quiet.filter(|q| *q > now);
+        self.on && self.ends_at().is_none()
+    }
 }
 
 /// What a camera's discovery says (sent again when it changes).
@@ -169,7 +189,7 @@ impl Logic {
     ) {
         let mut signals_open = true;
         loop {
-            let next = self.cams.values().filter_map(|c| c.deadline).chain(self.sweep_until).min();
+            let next = self.cams.values().filter_map(Cam::ends_at).chain(self.sweep_until).min();
             tokio::select! {
                 n = net_rx.recv() => match n {
                     Some(Net::Up) => self.connected_now(),
@@ -238,6 +258,10 @@ impl Logic {
             return;
         }
         let entries = self.deps.registry.list();
+        // nothing reports the end of a disabled camera's motion
+        for e in entries.iter().filter(|e| !e.camera.enabled) {
+            self.motion_off(e.camera.id, None, now_ms());
+        }
         let present: HashSet<u64> = entries.iter().map(|e| e.camera.id).collect();
         for e in entries {
             let c = &e.camera;
@@ -281,18 +305,25 @@ impl Logic {
 
     fn signal(&mut self, sig: Signal) {
         match sig {
-            Signal::Motion { camera, kind, active, at_ms } => {
+            Signal::Motion { camera, kind, active, held, at_ms } => {
                 if self.connected && !self.announced.contains_key(&camera) {
                     // a camera added since: its discovery first
                     self.resync();
                 }
                 let Some(entry) = self.deps.registry.get(camera) else { return };
                 let cam = self.cams.entry(camera).or_default();
+                let now = Instant::now();
+                if held {
+                    cam.held.retain(|h| h.0 != kind);
+                }
                 if active {
-                    // sources reporting an event's end hold it until then; the others pulse,
-                    // and their events end after the camera's quiet time without pulses
-                    cam.deadline = (!crate::pipeline::held_by(entry.camera.event_driver))
-                        .then(|| Instant::now() + Duration::from_secs(u64::from(entry.camera.effective.quiet_timeout_s.max(1))));
+                    // events whose end is reported hold the motion until then; the others
+                    // pulse, and end after the camera's quiet time without pulses
+                    if held {
+                        cam.held.push((kind, now + HELD_MAX));
+                    } else {
+                        cam.quiet = Some(now + Duration::from_secs(u64::from(entry.camera.effective.quiet_timeout_s.max(1))));
+                    }
                     if cam.on {
                         return;
                     }
@@ -312,7 +343,12 @@ impl Logic {
                         self.snapshot(camera);
                     }
                 } else {
-                    self.motion_off(camera, Some(kind), at_ms);
+                    if !held {
+                        cam.quiet = None;
+                    }
+                    if cam.ends_at().is_none() {
+                        self.motion_off(camera, Some(kind), at_ms);
+                    }
                 }
             }
             Signal::Alert(rec) => {
@@ -329,7 +365,8 @@ impl Logic {
 
     fn motion_off(&mut self, camera: u64, kind: Option<EventKind>, at_ms: u64) {
         let Some(cam) = self.cams.get_mut(&camera) else { return };
-        cam.deadline = None;
+        cam.held.clear();
+        cam.quiet = None;
         if !cam.on {
             return;
         }
@@ -344,7 +381,7 @@ impl Logic {
     /// Quiet timeouts reached; the sweep's end.
     fn expire(&mut self) {
         let now = Instant::now();
-        let due: Vec<u64> = self.cams.iter().filter(|(_, c)| c.deadline.is_some_and(|d| d <= now)).map(|(id, _)| *id).collect();
+        let due: Vec<u64> = self.cams.iter_mut().filter_map(|(id, c)| c.ran_out(now).then_some(*id)).collect();
         for id in due {
             self.motion_off(id, None, now_ms());
         }
@@ -439,7 +476,7 @@ impl Logic {
         if !self.admit(id) {
             return;
         }
-        let ev = NormalizedEvent { camera: id, kind: EventKind::Manual, active, topic: "mqtt".into(), raw: String::new(), received_at_ms: now_ms(), camera_time: None };
+        let ev = NormalizedEvent { camera: id, kind: EventKind::Manual, active, topic: "mqtt".into(), raw: String::new(), received_at_ms: now_ms(), camera_time: None, pulse: false };
         self.deps.pipeline.event(id, EventDriver::HttpPush, &ev);
     }
 }

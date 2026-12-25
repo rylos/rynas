@@ -2171,7 +2171,8 @@ pub struct AlertRuleInput {
     /// Empty: any camera event (not video loss, not a manual recording).
     #[serde(default)]
     pub kinds: Vec<EventKind>,
-    /// Empty: every camera, present and future.
+    /// Empty: every camera, present and future. A deleted camera is taken out of the list; a
+    /// rule left without any is switched off.
     #[serde(default)]
     pub cameras: Vec<u64>,
     /// `None`: always.

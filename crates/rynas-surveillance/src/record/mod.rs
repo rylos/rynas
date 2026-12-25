@@ -13,11 +13,13 @@
 //! - [`files`]: layout, meta file and lock, fragment index, retention and the folders'
 //!   rotation (free-space margin, size cap).
 //! - [`housekeep`]: when retention and rotation run (file close, the daily cleanup).
+//! - [`clock`]: no deletion by age right after the wall clock jumped forward.
 //! - [`recovery`]: crash recovery at start, per folder.
 //!
 //! Idle (no clip open) nothing writes: the threads block on their channels and the camera
 //! tasks only keep frames in RAM (D-SV-IDLE).
 
+mod clock;
 pub(crate) mod files;
 mod housekeep;
 
@@ -30,7 +32,7 @@ mod task;
 mod writer;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,7 +43,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::drivers::{self, NormalizedEvent};
 use crate::ingest::StreamHub;
-use crate::storage::Storage;
+use crate::storage::{Folder, Storage};
 use files::FolderLock;
 pub use housekeep::Cleanup;
 use index::IMsg;
@@ -105,8 +107,13 @@ pub(crate) struct Shared {
     ids: Arc<Mutex<HashMap<u64, u64>>>,
     status: Mutex<HashMap<u64, Status>>,
     index: Mutex<Option<std::sync::mpsc::Sender<IMsg>>>,
-    writers: Mutex<HashMap<PathBuf, mpsc::Sender<WCmd>>>,
+    /// (folder id, root) → its writer: a folder removed and added again at the same place has
+    /// another id, which its rows must carry.
+    writers: Mutex<HashMap<(u64, PathBuf), mpsc::Sender<WCmd>>>,
     locks: Mutex<HashMap<PathBuf, FolderLock>>,
+    /// Folders that could not be read when they should have been recovered (their volume was
+    /// missing) → whether that runs now.
+    unrecovered: Mutex<HashMap<u64, bool>>,
     next_key: AtomicU64,
 }
 
@@ -119,11 +126,22 @@ impl Shared {
 
     /// The writer of the folder a camera set to `folder_id` records into
     /// ([`Storage::resolve`]; started, and the folder claimed, on first use).
-    fn writer(&self, folder_id: u64) -> Result<mpsc::Sender<WCmd>, String> {
+    fn writer(self: &Arc<Self>, folder_id: u64) -> Result<mpsc::Sender<WCmd>, String> {
         let folder = self.storage.check_folder(folder_id)?;
+        if let Some(mine) = self.claim_late(folder.id) {
+            if mine {
+                // off the runtime: it reads every file left open; the clip is tried again
+                let (sh, f) = (self.clone(), folder.clone());
+                if std::thread::Builder::new().name("surv-recover".into()).spawn(move || sh.recover_late(&f)).is_err() {
+                    self.unrecovered.lock().unwrap_or_else(|e| e.into_inner()).insert(folder.id, false);
+                }
+            }
+            return Err(format!("{}: its volume is back, the recordings there are being checked", folder.path.display()));
+        }
         let root = folder.path.clone();
+        let key = (folder.id, root.clone());
         let mut w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = w.get(&root)
+        if let Some(tx) = w.get(&key)
             && !tx.is_closed()
         {
             return Ok(tx.clone());
@@ -136,9 +154,46 @@ impl Shared {
                 l.insert(root.clone(), lock);
             }
         }
-        let tx = writer::spawn(root.clone(), folder.id, self.storage.clone(), self.db.clone(), self.index(), self.common.clone());
-        w.insert(root, tx.clone());
+        let tx = writer::spawn(root, folder.id, self.storage.clone(), self.db.clone(), self.index(), self.common.clone());
+        w.insert(key, tx.clone());
         Ok(tx)
+    }
+
+    /// Whether folder `id` still waits for its recovery (`None`: no); `Some(true)`: the caller
+    /// must run it now ([`Shared::recover_late`]), `Some(false)`: it runs already.
+    fn claim_late(&self, id: u64) -> Option<bool> {
+        self.unrecovered.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id).map(|running| !std::mem::replace(running, true))
+    }
+
+    /// The recovery of a folder whose volume was missing until now (blocking), before anything
+    /// is written there again.
+    fn recover_late(&self, f: &Folder) {
+        let root = match f.check() {
+            Ok(r) => r,
+            Err(_) => {
+                // gone again
+                self.unrecovered.lock().unwrap_or_else(|e| e.into_inner()).insert(f.id, false);
+                return;
+            }
+        };
+        match recovery::recover(&self.db, f.id, &root, &self.locks, &self.ids) {
+            Ok(r) => tracing::info!("recordings folder {}: back; {} files cut, {} indexed again, {} rows dropped", f.id, r.truncated, r.rebuilt, r.dropped),
+            Err(e) => tracing::error!("recordings folder {}: recovery: {e}", f.id),
+        }
+        self.unrecovered.lock().unwrap_or_else(|e| e.into_inner()).remove(&f.id);
+    }
+
+    /// Lets go of the folders rynasd removed: their writer threads end (once no clip uses
+    /// them) and their meta files close, which would keep the volume busy.
+    fn drop_removed(&self) {
+        let now = self.storage.folders();
+        if now.is_empty() {
+            return; // nothing chosen, or not read yet
+        }
+        let known = |id: u64, root: &Path| now.iter().any(|f| f.id == id && f.path == root);
+        self.writers.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, root), _| known(*id, root));
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).retain(|root, _| now.iter().any(|f| f.path == *root));
+        self.unrecovered.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| now.iter().any(|f| f.id == *id));
     }
 
     fn next_key(&self) -> u64 {
@@ -175,6 +230,7 @@ impl Recorder {
             index: Mutex::default(),
             writers: Mutex::default(),
             locks: Mutex::default(),
+            unrecovered: Mutex::default(),
             next_key: AtomicU64::new(1),
         };
         Self { sh: Arc::new(sh), tasks: Mutex::default() }
@@ -189,7 +245,7 @@ impl Recorder {
     /// rows without a file dropped; when the folder's meta file says the index is not the one
     /// that wrote it (or the index is empty while files exist) the rows are rebuilt from the
     /// files. Each folder that can be written now, one after the other (one that cannot keeps
-    /// its rows); then the cleanup run ([`Recorder::cleanup`]). Without storage it does
+    /// its rows and is recovered once its volume is back); then the cleanup run ([`Recorder::cleanup`]). Without storage it does
     /// nothing.
     pub fn recover(&self) -> Result<RecoveryReport, String> {
         self.recover_new(&[])
@@ -205,8 +261,14 @@ impl Recorder {
             if known.iter().any(|(id, p)| *id == f.id && *p == f.path) {
                 continue;
             }
-            let Ok(root) = f.check() else { continue };
-            match recovery::recover(&self.sh.db, f.id, &root, &self.sh.locks) {
+            let Ok(root) = f.check() else {
+                // recovered when its volume is back, before anything is written there
+                self.sh.unrecovered.lock().unwrap_or_else(|e| e.into_inner()).entry(f.id).or_insert(false);
+                continue;
+            };
+            let r = recovery::recover(&self.sh.db, f.id, &root, &self.sh.locks, &self.sh.ids);
+            self.sh.unrecovered.lock().unwrap_or_else(|e| e.into_inner()).remove(&f.id);
+            match r {
                 Ok(r) => {
                     rep.truncated += r.truncated;
                     rep.cut_bytes += r.cut_bytes;
@@ -233,6 +295,12 @@ impl Recorder {
     /// stopped and offline ones too), every folder's margin and cap, the removed cameras left
     /// without recordings deleted. At start, daily and after a settings or storage change.
     pub fn cleanup(&self) -> Cleanup {
+        self.sh.drop_removed();
+        for f in self.sh.storage.folders() {
+            if self.sh.claim_late(f.id) == Some(true) {
+                self.sh.recover_late(&f);
+            }
+        }
         housekeep::run(&self.sh.db, &self.sh.storage, &self.sh.common, drivers::now_ms(), &crate::storage::space)
     }
 
@@ -273,15 +341,18 @@ impl Recorder {
     }
 
     /// Deletes every unlocked, closed recording of folder `folder_id` (blocking; the folder
-    /// can then be removed in rynasd). Returns (files deleted, files left: locked or open).
-    pub fn delete_folder_recordings(&self, folder_id: u64) -> Result<(usize, usize), String> {
+    /// can then be removed in rynasd). Returns the files deleted, and those left because they
+    /// are locked or open, or because they could not be removed.
+    pub fn delete_folder_recordings(&self, folder_id: u64) -> Result<(usize, usize, usize), String> {
         let rows = files::folder_rows(&self.sh.db.lock().unwrap_or_else(|e| e.into_inner()), folder_id)?;
         let roots = self.sh.storage.ready_roots();
         if roots.get(folder_id).is_none() {
             return Err(format!("recordings folder {folder_id} cannot be written now"));
         }
-        let n = files::delete_files(&self.sh.db, &roots, &rows, drivers::now_ms())?;
-        Ok((n, rows.len() - n))
+        let now = drivers::now_ms();
+        let n = files::delete_files(&self.sh.db, &roots, &rows, now)?;
+        let (held, failed) = files::left_of(&self.sh.db.lock().unwrap_or_else(|e| e.into_inner()), &rows, now)?;
+        Ok((n, held, failed))
     }
 
     /// Starts (or replaces) camera `camera_id`'s recorder task on `hub` with these settings
@@ -414,9 +485,12 @@ impl Recorder {
             let Ok(tx) = self.sh.writer(f.id) else { continue };
             if let Err(mpsc::error::TrySendError::Full(cmd)) = tx.try_send(WCmd::Forget { camera_id }) {
                 // a busy writer: queued from a plain thread (this may run on the runtime)
-                std::thread::spawn(move || {
+                let queued = std::thread::Builder::new().name("surv-forget".into()).spawn(move || {
                     let _ = tx.blocking_send(cmd);
                 });
+                if let Err(e) = queued {
+                    tracing::warn!("camera {camera_id}: its folder in recordings folder {} stays: {e}", f.id);
+                }
             }
         }
     }

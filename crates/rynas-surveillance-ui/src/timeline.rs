@@ -371,7 +371,8 @@ impl Tl {
     }
 
     pub fn show_toast(&self, text: String) {
-        let g = self.toast_gen.get_value() + 1;
+        // called after answers too: the page may be gone
+        let Some(g) = self.toast_gen.try_get_value().map(|g| g + 1) else { return };
         self.toast_gen.set_value(g);
         self.toast.set(Some(text));
         let (toast, gen_) = (self.toast, self.toast_gen);
@@ -387,7 +388,8 @@ impl Tl {
 
     /// Loads the day of the current range (quietly: keeps what is shown until it comes).
     pub fn load(&self, quiet: bool) {
-        let g = self.load_gen.get_value() + 1;
+        // called after answers too: the page may be gone
+        let Some(g) = self.load_gen.try_get_value().map(|g| g + 1) else { return };
         self.load_gen.set_value(g);
         let path = self.range.with_untracked(|r| r.path(&self.filter.with_untracked(|f| f.cameras.clone())));
         if !quiet {
@@ -545,7 +547,12 @@ impl Tl {
         let path = format!("/events/next?t={at}&dir={}{}{q}", if dir > 0 { "next" } else { "prev" }, if q.is_empty() { "" } else { "&" });
         let tl = *self;
         leptos::task::spawn_local(async move {
-            match api::sv_get::<NextClip>(&path).await {
+            let r = api::sv_get::<NextClip>(&path).await;
+            // the page may be gone
+            if tl.load_gen.try_get_value().is_none() {
+                return;
+            }
+            match r {
                 Ok(NextClip { clip: Some(c) }) => {
                     tl.selected.set(Some(c.id));
                     let in_day = tl.loaded_untracked().is_some_and(|d| c.start_ms >= d.from_ms && c.start_ms < d.to_ms);
@@ -588,7 +595,7 @@ impl Tl {
     pub fn review_all(&self) {
         let Some(d) = self.loaded_untracked() else { return };
         let f = self.filter.get_untracked();
-        let ids: Vec<u64> = self.shown_clips().iter().map(|c| c.id).collect();
+        let ids: Vec<u64> = self.shown_clips().iter().map(|c| c.id).filter(|i| !self.reviewed.with_untracked(|r| r.contains(i))).collect();
         self.reviewed.update(|r| r.extend(ids.iter().copied()));
         let tl = *self;
         let filter = rynas_api_types::surveillance::ClipFilter { cameras: f.cameras, kinds: f.kinds, unreviewed: f.unreviewed, locked: f.locked };
@@ -599,7 +606,10 @@ impl Tl {
                     tl.show_toast(tf("tl.reviewed_n", &[("n", &r.changed.to_string())]));
                     tl.list_gen.update(|g| *g += 1);
                 }
-                Err(e) => tl.show_toast(t(e.key()).to_string()),
+                Err(e) => {
+                    tl.reviewed.try_update(|r| r.retain(|i| !ids.contains(i)));
+                    tl.show_toast(t(e.key()).to_string());
+                }
             }
         });
     }
@@ -758,6 +768,7 @@ impl Tl {
             }
             PEv::Closed => {
                 let tl = *self;
+                let wait = tile_of(cam).map_or(2, |t| t.retry_s());
                 set_timeout(
                     move || {
                         if let (Some(tile), Some(Some(t))) = (tile_of(cam), tl.playhead.try_get_untracked()) {
@@ -765,7 +776,7 @@ impl Tl {
                             tile.set_playing(tl.playing.get_untracked());
                         }
                     },
-                    Duration::from_secs(2),
+                    Duration::from_secs(wait),
                 );
             }
         }
@@ -884,13 +895,29 @@ pub fn TimelineSection(list: bool) -> impl IntoView {
     } else if let Some(c) = link_cam {
         tl.main.set(Some(c));
     }
-    tl.load(false);
+    // the kept filter may name a camera deleted since: the server refuses the whole day for it,
+    // and the filter's own list no longer shows it to be unticked
+    let filtered = tl.filter.with_untracked(|f| !f.cameras.is_empty());
+    if !filtered {
+        tl.load(false);
+    }
     leptos::task::spawn_local(async move {
         if let Ok(l) = api::sv_get::<CameraList>("/cameras").await {
             let mut v: Vec<Cam> = l.cameras.into_iter().filter(|c| c.rights.playback).map(|c| Cam { id: c.id, name: c.name, export: c.rights.export }).collect();
             // removed cameras kept for their recordings (playback and export only)
             v.extend(l.removed.into_iter().filter(|c| c.rights.playback).map(|c| Cam { id: c.id, name: tf("tl.lane.removed", &[("name", &c.name)]), export: c.rights.export }));
-            tl.cams.try_set(v);
+            let known: Vec<u64> = v.iter().map(|c| c.id).collect();
+            if tl.cams.try_set(v).is_some() {
+                // the page is gone
+                return;
+            }
+            if filtered && tl.filter.with_untracked(|f| f.cameras.iter().any(|c| !known.contains(c))) {
+                tl.filter.update(|f| f.cameras.retain(|c| known.contains(c)));
+                tl.filter.with_untracked(Filter::save);
+            }
+        }
+        if filtered {
+            tl.load(false);
         }
     });
     // a range ending now is asked again while somebody watches
@@ -1535,6 +1562,16 @@ fn LanesView(tl: Tl, root: NodeRef<Div>, mounted: f64) -> impl IntoView {
         }
         tl.seek(t0, None);
     };
+    // the browser took the gesture (a vertical scroll): no click; a scrub begun plays on
+    let on_cancel = move |_: web_sys::PointerEvent| {
+        let Some((_, since)) = drag.get_value() else { return };
+        drag.set_value(None);
+        if last_scrub.get_value() >= since
+            && let Some(t0) = tl.playhead.get_untracked()
+        {
+            tl.seek(t0, None);
+        }
+    };
     let on_leave = move |_| {
         tl.hover.set(None);
         scrub::leave(tl.thumb);
@@ -1643,6 +1680,7 @@ fn LanesView(tl: Tl, root: NodeRef<Div>, mounted: f64) -> impl IntoView {
                     on:pointermove=on_move
                     on:pointerdown=on_down
                     on:pointerup=on_up
+                    on:pointercancel=on_cancel
                     on:pointerleave=on_leave
                     on:wheel=on_wheel
                     role="slider"
