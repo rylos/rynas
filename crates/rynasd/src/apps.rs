@@ -51,8 +51,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::docker::{
-    DockerSvc, OwnedBusy, accepted, conflict, do_rollback, mark_busy, not_installed, optional_body,
-    pre_snapshot,
+    DockerSvc, OwnedBusy, accepted, conflict, do_rollback, do_rollback_to, mark_busy, not_installed,
+    optional_body, pre_snapshot,
 };
 use crate::ops::{Error, Res, user};
 use crate::web_access::{AppRouteSpec, WebAccessSvc};
@@ -722,7 +722,7 @@ impl AppsSvc {
 
     /// Web access serves apps (built-in mode, the engine installed).
     pub fn proxy_active(&self) -> bool {
-        self.web.get().is_some_and(|w| w.proxy_active())
+        self.web.get().is_some_and(|w| w.takes_apps())
     }
 
     /// The catalogue, reloaded when a file changed.
@@ -932,12 +932,7 @@ impl AppsSvc {
                 .map(|f| format!("/api/v1/apps/catalog/{id}/screenshots/{f}"))
                 .collect(),
             texts: lang.and_then(|l| app.texts(l)),
-            security: AppSecurity {
-                privileged: m.security.privileged.clone(),
-                docker_socket: m.security.docker_socket.clone(),
-                cap_add: m.security.cap_add.clone(),
-                devices: m.security.devices.clone(),
-            },
+            security: api_security(&m.security),
         })
     }
 
@@ -1473,6 +1468,7 @@ impl AppsSvc {
         let web_https = entry
             .and_then(|a| a.manifest.web.as_ref())
             .is_some_and(|w| w.scheme == rynas_apps::manifest::Scheme::Https);
+        let update_available = Self::update_available(cat, d);
         InstalledApp {
             stack: d.stack.clone(),
             app: d.meta.app.clone(),
@@ -1487,7 +1483,10 @@ impl AppsSvc {
                 && self.repos.get().is_none_or(|r| r.get(&d.meta.catalog).is_none()),
             in_catalog: entry.is_some(),
             catalog_version: entry.map(|a| a.manifest.version.to_string()),
-            update_available: Self::update_available(cat, d),
+            update_available,
+            update_new_access: update_available
+                && entry.is_some_and(|a| a.source != CATALOG_SOURCE)
+                && update_plan_of(cat, &d.stack, d, false).is_ok_and(|p| p.new_access.is_some()),
             state,
             containers,
             running,
@@ -1576,7 +1575,35 @@ fn update_plan_of(cat: &Catalog, stack: &str, d: &OnDisk, snapshot: bool) -> Res
         missing_values: p.missing_values,
         changelog_url: p.changelog_url,
         snapshot,
+        new_access: new_access_of(app, &p.new_access),
     })
+}
+
+/// What an update adds to the power of an app of a repository over the NAS, for its plan. The
+/// official catalogue is reviewed before it is signed: its updates need no confirmation.
+pub(crate) fn new_access_of(app: &CatalogApp, a: &rynas_apps::compose::HostAccess) -> Option<AppNewAccess> {
+    (app.source != CATALOG_SOURCE && !a.is_empty()).then(|| AppNewAccess {
+        repo: app.source.clone(),
+        security: api_security(&a.security),
+        host_network: a.host_network,
+    })
+}
+
+fn api_security(s: &rynas_apps::manifest::Security) -> AppSecurity {
+    AppSecurity {
+        privileged: s.privileged.clone(),
+        docker_socket: s.docker_socket.clone(),
+        cap_add: s.cap_add.clone(),
+        devices: s.devices.clone(),
+    }
+}
+
+/// The host ports of an installed app, from its `.env`.
+fn host_ports(m: &rynas_apps::manifest::AppManifest, env: &BTreeMap<String, String>) -> BTreeMap<String, u16> {
+    m.ports
+        .iter()
+        .filter_map(|p| Some((p.env.clone(), env.get(&p.env)?.parse().ok()?)))
+        .collect()
 }
 
 /// The web access route of an app from its `[web]` block and the chosen host ports.
@@ -2181,8 +2208,12 @@ pub(crate) struct UpdateJob {
     folders: Vec<FolderPlan>,
     snapshot: bool,
     stop_first: bool,
+    /// How the new version comes up ([`update_task`]: a stopped app stays stopped).
+    up: ComposeAction,
     from: String,
     to: String,
+    /// What the new version's web access route is made from ([`refresh_route`]).
+    pub(crate) route: Option<(Arc<WebAccessSvc>, AppRouteSpec)>,
 }
 
 /// What [`AppsSvc::prepare_update`] found.
@@ -2222,31 +2253,52 @@ pub(crate) enum UpdateFailure {
     /// The previous version runs again: the folder rolled back to the snapshot taken first,
     /// or the previous files written back and started.
     RolledBack(String),
-    /// The update stopped before changing anything (the snapshot failed), or putting the
-    /// previous version back failed too.
+    /// The previous version never stopped running: the snapshot, the new files or the
+    /// download failed, and the previous files are in place again.
+    NotStarted(String),
+    /// Putting the previous version back failed too.
     Failed(String),
 }
 
 impl From<UpdateFailure> for String {
     fn from(f: UpdateFailure) -> String {
         match f {
-            UpdateFailure::RolledBack(m) | UpdateFailure::Failed(m) => m,
+            UpdateFailure::RolledBack(m) | UpdateFailure::NotStarted(m) | UpdateFailure::Failed(m) => m,
         }
     }
 }
 
-/// Runs an app update; `Ok` carries the snapshot taken first (the automatic update rolls
-/// back to it when the new version is not healthy).
+/// Runs an app update by hand; `Ok` carries the snapshot taken first. An app its owner
+/// stopped stays stopped, except where the update itself needs the app to run.
 pub(crate) async fn update_task(
     s: &Arc<DockerSvc>,
     ctx: &TaskCtx,
-    j: UpdateJob,
+    mut j: UpdateJob,
 ) -> Result<Option<String>, String> {
-    update_with_outcome(s, ctx, j).await.map_err(String::from)
+    if !crate::syncthing::needs_folder_move(&j.app, &j.from, &j.to) {
+        j.up = crate::docker::up_or_create(s, ctx, &j.stack).await;
+    }
+    let (route, stack) = (j.route.clone(), j.stack.clone());
+    let snap = update_with_outcome(s, ctx, j).await.map_err(String::from)?;
+    s.acted_by_hand(&stack);
+    refresh_route(ctx, route).await;
+    Ok(snap)
 }
 
-/// [`update_task`] with how a failure ended, for a caller that reports it (the automatic
-/// update: rolled back or failed), never read from the error's text.
+/// The app's web access route follows the version that runs now. A failure is only a
+/// warning: the update itself succeeded.
+pub(crate) async fn refresh_route(ctx: &TaskCtx, route: Option<(Arc<WebAccessSvc>, AppRouteSpec)>) {
+    let Some((web, spec)) = route else { return };
+    let log = ctx.clone();
+    if let Err(e) = blocking(move || web.refresh_app_route("rynas", &spec, &|m| log.log(m))).await {
+        ctx.log(&format!("warning: the web access route could not follow the new version: {e}"));
+    }
+}
+
+/// An app update, with how a failure ended for a caller that reports it (the automatic
+/// update: rolled back or failed), never read from the error's text. `Ok` carries the
+/// snapshot taken first: the automatic update rolls back to it when the new version is not
+/// healthy.
 pub(crate) async fn update_with_outcome(
     s: &Arc<DockerSvc>,
     ctx: &TaskCtx,
@@ -2259,12 +2311,12 @@ pub(crate) async fn update_with_outcome(
     let snap = if j.snapshot {
         pre_snapshot(s, ctx, &j.stack, &j.layout, "update", j.stop_first)
             .await
-            .map_err(UpdateFailure::Failed)?
+            .map_err(UpdateFailure::NotStarted)?
     } else {
         None
     };
     ctx.progress(20);
-    let r = async {
+    let prepared = async {
         ctx.log("writing the new compose.yaml and .env (values migrated, secrets kept)");
         write_stack(s, &j.layout, &j.stack, &j.new).await?;
         let (s2, folders, log, n2) = (s.clone(), j.folders.clone(), ctx.clone(), j.stack.clone());
@@ -2273,11 +2325,22 @@ pub(crate) async fn update_with_outcome(
             record_made(&s2, &n2, made)
         })
         .await?;
-        compose_run(s, ctx, &j.stack, &j.layout, ComposeAction::Pull).await?;
-        ctx.progress(70);
-        compose_run(s, ctx, &j.stack, &j.layout, ComposeAction::Up).await
+        compose_run(s, ctx, &j.stack, &j.layout, ComposeAction::Pull).await
     }
     .await;
+    if let Err(e) = prepared {
+        // nothing of the new version ran: only the files go back. Restoring the snapshot
+        // here would take the app down and undo what it wrote during the download.
+        ctx.log(&format!("update failed before the new version started ({e}): putting the previous files back"));
+        return Err(match write_stack(s, &j.layout, &j.stack, &j.old).await {
+            Ok(()) => UpdateFailure::NotStarted(format!("update not started, the previous version stays as it was: {e}")),
+            Err(e2) => UpdateFailure::Failed(format!(
+                "update failed ({e}) and restoring the previous files failed too: {e2}"
+            )),
+        });
+    }
+    ctx.progress(70);
+    let r = compose_run(s, ctx, &j.stack, &j.layout, j.up).await;
     match (r, snap) {
         (Ok(()), sn) => {
             // the one per-app step of an update: Syncthing 1.x → 2.x moves its folders from
@@ -2294,7 +2357,7 @@ pub(crate) async fn update_with_outcome(
                 "update failed ({e}): rolling back to snapshot {}",
                 sn.id
             ));
-            match do_rollback(s, ctx, &j.stack, &j.layout, &sn.id).await {
+            match do_rollback_to(s, ctx, &j.stack, &j.layout, &sn.id, j.up).await {
                 Ok(()) => Err(UpdateFailure::RolledBack(format!("update failed and was rolled back: {e}"))),
                 Err(e2) => Err(UpdateFailure::Failed(format!(
                     "update failed ({e}) and the rollback failed too: {e2}"
@@ -2307,7 +2370,7 @@ pub(crate) async fn update_with_outcome(
             ));
             let back = async {
                 write_stack(s, &j.layout, &j.stack, &j.old).await?;
-                compose_run(s, ctx, &j.stack, &j.layout, ComposeAction::Up).await
+                compose_run(s, &ctx.recovery(), &j.stack, &j.layout, j.up).await
             }
             .await;
             match back {
@@ -2511,6 +2574,21 @@ fn third_party_gate(app: &CatalogApp, req: &AppInstallRequest) -> Res<()> {
         ));
     }
     Ok(())
+}
+
+/// [`third_party_gate`] of an update: what the administrator accepted at install does not
+/// cover the power over the NAS a later version asks for.
+fn new_access_gate(stack: &str, new: Option<&AppNewAccess>, req: &AppUpdateRequest) -> Res<()> {
+    match new {
+        Some(n) if !req.third_party_ok => Err(Error::invalid(
+            "third_party_ok",
+            format!(
+                "the new version of {stack} comes from the repository `{}`, which rynas does not check, and asks for more access to the NAS than the installed one: confirm the update (third_party_ok)",
+                n.repo
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// An install checked and rendered, with the plan's refusals as API errors: the job of the
@@ -2718,8 +2796,8 @@ const UPDATE_MANY_MAX: usize = 100;
 /// `POST /v1/apps/update-many` (body [`AppUpdateManyRequest`]): one task `apps.update-many`
 /// updates the named apps one after the other, each like `apps.update` with the default
 /// snapshot settings, on the server: closing the page changes nothing, the outcome comes
-/// as one task. An app whose new version needs answers, or that is up to date by then, is
-/// skipped (the task ends partial); a failed one fails the task at the end (the others are
+/// as one task. An app whose new version needs answers or a confirmation of its own
+/// ([`AppUpdatePlan::new_access`]) is skipped (the task ends partial); a failed one fails the task at the end (the others are
 /// still updated). Unused images are removed once, after the last.
 async fn update_many_post(
     State(st): State<AppsState>,
@@ -2834,6 +2912,8 @@ enum ManySkip {
     Downgrade,
     /// The new version asks for values: its own dialog.
     NeedsAnswers,
+    /// An app of a repository asks more access to the NAS: confirmed in its own dialog.
+    NewAccess,
 }
 
 impl ManySkip {
@@ -2842,6 +2922,7 @@ impl ManySkip {
             ManySkip::UpToDate => "already up to date",
             ManySkip::Downgrade => "the catalog has an older version: not updated",
             ManySkip::NeedsAnswers => "the new version needs answers: update it on its own",
+            ManySkip::NewAccess => "the new version asks for more access to the NAS: update it on its own, which asks for a confirmation",
         }
     }
 }
@@ -2853,6 +2934,8 @@ fn update_many_skip(p: &AppUpdatePlan) -> Option<ManySkip> {
         Some(ManySkip::Downgrade)
     } else if !p.missing_values.is_empty() {
         Some(ManySkip::NeedsAnswers)
+    } else if p.new_access.is_some() {
+        Some(ManySkip::NewAccess)
     } else {
         None
     }
@@ -2939,18 +3022,30 @@ impl AppsSvc {
             &req.answers,
         )
         .map_err(render_err)?;
+        let new_compose = file_text(&r, COMPOSE_FILE);
+        // read from the file that will run, with the answers in it
+        let added = rynas_apps::plan::access_added(&d.compose, &new_compose).map_err(render_err)?;
+        new_access_gate(stack, new_access_of(app, &added).as_ref(), req)?;
+        let env = rynas_apps::render::parse_env(&file_text(&r, ".env"));
+        let route = self
+            .web
+            .get()
+            .cloned()
+            .zip(route_spec(&app.manifest, stack, &host_ports(&app.manifest, &env)));
         let set = self.docker.settings();
         let job = UpdateJob {
             app: d.meta.app.clone(),
             stack: stack.to_string(),
             layout: l,
             old: (d.compose.clone(), d.env.clone()),
-            new: (file_text(&r, COMPOSE_FILE), file_text(&r, ".env")),
+            new: (new_compose, file_text(&r, ".env")),
             folders: r.folders.clone(),
             snapshot: req.snapshot.unwrap_or(set.snapshot_before_update),
             stop_first: req.stop_first.unwrap_or(set.stop_for_snapshot),
+            up: ComposeAction::Up,
             from: plan.from_version.clone(),
             to: plan.to_version.clone(),
+            route,
         };
         Ok(UpdatePrep::Job(Box::new(job), plan))
     }
@@ -3267,9 +3362,9 @@ async fn proxy_post(
 ) -> Res<Response> {
     let a = asvc(&st)?;
     let who = admin(&a, &hd)?;
-    let Some(web) = a.web.get().cloned().filter(|w| w.proxy_active()) else {
+    let Some(web) = a.web.get().cloned().filter(|w| w.takes_apps()) else {
         return Err(conflict(
-            "web access is not active (rynas-caddy not installed, or external proxy mode)",
+            "web access is not active (rynas-caddy not installed, external proxy mode, or its new address not confirmed yet)",
         ));
     };
     let (cat, _) = a.catalog().await;
@@ -3282,12 +3377,7 @@ async fn proxy_post(
     })?;
     let m = &app.manifest;
     let env = rynas_apps::render::parse_env(&d.env);
-    let ports: BTreeMap<String, u16> = m
-        .ports
-        .iter()
-        .filter_map(|p| Some((p.env.clone(), env.get(&p.env)?.parse().ok()?)))
-        .collect();
-    let Some(spec) = route_spec(m, &stack, &ports) else {
+    let Some(spec) = route_spec(m, &stack, &host_ports(m, &env)) else {
         return Err(conflict(format!("{} has no web interface", m.name)));
     };
     let rebind = !m.host_network && env.get("RYNAS_BIND").map(String::as_str) != Some("127.0.0.1");
@@ -3308,7 +3398,7 @@ async fn proxy_post(
             if let Err(e) = compose_run(s, &ctx, &n2, &l, ComposeAction::Up).await {
                 ctx.log(&format!("{e}: putting the previous .env back"));
                 write_stack(s, &l, &n2, &old).await?;
-                compose_run(s, &ctx, &n2, &l, ComposeAction::Up).await?;
+                compose_run(s, &ctx.recovery(), &n2, &l, ComposeAction::Up).await?;
                 return Err(e);
             }
             s.changed();
@@ -3384,6 +3474,16 @@ impl AppsSvc {
         let mut req = rynas_apps::render::request_from_env(app, stack, &env);
         req.share_set = items.clone();
         let r = rynas_apps::render::render(app, &app.source, &provided, &req).map_err(render_err)?;
+        let new_compose = file_text(&r, COMPOSE_FILE);
+        // a repository that published other files under the installed version: a change of
+        // shares must not bring in what an update would ask to confirm
+        let added = rynas_apps::plan::access_added(&d.compose, &new_compose).map_err(render_err)?;
+        if let Some(n) = new_access_of(app, &added) {
+            return Err(conflict(format!(
+                "the repository `{}` changed {} {} without a new version, and it now asks for more access to the NAS: nothing was changed",
+                n.repo, m.name, m.version
+            )));
+        }
         let subject = GrantSubject::of(req.run_as.as_deref());
         let grants = share_set_grants(&self.applied_shares(), m, &items, &subject);
         let removed = env
@@ -3400,7 +3500,7 @@ impl AppsSvc {
             layout: l,
             name: m.name.clone(),
             old: (d.compose.clone(), d.env.clone()),
-            new: (file_text(&r, COMPOSE_FILE), file_text(&r, ".env")),
+            new: (new_compose, file_text(&r, ".env")),
             folders: r.folders.clone(),
             grants,
             ids,
@@ -3443,7 +3543,7 @@ pub(crate) async fn share_set_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, j
         Err(e) => {
             ctx.log(&format!("{e}: putting the previous compose.yaml and .env back"));
             write_stack(s, &j.layout, &j.stack, &j.old).await?;
-            compose_run(s, ctx, &j.stack, &j.layout, ComposeAction::Up).await?;
+            compose_run(s, &ctx.recovery(), &j.stack, &j.layout, ComposeAction::Up).await?;
             Err(e)
         }
     }
@@ -3594,6 +3694,28 @@ mod tests {
     }
 
     #[test]
+    fn an_update_of_a_repository_app_needs_the_confirmation_for_new_access() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/uptime-kuma");
+        let mut app = CatalogApp::load(&dir).unwrap();
+        let mut more = rynas_apps::compose::HostAccess::default();
+        app.source = "demo".into();
+        assert!(new_access_of(&app, &more).is_none());
+        more.security.privileged.push("app".into());
+        // the official catalogue is not asked about
+        app.source = CATALOG_SOURCE.into();
+        assert!(new_access_of(&app, &more).is_none());
+        app.source = "demo".into();
+        let new = new_access_of(&app, &more).unwrap();
+        assert_eq!((new.repo.as_str(), new.security.privileged.as_slice()), ("demo", ["app".to_string()].as_slice()));
+        let mut req = AppUpdateRequest::default();
+        assert!(new_access_gate("kuma", None, &req).is_ok());
+        let e = new_access_gate("kuma", Some(&new), &req).unwrap_err();
+        assert!(e.2.contains("third_party_ok") && e.2.contains("`demo`"), "{}", e.2);
+        req.third_party_ok = true;
+        assert!(new_access_gate("kuma", Some(&new), &req).is_ok());
+    }
+
+    #[test]
     fn share_set_changes_keep_installed_items_as_they_are() {
         use rynas_apps::render::ShareSetItem;
         let share = |name: &str, path: &str, encrypted: bool| rynas_api_types::Share { name: name.into(), path: path.into(), encrypted, ..Default::default() };
@@ -3632,6 +3754,8 @@ mod tests {
         assert_eq!(update_many_skip(&plan(true, false, &[])), Some(ManySkip::UpToDate));
         assert_eq!(update_many_skip(&plan(false, true, &[])), Some(ManySkip::Downgrade));
         assert_eq!(update_many_skip(&plan(false, false, &["TZ"])), Some(ManySkip::NeedsAnswers));
+        let access = AppUpdatePlan { new_access: Some(AppNewAccess::default()), ..Default::default() };
+        assert_eq!(update_many_skip(&access), Some(ManySkip::NewAccess));
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         // up to date apps are neither skipped nor failed: a full success
         assert_eq!(update_many_outcome(&[], &[]), Ok(None));

@@ -194,6 +194,19 @@ impl Tracker {
         self.window_s = i64::from(window_min.max(1)) * 60;
     }
 
+    /// A condition notified before rynasd restarted (a crash loop, else unhealthy): open until
+    /// the first readings end it. A crash loop gets a whole window to show itself again.
+    pub fn restore(&mut self, name: &str, stack: Option<String>, looping: bool, now_s: i64) {
+        let t = self.by_name.entry(name.to_string()).or_default();
+        t.stack = stack.or(t.stack.take());
+        if looping {
+            t.looping = true;
+            t.restarts.push_back(now_s);
+        } else {
+            t.unhealthy = true;
+        }
+    }
+
     /// One event.
     pub fn on_event(&mut self, ev: &Ev) -> Vec<Alert> {
         if ev.name.is_empty() {
@@ -256,8 +269,9 @@ impl Tracker {
     }
 
     /// Periodic sweep: crash loops without a restart for a whole window are over; unhealthy
-    /// containers that no longer exist (`present`) are resolved.
-    pub fn sweep(&mut self, now_s: i64, present: &HashSet<String>) -> Vec<Alert> {
+    /// containers that no longer exist (`present`) or no longer run (`running`: their health
+    /// check ended with them, no event will come) are resolved.
+    pub fn sweep(&mut self, now_s: i64, present: &HashSet<String>, running: &HashSet<String>) -> Vec<Alert> {
         let window = self.window_s;
         let mut out = Vec::new();
         let mut gone = Vec::new();
@@ -272,14 +286,14 @@ impl Tracker {
                     stack: t.stack.clone(),
                 });
             }
+            if t.unhealthy && !running.contains(name) {
+                t.unhealthy = false;
+                out.push(Alert::Recovered {
+                    name: name.clone(),
+                    stack: t.stack.clone(),
+                });
+            }
             if !present.contains(name) {
-                if t.unhealthy {
-                    t.unhealthy = false;
-                    out.push(Alert::Recovered {
-                        name: name.clone(),
-                        stack: t.stack.clone(),
-                    });
-                }
                 if t.looping {
                     t.looping = false;
                     out.push(Alert::CrashLoopOver {
@@ -287,9 +301,7 @@ impl Tracker {
                         stack: t.stack.clone(),
                     });
                 }
-                if !t.unhealthy && !t.looping {
-                    gone.push(name.clone());
-                }
+                gone.push(name.clone());
             }
         }
         for g in gone {
@@ -347,6 +359,12 @@ pub struct DiskWatch {
 
 /// A fill-level transition: `Some(true)` full, `Some(false)` back under the limit.
 impl DiskWatch {
+    /// `open`: the disk was notified as full before rynasd restarted, so the first reading
+    /// under the limit ends it.
+    pub fn new(open: bool) -> Self {
+        Self { full: open.then_some(true) }
+    }
+
     pub fn check(&mut self, used_pct: f64, limit_pct: u8) -> Option<bool> {
         let limit = f64::from(limit_pct);
         let full = match self.full {
@@ -485,9 +503,9 @@ mod tests {
         tr.on_event(&ev(Kind::Die(Some(1)), "a", 200));
         assert!(tr.on_event(&ev(Kind::Start, "a", 201)).is_empty());
         let present: HashSet<String> = ["a".to_string()].into();
-        assert!(tr.sweep(500, &present).is_empty());
+        assert!(tr.sweep(500, &present, &present).is_empty());
         assert_eq!(
-            tr.sweep(201 + 601, &present),
+            tr.sweep(201 + 601, &present, &present),
             vec![Alert::CrashLoopOver {
                 name: "a".into(),
                 stack: Some("s".into())
@@ -514,7 +532,7 @@ mod tests {
         assert_eq!(tr.on_event(&ev(Kind::Oom, "a", 700)).len(), 1);
         tr.on_event(&ev(Kind::Unhealthy, "b", 0));
         tr.on_event(&ev(Kind::Destroy, "b", 1));
-        let out = tr.sweep(2, &HashSet::new());
+        let out = tr.sweep(2, &HashSet::new(), &HashSet::new());
         assert_eq!(
             out,
             vec![Alert::Recovered {
@@ -522,7 +540,32 @@ mod tests {
                 stack: Some("s".into())
             }]
         );
-        assert!(tr.sweep(3, &HashSet::new()).is_empty());
+        assert!(tr.sweep(3, &HashSet::new(), &HashSet::new()).is_empty());
+        // stopped while unhealthy: it ends too, and starts over with the container
+        let present: HashSet<String> = ["c".to_string()].into();
+        tr.on_event(&ev(Kind::Unhealthy, "c", 10));
+        assert!(tr.sweep(11, &present, &present).is_empty());
+        assert!(matches!(tr.sweep(12, &present, &HashSet::new())[..], [Alert::Recovered { .. }]));
+        assert!(tr.sweep(13, &present, &HashSet::new()).is_empty());
+        assert!(matches!(tr.on_event(&ev(Kind::Unhealthy, "c", 20))[..], [Alert::Unhealthy { .. }]));
+    }
+
+    #[test]
+    fn what_a_restart_left_open_ends() {
+        let s = || Some("s".to_string());
+        let mut tr = Tracker::new(3, 10);
+        for (n, looping) in [("well", false), ("ill", false), ("loop", true), ("deleted", true)] {
+            tr.restore(n, s(), looping, 1000);
+        }
+        // the first reading: only what is no longer unhealthy, nothing said twice
+        assert_eq!(tr.seed(&[("ill".into(), s())]), vec![Alert::Recovered { name: "well".into(), stack: s() }]);
+        let here: HashSet<String> = ["well", "ill", "loop"].map(String::from).into();
+        assert_eq!(tr.sweep(1001, &here, &here), vec![Alert::CrashLoopOver { name: "deleted".into(), stack: s() }]);
+        // a loop that still turns stays open, one that ended closes after its window
+        tr.on_event(&ev(Kind::Die(Some(1)), "loop", 1300));
+        assert!(tr.on_event(&ev(Kind::Start, "loop", 1301)).is_empty());
+        assert!(tr.sweep(1700, &here, &here).is_empty());
+        assert_eq!(tr.sweep(1302 + 600, &here, &here), vec![Alert::CrashLoopOver { name: "loop".into(), stack: s() }]);
     }
 
     #[test]
@@ -585,6 +628,8 @@ mod tests {
         assert_eq!(d.check(87.5, 90), Some(false));
         let mut d = DiskWatch::default();
         assert_eq!(d.check(95.0, 90), Some(true), "full at the first reading");
+        assert_eq!(DiskWatch::new(true).check(50.0, 90), Some(false), "freed while rynasd was down");
+        assert_eq!(DiskWatch::new(true).check(95.0, 90), None);
         let mut u = UpdateWatch::default();
         assert!(u.is_new("nginx:1", "sha256:a"));
         assert!(!u.is_new("nginx:1", "sha256:a"));

@@ -28,7 +28,7 @@ pub(crate) use stacks::{launch, reason_key, state_pill};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::TaskStatus;
-use rynas_api_types::docker::{ContainerHealth, ContainerState, ManagerKind, PortMapping, StackManager, UpdateReport, DockerSettingsState};
+use rynas_api_types::docker::{ContainerHealth, ContainerState, ImageUpdate, ManagerKind, PortMapping, StackManager, UpdateReport, DockerSettingsState};
 use serde::de::DeserializeOwned;
 
 use crate::docker::{Stats, docker};
@@ -143,10 +143,11 @@ fn follow_changes(tab: usize, reload: Callback<()>) {
     crate::docker::follow(docker().generation, Signal::derive(move || shown.get() == tab), reload);
 }
 
-/// Images of the update report with a newer registry digest.
-fn updatable() -> Memo<Vec<String>> {
+/// The stacks or the containers (`who`) of the update report still on an older version of an
+/// image: another stack may already run the new one under the same reference.
+fn updatable(who: fn(&ImageUpdate) -> &[String]) -> Memo<Vec<String>> {
     let u = page().updates;
-    Memo::new(move |_| u.data.with(|u| u.as_ref().map(|u| u.images.iter().filter(|i| i.update_available).map(|i| i.image.clone()).collect()).unwrap_or_default()))
+    Memo::new(move |_| u.data.with(|u| u.as_ref().map(|u| u.images.iter().filter(|i| i.update_available).flat_map(|i| who(i).iter().cloned()).collect()).unwrap_or_default()))
 }
 
 /// Starts a `docker.*` action (202) and follows it to its end: the task panel shows it

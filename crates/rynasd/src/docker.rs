@@ -29,7 +29,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt, stream};
 use rynas_api_types::docker::*;
-use rynas_api_types::notify::{NewEvent, NotifyCategory, NotifySeverity};
+use rynas_api_types::notify::{NewEvent, Notification, NotifyCategory, NotifySeverity};
 use rynas_api_types::{TaskStarted, error_codes};
 use rynas_config::{Applier, ApplyCtx, Invalid, ManagedFile};
 use rynas_docker::client::{DockerError, Engine, is_unavailable};
@@ -681,6 +681,12 @@ impl DockerSvc {
     /// The containers (every state).
     pub async fn containers(&self) -> Res<Vec<Seen>> {
         self.call(|e| async move { e.containers().await }).await
+    }
+
+    /// The bridges of the engine's networks (the firewall lets the containers' own traffic
+    /// through on them).
+    pub async fn bridges(&self) -> Res<Vec<String>> {
+        self.call(|e| async move { e.bridges().await }).await
     }
 
     /// `docker inspect` of one container, as the engine's JSON.
@@ -1396,6 +1402,8 @@ async fn install_task(
             return Ok(());
         }
     }
+    // (another package's interrupted dpkg refuses this install too)
+    crate::updates::finish_interrupted_dpkg(ctx, s.dry).await;
     if f.resumable {
         ctx.log("finishing an install that did not complete");
     }
@@ -2923,7 +2931,7 @@ pub(crate) async fn compose_for(
     services: &[String],
 ) -> Result<(), String> {
     let (cmd_of, own_file) = stack_cmd_of(s, name, l)?;
-    if a == ComposeAction::Up {
+    if matches!(a, ComposeAction::Up | ComposeAction::Create) {
         prepare_up(s, ctx, cmd_of(ComposeAction::Config), own_file.then_some(l)).await?;
     }
     // `--` keeps a service name from being read as an option
@@ -2954,6 +2962,11 @@ fn stack_cmd_of(
 ) -> Result<(Box<dyn Fn(ComposeAction) -> Cmd + Send + Sync>, bool), String> {
     let native = rynas_docker::under(&s.root, &l.stack(name));
     match (rynas_docker::stacks::find_compose(&native), s.adopted_get(name)) {
+        // moved here and still adopted: its record names files, env files or profiles the
+        // folder alone does not tell
+        (Some(_), Some(ad)) if !ad.read_only && ad.dir == l.stack(name) => {
+            Ok((Box::new(crate::docker_adopt::cmd_of(&s.root, name, &ad)), true))
+        }
         (Some(file), _) => {
             let (dir_s, n) = (native.to_string_lossy().into_owned(), name.to_string());
             Ok((
@@ -3056,6 +3069,42 @@ async fn prepare_up(
     Ok(())
 }
 
+/// Whether a stack is down because somebody stopped it, took it down or never started it
+/// ([`rynas_docker::health::stopped_on_purpose`] for every container; none is left after a
+/// `down`). `false` when something of it runs, when a container crashed or could not start,
+/// and when the engine does not answer.
+pub(crate) async fn stopped_by_owner(s: &DockerSvc, stack: &str) -> bool {
+    let Ok(e) = s.engine().await else {
+        return false;
+    };
+    let Ok(cs) = e.containers().await else {
+        return false;
+    };
+    for x in cs.iter().filter(|x| x.c.stack.as_deref() == Some(stack)) {
+        if !matches!(x.c.state, ContainerState::Created | ContainerState::Exited) {
+            return false;
+        }
+        match e.container_rest(&x.c.id).await {
+            Ok(r) if rynas_docker::health::stopped_on_purpose(&r) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// How an update by hand brings the new version up: `up`, or only its containers for a stack
+/// its owner stopped ([`stopped_by_owner`]), which stays stopped and starts on the new
+/// version when its owner starts it. One a failed automatic update left down comes up.
+pub(crate) async fn up_or_create(s: &DockerSvc, ctx: &TaskCtx, stack: &str) -> ComposeAction {
+    let left_down = crate::docker_auto::left_down(&s.auto.lock().unwrap(), stack);
+    if !left_down && stopped_by_owner(s, stack).await {
+        ctx.log(&format!("{stack} is stopped: it is updated and stays stopped"));
+        ComposeAction::Create
+    } else {
+        ComposeAction::Up
+    }
+}
+
 /// The images the stack's services run now.
 pub(crate) async fn current_images(s: &DockerSvc, name: &str) -> Vec<ServiceImage> {
     let Ok(e) = s.engine().await else {
@@ -3090,7 +3139,8 @@ pub(crate) async fn all_current_images(s: &DockerSvc) -> Option<BTreeMap<String,
 
 /// A pre-update snapshot (stack stopped first when asked); `None` when the folder is not a
 /// subvolume. The retention then deletes the oldest snapshots, and the images only they
-/// held go ([`prune_released`]).
+/// held go ([`prune_released`]). A stack it stopped is started again whatever happens, a
+/// cancelled task included.
 pub(crate) async fn pre_snapshot(
     s: &Arc<DockerSvc>,
     ctx: &TaskCtx,
@@ -3098,6 +3148,21 @@ pub(crate) async fn pre_snapshot(
     l: &Layout,
     reason: &str,
     stop_first: bool,
+) -> Result<Option<StackSnapshot>, String> {
+    let images = current_images(s, name).await;
+    pre_snapshot_of(s, ctx, name, l, reason, stop_first, images).await
+}
+
+/// [`pre_snapshot`] with the images the stack runs (`images`) read by the caller before a
+/// pull: afterwards the engine lists the ones whose tag moved by bare id only.
+pub(crate) async fn pre_snapshot_of(
+    s: &Arc<DockerSvc>,
+    ctx: &TaskCtx,
+    name: &str,
+    l: &Layout,
+    reason: &str,
+    stop_first: bool,
+    images: Vec<ServiceImage>,
 ) -> Result<Option<StackSnapshot>, String> {
     let (root, l2, n2) = (s.root.clone(), l.clone(), name.to_string());
     let supported = tokio::task::spawn_blocking(move || snapshots::supported(&root, &l2, &n2))
@@ -3107,7 +3172,6 @@ pub(crate) async fn pre_snapshot(
         ctx.log("no snapshot: the stack folder is not a btrfs subvolume");
         return Ok(None);
     }
-    let images = current_images(s, name).await;
     // nothing runs: nothing to stop, and `compose start` afterwards would start a stack its
     // owner stopped (and fails on one without containers); an engine that does not answer
     // leaves the request as it was
@@ -3117,8 +3181,14 @@ pub(crate) async fn pre_snapshot(
                 x.c.stack.as_deref() == Some(name) && x.c.state == ContainerState::Running
             })
         });
-    if stop_first {
-        compose(s, ctx, name, l, ComposeAction::Stop).await?;
+    if stop_first
+        && let Err(e) = compose(s, ctx, name, l, ComposeAction::Stop).await
+    {
+        // some of its services may have stopped before the failure (or the task's Stop)
+        if let Err(e2) = compose(s, &ctx.recovery(), name, l, ComposeAction::Start).await {
+            ctx.log(&format!("warning: {name} was not started again: {e2}"));
+        }
+        return Err(e);
     }
     let (root, l2, n2, r2, keep) = (
         s.root.clone(),
@@ -3146,7 +3216,7 @@ pub(crate) async fn pre_snapshot(
         Err(e) => (Err(e), Vec::new()),
     };
     if stop_first {
-        compose(s, ctx, name, l, ComposeAction::Start).await?;
+        compose(s, &ctx.recovery(), name, l, ComposeAction::Start).await?;
     }
     prune_released_logged(s, ctx, &gone).await;
     r
@@ -3154,7 +3224,8 @@ pub(crate) async fn pre_snapshot(
 
 /// Restores the folder from a snapshot, puts the images back and starts the stack. The
 /// retention then deletes the oldest snapshots, and the images only they held go
-/// ([`prune_released`]).
+/// ([`prune_released`]). Once started it runs to its end: it is also the recovery of an
+/// update that was cancelled, and a Stop in the middle would leave the stack down.
 pub(crate) async fn do_rollback(
     s: &Arc<DockerSvc>,
     ctx: &TaskCtx,
@@ -3162,6 +3233,20 @@ pub(crate) async fn do_rollback(
     l: &Layout,
     id: &str,
 ) -> Result<(), String> {
+    do_rollback_to(s, ctx, name, l, id, ComposeAction::Up).await
+}
+
+/// [`do_rollback`] that brings the stack back with `up`: [`ComposeAction::Create`] leaves one
+/// its owner had stopped before the update as it was ([`up_or_create`]).
+pub(crate) async fn do_rollback_to(
+    s: &Arc<DockerSvc>,
+    ctx: &TaskCtx,
+    name: &str,
+    l: &Layout,
+    id: &str,
+    up: ComposeAction,
+) -> Result<(), String> {
+    let again = if up == ComposeAction::Create { "put back, stopped," } else { "started again" };
     // the snapshot listing and the subvolume check read the stacks volume: on the blocking
     // pool, never on the daemon's only event-loop thread
     let (root, l2, n2, i2) = (s.root.clone(), l.clone(), name.to_string(), id.to_string());
@@ -3179,8 +3264,15 @@ pub(crate) async fn do_rollback(
             l.stack(name)
         ));
     }
+    let ctx = &ctx.recovery();
     let now = current_images(s, name).await;
-    compose(s, ctx, name, l, ComposeAction::Down).await?;
+    if let Err(e) = compose(s, ctx, name, l, ComposeAction::Down).await {
+        // part of the stack may be down already: it starts again as it is
+        return Err(match compose(s, ctx, name, l, up).await {
+            Ok(()) => format!("{e}; the stack was {again} on its current files"),
+            Err(e2) => format!("{e}; starting the stack again on its current files failed too: {e2}"),
+        });
+    }
     let mut gone = Vec::new();
     if s.dry {
         ctx.log(&format!(
@@ -3219,8 +3311,8 @@ pub(crate) async fn do_rollback(
                 // themselves): the stack taken down above starts again on its current files
                 // instead of staying down (this is also the recovery of a failed update)
                 ctx.log(&format!("the restore of snapshot {id} failed: {e}; starting {name} again on its current files"));
-                return Err(match compose(s, ctx, name, l, ComposeAction::Up).await {
-                    Ok(()) => format!("the restore of snapshot {id} failed: {e}; the stack was started again on its current files"),
+                return Err(match compose(s, ctx, name, l, up).await {
+                    Ok(()) => format!("the restore of snapshot {id} failed: {e}; the stack was {again} on its current files"),
                     Err(e2) => format!("the restore of snapshot {id} failed: {e}; starting the stack again on its current files failed too: {e2}"),
                 });
             }
@@ -3274,12 +3366,12 @@ pub(crate) async fn do_rollback(
         ctx.log(&format!("warning: {failed}"));
         images_err.get_or_insert(failed);
     }
-    let up = compose(s, ctx, name, l, ComposeAction::Up).await;
+    let up = compose(s, ctx, name, l, up).await;
     prune_released_logged(s, ctx, &gone).await;
     match (up, images_err) {
         (Ok(()), None) => Ok(()),
         (Ok(()), Some(e)) => Err(format!(
-            "the folder is the snapshot's again and the stack started, but an image of the snapshot was not put back: {e}"
+            "the folder is the snapshot's again and the stack was {again} on it, but an image of the snapshot was not put back: {e}"
         )),
         (Err(e), None) => Err(e),
         (Err(e), Some(e2)) => Err(format!("{e} (an image of the snapshot was not put back: {e2})")),
@@ -3294,7 +3386,11 @@ async fn stack_task(
     op: StackOp,
 ) -> Result<(), String> {
     match op {
-        StackOp::Compose(a) => compose(s, ctx, name, l, a).await,
+        StackOp::Compose(a) => {
+            compose(s, ctx, name, l, a).await?;
+            s.acted_by_hand(name);
+            Ok(())
+        }
         StackOp::Pull {
             snapshot,
             stop_first,
@@ -3308,31 +3404,65 @@ async fn stack_task(
             snapshot,
             stop_first,
         } => {
+            // what runs now, read before the pull moves the tags
+            let before = current_images(s, name).await;
+            let up = up_or_create(s, ctx, name).await;
+            // the download first: it can take long, and what the stack writes meanwhile must
+            // be in the snapshot a failed update goes back to
+            if let Err(e) = compose(s, ctx, name, l, ComposeAction::Pull).await {
+                // the previous version still runs: only the tags a partial download moved
+                // go back, nothing is stopped or restored
+                if let Err(e2) = crate::docker_auto::retag(s, ctx, &before).await {
+                    ctx.log(&format!("warning: {e2}"));
+                }
+                return Err(format!("download failed, the previous version stays as it was: {e}"));
+            }
             let snap = if snapshot {
-                pre_snapshot(s, ctx, name, l, "update", stop_first).await?
+                match pre_snapshot_of(s, ctx, name, l, "update", stop_first, before.clone()).await {
+                    Ok(sn) => sn,
+                    Err(e) => {
+                        if let Err(e2) = crate::docker_auto::retag(s, ctx, &before).await {
+                            ctx.log(&format!("warning: {e2}"));
+                        }
+                        return Err(format!("snapshot failed, nothing was updated: {e}"));
+                    }
+                }
             } else {
                 None
             };
-            let r = async {
-                compose(s, ctx, name, l, ComposeAction::Pull).await?;
-                compose(s, ctx, name, l, ComposeAction::Up).await
-            }
-            .await;
+            let r = compose(s, ctx, name, l, up).await;
             match (r, snap) {
-                (Ok(()), _) => Ok(()),
+                (Ok(()), _) => {
+                    s.acted_by_hand(name);
+                    Ok(())
+                }
                 (Err(e), Some(sn)) => {
                     ctx.log(&format!(
                         "update failed ({e}): rolling back to snapshot {}",
                         sn.id
                     ));
-                    match do_rollback(s, ctx, name, l, &sn.id).await {
+                    match do_rollback_to(s, ctx, name, l, &sn.id, up).await {
                         Ok(()) => Err(format!("update failed and was rolled back: {e}")),
                         Err(e2) => Err(format!(
                             "update failed ({e}) and the rollback failed too: {e2}"
                         )),
                     }
                 }
-                (Err(e), None) => Err(e),
+                // nothing ran before (or the engine does not answer): nothing to put back
+                (Err(e), None) if before.is_empty() => Err(e),
+                (Err(e), None) => {
+                    ctx.log(&format!("update failed ({e}): no snapshot, putting the previous images back"));
+                    let back = match crate::docker_auto::retag(s, ctx, &before).await {
+                        Ok(()) => compose(s, &ctx.recovery(), name, l, up).await,
+                        Err(e2) => Err(e2),
+                    };
+                    match back {
+                        Ok(()) => Err(format!("update failed and the previous images were put back: {e}")),
+                        Err(e2) => Err(format!(
+                            "update failed ({e}) and putting the previous images back failed too: {e2}"
+                        )),
+                    }
+                }
             }
         }
         StackOp::Rollback { snapshot } => {
@@ -3592,7 +3722,15 @@ async fn snapshot_delete(
 
 async fn updates_get(State(st): State<DkState>) -> Res<Json<UpdateReport>> {
     let s = dsvc(&st)?;
-    let r = s.report.lock().unwrap().clone();
+    let mut r = s.report.lock().unwrap().clone();
+    // a stack updated, rolled back or removed since the check: its lines follow what runs
+    // now (an engine that does not answer leaves them as the check wrote them)
+    if !r.images.is_empty()
+        && let Ok(e) = s.engine().await
+        && let Ok(used) = images_in_use(&e).await
+    {
+        r.images = updates::refresh(&r.images, used);
+    }
     let s2 = s.clone();
     // folders are looked at (which stacks rynas can update): off the async threads
     let r = tokio::task::spawn_blocking(move || crate::docker_auto::enrich(&s2, r))
@@ -3670,6 +3808,24 @@ async fn remote_digest(
     }
 }
 
+/// The images the containers run now, with their registry digests.
+async fn images_in_use(e: &Engine) -> Result<Vec<updates::InUse>, String> {
+    let (cs, imgs) = tokio::join!(e.containers_by_ref(), e.images());
+    let (cs, imgs) = (cs.map_err(|e| e.to_string())?, imgs.map_err(|e| e.to_string())?);
+    let digests: HashMap<&str, &[String]> = imgs
+        .iter()
+        .map(|i| (i.id.as_str(), i.digests.as_slice()))
+        .collect();
+    Ok(updates::in_use(cs.iter().map(|x| {
+        (
+            x.c.image.as_str(),
+            digests.get(x.c.image_id.as_str()).copied().unwrap_or(&[]),
+            x.c.stack.as_deref(),
+            x.c.name.as_str(),
+        )
+    })))
+}
+
 /// Compares the registry digest of every image in use with the local one (no pull), one
 /// request per distinct image. `spread` (the scheduled check): 1-4 s at random between
 /// requests, so a NAS never bursts at a registry. Also refreshes the installed apps with a
@@ -3677,25 +3833,7 @@ async fn remote_digest(
 /// digest, resolved when the image is up to date.
 pub async fn check_updates(s: &Arc<DockerSvc>, ctx: &TaskCtx, spread: bool) -> Result<(), String> {
     let e = s.engine().await.map_err(|e| e.2)?;
-    let cs = e.containers().await.map_err(|e| e.to_string())?;
-    let imgs = e.images().await.map_err(|e| e.to_string())?;
-    let digests: HashMap<&str, &[String]> = imgs
-        .iter()
-        .map(|i| (i.id.as_str(), i.digests.as_slice()))
-        .collect();
-    let empty: Vec<String> = Vec::new();
-    let rows = cs.iter().map(|x| {
-        (
-            x.c.image.as_str(),
-            digests
-                .get(x.c.image_id.as_str())
-                .copied()
-                .unwrap_or(empty.as_slice()),
-            x.c.stack.as_deref(),
-            x.c.name.as_str(),
-        )
-    });
-    let used = updates::in_use(rows);
+    let used = images_in_use(&e).await?;
     let n = used.len().max(1);
     let reg = match rynas_docker::registry::Registry::new() {
         Ok(r) => Some(r),
@@ -3778,10 +3916,12 @@ pub async fn check_updates(s: &Arc<DockerSvc>, ctx: &TaskCtx, spread: bool) -> R
         ..Default::default()
     };
     let _ = std::fs::create_dir_all(&s.state_dir);
-    let _ = std::fs::write(
-        s.state_dir.join("updates.json"),
-        serde_json::to_string(&report).unwrap_or_default(),
-    );
+    // whole or not at all: a file cut short by a crash or a full disk reads as "never checked"
+    if let Ok(text) = serde_json::to_vec(&report)
+        && let Err(e) = crate::tls::write_atomic(&s.state_dir.join("updates.json"), &text, 0o600, None)
+    {
+        tracing::warn!("docker: updates.json: {e}");
+    }
     *s.report.lock().unwrap() = report;
     s.changed();
     Ok(())
@@ -3968,11 +4108,22 @@ fn update_event(u: &ImageUpdate) -> NewEvent {
 /// ([`rynas_docker::events::changes_lists`]) arms a [`HINT_DELAY`] timer, and one
 /// `docker_changed` covers every event until it fires. Nothing wakes up while the engine is
 /// quiet (no per-second tick).
-pub fn spawn_watch(s: Arc<DockerSvc>) {
+///
+/// `left`: the `docker:` notifications a restart left firing. The tracker lives in memory, so
+/// without them one that ended meanwhile would stay open for good.
+pub fn spawn_watch(s: Arc<DockerSvc>, left: Vec<Notification>) {
     tokio::spawn(async move {
         let set = s.settings();
         let mut tracker = Tracker::new(set.crash_restarts, set.crash_window_min);
-        let mut disk = DiskWatch::default();
+        for n in &left {
+            let stack = n.fields.get("stack").cloned();
+            if let Some(name) = n.key.strip_prefix("docker:health:") {
+                tracker.restore(name, stack, false, rynas_docker::now_s());
+            } else if let Some(name) = n.key.strip_prefix("docker:loop:") {
+                tracker.restore(name, stack, true, rynas_docker::now_s());
+            }
+        }
+        let mut disk = DiskWatch::new(left.iter().any(|n| n.key == "docker:disk"));
         let mut backoff = Backoff::new(MAX_BACKOFF);
         loop {
             let e = match s.engine_opt().await {
@@ -4028,7 +4179,12 @@ pub fn spawn_watch(s: Arc<DockerSvc>) {
                         tracker.set_limits(set.crash_restarts, set.crash_window_min);
                         if let Ok(cs) = e.containers().await {
                             let present: HashSet<String> = cs.iter().map(|x| x.c.name.clone()).collect();
-                            for a in tracker.sweep(rynas_docker::now_s(), &present) {
+                            let running: HashSet<String> = cs
+                                .iter()
+                                .filter(|x| !matches!(x.c.state, ContainerState::Exited | ContainerState::Created | ContainerState::Dead))
+                                .map(|x| x.c.name.clone())
+                                .collect();
+                            for a in tracker.sweep(rynas_docker::now_s(), &present, &running) {
                                 s.notifier.emit(alert_event(&a));
                             }
                         }

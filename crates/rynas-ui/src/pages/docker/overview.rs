@@ -11,7 +11,7 @@ use crate::api;
 use crate::config::{apply_now, keys};
 use crate::docker::docker;
 use crate::form::{Draft, In, form_error, lens, lens_bool, number_field, select_field, spinner, stale_notice, switch, text_field};
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::schedule::WeekWindowEditor;
 use crate::tasks::TaskRun;
@@ -306,7 +306,7 @@ pub fn install_card() -> AnyView {
             let rows = half.iter().map(|p| view! { <li class="mono">{format!("{} {} ({})", p.name, p.version, p.status)}</li> }).collect_view();
             return view! {
                 {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
-                    <span>{tf("docker.install_incomplete", &[("n", &half.len().to_string())])}" "{tr("docker.install_incomplete_hint")}</span>
+                    <span>{tn("docker.install_incomplete", half.len() as u64, &[])}" "{tr("docker.install_incomplete_hint")}</span>
                     <ul class="small app-list">{rows}</ul>
                 }.into_any())}
                 {finish_btn()}
@@ -564,7 +564,7 @@ fn migrate_card(settings: Remote<DockerSettingsState>) -> AnyView {
                 Some(id) => view! { <TaskRun id=id on_done=Callback::new(move |_| { task.set(None); d.resync(); settings.reload(); }) /> }.into_any(),
                 None => view! {
                     {volume_select("dk.mig.volume", None, settings, vol.into(), Callback::new(move |v| vol.set(v)), None)}
-                    {move || (running.get() > 0).then(|| ui::note(Tone::Info, icons::INFO, ui::text(tf("dk.mig.running", &[("n", &running.get().to_string())]))))}
+                    {move || (running.get() > 0).then(|| ui::note(Tone::Info, icons::INFO, ui::text(tn("dk.mig.running", running.get() as u64, &[]))))}
                     <label class="check"><input type="checkbox" prop:checked=move || unmeasured.get() on:change=move |ev| unmeasured.set(event_target_checked(&ev)) />{tr("dk.copy_unmeasured")}</label>
                     <div class="sec-actions">
                         <button class="btn ghost" disabled=move || { running.get() > 0 || vol.with(String::is_empty) } on:click=move |_| { error.set(None); ask.set(true); }>

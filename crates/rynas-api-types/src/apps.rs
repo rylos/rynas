@@ -1062,6 +1062,10 @@ pub struct InstalledApp {
     pub in_catalog: bool,
     pub catalog_version: Option<String>,
     pub update_available: bool,
+    /// The update needs a confirmation of its own ([`AppUpdatePlan::new_access`]): "Update
+    /// selected" leaves the app out.
+    #[serde(default, skip_serializing_if = "not")]
+    pub update_new_access: bool,
     /// `None` when the engine did not answer.
     pub state: Option<StackState>,
     pub containers: u32,
@@ -1279,6 +1283,21 @@ pub struct AppUpdatePlan {
     pub changelog_url: String,
     /// A snapshot is taken first (the stack folder is a subvolume).
     pub snapshot: bool,
+    /// An app of a repository whose new version asks more power over the NAS than the
+    /// installed one: the update needs [`AppUpdateRequest::third_party_ok`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_access: Option<AppNewAccess>,
+}
+
+/// What an update adds to what an app may do on the NAS ([`AppUpdatePlan::new_access`]), in
+/// the words of [`AppDetail::security`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppNewAccess {
+    /// The repository ([`AppRepo::id`]).
+    pub repo: String,
+    pub security: AppSecurity,
+    pub host_network: bool,
 }
 
 /// `POST /api/v1/apps/installed/{stack}/update`.
@@ -1291,11 +1310,16 @@ pub struct AppUpdateRequest {
     pub snapshot: Option<bool>,
     /// Stop the stack while the snapshot is taken (default: the Docker setting).
     pub stop_first: Option<bool>,
+    /// The administrator confirmed [`AppUpdatePlan::new_access`]: the update is refused
+    /// without it.
+    #[serde(skip_serializing_if = "not")]
+    pub third_party_ok: bool,
 }
 
 /// `POST /api/v1/apps/update-many`: "Update selected", one server task `apps.update-many`
 /// (the apps one after the other with the default snapshot settings; an app whose new
-/// version needs answers is skipped and the task ends partial). Added in 0.9.13.
+/// version needs answers, or the confirmation of [`AppUpdatePlan::new_access`], is skipped
+/// and the task ends partial). Added in 0.9.13.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppUpdateManyRequest {

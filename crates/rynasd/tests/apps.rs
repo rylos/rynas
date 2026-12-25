@@ -946,6 +946,31 @@ async fn apps_updated_by_hand_leave_the_automatic_list() {
     assert!(app_stacks(&app_updates(&e).await).is_empty());
 }
 
+/// An app update whose download fails touches nothing that runs: the previous files come
+/// back, and the app is neither taken down, nor restored, nor started again.
+#[tokio::test]
+async fn an_app_update_whose_download_fails_leaves_the_app_alone() {
+    let e = env();
+    // the apps' account is there: writing the files runs no command
+    std::fs::create_dir_all(e.root().join("etc")).unwrap();
+    std::fs::write(e.root().join("etc/group"), "docker-apps:x:990:\n").unwrap();
+    std::fs::write(e.root().join("etc/passwd"), "docker-apps:x:990:990::/nonexistent:/usr/sbin/nologin\n").unwrap();
+    install(&e, "uptime-kuma", json!({})).await;
+    make_older(&e, "uptime-kuma");
+    let files = || ["compose.yaml", ".env"].map(|f| std::fs::read_to_string(e.stack("uptime-kuma").join(f)).unwrap());
+    let before = files();
+    // from here on the commands go to the fake host, which cannot run `docker compose pull`
+    e.apps.docker.exec_via_runner.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (s, b) = call(&e, "POST", "/v1/apps/installed/uptime-kuma/update", Some(json!({}))).await;
+    let t: TaskStarted = json_of(s, &b);
+    let (info, log) = wait_task(&e, &t.task_id).await;
+    assert_eq!(info.status, TaskStatus::Error, "{log}");
+    assert!(log.contains("putting the previous files back"), "{log}");
+    let commands: Vec<&str> = log.lines().filter(|l| l.starts_with("$ ")).collect();
+    assert!(!commands.is_empty() && commands.iter().all(|c| c.contains(" pull")), "{log}");
+    assert_eq!(files(), before);
+}
+
 /// When its turn comes, an app that is already at the catalogue's version (updated by hand
 /// since the check, or the check's list is old) is not a failure: the task ends well, nothing
 /// is notified or recorded, and the candidate goes, with what was kept about the older
@@ -954,7 +979,7 @@ async fn apps_updated_by_hand_leave_the_automatic_list() {
 async fn an_app_already_at_the_catalog_version_is_not_a_failed_automatic_update() {
     use rynas_api_types::docker::{AutoOutcome, AutoResult, HoldReason};
     let vw_v = entry_version("vaultwarden");
-    let failed = AutoResult { stack: "vaultwarden".into(), at_ms: 1, outcome: AutoOutcome::Failed, task_id: None, detail: Some(format!("vaultwarden is up to date ({vw_v})")) };
+    let failed = AutoResult { stack: "vaultwarden".into(), at_ms: 1, outcome: AutoOutcome::Failed, task_id: None, detail: Some(format!("vaultwarden is up to date ({vw_v})")), reason: None };
     let held = rynasd::docker_auto::Held { digests: [format!("app:0.9.0 → {vw_v}")].into(), reason: Some(HoldReason::Failed) };
     let e = env_full(
         None,

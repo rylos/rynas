@@ -398,6 +398,23 @@ pub fn network_of(n: &bm::Network) -> NetworkSummary {
     }
 }
 
+/// The bridge on the NAS of a network of the `bridge` driver: the name it was given, or the
+/// one Docker makes from its id (`br-` and its first 12 digits). `None`: another driver.
+pub fn bridge_of(n: &bm::Network) -> Option<String> {
+    if n.driver.as_deref() != Some("bridge") {
+        return None;
+    }
+    let given = n
+        .options
+        .as_ref()
+        .and_then(|o| o.get("com.docker.network.bridge.name"))
+        .filter(|b| !b.is_empty());
+    match given {
+        Some(b) => Some(b.clone()),
+        None => Some(format!("br-{}", n.id.as_deref()?.get(..12)?)),
+    }
+}
+
 pub fn disk_usage_of(df: &bm::SystemDataUsageResponse) -> DockerDiskUsage {
     let n = |v: Option<i64>| v.unwrap_or(0).max(0) as u64;
     DockerDiskUsage {
@@ -718,5 +735,24 @@ mod tests {
             (ns.subnets.as_slice(), ns.stack.as_deref()),
             (&["10.200.3.0/24".to_string()][..], Some("immich"))
         );
+    }
+
+    #[test]
+    fn a_network_names_its_bridge() {
+        let bridge = |json: &str| bridge_of(&serde_json::from_str(json).unwrap());
+        let id = "4f1c0e9a7b2d5566778899aabbccddeeff00112233445566778899aabbccddee";
+        assert_eq!(
+            bridge(&format!(r#"{{"Name":"media","Id":"{id}","Driver":"bridge","Options":{{}}}}"#)).as_deref(),
+            Some("br-4f1c0e9a7b2d")
+        );
+        assert_eq!(
+            bridge(&format!(
+                r#"{{"Name":"cams","Id":"{id}","Driver":"bridge","Options":{{"com.docker.network.bridge.name":"cams0"}}}}"#
+            ))
+            .as_deref(),
+            Some("cams0")
+        );
+        assert_eq!(bridge(&format!(r#"{{"Name":"lan","Id":"{id}","Driver":"macvlan"}}"#)), None);
+        assert_eq!(bridge(r#"{"Name":"none","Id":"n1","Driver":"null"}"#), None);
     }
 }

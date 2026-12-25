@@ -10,7 +10,7 @@ use rynas_api_types::apps::{AppCard, AppCatalog, CatalogIssueKind, CatalogSource
 use super::texts::{self, CatalogText};
 use super::{AppDetail, CATEGORIES, antifeature_chips, antifeature_keys, app_icon, apps, category_key, install_block, ram_pill};
 use crate::form::search_box;
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::toast::toast;
 use crate::ui::{self, EmptyState, Remote, Tone};
@@ -541,7 +541,7 @@ pub fn source_panel() -> AnyView {
             })
         };
         let origin = match s.online_serial {
-            Some(n) => tf("apps.src.online", &[("serial", &n.to_string()), ("n", &s.online_apps.to_string())]),
+            Some(n) => tn("apps.src.online", u64::from(s.online_apps), &[("serial", &n.to_string())]),
             None => t("apps.src.shipped_only").to_string(),
         };
         let shipped = s.shipped_serial.map_or_else(|| ui::DASH.to_string(), |n| n.to_string());

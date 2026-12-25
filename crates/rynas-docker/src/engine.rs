@@ -117,8 +117,16 @@ pub fn merge_daemon_json(
     };
     map.insert("data-root".into(), Value::String(layout.engine()));
     map.remove("graph");
-    map.entry("log-driver")
-        .or_insert_with(|| Value::String("local".into()));
+    // options written for Docker's default driver (`json-file`) keep it, unless `local` takes
+    // them too: dockerd does not start with an option its driver does not know
+    let opts_fit = map
+        .get("log-opts")
+        .and_then(Value::as_object)
+        .is_none_or(|o| o.keys().all(|k| LOCAL_OPTS.contains(&k.as_str())));
+    if opts_fit {
+        map.entry("log-driver")
+            .or_insert_with(|| Value::String("local".into()));
+    }
     map.entry("live-restore").or_insert(Value::Bool(true));
     let pool_json = |p: &AddressPool| serde_json::json!([{ "base": p.base, "size": p.size }]);
     let ours = |v: &Value| {
@@ -137,6 +145,10 @@ pub fn merge_daemon_json(
     out.push('\n');
     Ok(out)
 }
+
+/// `log-opts` the `local` driver accepts in every engine (`labels`, `env` and `tag` only from
+/// 29.5; `mode` and `max-buffer-size` belong to no driver).
+const LOCAL_OPTS: &[&str] = &["max-size", "max-file", "compress", "mode", "max-buffer-size"];
 
 /// `log-opts` the journald driver accepts: dockerd refuses to start with any other one (a
 /// `max-size` of the `local` or `json-file` driver).
@@ -157,6 +169,9 @@ pub fn log_driver(daemon_json: &str, journal: bool, was_journal: bool) -> String
         }
     } else if was_journal && is_journal {
         map.insert("log-driver".into(), Value::String("local".into()));
+        if let Some(Value::Object(o)) = map.get_mut("log-opts") {
+            o.retain(|k, _| LOCAL_OPTS.contains(&k.as_str()));
+        }
     } else {
         return daemon_json.to_string();
     }
@@ -185,7 +200,10 @@ pub fn containerd_root_of(toml: Option<&str>) -> Option<String> {
             return None;
         }
         if let Some(v) = top_key(t, "root") {
-            return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            let v = v.trim();
+            // up to the closing quote: a comment may follow
+            let quoted = v.strip_prefix(['"', '\'']).and_then(|x| x.split(['"', '\'']).next());
+            return Some(quoted.unwrap_or(v).to_string());
         }
     }
     None
@@ -364,6 +382,14 @@ mod tests {
         assert_eq!(v["live-restore"], false);
         assert_eq!(v["default-address-pools"][0]["base"], "172.80.0.0/16");
         assert_eq!(v["registry-mirrors"][0], "https://m.example");
+        // options of the default driver that `local` does not know keep the default driver
+        let l = Layout::of_label("v");
+        let driver = |old: &str| {
+            let v: Value = serde_json::from_str(&merge_daemon_json(Some(old), &l, &pool(), None).unwrap()).unwrap();
+            v["log-driver"].as_str().map(str::to_string)
+        };
+        assert_eq!(driver(r#"{"log-opts":{"max-size":"10m","tag":"x"}}"#), None);
+        assert_eq!(driver(r#"{"log-opts":{"max-size":"10m"}}"#).as_deref(), Some("local"));
         // an empty pool list counts as none
         let out = merge_daemon_json(
             Some(r#"{"default-address-pools":[]}"#),
@@ -437,6 +463,8 @@ mod tests {
             out,
             "version = 3\nroot = \"/v/docker/containerd\"\nstate = \"/run/containerd\"\n\n[grpc]\n  address = \"/run/containerd/containerd.sock\"\n  root = \"no\"\n"
         );
+        assert_eq!(containerd_root_of(Some("root = \"/data/ctd\" # the big disk\n")).as_deref(), Some("/data/ctd"));
+        assert_eq!(containerd_root_of(Some("root='/data/ctd'\n")).as_deref(), Some("/data/ctd"));
         let tables = "[plugins]\n  x = 1\n";
         let out = merge_containerd_toml(Some(tables), "/v/c");
         assert_eq!(out, "root = \"/v/c\"\n\n[plugins]\n  x = 1\n");
@@ -485,6 +513,8 @@ mod tests {
         let back = engine_files(&s, Some(&prev), &|p| (p == DAEMON_JSON).then(|| on.clone())).unwrap();
         let v: Value = serde_json::from_str(&back[0].1).unwrap();
         assert_eq!(v["log-driver"], "local");
+        // an engine before 29.5 does not start with `tag` for `local`
+        assert_eq!(v["log-opts"], serde_json::json!({}));
         // an administrator's own journald stays
         let v: Value = serde_json::from_str(&engine_files(&s, None, &|p| (p == DAEMON_JSON).then(|| on.clone())).unwrap()[0].1).unwrap();
         assert_eq!(v["log-driver"], "journald");

@@ -32,7 +32,7 @@ use rynas_tasks::TaskCtx;
 use serde::{Deserialize, Serialize};
 
 use crate::apps::{AppCandidate, UpdateFailure, UpdatePrep};
-use crate::docker::{DockerSvc, audit, compose, compose_for, current_images, stack_services, do_rollback, mark_busy, pre_snapshot};
+use crate::docker::{DockerSvc, audit, compose, compose_for, current_images, stack_services, do_rollback, mark_busy, pre_snapshot_of, stopped_by_owner};
 
 const MIN: u64 = 60_000;
 /// How often the scheduler looks at the clock.
@@ -119,6 +119,18 @@ impl DockerSvc {
         self.changed();
     }
 
+    /// Somebody started, stopped or updated `stack` by hand since: the failed update no longer
+    /// says why it is down ([`left_down`]). The failed version stays held.
+    pub(crate) fn acted_by_hand(&self, stack: &str) {
+        if !left_down(&self.auto.lock().unwrap(), stack) {
+            return;
+        }
+        self.auto_change(|a| {
+            a.results.remove(stack);
+        });
+        self.changed();
+    }
+
     /// A rynas stack whose files rynas can change (in its folder, or adopted read-write).
     pub(crate) fn updatable_stack(&self, name: &str) -> bool {
         if let Some(l) = self.layout()
@@ -150,6 +162,10 @@ pub fn judge_app(c: &AppCandidate, own: Option<UpdatePolicy>) -> (Verdict, Optio
     } else {
         Some(format!("{} → {}", p.from_version, p.to_version))
     };
+    // said before anything else: the update by hand asks for a confirmation
+    if p.new_access.is_some() {
+        return (Verdict::Hold(HoldReason::NewAccess), change);
+    }
     if !p.missing_values.is_empty() || major(&p.from_version) != major(&p.to_version) {
         return (Verdict::Hold(HoldReason::NeedsReview), change);
     }
@@ -294,7 +310,12 @@ pub fn enrich(s: &DockerSvc, mut r: UpdateReport) -> UpdateReport {
     let set = s.settings().auto_update;
     let a = s.auto.lock().unwrap().clone();
     r.stacks = stack_updates(&r, &set, &a.apps, &a.held, &|n| s.updatable_stack(n));
-    r.auto = a.results.into_values().collect();
+    // "the stack is stopped" says why a pending update waits: without one it says nothing
+    r.auto = a
+        .results
+        .into_values()
+        .filter(|x| x.reason != Some(HoldReason::Stopped) || r.stacks.iter().any(|u| u.stack == x.stack))
+        .collect();
     // when the scheduler starts the check (its watch loop keeps it up to date)
     r.next_check_ms = s.next_check_ms.load(std::sync::atomic::Ordering::Relaxed);
     r.next_window_ms = if set.stacks.values().any(|x| x.enabled) {
@@ -668,6 +689,22 @@ pub async fn run_window(s: &Arc<DockerSvc>, ctx: &TaskCtx, end_ms: u64) {
             tracing::info!("docker: automatic updates stop: {why}");
             break;
         }
+        // a stack its owner stopped stays as it is; one that rynas left down after a failed
+        // update, or that crashed, may be brought back by the new version
+        let left_down = left_down(&s.auto.lock().unwrap(), &u.stack);
+        if !left_down && stopped_by_owner(s, &u.stack).await {
+            let detail = "the stack is stopped: it was left as it is".to_string();
+            ctx.log(&format!("{}: {detail}", u.stack));
+            s.record_auto(AutoResult {
+                stack: u.stack.clone(),
+                at_ms: rynas_tasks::now_ms(),
+                outcome: AutoOutcome::Held,
+                task_id: Some(ctx.id().to_string()),
+                detail: Some(detail),
+                reason: Some(HoldReason::Stopped),
+            });
+            continue;
+        }
         match start_auto(s, &u, "rynas") {
             Ok(id) => {
                 if let Waited::TimedOut = wait_finished(s, &id, STACK_DEADLINE).await {
@@ -684,12 +721,20 @@ pub async fn run_window(s: &Arc<DockerSvc>, ctx: &TaskCtx, end_ms: u64) {
                         outcome: AutoOutcome::Failed,
                         task_id: Some(id),
                         detail: Some(detail),
+                        reason: None,
                     });
                 }
             }
             Err(e) => tracing::warn!("docker: automatic update of {} not started: {e}", u.stack),
         }
     }
+}
+
+/// The last automatic update of `stack` failed after the new version started and the old one
+/// did not come back either: if the stack is down, it was not its owner who stopped it.
+pub(crate) fn left_down(a: &AutoState, stack: &str) -> bool {
+    a.results.get(stack).is_some_and(|r| r.outcome == AutoOutcome::Failed)
+        && a.held.get(stack).is_some_and(|h| h.reason == Some(HoldReason::Failed))
 }
 
 /// Starts the automatic update of one stack as a task.
@@ -741,6 +786,7 @@ pub fn start_auto(s: &Arc<DockerSvc>, u: &StackUpdate, who: &str) -> Result<Stri
                 outcome,
                 task_id: Some(ctx.id().to_string()),
                 detail: detail.clone(),
+                reason: None,
             });
             match outcome {
                 AutoOutcome::Updated | AutoOutcome::Held => Ok(()),
@@ -834,8 +880,10 @@ pub async fn health_check(s: &DockerSvc, ctx: &TaskCtx, stack: &str, before: &Be
 /// Puts the images the stack ran back on their references (no snapshot to roll back to).
 /// A reference that names its image by itself (a digest, or a bare image id once its tag
 /// had moved) has no tag to move back ([`snapshots::retag_cmds`]); a tag that fails does
-/// not keep the others from moving back, and every failure is in the error.
-async fn retag(s: &DockerSvc, ctx: &TaskCtx, before: &[ServiceImage]) -> Result<(), String> {
+/// not keep the others from moving back, and every failure is in the error. A cancelled task
+/// still does it ([`TaskCtx::recovery`]).
+pub(crate) async fn retag(s: &DockerSvc, ctx: &TaskCtx, before: &[ServiceImage]) -> Result<(), String> {
+    let ctx = &ctx.recovery();
     let mut failed = Vec::new();
     // the images ran until now, so they are still here (one that is not fails its tag)
     for c in snapshots::retag_cmds(before, &|_| true) {
@@ -876,22 +924,25 @@ async fn runs_found_digests(s: &DockerSvc, stack: &str, images: &[String]) -> bo
     let Ok(e) = s.engine().await else {
         return false;
     };
-    let (cs, imgs) = tokio::join!(e.containers(), e.images());
+    let (cs, imgs) = tokio::join!(e.containers_by_ref(), e.images());
     let (Ok(cs), Ok(imgs)) = (cs, imgs) else {
         return false;
     };
     let digests: BTreeMap<&str, &[String]> = imgs.iter().map(|i| (i.id.as_str(), i.digests.as_slice())).collect();
+    let found = s.report.lock().unwrap().images.clone();
     // every container of the stack, each with its own digest (two services of one image may
-    // run different versions when only one was recreated), read as the check reads them
+    // run different versions when only one was recreated), read as the check reads them: an
+    // image with several digests has the one the check found when any of them is that one
     let running: Vec<(String, Option<String>)> = cs
         .iter()
         .filter(|x| x.c.stack.as_deref() == Some(stack))
         .map(|x| {
-            let repo_digests = digests.get(x.c.image_id.as_str()).copied().unwrap_or(&[]);
-            (x.c.image.clone(), updates::local_digest(&x.c.image, repo_digests))
+            let local = updates::local_digests(&x.c.image, digests.get(x.c.image_id.as_str()).copied().unwrap_or(&[]));
+            let remote = found.iter().find(|i| i.image == x.c.image).and_then(|i| i.remote_digest.as_ref());
+            let same = remote.filter(|r| local.contains(r));
+            (x.c.image.clone(), same.or(local.first()).cloned())
         })
         .collect();
-    let found = s.report.lock().unwrap().images.clone();
     runs_digests(&found, &running, images)
 }
 
@@ -926,10 +977,6 @@ async fn pull_and_up(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (Aut
     let before = current_images(s, &u.stack).await;
     // before the snapshot step's stop and start: the containers as their owner left them
     let ran_before = before_update(s, &u.stack).await;
-    let mut old_labels = BTreeMap::new();
-    for i in &before {
-        old_labels.insert(i.image.clone(), label_of(s, &i.image_id).await);
-    }
     // only the services whose images the policy judged: another floating image of the stack
     // (its check failed: rate limit, private registry) is neither pulled nor recreated
     let config = match stack_services(s, ctx, &u.stack, &l).await {
@@ -941,9 +988,19 @@ async fn pull_and_up(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (Aut
         return (AutoOutcome::Failed, Some("no service of the stack uses the updated images".into()));
     }
     ctx.log(&format!("services to update: {}", services.join(", ")));
+    // the versions that run now, by the reference of the compose file (the engine lists a
+    // container whose tag has moved by its bare image id)
+    let mut old_labels = BTreeMap::new();
+    for i in &before {
+        let named = config.iter().find(|(service, _)| *service == i.service).and_then(|(_, image)| image.clone());
+        old_labels.insert(named.unwrap_or_else(|| i.image.clone()), label_of(s, &i.image_id).await);
+    }
     ctx.log("step 1/4: download the new images");
     if let Err(e) = compose_for(s, ctx, &u.stack, &l, ComposeAction::Pull, &services).await {
-        // the stack still runs the old images: nothing to roll back
+        // the stack still runs the old images: only the tags a partial download moved go back
+        if let Err(e2) = retag(s, ctx, &before).await {
+            ctx.log(&format!("warning: {e2}"));
+        }
         return (AutoOutcome::Failed, Some(format!("download failed: {e}")));
     }
     ctx.progress(25);
@@ -994,7 +1051,7 @@ async fn pull_and_up(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (Aut
     }
     ctx.log("step 2/4: snapshot");
     let snap = if set.snapshot_before_update {
-        match pre_snapshot(s, ctx, &u.stack, &l, "update", set.stop_for_snapshot).await {
+        match pre_snapshot_of(s, ctx, &u.stack, &l, "update", set.stop_for_snapshot, before.clone()).await {
             Ok(sn) => sn,
             Err(e) => {
                 let _ = retag(s, ctx, &before).await;
@@ -1024,7 +1081,7 @@ async fn pull_and_up(s: &Arc<DockerSvc>, ctx: &TaskCtx, u: &StackUpdate) -> (Aut
     let back = match &snap {
         Some(sn) => do_rollback(s, ctx, &u.stack, &l, &sn.id).await,
         None => match retag(s, ctx, &before).await {
-            Ok(()) => compose_for(s, ctx, &u.stack, &l, ComposeAction::Up, &services).await,
+            Ok(()) => compose_for(s, &ctx.recovery(), &u.stack, &l, ComposeAction::Up, &services).await,
             Err(e2) => Err(e2),
         },
     };
@@ -1117,14 +1174,38 @@ async fn run_app_update(
     if let Verdict::Hold(r) = v {
         return (AutoOutcome::Held, Some(format!("the catalog update is outside the policy ({r:?})")));
     }
-    let (layout, old) = (job.layout.clone(), job.old.clone());
+    // the catalogue entry that failed is not tried again every night (see `stack_updates`)
+    let hold = || {
+        if let Some(change) = &u.change {
+            s.auto_change(|a| {
+                a.held.insert(
+                    u.stack.clone(),
+                    Held {
+                        digests: [app_hold_key(change)].into(),
+                        reason: Some(HoldReason::Failed),
+                    },
+                );
+            });
+        }
+    };
+    let (layout, old, route) = (job.layout.clone(), job.old.clone(), job.route.clone());
     let ran_before = before_update(s, &u.stack).await;
     let snap = match crate::apps::update_with_outcome(s, ctx, job).await {
         Ok(sn) => sn,
-        Err(UpdateFailure::RolledBack(e)) => return (AutoOutcome::RolledBack, Some(e)),
-        Err(UpdateFailure::Failed(e)) => return (AutoOutcome::Failed, Some(e)),
+        // a download or a snapshot that failed says nothing about the new version: the next
+        // window tries again
+        Err(UpdateFailure::NotStarted(e)) => return (AutoOutcome::Failed, Some(e)),
+        Err(UpdateFailure::RolledBack(e)) => {
+            hold();
+            return (AutoOutcome::RolledBack, Some(e));
+        }
+        Err(UpdateFailure::Failed(e)) => {
+            hold();
+            return (AutoOutcome::Failed, Some(e));
+        }
     };
     let Err(e) = health_check(s, ctx, &u.stack, &ran_before).await else {
+        crate::apps::refresh_route(ctx, route).await;
         s.forget_app_candidate(&u.stack);
         return (AutoOutcome::Updated, None);
     };
@@ -1132,22 +1213,11 @@ async fn run_app_update(
     let back = match &snap {
         Some(id) => do_rollback(s, ctx, &u.stack, &layout, id).await,
         None => match crate::apps::write_stack(s, &layout, &u.stack, &old).await {
-            Ok(()) => compose(s, ctx, &u.stack, &layout, ComposeAction::Up).await,
+            Ok(()) => compose(s, &ctx.recovery(), &u.stack, &layout, ComposeAction::Up).await,
             Err(e2) => Err(e2),
         },
     };
-    // the catalogue entry that failed is not tried again every night (see `stack_updates`)
-    if let Some(change) = &u.change {
-        s.auto_change(|a| {
-            a.held.insert(
-                u.stack.clone(),
-                Held {
-                    digests: [app_hold_key(change)].into(),
-                    reason: Some(HoldReason::Failed),
-                },
-            );
-        });
-    }
+    hold();
     match back {
         Ok(()) => (AutoOutcome::RolledBack, Some(e)),
         Err(e2) => (AutoOutcome::Failed, Some(format!("{e}; the rollback failed too: {e2}"))),
@@ -1270,6 +1340,25 @@ mod tests {
         c.third_party = true;
         assert_eq!(judge_app(&c, None).0, Verdict::Hold(HoldReason::Policy));
         assert_eq!(judge_app(&c, Some(UpdatePolicy::Minor)).0, Verdict::Hold(HoldReason::Policy));
+        // more power over the NAS is said, whatever else holds the update
+        c.plan.new_access = Some(rynas_api_types::apps::AppNewAccess::default());
+        assert_eq!(judge_app(&c, Some(UpdatePolicy::Minor)).0, Verdict::Hold(HoldReason::NewAccess));
+    }
+
+    #[test]
+    fn a_stack_an_update_left_down_was_not_stopped_by_its_owner() {
+        let mut a = AutoState::default();
+        assert!(!left_down(&a, "web"));
+        let result = |outcome| AutoResult { stack: "web".into(), outcome, ..Default::default() };
+        // a download that failed touched nothing: nothing is held as failed
+        a.results.insert("web".into(), result(AutoOutcome::Failed));
+        assert!(!left_down(&a, "web"));
+        a.held.insert("web".into(), Held { digests: BTreeSet::new(), reason: Some(HoldReason::Failed) });
+        assert!(left_down(&a, "web"));
+        assert!(!left_down(&a, "db"));
+        // rolled back: the old version came up again, a later stop is its owner's
+        a.results.insert("web".into(), result(AutoOutcome::RolledBack));
+        assert!(!left_down(&a, "web"));
     }
 
     #[test]

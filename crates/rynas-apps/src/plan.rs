@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::CatalogApp;
-use crate::compose::{self, ImageRef};
+use crate::compose::{self, HostAccess, ImageRef};
 use crate::error::RenderError;
 use crate::manifest::{AppManifest, Protocol};
 use crate::render::{self, InstallRequest, Provided, RenderedStack};
@@ -126,6 +126,9 @@ pub struct UpdatePlan {
     /// Required form fields the stored values do not answer (the wizard must ask).
     pub missing_values: Vec<String>,
     pub changelog_url: String,
+    /// What the new version asks of the host that the installed one does not.
+    #[serde(default)]
+    pub new_access: HostAccess,
 }
 
 /// Compares an installed stack (its `compose.yaml` and `.env`) with the catalogue entry.
@@ -134,7 +137,7 @@ pub fn update_plan(app: &CatalogApp, installed_compose: &str, installed_env: &st
     if meta.app != app.manifest.id {
         return Err(RenderError::NotInstalledApp(format!("stack is `{}`, not `{}`", meta.app, app.manifest.id)));
     }
-    let installed_doc: yaml_serde::Value = yaml_serde::from_str(installed_compose).map_err(|e| RenderError::Compose(e.to_string()))?;
+    let installed_doc = compose::parse(installed_compose).map_err(RenderError::Compose)?;
     let mut values = render::parse_env(installed_env);
     let migrations = migrate(app, meta.version, &mut values);
     let (new_doc, _) = render::merged_compose(app, &values);
@@ -154,11 +157,32 @@ pub fn update_plan(app: &CatalogApp, installed_compose: &str, installed_env: &st
         image_changes.push(ImageChange { service: svc.clone(), kind, from: a.cloned(), to: b.cloned() });
     }
 
+    // every missing answer at once: the update asks them together and is refused without one
     let req = render::request_from_env(app, "probe", &values);
-    let missing_values = match app.form.resolve(&req.form) {
-        Err(RenderError::MissingValue(v)) => vec![v],
-        _ => Vec::new(),
+    let missing_values: Vec<String> = match app.form.resolve_all(&req.form) {
+        // the render takes a new question's default: it may turn an overlay on
+        Ok(answers) => {
+            values.extend(answers);
+            Vec::new()
+        }
+        Err(e) => e
+            .into_iter()
+            .filter_map(|e| match e {
+                RenderError::MissingValue(v) => Some(v),
+                _ => None,
+            })
+            .collect(),
     };
+    let mut asks = compose::host_access(&render::merged_compose(app, &values).0);
+    if !missing_values.is_empty() {
+        // an answer still to come may turn any overlay on
+        for o in &app.overlays {
+            let mut doc = app.compose.clone();
+            compose::merge_patch(&mut doc, &o.patch);
+            asks.merge(compose::host_access(&doc));
+        }
+    }
+    let new_access = asks.beyond(&compose::host_access(&installed_doc));
     let to = app.manifest.version;
     Ok(UpdatePlan {
         app: meta.app,
@@ -172,7 +196,15 @@ pub fn update_plan(app: &CatalogApp, installed_compose: &str, installed_env: &st
         image_changes,
         missing_values,
         changelog_url: app.manifest.changelog_url.clone(),
+        new_access,
     })
+}
+
+/// What the rendered new version asks of the host beyond the installed one: the last word
+/// before an update, with the answers given.
+pub fn access_added(installed_compose: &str, new_compose: &str) -> Result<HostAccess, RenderError> {
+    let read = |t: &str| compose::parse(t).map(|d| compose::host_access(&d)).map_err(RenderError::Compose);
+    Ok(read(new_compose)?.beyond(&read(installed_compose)?))
 }
 
 /// Migrates the stored values of an installed stack and renders the new version with

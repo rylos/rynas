@@ -182,6 +182,15 @@ impl Catalog {
         for p in entries {
             match CatalogApp::load(&p) {
                 Ok(app) => {
+                    // a rule for who publishes the entry, not for the NAS that reads it: this
+                    // rynas knows the table, so the entries it has already keep loading
+                    if app.manifest.backup.is_some() && app.manifest.min_rynas < BACKUP_MIN_RYNAS {
+                        issues.push(
+                            &app.manifest.id,
+                            "app.toml",
+                            format!("min_rynas must be at least {BACKUP_MIN_RYNAS} with [[backup.dump]]: older rynas cannot load the entry"),
+                        );
+                    }
                     apps.insert(app.manifest.id.clone(), app);
                 }
                 Err(e) => issues.0.extend(e.0),
@@ -248,6 +257,11 @@ pub const CATALOG_META: &str = "catalog.toml";
 /// rynas given it by the online catalogue skips it quietly (an entry it cannot run) and keeps
 /// its own copy instead of listing a load error.
 pub const RETIRED_MIN_RYNAS: Version = Version::new(0, 9, 64);
+
+/// The first rynas that reads `[[backup.dump]]` in app.toml: an older one refuses the entry,
+/// and the whole online catalogue with it unless the entry asks for a newer rynas. Checked
+/// where a catalogue is published ([`Catalog::load`]), not when a NAS loads an entry.
+pub const BACKUP_MIN_RYNAS: Version = Version::new(0, 9, 84);
 
 /// The serial in `<dir>/catalog.toml`: `Ok(None)` when the file is missing (an old package or
 /// a checkout without it), an error when it cannot be read or parsed.

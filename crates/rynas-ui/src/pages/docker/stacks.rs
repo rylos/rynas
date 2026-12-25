@@ -21,7 +21,7 @@ use crate::api;
 use crate::config::{apply_now, keys};
 use crate::form::{In, SaveBar, code_field, form_error, save_bar_with, search_box, select_field, spinner, switch, text_field};
 use crate::toast::saved_applied;
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::tasks::{self, tasks};
 use crate::toast::toast;
@@ -86,7 +86,7 @@ pub fn panel() -> AnyView {
     let settings = page().settings;
     // `/docker?stack=<name>` opens that stack's details (links from Apps & Plugins)
     let detail = RwSignal::new(leptos_router::hooks::use_query_map().with_untracked(|q| q.get("stack")));
-    let cx = Ctx { list, upd: updatable(), q: RwSignal::new(String::new()), busy: RwSignal::new(HashSet::new()), detail };
+    let cx = Ctx { list, upd: updatable(|i| &i.stacks), q: RwSignal::new(String::new()), busy: RwSignal::new(HashSet::new()), detail };
     let edit = RwSignal::new(None::<Option<String>>);
     let importing = RwSignal::new(false);
     let checking = RwSignal::new(false);
@@ -161,7 +161,10 @@ fn row(name: String, cx: Ctx) -> AnyView {
     let state = Memo::new(move |_| s.with(|s| s.as_ref().map(|s| (s.state, s.unhealthy, s.running, s.containers))));
     let images = Memo::new(move |_| s.with(|s| s.as_ref().map(|s| s.images.clone()).unwrap_or_default()));
     let plan = stack_update(name.clone());
-    let has_update = Memo::new(move |_| plan.with(Option::is_some) || images.with(|i| cx.upd.with(|u| i.iter().any(|x| u.contains(x)))));
+    let has_update = Memo::new({
+        let name = name.clone();
+        move |_| plan.with(Option::is_some) || cx.upd.with(|u| u.contains(&name))
+    });
     let auto = Memo::new(move |_| plan.with(|p| p.as_ref().is_some_and(|p| p.enabled && p.verdict != UpdateVerdict::Hold)));
     let can_start = Signal::derive(move || state.with(|s| s.is_some_and(|s| s.0 != StackState::Running)));
     let can_stop = Signal::derive(move || state.with(|s| s.is_some_and(|s| s.2 > 0)));
@@ -340,7 +343,7 @@ fn adoption_of(s: &StackSummary) -> Adoption {
 
 fn detail_drawer(name: String, settings: Remote<DockerSettingsState>, edit: RwSignal<Option<Option<String>>>, close: Callback<()>) -> AnyView {
     let d = remote::<StackDetail>(&stack_url(&name, ""), 2);
-    let upd = updatable();
+    let updates = page().updates;
     let busy = RwSignal::new(false);
     let ask = RwSignal::new(None::<Ask>);
     let snap_busy = RwSignal::new(false);
@@ -370,7 +373,10 @@ fn detail_drawer(name: String, settings: Remote<DockerSettingsState>, edit: RwSi
         let adopted = adoption == Adoption::Adopted;
         let summary = Memo::new(move |_| d.data.with(|d| d.as_ref().map(|d| d.summary.clone())));
         let new_images = move || {
-            summary.with(|s| s.as_ref().map(|s| s.images.iter().filter(|i| upd.with(|u| u.contains(i))).cloned().collect::<Vec<_>>()).unwrap_or_default())
+            updates.data.with(|u| {
+                let lines = u.iter().flat_map(|u| u.images.iter()).filter(|i| i.update_available);
+                lines.filter(|i| n.with_value(|n| i.stacks.contains(n))).map(|i| i.image.clone()).collect::<Vec<_>>()
+            })
         };
         view! {
             // the status card: state, who manages it, the lifecycle actions
@@ -567,8 +573,10 @@ fn reason_text(r: HoldReason) -> &'static str {
         HoldReason::UnknownVersion => "dk.au.r_unknown",
         HoldReason::Policy => "dk.au.r_policy",
         HoldReason::NeedsReview => "dk.au.r_review",
+        HoldReason::NewAccess => "dk.au.r_access",
         HoldReason::NotManaged => "dk.au.r_managed",
         HoldReason::Failed => "dk.au.r_failed",
+        HoldReason::Stopped => "dk.au.r_stopped",
     }
 }
 
@@ -646,7 +654,7 @@ fn auto_section(name: String, settings: Remote<DockerSettingsState>) -> AnyView 
             {move || last.with(|l| l.as_ref().map(|l| {
                 let (tone, key) = outcome_text(l.outcome);
                 let mut text = tf(key, &[("when", &i18n::short_when(l.at_ms))]);
-                if let Some(d) = &l.detail {
+                if let Some(d) = l.reason.map(|r| t(reason_text(r)).to_string()).or_else(|| l.detail.clone()) {
                     text = format!("{text} {d}");
                 }
                 ui::note(tone, icons::HISTORY, ui::text(text))
@@ -747,6 +755,11 @@ fn image_pick(ok: Callback<ConvertRunResult>, close: Callback<()>) -> AnyView {
     let err = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let choose = move |name: String| {
+        // a name typed with its tag (`ghcr.io/org/app:1.2`) keeps it
+        let (name, typed) = match name.rsplit_once(':') {
+            Some((n, t)) if !t.contains('/') => (n.to_string(), Some(t.to_string())),
+            _ => (name, None),
+        };
         chosen.set(Some(name.clone()));
         tags.set(None);
         tag.set(String::new());
@@ -754,15 +767,25 @@ fn image_pick(ok: Callback<ConvertRunResult>, close: Callback<()>) -> AnyView {
         busy.set(true);
         spawn_local(async move {
             let r = api::get::<Vec<String>>(&format!("/api/v1/docker/images/tags?image={}", api::encode(&name))).await;
+            // another image was chosen meanwhile: these are not its tags
+            if chosen.try_get_untracked().flatten().as_ref() != Some(&name) {
+                return;
+            }
             let _ = busy.try_set(false);
             match r {
-                Ok(list) => {
-                    let _ = tag.try_set(list.first().cloned().unwrap_or_else(|| "latest".into()));
+                Ok(mut list) => {
+                    if let Some(t) = &typed
+                        && !list.is_empty()
+                        && !list.contains(t)
+                    {
+                        list.insert(0, t.clone());
+                    }
+                    let _ = tag.try_set(typed.or_else(|| list.first().cloned()).unwrap_or_else(|| "latest".into()));
                     let _ = tags.try_set(Some(list));
                 }
                 Err(e) => {
                     // no list (a private registry, a limit): the tag is typed
-                    let _ = tag.try_set("latest".into());
+                    let _ = tag.try_set(typed.unwrap_or_else(|| "latest".into()));
                     let _ = tags.try_set(Some(Vec::new()));
                     let _ = err.try_set(Some(e.text()));
                 }
@@ -824,7 +847,7 @@ fn image_pick(ok: Callback<ConvertRunResult>, close: Callback<()>) -> AnyView {
                 <div class="pick-list" role="radiogroup" aria-label=move || t("dk.img.query")>
                     {h.into_iter().map(|x| {
                         let (name, name2) = (x.name.clone(), x.name.clone());
-                        let stars = tf("dk.img.stars", &[("n", &x.stars.to_string())]);
+                        let stars = tn("dk.img.stars", x.stars, &[]);
                         view! {
                             <label class="pick">
                                 <input type="radio" name="dk-img-hit" prop:checked=move || chosen.with(|c| c.as_deref() == Some(name2.as_str())) on:change=move |_| choose(name.clone()) />

@@ -4,17 +4,43 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use yaml_serde::{Mapping, Value};
 
 use crate::error::Issues;
-use crate::manifest::{Access, AppManifest, GpuNeed, PROVIDED_VARS, Protocol};
+use crate::manifest::{Access, AppManifest, GpuNeed, PROVIDED_VARS, Protocol, Security};
 
+/// A compose document, its `<<` merge keys written out: whoever reads it (the lint, the host
+/// access, the render) sees every value compose would.
 pub fn parse(text: &str) -> Result<Value, String> {
-    let v: Value = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
+    let mut v: Value = yaml_serde::from_str(text).map_err(|e| e.to_string())?;
     if !v.is_mapping() {
         return Err("the document is not a mapping".into());
     }
+    expand_merges(&mut v);
     Ok(v)
+}
+
+/// Joins what a `<<` merge key names to the mapping around it: the mapping's own keys win,
+/// then the first merged mapping that has the key. Innermost first, as a merged mapping may
+/// merge others. A `<<` that is neither a mapping nor a list of them stays (the lint refuses it).
+fn expand_merges(v: &mut Value) {
+    match v {
+        Value::Sequence(s) => s.iter_mut().for_each(expand_merges),
+        Value::Mapping(m) => {
+            m.values_mut().for_each(expand_merges);
+            let merged: Vec<Mapping> = match m.get("<<") {
+                Some(Value::Mapping(x)) => vec![x.clone()],
+                Some(Value::Sequence(s)) if s.iter().all(Value::is_mapping) => s.iter().filter_map(Value::as_mapping).cloned().collect(),
+                _ => return,
+            };
+            m.shift_remove("<<");
+            for (k, x) in merged.into_iter().flatten() {
+                m.entry(k).or_insert(x);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether the top-level mapping of a compose document has `key`, however the YAML writes
@@ -199,7 +225,12 @@ pub fn images(doc: &Value) -> Vec<(String, String)> {
 }
 
 const TOP_KEYS: &[&str] = &["services", "volumes", "networks"];
-const SERVICE_FORBIDDEN: &[&str] = &["build", "container_name", "extends", "pid", "ipc", "userns_mode", "cgroup_parent", "volumes_from"];
+const SERVICE_FORBIDDEN: &[&str] = &[
+    "build", "container_name", "extends", "pid", "ipc", "userns_mode", "cgroup_parent", "volumes_from",
+    // compose itself acts on the host for these: runs a program, mounts the Docker socket,
+    // reads a file as root
+    "provider", "use_api_socket", "label_file", "credential_spec",
+];
 /// Host paths any entry may bind (read-only unless noted in the lint).
 const HOST_PATHS_RO: &[&str] = &["/etc/localtime", "/run/dbus"];
 const DOCKER_SOCK: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
@@ -249,6 +280,155 @@ pub fn long_volume_ok(vm: &Mapping) -> Result<(), String> {
     Ok(())
 }
 
+/// What compose reads and the lint would not see: a `<<` merge key [`parse`] could not write
+/// out, a tag (`!x privileged: true`), a key that is not a string.
+fn hidden_values(v: &Value, out: &mut BTreeSet<String>) {
+    let tag = |t: &yaml_serde::value::TaggedValue| format!("the tag `{}` is not allowed", t.tag);
+    match v {
+        Value::Tagged(t) => {
+            out.insert(tag(t));
+        }
+        Value::Sequence(s) => s.iter().for_each(|x| hidden_values(x, out)),
+        Value::Mapping(m) => {
+            for (k, x) in m {
+                match k {
+                    Value::String(s) if s == "<<" => {
+                        out.insert("a merge key (`<<`) takes a mapping or a list of mappings".into());
+                    }
+                    Value::String(_) => {}
+                    // the tag of `!x key: value` belongs to the key
+                    Value::Tagged(t) => {
+                        out.insert(tag(t));
+                    }
+                    _ => {
+                        out.insert("a key is not a plain string".into());
+                    }
+                }
+                hidden_values(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a `devices` entry is a GPU: the host side is below `/dev/dri`, an NVIDIA node or
+/// `/dev/kfd`, or a CDI name of an NVIDIA GPU.
+fn is_gpu_device(d: &Value) -> bool {
+    let host = match d {
+        Value::Mapping(m) => m.get("source").and_then(Value::as_str).unwrap_or(""),
+        d => d.as_str().unwrap_or("").split(':').next().unwrap_or(""),
+    };
+    !host.split('/').any(|s| s == "..")
+        && (host == "/dev/dri"
+            || host == "/dev/kfd"
+            || ["/dev/dri/", "/dev/nvidia", "nvidia.com/gpu="].iter().any(|p| host.starts_with(p)))
+}
+
+/// What a service asks beyond a container's normal isolation and `app.toml` has no word for:
+/// the install dialog lists what `[security]` declares, so nothing else may ask for more.
+fn lowered_isolation(svc: &Mapping, devices_declared: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let on = |v: &Value| v.as_bool() != Some(false);
+    if let Some(o) = svc.get("security_opt") {
+        let harmless = |x: &Value| matches!(x.as_str(), Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true"));
+        if !o.as_sequence().is_some_and(|s| s.iter().all(harmless)) {
+            out.push("security_opt may only be no-new-privileges".into());
+        }
+    }
+    for k in ["uts", "cgroup"] {
+        if svc.get(k).is_some_and(|v| v.as_str() != Some("private")) {
+            out.push(format!("`{k}` of the host is not allowed"));
+        }
+    }
+    if svc.get("device_cgroup_rules").is_some() && !devices_declared {
+        out.push("device_cgroup_rules need security.devices in app.toml".into());
+    }
+    for k in ["post_start", "pre_stop"] {
+        let hooks = svc.get(k).and_then(Value::as_sequence).into_iter().flatten();
+        if hooks.filter_map(|h| h.get("privileged")).any(on) {
+            out.push(format!("`{k}` may not be privileged"));
+        }
+    }
+    out
+}
+
+/// What a compose file asks beyond a container's normal isolation, in the words of `app.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostAccess {
+    pub security: Security,
+    pub host_network: bool,
+}
+
+impl HostAccess {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Adds what `other` asks.
+    pub fn merge(&mut self, other: HostAccess) {
+        let join = |a: &mut Vec<String>, b: Vec<String>| {
+            for x in b {
+                if !a.contains(&x) {
+                    a.push(x);
+                }
+            }
+        };
+        join(&mut self.security.privileged, other.security.privileged);
+        join(&mut self.security.docker_socket, other.security.docker_socket);
+        join(&mut self.security.cap_add, other.security.cap_add);
+        join(&mut self.security.devices, other.security.devices);
+        self.host_network |= other.host_network;
+    }
+
+    /// What this asks that `old` does not.
+    pub fn beyond(&self, old: &HostAccess) -> HostAccess {
+        let new = |a: &[String], b: &[String]| -> Vec<String> { a.iter().filter(|x| !b.contains(x)).cloned().collect() };
+        let (s, o) = (&self.security, &old.security);
+        HostAccess {
+            security: Security {
+                privileged: new(&s.privileged, &o.privileged),
+                docker_socket: new(&s.docker_socket, &o.docker_socket),
+                cap_add: new(&s.cap_add, &o.cap_add),
+                devices: new(&s.devices, &o.devices),
+            },
+            host_network: self.host_network && !old.host_network,
+        }
+    }
+}
+
+/// The [`HostAccess`] of a compose document, entry or rendered. The lint holds an entry to what it
+/// declares, so in a catalogue this is never more than its `[security]`.
+pub fn host_access(doc: &Value) -> HostAccess {
+    let mut a = HostAccess::default();
+    let texts = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_sequence).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+    };
+    for (name, svc) in services(doc) {
+        let mut one = HostAccess { host_network: svc.get("network_mode").and_then(Value::as_str) == Some("host"), ..Default::default() };
+        if svc.get("privileged").is_some_and(|v| v.as_bool() != Some(false)) {
+            one.security.privileged.push(name.clone());
+        }
+        one.security.cap_add = texts(svc.get("cap_add"));
+        // a GPU is `hardware.gpu`, not a power over the NAS
+        let devices = svc.get("devices").is_some_and(|d| !d.as_sequence().is_some_and(|s| s.iter().all(is_gpu_device)));
+        if devices || svc.get("device_cgroup_rules").is_some() {
+            one.security.devices.push(name.clone());
+        }
+        let socket = svc.get("volumes").and_then(Value::as_sequence).into_iter().flatten().any(|v| {
+            let src = match v {
+                Value::String(s) => split_volume(s).0,
+                v => v.get("source").and_then(Value::as_str).unwrap_or(""),
+            };
+            DOCKER_SOCK.contains(&src)
+        });
+        if socket {
+            one.security.docker_socket.push(name);
+        }
+        a.merge(one);
+    }
+    a
+}
+
 /// Lints one (base or overlay-merged) compose document. `label` names the variant in
 /// messages; `known` is every variable a render provides.
 pub(crate) fn lint(app: &AppManifest, doc: &Value, label: &str, known: &BTreeSet<String>, issues: &mut Issues) {
@@ -265,6 +445,9 @@ pub(crate) fn lint(app: &AppManifest, doc: &Value, label: &str, known: &BTreeSet
             None => err("non-string top-level key".into()),
         }
     }
+    let mut hidden = BTreeSet::new();
+    hidden_values(doc, &mut hidden);
+    hidden.into_iter().for_each(&mut err);
     let svcs = services(doc);
     if svcs.is_empty() {
         err("no services".into());
@@ -379,8 +562,24 @@ pub(crate) fn lint(app: &AppManifest, doc: &Value, label: &str, known: &BTreeSet
                 }
             }
         }
-        if get("devices").is_some() && app.hardware.gpu == GpuNeed::None && !app.security.devices.contains(name) {
-            err(format!("service `{name}`: devices need hardware.gpu or security.devices in app.toml"));
+        let devices_declared = app.security.devices.contains(name);
+        if let Some(d) = get("devices")
+            && !devices_declared
+        {
+            if app.hardware.gpu == GpuNeed::None {
+                err(format!("service `{name}`: devices need hardware.gpu or security.devices in app.toml"));
+            } else if !d.as_sequence().is_some_and(|s| s.iter().all(is_gpu_device)) {
+                err(format!("service `{name}`: a device that is not a GPU needs security.devices in app.toml"));
+            }
+        }
+        // a service that has the whole NAS anyway may also ask for these
+        let has_nas = app.security.privileged.contains(name)
+            || app.security.docker_socket.contains(name)
+            || (app.manager && *name == app.main_service);
+        if !has_nas {
+            for e in lowered_isolation(m, devices_declared) {
+                err(format!("service `{name}`: {e}"));
+            }
         }
         if let Some(ef) = get("env_file") {
             let ok = match ef {

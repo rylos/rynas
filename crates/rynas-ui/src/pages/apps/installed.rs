@@ -152,13 +152,13 @@ pub fn updates() -> AnyView {
                 let label = ui::verb_name("apps.upd.pick", &x.name);
                 ui::row(vec![
                     ui::cell("apps.upd.pick", "", view! {
-                        <input type="checkbox" class="row-check" aria-label=label prop:checked=on on:change=move |ev| {
+                        <input type="checkbox" class="row-check" aria-label=label disabled=x.update_new_access prop:checked=on on:change=move |ev| {
                             let s = s2.clone();
                             let v = event_target_checked(&ev);
                             picked.update(|p| { p.retain(|x| *x != s); if v { p.push(s); } });
                         } />
                     }.into_any()),
-                    ui::cell("apps.col.app", "", view! { <div class="app-row-name">{icon_of(&x)}<div class="cell-main"><strong>{x.name.clone()}</strong><span class="cell-sub mono">{x.stack.clone()}</span></div></div> }.into_any()),
+                    ui::cell("apps.col.app", "", view! { <div class="app-row-name">{icon_of(&x)}<div class="cell-main"><strong>{x.name.clone()}</strong><span class="cell-sub mono">{x.stack.clone()}</span>{x.update_new_access.then(|| view! { <span class="cell-sub">{tr("apps.upd.access_alone")}</span> })}</div></div> }.into_any()),
                     ui::cell("apps.col.version", "", view! { <span class="tnum">{format!("{} → {}", x.version, x.catalog_version.clone().unwrap_or_default())}</span> }.into_any()),
                     ui::actions({
                         let s = x.stack.clone();
@@ -291,6 +291,7 @@ fn update_dialog(stack: String, close: Callback<()>) -> AnyView {
         l
     });
     let n = StoredValue::new(stack.clone());
+    let ask_access = RwSignal::new(false);
     let content = move || {
         let Some(p) = plan.data.get() else { return ().into_any() };
         let changes = p
@@ -334,6 +335,10 @@ fn update_dialog(stack: String, close: Callback<()>) -> AnyView {
             </dl>
             <div class="chips"><a class="chip" href=p.changelog_url.clone() target="_blank" rel="noopener noreferrer"><Icon icon=icons::EXTERNAL_LINK size=12 />{tr("apps.changelog")}</a></div>
             {(!changes.is_empty()).then(|| view! { <h4 class="mini-title">{tr("apps.upd.images")}</h4>{ui::table("", &["apps.col.service", "apps.col.change", "apps.col.images"], changes)} })}
+            {p.new_access.as_ref().map(|a| view! {
+                {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(t("apps.upd.access").to_string()))}
+                {super::repos::new_access_list(&n.get_value(), a)}
+            })}
             {p.notes.iter().map(|n| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(n.clone()))).collect_view()}
             {(!p.migrations.is_empty()).then(|| view! {
                 <h4 class="mini-title">{tr("apps.upd.migrations")}</h4>
@@ -359,7 +364,8 @@ fn update_dialog(stack: String, close: Callback<()>) -> AnyView {
         .into_any()
     };
     let blocked = Memo::new(move |_| plan.data.with(|p| p.as_ref().is_none_or(|p| p.up_to_date || p.downgrade)));
-    let go = move |_| {
+    // `confirmed`: the new access of an app of a repository, asked for once the answers are in
+    let send = Callback::new(move |confirmed: bool| {
         let missing = plan.data.with_untracked(|p| p.as_ref().map(|p| p.missing_values.clone()).unwrap_or_default());
         let answers = detail.with_untracked(|d| d.as_ref().map(|d| {
             let errs = schema_form::errors(&d.form, &values.get_untracked(), Some(&missing), schema_form::js_pattern);
@@ -374,17 +380,36 @@ fn update_dialog(stack: String, close: Callback<()>) -> AnyView {
             None if !missing.is_empty() => return,
             None => Values::new(),
         };
+        if !confirmed && plan.data.with_untracked(|p| p.as_ref().is_some_and(|p| p.new_access.is_some())) {
+            ask_access.set(true);
+            return;
+        }
         let can_snap = plan.data.with_untracked(|p| p.as_ref().is_some_and(|p| p.snapshot));
-        let body = AppUpdateRequest { answers, snapshot: Some(snap.get_untracked() && can_snap), stop_first: Some(stop.get_untracked()) };
+        let body = AppUpdateRequest { answers, snapshot: Some(snap.get_untracked() && can_snap), stop_first: Some(stop.get_untracked()), third_party_ok: confirmed };
         launch(inst_url(&n.get_value(), "/update"), serde_json::to_string(&body).ok(), busy, error, close);
-    };
+    });
     let foot = save_bar_with(SaveBar {
         can_save: Signal::derive(move || !blocked.get()),
         icon: Some(icons::DOWNLOAD),
         error: Some(error),
-        ..SaveBar::new(busy, "apps.update", close, Callback::new(go))
+        ..SaveBar::new(busy, "apps.update", close, Callback::new(move |_| send.run(false)))
     });
-    let body = view! { {move || plan.view(6, content)} }.into_any();
+    let a = apps();
+    let ask = move || {
+        ask_access.get().then(|| {
+            let access = plan.data.with_untracked(|p| p.as_ref().and_then(|p| p.new_access.clone())).unwrap_or_default();
+            let s = n.get_value();
+            let name = a.inst.data.with_untracked(|l| l.as_ref().and_then(|l| l.iter().find(|x| x.stack == s).and_then(|x| x.repo_name.clone())));
+            super::repos::new_access_confirm(
+                &s,
+                name.as_deref().unwrap_or(&access.repo),
+                &access,
+                Callback::new(move |_| send.run(true)),
+                Callback::new(move |_| ask_access.set(false)),
+            )
+        })
+    };
+    let body = view! { {move || plan.view(6, content)}{ask} }.into_any();
     ui::dialog(DlgKind::Wide, Signal::stored(tf("dk.upd.title", &[("name", &stack)])), close, body, Some(foot))
 }
 

@@ -155,6 +155,9 @@ pub enum ComposeAction {
     Restart,
     Stop,
     Start,
+    /// `up --no-start`: the containers of the current files and images, stopped (an update of
+    /// a stack its owner stopped). Not an action of the API.
+    Create,
     /// `config --format json`: validation and the interpolated model.
     Config,
 }
@@ -168,6 +171,7 @@ impl ComposeAction {
             ComposeAction::Restart => "restart",
             ComposeAction::Stop => "stop",
             ComposeAction::Start => "start",
+            ComposeAction::Create => "create",
             ComposeAction::Config => "config",
         }
     }
@@ -187,7 +191,7 @@ impl ComposeAction {
     /// Timeout of the command: image downloads can take long on a NAS line.
     pub fn timeout(self) -> Duration {
         match self {
-            ComposeAction::Up | ComposeAction::Pull => Duration::from_secs(30 * 60),
+            ComposeAction::Up | ComposeAction::Pull | ComposeAction::Create => Duration::from_secs(30 * 60),
             ComposeAction::Down
             | ComposeAction::Restart
             | ComposeAction::Stop
@@ -208,6 +212,7 @@ impl ComposeAction {
             ComposeAction::Restart => &["restart"],
             ComposeAction::Stop => &["stop"],
             ComposeAction::Start => &["start"],
+            ComposeAction::Create => &["up", "--no-start", "--quiet-pull"],
             ComposeAction::Config => &["config", "--format", "json"],
         }
     }
@@ -299,12 +304,36 @@ pub struct Service {
 /// Host folders a bind of which gives a container the system (besides the Docker socket).
 const SYSTEM_FOLDERS: &[&str] = &[
     "/", "/etc", "/root", "/boot", "/usr", "/bin", "/sbin", "/lib", "/var", "/var/lib",
-    "/var/lib/docker", "/proc", "/sys", "/dev", "/run",
+    "/var/lib/docker", "/proc", "/sys", "/dev", "/run", "/var/run",
 ];
 
-/// The risky settings of one service of `docker compose config --format json`.
-pub fn risks_of(s: &Value, binds: &[Bind]) -> Vec<(StackRiskKind, Option<String>)> {
+/// The host paths a service reaches through the options of its named volumes (`volumes`: the
+/// file's top-level key): the `local` driver mounts any folder (`o: bind`) or block device,
+/// and the service itself shows only a volume name. `true`: a folder.
+fn volume_paths(s: &Value, volumes: Option<&Value>) -> Vec<(String, bool)> {
+    s.get("volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("type").and_then(Value::as_str) == Some("volume"))
+        .filter_map(|m| volumes?.get(m.get("source")?.as_str()?)?.get("driver_opts"))
+        .filter_map(|o| {
+            let device = o.get("device")?.as_str()?;
+            let bind = o
+                .get("o")
+                .and_then(Value::as_str)
+                .is_some_and(|x| x.split(',').any(|x| matches!(x.trim(), "bind" | "rbind")));
+            // anything else is a network share (`//server/share`, `:/export`) or `tmpfs`
+            (bind || device.starts_with("/dev/")).then(|| (device.to_string(), bind))
+        })
+        .collect()
+}
+
+/// The risky settings of one service of `docker compose config --format json` (`volumes`: its
+/// top-level key).
+pub fn risks_of(s: &Value, binds: &[Bind], volumes: Option<&Value>) -> Vec<(StackRiskKind, Option<String>)> {
     let mut out = Vec::new();
+    let (folders, disks): (Vec<_>, Vec<_>) = volume_paths(s, volumes).into_iter().partition(|(_, bind)| *bind);
     let str_of = |k: &str| s.get(k).and_then(Value::as_str);
     let list_of = |k: &str| -> Vec<String> {
         s.get(k)
@@ -317,13 +346,17 @@ pub fn risks_of(s: &Value, binds: &[Bind]) -> Vec<(StackRiskKind, Option<String>
     if s.get("privileged").and_then(Value::as_bool) == Some(true) {
         out.push((StackRiskKind::Privileged, None));
     }
-    for b in binds {
-        let src = b.source.trim_end_matches('/');
+    for source in binds.iter().map(|b| &b.source).chain(folders.iter().map(|(p, _)| p)) {
+        let src = source.trim_end_matches('/');
         if src.ends_with("/docker.sock") {
-            out.push((StackRiskKind::DockerSocket, Some(b.source.clone())));
+            out.push((StackRiskKind::DockerSocket, Some(source.clone())));
         } else if SYSTEM_FOLDERS.contains(&if src.is_empty() { "/" } else { src }) {
-            out.push((StackRiskKind::SystemFolder, Some(b.source.clone())));
+            out.push((StackRiskKind::SystemFolder, Some(source.clone())));
         }
+    }
+    // compose mounts the socket itself for this key: no bind to see
+    if s.get("use_api_socket").and_then(Value::as_bool) == Some(true) {
+        out.push((StackRiskKind::DockerSocket, Some("use_api_socket".into())));
     }
     if str_of("network_mode") == Some("host") {
         out.push((StackRiskKind::HostNetwork, None));
@@ -336,11 +369,18 @@ pub fn risks_of(s: &Value, binds: &[Bind]) -> Vec<(StackRiskKind, Option<String>
         out.push((StackRiskKind::Capabilities, Some(caps.join(", "))));
     }
     // `devices` in the long form are objects: {source, target, permissions}
-    let devices = list_of("devices");
+    let mut devices = list_of("devices");
+    devices.extend(disks.into_iter().map(|(p, _)| p));
     if !devices.is_empty() {
         out.push((StackRiskKind::Devices, Some(devices.join(", "))));
     }
-    let unconfined: Vec<String> = list_of("security_opt").into_iter().filter(|o| o.contains("unconfined")).collect();
+    let mut unconfined: Vec<String> = list_of("security_opt").into_iter().filter(|o| o.contains("unconfined")).collect();
+    // the NAS's shared memory, and out of the user remapping when the engine has one
+    for key in ["ipc", "userns_mode"] {
+        if str_of(key) == Some("host") {
+            unconfined.push(format!("{key}: host"));
+        }
+    }
     if !unconfined.is_empty() {
         out.push((StackRiskKind::Unconfined, Some(unconfined.join(", "))));
     }
@@ -427,7 +467,7 @@ pub fn parse_config(json: &str) -> Result<Vec<Service>, String> {
                 create,
             });
         }
-        svc.risks = risks_of(s, &svc.binds);
+        svc.risks = risks_of(s, &svc.binds, v.get("volumes"));
         out.push(svc);
     }
     Ok(out)
@@ -1138,6 +1178,9 @@ mod tests {
         );
         assert_eq!(ComposeAction::parse("pull"), Some(ComposeAction::Pull));
         assert_eq!(ComposeAction::parse("exec"), None);
+        assert_eq!(ComposeAction::parse("create"), None);
+        let c = compose_cmd("x", "/d", "compose.yaml", None, ComposeAction::Create);
+        assert!(c.display().ends_with(" up --no-start --quiet-pull"), "{}", c.display());
     }
 
     /// The override next to the compose file joins the `-f` list; a link does not count.
@@ -1199,6 +1242,49 @@ mod tests {
         let v = validation(&s, "/volume1", &BTreeSet::new(), &|_| true);
         assert_eq!(v.risks.len(), 10);
         assert_eq!(v.risks[0].service, "a");
+    }
+
+    /// A named volume whose options mount a folder or a disk of the host, and the host's own
+    /// namespaces.
+    #[test]
+    fn volume_options_and_host_namespaces_are_listed() {
+        let json = r#"{"services":{
+            "a":{"image":"x:1","ipc":"host","userns_mode":"host",
+                 "volumes":[{"type":"volume","source":"sys","target":"/host"},{"type":"volume","source":"raw","target":"/raw"}]},
+            "b":{"image":"x:1","ipc":"shareable",
+                 "volumes":[{"type":"volume","source":"data","target":"/d"},{"type":"volume","source":"media","target":"/m"},
+                            {"type":"volume","source":"nfs","target":"/n"},{"type":"volume","source":"cifs","target":"/c"},
+                            {"type":"volume","target":"/anonymous"}]}},
+          "volumes":{
+            "sys":{"name":"s_sys","driver":"local","driver_opts":{"type":"none","o":"rw,bind","device":"/etc"}},
+            "raw":{"name":"s_raw","driver_opts":{"type":"ext4","device":"/dev/sda1"}},
+            "data":{"name":"s_data"},
+            "media":{"name":"s_media","driver_opts":{"type":"none","o":"bind","device":"/volume1/media"}},
+            "nfs":{"name":"s_nfs","driver_opts":{"type":"nfs","o":"addr=192.0.2.5","device":":/export"}},
+            "cifs":{"name":"s_cifs","driver_opts":{"type":"cifs","device":"//192.0.2.5/share"}}}}"#;
+        let s = parse_config(json).unwrap();
+        let risks = |n: &str| s.iter().find(|x| x.name == n).unwrap().risks.clone();
+        assert_eq!(
+            risks("a"),
+            vec![
+                (StackRiskKind::SystemFolder, Some("/etc".into())),
+                (StackRiskKind::Devices, Some("/dev/sda1".into())),
+                (StackRiskKind::Unconfined, Some("ipc: host, userns_mode: host".into())),
+            ]
+        );
+        assert!(risks("b").is_empty(), "{:?}", risks("b"));
+    }
+
+    /// The socket reached without a bind of it: its folder, and compose's own key.
+    #[test]
+    fn the_engine_socket_is_listed_however_it_comes() {
+        let json = r#"{"services":{
+            "a":{"image":"x:1","volumes":[{"type":"bind","source":"/var/run","target":"/host/run"}]},
+            "b":{"image":"x:1","use_api_socket":true}}}"#;
+        let s = parse_config(json).unwrap();
+        let risks = |n: &str| s.iter().find(|x| x.name == n).unwrap().risks.clone();
+        assert_eq!(risks("a"), vec![(StackRiskKind::SystemFolder, Some("/var/run".into()))]);
+        assert_eq!(risks("b"), vec![(StackRiskKind::DockerSocket, Some("use_api_socket".into()))]);
     }
 
     #[test]

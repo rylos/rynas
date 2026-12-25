@@ -154,7 +154,7 @@ Paths are relative to `/api/v1`.
 | GET | `/docker/containers/{ref}/logs/stream?tail=N&timestamps=1` | — | SSE: `log` (data `LogLine`) for the last N lines (default 100), then every new line; `error` (data {message}); `end` (data `{}`) when the container stops logging. Counted like the session's other streams |
 | GET | `/docker/stacks` | — | `Vec<StackSummary>`, sorted by name |
 | POST | `/docker/stacks` | `CreateStackRequest` {name, compose, env, files [`StackFile` {path, content, mode?}], volume?, start} | 201 `StackCreated` {name, path, task_id?, validation} with `Location: /api/v1/docker/stacks/<name>`. Validated with `docker compose config` first (400 `invalid_value`, `field: compose`, compose's message). 409 `already_exists`; 400 with `field` `name`, `files`, `env` or `volume` |
-| POST | `/docker/stacks/validate` | `ValidateStackRequest` {name?, compose, env} | `StackValidation` (a bad compose file is `ok: false` + `error`, never a 400). Compose runs as root, so the run is narrow: 512 KiB per file (400 `invalid_value`), a top-level `include:` is refused (`ok: false`; found by parsing the YAML, so flow/JSON style, indentation, quoting, tags, explicit and merge keys all count), services' `env_file:` are not read (`--no-env-resolution`, compose ≥ 2.24; older compose runs without it), 30 s timeout, scratch files `0600` in rynasd's state, nothing written in the project folder. `risks` lists what gives a service power over the NAS (privileged, Docker socket, host network/PID, `cap_add`, devices, `unconfined` security options, binds of system folders, no tag or `latest`): the editor saves such a stack only after a confirmation that lists them |
+| POST | `/docker/stacks/validate` | `ValidateStackRequest` {name?, compose, env} | `StackValidation` (a bad compose file is `ok: false` + `error`, never a 400). Compose runs as root, so the run is narrow: 512 KiB per file (400 `invalid_value`), a top-level `include:` is refused (`ok: false`; found by parsing the YAML, so flow/JSON style, indentation, quoting, tags, explicit and merge keys all count), services' `env_file:` are not read (`--no-env-resolution`, compose ≥ 2.24; older compose runs without it), 30 s timeout, scratch files `0600` in rynasd's state, nothing written in the project folder. `risks` lists what gives a service power over the NAS (privileged, Docker socket, host network/PID/IPC/user namespace, `cap_add`, devices, `unconfined` security options, binds of system folders (a named volume whose `driver_opts` bind one, or mount a disk, counts the same), no tag or `latest`): the editor saves such a stack only after a confirmation that lists them |
 | POST | `/docker/convert-run` | `ConvertRunRequest` {command} | `ConvertRunResult` {compose, name, ignored}: a `docker run` command line (quotes, line continuations; `sudo`/`docker`/`run` optional) as a one-service compose file. Text only, no shell, nothing runs; options not converted are listed in `ignored`, never dropped silently; 64 KiB at most. Admins |
 | GET | `/docker/images/search?q=` | — | `ImageSearchHit[]` {name, description, stars, official}: Docker Hub's search through the engine (its proxy and mirror settings), 25 results, 1–100 characters. Admins |
 | GET | `/docker/images/tags?image=` | — | `string[]`: the tags of a repository, releases newest first, then moving names, then the rest; signatures and attestations left out. Docker Hub: its own API, the 100 updated last; other registries: `/v2/…/tags/list`, every page of its list (`Link` next, same host, 20 pages at most); releases and builds that start with a dotted version (`12.4ubu2604-ls62`, `2024.10.22-7ca5933`) first, newest version first (Docker Hub: its last-update order only between tags of one version), then pre-releases (`2026.12.0b7`, `.dev…`), bare numbers and aliases that start with a word (`version-12.4ubu2604`); per-architecture (`-arm64`, `-linux-amd64-`) and Windows tags left out. Anonymous, 4 MiB answers at most. Admins |
@@ -175,7 +175,7 @@ Paths are relative to `/api/v1`.
 | GET | `/docker/networks` | — | `Vec<NetworkSummary>` {id, name, driver, scope, subnets, internal, stack?} |
 | GET | `/docker/df` | — | `DockerDiskUsage` {images_bytes, images_reclaimable_bytes, containers_bytes, volumes_bytes, build_cache_bytes}. `docker system df` walks every volume (seconds, wakes sleeping disks): rynasd runs it at most once per 60 s, shared by concurrent requests, and keeps only the totals and volume sizes |
 | GET | `/docker/stats` | — | `DockerStats`: the sampler's last sample, or one sample on demand when nobody listens (CPU reads 0 until the next one) |
-| GET | `/docker/updates` | — | `UpdateReport` {checked_at_ms (0 = never), images [`ImageUpdate` {image, local_digest?, remote_digest?, update_available, error?, stacks, containers}], next_check_ms, next_window_ms, stacks [`StackUpdate`], auto [`AutoResult`]} (§5.8). Cheap: the report of the last check, held in memory (loaded from `<state>/docker/updates.json` at start), with the stacks' verdicts computed from the applied settings; no registry or engine call. Only a check (`POST /docker/updates/check` or the daily one) refreshes it |
+| GET | `/docker/updates` | — | `UpdateReport` {checked_at_ms (0 = never), images [`ImageUpdate` {image, local_digest?, remote_digest?, update_available, error?, stacks, containers}], next_check_ms, next_window_ms, stacks [`StackUpdate`], auto [`AutoResult`]} (§5.8). Cheap: the report of the last check, held in memory (loaded from `<state>/docker/updates.json` at start), compared again with the images the containers run now (one read of the engine's lists, no registry call), so a stack updated or rolled back since the check shows it at once; with the stacks' verdicts computed from the applied settings. With an update, `stacks` and `containers` name the ones still on the older version. Only a check (`POST /docker/updates/check` or the daily one) asks the registries |
 | POST | `/docker/updates/check` | — | 202 (`docker.update-check`): registry digests compared without pulling; the report lands in `GET /docker/updates` |
 
 #### Shapes worth knowing
@@ -232,7 +232,8 @@ With a volume, the apply:
 - merges `/etc/docker/daemon.json`:
   - `data-root` is always `/<vol>/docker/engine`;
   - `log-driver: local`, `live-restore: true` and `default-address-pools` (=
-    `address_pool`) are added only when the file has no value of its own;
+    `address_pool`) are added only when the file has no value of its own (the log driver also
+    not next to `log-opts` it does not know: dockerd would not start);
   - other keys stay untouched;
   - a file that is not a JSON object fails the apply instead of being replaced;
 - sets the top-level `root = "/<vol>/docker/containerd"` of `/etc/containerd/config.toml`,
@@ -272,7 +273,7 @@ Ranges (400 `invalid_value` with the field):
 | `docker.stack.up` | `docker compose config`; the missing bind folders below the volume are created, owned by `docker-apps` (binds outside the volume are logged as warnings); then `docker compose -p <stack> --project-directory <dir> -f <dir>/<file> up --detach --wait=false` (30 min) |
 | `docker.stack.down\|restart\|stop\|start` | the compose command (`down` never removes volumes; 10 min) |
 | `docker.stack.pull` | snapshot (setting or body), then `pull` |
-| `docker.stack.update` | snapshot (the services' images are recorded with their registry digests; `stop_first` stops the stack during the snapshot), `pull`, `up`. A non-zero exit of `pull` or `up` is a failure (compose's last error line in the message); on failure, an automatic rollback to that snapshot |
+| `docker.stack.update` | `pull`, snapshot (the services' images, read before the pull, are recorded with their registry digests; `stop_first` stops the stack during the snapshot), `up` (`up --no-start` for a stack its owner stopped, §5.8). A non-zero exit of `pull` or `up` is a failure (compose's last error line in the message). A failed `pull` or snapshot leaves the stack running as it was: only the tags the download moved go back. A failed `up`: an automatic rollback to that snapshot, or without one the previous images tagged back and `up`. These recovery steps also run when the task was cancelled (`TaskCtx::recovery`) |
 | `docker.stack.rollback` | `down`; a `before-rollback` snapshot of the current folder; the folder swapped with a writable copy of the snapshot; each service's image tagged back (`docker image tag <image_id> <ref>`, or `docker pull <repo>@<digest>` first when the image is gone; a service pinned by digest, `repo:tag@sha256:…`, has no tag to move: the restored compose file runs that image, and a service the engine listed by image id because its tag had moved is tagged back to the reference the restored compose file names, only when that reference is the repository of the digest recorded with the image or of one of its registry digests, else, or when the compose file cannot be read, the image is not put back); a tag that does not move back fails the task; `up` |
 | `docker.stack.remove` | `down`; with `delete_files`, the folder (subvolume) and its snapshots are deleted |
 | `docker.update-check` | the registry digest of every tagged image in use (manifest HEAD, the engine's distribution endpoint as fallback; no pull) against the local repo digest, one request per distinct image; also the installed apps with a newer catalogue entry. New updates are notified once per registry digest and resolved when up to date; the report is saved in `<state>/docker/updates.json` (§5.8) |
@@ -436,8 +437,8 @@ Paths are relative to `/api/v1`.
 | GET | `/apps/installed` | — | `Vec<InstalledApp>`, sorted by stack |
 | GET | `/apps/installed/{stack}` | — | `InstalledAppDetail` {app `InstalledApp`, snapshots [`StackSnapshot`]} |
 | GET | `/apps/installed/{stack}/update` | — | `AppUpdatePlan`. 404 when the entry left the catalogue |
-| POST | `/apps/update-many` | `AppUpdateManyRequest` {stacks: 1–100} | 202 `TaskStarted` (`apps.update-many`, 0.9.13): "Update selected" as one server task, the apps one after the other with the default snapshot settings. An app whose new version needs answers (or that is up to date by then) is skipped and the task ends partial; a failed app fails the task at the end, the others are still updated. 409 `busy` while one runs |
-| POST | `/apps/installed/{stack}/update` | optional `AppUpdateRequest` {answers, snapshot?, stop_first?} | 202 `TaskStarted` (`apps.update`). 409 `conflict` when up to date or for a downgrade. 400 `invalid_value` for a `missing_values` field that `answers` lacks |
+| POST | `/apps/update-many` | `AppUpdateManyRequest` {stacks: 1–100} | 202 `TaskStarted` (`apps.update-many`, 0.9.13): "Update selected" as one server task, the apps one after the other with the default snapshot settings. An app whose new version needs answers or the confirmation of `new_access` (§ 6.15) is skipped and the task ends partial; a failed app fails the task at the end, the others are still updated. 409 `busy` while one runs |
+| POST | `/apps/installed/{stack}/update` | optional `AppUpdateRequest` {answers, snapshot?, stop_first?, third_party_ok?} | 202 `TaskStarted` (`apps.update`). 409 `conflict` when up to date or for a downgrade. 400 `invalid_value` for a `missing_values` field that `answers` lacks, or on `third_party_ok` when the plan has `new_access` (§ 6.15) and it is not `true` |
 | POST | `/apps/installed/{stack}/rollback` | `AppRollbackRequest` {snapshot} | 202 (`apps.rollback`). 404 for an unknown snapshot |
 | POST | `/apps/installed/{stack}/convert` | — | 204. Removes `x-rynas` (and adds a header comment), nothing else. The stack stays as a custom stack and leaves this list |
 | POST | `/apps/installed/{stack}/uninstall` | optional `AppUninstallRequest` {delete_data, confirm?, remove_grants} | 202 (`apps.uninstall`). `delete_data` needs `confirm` equal to the stack name. `remove_grants` (default false) takes back the share permission entries the app's installs and share set changes added or raised (`InstalledApp.added_grants` [`AppAddedGrant` {share, kind, name, access, before?}], kept in rynasd's record of the stack): removed, or set back to `before`, only when still as the app left them; the file ACLs stay |
@@ -514,7 +515,9 @@ Paths are relative to `/api/v1`.
   - up_to_date, downgrade;
   - migrations [versions];
   - image_changes [{service, kind `added|removed|tag|digest`, from?, to?}];
-  - missing_values, changelog_url, snapshot.
+  - missing_values, changelog_url, snapshot;
+  - new_access? {repo, security, host_network}: an app of a repository whose new version asks
+    for more access to the NAS than the installed one (§ 6.15).
 
 #### Configuration
 
@@ -527,7 +530,7 @@ folders marked `ssd`. Installed state is never stored.
 | Type | What it does |
 |---|---|
 | `apps.install` | Makes sure the `docker-apps` account exists, then renders again with the plan's secrets and the account's real ids. `create_stack`: subvolume, owners and modes of §3 rule 7. Creates the folders below a mounted volume, missing parents included (descriptor-based, no symlink followed), mode 0750, owner PUID:PGID or the entry's `owner`, and records the folders it made for uninstall; shares are only checked. Then `up --detach`. A failure after the stack exists keeps the stack, and the log names the two ways forward: `POST /api/v1/docker/stacks/<stack>/up`, or `.../apps/installed/<stack>/uninstall` with `delete_data` |
-| `apps.update` | Snapshot, by the setting or the body (`stop_first` stops the stack meanwhile). Writes the re-rendered files: values migrated; secrets, ports, folders, answers, `RYNAS_BIND` and PUID/PGID kept. Creates new folders, then `pull` and `up`. On failure: the D1 rollback to that snapshot. Without a snapshot (plain folder), the previous files are written back and `up` runs |
+| `apps.update` | Snapshot, by the setting or the body (`stop_first` stops the stack meanwhile). Writes the re-rendered files: values migrated; secrets, ports, folders, answers, `RYNAS_BIND` and PUID/PGID kept. Creates new folders, then `pull` and `up` (`up --no-start` for an app its owner stopped, §5.8). When anything before `up` fails (the download, usually), the previous files are written back and the app keeps running untouched. When `up` fails: the D1 rollback to that snapshot, or without a snapshot (plain folder) the previous files written back and `up` |
 | `apps.rollback` | The D1 rollback: `down`, a `before-rollback` snapshot, the folder restored from the snapshot, images tagged back, `up` |
 | `apps.uninstall` | `down`, never with `-v`. By default everything stays on disk, and the log says how to start the stack again or delete it. With `delete_data`, it deletes the stack folder, its snapshots and the folders **the install made** outside it. rynasd records them itself (`<state>/docker/app-folders/<stack>.json`, root only; install and update add to it) and never reads paths back from the stack's `.env`. A recorded folder is deleted only when it is below a volume in the mount table (deeper than its root), not under a system top folder (`/bin`, `/lib`, `/usr`, …), and holds no mount point; the deletion never follows a symlink, and parents the install made go only when empty. A folder that existed before the install is never recorded, so never deleted |
 
@@ -710,7 +713,13 @@ ports, `settings.ui`) and the new value still serves it. `GET /web-access` then 
 `confirm` {deadline_ms, names}.
 - The UI opens `https://<names[0]>/` and calls `POST /web-access/confirm` from there.
 - Without a confirmation within 120 s, rynasd applies the previous value again (revision
-  "…not confirmed…"). Only changes of the UI route wait; app routes never do.
+  "…not confirmed…"). When something else was applied meanwhile (the route of an app installed
+  in those two minutes, another setting), only the mode, the ports and `settings.ui` go back
+  and the rest stays; the previous value goes back whole only if that is refused.
+- Meanwhile the ports it would go back to stay reserved, and built-in mode that waits for its
+  own confirmation takes no apps yet: an app installed then is published on the LAN, as with
+  the proxy off.
+- Only changes of the UI route wait; app routes never do.
 - `:8443` is never affected.
 
 **Anti-drift and host facts** (at start, every 30 s, and `POST /web-access/sync`):
@@ -823,6 +832,9 @@ stop the Unix admin socket in that test. rynasd only ever sends its own render.
     `.env` comes back and `up` runs again;
   - adds the route;
   - host-network apps only get the route.
+- **Update.** The route of an updated app takes the new version's scheme and entry path, once
+  the new version runs (for an automatic update: once it is healthy). Name, access and the
+  rest of the route stay as they are.
 - **`apps.uninstall`** removes the stack's route after `down`.
 
 #### Package `rynas-caddy` (`packaging/caddy/`)
@@ -1071,7 +1083,7 @@ the administrator role (reads too); rynas-web forwards them unchanged.
 | GET | `/web-access/certificates` | — | `CertificateInventory` |
 | GET | `/web-access/providers` | — | `[DnsProviderInfo]` {provider, fields [{name, secret, optional}], records, wildcard_records, scoped_tokens, min_ttl, token_hint, ddns, acme} (`acme`: usable for an own domain; `ddns`: rynas writes dynamic DNS names with it; `dyndns2` is dynamic DNS only) |
 | GET | `/web-access/ddns` | — | `DdnsView` {names [`DdnsStatus` {id, name, mode, state (pending, ok, updated, mismatch, failed, no_address, disabled), wanted, published, checked_ms, updated_ms?, error?}], public_ipv4?, public_ipv4_error?, ipv6?, checked_ms}: the last check of the dynamic DNS names (`web_access.ddns`: [`DdnsName`] {id, name, mode update/check, credential?, ipv4, ipv6, ttl, enabled}) |
-| POST | `/web-access/ddns/check` | — | `DdnsView`: checks every name now. Every 5 minutes, while a name is turned on (or a notification of a name turned off or removed is still open), rynasd asks the public IPv4 address of three services over IPv4 (two must agree; carrier-grade NAT and private ranges refused), takes the NAS's global IPv6 address, compares with what 1.1.1.1/9.9.9.9 answer and, in `update` mode, writes the differing set through the credential's provider (Route 53 SigV4, Cloudflare, deSEC, Hetzner, Porkbun, OVH, DuckDNS, dyndns2). A readable provider is read first; DuckDNS and dyndns2 get the same address again only after a day. `check` mode (the router writes the name) only reports. Notifications `web_access.ddns_failed`, `web_access.ddns_mismatch`, resolved by `web_access.ddns_ok`; last writes in `<state>/web-access/ddns.json`, written only when a record was written |
+| POST | `/web-access/ddns/check` | — | `DdnsView`: checks every name now. Every 5 minutes, while a name is turned on (or a notification of a name turned off or removed is still open), rynasd asks the public IPv4 address of three services over IPv4 (two must agree; carrier-grade NAT and private ranges refused), takes the NAS's global IPv6 address, compares with what 1.1.1.1/9.9.9.9 answer and, in `update` mode, writes the differing set through the credential's provider (Route 53 SigV4, Cloudflare, deSEC, Hetzner, Porkbun, OVH, DuckDNS, dyndns2). A readable provider is read first; DuckDNS and dyndns2 get the same address again only after a day. `check` mode (the router writes the name) only reports. Notifications `web_access.ddns_failed`, `web_access.ddns_mismatch`, resolved by `web_access.ddns_ok` (`web_access.ddns_removed` when the name is taken out); last writes in `<state>/web-access/ddns.json`, written only when a record was written |
 
 No new error codes (`invalid_value`, `not_found`, `forbidden`, `backend_unavailable`).
 
@@ -1907,7 +1919,8 @@ folder.
 1. `compose config` of the stack where it is: its binds. Then, unless the folder and the
    target volume are the same btrfs file system (the copy shares blocks), `du -s` of the
    folder plus 10 % must fit in the volume's free space; nothing has stopped yet.
-2. `down` when it has containers (named volumes `<project>_<vol>` survive: same `-p`).
+2. `down` when it has containers (named volumes `<project>_<vol>` survive: same `-p`), and
+   when the engine does not say: if `down` fails, nothing is moved.
 3. `/<vol>/docker/stacks/<name>` created as a subvolume, then
    `cp -a --reflink=auto <dir>/. <new>/`.
 4. `compose config` in the new folder. Every bind must resolve to the same host path, or to
@@ -1920,7 +1933,9 @@ folder.
    restarted where it was (the record still names the old folder).
 6. The old folder is renamed `<dir>.moved-<stamp>` (Portainer's is left alone) and kept
    until the administrator deletes it.
-7. `up` again when it ran.
+7. `up` again when it ran (a stack its owner had stopped stays stopped; one the engine said
+   nothing about in step 2 is started), with the files, env files and profiles of its record
+   when it stays adopted. A canceled move puts the stack back and starts it again too.
 
 `--dry-system` logs the plan and changes nothing.
 
@@ -2054,11 +2069,29 @@ versions (first number 2000-2199, second 1-12) `calver-patch`, versions and floa
    down.
 
 An app runs the A2 update flow (`apps.update`: snapshot, new files, pull, up, its own
-rollback when pull or up fails), then the health check and, when that fails, the
-rollback to its snapshot (or the previous files put back). Every run is a task with its
+rollback when up fails), then the health check and, when that fails, the
+rollback to its snapshot (or the previous files put back). An entry whose `up` or health
+check failed is held until a newer one; a failed download is tried again. Every run is a task with its
 log, an audit line (`docker apps.auto-update <stack> by rynas`) and a notification
 (`docker.auto_updated` info, `docker.auto_rolled_back` warning, `docker.auto_held` info,
 `docker.auto_failed` error); the last result of each stack is in `UpdateReport.auto`.
+
+A stack its owner stopped is left alone: nothing is downloaded, no notification, and its last
+result says so (`held`, reason `stopped`); the first window that finds it running updates it.
+The engine keeps no "stopped by hand" flag, so `rynas_docker::health::stopped_on_purpose` tells
+a stop from a crash for every container (none runs, is paused or restarts): with `always` or
+`unless-stopped` the engine starts a container again after every exit and at boot, so one that
+is down was stopped by hand, unless the engine says why it could not start it (a port in use, a
+missing folder); with the other policies the exit code decides (0, or a stop signal: 130, 137,
+143, not a kill for lack of memory). Containers never started and a stack without containers
+(`down`) count as stopped. A stack that crashed is updated as before (the new version may be the
+cure), and so is one that a failed update left down, until somebody starts, stops or updates it
+by hand.
+
+An update **by hand** of a stopped stack or app leaves it stopped: `up --no-start` instead of
+`up` (also when it goes back to the snapshot), so it starts on the new version when its owner
+starts it. An app whose update needs it running (Syncthing 1.x to 2.x) is started as before, and
+so is a stack that a failed automatic update left down.
 
 The window works from the last check's list, which can be hours old by then. An app updated
 by hand since (`apps.update`, `apps.update-many`, also one found up to date there), rolled
@@ -2085,10 +2118,10 @@ and the window goes on (the scheduled check has a 2-hour limit the same way).
 - `StackUpdate` {stack, app?, images (an app: `service: from → to`), policy?, enabled,
   verdict `auto` · `after_pull` · `hold`, reason? `major` · `minor` · `month` ·
   `prerelease` · `variant` · `downgrade` · `unknown_version` · `policy` · `needs_review` ·
-  `not_managed`, change?}. The verdict is what the policy does; `enabled` false means
+  `new_access` · `not_managed` · `failed`, change?}. The verdict is what the policy does; `enabled` false means
   notification only whatever it says.
 - `AutoResult` {stack, at_ms, outcome `updated` · `rolled_back` · `held` · `failed`,
-  task_id?, detail?}.
+  task_id?, detail?, reason? (`stopped`)}.
 
 #### UI (Docker)
 
@@ -2251,7 +2284,7 @@ Any other file is an error. `<id>` is `[a-z0-9][a-z0-9-]*`, at most 40 character
 | `[[overlays]]` | `file` (`overlays/<name>.yaml`), `when` (a boolean form field or `RYNAS_CPU_AVX2`, optionally `!`-negated), `description` |
 | `[[named_volumes]]` | `name`, `description`; only for disposable content (caches, models, queues): named volumes live in the data-root, outside snapshots and backups |
 | `[[notes]]` | `level` (`info`/`warning`), `text`: shown in the wizard before confirming |
-| `[[backup.dump]]` | optional database dump presets the backup job editor proposes for the app (B2, `docs/backup/plan.md` "B2 API", `rynas_apps::backup`): `engine` (`postgres`, `mariadb`, `sqlite`), `service` (the compose service running the database, or for SQLite the one whose folder holds the file), `user` (optional; the image's own when empty), `password_env` (the *name* of a variable the service sets, never a value), `databases` (optional; empty: every database, plus the roles for PostgreSQL), `path` (SQLite only: the file as the container sees it, inside one of the service's binds). Checked with the entry (service exists, variable set in it, file inside a bind; at most 16). Presets change nothing installed, so adding or changing them alone does not bump `version`. Entries with presets: Immich, Paperless-ngx (PostgreSQL), Nextcloud (MariaDB), Vaultwarden, Navidrome, Audiobookshelf, Arcane (SQLite) |
+| `[[backup.dump]]` | optional database dump presets the backup job editor proposes for the app (B2, `docs/backup/plan.md` "B2 API", `rynas_apps::backup`): `engine` (`postgres`, `mariadb`, `sqlite`), `service` (the compose service running the database, or for SQLite the one whose folder holds the file), `user` (optional; the image's own when empty), `password_env` (the *name* of a variable the service sets, never a value), `databases` (optional; empty: every database, plus the roles for PostgreSQL), `path` (SQLite only: the file as the container sees it, inside one of the service's binds). Checked with the entry (service exists, variable set in it, file inside a bind; at most 16). Presets change nothing installed, so adding or changing them alone does not bump `version`. Needs `min_rynas` ≥ 0.9.84 (`BACKUP_MIN_RYNAS`): an older rynas does not know the table and refuses the whole online catalog otherwise. Checked where a catalog is published (`Catalog::load`: the publishing script and the tests), never by the NAS that loads the entry. Entries with presets: Immich, Paperless-ngx (PostgreSQL), Nextcloud (MariaDB), Vaultwarden, Navidrome, Audiobookshelf, Arcane (SQLite) |
 
 All `env` names are `[A-Z][A-Z0-9_]*`, unique across ports, folders, shares, secrets and form
 properties, and never one of the provided variables (6.5).
@@ -2293,7 +2326,14 @@ Standard compose, used as is. The lint (`cargo test -p rynas-apps`) enforces:
   a named volume is declared without options (`driver`, `driver_opts`: they could bind a host
   path);
 - `privileged` (in any form other than a plain `false`), `cap_add`, `devices` (`hardware.gpu`
-  or `security.devices`) and `network_mode: host` only as declared in `app.toml`.
+  for GPU devices only, `security.devices` for the others) and `network_mode: host` only as
+  declared in `app.toml`;
+- nothing the install dialog could not list: no tags or non-string keys (they hide values from
+  the lint, compose reads them; `<<` merge keys are written out when the entry is loaded, so
+  the lint and the rendered file have their values), no `provider`, `use_api_socket`,
+  `label_file` or `credential_spec`; and, unless the service has the NAS anyway (privileged, Docker socket),
+  `security_opt` only `no-new-privileges`, no `uts: host` or `cgroup: host`, no privileged
+  `post_start`/`pre_stop`, `device_cgroup_rules` only with `security.devices`.
 
 The same lint runs on the base file and on the base with each overlay merged in.
 
@@ -2679,8 +2719,9 @@ SHA-256, safe extraction, serial only up, expiry, every entry loaded with the ca
 (pinned digests, declared `[security]`, compose rules) before an atomic switch. Checked in the
 daily task `apps.catalog-update`, before the official catalogue (with the online catalogue turned
 off that task does not run: then only "Check now"), and on "Check now" / after adding (task
-`apps.repo-check`). Notifications per repository: `apps.repo_refused` / `apps.repo_ok` (key
-`apps:repo:<id>:refused`, field `repo`), `apps.repo_updates` (key `apps:repo:<id>:<serial>`).
+`apps.repo-check`). Notifications per repository: `apps.repo_refused` / `apps.repo_ok` /
+`apps.repo_removed` (key `apps:repo:<id>:refused`; removing the repository closes the alert),
+`apps.repo_updates` (key `apps:repo:<id>:<serial>`); fields `repo` (id) and `name`.
 
 **Names**: an entry `<x>` of repository `<id>` is `<id>--<x>` in the merged catalogue
 (`Catalog::add_repo`); no official entry may have `--` in its id (catalogue lint), so a
@@ -2694,8 +2735,14 @@ never takes an update from a repository, nor the other way round.
 after a confirmation that names the repository, says rynas does not check it and lists what
 the entry declares (privileged, Docker socket, host network, capabilities, devices). An app of
 a repository is **never updated by itself**, whatever `update_policy` or the stack's own policy
-says (the automatic update holds it as `policy`); updates are offered and done by hand like any
-other. Removing a repository deletes its downloads; its installed apps run on, marked "repository
+says (the automatic update holds it as `policy`); updates are offered and done by hand.
+An update whose files ask for more access to the NAS than the installed ones (a service newly
+privileged, with the Docker socket or with devices, a new capability, the host network) lists it
+(`AppUpdatePlan.new_access`) and needs the same confirmation as the install
+(`third_party_ok: true`, checked again on the rendered file). "Update selected" leaves such an
+app out (`InstalledApp.update_new_access`) and the automatic update says why it holds it
+(`new_access`). A change of the shares is refused when the repository published such files under
+the installed version. Removing a repository deletes its downloads; its installed apps run on, marked "repository
 removed: no updates", and get updates again when the same id is added back.
 
 **Publishing a repository**: a folder of entries in the official layout (§ 6) with a

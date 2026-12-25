@@ -51,7 +51,7 @@ while [ $# -gt 0 ]; do
         --base-url) BASE_URL=$2; shift ;;
         --serial-from) SERIAL_FROM=$2; shift ;;
         --apps) APPS=$2; shift ;;
-        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^[^#]/{/^#/p}' "$ROOT/packaging/publish-catalog.sh"; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift

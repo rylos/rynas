@@ -645,17 +645,25 @@ pub(crate) async fn move_route(
             a.dir
         )));
     }
-    let running = s
-        .containers()
-        .await
-        .map(|cs| cs.iter().any(|x| x.c.stack.as_deref() == Some(name.as_str())))
-        .unwrap_or(false);
+    // an engine that does not answer: `down` in any case, which fails (and nothing is moved)
+    // when it is still so. Never a copy of data some container may be writing. It counts as
+    // running: started again after the move, never left off without a word.
+    let ran = s.containers().await.map_or(Some(true), |cs| {
+        let mut mine = cs.iter().filter(|x| x.c.stack.as_deref() == Some(name.as_str())).peekable();
+        mine.peek()?;
+        Some(mine.any(|x| {
+            !matches!(
+                x.c.state,
+                ContainerState::Created | ContainerState::Exited | ContainerState::Dead
+            )
+        }))
+    });
     audit(&who, "stack.move", &name);
     let guard = mark_busy(&s, &name)?;
     let s2 = s.clone();
     let id = s.ops.tasks.spawn("docker.stack.move", &who, move |ctx| async move {
         let _guard = guard;
-        move_task(&s2, &ctx, &name, a, l, running, req.unmeasured_ok).await
+        move_task(&s2, &ctx, &name, a, l, ran, req.unmeasured_ok).await
     })?;
     Ok(accepted(id))
 }
@@ -765,14 +773,16 @@ async fn space_for_copy(
 /// `docker.stack.move`: `down` (when it has containers), the whole folder copied into a
 /// new rynas stack folder (subvolume), the binds compared, the record moved (or dropped
 /// for a plain stack), the old folder renamed `<dir>.moved-<stamp>` (Portainer's left
-/// alone), `up` again when it ran.
+/// alone), `up` again when it ran. `ran`: `None` without containers, else whether one of
+/// them was running (a stack its owner stopped stays stopped; one the engine said nothing
+/// about counts as running).
 async fn move_task(
     s: &Arc<DockerSvc>,
     ctx: &TaskCtx,
     name: &str,
     a: Adopted,
     l: Layout,
-    running: bool,
+    ran: Option<bool>,
     unmeasured_ok: bool,
 ) -> Result<(), String> {
     let target = l.stack(name);
@@ -788,18 +798,29 @@ async fn move_task(
     let old_cmd = cmd_of(&s.root, name, &a);
     let old_binds = binds_of(s, ctx, old_cmd(ComposeAction::Config)).await?;
     space_for_copy(s, ctx, &a.dir, &l, unmeasured_ok).await?;
-    if running {
-        let out = s.run(ctx, &old_cmd(ComposeAction::Down)).await?;
-        if !out.success() {
-            return Err(format!("docker compose down failed: {}", compose_error(&out.stderr)));
-        }
-    }
+    let down = old_cmd(ComposeAction::Down);
     let restart_old = |why: String| async move {
-        if running {
-            let _ = s.run(ctx, &old_cmd(ComposeAction::Up)).await;
+        if ran == Some(true) {
+            // a cancelled move too: the stack is not left off
+            match s.run(&ctx.recovery(), &old_cmd(ComposeAction::Up)).await {
+                Ok(o) if o.success() => {}
+                Ok(o) => ctx.log(&format!("warning: {name} was not started again: {}", compose_error(&o.stderr))),
+                Err(e) => ctx.log(&format!("warning: {name} was not started again: {e}")),
+            }
         }
         Err::<(), String>(why)
     };
+    if ran.is_some() {
+        let failed = match s.run(ctx, &down).await {
+            Ok(o) if o.success() => None,
+            Ok(o) => Some(format!("docker compose down failed: {}", compose_error(&o.stderr))),
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            // some of its containers may be gone already
+            return restart_old(e).await;
+        }
+    }
     let fs = s.fs(None);
     let made = fs
         .ensure_stacks_dir(&l, &|m| ctx.log(m))
@@ -871,9 +892,11 @@ async fn move_task(
     } else {
         ctx.log(&format!("Portainer's folder {} was left alone", a.dir));
     }
-    if running {
-        crate::docker::compose(s, ctx, name, &l, ComposeAction::Up).await?;
-    }
     s.changed();
+    if ran == Some(true) {
+        // the move is recorded: a Stop from here on does not leave the stack off
+        crate::docker::compose(s, &ctx.recovery(), name, &l, ComposeAction::Up).await?;
+        s.changed();
+    }
     Ok(())
 }

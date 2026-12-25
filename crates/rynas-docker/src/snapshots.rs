@@ -117,7 +117,12 @@ pub fn take(
         dir.join(format!("{id}.json")),
         serde_json::to_string_pretty(&meta).unwrap_or_default(),
     )
-    .map_err(|e| format!("snapshot metadata: {e}"))?;
+    .map_err(|e| {
+        // without its metadata (a full volume) it would stay behind as a manual snapshot
+        // that knows no images
+        let _ = delete(root, layout, stack, &id, &|_| {});
+        format!("snapshot metadata: {e}")
+    })?;
     Ok(StackSnapshot {
         id,
         created_s: t,
@@ -219,24 +224,22 @@ pub fn rollback(
     let before = take(root, layout, stack, "before-rollback", images_now, now_s)?;
     log(&format!("current folder kept as snapshot {}", before.id));
     let stacks = under(root, &layout.stacks());
-    let fresh = format!(".{stack}.rynas-new");
+    // holds the writable copy, then (after the exchange) the replaced folder: whatever a
+    // crash leaves under this name is a copy, the stack itself is never without its folder
     let old = format!(".{stack}.rynas-old");
     let parent = ioctl::open_dir(&stacks).map_err(|e| format!("{}: {e}", stacks.display()))?;
-    for leftover in [&fresh, &old] {
+    // `.rynas-new`: the name the copy had in older versions
+    for leftover in [&format!(".{stack}.rynas-new"), &old] {
         let p = stacks.join(leftover);
         if p.exists() {
             remove_tree(&p, log)?;
         }
     }
     let src = ioctl::open_dir(&snap).map_err(|e| format!("{}: {e}", snap.display()))?;
-    ioctl::create_snapshot(&src, &parent, &fresh, false)
+    ioctl::create_snapshot(&src, &parent, &old, false)
         .map_err(|e| format!("writable copy of snapshot {id}: {e}"))?;
-    if let Err(e) = ioctl::rename_noreplace(&parent, stack, &old) {
-        let _ = ioctl::destroy_subvolume(&parent, &fresh);
-        return Err(format!("renaming the current folder: {e}"));
-    }
-    if let Err(e) = ioctl::rename_noreplace(&parent, &fresh, stack) {
-        let _ = ioctl::rename_noreplace(&parent, &old, stack);
+    if let Err(e) = ioctl::rename_exchange(&parent, stack, &old) {
+        let _ = ioctl::destroy_subvolume(&parent, &old);
         return Err(format!("moving the snapshot in place: {e}"));
     }
     log(&format!(

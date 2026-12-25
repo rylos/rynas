@@ -103,6 +103,22 @@ impl Engine {
         Ok(v.iter().map(model::container_of).collect())
     }
 
+    /// [`Self::containers`], each with the reference it was created from: the engine lists
+    /// only the bare image id once the tag has moved to another image (pulled for another
+    /// stack, or not recreated here after a pull), and that container is one with an update.
+    pub async fn containers_by_ref(&self) -> Result<Vec<Seen>, DockerError> {
+        let mut v = self.containers().await?;
+        for x in v.iter_mut().filter(|x| x.c.image.starts_with("sha256:")) {
+            if let Ok(i) = self.inspect_json(&x.c.id).await {
+                let (image, _) = model::inspect_image_and_command(&i);
+                if !image.is_empty() {
+                    x.c.image = image;
+                }
+            }
+        }
+        Ok(v)
+    }
+
     pub async fn images(&self) -> Result<Vec<ImageSummary>, DockerError> {
         let v = self
             .docker
@@ -148,6 +164,19 @@ impl Engine {
             .map(model::network_of)
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(v)
+    }
+
+    /// The bridges of the networks on this machine, by name.
+    pub async fn bridges(&self) -> Result<Vec<String>, DockerError> {
+        let mut v: Vec<String> = self
+            .docker
+            .list_networks(None::<qp::ListNetworksOptions>)
+            .await?
+            .iter()
+            .filter_map(model::bridge_of)
+            .collect();
+        v.sort();
         Ok(v)
     }
 
@@ -247,6 +276,27 @@ impl Engine {
             health,
             restarts: c.restart_count.unwrap_or(0).max(0) as u64,
             exit_code: state.exit_code.unwrap_or(0),
+        })
+    }
+
+    /// How a container that does not run came to rest
+    /// ([`crate::health::stopped_on_purpose`]).
+    pub async fn container_rest(&self, id: &str) -> Result<crate::health::Rest, DockerError> {
+        let c = self
+            .docker
+            .inspect_container(id, None::<qp::InspectContainerOptions>)
+            .await?;
+        let state = c.state.unwrap_or_default();
+        Ok(crate::health::Rest {
+            exit_code: state.exit_code.unwrap_or(0),
+            oom: state.oom_killed.unwrap_or(false),
+            error: state.error.unwrap_or_default(),
+            restart: c
+                .host_config
+                .and_then(|h| h.restart_policy)
+                .and_then(|p| p.name)
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
         })
     }
 

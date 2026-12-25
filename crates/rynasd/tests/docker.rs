@@ -1080,6 +1080,18 @@ async fn import_edit_move_and_release_a_folder() {
     let target = root.join("vol1/docker/stacks/myapp");
     assert_eq!(std::fs::read_to_string(target.join("data/db")).unwrap(), "data");
     assert!(!app.exists(), "{l}");
+    // the engine did not say whether it runs: stopped before its data was copied, and started
+    // afterwards from the new folder, with every file and profile of its record
+    let cmds = r.0.lock().unwrap().clone();
+    let cp = cmds.iter().position(|c| c.starts_with("cp ")).unwrap();
+    assert!(cmds[..cp].iter().any(|c| c.contains(" down")), "{cmds:?}");
+    let new = target.to_string_lossy();
+    assert!(
+        cmds[cp..].iter().any(|c| c.contains(&format!(
+            "-p myapp --project-directory {new} -f {new}/docker-compose.yml -f {new}/docker-compose.override.yml --profile debug up"
+        ))),
+        "{cmds:?}"
+    );
     let aside: Vec<_> = std::fs::read_dir(root.join("srv/compose"))
         .unwrap()
         .flatten()

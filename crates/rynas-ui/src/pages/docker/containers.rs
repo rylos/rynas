@@ -53,7 +53,7 @@ struct Ctx {
 
 pub fn panel() -> AnyView {
     let list = remote::<Vec<ContainerSummary>>("/api/v1/docker/containers", 1);
-    let cx = Ctx { list, upd: updatable(), q: RwSignal::new(String::new()), state: RwSignal::new(String::new()), busy: RwSignal::new(HashSet::new()), logs: RwSignal::new(None) };
+    let cx = Ctx { list, upd: updatable(|i| &i.containers), q: RwSignal::new(String::new()), state: RwSignal::new(String::new()), busy: RwSignal::new(HashSet::new()), logs: RwSignal::new(None) };
     let ids = Memo::new(move |_| list.data.with(|l| l.as_ref().map(|l| l.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).unwrap_or_default()));
     let none = Memo::new(move |_| ids.with(Vec::is_empty));
     let no_match = Memo::new(move |_| cx.q.with(|q| cx.state.with(|s| list.data.with(|l| !l.as_ref().is_some_and(|l| l.iter().any(|c| matches(c, q, s)))))));
@@ -117,7 +117,7 @@ fn row(id: String, cx: Ctx) -> AnyView {
     let hidden = Signal::derive(move || !cx.q.with(|q| cx.state.with(|s| c.with(|c| c.as_ref().is_some_and(|c| matches(c, q, s))))));
     let ports = Memo::new(move |_| c.with(|c| c.as_ref().map(|c| (c.state == ContainerState::Running, c.url.clone(), c.ports.clone()))));
     let health = Memo::new(move |_| c.with(|c| c.as_ref().map(|c| (c.state, c.health))));
-    let has_update = Memo::new(move |_| c.with(|c| c.as_ref().is_some_and(|c| cx.upd.with(|u| u.contains(&c.image)))));
+    let has_update = Memo::new(move |_| c.with(|c| c.as_ref().is_some_and(|c| cx.upd.with(|u| u.contains(&c.name)))));
     let sub = first.stack.clone().map(|s| match first.service.clone() {
         Some(sv) => format!("{s} › {sv}"),
         None => s,

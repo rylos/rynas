@@ -367,6 +367,41 @@ fn update_plan_lists_image_changes_and_migrations() {
     assert!(matches!(plan::update_plan(&new, &custom, &env_text), Err(RenderError::NotInstalledApp(_))));
 }
 
+/// A version that asks for more power over the NAS says it in its plan, and the rendered file
+/// says the same.
+#[test]
+fn update_plan_lists_new_access_to_the_host() {
+    let c = catalog();
+    let app = c.get("uptime-kuma").unwrap();
+    let installed = render::render(app, "rynas", &Provided::example("uptime-kuma"), &app.test_request()).unwrap();
+    let text = |f: &str| String::from_utf8(installed.file(f).unwrap().contents.clone()).unwrap();
+    let (compose_text, env_text) = (text("compose.yaml"), text(".env"));
+    assert!(plan::update_plan(app, &compose_text, &env_text).unwrap().new_access.is_empty());
+
+    let mut new = app.clone();
+    let main = new.manifest.main_service.clone();
+    let patch = format!(
+        "services:\n  {main}:\n    privileged: true\n    cap_add: [NET_ADMIN]\n    devices: [\"/dev/ttyUSB0:/dev/ttyUSB0\"]\n    volumes: [\"/var/run/docker.sock:/var/run/docker.sock\"]\n"
+    );
+    compose::merge_patch(&mut new.compose, &compose::parse(&patch).unwrap());
+    let a = plan::update_plan(&new, &compose_text, &env_text).unwrap().new_access;
+    assert_eq!(a.security.privileged, std::slice::from_ref(&main));
+    assert_eq!(a.security.docker_socket, std::slice::from_ref(&main));
+    assert_eq!(a.security.devices, std::slice::from_ref(&main));
+    assert_eq!(a.security.cap_add, ["NET_ADMIN"]);
+    assert!(!a.host_network);
+    let rendered = render::render(&new, "rynas", &Provided::example("uptime-kuma"), &new.test_request()).unwrap();
+    let new_text = String::from_utf8(rendered.file("compose.yaml").unwrap().contents.clone()).unwrap();
+    assert_eq!(plan::access_added(&compose_text, &new_text).unwrap(), a);
+    // installed with it: the next version asks for nothing new, and less is never new
+    assert!(plan::access_added(&new_text, &new_text).unwrap().is_empty());
+    assert!(plan::access_added(&new_text, &compose_text).unwrap().is_empty());
+    // a GPU is hardware, not a power over the NAS
+    let gpu = compose::parse("services:\n  a:\n    devices: [\"/dev/dri:/dev/dri\"]\n    network_mode: host\n").unwrap();
+    let g = compose::host_access(&gpu);
+    assert!(g.security.devices.is_empty() && g.host_network);
+}
+
 #[test]
 fn secrets_survive_updates() {
     let c = catalog();
@@ -379,6 +414,58 @@ fn secrets_survive_updates() {
     for s in ["DB_PASSWORD", "SECRET_KEY", "PAPERLESS_ADMIN_PASSWORD", "CONSUME", "PAPERLESS_OCR_LANGUAGE"] {
         assert_eq!(first.env[s], again.env[s], "{s}");
     }
+}
+
+/// What the install dialog does not list is refused: values compose reads and a plain look
+/// at the keys misses, and access `[security]` has no word for.
+#[test]
+fn lint_refuses_hidden_and_undeclared_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path().join("uptime-kuma");
+    copy_dir(&apps_dir().join("uptime-kuma"), &dst);
+    let c = fs::read_to_string(dst.join("compose.yaml")).unwrap();
+    let line = "    restart: unless-stopped\n";
+    assert_eq!(c.matches(line).count(), 1);
+    let load = |extra: &str| {
+        fs::write(dst.join("compose.yaml"), c.replacen(line, &format!("{line}{extra}"), 1)).unwrap();
+        CatalogApp::load(&dst)
+    };
+    for (extra, needle) in [
+        ("    <<: {privileged: true}\n", "privileged is not declared"),
+        ("    <<: [{<<: {privileged: true}}, {privileged: false}]\n", "privileged is not declared"),
+        ("    <<: !x {privileged: true}\n", "the tag `!x` is not allowed"),
+        ("    <<: privileged\n", "a merge key (`<<`) takes"),
+        ("    !x privileged: true\n", "the tag `!x` is not allowed"),
+        ("    privileged: !x true\n", "the tag `!x` is not allowed"),
+        ("    1: true\n", "a key is not a plain string"),
+        ("    security_opt: [\"seccomp:unconfined\"]\n", "security_opt may only be"),
+        ("    uts: host\n", "`uts` of the host"),
+        ("    cgroup: host\n", "`cgroup` of the host"),
+        ("    device_cgroup_rules: [\"b 8:* rmw\"]\n", "device_cgroup_rules need"),
+        ("    post_start: [{command: id, privileged: true}]\n", "`post_start` may not be privileged"),
+        ("    use_api_socket: true\n", "`use_api_socket` is not allowed"),
+        ("    provider: {type: x}\n", "`provider` is not allowed"),
+        ("    label_file: /etc/shadow\n", "`label_file` is not allowed"),
+    ] {
+        let text = load(extra).unwrap_err().to_string();
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+    }
+    load("    security_opt: [\"no-new-privileges:true\"]\n").unwrap_or_else(|e| panic!("{e}"));
+    // shared values in a merge key are written out, the service's own keys win
+    let app = load("    <<: {restart: \"no\", stop_grace_period: 30s}\n").unwrap_or_else(|e| panic!("{e}"));
+    let svc = &app.compose["services"]["uptime-kuma"];
+    assert_eq!((svc["restart"].as_str(), svc["stop_grace_period"].as_str()), (Some("unless-stopped"), Some("30s")));
+    assert!(svc.get("<<").is_none());
+
+    // a GPU opens the GPU's devices, not a disk
+    let dst = tmp.path().join("jellyfin");
+    copy_dir(&apps_dir().join("jellyfin"), &dst);
+    let overlay = dst.join("overlays/hw-transcoding.yaml");
+    let t = fs::read_to_string(&overlay).unwrap();
+    assert!(t.contains("/dev/dri:/dev/dri"));
+    fs::write(&overlay, t.replace("/dev/dri:/dev/dri", "/dev/sda:/dev/sda")).unwrap();
+    let text = CatalogApp::load(&dst).unwrap_err().to_string();
+    assert!(text.contains("a device that is not a GPU"), "{text}");
 }
 
 /// A broken entry reports every problem with its file.
@@ -540,9 +627,16 @@ fn translations_follow_the_english_they_were_made_from() {
     fs::write(dst.join("i18n/zh-CN.toml"), &after).unwrap();
 
     // translations need a rynas that reads them
-    edit("app.toml", "min_rynas = \"0.9.21\"", "min_rynas = \"0.9.20\"");
+    edit("app.toml", "min_rynas = \"0.9.84\"", "min_rynas = \"0.9.20\"");
     assert!(CatalogApp::load(&dst).unwrap_err().to_string().contains("min_rynas must be at least 0.9.21"));
-    edit("app.toml", "min_rynas = \"0.9.20\"", "min_rynas = \"0.9.21\"");
+    // and database dump presets one that reads those: refused where the catalogue is
+    // published, while a NAS keeps loading an entry published before this rule
+    edit("app.toml", "min_rynas = \"0.9.20\"", "min_rynas = \"0.9.83\"");
+    assert!(CatalogApp::load(&dst).is_ok());
+    let text = Catalog::load(tmp.path(), "rynas").err().unwrap().to_string();
+    assert!(text.contains("min_rynas must be at least 0.9.84 with [[backup.dump]]"), "{text}");
+    edit("app.toml", "min_rynas = \"0.9.83\"", "min_rynas = \"0.9.84\"");
+    assert!(Catalog::load(tmp.path(), "rynas").is_ok());
     // `i18n` must be a folder
     fs::remove_dir_all(dst.join("i18n")).unwrap();
     fs::write(dst.join("i18n"), "x").unwrap();

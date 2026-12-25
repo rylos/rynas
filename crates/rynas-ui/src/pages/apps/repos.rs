@@ -5,12 +5,12 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::TaskStatus;
-use rynas_api_types::apps::{AppRepo, AppRepoState, AppReposState};
+use rynas_api_types::apps::{AppNewAccess, AppRepo, AppRepoState, AppReposState, AppSecurity};
 
 use super::{AppDetail, apps};
 use crate::api;
 use crate::form::{In, code_field, form_error, spinner, text_field};
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::toast::toast;
 use crate::ui::{self, Remote, Tone};
@@ -79,7 +79,7 @@ pub fn repos_panel() -> AnyView {
 fn row(r: AppRepoState, busy: RwSignal<Option<String>>, check: Callback<String>, removing: RwSignal<Option<AppRepo>>) -> AnyView {
     let when = |v: Option<i64>| v.map(|v| i18n::short_when(v.max(0) as u64 * 1000)).unwrap_or_else(|| t("apps.src.never").to_string());
     let catalog = match r.serial {
-        Some(n) => tf("apps.repo.serial", &[("serial", &n.to_string()), ("n", &r.apps.to_string())]),
+        Some(n) => tn("apps.repo.serial", u64::from(r.apps), &[("serial", &n.to_string())]),
         None => t("apps.repo.waiting").to_string(),
     };
     let note = if r.expired {
@@ -222,21 +222,54 @@ fn remove_dialog(r: AppRepo, done: Callback<()>, close: Callback<()>) -> AnyView
 /// What an entry asks for that gives it power over the NAS (its declared `[security]`, the
 /// host network, a Docker manager's socket), as lines.
 fn powers(d: &AppDetail) -> Vec<String> {
+    let mut v = access_lines(&d.card.name, &d.security, d.host_network);
+    if d.card.manager && d.security.docker_socket.is_empty() {
+        v.push(tf("dk.risk.docker_socket", &[("service", &d.card.name), ("detail", "/var/run/docker.sock")]));
+    }
+    v
+}
+
+/// The lines of a `[security]` block; `app` names what is not of one service.
+fn access_lines(app: &str, s: &AppSecurity, host_network: bool) -> Vec<String> {
     let line = |key: &'static str, service: &str, detail: &str| tf(key, &[("service", service), ("detail", detail)]);
-    let s = &d.security;
     let mut v: Vec<String> = s.privileged.iter().map(|x| line("dk.risk.privileged", x, "")).collect();
     v.extend(s.docker_socket.iter().map(|x| line("dk.risk.docker_socket", x, "/var/run/docker.sock")));
-    if d.card.manager && s.docker_socket.is_empty() {
-        v.push(line("dk.risk.docker_socket", &d.card.name, "/var/run/docker.sock"));
-    }
-    if d.host_network {
-        v.push(line("dk.risk.host_network", &d.card.name, ""));
+    if host_network {
+        v.push(line("dk.risk.host_network", app, ""));
     }
     if !s.cap_add.is_empty() {
-        v.push(line("dk.risk.capabilities", &d.card.name, &s.cap_add.join(", ")));
+        v.push(line("dk.risk.capabilities", app, &s.cap_add.join(", ")));
     }
-    v.extend(s.devices.iter().map(|x| line("dk.risk.devices", x, "")));
+    v.extend(s.devices.iter().map(|x| line("apps.repo.devices", x, "")));
     v
+}
+
+fn power_list(p: Vec<String>) -> AnyView {
+    view! { <ul class="small">{p.into_iter().map(|l| view! { <li>{l}</li> }).collect_view()}</ul> }.into_any()
+}
+
+/// What an update adds to the access of the app of `stack`, as a list.
+pub fn new_access_list(stack: &str, n: &AppNewAccess) -> AnyView {
+    power_list(access_lines(stack, &n.security, n.host_network))
+}
+
+/// The confirmation before an update that gives an app of a repository more access to the
+/// NAS; `repo`: the repository's name. `ok` runs the update.
+pub fn new_access_confirm(stack: &str, repo: &str, n: &AppNewAccess, ok: Callback<()>, close: Callback<()>) -> AnyView {
+    let mut c = ui::Confirm::new(
+        t("apps.upd.access_title").to_string(),
+        tf("apps.upd.access_text", &[("app", stack), ("name", repo)]),
+        "apps.upd.access_ok",
+        true,
+        Callback::new(move |_| {
+            ok.run(());
+            close.run(());
+        }),
+        close,
+    );
+    let list = new_access_list(stack, n);
+    c.extra = Some(view! { <p class="small"><strong>{tr("apps.repo.confirm_power")}</strong></p>{list} }.into_any());
+    ui::confirm(c)
 }
 
 /// The confirmation before installing an app of a repository: who publishes it, that rynas
@@ -249,7 +282,7 @@ pub fn third_party_confirm(d: &AppDetail, ok: Callback<()>, close: Callback<()>)
     } else {
         view! {
             <p class="small"><strong>{tr("apps.repo.confirm_power")}</strong></p>
-            <ul class="small">{p.into_iter().map(|l| view! { <li>{l}</li> }).collect_view()}</ul>
+            {power_list(p)}
         }
         .into_any()
     };

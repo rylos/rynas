@@ -832,11 +832,13 @@ pub enum StackRiskKind {
     HostPid,
     /// `cap_add`: kernel powers beyond the default set.
     Capabilities,
-    /// `devices`: hardware of the NAS passed in.
+    /// `devices`: hardware of the NAS passed in (also a disk a named volume mounts).
     Devices,
-    /// `security_opt` turning a confinement off (`seccomp`/`apparmor` `unconfined`).
+    /// A confinement turned off: `security_opt` with `unconfined` (`seccomp`/`apparmor`),
+    /// `ipc: host`, `userns_mode: host`.
     Unconfined,
-    /// A bind of `/` or a system folder (`/etc`, `/root`, `/var/lib/docker`…).
+    /// A bind of `/` or a system folder (`/etc`, `/root`, `/var/lib/docker`…), also through
+    /// the options of a named volume.
     SystemFolder,
     /// No tag or `latest`: an update changes the app without a version to tell.
     FloatingTag,
@@ -1093,11 +1095,13 @@ pub struct ImageUpdate {
     pub update_available: bool,
     /// Why the check failed (registry unreachable, private image...).
     pub error: Option<String>,
+    /// The stacks and containers that run the image; with an update, only the ones still on
+    /// the older version.
     pub stacks: Vec<String>,
     pub containers: Vec<String>,
 }
 
-/// `GET /api/v1/docker/updates`: the last update check.
+/// `GET /api/v1/docker/updates`: the last update check, against what runs now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UpdateReport {
     /// 0: never checked.
@@ -1154,11 +1158,17 @@ pub enum HoldReason {
     Policy,
     /// The new catalogue entry needs answers or a new package major.
     NeedsReview,
+    /// An app of a repository whose new version asks more power over the NAS
+    /// (`AppUpdatePlan::new_access`): updated by hand, with a confirmation.
+    NewAccess,
     /// rynas cannot update this stack (not in its folder, adopted read-only).
     NotManaged,
     /// This version failed at its automatic update (start or health check) and was rolled
     /// back: it is tried again when a newer one comes out.
     Failed,
+    /// The stack is stopped ([`AutoResult::reason`] only): an automatic update leaves it as
+    /// its owner left it. One that is down because it crashed is updated.
+    Stopped,
 }
 
 /// One stack's update in [`UpdateReport::stacks`].
@@ -1209,6 +1219,9 @@ pub struct AutoResult {
     /// Why it failed or was held (English, from the task).
     #[serde(default)]
     pub detail: Option<String>,
+    /// Why nothing was tried, when the interface has words for it: shown instead of `detail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<HoldReason>,
 }
 
 /// Data of the `docker.changed` event: containers, stacks or images changed (re-read the

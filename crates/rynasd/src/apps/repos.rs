@@ -149,20 +149,23 @@ impl Repos {
         // a folder left by an older repository of the same id holds another key's serial
         let _ = fs::remove_dir_all(self.dir.join(&r.id));
         self.online.lock().unwrap().remove(&r.id);
-        g.push(r.clone());
-        self.save(&g).map_err(|e| ("id", e))?;
+        // saved first: a list that cannot be written stays as it was in memory too
+        let mut list = g.clone();
+        list.push(r.clone());
+        self.save(&list).map_err(|e| ("id", e))?;
+        *g = list;
         Ok(r)
     }
 
     /// Removes a repository and its downloads; its installed apps stay (without updates).
     pub fn remove(&self, id: &str) -> Result<bool, String> {
         let mut g = self.list.lock().unwrap();
-        let before = g.len();
-        g.retain(|r| r.id != id);
-        if g.len() == before {
+        let list: Vec<AppRepo> = g.iter().filter(|r| r.id != id).cloned().collect();
+        if list.len() == g.len() {
             return Ok(false);
         }
-        self.save(&g)?;
+        self.save(&list)?;
+        *g = list;
         self.online.lock().unwrap().remove(id);
         if is_repo_id(id) {
             let _ = fs::remove_dir_all(self.dir.join(id));
@@ -244,18 +247,22 @@ impl AppsSvc {
         let key = format!("apps:repo:{id}:refused");
         match &r {
             Ok(outcome) => {
-                self.docker.notifier.emit(code(
-                    field(
-                        resolved(
-                            NotifyCategory::Update,
-                            "apps",
-                            &key,
-                            format!("App repository {} verified again", repo.name),
+                self.docker.notifier.emit(field(
+                    code(
+                        field(
+                            resolved(
+                                NotifyCategory::Update,
+                                "apps",
+                                &key,
+                                format!("App repository {} verified again", repo.name),
+                            ),
+                            "repo",
+                            id,
                         ),
-                        "repo",
-                        id,
+                        "apps.repo_ok",
                     ),
-                    "apps.repo_ok",
+                    "name",
+                    &repo.name,
                 ));
                 if let Outcome::Updated { serial, .. } = outcome {
                     self.forget_catalog();
@@ -283,11 +290,8 @@ impl AppsSvc {
                             format!("App updates available from {}: {}", repo.name, names.join(", ")),
                         );
                         ev.body = "The app repository was updated. Its apps are never updated by themselves: review and update them on the Apps and plugins page (a snapshot is taken first).".into();
-                        self.docker.notifier.emit(field(
-                            field(field(code(ev, "apps.repo_updates"), "apps", names.join(", ")), "serial", serial),
-                            "repo",
-                            id,
-                        ));
+                        let ev = field(field(code(ev, "apps.repo_updates"), "apps", names.join(", ")), "serial", serial);
+                        self.docker.notifier.emit(field(field(ev, "repo", id), "name", &repo.name));
                     }
                 }
             }
@@ -301,11 +305,8 @@ impl AppsSvc {
                     format!("App repository {} refused", repo.name),
                 );
                 ev.body = format!("rynas keeps the catalog it has from this repository. The downloaded catalog failed verification: {e}");
-                self.docker.notifier.emit(field(
-                    field(field(code(ev, "apps.repo_refused"), "reason", e), "code", e.code()),
-                    "repo",
-                    id,
-                ));
+                let ev = field(field(code(ev, "apps.repo_refused"), "reason", e), "code", e.code());
+                self.docker.notifier.emit(field(field(ev, "repo", id), "name", &repo.name));
             }
             Err(e) => tracing::info!("apps: app repository {id} check failed: {e}"),
         }
@@ -372,6 +373,7 @@ pub(super) async fn repo_delete(
     let Some(repos) = a.repos.get().cloned() else {
         return Err(Error::not_found(format!("no repository {id}")));
     };
+    let name = repos.get(&id).map(|r| r.name).unwrap_or_else(|| id.clone());
     let id2 = id.clone();
     let removed = tokio::task::spawn_blocking(move || repos.remove(&id2))
         .await
@@ -381,6 +383,16 @@ pub(super) async fn repo_delete(
         return Err(Error::not_found(format!("no repository {id}")));
     }
     audit(&who, "repo-remove", &id);
+    // no check will ever close the alert of a refused catalog again
+    let ev = resolved(
+        NotifyCategory::Update,
+        "apps",
+        format!("apps:repo:{id}:refused"),
+        format!("App repository {name} removed"),
+    );
+    a.docker
+        .notifier
+        .emit(field(field(code(ev, "apps.repo_removed"), "repo", &id), "name", &name));
     a.forget_catalog();
     Ok(Json(a.repos_state().await))
 }
@@ -442,5 +454,21 @@ mod tests {
         assert!(!t.path().join("demo").exists());
         assert!(!r.remove("demo").unwrap());
         assert!(Repos::new(t.path().to_path_buf()).list().is_empty());
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_saved_stays_as_it_was() {
+        let t = tempfile::tempdir().unwrap();
+        let k = TestKey::new(7);
+        let r = Repos::new(t.path().to_path_buf());
+        let added = r.add(&repo("demo", "https://example.org/apps/", &k.public())).unwrap();
+        // a folder in the place of the new file: the write fails, also for root
+        let new = t.path().join(".repos.json.new");
+        std::fs::create_dir(&new).unwrap();
+        assert!(r.add(&repo("other", "https://a.org/", &k.public())).is_err());
+        assert!(r.remove("demo").is_err());
+        assert_eq!(r.list(), vec![added]);
+        std::fs::remove_dir(&new).unwrap();
+        assert!(r.remove("demo").unwrap());
     }
 }

@@ -23,8 +23,11 @@ enum Node {
 }
 
 /// Splits a command line like a POSIX shell would for words: single and double quotes,
-/// backslash escapes, backslash-newline continuations. No expansion of any kind.
+/// backslash escapes, backslash-newline continuations. No expansion of any kind: a `$` the
+/// shell would expand stays (compose reads the variable from the stack's `.env`), a literal
+/// one (single quotes, escaped) comes out as `$$`, the way a compose file writes it.
 pub fn split_words(cmd: &str) -> Result<Vec<String>, String> {
+    const LITERAL_DOLLAR: &str = "$$";
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;
@@ -38,6 +41,10 @@ pub fn split_words(cmd: &str) -> Result<Vec<String>, String> {
                         chars.next();
                     }
                 }
+                Some('$') => {
+                    cur.push_str(LITERAL_DOLLAR);
+                    in_word = true;
+                }
                 Some(x) => {
                     cur.push(x);
                     in_word = true;
@@ -49,6 +56,7 @@ pub fn split_words(cmd: &str) -> Result<Vec<String>, String> {
                 loop {
                     match chars.next() {
                         Some('\'') => break,
+                        Some('$') => cur.push_str(LITERAL_DOLLAR),
                         Some(x) => cur.push(x),
                         None => return Err("a single quote is not closed".into()),
                     }
@@ -60,7 +68,8 @@ pub fn split_words(cmd: &str) -> Result<Vec<String>, String> {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
-                            Some(x @ ('"' | '\\' | '$' | '`')) => cur.push(x),
+                            Some('$') => cur.push_str(LITERAL_DOLLAR),
+                            Some(x @ ('"' | '\\' | '`')) => cur.push(x),
                             Some('\n') => {}
                             Some(x) => {
                                 cur.push('\\');
@@ -164,7 +173,8 @@ pub fn convert(cmd: &str) -> Result<Converted, String> {
     let mut log_opts: Vec<(String, Node)> = Vec::new();
     let mut health: Vec<(String, Node)> = Vec::new();
     let mut networks: Vec<String> = Vec::new();
-    let mut gpus: Option<String> = None;
+    let mut gpus: Option<(String, Node)> = None;
+    let mut volumes: Vec<String> = Vec::new();
     let mut name: Option<String> = None;
     let mut image: Option<String> = None;
     let mut command: Vec<String> = Vec::new();
@@ -245,9 +255,19 @@ pub fn convert(cmd: &str) -> Result<Converted, String> {
                 "name" => name = Some(val),
                 "publish" => push(&mut lists, "ports", s(&val)),
                 "expose" => push(&mut lists, "expose", s(&val)),
-                "volume" => push(&mut lists, "volumes", s(&val)),
+                "volume" => {
+                    if let Some((src, _)) = val.split_once(':') {
+                        named_volume(&mut volumes, src);
+                    }
+                    push(&mut lists, "volumes", s(&val));
+                }
                 "mount" => match mount(&val) {
-                    Some(m) => push(&mut lists, "volumes", m),
+                    Some((m, volume)) => {
+                        if let Some(v) = volume {
+                            named_volume(&mut volumes, &v);
+                        }
+                        push(&mut lists, "volumes", m);
+                    }
                     None => ignored.push(shown),
                 },
                 "tmpfs" => push(&mut lists, "tmpfs", s(&val)),
@@ -290,7 +310,10 @@ pub fn convert(cmd: &str) -> Result<Converted, String> {
                     v if v.starts_with("container:") => set(&mut svc, "network_mode", s(v)),
                     v => networks.push(v.to_string()),
                 },
-                "gpus" => gpus = Some(val),
+                "gpus" => match gpu_devices(&val) {
+                    Some(d) => gpus = Some(d),
+                    None => ignored.push(shown),
+                },
                 "log-driver" => logging.push(("driver".into(), s(&val))),
                 "log-opt" => match val.split_once('=') {
                     Some((a, b)) => log_opts.push((a.to_string(), s(b))),
@@ -326,10 +349,9 @@ pub fn convert(cmd: &str) -> Result<Converted, String> {
         body.push(("healthcheck".into(), Node::Map(health)));
     }
     if let Some(g) = gpus {
-        let count = if g == "all" { Node::Str("all".into()) } else { Node::Str(g.trim_start_matches("count=").to_string()) };
         let dev = Node::Map(vec![
             ("driver".into(), Node::Str("nvidia".into())),
-            ("count".into(), count),
+            g,
             ("capabilities".into(), Node::List(vec![Node::Str("gpu".into())])),
         ]);
         body.push((
@@ -349,6 +371,14 @@ pub fn convert(cmd: &str) -> Result<Converted, String> {
         top.push((
             "networks".into(),
             Node::Map(networks.iter().map(|n| (n.clone(), Node::Map(vec![("external".into(), Node::Bool(true))]))).collect()),
+        ));
+    }
+    if !volumes.is_empty() {
+        // under its own name (compose would put the stack's in front): the data of a volume
+        // that exists already stays in use, and a missing one is created
+        top.push((
+            "volumes".into(),
+            Node::Map(volumes.iter().map(|v| (v.clone(), Node::Map(vec![("name".into(), Node::Str(v.clone()))]))).collect()),
         ));
     }
     let mut compose = String::new();
@@ -407,15 +437,48 @@ pub fn from_image(image: &str, cfg: Option<&crate::registry::ImageConfig>) -> Co
     Converted { compose, name: service, ignored: Vec::new() }
 }
 
-/// `--mount type=bind,source=/a,target=/b,readonly` in the long volume syntax.
-fn mount(spec: &str) -> Option<Node> {
+/// Adds a volume source to the named volumes, when it is one: not a path nor a variable.
+fn named_volume(volumes: &mut Vec<String>, src: &str) {
+    let name = src.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && src.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if name && !volumes.iter().any(|v| v == src) {
+        volumes.push(src.to_string());
+    }
+}
+
+/// `--gpus`: `all`, a number (`2`, `count=2`) or devices (`device=0`, `"device=0,1"`) as the
+/// key of a compose device reservation.
+fn gpu_devices(v: &str) -> Option<(String, Node)> {
+    let v = v.trim_matches('"');
+    if let Some(ids) = v.strip_prefix("device=") {
+        let ids: Vec<&str> = ids.split(',').collect();
+        return ids
+            .iter()
+            .all(|d| !d.is_empty() && !d.contains('='))
+            .then(|| ("device_ids".into(), Node::List(ids.iter().map(|d| Node::Str(d.to_string())).collect())));
+    }
+    let n = v.strip_prefix("count=").unwrap_or(v);
+    (n == "all" || n.parse::<u32>().is_ok()).then(|| ("count".into(), Node::Str(n.into())))
+}
+
+/// `--mount type=bind,source=/a,target=/b,readonly` in the long volume syntax, and the
+/// named volume it uses (`type=volume`, also without a type, as Docker reads it).
+fn mount(spec: &str) -> Option<(Node, Option<String>)> {
     let mut out: Vec<(String, Node)> = Vec::new();
     let mut bind: Vec<(String, Node)> = Vec::new();
+    let mut volume = None;
+    if !spec.split(',').any(|p| p.starts_with("type=")) {
+        out.push(("type".into(), Node::Str("volume".into())));
+    }
+    let is_volume = !out.is_empty() || spec.split(',').any(|p| p == "type=volume");
     for part in spec.split(',') {
         let (k, v) = part.split_once('=').unwrap_or((part, "true"));
         match k {
             "type" => out.push(("type".into(), Node::Str(v.into()))),
-            "source" | "src" => out.push(("source".into(), Node::Str(v.into()))),
+            "source" | "src" => {
+                volume = is_volume.then(|| v.to_string());
+                out.push(("source".into(), Node::Str(v.into())));
+            }
             "target" | "destination" | "dst" => out.push(("target".into(), Node::Str(v.into()))),
             "readonly" | "ro" => out.push(("read_only".into(), Node::Bool(v != "false" && v != "0"))),
             "bind-propagation" => bind.push(("propagation".into(), Node::Str(v.into()))),
@@ -425,7 +488,7 @@ fn mount(spec: &str) -> Option<Node> {
     if !bind.is_empty() {
         out.push(("bind".into(), Node::Map(bind)));
     }
-    out.iter().any(|(k, _)| k == "target").then_some(Node::Map(out))
+    out.iter().any(|(k, _)| k == "target").then_some((Node::Map(out), volume))
 }
 
 /// A double-quoted YAML scalar.
@@ -545,6 +608,42 @@ mod tests {
         ] {
             assert!(y.contains(needle), "missing {needle:?} in\n{y}");
         }
+    }
+
+    /// Named volumes are declared under their own name: undeclared, compose refuses the
+    /// file; without the name, it would start on an empty volume of the stack.
+    #[test]
+    fn named_volumes_are_declared() {
+        let c = convert("docker run -v db_data:/var/lib/db -v db_data:/again:ro -v ./conf:/conf -v /anon -v $DIR:/d --mount src=cache,dst=/cache --mount type=bind,src=/a,dst=/b db:16").unwrap();
+        assert!(c.ignored.is_empty(), "{:?}", c.ignored);
+        assert!(c.compose.contains("      - type: \"volume\"\n        source: \"cache\"\n        target: \"/cache\"\n"), "{}", c.compose);
+        assert!(
+            c.compose.ends_with("\nvolumes:\n  db_data:\n    name: \"db_data\"\n  cache:\n    name: \"cache\"\n"),
+            "{}",
+            c.compose
+        );
+        assert!(!convert("docker run -v /a:/b x").unwrap().compose.contains("\nvolumes:"));
+    }
+
+    /// A literal `$` is written `$$` (compose would read a variable), one the shell expands
+    /// stays for the stack's `.env`.
+    #[test]
+    fn literal_dollars_are_escaped() {
+        let c = convert(r#"docker run -e 'PASS=a$b$c' -e "X=\$1" -e Y=\$z -v "$HOME/data:/data" app"#).unwrap();
+        for needle in ["\"PASS=a$$b$$c\"", "\"X=$$1\"", "\"Y=$$z\"", "\"$HOME/data:/data\""] {
+            assert!(c.compose.contains(needle), "missing {needle} in\n{}", c.compose);
+        }
+    }
+
+    #[test]
+    fn gpus_by_device_and_count() {
+        let gpus = |v: &str| convert(&format!("docker run --gpus {v} app")).unwrap();
+        assert!(gpus("2").compose.contains("count: \"2\"\n"));
+        assert!(gpus("device=0").compose.contains("              device_ids:\n                - \"0\"\n"));
+        assert!(gpus("'\"device=0,GPU-1\"'").compose.contains("                - \"0\"\n                - \"GPU-1\"\n"));
+        let odd = gpus("all,capabilities=utility");
+        assert_eq!(odd.ignored, ["--gpus all,capabilities=utility"]);
+        assert!(!odd.compose.contains("deploy:"));
     }
 
     #[test]
