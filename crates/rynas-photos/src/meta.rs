@@ -4,9 +4,10 @@
 //! The date, in order: `DateTimeOriginal` (with `OffsetTimeOriginal` when present; without
 //! it, the offset is guessed from the GPS time when there is one), the GPS date and time
 //! (UTC), a date in the file name, the modification time. `taken_at_utc` is seconds since
-//! 1970; with `taken_tz` (minutes east of UTC) it is the real instant. Without `taken_tz` it
-//! is the camera's wall clock read as UTC (EXIF without an offset, a file name), except for
-//! `taken_src` `track` (a video container's date) and `mtime`, which are instants.
+//! 1970 (before it, negative: a scanned photo); with `taken_tz` (minutes east of UTC) it is the
+//! real instant. Without `taken_tz` it is the camera's wall clock read as UTC (EXIF without an
+//! offset, a file name). A date that is an instant without a zone (a video container's, the
+//! GPS's, the file's own time) gets the NAS's zone at that instant ([`nas_offset`]).
 
 use std::fs::File;
 
@@ -214,15 +215,70 @@ fn number(v: Option<&EntryValue>) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
+/// The day values a clock that was never set writes as a date (the whole day: the clock runs on
+/// from there). The dates cameras choose for themselves after a flat battery (1 January 2000 and
+/// the like) are not here: people take photos on those days.
+const CLOCK_NOT_SET: [(i64, u32, u32); 5] = [
+    // zero of the MP4 and MOV containers: pictures taken out of a video
+    (1904, 1, 1),
+    // zero of Unix time, and the same moment as read west of Greenwich
+    (1970, 1, 1),
+    (1969, 12, 31),
+    // zero of the FAT file system: memory cards, cameras
+    (1980, 1, 1),
+    // zero of GPS time: a receiver that never had a fix
+    (1980, 1, 6),
+];
+
+/// The year of the oldest photograph there is; what comes before is a program's empty date
+/// (year 1, 1601).
+const FIRST_YEAR: i64 = 1826;
+
 /// A date of a tag: (seconds read as UTC, offset in minutes when the file gives one).
-fn when(v: Option<&EntryValue>) -> Option<(i64, Option<i32>)> {
+fn date(v: Option<&EntryValue>) -> Option<(i64, Option<i32>)> {
     use nom_exif::ExifDateTime;
-    let (t, tz) = match v?.as_datetime()? {
+    Some(match v?.as_datetime()? {
         ExifDateTime::Aware(d) => (d.timestamp(), Some(d.offset().local_minus_utc() / 60)),
         ExifDateTime::Naive(d) => (d.and_utc().timestamp(), None),
-    };
-    // MP4 counts from 1904 and a clock never set says 1970: not dates
-    (t > 631_152_000).then_some((t, tz))
+    })
+}
+
+/// The date of an EXIF tag: any year since [`FIRST_YEAR`] (a scan carries the date of its print
+/// or slide), except the days of [`CLOCK_NOT_SET`].
+fn exif_date(v: Option<&EntryValue>) -> Option<(i64, Option<i32>)> {
+    let (t, tz) = date(v)?;
+    let day = (t + i64::from(tz.unwrap_or(0)) * 60).div_euclid(86_400);
+    let unset = CLOCK_NOT_SET.iter().any(|&(y, m, d)| days_from_civil(y, m, d) == day);
+    (day >= days_from_civil(FIRST_YEAR, 1, 1) && !unset).then_some((t, tz))
+}
+
+/// The date of a video's container, which is when the file was written: before 1990 there was
+/// none, only a clock never set (MP4 counts from 1904, others from 1970).
+fn track_date(v: Option<&EntryValue>) -> Option<(i64, Option<i32>)> {
+    date(v).filter(|(t, _)| *t > 631_152_000)
+}
+
+/// The NAS's own offset from UTC at an instant, in minutes east (daylight saving included);
+/// `None` when it cannot be told. The C library reads the zone once per process, and this one
+/// leaves when idle.
+pub fn nas_offset(t: i64) -> Option<i32> {
+    // SAFETY: `tm` is plain data (its zone name may be null), valid when all zero
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call; the result is `tm` or null
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return None;
+    }
+    i32::try_from(tm.tm_gmtoff / 60).ok()
+}
+
+/// A date that is an instant without a zone (the container's, the GPS's, a UTC name's, the
+/// file's own time) with `zone`, the NAS's at that instant: its day and hour show there, as those
+/// of a photo show where it was taken. A wall clock without a zone stays as it is.
+fn zoned((t, tz, src): (i64, Option<i32>, &'static str), zone: &dyn Fn(i64) -> Option<i32>) -> (i64, Option<i32>, &'static str) {
+    match (src, tz) {
+        ("track" | "mtime", None) | ("gps" | "name", Some(0)) => (t, zone(t).or(tz), src),
+        _ => (t, tz, src),
+    }
 }
 
 fn gps(g: &GPSInfo) -> Option<(f64, f64)> {
@@ -322,10 +378,10 @@ pub fn read(file: File, name: &str, mtime: i64) -> Meta {
         (m.width, m.height) = (Some(w), Some(h));
     }
     let taken = taken
-        .or_else(|| name_date(name, mtime, now_s()))
+        .or_else(|| name_date(name, mtime, now_s(), &nas_offset))
         .or_else(|| m.modified.take().map(|(t, tz)| (t, tz, "modified")))
         .unwrap_or((mtime, None, "mtime"));
-    (m.taken_at_utc, m.taken_tz, m.taken_src) = taken;
+    (m.taken_at_utc, m.taken_tz, m.taken_src) = zoned(taken, &nas_offset);
     m.motion = spare_motion.and_then(crate::motion::find);
     m
 }
@@ -358,11 +414,13 @@ fn now_s() -> i64 {
 
 /// The date of a file name, when plausible (1990 to tomorrow): Pixel names (`PXL_…`) are UTC;
 /// a date without a time (`IMG-20240102-WA0001`) takes the time of `mtime` when it falls on
-/// that day (a messenger's copy keeps its arrival time), else midnight.
-fn name_date(name: &str, mtime: i64, now: i64) -> Option<(i64, Option<i32>, &'static str)> {
+/// that day in the NAS's `zone` (a messenger's copy keeps its arrival time), else midnight.
+fn name_date(name: &str, mtime: i64, now: i64, zone: &dyn Fn(i64) -> Option<i32>) -> Option<(i64, Option<i32>, &'static str)> {
     let (t, date_only) = date_from_name(name).filter(|(t, _)| (631_152_000..=now + 86_400).contains(t))?;
     if date_only {
-        return Some(if mtime.div_euclid(86_400) == t.div_euclid(86_400) { (mtime, None, "name") } else { (t, None, "name") });
+        let tz = zone(mtime);
+        let arrived = (mtime + i64::from(tz.unwrap_or(0)) * 60).div_euclid(86_400) == t.div_euclid(86_400);
+        return Some(if arrived { (mtime, tz, "name") } else { (t, None, "name") });
     }
     let utc = name.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("pxl_"));
     Some((t, utc.then_some(0), "name"))
@@ -388,8 +446,8 @@ fn exif(e: &nom_exif::Exif, m: &mut Meta) -> Option<(i64, Option<i32>, &'static 
     }
     let gps_utc = gps_time(e);
     // the capture date; `ModifyDate` is the last edit (kept apart, used after the file name)
-    m.modified = when(e.get(ExifTag::ModifyDate));
-    let original = when(e.get(ExifTag::DateTimeOriginal)).or_else(|| when(e.get(ExifTag::CreateDate)));
+    m.modified = exif_date(e.get(ExifTag::ModifyDate));
+    let original = exif_date(e.get(ExifTag::DateTimeOriginal)).or_else(|| exif_date(e.get(ExifTag::CreateDate)));
     match (original, gps_utc) {
         (Some((t, Some(tz))), _) => Some((t, Some(tz), "exif")),
         // a wall clock and the GPS instant: the difference is the zone, to the quarter hour
@@ -413,7 +471,7 @@ fn track(t: &nom_exif::TrackInfo, m: &mut Meta) -> Option<(i64, Option<i32>, &'s
         (m.lat, m.lon) = (Some(lat), Some(lon));
     }
     // QuickTime dates are UTC: an instant, the zone unknown unless the file gives one
-    when(t.get(TrackInfoTag::CreateDate)).map(|(s, tz)| (s, tz.filter(|z| *z != 0), "track"))
+    track_date(t.get(TrackInfoTag::CreateDate)).map(|(s, tz)| (s, tz.filter(|z| *z != 0), "track"))
 }
 
 #[cfg(test)]
@@ -453,15 +511,15 @@ pub(crate) mod tests {
         assert_eq!(date_from_name("2024-01-02.jpg"), Some((at(2024, 1, 2, 0, 0, 0), true)));
         let now = at(2026, 11, 30, 12, 0, 0);
         // Pixel names are UTC; other names a wall clock with no zone
-        assert_eq!(name_date("PXL_20240102_123456789.jpg", 0, now), Some((t, Some(0), "name")));
-        assert_eq!(name_date("IMG_20240102_123456.jpg", 0, now), Some((t, None, "name")));
+        assert_eq!(name_date("PXL_20240102_123456789.jpg", 0, now, &|_| None), Some((t, Some(0), "name")));
+        assert_eq!(name_date("IMG_20240102_123456.jpg", 0, now, &|_| None), Some((t, None, "name")));
         // a messenger's date alone takes the file's time on that day, else midnight
         let arrived = at(2024, 1, 2, 18, 30, 0);
-        assert_eq!(name_date("IMG-20240102-WA0001.jpg", arrived, now), Some((arrived, None, "name")));
-        assert_eq!(name_date("IMG-20240102-WA0001.jpg", at(2024, 3, 1, 0, 0, 0), now), Some((at(2024, 1, 2, 0, 0, 0), None, "name")));
+        assert_eq!(name_date("IMG-20240102-WA0001.jpg", arrived, now, &|_| None), Some((arrived, None, "name")));
+        assert_eq!(name_date("IMG-20240102-WA0001.jpg", at(2024, 3, 1, 0, 0, 0), now, &|_| None), Some((at(2024, 1, 2, 0, 0, 0), None, "name")));
         // implausible: before 1990, after tomorrow
-        assert_eq!(name_date("IMG_19800102_123456.jpg", 0, now), None);
-        assert_eq!(name_date("IMG_20300102_123456.jpg", 0, now), None);
+        assert_eq!(name_date("IMG_19800102_123456.jpg", 0, now, &|_| None), None);
+        assert_eq!(name_date("IMG_20300102_123456.jpg", 0, now, &|_| None), None);
         for n in ["IMG_1234.JPG", "DSC01234.ARW", "20241399_123456.jpg", "12345678901234567890.jpg", "IMG_20241301_000000.jpg", "a.jpg"] {
             assert_eq!(date_from_name(n), None, "{n}");
         }
@@ -562,6 +620,89 @@ pub(crate) mod tests {
         assert_eq!((m.taken_at_utc, m.taken_tz, m.taken_src), (at(2023, 1, 2, 3, 4, 5), None, "name"));
         let m = read(File::open(&p).unwrap(), "IMG_1.jpg", 1_700_000_000);
         assert_eq!((m.taken_at_utc, m.taken_src), (1_700_000_000, "mtime"));
+    }
+
+    /// A scan has the date of its print or slide; a clock never set gives no date.
+    #[test]
+    fn old_photos_keep_their_date() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.jpg");
+        let taken = |s: &str| {
+            std::fs::write(&p, jpeg_with_exif("Scanner", "Flat 1", s, "+01:00")).unwrap();
+            let m = read(File::open(&p).unwrap(), "Scan_1.jpg", 1_700_000_000);
+            (m.taken_at_utc, m.taken_src)
+        };
+        assert_eq!(taken("1975:08:15 12:30:00"), (at(1975, 8, 15, 11, 30, 0), "exif"));
+        assert_eq!(taken("1944:06:06 06:30:00"), (at(1944, 6, 6, 5, 30, 0), "exif"));
+        assert_eq!(taken("1990:01:01 00:00:00"), (at(1989, 12, 31, 23, 0, 0), "exif"));
+        // the days next to the values of a clock never set are days like any other
+        for ok in ["1904:01:02 10:00:00", "1970:01:02 00:00:00", "1979:12:31 23:59:59", "1980:01:05 12:00:00"] {
+            assert_eq!(taken(ok).1, "exif", "{ok}");
+        }
+        for unset in [
+            "0001:01:01 00:00:00",
+            "1601:01:01 00:00:00",
+            "1904:01:01 00:00:00",
+            "1969:12:31 19:00:00",
+            "1970:01:01 01:00:00",
+            "1970:01:01 00:12:34",
+            "1980:01:01 00:00:00",
+            "1980:01:01 05:41:12",
+            "1980:01:06 00:00:19",
+            "0000:00:00 00:00:00",
+        ] {
+            assert_eq!(taken(unset), (1_700_000_000, "mtime"), "{unset}");
+        }
+    }
+
+    #[test]
+    fn instants_without_a_zone_show_in_the_nas_zone() {
+        // two hours east from April to September, one else
+        let zone = |t: i64| Some(if (4..10).contains(&crate::timeline::civil(t.div_euclid(86_400)).1) { 120 } else { 60 });
+        let (summer, winter) = (at(2024, 7, 14, 23, 30, 0), at(2024, 1, 14, 23, 30, 0));
+        assert_eq!(zoned((summer, None, "track"), &zone), (summer, Some(120), "track"));
+        assert_eq!(zoned((winter, None, "track"), &zone), (winter, Some(60), "track"));
+        assert_eq!(zoned((winter, None, "mtime"), &zone).1, Some(60));
+        assert_eq!(zoned((winter, Some(0), "gps"), &zone).1, Some(60));
+        assert_eq!(zoned((winter, Some(0), "name"), &zone).1, Some(60));
+        // a zone the file gives, a photo taken at Greenwich, wall clocks
+        assert_eq!(zoned((summer, Some(-240), "track"), &zone).1, Some(-240));
+        assert_eq!(zoned((summer, Some(0), "exif"), &zone).1, Some(0));
+        for src in ["exif", "name", "modified"] {
+            assert_eq!(zoned((summer, None, src), &zone).1, None, "{src}");
+        }
+        // no zone known: as before
+        assert_eq!(zoned((summer, None, "track"), &|_| None).1, None);
+        assert_eq!(zoned((summer, Some(0), "gps"), &|_| None).1, Some(0));
+        // a messenger's picture that arrived at half past midnight, still yesterday in UTC
+        let now = at(2026, 11, 30, 12, 0, 0);
+        let arrived = at(2024, 7, 14, 22, 30, 0);
+        assert_eq!(name_date("IMG-20240715-WA0001.jpg", arrived, now, &zone), Some((arrived, Some(120), "name")));
+        assert_eq!(name_date("IMG-20240714-WA0001.jpg", arrived, now, &zone), Some((at(2024, 7, 14, 0, 0, 0), None, "name")));
+    }
+
+    /// The C library reads the zone once per process: this test runs itself again in one of its
+    /// own, with central Europe's rule.
+    #[test]
+    fn the_nas_zone_has_daylight_saving() {
+        if std::env::var_os("RYNAS_PHOTOS_TEST_ZONE").is_some() {
+            assert_eq!(nas_offset(at(2024, 1, 15, 12, 0, 0)), Some(60));
+            assert_eq!(nas_offset(at(2024, 7, 15, 12, 0, 0)), Some(120));
+            // to the second of the changes
+            assert_eq!(nas_offset(at(2024, 3, 31, 0, 59, 59)), Some(60));
+            assert_eq!(nas_offset(at(2024, 3, 31, 1, 0, 0)), Some(120));
+            assert_eq!(nas_offset(at(2024, 10, 27, 0, 59, 59)), Some(120));
+            assert_eq!(nas_offset(at(2024, 10, 27, 1, 0, 0)), Some(60));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "meta::tests::the_nas_zone_has_daylight_saving"])
+            .env("RYNAS_PHOTOS_TEST_ZONE", "1")
+            .env("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     /// A phone's HEIC with its metadata after the image data: read through the `meta` box.

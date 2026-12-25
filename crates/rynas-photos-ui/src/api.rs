@@ -193,6 +193,15 @@ async fn raw(method: &str, url: &str, body: Option<(&String, String)>) -> Result
     Ok(text.as_string().unwrap_or_default())
 }
 
+/// The status `url` would be answered with (`HEAD`); `None` without an answer.
+pub async fn head(url: &str) -> Option<u16> {
+    let init = web_sys::RequestInit::new();
+    init.set_method("HEAD");
+    init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+    let r = JsFuture::from(window().fetch_with_str_and_init(url, &init)).await.ok()?;
+    r.dyn_into::<web_sys::Response>().ok().map(|r| r.status())
+}
+
 /// URL of a thumbnail (`v`: the rendition version from the month).
 pub fn thumb(id: i64, v: &str) -> String {
     format!("{}/asset/{id}/thumb?v={v}", base())

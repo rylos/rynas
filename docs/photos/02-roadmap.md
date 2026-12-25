@@ -99,7 +99,8 @@ QNAP. Each one closes with the rynas checklist (tests, clippy, i18n, docs) and a
   **Hover previews** (M7: three silent seconds at 480 px, made on the first request through the
   copies' GPU steps, one at a time, others answered busy, kept up to 512 MB; DS920+: 0.6-2 s
   the first time on the GPU, 85-280 KB). **XMP write-back** (M3: rating, description, date,
-  place into `<name>.xmp` or the editor's sidecar, whose other properties stay; written by the
+  place into `<name>.xmp`, or into the editor's sidecar, where only what was edited here is
+  replaced; written by the
   page through the file manager as the user; Undo edits takes Photos' sidecar to the bin).
   **Names from Synology Photos** (M8: each named person goes to the person whose faces are in
   most of their photos). A person needs three pictures, not three faces.

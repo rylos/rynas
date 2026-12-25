@@ -122,6 +122,17 @@ pub(crate) fn pathname() -> String {
     web_sys::window().and_then(|w| w.location().pathname().ok()).unwrap_or_default()
 }
 
+/// Whether a key press goes into a field (text, a date, a list): the page's shortcuts leave it
+/// alone.
+pub(crate) fn typing(ev: &web_sys::KeyboardEvent) -> bool {
+    let Some(e) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return false };
+    match e.tag_name().as_str() {
+        "TEXTAREA" | "SELECT" => true,
+        "INPUT" => e.get_attribute("type").as_deref() != Some("checkbox"),
+        _ => false,
+    }
+}
+
 /// Goes to `href` inside Photos without loading the page again.
 pub fn go(href: &str, section: RwSignal<Section>) {
     if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {

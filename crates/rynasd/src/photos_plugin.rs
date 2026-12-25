@@ -16,7 +16,8 @@
 //! - **Sync**: one at a time; a request during a sync queues one more. Triggers: rynasd's start,
 //!   the plugin installed or removed (an inotify watch on the plugins' folders, [`follow_install`]),
 //!   an applied change of the users and groups or of the shares ([`config_changed`]), the
-//!   administrators' routes, an upload into a user's `Photos` (at most once a minute). No
+//!   administrators' routes, an upload into a user's `Photos` (at most once a minute), a
+//!   library's folder that came, went or changed disk with a mount ([`follow_mounts`]). No
 //!   polling. After writing the file rynasd pokes the plugin's socket (systemd starts it).
 //!   Users and groups from a directory service change without an apply: the next sync sees
 //!   them.
@@ -64,6 +65,8 @@ pub const SHARED_FILE: &str = "shared.json";
 /// Uploads sync the libraries at most this often.
 pub const UPLOAD_GAP: Duration = Duration::from_secs(60);
 const POKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long changes of the mount table are gathered before the libraries' folders are looked at.
+const MOUNTS_SETTLE: Duration = Duration::from_secs(3);
 /// The author of the share entries a sync without a requesting administrator adds.
 const AUTHOR: &str = "rynas";
 
@@ -290,6 +293,8 @@ pub struct Plugin {
     upload: Mutex<UploadGate>,
     /// The libraries of the last sync.
     last: Mutex<Option<Vec<LibrarySpec>>>,
+    /// Their folders as the last sync found them ([`folder_ids`]).
+    folders: Mutex<FolderIds>,
     /// The change recorder.
     watch: crate::photos_watch::Watch,
     /// The catch-up walk after rynasd's start is queued.
@@ -307,7 +312,46 @@ struct Facts {
     chosen: Vec<String>,
     dropped: Vec<String>,
     mounted: BTreeSet<String>,
+    folders: FolderIds,
     warnings: Vec<String>,
+}
+
+/// Each library's folder with its device and inode (`None`: not there).
+type FolderIds = Vec<(PathBuf, Option<(u64, u64)>)>;
+
+/// The device and inode of the folders now (an `lstat` each).
+pub fn folder_ids(folders: impl IntoIterator<Item = PathBuf>) -> FolderIds {
+    use std::os::unix::fs::MetadataExt;
+    folders
+        .into_iter()
+        .map(|p| {
+            let id = std::fs::symlink_metadata(&p).ok().map(|m| (m.dev(), m.ino()));
+            (p, id)
+        })
+        .collect()
+}
+
+/// The mount point of `fstab` that `path` is, or is below, with nothing mounted on it now: the
+/// folder there is the one of the disk below, often empty. Read as the library, it would take
+/// every photo out of the index with its albums, marks and edits.
+pub fn unmounted_above(path: &Path, fstab: &str, mountinfo: &str) -> Option<String> {
+    rynas_storage::btrfs_repair::parse_fstab(fstab)
+        .into_iter()
+        .map(|e| e.mountpoint)
+        .filter(|m| m.starts_with('/') && m != "/" && path.starts_with(m))
+        // (through links, as the mount table names it)
+        .find(|m| !crate::photos_mount::is_mount_point(mountinfo, &std::fs::canonicalize(m).unwrap_or_else(|_| PathBuf::from(m))))
+}
+
+/// The mounts a library can be on, of a mount table: the disks' and the encrypted folders'
+/// (a container's overlay brings no photos).
+pub fn data_mounts(mountinfo: &str) -> Vec<String> {
+    let data = |l: &&str| {
+        let Some((_, fs)) = l.split_once(" - ") else { return false };
+        let mut w = fs.split(' ');
+        w.next() == Some("fuse.gocryptfs") || w.next().is_some_and(|source| source.starts_with("/dev/"))
+    };
+    mountinfo.lines().filter(data).map(str::to_string).collect()
 }
 
 /// Where a library's own folder is, for the change recorder.
@@ -425,6 +469,30 @@ async fn follow_install(p: Arc<Plugin>) {
     }
 }
 
+/// Follows the mount table: a volume mounted, an encrypted folder unlocked, or one of them gone
+/// after the last sync. Without it their libraries stayed missing (and their changes unseen)
+/// until something else asked for a sync. Only a folder that is not the one the last sync found
+/// asks for a new one: the plugin's own mounts do not.
+async fn follow_mounts(p: Arc<Plugin>) {
+    let mut rx = crate::sysevents::subscribe();
+    let mut mounts = data_mounts(&crate::photos::mountinfo());
+    while crate::sysevents::next_burst(&mut rx, MOUNTS_SETTLE, |e| *e == crate::sysevents::SysEvent::Mounts).await {
+        let now = data_mounts(&crate::photos::mountinfo());
+        if now == mounts {
+            continue;
+        }
+        mounts = now;
+        // a sync still running may have looked at a folder before its mount: its end first
+        let guard = p.lock.lock().await;
+        let seen = p.folders.lock().unwrap().clone();
+        let changed = blocking(move || Ok(folder_ids(seen.iter().map(|(f, _)| f.clone())) != seen)).await.unwrap_or(false);
+        drop(guard);
+        if changed {
+            p.kick();
+        }
+    }
+}
+
 /// Whether a batch of inotify events names an entry that matters (`wds`: watch → name).
 pub fn install_events(buf: &[u8], wds: &std::collections::HashMap<i32, Option<&'static str>>) -> bool {
     let mut off = 0;
@@ -457,6 +525,7 @@ pub fn spawn(apps: Arc<AppsSvc>, state: PathBuf) {
         queued: Mutex::new(false),
         upload: Mutex::new(UploadGate::default()),
         last: Mutex::new(None),
+        folders: Mutex::new(Vec::new()),
         watch,
         caught_up: std::sync::atomic::AtomicBool::new(false),
         rt: tokio::runtime::Handle::current(),
@@ -466,6 +535,7 @@ pub fn spawn(apps: Arc<AppsSvc>, state: PathBuf) {
     }
     if !p.apps.docker.dry {
         tokio::spawn(follow_install(p.clone()));
+        tokio::spawn(follow_mounts(p.clone()));
     }
     p.kick();
 }
@@ -580,7 +650,11 @@ impl Plugin {
                 save_shared(&paths.shared, &kept)?;
             }
             let mounted = crate::photos::mounted_users(&crate::photos::mountinfo(), &paths.roots);
-            Ok(Some(Facts { gid, users, groups, shares, chosen: kept, dropped, mounted, warnings }))
+            // before anything is tried: a mount that comes meanwhile is a change
+            let homes = users.iter().map(|u| rynas_docker::under(&root, &u.home).join(crate::photos_mount::FOLDER));
+            let shared = shares.shares.iter().filter(|s| kept.contains(&s.name) && !s.path.is_empty()).map(|s| rynas_docker::under(&root, &s.path));
+            let folders = folder_ids(homes.chain(shared));
+            Ok(Some(Facts { gid, users, groups, shares, chosen: kept, dropped, mounted, folders, warnings }))
         })
         .await
     }
@@ -598,6 +672,7 @@ impl Plugin {
             self.teardown(ctx).await;
             return Ok(());
         };
+        self.folders.lock().unwrap().clone_from(&f.folders);
         for w in &f.warnings {
             say(&format!("warning: {w}"));
         }
@@ -628,7 +703,15 @@ impl Plugin {
                     watched.push((format!("personal:{}", u.name), WatchAt::Personal(u.clone())));
                     (Some(r), None)
                 }
-                Err(e) => (None, Some(e)),
+                Err(e) => {
+                    // its last mount goes too: it would keep the volume it came from in use
+                    if f.mounted.contains(&u.name)
+                        && let Err(e) = crate::photos::unmount_user(&d, &self.paths.roots, &u.name).await
+                    {
+                        say(&format!("warning: {}'s Photos folder: {e}", u.name));
+                    }
+                    (None, Some(e))
+                }
             };
             libs.push(personal_spec(&u.name, root, error));
         }
@@ -687,6 +770,7 @@ impl Plugin {
         self.watch.clear();
         self.caught_up.store(false, std::sync::atomic::Ordering::SeqCst);
         *self.last.lock().unwrap() = None;
+        self.folders.lock().unwrap().clear();
         let (roots, file) = (self.paths.roots.clone(), self.paths.libraries.clone());
         let (mounted, had_file) = blocking(move || Ok((crate::photos::mounted_users(&crate::photos::mountinfo(), &roots), file.exists()))).await.unwrap_or_default();
         if mounted.is_empty() && !had_file {
@@ -719,6 +803,10 @@ impl Plugin {
         let (root, user) = (d.root.clone(), u.clone());
         blocking(move || {
             let home = crate::photos::real_home(&root, &user)?;
+            let fstab = std::fs::read_to_string(rynas_docker::under(&root, "/etc/fstab")).unwrap_or_default();
+            if let Some(m) = unmounted_above(&home, &fstab, &crate::photos::mountinfo()) {
+                return Err(format!("the home {} cannot be reached: {m} is not mounted", user.home));
+            }
             crate::photos_mount::open_photos(&home, user.uid).map(drop)
         })
         .await?;
@@ -733,8 +821,13 @@ impl Plugin {
             return Err("the share has no folder yet".into());
         }
         let real = rynas_docker::under(&d.root, &share.path);
-        let r = real.clone();
-        if !blocking(move || Ok(r.is_dir())).await.unwrap_or(false) {
+        let (r, fstab, encrypted) = (real.clone(), rynas_docker::under(&d.root, "/etc/fstab"), share.encrypted);
+        let there = blocking(move || {
+            let mounts = crate::photos::mountinfo();
+            let locked = encrypted && !crate::photos_mount::is_mount_point(&mounts, &r);
+            Ok(r.is_dir() && !locked && unmounted_above(&r, &std::fs::read_to_string(fstab).unwrap_or_default(), &mounts).is_none())
+        });
+        if !there.await.unwrap_or(false) {
             return Err(format!("the share's folder {} is not there (a volume not mounted, or an encrypted folder locked)", share.path));
         }
         let subject = GrantSubject::Group(PLUGIN_USER.to_string());
@@ -1042,6 +1135,33 @@ mod tests {
         assert_eq!(upload_dir("/home/Photos/2024/05/"), Some("2024/05".into()));
         assert_eq!(upload_dir("/home/Photos2024"), None);
         assert_eq!(upload_dir("/home/Documents"), None);
+    }
+
+    #[test]
+    fn a_library_that_comes_with_a_mount_is_a_change() {
+        let table = "30 1 9:2 / /volume1 rw shared:9 - btrfs /dev/md2 rw\n\
+                     40 30 0:50 / /volume1/private rw - fuse.gocryptfs /volume1/.rynas-crypt/private rw\n\
+                     41 1 0:51 / /var/lib/docker/overlay2/x/merged rw - overlay overlay rw\n\
+                     42 1 0:52 / /run rw - tmpfs tmpfs rw\n";
+        let m = data_mounts(table);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m[0].contains(" /volume1 ") && m[1].contains(" /volume1/private "));
+
+        // a share that is a mount point, its disk away: not an empty library
+        let fstab = "UUID=1 / ext4 defaults 0 1\nUUID=2 /volume1 btrfs nofail 0 0\nUUID=3 /rynas-test-away btrfs nofail 0 0\nUUID=4 none swap sw 0 0\n";
+        let away = |p: &str| unmounted_above(Path::new(p), fstab, table);
+        assert_eq!(away("/rynas-test-away").as_deref(), Some("/rynas-test-away"));
+        assert_eq!(away("/rynas-test-away/family").as_deref(), Some("/rynas-test-away"));
+        assert_eq!((away("/volume1/family"), away("/rynas-test-away2"), away("/srv/x")), (None, None, None));
+
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        let seen = folder_ids([a.clone(), b.clone()]);
+        assert!(seen[0].1.is_some() && seen[1].1.is_none());
+        assert_eq!(folder_ids([a.clone(), b.clone()]), seen, "nothing came or went");
+        std::fs::create_dir(&b).unwrap();
+        assert_ne!(folder_ids([a, b]), seen);
     }
 
     #[test]

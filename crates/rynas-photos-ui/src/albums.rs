@@ -11,7 +11,7 @@ use rynas_api_types::photos::{
 use wasm_bindgen::JsValue;
 
 use crate::api::{self, Fail};
-use crate::i18n::{t, tn};
+use crate::i18n::{self, t, tn};
 use crate::select::{Months, Selection};
 use crate::timeline::{Timeline, asset_of_path};
 
@@ -126,7 +126,7 @@ fn card(a: Album, nav: Callback<String>) -> impl IntoView {
             </span>
             <span class="ph-folder-name">{name}</span>
             <span class="ph-folder-count">
-                {items}" "{t("items")}
+                {i18n::items(items as usize)}
                 {owner.map(|o| format!(" · {}", t("album.shared_by").replace("{user}", &o)))}
                 {shared.then(|| format!(" · {}", t("album.shared")))}
             </span>
@@ -215,7 +215,7 @@ fn AlbumPage(id: i64, space: RwSignal<Space>, square: RwSignal<bool>, sel: Selec
                         </nav>
                         <div class="ph-page-head">
                             <span class="ph-page-meta">
-                                {tn("album.items", a.items as usize)}
+                                {i18n::items(a.items as usize)}
                                 {(kind != AlbumKind::Manual).then(|| view! { " · " {t(kind_key(kind))} })}
                                 {(kind == AlbumKind::Smart).then(|| view! { " · " <code class="ph-query">{query.clone()}</code> })}
                                 {by}
@@ -436,10 +436,10 @@ fn LinksDialog(id: i64, on_close: Callback<()>) -> impl IntoView {
         });
     };
     let copy = move |url: String| {
-        if let Some(w) = web_sys::window() {
-            let _ = w.navigator().clipboard().write_text(&url);
+        // not copied: the address stays there to be selected by hand
+        if copy_text(&url) {
+            copied.set(Some(url));
         }
-        copied.set(Some(url));
     };
     view! {
         <Dialog title=t("link.title").to_string() on_close=on_close>
@@ -566,6 +566,28 @@ fn ImportDialog(on_close: Callback<()>, on_done: Callback<()>) -> impl IntoView 
     }
 }
 
+/// Copies to the clipboard: the browser's interface where it exists (a secure page), else the old
+/// way with a field selected (the NAS opened at `http://` its address).
+fn copy_text(text: &str) -> bool {
+    use wasm_bindgen::JsCast;
+    let Some(w) = web_sys::window() else { return false };
+    let nav = w.navigator();
+    if js_sys::Reflect::get(&nav, &"clipboard".into()).is_ok_and(|v| !v.is_undefined()) {
+        let _ = nav.clipboard().write_text(text);
+        return true;
+    }
+    let Some(doc) = w.document() else { return false };
+    let Some(field) = doc.create_element("textarea").ok().and_then(|e| e.dyn_into::<web_sys::HtmlTextAreaElement>().ok()) else { return false };
+    field.set_value(text);
+    let _ = field.set_attribute("style", "position:fixed;opacity:0;top:0;left:0");
+    let Some(body) = doc.body() else { return false };
+    let _ = body.append_child(&field);
+    field.select();
+    let ok = doc.dyn_ref::<web_sys::HtmlDocument>().is_some_and(|d| d.exec_command("copy").unwrap_or(false));
+    field.remove();
+    ok
+}
+
 /// A dialog over the page, closed by Esc or a click on the shade.
 #[component]
 pub fn Dialog(title: String, on_close: Callback<()>, children: Children) -> impl IntoView {
@@ -680,7 +702,7 @@ pub fn AddToAlbum(ids: Vec<i64>, on_close: Callback<()>, on_done: Callback<Strin
                                 view! {
                                     <ul class="ph-pick">
                                         {manual.into_iter().map(|a| {
-                                            let label = format!("{} · {}", a.name, tn("album.items", a.items as usize));
+                                            let label = format!("{} · {}", a.name, i18n::items(a.items as usize));
                                             view! { <li><button type="button" class="ph-pick-item" on:click=move |_| add(a.clone())>{label}</button></li> }
                                         }).collect_view()}
                                     </ul>

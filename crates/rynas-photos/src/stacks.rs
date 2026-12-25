@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::scan::Media;
 
@@ -217,27 +217,70 @@ pub fn recompute(c: &mut Connection, library: i64) -> Result<usize, String> {
             changed += st.execute(params![a.id, a.kind, a.stack_id, a.stack_kind]).map_err(|e| e.to_string())?;
         }
     }
-    // the users' marks sit on a stack's top (crate::marks): a member that was marked before it
-    // joined the stack (or before another file became its top) hands its marks to the top
-    if changed > 0 {
-        tx.execute(
-            "INSERT INTO mark (user, asset_id, favorite, archived)
-                 SELECT k.user, a.stack_id, MAX(k.favorite), MAX(k.archived) FROM mark k JOIN asset a ON a.id = k.asset_id
-                 WHERE a.library_id = ?1 AND a.stack_id IS NOT NULL AND a.stack_id <> a.id
-                 GROUP BY k.user, a.stack_id
-             ON CONFLICT (user, asset_id) DO UPDATE SET favorite = MAX(favorite, excluded.favorite), archived = MAX(archived, excluded.archived)",
-            params![library],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM mark WHERE asset_id IN (SELECT id FROM asset WHERE library_id = ?1 AND stack_id IS NOT NULL AND stack_id <> id)",
-            params![library],
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    hand_to_tops(&tx, "library_id = ?1", library).map_err(|e| e.to_string())?;
     tx.execute("UPDATE library SET stacks_dirty = 0 WHERE id = ?1", params![library]).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(changed)
+}
+
+/// The users' marks, the albums, the rating and the description sit on a stack's top
+/// (crate::marks, crate::albums, crate::edits): a member that had them before it joined the
+/// stack (or before another file became its top) hands them to the top, which would otherwise
+/// leave its albums and lose its favorites the day its JPEG arrives. `members`: which ones, a
+/// condition on `asset` with `param` as `?1`.
+fn hand_to_tops(c: &Connection, members: &str, param: i64) -> rusqlite::Result<()> {
+    let members = format!("SELECT id FROM asset WHERE {members} AND stack_id IS NOT NULL AND stack_id <> id");
+    c.execute(
+        &format!(
+            "INSERT INTO mark (user, asset_id, favorite, archived)
+                 SELECT k.user, a.stack_id, MAX(k.favorite), MAX(k.archived) FROM mark k JOIN asset a ON a.id = k.asset_id
+                 WHERE k.asset_id IN ({members})
+                 GROUP BY k.user, a.stack_id
+             ON CONFLICT (user, asset_id) DO UPDATE SET favorite = MAX(favorite, excluded.favorite), archived = MAX(archived, excluded.archived)"
+        ),
+        params![param],
+    )?;
+    c.execute(&format!("DELETE FROM mark WHERE asset_id IN ({members})"), params![param])?;
+    c.execute(
+        &format!(
+            "INSERT OR IGNORE INTO album_asset (album_id, asset_id, added, added_by)
+                 SELECT x.album_id, a.stack_id, x.added, x.added_by FROM album_asset x JOIN asset a ON a.id = x.asset_id
+                 WHERE x.asset_id IN ({members})"
+        ),
+        params![param],
+    )?;
+    c.execute(&format!("DELETE FROM album_asset WHERE asset_id IN ({members})"), params![param])?;
+    c.execute(&format!("UPDATE album SET cover = (SELECT stack_id FROM asset WHERE asset.id = album.cover) WHERE cover IN ({members})"), params![param])?;
+    c.execute(
+        &format!(
+            "INSERT INTO asset_edit (asset_id, rating, description, by_user, updated)
+                 SELECT a.stack_id, e.rating, e.description, e.by_user, e.updated FROM asset_edit e JOIN asset a ON a.id = e.asset_id
+                 WHERE e.asset_id IN ({members}) AND (e.rating IS NOT NULL OR e.description IS NOT NULL)
+             ON CONFLICT (asset_id) DO UPDATE SET rating = COALESCE(rating, excluded.rating), description = COALESCE(description, excluded.description)"
+        ),
+        params![param],
+    )?;
+    // their date and place stay: every member has its own
+    c.execute(
+        &format!("UPDATE asset_edit SET rating = NULL, description = NULL WHERE (rating IS NOT NULL OR description IS NOT NULL) AND asset_id IN ({members})"),
+        params![param],
+    )?;
+    Ok(())
+}
+
+/// Before the row of asset `id` goes, its file being gone: when it is the top of a stack, what
+/// sits on it (see [`hand_to_tops`]) goes to another member, which the others follow until
+/// [`recompute`] finds the new top. When the whole stack is gone it passes from one to the next
+/// and goes with the last.
+pub(crate) fn pass_on(c: &Connection, id: i64) -> rusqlite::Result<()> {
+    // a picture rather than a live photo's clip
+    let next: Option<i64> = c
+        .prepare_cached("SELECT id FROM asset WHERE stack_id = ?1 AND id <> ?1 ORDER BY kind = 'video', id LIMIT 1")?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?;
+    let Some(next) = next else { return Ok(()) };
+    c.prepare_cached("UPDATE asset SET stack_id = ?2 WHERE stack_id = ?1")?.execute(params![id, next])?;
+    hand_to_tops(c, "id = ?1", id)
 }
 
 #[cfg(test)]
@@ -368,5 +411,41 @@ mod tests {
         let marks: Vec<(i64, i64, i64)> =
             c.prepare("SELECT asset_id, favorite, archived FROM mark").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(marks, vec![(top, 1, 1)], "the marks moved to the top, once");
+    }
+
+    #[test]
+    fn albums_covers_and_ratings_follow_the_stack_top() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = crate::db::open(&d.path().join("index.db")).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/p").unwrap() as i64;
+        let add = |c: &Connection, rel: &str, ino: i64| {
+            c.execute(
+                "INSERT INTO asset (library_id, rel_path, dev, ino, size, mtime, kind, taken_at_utc) VALUES (?1, ?2, 1, ?3, 1, 1, 'photo', 100)",
+                params![lib, rel, ino],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let raw = add(&c, "DSC_1.NEF", 1);
+        c.execute_batch(&format!(
+            "INSERT INTO album (id, owner, name, kind, cover, created, updated) VALUES (3, 'alice', 'Mare', 'manual', {raw}, 0, 0);
+             INSERT INTO album_asset (album_id, asset_id, added, added_by) VALUES (3, {raw}, 7, 'alice');
+             INSERT INTO asset_edit (asset_id, rating, description, taken_utc, by_user, updated) VALUES ({raw}, 4, 'Alba', 100, 'alice', 0);"
+        ))
+        .unwrap();
+        // its JPEG arrives later and is the top now
+        let jpg = add(&c, "DSC_1.JPG", 2);
+        recompute(&mut c, lib).unwrap();
+        let a = crate::albums::get(&c, "alice", 3).unwrap().unwrap();
+        assert_eq!((a.items, a.cover), (1, Some(jpg)), "the album still shows the photo, with its cover");
+        let edit = |c: &Connection, id: i64| -> (Option<i64>, Option<String>, Option<i64>) {
+            c.query_row("SELECT rating, description, taken_utc FROM asset_edit WHERE asset_id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        };
+        assert_eq!(edit(&c, jpg), (Some(4), Some("Alba".into()), None));
+        assert_eq!(edit(&c, raw), (None, None, Some(100)), "the member keeps its own date");
+        // what the top says already wins over a member's
+        c.execute("UPDATE asset_edit SET rating = 2 WHERE asset_id = ?1", params![raw]).unwrap();
+        recompute(&mut c, lib).unwrap();
+        assert_eq!(edit(&c, jpg).0, Some(4));
     }
 }

@@ -227,17 +227,22 @@ fn summary(c: &Connection, user: &str, cond: &str, cover: Option<i64>) -> Result
 }
 
 pub fn list(c: &Connection, user: &str) -> Result<AlbumList, String> {
+    list_of(c, user, None)
+}
+
+/// [`list`], or only album `only` of it: every album counted takes a while in a large library.
+fn list_of(c: &Connection, user: &str, only: Option<i64>) -> Result<AlbumList, String> {
     let mut st = c
         .prepare_cached(
             "SELECT b.id, b.name, b.kind, b.query, b.library_id, b.path, b.cover, b.owner, CASE WHEN b.owner = ?1 THEN 'owner' ELSE m.role END
              FROM album b LEFT JOIN album_member m ON m.album_id = b.id AND m.user = ?1
-             WHERE b.owner = ?1 OR (m.user IS NOT NULL AND b.kind = 'manual')
+             WHERE (b.owner = ?1 OR (m.user IS NOT NULL AND b.kind = 'manual')) AND (?2 IS NULL OR b.id = ?2)
              ORDER BY b.updated DESC, b.id DESC",
         )
         .map_err(|e| e.to_string())?;
     #[allow(clippy::type_complexity, reason = "one row of the query above")]
     let rows: Vec<(i64, String, String, Option<String>, Option<i64>, Option<String>, Option<i64>, String, String)> = st
-        .query_map(params![user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
+        .query_map(params![user, only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
         .and_then(|it| it.collect())
         .map_err(|e| e.to_string())?;
     let mut members = c.prepare_cached("SELECT user, role FROM album_member WHERE album_id = ?1 ORDER BY user").map_err(|e| e.to_string())?;
@@ -276,7 +281,7 @@ pub fn list(c: &Connection, user: &str) -> Result<AlbumList, String> {
 
 /// One album of the user, as [`list`] gives it.
 pub fn get(c: &Connection, user: &str, id: i64) -> Result<Option<Album>, String> {
-    Ok(list(c, user)?.albums.into_iter().find(|a| a.id == id))
+    Ok(list_of(c, user, Some(id))?.albums.pop())
 }
 
 fn put_in(c: &Connection, user: &str, album: i64, ids: &[i64]) -> Result<u32, String> {
@@ -342,20 +347,22 @@ fn touch(c: &Connection, id: i64) -> Result<(), Refused> {
 /// `PATCH albums/{id}`: name and cover by its owner and editors, the search by its owner.
 pub fn update(c: &Connection, user: &str, id: i64, p: &AlbumPatch) -> Result<Album, Refused> {
     let (kind, role) = need(c, user, id, |r| matches!(r, AlbumRole::Owner | AlbumRole::Editor))?;
+    // all of it or, when a value is refused, nothing
+    let tx = c.unchecked_transaction()?;
     if let Some(n) = &p.name {
-        c.execute("UPDATE album SET name = ?2 WHERE id = ?1", params![id, clean_name(n)?])?;
+        tx.execute("UPDATE album SET name = ?2 WHERE id = ?1", params![id, clean_name(n)?])?;
     }
     if let Some(cover) = p.cover {
         let cover = if cover == 0 {
             None
         } else {
-            if reader_for(c, user, cover).map_err(Refused::Db)?.is_none() {
+            if reader_for(&tx, user, cover).map_err(Refused::Db)?.is_none() {
                 return Err(Refused::Bad("cover", "not an item you see".into()));
             }
-            let top: i64 = c.query_row("SELECT COALESCE(stack_id, id) FROM asset WHERE id = ?1", params![cover], |r| r.get(0))?;
+            let top: i64 = tx.query_row("SELECT COALESCE(stack_id, id) FROM asset WHERE id = ?1", params![cover], |r| r.get(0))?;
             Some(top)
         };
-        c.execute("UPDATE album SET cover = ?2 WHERE id = ?1", params![id, cover])?;
+        tx.execute("UPDATE album SET cover = ?2 WHERE id = ?1", params![id, cover])?;
     }
     if let Some(q) = &p.query {
         if kind != "smart" || role != AlbumRole::Owner {
@@ -366,9 +373,10 @@ pub fn update(c: &Connection, user: &str, id: i64, p: &AlbumPatch) -> Result<Alb
         if q.is_empty() {
             return Err(Refused::Bad("query", "a smart album needs a search".into()));
         }
-        c.execute("UPDATE album SET query = ?2 WHERE id = ?1", params![id, q])?;
+        tx.execute("UPDATE album SET query = ?2 WHERE id = ?1", params![id, q])?;
     }
-    touch(c, id)?;
+    touch(&tx, id)?;
+    tx.commit()?;
     get(c, user, id).map_err(Refused::Db)?.ok_or(Refused::Missing)
 }
 

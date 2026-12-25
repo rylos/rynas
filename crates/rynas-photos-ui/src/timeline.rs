@@ -292,7 +292,9 @@ pub fn Grid(
     let (b2, l2) = (buckets.clone(), layouts.clone());
     let heights = Memo::new(move |_| {
         let g = geometry.get();
-        (0..n).map(|i| l2[i].get().map(|l| l.height).unwrap_or_else(|| estimate_month(&b2[i], &g)).round()).collect::<Vec<f64>>()
+        // a month whose last photo left takes no room, its title neither (`display` below)
+        let of = |l: Arc<MonthLayout>| if l.items.is_empty() { 0.0 } else { l.height };
+        (0..n).map(|i| l2[i].get().map(of).unwrap_or_else(|| estimate_month(&b2[i], &g)).round()).collect::<Vec<f64>>()
     });
     let offsets = Memo::new(move |_| {
         let mut acc = 0.0;
@@ -551,8 +553,9 @@ pub fn Grid(
                                 class="ph-month"
                                 style:top=move || format!("{}px", offsets.with(|o| o[i]))
                                 style:height=move || format!("{}px", heights.with(|h| h[i]))
+                                style:display=move || if heights.with(|h| h[i] == 0.0) { "none" } else { "" }
                             >
-                                <h2 class="ph-month-title">{label}<span class="ph-count">{count}" "{t("items")}</span></h2>
+                                <h2 class="ph-month-title">{label}<span class="ph-count">{move || crate::i18n::items(count() as usize)}</span></h2>
                                 <For each=move || items.get() key=item_key children=move |it| item_view(it, month, open, pick, sel) />
                             </section>
                         }

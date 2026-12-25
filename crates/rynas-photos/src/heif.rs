@@ -91,6 +91,10 @@ fn extents(iloc: &[u8], item: u32) -> Option<Vec<(u64, u64)>> {
         r.take(2)?; // data reference index
         let base = r.take(base_size)?;
         let n = r.take(2)?;
+        // extents that take no bytes: made up, only to keep this loop busy
+        if n > 1 && index_size + off_size + len_size == 0 {
+            return None;
+        }
         let mut out = Vec::new();
         for _ in 0..n {
             r.take(index_size)?;
@@ -147,7 +151,7 @@ pub fn exif_tiff<R: Read + Seek>(f: &mut R) -> Option<Vec<u8>> {
     let item = exif_item(iinf)?;
     let mut data = Vec::new();
     for (off, len) in extents(iloc, item)? {
-        if len == 0 || data.len() as u64 + len > MAX_EXIF || off.checked_add(len)? > end {
+        if len == 0 || (data.len() as u64).saturating_add(len) > MAX_EXIF || off.checked_add(len)? > end {
             return None;
         }
         f.seek(SeekFrom::Start(off)).ok()?;
@@ -208,5 +212,11 @@ pub(crate) mod tests {
         assert_eq!(exif_tiff(&mut std::io::Cursor::new(&f[..100])), None);
         assert_eq!(exif_tiff(&mut std::io::Cursor::new(vec![0xffu8; 64])), None);
         assert_eq!(exif_tiff(&mut std::io::Cursor::new(Vec::<u8>::new())), None);
+        // items with 65535 extents of no size each
+        let mut iloc = vec![0, 0, 0, 0, 0, 0, 0xFF, 0xFF];
+        for _ in 0..0xFFFF {
+            iloc.extend([0, 1, 0, 0, 0xFF, 0xFF]);
+        }
+        assert_eq!(extents(&iloc, 2), None);
     }
 }

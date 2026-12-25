@@ -42,6 +42,7 @@ pub fn SearchView(space: RwSignal<Space>, square: RwSignal<bool>, sel: Selection
             let now = query_now();
             if q.get_untracked() != now {
                 sel.clear();
+                bad.set(false);
                 text.set(now.clone());
                 q.set(now);
             }

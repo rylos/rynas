@@ -177,59 +177,72 @@ pub fn edit(c: &Connection, user: &str, req: &AssetEdit) -> Result<Result<EditRe
     Ok(Ok(EditResult { edited: tops.len() as u32, read_only }))
 }
 
-/// `GET asset/{id}/xmp`: the sidecar of photo `id` with its values as they are now (the user's
-/// edits over the file's), to write next to it: the editor's sidecar it already has (kept but for
-/// these values), else `<name>.xmp`. `None` when the user may not change the photo, or its
+/// `GET asset/{id}/xmp`: the sidecar of photo `id` to write next to it: the editor's sidecar it
+/// already has, where only what the user edited in Photos is replaced, else `<name>.xmp` with
+/// the photo's values as they are now. `None` when the user may not change the photo, or its
 /// sidecar is not one Photos can write into.
 pub fn sidecar(c: &Connection, user: &str, id: i64) -> Result<Option<rynas_api_types::photos::XmpSidecar>, String> {
+    use crate::xmp;
     use std::os::fd::AsFd;
+    // stars and description are the stack's (its top's edit), date and place the file's own
     let row = c
         .query_row(
-            "SELECT a.rel_path, l.kind, l.name, l.root, COALESCE(e.rating, a.rating), COALESCE(e.description, a.description),
-                    a.taken_at_utc, a.taken_tz, a.lat, a.lon
+            "SELECT a.rel_path, l.kind, l.name, l.root, COALESCE(t.rating, a.rating), COALESCE(t.description, a.description),
+                    a.taken_at_utc, a.taken_tz, a.lat, a.lon,
+                    t.rating IS NOT NULL, t.description IS NOT NULL, e.taken_utc IS NOT NULL, COALESCE(e.place, 0) = 1
              FROM asset a JOIN library l ON l.id = a.library_id
              JOIN library_reader r ON r.library_id = a.library_id AND r.user = ?2 AND r.write = 1
              LEFT JOIN asset_edit e ON e.asset_id = a.id
+             LEFT JOIN asset_edit t ON t.asset_id = COALESCE(a.stack_id, a.id)
              WHERE a.id = ?1",
             params![id, user],
             |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    crate::xmp::Values {
-                        rating: r.get::<_, Option<i64>>(4)?.and_then(|v| u8::try_from(v).ok()),
-                        description: r.get(5)?,
-                        taken: r.get::<_, Option<i64>>(6)?.map(|t| (t, None)),
-                        gps: None,
-                    },
-                    r.get::<_, Option<i32>>(7)?,
-                    r.get::<_, Option<f64>>(8)?,
-                    r.get::<_, Option<f64>>(9)?,
-                ))
+                let tz: Option<i32> = r.get(7)?;
+                let values = xmp::Values {
+                    rating: r.get::<_, Option<i64>>(4)?.and_then(|v| u8::try_from(v).ok()),
+                    description: r.get(5)?,
+                    taken: r.get::<_, Option<i64>>(6)?.map(|t| (t, tz)),
+                    gps: r.get::<_, Option<f64>>(8)?.zip(r.get::<_, Option<f64>>(9)?),
+                };
+                let edited: [bool; 4] = [r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?];
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, values, edited))
             },
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((rel, kind, library, Some(root), mut values, tz, lat, lon)) = row else { return Ok(None) };
-    values.taken = values.taken.map(|(t, _)| (t, tz));
-    values.gps = lat.zip(lon);
+    let Some((rel, kind, library, Some(root), mut values, edited)) = row else { return Ok(None) };
     // the sidecar an editor wrote, read as the daemon reads the library
     let dir = crate::fsafe::open_root(std::path::Path::new(&root)).map_err(|e| e.to_string())?;
-    let existing = crate::xmp::sidecars(&rel).into_iter().find_map(|s| {
-        let f = crate::fsafe::open_beneath(dir.as_fd(), &s).ok()?;
+    let mut existing = None;
+    for s in xmp::sidecars(&rel) {
+        let f = match crate::fsafe::open_beneath(dir.as_fd(), &s) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // there, but not to be read: never written over
+            Err(_) => return Ok(None),
+        };
         let mut text = String::new();
-        std::io::Read::read_to_string(&mut std::io::Read::take(f, crate::xmp::MAX_XMP as u64), &mut text).ok()?;
-        Some((s, text))
-    });
+        let read = std::io::Read::read_to_string(&mut std::io::Read::take(f, xmp::MAX_XMP as u64 + 1), &mut text);
+        if read.is_err() || text.len() > xmp::MAX_XMP {
+            return Ok(None);
+        }
+        existing = Some((s, text));
+        break;
+    }
     let (target, text, exists, ours) = match existing {
-        Some((s, t)) => match crate::xmp::write(Some(&t), &values) {
-            Some(text) => (s, text, true, t.contains(crate::xmp::TOOLKIT)),
-            None => return Ok(None),
-        },
-        None => (format!("{rel}.xmp"), crate::xmp::write(None, &values).unwrap_or_default(), false, false),
+        Some((s, t)) if t.contains(xmp::TOOLKIT) => (s, xmp::write(None, &values), true, true),
+        Some((s, t)) => {
+            let [rating, description, taken, place] = edited;
+            let mut props = Vec::new();
+            if rating { props.push(xmp::RATING) } else { values.rating = None }
+            if description { props.push(xmp::DESCRIPTION) } else { values.description = None }
+            if taken { props.push(xmp::TAKEN) } else { values.taken = None }
+            if place { props.push(xmp::PLACE) } else { values.gps = None }
+            (s, xmp::merge(&t, &values, &props), true, false)
+        }
+        None => (format!("{rel}.xmp"), xmp::write(None, &values), false, false),
     };
+    let Some(text) = text else { return Ok(None) };
     let (folder, name) = target.rsplit_once('/').map_or(("", target.as_str()), |(d, n)| (d, n));
     let base = if kind == "personal" { "/home/Photos".to_string() } else { format!("/{library}") };
     let dir = if folder.is_empty() { base } else { format!("{base}/{folder}") };
@@ -334,6 +347,31 @@ mod tests {
     }
 
     #[test]
+    fn an_editors_sidecar_keeps_what_was_not_edited() {
+        let c = index();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("a")).unwrap();
+        c.execute("UPDATE library SET root = ?1", [d.path().to_str().unwrap()]).unwrap();
+        edit(&c, "ann", &AssetEdit { rating: Some(4), ..req(&[10]) }).unwrap().unwrap();
+        // no sidecar yet: every value of the photo
+        let s = sidecar(&c, "ann", 10).unwrap().unwrap();
+        assert_eq!((s.dir.as_str(), s.name.as_str(), s.exists, s.ours), ("/Foto/a", "IMG_1.jpg.xmp", false, false));
+        assert!(s.text.contains("xmp:Rating=\"4\"") && s.text.contains("exif:GPSLatitude="));
+        assert!(sidecar(&c, "bob", 10).unwrap().is_none(), "reads only");
+        // an editor's, with its own date and place: only the stars change
+        let p = d.path().join("a/IMG_1.xmp");
+        let editor = "<x:xmpmeta><rdf:RDF><rdf:Description xmp:Rating=\"1\" exif:DateTimeOriginal=\"2001-02-03T04:05:06\" exif:GPSLatitude=\"1,2.0N\"/></rdf:RDF></x:xmpmeta>";
+        std::fs::write(&p, editor).unwrap();
+        let s = sidecar(&c, "ann", 10).unwrap().unwrap();
+        assert_eq!((s.name.as_str(), s.exists, s.ours), ("IMG_1.xmp", true, false));
+        assert!(s.text.contains("exif:DateTimeOriginal=\"2001-02-03T04:05:06\"") && s.text.contains("exif:GPSLatitude=\"1,2.0N\""), "{}", s.text);
+        assert_eq!((s.text.matches("xmp:Rating=").count(), s.text.contains("xmp:Rating=\"4\"")), (1, true), "{}", s.text);
+        // one that is not text is never written over
+        std::fs::write(&p, [0xFF, 0xFE, 0x3C, 0x00]).unwrap();
+        assert!(sidecar(&c, "ann", 10).unwrap().is_none());
+    }
+
+    #[test]
     fn date_and_place_survive_a_new_reading() {
         let c = index();
         let t = TakenEdit { local: 1_600_000_000, tz: Some(60) };
@@ -377,7 +415,7 @@ mod tests {
         edit(&c, "ann", &AssetEdit { turn: Some(-1), ..req(&[11]) }).unwrap().unwrap();
         assert_eq!(turn(11), 3);
         // the timeline's shape and version follow
-        let m = crate::timeline::month(&c, "ann", rynas_api_types::photos::Space::All, crate::timeline::Scope::Rows("1".into()), "2024-06").unwrap().unwrap();
+        let m = crate::timeline::month(&c, "ann", rynas_api_types::photos::Space::All, crate::timeline::Scope::Rows("1".into()), "2024-06").unwrap().unwrap().0;
         let k = m.id.iter().position(|&x| x == 11).unwrap();
         assert_eq!(m.r[k], 750);
         // a reader may not turn

@@ -2,7 +2,8 @@
 //! in, with what the album's owner reads now. The owner makes and removes them; a link may have
 //! a password (argon2), an end, downloads allowed or not, and the location shown or not (not by
 //! default: no coordinates or place names in the answers, the GPS of downloaded originals and
-//! clips sent as zeros, pictures whose GPS cannot be blanked downloaded as their preview).
+//! clips sent as zeros, pictures whose GPS cannot be blanked downloaded as their preview, such
+//! videos as their converted copy).
 //!
 //! rynas-web serves the page (`/s/<key>`) and forwards `/api/v1/public/photos/<key>/…` here
 //! without a user ([`crate::server`]); every asset asked for must belong to the link's album.
@@ -301,33 +302,85 @@ pub fn public_asset(mut a: rynas_api_types::photos::AssetInfo, l: &Link) -> ryna
     a
 }
 
-/// The byte ranges of a JPEG's GPS data (the GPS IFD's entries and the values they point to,
-/// and the pointer to it), from its first bytes; empty without any.
-pub fn jpeg_gps(head: &[u8]) -> Vec<(u64, u64)> {
+/// Words of an XMP packet that says where a picture was taken.
+const XMP_PLACE: [&[u8]; 6] = [b"GPS", b"Location", b":City", b":State", b":ProvinceState", b":Country"];
+
+/// IPTC datasets (of the record 2) that say it: content location (code, name), city,
+/// sublocation, province or state, country (code, name).
+const IPTC_PLACE: [u8; 7] = [26, 27, 90, 92, 95, 100, 101];
+
+/// Whether an XMP packet names a place.
+fn xmp_place(b: &[u8]) -> bool {
+    XMP_PLACE.iter().any(|w| b.windows(w.len()).any(|x| x == *w))
+}
+
+/// Whether an APP13 segment (an image editor's resources, the IPTC fields among them) names a
+/// place: a dataset of [`IPTC_PLACE`], or an EXIF or XMP block of its own.
+fn iptc_place(b: &[u8]) -> bool {
+    b.windows(3).any(|w| w[..2] == [0x1C, 2] && IPTC_PLACE.contains(&w[2])) || b.windows(6).any(|w| w[..5] == *b"8BIM\x04" && matches!(w[5], 0x22 | 0x23)) || xmp_place(b)
+}
+
+/// The byte ranges of a JPEG's location, from its first bytes: the GPS IFD's entries, the
+/// values they point to and the pointer to it, and the XMP and IPTC blocks when they name a
+/// place (all their segments: a value can go on in the next one). `None` when it cannot be told
+/// (not a JPEG, or its headers go on past `head`): then the file is not sent as it is.
+pub fn jpeg_gps(head: &[u8]) -> Option<Vec<(u64, u64)>> {
     let mut out = Vec::new();
+    // the XMP and the IPTC segments, and whether one of them names a place
+    let (mut xmp, mut iptc) = ((Vec::new(), false), (Vec::new(), false));
     if !head.starts_with(&[0xFF, 0xD8]) {
-        return out;
+        return None;
     }
     let mut i = 2usize;
-    while i + 4 <= head.len() && head[i] == 0xFF {
-        let marker = head[i + 1];
-        if marker == 0xDA || marker == 0xD9 {
-            break;
+    loop {
+        if *head.get(i)? != 0xFF {
+            return None;
         }
-        let len = usize::from(u16::from_be_bytes([head[i + 2], head[i + 3]]));
-        let body = i + 4;
-        if marker == 0xE1 && head.get(body..body + 6) == Some(b"Exif\0\0") {
-            let t = body + 6;
-            if let Some(r) = tiff_gps(&head[t..(i + 2 + len).min(head.len())]) {
-                out.extend(r.into_iter().map(|(a, b)| ((t + a) as u64, (t + b) as u64)));
+        let marker = *head.get(i + 1)?;
+        match marker {
+            // a fill byte
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0xDA | 0xD9 => {
+                for (segments, place) in [xmp, iptc] {
+                    if place {
+                        out.extend(segments);
+                    }
+                }
+                return Some(out);
+            }
+            // markers without a length
+            0x01 | 0xD0..=0xD7 => {
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes([*head.get(i + 2)?, *head.get(i + 3)?]));
+        let at = i + 4;
+        let body = head.get(at..i + 2 + len)?;
+        let whole = (at as u64, (at + body.len()) as u64);
+        if marker == 0xED {
+            iptc.0.push(whole);
+            iptc.1 |= iptc_place(body);
+        } else if marker == 0xE1 {
+            if let Some(t) = body.strip_prefix(b"Exif\0\0") {
+                // a block that cannot be followed goes whole
+                let ranges = tiff_gps(t).unwrap_or_else(|| vec![(0, t.len())]);
+                out.extend(ranges.into_iter().map(|(a, b)| ((at + 6 + a) as u64, (at + 6 + b) as u64)));
+            } else if body.starts_with(b"http://ns.adobe.com/") {
+                xmp.0.push(whole);
+                xmp.1 |= xmp_place(body);
             }
         }
         i += 2 + len;
     }
-    out
 }
 
-/// GPS ranges inside a TIFF block (offsets in it).
+/// GPS ranges inside a TIFF block (offsets in it), empty without any; `None` when it cannot
+/// be followed.
 fn tiff_gps(t: &[u8]) -> Option<Vec<(usize, usize)>> {
     let le = match t.get(0..2)? {
         b"II" => true,
@@ -348,8 +401,11 @@ fn tiff_gps(t: &[u8]) -> Option<Vec<(usize, usize)>> {
             ranges.push((at + 8, at + 12));
         }
     }
-    let g = gps?;
+    let Some(g) = gps else { return Some(ranges) };
     let gn = usize::from(u16_at(g)?);
+    if gn > 256 {
+        return None;
+    }
     let size_of = |ty: u16| match ty {
         1 | 2 | 6 | 7 => 1,
         3 | 8 => 2,
@@ -357,7 +413,7 @@ fn tiff_gps(t: &[u8]) -> Option<Vec<(usize, usize)>> {
         5 | 10 | 12 => 8,
         _ => 1,
     };
-    for e in 0..gn.min(256) {
+    for e in 0..gn {
         let at = g + 2 + e * 12;
         let (ty, count) = (u16_at(at + 2)?, u32_at(at + 4)? as usize);
         let bytes = count.saturating_mul(size_of(ty));
@@ -370,49 +426,288 @@ fn tiff_gps(t: &[u8]) -> Option<Vec<(usize, usize)>> {
     Some(ranges)
 }
 
-/// The byte ranges of a video's location (QuickTime `©xyz`, 3GPP `loci`, and any ISO 6709
-/// string such as `+45.4642+009.1900/` in its `moov`), from the whole `moov` box found in the
-/// file's bytes `from..to` (the whole file, or a clip inside a picture); empty without one.
-pub fn video_location(f: &std::fs::File, from: u64, to: u64) -> Vec<(u64, u64)> {
+/// The byte ranges of a JPEG file of `len` bytes that say where it was taken ([`jpeg_gps`]), those
+/// of the further pictures inside it too (a camera's own preview, the other eye of a 3D camera:
+/// each has its EXIF). `None` when it must not be sent as it is.
+pub fn picture_location(f: &std::fs::File, len: u64) -> Option<Vec<(u64, u64)>> {
     use std::os::unix::fs::FileExt;
-    let len = to;
+    let headers = |from: u64, to: u64| {
+        // they fit in the first bytes, seldom in many more (embedded depth maps)
+        [256u64 << 10, 8 << 20].into_iter().find_map(|size| {
+            let mut head = vec![0u8; size.min(to - from) as usize];
+            f.read_exact_at(&mut head, from).ok()?;
+            let mask = jpeg_gps(&head)?;
+            Some((head, mask))
+        })
+    };
+    let (head, mut out) = headers(0, len)?;
+    for (from, to) in more_pictures(&head) {
+        let to = to.min(len);
+        // an index left by an editor that dropped the pictures
+        if from >= to {
+            continue;
+        }
+        let mut start = [0u8; 2];
+        f.read_exact_at(&mut start, from).ok()?;
+        if start != [0xFF, 0xD8] {
+            // it no longer says where they are
+            return None;
+        }
+        match headers(from, to) {
+            Some((_, mask)) => out.extend(mask.into_iter().map(|(a, b)| (from + a, from + b))),
+            None => out.push((from, to)),
+        }
+    }
+    Some(out)
+}
+
+/// Where the further pictures of a JPEG are in its file, from its multi-picture index (CIPA
+/// DC-007: a TIFF block in an APP2 segment); at most 16.
+fn more_pictures(head: &[u8]) -> Vec<(u64, u64)> {
+    let mut i = 2usize;
+    let (at, t) = loop {
+        let (Some(&0xFF), Some(&marker)) = (head.get(i), head.get(i + 1)) else { return Vec::new() };
+        match marker {
+            0xFF => i += 1,
+            0xDA | 0xD9 => return Vec::new(),
+            0x01 | 0xD0..=0xD7 => i += 2,
+            _ => {
+                let Some(&[a, b]) = head.get(i + 2..i + 4) else { return Vec::new() };
+                let next = i + 2 + usize::from(u16::from_be_bytes([a, b]));
+                if marker == 0xE2
+                    && let Some(t) = head.get(i + 4..next).and_then(|s| s.strip_prefix(b"MPF\0"))
+                {
+                    break (i + 8, t);
+                }
+                i = next;
+            }
+        }
+    };
+    let le = t.starts_with(b"II");
+    let u16_at = |o: usize| t.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+    let u32_at = |o: usize| t.get(o..o + 4).map(|b| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) });
+    let entries = || {
+        let ifd = u32_at(4)? as usize;
+        (0..usize::from(u16_at(ifd)?)).map(|e| ifd + 2 + e * 12).find(|&e| u16_at(e) == Some(0xB002)).and_then(|e| Some((u32_at(e + 4)? as usize / 16, u32_at(e + 8)? as usize)))
+    };
+    let Some((n, list)) = entries() else { return Vec::new() };
+    (0..n.min(16))
+        .filter_map(|k| Some((u64::from(u32_at(list + k * 16 + 4)?), u64::from(u32_at(list + k * 16 + 8)?))))
+        // the first picture is the file's own, at 0; the others count from the block
+        .filter(|&(_, offset)| offset != 0)
+        .map(|(size, offset)| (at as u64 + offset, at as u64 + offset + size))
+        .collect()
+}
+
+/// Most boxes looked at in a video: a recording in thousands of fragments is not sent as it is.
+const MAX_BOXES: usize = 1024;
+
+/// The byte ranges of a video that may say where it was taken, in the file's bytes `from..to`
+/// (the whole file, or a clip inside a picture): the location itself (QuickTime `©xyz`, 3GPP
+/// `loci`, any ISO 6709 string such as `+45.4642+009.1900/`) and what is not known to be
+/// something else among the metadata. The boxes stay, so the video plays as before. `None` when it
+/// cannot be told or blanked (not an MP4 / QuickTime file, a track with a camera's or a drone's
+/// telemetry, subtitles with the position): the file must not be sent as it is.
+pub fn video_location(f: &std::fs::File, from: u64, to: u64) -> Option<Vec<(u64, u64)>> {
+    use std::os::unix::fs::FileExt;
+    let mut out = Vec::new();
+    let mut found = false;
     let mut at = from;
-    let mut hdr = [0u8; 16];
-    // the top-level boxes, to the moov
-    while at + 8 <= len {
-        if f.read_exact_at(&mut hdr[..8], at).is_err() {
-            return Vec::new();
+    // the top-level boxes
+    for _ in 0..MAX_BOXES {
+        if at >= to {
+            return found.then_some(out);
         }
-        let mut size = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
-        let head = if size == 1 {
-            if f.read_exact_at(&mut hdr[8..16], at + 8).is_err() {
-                return Vec::new();
+        let left = to - at;
+        if left < 8 {
+            out.push((at, to));
+            return found.then_some(out);
+        }
+        let mut hdr = [0u8; 16];
+        f.read_exact_at(&mut hdr[..8], at).ok()?;
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (mut size, head) = match u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) {
+            0 => (left, 8),
+            1 if left >= 16 => {
+                f.read_exact_at(&mut hdr[8..16], at + 8).ok()?;
+                (u64::from_be_bytes(hdr[8..16].try_into().ok()?), 16)
             }
-            size = u64::from_be_bytes(hdr[8..16].try_into().unwrap_or_default());
-            16
-        } else {
-            8
+            n => (u64::from(n), 8),
         };
-        if size == 0 {
-            size = len - at;
-        }
-        if size < head {
-            return Vec::new();
-        }
-        if &hdr[4..8] == b"moov" {
-            // a moov over 64 MiB is not a phone's
-            if size > 64 << 20 {
-                return Vec::new();
+        if size < head || size > left {
+            if &kind == b"mdat" {
+                // a recording cut short
+                size = left;
+            } else {
+                // after the video, bytes that are no box (a phone's own trailer): no player reads them
+                out.push((at, to));
+                return found.then_some(out);
             }
-            let mut moov = vec![0u8; size as usize];
-            if f.read_exact_at(&mut moov, at).is_err() {
-                return Vec::new();
+        }
+        match &kind {
+            b"moov" => {
+                // a moov over 64 MiB is not a phone's
+                if size > 64 << 20 {
+                    return None;
+                }
+                let mut moov = vec![0u8; size as usize];
+                f.read_exact_at(&mut moov, at).ok()?;
+                let more = moov_extras(&moov, head as usize)?;
+                out.extend(moov_location(&moov).into_iter().chain(more).map(|(a, b)| (at + a as u64, at + b as u64)));
+                found = true;
             }
-            return moov_location(&moov).into_iter().map(|(a, b)| (at + a as u64, at + b as u64)).collect();
+            // what plays the video
+            b"ftyp" | b"styp" | b"mdat" | b"moof" | b"mfra" | b"sidx" | b"ssix" | b"pdin" => {}
+            // everything else (a camera's `uuid` or `meta`, an old `moov` left in a `free`)
+            _ => out.push((at + head, at + size)),
         }
         at += size;
     }
-    Vec::new()
+    None
+}
+
+/// The boxes in `m[from..to]`: type, start and end of the body; `None` when they do not add up.
+fn boxes(m: &[u8], from: usize, to: usize) -> Option<Vec<([u8; 4], usize, usize)>> {
+    let mut out = Vec::new();
+    let mut at = from;
+    // (four zero bytes may end a list of user data)
+    while at + 8 <= to {
+        let h = m.get(at..at + 8)?;
+        let (size, head) = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize {
+            0 => (to - at, 8),
+            1 => (usize::try_from(u64::from_be_bytes(m.get(at + 8..at + 16)?.try_into().ok()?)).ok()?, 16),
+            n => (n, 8),
+        };
+        if size < head || size > to - at {
+            return None;
+        }
+        out.push(([h[4], h[5], h[6], h[7]], at + head, at + size));
+        at += size;
+    }
+    Some(out)
+}
+
+/// The first box of type `kind` of a list from [`boxes`].
+fn first(list: &[([u8; 4], usize, usize)], kind: &[u8; 4]) -> Option<(usize, usize)> {
+    list.iter().find(|b| &b.0 == kind).map(|b| (b.1, b.2))
+}
+
+/// What of a moov box (its body starts at `body`) may say where the video was taken besides
+/// [`moov_location`]: the metadata not known to be something else. `None` when a track may.
+fn moov_extras(m: &[u8], body: usize) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    let mut tracks = 0;
+    for (kind, a, b) in boxes(m, body, m.len())? {
+        match &kind {
+            b"mvhd" | b"mvex" | b"iods" => {}
+            b"udta" => user_data(m, a, b, &mut out),
+            b"meta" => meta_items(m, a, b, &mut out),
+            b"trak" => {
+                tracks += 1;
+                let track = boxes(m, a, b)?;
+                if !plain_track(m, &track)? {
+                    return None;
+                }
+                for &(kind, a, b) in &track {
+                    match &kind {
+                        b"udta" => user_data(m, a, b, &mut out),
+                        b"meta" => meta_items(m, a, b, &mut out),
+                        b"uuid" | b"free" | b"skip" => out.push((a, b)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => out.push((a, b)),
+        }
+    }
+    (tracks > 0).then_some(out)
+}
+
+/// Whether a track (its boxes) is picture, sound, a time code, or timed metadata whose own
+/// description says it is no position: what a phone writes about faces, orientation and still
+/// images. `None` when its boxes do not add up.
+fn plain_track(m: &[u8], track: &[([u8; 4], usize, usize)]) -> Option<bool> {
+    let (a, b) = first(track, b"mdia")?;
+    let media = boxes(m, a, b)?;
+    let (a, b) = first(&media, b"hdlr")?;
+    // version and flags, the component's type, then the handler
+    match m.get(a + 8..b.min(a + 12))? {
+        // (`odsm` and `sdsm`: the object descriptors of the first MP4 files)
+        b"vide" | b"auxv" | b"soun" | b"tmcd" | b"odsm" | b"sdsm" => return Some(true),
+        b"meta" => {}
+        _ => return Some(false),
+    }
+    let (a, b) = first(&media, b"minf")?;
+    let (a, b) = first(&boxes(m, a, b)?, b"stbl")?;
+    let (a, b) = first(&boxes(m, a, b)?, b"stsd")?;
+    // version and flags, the number of entries, then the entries
+    let entries = boxes(m, a + 8, b)?;
+    Some(
+        !entries.is_empty()
+            && entries.iter().all(|&(kind, a, b)| match &kind {
+                // the names of its values are in the entry
+                b"mebx" => !names_position(&m[a..b]),
+                // a motion photo's description of its picture (`application/…-image-meta`)
+                b"mett" => m[a..b].windows(11).any(|w| w == b"-image-meta"),
+                _ => false,
+            }),
+    )
+}
+
+/// Whether the name of a metadata value (or the value itself) speaks of a position.
+fn names_position(b: &[u8]) -> bool {
+    [&b"location"[..], b"gps", b"latitude"].iter().any(|w| b.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w)))
+}
+
+/// The parts of a `udta` box's body to blank: every value but the texts that are no position
+/// (title, make, model, software, date…).
+fn user_data(m: &[u8], from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+    let Some(values) = boxes(m, from, to) else {
+        out.push((from, to));
+        return;
+    };
+    for (kind, a, b) in values {
+        match &kind {
+            b"\xA9xyz" => out.push((a, b)),
+            &[0xA9, ..] | b"name" | b"titl" | b"cprt" | b"auth" => {}
+            b"meta" => meta_items(m, a, b, out),
+            _ => out.push((a, b)),
+        }
+    }
+}
+
+/// The parts of a `meta` box's body to blank: the values named after a position (`keys` and
+/// `ilst`, or an `ilst` alone), and what is neither.
+fn meta_items(m: &[u8], from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+    // MP4 puts a version before the boxes, QuickTime does not
+    let inner = [from, from + 4].into_iter().find_map(|a| boxes(m, a, to).filter(|v| v.first().is_some_and(|b| &b.0 == b"hdlr")));
+    let Some(inner) = inner else {
+        out.push((from, to));
+        return;
+    };
+    let keys = first(&inner, b"keys").map(|(a, b)| boxes(m, a + 8, b).unwrap_or_default());
+    for &(kind, a, b) in &inner {
+        match &kind {
+            b"hdlr" | b"keys" => {}
+            b"ilst" => match boxes(m, a, b) {
+                None => out.push((a, b)),
+                Some(values) => {
+                    for (kind, a, b) in values {
+                        let position = match &keys {
+                            // the value's type is the number of its key, from 1
+                            Some(k) => k.get((u32::from_be_bytes(kind) as usize).wrapping_sub(1)).is_none_or(|k| names_position(&m[k.1..k.2])),
+                            None => &kind == b"\xA9xyz" || names_position(&m[a..b]),
+                        };
+                        if position {
+                            // after the `data` box's own header, its type and its language
+                            out.push(((a + 16).min(b), b));
+                        }
+                    }
+                }
+            },
+            _ => out.push((a, b)),
+        }
+    }
 }
 
 /// Location ranges inside a moov box's bytes.
@@ -474,7 +769,7 @@ fn iso6709_len(s: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rynas_api_types::photos::AlbumCreate;
 
@@ -560,12 +855,30 @@ mod tests {
         j.extend(b"Exif\0\0");
         j.extend(&t);
         j.extend([0xFF, 0xDA]);
-        let r = jpeg_gps(&j);
+        let r = jpeg_gps(&j).unwrap();
         let base = 12u64;
         assert!(r.contains(&(base + 18, base + 22)), "the pointer: {r:?}");
         assert!(r.contains(&(base + 44, base + 68)), "the latitude values: {r:?}");
         assert!(r.contains(&(base + 26, base + 44)), "the GPS IFD: {r:?}");
-        assert!(jpeg_gps(b"\x89PNG").is_empty());
+        assert_eq!(jpeg_gps(b"\x89PNG"), None, "never sent as it is");
+        assert_eq!(jpeg_gps(&j[..j.len() - 2]), None, "the headers go on");
+        // a fill byte before a segment, and a GPS pointer out of the block: all of it goes
+        let mut bad = j.clone();
+        bad.insert(2, 0xFF);
+        let at = 13 + 18;
+        bad[at..at + 4].copy_from_slice(&[0, 0, 0xFF, 0xF0]);
+        assert_eq!(jpeg_gps(&bad).unwrap(), [(13, 13 + t.len() as u64)]);
+        // coordinates in the XMP packet
+        let seg = |x: &[u8]| {
+            let mut j = vec![0xFF, 0xD8, 0xFF, 0xE1];
+            j.extend(((x.len() + 2) as u16).to_be_bytes());
+            j.extend(x);
+            j.extend([0xFF, 0xDA]);
+            j
+        };
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x exif:GPSLatitude=\"45,1N\"/>";
+        assert_eq!(jpeg_gps(&seg(xmp)).unwrap(), [(6, 6 + xmp.len() as u64)]);
+        assert!(jpeg_gps(&seg(b"http://ns.adobe.com/xap/1.0/\0<x xmp:Rating=\"5\"/>")).unwrap().is_empty());
         // QuickTime and ISO 6709
         let mut m = b"\0\0\0\x20moov".to_vec();
         m.extend(b"\0\0\0\x14\xA9xyz+45.46+009.19/");
@@ -574,5 +887,185 @@ mod tests {
         assert!(r.contains(&(16, 28)), "{r:?}");
         assert!(r.iter().any(|&(a, b)| &m[a..b] == b"+12.3456-078.9012+123.4/"), "{r:?}");
         assert_eq!(iso6709_len(b"+1.0+2.0/"), None, "two digits of latitude");
+    }
+
+    #[test]
+    fn iptc_names_a_place() {
+        // a JPEG of the APP13 and APP1 segments given
+        let jpeg = |segments: &[(u8, &[u8])]| {
+            let mut j = vec![0xFF, 0xD8];
+            for (marker, body) in segments {
+                j.extend([0xFF, *marker]);
+                j.extend(((body.len() + 2) as u16).to_be_bytes());
+                j.extend(*body);
+            }
+            j.extend([0xFF, 0xDA]);
+            j
+        };
+        let city = b"8BIM\x04\x04\0\0\0\0\0\x0A\x1C\x02\x5A\0\x05Milan";
+        let caption = b"8BIM\x04\x04\0\0\0\0\0\x0A\x1C\x02\x78\0\x05Ciao!";
+        let end = |b: &[u8]| 6 + b.len() as u64;
+        assert_eq!(jpeg_gps(&jpeg(&[(0xED, city)])).unwrap(), [(6, end(city))]);
+        assert!(jpeg_gps(&jpeg(&[(0xED, caption)])).unwrap().is_empty());
+        // a value can go on in the next segment: both go
+        assert_eq!(jpeg_gps(&jpeg(&[(0xED, city), (0xED, b"o")])).unwrap(), [(6, end(city)), (end(city) + 4, end(city) + 5)]);
+        // the camera's EXIF kept by an editor among its resources
+        assert_eq!(jpeg_gps(&jpeg(&[(0xED, b"8BIM\x04\x22\0\0")])).unwrap(), [(6, 14)]);
+        // the region alone, in the XMP packet
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x photoshop:State=\"Lazio\"/>";
+        assert_eq!(jpeg_gps(&jpeg(&[(0xE1, xmp)])).unwrap(), [(6, end(xmp))]);
+    }
+
+    #[test]
+    fn pictures_inside_a_picture_lose_the_place_too() {
+        let segment = |marker: u8, body: &[u8]| {
+            let mut s = vec![0xFF, marker];
+            s.extend(((body.len() + 2) as u16).to_be_bytes());
+            s.extend(body);
+            s
+        };
+        // a file of a picture whose index names another one `skip` bytes after its end
+        let file = |second: &[u8], skip: u32| {
+            // the index: one IFD entry (MPEntry, two pictures) and its two records at 26
+            let block = |offset: u32| {
+                let mut t = b"MPF\0II\x2A\0\x08\0\0\0\x01\0\x02\xB0\x07\0\x20\0\0\0\x1A\0\0\0\0\0\0\0".to_vec();
+                for (size, offset) in [(0u32, 0u32), (second.len() as u32, offset)] {
+                    t.extend([0u8; 4]);
+                    t.extend(size.to_le_bytes());
+                    t.extend(offset.to_le_bytes());
+                    t.extend([0u8; 4]);
+                }
+                t
+            };
+            let picture = |offset: u32| [vec![0xFF, 0xD8], segment(0xE2, &block(offset)), vec![0xFF, 0xDA, 1, 2, 3, 0xFF, 0xD9]].concat();
+            let len = picture(0).len();
+            // offsets count from the block after its name: 2 + 4 + 4 bytes into the file
+            let mut j = picture(len as u32 - 10 + skip);
+            j.extend(second);
+            let mut f = tempfile::tempfile().unwrap();
+            std::io::Write::write_all(&mut f, &j).unwrap();
+            (f, len as u64, j.len() as u64)
+        };
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x exif:GPSLatitude=\"45,1N\"/>";
+        let second = [vec![0xFF, 0xD8], segment(0xE1, xmp), vec![0xFF, 0xDA, 9, 9]].concat();
+        let (f, at, len) = file(&second, 0);
+        assert_eq!(picture_location(&f, len), Some(vec![(at + 6, at + 6 + xmp.len() as u64)]));
+        // without a place: sent as it is
+        let (f, _, len) = file(&[0xFF, 0xD8, 0xFF, 0xDA, 9], 0);
+        assert_eq!(picture_location(&f, len), Some(Vec::new()));
+        // headers that cannot be followed: that picture goes whole, the file's own stays
+        let (f, at, len) = file(&[0xFF, 0xD8, 7, 7, 7], 0);
+        assert_eq!(picture_location(&f, len), Some(vec![(at, len)]));
+        // an index that no longer matches the file, and one whose pictures are gone
+        let (f, _, len) = file(&second, 3);
+        assert_eq!(picture_location(&f, len), None);
+        let (f, _, len) = file(&second, 100_000);
+        assert_eq!(picture_location(&f, len), Some(Vec::new()));
+    }
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend(kind);
+        v.extend(body);
+        v
+    }
+
+    /// A track: its handler and the entry that describes its samples.
+    fn track(handler: &[u8; 4], entry: &[u8]) -> Vec<u8> {
+        let hdlr = bx(b"hdlr", &[&[0u8; 8][..], handler, &[0u8; 13]].concat());
+        let stsd = bx(b"stsd", &[&[0u8, 0, 0, 0, 0, 0, 0, 1][..], entry].concat());
+        let minf = bx(b"minf", &bx(b"stbl", &stsd));
+        bx(b"trak", &bx(b"mdia", &[hdlr, minf].concat()))
+    }
+
+    /// A video with a picture and a sound track, `tracks` and what else its `moov` holds.
+    pub(crate) fn video(tracks: &[Vec<u8>], more: &[u8]) -> Vec<u8> {
+        let mut moov = bx(b"mvhd", &[0; 100]);
+        moov.extend(track(b"vide", &bx(b"avc1", &[0; 70])));
+        moov.extend(track(b"soun", &bx(b"mp4a", &[0; 20])));
+        moov.extend(tracks.concat());
+        moov.extend(more);
+        [bx(b"ftyp", b"isom\0\0\0\0isom"), bx(b"mdat", &[0xAA; 64]), bx(b"moov", &moov)].concat()
+    }
+
+    /// `v` as a link that hides the location sends it, `None` when it does not.
+    fn sent(v: &[u8]) -> Option<Vec<u8>> {
+        use std::io::Write;
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(v).unwrap();
+        let mut out = v.to_vec();
+        for (a, b) in video_location(&f, 0, v.len() as u64)? {
+            out[a as usize..b as usize].fill(0);
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn videos_whose_tracks_may_say_the_place_are_not_sent() {
+        let plain = video(&[], &[]);
+        assert_eq!(sent(&plain), Some(plain.clone()));
+        // cameras' and drones' telemetry, subtitles, an unknown handler
+        for t in [
+            track(b"meta", &bx(b"gpmd", &[0; 8])),
+            track(b"meta", &bx(b"rtmd", &[0; 8])),
+            track(b"camm", &bx(b"camm", &[0; 8])),
+            track(b"text", &bx(b"text", &[0; 8])),
+            track(b"sbtl", &bx(b"tx3g", &[0; 8])),
+            track(b"meta", &bx(b"mett", b"\0\0\0\0\0\0\0\x01\0application/gpx\0")),
+            track(b"meta", &bx(b"mebx", &bx(b"keys", b"mdtacom.example.Location.ISO6709"))),
+            track(b"meta", &[]),
+            bx(b"trak", &[]),
+        ] {
+            assert_eq!(sent(&video(std::slice::from_ref(&t), &[])), None, "{}", String::from_utf8_lossy(&t));
+        }
+        // what a phone writes about its pictures, a time code
+        for t in [
+            track(b"meta", &bx(b"mebx", &bx(b"keys", b"mdtacom.example.video-orientation"))),
+            track(b"meta", &bx(b"mett", b"\0\0\0\0\0\0\0\x01\0application/motionphoto-image-meta\0")),
+            track(b"tmcd", &bx(b"tmcd", &[0; 8])),
+        ] {
+            let v = video(&[t], &[]);
+            assert_eq!(sent(&v), Some(v.clone()));
+        }
+        // other containers, no tracks, nothing
+        assert_eq!(sent(b"\x1A\x45\xDF\xA3\x01\0\0\0\0\0\0\x1F LOCATION +45.4642+009.1900/"), None);
+        assert_eq!(sent(&[bx(b"ftyp", b"isom"), bx(b"moov", &bx(b"mvhd", &[0; 100]))].concat()), None);
+        assert_eq!(sent(b""), None);
+        // a recording cut short after its `moov`
+        let mut cut = [plain, bx(b"mdat", &[0xAA; 64])].concat();
+        cut.truncate(cut.len() - 10);
+        assert_eq!(sent(&cut), Some(cut.clone()));
+    }
+
+    #[test]
+    fn videos_lose_what_may_say_the_place() {
+        let item = |kind: [u8; 4], text: &[u8]| bx(&kind, &bx(b"data", &[&[0u8, 0, 0, 1, 0, 0, 0, 0][..], text].concat()));
+        let hdlr = bx(b"hdlr", &[0; 24]);
+        let udta = bx(
+            b"udta",
+            &[
+                bx(b"\xA9mak", b"\0\x05\x15\xC7Maker"),
+                bx(b"\xA9xyz", b"\0\x12\x15\xC7+45.4642+009.1900/"),
+                bx(b"PLCE", b"Piazza Duomo"),
+                // MP4's own form: a version before the boxes, no keys
+                bx(b"meta", &[&[0u8; 4][..], &hdlr, &bx(b"ilst", &[item(*b"\xA9too", b"Encoder 5"), item(*b"----", b"GPSPosition 9 E")].concat())].concat()),
+                // the zeros that end a list
+                vec![0; 4],
+            ]
+            .concat(),
+        );
+        let keys = [&[0u8, 0, 0, 0, 0, 0, 0, 2][..], &bx(b"mdta", b"com.example.model"), &bx(b"mdta", b"com.example.location.name")].concat();
+        let list = [item(1u32.to_be_bytes(), b"Model 3"), item(2u32.to_be_bytes(), b"Milano"), item(9u32.to_be_bytes(), b"Unknown")].concat();
+        let meta = bx(b"meta", &[hdlr.clone(), bx(b"keys", &keys), bx(b"ilst", &list)].concat());
+        let v = [video(&[], &[udta, meta].concat()), bx(b"uuid", b"exif:GPSLatitude 45,27N"), b"SEFT 45.4642, 9.19".to_vec()].concat();
+        let out = sent(&v).unwrap();
+        assert_eq!(out.len(), v.len());
+        let has = |w: &[u8]| out.windows(w.len()).any(|x| x == w);
+        for kept in [&b"Maker"[..], b"Encoder 5", b"Model 3", b"uuid", b"PLCE", &[0xAAu8; 64]] {
+            assert!(has(kept), "{}", String::from_utf8_lossy(kept));
+        }
+        for gone in [&b"45.46"[..], b"009.19", b"Piazza", b"9 E", b"Milano", b"Unknown", b"45,27", b"SEFT"] {
+            assert!(!has(gone), "{}", String::from_utf8_lossy(gone));
+        }
     }
 }

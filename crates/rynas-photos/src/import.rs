@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use rusqlite::{Connection, params};
-use rynas_api_types::photos::{AlbumCreate, AlbumKind, ImportResult};
+use rynas_api_types::photos::{ALBUM_NAME_MAX, AlbumCreate, AlbumKind, ImportResult, MAX_IDS};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -146,32 +146,40 @@ pub fn import(c: &Connection, user: &str, x: &Export) -> Result<Result<ImportRes
     for a in x.albums.iter().filter(|a| a.user == me) {
         let ids: Vec<i64> = a.items.iter().filter_map(|i| by_item.get(i)).filter_map(|f| found(f)).collect();
         res.photos_missing += (a.items.len() - ids.len()) as u32;
-        let name = a.name.trim();
+        // as an album of Photos may be named, also to find the one made by an import before
+        let name: String = a.name.chars().filter(|c| !c.is_control()).collect();
+        let name: String = name.trim().chars().take(ALBUM_NAME_MAX).collect();
+        let name = name.trim_end();
         if name.is_empty() {
             continue;
         }
         let existing: Option<i64> = c
             .query_row("SELECT id FROM album WHERE owner = ?1 AND kind = 'manual' AND name = ?2", params![user, name], |r| r.get(0))
             .ok();
-        match existing {
+        let id = match existing {
             Some(id) => {
-                let ch = crate::albums::add(c, user, id, &ids).map_err(|e| format!("{e:?}"))?;
-                res.photos_added += ch.changed;
                 res.albums_updated += 1;
+                id
             }
             None => {
-                let created = crate::albums::create(c, user, &AlbumCreate { name: name.chars().take(rynas_api_types::photos::ALBUM_NAME_MAX).collect(), kind: AlbumKind::Manual, ids, ..Default::default() })
-                    .map_err(|e| format!("{e:?}"))?;
-                res.photos_added += created.items;
+                let created = match crate::albums::create(c, user, &AlbumCreate { name: name.to_string(), kind: AlbumKind::Manual, ..Default::default() }) {
+                    Ok(a) => a,
+                    Err(crate::albums::Refused::Bad(_, m)) => return Ok(Err(m)),
+                    Err(e) => return Err(format!("{e:?}")),
+                };
                 res.albums_created += 1;
+                created.id
             }
+        };
+        for some in ids.chunks(MAX_IDS) {
+            res.photos_added += crate::albums::add(c, user, id, some).map_err(|e| format!("{e:?}"))?.changed;
         }
     }
 
     let favs: Vec<i64> = x.favorites.iter().filter(|f| f.user == me).filter_map(|f| by_file.get(&f.file)).filter_map(|f| found(f)).collect();
-    if !favs.is_empty() {
-        let r = crate::marks::mark(c, user, &rynas_api_types::photos::MarkRequest { ids: favs, favorite: Some(true), archived: None })?;
-        res.favorites = r.marked;
+    for some in favs.chunks(MAX_IDS) {
+        let r = crate::marks::mark(c, user, &rynas_api_types::photos::MarkRequest { ids: some.to_vec(), favorite: Some(true), archived: None })?;
+        res.favorites += r.marked;
     }
 
     // the names of people: the user's own and those of the shared space (user 0)
@@ -225,6 +233,15 @@ mod tests {
         // again: completed, nothing twice
         let r = import(&c, "marco", &x).unwrap().unwrap();
         assert_eq!((r.albums_created, r.albums_updated, r.photos_added), (0, 1, 0));
+        // more photos than one request takes, in an album whose name Photos would refuse
+        let long = format!("A\t{}", "x".repeat(ALBUM_NAME_MAX));
+        let mut big: Export = serde_json::from_str(json).unwrap();
+        big.albums = vec![Album { user: 1, name: long, items: vec![1; MAX_IDS + 1] }];
+        big.favorites = (0..=MAX_IDS).map(|_| Favorite { file: 1, user: 1 }).collect();
+        for made in [1, 0] {
+            let r = import(&c, "marco", &big).unwrap().unwrap();
+            assert_eq!((r.albums_created, r.albums_updated, r.photos_added), (made, 1 - made, made));
+        }
         // someone with no user in the export, a file of another kind
         assert!(!import(&c, "eve", &x).unwrap().unwrap().user_found);
         let bad: Export = serde_json::from_str(r#"{"format":"x"}"#).unwrap();

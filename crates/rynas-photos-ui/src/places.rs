@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use rynas_api_types::photos::{PlaceEntry, PlaceList, PlaceName};
 
 use crate::api::{self, Fail};
-use crate::i18n::{country_name, lang, t};
+use crate::i18n::{country_name, items, lang, t};
 
 /// The town and region in the page's language: its own names where GeoNames has them
 /// ("Roma", "Lombardia" in Italian), else the international ones.
@@ -98,7 +98,7 @@ fn PlaceCards(data: LocalResource<Result<PlaceList, Fail>>, nav: Callback<String
                         <div class="ph-places">
                             {groups.into_iter().map(|(_, country, n, entries)| view! {
                                 <section class="ph-place-group">
-                                    <h3 class="ph-place-country">{country}<span class="ph-folder-count">" · "{n}" "{t("items")}</span></h3>
+                                    <h3 class="ph-place-country">{country}<span class="ph-folder-count">" · "{items(n as usize)}</span></h3>
                                     <div class="ph-cards">{entries.into_iter().map(|e| card(e, nav)).collect_view()}</div>
                                 </section>
                             }).collect_view()}
@@ -132,7 +132,7 @@ fn card(e: PlaceEntry, nav: Callback<String>) -> impl IntoView {
                 }}
             </span>
             <span class="ph-folder-name">{city}</span>
-            <span class="ph-folder-count">{(!sub.is_empty()).then(|| format!("{sub} · "))}{e.items}" "{t("items")}</span>
+            <span class="ph-folder-count">{(!sub.is_empty()).then(|| format!("{sub} · "))}{items(e.items as usize)}</span>
         </a>
     }
 }

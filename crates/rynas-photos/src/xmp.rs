@@ -168,8 +168,11 @@ pub struct Values {
 /// How a sidecar Photos made says so (`x:xmptk`).
 pub const TOOLKIT: &str = "x:xmptk=\"rynas Photos\"";
 
-/// The properties Photos writes, removed from an editor's sidecar before its own go in.
-const OURS: [&str; 6] = ["xmp:Rating", "dc:description", "exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
+/// The properties Photos writes: rating, description, date and place.
+pub const RATING: &[&str] = &["xmp:Rating"];
+pub const DESCRIPTION: &[&str] = &["dc:description"];
+pub const TAKEN: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
+pub const PLACE: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude"];
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -281,10 +284,8 @@ fn without_our_block(text: &str) -> String {
     s
 }
 
-/// The sidecar to write: `existing` (an editor's, kept whole but for the properties Photos
-/// writes) with Photos' values in a description of their own, or a new one. `None` when
-/// `existing` is not an XMP packet Photos can place them in.
-pub fn write(existing: Option<&str>, v: &Values) -> Option<String> {
+/// Photos' own description, with the values of `v`.
+fn block(v: &Values) -> String {
     let mut attrs = String::new();
     if let Some(r) = v.rating.filter(|r| (1..=5).contains(r)) {
         attrs.push_str(&format!("\n   xmp:Rating=\"{r}\""));
@@ -300,26 +301,36 @@ pub fn write(existing: Option<&str>, v: &Values) -> Option<String> {
         format!("\n   <dc:description>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n    </rdf:Alt>\n   </dc:description>", escape(d))
     });
     let ns = "xmlns:rynas=\"https://github.com/rylos/rynas/ns/photos/1.0/\"\n   xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n   xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n   xmlns:exif=\"http://ns.adobe.com/exif/1.0/\"\n   xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"";
-    let block = match desc {
+    match desc {
         Some(d) => format!("  <rdf:Description rdf:about=\"\"\n   {ns}{attrs}>{d}\n  </rdf:Description>\n"),
         None => format!("  <rdf:Description rdf:about=\"\"\n   {ns}{attrs}/>\n"),
-    };
-    // one Photos made: written again from the start
-    let existing = existing.filter(|t| !t.contains(TOOLKIT));
-    match existing {
-        None => Some(format!(
-            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" {TOOLKIT}>\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n{block} </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n"
-        )),
-        Some(text) => {
-            let mut s = without_our_block(text);
-            for n in OURS {
-                s = without(&s, n);
-            }
-            let at = s.rfind("</rdf:RDF>")?;
-            s.insert_str(at, &block);
-            Some(s)
-        }
     }
+}
+
+/// The sidecar to write: `existing` (an editor's, kept whole but for the properties Photos
+/// writes) with Photos' values in a description of their own, or a new one. `None` when
+/// `existing` is not an XMP packet Photos can place them in.
+pub fn write(existing: Option<&str>, v: &Values) -> Option<String> {
+    // one Photos made: written again from the start
+    match existing.filter(|t| !t.contains(TOOLKIT)) {
+        Some(text) => merge(text, v, &[RATING, DESCRIPTION, TAKEN, PLACE]),
+        None => Some(format!(
+            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" {TOOLKIT}>\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n{} </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n",
+            block(v)
+        )),
+    }
+}
+
+/// An editor's sidecar with the values of `v` in place of its own `props`, and the rest as the
+/// editor wrote it. `None` when `text` is not an XMP packet Photos can place them in.
+pub fn merge(text: &str, v: &Values, props: &[&[&str]]) -> Option<String> {
+    let mut s = without_our_block(text);
+    for n in props.iter().copied().flatten() {
+        s = without(&s, n);
+    }
+    let at = s.rfind("</rdf:RDF>")?;
+    s.insert_str(at, &block(v));
+    Some(s)
 }
 
 #[cfg(test)]
@@ -398,6 +409,9 @@ mod tests {
         let again = write(Some(&ed), &Values { rating: Some(3), ..Default::default() }).unwrap();
         assert_eq!((again.matches("xmlns:rynas=").count(), again.matches("<rdf:Description").count()), (1, 2), "{again}");
         assert_eq!(parse(&again).rating, Some(3));
+        // only what was edited is replaced: a rating does not touch the editor's description
+        let one = merge(LIGHTROOM, &Values { rating: Some(1), ..Default::default() }, &[RATING]).unwrap();
+        assert_eq!(parse(&one), Xmp { rating: Some(1), description: parse(LIGHTROOM).description }, "{one}");
         // one Photos made: written again from the start
         assert_eq!(write(Some(&new), &v), write(None, &v));
         // no rating, no date: only the namespaces

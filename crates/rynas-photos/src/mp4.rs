@@ -69,6 +69,21 @@ fn children<R: Read + Seek>(r: &mut R, start: u64, end: u64, kind: &[u8; 4], cou
     out
 }
 
+/// The first child of type `kind`: the boxes after it are not looked at (a long fragmented file
+/// has thousands after its `moov`).
+fn child<R: Read + Seek>(r: &mut R, start: u64, end: u64, kind: &[u8; 4], count: &mut usize) -> Option<(u64, u64)> {
+    let mut at = start;
+    while *count < MAX_BOXES {
+        *count += 1;
+        let b = read_box(r, at, end)?;
+        if &b.kind == kind {
+            return Some((b.body, b.end));
+        }
+        at = b.end;
+    }
+    None
+}
+
 fn bytes<R: Read + Seek>(r: &mut R, at: u64, n: usize) -> Option<Vec<u8>> {
     r.seek(SeekFrom::Start(at)).ok()?;
     let mut v = vec![0u8; n];
@@ -86,8 +101,8 @@ fn be64(b: &[u8], i: usize) -> Option<u64> {
 
 /// `moov/mvex/mehd`: the whole length of a fragmented file, in the movie's time scale.
 fn fragment_duration<R: Read + Seek>(r: &mut R, mstart: u64, mend: u64, count: &mut usize) -> Option<u64> {
-    let &(s, e) = children(r, mstart, mend, b"mvex", count).first()?;
-    let &(hs, he) = children(r, s, e, b"mehd", count).first()?;
+    let (s, e) = child(r, mstart, mend, b"mvex", count)?;
+    let (hs, he) = child(r, s, e, b"mehd", count)?;
     let b = bytes(r, hs, (he - hs).min(12) as usize)?;
     if b.first() == Some(&1) { be64(&b, 4) } else { be32(&b, 4).map(u64::from) }
 }
@@ -96,9 +111,9 @@ fn fragment_duration<R: Read + Seek>(r: &mut R, mstart: u64, mend: u64, count: &
 pub fn probe<R: Read + Seek>(r: &mut R) -> Option<Info> {
     let len = r.seek(SeekFrom::End(0)).ok()?;
     let mut count = 0;
-    let (mstart, mend) = *children(r, 0, len, b"moov", &mut count).first()?;
+    let (mstart, mend) = child(r, 0, len, b"moov", &mut count)?;
     let mut info = Info::default();
-    if let Some(&(s, e)) = children(r, mstart, mend, b"mvhd", &mut count).first() {
+    if let Some((s, e)) = child(r, mstart, mend, b"mvhd", &mut count) {
         let b = bytes(r, s, (e - s).min(32) as usize)?;
         let (created, scale, duration) = if b.first() == Some(&1) {
             (be64(&b, 4)? as i64, be32(&b, 20)?, be64(&b, 24)?)
@@ -112,13 +127,13 @@ pub fn probe<R: Read + Seek>(r: &mut R) -> Option<Info> {
             info.duration_ms = Some(duration.saturating_mul(1000) / u64::from(scale));
         }
         // 1904 itself (0) is what writers put when they know no date; refuse the absurd too
-        let unix = created - EPOCH_1904;
+        let unix = created.saturating_sub(EPOCH_1904);
         if created > 0 && (946_684_800..4_102_444_800).contains(&unix) {
             info.created = Some(unix);
         }
     }
     for (ts, te) in children(r, mstart, mend, b"trak", &mut count) {
-        let Some(&(s, e)) = children(r, ts, te, b"tkhd", &mut count).first() else { continue };
+        let Some((s, e)) = child(r, ts, te, b"tkhd", &mut count) else { continue };
         let b = bytes(r, s, (e - s).min(96) as usize)?;
         // after version/flags: times and id, then reserved, layer, group, volume, the 3x3
         // matrix (36 bytes) and width/height as 16.16 fixed point
@@ -201,7 +216,13 @@ mod tests {
         let mut moov = mvhd(0, 480_000, 0);
         moov.extend(bx(b"mvex", &bx(b"mehd", &mehd)));
         let f = bx(b"moov", &moov);
-        assert_eq!(probe(&mut std::io::Cursor::new(f)).unwrap().duration_ms, Some(134_357));
+        assert_eq!(probe(&mut std::io::Cursor::new(&f)).unwrap().duration_ms, Some(134_357));
+        // an hour of fragments after it
+        let mut long = f;
+        for _ in 0..MAX_BOXES {
+            long.extend(bx(b"moof", &[]));
+        }
+        assert_eq!(probe(&mut std::io::Cursor::new(long)).unwrap().duration_ms, Some(134_357));
     }
 
     #[test]

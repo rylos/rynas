@@ -103,6 +103,8 @@ fn client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
+        // a server that stops sending ends the task now, not after the whole hour
+        .read_timeout(Duration::from_secs(60))
         .https_only(true)
         .user_agent(concat!("rynas/", env!("CARGO_PKG_VERSION")))
         .build()

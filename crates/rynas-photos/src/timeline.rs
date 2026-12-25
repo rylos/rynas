@@ -123,6 +123,39 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// A row as its month shows it: what the month's version is made of.
+struct Seen<'a> {
+    id: i64,
+    t: i64,
+    ratio: u32,
+    stack: Option<i64>,
+    rev: Option<i64>,
+    size: i64,
+    mtime: i64,
+    kind: &'a str,
+    favorite: i64,
+    turn: i64,
+    hash: Option<&'a [u8]>,
+}
+
+impl Seen<'_> {
+    /// What it adds to the version (a stack member too: it changes its top's count).
+    fn version(&self) -> u64 {
+        let mut hv = mix(self.id as u64) ^ mix(self.t as u64).rotate_left(7) ^ mix(u64::from(self.ratio)).rotate_left(13);
+        hv ^= mix(self.stack.unwrap_or(0) as u64).rotate_left(19) ^ mix(self.rev.unwrap_or(-1) as u64).rotate_left(23);
+        hv ^= mix(self.size as u64 ^ (self.mtime as u64).rotate_left(32)).rotate_left(29);
+        hv ^= mix(self.kind.len() as u64 + u64::from(self.kind.as_bytes().first().copied().unwrap_or(0))).rotate_left(37);
+        hv ^= mix(self.favorite as u64 + 0x5f).rotate_left(47) ^ mix(self.turn as u64 + 0x3d).rotate_left(53);
+        if let Some(hb) = self.hash {
+            let mut b = [0u8; 8];
+            let n = hb.len().min(8);
+            b[..n].copy_from_slice(&hb[..n]);
+            hv ^= mix(u64::from_le_bytes(b)).rotate_left(41);
+        }
+        mix(hv)
+    }
+}
+
 /// The rows a user reads in a space (`?1` user, `?2` library kind or NULL), with the user's
 /// marks of each row's stack top as `k` (a stack follows its top's marks).
 const ROWS: &str = "FROM asset a
@@ -194,22 +227,11 @@ pub fn timeline(c: &Connection, user: &str, space: Space, scope: impl Into<Scope
         let rev: Option<i64> = r.get(7).ok().flatten();
         let hash: Option<Vec<u8>> = r.get(8).ok().flatten();
         let (size, mtime): (i64, i64) = (r.get(9).unwrap_or(0), r.get(10).unwrap_or(0));
-        let fav: i64 = r.get(11).unwrap_or(0);
+        let (favorite, turn): (i64, i64) = (r.get(11).unwrap_or(0), r.get(12).unwrap_or(0));
         let (y, m, d) = civil(t.div_euclid(86_400));
         let acc = months.entry((y, m)).or_default();
-        // every row changes the version (a stack member too: it changes its top's count)
-        let mut hv = mix(id as u64) ^ mix(t as u64).rotate_left(7) ^ mix(u64::from(ratio(w, h, o))).rotate_left(13);
-        hv ^= mix(stack.unwrap_or(0) as u64).rotate_left(19) ^ mix(rev.unwrap_or(-1) as u64).rotate_left(23);
-        hv ^= mix(size as u64 ^ (mtime as u64).rotate_left(32)).rotate_left(29) ^ mix(kind.len() as u64 + u64::from(kind.as_bytes().first().copied().unwrap_or(0))).rotate_left(37);
-        hv ^= mix(fav as u64 + 0x5f).rotate_left(47);
-        let turn: i64 = r.get(12).unwrap_or(0);
-        hv ^= mix(turn as u64 + 0x3d).rotate_left(53);
-        if let Some(hb) = hash.as_deref() {
-            let mut b = [0u8; 8];
-            b[..hb.len().min(8)].copy_from_slice(&hb[..hb.len().min(8)]);
-            hv ^= mix(u64::from_le_bytes(b)).rotate_left(41);
-        }
-        acc.v = acc.v.wrapping_add(mix(hv));
+        let seen = Seen { id, t, ratio: ratio(w, h, o), stack, rev, size, mtime, kind: &kind, favorite, turn, hash: hash.as_deref() };
+        acc.v = acc.v.wrapping_add(seen.version());
         if stack.is_none_or(|s| s == id) {
             acc.n += 1;
             let day = acc.days.entry(d).or_default();
@@ -231,13 +253,14 @@ pub fn timeline(c: &Connection, user: &str, space: Space, scope: impl Into<Scope
     Ok(Timeline { buckets })
 }
 
-/// `GET timeline/{YYYY-MM}`: one month, newest first; `None` for a malformed month.
-pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, m: &str) -> Result<Option<Month>, String> {
+/// `GET timeline/{YYYY-MM}`: one month, newest first, and its version as [`timeline`] gives it;
+/// `None` for a malformed month.
+pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, m: &str) -> Result<Option<(Month, String)>, String> {
     let scope = scope.into();
     let Some((start, end)) = month_range(m) else { return Ok(None) };
     let sql = format!(
         "SELECT a.id, a.taken_at_utc + COALESCE(a.taken_tz, 0) * 60 AS lt, {SHAPE},
-                CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0), a.turn
+                CASE WHEN a.motion_length > 0 THEN 'live' ELSE a.kind END, a.stack_kind, a.duration_ms, a.thumbhash, a.thumb_rev, a.hash_b3, a.stack_id, COALESCE(k.favorite, 0), a.turn, a.size, a.mtime
          {ROWS}
          WHERE a.taken_at_utc >= ?3 AND a.taken_at_utc < ?4 AND ({})",
         scope.cond()
@@ -255,6 +278,7 @@ pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, 
     }
     let mut out: Vec<Row> = Vec::new();
     let mut stacks: HashMap<i64, u32> = HashMap::new();
+    let mut v = 0u64;
     let b64 = base64::engine::general_purpose::STANDARD;
     while let Some(r) = rows.next().map_err(|e| e.to_string())? {
         let id: i64 = r.get(0).map_err(|e| e.to_string())?;
@@ -263,23 +287,30 @@ pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, 
         if let Some(s) = stack {
             *stacks.entry(s).or_default() += 1;
         }
-        if t < start || t >= end || stack.is_some_and(|s| s != id) {
+        if t < start || t >= end {
             continue;
         }
         let kind: String = r.get(5).unwrap_or_default();
+        let ratio = ratio(r.get(2).ok().flatten(), r.get(3).ok().flatten(), r.get(4).ok().flatten());
+        let rev: Option<i64> = r.get(9).ok().flatten();
+        let hash: Option<Vec<u8>> = r.get(10).ok().flatten();
+        let (favorite, turn): (i64, i64) = (r.get(12).unwrap_or(0), r.get(13).unwrap_or(0));
+        let (size, mtime): (i64, i64) = (r.get(14).unwrap_or(0), r.get(15).unwrap_or(0));
+        v = v.wrapping_add(Seen { id, t, ratio, stack, rev, size, mtime, kind: &kind, favorite, turn, hash: hash.as_deref() }.version());
+        if stack.is_some_and(|s| s != id) {
+            continue;
+        }
         let sk: Option<String> = r.get(6).ok().flatten();
         let th: Option<Vec<u8>> = r.get(8).ok().flatten();
-        let hash: Option<Vec<u8>> = r.get(10).ok().flatten();
-        let turn: i64 = r.get(13).unwrap_or(0);
         let th = if turn != 0 { th.map(|b| crate::thumb::turn_thumbhash(&b, turn).unwrap_or(b)) } else { th };
         out.push(Row {
             id,
             t,
-            r: ratio(r.get(2).ok().flatten(), r.get(3).ok().flatten(), r.get(4).ok().flatten()),
-            f: flags(&kind, sk.as_deref()) | if r.get::<_, i64>(12).unwrap_or(0) != 0 { flag::FAVORITE } else { 0 },
+            r: ratio,
+            f: flags(&kind, sk.as_deref()) | if favorite != 0 { flag::FAVORITE } else { 0 },
             dur: r.get::<_, Option<i64>>(7).ok().flatten().unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
             th: th.map(|b| b64.encode(b)).unwrap_or_default(),
-            tv: version(hash.as_deref(), r.get(9).ok().flatten(), turn),
+            tv: version(hash.as_deref(), rev, turn),
         });
     }
     out.sort_by(|a, b| b.t.cmp(&a.t).then(b.id.cmp(&a.id)));
@@ -294,7 +325,7 @@ pub fn month(c: &Connection, user: &str, space: Space, scope: impl Into<Scope>, 
         mo.th.push(row.th);
         mo.tv.push(row.tv);
     }
-    Ok(Some(mo))
+    Ok(Some((mo, format!("{v:016x}"))))
 }
 
 /// `GET memories?day=MM-DD`: the years before `this_year` with photos taken on that month and
@@ -576,12 +607,12 @@ mod tests {
         assert_eq!(ann.buckets.len(), 1);
         assert!(timeline(&c, "eve", Space::All, View::Timeline).unwrap().buckets.is_empty());
 
-        let m = month(&c, "bob", Space::All, View::Timeline, "2024-01").unwrap().unwrap();
+        let m = month(&c, "bob", Space::All, View::Timeline, "2024-01").unwrap().unwrap().0;
         assert_eq!(m.id, vec![2, 3]);
         assert_eq!(m.f, vec![flag::VIDEO, 0]);
         assert_eq!(m.sk, vec![1, 2]);
         assert_eq!(m.r, vec![750, 1333]);
-        let feb = month(&c, "bob", Space::All, View::Timeline, "2024-02").unwrap().unwrap();
+        let feb = month(&c, "bob", Space::All, View::Timeline, "2024-02").unwrap().unwrap().0;
         assert_eq!((feb.id.clone(), feb.t[0]), (vec![1], d(2024, 2, 1, 0) + 1800));
         assert!(month(&c, "bob", Space::All, View::Timeline, "2024-13").unwrap().is_none());
 
@@ -591,6 +622,13 @@ mod tests {
         let after = timeline(&c, "bob", Space::All, View::Timeline).unwrap().buckets;
         assert_eq!(before[0].v, after[0].v);
         assert_ne!(before[1].v, after[1].v);
+        // a month has the version the list gives it, whatever its rows hold
+        c.execute("UPDATE asset SET hash_b3 = randomblob(32), thumb_rev = 3, turn = 1 WHERE id <> 2", []).unwrap();
+        for user in ["ann", "bob"] {
+            for b in timeline(&c, user, Space::All, View::Timeline).unwrap().buckets {
+                assert_eq!(month(&c, user, Space::All, View::Timeline, &b.m).unwrap().unwrap().1, b.v, "{user} {}", b.m);
+            }
+        }
 
         let a = asset(&c, "bob", 3).unwrap().unwrap();
         assert_eq!((a.library.as_str(), a.library_kind, a.stack.iter().map(|s| s.id).collect::<Vec<_>>()), ("Foto", LibraryKind::Shared, vec![4]));

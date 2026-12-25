@@ -420,7 +420,8 @@ pub fn ActionBar(
             }
             return;
         }
-        if !sel.active() || adding.get_untracked().is_some() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() || crate::timeline::asset_of_path(&crate::pathname()).is_some() {
+        // (nor text: a capital A in the search box is not "archive")
+        if !sel.active() || adding.get_untracked().is_some() || crate::typing(&ev) || ev.ctrl_key() || ev.meta_key() || ev.alt_key() || crate::timeline::asset_of_path(&crate::pathname()).is_some() {
             return;
         }
         // one action at a time, as the disabled buttons say

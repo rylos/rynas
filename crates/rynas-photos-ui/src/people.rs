@@ -43,6 +43,10 @@ fn PeopleList(nav: Callback<String>) -> impl IntoView {
         {
             leptos::task::spawn_local(async move {
                 api::sleep_ms(15_000).await;
+                // not under a name being typed: the new list would take it away
+                while naming() {
+                    api::sleep_ms(2000).await;
+                }
                 data.refetch();
             });
         }
@@ -102,6 +106,11 @@ fn PeopleList(nav: Callback<String>) -> impl IntoView {
     }
 }
 
+/// A name is being typed in the list.
+fn naming() -> bool {
+    web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element()).is_some_and(|e| e.class_list().contains("ph-person-name"))
+}
+
 fn card(p: PersonEntry, nav: Callback<String>, merging: RwSignal<bool>, chosen: RwSignal<BTreeSet<i64>>, data: LocalResource<Result<People, Fail>>) -> impl IntoView {
     let id = p.id;
     let to = format!("/photos/search?q={}", String::from(js_sys::encode_uri_component(&format!("person:{id}"))));
@@ -111,7 +120,10 @@ fn card(p: PersonEntry, nav: Callback<String>, merging: RwSignal<bool>, chosen: 
     let save = move || {
         let n = name.get_untracked();
         leptos::task::spawn_local(async move {
-            let _ = api::patch::<_, serde_json::Value>(&format!("/person/{id}"), &PersonPatch { name: Some(n), hidden: None }).await;
+            // not saved: the list again, with the name it really has
+            if api::patch::<_, serde_json::Value>(&format!("/person/{id}"), &PersonPatch { name: Some(n), hidden: None }).await.is_err() {
+                data.refetch();
+            }
         });
     };
     let toggle_hidden = move |_| {

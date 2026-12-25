@@ -64,12 +64,12 @@ fn MapCanvas() -> impl IntoView {
             let points = match api::get::<MapPoints>("/map/points").await {
                 Ok(p) => p,
                 Err(_) => {
-                    broken.set(true);
+                    broken.try_set(true);
                     return;
                 }
             };
-            none.set(points.ids.is_empty());
-            versions.set_value(points.ids.iter().copied().zip(points.v.iter().cloned()).collect());
+            none.try_set(points.ids.is_empty());
+            versions.try_set_value(points.ids.iter().copied().zip(points.v.iter().cloned()).collect());
             let module = match wasm_bindgen_futures::JsFuture::from(import_module("./map/map.js")).await {
                 Ok(m) => m,
                 Err(e) => {
@@ -107,9 +107,14 @@ fn MapCanvas() -> impl IntoView {
             let ids = js_sys::Float64Array::from(points.ids.iter().map(|i| *i as f64).collect::<Vec<f64>>().as_slice());
             let lat = js_sys::Float64Array::from(points.lat.as_slice());
             let lon = js_sys::Float64Array::from(points.lon.as_slice());
-            let _ = call(&h, "setPoints", &[ids.into(), lat.into(), lon.into()]);
-            handle.set_value(Some(h));
-            callbacks.set_value(Some((on_move, on_pick)));
+            // the page was left while the map loaded: nothing would ever take it down
+            if div.is_connected() && handle.try_with_value(|_| ()).is_some() {
+                let _ = call(&h, "setPoints", &[ids.into(), lat.into(), lon.into()]);
+                handle.set_value(Some(h));
+                callbacks.set_value(Some((on_move, on_pick)));
+            } else {
+                let _ = call(&h, "destroy", &[]);
+            }
         });
     });
     on_cleanup(move || {

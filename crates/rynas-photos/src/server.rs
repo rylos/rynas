@@ -82,12 +82,47 @@ impl Activity {
     }
 }
 
-/// Counts a request from its start to the end of its answer's head.
+/// One running thing of [`Activity`], ended when dropped: also when the client goes away and
+/// the handler with it.
+struct Busy(Arc<Activity>);
+
+impl Busy {
+    fn new(a: &Arc<Activity>) -> Self {
+        a.begin();
+        Self(a.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// A streamed body that counts as running until it is sent or dropped.
+struct Held {
+    inner: axum::body::BodyDataStream,
+    _busy: Busy,
+}
+
+impl futures_core::Stream for Held {
+    type Item = Result<axum::body::Bytes, axum::Error>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+/// Counts a request from its start to the end of its answer: a file streamed for longer than
+/// the idle time (a video on pause) is not cut by the idle exit.
 async fn track(State(ctx): State<Ctx>, req: Request, next: Next) -> Response {
-    ctx.activity.begin();
+    use axum::body::HttpBody;
+    let busy = Busy::new(&ctx.activity);
     let r = next.run(req).await;
-    ctx.activity.end();
-    r
+    if r.body().size_hint().exact().is_some() {
+        return r;
+    }
+    r.map(|b| axum::body::Body::from_stream(Held { inner: b.into_data_stream(), _busy: busy }))
 }
 
 /// An error answer: `{code, message}` with its status.
@@ -604,10 +639,11 @@ async fn timeline(State(ctx): State<Ctx>, Query(q): Query<TimelineQuery>, header
 }
 
 /// `GET timeline/{YYYY-MM}?space=&view=&v=`: one month; with `v` (the month's version from
-/// [`timeline`]) the URL changes with the contents, so the answer is immutable.
+/// [`timeline`]) the URL changes with the contents, so the answer is immutable; not under the
+/// version of a list read before a change: once the change is undone it is the month's again.
 async fn timeline_month(State(ctx): State<Ctx>, Path(m): Path<String>, Query(q): Query<TimelineQuery>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
-    let immutable = q.v.is_some();
+    let asked = q.v.clone();
     let mo = with_db(&ctx, move |c| {
         Ok(match scope_of(c, &user, &q)? {
             Ok(scope) => Ok(crate::timeline::month(c, &user, q.space, scope, &m)?),
@@ -615,11 +651,11 @@ async fn timeline_month(State(ctx): State<Ctx>, Path(m): Path<String>, Query(q):
         })
     })
     .await??;
-    let Some(mo) = mo else {
+    let Some((mo, now)) = mo else {
         return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "the month is YYYY-MM".into()));
     };
     let body = serde_json::to_vec(&mo).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
-    let cache = if immutable { "private, max-age=31536000, immutable" } else { "private, no-cache" };
+    let cache = if asked.as_ref() == Some(&now) { "private, max-age=31536000, immutable" } else { "private, no-cache" };
     Ok(json_answer(&headers, body, cache, None))
 }
 
@@ -907,20 +943,13 @@ async fn download(State(ctx): State<Ctx>, Query(q): Query<DownloadQuery>, header
     let (rd, wr) = tokio::io::duplex(256 * 1024);
     let rt = tokio::runtime::Handle::current();
     // the idle exit waits for the whole archive, not only its head
-    let activity = ctx.activity.clone();
-    activity.begin();
+    let busy = Busy::new(&ctx.activity);
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed2 = failed.clone();
     let spawned = std::thread::Builder::new()
         .name("photos-zip".into())
         .spawn(move || {
-            struct Done(Arc<Activity>);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    self.0.end();
-                }
-            }
-            let _done = Done(activity);
+            let _busy = busy;
             use std::os::fd::AsFd;
             use std::os::unix::fs::MetadataExt;
             let out = tokio_util::io::SyncIoBridge::new_with_handle(wr, rt);
@@ -943,7 +972,6 @@ async fn download(State(ctx): State<Ctx>, Query(q): Query<DownloadQuery>, header
             }
         });
     if let Err(e) = spawned {
-        ctx.activity.end();
         return Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()));
     }
     let body = axum::body::Body::from_stream(Checked { inner: tokio_util::io::ReaderStream::with_capacity(rd, 256 * 1024), failed, done: false });
@@ -1012,14 +1040,20 @@ async fn link_of(ctx: &Ctx, key: String, headers: &axum::http::HeaderMap) -> Res
     with_db(ctx, move |c| crate::share::open(c, &key, token.as_deref())).await?.map_err(closed)
 }
 
-/// A public request for one asset: its link, open and holding it.
-async fn link_asset(ctx: &Ctx, key: String, id: i64, headers: &axum::http::HeaderMap) -> Result<crate::share::Link, Fail> {
+/// A public request for one asset: its link, open and holding it, and the user whose rights
+/// read it: the album's owner, or who added it from a library the owner does not read.
+async fn link_asset(ctx: &Ctx, key: String, id: i64, headers: &axum::http::HeaderMap) -> Result<(crate::share::Link, String), Fail> {
     let l = link_of(ctx, key, headers).await?;
     let l2 = l.clone();
-    if !with_db(ctx, move |c| crate::share::holds(c, &l2, id)).await? {
-        return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()));
-    }
-    Ok(l)
+    let reader = with_db(ctx, move |c| {
+        if !crate::share::holds(c, &l2, id)? {
+            return Ok(None);
+        }
+        Ok(Some(crate::albums::reader_for(c, &l2.owner, id)?.unwrap_or(l2.owner)))
+    })
+    .await?;
+    let reader = reader.ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()))?;
+    Ok((l, reader))
 }
 
 /// `GET public/{key}/info`: also for a locked link (the page then asks the password).
@@ -1089,19 +1123,19 @@ async fn public_month(State(ctx): State<Ctx>, Path((key, m)): Path<(String, Stri
         None => Ok(None),
     })
     .await?;
-    let Some(mut mo) = mo else { return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "the month is YYYY-MM".into())) };
+    let Some((mut mo, now)) = mo else { return Err(Fail(StatusCode::BAD_REQUEST, error_codes::BAD_REQUEST, "the month is YYYY-MM".into())) };
     for f in &mut mo.f {
         *f &= !rynas_api_types::photos::flag::FAVORITE;
     }
     let body = serde_json::to_vec(&mo).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
-    let cache = if q.v.is_some() { "private, max-age=86400" } else { "private, no-cache" };
+    let cache = if q.v.as_ref() == Some(&now) { "private, max-age=86400" } else { "private, no-cache" };
     Ok(json_answer(&headers, body, cache, None))
 }
 
 /// `GET public/{key}/asset/{id}`
 async fn public_asset(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
-    let l = link_asset(&ctx, key, id, &headers).await?;
-    let a = with_db(&ctx, move |c| Ok(crate::timeline::asset(c, &l.owner, id)?.map(|a| crate::share::public_asset(a, &l)))).await?;
+    let (l, reader) = link_asset(&ctx, key, id, &headers).await?;
+    let a = with_db(&ctx, move |c| Ok(crate::timeline::asset(c, &reader, id)?.map(|a| crate::share::public_asset(a, &l)))).await?;
     let a = a.ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into()))?;
     let body = serde_json::to_vec(&a).map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, error_codes::INTERNAL, e.to_string()))?;
     Ok(json_answer(&headers, body, "private, no-cache", None))
@@ -1109,64 +1143,78 @@ async fn public_asset(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64
 
 /// `GET public/{key}/asset/{id}/thumb`
 async fn public_thumb(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
-    let l = link_asset(&ctx, key, id, &headers).await?;
-    rendition_as(ctx, headers, id, crate::thumb::Which::Thumb, l.owner).await
+    let (_, reader) = link_asset(&ctx, key, id, &headers).await?;
+    rendition_as(ctx, headers, id, crate::thumb::Which::Thumb, reader).await
 }
 
 /// `GET public/{key}/asset/{id}/preview`
 async fn public_preview(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
-    let l = link_asset(&ctx, key, id, &headers).await?;
-    rendition_as(ctx, headers, id, crate::thumb::Which::Preview, l.owner).await
+    let (_, reader) = link_asset(&ctx, key, id, &headers).await?;
+    rendition_as(ctx, headers, id, crate::thumb::Which::Preview, reader).await
 }
 
 /// `GET public/{key}/asset/{id}/original`: shown inline; downloaded only when the link allows
-/// it. With the location hidden, a JPEG's GPS and a video's location go as zeros, and a
-/// picture whose GPS cannot be blanked (HEIC, RAW…) is its preview.
+/// it. With the location hidden, what says where a JPEG (its clip too) or a video was taken goes
+/// as zeros; a picture where it cannot be blanked (HEIC, RAW…) is its preview, a video its
+/// converted copy ([`public_copy`]).
 async fn public_original(
     State(ctx): State<Ctx>,
     Path((key, id)): Path<(String, i64)>,
     Query(q): Query<OriginalQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fail> {
-    let l = link_asset(&ctx, key, id, &headers).await?;
+    let (l, reader) = link_asset(&ctx, key, id, &headers).await?;
     let download = q.download.is_some();
     if download && !l.allow_download {
         return Err(Fail(StatusCode::FORBIDDEN, error_codes::FORBIDDEN, "this link does not allow downloads".into()));
     }
-    let owner = l.owner.clone();
-    let found = with_db(&ctx, move |c| crate::timeline::original(c, &owner, id)).await?;
-    let Some((root, rel, mime)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into())) };
+    let user = reader.clone();
+    let found = with_db(&ctx, move |c| {
+        let clip = crate::timeline::motion(c, &user, id)?.and_then(|(_, _, _, window)| window);
+        Ok(crate::timeline::original(c, &user, id)?.map(|o| (o, clip)))
+    })
+    .await?;
+    let Some(((root, rel, mime), clip)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into())) };
     let name = rel.rsplit('/').next().unwrap_or("photo").to_string();
     if l.show_location {
         return send_file(&headers, root, rel, mime, None, name, download, Vec::new()).await;
     }
     let m = mime.clone().unwrap_or_default();
+    let video = m.starts_with("video/");
     let (root2, rel2) = (root.clone(), rel.clone());
-    let mask = tokio::task::spawn_blocking(move || -> Option<Vec<(u64, u64)>> {
+    let looked = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<(u64, u64)>>> {
         use std::os::fd::AsFd;
-        use std::os::unix::fs::FileExt;
-        let r = crate::fsafe::open_root(std::path::Path::new(&root2)).ok()?;
-        let f = crate::fsafe::open_beneath(r.as_fd(), &rel2).ok()?;
-        if m == "image/jpeg" {
-            let mut head = vec![0u8; 256 << 10];
-            let n = f.read_at(&mut head, 0).ok()?;
-            head.truncate(n);
-            Some(crate::share::jpeg_gps(&head))
-        } else if m.starts_with("video/") {
-            let len = f.metadata().ok()?.len();
-            Some(crate::share::video_location(&f, 0, len))
-        } else {
-            None
+        let r = crate::fsafe::open_root(std::path::Path::new(&root2))?;
+        let f = crate::fsafe::open_beneath(r.as_fd(), &rel2)?;
+        let len = f.metadata()?.len();
+        if video {
+            return Ok(crate::share::video_location(&f, 0, len));
         }
+        if m != "image/jpeg" {
+            return Ok(None);
+        }
+        Ok(crate::share::picture_location(&f, len).map(|mut mask| {
+            if let Some((o, l)) = clip {
+                let end = o.saturating_add(l).min(len);
+                // a clip that may say it elsewhere goes as zeros whole: the picture stays
+                mask.extend(crate::share::video_location(&f, o, end).unwrap_or_else(|| vec![(o, end)]));
+            }
+            mask
+        }))
     })
-    .await
-    .ok()
-    .flatten();
+    .await;
+    let mask = match looked {
+        Ok(Ok(m)) => m,
+        // the file is not there now: a picture still has its preview
+        _ if video => return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such item".into())),
+        _ => None,
+    };
     match mask {
         Some(mask) => send_file(&headers, root, rel, mime, None, name, download, mask).await,
+        None if video => public_copy(&ctx, &headers, id, reader, download).await,
         // its preview instead, named as a JPEG
         None => {
-            let mut r = rendition_as(ctx, headers, id, crate::thumb::Which::Preview, l.owner).await?;
+            let mut r = rendition_as(ctx, headers, id, crate::thumb::Which::Preview, reader).await?;
             if download {
                 let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
                 let ascii: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || "-_ ".contains(c) { c } else { '_' }).collect();
@@ -1179,11 +1227,36 @@ async fn public_original(
     }
 }
 
+/// A video of a link that hides the location, when its own data may say it where it cannot be
+/// blanked ([`crate::share::video_location`]): the copy made for browsers, which has no metadata
+/// ([`crate::video`]). Never the original: refused while the copy is being made (asked for here;
+/// the page plays it once ready) and when it cannot be made.
+async fn public_copy(ctx: &Ctx, headers: &axum::http::HeaderMap, id: i64, reader: String, download: bool) -> Result<Response, Fail> {
+    use rynas_api_types::photos::PlayState;
+    let user = reader.clone();
+    // (no job while the video is still being indexed)
+    let state = with_db(ctx, move |c| crate::video::job_of(c, &user, id))
+        .await?
+        .map_or(PlayState::Waiting, |job| crate::video::ask(ctx.cache.clone(), ctx.activity.clone(), job).state);
+    match state {
+        PlayState::Ready => play_as(ctx, headers, id, reader, download).await,
+        PlayState::Waiting | PlayState::Working => Err(Fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::BUSY,
+            "this video may say where it was taken: a copy without the place is being made, try again in a few minutes".into(),
+        )),
+        PlayState::Failed => Err(Fail(
+            StatusCode::FORBIDDEN,
+            error_codes::FORBIDDEN,
+            "this video may say where it was taken, and a copy without the place could not be made".into(),
+        )),
+    }
+}
+
 /// `GET public/{key}/asset/{id}/motion`: a live photo's clip, its location blanked unless shown.
 async fn public_motion(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
-    let l = link_asset(&ctx, key, id, &headers).await?;
-    let owner = l.owner.clone();
-    let found = with_db(&ctx, move |c| crate::timeline::motion(c, &owner, id)).await?;
+    let (l, reader) = link_asset(&ctx, key, id, &headers).await?;
+    let found = with_db(&ctx, move |c| crate::timeline::motion(c, &reader, id)).await?;
     let Some((root, rel, mime, window)) = found else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no clip".into())) };
     let file = rel.rsplit('/').next().unwrap_or("clip");
     let name = if window.is_some() { format!("{}.mp4", file.rsplit_once('.').map_or(file, |(s, _)| s)) } else { file.to_string() };
@@ -1191,18 +1264,22 @@ async fn public_motion(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i6
         Vec::new()
     } else {
         let (root2, rel2) = (root.clone(), rel.clone());
-        tokio::task::spawn_blocking(move || -> Vec<(u64, u64)> {
+        tokio::task::spawn_blocking(move || -> std::io::Result<Option<Vec<(u64, u64)>>> {
             use std::os::fd::AsFd;
-            let Ok(r) = crate::fsafe::open_root(std::path::Path::new(&root2)) else { return Vec::new() };
-            let Ok(f) = crate::fsafe::open_beneath(r.as_fd(), &rel2) else { return Vec::new() };
+            let r = crate::fsafe::open_root(std::path::Path::new(&root2))?;
+            let f = crate::fsafe::open_beneath(r.as_fd(), &rel2)?;
             let (from, to) = match window {
-                Some((o, len)) => (o, o + len),
-                None => (0, f.metadata().map(|m| m.len()).unwrap_or(0)),
+                Some((o, len)) => (o, o.saturating_add(len)),
+                None => (0, f.metadata()?.len()),
             };
-            crate::share::video_location(&f, from, to)
+            Ok(crate::share::video_location(&f, from, to))
         })
         .await
-        .unwrap_or_default()
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        // never sent without knowing what to hide
+        .ok_or_else(|| Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "this clip may say where it was taken: not shown".into()))?
     };
     send_file(&headers, root, rel, mime, window, name, false, mask).await
 }
@@ -1229,8 +1306,8 @@ async fn play_status_as(ctx: &Ctx, id: i64, reader: String) -> Result<Json<rynas
     Ok(Json(crate::video::ask(ctx.cache.clone(), ctx.activity.clone(), job)))
 }
 
-/// The video copy for `reader`, once made.
-async fn play_as(ctx: &Ctx, headers: &axum::http::HeaderMap, id: i64, reader: String) -> Result<Response, Fail> {
+/// The video copy for `reader`, once made (`download`: as an attachment).
+async fn play_as(ctx: &Ctx, headers: &axum::http::HeaderMap, id: i64, reader: String, download: bool) -> Result<Response, Fail> {
     let job = with_db(ctx, move |c| crate::video::job_of(c, &reader, id)).await?;
     let Some(job) = job else { return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "no such video".into())) };
     let p = crate::video::path(&ctx.cache, &job.hash);
@@ -1241,7 +1318,7 @@ async fn play_as(ctx: &Ctx, headers: &axum::http::HeaderMap, id: i64, reader: St
         return Err(Fail(StatusCode::NOT_FOUND, error_codes::NOT_FOUND, "not made yet".into()));
     }
     let name = format!("{}.mp4", job.rel.rsplit('/').next().unwrap_or("video").rsplit_once('.').map_or("video", |(s, _)| s));
-    send_file(headers, ctx.cache.to_string_lossy().into_owned(), rel, Some("video/mp4".into()), None, name, false, Vec::new()).await
+    send_file(headers, ctx.cache.to_string_lossy().into_owned(), rel, Some("video/mp4".into()), None, name, download, Vec::new()).await
 }
 
 /// `GET asset/{id}/play/status`
@@ -1255,7 +1332,7 @@ async fn play_status(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum:
 async fn play(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
     let user = user_of(&headers)?;
     let reader = with_db(&ctx, move |c| Ok(crate::albums::reader_for(c, &user, id)?.unwrap_or(user))).await?;
-    play_as(&ctx, &headers, id, reader).await
+    play_as(&ctx, &headers, id, reader, false).await
 }
 
 /// `GET asset/{id}/hover`: the video's hover preview, made on the first request (a few
@@ -1268,9 +1345,12 @@ async fn hover(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::http:
     let job = job.ok_or_else(none)?;
     let cache = ctx.cache.clone();
     // the work counts as activity: the daemon does not leave meanwhile
-    ctx.activity.begin();
-    let made = tokio::task::spawn_blocking(move || crate::video::preview(&cache, &job)).await;
-    ctx.activity.end();
+    let busy = Busy::new(&ctx.activity);
+    let made = tokio::task::spawn_blocking(move || {
+        let _busy = busy;
+        crate::video::preview(&cache, &job)
+    })
+    .await;
     let p = match made {
         Ok(crate::video::Preview::Ready(p)) => p,
         // the grid asks again while the pointer stays
@@ -1292,14 +1372,14 @@ async fn asset_xmp(State(ctx): State<Ctx>, Path(id): Path<i64>, headers: axum::h
 
 /// `GET public/{key}/asset/{id}/play/status`
 async fn public_play_status(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Json<rynas_api_types::photos::PlayStatus>, Fail> {
-    let l = link_asset(&ctx, key, id, &headers).await?;
-    play_status_as(&ctx, id, l.owner).await
+    let (_, reader) = link_asset(&ctx, key, id, &headers).await?;
+    play_status_as(&ctx, id, reader).await
 }
 
 /// `GET public/{key}/asset/{id}/play`: the copy has no metadata, so no location either.
 async fn public_play(State(ctx): State<Ctx>, Path((key, id)): Path<(String, i64)>, headers: axum::http::HeaderMap) -> Result<Response, Fail> {
-    let l = link_asset(&ctx, key, id, &headers).await?;
-    play_as(&ctx, &headers, id, l.owner).await
+    let (_, reader) = link_asset(&ctx, key, id, &headers).await?;
+    play_as(&ctx, &headers, id, reader, false).await
 }
 
 /// `GET albums/{id}/links`
@@ -1651,6 +1731,77 @@ mod tests {
         server.abort();
     }
 
+    /// A link that hides the location: the original of a video only when nothing in it can say it.
+    #[tokio::test]
+    async fn a_link_never_sends_a_video_that_may_say_the_place() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("Photos");
+        std::fs::create_dir_all(&root).unwrap();
+        let plain = crate::share::tests::video(&[], &[]);
+        std::fs::write(root.join("plain.mp4"), &plain).unwrap();
+        for f in ["ready.mkv", "bad.mkv"] {
+            std::fs::write(root.join(f), b"\x1A\x45\xDF\xA3 LOCATION +45.4642+009.1900/").unwrap();
+        }
+        let db = d.path().join("index.db");
+        let c = crate::db::open(&db).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", root.to_str().unwrap()).unwrap();
+        // the library counts as walked: no work at start
+        c.execute("UPDATE library SET scanned_root = root", []).unwrap();
+        for (id, name, mime, hash) in [(1i64, "plain.mp4", "video/mp4", [0xD1u8; 32]), (2, "ready.mkv", "video/x-matroska", [0xD2; 32]), (3, "bad.mkv", "video/x-matroska", [0xD3; 32])] {
+            c.execute(
+                "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, mime, taken_at_utc, hash_b3) VALUES (?1, ?2, ?3, 1, ?1, 1, 1, 'video', ?4, 1700000000, ?5)",
+                rusqlite::params![id, lib as i64, name, mime, &hash[..]],
+            )
+            .unwrap();
+        }
+        let cache = d.path().join("cache");
+        let copy = crate::video::path(&cache, &[0xD2; 32]);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"the copy without the place").unwrap();
+        let album = crate::albums::create(&c, "alice", &rynas_api_types::photos::AlbumCreate { name: "Mare".into(), ids: vec![1, 2, 3], ..Default::default() }).unwrap();
+        let link = |show_location| crate::share::create(&c, "alice", album.id, &rynas_api_types::photos::ShareLinkCreate { allow_download: true, show_location, ..Default::default() }).unwrap().key;
+        let (hides, shows) = (link(false), link(true));
+        let activity: Arc<Activity> = Arc::default();
+        let work = crate::work::start(db, d.path().join("libraries.json"), cache.clone(), activity.clone()).unwrap();
+        let ctx = Ctx { db: Arc::new(std::sync::Mutex::new(c)), version: "9.9.9", activity, work, cache: Arc::new(cache) };
+        let sock = d.path().join("photos.sock");
+        let listener = PeerChecked { listener: UnixListener::bind(&sock).unwrap(), allowed: allowed_uids() };
+        let server = tokio::spawn(serve(listener, ctx, Duration::from_secs(30)));
+        let url = |key: &str, id: i64| format!("/v1/plugins/photos/public/{key}/asset/{id}/original?download=1");
+        let head = |h: &axum::http::HeaderMap, name: &str| h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+
+        let (s, h, n) = fetch(&sock, &url(&hides, 1), "x", None).await;
+        assert_eq!((s, n, head(&h, "content-type").as_str()), (StatusCode::OK, plain.len(), "video/mp4"));
+        // the copy, under the video's name
+        let (s, h, n) = fetch(&sock, &url(&hides, 2), "x", None).await;
+        assert_eq!((s, n, head(&h, "content-type").as_str()), (StatusCode::OK, 26, "video/mp4"));
+        let name = head(&h, "content-disposition");
+        assert!(name.starts_with("attachment") && name.contains("ready.mp4"), "{name}");
+        // a copy that cannot be made (this is no video): refused, never the original
+        let mut refused = false;
+        for _ in 0..200 {
+            let (s, v) = get(&sock, &url(&hides, 3), None).await;
+            match s {
+                StatusCode::SERVICE_UNAVAILABLE => assert_eq!(v["code"].as_str(), Some(error_codes::BUSY)),
+                StatusCode::FORBIDDEN => {
+                    refused = v["message"].as_str().is_some_and(|m| m.contains("could not be made"));
+                    break;
+                }
+                s => panic!("{s}: {v}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(refused);
+        // a link that shows the location sends it as it is
+        let (s, h, _) = fetch(&sock, &url(&shows, 3), "x", None).await;
+        assert_eq!((s, head(&h, "content-type").as_str()), (StatusCode::OK, "video/x-matroska"));
+        // the file is not there: said so, and no copy is asked for
+        std::fs::remove_file(root.join("bad.mkv")).unwrap();
+        let (s, _) = get(&sock, &url(&hides, 3), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn plays_the_clip_inside_a_motion_photo() {
         let d = tempfile::tempdir().unwrap();
@@ -1728,5 +1879,25 @@ mod tests {
         assert!(!t.is_finished(), "busy: not idle");
         a.end();
         tokio::time::timeout(Duration::from_secs(2), t).await.expect("idle after the work").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_goes_away_leaves_nothing_running() {
+        let a = Arc::new(Activity::default());
+        // a handler dropped halfway
+        let b = a.clone();
+        let mut handler = Box::pin(async move {
+            let _busy = Busy::new(&b);
+            std::future::pending::<()>().await;
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut handler).await.is_err());
+        assert_eq!(a.running.load(Ordering::SeqCst), 1);
+        drop(handler);
+        assert_eq!(a.running.load(Ordering::SeqCst), 0);
+        // a body counts until it is dropped
+        let held = Held { inner: axum::body::Body::from("x").into_data_stream(), _busy: Busy::new(&a) };
+        assert_eq!(a.running.load(Ordering::SeqCst), 1);
+        drop(axum::body::Body::from_stream(held));
+        assert_eq!(a.running.load(Ordering::SeqCst), 0);
     }
 }

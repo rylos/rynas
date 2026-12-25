@@ -41,6 +41,31 @@ fn files_url(route: &str, path: &str) -> String {
     format!("/api/v1/files/{route}?path={}", String::from(js_sys::encode_uri_component(path)))
 }
 
+/// Names asked at once (a request's body is at most 4 MiB).
+const NAMES: usize = 5000;
+/// An entry whose files are not in the bin is forgotten only this long after the deletion: the
+/// file manager's job may still be on its way there.
+const SETTLE_S: i64 = 3600;
+
+/// Which of `names` are in `dir`; `None`: unknown (no answer, a volume that is away), which is
+/// never "gone": the entry holds the photo's albums, marks and edits.
+async fn in_folder(dir: &str, names: &[String]) -> Option<Vec<TakenItem>> {
+    let mut out = Vec::new();
+    for part in names.chunks(NAMES) {
+        match api::post_api::<_, Taken>(&files_url("exists", dir), &part).await {
+            Ok(tk) => out.extend(tk.taken),
+            // no such folder: the bin dropped it, as long as the shared folder itself is there
+            Err(Fail::Missing) => {
+                let share = dir.trim_start_matches('/').split('/').next()?;
+                let bin = [String::from("#recycle")];
+                return api::post_api::<_, Taken>(&files_url("exists", &format!("/{share}")), &bin).await.ok().map(|_| Vec::new());
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
+
 /// The entries and where their files are in the bin; those with no file left are forgotten.
 async fn load() -> Result<Vec<Found>, Fail> {
     let list = api::get::<TrashList>("/trash").await?;
@@ -58,14 +83,20 @@ async fn load() -> Result<Vec<Found>, Fail> {
     let mut there: HashMap<String, Vec<TakenItem>> = HashMap::new();
     for (dir, names) in asked {
         let names: Vec<String> = names.into_iter().collect();
-        // a folder the bin no longer has: nothing of it is there
-        if let Ok(tk) = api::post_api::<_, Taken>(&files_url("exists", &dir), &names).await {
-            there.insert(dir, tk.taken);
+        if let Some(items) = in_folder(&dir, &names).await {
+            there.insert(dir, items);
         }
     }
+    let now = (js_sys::Date::now() / 1000.0) as i64;
     let mut found = Vec::new();
     let mut gone = Vec::new();
+    let mut unknown = false;
     for e in list.entries {
+        if e.files.iter().any(|f| !there.contains_key(&f.bin_dir)) {
+            // (someone who only reads the library may not see its bin at all)
+            unknown |= e.writable;
+            continue;
+        }
         let mut used: BTreeSet<String> = BTreeSet::new();
         let files: Vec<(String, String)> = e
             .files
@@ -80,7 +111,7 @@ async fn load() -> Result<Vec<Found>, Fail> {
             })
             .collect();
         if files.is_empty() {
-            if e.writable {
+            if e.writable && now - e.deleted > SETTLE_S {
                 gone.push(e.id);
             }
         } else {
@@ -90,7 +121,19 @@ async fn load() -> Result<Vec<Found>, Fail> {
     if !gone.is_empty() {
         let _ = api::post::<_, serde_json::Value>("/trash/forget", &IdList { ids: gone }).await;
     }
+    // nothing to show, but not because it is empty
+    if found.is_empty() && unknown {
+        return Err(Fail::Network);
+    }
     Ok(found)
+}
+
+/// Makes the folder `dest` again when it is gone (removed after its photos went to the bin).
+async fn make_folder(dest: &str) {
+    if let Some((share, rel)) = dest.trim_start_matches('/').split_once('/') {
+        let name = String::from(js_sys::encode_uri_component(rel));
+        let _ = api::post_api::<_, serde_json::Value>(&format!("{}&name={name}&parents=1", files_url("mkdir", &format!("/{share}"))), &serde_json::json!({})).await;
+    }
 }
 
 /// A day and time in the page's language.
@@ -136,15 +179,21 @@ pub fn TrashView() -> impl IntoView {
                     by_dest.entry(dest.clone()).or_default().push(src.clone());
                 }
             }
-            let mut ok = true;
+            let mut failed: BTreeSet<String> = BTreeSet::new();
             for (dest, sources) in by_dest {
+                make_folder(&dest).await;
                 let job = serde_json::json!({ "op": "move", "sources": sources, "dest": dest, "conflict": "rename" });
-                ok &= api::post_api::<_, serde_json::Value>("/api/v1/files/jobs/new", &job).await.is_ok();
+                if api::post_api::<_, serde_json::Value>("/api/v1/files/jobs/new", &job).await.is_err() {
+                    failed.insert(dest);
+                }
             }
-            let ids: Vec<i64> = list.iter().map(|f| f.e.id).collect();
+            // those whose files do not move stay in the Trash
+            let ids: Vec<i64> = list.iter().filter(|f| f.files.iter().any(|(_, dest)| !failed.contains(dest))).map(|f| f.e.id).collect();
             let n = ids.len();
-            let _ = api::post::<_, serde_json::Value>("/trash/restore", &IdList { ids }).await;
-            note.set(Some(if ok { tn("trash.restoring", n) } else { t("act.failed").to_string() }));
+            if n > 0 {
+                let _ = api::post::<_, serde_json::Value>("/trash/restore", &IdList { ids }).await;
+            }
+            note.set(Some(if failed.is_empty() { tn("trash.restoring", n) } else { t("act.failed").to_string() }));
             chosen.set(BTreeSet::new());
             busy.set(false);
             data.refetch();
@@ -232,8 +281,10 @@ fn tile(e: TrashEntry, chosen: RwSignal<BTreeSet<i64>>) -> impl IntoView {
             aria-pressed=move || chosen.with(|c| c.contains(&id)).to_string()
             on:click=move |_| chosen.update(|c| if !c.remove(&id) { c.insert(id); })>
             // no thumbnail kept (a video never drawn): the plain square, no broken picture
-            <img src=src alt="" loading="lazy" decoding="async" draggable="false"
-                on:error=move |ev| { let el: web_sys::HtmlElement = event_target(&ev); let _ = el.style().set_property("visibility", "hidden"); } />
+            <span class="ph-trash-pic">
+                <img src=src alt="" loading="lazy" decoding="async" draggable="false"
+                    on:error=move |ev| { let el: web_sys::HtmlElement = event_target(&ev); let _ = el.style().set_property("visibility", "hidden"); } />
+            </span>
             {(e.kind == "video").then(|| view! { <span class="ph-trash-kind">"▶"</span> })}
             <span class="ph-trash-when">{label}</span>
         </button>

@@ -127,9 +127,12 @@ pub fn put(c: &Connection, user: &str, ids: &[i64]) -> Result<u32, String> {
             }
             out
         };
+        let files = serde_json::to_string(&files).map_err(|e| e.to_string())?;
+        // the same files recorded before: a deletion that failed and is asked again
+        tx.execute("DELETE FROM trash WHERE library_id = ?1 AND rel_path = ?2 AND files = ?3 AND restoring = 0", params![library, rel, files]).map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT INTO trash (library_id, rel_path, hash, kind, taken, width, height, files, keep, by_user, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![library, rel, hash, kind, taken, width, height, serde_json::to_string(&files).map_err(|e| e.to_string())?, keep(&tx, top)?.to_string(), user, at],
+            params![library, rel, hash, kind, taken, width, height, files, keep(&tx, top)?.to_string(), user, at],
         )
         .map_err(|e| e.to_string())?;
         n += 1;
@@ -148,10 +151,12 @@ fn keep(c: &Connection, id: i64) -> Result<Value, String> {
         .map_err(e)?
         .collect::<Result<_, _>>()
         .map_err(e)?;
-    let albums: Vec<i64> = c
-        .prepare_cached("SELECT album_id FROM album_asset WHERE asset_id = ?1")
+    // with who added it and when (an album shows an item while its adder reads it), and when the
+    // album was made: the id of a deleted album may be another one's by then
+    let albums: Vec<Value> = c
+        .prepare_cached("SELECT x.album_id, x.added_by, x.added, b.created FROM album_asset x JOIN album b ON b.id = x.album_id WHERE x.asset_id = ?1")
         .map_err(e)?
-        .query_map(params![id], |r| r.get(0))
+        .query_map(params![id], |r| Ok(json!([r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?])))
         .map_err(e)?
         .collect::<Result<_, _>>()
         .map_err(e)?;
@@ -256,6 +261,27 @@ pub fn hash_of(c: &Connection, user: &str, id: i64) -> Result<Option<[u8; 32]>, 
     Ok(h.flatten().and_then(|h| <[u8; 32]>::try_from(h.as_slice()).ok()))
 }
 
+/// The photo of an entry once it is back and indexed (its stack's top): the file at its path, or
+/// the same picture under a new name in the same folder (`Copy #n of`, a name taken meanwhile).
+/// A copy of it elsewhere in the library is another photo, and so is a different picture that
+/// took its path.
+fn returned(c: &Connection, library: i64, rel: &str, hash: Option<&[u8]>) -> rusqlite::Result<Option<i64>> {
+    let mut st = c.prepare_cached(
+        "SELECT COALESCE(stack_id, id), rel_path, hash_b3 FROM asset
+         WHERE library_id = ?1 AND (rel_path = ?3 OR (?2 IS NOT NULL AND hash_b3 = ?2)) ORDER BY rel_path = ?3 DESC, id",
+    )?;
+    let rows = st.query_map(params![library, hash, rel], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<Vec<u8>>>(2)?)))?;
+    for row in rows {
+        let (id, path, h) = row?;
+        // not read yet at its path (no hash): decided once it is
+        let same = hash.is_none() || h.as_deref() == hash;
+        if same && crate::scan::parent(&path) == crate::scan::parent(rel) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 /// The restored photos found again: each gets back its albums, marks and edits and leaves the
 /// Trash; a restore that brought nothing back within [`RESTORE_WAIT_S`] is shown again.
 /// Returns how many came back.
@@ -270,16 +296,7 @@ pub fn reattach(c: &Connection) -> Result<usize, String> {
         .map_err(e)?;
     let mut back = 0;
     for Waiting { id, library, rel, hash, keep, since } in waiting {
-        // the same picture in the same library (a `Copy #n of` name keeps its hash), else the path
-        let asset: Option<i64> = c
-            .query_row(
-                "SELECT COALESCE(stack_id, id) FROM asset WHERE library_id = ?1 AND ((?2 IS NOT NULL AND hash_b3 = ?2) OR rel_path = ?3) ORDER BY rel_path = ?3 DESC LIMIT 1",
-                params![library, hash, rel],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(e)?;
-        let Some(asset) = asset else {
+        let Some(asset) = returned(c, library, &rel, hash.as_deref()).map_err(e)? else {
             if now() - since > RESTORE_WAIT_S {
                 c.execute("UPDATE trash SET restoring = 0 WHERE id = ?1", params![id]).map_err(e)?;
             }
@@ -295,9 +312,15 @@ pub fn reattach(c: &Connection) -> Result<usize, String> {
             )
             .map_err(e)?;
         }
-        for a in k["albums"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
-            tx.execute("INSERT OR IGNORE INTO album_asset (album_id, asset_id, added) SELECT id, ?2, ?3 FROM album WHERE id = ?1", params![a, asset, now()])
-                .map_err(e)?;
+        for a in k["albums"].as_array().into_iter().flatten() {
+            // [album, who added it, when, when the album was made], a number alone in older entries
+            let Some(album) = a.as_i64().or_else(|| a[0].as_i64()) else { continue };
+            tx.execute(
+                "INSERT OR IGNORE INTO album_asset (album_id, asset_id, added, added_by)
+                 SELECT id, ?2, COALESCE(?4, ?5), COALESCE(?3, owner) FROM album WHERE id = ?1 AND (?6 IS NULL OR created = ?6)",
+                params![album, asset, a[1].as_str(), a[2].as_i64(), now(), a[3].as_i64()],
+            )
+            .map_err(e)?;
         }
         if let Some(t) = k["turn"].as_i64().filter(|t| *t != 0) {
             // the members of its stack come back on their own: the top only, as it was
@@ -349,6 +372,24 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_asked_again_is_recorded_once() {
+        let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        c.execute_batch(
+            "INSERT INTO library (id, key, kind, name, root) VALUES (1, 'personal:ann', 'personal', 'ann', '/r/ann');
+             INSERT INTO library_reader (library_id, user, write) VALUES (1, 'ann', 1);
+             INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind) VALUES (10, 1, 'a.jpg', 1, 10, 5, 7, 'photo');",
+        )
+        .unwrap();
+        put(&c, "ann", &[10]).unwrap();
+        put(&c, "ann", &[10]).unwrap();
+        assert_eq!(list(&c, "ann").unwrap().entries.len(), 1);
+        // another photo deleted from the same path later is another entry
+        c.execute("UPDATE asset SET mtime = 8", []).unwrap();
+        put(&c, "ann", &[10]).unwrap();
+        assert_eq!(list(&c, "ann").unwrap().entries.len(), 2);
+    }
+
+    #[test]
     fn a_deleted_photo_comes_back_with_its_albums_marks_and_edits() {
         let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
         c.execute_batch(
@@ -359,7 +400,7 @@ mod tests {
                 (20, 2, 'x/c.jpg', 1, 20, 1, 1, 'photo', x'14');
              UPDATE asset SET stack_id = 10 WHERE id = 11;
              INSERT INTO album (id, owner, name, kind, created, updated) VALUES (3, 'ann', 'Mare', 'manual', 0, 0);
-             INSERT INTO album_asset (album_id, asset_id, added) VALUES (3, 10, 0);
+             INSERT INTO album_asset (album_id, asset_id, added, added_by) VALUES (3, 10, 0, 'ann');
              INSERT INTO mark (user, asset_id, favorite, archived) VALUES ('ann', 10, 1, 0);
              INSERT INTO asset_edit (asset_id, rating, by_user, updated) VALUES (10, 4, 'ann', 0);",
         )
@@ -378,6 +419,14 @@ mod tests {
         assert_eq!(restore(&c, "ann", &[id]).unwrap(), 1);
         assert!(list(&c, "ann").unwrap().entries.is_empty(), "hidden while it comes back");
         assert_eq!(reattach(&c).unwrap(), 0, "not indexed yet");
+        // a copy of it in another folder is not the photo coming back, nor another picture at its path
+        c.execute_batch(
+            "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, hash_b3) VALUES
+                (25, 1, 'b/copy.JPG', 1, 25, 5, 7, 'photo', x'0a'), (26, 1, 'a/IMG_1.JPG', 1, 26, 5, 8, 'photo', x'0c');",
+        )
+        .unwrap();
+        assert_eq!(reattach(&c).unwrap(), 0);
+        c.execute("DELETE FROM asset WHERE id = 26", []).unwrap();
         // indexed again under a new id
         c.execute_batch(
             "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, hash_b3) VALUES
@@ -387,6 +436,9 @@ mod tests {
         .unwrap();
         assert_eq!(reattach(&c).unwrap(), 1);
         assert_eq!(c.query_row("SELECT COUNT(*) FROM album_asset WHERE album_id = 3 AND asset_id = 30", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        // and the album shows it: it knows who added it
+        c.execute("UPDATE asset SET taken_at_utc = 100", []).unwrap();
+        assert_eq!(crate::albums::get(&c, "ann", 3).unwrap().unwrap().items, 1);
         assert_eq!(c.query_row("SELECT favorite FROM mark WHERE user = 'ann' AND asset_id = 30", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(c.query_row("SELECT rating FROM asset_edit WHERE asset_id = 30", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
         assert_eq!(c.query_row("SELECT COUNT(*) FROM trash", [], |r| r.get::<_, i64>(0)).unwrap(), 0);

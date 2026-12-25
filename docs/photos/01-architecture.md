@@ -123,7 +123,12 @@ originals for download/delete/move ──▶ rynasd ─▶ rynas-files-worker (u
   every share's tree again, and a new install finds them in place.
 - **More sync triggers**: an applied change of `users` (users and groups) or `shares`
   (rynasd's `after_apply`). Users and groups of a directory service change without an apply:
-  the next sync sees them.
+  the next sync sees them. A library's folder that came, went or changed disk (device and
+  inode) after a change of the mounts: a volume mounted late, an encrypted folder unlocked.
+- **A disk that is away**: a library on or below a mount point of `/etc/fstab` with nothing
+  mounted on it, or in a locked encrypted folder, gets `root: null` with the reason. The empty
+  folder of the disk below is never read as an empty library: the index keeps its photos with
+  their albums, marks and edits.
 - **Change recorder**: the plugin exits when idle, so rynasd records changes. One fanotify
   group (`FAN_REPORT_DFID_NAME`, else `FAN_REPORT_FID`, folder only) with a filesystem mark on
   the filesystem of every library's own folder (the user's real `Photos`, the share's folder),
@@ -262,12 +267,20 @@ looking at):
   RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`, by hand when it is missing.
 - **meta** (`meta.rs`): `nom-exif`; date from `DateTimeOriginal` + `OffsetTimeOriginal` (the
   offset guessed from the GPS time when missing), else GPS time (UTC), else the container date
-  of a video, else the file name, else mtime; `taken_src` says which.
+  of a video, else the file name, else mtime; `taken_src` says which. An EXIF date counts from
+  1826 on (scanned photos dated by hand), except the days a clock that was never set gives
+  (`CLOCK_NOT_SET`: 1904-01-01, 1969-12-31, 1970-01-01, 1980-01-01, 1980-01-06). A date that is
+  an instant without a zone (a video's container, mtime, GPS time without an offset) shows in
+  the NAS's zone, daylight saving of that day included. Schema 21 gives the videos already
+  indexed that zone without opening them, and reads the photos' headers again once.
 - **hash**: BLAKE3 of the whole file, 1 MiB reads, dropped from the page cache behind.
 - **stacks** (`stacks.rs`): recomputed per library when its metadata changed and no `meta`
   job is left: RAW+JPEG, live photo (photo + video with one base name, the photo of kind
   `live` on top), bursts (`_BURST<id>`, `YYYYMMDD_HHMMSS_NNN`, or same camera + numbers in
   sequence + at most 1 s apart); `stack_id` = the top asset's id, `stack_kind` raw/live/burst.
+  A member hands its marks, albums, covers, rating and description to the top (schema 20: once
+  for the libraries already indexed); when the top's file is deleted alone they go to the member
+  that stays (`stacks::pass_on`), and with the last one they go.
 - Schema 2: `library.key/error/scanned_root/stacks_dirty` (root nullable, table rebuilt with
   foreign keys off), `library_reader`, `meta`, `asset.stack_kind/taken_src`, one job per
   asset and kind.
@@ -339,19 +352,23 @@ looking at):
   walks only the due folders no other due folder covers, one batch per library at a time.
   Every recording takes a new `seq`, and a row is cleared after its walk only when its `seq`
   is unchanged: a change reported during the walk gets a walk of its own. A library never
-  walked completely under its root (new, moved, or a walk that hit unreadable folders) is
-  recorded as `""` at each sync. Migration 5 records `""` once for every library already
+  walked completely under its root (new or moved) is recorded as `""` at each sync; one whose
+  walk hit unreadable folders at the next new revision of the libraries, or 12 hours later. Migration 5 records `""` once for every library already
   walked (before it a library was walked only once, so later files were never seen).
 - **Folder walks**: the folder is reached from the root's descriptor one name at a time
   (`O_NOFOLLOW`, same device, skipped names refused); a folder that is gone, a link, a
   skipped name or another filesystem is an empty complete walk, so what the index holds below
   it is removed. The difference is applied only below the folder (range on `rel_path`, no
   `LIKE`); a new file whose inode, size and time match a row outside the folder whose path no
-  longer opens beneath the root moved in and keeps its id (a hard link stays a new asset).
+  longer opens beneath the root moved in and keeps its id (a hard link stays a new asset); so
+  does a file moved between two folders of one batch, whichever is applied first. The device
+  number alone is no change: btrfs gives a subvolume another one at each mount.
   Only a walk of the whole library sets `scanned_root`.
 - **Files still being written**: a media file modified less than 2 s before the walk is
   neither added nor removed; its folder is recorded again with `not_before` 3 s later, and the
-  coordinator's timer covers it like a job retry.
+  coordinator's timer covers it like a job retry. A time in the future counts by the `ctime`.
+- **A missing library** (its root does not open) is ready again when a sync or a reported
+  change finds the root there; its failed jobs are queued again.
 
 Target throughput to verify in M1 on the DS920+ (estimate, not measured): JPEG 12 MP with
 DCT-scaled decode ~25–40 photos/s over 4 cores; HEIC via ffmpeg ~5–10/s; first pass of 53k
@@ -493,7 +510,8 @@ API, so the Android app reuses its authenticated image loader.
 
 - `share_link` (schema 15): a random 128-bit key (22 URL-safe characters), the album, an end,
   an argon2 password hash, downloads allowed, location shown. Any album of its owner; what it
-  shows is the album as the owner reads it now (a photo they lose leaves the link).
+  shows is the album as the owner reads it now (a photo they lose leaves the link), each photo
+  with the rights of who added it.
 - rynas-web: `/s/<key>` (and `/s/<key>/asset/<id>`) is a small page with the Photos module in
   link mode (`<rynas-photos share>`); `/api/v1/public/photos/<key>/…` is forwarded outside the
   session, GET/POST only, bodies ≤ 4 KiB, without a user and without the session cookie; the
@@ -503,10 +521,15 @@ API, so the Android app reuses its authenticated image loader.
   password, the token `<end>.<blake3 keyed MAC(key|end|password hash)>` (secret in `meta`,
   a new password closes old tokens; 7 days at most); 5 wrong passwords per minute then 429;
   every asset asked for must belong to the link's album. Answers carry no library, folder or
-  owner's marks; with the location hidden, no coordinates or places, a JPEG's GPS IFD and a
-  video's `©xyz`/`loci`/ISO 6709 strings are sent as zeros (`send_file` masks), and a picture
-  whose GPS cannot be blanked is downloaded as its preview. Downloads of originals only when
-  the link allows them.
+  owner's marks; with the location hidden, no coordinates or places, and in originals these are
+  sent as zeros (`send_file` masks): a JPEG's GPS IFD, its XMP packets and IPTC blocks that name
+  a place (city and region too), the same in the further pictures inside it, a video's
+  `©xyz`/`loci`/ISO 6709 strings and every metadata box not known to say something else (a
+  motion photo's clip too). A picture that cannot be blanked, or whose headers cannot be
+  followed, is downloaded as its preview. A video that cannot (a camera's or a drone's telemetry
+  track, position subtitles, MKV and other containers) goes out as its converted copy, never as
+  the original: 503 while the copy is being made, 403 when it cannot be made, and the page says
+  which. Downloads of originals only when the link allows them.
 - Not yet: the administrators' per-library "no public links" restriction (D-PH-PERM), upload
   from links, link notifications.
 

@@ -202,7 +202,7 @@ fn card(f: FolderEntry, lib: Option<u64>, path: String, open: Callback<Place>) -
                 }}
             </span>
             <span class="ph-folder-name">{label}</span>
-            <span class="ph-folder-count">{items}" "{t("items")}</span>
+            <span class="ph-folder-count">{crate::i18n::items(items as usize)}</span>
         </a>
     }
 }

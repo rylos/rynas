@@ -1143,6 +1143,15 @@ pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> R
         req.user_photos = Some(root_s.clone());
         let r = rynas_apps::render::render(app, &app.source, &provided, &req).map_err(|e| render_err(e).2)?;
         let (old, new) = ((d.compose.clone(), d.env.clone()), (file_text(&r, COMPOSE_FILE), file_text(&r, ".env")));
+        // a repository that published other files under the installed version: binding the folder
+        // must not bring in what an update would ask to confirm (as `prepare_share_set`)
+        let added = rynas_apps::plan::access_added(&old.0, &new.0).map_err(|e| render_err(e).2)?;
+        if let Some(n) = crate::apps::new_access_of(app, &added) {
+            return Err(format!(
+                "the repository `{}` changed {} {} without a new version, and it now asks for more access to the NAS: nothing was changed",
+                n.repo, m.name, m.version
+            ));
+        }
         ctx.log(&format!("{stack}: binding the staging folder {root_s} (the app restarts)"));
         let r = async {
             write_stack(&a.docker, &l, stack, &new).await?;
@@ -1152,7 +1161,8 @@ pub(crate) async fn sync_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, stack: &str) -> R
         if let Err(e) = r {
             ctx.log(&format!("{e}: putting the previous compose.yaml and .env back"));
             write_stack(&a.docker, &l, stack, &old).await?;
-            compose_run(&a.docker, ctx, stack, &l, ComposeAction::Up).await?;
+            // also when the task was stopped: the app must come back up
+            compose_run(&a.docker, &ctx.recovery(), stack, &l, ComposeAction::Up).await?;
             return Err(e);
         }
         a.docker.changed();

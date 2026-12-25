@@ -32,6 +32,13 @@ use crate::{child, dirty, fsafe, stacks, sync, thumb};
 const MAX_ATTEMPTS: i64 = 3;
 /// Read size of the hash stage.
 const HASH_BUF: usize = 1 << 20;
+/// After a walk the index could not take (a full disk): no walk before this long (seconds), or
+/// the disks would be read again and again.
+const WALK_PAUSE_S: i64 = 60;
+/// A library with folders the daemon may not read is walked whole again this long (seconds)
+/// after the last time, or when rynasd hands the libraries out again: not at every start, which
+/// is every visit after a quiet moment.
+const UNREAD_RETRY_S: i64 = 12 * 3600;
 /// Cache entries one sweep looks at.
 const SWEEP_BUDGET: usize = 1_000_000;
 
@@ -192,6 +199,7 @@ pub fn start(db_path: PathBuf, libraries_file: PathBuf, cache_dir: PathBuf, acti
         sweep_due: false,
         sweeping: false,
         roots: HashMap::new(),
+        walks_after: 0,
         stop: Arc::new(AtomicBool::new(false)),
         faces_running: false,
         // a start groups the loose faces once the pictures are looked at
@@ -237,6 +245,8 @@ struct Coordinator {
     sweeping: bool,
     /// Root descriptors of the libraries with jobs running, opened once.
     roots: HashMap<i64, Arc<OwnedFd>>,
+    /// No walk starts before this time ([`WALK_PAUSE_S`]).
+    walks_after: i64,
     /// Never set yet: the process ends with the daemon, and an interrupted walk applies nothing.
     stop: Arc<AtomicBool>,
     /// A batch of pictures is in the faces thread.
@@ -293,10 +303,12 @@ impl Coordinator {
 
     fn run(&mut self, rx: Receiver<Msg>) {
         loop {
-            if let Err(e) = self.fill() {
+            let filled = self.fill();
+            if let Err(e) = &filled {
                 tracing::error!("index: {e}");
             }
-            let retry = self.settle();
+            // an index that cannot be written (a full disk) is not tried every second
+            let retry = self.settle().map(|wait| if filled.is_err() { wait.max(Duration::from_secs(WALK_PAUSE_S as u64)) } else { wait });
             let first = match retry {
                 Some(wait) => match rx.recv_timeout(wait) {
                     Ok(m) => m,
@@ -362,9 +374,11 @@ impl Coordinator {
     }
 
     fn sync(&mut self) -> Result<(), String> {
+        let mut applied = false;
         match sync::read(&self.file) {
             Ok(Some(f)) => {
                 if sync::apply(&mut self.c, &f)? {
+                    applied = true;
                     tracing::info!("libraries: revision {} applied ({} libraries)", f.revision, f.libraries.len());
                     // roots may have changed: open them again when needed
                     self.roots.clear();
@@ -375,15 +389,49 @@ impl Coordinator {
             Ok(None) => tracing::info!("no libraries file: the libraries stay as they are"),
             Err(e) => tracing::warn!("libraries: {e}"),
         }
+        self.back()?;
         // never walked completely under its current root: the whole library
         for (id, _) in sync::to_scan(&self.c)? {
+            let unread = crate::db::meta_get(&self.c, &unread_key(id))?.and_then(|t| t.parse::<i64>().ok());
+            if !applied && unread.is_some_and(|t| (0..UNREAD_RETRY_S).contains(&(now() - t))) {
+                continue;
+            }
             dirty::add(&self.c, id, "", 0).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The missing libraries whose root opens again (their disk is back): ready, and the jobs
+    /// that failed for want of the files are tried again.
+    fn back(&mut self) -> Result<(), String> {
+        let missing: Vec<(i64, String)> = {
+            let mut st = self.c.prepare_cached("SELECT id, root FROM library WHERE state = 'missing' AND root IS NOT NULL").map_err(|e| e.to_string())?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        for (id, root) in missing {
+            if fsafe::open_root(Path::new(&root)).is_err() {
+                continue;
+            }
+            tracing::info!("library {id}: {root} is back");
+            self.roots.remove(&id);
+            self.c.execute("UPDATE library SET state = 'ready' WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+            // a file that cannot be rendered has its reason on the asset: not those
+            self.c
+                .execute(
+                    "UPDATE job SET state = 'queued', attempts = 0, not_before = 0 WHERE state = 'failed'
+                     AND EXISTS (SELECT 1 FROM asset a WHERE a.id = job.asset_id AND a.library_id = ?1 AND (job.kind <> 'thumb' OR a.thumb_error IS NULL))",
+                    params![id],
+                )
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
     /// Records the folders rynasd reports changed; [`Coordinator::fill`] walks them.
     fn changed(&mut self, ch: Changed) -> Result<(), String> {
+        // rynasd saw a change in it: its disk is there
+        self.back()?;
         for lc in ch.changes {
             let id: Option<i64> =
                 self.c.query_row("SELECT id FROM library WHERE key = ?1", params![lc.library], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
@@ -404,6 +452,9 @@ impl Coordinator {
 
     /// Starts a walk of the due folders of every library not being walked.
     fn walk_dirty(&mut self) -> Result<(), String> {
+        if now() < self.walks_after {
+            return Ok(());
+        }
         let scanning = &self.scanning;
         let batches = dirty::due(&self.c, now(), &|id| scanning.contains_key(&id)).map_err(|e| e.to_string())?;
         for b in batches {
@@ -432,15 +483,25 @@ impl Coordinator {
 
     fn scanned(&mut self, library: i64, root: &str, picked: &[(String, i64)], walks: Walks) -> Result<(), String> {
         self.scanning.remove(&library);
+        let r = self.apply_walks(library, root, picked, walks);
+        if r.is_err() {
+            // the folders stay recorded: walked again, but not at once
+            self.walks_after = now() + WALK_PAUSE_S;
+        }
+        r
+    }
+
+    fn apply_walks(&mut self, library: i64, root: &str, picked: &[(String, i64)], walks: Walks) -> Result<(), String> {
         let root_fd = fsafe::open_root(Path::new(root)).ok();
         let gone = |rel: &str| root_fd.as_ref().is_some_and(|fd| scan::gone(fd.as_fd(), rel));
         // everything walked and applied: the rows can go
         let mut complete = true;
         let mut young = Vec::new();
+        let mut moves = scan::Moves::of(walks.iter().filter_map(|(_, w)| w.as_ref().ok()?.as_ref().ok()));
         for (prefix, walk) in walks {
             let shown = if prefix.is_empty() { String::new() } else { format!(" {prefix}:") };
             match walk {
-                Ok(Ok(w)) => match scan::apply(&mut self.c, library, root, &prefix, &w, &gone)? {
+                Ok(Ok(w)) => match scan::apply_moves(&mut self.c, library, root, &prefix, &w, &gone, &mut moves)? {
                     Some(a) => {
                         if a.changed > 0 || a.removed > 0 {
                             self.sweep_due = true;
@@ -460,6 +521,9 @@ impl Coordinator {
                             tracing::debug!("{what}");
                         }
                         young.extend(w.young.iter().map(|r| scan::parent(r).to_string()));
+                        if prefix.is_empty() && !w.failed.is_empty() {
+                            crate::db::meta_set(&self.c, &unread_key(library), &now().to_string())?;
+                        }
                     }
                     None => {
                         tracing::info!("library {library}: changed during the walk, walked again");
@@ -478,6 +542,9 @@ impl Coordinator {
         }
         // a walk that did not reach every folder (a stop, an unreadable root) left rows for later
         if complete {
+            if scan::leave(&mut self.c, library, moves)? > 0 {
+                self.sweep_due = true;
+            }
             dirty::done(&self.c, library, picked).map_err(|e| e.to_string())?;
         }
         // files still being written: their folders again a little later
@@ -791,8 +858,8 @@ impl Coordinator {
                     |r| r.get(0),
                 )
                 .unwrap_or(None);
-            // folders waiting for files still being written
-            let next = match (next, dirty::next_due(&self.c).unwrap_or(None)) {
+            // folders waiting for files still being written, or for the index to take a walk
+            let next = match (next, dirty::next_due(&self.c).unwrap_or(None).map(|t| t.max(self.walks_after))) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -805,6 +872,8 @@ impl Coordinator {
                     if let Err(e) = self.c.execute("UPDATE library SET state = 'ready' WHERE state = 'indexing'", []) {
                         tracing::warn!("index: {e}");
                     }
+                    // nothing kept open on the disks: a volume can be unmounted
+                    self.roots.clear();
                     false
                 }
             }
@@ -892,6 +961,11 @@ impl Coordinator {
         }
         Ok(())
     }
+}
+
+/// The `meta` key of when a walk of the whole of `library` last met folders it could not read.
+fn unread_key(library: i64) -> String {
+    format!("unread:{library}")
 }
 
 /// The XMP of the first sidecar of `rel` there is (opened beneath the root, at most

@@ -371,6 +371,23 @@ const MIGRATIONS: &[&str] = &[
     // 19: a photo turned in Photos (crate::edits, AssetEdit::turn): quarter turns clockwise
     // over what its file says; the renditions are served turned (crate::thumb::turned)
     "ALTER TABLE asset ADD COLUMN turn INTEGER NOT NULL DEFAULT 0;",
+    // 20: photos put back from the Trash returned to their albums without who had added them,
+    // so no album showed them: the album's owner; and the stacks are computed again once, to
+    // hand the albums and edits of their members to their tops (crate::stacks::recompute)
+    "UPDATE album_asset SET added_by = (SELECT owner FROM album WHERE album.id = album_asset.album_id) WHERE added_by IS NULL;
+    UPDATE library SET stacks_dirty = 1;",
+    // 21: a scanned photo keeps its date before 1990, which was taken for a clock never set
+    // (crate::meta). Which photos those are does not show here (a scan often has the date it was
+    // digitized too, used instead), so all are read again, their headers only. And a date that is
+    // an instant without a zone gets the NAS's zone at that instant: the videos at once, without
+    // opening them, the photos as they are read
+    "UPDATE asset SET taken_tz = (CAST(strftime('%s', taken_at_utc, 'unixepoch', 'localtime') AS INTEGER) - taken_at_utc) / 60
+        WHERE kind = 'video' AND taken_at_utc IS NOT NULL
+          AND ((taken_tz IS NULL AND (taken_src IN ('track', 'mtime') OR (taken_src = 'name' AND taken_at_utc = mtime)))
+               OR (taken_tz = 0 AND taken_src = 'name'));
+    INSERT INTO job (kind, asset_id)
+        SELECT 'meta', id FROM asset WHERE kind <> 'video' AND COALESCE(taken_src, '') <> 'edit'
+        ON CONFLICT (asset_id, kind) DO UPDATE SET state = 'queued', attempts = 0, not_before = 0;",
 ];
 
 /// The schema version this build writes.
@@ -672,6 +689,75 @@ mod tests {
         assert_eq!(queued, [1, 3]);
         let (rev, err): (Option<i64>, Option<String>) = c.query_row("SELECT thumb_rev, thumb_error FROM asset WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((rev, err), (None, None));
+    }
+
+    #[test]
+    fn migration_20_gives_restored_photos_back_to_their_albums() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            for (i, step) in MIGRATIONS[..19].iter().enumerate() {
+                c.execute_batch(&format!("BEGIN; {}; PRAGMA user_version = {}; COMMIT;", step.trim_end().trim_end_matches(';'), i + 1)).unwrap();
+            }
+            add_personal(&c, "alice", "/a").unwrap();
+            c.execute_batch(
+                "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, taken_at_utc) VALUES (1, 1, 'a.jpg', 1, 1, 1, 1, 'photo', 5);
+                 INSERT INTO album (id, owner, name, kind, created, updated) VALUES (3, 'alice', 'Mare', 'manual', 0, 0);
+                 INSERT INTO album_asset (album_id, asset_id, added) VALUES (3, 1, 0);",
+            )
+            .unwrap();
+            assert_eq!(crate::albums::list(&c, "alice").unwrap().albums[0].items, 0);
+        }
+        let c = open(&p).unwrap();
+        assert_eq!(crate::albums::list(&c, "alice").unwrap().albums[0].items, 1);
+        assert_eq!(c.query_row("SELECT stacks_dirty FROM library", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn migration_21_gives_videos_the_nas_zone_and_reads_photos_again() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.db");
+        // a summer and a winter evening
+        let (summer, winter) = (1_720_999_800i64, 1_705_275_000i64);
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            for (i, step) in MIGRATIONS[..20].iter().enumerate() {
+                c.execute_batch(&format!("BEGIN; {}; PRAGMA user_version = {}; COMMIT;", step.trim_end().trim_end_matches(';'), i + 1)).unwrap();
+            }
+            add_personal(&c, "alice", "/a").unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO asset (id, library_id, rel_path, dev, ino, size, mtime, kind, taken_at_utc, taken_tz, taken_src) VALUES
+                   (1, 1, 'a.mp4', 1, 1, 1, 1, 'video', {summer}, NULL, 'track'),
+                   (2, 1, 'b.mp4', 1, 2, 1, 1, 'video', {winter}, NULL, 'mtime'),
+                   (3, 1, 'PXL_1.mp4', 1, 3, 1, 1, 'video', {winter}, 0, 'name'),
+                   (4, 1, 'VID_1.mp4', 1, 4, 1, 1, 'video', {winter}, NULL, 'name'),
+                   (5, 1, 'c.mov', 1, 5, 1, 1, 'video', {summer}, -240, 'track'),
+                   (6, 1, 'd.mp4', 1, 6, 1, 1, 'video', {summer}, NULL, 'edit'),
+                   (7, 1, 'e.jpg', 1, 7, 1, 1, 'photo', {summer}, NULL, 'exif'),
+                   (8, 1, 'f.jpg', 1, 8, 1, 1, 'photo', {summer}, NULL, 'edit');"
+            ))
+            .unwrap();
+        }
+        let c = open(&p).unwrap();
+        assert_eq!(schema(&c).unwrap(), SCHEMA);
+        let tz = |id: i64| c.query_row("SELECT taken_tz FROM asset WHERE id = ?1", [id], |r| r.get::<_, Option<i32>>(0)).unwrap();
+        // the same offsets the metadata stage gives, whatever the zone of this machine
+        assert_eq!(tz(1), crate::meta::nas_offset(summer));
+        assert_eq!(tz(2), crate::meta::nas_offset(winter));
+        assert_eq!(tz(3), crate::meta::nas_offset(winter));
+        // a name's wall clock, the file's own zone and a date set by hand stay
+        assert_eq!((tz(4), tz(5), tz(6)), (None, Some(-240), None));
+        let read: Vec<i64> = c
+            .prepare("SELECT asset_id FROM job WHERE kind = 'meta' AND state = 'queued' ORDER BY asset_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(read, [7]);
     }
 
     #[test]

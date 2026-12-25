@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use rynas_api_types::photos::{PublicInfo, Space, Unlock, View};
 
 use crate::api::{self, Fail};
-use crate::i18n::{t, tn};
+use crate::i18n::{items, t};
 use crate::select::{Months, Selection};
 use crate::timeline::Timeline;
 
@@ -41,7 +41,7 @@ pub fn ShareRoot() -> impl IntoView {
                     Some(Ok(i)) if i.locked => view! { <Password name=i.name.clone() on_open=Callback::new(move |_| info.refetch()) /> }.into_any(),
                     Some(Ok(i)) => {
                         provide_context(ShareMode { allow_download: i.allow_download });
-                        let count = tn("album.items", i.items as usize);
+                        let count = items(i.items as usize);
                         view! {
                             <header class="ph-share-head">
                                 <h1 class="ph-page-title">{i.name.clone()}</h1>

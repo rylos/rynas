@@ -282,12 +282,20 @@ pub fn Viewer(
     let with_faces = use_context::<crate::share::ShareMode>().is_none();
     let faces = crate::faces::load(current, Signal::derive(move || with_faces && info_open.get()));
     let lit_face: RwSignal<Option<i64>> = RwSignal::new(None);
-    // a new photo: fresh view, neighbours fetched ahead
+    // why a download does not start (a public link's video), as a key of the texts
+    let note = RwSignal::new(None::<&'static str>);
+    // a new photo: fresh view (only then: the months loaded behind change the neighbours too,
+    // and must not take the zoom away from the photo being looked at)
     Effect::new(move || {
         current.track();
         zoom.set(Zoom::FIT);
         drop_hi_res(hi_res);
+        fetching.set_value(None);
         preview_ready.set(false);
+        note.set(None);
+    });
+    // the neighbours fetched ahead
+    Effect::new(move || {
         if let Some((p, n)) = neighbours.get() {
             n.iter().chain(p.iter()).for_each(preload);
         }
@@ -306,21 +314,33 @@ pub fn Viewer(
     let share = use_context::<crate::share::ShareMode>();
     let can_mark = share.is_none();
     let can_download = share.is_none_or(|s| s.allow_download);
+    let video = move || entry.get().is_some_and(|e| e.video) || details.get().is_some_and(|d| d.video);
     let download = move || {
-        if !can_download {
+        let Some(id) = current.get_untracked().filter(|_| can_download) else { return };
+        let url = api::original(id, true);
+        if share.is_none() || !untrack(video) {
+            api::save(&url);
             return;
         }
-        if let Some(id) = current.get_untracked()
-            && let Some(doc) = web_sys::window().and_then(|w| w.document())
-            && let Ok(a) = doc.create_element("a")
-        {
-            let _ = a.set_attribute("href", &api::original(id, true));
-            if let Some(a) = a.dyn_ref::<web_sys::HtmlElement>() {
-                a.click();
+        // a link that hides the location may have to wait for a copy of the video without it
+        note.set(None);
+        leptos::task::spawn_local(async move {
+            let why = match api::head(&url).await {
+                Some(503) => "link.video_wait",
+                Some(403) => "link.video_refused",
+                _ => {
+                    api::save(&url);
+                    return;
+                }
+            };
+            if current.try_get_untracked().flatten() == Some(id) {
+                note.try_set(Some(why));
             }
-        }
+        });
     };
-    let video = move || entry.get().is_some_and(|e| e.video) || details.get().is_some_and(|d| d.video);
+    // what the stage holds, built again for another photo only: a favorite toggled (which
+    // changes the timeline's entry) must not start a video from the beginning
+    let media = Memo::new(move |_| (current.get(), video()));
     // the sizes zoom works with: the photo fitted, the stage, and where the stage is
     let measure = move || -> Option<(Pair, Pair, Pair)> {
         let img = img_ref.get_untracked()?;
@@ -524,6 +544,16 @@ pub fn Viewer(
             return;
         }
         wake();
+        // a description, a date or a name being typed is no shortcut; Esc leaves the field
+        // (which saves it), a second one closes the viewer
+        if crate::typing(&ev) {
+            if ev.key() == "Escape"
+                && let Some(field) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let _ = field.blur();
+            }
+            return;
+        }
         match ev.key().as_str() {
             "ArrowRight" => step(true),
             "ArrowLeft" => step(false),
@@ -679,8 +709,7 @@ pub fn Viewer(
                         }
                     }
                 >
-                    {move || if video() {
-                        let id = current.get().unwrap_or_default();
+                    {move || if let (Some(id), true) = media.get() {
                         view! { <VideoPlayer id poster=Signal::derive(move || src().unwrap_or_default()) /> }.into_any()
                     } else {
                         view! {
@@ -773,6 +802,7 @@ pub fn Viewer(
                     <button type="button" class="ph-icon-btn" class:ph-hidden=!can_download on:click=move |_| download() title=move || t("download") aria-label=move || t("download")>"⤓"</button>
                     <button type="button" class="ph-icon-btn" class:active=move || info_open.get() on:click=move |_| info_open.update(|o| *o = !*o) title=move || t("info") aria-label=move || t("info")>"ⓘ"</button>
                 </div>
+                {move || note.get().map(|k| view! { <div class="ph-toast" role="status" on:click=move |_| note.set(None)>{t(k)}</div> })}
                 <Show when=move || neighbours.get().is_some_and(|(p, _)| p.is_some())>
                     <button type="button" class="ph-nav ph-prev" on:click=move |_| step(false) aria-label=move || t("prev")>"‹"</button>
                 </Show>
@@ -977,11 +1007,7 @@ fn EditPanel(i: AssetInfo, saved: Callback<()>) -> impl IntoView {
     };
     // the stars from the keyboard too (1 to 5; the same number again takes them away)
     let listener = window_event_listener(leptos::ev::keydown, move |ev| {
-        let typing = ev
-            .target()
-            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
-            .is_some_and(|e| matches!(e.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"));
-        if typing || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+        if crate::typing(&ev) || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
             return;
         }
         if let Ok(n) = ev.key().parse::<u8>()

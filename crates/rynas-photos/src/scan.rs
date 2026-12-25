@@ -6,7 +6,7 @@
 //! where the walk read everything. Files modified in the last [`YOUNG_S`] seconds may still be
 //! being written: they are left as they are and their folder is walked again a little later.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,7 +205,7 @@ fn walk_dir(fd: OwnedFd, rel: &str, dev: u64, depth: usize, young_after: i64, ou
             }
         } else if media(s).is_some() {
             match fsafe::lstat_at(dfd, &name) {
-                Ok(st) if fsafe::is_file(&st) && st.st_dev as u64 == dev && st.st_mtime as i64 >= young_after => out.young.push(join(rel, s)),
+                Ok(st) if fsafe::is_file(&st) && st.st_dev as u64 == dev && young(st.st_mtime as i64, st.st_ctime as i64, young_after) => out.young.push(join(rel, s)),
                 Ok(st) if fsafe::is_file(&st) && st.st_dev as u64 == dev => out.files.push(Found {
                     rel: join(rel, s),
                     dev: st.st_dev as u64,
@@ -220,6 +220,14 @@ fn walk_dir(fd: OwnedFd, rel: &str, dev: u64, depth: usize, young_after: i64, ou
         }
     }
     Ok(())
+}
+
+/// Whether a file was modified at `young_after` or later. A modification time in the future (a
+/// camera or a computer whose clock was ahead) says nothing: the time the NAS itself recorded
+/// for the last change (`ctime`) tells then, or the file would never be indexed and its folder
+/// walked again and again.
+fn young(mtime: i64, ctime: i64, young_after: i64) -> bool {
+    mtime >= young_after && (mtime <= young_after.saturating_add(YOUNG_S) || ctime >= young_after)
 }
 
 /// What applying a walk changed.
@@ -252,17 +260,87 @@ fn below(prefix: &str) -> (String, String) {
     (format!("{prefix}/"), format!("{prefix}0"))
 }
 
+/// The walks of one batch of folders of a library, applied one after the other: a file moved from
+/// one of them to another keeps its id whichever is applied first.
+#[derive(Debug, Default)]
+pub struct Moves {
+    /// Every file the batch saw: (inode, size, modification time).
+    seen: HashSet<(u64, u64, i64)>,
+    /// Rows of files gone from a folder but seen in the batch: removed at its end ([`leave`])
+    /// when no other folder took them.
+    left: Vec<(i64, String)>,
+}
+
+impl Moves {
+    pub fn of<'a>(walks: impl Iterator<Item = &'a Walk>) -> Self {
+        Self { seen: walks.flat_map(|w| w.files.iter().map(|f| (f.ino, f.size, f.mtime))).collect(), left: Vec::new() }
+    }
+}
+
+/// Removes the row of a file that is gone; what the users put on it stays with its stack.
+fn remove(c: &Connection, asset: i64) -> rusqlite::Result<()> {
+    crate::stacks::pass_on(c, asset)?;
+    c.prepare_cached("DELETE FROM asset WHERE id = ?1")?.execute(params![asset])?;
+    Ok(())
+}
+
+/// Removes the rows [`apply_moves`] left for the end of the batch that nothing took meanwhile.
+/// Returns how many.
+pub fn leave(c: &mut Connection, library: i64, moves: Moves) -> Result<usize, String> {
+    if moves.left.is_empty() {
+        return Ok(0);
+    }
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    let mut n = 0;
+    {
+        let mut left = tx
+            .prepare("SELECT EXISTS (SELECT 1 FROM asset WHERE id = ?1 AND library_id = ?2 AND rel_path = ?3)")
+            .map_err(|e| e.to_string())?;
+        for (id, rel) in &moves.left {
+            if left.query_row(params![id, library, rel], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
+                remove(&tx, *id).map_err(|e| e.to_string())?;
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        tx.execute("UPDATE library SET stacks_dirty = 1 WHERE id = ?1", params![library]).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// [`apply_moves`] of a walk alone.
+#[cfg(test)]
+pub fn apply(c: &mut Connection, library: i64, root: &str, prefix: &str, walk: &Walk, gone: &dyn Fn(&str) -> bool) -> Result<Option<Applied>, String> {
+    apply_moves(c, library, root, prefix, walk, gone, &mut Moves::default())
+}
+
 /// Applies a walk of folder `prefix` (`""`: the whole library) of `library` made from `root`:
 /// only rows below `prefix` may be removed. A new file whose inode, size and modification time
 /// match a row outside `prefix` whose path `gone` says no longer exists moved in from there and
 /// keeps its id. Nothing happens when the library is gone or its root changed meanwhile
 /// (`None`).
-pub fn apply(c: &mut Connection, library: i64, root: &str, prefix: &str, walk: &Walk, gone: &dyn Fn(&str) -> bool) -> Result<Option<Applied>, String> {
+pub fn apply_moves(
+    c: &mut Connection,
+    library: i64,
+    root: &str,
+    prefix: &str,
+    walk: &Walk,
+    gone: &dyn Fn(&str) -> bool,
+    moves: &mut Moves,
+) -> Result<Option<Applied>, String> {
     let tx = c.transaction().map_err(|e| e.to_string())?;
     let now_root: Option<Option<String>> =
         tx.query_row("SELECT root FROM library WHERE id = ?1", params![library], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     if now_root.flatten().as_deref() != Some(root) {
         return Ok(None);
+    }
+    // a library is one filesystem, whose device number may change at each mount (btrfs gives its
+    // subvolumes the next free one): taken as it is now, or a reboot would make every file new
+    if let Some(f) = walk.files.first() {
+        // (not `!=`: the index on the device answers at once when nothing changed)
+        tx.execute("UPDATE asset SET dev = ?2 WHERE library_id = ?1 AND (dev < ?2 OR dev > ?2)", params![library, f.dev as i64]).map_err(|e| e.to_string())?;
     }
     // what the index holds below the prefix: rel_path -> (id, dev, ino, size, mtime)
     let mut known: HashMap<String, (i64, u64, u64, u64, i64)> = HashMap::new();
@@ -284,7 +362,7 @@ pub fn apply(c: &mut Connection, library: i64, root: &str, prefix: &str, walk: &
             known.insert(k, v);
         }
     }
-    let young: std::collections::HashSet<&str> = walk.young.iter().map(String::as_str).collect();
+    let young: HashSet<&str> = walk.young.iter().map(String::as_str).collect();
     let mut out = Applied::default();
     let mut fresh = Vec::new();
     {
@@ -349,17 +427,21 @@ pub fn apply(c: &mut Connection, library: i64, root: &str, prefix: &str, walk: &
             queue_jobs(&tx, tx.last_insert_rowid()).map_err(|e| e.to_string())?;
             out.added += 1;
         }
-        let mut delete = tx.prepare("DELETE FROM asset WHERE id = ?1").map_err(|e| e.to_string())?;
-        for (rel, (id, ..)) in &known {
-            if !under(rel, &walk.failed) && !young.contains(rel.as_str()) {
-                delete.execute(params![id]).map_err(|e| e.to_string())?;
+        for (rel, (id, _, ino, size, mtime)) in &known {
+            if under(rel, &walk.failed) || young.contains(rel.as_str()) {
+                continue;
+            }
+            if moves.seen.contains(&(*ino, *size, *mtime)) {
+                moves.left.push((*id, rel.clone()));
+            } else {
+                remove(&tx, *id).map_err(|e| e.to_string())?;
                 out.removed += 1;
             }
         }
     }
     let dirty = out != Applied::default();
     // a walk of the whole library with unread folders is not a complete scan: it runs again
-    // at the next start
+    // later (`sync::to_scan`)
     let scanned: Option<&str> = (prefix.is_empty() && walk.failed.is_empty()).then_some(root);
     tx.execute(
         "UPDATE library SET scanned_root = COALESCE(?2, scanned_root), stacks_dirty = MAX(stacks_dirty, ?3) WHERE id = ?1",
@@ -571,6 +653,116 @@ mod tests {
         assert_eq!(a.removed, 2);
         let scanned: String = c.query_row("SELECT scanned_root FROM library", [], |r| r.get(0)).unwrap();
         assert_eq!(scanned, "/p");
+    }
+
+    #[test]
+    fn a_file_moved_between_two_folders_of_a_batch_keeps_its_row() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = crate::db::open(&d.path().join("index.db")).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/p").unwrap() as i64;
+        let f = |rel: &str, ino: u64| Found { rel: rel.into(), dev: 1, ino, size: 10, mtime: 100 };
+        let all = Walk { files: vec![f("2024/1.jpg", 1), f("2024/2.jpg", 2), f("2024/3.jpg", 3)], ..Default::default() };
+        apply(&mut c, lib, "/p", "", &all, &|_| false).unwrap().unwrap();
+        let id = count(&c, "SELECT id FROM asset WHERE rel_path = '2024/1.jpg'");
+        // 1 goes to Trips, 2 is deleted, 3 is a hard link removed (its other name stays indexed)
+        apply(&mut c, lib, "/p", "b", &Walk { files: vec![f("b/3.jpg", 3)], ..Default::default() }, &|_| false).unwrap().unwrap();
+        let walks = [("2024", Walk::default()), ("b", Walk { files: vec![f("b/3.jpg", 3)], ..Default::default() }), ("Trips", Walk { files: vec![f("Trips/1.jpg", 1)], ..Default::default() })];
+        let mut moves = Moves::of(walks.iter().map(|(_, w)| w));
+        let gone = |rel: &str| rel.starts_with("2024/");
+        let mut sum = (0, 0, 0);
+        for (prefix, w) in &walks {
+            let a = apply_moves(&mut c, lib, "/p", prefix, w, &gone, &mut moves).unwrap().unwrap();
+            sum = (sum.0 + a.added, sum.1 + a.renamed, sum.2 + a.removed);
+        }
+        assert_eq!(sum, (0, 1, 1), "2 is removed at once");
+        assert_eq!(leave(&mut c, lib, moves).unwrap(), 1, "3 at the end");
+        assert_eq!(count(&c, "SELECT id FROM asset WHERE rel_path = 'Trips/1.jpg'"), id);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM asset"), 2);
+    }
+
+    #[test]
+    fn what_is_on_a_deleted_top_stays_with_its_stack() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = crate::db::open(&d.path().join("index.db")).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/p").unwrap() as i64;
+        let f = |rel: &str, ino: u64| Found { rel: rel.into(), dev: 1, ino, size: 10, mtime: 100 };
+        let walk = |files: Vec<Found>| Walk { files, ..Default::default() };
+        // a photo with its RAW and its clip, and one on its own
+        let all = || vec![f("a/IMG_1.JPG", 1), f("a/IMG_1.DNG", 2), f("a/IMG_1.MOV", 3), f("a/IMG_2.JPG", 4)];
+        apply(&mut c, lib, "/p", "", &walk(all()), &|_| false).unwrap().unwrap();
+        c.execute("UPDATE asset SET taken_at_utc = 100", []).unwrap();
+        crate::stacks::recompute(&mut c, lib).unwrap();
+        let id = |c: &Connection, rel: &str| c.query_row("SELECT id FROM asset WHERE rel_path = ?1", [rel], |r| r.get::<_, i64>(0)).unwrap();
+        let (jpg, raw, mov, other) = (id(&c, "a/IMG_1.JPG"), id(&c, "a/IMG_1.DNG"), id(&c, "a/IMG_1.MOV"), id(&c, "a/IMG_2.JPG"));
+        assert_eq!(count(&c, &format!("SELECT COUNT(*) FROM asset WHERE stack_id = {jpg}")), 3);
+        c.execute_batch(&format!(
+            "INSERT INTO mark (user, asset_id, favorite) VALUES ('alice', {jpg}, 1), ('alice', {other}, 1);
+             INSERT INTO album (id, owner, name, kind, cover, created, updated) VALUES (3, 'alice', 'Mare', 'manual', {jpg}, 0, 0);
+             INSERT INTO album_asset (album_id, asset_id, added, added_by) VALUES (3, {jpg}, 7, 'alice');
+             INSERT INTO asset_edit (asset_id, rating, description, by_user, updated) VALUES ({jpg}, 4, 'Alba', 'alice', 0);"
+        ))
+        .unwrap();
+        let on = |c: &Connection, id: i64| {
+            let n = |sql: String| count(c, &sql);
+            (
+                n(format!("SELECT COUNT(*) FROM mark WHERE user = 'alice' AND favorite = 1 AND asset_id = {id}")),
+                n(format!("SELECT COUNT(*) FROM album_asset WHERE album_id = 3 AND added = 7 AND added_by = 'alice' AND asset_id = {id}")),
+                n(format!("SELECT COUNT(*) FROM album WHERE cover = {id}")),
+                n(format!("SELECT COUNT(*) FROM asset_edit WHERE rating = 4 AND description = 'Alba' AND asset_id = {id}")),
+            )
+        };
+        assert_eq!(on(&c, jpg), (1, 1, 1, 1));
+
+        // the JPEG alone is deleted: the picture that stays has it all, now and once the stacks are done
+        let a = apply(&mut c, lib, "/p", "a", &walk(all().split_off(1)), &|_| false).unwrap().unwrap();
+        assert_eq!(a.removed, 1);
+        assert_eq!(on(&c, raw), (1, 1, 1, 1));
+        crate::stacks::recompute(&mut c, lib).unwrap();
+        assert_eq!((on(&c, raw), on(&c, mov)), ((1, 1, 1, 1), (0, 0, 0, 0)));
+
+        // the RAW too, at the end of a batch that saw a file like it (a hard link): the clip has it
+        let rest = walk(all().split_off(2));
+        let mut moves = Moves { seen: HashSet::from([(2, 10, 100)]), left: Vec::new() };
+        assert_eq!(apply_moves(&mut c, lib, "/p", "a", &rest, &|_| false, &mut moves).unwrap().unwrap().removed, 0);
+        assert_eq!(leave(&mut c, lib, moves).unwrap(), 1);
+        assert_eq!(on(&c, mov), (1, 1, 1, 1));
+        crate::stacks::recompute(&mut c, lib).unwrap();
+        assert_eq!(on(&c, mov), (1, 1, 1, 1));
+
+        // all of a stack gone in one walk: gone with it, and nothing goes to another photo
+        apply(&mut c, lib, "/p", "", &walk(all()), &|_| false).unwrap().unwrap();
+        c.execute("UPDATE asset SET taken_at_utc = 100", []).unwrap();
+        crate::stacks::recompute(&mut c, lib).unwrap();
+        let top = id(&c, "a/IMG_1.JPG");
+        assert_eq!(on(&c, top), (1, 1, 1, 1), "a new JPEG is the top again");
+        assert_eq!(apply(&mut c, lib, "/p", "a", &walk(all().split_off(3)), &|_| false).unwrap().unwrap().removed, 3);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM asset"), 1);
+        assert_eq!(on(&c, other), (1, 0, 0, 0));
+        assert_eq!((count(&c, "SELECT COUNT(*) FROM mark"), count(&c, "SELECT COUNT(*) FROM album_asset")), (1, 0));
+    }
+
+    #[test]
+    fn another_device_number_is_not_a_change() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = crate::db::open(&d.path().join("index.db")).unwrap();
+        let lib = crate::db::add_personal(&c, "alice", "/p").unwrap() as i64;
+        let w = |dev: u64| Walk { files: vec![Found { rel: "a.jpg".into(), dev, ino: 1, size: 10, mtime: 100 }], ..Default::default() };
+        apply(&mut c, lib, "/p", "", &w(40), &|_| false).unwrap().unwrap();
+        c.execute("UPDATE asset SET hash_b3 = x'00'", []).unwrap();
+        // the subvolume mounted again after a restart
+        assert_eq!(apply(&mut c, lib, "/p", "", &w(41), &|_| false).unwrap().unwrap(), Applied::default());
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM asset WHERE dev = 41 AND hash_b3 IS NOT NULL"), 1);
+    }
+
+    #[test]
+    fn a_date_in_the_future_is_not_a_file_being_written() {
+        let now = 1_000_000;
+        let after = now - YOUNG_S + 1;
+        assert!(young(now, now, after) && young(now - 1, now, after));
+        assert!(!young(now - 60, now, after), "copied now with its own date");
+        let next_year = now + 365 * 86_400;
+        assert!(young(next_year, now, after), "just written");
+        assert!(!young(next_year, now - 60, after), "its date is wrong, not its age");
     }
 
     #[test]

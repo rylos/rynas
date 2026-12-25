@@ -208,7 +208,7 @@ mod tests {
         assert_ne!(before, after, "a favorite changes the month's version");
         mark(&c, "ann", &MarkRequest { ids: vec![21], favorite: None, archived: Some(true) }).unwrap();
         assert_eq!((count(View::Timeline), count(View::Favorites), count(View::Archive)), (2, 1, 1));
-        let m = crate::timeline::month(&c, "ann", Space::All, View::Favorites, "2023-11").unwrap().unwrap();
+        let m = crate::timeline::month(&c, "ann", Space::All, View::Favorites, "2023-11").unwrap().unwrap().0;
         assert_eq!(m.id, vec![10]);
         assert_eq!(m.sk, vec![2], "the stack keeps its members");
         assert_ne!(m.f[0] & rynas_api_types::photos::flag::FAVORITE, 0);

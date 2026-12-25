@@ -184,11 +184,15 @@ fn stamp_of(p: &Path) -> Option<String> {
     Some(format!("{}-{}", m.len(), m.mtime()))
 }
 
+fn file() -> PathBuf {
+    FILE.get().cloned().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE))
+}
+
 /// The places, read on first use; `None` without a usable file (logged once).
 pub fn places() -> Option<&'static Places> {
     LOADED
         .get_or_init(|| {
-            let p = FILE.get().cloned().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE));
+            let p = file();
             let stamp = stamp_of(&p)?;
             match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| Places::parse(&b, stamp)) {
                 Ok(pl) => Some(pl),
@@ -241,8 +245,12 @@ fn decode_local(s: Option<String>) -> Vec<rynas_api_types::photos::LocalPlace> {
 /// When the places file is not the one the places were found with: every asset with
 /// coordinates is looked up again (a few seconds for a large library), in one transaction.
 pub fn refresh(c: &Connection) -> Result<(), String> {
-    let Some(pl) = places() else { return Ok(()) };
     let done: Option<String> = c.query_row("SELECT value FROM meta WHERE key = 'places'", [], |r| r.get(0)).ok();
+    // told from its size and date: at most starts the file (megabytes) is not read at all
+    if done.is_some() && done == stamp_of(&file()) {
+        return Ok(());
+    }
+    let Some(pl) = places() else { return Ok(()) };
     if done.as_deref() == Some(pl.stamp.as_str()) {
         return Ok(());
     }

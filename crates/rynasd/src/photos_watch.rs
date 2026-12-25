@@ -68,12 +68,17 @@ fn within(d: &str, anc: &str) -> bool {
     anc.is_empty() || d == anc || (d.starts_with(anc) && d.as_bytes().get(anc.len()) == Some(&b'/'))
 }
 
+/// `p` is the folder `root` or below it (both absolute).
+fn under(p: &str, root: &str) -> bool {
+    p.strip_prefix(root).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
 /// The library and the folder (relative to its root, `""`: the root) to walk again for an
 /// event in folder `dir` (absolute) about entry `name`; `new_dir`: the entry is a folder that
 /// appeared (created or moved in): that folder is walked, not its parent. `None`: outside every
 /// library (`sources`: key and absolute folder), or in or about a skipped entry.
 pub fn locate(sources: &[(String, String)], dir: &str, name: Option<&[u8]>, new_dir: bool) -> Option<(String, String)> {
-    let (key, root) = sources.iter().filter(|(_, p)| dir == p || (dir.starts_with(p.as_str()) && dir.as_bytes().get(p.len()) == Some(&b'/'))).max_by_key(|(_, p)| p.len())?;
+    let (key, root) = sources.iter().filter(|(_, p)| under(dir, p)).max_by_key(|(_, p)| p.len())?;
     let rel = dir[root.len()..].trim_start_matches('/');
     if rel.split('/').filter(|c| !c.is_empty()).any(|c| skipped_name(c.as_bytes())) {
         return None;
@@ -625,9 +630,9 @@ fn handle(inner: &Inner, events: &[RawEvent]) -> bool {
         let Some(d) = &ev.dir else { continue };
         let st = &mut *st;
         // the libraries on that filesystem; a subvolume may report another id than the
-        // library's own folder: then the btrfs ones are tried
-        let exact: Vec<usize> = (0..st.sources.len()).filter(|&i| st.sources[i].fsid == d.fsid).collect();
-        let cands = if exact.is_empty() { (0..st.sources.len()).filter(|&i| st.sources[i].btrfs).collect() } else { exact };
+        // library's own folder: the other btrfs ones are tried after them
+        let (mut cands, others): (Vec<usize>, Vec<usize>) = (0..st.sources.len()).partition(|&i| st.sources[i].fsid == d.fsid);
+        cands.extend(others.into_iter().filter(|&i| st.sources[i].btrfs));
         if cands.is_empty() {
             continue;
         }
@@ -644,7 +649,10 @@ fn handle(inner: &Inner, events: &[RawEvent]) -> bool {
                     let fd = open_handle(st.sources[i].fd.as_raw_fd(), &d.handle).ok()?;
                     let p = fd_path(fd.as_raw_fd())?;
                     // folders only (`FAN_REPORT_FID` names the file of a write)
-                    Some(if is_dir(fd.as_raw_fd()) { p } else { Path::new(&p).parent()?.to_string_lossy().into_owned() })
+                    let p = if is_dir(fd.as_raw_fd()) { p } else { Path::new(&p).parent()?.to_string_lossy().into_owned() };
+                    // btrfs opens a folder of another subvolume too, but its path through this
+                    // mount means nothing ("/"): only the library's own mount names it
+                    under(&p, &st.sources[i].path).then_some(p)
                 });
                 if st.cache.len() >= CACHE_MAX {
                     st.cache.clear();
@@ -738,6 +746,44 @@ mod tests {
         assert_eq!(locate(&s, "/srv/vol1/photos/2024", Some(b"a.jpg.part"), false), None);
         assert_eq!(locate(&s, "/srv/vol1/photos/#recycle", Some(b"a.jpg"), false), None);
         assert_eq!(locate(&s, "/srv/vol1/photos", Some(b"#snapshot"), true), None);
+    }
+
+    /// A folder of one subvolume opened through a library on another: the path the kernel gives
+    /// ("/", or one from the filesystem's top level) is not taken for that library's.
+    #[test]
+    fn a_path_through_another_librarys_mount_is_refused() {
+        assert!(under("/srv/vol1/photos", "/srv/vol1/photos"));
+        assert!(under("/srv/vol1/photos/2026/12", "/srv/vol1/photos"));
+        for p in ["/", "/@data/photos/2026/12", "/srv/vol1/photos-2", "/srv/vol1"] {
+            assert!(!under(p, "/srv/vol1/photos"), "{p}");
+        }
+    }
+
+    /// Two libraries on two subvolumes of one btrfs, both mounted (`RYNAS_TEST_LIBS=/mnt/a:/mnt/b`):
+    /// a file written in either is told for its own folder.
+    #[tokio::test]
+    #[ignore = "needs root and a btrfs with two mounted subvolumes in RYNAS_TEST_LIBS"]
+    async fn two_subvolumes_of_one_btrfs_are_both_recorded() {
+        let libs: Vec<String> = std::env::var("RYNAS_TEST_LIBS").unwrap().split(':').map(String::from).collect();
+        for order in [[0, 1], [1, 0]] {
+            let w = Watch::start("/nonexistent/photos.sock".into(), true);
+            let open = |i: usize| Source { key: format!("lib{i}"), fd: std::fs::File::open(&libs[i]).unwrap().into() };
+            w.set_sources(order.map(open).into());
+            for (i, l) in libs.iter().enumerate() {
+                assert!(w.watched(&format!("lib{i}")));
+                std::fs::create_dir_all(format!("{l}/2026/12")).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            w.inner.state.lock().unwrap().pending = Pending::default();
+            for l in &libs {
+                std::fs::write(format!("{l}/2026/12/new.jpg"), b"x").unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut told = w.inner.state.lock().unwrap().pending.take_due(Instant::now() + MAX_WAIT);
+            told.sort_by(|a, b| a.library.cmp(&b.library));
+            let want = |k: &str| LibraryChanges { library: k.into(), dirs: vec!["2026/12".into()] };
+            assert_eq!(told, vec![want("lib0"), want("lib1")], "order {order:?}");
+        }
     }
 
     #[test]

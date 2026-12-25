@@ -75,7 +75,13 @@ pub fn status(cache: &Path, h: &[u8; 32]) -> Option<PlayStatus> {
     if path(cache, h).is_file() {
         return Some(PlayStatus { state: PlayState::Ready, percent: 100, error: None });
     }
-    with_queue(|q| q.states.get(h).cloned())
+    with_queue(|q| {
+        // made, then swept out of the cache: as never asked for, so that it is made again
+        if q.states.get(h).is_some_and(|s| s.state == PlayState::Ready) {
+            q.states.remove(h);
+        }
+        q.states.get(h).cloned()
+    })
 }
 
 /// The copy's state, asking for it when it is neither made nor on its way.
@@ -98,7 +104,13 @@ pub fn ask(cache: Arc<PathBuf>, activity: Arc<crate::server::Activity>, job: Job
             a2.end();
         });
         if spawned.is_err() {
-            with_queue(|q| q.running = false);
+            // asked again, it is tried again
+            with_queue(|q| {
+                q.running = false;
+                for j in std::mem::take(&mut q.waiting) {
+                    q.states.remove(&j.hash);
+                }
+            });
             activity.end();
         }
     }
@@ -288,7 +300,8 @@ fn make(cache: &Path, job: &Job) -> Result<(), String> {
     Err(last)
 }
 
-/// Keeps the copies under `max` bytes, the least recently made first out; stale temporaries go.
+/// Keeps the copies under `max` bytes, the least recently made first out (never the newest, which
+/// is about to be played); stale temporaries go.
 pub fn sweep(cache: &Path, max: u64) {
     sweep_in(&cache.join("v"), &format!("-v{RECIPE}.mp4"), max);
 }
@@ -316,9 +329,9 @@ fn sweep_in(root: &Path, suffix: &str, max: u64) {
     }
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let mut total = 0u64;
-    for (_, len, p) in files {
+    for (i, (_, len, p)) in files.into_iter().enumerate() {
         total += len;
-        if total > max {
+        if total > max && i > 0 {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -378,7 +391,7 @@ pub fn preview_args(out: &Path, plan: &Plan, start: f64) -> Vec<OsString> {
     a
 }
 
-/// One preview made at a time (a pointer running over the grid asks for many); those that
+/// One preview made at a time (a pointer running over the grid asks for many); those ffmpeg
 /// failed are not tried again while the daemon runs.
 static PREVIEWING: Mutex<()> = Mutex::new(());
 static PREVIEW_FAILED: Mutex<Option<HashSet<[u8; 32]>>> = Mutex::new(None);
@@ -412,7 +425,16 @@ pub fn preview(cache: &Path, job: &Job) -> Preview {
     if out.is_file() {
         return Preview::Ready(out);
     }
-    match make_preview(&out, job) {
+    let open = || crate::fsafe::open_beneath(crate::fsafe::open_root(Path::new(&job.root))?.as_fd(), &job.rel);
+    let f = match open() {
+        Ok(f) => f,
+        // its disk may be away for now: tried again when asked again
+        Err(e) => {
+            tracing::debug!("hover preview of {}: {e}", job.rel);
+            return Preview::None;
+        }
+    };
+    match make_preview(&out, job, &f) {
         Ok(()) => {
             sweep_in(&cache.join("h"), &format!("-h{PREVIEW_RECIPE}.mp4"), PREVIEW_MAX_BYTES);
             Preview::Ready(out)
@@ -425,14 +447,12 @@ pub fn preview(cache: &Path, job: &Job) -> Preview {
     }
 }
 
-fn make_preview(out: &Path, job: &Job) -> Result<(), String> {
+fn make_preview(out: &Path, job: &Job, f: &std::fs::File) -> Result<(), String> {
     let dir = out.parent().ok_or("no folder")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{}.part.mp4", std::process::id()));
-    let root = crate::fsafe::open_root(Path::new(&job.root)).map_err(|e| e.to_string())?;
-    let f = crate::fsafe::open_beneath(root.as_fd(), &job.rel).map_err(|e| e.to_string())?;
     let probe = if child::installed(child::FFPROBE) {
-        child::run(child::FFPROBE, &child::ffprobe_args(), &f, child::VIDEO_TIMEOUT, 4096)
+        child::run(child::FFPROBE, &child::ffprobe_args(), f, child::VIDEO_TIMEOUT, 4096)
             .ok()
             .filter(|r| r.ok)
             .map(|r| child::probe(&String::from_utf8_lossy(&r.stdout)))
@@ -444,7 +464,7 @@ fn make_preview(out: &Path, job: &Job) -> Result<(), String> {
     let mut last = String::new();
     for accel in steps(gpu(), &probe, &failed_now()) {
         let plan = Plan { accel, device: PathBuf::from(RENDER_NODE), hdr: probe.hdr, color_fix: probe.color_fix.clone() };
-        let r = child::run(FFMPEG, &preview_args(&tmp, &plan, start), &f, Duration::from_secs(60), 4096).map_err(|e| e.to_string())?;
+        let r = child::run(FFMPEG, &preview_args(&tmp, &plan, start), f, Duration::from_secs(60), 4096).map_err(|e| e.to_string())?;
         if r.ok {
             return std::fs::rename(&tmp, out).map_err(|e| e.to_string());
         }
@@ -505,6 +525,12 @@ mod tests {
         assert!(!older.exists(), "over the limit, the older goes");
         assert!(!stale.exists(), "another recipe goes");
         assert_eq!(status(dir.path(), &h).map(|s| s.state), Some(PlayState::Ready));
+        sweep(dir.path(), 10);
+        assert!(p.is_file(), "the newest stays, however big");
+        // made, then gone from the cache: not ready any more
+        set(&h, PlayStatus { state: PlayState::Ready, percent: 100, error: None });
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(status(dir.path(), &h), None);
     }
 
     #[test]

@@ -14,14 +14,17 @@ pub fn lang() -> String {
 
 /// The text of `key` in `lang`.
 pub fn text(lang: &str, key: &str) -> &'static str {
-    let base = lang.split('-').next().unwrap_or(lang);
-    let found = match base {
+    own(lang, key).or_else(|| en(key)).unwrap_or("")
+}
+
+/// The text of `key` in `lang` itself (English for a language without translations).
+fn own(lang: &str, key: &str) -> Option<&'static str> {
+    match lang.split('-').next().unwrap_or(lang) {
         "it" => it(key),
         "ru" => ru(key),
         "zh" => zh(key),
-        _ => None,
-    };
-    found.or_else(|| en(key)).unwrap_or("")
+        _ => en(key),
+    }
 }
 
 /// The text of `key` in the page's language.
@@ -47,7 +50,6 @@ fn en(key: &str) -> Option<&'static str> {
         "album.smart" => "Smart",
         "album.folder" => "Folder",
         "album.gone" => "This album does not exist any more.",
-        "album.items" => "{n} items",
         "album.rename" => "Rename",
         "album.edit_query" => "Edit search",
         "album.delete" => "Delete album",
@@ -77,6 +79,7 @@ fn en(key: &str) -> Option<&'static str> {
         "search.bad" => "This search could not be read.",
         "search.none" => "Nothing found.",
         "edit.rating" => "Rating",
+        "edit.stars.one" => "{n} star",
         "edit.stars" => "{n} stars",
         "edit.description" => "Add a description",
         "edit.date" => "Edit date",
@@ -127,6 +130,8 @@ fn en(key: &str) -> Option<&'static str> {
         "link.show_location" => "Show where the photos were taken (otherwise the location is taken out, also from the downloads)",
         "link.create" => "Create link",
         "link.short" => "The password needs at least 6 characters.",
+        "link.video_wait" => "This video may say where it was taken: the NAS is making a copy without the place. Try again in a few minutes.",
+        "link.video_refused" => "This video may say where it was taken, and the NAS could not make a copy without the place: it cannot be downloaded from this link.",
         "share.gone" => "This link does not work any more.",
         "share.locked" => "This album is protected by a password.",
         "share.password" => "Password",
@@ -142,6 +147,7 @@ fn en(key: &str) -> Option<&'static str> {
         "import.bad" => "This file is not an export of Synology Photos.",
         "import.no_user" => "The export has no Synology user with your name.",
         "import.done" => "Done: {created} albums made, {updated} completed, {photos} photos put in them, {favorites} favorites.",
+        "import.missing.one" => "{n} photo of those albums is not here yet: copy it, then import again.",
         "import.missing" => "{n} photos of those albums are not here yet: copy them, then import again.",
         "import.people" => "{named} of {n} people got their names, found by their faces.",
         "import.people_later" => "The names of {n} people come over once the NAS has found the faces in these photos: import again then (People shows how far it is).",
@@ -199,7 +205,6 @@ fn en(key: &str) -> Option<&'static str> {
         "missing" => "The Photos plugin is not installed or not running.",
         "error" => "The photos could not be loaded.",
         "retry" => "Try again",
-        "items" => "items",
         "back" => "Back to rynas",
         "android_app" => "Android app",
         "close" => "Close",
@@ -236,8 +241,11 @@ fn en(key: &str) -> Option<&'static str> {
         "trash.all" => "Select all",
         "trash.restore" => "Restore",
         "trash.empty_all" => "Empty the trash",
+        "trash.confirm.one" => "Delete {n} item for good? It cannot be restored.",
         "trash.confirm" => "Delete {n} items for good? They cannot be restored.",
+        "trash.restoring.one" => "{n} item going back: it appears in the timeline in a moment.",
         "trash.restoring" => "{n} items going back: they appear in the timeline in a moment.",
+        "trash.deleted.one" => "{n} item deleted for good.",
         "trash.deleted" => "{n} items deleted for good.",
         "act.no_recycle" => "Some of these shared folders have no recycle bin: those files are deleted for good.",
         "act.read_only" => "You can only view some of these photos: nothing was deleted.",
@@ -284,7 +292,6 @@ fn it(key: &str) -> Option<&'static str> {
         "album.smart" => "Intelligente",
         "album.folder" => "Cartella",
         "album.gone" => "Questo album non esiste più.",
-        "album.items" => "{n} elementi",
         "album.rename" => "Rinomina",
         "album.edit_query" => "Modifica ricerca",
         "album.delete" => "Elimina album",
@@ -296,6 +303,7 @@ fn it(key: &str) -> Option<&'static str> {
         "album.smart_hint" => "L'album mostra quello che trova questa ricerca, adesso e quando arrivano foto nuove.",
         "album.create" => "Crea",
         "album.add" => "Aggiungi all'album",
+        "album.added.one" => "{n} aggiunto a {album}",
         "album.added" => "{n} aggiunti a {album}",
         "album.remove" => "Togli dall'album",
         "album.removed" => "Tolti dall'album",
@@ -314,6 +322,7 @@ fn it(key: &str) -> Option<&'static str> {
         "search.bad" => "Questa ricerca non si riesce a leggere.",
         "search.none" => "Nessun risultato.",
         "edit.rating" => "Valutazione",
+        "edit.stars.one" => "{n} stella",
         "edit.stars" => "{n} stelle",
         "edit.description" => "Aggiungi una descrizione",
         "edit.date" => "Modifica data",
@@ -364,6 +373,8 @@ fn it(key: &str) -> Option<&'static str> {
         "link.show_location" => "Mostra dove sono state scattate le foto (altrimenti la posizione viene tolta, anche dai download)",
         "link.create" => "Crea link",
         "link.short" => "La password deve avere almeno 6 caratteri.",
+        "link.video_wait" => "Questo video può contenere il luogo della ripresa: il NAS sta preparando una copia senza il luogo. Riprova tra qualche minuto.",
+        "link.video_refused" => "Questo video può contenere il luogo della ripresa e il NAS non è riuscito a farne una copia senza il luogo: da questo link non si può scaricare.",
         "share.gone" => "Questo link non funziona più.",
         "share.locked" => "Questo album è protetto da una password.",
         "share.password" => "Password",
@@ -379,6 +390,7 @@ fn it(key: &str) -> Option<&'static str> {
         "import.bad" => "Questo file non è un'esportazione di Synology Photos.",
         "import.no_user" => "Nell'esportazione non c'è un utente Synology con il tuo nome.",
         "import.done" => "Fatto: {created} album creati, {updated} completati, {photos} foto inserite, {favorites} preferiti.",
+        "import.missing.one" => "{n} foto di quegli album non è ancora qui: copiala, poi importa di nuovo.",
         "import.missing" => "{n} foto di quegli album non sono ancora qui: copiale, poi importa di nuovo.",
         "import.people" => "{named} persone su {n} hanno ricevuto il nome, riconosciute dai volti.",
         "import.people_later" => "I nomi di {n} persone arrivano quando il NAS avrà trovato i volti in queste foto: allora importa di nuovo (Persone dice a che punto è).",
@@ -436,7 +448,6 @@ fn it(key: &str) -> Option<&'static str> {
         "missing" => "Il plugin Foto non è installato o non è in funzione.",
         "error" => "Impossibile caricare le foto.",
         "retry" => "Riprova",
-        "items" => "elementi",
         "back" => "Torna a rynas",
         "android_app" => "App Android",
         "close" => "Chiudi",
@@ -455,6 +466,7 @@ fn it(key: &str) -> Option<&'static str> {
         "info.stack" => "Nella pila",
         "act.selection" => "Selezione",
         "act.clear" => "Annulla la selezione",
+        "act.selected.one" => "{n} selezionato",
         "act.selected" => "{n} selezionati",
         "act.select" => "Seleziona",
         "act.select_day" => "Seleziona il giorno",
@@ -473,8 +485,11 @@ fn it(key: &str) -> Option<&'static str> {
         "trash.all" => "Seleziona tutto",
         "trash.restore" => "Ripristina",
         "trash.empty_all" => "Svuota il cestino",
+        "trash.confirm.one" => "Eliminare per sempre {n} elemento? Non si potrà più ripristinare.",
         "trash.confirm" => "Eliminare per sempre {n} elementi? Non si potranno più ripristinare.",
+        "trash.restoring.one" => "{n} elemento torna al suo posto: fra poco compare nella cronologia.",
         "trash.restoring" => "{n} elementi tornano al loro posto: fra poco compaiono nella cronologia.",
+        "trash.deleted.one" => "{n} elemento eliminato per sempre.",
         "trash.deleted" => "{n} elementi eliminati per sempre.",
         "act.no_recycle" => "Alcune di queste cartelle condivise non hanno il cestino: quei file vengono eliminati per sempre.",
         "act.read_only" => "Alcune di queste foto puoi solo guardarle: non è stato eliminato niente.",
@@ -521,7 +536,6 @@ fn ru(key: &str) -> Option<&'static str> {
         "album.smart" => "Умный",
         "album.folder" => "Папка",
         "album.gone" => "Этого альбома больше нет.",
-        "album.items" => "Элементов: {n}",
         "album.rename" => "Переименовать",
         "album.edit_query" => "Изменить поиск",
         "album.delete" => "Удалить альбом",
@@ -601,6 +615,8 @@ fn ru(key: &str) -> Option<&'static str> {
         "link.show_location" => "Показывать, где сделаны фото (иначе геоданные удаляются, в том числе из скачиваемых файлов)",
         "link.create" => "Создать ссылку",
         "link.short" => "Пароль должен быть не короче 6 символов.",
+        "link.video_wait" => "В этом видео может быть указано место съёмки: NAS готовит копию без места. Повторите попытку через несколько минут.",
+        "link.video_refused" => "В этом видео может быть указано место съёмки, а NAS не удалось сделать копию без места: по этой ссылке его нельзя скачать.",
         "share.gone" => "Эта ссылка больше не работает.",
         "share.locked" => "Этот альбом защищён паролем.",
         "share.password" => "Пароль",
@@ -673,7 +689,6 @@ fn ru(key: &str) -> Option<&'static str> {
         "missing" => "Плагин «Фото» не установлен или не запущен.",
         "error" => "Не удалось загрузить фото.",
         "retry" => "Повторить",
-        "items" => "элементов",
         "back" => "Назад в rynas",
         "android_app" => "Приложение для Android",
         "close" => "Закрыть",
@@ -710,9 +725,9 @@ fn ru(key: &str) -> Option<&'static str> {
         "trash.all" => "Выбрать все",
         "trash.restore" => "Восстановить",
         "trash.empty_all" => "Очистить корзину",
-        "trash.confirm" => "Удалить {n} элементов навсегда? Их нельзя будет восстановить.",
-        "trash.restoring" => "{n} элементов возвращаются: скоро они появятся в хронологии.",
-        "trash.deleted" => "{n} элементов удалено навсегда.",
+        "trash.confirm" => "Удалить навсегда (элементов: {n})? Восстановить их будет нельзя.",
+        "trash.restoring" => "Возвращается элементов: {n}. Скоро они появятся в хронологии.",
+        "trash.deleted" => "Удалено навсегда элементов: {n}.",
         "act.no_recycle" => "У некоторых из этих общих папок нет корзины: эти файлы будут удалены навсегда.",
         "act.read_only" => "Некоторые из этих фото доступны только для просмотра: ничего не удалено.",
         "act.failed" => "Не получилось. Попробуйте ещё раз.",
@@ -758,7 +773,6 @@ fn zh(key: &str) -> Option<&'static str> {
         "album.smart" => "智能",
         "album.folder" => "文件夹",
         "album.gone" => "此相册已不存在。",
-        "album.items" => "{n} 项",
         "album.rename" => "重命名",
         "album.edit_query" => "编辑搜索",
         "album.delete" => "删除相册",
@@ -838,6 +852,8 @@ fn zh(key: &str) -> Option<&'static str> {
         "link.show_location" => "显示拍摄地点（否则会移除位置信息，下载的文件中也会移除）",
         "link.create" => "创建链接",
         "link.short" => "密码至少需要 6 个字符。",
+        "link.video_wait" => "此视频可能包含拍摄地点：NAS 正在制作不含地点的副本。请几分钟后重试。",
+        "link.video_refused" => "此视频可能包含拍摄地点，而 NAS 无法制作不含地点的副本：不能通过此链接下载。",
         "share.gone" => "此链接已失效。",
         "share.locked" => "此相册受密码保护。",
         "share.password" => "密码",
@@ -910,7 +926,6 @@ fn zh(key: &str) -> Option<&'static str> {
         "missing" => "照片插件未安装或未运行。",
         "error" => "无法加载照片。",
         "retry" => "重试",
-        "items" => "项",
         "back" => "返回 rynas",
         "android_app" => "Android 应用",
         "close" => "关闭",
@@ -977,9 +992,14 @@ fn zh(key: &str) -> Option<&'static str> {
     })
 }
 
-/// The text of `key` with its `{n}` replaced by `n`.
+/// The text of `key` with its `{n}` replaced by `n`; for one, `key.one` where the language has it.
 pub fn tn(key: &str, n: usize) -> String {
-    t(key).replace("{n}", &n.to_string())
+    counted(&lang(), key, n)
+}
+
+fn counted(lang: &str, key: &str, n: usize) -> String {
+    let one = (n == 1).then(|| own(lang, &format!("{key}.one"))).flatten();
+    one.unwrap_or_else(|| text(lang, key)).replace("{n}", &n.to_string())
 }
 
 /// "1 item", "{n} items".
@@ -1023,11 +1043,11 @@ mod tests {
     fn every_language_has_every_key() {
         let keys = [
             "nav.timeline", "nav.folders", "nav.albums", "nav.people", "nav.places", "nav.favorites", "nav.archive", "nav.trash",
-            "space.all", "space.mine", "space.shared", "layout.square", "layout.shape", "soon", "empty", "missing", "error", "retry", "items", "back", "android_app",
+            "space.all", "space.mine", "space.shared", "layout.square", "layout.shape", "soon", "empty", "missing", "error", "retry", "item_one", "items_n", "back", "android_app",
             "close", "download", "info", "prev", "next", "info.date", "info.file", "info.size", "info.dimensions", "info.camera",
             "info.lens", "info.exposure", "info.place", "info.stack",
             "act.selection", "act.clear", "act.selected", "act.select", "act.select_day", "act.favorite", "act.unfavorite", "act.download", "act.archive", "act.unarchive", "act.delete", "act.delete_forever", "act.cancel", "act.delete_files", "act.to_recycle", "act.no_recycle", "act.read_only", "act.failed", "act.archived", "act.unarchived", "act.deleted", "empty.favorites", "empty.archive", "folders.mine", "folders.empty", "folders.gone", "live", "zoom", "turn_left", "turn_right", "menu.open", "menu.new_tab", "menu.select", "menu.deselect", "menu.folder", "act.too_many", "act.too_many_download", "act.delete_file", "trash.hint", "trash.empty", "trash.all", "trash.restore", "trash.empty_all", "trash.confirm", "trash.restoring", "trash.deleted",
-            "nav.search", "album.new", "album.new_smart", "album.none", "album.manual", "album.smart", "album.folder", "album.gone", "album.items",
+            "nav.search", "album.new", "album.new_smart", "album.none", "album.manual", "album.smart", "album.folder", "album.gone",
             "album.rename", "album.edit_query", "album.delete", "album.delete_q", "album.delete_text", "album.save", "album.empty", "album.name",
             "album.smart_hint", "album.create", "album.add", "album.added", "album.remove", "album.removed", "album.from_folder", "album.from_folder_hint",
             "search.placeholder", "search.filters", "search.photos", "search.videos", "search.live", "search.favorites", "search.this_year",
@@ -1039,7 +1059,7 @@ mod tests {
             "album.leave_q", "album.leave_text",
             "link.button", "link.title", "link.hint", "link.download_on", "link.download_off", "link.with_password", "link.location_on", "link.until",
             "link.copy", "link.copied", "link.remove", "link.new", "link.password", "link.optional", "link.expires", "link.allow_download",
-            "link.show_location", "link.create", "link.short", "share.gone", "share.locked", "share.password", "share.open", "share.wrong", "share.wait",
+            "link.show_location", "link.create", "link.short", "link.video_wait", "link.video_refused", "share.gone", "share.locked", "share.password", "share.open", "share.wrong", "share.wait",
             "import.button", "import.title", "import.step1", "import.step2", "import.working", "import.too_big", "import.bad", "import.no_user",
             "import.done", "import.missing", "import.people", "video.preparing", "video.failed",
             "memories.title", "memories.one_year", "memories.years", "search.duplicates",
@@ -1052,5 +1072,7 @@ mod tests {
         }
         assert_eq!(text("it-IT", "nav.trash"), "Cestino");
         assert_eq!(text("pl", "nav.trash"), "Trash");
+        assert_eq!((counted("en", "edit.stars", 1), counted("en", "edit.stars", 2)), ("1 star".into(), "2 stars".into()));
+        assert_eq!((counted("it-IT", "act.selected", 1), counted("zh", "act.selected", 1)), ("1 selezionato".into(), "已选择 1 项".into()));
     }
 }
