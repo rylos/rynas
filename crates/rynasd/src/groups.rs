@@ -40,6 +40,12 @@ pub fn user_groups_checked(user: &str) -> Result<Option<Vec<String>>, String> {
     Ok(Some(names))
 }
 
+/// The members listed in `group` (none when there is no such group; not the users who have it
+/// as their primary group).
+pub fn members(group: &str) -> Vec<String> {
+    Group::from_name(group).ok().flatten().map(|g| g.mem).unwrap_or_default()
+}
+
 /// The uid of `user`: `Ok(None)` for a user NSS cleanly reports as unknown, `Err` when the
 /// lookup failed. The mobile devices tell a replaced account (same name, other uid) by it.
 pub fn user_uid(user: &str) -> Result<Option<u32>, String> {

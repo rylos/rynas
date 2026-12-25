@@ -548,6 +548,9 @@ pub mod error_codes {
     /// The code typed does not match the one the other side shows (400, `field` `code`; a
     /// restore request approved from a phone).
     pub const CODE_MISMATCH: &str = "code_mismatch";
+    /// A PC's snapshot is dated more than a day before the newest one the NAS has of the same
+    /// subvolume: the PC's clock is wrong (409, `field` `snapshot`).
+    pub const SNAPSHOT_BACKDATED: &str = "snapshot_backdated";
     /// A snapshot job names a shared folder that does not exist (400, `field` `share`).
     pub const SNAPSHOT_SHARE_MISSING: &str = "snapshot_share_missing";
     /// A snapshot job's snapshot directory is not a clean absolute path below `/` (400,
@@ -700,6 +703,7 @@ pub mod error_codes {
         REQUEST_EXPIRED,
         CERTIFICATE_MISMATCH,
         CODE_MISMATCH,
+        SNAPSHOT_BACKDATED,
         SNAPSHOT_SHARE_MISSING,
         SNAPSHOT_DIRECTORY_INVALID,
         SNAPSHOT_SOURCE_INVALID,
@@ -1031,6 +1035,10 @@ pub struct PendingChanges {
     /// Changesets are per user: the owner is the logged-in user name.
     pub owner: String,
     pub changes: Vec<PendingChange>,
+    /// Applied, these changes would leave no administrator besides `root` (there is one now):
+    /// a restored revision or an imported archive replaces the whole list of users.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_admins: bool,
 }
 
 /// Data of the `config.pending` event of `GET /api/v1/events`: some changeset may have

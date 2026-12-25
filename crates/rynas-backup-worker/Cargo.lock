@@ -3937,6 +3937,7 @@ dependencies = [
  "crc32fast",
  "fuser",
  "libc",
+ "log",
  "rustic_backend",
  "rustic_core",
  "rynas-api-types",

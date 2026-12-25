@@ -497,6 +497,8 @@ pub struct Usages {
     pub jobs_removed: Vec<String>,
     /// Snapshot jobs that would stay and fail.
     pub jobs_kept: Vec<String>,
+    /// Backup jobs and snapshot replicas whose copies are in the folder.
+    pub backups: Vec<String>,
     /// Scheduled tasks naming the folder or the share.
     pub tasks: Vec<String>,
     /// Containers mounting the folder.
@@ -543,6 +545,10 @@ pub fn plan(
     }
     for j in &u.jobs_kept {
         add(FolderUsageKind::SnapshotJob, j, true);
+    }
+    // the copies would go with the folder: the job is deleted or moved first
+    for b in &u.backups {
+        add(FolderUsageKind::Backup, b, true);
     }
     for t in &u.tasks {
         add(FolderUsageKind::ScheduledTask, t, false);
@@ -1019,11 +1025,13 @@ mod tests {
             Usages {
                 shares: vec!["inner".into()],
                 jobs_kept: vec!["data".into()],
+                backups: vec!["nightly".into()],
                 ..Default::default()
             },
         );
         assert!(!p.allowed);
-        assert_eq!(p.blockers.len(), 2);
+        assert_eq!(p.blockers.len(), 3);
+        assert_eq!((p.blockers[2].kind, p.blockers[2].name.as_str()), (FolderUsageKind::Backup, "nightly"));
         let p = plan(&h, &vols(), "/srv/elsewhere", &[], Usages::default());
         assert_eq!(p.blockers[0].kind, FolderUsageKind::NotOnVolume);
     }

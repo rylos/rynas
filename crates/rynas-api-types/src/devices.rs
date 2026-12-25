@@ -79,13 +79,18 @@ pub mod revoke_reason {
 /// `/api/v1`, `"*"` for any method, a `*` path segment for any one segment. A device acts as
 /// its user in v1 (everything a bare-metal PC restore needs stays allowed, the restore code
 /// included), except the secrets of encryption: an encrypted folder's recovery key, an
-/// encrypted volume's one-time recovery key and its LUKS header backup are only shown in the
-/// web interface.
+/// encrypted volume's one-time recovery key and its LUKS header backup, a backup job's
+/// recovery kit and repository keys, a PC group's recovery kit, and the settings export with
+/// its secrets are only shown in the web interface.
 pub const NOT_FOR_DEVICES: &[(&str, &str)] = &[
     ("*", "/crypt/folders/*/*/reveal-recovery-key"),
     ("*", "/crypt/folders/*/*/recovery-key"),
     ("*", "/storage/volumes/*/reveal-recovery-key"),
     ("GET", "/storage/volumes/*/luks-header"),
+    ("POST", "/backup/restic/jobs/*/recovery-kit"),
+    ("POST", "/backup/restic/jobs/*/keys"),
+    ("POST", "/pcbackup/groups/*/recovery-kit"),
+    ("POST", "/backup/config/export"),
 ];
 
 /// `GET /api/v1/ping` (no session): who answers on this address.

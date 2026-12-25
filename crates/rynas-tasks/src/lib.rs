@@ -624,6 +624,17 @@ impl TaskCtx {
         &self.cancel
     }
 
+    /// The same task (log, progress) with a token of its own that nobody cancels, for the
+    /// steps that put things back after a failure: a cancelled task still has to finish its
+    /// recovery, and [`TaskCtx::run`] would kill those commands at once. They stay bounded by
+    /// their own timeouts; the task still ends as cancelled.
+    pub fn recovery(&self) -> TaskCtx {
+        TaskCtx {
+            cancel: CancellationToken::new(),
+            ..self.clone()
+        }
+    }
+
     /// Runs an external command, logging its command line and output; killed on cancel.
     pub async fn run(&self, cmd: &Cmd) -> Result<CmdOutput, CmdError> {
         self.log(&format!("$ {}", cmd.display()));
@@ -744,6 +755,32 @@ mod tests {
         assert!(full_log(&m, &id).ends_with("TASK CANCELLED\n"));
         assert_eq!(m.cancel(&id), Err(TaskError::Finished));
         assert_eq!(m.cancel("UPID:nope"), Err(TaskError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_task_still_puts_things_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path(), TaskConfig::default());
+        let id = m
+            .spawn("t", "u", |ctx| async move {
+                let r = ctx.run(&Cmd::new("sleep").arg("30")).await;
+                assert!(ctx.is_cancelled() && r.is_err());
+                // the task's own token: a command started now is killed at once
+                assert!(ctx.run(&Cmd::new("sleep").arg("30")).await.is_err());
+                let back = ctx.recovery();
+                assert!(!back.is_cancelled());
+                back.run(&Cmd::new("echo").arg("put back"))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Err("stopped".to_string())
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        m.cancel(&id).unwrap();
+        let info = m.wait(&id).await.unwrap();
+        assert_eq!(info.status, TaskStatus::Cancelled);
+        let log = full_log(&m, &id);
+        assert!(log.ends_with("$ echo put back\nput back\nTASK CANCELLED\n"), "{log}");
     }
 
     #[tokio::test]

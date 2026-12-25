@@ -174,6 +174,23 @@ async fn mtime(p: &str) -> Option<SystemTime> {
 /// (read-only). Cancelling the task stops following the unit, not dpkg: an interrupted dpkg
 /// is worse than a finished upgrade, and apt's own lock keeps a second run out meanwhile.
 pub(crate) fn apt(args: &[&str], timeout: Duration) -> Cmd {
+    apt_unit(timeout).cmd(
+        [
+            APT_GET,
+            "-q",
+            "-y",
+            "-o",
+            "Dpkg::Options::=--force-confdef",
+            "-o",
+            "Dpkg::Options::=--force-confold",
+        ]
+        .into_iter()
+        .chain(args.iter().copied()),
+    )
+}
+
+/// The transient unit of [`apt`] and [`dpkg_repair`].
+fn apt_unit(timeout: Duration) -> rynas_tasks::Outside<'static> {
     rynas_tasks::Outside::new("rynas-apt", "rynas: apt-get (System > Updates)", timeout)
         .keep_running()
         .setenv(&[
@@ -184,19 +201,41 @@ pub(crate) fn apt(args: &[&str], timeout: Duration) -> Cmd {
             DEFER_RESTART_ENV,
         ])
         .properties(&["Nice=5"])
-        .cmd(
-            [
-                APT_GET,
-                "-q",
-                "-y",
-                "-o",
-                "Dpkg::Options::=--force-confdef",
-                "-o",
-                "Dpkg::Options::=--force-confold",
-            ]
-            .into_iter()
-            .chain(args.iter().copied()),
-        )
+}
+
+/// dpkg's journal: numbered files are there only while dpkg runs, or after one that was cut
+/// short (a power cut in the middle of an upgrade).
+const DPKG_JOURNAL: &str = "/var/lib/dpkg/updates";
+
+/// The test apt makes before it refuses every change with "dpkg was interrupted".
+fn dpkg_interrupted(journal: &Path) -> bool {
+    std::fs::read_dir(journal).is_ok_and(|d| {
+        d.flatten()
+            .any(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+    })
+}
+
+/// What apt asks for then: dpkg finishes the packages it had unpacked.
+fn dpkg_repair() -> Cmd {
+    apt_unit(Duration::from_secs(3600)).cmd(["dpkg", "--force-confdef", "--force-confold", "--configure", "-a"])
+}
+
+/// The repair a change of packages needs first: `None` unless a dpkg below `root` was cut
+/// short.
+pub(crate) fn interrupted_dpkg_repair(root: &Path) -> Option<Cmd> {
+    dpkg_interrupted(&rynas_config::files::under_root(root, Path::new(DPKG_JOURNAL))).then(dpkg_repair)
+}
+
+/// Finishes what an interrupted dpkg left, or apt would refuse every change until somebody
+/// runs `dpkg --configure -a` on the console: before every install or removal of a task. A
+/// failure is only logged: apt then says what is wrong (another dpkg that runs right now, for
+/// one). `dry`: a dry system, nothing is run.
+pub(crate) async fn finish_interrupted_dpkg(ctx: &TaskCtx, dry: bool) {
+    let Some(cmd) = (!dry).then(|| interrupted_dpkg_repair(Path::new("/"))).flatten() else { return };
+    ctx.log("dpkg was interrupted: finishing the packages it had unpacked first");
+    if let Err(e) = ctx.run(&cmd).await {
+        ctx.log(&format!("dpkg --configure -a: {e}"));
+    }
 }
 
 /// A simulation (no lock, so it also works while dpkg runs).
@@ -240,11 +279,14 @@ fn restart_if_pending(sys: &dyn rynas_config::System, pending: &Path) -> bool {
     if !pending.exists() || apt_running(sys) {
         return false;
     }
-    let _ = std::fs::remove_file(pending);
     tracing::info!("rynas was upgraded by an apt run of rynasd, now over: restarting rynasd");
     // --no-block: systemd stops this rynasd after the answer, the way any stop goes
     match sys.run(&Cmd::new("systemctl").args(["restart", "--no-block", "rynasd.service"])) {
-        Ok(_) => true,
+        Ok(_) => {
+            // only now: a restart systemd did not take is asked again at the next look
+            let _ = std::fs::remove_file(pending);
+            true
+        }
         Err(e) => {
             tracing::warn!("restart of rynasd after the upgrade: {e}");
             false
@@ -860,6 +902,7 @@ async fn install(
             args.extend(["install", "--only-upgrade", "--"]);
             args.extend(req.packages.iter().map(String::as_str));
         }
+        finish_interrupted_dpkg(&ctx, u.dry).await;
         ctx.log("simulating first: packages to remove must have been confirmed");
         let sim = u
             .simulate(&args, fixtures::FULL_UPGRADE)
@@ -912,6 +955,7 @@ async fn autoremove(
         .field("packages"));
     }
     u.spawn("updates.autoremove", &who, move |u, ctx| async move {
+        finish_interrupted_dpkg(&ctx, u.dry).await;
         let now = u
             .simulate(&["autoremove"], fixtures::AUTOREMOVE)
             .await
@@ -1063,6 +1107,20 @@ mod tests {
         );
         // simulations stay in rynasd
         assert!(apt_sim(&["autoremove"]).display().starts_with("/usr/bin/apt-get -s"));
+    }
+
+    #[test]
+    fn an_interrupted_dpkg_is_seen_the_way_apt_sees_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join(DPKG_JOURNAL.trim_start_matches('/'));
+        assert!(interrupted_dpkg_repair(dir.path()).is_none());
+        std::fs::create_dir_all(&journal).unwrap();
+        std::fs::write(journal.join("tmp.i"), "").unwrap();
+        assert!(interrupted_dpkg_repair(dir.path()).is_none());
+        std::fs::write(journal.join("0003"), "").unwrap();
+        let c = interrupted_dpkg_repair(dir.path()).expect("cut short").display();
+        assert!(c.ends_with("-- dpkg --force-confdef --force-confold --configure -a"), "{c}");
+        assert!(c.contains("--setenv=RYNAS_DEFER_RESTART=1"), "{c}");
     }
 
     /// An upgrade of rynas by an apt run of rynasd restarts rynasd once, after the run.

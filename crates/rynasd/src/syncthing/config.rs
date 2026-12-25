@@ -507,14 +507,18 @@ pub fn foreign_names() -> &'static [&'static str] {
 
 /// The proposed `.stignore`: lines that only name other systems' folders out, unless
 /// `present` says the folder holds a folder of that name (the line keeps it out of the
-/// synchronization: kept, listed in `kept`); `(?d)#recycle` in. `None` when nothing changes.
+/// synchronization: kept, listed in `kept`); `(?d)#recycle` in, in place of any other line that
+/// ignores the recycle bin (the first line that matches decides, and without `(?d)` a removed
+/// folder stays for the bin in it). `None` when nothing changes.
 pub fn clean_stignore(text: &str, present: &dyn Fn(&str) -> bool) -> Option<StignoreProposal> {
     let mut removed = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
     let mut kept_foreign = Vec::new();
     let mut has_recycle = false;
     for line in text.lines() {
-        let bare = bare_pattern(line);
+        // a comment names nothing
+        let bare = if line.trim_start().starts_with("//") { "" } else { bare_pattern(line) };
+        let negated = line.split_once(bare).is_some_and(|(prefixes, _)| prefixes.contains('!'));
         if line.trim() == RECYCLE_LINE {
             if has_recycle {
                 removed.push(line.to_string());
@@ -522,7 +526,7 @@ pub fn clean_stignore(text: &str, present: &dyn Fn(&str) -> bool) -> Option<Stig
             }
             has_recycle = true;
             kept.push(line);
-        } else if FOREIGN.contains(&bare) && present(bare) {
+        } else if FOREIGN.contains(&bare) && (bare != "#recycle" || negated) && present(bare) {
             kept_foreign.push(line.to_string());
             kept.push(line);
         } else if FOREIGN.contains(&bare) {
@@ -563,11 +567,16 @@ pub struct Mount {
     pub destination: String,
 }
 
-/// The Syncthing home among a container's mounts: `/var/syncthing` (the official image:
-/// `<src>/config` when it holds `config.xml`, else `<src>`), `/config` (other images), else
+/// The Syncthing home among a container's mounts: `/var/syncthing/config` or `/var/syncthing`
+/// (the official image: `<src>/config` when it holds `config.xml`, else `<src>`), `/config`
+/// (other images), else
 /// any mount holding `config.xml` and `cert.pem`. `has` tells whether a host file exists.
 pub fn home_from_mounts(mounts: &[Mount], has: &dyn Fn(&str) -> bool) -> Option<String> {
     let at = |dest: &str| mounts.iter().find(|m| m.destination.trim_end_matches('/') == dest).map(|m| m.source.trim_end_matches('/').to_string());
+    // a mount of its own hides the folder of that name in the outer one
+    if let Some(src) = at("/var/syncthing/config").filter(|s| has(&format!("{s}/config.xml"))) {
+        return Some(src);
+    }
     if let Some(src) = at("/var/syncthing") {
         let cfg = format!("{src}/config");
         return Some(if has(&format!("{cfg}/config.xml")) { cfg } else { src });
@@ -726,6 +735,14 @@ mod tests {
         assert_eq!(p.kept, ["@eaDir", "(?d)/#snapshot/"]);
         assert_eq!(p.after, "// mine\n*.tmp\n@eaDir\n(?d)/#snapshot/\n#include more.txt\n(?d)#recycle\n");
         assert_eq!(p.removed.len(), 5);
+        // a recycle bin in the folder: only the `(?d)` line ignores it, or a removed folder
+        // could never go; a line that wants it synchronized stays
+        let p = clean_stignore("#recycle\n*.tmp\n", &|_| true).unwrap();
+        assert_eq!((p.after.as_str(), p.kept.len()), ("*.tmp\n(?d)#recycle\n", 0));
+        let p = clean_stignore("!/#recycle\n", &|_| true).unwrap();
+        assert_eq!(p.after, "!/#recycle\n(?d)#recycle\n");
+        // a line commented out names no folder
+        assert_eq!(clean_stignore("//@eaDir\n// #snapshot\n(?d)#recycle\n", &none), None);
     }
 
     #[test]
@@ -786,6 +803,10 @@ mod tests {
         let has = |p: &str| p == "/volume1/docker/st/config/config.xml";
         assert_eq!(home_from_mounts(&mounts, &has).as_deref(), Some("/volume1/docker/st/config"));
         assert_eq!(home_from_mounts(&mounts, &|_| false).as_deref(), Some("/volume1/docker/st"));
+        // the configuration in a mount of its own, inside the outer one
+        let mut nested = mounts.clone();
+        nested.push(Mount { source: "/srv/st-config".into(), destination: "/var/syncthing/config".into() });
+        assert_eq!(home_from_mounts(&nested, &|p| p.starts_with("/srv/st-config/")).as_deref(), Some("/srv/st-config"));
         let table = table_from_mounts(&mounts);
         assert_eq!(host_path("/var/syncthing/photos/x", &table, None), Ok("/volume1/photos/x".into()));
         // another image: /config, or any mount with the home files

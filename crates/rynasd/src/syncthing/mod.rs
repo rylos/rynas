@@ -69,7 +69,6 @@ const DB_V2: &str = "index-v2";
 const DB_V1: &str = "index-v0.14.0.db";
 /// How long a task waits for the app's REST interface after a start.
 const HEALTH_WAIT: Duration = Duration::from_secs(120);
-/// The prefix of preview lines that do not block the adoption.
 /// A preview line: what (`code`, translated by the interface with `fields`), whether it
 /// `blocks` the adoption, and its English text.
 fn problem(code: AdoptProblemCode, blocks: bool, fields: &[(&str, &str)], message: String) -> AdoptProblem {
@@ -968,15 +967,17 @@ async fn neutralize(a: &AppsSvc, ctx: &TaskCtx, r: &Resolved, undo: &mut Undo) -
         AdoptSourceKind::Container => {
             let name = r.candidate.source.id.clone().unwrap_or_default();
             let policy = r.restart_policy.clone().filter(|p| p != "no");
+            // each step is noted before it runs: one that fails or is stopped half way may
+            // have been done all the same, and undoing it twice changes nothing
             if let Some(pol) = &policy {
                 ctx.log(&format!("container {name}: restart policy {pol} → no"));
-                run(a, ctx, Cmd::new("docker").args(["update", "--restart=no", &name])).await?;
                 undo.container = Some((name.clone(), policy.clone(), false));
+                run(a, ctx, Cmd::new("docker").args(["update", "--restart=no", &name])).await?;
             }
             if r.candidate.running {
                 ctx.log(&format!("stopping container {name}"));
+                undo.container = Some((name.clone(), policy, true));
                 run(a, ctx, Cmd::new("docker").args(["stop", &name])).await?;
-                undo.container = Some((name, policy, true));
             }
             Ok(())
         }
@@ -990,8 +991,8 @@ async fn neutralize(a: &AppsSvc, ctx: &TaskCtx, r: &Resolved, undo: &mut Undo) -
                     args.push("--now");
                 }
                 args.push(unit);
+                undo.unit = Some((unit.clone(), user.clone(), active));
                 run(a, ctx, systemctl(user.as_deref()).args(args)).await?;
-                undo.unit = Some((unit.clone(), user, active));
                 Ok(())
             }
             None if r.candidate.running => Err("the source runs without a systemd unit: stop it by hand".into()),
@@ -1001,8 +1002,9 @@ async fn neutralize(a: &AppsSvc, ctx: &TaskCtx, r: &Resolved, undo: &mut Undo) -
     }
 }
 
-/// Turns the old instance on again as it was.
+/// Turns the old instance on again as it was, also when the task was stopped.
 async fn restore_source(a: &AppsSvc, ctx: &TaskCtx, undo: &Undo) {
+    let ctx = &ctx.recovery();
     if let Some((name, policy, ran)) = &undo.container {
         if let Some(pol) = policy {
             match run(a, ctx, Cmd::new("docker").args(["update", &format!("--restart={pol}"), name])).await {
@@ -1370,6 +1372,16 @@ fn put_back(root: &Path, log: &dyn Fn(&str), dest: &str, aside: Option<&str>) {
     }
 }
 
+/// Does the app's home `dest` hold the certificate of the old instance's `home`? Also when
+/// the old one cannot be read (two instances with one device id must never run).
+fn holds_identity(root: &Path, home: &str, dest: &str) -> bool {
+    let cert = |p: &str| {
+        let dir = std::fs::canonicalize(real_in(root, p)).ok()?;
+        std::fs::read(config::home_file(&dir, "cert.pem")?).ok()
+    };
+    cert(dest).is_some_and(|d| cert(home).is_none_or(|h| h == d))
+}
+
 /// The edits of the copied `config.xml`: new paths for mapped folders, `paused` for the
 /// folders that must not run yet.
 fn edits_of(folders: &[AdoptFolder]) -> Vec<FolderEdit> {
@@ -1491,6 +1503,9 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
     }
     ctx.progress(10);
 
+    // the installed app is stopped for the copy: a failed adoption starts it again
+    let app_ran = !new_stack && stack_running(a, stack).await.unwrap_or(false);
+
     // the old instance off for good, then the files
     let mut undo = Undo::default();
     if let Err(e) = neutralize(a, ctx, &r, &mut undo).await {
@@ -1502,6 +1517,8 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
     let mut copied: Option<Option<String>> = None;
     if let Err(mut e) = place(a, ctx, who, stack, &layout, target, &home, &new_xml, &mut copied).await {
         ctx.log(&format!("adoption failed ({e}): rolling back"));
+        // a stopped task still puts everything back
+        let ctx = &ctx.recovery();
         if new_stack && fresh_dir {
             // the stack this adoption installed goes again (its folder, the copied home in
             // it, the share permission entries it added), once it surely does not run: a
@@ -1543,6 +1560,18 @@ async fn adopt_task(a: &Arc<AppsSvc>, ctx: &TaskCtx, who: &str, stack: &str, req
                 Ok(())
             })
             .await;
+        }
+        if app_ran {
+            // never with the adopted home still in place: the old instance comes back below
+            let (root, h, d2) = (a.docker.root.clone(), home.clone(), dest.clone());
+            if blocking(move || Ok(holds_identity(&root, &h, &d2))).await.unwrap_or(true) {
+                ctx.log(&format!("{stack} stays stopped: {dest} still holds the identity of the old instance"));
+            } else {
+                match compose_run(&a.docker, ctx, stack, &layout, ComposeAction::Up).await {
+                    Ok(()) => ctx.log(&format!("restored: {stack} started again")),
+                    Err(e2) => ctx.log(&format!("warning: {stack} not started again: {e2}")),
+                }
+            }
         }
         restore_source(a, ctx, &undo).await;
         return Err(e);
@@ -2129,8 +2158,10 @@ udp   UNCONN 0      0               [::]:21027         [::]:*    users:((\"synct
         assert_eq!(std::fs::read_to_string(real_in(root, &aside).join("config.xml")).unwrap(), "previous");
         // the old home is untouched
         assert!(std::fs::symlink_metadata(home.join("key.pem")).unwrap().file_type().is_symlink());
-        // put back after a failure
+        assert!(holds_identity(root, "/old", "/app/config"));
+        // put back after a failure: the app may start again
         put_back(root, &log, "/app/config", Some(&aside));
+        assert!(!holds_identity(root, "/old", "/app/config"));
         assert_eq!(std::fs::read_to_string(dst.join("config.xml")).unwrap(), "previous");
         // the source is the destination, or inside it
         assert!(copy_home(root, false, &log, "/app/config", "/app/config", "x", owner).unwrap_err().contains("inside it"));

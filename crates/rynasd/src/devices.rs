@@ -819,7 +819,6 @@ impl DevicesSvc {
         }
     }
 
-    /// The live device ids.
     /// The live devices with their user's groups now (blocking: NSS), for rynas-web's sweep.
     pub fn live(&self) -> Vec<Live> {
         let devices: Vec<(String, String)> = self
@@ -845,6 +844,7 @@ impl DevicesSvc {
             .collect()
     }
 
+    /// The live device ids.
     pub fn ids(&self) -> Vec<String> {
         self.lock().devices.iter().map(|d| d.id.clone()).collect()
     }
@@ -1138,6 +1138,7 @@ impl DevicesSvc {
         }
         // the replaced token stays good for the grace window (a lost answer, a second refresh
         // sent at the same time); every token of the window keeps its own end
+        let before = r.clone();
         let replaced = std::mem::replace(&mut r.refresh_sha, c.new_refresh_sha.clone());
         r.last_replaced = replaced.clone();
         r.prev.push(PrevToken {
@@ -1156,7 +1157,12 @@ impl DevicesSvc {
             r.uid = Some(now_uid);
         }
         let view = Self::view(r);
-        self.save(&reg)?;
+        if let Err(e) = self.save(&reg) {
+            // the phone never gets the new token: the one it holds stays the current one, or
+            // it would have to pair again after the grace window
+            reg.devices[i] = before;
+            return Err(e);
+        }
         Ok(RefreshOk {
             device: view,
             groups,
@@ -1221,8 +1227,6 @@ impl DevicesSvc {
         })
     }
 
-    /// Both checks: [`DevicesSvc::check_times`] and [`DevicesSvc::check_accounts`] (rynasd's
-    /// start and every wake of [`spawn_watch`]; blocking: PAM, NSS). Returns the revoked ids.
     /// The phone of `id` picked up its tokens or used them: it is no longer a candidate for
     /// `unclaimed`. Saved once; an unknown or revoked device is `not_found`/`device_revoked`.
     pub fn delivered(&self, id: &str) -> Res<()> {
@@ -1241,6 +1245,8 @@ impl DevicesSvc {
         Ok(())
     }
 
+    /// Both checks: [`DevicesSvc::check_times`] and [`DevicesSvc::check_accounts`] (rynasd's
+    /// start and every wake of [`spawn_watch`]; blocking: PAM, NSS). Returns the revoked ids.
     pub fn check(&self) -> Vec<String> {
         let mut out = self.check_times();
         out.extend(self.check_accounts());
@@ -2431,6 +2437,22 @@ mod tests {
         writable();
         r.svc.clear_push("alice", &d.id).unwrap();
         assert!(!r.svc.list("alice")[0].push);
+    }
+
+    /// A refresh whose save fails rotates nothing: the phone never got the new token, and the
+    /// one it holds still works long after the grace window.
+    #[test]
+    fn a_refresh_that_is_not_saved_keeps_the_token() {
+        let r = rig();
+        let key = Key::new();
+        let d = register(&r, "alice", &key, "A1");
+        let store = r._dir.path().join("devices/devices.json");
+        std::fs::remove_file(&store).unwrap();
+        std::fs::create_dir_all(store.join("x")).unwrap();
+        assert!(check(&r, &key, &d.id, "A1", "A2").is_err());
+        std::fs::remove_dir_all(&store).unwrap();
+        r.clock.advance_ms((REFRESH_GRACE_S + 60) * 1000);
+        assert!(!check(&r, &key, &d.id, "A1", "A3").unwrap().grace);
     }
 
     /// The account checks run apart from the expiry: a removed account's devices go when the

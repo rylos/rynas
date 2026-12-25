@@ -9,6 +9,7 @@
 //! | GET  | `/v1/health` | | `{"version": ..}` |
 //! | POST | `/v1/authenticate` | [`AuthenticateRequest`] | [`crate::Identity`] or 401 |
 //! | GET  | `/v1/users/{user}/groups` | | `Vec<String>` or 404 |
+//! | GET  | `/v1/accounts/{user}/state` | | [`AccountState`] |
 //! | GET  | `/v1/totp/{user}` | | [`crate::TotpStatus`] |
 //! | POST | `/v1/totp/{user}/enroll` | [`EnrollRequest`] | `TotpEnrollment` |
 //! | POST | `/v1/totp/{user}/confirm` | `TotpCode` | `TotpConfirmed` |
@@ -87,6 +88,19 @@ pub struct EnrollRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Health {
     pub version: String,
+}
+
+/// What a signed-in account is now (`/v1/accounts/{user}/state`): rynas-web ends the web
+/// sessions of an account that is gone, disabled or no longer an administrator. Only definite
+/// answers: a check that failed leaves both fields out, and the sessions stay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountState {
+    /// The account is gone, locked or expired.
+    #[serde(default)]
+    pub closed: bool,
+    /// The groups of an account in order, `None` when they could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<String>>,
 }
 
 /// Remember a browser of the user (`/v1/totp/{user}/trust`).

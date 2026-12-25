@@ -1289,6 +1289,8 @@ pub enum FolderUsageKind {
     Share,
     /// A snapshot job takes snapshots of the folder.
     SnapshotJob,
+    /// A backup job or a snapshot replica keeps its copies in the folder.
+    Backup,
     /// A scheduled task names the folder or the share.
     ScheduledTask,
     /// A container mounts the folder or something inside it.

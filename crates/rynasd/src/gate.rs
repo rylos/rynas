@@ -40,7 +40,7 @@
 //!   [`YIELD_FILE`] that tells the unit its end is not a failure; once nothing more urgent
 //!   holds or waits for the volume the watch loop starts it again (`btrfs scrub resume`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -263,8 +263,8 @@ pub struct Gate {
     /// Disks whose SMART long test still runs in the drive after its unit ended (S4): task,
     /// name, disk, until when at the latest, when last checked.
     disk_tests: Mutex<HashMap<String, DiskTest>>,
-    /// The applied task ids at the last watch tick (a task gone since was deleted).
-    known: Mutex<Option<HashSet<String>>>,
+    /// The applied tasks at the last watch tick (one gone since was deleted).
+    known: Mutex<Option<Vec<ScheduledTask>>>,
     /// When the watch loop last started each interval task that was due (it never starts
     /// one twice within [`INTERVAL_RESTART`], whatever the history says).
     interval_started: Mutex<HashMap<String, IntervalStart>>,
@@ -467,9 +467,12 @@ impl Gate {
             let changed = m
                 .get(id)
                 .is_none_or(|w| w.invocation_id != invocation_id || w.blocker != blocker || w.opens_ms != opens_ms);
+            // a run now confirmed while this question was being answered ([`Gate::let_through`])
+            // counts at the next one
+            let skip = m.get(id).is_some_and(|w| w.invocation_id == invocation_id && w.skip);
             m.insert(
                 id.to_string(),
-                WaitEntry { waiter, invocation_id: invocation_id.to_string(), seen: Instant::now(), blocker, opens_ms, trigger, attempt, skip: false },
+                WaitEntry { waiter, invocation_id: invocation_id.to_string(), seen: Instant::now(), blocker, opens_ms, trigger, attempt, skip },
             );
             changed
         };
@@ -1484,28 +1487,33 @@ fn pause_end(pause: &SchedulerPause, id: &str, now: u64) -> Option<u64> {
         .try_fold(0u64, |end, x| x.until_ms.map(|u| end.max(u)))
 }
 
-/// Tasks gone from the applied configuration since the last tick (deleted): their pause and
-/// their retry chain go.
+/// Tasks gone from the applied configuration since the last tick (deleted): their pause,
+/// their retry chain and the failure they left open go. The open failure of a task set to
+/// never notify goes too.
 fn forget_deleted(p: &Protection, applied: &[ScheduledTask]) {
-    let now: HashSet<String> = applied.iter().map(|t| t.id.clone()).collect();
-    let gone: Vec<String> = {
-        let mut known = p.gate.known.lock().unwrap();
-        let gone = known
-            .as_ref()
-            .map(|old| old.difference(&now).cloned().collect())
-            .unwrap_or_default();
-        *known = Some(now);
-        gone
-    };
-    for id in gone {
-        if p.gate.pause().tasks.contains_key(&id) {
-            match p.gate.set_pause_task(&id, None) {
+    let old = p.gate.known.lock().unwrap().replace(applied.to_vec()).unwrap_or_default();
+    for t in old.iter().filter(|o| !applied.iter().any(|t| t.id == o.id)) {
+        let id = t.id.as_str();
+        if p.gate.pause().tasks.contains_key(id) {
+            match p.gate.set_pause_task(id, None) {
                 Ok(_) => tracing::info!("scheduler: task {id} deleted: its pause goes"),
                 Err(e) => tracing::warn!("scheduler: pause of deleted task {id}: {}", e.2),
             }
         }
-        drop_retry(p, &id, "the task was deleted");
-        p.gate.drop_yield(&id);
+        drop_retry(p, id, "the task was deleted");
+        p.gate.drop_yield(id);
+        // after the failure the retry held back, if any
+        if let Some(ev) = crate::scheduler::deleted_event(t, applied) {
+            p.notifier.emit(ev);
+        }
+    }
+    let silent = rynas_api_types::scheduler::NotifyPolicy::Never;
+    for t in applied.iter().filter(|t| t.notify == silent) {
+        if old.iter().any(|o| o.id == t.id && o.notify != silent)
+            && let Some(ev) = crate::scheduler::silenced_event(t, applied)
+        {
+            p.notifier.emit(ev);
+        }
     }
 }
 

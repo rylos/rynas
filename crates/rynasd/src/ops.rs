@@ -17,9 +17,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt, stream};
 use rynas_api_types::{
-    ApplyRequest, DriftReport, HostnameConfig, HostnameState, PendingEvent, RevisionDetail,
+    ApplyRequest, DriftReport, HostnameConfig, HostnameState, PendingChange, PendingEvent, RevisionDetail,
     RevisionSummary, StagedChanges, TASK_LOG_COMPLETE, TASK_LOG_NEXT_OFFSET, TaskEventKind,
-    TaskInfo, TaskStarted, error_codes,
+    TaskInfo, TaskStarted, UsersConfig, error_codes,
 };
 use rynas_auth::ipc::USER_HEADER;
 use rynas_config::{Config, ConfigError, HOSTNAME_KEY, Invalid};
@@ -236,7 +236,13 @@ async fn pending(
 ) -> Res<Response> {
     let (ops, user) = (ops(&st)?, user(&h)?);
     let detail = matches!(q.detail.as_deref(), Some("1" | "true"));
-    let mut p = blocking(&ops, move |c| c.pending(&user)).await?;
+    let groups = ops.admins.admin_groups().to_vec();
+    let mut p = blocking(&ops, move |c| {
+        let mut p = c.pending(&user)?;
+        p.no_admins = leaves_no_admin(&p.changes, &groups, (rynas_tasks::now_ms() / 86_400_000) as i64, crate::groups::members);
+        Ok(p)
+    })
+    .await?;
     for c in &mut p.changes {
         if detail {
             c.base.as_mut().map(scrub_sealed);
@@ -267,6 +273,33 @@ async fn pending(
         HeaderValue::from_str(&etag).map_err(Error::internal)?,
     );
     Ok(r)
+}
+
+/// The staged users leave no administrator besides `root` who can sign in on day `today`
+/// (since the epoch), while there is one now. The Users page guards only one's own account; a
+/// restored revision or an imported archive replaces them all. `members`: of a system group.
+fn leaves_no_admin(changes: &[PendingChange], admin_groups: &[String], today: i64, members: impl Fn(&str) -> Vec<String>) -> bool {
+    let Some(c) = changes.iter().find(|c| c.key == rynas_services::USERS_KEY) else { return false };
+    let doc = |v: &Option<Value>| v.clone().and_then(|v| serde_json::from_value::<UsersConfig>(v).ok());
+    // removed: the accounts stay as they are
+    let Some(new) = doc(&c.value) else { return false };
+    let old = doc(&c.base).unwrap_or_default();
+    let listed: Vec<(&str, String)> = admin_groups
+        .iter()
+        .flat_map(|g| members(g).into_iter().map(move |m| (g.as_str(), m)))
+        .filter(|(_, m)| m != "root")
+        .collect();
+    let managed = |d: &UsersConfig, name: &str| d.users.iter().any(|u| u.name == name);
+    let admin_in = |d: &UsersConfig| {
+        d.users.iter().any(|u| {
+            let elsewhere = || listed.iter().any(|(g, m)| *g != rynas_api_types::ADMIN_GROUP && *m == u.name);
+            u.name != "root" && crate::services::self_lockout(u, today, elsewhere).is_none()
+        })
+    };
+    // the accounts rynas does not manage keep their groups
+    let before = admin_in(&old) || listed.iter().any(|(_, m)| !managed(&old, m));
+    let after = admin_in(&new) || listed.iter().any(|(_, m)| !managed(&old, m) && !managed(&new, m));
+    before && !after
 }
 
 /// Strong entity tag of a body: FNV-1a 64 of its bytes, quoted. Not a security
@@ -821,3 +854,51 @@ pub const CONFIG_PENDING: &str = "config_pending";
 
 /// SSE event that tells a client it missed events and must re-read the collection.
 pub const RESYNC: &str = "resync";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rynas_api_types::LocalUser;
+
+    /// A restored revision or an imported archive replaces the whole list of users: told when
+    /// nobody but root would administer the NAS afterwards.
+    #[test]
+    fn users_without_an_administrator_are_told() {
+        let account = |name: &str, admin: bool| LocalUser { name: name.into(), admin, ..Default::default() };
+        let doc = |users: &[LocalUser]| UsersConfig { users: users.to_vec(), ..Default::default() };
+        let change = |old: &UsersConfig, new: Option<&UsersConfig>| {
+            vec![PendingChange {
+                key: rynas_services::USERS_KEY.into(),
+                base: serde_json::to_value(old).ok(),
+                value: new.and_then(|n| serde_json::to_value(n).ok()),
+                ..Default::default()
+            }]
+        };
+        let groups = ["rynas-admin".to_string(), "sudo".to_string()];
+        let today = 20_000;
+        let nobody = |_: &str| vec!["root".to_string()];
+        let old = doc(&[account("alice", true), account("bob", false)]);
+
+        let left = |new: &UsersConfig| leaves_no_admin(&change(&old, Some(new)), &groups, today, nobody);
+        assert!(left(&doc(&[account("alice", false), account("bob", false)])));
+        assert!(left(&doc(&[])));
+        assert!(!left(&doc(&[account("bob", true)])));
+        // an administrator who cannot sign in is none
+        assert!(left(&doc(&[LocalUser { disabled: true, ..account("bob", true) }])));
+        assert!(left(&doc(&[LocalUser { expires: Some("2020-01-01".into()), ..account("bob", true) }])));
+
+        // the other administrators' group: of an account rynas manages, of one it does not
+        // (it keeps its groups), of one the change deletes
+        let sudo = |g: &str| if g == "sudo" { vec!["alice".to_string()] } else { Vec::new() };
+        assert!(!leaves_no_admin(&change(&old, Some(&doc(&[account("alice", false)]))), &groups, today, sudo));
+        let other = doc(&[account("bob", true)]);
+        assert!(!leaves_no_admin(&change(&other, Some(&doc(&[account("bob", false)]))), &groups, today, sudo));
+        assert!(leaves_no_admin(&change(&old, Some(&doc(&[account("bob", false)]))), &groups, today, sudo));
+
+        // nobody now either, the users no longer managed, another key: nothing to say
+        let none = doc(&[account("bob", false)]);
+        assert!(!leaves_no_admin(&change(&none, Some(&doc(&[]))), &groups, today, nobody));
+        assert!(!leaves_no_admin(&change(&old, None), &groups, today, nobody));
+        assert!(!leaves_no_admin(&[PendingChange { key: "shares".into(), ..Default::default() }], &groups, today, nobody));
+    }
+}

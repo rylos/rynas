@@ -79,7 +79,17 @@ pub fn quiet_until(windows: &[QuietWindow], now: u64, local: fn(u64) -> LocalTim
                 None
             };
             if let Some(l) = left {
-                let t = minute_start + l * 60_000;
+                let mut t = minute_start + l * 60_000;
+                // the clocks went forward inside the window: it ends at its time on the
+                // clock, that much sooner (when they go back the next turn adds the rest)
+                let clock = |ms: u64| {
+                    let x = local(ms);
+                    u64::from(x.hour) * 60 + u64::from(x.minute)
+                };
+                let late = (clock(t) + 24 * 60 - e) % (24 * 60);
+                if (1..=180).contains(&late) && clock(t - late * 60_000) == e {
+                    t -= late * 60_000;
+                }
                 end = Some(end.map_or(t, |x: u64| x.max(t)));
             }
         }
@@ -367,5 +377,23 @@ mod tests {
             Some(WED_0000 + 9 * H)
         );
         assert_eq!(utc_time(WED_0000).weekday, 3);
+    }
+
+    /// On the nights the clocks change the window still ends at its time on the clock.
+    #[test]
+    fn quiet_windows_end_on_time_when_the_clocks_change() {
+        // the last Sundays of March and October 2026, at 02:00 and 03:00 of Rome
+        fn rome(ms: u64) -> LocalTime {
+            let summer = (1_774_746_000_000..1_792_890_000_000).contains(&ms);
+            broken_down(ms, jiff::tz::TimeZone::fixed(jiff::tz::offset(if summer { 2 } else { 1 })))
+        }
+        let night = [QuietWindow { days: vec![], start: "23:00".into(), end: "07:00".into() }];
+        for jump in [1_774_746_000_000, 1_792_890_000_000] {
+            // two hours before the change
+            let end = quiet_until(&night, jump - 2 * H, rome).unwrap();
+            let l = rome(end);
+            assert_eq!((l.hour, l.minute), (7, 0));
+            assert!(end - jump < 6 * H, "the same morning");
+        }
     }
 }

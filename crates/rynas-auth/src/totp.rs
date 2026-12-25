@@ -400,6 +400,19 @@ impl TotpManager {
         self.forget_browsers(user, "TOTP turned off");
         Ok(())
     }
+
+    /// The account is gone: its secret, its codes and its remembered browsers go too, so a
+    /// new account with the same name does not ask for the codes of the old one. `true` when
+    /// there was a record.
+    pub fn forget_account(&self, user: &str) -> Result<bool, TotpError> {
+        let _g = self.guard();
+        self.forget_browsers(user, "account removed");
+        let gone = |e: io::Error| TotpError::Unavailable(format!("TOTP storage: {e}"));
+        // an unreadable record goes as well
+        let had = !matches!(self.storage.load(user), Ok(None));
+        self.storage.delete(user).map_err(gone)?;
+        Ok(had)
+    }
 }
 
 impl TotpBackend for TotpManager {
@@ -541,6 +554,16 @@ mod tests {
         assert!(m.trusted().list("bob", 30).unwrap().is_empty());
         assert_eq!(m.status_sync("bob").unwrap(), TotpStatus::default());
         assert_eq!(m.verify_sync("../x", "1"), Err(TotpError::InvalidUser));
+
+        // an account removed leaves nothing to a new one with its name
+        let e = m.enroll_sync("eve", "eve@nas").unwrap();
+        m.confirm_sync("eve", &code_at(&e.secret, clock.now_ms() / 1000).unwrap()).unwrap();
+        m.trusted().trust("eve", &c, 30, None).unwrap().unwrap();
+        assert!(m.status_sync("eve").unwrap().enabled);
+        assert_eq!(m.forget_account("eve"), Ok(true));
+        assert!(!m.status_sync("eve").unwrap().enabled);
+        assert!(m.trusted().list("eve", 30).unwrap().is_empty());
+        assert_eq!(m.forget_account("eve"), Ok(false));
     }
 
     #[test]

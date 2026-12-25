@@ -88,7 +88,8 @@ pub fn deadline(path: &str) -> Duration {
         AUTH_DEADLINE
     } else if path == "/v1/ui/sections" {
         SECTIONS_DEADLINE
-    } else if path.starts_with("/v1/storage/") {
+    } else if path.starts_with("/v1/storage/") || (path.starts_with("/v1/shares/") && path.ends_with("/lock")) {
+        // the lock of an encrypted share stops and starts the containers that use it
         STORAGE_DEADLINE
     } else if path.starts_with("/v1/notifications/targets/") && path.ends_with("/test") {
         NOTIFY_TEST_DEADLINE
@@ -752,6 +753,7 @@ mod tests {
         assert_eq!(deadline("/v1/totp/alice/verify"), AUTH_DEADLINE);
         assert_eq!(deadline("/v1/storage/disks/sda"), STORAGE_DEADLINE);
         assert_eq!(deadline("/v1/tasks?limit=5"), DEFAULT_DEADLINE);
+        assert_eq!(deadline("/v1/shares/secret/lock"), STORAGE_DEADLINE);
         // a settings file upload gets an upload's time, its import and the other backup
         // routes the backup reads' deadline
         assert_eq!(deadline("/v1/backup/config/import"), CONFIG_UPLOAD_DEADLINE);

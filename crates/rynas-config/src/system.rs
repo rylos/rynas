@@ -89,10 +89,20 @@ impl HostSystem {
         }
         let c = self
             .rt
-            .block_on(async { zbus::Connection::system().await })
+            .block_on(async { tokio::time::timeout(DBUS_TIMEOUT, zbus::Connection::system()).await })
+            .map_err(|_| "system bus: no answer".to_string())?
             .map_err(|e| format!("system bus: {e}"))?;
         *b = Some(c.clone());
         Ok(c)
+    }
+
+    /// The answer of a call. After a failed one the next call connects again: a connection
+    /// to a bus that restarted since never works again.
+    fn answered<T>(&self, r: Result<T, String>) -> Result<T, String> {
+        if r.is_err() {
+            *self.bus.lock().unwrap() = None;
+        }
+        r
     }
 
     fn block_on<T>(
@@ -127,26 +137,26 @@ impl System for HostSystem {
     fn reload_or_restart_unit(&self, unit: &str) -> Result<(), String> {
         let conn = self.bus()?;
         let unit = unit.to_string();
-        self.block_on(async move {
+        self.answered(self.block_on(async move {
             let p = zbus::Proxy::new(&conn, SYSTEMD, SYSTEMD_PATH, MANAGER).await?;
             let _job: zbus::OwnedObjectPath = p
                 .call("ReloadOrRestartUnit", &(unit.as_str(), "replace"))
                 .await?;
             Ok(())
-        })
+        }))
         .map_err(|e| format!("reload {e}"))
     }
 
     fn unit_active(&self, unit: &str) -> Result<bool, String> {
         let conn = self.bus()?;
         let unit = unit.to_string();
-        self.block_on(async move {
+        self.answered(self.block_on(async move {
             let p = zbus::Proxy::new(&conn, SYSTEMD, SYSTEMD_PATH, MANAGER).await?;
             let path: zbus::OwnedObjectPath = p.call("LoadUnit", &(unit.as_str(),)).await?;
             let u = zbus::Proxy::new(&conn, SYSTEMD, path, UNIT).await?;
             let state: String = u.get_property("ActiveState").await?;
             Ok(matches!(state.as_str(), "active" | "reloading"))
-        })
+        }))
     }
 
     fn run(&self, cmd: &Cmd) -> Result<CmdOutput, String> {

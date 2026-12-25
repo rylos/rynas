@@ -239,7 +239,11 @@ renamed over the old one. After a password change the new password is sealed the
 if that fails the change still succeeds, the stale credential (old password) is removed and
 the answer says "automatic unlock turned off: <reason>" (`CryptPasswordResponse`).
 The folders are unlocked at boot by `rynas-crypt-unlock.service` before the container
-engines (§2.1) and again by rynasd when it starts (idempotent). A failed automatic unlock is a
+engines (§2.1) and again by rynasd when it starts (idempotent). A folder an administrator
+locked by hand stays locked when only rynasd starts again (an update, a crash): the lock leaves
+a mark, `/run/rynas/crypt/<unit>.held` (the unit keeps `/run/rynas` with
+`RuntimeDirectoryPreserve=yes`; a restart of the NAS empties it), and an unlock removes it. A
+failed automatic unlock is a
 notification (category storage, error) besides the log. At rynasd's start, credential files
 a crash left in `/run/rynas/crypt` are wiped. The UI says what this means: it protects data
 disks that leave the NAS (sold, returned under warranty, stolen without the system disk), not

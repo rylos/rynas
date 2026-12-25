@@ -93,6 +93,9 @@ pub struct SessionStore {
     cfg: SessionConfig,
     clock: Arc<dyn Clock>,
     map: Mutex<HashMap<SessionId, SessionData>>,
+    /// A web session was made or came back (one permit kept until someone waits): the check
+    /// of the accounts behind them sleeps without a timer while there is none.
+    created: tokio::sync::Notify,
 }
 
 impl SessionStore {
@@ -101,7 +104,13 @@ impl SessionStore {
             cfg,
             clock,
             map: Mutex::new(HashMap::new()),
+            created: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Notified when a web session is made ([`create`](Self::create), [`load`](Self::load)).
+    pub fn created(&self) -> &tokio::sync::Notify {
+        &self.created
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -155,6 +164,8 @@ impl SessionStore {
             .collect();
         evict_oldest(&mut map, all, self.cfg.max_total.saturating_sub(1));
         map.insert(data.id, data.clone());
+        drop(map);
+        self.created.notify_one();
         (token, data)
     }
 
@@ -222,6 +233,20 @@ impl SessionStore {
                 .is_none_or(|d| d.id != id || s.created_ms >= before_ms)
         });
         before - map.len()
+    }
+
+    /// The users of `realm` with a live web session.
+    pub fn web_users(&self, realm: &str) -> Vec<String> {
+        let mono = self.clock.mono_ms();
+        let mut v: Vec<String> = self
+            .lock()
+            .values()
+            .filter(|s| s.device.is_none() && s.user.realm == realm && !self.expired(s, mono))
+            .map(|s| s.user.username.clone())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// The devices with a live session.
@@ -372,6 +397,10 @@ impl SessionStore {
             }
             map.insert(s.id, s);
             n += 1;
+        }
+        drop(map);
+        if n > 0 {
+            self.created.notify_one();
         }
         n
     }
@@ -639,6 +668,10 @@ mod tests {
         assert!(st.get(&ta, false).unwrap().totp_enabled);
         assert!(!st.get(&tb, false).unwrap().totp_enabled);
         let (ta2, _) = st.create(user("a"), true);
+        // the accounts behind web sessions, once each; a device session is not one
+        st.create_device(user("c"), dev("d_1"));
+        assert_eq!(st.web_users("rynas"), ["a", "b"]);
+        assert!(st.web_users("pam").is_empty());
         st.remove_user_except("a", "rynas", Some(&a.id));
         assert!(st.get(&ta, false).is_some());
         assert!(st.get(&ta2, false).is_none());

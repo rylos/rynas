@@ -119,7 +119,10 @@ assets = [
     ["../../packaging/deb/lintian-overrides", "usr/share/lintian/overrides/rynas", "644"],
     ["../../packaging/deb/default/rynas-web", "etc/default/rynas-web", "644"],
     ["../../packaging/pam.d/rynas", "etc/pam.d/rynas", "644"],
-    # the signed apt repository of the releases (packaging/apt): new versions in System > Updates
+    # the signed apt repository of the releases (packaging/apt): new versions in System >
+    # Updates. The source holds the key itself: it is a conffile, so it outlives an apt remove,
+    # and apt update must go on working then. The key's own file stays for the sources somebody
+    # changed (dpkg keeps those as they were, and up to 0.9.108 they named it).
     ["../../packaging/apt/rynas.sources", "etc/apt/sources.list.d/rynas.sources", "644"],
     ["../../packaging/apt/rynas-archive-keyring.asc", "usr/share/keyrings/rynas-archive-keyring.asc", "644"],
     # Debian's nightly btrbk.service: skipped while it has no configuration of its own

@@ -252,6 +252,7 @@ async fn install(s: &PluginStoreSvc, ctx: &TaskCtx, k: Known) -> Result<(), Stri
     let path = files.into_iter().next().ok_or("nothing downloaded")?;
     let target = path.to_string_lossy().into_owned();
     ctx.log(&format!("installing {name}"));
+    crate::updates::finish_interrupted_dpkg(ctx, s.dry).await;
     let r = ctx.run(&crate::updates::apt(&["install", "--no-remove", "--", &target], APT_TIMEOUT)).await.map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&path);
     r?;
@@ -269,6 +270,7 @@ async fn remove(s: &PluginStoreSvc, ctx: &TaskCtx, k: Known) -> Result<(), Strin
         let _ = std::fs::remove_file(s.manifest(k.id));
         return Ok(());
     }
+    crate::updates::finish_interrupted_dpkg(ctx, s.dry).await;
     ctx.run(&crate::updates::apt(&["remove", "--", k.package], APT_TIMEOUT)).await.map_err(|e| e.to_string())?;
     ctx.log(&format!("{} removed; its index and thumbnails stay until a purge", k.package));
     Ok(())

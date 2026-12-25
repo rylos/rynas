@@ -449,6 +449,7 @@ pub(super) async fn install(State(st): State<SvcState>, h: HeaderMap) -> Res<Res
             return Ok(());
         }
         ctx.log(&format!("installing {} from the Debian archive", crypt::PACKAGE));
+        crate::updates::finish_interrupted_dpkg(&ctx, false).await;
         let cmd = crate::updates::apt(&["install", "--", crypt::PACKAGE], Duration::from_secs(1800));
         ctx.run(&cmd).await.map_err(|e| e.to_string())?;
         let installed = tokio::task::spawn_blocking(move || c.info().installed).await.map_err(|e| e.to_string())?;
@@ -840,6 +841,15 @@ async fn docker_each(action: &'static str, names: Vec<String>) -> (Vec<String>, 
 pub(super) async fn lock(State(st): State<SvcState>, h: HeaderMap, Path(name): Path<String>) -> Res<Json<ShareView>> {
     let (s, who) = (svc(&st)?, user(&h)?);
     s.ops.admins.require_admin(&who, "encrypted folders")?;
+    // run to the end even when the caller goes away (rynas-web's deadline, a closed page):
+    // the containers it stopped are always started again, Syncthing always told it is over
+    tokio::spawn(lock_run(s, who, name))
+        .await
+        .map_err(|e| internal(format!("the lock stopped: {e}")))?
+}
+
+/// The steps of [`lock`].
+async fn lock_run(s: Arc<Services>, who: String, name: String) -> Res<Json<ShareView>> {
     let (w, n) = (who.clone(), name.clone());
     let (path, restart) = blocking(&s, move |s| {
         let sh = applied_share(s, &w, &n)?;
@@ -878,7 +888,12 @@ pub(super) async fn lock(State(st): State<SvcState>, h: HeaderMap, Path(name): P
                 if sh.nfs.enabled && unit_running(s, NFS_SERVER) {
                     let _ = sys.run(&rynas_tasks::Cmd::new("exportfs").arg("-f"));
                 }
-                let r = s.shares.crypt().lock(&sh.path, &|l| tracing::info!("{l}"));
+                let crypt = s.shares.crypt();
+                let r = crypt.lock(&sh.path, &|l| tracing::info!("{l}"));
+                // locked on purpose: a restart of rynasd (an update) must not open it again
+                if crypt.state(&sh.path) != CryptState::Unlocked {
+                    crypt.hold(&sh.path, &|l| tracing::warn!("{l}"));
+                }
                 // the state changed even when gocryptfs still serves another namespace
                 after_change(s, &sh, false);
                 r.map_err(crypt_error)?;
@@ -975,16 +990,20 @@ pub(super) async fn auto_unlock(
 }
 
 /// Unlocks the applied encrypted shares whose password is sealed on this machine (a missing
-/// volume or a failure is logged and notified, the others go on). Never asks Docker: at boot
-/// it runs before the engine starts (`rynas-crypt-unlock.service`). Returns the paths it
-/// unlocked.
-fn unlock_sealed(s: &Arc<Services>) -> Vec<String> {
+/// volume or a failure is logged and notified, the others go on), except the ones locked by
+/// hand since the NAS started ([`crypt::CryptHost::hold`]). Never asks Docker: at boot it runs
+/// before the engine starts (`rynas-crypt-unlock.service`). Returns the paths it unlocked.
+pub fn unlock_sealed(s: &Arc<Services>) -> Vec<String> {
     let Ok(Some(v)) = s.ops.config.applied(SHARES_KEY) else { return Vec::new() };
     let Ok(c) = serde_json::from_value::<SharesConfig>(v) else { return Vec::new() };
     let crypt = s.shares.crypt();
     let mut done = Vec::new();
     for sh in c.shares.iter().filter(|x| x.encrypted) {
         if crypt.state(&sh.path) != CryptState::Locked || !crypt.auto_unlock(&sh.path) {
+            continue;
+        }
+        if crypt.held(&sh.path) {
+            tracing::info!("encrypted folder {} was locked by hand: not unlocked at start", sh.path);
             continue;
         }
         let r = crypt
@@ -1023,8 +1042,8 @@ fn unlock_sealed(s: &Arc<Services>) -> Vec<String> {
 }
 
 /// When rynasd starts: leftovers of a crash are wiped, key checks moved into their
-/// ciphertext, and the folders with a sealed password unlocked (in a thread; the boot unit
-/// may have done it already).
+/// ciphertext, and the folders with a sealed password unlocked ([`unlock_sealed`]; in a
+/// thread; the boot unit may have done it already).
 pub fn auto_unlock_at_start(s: &Arc<Services>) {
     let s = s.clone();
     std::thread::Builder::new()

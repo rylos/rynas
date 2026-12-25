@@ -310,7 +310,8 @@ fn open_config(
     let users = Arc::new(
         UsersDomain::new(accounts.clone())
             .with_homes(homes_host)
-            .with_remap(remap),
+            .with_remap(remap)
+            .with_on_removed(rynasd::trusted_browsers::account_removed),
     );
     let subvolumes: Arc<dyn rynas_services::SubvolumeCreator> = Arc::new(rynasd::storage_ops::HostSubvolumes {
         dry: args.dry_system,
@@ -1561,7 +1562,11 @@ fn main() -> std::io::Result<()> {
                 opened.docker_settings.clone(),
             );
             let _ = ops.docker.set(docker.clone());
-            rynasd::docker::spawn_watch(docker.clone());
+            let left = engine.firing_with_prefix("docker:").unwrap_or_else(|e| {
+                tracing::warn!("notifications: the Docker notifications left open: {e}");
+                Vec::new()
+            });
+            rynasd::docker::spawn_watch(docker.clone(), left);
             rynasd::docker::spawn_stats(docker.clone());
             // the install facts read once at start, so the first page that shows Docker
             // does not wait for docker compose and docker buildx

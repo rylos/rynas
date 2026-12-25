@@ -553,6 +553,8 @@ impl Config {
         Ok(PendingChanges {
             owner: owner.into(),
             changes,
+            // rynasd knows the administrators
+            no_admins: false,
         })
     }
 

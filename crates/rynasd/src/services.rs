@@ -460,7 +460,7 @@ async fn user_put(
 /// them out of rynas: disabled, expired by `today` (days since the epoch, as the shadow file
 /// counts them: an account stops working on its expiry day), or out of the admin group while
 /// `admin_elsewhere` (asked only then) says no other group makes them an administrator.
-fn self_lockout(u: &LocalUser, today: i64, admin_elsewhere: impl FnOnce() -> bool) -> Option<&'static str> {
+pub(crate) fn self_lockout(u: &LocalUser, today: i64, admin_elsewhere: impl FnOnce() -> bool) -> Option<&'static str> {
     if u.disabled {
         Some("disabled")
     } else if u.expires.as_deref().and_then(rynas_services::validate::date_to_days).is_some_and(|d| d <= today) {
@@ -952,18 +952,30 @@ pub async fn spawn_recycle_cleanup(
             let c = ctx.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let now = (rynas_tasks::now_ms() / 1000) as i64;
+                // a share that cannot be read (its volume is missing) keeps no other bin full
+                let mut failed = Vec::new();
                 for (name, path, days) in targets {
                     if days == 0 {
                         c.log(&format!("{name}: retention 0, recycle bin kept"));
                         continue;
                     }
-                    let st = recycle::cleanup(&path, days, now, &|| c.is_cancelled())?;
-                    c.log(&format!(
-                        "{name}: {} files and {} folders older than {days} days removed ({} bytes)",
-                        st.files, st.dirs, st.bytes
-                    ));
+                    match recycle::cleanup(&path, days, now, &|| c.is_cancelled()) {
+                        Ok(st) => c.log(&format!(
+                            "{name}: {} files and {} folders older than {days} days removed ({} bytes)",
+                            st.files, st.dirs, st.bytes
+                        )),
+                        Err(e) if c.is_cancelled() => return Err(e),
+                        Err(e) => {
+                            c.log(&format!("{name}: {e}"));
+                            failed.push(name);
+                        }
+                    }
                 }
-                Ok(())
+                if failed.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("recycle bins not emptied: {}", failed.join(", ")))
+                }
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1090,9 +1102,6 @@ fn share_view(s: &Services, owner: &str, name: &str) -> Res<ShareView> {
         .ok_or_else(|| not_found(format!("share {name}")))
 }
 
-/// Refuses a share whose folder `path` is, holds or lies inside a PC's backup folder: the
-/// file manager shows a backup read-only and a share writable, one folder cannot be both
-/// (an empty path, made from the subvolume on apply, is a new folder of its own).
 /// A new shared folder never takes the name of the SMB share of the backup versions (when
 /// that one is on, as saved by `owner` or applied): Samba would see two sections of one name.
 fn refuse_versions_share_name(s: &Services, owner: &str, name: &str) -> Res<()> {
@@ -1107,6 +1116,9 @@ fn refuse_versions_share_name(s: &Services, owner: &str, name: &str) -> Res<()> 
     Ok(())
 }
 
+/// Refuses a share whose folder `path` is, holds or lies inside a PC's backup folder: the
+/// file manager shows a backup read-only and a share writable, one folder cannot be both
+/// (an empty path, made from the subvolume on apply, is a new folder of its own).
 fn refuse_pc_folder(s: &Services, name: &str, path: &str) -> Res<()> {
     if path.is_empty() {
         return Ok(());
@@ -1583,6 +1595,31 @@ pub(crate) fn docker_cmd(action: &str, name: &str) -> Result<(), String> {
         })
 }
 
+/// The backup jobs and snapshot replicas (applied, or as the session user sees them) kept in
+/// `path` on this NAS: deleting the folder would delete the backups.
+fn backups_in(s: &Services, owner: &str, path: &str) -> Vec<String> {
+    use rynas_api_types::backup::{BACKUP_KEY, BackupConfig, Destination};
+    use rynas_api_types::replication::ReplicaDestination;
+    let mut out = BTreeSet::new();
+    // a key that is not registered here has no jobs
+    if let Ok((eff, cur, _)) = docs::<BackupConfig>(&s.ops.config, owner, BACKUP_KEY) {
+        for j in eff.jobs.into_iter().chain(cur.jobs) {
+            if matches!(&j.destination, Destination::Local { path: p } if folders::is_within(p, path)) {
+                out.insert(j.name);
+            }
+        }
+    }
+    if let Ok((eff, cur, _)) = docs::<SnapshotsConfig>(&s.ops.config, owner, SNAPSHOTS_KEY) {
+        for j in eff.jobs.into_iter().chain(cur.jobs) {
+            let here = |d: &ReplicaDestination| matches!(d, ReplicaDestination::Local { path: p } if folders::is_within(p, path));
+            if j.replicas.iter().any(|r| here(&r.destination)) {
+                out.insert(j.name);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// What else uses `path`; `share` is deleted with it (its own jobs go too).
 fn usages(
     s: &Services,
@@ -1642,6 +1679,7 @@ fn usages(
             shares: others,
             jobs_removed: removed_jobs.clone(),
             jobs_kept: kept,
+            backups: backups_in(s, owner, path),
             tasks,
             containers: containers_using(path, false),
         },

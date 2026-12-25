@@ -830,6 +830,7 @@ impl Clock {
                 }
                 Step::Install => {
                     ctx.log(&format!("installing {PACKAGE} from the Debian archive"));
+                    crate::updates::finish_interrupted_dpkg(ctx, self.dry).await;
                     self.run(ctx, step_cmd(&step, daemon).expect("a command")).await?;
                     daemon = TimeDaemon::Timesyncd;
                 }

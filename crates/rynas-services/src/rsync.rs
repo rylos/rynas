@@ -410,7 +410,13 @@ pub fn update_secrets<T>(root: &Path, f: impl FnOnce(&mut BTreeMap<String, Strin
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let before = read_secrets(root);
+    // a file that cannot be read is no empty one: written again from nothing, every other
+    // user would lose the password
+    let before = match std::fs::read_to_string(&path) {
+        Ok(t) => parse_secrets(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e),
+    };
     let mut m = before.clone();
     let out = f(&mut m);
     if m != before {
@@ -747,6 +753,10 @@ mod tests {
         assert!(!retain_secrets(d.path(), &|u| u == "alice").unwrap());
         assert_eq!(read_secrets(d.path()).keys().collect::<Vec<_>>(), ["alice"]);
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        // a file that cannot be read (edited by hand, not UTF-8) is never written from nothing
+        std::fs::write(&p, b"alice:one\nbob:\xff\n").unwrap();
+        assert!(update_secrets(d.path(), |m| m.insert("carol".into(), "three".into())).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"alice:one\nbob:\xff\n");
     }
 
     #[test]

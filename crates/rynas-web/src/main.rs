@@ -317,6 +317,7 @@ fn main() -> std::io::Result<()> {
         };
         state.ups.spawn();
         rynas_web::devices::spawn_sweeper(state.clone());
+        rynas_web::auth::spawn_account_sweeper(state.clone());
         rynas_web::notify::spawn_hardware_watch(state.clone());
         let app = app::router(state, ui_dir.clone());
 

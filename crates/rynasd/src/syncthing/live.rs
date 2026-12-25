@@ -1606,7 +1606,12 @@ impl Live {
         for d in &det {
             let stack = d.installed.stack.clone();
             let inst = self.instance(&stack);
-            let snapshot = inst.as_ref().and_then(|i| i.with(|x| x.reachable.then(|| x.model.clone())));
+            let snapshot = inst.as_ref().and_then(|i| {
+                i.with(|x| {
+                    let settling = model::time_ms(&x.start_time).is_some_and(|t| now.saturating_sub(t) < model::DEVICES_WAIT_MS);
+                    x.reachable.then(|| Model { settling, ..x.model.clone() })
+                })
+            });
             let seen = match (&snapshot, d.installed.running) {
                 (_, false) => Seen::Stopped,
                 (Some(m), true) => Seen::Reachable(m),

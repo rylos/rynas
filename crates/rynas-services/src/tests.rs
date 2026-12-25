@@ -592,6 +592,37 @@ fn a_failing_share_rolls_the_users_back() {
     );
 }
 
+/// An account of the system adopted by an apply that fails was there before it: the rollback
+/// leaves it (and its group), and deletes only what the apply created.
+#[test]
+fn a_rolled_back_adoption_keeps_the_account() {
+    use crate::Accounts;
+    let e = env();
+    {
+        let mut s = e.acc.state();
+        s.groups.push(crate::accounts::SysGroup { name: "family".into(), gid: 1500, members: vec!["zoe".into()] });
+        s.users.push(SysUser {
+            name: "zoe".into(),
+            uid: 1500,
+            gid: 100,
+            home: "/home/zoe".into(),
+            shell: "/bin/bash".into(),
+            ..Default::default()
+        });
+    }
+    let mut doc = users_doc();
+    let sys = crate::users::import_from(&e.acc.users().unwrap(), &e.acc.groups().unwrap(), None);
+    crate::users::adopt(&mut doc, &sys, rynas_api_types::IdKind::User, &["zoe".into()]).unwrap();
+    stage(&e, USERS_KEY, &doc).unwrap();
+    stage(&e, SHARES_KEY, &shares_doc()).unwrap();
+    e.host.state().fail_acl.push("/srv/vol1/media".into());
+    apply(&e).unwrap_err();
+    let st = e.acc.state();
+    let left: Vec<&str> = st.users.iter().map(|u| u.name.as_str()).collect();
+    assert_eq!(left, ["zoe"], "{:?}", st.log);
+    assert!(st.groups.iter().any(|g| g.name == "family") && !st.groups.iter().any(|g| g.name == "office"));
+}
+
 #[test]
 fn user_lifecycle_and_password_transaction() {
     let e = env();
@@ -1135,11 +1166,21 @@ fn deleted_shares_are_recorded_or_removed_with_their_folder() {
         permissions: vec![perm(PrincipalKind::Group, "office", Access::Ro)],
         ..Default::default()
     });
+    back.shares.push(Share {
+        name: "media".into(),
+        path: "/srv/vol1/media".into(),
+        description: "again".into(),
+        permissions: vec![perm(PrincipalKind::Group, "office", Access::Ro)],
+        ..Default::default()
+    });
     stage(&e, SHARES_KEY, &back).unwrap();
     e.host.state().fail_acl.push("/srv/vol1/scans".into());
     apply(&e).unwrap_err();
     let c = calls(&e);
     assert!(!c.iter().any(|x| x.contains("rm -rf") || x.contains("subvolume delete")), "{c:?}");
+    // and the record of the removed shares is what it was
+    assert_eq!(e.removed.find("/srv/vol1/media"), Some(rec));
+    assert!(e.removed.find("/srv/vol1/scans").is_none());
 }
 
 /// A share saved before '%' was refused keeps its folder, and the rest of the document can
@@ -1504,12 +1545,17 @@ fn homes_service_users_get_subvolume_homes_and_lose_them_with_remove_home() {
     let shares_host = Arc::new(MemoryShares::new());
     let homes = Arc::new(MemoryHomes::new());
     homes.add_volume("/volume1", "btrfs", 1 << 40);
+    let removed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let heard = removed.clone();
+    let users_domain = UsersDomain::new(acc.clone())
+        .with_homes(homes.clone())
+        .with_on_removed(move |u| heard.lock().unwrap().push(u.into()));
     let cfg = Config::open(
         ConfigOptions::new(dir.path().join("state"), &root),
         sys,
         vec![
             Arc::new(HomesDomain::new(homes.clone(), acc.clone())),
-            Arc::new(UsersDomain::new(acc.clone()).with_homes(homes.clone())),
+            Arc::new(users_domain),
             Arc::new(SharesDomain::new(shares_host, acc.clone())),
         ],
     )
@@ -1603,9 +1649,11 @@ fn homes_service_users_get_subvolume_homes_and_lose_them_with_remove_home() {
     del.remove_homes = vec!["alice".into()];
     acc.state().log.clear();
     homes.state().log.clear();
+    assert!(removed.lock().unwrap().is_empty());
     cfg.stage("admin", USERS_KEY, Some(serde_json::to_value(&del).unwrap())).unwrap();
     apply(&cfg).unwrap();
     assert!(acc.state().log.iter().any(|l| l == "userdel alice"), "{:?}", acc.state().log);
+    assert_eq!(*removed.lock().unwrap(), ["alice"], "rynasd drops what it keeps of the account");
     assert_eq!(
         homes.state().log,
         ["subvolume-delete /volume1/homes/alice", "unlink /srv/rynas/homes/alice"]

@@ -1104,6 +1104,78 @@ pub const SCHEDULER_USER: &str = "scheduler";
 /// the end of the output, where the error usually is.
 const NOTIFY_OUTPUT_MAX: usize = 3500;
 
+/// What the runs of a task are notified as.
+struct NotifiedAs {
+    cat: NotifyCategory,
+    source: &'static str,
+    /// Of the condition a failure opens.
+    key: String,
+    /// In the English titles.
+    what: String,
+    /// Event codes: `<family>_failed`, `_ok`, `_finished`, `_deleted`; field `name`.
+    family: &'static str,
+    name: String,
+}
+
+fn notified_as(task: &ScheduledTask) -> NotifiedAs {
+    match &task.action {
+        TaskAction::Snapshot { job } => NotifiedAs {
+            cat: NotifyCategory::Backup,
+            source: "snapshots",
+            key: format!("snapshot:job:{job}"),
+            what: format!("Snapshot job {job}"),
+            family: "snapshot.job",
+            name: job.clone(),
+        },
+        TaskAction::Backup { job } => NotifiedAs {
+            cat: NotifyCategory::Backup,
+            source: "backup",
+            key: format!("backup:job:{job}"),
+            what: format!("Backup job {job}"),
+            family: "backup.job",
+            name: job.clone(),
+        },
+        _ => NotifiedAs {
+            cat: NotifyCategory::Task,
+            source: "scheduler",
+            key: format!("scheduler:task:{}", task.id),
+            what: format!("Task {}", task.name),
+            family: "sched.task",
+            name: task.name.clone(),
+        },
+    }
+}
+
+/// The quiet end of what a deleted task's last failure left open: no success will ever close
+/// it, and its reminders would go on (the engine ignores it when nothing is open). `None` when
+/// one of the tasks still `applied` notifies under the same key (a job's new task).
+pub(crate) fn deleted_event(task: &ScheduledTask, applied: &[ScheduledTask]) -> Option<NewEvent> {
+    let n = notified_as(task);
+    if still_notified(&n.key, applied) {
+        return None;
+    }
+    let ev = resolved(n.cat, n.source, &n.key, format!("{} deleted", n.what));
+    let ev = code(ev, &format!("{}_deleted", n.family));
+    Some(rynas_notify::event::quietly(field(ev, "name", n.name)))
+}
+
+/// The quiet end of what the last failure of `task`, now set to never notify, left open: its
+/// next success says nothing, so nothing else would close it ([`deleted_event`]).
+pub(crate) fn silenced_event(task: &ScheduledTask, applied: &[ScheduledTask]) -> Option<NewEvent> {
+    let n = notified_as(task);
+    if still_notified(&n.key, applied) {
+        return None;
+    }
+    let ev = resolved(n.cat, n.source, &n.key, format!("{}: notifications turned off", n.what));
+    let ev = code(ev, "sched.notify_off");
+    Some(rynas_notify::event::quietly(field(ev, "name", n.name)))
+}
+
+/// One of the tasks `applied` notifies under `key`: its next success closes what is open.
+fn still_notified(key: &str, applied: &[ScheduledTask]) -> bool {
+    applied.iter().any(|t| t.notify != NotifyPolicy::Never && notified_as(t).key == key)
+}
+
 /// The notification of a finished run, following the task's policy:
 /// - a failure opens the condition (`firing`, error);
 /// - a success resolves it (the engine ignores a resolution when nothing was open);
@@ -1121,33 +1193,7 @@ pub fn run_event(
     if task.notify == NotifyPolicy::Never || matches!(task.action, TaskAction::Replicate { .. }) {
         return None;
     }
-    // event codes: `snapshot.job_*` / `sched.task_*` + failed|ok|finished, field `name`
-    let (cat, source, key, what, family, name) = match &task.action {
-        TaskAction::Snapshot { job } => (
-            NotifyCategory::Backup,
-            "snapshots",
-            format!("snapshot:job:{job}"),
-            format!("Snapshot job {job}"),
-            "snapshot.job",
-            job.clone(),
-        ),
-        TaskAction::Backup { job } => (
-            NotifyCategory::Backup,
-            "backup",
-            format!("backup:job:{job}"),
-            format!("Backup job {job}"),
-            "backup.job",
-            job.clone(),
-        ),
-        _ => (
-            NotifyCategory::Task,
-            "scheduler",
-            format!("scheduler:task:{}", task.id),
-            format!("Task {}", task.name),
-            "sched.task",
-            task.name.clone(),
-        ),
-    };
+    let NotifiedAs { cat, source, key, what, family, name } = notified_as(task);
     let how = match (run.exit_code, &run.signal) {
         (Some(c), _) => format!("exit code {c}"),
         (None, Some(s)) => format!("killed by SIG{s}"),
@@ -1417,6 +1463,21 @@ mod tests {
         );
         let e = run_event(&t, &run("success", Some(0)), "ok", true).unwrap();
         assert_eq!(e.state, EventState::Resolved);
+    }
+
+    /// A task set to never notify, or deleted, closes what it left open, unless another task
+    /// notifies under the same key.
+    #[test]
+    fn a_silenced_task_closes_its_failure() {
+        let job = |id: &str, notify: &str| ScheduledTask {
+            id: id.into(),
+            ..task(serde_json::json!({"kind": "snapshot", "job": "docs"}), notify, false)
+        };
+        let off = job("a", "never");
+        let ev = silenced_event(&off, std::slice::from_ref(&off)).unwrap();
+        assert_eq!((ev.state, ev.quiet, ev.key.as_deref()), (EventState::Resolved, true, Some("snapshot:job:docs")));
+        assert!(silenced_event(&off, &[off.clone(), job("b", "on_failure")]).is_none());
+        assert!(deleted_event(&job("b", "on_failure"), std::slice::from_ref(&off)).is_some());
     }
 
     #[test]

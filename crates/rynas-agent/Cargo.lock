@@ -1864,6 +1864,7 @@ dependencies = [
  "crossterm",
  "jiff",
  "libc",
+ "log",
  "qrcodegen",
  "ratatui",
  "rustic_core",

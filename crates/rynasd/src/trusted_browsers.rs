@@ -15,7 +15,7 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rynas_api_types::{DEFAULT_REMEMBER_DAYS, MAX_REMEMBER_DAYS, TRUST_KEY, TrustRevoked, TrustSettings};
-use rynas_auth::ipc::{TrustCheck, TrustChecked, TrustRequest, TrustRevoke};
+use rynas_auth::ipc::{AccountState, TrustCheck, TrustChecked, TrustRequest, TrustRevoke};
 use rynas_auth::totp::TotpManager;
 use rynas_auth::trusted::{TrustGranted, TrustedRecord};
 use rynas_auth::valid_username;
@@ -135,6 +135,17 @@ pub fn password_changed(user: &str) {
     }
 }
 
+/// rynas deleted the account `user`: its TOTP record and remembered browsers go, else a new
+/// account with the same name would be asked for the old one's codes (blocking).
+pub fn account_removed(user: &str) {
+    let Some((totp, _)) = running() else { return };
+    match totp.forget_account(user) {
+        Ok(true) => tracing::info!(target: "rynas::audit", "TOTP of {user} removed (account removed)"),
+        Ok(false) => {}
+        Err(e) => tracing::error!("TOTP of {user} not removed with the account: {e}"),
+    }
+}
+
 /// The users' configuration was applied: the browsers of accounts that are gone or locked
 /// are forgotten (blocking: PAM, NSS; the apply task's blocking thread). An account whose
 /// check fails keeps them: its sign-in fails at the password anyway.
@@ -193,9 +204,11 @@ async fn settings_put(
     }))
 }
 
-/// rynasd's internal routes of the remembered browsers (`/v1/totp/{user}/trust…`).
+/// rynasd's internal routes of the remembered browsers (`/v1/totp/{user}/trust…`) and of the
+/// accounts behind the web sessions (`/v1/accounts/{user}/state`).
 pub fn internal_router(totp: Arc<TotpManager>) -> Router {
     Router::new()
+        .route("/v1/accounts/{user}/state", get(account_state))
         .route("/v1/totp/{user}/trust", post(trust))
         .route("/v1/totp/{user}/trusted", get(list))
         .route("/v1/totp/{user}/trusted/check", post(check))
@@ -210,6 +223,30 @@ fn checked(user: &str) -> Res<()> {
 /// The store works on files: on the blocking pool.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
     tokio::task::spawn_blocking(f).await.map_err(Error::internal)?
+}
+
+/// `account` (PAM) and the groups of a signed-in user as rynas-web needs them: a failed check
+/// says nothing, so an NSS or PAM hiccup signs nobody out.
+fn state_of(account: Account, groups: impl FnOnce() -> Result<Option<Vec<String>>, String>) -> AccountState {
+    match account {
+        Account::Gone | Account::Disabled => AccountState { closed: true, groups: None },
+        Account::Ok => match groups() {
+            Ok(Some(g)) => AccountState { closed: false, groups: Some(g) },
+            Ok(None) => AccountState { closed: true, groups: None },
+            Err(_) => AccountState::default(),
+        },
+        Account::Unknown => AccountState::default(),
+    }
+}
+
+async fn account_state(Path(u): Path<String>) -> Res<Json<AccountState>> {
+    checked(&u)?;
+    // PAM and NSS block
+    blocking(move || {
+        let Some((_, r)) = running() else { return Ok(Json(AccountState::default())) };
+        Ok(Json(state_of((r.account)(&u), || crate::groups::user_groups_checked(&u))))
+    })
+    .await
 }
 
 async fn trust(
@@ -277,6 +314,17 @@ async fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_definite_answers_close_an_account() {
+        let admin = || Ok(Some(vec!["rynas-admin".to_string()]));
+        assert!(state_of(Account::Gone, admin).closed);
+        assert!(state_of(Account::Disabled, admin).closed);
+        assert_eq!(state_of(Account::Unknown, admin), AccountState::default());
+        assert_eq!(state_of(Account::Ok, || Err("directory down".into())), AccountState::default());
+        let s = state_of(Account::Ok, admin);
+        assert_eq!((s.closed, s.groups), (false, Some(vec!["rynas-admin".to_string()])));
+    }
 
     #[test]
     fn the_setting_is_checked() {

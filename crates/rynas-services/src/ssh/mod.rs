@@ -544,7 +544,14 @@ impl Ssh {
         match t {
             Some(t) => {
                 let tmp = self.state.join("trial.json.new");
-                std::fs::write(&tmp, serde_json::to_vec_pretty(t).expect("serializable")).map_err(io)?;
+                // on disk before the drop-in is: a power cut must not leave the change without
+                // the record that undoes it
+                std::fs::File::create(&tmp)
+                    .and_then(|mut f| {
+                        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(t).expect("serializable"))?;
+                        f.sync_all()
+                    })
+                    .map_err(io)?;
                 std::fs::rename(&tmp, &p).map_err(io)
             }
             None => match std::fs::remove_file(&p) {

@@ -21,7 +21,8 @@ use rynas_web::hardware::NoProvider;
 const INTERNAL: &[(&str, &str)] = &[
     ("/v1/health", "rynas-web's own readiness check"),
     ("/v1/authenticate", "rynas-web's login (PAM behind rynasd)"),
-    ("/v1/users/{user}/groups", "rynas-web's session refresh"),
+    ("/v1/users/{user}/groups", "the first login protocol; nothing calls it today"),
+    ("/v1/accounts/{user}/state", "rynas-web's check of the accounts behind its web sessions (every 60 s while there are some)"),
     ("/v1/ui/sections", "rynas-web's login and /auth/session answers (Session::sections)"),
     (
         "/v1/pcbackup/restore-choice",

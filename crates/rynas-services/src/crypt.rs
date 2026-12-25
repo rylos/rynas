@@ -509,7 +509,8 @@ pub struct Created {
 pub trait CryptHost: Send + Sync {
     fn info(&self) -> CryptInfo;
     fn state(&self, path: &str) -> CryptState;
-    /// A sealed password exists: the folder is unlocked when rynasd starts.
+    /// A sealed password exists: the folder is unlocked when rynasd starts, unless it is
+    /// [`held`](CryptHost::held).
     fn auto_unlock(&self, path: &str) -> bool;
     /// Creates, initialises and unlocks a new folder; returns its recovery key. Once the
     /// ciphertext is initialised the folder is kept even when the unlock fails.
@@ -537,6 +538,12 @@ pub trait CryptHost: Send + Sync {
     fn recovery_key(&self, path: &str, password: &Secret, log: &dyn Fn(&str)) -> Result<Secret, CryptError>;
     /// Locks the folder and deletes its ciphertext, its mount point and its keys.
     fn remove(&self, path: &str, log: &dyn Fn(&str)) -> Result<(), CryptError>;
+
+    /// The folder was locked by hand: the automatic unlock leaves it alone when rynasd
+    /// starts, until someone unlocks it or the NAS restarts.
+    fn hold(&self, path: &str, log: &dyn Fn(&str));
+    /// [`CryptHost::hold`] was called and nobody unlocked the folder since.
+    fn held(&self, path: &str) -> bool;
 
     /// When rynasd starts: credential files a crash left behind are wiped, key checks of
     /// `paths` are moved into their ciphertext.
@@ -917,6 +924,32 @@ fn write_credential(path: &str, password: &Secret) -> Result<PathBuf, CryptError
     Ok(f)
 }
 
+/// The mark of a folder locked by hand ([`CryptHost::hold`]) in `dir` ([`RUN_DIR`]: it
+/// outlives rynasd, a restart of the NAS empties it).
+fn held_file(dir: &Path, path: &str) -> PathBuf {
+    dir.join(format!("{}.held", file_stem(path)))
+}
+
+/// Makes (`on`) or removes the mark of `path` in `dir`.
+fn set_held(dir: &Path, path: &str, on: bool) -> std::io::Result<()> {
+    let f = held_file(dir, path);
+    if on {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        return std::fs::write(&f, b"");
+    }
+    match std::fs::remove_file(&f) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the mark of a folder that is unlocked or gone.
+fn release(path: &str, log: &dyn Fn(&str)) {
+    if let Err(e) = set_held(Path::new(RUN_DIR), path, false) {
+        log(&format!("warning: {}: {e}", held_file(Path::new(RUN_DIR), path).display()));
+    }
+}
+
 /// Overwrites a credential file with zeros and deletes it.
 fn wipe(f: &Path) {
     if let Ok(m) = std::fs::symlink_metadata(f)
@@ -1046,6 +1079,7 @@ impl CryptHost for HostCrypt {
             }
         }
         // from here the folder exists for good: a failed unlock leaves it locked
+        release(path, log);
         let unlock_error = self.unlock_inner(path, password, log).err();
         if let Some(e) = &unlock_error {
             log(&format!(
@@ -1057,7 +1091,9 @@ impl CryptHost for HostCrypt {
 
     fn unlock(&self, path: &str, password: &Secret, log: &dyn Fn(&str)) -> Result<(), CryptError> {
         let _g = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        self.unlock_inner(path, password, log)
+        self.unlock_inner(path, password, log)?;
+        release(path, log);
+        Ok(())
     }
 
     fn lock(&self, path: &str, log: &dyn Fn(&str)) -> Result<(), CryptError> {
@@ -1202,7 +1238,18 @@ impl CryptHost for HostCrypt {
         self.remove_mountpoint(path, log)?;
         self.delete_cipher(&cipher, log)?;
         let _ = std::fs::remove_file(self.key_file(path));
+        release(path, log);
         Ok(())
+    }
+
+    fn hold(&self, path: &str, log: &dyn Fn(&str)) {
+        if let Err(e) = set_held(Path::new(RUN_DIR), path, true) {
+            log(&format!("warning: {}: {e}", held_file(Path::new(RUN_DIR), path).display()));
+        }
+    }
+
+    fn held(&self, path: &str) -> bool {
+        held_file(Path::new(RUN_DIR), path).exists()
     }
 
     fn at_start(&self, paths: &[String], log: &dyn Fn(&str)) {
@@ -1228,6 +1275,8 @@ struct MemFolder {
     busy: bool,
     /// Unmounted here but still served elsewhere ([`CryptState::InUse`]).
     elsewhere: bool,
+    /// Locked by hand ([`CryptHost::hold`]).
+    held: bool,
 }
 
 /// Encrypted folders kept in memory. With [`MemoryCrypt::with_shares`] the folders it creates
@@ -1270,6 +1319,7 @@ impl MemoryCrypt {
                 sealed: false,
                 busy: false,
                 elsewhere: false,
+                held: false,
             },
         );
         if let Some(s) = &self.shares {
@@ -1364,6 +1414,7 @@ impl CryptHost for MemoryCrypt {
                 sealed: false,
                 busy: false,
                 elsewhere: false,
+                held: false,
             },
         );
         drop(m);
@@ -1382,6 +1433,7 @@ impl CryptHost for MemoryCrypt {
             }
             f.unlocked = true;
             f.elsewhere = false;
+            f.held = false;
             Ok(())
         })?;
         log(&format!("{path} unlocked (in memory)"));
@@ -1488,6 +1540,16 @@ impl CryptHost for MemoryCrypt {
         self.note(format!("remove {path}"));
         Ok(())
     }
+
+    fn hold(&self, path: &str, _log: &dyn Fn(&str)) {
+        if let Some(f) = self.folders.lock().unwrap().get_mut(path) {
+            f.held = true;
+        }
+    }
+
+    fn held(&self, path: &str) -> bool {
+        self.folders.lock().unwrap().get(path).is_some_and(|f| f.held)
+    }
 }
 
 #[cfg(test)]
@@ -1579,6 +1641,23 @@ mod tests {
         wipe_leftovers(d.path(), &|_| {});
         assert!(!d.path().join("rynas-crypt-x.pass").exists());
         assert!(d.path().join("other.txt").exists());
+    }
+
+    /// The mark of a folder locked by hand: one per folder, kept when rynasd starts (which
+    /// wipes the leftover credentials beside it), gone once removed.
+    #[test]
+    fn a_folder_locked_by_hand_is_marked() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("crypt");
+        set_held(&dir, "/vol1/a", false).unwrap();
+        set_held(&dir, "/vol1/a", true).unwrap();
+        set_held(&dir, "/vol1/a/", true).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        wipe_leftovers(&dir, &|_| {});
+        assert!(held_file(&dir, "/vol1/a").exists());
+        assert!(!held_file(&dir, "/vol1/b").exists());
+        set_held(&dir, "/vol1/a", false).unwrap();
+        assert!(!held_file(&dir, "/vol1/a").exists());
     }
 
     #[test]

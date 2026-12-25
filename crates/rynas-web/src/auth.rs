@@ -28,10 +28,12 @@ use rynas_auth::backend::TotpError;
 use rynas_auth::service::{BrowserTrust, TotpOpError};
 use rynas_auth::session::SessionData;
 use rynas_auth::LoginError;
+use rynas_auth::ipc::AccountState;
 
 use crate::api::Error;
 use crate::app::AppState;
 use crate::conn::Client;
+use crate::rynasd_client::PAM_REALM;
 
 /// Shortest interval between two lockout notifications for the same account.
 const LOCKOUT_NOTICE: std::time::Duration = std::time::Duration::from_secs(600);
@@ -281,6 +283,53 @@ pub async fn require_session(State(st): State<AppState>, mut req: Request, next:
     }
     req.extensions_mut().insert(CurrentSession(s));
     next.run(req).await
+}
+
+/// How often the accounts behind the web sessions are checked while there are some.
+pub const ACCOUNTS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Every [`ACCOUNTS_EVERY`] while a system account has a web session: the sessions of an
+/// account removed, disabled or no longer an administrator end ([`sweep_accounts`]), as its
+/// paired devices do ([`crate::devices::sweep`]); without it an open tab would stay an
+/// administrator for up to 12 hours. Without a session it sleeps without a timer.
+pub fn spawn_account_sweeper(st: AppState) {
+    tokio::spawn(async move {
+        loop {
+            if st.auth.sessions().web_users(PAM_REALM).is_empty() {
+                st.auth.sessions().created().notified().await;
+                continue;
+            }
+            tokio::time::sleep(ACCOUNTS_EVERY).await;
+            sweep_accounts(&st).await;
+        }
+    });
+}
+
+/// Asks rynasd for the state of each system account with a web session.
+pub async fn sweep_accounts(st: &AppState) {
+    for user in st.auth.sessions().web_users(PAM_REALM) {
+        if !rynas_auth::valid_username(&user) {
+            continue;
+        }
+        let path = format!("/v1/accounts/{user}/state");
+        match st.rynasd.call::<AccountState>(Method::GET, &path, None, None::<&()>).await {
+            Ok(a) => apply_account(&st.auth, &user, a),
+            // rynasd restarting or busy: nothing is decided
+            Err(e) => tracing::debug!("account check of {user}: {e:?}"),
+        }
+    }
+}
+
+/// Ends the web sessions of `user` when the account may no longer sign in.
+fn apply_account(auth: &rynas_auth::AuthService, user: &str, a: AccountState) {
+    let role = |groups| auth.role_of(&rynas_auth::Identity { username: user.to_string(), groups });
+    let why = match a {
+        AccountState { closed: true, .. } => "account removed or disabled",
+        AccountState { groups: Some(g), .. } if role(g.clone()).is_none() => "no longer an administrator",
+        _ => return,
+    };
+    auth.sessions().remove_user_except(user, PAM_REALM, None);
+    tracing::info!(target: "rynas::audit", "web sessions of {user} ended ({why})");
 }
 
 /// Whether `role` may change the system. An exhaustive match: a new role cannot be added
@@ -806,6 +855,28 @@ mod tests {
         app.oneshot(req).await.unwrap().status()
     }
 
+    #[test]
+    fn sessions_end_with_the_account_or_its_role() {
+        let auth = rynas_auth::AuthService::new(Vec::new(), rynas_auth::AuthConfig::default());
+        let open = |name: &str, realm: &str| {
+            let u = UserInfo { username: name.into(), realm: realm.into(), role: Role::Admin };
+            auth.sessions().create(u, false).0
+        };
+        let live = |t: &str| auth.sessions().get(t, false).is_some();
+        let (alice, bob, other) = (open("alice", "pam"), open("bob", "pam"), open("alice", "rynas"));
+        let groups = |g: &str| AccountState { closed: false, groups: Some(vec![g.into()]) };
+        // still an administrator, or a check that failed: nothing changes
+        apply_account(&auth, "alice", groups("rynas-admin"));
+        apply_account(&auth, "alice", AccountState::default());
+        assert!(live(&alice));
+        apply_account(&auth, "alice", groups("users"));
+        assert!(!live(&alice), "no longer an administrator");
+        assert!(live(&other), "the same name in another realm is another account");
+        assert!(live(&bob));
+        apply_account(&auth, "bob", AccountState { closed: true, groups: None });
+        assert!(!live(&bob));
+    }
+
     #[tokio::test]
     async fn changes_need_an_administrator() {
         for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
@@ -847,6 +918,14 @@ mod tests {
         assert!(prod(Method::POST, "/api/v1/crypt/folders/vol1/secret/reveal-recovery-key"));
         assert!(prod(Method::POST, "/crypt/folders/vol1/secret/recovery-key"));
         assert!(!prod(Method::POST, "/crypt/folders/vol1/secret/recovery-key-saved"));
+        // nor a backup repository's password, nor the settings with their secrets
+        assert!(prod(Method::POST, "/api/v1/backup/restic/jobs/docs/recovery-kit"));
+        assert!(prod(Method::POST, "/api/v1/pcbackup/groups/home/recovery-kit"));
+        assert!(!prod(Method::POST, "/api/v1/pcbackup/groups/home/maintenance"));
+        assert!(prod(Method::POST, "/api/v1/backup/restic/jobs/docs/keys/rotate"));
+        assert!(prod(Method::POST, "/api/v1/backup/config/export"));
+        assert!(!prod(Method::GET, "/api/v1/backup/restic/jobs/docs/keys"));
+        assert!(!prod(Method::POST, "/api/v1/backup/restic/jobs/docs/run"));
         assert!(!prod(Method::POST, "/crypt/folders"));
         assert!(!prod(Method::POST, "/api/v1/pcbackup/devices/laptop/restore-code"));
         assert!(!prod(Method::GET, "/pcbackup/devices/laptop/browse"));

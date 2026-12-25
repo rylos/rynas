@@ -20,6 +20,9 @@ pub const ERROR_AFTER_MS: u64 = 5 * 60 * 1000;
 pub const CONFLICT_GROUP_MS: u64 = 10 * 60 * 1000;
 /// The REST interface silent this long while the app runs is notified.
 pub const DOWN_AFTER_MS: u64 = 10 * 60 * 1000;
+/// After a start of Syncthing its devices get this long to connect before one counts as not
+/// seen: the time the NAS itself was off would otherwise be told as theirs.
+pub const DEVICES_WAIT_MS: u64 = 10 * 60 * 1000;
 /// File names listed in a conflict notification.
 pub const CONFLICT_FILES_IN_ALERT: usize = 5;
 const DAY_MS: u64 = 24 * 3600 * 1000;
@@ -110,6 +113,15 @@ impl Folder {
         } else {
             self.error = None;
         }
+        // `FolderErrors` only ever brings errors: that none is left shows here
+        if v.get("pullErrors").and_then(Value::as_u64) == Some(0) {
+            self.clear_errors();
+        }
+    }
+
+    fn clear_errors(&mut self) {
+        self.errors.clear();
+        self.error_count = 0;
     }
 
     /// The item errors (`/rest/folder/errors` or a `FolderErrors` event).
@@ -225,6 +237,8 @@ pub struct Model {
     pub devices: Vec<Device>,
     /// The last full read (ms).
     pub read_ms: Option<u64>,
+    /// Syncthing started less than [`DEVICES_WAIT_MS`] ago (set for the alerts only).
+    pub settling: bool,
 }
 
 impl Model {
@@ -333,6 +347,11 @@ impl Model {
             "StateChanged" => {
                 if let Some(f) = self.folder_mut(&s(&data, "folder")) {
                     f.state = s(&data, "to");
+                    // a new attempt: the errors of the last one no longer hold, and
+                    // `FolderErrors` comes again only when some are left
+                    if f.state == "syncing" {
+                        f.clear_errors();
+                    }
                     if f.state == "error" {
                         f.error = Some(s(&data, "error")).filter(|e| !e.is_empty()).or(f.error.take());
                     } else {
@@ -562,7 +581,7 @@ impl Alerts {
                 continue;
             }
             let Some(last) = d.last_seen_ms else { continue };
-            if unseen_days == 0 || d.paused || self.unseen_notified.contains(&d.id) {
+            if m.settling || unseen_days == 0 || d.paused || self.unseen_notified.contains(&d.id) {
                 continue;
             }
             let away = now.saturating_sub(last);
@@ -586,7 +605,7 @@ impl Alerts {
         } else {
             out.extend(fresh);
         }
-        self.seeded = true;
+        self.seeded |= !m.settling;
         out
     }
 
@@ -700,6 +719,16 @@ mod tests {
         assert_eq!(m.folders[0].error.as_deref(), Some("folder path missing"));
         m.apply(&ev("FolderErrors", json!({"folder": "docs", "errors": [{"path": "a", "error": "permission denied"}]})), 0);
         assert_eq!(m.folders[0].error_count, 1);
+        // solved: the next attempt starts clean, and a summary without errors says so too
+        m.apply(&ev("StateChanged", json!({"folder": "docs", "to": "scanning"})), 0);
+        assert_eq!(m.folders[0].error_count, 1);
+        m.apply(&ev("StateChanged", json!({"folder": "docs", "to": "syncing"})), 0);
+        assert!(m.folders[0].error_count == 0 && m.folders[0].errors.is_empty());
+        m.folders[0].set_errors(&json!([{"path": "a", "error": "permission denied"}]));
+        m.apply(&ev("FolderSummary", json!({"folder": "docs", "summary": {"state": "idle", "pullErrors": 1}})), 0);
+        assert_eq!(m.folders[0].error_count, 1);
+        m.apply(&ev("FolderSummary", json!({"folder": "docs", "summary": {"state": "idle", "pullErrors": 0}})), 0);
+        assert!(m.folders[0].error_count == 0 && m.folders[0].errors.is_empty());
     }
 
     #[test]
@@ -814,6 +843,25 @@ mod tests {
         b.evaluate(t0 + ERROR_AFTER_MS, Seen::Reachable(&m), 7, true);
         assert_eq!(b.resolve_all(), vec![Alert::FolderRecovered { folder: "docs".into(), label: "Documents".into() }]);
         assert!(b.resolve_all().is_empty());
+    }
+
+    /// The NAS was off for longer than the limit: the devices get time to connect first, and
+    /// the ones that do not are still one notification.
+    #[test]
+    fn devices_get_time_to_connect_after_a_start() {
+        let t0 = 1_000_000_000_000;
+        let mut m = Model { settling: true, ..model() };
+        for d in &mut m.devices[1..] {
+            d.last_seen_ms = Some(t0);
+        }
+        let mut a = Alerts::default();
+        assert!(a.evaluate(t0 + 30 * DAY_MS, Seen::Reachable(&m), 7, true).is_empty());
+        m.settling = false;
+        assert!(matches!(&a.evaluate(t0 + 30 * DAY_MS + DEVICES_WAIT_MS, Seen::Reachable(&m), 7, true)[..], [Alert::DevicesUnseen { names, .. }] if names.len() == 2));
+        // what is open stays open over a restart of Syncthing
+        m.settling = true;
+        assert!(a.evaluate(t0 + 31 * DAY_MS, Seen::Reachable(&m), 7, true).is_empty());
+        assert_eq!(a.unseen_notified.len(), 2);
     }
 
     #[test]

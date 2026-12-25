@@ -605,9 +605,16 @@ async fn storage_tree(
         inv = std::sync::Arc::new(annotated);
     }
     // cryptsetup status of the open LUKS mappings: quick, but still a command
-    blocking_storage(&st, move |s| Ok(s.tree_of(&inv)))
-        .await
-        .map(Json)
+    let mut t = blocking_storage(&st, move |s| Ok(s.tree_of(&inv))).await?;
+    // a growth still running did not stop: what is left are its next steps
+    if let Some(ops) = &st.storage_ops {
+        for v in &mut t.volumes {
+            if v.label.as_deref().is_some_and(|l| ops.working_on(l)) {
+                v.pending.clear();
+            }
+        }
+    }
+    Ok(Json(t))
 }
 
 type PlanRes = Res<Json<rynas_api_types::storage::StoragePlan>>;
@@ -637,7 +644,7 @@ async fn plan_replace(
     Ok(Json(plan::plan_replace(&*inventory(&st).await?, &req)))
 }
 
-/// What is left of an interrupted growth of a flexible volume.
+/// What is left of an interrupted growth of a volume.
 async fn plan_complete(
     State(st): State<DaemonState>,
     body: Result<Json<rynas_api_types::storage::CompletePlanRequest>, JsonRejection>,

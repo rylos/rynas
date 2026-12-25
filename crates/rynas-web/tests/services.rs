@@ -19,7 +19,7 @@ use rynas_api_types::{
 use rynas_auth::ManualClock;
 use rynas_auth::totp::{MemoryStorage, TotpManager};
 use rynas_config::{Config, ConfigOptions, HostnameDomain, MemorySystem};
-use rynas_services::crypt::MemoryCrypt;
+use rynas_services::crypt::{CryptHost, MemoryCrypt};
 use rynas_services::{MemoryAccounts, MemoryShares, SharesDomain, UsersDomain};
 use rynas_tasks::{TaskConfig, TaskManager};
 use rynas_web::hardware::NoProvider;
@@ -40,6 +40,7 @@ struct Rig {
     acc: Arc<MemoryAccounts>,
     host: Arc<MemoryShares>,
     crypt: Arc<MemoryCrypt>,
+    services: Arc<Services>,
     root: PathBuf,
     _dir: TempDir,
 }
@@ -81,7 +82,7 @@ async fn rig() -> Rig {
         (u == "admin").then(|| vec!["rynas-admin".to_string()])
     });
     let ops = Arc::new(ops);
-    st.services = Some(Arc::new(Services {
+    let services = Arc::new(Services {
         ops: ops.clone(),
         users,
         shares,
@@ -90,7 +91,8 @@ async fn rig() -> Rig {
             acc.clone(),
         )),
         moves: Arc::new(rynas_services::homes::MoveStore::memory()),
-    }));
+    });
+    st.services = Some(services.clone());
     st.ops = Some(ops);
     let socket = dir.path().join("rynasd.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -109,6 +111,7 @@ async fn rig() -> Rig {
         acc,
         host,
         crypt,
+        services,
         root,
         _dir: dir,
     }
@@ -275,6 +278,20 @@ async fn encrypted_folder_lifecycle() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert!(r.json::<ShareView>().status.crypt.unwrap().auto_unlock);
+    // rynasd starts again (an update): a folder locked by hand stays locked; one that is
+    // locked for another reason is unlocked
+    let start = || {
+        let s = rig.services.clone();
+        tokio::task::spawn_blocking(move || rynasd::services::crypt::unlock_sealed(&s))
+    };
+    let r = app.send(Method::POST, "/api/v1/shares/secret/lock", &c, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(start().await.unwrap().is_empty());
+    assert_eq!(rig.crypt.state("/vol1/secret"), CryptState::Locked);
+    let r = app.send(Method::POST, "/api/v1/shares/secret/unlock", &c, Some(json!({ "password": new }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    rig.crypt.lock("/vol1/secret", &|_| {}).unwrap();
+    assert_eq!(start().await.unwrap(), ["/vol1/secret"]);
     // a password change whose new seal fails: changed, auto-unlock reported off
     rig.crypt.set_seal_fails(true);
     let r = app
@@ -488,7 +505,16 @@ async fn users_groups_shares_lifecycle() {
             .any(|s| s.object == "user:alice" && s.kind == StateDriftKind::MissingInSamba)
     );
 
-    // password: a task, Linux then Samba
+    // password: a task, Linux then Samba; the user's other web sessions end with the old one
+    let alice = || {
+        let u = rynas_api_types::UserInfo {
+            username: "alice".into(),
+            realm: "pam".into(),
+            role: rynas_api_types::Role::Admin,
+        };
+        app.auth.sessions().create(u, false).0
+    };
+    let old = alice();
     let r = app
         .send(
             Method::POST,
@@ -499,6 +525,7 @@ async fn users_groups_shares_lifecycle() {
         .await;
     assert_eq!(r.code(), error_codes::INVALID_VALUE);
     assert_eq!(field(&r).as_deref(), Some("password"));
+    assert!(app.auth.sessions().get(&old, false).is_some(), "a refused password changes nothing");
     let r = app
         .send(
             Method::POST,
@@ -507,6 +534,7 @@ async fn users_groups_shares_lifecycle() {
             Some(json!({ "password": "correct horse" })),
         )
         .await;
+    assert!(app.auth.sessions().get(&old, false).is_none());
     let t = started(app, &c, r).await;
     assert_eq!(
         (t.status, t.kind.as_str()),

@@ -6,8 +6,8 @@
 //! ends) and the retries armed after failed runs (`retries`, one per task, kept across
 //! restarts and reboots).
 //!
-//! Caps (guidelines M1): [`KEEP_PER_TASK`] runs per task and [`KEEP_TOTAL`] overall, oldest
-//! dropped first; output [`OUTPUT_MAX`] bytes per run; [`KEEP_GATES`] gate notes.
+//! Caps (guidelines M1): [`KEEP_PER_TASK`] runs and as many skipped starts per task,
+//! [`KEEP_TOTAL`] rows overall, oldest dropped first; output [`OUTPUT_MAX`] bytes per run; [`KEEP_GATES`] gate notes.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -294,11 +294,12 @@ impl History {
             [&r.invocation_id],
             |row| row.get(0),
         )?;
-        // retention: per task, then overall
+        // retention: per task, then overall; runs and skipped starts apart (a task paused for
+        // days skips a start every few minutes: its real runs must not go for them)
         db.execute(
-            "DELETE FROM runs WHERE task_id = ?1 AND id NOT IN
-               (SELECT id FROM runs WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2)",
-            params![r.task_id, KEEP_PER_TASK as i64],
+            "DELETE FROM runs WHERE task_id = ?1 AND (skipped IS NULL) = ?3 AND id NOT IN
+               (SELECT id FROM runs WHERE task_id = ?1 AND (skipped IS NULL) = ?3 ORDER BY id DESC LIMIT ?2)",
+            params![r.task_id, KEEP_PER_TASK as i64, r.skipped.is_none()],
         )?;
         db.execute(
             "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT ?1)",
@@ -828,6 +829,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(h.list("busy", 500, None).unwrap().len(), KEEP_PER_TASK);
+        // a paused task skips many starts: its runs stay
+        h.record(&run("paused", "cc01", "success")).unwrap();
+        for i in 0..(KEEP_PER_TASK + 5) {
+            let inv = format!("dd{i:04}");
+            h.record(&NewRun::skipped("paused", &inv, 3000, RunTrigger::Timer, SkipReason::Paused, None)).unwrap();
+        }
+        assert_eq!(h.list("paused", 500, None).unwrap().len(), KEEP_PER_TASK + 1);
+        assert_eq!(h.last_ran("paused").unwrap(), Some((1000, 2000)));
         let big = "x\n".repeat(OUTPUT_MAX);
         h.set_output(a, &big, false).unwrap();
         let g = h.get("backup", a).unwrap().unwrap();

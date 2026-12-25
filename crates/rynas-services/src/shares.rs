@@ -1079,7 +1079,8 @@ impl SharesDomain {
         Ok(())
     }
 
-    /// Shares that went away: recorded with their settings, or deleted with their folder.
+    /// Shares deleted with their folder (the ones whose folder stays are recorded once the
+    /// apply is committed: [`SharesDomain::record_removed`]).
     fn reconcile_removed(
         &self,
         from: &SharesConfig,
@@ -1087,7 +1088,6 @@ impl SharesDomain {
         ctx: &ApplyCtx,
     ) -> Result<(), String> {
         let volumes = self.volumes();
-        let now = rynas_tasks::now_ms();
         for s in &from.shares {
             if to.shares.iter().any(|x| x.name == s.name) {
                 continue;
@@ -1125,18 +1125,30 @@ impl SharesDomain {
                     )?;
                     self.removed.forget(&[&r.path])?;
                 }
-                None => {
-                    if let Err(e) = self.removed.record(s, now) {
-                        (ctx.log)(&format!("recording the settings of {}: {e}", s.name));
-                    }
-                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Shares that went away while their folder stays are recorded with their settings;
+    /// folders shared again are forgotten.
+    fn record_removed(&self, from: &SharesConfig, to: &SharesConfig) {
+        let now = rynas_tasks::now_ms();
+        for s in &from.shares {
+            if to.shares.iter().any(|x| x.name == s.name)
+                || to.remove_folders.iter().any(|r| r.share == s.name && r.path == s.path)
+            {
+                continue;
+            }
+            if let Err(e) = self.removed.record(s, now) {
+                tracing::warn!("recording the settings of the removed share {}: {e}", s.name);
             }
         }
         let paths: Vec<&str> = to.shares.iter().map(|s| s.path.as_str()).collect();
         if let Err(e) = self.removed.forget(&paths) {
-            (ctx.log)(&format!("removed shares record: {e}"));
+            tracing::warn!("removed shares record: {e}");
         }
-        Ok(())
     }
 
     /// The folder of a new or moved share: it is a folder (or a subvolume the apply creates,
@@ -1227,9 +1239,13 @@ impl Applier for SharesDomain {
         Ok(())
     }
 
-    /// The rsync daemon's port is set here: once the change is committed (a rolled back one
-    /// keeps the old port, and so does the firewall), the firewall's rsync row follows it.
-    fn committed(&self, _old: Option<&Value>, new: Option<&Value>) {
+    /// Once the change is committed (a rolled back one leaves both as they were): the record
+    /// of the removed shares, and the firewall's rsync row, which follows the port of the
+    /// rsync daemon set here.
+    fn committed(&self, old: Option<&Value>, new: Option<&Value>) {
+        if let (Ok(from), Ok(to)) = (parse(old), parse(new)) {
+            self.record_removed(&from, &to);
+        }
         let (Some(fw), Some(c)) = (&self.firewall, new.and_then(|v| parse(Some(v)).ok())) else {
             return;
         };

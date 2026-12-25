@@ -579,20 +579,21 @@ impl StorageWatch {
                     ev
                 };
                 if grew && self.t.level(&key).is_some() {
-                    // still firing, more errors: the engine counts the repeat
+                    // still firing, more errors: the engine counts the repeat (a device pulled
+                    // out grows them at every pass: whether it is missing is looked at below)
                     out.push(make(Sev::Error));
-                    continue;
+                } else {
+                    self.t.emit(&mut out, &key, level, make, || {
+                        let ev = resolved(
+                            Cat::Storage,
+                            ST,
+                            &key,
+                            format!("Volume {name}: device error counters cleared"),
+                        );
+                        let ev = field(code(ev, "storage.btrfs_errors_cleared"), "volume", &name);
+                        field(ev, "device", &dev.path)
+                    });
                 }
-                self.t.emit(&mut out, &key, level, make, || {
-                    let ev = resolved(
-                        Cat::Storage,
-                        ST,
-                        &key,
-                        format!("Volume {name}: device error counters cleared"),
-                    );
-                    let ev = field(code(ev, "storage.btrfs_errors_cleared"), "volume", &name);
-                    field(ev, "device", &dev.path)
-                });
                 self.keep_gone(&key, || device_gone(&key));
                 let key = format!("storage:btrfs:{id}:missing");
                 self.t.emit(
@@ -1393,6 +1394,17 @@ mod tests {
         );
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].key.as_deref(), Some("storage:btrfs:u1:1:errors"));
+        // the device pulled out: its error counters grow at every pass, and it is missing too
+        let mut gone = fs(91, 4);
+        gone.devices[0].missing = true;
+        let ev = w.check(
+            &[disk(HealthVerdict::Failing)],
+            &[md(ArrayHealth::Degraded)],
+            &[gone],
+            &[],
+        );
+        let keys: Vec<_> = ev.iter().filter_map(|e| e.key.as_deref()).collect();
+        assert_eq!(keys, ["storage:btrfs:u1:1:errors", "storage:btrfs:u1:1:missing"]);
     }
 
     /// A condition whose disk, array or volume leaves the inventory is closed once it is

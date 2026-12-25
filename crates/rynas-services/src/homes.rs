@@ -1101,19 +1101,23 @@ pub fn keep_old(
     Ok(kept)
 }
 
-/// Deletes the old home of a confirmed move. Only a folder named like [`kept_path`] goes.
+/// Deletes the old home of a confirmed move. Only a folder named like [`kept_path`] goes; one
+/// that could not be renamed when its home moved is deleted by hand, then the move confirmed.
 pub fn finish_move(
     host: &dyn HomesHost,
     r: &HomeMoveRecord,
     log: &dyn Fn(&str),
 ) -> Result<(), String> {
-    if !r.kept.contains(KEPT_SUFFIX) {
-        return Err(format!("{} is not a kept home: not deleted", r.kept));
-    }
     let i = host.probe(&r.kept);
     if !i.exists {
         log(&format!("{} does not exist any more", r.kept));
         return Ok(());
+    }
+    if !r.kept.contains(KEPT_SUFFIX) {
+        return Err(format!(
+            "{} is not a kept home: not deleted (delete it by hand, then confirm the move again)",
+            r.kept
+        ));
     }
     if i.symlink {
         return Err(format!("{} is a symbolic link: not deleted", r.kept));
@@ -1149,7 +1153,9 @@ pub fn undo_move(
     from_folder: &str,
     log: &dyn Fn(&str),
 ) -> Result<(), String> {
-    if host.probe(from_folder).exists {
+    // (an old home that could not be renamed is in its place already)
+    let in_place = r.kept == from_folder;
+    if !in_place && host.probe(from_folder).exists {
         return Err(format!("{from_folder} exists again: nothing undone"));
     }
     if !host.probe(&r.kept).exists {
@@ -1158,7 +1164,9 @@ pub fn undo_move(
             r.kept
         ));
     }
-    host.rename(&r.kept, from_folder, log)?;
+    if !in_place {
+        host.rename(&r.kept, from_folder, log)?;
+    }
     if link_user(&r.from).is_some() {
         point_link(host, &r.user, from_folder, log)?;
     }
@@ -2919,6 +2927,12 @@ mod tests {
             ..Default::default()
         };
         assert!(finish_move(h.as_ref(), &r, &quiet).is_err());
+        // an old home that could not be renamed: the move can be undone, or confirmed once
+        // the folder was deleted by hand
+        undo_move(h.as_ref(), &r, "/home/marco", &quiet).unwrap();
+        assert!(h.probe("/home/marco").exists);
+        r.kept = "/home/gone".into();
+        finish_move(h.as_ref(), &r, &quiet).unwrap();
         r.kept = "/home/marco.rynas-old".into();
         finish_move(h.as_ref(), &r, &quiet).unwrap();
         assert!(!h.probe("/home/marco.rynas-old").exists);

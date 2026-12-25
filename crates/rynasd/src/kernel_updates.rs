@@ -669,6 +669,7 @@ impl Updates {
         args.extend(install.iter().cloned());
         args.extend(remove.iter().map(|r| format!("{r}-")));
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::updates::finish_interrupted_dpkg(ctx, self.dry).await;
         if !self.dry {
             let sim = self.simulate(&argv, "").await.map(|t| parse_simulation(&t))?;
             let extra: Vec<&String> = sim.removals.iter().filter(|r| !remove.contains(r)).collect();

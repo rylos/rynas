@@ -21,7 +21,8 @@
 //! home move, which copies the files first and then applies a document whose `home` differs
 //! from the previous one: reconcile runs `usermod -d` (never `-m`) when the new folder exists.
 //!
-//! Limits: a deleted home directory (`remove_homes`) cannot come back on rollback.
+//! Limits: a deleted home directory (`remove_homes`) cannot come back on rollback. A rollback
+//! deletes the accounts the failed apply created, never one it only adopted, nor a home.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -127,6 +128,9 @@ pub fn next_free_id(used: &BTreeSet<u32>) -> Option<u32> {
     }
 }
 
+/// Called with the name of a deleted account.
+type OnRemoved = Box<dyn Fn(&str) + Send + Sync>;
+
 pub struct UsersDomain {
     accounts: Arc<dyn Accounts>,
     homes: Option<Arc<dyn HomesHost>>,
@@ -134,6 +138,10 @@ pub struct UsersDomain {
     /// Id changes being applied by an id change task: `(kind, name, old, new)`. Only these
     /// let a document give an existing account another id (a restored old revision cannot).
     id_changes: Mutex<Vec<(IdKind, String, u32, u32)>>,
+    /// The accounts the running apply created: all its rollback may delete.
+    created: Mutex<Vec<(IdKind, String)>>,
+    /// Hears each account an apply deleted, once the apply is committed.
+    on_removed: Option<OnRemoved>,
 }
 
 /// Lets one id change through [`UsersDomain::normalize`] while it lives.
@@ -219,7 +227,16 @@ impl UsersDomain {
             homes: None,
             remap: None,
             id_changes: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
+            on_removed: None,
         }
+    }
+
+    /// `f` hears each account an apply deleted (never one only taken out of the document, nor
+    /// one whose deletion was rolled back).
+    pub fn with_on_removed(mut self, f: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.on_removed = Some(Box::new(f));
+        self
     }
 
     /// Ownership remaps go through `fs`.
@@ -649,6 +666,16 @@ impl Applier for UsersDomain {
         let sys_groups = self.accounts.groups()?;
         let group_exists = |n: &str| sys_groups.iter().any(|g| g.name == n);
         let mut ids_changed = false;
+        // what this apply creates: its rollback deletes that and nothing else (an account of
+        // the system adopted by the failed apply was there before it)
+        let undo = ctx.rolling_back().then(|| std::mem::take(&mut *self.created.lock().unwrap()));
+        if undo.is_none() {
+            self.created.lock().unwrap().clear();
+        }
+        let may_delete = |kind: IdKind, name: &str| {
+            undo.as_ref()
+                .is_none_or(|c| c.iter().any(|(k, n)| *k == kind && n == name))
+        };
 
         // 1. groups: the special ones when needed, then the local ones
         let mut special: BTreeSet<&str> = BTreeSet::new();
@@ -672,13 +699,16 @@ impl Applier for UsersDomain {
         }
         for g in &to.groups {
             match sys_groups.iter().find(|s| s.name == g.name) {
-                None => self.exec(
-                    AccountOp::GroupAdd {
-                        name: g.name.clone(),
-                        gid: Some(g.gid),
-                    },
-                    ctx,
-                )?,
+                None => {
+                    self.exec(
+                        AccountOp::GroupAdd {
+                            name: g.name.clone(),
+                            gid: Some(g.gid),
+                        },
+                        ctx,
+                    )?;
+                    self.created.lock().unwrap().push((IdKind::Group, g.name.clone()));
+                }
                 // a gid change (id change task) and its rollback: only an explicit change
                 // between the two values
                 Some(s)
@@ -757,6 +787,7 @@ impl Applier for UsersDomain {
                         }
                         return Err(e);
                     }
+                    self.created.lock().unwrap().push((IdKind::User, u.name.clone()));
                 }
                 Some(s)
                     if s.uid != u.uid
@@ -912,7 +943,13 @@ impl Applier for UsersDomain {
             if !sys_users.iter().any(|s| s.name == u.name) {
                 continue;
             }
-            let remove = to.remove_homes.contains(&u.name);
+            if !may_delete(IdKind::User, &u.name) {
+                (ctx.log)(&format!("{}: the account was there before this apply, it stays", u.name));
+                continue;
+            }
+            // a removal still listed in the previous document ran when that one was applied:
+            // a rollback must not delete the folder of the same name made since
+            let remove = !ctx.rolling_back() && to.remove_homes.contains(&u.name);
             let sys_home = sys_users
                 .iter()
                 .find(|s| s.name == u.name)
@@ -953,7 +990,7 @@ impl Applier for UsersDomain {
             .iter()
             .filter(|g| !keep.contains(g.name.as_str()))
         {
-            if group_exists(&g.name) {
+            if group_exists(&g.name) && may_delete(IdKind::Group, &g.name) {
                 self.exec(
                     AccountOp::GroupDel {
                         name: g.name.clone(),
@@ -973,6 +1010,17 @@ impl Applier for UsersDomain {
             Err(e) => (ctx.log)(&format!("warning: rsync passwords: {e}")),
         }
         Ok(())
+    }
+
+    fn committed(&self, old: Option<&Value>, new: Option<&Value>) {
+        let Some(f) = &self.on_removed else { return };
+        let (Ok(old), Ok(new)) = (parse(old), parse(new)) else { return };
+        let Ok(system) = self.accounts.users() else { return };
+        for u in &old.users {
+            if !new.users.iter().any(|x| x.name == u.name) && !system.iter().any(|x| x.name == u.name) {
+                f(&u.name);
+            }
+        }
     }
 
     fn health(&self, value: Option<&Value>, _ctx: &ApplyCtx) -> Result<(), String> {

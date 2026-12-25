@@ -1,17 +1,20 @@
 //! Emptying the `#recycle` bins (Samba never does it): task `smb.recycle-cleanup`.
 //!
 //! An item's age is its ctime, which the move into `#recycle` sets (a rename changes the
-//! inode's ctime), so the original modification time stays intact for a restore. The walk
-//! is done with directory file descriptors (`openat` with `O_NOFOLLOW`, `unlinkat`): users
-//! own what is in the bin and could swap a directory for a symlink while rynas, as root,
-//! walks it; symlinks are removed, never followed.
+//! inode's ctime), so the original modification time stays intact for a restore. A folder
+//! deleted in the file manager comes in with one rename: what is inside keeps the ctimes it
+//! had, so the whole folder has the age of its move (`moved_at`).
+//!
+//! The walk is done with directory file descriptors (`openat` with `O_NOFOLLOW`,
+//! `unlinkat`): users own what is in the bin and could swap a directory for a symlink while
+//! rynas, as root, walks it; symlinks are removed, never followed.
 
 use std::ffi::{CStr, CString};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 
 use nix::dir::Dir;
 use nix::fcntl::{AtFlags, OFlag};
-use nix::sys::stat::{Mode, SFlag, fstatat};
+use nix::sys::stat::{FileStat, Mode, SFlag, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 /// Name of the bin inside a share (`recycle:repository`).
@@ -31,6 +34,33 @@ fn open_dir_at(parent: impl AsFd, name: &CStr) -> nix::Result<Dir> {
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
+}
+
+/// On a folder that came into the bin as a whole: when, in seconds since the epoch.
+const DELETED_XATTR: &CStr = c"user.rynas.deleted";
+
+fn deleted_mark(dir: impl AsFd) -> Option<i64> {
+    let mut b = [0u8; 24];
+    // SAFETY: an open descriptor, a NUL-terminated name and a buffer of the length given
+    let n = unsafe { libc::fgetxattr(dir.as_fd().as_raw_fd(), DELETED_XATTR.as_ptr(), b.as_mut_ptr().cast(), b.len()) };
+    std::str::from_utf8(b.get(..usize::try_from(n).ok()?)?).ok()?.parse().ok()
+}
+
+/// Best effort: without it (no extended attributes) the folder's own times still tell.
+fn mark_deleted(dir: impl AsFd, at_s: i64) {
+    let v = at_s.to_string();
+    // SAFETY: an open descriptor, a NUL-terminated name and a buffer of the length given
+    unsafe { libc::fsetxattr(dir.as_fd().as_raw_fd(), DELETED_XATTR.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+}
+
+/// When a folder of the bin was moved there as a whole, in seconds; `None` for one Samba made
+/// around the single files it moved. The move sets the folder's ctime and not its mtime, while
+/// an entry added or removed sets both: a ctime later than the mtime is the move. The first
+/// file restored from the folder would level them, so [`clean`] also keeps the time in
+/// [`DELETED_XATTR`] (never later than the ctime: writing it sets that).
+fn moved_at(dir: impl AsFd, st: &FileStat) -> Option<i64> {
+    let renamed = ((st.st_ctime, st.st_ctime_nsec) > (st.st_mtime, st.st_mtime_nsec)).then_some(st.st_ctime);
+    renamed.max(deleted_mark(dir).filter(|t| *t <= st.st_ctime))
 }
 
 /// Removes what is older than `cutoff_s` (seconds since the epoch) below `dir`; returns
@@ -65,6 +95,15 @@ fn clean(
                     continue;
                 }
             };
+            if let Some(at) = moved_at(&sub, &st).filter(|t| *t >= cutoff_s) {
+                // deleted as a whole within the retention: everything in it stays. Marked
+                // once: a mark sets the ctime, renewed at every pass it would never age
+                if deleted_mark(&sub).is_none() {
+                    mark_deleted(&sub, at);
+                }
+                empty = false;
+                continue;
+            }
             if clean(&mut sub, cutoff_s, stats, cancelled)? {
                 drop(sub);
                 match unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::RemoveDir) {
@@ -141,7 +180,9 @@ fn tally(dir: &mut Dir, cutoff_s: Option<i64>, u: &mut BinUsage, stop: &dyn Fn()
         u.total_bytes += bytes;
         if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR {
             if let Ok(mut sub) = open_dir_at(dir.as_fd(), &name) {
-                tally(&mut sub, cutoff_s, u, stop)?;
+                // as `clean`: nothing goes from a folder moved here within the retention
+                let cutoff = cutoff_s.filter(|c| moved_at(&sub, &st).is_none_or(|t| t < *c));
+                tally(&mut sub, cutoff, u, stop)?;
             }
         } else if cutoff_s.is_some_and(|c| st.st_ctime < c) {
             u.old_bytes += bytes;
@@ -213,6 +254,46 @@ mod tests {
             cleanup(share.to_str().unwrap(), 30, now, &|| false).unwrap(),
             CleanupStats::default()
         );
+    }
+
+    /// A folder deleted in the file manager is one rename: its files keep their old ctime and
+    /// must stay for the whole retention all the same, also once one of them was restored.
+    #[test]
+    fn a_folder_moved_whole_ages_from_its_move() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let share = d.path().join("share");
+        let bin = share.join(RECYCLE_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(share.join("album/2020")).unwrap();
+        for f in ["album/a.jpg", "album/b.jpg", "album/2020/c.jpg"] {
+            std::fs::write(share.join(f), "x").unwrap();
+        }
+        // the move is in a later second than the files' last change
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::rename(share.join("album"), bin.join("album")).unwrap();
+        let moved = std::fs::metadata(bin.join("album")).unwrap().ctime();
+        assert!(std::fs::metadata(bin.join("album/a.jpg")).unwrap().ctime() < moved);
+        let p = share.to_str().unwrap();
+        // the limit falls between the two
+        let now = moved + 30 * 86_400;
+        let u = usage(p, 30, now, &|| false).unwrap();
+        assert_eq!(u.old_items, 0);
+        assert!(u.total_bytes > 0);
+        assert_eq!(cleanup(p, 30, now, &|| false).unwrap(), CleanupStats::default());
+        assert!(bin.join("album/2020/c.jpg").exists());
+
+        // a file restored from it changes the folder's times: the mark still tells
+        std::fs::rename(bin.join("album/b.jpg"), share.join("b.jpg")).unwrap();
+        if deleted_mark(std::fs::File::open(bin.join("album")).unwrap()).is_some() {
+            assert_eq!(cleanup(p, 30, now, &|| false).unwrap(), CleanupStats::default());
+            assert!(bin.join("album/a.jpg").exists());
+        }
+
+        // past the retention it goes, folders included
+        let s = cleanup(p, 30, now + 86_400, &|| false).unwrap();
+        assert_eq!((s.files, s.dirs), (2, 2));
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 0);
     }
 
     #[test]

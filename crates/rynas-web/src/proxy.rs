@@ -9,7 +9,7 @@
 //! log headers). SSE streams end with their session, like the metrics stream.
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
@@ -22,6 +22,7 @@ use crate::app::AppState;
 use crate::auth::CurrentSession;
 use crate::conn::{Client, LocalAddr};
 use crate::error::Error;
+use crate::rynasd_client::PAM_REALM;
 use rynas_auth::ipc::{AUTH_FRESH_HEADER, CLIENT_ADDR_HEADER, HOST_HEADER, LOCAL_ADDR_HEADER, REALM_HEADER};
 use rynas_auth::session::SessionData;
 
@@ -114,7 +115,7 @@ pub fn routes() -> Router<AppState> {
         // users, groups, shares, SMB and NFS (step 8)
         .route("/users", get(forward).post(forward))
         .route("/users/{name}", get(forward).put(forward).delete(forward))
-        .route("/users/{name}/password", post(forward))
+        .route("/users/{name}/password", post(forward_password))
         // remembered browsers: an administrator's view of a user's (crate::auth)
         .route("/users/{name}/trusted-browsers", get(crate::auth::user_trusted_browsers))
         .route("/users/{name}/trusted-browsers/{id}", delete(crate::auth::user_trusted_browser_revoke))
@@ -555,7 +556,7 @@ pub fn routes() -> Router<AppState> {
         .route("/pcbackup/pairings/{id}", delete(forward))
         .route("/pcbackup/groups/{group}", put(forward).delete(forward))
         .route("/pcbackup/groups/{group}/maintenance", post(forward))
-        .route("/pcbackup/groups/{group}/recovery-kit", post(forward))
+        .route("/pcbackup/groups/{group}/recovery-kit", post(forward_fresh))
         .route(
             "/pcbackup/devices/{device}",
             get(forward).put(forward).delete(forward),
@@ -670,6 +671,23 @@ async fn forward_fresh(
     let fresh = now.saturating_sub(session.auth_ms) <= rynas_api_types::devices::REAUTH_WINDOW_S * 1000;
     let extra = if fresh { vec![(AUTH_FRESH_HEADER, "1".to_string())] } else { Vec::new() };
     forward_with(st, session, req, extra).await
+}
+
+/// A user's password changed through rynas: their other web sessions end, as rynasd forgets
+/// their remembered browsers (someone who had the old password is signed out; paired devices
+/// stay, they are revoked on their own).
+async fn forward_password(
+    State(st): State<AppState>,
+    Extension(CurrentSession(session)): Extension<CurrentSession>,
+    Path(name): Path<String>,
+    req: Request,
+) -> Response {
+    let (auth, own) = (st.auth.clone(), session.id);
+    let resp = forward_with(st, session, req, Vec::new()).await;
+    if resp.status().is_success() {
+        auth.sessions().remove_user_except(&name, PAM_REALM, Some(&own));
+    }
+    resp
 }
 
 /// A `.rynasbak` upload (B2, `POST /backup/config/import`): the body streams on to rynasd
