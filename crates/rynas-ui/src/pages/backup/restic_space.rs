@@ -117,8 +117,8 @@ pub(super) fn space_cell(v: &BackupJobView) -> AnyView {
 }
 
 /// The job drawer's space card: the latest sample, the trend chart, the need of the next run
-/// and "Measure now".
-pub(super) fn space_card(name: String) -> AnyView {
+/// and "Measure now". `held`: a file the retention is on hold for, part of why it fills.
+pub(super) fn space_card(name: String, held: Option<String>) -> AnyView {
     let space = Remote::<DestinationSpace>::new(job_url(&name, "/space"));
     let measuring = RwSignal::new(false);
     let measure = move |_| {
@@ -176,7 +176,13 @@ pub(super) fn space_card(name: String) -> AnyView {
             Signal::derive(move || tf("bk.sp.chart_aria", &[("value", &a)]))
         };
         view! {
-            {what.map(|(tone, text)| ui::note(tone, tone.icon(), ui::text(text)))}
+            {what.map(|(tone, text)| {
+                let text = match &held {
+                    Some(first) => format!("{text} {}", tf("bk.sp.held_text", &[("first", first)])),
+                    None => text,
+                };
+                ui::note(tone, tone.icon(), ui::text(text))
+            })}
             <dl class="kvs">
                 {ui::kv("bk.sp.free", ui::text(free_text(&s).unwrap_or_else(|| t("bk.sp.not_reported").to_string())))}
                 {s.repository_bytes.map(|b| ui::kv("bk.col.size", ui::text(i18n::bytes(b))))}

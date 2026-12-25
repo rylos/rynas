@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -61,6 +61,8 @@ mod find;
 mod history;
 /// Browsing backups over SMB: the versions as a read-only FUSE filesystem.
 mod mount;
+/// What the engine leaves out without failing: unreadable files, metadata not restored.
+mod unread;
 
 use rynas_api_types::backup::{
     NodeEntry, RepoSpec, RepositoryKey, Retention, SnapshotEntry, SnapshotScope, SnapshotSummary, TestOutcome,
@@ -661,7 +663,17 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 None => Vec::new(),
             };
             let mut last = None;
+            let mut missing = Vec::new();
             for src in &sources {
+                // the engine backs up a folder that is not there as an empty one, and that
+                // empty version would let the retention expire the real ones
+                let disk = match std::fs::metadata(&src.read) {
+                    Ok(m) => m.dev(),
+                    Err(e) => {
+                        missing.push(format!("{}: {e}", src.as_path));
+                        continue;
+                    }
+                };
                 emit(&WorkerEvent::Step {
                     title: format!("backing up {}", src.as_path),
                 });
@@ -691,6 +703,29 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                     snapshot: e.clone(),
                 });
                 last = Some(e);
+                let (unread, gone) = unread::take_backup(&src.read, &src.as_path);
+                if unread.count > 0 {
+                    emit(&WorkerEvent::Unread {
+                        as_path: src.as_path.clone(),
+                        count: unread.count,
+                        samples: unread.samples,
+                    });
+                }
+                if gone.count > 0 {
+                    log(format!("{}: {} item(s) deleted while the backup read the folder", src.as_path, gone.count));
+                }
+                // the whole folder went (a volume unmounted, a drive pulled out): what the
+                // version misses was not deleted by anybody. A mount point left empty is
+                // still a folder, on the disk below it
+                match std::fs::metadata(&src.read) {
+                    Ok(m) if m.dev() == disk => {}
+                    Ok(_) => missing.push(format!("{}: its disk was unmounted during the backup", src.as_path)),
+                    Err(e) => missing.push(format!("{}: {e}", src.as_path)),
+                }
+            }
+            // the other sources are saved; the run fails, so nothing expires after it
+            if !missing.is_empty() {
+                return Err(format!("not backed up, the folder is not there: {}", missing.join("; ")));
             }
             Ok(WorkerEvent::BackedUp {
                 snapshot: last.ok_or("no source")?,
@@ -888,6 +923,14 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
                 repo.restore(plan, &opts, ls, &dest).map_err(err)?;
             }
             drop(held);
+            let meta = unread::take_metadata();
+            if meta.count > 0 {
+                log(format!(
+                    "warning: {} item(s) restored without all of their owner, permissions, attributes or times (a disk that keeps none, or a refused change); the first: {}",
+                    meta.count,
+                    meta.samples.join("; ")
+                ));
+            }
             Ok(WorkerEvent::Restored { files, bytes })
         }
         WorkerOp::Dump {
@@ -1048,7 +1091,9 @@ fn run(req: WorkerRequest, private: &Private) -> Res<WorkerEvent> {
             dry_run,
             min_age_days,
             schedule_interval_s,
-        } => retention::retain(&cx, &scope, &retention, dry_run, min_age_days, schedule_interval_s),
+            before_run,
+        } => retention::retain(&cx, &scope, &retention, dry_run, min_age_days, schedule_interval_s, before_run),
+        WorkerOp::Reclaim { free_bytes } => retention::reclaim(&cx, free_bytes),
         WorkerOp::Tag {
             snapshot,
             protected,
@@ -1157,7 +1202,6 @@ const STAGING_PREFIX: &str = ".rynas-restore-";
 /// the restore then writes below `/proc/self/fd/N`: the very folder checked, wherever it is
 /// renamed to meanwhile. Nothing can be planted inside it: only its owner can enter it.
 fn staging_dir(target: &str) -> Res<Option<std::fs::File>> {
-    use std::os::unix::fs::MetadataExt;
     let p = Path::new(target);
     if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(STAGING_PREFIX)) {
         return Ok(None);
@@ -1238,6 +1282,7 @@ fn main() {
         RAW_STDOUT.store(true, Ordering::Relaxed);
     }
     install_signal_handlers();
+    unread::install();
     let private = match Private::new() {
         Ok(p) => p,
         Err(e) => {

@@ -119,7 +119,9 @@ Decisions taken with the contracts:
 - **Percent thresholds are whole numbers** (`change_pct: u32`): the configuration documents
   derive `Eq`.
 - New notification events (package D): `backup.growth`, `backup.change_spike`,
-  `backup.file_changes`, `backup.restore_only`.
+  `backup.file_changes`, `backup.restore_only`; later `backup.unread` (files or folders a run
+  could not read: they are missing from the version, the run ends as partial and the
+  retention is on hold; sent when that begins and when more items are missing).
 - **Change spike** (package D): over `spike_factor` × the median of the newest successful runs
   (at most 30, after `baseline_runs`, a job's first full run not counted) by bytes added, or
   else by files new + changed + removed (a mass rename adds few bytes); baselines below 10 MB
@@ -383,9 +385,21 @@ Decisions taken with the contracts:
 - **Added repositories are state, not configuration** (`<state>/backup/repositories`): browsing
   an old backup should not need an apply, and a configuration restore should not bring back
   credentials to repositories of another NAS.
-- **Free space refuses a run only when the destination says** and is below the need; prune
-  of the job's retention does not run first (a full destination is a problem to see, not to
-  hide by removing versions).
+- **Free space refuses a run only when the destination says** and is below the need, and only
+  after the room that can be made (`space::make_room`): the retention the last good run left
+  due, then the space of what no version uses, then a second measurement. The retention
+  before a run (`Retain` with `before_run`) removes a version only when the retention after
+  the run would remove it too, once after each good run, never after a failed one: a job that
+  is refused or fails for weeks keeps its history. `WorkerOp::Reclaim` is a prune that
+  repacks nothing (a repack writes before it deletes) and does not start without room to
+  write the index twice; the packs are only marked and go with a prune 23 hours later at the
+  earliest, so the refusal says how much is on its way.
+- **The retention is on hold while the newest version misses files** that could not be read
+  (`BackupStatus::retention_hold`: since when, how many, the first one, the versions kept
+  past the rules): the older versions may be the only ones with those files. The first run
+  that reads everything releases it; a run that fails or is cancelled does not. A file left
+  out of the job counts as read. Prune and checks go on. The job shows the hold, and the
+  warnings, refusals and notifications of a destination that fills name it.
 
 Decisions taken by Marco (2026-12-14), all as recommended:
 
@@ -454,7 +468,7 @@ mounted below `/media`.
 | GET | `/api/v1/backup/restic/jobs/{name}/find?q=&max=` (and `…/repositories/{id}/find`) | → `FindResult` | search by name across every version in scope (this NAS' for a job, every owner's for an added repository): `q` 1–`FIND_QUERY_MAX` characters, a glob (`*`, `?`) against the whole name or else a substring, case ignored (`name_matches`); hits = distinct paths sorted, each with the versions holding it (newest first: version id and time, the item's size and modification time there), at most `FIND_MAX` (500) paths, a 90 s time limit between two versions; `truncated` when cut, `versions_searched` / `versions_total`. Worker `find`: each tree read once and its matches kept by tree id (a folder unchanged across versions costs nothing the second time); trees with no match only remembered as an id set. Kept in the read cache until the repository changes. `id` (1–64 of `A-Za-z0-9-_`, optional): the page's name for this search, fresh each time; the worker runs in a task of its own whose token is cancelled when the request is dropped (the browser left) or by `find/cancel`, so its unit is stopped at once (not left to its next progress line). Past 200 000 matches kept for reuse, trees are no longer kept (memory bounded for `*`) |
 | POST | `/api/v1/backup/restic/find/cancel?id=` | → 204 | Stop of the search box: stops the search the page named `id` (its worker's unit); nothing when it already ended |
 | GET | `/api/v1/backup/restic/folders?path=` | → `RestoreFolders` | the restore dialog's folder picker: `path` empty lists the places a restore may write (`restore_roots`); else the sub-folders of `path` (checked like a restore target: below a root, no symbolic link in it), never a symlink, nor names starting with `.`, `#` or `@`; at most `RESTORE_FOLDERS_MAX`; `parent` for "Up" |
-| POST | `/api/v1/backup/restic/jobs/{name}/restore[?confirm=true]` (and `…/repositories/{id}/restore`) | `RestoreRequest` → 202 task `backup.restore` | two new fields, both defaulting to the behaviour before B6: `conflict` (`overwrite` · `skip` · `keep_both`) and `keep_paths` (`true`: below the folder with the snapshot's whole path; `false`: each item directly inside the folder with its own name, as the interface sends) |
+| POST | `/api/v1/backup/restic/jobs/{name}/restore[?confirm=true]` (and `…/repositories/{id}/restore`) | `RestoreRequest` → 202 task `backup.restore` | two new fields, both defaulting to the behaviour before B6: `conflict` (`overwrite` · `skip` · `keep_both`) and `keep_paths` (`true`: below the folder with the snapshot's whole path; `false`: each item directly inside the folder with its own name, as the interface sends; items with the same name from different folders keep their path from the folder they share) |
 
 The restore (task `backup.restore`): the version is resolved once; into a folder (made from its
 root down with `mkdirat`, never through a symlink; each new folder made like a share user's

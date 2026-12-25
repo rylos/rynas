@@ -92,7 +92,8 @@ Owned files:
 Owned files:
 - `crates/rynasd/src/restic_backup/app_restore.rs` — `versions`, `manifest`, `plan`,
   `restore` (task `backup.app_restore`): folders through staging folders and moved into
-  place (`replace` keeps the old ones as `.before-restore-<ms>`), the stack folder as a new
+  place (`replace` keeps the old ones as `.before-restore-<ms>`; a restore that fails or is
+  cancelled before the data is whole puts them back and starts what ran), the stack folder as a new
   subvolume, named volumes created first, `database: dumps` (database folders empty,
   database services started alone and waited for, roles then dumps loaded with package B's
   restore argv), images pulled by recorded digest when the tag is gone, `start`, the

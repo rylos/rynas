@@ -103,6 +103,8 @@ pub enum Heard {
     Unknown,
     /// The NAS cannot be reached right now; the poller tries again.
     Trouble(String),
+    /// After trouble: the NAS answers again, the request still waits.
+    Answers,
 }
 
 fn path_of(id: &str) -> String {
@@ -128,7 +130,7 @@ pub fn spawn_poller(ep: Endpoint, fp: String, id: String, token: String, tx: mps
         loop {
             let heard = match poll_once(&client, &id, POLL_WAIT_S) {
                 Ok(Ok(p)) => match (p.state, p.approval) {
-                    (RestoreRequestState::Pending, _) => None,
+                    (RestoreRequestState::Pending, _) => (pause > 1).then_some(Heard::Answers),
                     (RestoreRequestState::Approved, Some(a)) => Some(Heard::Approved(a)),
                     (RestoreRequestState::Approved, None) => Some(Heard::Trouble("approved, but without a code: ask again".into())),
                     (s, _) => Some(Heard::Ended(s)),

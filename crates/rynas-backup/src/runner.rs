@@ -333,6 +333,7 @@ pub async fn run_worker(
                             | WorkerEvent::Step { .. }
                             | WorkerEvent::Log { .. }
                             | WorkerEvent::SecretChanged { .. }
+                            | WorkerEvent::Unread { .. }
                     ) {
                         last = Some(ev);
                     }

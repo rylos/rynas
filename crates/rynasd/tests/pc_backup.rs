@@ -525,7 +525,9 @@ async fn freshness_while_asleep_follows_the_last_receive() {
 
 /// An agent PC whose backups stop while its folder's disks sleep: the agent's word makes it
 /// late from the last receive's view, with the alert time set now, and the folder is never
-/// read for it, neither to raise the notification nor while it stays open.
+/// read for it, neither to raise the notification nor while it stays open. The PC turned off
+/// does not close it: this test once asked for that, but it said "backups arrive again" with
+/// no backup received; only a snapshot or a pause closes it, as with the files method.
 #[tokio::test]
 async fn freshness_while_asleep_follows_the_agent() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -537,6 +539,9 @@ async fn freshness_while_asleep_follows_the_agent() {
     let missed = Arc::new(AtomicBool::new(false));
     let m = missed.clone();
     let _ = e.svc.agent_missed.set(Box::new(move |_| Some(m.load(SeqCst))));
+    let paused = Arc::new(AtomicBool::new(false));
+    let p = paused.clone();
+    let _ = e.svc.agent_paused.set(Box::new(move |_| p.load(SeqCst)));
     let asleep = Arc::new(AtomicBool::new(false));
     let a = asleep.clone();
     e.svc.set_awake_probe(Arc::new(move |_| !a.load(SeqCst)));
@@ -558,12 +563,93 @@ async fn freshness_while_asleep_follows_the_agent() {
     let evs = e.notifier.0.lock().unwrap().clone();
     assert_eq!(evs.len(), 1, "{evs:?}");
     assert_eq!((evs[0].code.as_str(), evs[0].state), ("pcbackup.late", EventState::Firing));
-    // the PC turned off (the agent no longer says it missed one): closed without a read
+    // the PC turned off (the agent no longer says it missed one): still open, and the timer
+    // has nothing to do about it
     missed.store(false, SeqCst);
+    e.svc.check_freshness();
+    assert_eq!(e.notifier.0.lock().unwrap().len(), 1);
+    e.svc.prune_all();
+    let now = rynas_tasks::now_ms();
+    assert!(e.svc.next_pass_ms(now).is_none_or(|t| t > now));
+    // its backups paused: closed without a read, and never as "backups arrive again"
+    paused.store(true, SeqCst);
     e.svc.check_freshness();
     let evs = e.notifier.0.lock().unwrap().clone();
     assert_eq!(evs.len(), 2, "{evs:?}");
-    assert_eq!((evs[1].code.as_str(), evs[1].state), ("pcbackup.resumed", EventState::Resolved));
+    assert_eq!((evs[1].code.as_str(), evs[1].state), ("pcbackup.late_closed", EventState::Resolved));
+}
+
+/// A folder that cannot be read (its volume locked, a disk missing): the late alert goes on
+/// from the last backup received, for a PC with rynas-agent and for one with btrbk.
+#[tokio::test]
+async fn the_late_alert_counts_on_while_the_folder_is_gone() {
+    let e = env();
+    let pcs = [("desk", false), ("laptop", true)];
+    for (d, agent) in pcs {
+        let path = format!("/volume1/backup/{d}");
+        e.host.folders.lock().unwrap().insert(path.clone().into(), (true, vec![snap("@home", 3)]));
+        let t = task(&e, "POST", "/v1/pc-backups/targets", Some(json!({"device": d, "path": path, "adopt": true, "agent": agent, "alert_days": 7}))).await;
+        assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    }
+    // the laptop's agent missed a backup while the PC was on; nothing tells of the other one
+    let _ = e.svc.agent_missed.set(Box::new(|d: &str| (d == "laptop").then_some(true)));
+    e.svc.set_awake_probe(Arc::new(|_| true));
+    e.svc.check_freshness();
+    for (d, _) in pcs {
+        let last = record(&e, d)["last_received_ms"].as_u64().expect("recorded");
+        assert!(rynas_tasks::now_ms() - last >= 3 * 86_400_000, "{last}");
+    }
+    let saved = std::mem::take(&mut *e.host.folders.lock().unwrap());
+    // three days of the seven: nothing yet
+    e.svc.check_freshness();
+    assert!(e.notifier.0.lock().unwrap().is_empty());
+    assert_eq!(detail(&e, "desk").await.target.state, ReceiveState::Missing);
+    // past the alert time: told once each, as with the folder there
+    for (d, agent) in pcs {
+        let body = json!({"agent": agent, "alert_days": 2, "delete": {"allowed": false, "keep_last": 1, "min_age_days": 0}});
+        let t = task(&e, "PUT", &format!("/v1/pc-backups/targets/{d}"), Some(body)).await;
+        assert_eq!(t.status, TaskStatus::Ok, "{:?}", t.error);
+    }
+    e.svc.check_freshness();
+    e.svc.check_freshness();
+    let evs = e.notifier.0.lock().unwrap().clone();
+    let told: Vec<_> = evs.iter().map(|x| (x.code.as_str(), x.fields["device"].as_str(), x.fields["hours"].as_str(), x.state)).collect();
+    assert_eq!(told, [("pcbackup.quiet", "desk", "72", EventState::Firing), ("pcbackup.late", "laptop", "72", EventState::Firing)]);
+    // the timer has nothing left to do at once
+    e.svc.prune_all();
+    let now = rynas_tasks::now_ms();
+    assert!(e.svc.next_pass_ms(now).is_none_or(|t| t > now));
+    // the folders are back as they were: still open; a new snapshot closes them
+    *e.host.folders.lock().unwrap() = saved;
+    e.svc.check_freshness();
+    assert_eq!(e.notifier.0.lock().unwrap().len(), 2);
+    for f in e.host.folders.lock().unwrap().values_mut() {
+        f.1.insert(0, snap("@home", 0));
+    }
+    e.svc.check_freshness();
+    let evs = e.notifier.0.lock().unwrap().clone();
+    assert_eq!(evs[2..].iter().map(|x| x.code.as_str()).collect::<Vec<_>>(), ["pcbackup.resumed", "pcbackup.resumed"]);
+}
+
+/// A snapshot sent days after it was taken (the PC was offline, or its clock is wrong) carries
+/// a manifest as old as itself, never a stale one.
+#[tokio::test]
+async fn a_snapshot_sent_late_has_no_stale_manifest() {
+    let e = env();
+    let path = "/volume1/backup/pc";
+    // taken ten days ago, received now
+    let mut s = snap_u("@", 10);
+    s.info.as_mut().unwrap().otime = now_s();
+    let name = s.name.clone();
+    folder(&e, path, vec![s]);
+    let taken_ms = (now_s() - 10 * 86_400) * 1000;
+    e.host.manifests.lock().unwrap().insert(
+        PathBuf::from(path).join(&name),
+        serde_json::to_vec(&json!({"format": 1, "written_at_ms": taken_ms, "boot": {"loader": "grub"}, "btrbk": {"subvolumes": [{"name": "@", "mount": "/"}]}})).unwrap(),
+    );
+    task(&e, "POST", "/v1/pc-backups/targets", Some(json!({"device": "pc", "path": path, "adopt": true}))).await;
+    let b = detail(&e, "pc").await.target.bare_metal;
+    assert!(b.ready && b.warnings.is_empty(), "{b:?}");
 }
 
 #[tokio::test]
@@ -615,6 +701,16 @@ async fn sizes_bare_metal_and_the_new_alerts() {
     e.svc.check_freshness();
     e.svc.check_freshness();
     let codes = |e: &Env| e.notifier.0.lock().unwrap().iter().map(|ev| (ev.code.clone(), ev.state)).collect::<Vec<_>>();
+    // the folder gone (its volume locked): nothing is "backed up again", and it is looked at
+    // again once it is back
+    assert!(!e.svc.folder_back());
+    let saved = e.host.folders.lock().unwrap().remove(&PathBuf::from(path)).unwrap();
+    e.svc.check_freshness();
+    assert!(!e.svc.folder_back());
+    e.host.folders.lock().unwrap().insert(path.into(), saved);
+    assert!(e.svc.folder_back());
+    e.svc.check_freshness();
+    assert!(!e.svc.folder_back());
     let c = codes(&e);
     assert_eq!(c.len(), 3, "{c:?}");
     assert!(c.iter().all(|x| x.1 == EventState::Firing));
@@ -1179,6 +1275,13 @@ async fn agent_folder_pairing_listing_and_receive() {
     // what each backup sent stays with its snapshot
     let sent: Vec<(String, Option<u64>)> = detail(&e, "laptop").await.list.into_iter().map(|s| (s.name, s.sent_bytes)).collect();
     assert!(sent.contains(&(n1.clone(), Some(r1.bytes))) && sent.contains(&(n2.clone(), Some(r2.bytes))), "{sent:?}");
+
+    // a PC whose clock went back: a name dated two days before the last one is refused
+    let back = agent_name("@home", 49);
+    let (s, b) = agent_call(&e, Some(&tok), "POST", &recv(&back, "none"), zst(&stream(&back, u1, None))).await;
+    assert_eq!((s, err(&b).code.as_str()), (StatusCode::CONFLICT, "snapshot_backdated"));
+    assert!(err(&b).message.contains(&n2), "{}", err(&b).message);
+    assert_eq!(listing(&e, &tok).await.snapshots.len(), 2);
 
     // refused before anything is received: bad names, another subvolume's parent, a parent
     // the NAS does not have, a busy folder

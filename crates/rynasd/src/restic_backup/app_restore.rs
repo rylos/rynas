@@ -21,6 +21,11 @@
 //!    tag is missing or moved, the stack started (`start`), its health waited for, and the
 //!    `after_restore` hooks run.
 //!
+//! A restore that fails or is cancelled before the data is whole puts the app back
+//! ([`put_back`]): the folders kept aside return to their places, the partial copies go and
+//! the services that ran start again. Later failures (the start, a hook) leave the restored
+//! app.
+//!
 //! [`APP_MANIFEST`]: rynas_api_types::backup::APP_MANIFEST
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -756,6 +761,11 @@ async fn run_logged(ctx: &TaskCtx, cmd: &Cmd) -> Result<CmdOutput, String> {
     Ok(o)
 }
 
+/// [`compose`] run and logged.
+async fn run_compose(ctx: &TaskCtx, name: &str, dir: &str, action: ComposeAction, services: &[String]) -> Result<(), String> {
+    run_logged(ctx, &compose(name, dir, action, services)?).await.map(|_| ())
+}
+
 /// The end of a stream (at most [`TAIL`] bytes); a line starting with
 /// [`rynas_backup::dumps::PID_MARK`] gives the command's pid inside the container instead.
 async fn tail_of<R: tokio::io::AsyncRead + Unpin>(r: Option<R>, pid: Option<Arc<Mutex<Option<u32>>>>) -> String {
@@ -883,8 +893,28 @@ async fn ensure_image(spec: &str, ctx: &TaskCtx) -> Result<(), String> {
 struct Mounts {
     /// (host source, container target).
     binds: Vec<(String, String)>,
-    /// Named volumes, by their real names.
-    volumes: Vec<String>,
+    /// Named volumes: (real name, container target).
+    volumes: Vec<(String, String)>,
+}
+
+/// Where the database images keep their data inside the container (the official images,
+/// Bitnami's, TimescaleDB's).
+const DB_DATA: &[&str] = &["/var/lib/postgresql", "/var/lib/mysql", "/bitnami", "/home/postgres/pgdata"];
+
+/// The host folders of a database service that hold its data: the mounts at the images' data
+/// folders when there are any (a folder of settings or start scripts keeps its files), else
+/// every mount (the data is somewhere of its own). `volume_dirs`: the folders of the volumes
+/// this restore wrote.
+fn data_folders(mt: &Mounts, volume_dirs: &HashMap<String, String>) -> Vec<String> {
+    let data = |dst: &str| DB_DATA.iter().any(|d| within(dst, d));
+    let known = mt.binds.iter().chain(&mt.volumes).any(|(_, dst)| data(dst));
+    let binds = mt.binds.iter().map(|(src, dst)| (Some(src), dst));
+    let volumes = mt.volumes.iter().map(|(name, dst)| (volume_dirs.get(name), dst));
+    binds
+        .chain(volumes)
+        .filter(|(_, dst)| !known || data(dst))
+        .filter_map(|(dir, _)| dir.cloned())
+        .collect()
 }
 
 fn mounts_of(json: &str) -> Result<BTreeMap<String, Mounts>, String> {
@@ -906,7 +936,7 @@ fn mounts_of(json: &str) -> Result<BTreeMap<String, Mounts>, String> {
             };
             match e.get("type").and_then(Value::as_str) {
                 Some("bind") => m.binds.push((src.to_string(), dst.to_string())),
-                Some("volume") => m.volumes.push(names.get(src).copied().unwrap_or(src).to_string()),
+                Some("volume") => m.volumes.push((names.get(src).copied().unwrap_or(src).to_string(), dst.to_string())),
                 _ => {}
             }
         }
@@ -1369,7 +1399,24 @@ fn refusal(plan: &AppRestorePlan) -> Option<Error> {
 
 // ------------------------------------------------------------------ restore
 
-/// The restore of `plan` (no blocking problem left, checked by the caller).
+/// What a restore changed, to put the app back when it does not finish.
+#[derive(Default)]
+struct Undo {
+    ms: u64,
+    /// The stack was taken down, or began to be.
+    down: bool,
+    /// Its services that ran then.
+    ran: Vec<String>,
+    /// The folders kept aside, in order: the place, and where the old folder is.
+    aside: Vec<(String, String)>,
+    /// Containers of the restored copy were started.
+    started: bool,
+    /// The folders and the databases are whole: the restored app stays, whatever fails next.
+    whole: bool,
+}
+
+/// The restore of `plan` (no blocking problem left, checked by the caller); an app it
+/// replaces is put back when the restore does not get to whole data, also when cancelled.
 #[allow(clippy::too_many_arguments)]
 async fn restore_with(
     env: &Env,
@@ -1381,7 +1428,121 @@ async fn restore_with(
     req: &AppRestoreRequest,
     ctx: &TaskCtx,
 ) -> Result<(), String> {
-    let ms = rynas_tasks::now_ms();
+    let mut undo = Undo { ms: rynas_tasks::now_ms(), ..Default::default() };
+    let r = Box::pin(restore_steps(env, repo, job, mentry, m, plan, req, ctx, &mut undo)).await;
+    let Err(e) = r else { return Ok(()) };
+    let back = ctx.recovery();
+    if !undo.whole {
+        return match put_back(plan, &undo, &back).await {
+            Ok(()) => Err(e),
+            Err(why) => Err(format!("{e}; the app was not put back as it was: {why}")),
+        };
+    }
+    // cancelled between the last data and the end: the containers as asked, not halfway
+    if ctx.is_cancelled() {
+        let action = match req.start {
+            true if !undo.ran.is_empty() => Some(ComposeAction::Up),
+            false if undo.started => Some(ComposeAction::Stop),
+            _ => None,
+        };
+        if let Some(a) = action
+            && let Err(w) = run_compose(&back, &plan.stack, &plan.stack_dir, a, &[]).await
+        {
+            ctx.log(&format!("warning: {w}"));
+        }
+    }
+    Err(e)
+}
+
+/// `compose down` of the stack in `dir` (never its volumes), by its name alone without a
+/// compose file.
+fn compose_down(name: &str, dir: &str) -> Cmd {
+    compose(name, dir, ComposeAction::Down, &[]).unwrap_or_else(|_| {
+        docker().args(["compose", "-p", name, "down"]).timeout(ComposeAction::Down.timeout())
+    })
+}
+
+/// The app as it was before a restore that did not finish: the restored copy's containers
+/// taken down, the old folders back in place, the services that ran started, the partial
+/// copies removed. `ctx`: a context nobody cancels ([`TaskCtx::recovery`]). An error says
+/// where the old folders are.
+async fn put_back(plan: &AppRestorePlan, undo: &Undo, ctx: &TaskCtx) -> Result<(), String> {
+    let (name, dir) = (plan.stack.as_str(), plan.stack_dir.as_str());
+    if undo.started {
+        // a half-loaded database must not go on running, nor hold the folders
+        ctx.log("the restore did not finish: stopping what it started");
+        run_logged(ctx, &compose_down(name, dir)).await.map_err(|e| {
+            let old: Vec<&str> = undo.aside.iter().map(|(_, old)| old.as_str()).collect();
+            format!("{e}; the old folders are {}", old.join(", "))
+        })?;
+    }
+    if undo.down || !undo.aside.is_empty() {
+        ctx.log("the restore did not finish: putting the app back as it was");
+    }
+    let (partial, failed) = swap_back(&undo.aside, undo.ms);
+    for (to, _) in &undo.aside {
+        if !failed.iter().any(|f| f.starts_with(&format!("{to}: "))) {
+            ctx.log(&format!("{to} put back"));
+        }
+    }
+    if !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
+    let started = match undo.ran.is_empty() {
+        true => Ok(()),
+        false => run_compose(ctx, name, dir, ComposeAction::Up, &undo.ran).await,
+    };
+    for p in partial {
+        let p2 = p.clone();
+        // a symlink is removed, never followed
+        let r = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(p2)).await;
+        if let Some(e) = r.map_or_else(|e| Some(e.to_string()), |r| r.err().map(|e| e.to_string())) {
+            ctx.log(&format!("warning: {p}: the partial copy was not removed: {e}"));
+        }
+    }
+    let new: Vec<&str> = plan.folders.iter().filter(|f| !f.exists).map(|f| f.to.as_str()).collect();
+    for to in new.into_iter().filter(|to| std::fs::symlink_metadata(to).is_ok()) {
+        ctx.log(&format!("{to}: made by this restore and incomplete, left there"));
+    }
+    started.map_err(|e| format!("its folders are back, but it did not start: {e}"))
+}
+
+/// The folders kept aside (`(place, old folder)`) back in their places, the last one first;
+/// what the restore wrote there becomes `<place>.failed-restore-<ms>`. Answers those partial
+/// copies, and `<place>: <why>` for each folder that is not back.
+fn swap_back(aside: &[(String, String)], ms: u64) -> (Vec<String>, Vec<String>) {
+    let (mut partial, mut failed) = (Vec::new(), Vec::new());
+    for (to, old) in aside.iter().rev() {
+        let copy = format!("{to}.failed-restore-{ms}");
+        let cleared = match std::fs::rename(to, &copy) {
+            Ok(()) => {
+                partial.push(copy);
+                Ok(())
+            }
+            // nothing was written there yet
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = cleared.and_then(|()| std::fs::rename(old, to)) {
+            failed.push(format!("{to}: {e}, the old folder is {old}"));
+        }
+    }
+    (partial, failed)
+}
+
+/// The steps of [`restore_with`]; `undo` follows what they change.
+#[allow(clippy::too_many_arguments)]
+async fn restore_steps(
+    env: &Env,
+    repo: &dyn Repo,
+    job: &str,
+    mentry: &SnapshotEntry,
+    m: &AppManifest,
+    plan: &AppRestorePlan,
+    req: &AppRestoreRequest,
+    ctx: &TaskCtx,
+    undo: &mut Undo,
+) -> Result<(), String> {
     let cancel = ctx.token();
     let name = plan.stack.clone();
     let stack_dir = plan.stack_dir.clone();
@@ -1393,16 +1554,20 @@ async fn restore_with(
     ));
     // 1. what is in the way: the stack taken down, its folders kept aside
     if plan.exists {
-        let down = compose(&name, &stack_dir, ComposeAction::Down, &[]).unwrap_or_else(|_| {
-            docker()
-                .args(["compose", "-p", name.as_str(), "down"])
-                .timeout(ComposeAction::Down.timeout())
-        });
-        run_logged(ctx, &down).await?;
+        let ran: BTreeSet<String> = stack_states(&name, cancel)
+            .await
+            .into_iter()
+            .filter(|(svc, state, _)| !svc.is_empty() && matches!(state.as_str(), "running" | "restarting"))
+            .map(|(svc, _, _)| svc)
+            .collect();
+        undo.ran = ran.into_iter().collect();
+        undo.down = true;
+        run_logged(ctx, &compose_down(&name, &stack_dir)).await?;
     }
     for f in plan.folders.iter().filter(|f| f.exists) {
-        let aside = format!("{}.before-restore-{ms}", f.to);
+        let aside = format!("{}.before-restore-{}", f.to, undo.ms);
         std::fs::rename(&f.to, &aside).map_err(|e| format!("{}: not kept aside: {e}", f.to))?;
+        undo.aside.push((f.to.clone(), aside.clone()));
         ctx.log(&format!("{} kept as {aside}", f.to));
         if matches!(f.role, AppFolderRole::Volume { .. }) {
             // the volume stays: a fresh folder with the old one's owner and mode
@@ -1462,7 +1627,7 @@ async fn restore_with(
         _ => None,
     });
     for old in renamed {
-        if let Some((svc, _)) = mounts.iter().find(|(_, mt)| mt.volumes.iter().any(|v| v == old)) {
+        if let Some((svc, _)) = mounts.iter().find(|(_, mt)| mt.volumes.iter().any(|(v, _)| v == old)) {
             return Err(format!(
                 "service {svc} of the restored compose file still mounts the original's volume {old}: not started"
             ));
@@ -1487,12 +1652,7 @@ async fn restore_with(
         // the database folders start empty: the image makes a new database, the dumps fill it
         for (svc, _) in &servers {
             let mt = mounts.get(svc).cloned().unwrap_or_default();
-            let dirs = mt
-                .binds
-                .iter()
-                .map(|(src, _)| src.clone())
-                .chain(mt.volumes.iter().filter_map(|v| volume_dirs.get(v).cloned()));
-            for dir in dirs {
+            for dir in data_folders(&mt, &volume_dirs) {
                 if written.iter().any(|w| within(&dir, w)) && FsPath::new(&dir).is_dir() {
                     empty_folder(FsPath::new(&dir)).map_err(|e| format!("{dir}: not emptied: {e}"))?;
                     ctx.log(&format!("{dir}: emptied for the dumps of {svc}"));
@@ -1522,8 +1682,9 @@ async fn restore_with(
             ctx.log(&format!("warning: image of {svc}: {e}"));
         }
     }
+    let svcs: Vec<String> = servers.iter().map(|(s, _)| s.clone()).collect();
     if !servers.is_empty() {
-        let svcs: Vec<String> = servers.iter().map(|(s, _)| s.clone()).collect();
+        undo.started = true;
         run_logged(ctx, &compose(&name, &stack_dir, ComposeAction::Up, &svcs)?).await?;
         let mut ids: HashMap<String, String> = HashMap::new();
         for (svc, d) in &servers {
@@ -1547,9 +1708,10 @@ async fn restore_with(
                 ));
             }
         }
-        if !req.start {
-            run_logged(ctx, &compose(&name, &stack_dir, ComposeAction::Stop, &svcs)?).await?;
-        }
+    }
+    undo.whole = true;
+    if !req.start && !svcs.is_empty() {
+        run_logged(ctx, &compose(&name, &stack_dir, ComposeAction::Stop, &svcs)?).await?;
     }
     if req.start {
         run_logged(ctx, &compose(&name, &stack_dir, ComposeAction::Up, &[])?).await?;
@@ -1814,6 +1976,35 @@ mod tests {
         assert!(restore_sqlite(&dump, &preset, &binds, &[format!("{root}/other")]).is_err());
     }
 
+    #[test]
+    fn an_unfinished_restore_gives_the_old_folders_back() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n).display().to_string();
+        let write = |dir: &str, body: &str| {
+            std::fs::create_dir_all(at(dir)).unwrap();
+            std::fs::write(format!("{}/f", at(dir)), body).unwrap();
+        };
+        // `app` was partly restored, `data` only moved aside, `vol` cannot come back
+        write("app.before-restore-7", "old app");
+        write("app", "half");
+        write("data.before-restore-7", "old data");
+        write("vol", "half");
+        let aside: Vec<(String, String)> =
+            ["app", "data", "vol"].iter().map(|n| (at(n), at(&format!("{n}.before-restore-7")))).collect();
+        let (partial, failed) = swap_back(&aside, 7);
+        let read = |n: &str| std::fs::read_to_string(format!("{}/f", at(n))).unwrap();
+        assert_eq!((read("app").as_str(), read("data").as_str()), ("old app", "old data"));
+        assert!(!FsPath::new(&at("app.before-restore-7")).exists());
+        // the partial copies are apart, to remove
+        assert_eq!(partial, [at("vol.failed-restore-7"), at("app.failed-restore-7")]);
+        assert_eq!(read("app.failed-restore-7"), "half");
+        // what did not come back is named, with where the old folder is
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].starts_with(&format!("{}: ", at("vol"))) && failed[0].contains("vol.before-restore-7"), "{failed:?}");
+        // nothing was moved: nothing to do
+        assert_eq!(swap_back(&[], 7), (vec![], vec![]));
+    }
+
     /// The manifest of stack `app` on `<root>/vol1`: its folder, an outside folder and a
     /// named volume, with a PostgreSQL dump.
     fn manifest(root: &str, run: &str) -> AppManifest {
@@ -2074,11 +2265,16 @@ mod tests {
           "web":{"volumes":[{"type":"bind","source":"/vol1/appdata","target":"/data"},{"type":"tmpfs","target":"/tmp"}]}},
           "volumes":{"dbdata":{"name":"app_dbdata"}}}"#;
         let m = mounts_of(json).unwrap();
-        assert_eq!(m["db"].volumes, ["app_dbdata"]);
+        assert_eq!(m["db"].volumes, [("app_dbdata".to_string(), "/var/lib/postgresql/data".to_string())]);
         assert_eq!(m["db"].binds, [("/vol1/docker/stacks/app/init".to_string(), "/init".to_string())]);
         assert_eq!(m["web"].binds.len(), 1);
         assert!(m["web"].volumes.is_empty());
         assert!(mounts_of("{}").is_err());
+        // loading the dumps empties the database's data, never the folder of its scripts
+        let dirs = HashMap::from([("app_dbdata".to_string(), "/vol1/docker/engine/volumes/app_dbdata/_data".to_string())]);
+        assert_eq!(data_folders(&m["db"], &dirs), ["/vol1/docker/engine/volumes/app_dbdata/_data"]);
+        // data kept elsewhere (PGDATA of its own): every mount, as nothing tells which
+        assert_eq!(data_folders(&m["web"], &dirs), ["/vol1/appdata"]);
     }
 
     #[test]

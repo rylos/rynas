@@ -13,7 +13,7 @@ use rynas_api_types::pcagent::{RestorablePc, RestoreRequestApprove, RestoreReque
 
 use crate::api;
 use crate::form::{form_error, spinner};
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::ui::{self, Remote, Tone};
 
@@ -174,7 +174,7 @@ fn card(r: RestoreRequestView, state: CardState, pcs: Remote<Vec<RestorablePc>>,
         <section class=class>
             {ui::note(Tone::Warn, icons::LIFE_BUOY, ui::text(tf("rr.title", &[("pc", &r.pc)])))}
             {(!r.tls).then(|| ui::note(Tone::Err, icons::SHIELD_ALERT, ui::text(t("rr.http").to_string())))}
-            {(r.same_pc > 0).then(|| ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::text(tf("rr.same_pc", &[("n", &r.same_pc.to_string())]))))}
+            {(r.same_pc > 0).then(|| ui::note(Tone::Err, icons::TRIANGLE_ALERT, ui::text(tn("rr.same_pc", u64::from(r.same_pc), &[]))))}
             <p class="muted small">{tr("rr.intro")}</p>
             <dl class="kvs">
                 {ui::kv_text("rr.pc_claimed", r.pc.clone(), "")}

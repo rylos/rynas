@@ -699,6 +699,7 @@ mod tests {
                 dry_run: true,
                 min_age_days: 0,
                 schedule_interval_s: None,
+                before_run: false,
             })
             .await
             .unwrap();

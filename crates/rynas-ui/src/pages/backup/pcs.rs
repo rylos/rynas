@@ -1057,7 +1057,7 @@ fn add_dialog(pcs: Pcs, adopt_first: bool) -> AnyView {
                     {if p.groups.is_empty() {
                         ui::note(Tone::Warn, icons::TRIANGLE_ALERT, ui::text(t("bk.adopt.none").to_string()))
                     } else {
-                        ui::note(Tone::Ok, icons::CIRCLE_CHECK, ui::text(tf("bk.adopt.found", &[("n", &i18n::count(p.list.len() as u64))])))
+                        ui::note(Tone::Ok, icons::CIRCLE_CHECK, ui::text(i18n::tn("bk.adopt.found", p.list.len() as u64, &[])))
                     }}
                     {(!p.groups.is_empty()).then(|| ui::table("bk-groups", &["bk.col.subvolume", "#bk.col.snapshots", "bk.col.newest"], groups))}
                     {(incomplete > 0).then(|| view! { <p class="small muted">{tf("bk.adopt.incomplete", &[("n", &i18n::count(incomplete))])}</p> })}
@@ -1282,6 +1282,15 @@ fn settings_dialog(pcs: Pcs, p: PcTarget, agent_dev: Option<PcDevice>) -> AnyVie
     // what the NAS would delete now with the settings in the form (nothing is saved)
     let previewing = RwSignal::new(false);
     let shown = RwSignal::new(None::<PcRetentionPreview>);
+    // a changed rule makes the shown preview stale
+    Effect::new(move |prev: Option<()>| {
+        for s in [f.preset, f.min, f.keep, f.min_age, how].iter().chain(&f.counts) {
+            s.track();
+        }
+        if prev.is_some() {
+            shown.set(None);
+        }
+    });
     let run_preview = move |_| {
         previewing.set(true);
         error.set(None);
@@ -1949,8 +1958,8 @@ fn drawer(pcs: Pcs, device: String) -> AnyView {
         let free = p.free_bytes.zip(p.volume_bytes).map(|(f, v)| tf("bkpc.free_text", &[("free", &i18n::bytes(f)), ("total", &i18n::bytes(v))]));
         let alert = match p.alert_after_hours() {
             0 => t("bk.alert_off").to_string(),
-            h if h % 24 == 0 => tf("bk.alert_days", &[("n", &(h / 24).to_string())]),
-            h => tf("bkpc.alert_hours", &[("n", &h.to_string())]),
+            h if h % 24 == 0 => i18n::tn("bk.alert_days", u64::from(h / 24), &[]),
+            h => i18n::tn("bkpc.alert_hours", u64::from(h), &[]),
         };
         // the last real pass, then a pass postponed since (a receive was running: the next one
         // goes on, nothing failed)

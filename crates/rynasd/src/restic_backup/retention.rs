@@ -36,30 +36,70 @@ pub(super) fn local_offset_s(ms: u64) -> i32 {
     if ok { tm.tm_gmtoff as i32 } else { 0 }
 }
 
+/// The job's own retention run by the worker.
+async fn retain(
+    s: &ResticSvc,
+    job: &BackupJob,
+    spec: &RepoSpec,
+    dry_run: bool,
+    before_run: bool,
+    ctx: &TaskCtx,
+) -> Result<RetentionTimeline, String> {
+    let scope = scope_of(s, &job.name).await;
+    let o = WorkerOp::Retain {
+        scope,
+        retention: job.retention,
+        dry_run,
+        min_age_days: 0,
+        schedule_interval_s: None,
+        before_run,
+    };
+    match op(s, job, spec, o, ctx).await? {
+        WorkerEvent::Retained { timeline } => Ok(timeline),
+        _ => Err("unexpected answer of the worker".into()),
+    }
+}
+
 /// Retention after a run (step 5 of the run sequence): the worker plans with the engine and
 /// removes what it does not keep.
 pub(super) async fn apply(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, ctx: &TaskCtx) -> Result<(), String> {
-    let state_dir = &s.prot.state_dir;
-    if let WorkerEvent::Retained { timeline } = op(
-        s,
-        job,
-        spec,
-        WorkerOp::Retain {
-            scope: scope_of(s, &job.name).await,
-            retention: job.retention,
-            dry_run: false,
-            min_age_days: 0,
-            schedule_interval_s: None,
-        },
-        ctx,
-    )
-    .await?
-    {
-        ctx.log(&format!("retention: {} kept, {} removed", timeline.kept, timeline.removed));
-        let mut st = status::read(state_dir, &job.name);
-        st.snapshots = timeline.kept;
-        let _ = status::write(state_dir, &job.name, &st);
+    let t = retain(s, job, spec, false, false, ctx).await?;
+    ctx.log(&format!("retention: {} kept, {} removed", t.kept, t.removed));
+    let mut st = status::read(&s.prot.state_dir, &job.name);
+    st.snapshots = t.kept;
+    let _ = status::write(&s.prot.state_dir, &job.name, &st);
+    Ok(())
+}
+
+/// Instead of [`apply`] while the newest version misses files that could not be read
+/// ([`rynas_api_types::backup::BackupStatus::retention_hold`]): nothing is removed, the
+/// versions that wait are counted.
+pub(super) async fn held(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, ctx: &TaskCtx) -> Result<(), String> {
+    let t = retain(s, job, spec, true, false, ctx).await?;
+    ctx.log(&format!(
+        "retention on hold, the newest version misses files that could not be read: {} versions kept, {} of them past the rules",
+        t.kept + t.removed,
+        t.removed
+    ));
+    let mut st = status::read(&s.prot.state_dir, &job.name);
+    st.snapshots = t.kept + t.removed;
+    if let Some(h) = &mut st.retention_hold {
+        h.waiting = t.removed;
     }
+    let _ = status::write(&s.prot.state_dir, &job.name, &st);
+    Ok(())
+}
+
+/// Before a run the destination has no room for (`space`): removes the versions the
+/// retention after that run would remove too, once after each good run
+/// ([`rynas_backup::retention::early_due`]).
+pub(super) async fn early(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, ctx: &TaskCtx) -> Result<(), String> {
+    let t = retain(s, job, spec, false, true, ctx).await?;
+    ctx.log(&format!("retention before the run: {} kept, {} removed", t.kept, t.removed));
+    let mut st = status::read(&s.prot.state_dir, &job.name);
+    st.snapshots = t.kept;
+    st.retention_early_ms = Some(rynas_tasks::now_ms());
+    let _ = status::write(&s.prot.state_dir, &job.name, &st);
     Ok(())
 }
 
@@ -83,6 +123,7 @@ pub(super) async fn plan_retention(
                 dry_run: true,
                 min_age_days: 0,
                 schedule_interval_s: req.schedule_interval_s,
+                before_run: false,
             },
         )
         .await?;

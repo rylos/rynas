@@ -30,7 +30,7 @@ use rynas_api_types::scheduler::RunTrigger;
 use crate::http::Client;
 use crate::mounts::{self, Mount};
 use crate::state::{State, now_ms};
-use crate::{btrfs, freeze, lvm, manifest, probe};
+use crate::{btrfs, freeze, lvm, manifest, probe, unread};
 
 const STAGE: &str = "/run/rynas-agent/stage";
 const CACHE: &str = "/var/cache/rynas-agent";
@@ -210,6 +210,11 @@ fn umount_lazy(p: &Path) {
     }
 }
 
+/// `rel` below the mount point `mount` (`/` and `var` → `/var`; an empty `rel`: the mount).
+fn below(mount: &str, rel: &str) -> String {
+    if rel.is_empty() { mount.to_string() } else { format!("{}/{rel}", mount.trim_end_matches('/')) }
+}
+
 fn stage_path(path: &str) -> PathBuf {
     if path == "/" { PathBuf::from(STAGE) } else { Path::new(STAGE).join(path.trim_start_matches('/')) }
 }
@@ -227,6 +232,8 @@ struct Source {
     snaps: Vec<PathBuf>,
     lvm: Option<lvm::Snap>,
     note: Option<CaptureNote>,
+    /// What of it is missing from the version: (path, `<path>: <why>`).
+    left_out: Vec<(String, String)>,
 }
 
 fn lvm_of(m: &Mount) -> Option<(String, String)> {
@@ -255,7 +262,14 @@ pub fn cleanup_leftovers() {
     }
 }
 
-fn prepare(mounts: &[Mount], plan: &PcPlan, run: &str) -> Vec<Source> {
+/// `at`, inside the filesystem mounted at `mount`, is covered by another mount: what is
+/// under it cannot be reached, nor excluded without excluding what covers it.
+fn covered(all: &[Mount], mount: &str, at: &str) -> bool {
+    all.iter().any(|o| o.path != mount && mounts::under(mount, &o.path) && mounts::under(&o.path, at))
+}
+
+/// `all`: every mount, `mounts` those to back up.
+fn prepare(mounts: &[Mount], all: &[Mount], plan: &PcPlan, run: &str) -> Vec<Source> {
     let mut out = Vec::new();
     for m in mounts {
         let mut s = Source {
@@ -266,6 +280,7 @@ fn prepare(mounts: &[Mount], plan: &PcPlan, run: &str) -> Vec<Source> {
             snaps: Vec::new(),
             lvm: None,
             note: None,
+            left_out: Vec::new(),
         };
         match m.fstype.as_str() {
             "btrfs" => match btrfs::snapshot(Path::new(&m.path), Path::new(&m.path), run) {
@@ -273,7 +288,17 @@ fn prepare(mounts: &[Mount], plan: &PcPlan, run: &str) -> Vec<Source> {
                     s.method = CaptureMethod::BtrfsSnapshot;
                     s.read = snap.clone();
                     s.snaps.push(snap);
-                    for (i, (rel, _)) in btrfs::nested(Path::new(&m.path), 6).into_iter().enumerate() {
+                    let (nested, unlisted) = btrfs::nested_checked(Path::new(&m.path), 6, &|rel| !btrfs::excluded_subvolume(rel))
+                        .unwrap_or_else(|e| (Vec::new(), vec![(String::new(), e)]));
+                    for (rel, e) in unlisted {
+                        let at = below(&m.path, &rel);
+                        say(format!("{at}: its nested subvolumes cannot be listed ({e}); left out"));
+                        if !covered(all, &m.path, &at) {
+                            let line = format!("{at}: nested subvolumes not listed: {e}");
+                            s.left_out.push((at, line));
+                        }
+                    }
+                    for (i, (rel, _)) in nested.into_iter().enumerate() {
                         if btrfs::excluded_subvolume(&rel) {
                             continue;
                         }
@@ -282,7 +307,14 @@ fn prepare(mounts: &[Mount], plan: &PcPlan, run: &str) -> Vec<Source> {
                                 s.snaps.push(n.clone());
                                 s.nested.push((rel, n));
                             }
-                            Err(e) => say(format!("{}/{rel}: no snapshot ({e}); left out", m.path)),
+                            Err(e) => {
+                                let at = below(&m.path, &rel);
+                                say(format!("{at}: no snapshot ({e}); left out"));
+                                if !covered(all, &m.path, &at) {
+                                    let line = format!("{at}: {e}");
+                                    s.left_out.push((at, line));
+                                }
+                            }
                         }
                     }
                 }
@@ -338,6 +370,7 @@ fn build_stage(sources: &mut [Source]) -> Result<(), String> {
                 l.remove();
                 s.lvm = None;
                 s.method = CaptureMethod::Hot;
+                s.note = Some(CaptureNote::LvmFailed { error: e });
             } else {
                 continue;
             }
@@ -411,6 +444,34 @@ fn exclude_globs(plan: &PcPlan, root: &str) -> Vec<String> {
             if neg { anchored } else { format!("!{anchored}") }
         })
         .collect()
+}
+
+/// The lines of the subvolumes left out, (path, line), without those the excludes leave out
+/// anyway (themselves, a folder above them, or all they hold): the NAS removes no old version
+/// while a backup misses something, and excluding it must end that.
+fn missed(left_out: impl Iterator<Item = (String, String)>, excluded: &dyn Fn(&Path, bool) -> bool) -> Vec<String> {
+    left_out
+        .filter(|(at, _)| {
+            let at = Path::new(at);
+            !at.ancestors().any(|p| excluded(p, true)) && !holds_only_excluded(at, excluded)
+        })
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// The folder has something in it, all of it excluded: the subvolume made for the swap file
+/// alone (`/swap`), which btrfs refuses to snapshot while the file is in use, at every run.
+fn holds_only_excluded(at: &Path, excluded: &dyn Fn(&Path, bool) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(at) else { return false };
+    let mut some = false;
+    for e in entries {
+        let Ok(e) = e else { return false };
+        if !excluded(&e.path(), e.file_type().is_ok_and(|t| t.is_dir())) {
+            return false;
+        }
+        some = true;
+    }
+    some
 }
 
 /// Files of hot-read filesystems changed since `since` (seconds), up to `max` names, at most
@@ -601,7 +662,7 @@ fn run_inner(
     // a sync so the manifest is in every snapshot
     // SAFETY: plain syscall
     unsafe { libc::sync() };
-    let mut sources = prepare(&backed, plan, run_id);
+    let mut sources = prepare(&backed, &all, plan, run_id);
     let captures = |sources: &[Source]| -> Vec<Capture> {
         sources
             .iter()
@@ -668,8 +729,14 @@ fn run_inner(
         })
     };
     set_phase(AgentPhase::Uploading);
+    // an LVM snapshot that ran out of room gives only read errors, which the engine skips:
+    // no version then, instead of one that looks good and misses the rest of the volume
+    let lvm_snaps: Vec<lvm::Snap> = sources.iter().filter_map(|s| s.lvm.clone()).collect();
+    let check = move || lvm_snaps.iter().try_for_each(lvm::Snap::usable);
+    // an earlier run in this process: none, but its counts would be this one's
+    let _ = unread::take_backup(STAGE, "");
     let backup = (|| -> Result<rustic_core::repofile::SnapshotFile, String> {
-        let backends = crate::backend::NasBackend::new(client.clone(), &st.group).backends();
+        let backends = crate::backend::NasBackend::new(client.clone(), &st.group).before_version(check).backends();
         let opts = if no_cache {
             RepositoryOptions::default().no_cache(true)
         } else {
@@ -709,6 +776,17 @@ fn run_inner(
     }
     set_phase(AgentPhase::Finishing);
     teardown(&mut sources);
+    // the backup's own excludes on the live paths: caches, container storage and the plan's
+    // excludes were not read, so they are neither missed, nor walked or listed as changed
+    let live = Excludes::default().globs(exclude_globs(plan, "")).as_override().ok();
+    let excluded = |p: &Path, is_dir: bool| live.as_ref().is_some_and(|o| o.matched(p, is_dir).is_ignore());
+    // what the version misses: subvolumes without a snapshot, and what the engine could not
+    // read and skipped (a disk error); files deleted while they were read are no loss
+    let mut missing = missed(sources.iter_mut().flat_map(|s| std::mem::take(&mut s.left_out)), &excluded);
+    let (failed, _) = unread::take_backup(STAGE, "");
+    let missing_count = missing.len() as u64 + failed.count;
+    missing.extend(failed.samples);
+    missing.truncate(MAX_CHANGED);
     let caps = captures(&sources);
     let snap = match backup {
         Ok(s) => s,
@@ -721,10 +799,6 @@ fn run_inner(
         .map(|s| s.mount.path.clone())
         .collect();
     let skip: Vec<String> = ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/cache", CACHE].iter().map(|s| s.to_string()).collect();
-    // the backup's own excludes on the live paths: caches, container storage and the plan's
-    // excludes were not read, so they are neither walked nor listed
-    let live = Excludes::default().globs(exclude_globs(plan, "")).as_override().ok();
-    let excluded = |p: &Path, is_dir: bool| live.as_ref().is_some_and(|o| o.matched(p, is_dir).is_ignore());
     let (changed, changed_count) = changed_since(&hot, &skip, &excluded, (started_ms / 1000) as i64, MAX_CHANGED, Duration::from_secs(300));
     let summary = snap.summary.clone();
     Ok((
@@ -739,6 +813,8 @@ fn run_inner(
             bytes_added: summary.as_ref().map(|s| s.data_added).unwrap_or(0),
             changed_during: changed,
             changed_count,
+            unread: missing,
+            unread_count: missing_count,
             error: None,
             captures: caps,
             restore: false,
@@ -773,6 +849,54 @@ mod tests {
     }
 
     #[test]
+    fn a_subvolume_left_out_on_purpose_is_not_missed() {
+        let left = || ["/home/vm", "/home/x/old", "/srv"].into_iter().map(|p| (p.to_string(), format!("{p}: no space")));
+        let of = |excludes: &[&str]| {
+            let plan = PcPlan { excludes: excludes.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            let live = Excludes::default().globs(exclude_globs(&plan, "")).as_override().unwrap();
+            missed(left(), &|p, dir| live.matched(p, dir).is_ignore())
+        };
+        assert_eq!(of(&[]), ["/home/vm: no space", "/home/x/old: no space", "/srv: no space"]);
+        // itself, and through the folder above it
+        assert_eq!(of(&["/home/vm"]), ["/home/x/old: no space", "/srv: no space"]);
+        assert_eq!(of(&["/home/x", "/srv"]), ["/home/vm: no space"]);
+    }
+
+    #[test]
+    fn a_subvolume_under_another_mount_is_covered() {
+        let all = mounts::parse(
+            "22 1 0:21 / / rw - btrfs /dev/vda2 rw\n23 22 8:1 / /home rw - ext4 /dev/sda1 rw\n24 23 8:2 / /home/me/data rw - ext4 /dev/sdb1 rw\n",
+        );
+        assert!(covered(&all, "/", "/home"));
+        assert!(covered(&all, "/", "/home/old"));
+        // the mount being read is not over itself, nor one above it
+        assert!(!covered(&all, "/", "/srv"));
+        assert!(!covered(&all, "/", "/homework"));
+        assert!(!covered(&all, "/home", "/home/old"));
+        assert!(covered(&all, "/home", "/home/me/data/x"));
+    }
+
+    /// btrfs makes no snapshot of a subvolume whose swap file is in use: nothing is missed
+    /// when that file is all it holds, or the NAS would keep every old version for ever.
+    #[test]
+    fn the_subvolume_of_the_swap_file_is_not_missed() {
+        let t = tempfile::tempdir().unwrap();
+        let swap = t.path().join("swap");
+        std::fs::create_dir(&swap).unwrap();
+        std::fs::write(swap.join("swapfile"), "x").unwrap();
+        let of = || {
+            let left = [(swap.display().to_string(), "swap: Text file busy".to_string())];
+            missed(left.into_iter(), &|p, _| p.ends_with("swapfile"))
+        };
+        assert!(of().is_empty());
+        std::fs::write(swap.join("notes"), "x").unwrap();
+        assert_eq!(of(), ["swap: Text file busy"]);
+        // empty, or not to be read: told
+        std::fs::remove_dir_all(&swap).unwrap();
+        assert_eq!(of().len(), 1);
+    }
+
+    #[test]
     fn changed_skips_what_the_backup_skipped() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().to_string_lossy().into_owned();
@@ -794,6 +918,13 @@ mod tests {
         // without excludes every file counts but those under a marker
         let (_, all) = changed_since(std::slice::from_ref(&root), &[], &|_: &Path, _: bool| false, 0, 100, Duration::from_secs(60));
         assert_eq!(all, 4);
+    }
+
+    #[test]
+    fn paths_below_a_mount() {
+        assert_eq!(below("/", "var/lib/machines"), "/var/lib/machines");
+        assert_eq!(below("/home", "me/vm"), "/home/me/vm");
+        assert_eq!(below("/home", ""), "/home");
     }
 
     #[test]

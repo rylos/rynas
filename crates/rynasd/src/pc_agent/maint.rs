@@ -21,12 +21,12 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use rynas_api_types::backup::{WorkerEvent, WorkerOp};
+use rynas_api_types::backup::{RetentionHold, WorkerEvent, WorkerOp};
 use rynas_api_types::error_codes;
 use rynas_api_types::notify::{NewEvent, NotifyCategory, NotifySeverity, english_plural};
 use rynas_api_types::pcagent::*;
 use rynas_backup::{Launch, Limits, run_worker};
-use rynas_notify::event::{code, field, firing, resolved};
+use rynas_notify::event::{code, field, firing, oneshot, resolved};
 use rynas_tasks::{Cmd, TaskCtx};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -489,12 +489,17 @@ pub async fn pair(svc: &Arc<PcAgent>, p: &Pairing, settings: &PcAgentSettings, r
     let (group, grp) = match &p.group {
         Some(g) => (g.clone(), svc.group(g)?),
         None => {
-            let name = unique(&device, |n| reg.groups.contains_key(n));
-            let (s2, base, n2) = (svc.clone(), PathBuf::from(&settings.folder), name.clone());
+            let base = PathBuf::from(&settings.folder);
+            // a folder left there (a pairing cut short, a group from before) keeps its name:
+            // the PC could never pair otherwise
+            let name = unique(&device, |n| reg.groups.contains_key(n) || base.join(n).exists());
+            // before the folder is made: a failure here leaves nothing behind
+            let nas = rynas_backup::repo::generate_password().map_err(Error::internal)?;
+            let sealed = svc.seal(&nas)?;
+            let (s2, n2) = (svc.clone(), name.clone());
             let dir = tokio::task::spawn_blocking(move || make_repo_dir(&s2, &base, &n2))
                 .await
                 .map_err(Error::internal)??;
-            let nas = rynas_backup::repo::generate_password().map_err(Error::internal)?;
             let g = Grp {
                 settings: PcGroupSettings {
                     description: p.description.clone(),
@@ -502,7 +507,7 @@ pub async fn pair(svc: &Arc<PcAgent>, p: &Pairing, settings: &PcAgentSettings, r
                 },
                 repo: dir.display().to_string(),
                 created_ms: now_ms(),
-                sealed: svc.seal(&nas)?,
+                sealed,
                 check_slice: 1,
                 chunk_mib: settings.chunking.mib(mem_total()),
                 ..Default::default()
@@ -660,7 +665,9 @@ pub async fn revoke(svc: &Arc<PcAgent>, device: &str, d: &Dev, ctx: &TaskCtx) ->
     let g = svc.group(&d.group).map_err(|e| e.2)?;
     if !d.pc_key.is_empty() {
         ctx.log(&format!("removing the key file of {device}"));
-        match op(svc, &g, &d.group, WorkerOp::RemoveKey { id: d.pc_key.clone() }, &svc.launch, Some(ctx)).await {
+        // a cancel does not stop it: the token is revoked already, and nothing would remove the
+        // key file later
+        match op(svc, &g, &d.group, WorkerOp::RemoveKey { id: d.pc_key.clone() }, &svc.launch, Some(&ctx.recovery())).await {
             Ok(_) => {}
             // already gone: nothing to do
             Err(e) if e.contains("not found") || e.contains("No such file") => {}
@@ -766,6 +773,26 @@ pub(super) fn trunc(s: &mut String, n: usize) {
     }
 }
 
+/// A PC's clock further behind the NAS' than this is wrong, not a report that was slow to
+/// arrive (the agent tries for a few minutes).
+const CLOCK_SLACK_MS: u64 = 3_600_000;
+/// A PC's clock ahead of the NAS' by this much is ordinary drift, left as it is: the times in
+/// its snapshots' names have it too.
+const CLOCK_AHEAD_MS: u64 = 300_000;
+
+/// A run's times by the NAS' clock, its length kept: the report follows the run at once, so a
+/// run that ends over [`CLOCK_AHEAD_MS`] later than now, or over [`CLOCK_SLACK_MS`] ago, comes
+/// from a PC whose clock is wrong. Taken as they are, a last good version in the future would
+/// never be late, and one in the past always.
+fn bound_times(run: &mut PcRun, now: u64) {
+    // the clock stepped back while it ran
+    let length = run.ended_ms.saturating_sub(run.started_ms);
+    if run.ended_ms > now + CLOCK_AHEAD_MS || now.saturating_sub(run.ended_ms) > CLOCK_SLACK_MS {
+        run.ended_ms = now;
+    }
+    run.started_ms = run.ended_ms.saturating_sub(length);
+}
+
 /// Bounds the strings of a btrfs step from an agent (names, code, error text).
 pub fn bound_step(b: &mut BtrfsStep) {
     trunc(&mut b.subvolume, 128);
@@ -788,12 +815,17 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
         super::repo_changed(&d.group);
     }
     let mut run = r.run;
+    bound_times(&mut run, now_ms());
     trunc(&mut run.run_id, 64);
     if let Some(e) = &mut run.error {
         trunc(e, 2000);
     }
     run.changed_during.truncate(MAX_CHANGED);
     for c in &mut run.changed_during {
+        trunc(c, 1024);
+    }
+    run.unread.truncate(MAX_CHANGED);
+    for c in &mut run.unread {
         trunc(c, 1024);
     }
     run.captures.truncate(64);
@@ -848,8 +880,16 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
     let ok = run.ok;
     let err = run.error.clone();
     let run_row = run.clone();
+    let mut unread_news = false;
     let alerted = svc.edit(|reg| {
         let d = reg.devices.get_mut(device).ok_or_else(|| Error::internal("device vanished"))?;
+        // the older versions may be the only ones with what this one misses: the retention
+        // waits for a run that reads everything ([`maintain`]). Notified when it begins and
+        // when it gets worse, not at each run for months: the PC's page shows it all along
+        let before = d.retention_hold.take();
+        unread_news = before.as_ref().is_none_or(|h| run.unread_count > h.count);
+        let first = run.unread.first().map(String::as_str).unwrap_or_default();
+        d.retention_hold = rynas_backup::retention::hold_after(before, run.unread_count, first, ok, now_ms());
         if ok {
             d.last_ok_ms = Some(run.ended_ms.max(run.started_ms));
             d.last_ok_start_ms = Some(run.started_ms);
@@ -890,6 +930,8 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
     if let Ok(side) = svc.btrfs_side() {
         side.agent_run_ended(device);
     }
+    let group = svc.device(device)?.group;
+    let no_room = svc.live.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&group).is_some_and(|l| l.no_room.remove(device));
     let key = failed_key(device);
     if !ok && !alerted {
         let mut ev = firing(
@@ -900,12 +942,66 @@ pub fn report(svc: &PcAgent, device: &str, r: AgentReport) -> Res<()> {
             format!("The backup of {device} failed"),
         );
         ev.body = err.unwrap_or_default();
+        // a cause with words of its own in every language; any other is on the PC's page
+        if run_row.clock_refused() {
+            ev = field(ev, "cause", error_codes::SNAPSHOT_BACKDATED);
+        } else if no_room {
+            ev = field(ev, "cause", "no_room");
+            if let Some((holder, h)) = held_retention(&svc.snapshot(), &group, device) {
+                ev = field(field(field(ev, "holder", holder), "held", h.count), "first", h.first);
+            }
+        }
         svc.notifier.emit(field(code(ev, "pcbackup.agent_failed"), "device", device));
     } else if ok && alerted {
         let ev = resolved(NotifyCategory::Backup, "pcbackup", key, format!("{device} backs up again"));
         svc.notifier.emit(field(code(ev, "pcbackup.agent_resumed"), "device", device));
     }
+    if ok && run_row.unread_count > 0 && unread_news {
+        svc.notifier.emit(unread_event(device, &run_row));
+    }
     Ok(())
+}
+
+/// The retention on hold that keeps old versions in the repository of `group`, and its PC:
+/// `device`'s own first, else the one with the most versions waiting (a group shares its
+/// quota). Revoked PCs keep their versions whatever happens.
+fn held_retention(reg: &Registry, group: &str, device: &str) -> Option<(String, RetentionHold)> {
+    reg.devices
+        .iter()
+        .filter(|(_, d)| d.group == group && !d.revoked)
+        .filter_map(|(n, d)| Some((n, d.retention_hold.as_ref()?)))
+        .max_by_key(|(n, h)| (n.as_str() == device, h.waiting))
+        .map(|(n, h)| (n.clone(), h.clone()))
+}
+
+/// An upload of `device` found no room, because of `why`: noted for the report of its run,
+/// and the text the PC gets names what keeps the old versions, when something does.
+pub(super) fn no_room(svc: &PcAgent, group: &str, device: &str, why: &str) -> String {
+    svc.live.lock().unwrap_or_else(|p| p.into_inner()).entry(group.to_string()).or_default().no_room.insert(device.to_string());
+    match held_retention(&svc.snapshot(), group, device) {
+        Some((holder, h)) => format!(
+            "{why}; the old versions of {holder} are not being removed, because its newest one misses files that could not be read: {}, the first {}",
+            h.count, h.first
+        ),
+        None => why.to_string(),
+    }
+}
+
+/// A good run of `device` that could not read some files or folders: its version misses them,
+/// and the older ones, which may hold them, wait for a run that reads everything.
+fn unread_event(device: &str, run: &PcRun) -> NewEvent {
+    let (count, first) = (run.unread_count, run.unread.first().cloned().unwrap_or_default());
+    let mut ev = oneshot(
+        NotifyCategory::Backup,
+        NotifySeverity::Warning,
+        "pcbackup",
+        format!("pcbackup:agent-unread:{device}"),
+        format!("Some files of {device} could not be read"),
+    );
+    ev.body = format!(
+        "Files and folders missing from the new version: {count}. The first: {first}. A failing disk can be the cause: check the disk of the PC. The older versions, which may still have these files, are kept until a backup reads everything again: exclude in the PC's settings the files that can never be read."
+    );
+    field(field(field(code(ev, "pcbackup.agent_unread"), "device", device), "count", count), "first", first)
 }
 
 /// A run of a PC's backup in the scheduler's history (task `pc:<device>`, S6): the unified
@@ -1107,10 +1203,6 @@ fn start_taken(svc: &Arc<PcAgent>, group: &str, who: &str, scheduled: bool, guar
 
 async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: bool) -> Result<(), String> {
     let _ = scheduled;
-    let g = svc.group(group).map_err(|e| e.2)?;
-    let reg = svc.snapshot();
-    let budget = memory_budget(reg.settings.maintenance_memory_pct);
-    let launch = maintenance_launch(&svc.launch, budget);
     let _permit = match svc.workers.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1121,6 +1213,11 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
             }
         }
     };
+    // read after the wait, which can take hours: the retention and the PCs as they are now
+    let g = svc.group(group).map_err(|e| e.2)?;
+    let reg = svc.snapshot();
+    let budget = memory_budget(reg.settings.maintenance_memory_pct);
+    let launch = maintenance_launch(&svc.launch, budget);
     ctx.log(&format!("memory budget {} MiB", budget >> 20));
     // 1. the memory it needs, from the size of the index files
     let blobs = {
@@ -1130,9 +1227,12 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
     let estimate = prune_estimate(blobs);
     ctx.log(&format!("about {blobs} blobs in the index: prune and check need about {} MiB", estimate >> 20));
     ctx.progress(10);
-    // 2. retention, per PC (its tag), with its minimum age; revoked PCs keep their versions
+    // 2. retention, per PC (its tag), with its minimum age; revoked PCs keep their versions.
+    // On hold while the newest version misses files that could not be read: the older ones
+    // may be the only ones that have them, so a dry run only counts those past the rules
     let mut removed = 0u32;
     for (name, d) in reg.devices.iter().filter(|(_, d)| d.group == group && !d.revoked) {
+        let held = d.retention_hold.as_ref();
         let ev = op(
             svc,
             &g,
@@ -1140,7 +1240,7 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
             WorkerOp::Forget {
                 scope: super::scope(name),
                 retention: d.settings.retention,
-                dry_run: false,
+                dry_run: held.is_some(),
                 min_age_days: d.settings.min_age_days,
             },
             &launch,
@@ -1148,12 +1248,25 @@ async fn maintain(svc: &Arc<PcAgent>, group: &str, ctx: &TaskCtx, scheduled: boo
         )
         .await?;
         if let WorkerEvent::Forgot { keep, remove } = ev {
-            ctx.log(&format!("{name}: {} versions kept, {} forgotten", keep.len(), remove.len()));
-            removed += remove.len() as u32;
-            let n = keep.len() as u32;
+            let (mut n, past) = (keep.len() as u32, remove.len() as u32);
+            if let Some(h) = held {
+                n += past;
+                ctx.log(&format!(
+                    "{name}: retention on hold, the newest version misses files that could not be read ({}, the first {}): {n} versions kept, {past} of them past the rules",
+                    h.count, h.first
+                ));
+            } else {
+                ctx.log(&format!("{name}: {n} versions kept, {past} forgotten"));
+                removed += past;
+            }
             let _ = svc.edit(|r| {
                 if let Some(x) = r.devices.get_mut(name) {
                     x.versions = n;
+                    if held.is_some()
+                        && let Some(h) = &mut x.retention_hold
+                    {
+                        h.waiting = past;
+                    }
                 }
                 Ok(())
             });
@@ -1301,7 +1414,7 @@ fn backup_pending(reg: &Registry, group: &str, now: u64, paused_all: bool) -> bo
 /// version (or the pairing) is older than `alert_hours` (critical: `critical_hours`, see
 /// [`super::state_of`]). A PC whose agent holds the backup back for the plan's conditions
 /// ([`super::held_now`]) gets at most one warning, after `critical_hours`. A PC that is
-/// merely off never notifies.
+/// merely off never notifies; an alert already open stays until a good version (or a pause).
 pub(super) fn want_alert(d: &Dev, paused_all: bool, tz: &jiff::tz::TimeZone, now: u64) -> Alert {
     let missed = super::missed_online(d, paused_all, tz, now);
     let since = d.last_ok_ms.unwrap_or(d.created_ms);
@@ -1311,13 +1424,18 @@ pub(super) fn want_alert(d: &Dev, paused_all: bool, tz: &jiff::tz::TimeZone, now
     // open stays as it is (no "backups arrive again" while none does)
     if super::held_now(d, tz, now).is_some() && !paused_all && !d.settings.plan.paused {
         return match d.alert {
-            Alert::None if d.settings.alert_hours > 0 && old(d.settings.critical_hours) => Alert::Late,
+            // the alerts turned off meanwhile close it here too
+            _ if d.settings.alert_hours == 0 => Alert::None,
+            Alert::None if old(d.settings.critical_hours) => Alert::Late,
             a => a,
         };
     }
     match super::state_of(d, false, missed, now) {
         PcState::Critical => Alert::Critical,
         PcState::Late if old(d.settings.alert_hours) => Alert::Late,
+        // an open alert closes with a good version: the PC started again (not late yet in
+        // this stretch online) or a run that failed bring none
+        _ if old(d.settings.alert_hours) && !paused_all && !d.settings.plan.paused => d.alert,
         _ => Alert::None,
     }
 }
@@ -1344,7 +1462,12 @@ fn alerts(svc: &PcAgent, name: &str, d: &Dev) {
     }
     let key = late_key(name);
     let held = super::held_now(d, &rynas_power::system_tz(), now_ms());
+    // closed with no new version: by a pause, or by the alert turned off or left to the folder
+    let since = d.last_ok_ms.unwrap_or(d.created_ms);
+    let old = now_ms().saturating_sub(since) >= u64::from(d.settings.alert_hours) * 3_600_000;
+    let set_aside = d.settings.method == PcMethod::Btrfs || d.settings.alert_hours == 0 || old;
     let ev = match want {
+        Alert::None if set_aside => crate::pc_backup::late_closed(key, name),
         Alert::None => field(
             code(resolved(NotifyCategory::Backup, "pcbackup", key, format!("Backups from {name} arrive again")), "pcbackup.agent_resumed"),
             "device",
@@ -1861,6 +1984,25 @@ mod tests {
     }
 
     #[test]
+    fn run_times_follow_the_nas_clock() {
+        let (h, now) = (3_600_000, 1_800_000_000_000);
+        let times = |started_ms: u64, ended_ms: u64| {
+            let mut r = PcRun { started_ms, ended_ms, ..Default::default() };
+            bound_times(&mut r, now);
+            (r.started_ms, r.ended_ms)
+        };
+        // a report a few minutes after the run: as it is
+        assert_eq!(times(now - h, now - 300_000), (now - h, now - 300_000));
+        // a clock three minutes ahead: too
+        assert_eq!(times(now, now + 180_000), (now, now + 180_000));
+        // the PC a year ahead, or without a clock: now, the length kept
+        assert_eq!(times(now + 8760 * h, now + 8761 * h), (now - h, now));
+        assert_eq!(times(1_000, 1_000 + h), (now - h, now));
+        // the clock set right (back) during the run
+        assert_eq!(times(now + 8760 * h, now), (now, now));
+    }
+
+    #[test]
     fn unique_names() {
         assert_eq!(unique("pc", |n| n == "pc"), "pc-2");
         assert_eq!(unique("pc", |_| false), "pc");
@@ -1923,6 +2065,193 @@ mod tests {
         let c = fake_worker(r#"cat >/dev/null; printf '%s\n' "$ERROR" >&2; exit 1"#);
         let e = from_worker(c, b"{}", true, ()).await.err().unwrap();
         assert_eq!(e.0, StatusCode::BAD_GATEWAY);
+    }
+
+    /// The PC side in a temporary folder, with the PCs `pc` and `tv` in the group `g`. Its
+    /// worker is a script: it answers an operation with `<folder>/<op>.json` and records the
+    /// requests in `<folder>/requests`.
+    fn bench() -> (tempfile::TempDir, Arc<PcAgent>, Arc<rynas_notify::MemoryNotifier>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        for d in ["root", "repo/data"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let script = format!(
+            "#!/bin/sh\nreq=$(cat)\nprintf '%s\\n' \"$req\" >> '{b}/requests'\n\
+             op=$(printf '%s' \"$req\" | grep -o '\"op\":{{\"op\":\"[a-z_]*\"' | sed 's/.*\"op\":\"//;s/\"$//')\n\
+             cat '{b}/'\"$op\".json\n",
+            b = base.display(),
+        );
+        let exe = base.join("worker");
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = Arc::new(
+            rynas_config::Config::open(
+                rynas_config::ConfigOptions::new(base.join("state"), base.join("root")),
+                Arc::new(rynas_config::MemorySystem::new("nas")),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let tasks = rynas_tasks::TaskManager::new(base.join("tasks"), "nas", rynas_tasks::TaskConfig::default()).unwrap();
+        let notes = Arc::new(rynas_notify::MemoryNotifier::default());
+        let svc = PcAgent::new(
+            Arc::new(crate::ops::Ops::new(config, tasks)),
+            notes.clone(),
+            base.join("state"),
+            true,
+            Launch::Direct { exe },
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            None,
+            "nas".into(),
+        );
+        let sealed = svc.seal("a password for this test").unwrap();
+        svc.edit(|r| {
+            let repo = base.join("repo").display().to_string();
+            r.groups.insert("g".into(), Grp { repo, sealed, check_slice: 1, ..Default::default() });
+            for n in ["pc", "tv"] {
+                r.devices.insert(n.into(), Dev { group: "g".into(), ..Default::default() });
+            }
+            Ok(())
+        })
+        .unwrap();
+        (dir, svc, notes)
+    }
+
+    /// A run of `device` that ended now, without (`unread`) and with `error`.
+    fn reported(svc: &PcAgent, device: &str, id: &str, unread: &[&str], error: Option<&str>) {
+        let run = PcRun {
+            run_id: id.into(),
+            started_ms: now_ms(),
+            ended_ms: now_ms(),
+            ok: error.is_none(),
+            unread: unread.iter().map(|s| s.to_string()).collect(),
+            unread_count: unread.len() as u64,
+            error: error.map(str::to_string),
+            ..Default::default()
+        };
+        report(svc, device, AgentReport { run, ..Default::default() }).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_retention_of_a_pc_waits_while_files_cannot_be_read() {
+        use rynas_api_types::backup::{SnapshotEntry, WorkerRequest};
+        let (dir, svc, notes) = bench();
+        let base = dir.path();
+        let answer = |op: &str, ev: &WorkerEvent| std::fs::write(base.join(format!("{op}.json")), serde_json::to_string(ev).unwrap() + "\n").unwrap();
+        let versions = |n: usize| vec![SnapshotEntry::default(); n];
+        answer("forget", &WorkerEvent::Forgot { keep: versions(3), remove: versions(4) });
+        answer("prune", &WorkerEvent::Pruned { removed_packs: 0, freed_bytes: 0 });
+        answer("check", &WorkerEvent::Checked { errors: Vec::new(), warnings: Vec::new(), read_bytes: 0 });
+        // a maintenance: whether each PC's retention only counted (a dry run)
+        let maintained = || async {
+            let _ = std::fs::remove_file(base.join("requests"));
+            let id = start(&svc, "g", "admin", false).unwrap();
+            assert_eq!(svc.ops.tasks.wait(&id).await.unwrap().error, None);
+            let requests = std::fs::read_to_string(base.join("requests")).unwrap();
+            let forgets = requests.lines().filter_map(|l| match serde_json::from_str::<WorkerRequest>(l).unwrap().op {
+                WorkerOp::Forget { scope, dry_run, .. } => Some((scope.tag, dry_run)),
+                _ => None,
+            });
+            forgets.collect::<Vec<_>>()
+        };
+        let of = |name: &str| svc.device(name).unwrap();
+        let told = || notes.take().iter().filter(|e| e.code == "pcbackup.agent_unread").count();
+        let bad = ["/home/a: Input/output error", "/home/b: Input/output error"];
+
+        reported(&svc, "pc", "1", &bad, None);
+        reported(&svc, "tv", "1", &[], None);
+        let hold = of("pc").retention_hold.expect("on hold");
+        assert_eq!((hold.count, hold.first.as_str()), (2, bad[0]));
+        assert_eq!(told(), 1);
+        // nothing of `pc` goes, the versions that wait are counted; the other PC is not held
+        assert_eq!(maintained().await, [(device_tag("pc"), true), (device_tag("tv"), false)]);
+        assert_eq!((of("pc").versions, of("pc").retention_hold.map(|h| h.waiting)), (7, Some(4)));
+        assert_eq!((of("tv").versions, of("tv").retention_hold), (3, None));
+        // the PC's page has it
+        let reg = svc.snapshot();
+        assert_eq!(svc.view("pc", &reg.devices["pc"], &reg).retention_hold.map(|h| h.count), Some(2));
+
+        // the same files at the next run: the same hold, not told again; one more is news
+        reported(&svc, "pc", "2", &bad, None);
+        assert_eq!(of("pc").retention_hold.map(|h| (h.since_ms, h.waiting)), Some((hold.since_ms, 4)));
+        assert_eq!(told(), 0);
+        reported(&svc, "pc", "3", &[bad[0], bad[1], "/home/c: Input/output error"], None);
+        assert_eq!((told(), of("pc").retention_hold.map(|h| h.count)), (1, Some(3)));
+        // a run that failed says nothing of the files it did not reach
+        reported(&svc, "pc", "4", &[], Some("the network went away"));
+        assert!(of("pc").retention_hold.is_some());
+
+        // the first run that reads everything (the files repaired, or excluded) ends it
+        reported(&svc, "pc", "5", &[], None);
+        assert_eq!(of("pc").retention_hold, None);
+        assert_eq!(maintained().await, [(device_tag("pc"), false), (device_tag("tv"), false)]);
+        assert_eq!(of("pc").versions, 3);
+    }
+
+    #[tokio::test]
+    async fn a_full_group_names_the_retention_on_hold() {
+        let (dir, svc, notes) = bench();
+        let failed = |notes: &rynas_notify::MemoryNotifier| notes.take().into_iter().find(|e| e.code == "pcbackup.agent_failed").expect("told");
+        svc.edit(|r| {
+            r.groups.get_mut("g").unwrap().settings.quota_gib = 1;
+            Ok(())
+        })
+        .unwrap();
+        svc.live.lock().unwrap().entry("g".into()).or_default().used = Some(1 << 30);
+        let refused = || async {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+            let repo = dir.path().join("repo");
+            let e = super::super::repo::upload(&svc, "g", "tv", &repo, "data", &"a".repeat(64), &h, Body::from("data")).await.err().unwrap();
+            assert_eq!(e.0, StatusCode::PAYLOAD_TOO_LARGE);
+            e.2
+        };
+        // no hold: the quota alone
+        assert!(!refused().await.contains("old versions"));
+        reported(&svc, "tv", "1", &[], Some("HTTP 413"));
+        let ev = failed(&notes);
+        assert_eq!(ev.fields["cause"], "no_room");
+        assert!(!ev.fields.contains_key("holder"));
+        // the other PC of the group keeps its old versions: the PC and the notification say so
+        reported(&svc, "pc", "1", &["/home/a: Input/output error"], None);
+        let text = refused().await;
+        assert!(text.contains("old versions of pc") && text.contains("/home/a: Input/output error"), "{text}");
+        reported(&svc, "tv", "2", &[], None);
+        assert!(refused().await.contains("old versions of pc"));
+        reported(&svc, "tv", "3", &[], Some(&text));
+        let ev = failed(&notes);
+        assert_eq!((ev.fields["cause"].as_str(), ev.fields["holder"].as_str(), ev.fields["held"].as_str()), ("no_room", "pc", "1"));
+        assert_eq!(ev.fields["first"], "/home/a: Input/output error");
+        // a failure of another kind after it: not the space
+        reported(&svc, "tv", "4", &[], None);
+        reported(&svc, "tv", "5", &[], Some("the network went away"));
+        assert!(!failed(&notes).fields.contains_key("cause"));
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_is_behind_is_the_cause_told() {
+        let (_dir, svc, notes) = bench();
+        let step = |code: &str| Capture {
+            path: "/".into(),
+            fstype: "btrfs".into(),
+            method: CaptureMethod::BtrfsSnapshot,
+            note: None,
+            note_code: None,
+            btrfs: Some(BtrfsStep { error_code: Some(code.into()), error: Some("HTTP 409".into()), ..Default::default() }),
+        };
+        let failed = |id: &str, captures: Vec<Capture>| {
+            let run = PcRun { run_id: id.into(), captures, error: Some("HTTP 409".into()), ..Default::default() };
+            report(&svc, "pc", AgentReport { run, ..Default::default() }).unwrap();
+            reported(&svc, "pc", &format!("{id}-ok"), &[], None);
+            notes.take().into_iter().find(|e| e.code == "pcbackup.agent_failed").expect("told").fields.get("cause").cloned()
+        };
+        let behind = error_codes::SNAPSHOT_BACKDATED;
+        assert_eq!(failed("1", vec![step(behind), step(behind)]).as_deref(), Some(behind));
+        // something else failed too: the page has both
+        assert_eq!(failed("2", vec![step(behind), step("busy")]), None);
+        assert_eq!(failed("3", Vec::new()), None);
     }
 
     #[test]

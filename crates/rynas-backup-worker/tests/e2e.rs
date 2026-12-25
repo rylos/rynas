@@ -632,6 +632,7 @@ fn retain_removes_what_the_preview_shows() {
         dry_run,
         min_age_days: 0,
         schedule_interval_s: Some(86_400),
+        before_run: false,
     };
     let r = run(&s, retain(true));
     let WorkerEvent::Retained { timeline: preview } = last(&r) else { panic!("{}", r.2) };
@@ -718,6 +719,7 @@ fn retain_keeps_a_delete_never_snapshot() {
         dry_run,
         min_age_days: 0,
         schedule_interval_s: None,
+        before_run: false,
     };
     let r = run(&s, only_newest(true));
     let WorkerEvent::Retained { timeline: preview } = last(&r) else { panic!("{}", r.2) };
@@ -729,6 +731,67 @@ fn retain_keeps_a_delete_never_snapshot() {
     let left = list();
     assert_eq!(left.len(), 2);
     assert!(left.iter().any(|e| e.id == held.id));
+}
+
+/// Making room on a full destination: the retention before a run keeps the newest version
+/// (the next one is not written yet), the prune repacks nothing, does not start without room
+/// for the index, and marks what is unused; the repository stays whole.
+#[test]
+fn room_is_made_before_a_run_on_a_full_destination() {
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("snap");
+    std::fs::create_dir_all(&data).unwrap();
+    let s = spec(&t.path().join("repo"), PW);
+    assert!(run(&s, WorkerOp::Init).1);
+    let backup = |file: &str, body: Vec<u8>| {
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(file), body).unwrap();
+        let r = run(
+            &s,
+            WorkerOp::Backup {
+                sources: vec![WorkerSource { read: data.display().to_string(), as_path: "/volume1/docs".into(), excludes: vec![], ignore_ctime: false }],
+                tags: vec!["rynas".into(), "rynas-job:docs".into()],
+                host: "nas".into(),
+                excludes: vec![],
+                scope: None,
+            },
+        );
+        assert!(r.1, "{}", r.2);
+    };
+    // two versions with nothing in common
+    backup("old.bin", (0..200_000u32).flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()).collect());
+    backup("new.txt", b"hello".to_vec());
+    let r = run(
+        &s,
+        WorkerOp::Retain {
+            scope: docs().unwrap(),
+            retention: Retention { last: 1, hourly: 0, daily: 0, weekly: 0, monthly: 0, yearly: 0, ..Retention::SMART },
+            dry_run: false,
+            min_age_days: 0,
+            schedule_interval_s: None,
+            before_run: true,
+        },
+    );
+    let WorkerEvent::Retained { timeline } = last(&r) else { panic!("{}", r.2) };
+    assert_eq!((timeline.kept, timeline.removed), (1, 1), "{timeline:?}");
+    let r = run(&s, WorkerOp::Reclaim { free_bytes: 1000 });
+    assert!(matches!(last(&r), WorkerEvent::Error { message } if message.contains("index")), "{}", r.2);
+    // marked now, deleted by a prune a day later: never at once
+    for _ in 0..2 {
+        let r = run(&s, WorkerOp::Reclaim { free_bytes: 1 << 30 });
+        assert!(
+            matches!(last(&r), WorkerEvent::Reclaimed { freed_bytes: 0, waiting_bytes } if *waiting_bytes > 100_000),
+            "{}",
+            r.2
+        );
+    }
+    let r = run(&s, WorkerOp::Check { read_percent: 100, slice: None });
+    let WorkerEvent::Checked { errors, .. } = last(&r) else { panic!("{}", r.2) };
+    assert!(errors.is_empty(), "{errors:?}");
+    backup("new.txt", b"hello again".to_vec());
+    let r = run(&s, WorkerOp::Snapshots { scope: docs() });
+    assert!(matches!(last(&r), WorkerEvent::Snapshots { list } if list.len() == 2), "{}", r.2);
 }
 
 /// Issue #114: a FAT/exFAT/NTFS volume on a removable drive gives new inode numbers at each
@@ -1250,4 +1313,76 @@ fn file_history_and_restore_test_sample() {
     // the budget: 5 bytes leave room for b.txt (4) only
     let r = run(&s, WorkerOp::Sample { snapshots: vec![newest.id.clone()], n: 2, max_bytes: 5, scope: docs() });
     assert!(matches!(last(&r), WorkerEvent::Sampled { files } if files.len() == 1 && files[0].size == 4), "{}", r.2);
+}
+
+fn one_source(read: &Path, as_path: &str) -> WorkerSource {
+    WorkerSource {
+        read: read.display().to_string(),
+        as_path: as_path.into(),
+        excludes: vec![],
+        ignore_ctime: false,
+    }
+}
+
+fn backup_of(sources: Vec<WorkerSource>) -> WorkerOp {
+    WorkerOp::Backup {
+        sources,
+        tags: vec!["rynas".into(), "rynas-job:docs".into()],
+        host: "nas".into(),
+        excludes: vec![],
+        scope: docs(),
+    }
+}
+
+/// A folder that is not there (a volume not mounted) is never an empty version: the run
+/// fails, the other sources are saved.
+#[test]
+fn a_missing_source_fails_and_the_others_are_saved() {
+    let t = tempfile::tempdir().unwrap();
+    let s = spec(&t.path().join("repo"), PW);
+    let data = t.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("a.txt"), "a").unwrap();
+    assert!(run(&s, WorkerOp::Init).1);
+    let r = run(
+        &s,
+        backup_of(vec![one_source(&t.path().join("gone"), "/volume1/gone"), one_source(&data, "/volume1/data")]),
+    );
+    assert!(!r.1, "{}", r.2);
+    assert!(matches!(last(&r), WorkerEvent::Error { message } if message.contains("/volume1/gone")), "{}", r.2);
+    let r = run(&s, WorkerOp::Snapshots { scope: docs() });
+    let WorkerEvent::Snapshots { list } = last(&r) else { panic!("{}", r.2) };
+    assert_eq!(list.iter().map(|e| e.paths.clone()).collect::<Vec<_>>(), vec![vec!["/volume1/data".to_string()]]);
+}
+
+/// A file the engine cannot read is left out of the version, and said so.
+#[test]
+fn unreadable_files_are_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let s = spec(&t.path().join("repo"), PW);
+    let data = t.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("a.txt"), "a").unwrap();
+    std::fs::write(data.join("locked.txt"), "b").unwrap();
+    std::fs::set_permissions(data.join("locked.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(data.join("locked.txt")).is_ok() {
+        // root reads everything: nothing to see here
+        return;
+    }
+    assert!(run(&s, WorkerOp::Init).1);
+    let r = run(&s, backup_of(vec![one_source(&data, "/volume1/data")]));
+    assert!(r.1 && matches!(last(&r), WorkerEvent::BackedUp { .. }), "{}", r.2);
+    let unread: Vec<_> = r
+        .0
+        .iter()
+        .filter_map(|e| match e {
+            WorkerEvent::Unread { as_path, count, samples } => Some((as_path.as_str(), *count, samples.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unread.len(), 1, "{}", r.2);
+    assert_eq!((unread[0].0, unread[0].1), ("/volume1/data", 1));
+    // named by the path of the version, not by the snapshot it was read from
+    assert!(unread[0].2[0].starts_with("/volume1/data/locked.txt: "), "{}", unread[0].2[0]);
 }

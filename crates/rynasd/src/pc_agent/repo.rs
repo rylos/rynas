@@ -277,7 +277,12 @@ fn list(repo: &Path, t: &str) -> std::io::Result<Vec<RestEntry>> {
             if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
-            let m = e.metadata()?;
+            let m = match e.metadata() {
+                Ok(m) => m,
+                // gone since the folder was read: a lock another PC removed, a file pruned
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if m.is_file() {
                 out.push(RestEntry { name, size: m.len() });
             }
@@ -328,7 +333,7 @@ impl Drop for Writing {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upload(
+pub(super) async fn upload(
     svc: &Arc<PcAgent>,
     group: &str,
     device: &str,
@@ -350,25 +355,25 @@ async fn upload(
     super::maint::ensure_used(svc, group, repo).await;
     // the slot, the gate and the quota under one lock: a maintenance cannot start between
     // them, and parallel uploads reserve their bytes so together they stay inside the quota
-    let (_slot, limit) = {
+    let taken = {
         let mut live = svc.live.lock().unwrap_or_else(|p| p.into_inner());
         let l = live.entry(group.to_string()).or_default();
         if l.maintaining {
             return Err(refuse(StatusCode::LOCKED, "the NAS is maintaining this repository: try again later"));
         }
-        let (reserved, limit) = l
-            .reserve(quota, declared, MAX_UPLOAD)
-            .map_err(|m| refuse(StatusCode::PAYLOAD_TOO_LARGE, m))?;
-        l.writes += 1;
-        (
-            Writing {
-                svc: svc.clone(),
-                group: group.to_string(),
-                reserved,
-            },
-            limit,
-        )
+        l.reserve(quota, declared, MAX_UPLOAD).map(|(reserved, limit)| {
+            l.writes += 1;
+            (
+                Writing {
+                    svc: svc.clone(),
+                    group: group.to_string(),
+                    reserved,
+                },
+                limit,
+            )
+        })
     };
+    let (_slot, limit) = taken.map_err(|m| refuse(StatusCode::PAYLOAD_TOO_LARGE, &super::maint::no_room(svc, group, device, m)))?;
     let final_path = object_path(repo, t, name);
     let dir = final_path.parent().map(Path::to_path_buf).ok_or_else(|| Error::internal("no folder"))?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(16);
@@ -428,7 +433,11 @@ async fn upload(
         Ok(x) => x,
         Err(e) => {
             cleanup(&tmp);
-            return Err(Error::internal(format!("writing {}: {e}", final_path.display())));
+            let mut why = format!("writing {}: {e}", final_path.display());
+            if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
+                why = super::maint::no_room(svc, group, device, &why);
+            }
+            return Err(Error::internal(why));
         }
     };
     if declared.is_some_and(|d| d != size) {

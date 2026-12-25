@@ -678,6 +678,11 @@ fn execute_inner(src: &mut dyn RestoreSource, v: &Version, m: &Manifest, plan: &
         src.fill_tree(v, Path::new(TARGET), &print_progress)?;
         super::hangup::err("");
         log.line("files restored");
+        // the engine goes on past an owner, a mode or an attribute it cannot set
+        let meta = crate::unread::take_metadata();
+        if meta.count > 0 {
+            log.line(format!("warning: {} entries without all of their owner, mode, attributes or times: {}", meta.count, meta.samples.join("; ")));
+        }
     }
     // the boot filesystems a pool restore leaves empty (the ESP): the PC's own copy inside
     // the restored root first, so the kernels are there; the boot step then regenerates what

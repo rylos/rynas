@@ -158,6 +158,35 @@ struct Inner {
     /// Drives a job is reading (issue #114): drive name → what (`backup job docs`). Unmount,
     /// lock and safe removal are refused meanwhile.
     in_use: HashMap<String, String>,
+    /// Drives a backup worker writes to (a local repository, a restore's folder) and by how
+    /// many: refused like `in_use` ([`RemovableSvc::hold_writing`]).
+    writing: HashMap<String, u32>,
+}
+
+/// A drive being written to, until dropped ([`RemovableSvc::hold_writing`]).
+pub struct DriveWrites {
+    svc: Arc<RemovableSvc>,
+    drive: String,
+}
+
+impl Drop for DriveWrites {
+    fn drop(&mut self) {
+        let mut inner = self.svc.inner.lock().unwrap();
+        if let Some(n) = inner.writing.get_mut(&self.drive) {
+            *n -= 1;
+            if *n == 0 {
+                inner.writing.remove(&self.drive);
+            }
+        }
+    }
+}
+
+/// The drive with the volume mounted at `path` or at a folder above it.
+fn drive_of_path<'a>(drives: &'a [RemovableDrive], path: &str) -> Option<&'a RemovableDrive> {
+    let p = std::path::Path::new(path);
+    drives
+        .iter()
+        .find(|d| d.volumes.iter().any(|v| v.mount_point.as_deref().is_some_and(|m| p.starts_with(m))))
 }
 
 /// Told about each reading of the drives (outside every lock, on a blocking thread): the
@@ -311,8 +340,43 @@ impl RemovableSvc {
         }
     }
 
+    /// Marks the removable drive that holds `path` as written to until the guard is dropped
+    /// (`None`: the path is on no removable drive). The worker's unit has a mount of its own
+    /// of the folder it writes: the drive could be unmounted here and powered off while the
+    /// worker still has the filesystem mounted, and only an open file would tell.
+    pub fn hold_writing(self: &Arc<Self>, path: &str) -> Result<Option<DriveWrites>, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(d) = drive_of_path(&inner.drives, path) else {
+            return Ok(None);
+        };
+        let drive = d.name.clone();
+        let leaving = std::iter::once(&d.name).chain(d.volumes.iter().map(|v| &v.name)).any(|n| {
+            matches!(
+                inner.pending.get(n),
+                Some(RemovableAction::Remove | RemovableAction::Unmount | RemovableAction::Lock)
+            )
+        });
+        if leaving {
+            return Err(format!("{path}: the drive {drive} is being removed"));
+        }
+        *inner.writing.entry(drive.clone()).or_default() += 1;
+        Ok(Some(DriveWrites { svc: self.clone(), drive }))
+    }
+
+    /// [`Self::check_free`] for a safe removal: also the drives that lose their power with
+    /// `drive` (the slots of a card reader, the disks of a dock).
+    fn check_free_removal(&self, drives: &[RemovableDrive], drive: &str) -> Res<()> {
+        self.check_free(drive)?;
+        if let Some(d) = find_drive(drives, drive).filter(|d| d.remove_method == RemoveMethod::PowerOff) {
+            for x in self.svc.siblings(drives, d) {
+                self.check_free(&x.name)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses an action on `drive` (or on the drive of the volume `name`) while a job reads
-    /// it.
+    /// it or a backup writes to it.
     fn check_free(&self, name: &str) -> Res<()> {
         let inner = self.inner.lock().unwrap();
         let drive = find_volume(&inner.drives, name)
@@ -323,6 +387,11 @@ impl RemovableSvc {
                 StatusCode::CONFLICT,
                 error_codes::BUSY,
                 format!("{what} is reading {drive}: wait for it to finish or cancel it"),
+            )),
+            None if inner.writing.contains_key(&drive) => Err(Error::new(
+                StatusCode::CONFLICT,
+                error_codes::BUSY,
+                format!("a backup job is writing to {drive}: wait for it to finish or cancel it"),
             )),
             None => Ok(()),
         }
@@ -1077,7 +1146,7 @@ pub async fn eject_for(
 ) -> Result<RemoveMethod, String> {
     check_name(drive).map_err(|e| e.2)?;
     let drives = fresh(s).await.map_err(|e| e.2)?;
-    s.check_free(drive).map_err(|e| e.2)?;
+    s.check_free_removal(&drives, drive).map_err(|e| e.2)?;
     s.svc.check_remove(&drives, drive).map_err(|e| e.to_string())?;
     let pending = Pending::claim(s, drive, RemovableAction::Remove).map_err(|e| e.2)?;
     remove_one_as(s, ctx, drive, pending, notify).await
@@ -1132,7 +1201,7 @@ async fn remove_one_as(
 pub async fn start_remove(s: &Arc<RemovableSvc>, who: &str, drive: &str) -> Res<String> {
     check_name(drive)?;
     let drives = fresh(s).await?;
-    s.check_free(drive)?;
+    s.check_free_removal(&drives, drive)?;
     s.svc.check_remove(&drives, drive)?;
     let pending = Pending::claim(s, drive, RemovableAction::Remove)?;
     let (s2, d) = (s.clone(), drive.to_string());
@@ -1395,6 +1464,31 @@ mod tests {
         assert_eq!(group_gid(d.path(), "rynas-admin"), 997);
         assert_eq!(group_gid(d.path(), "users"), 100);
         assert_eq!(group_gid(d.path(), "nope"), 0);
+    }
+
+    #[test]
+    fn the_drive_of_a_written_folder() {
+        use rynas_api_types::removable::RemovableVolume;
+        let drive = |name: &str, mounts: &[Option<&str>]| RemovableDrive {
+            name: name.into(),
+            volumes: mounts
+                .iter()
+                .enumerate()
+                .map(|(i, m)| RemovableVolume {
+                    name: format!("{name}{}", i + 1),
+                    mount_point: m.map(str::to_string),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let drives = [drive("sdb", &[None, Some("/media/Backup")]), drive("sdc", &[Some("/media/Backup-2")])];
+        let at = |p: &str| drive_of_path(&drives, p).map(|d| d.name.as_str());
+        assert_eq!(at("/media/Backup"), Some("sdb"));
+        assert_eq!(at("/media/Backup/repo/docs"), Some("sdb"));
+        // a name that only starts the same is another drive
+        assert_eq!(at("/media/Backup-2/repo"), Some("sdc"));
+        assert_eq!(at("/volume1/backup"), None);
     }
 
     #[test]

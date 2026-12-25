@@ -111,7 +111,9 @@ fn sftp(spec: &RepoSpec, private: &Private) -> Res<WorkerEvent> {
         cmd.arg("-i").arg(&key);
     }
     let user = opt("user");
-    cmd.arg(if user.is_empty() { host.to_string() } else { format!("{user}@{host}") });
+    // `sftp` reads `host:path`: an IPv6 address goes in brackets
+    let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
+    cmd.arg(if user.is_empty() { host } else { format!("{user}@{host}") });
     cmd.envs(env);
     let out = output_within(cmd, Some(&df_batch(root)))?;
     if !out.status.success() {

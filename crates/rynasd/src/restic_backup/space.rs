@@ -14,14 +14,18 @@
 //! refused, a measurement that fails is a warning, and the job's `check_space: false` turns
 //! the refusal off (the sample is still recorded).
 //!
+//! A run is refused only after [`make_room`]: the retention already due and the space of what
+//! no version uses, then a second measurement. While the retention is on hold (files that
+//! could not be read) the refusal and the warnings say so: it is why the destination fills.
+//!
 //! Samples are taken only at runs and when an administrator asks (idle rule: no polling).
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use rynas_api_types::backup::{
-    BACKUP_KEY, BackupConfig, BackupDefaults, BackupJob, DestinationSpace, RepoSpec, SpaceSample, SpaceSettings,
-    SpaceSource, WorkerEvent, WorkerOp, WorkerRequest,
+    BACKUP_KEY, BackupConfig, BackupDefaults, BackupJob, DestinationSpace, RepoSpec, RetentionHold, SpaceSample,
+    SpaceSettings, SpaceSource, WorkerEvent, WorkerOp, WorkerRequest,
 };
 use rynas_api_types::error_codes;
 use rynas_api_types::units::human_bytes;
@@ -31,7 +35,7 @@ use rynas_notify::event::{code, field, oneshot};
 use rynas_notify::{NewEvent, NotifyCategory, NotifySeverity};
 use rynas_tasks::{CancellationToken, TaskCtx};
 
-use super::{READ_TIMEOUT, ResticSvc, RsState, applied_job, check_name, store_changed, svc, worker_error};
+use super::{READ_TIMEOUT, ResticSvc, RsState, applied_job, check_name, op, retention, store_changed, svc, worker_error};
 use crate::ops::{Error, Res, user};
 use crate::protection::blocking;
 
@@ -120,8 +124,43 @@ fn record(s: &ResticSvc, job: &str, sample: SpaceSample) -> std::io::Result<()> 
     status::write(state_dir, job, &st)
 }
 
+/// Room on a destination with only `free_bytes` left, before its run is refused: the retention
+/// the last good run left due ([`rynas_backup::retention::early_due`]: never more than the
+/// retention after this run would remove), then the space of what no version uses
+/// ([`WorkerOp::Reclaim`]: nothing repacked, never without room for the index). The bytes
+/// already marked for a later prune. A failure is only logged: the refusal says the rest.
+async fn make_room(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, free_bytes: u64, ctx: &TaskCtx) -> Result<u64, String> {
+    let state_dir = &s.prot.state_dir;
+    ctx.log("the destination is too full for this run: making room first");
+    let st = status::read(state_dir, &job.name);
+    if rynas_backup::retention::early_due(&st, &history::read(state_dir, &job.name))
+        && let Err(e) = retention::early(s, job, spec, ctx).await
+    {
+        if ctx.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        ctx.log(&format!("warning: the retention did not run: {e}"));
+    }
+    match op(s, job, spec, WorkerOp::Reclaim { free_bytes }, ctx).await {
+        Ok(WorkerEvent::Reclaimed { freed_bytes, waiting_bytes }) => {
+            ctx.log(&format!(
+                "{} freed, {} marked to go a day later",
+                human_bytes(freed_bytes),
+                human_bytes(waiting_bytes)
+            ));
+            Ok(waiting_bytes)
+        }
+        Ok(_) => Ok(0),
+        Err(_) if ctx.is_cancelled() => Err("cancelled".into()),
+        Err(e) => {
+            ctx.log(&format!("warning: the unused data was not removed: {e}"));
+            Ok(0)
+        }
+    }
+}
+
 /// The free-space check of a run (after the repository exists, before anything stops):
-/// measures, records the sample, refuses or warns.
+/// measures, records the sample, makes room, refuses or warns.
 pub(super) async fn before_run(
     s: &ResticSvc,
     job: &BackupJob,
@@ -132,7 +171,7 @@ pub(super) async fn before_run(
     let settings = settings_of(s, job);
     let state_dir = &s.prot.state_dir;
     let previous = pure::read(state_dir, &job.name).first().copied();
-    let now = match sample(s, job, spec, Some(ctx)).await {
+    let mut now = match sample(s, job, spec, Some(ctx)).await {
         Ok(x) => x,
         Err(_) if ctx.is_cancelled() => return Err("cancelled".into()),
         Err(e) => {
@@ -146,11 +185,28 @@ pub(super) async fn before_run(
         tracing::warn!("backup {}: destination space not recorded: {e}", job.name);
     }
     let needs = pure::next_run_needs(&settings, &history::read(state_dir, &job.name));
-    let refused_before = status::read(state_dir, &job.name)
-        .last_error
-        .as_deref()
-        .is_some_and(rynas_backup::alerts::space_refusal);
-    let decision = decide(&job.name, &now, previous.as_ref(), needs, &settings, refused_before);
+    let st = status::read(state_dir, &job.name);
+    let refused_before = st.last_error.as_deref().is_some_and(rynas_backup::alerts::space_refusal);
+    let mut room = Room { hold: st.retention_hold, waiting_bytes: 0 };
+    // a job without a good run has no version to let go
+    if settings.check_before_run
+        && st.last_ok_ms.is_some()
+        && pure::verdict(&now, needs, &settings) == Verdict::Full
+    {
+        room.waiting_bytes = Box::pin(make_room(s, job, spec, now.free_bytes.unwrap_or(0), ctx)).await?;
+        match sample(s, job, spec, Some(ctx)).await {
+            Ok(x) => {
+                now = x;
+                if let Err(e) = record(s, &job.name, now) {
+                    tracing::warn!("backup {}: destination space not recorded: {e}", job.name);
+                }
+            }
+            Err(_) if ctx.is_cancelled() => return Err("cancelled".into()),
+            // the first measurement decides
+            Err(e) => ctx.log(&format!("warning: the destination's free space was not measured again: {e}")),
+        }
+    }
+    let decision = decide(&job.name, &now, previous.as_ref(), needs, &settings, refused_before, &room);
     if let Some(line) = &decision.log {
         ctx.log(line);
     }
@@ -164,6 +220,35 @@ pub(super) async fn before_run(
     match decision.refuse {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Why old versions still take room at the destination.
+#[derive(Debug, Default)]
+struct Room {
+    /// The retention is on hold.
+    hold: Option<RetentionHold>,
+    /// Marked by a prune, removed by one a day later.
+    waiting_bytes: u64,
+}
+
+impl Room {
+    /// Sentences for a refusal or a warning, each with a space after it.
+    fn why(&self) -> String {
+        let mut out = String::new();
+        if let Some(h) = &self.hold {
+            // the job's status keeps 500 characters of the whole error
+            let first: String = h.first.chars().take(120).collect();
+            out.push_str(&format!(
+                "Old versions are not being removed because the newest one misses {} item(s) that could not be read \
+                 (first: {first}): repair them or leave them out of the job. ",
+                h.count
+            ));
+        }
+        if self.waiting_bytes > 0 {
+            out.push_str(&format!("{} of unused data go with the first run a day from now. ", human_bytes(self.waiting_bytes)));
+        }
+        out
     }
 }
 
@@ -188,6 +273,7 @@ fn decide(
     needs: u64,
     settings: &SpaceSettings,
     refused_before: bool,
+    room: &Room,
 ) -> Decision {
     let (Some(free), total) = (now.free_bytes, now.total_bytes) else {
         return Decision {
@@ -208,23 +294,27 @@ fn decide(
         Verdict::Full if settings.check_before_run => {
             let msg = format!(
                 "not enough free space at the destination ({}): {} free, the run needs at least {}. \
-                 Free some space there, or turn off the job's free-space check to run anyway",
+                 {}Free some space there, or turn off the job's free-space check to run anyway",
                 error_codes::BACKUP_DESTINATION_FULL,
                 human_bytes(free),
-                human_bytes(needs)
+                human_bytes(needs),
+                room.why()
             );
             // notified once until a run passes the check: the next scheduled runs are refused
             // again quietly (no automatic retry either: `rynas_backup::alerts::space_refusal`)
-            let event = (!refused_before).then(|| full_event(job, free, needs));
+            let event = (!refused_before).then(|| full_event(job, free, needs, room.hold.as_ref()));
             Decision { log, refuse: Some(msg), event, ..Default::default() }
         }
         Verdict::Full => Decision {
             log,
             warning: Some(format!(
-                "the destination has {} free, less than the {} this run may need (the free-space check is off)",
+                "the destination has {} free, less than the {} this run may need (the free-space check is off). {}",
                 human_bytes(free),
-                human_bytes(needs)
-            )),
+                human_bytes(needs),
+                room.why()
+            )
+            .trim_end()
+            .to_string()),
             ..Default::default()
         },
         Verdict::Low => {
@@ -234,12 +324,15 @@ fn decide(
             Decision {
                 log,
                 warning: Some(format!(
-                    "the destination is almost full: {} free of {}, below the {}% mark",
+                    "the destination is almost full: {} free of {}, below the {}% mark. {}",
                     human_bytes(free),
                     human_bytes(total),
-                    settings.low_free_pct
-                )),
-                event: (!was_low).then(|| low_event(job, free, total, settings.low_free_pct)),
+                    settings.low_free_pct,
+                    room.why()
+                )
+                .trim_end()
+                .to_string()),
+                event: (!was_low).then(|| low_event(job, free, total, settings.low_free_pct, room.hold.as_ref())),
                 ..Default::default()
             }
         }
@@ -247,8 +340,20 @@ fn decide(
     }
 }
 
-/// `backup.destination_full`: a run was refused (fields `name`, `free`, `needs`).
-fn full_event(job: &str, free: u64, needs: u64) -> NewEvent {
+/// The fields `held` (items that could not be read) and `first` (one of them) of a
+/// destination event while the retention is on hold, and the sentence of its English text.
+fn with_hold(mut ev: NewEvent, hold: Option<&RetentionHold>) -> NewEvent {
+    let Some(h) = hold else { return ev };
+    ev.body.push_str(&format!(
+        " Old versions are not being removed, because the newest one misses items that could not be read: {}. The first: {}. Repair them or leave them out of the job.",
+        h.count, h.first
+    ));
+    field(field(ev, "held", h.count), "first", &h.first)
+}
+
+/// `backup.destination_full`: a run was refused (fields `name`, `free`, `needs`, those of
+/// [`with_hold`]).
+fn full_event(job: &str, free: u64, needs: u64, hold: Option<&RetentionHold>) -> NewEvent {
     let (free, needs) = (human_bytes(free), human_bytes(needs));
     let mut ev = oneshot(
         NotifyCategory::Backup,
@@ -260,12 +365,13 @@ fn full_event(job: &str, free: u64, needs: u64) -> NewEvent {
     ev.body = format!(
         "The run did not start: the destination has {free} free and the run needs at least {needs}. Free some space there, or turn off the job's free-space check."
     );
-    field(field(field(code(ev, "backup.destination_full"), "name", job), "free", free), "needs", needs)
+    let ev = with_hold(code(ev, "backup.destination_full"), hold);
+    field(field(field(ev, "name", job), "free", free), "needs", needs)
 }
 
 /// `backup.destination_low`: the destination went below the low mark (fields `name`,
-/// `free`, `total`, `pct`).
-fn low_event(job: &str, free: u64, total: u64, pct: u32) -> NewEvent {
+/// `free`, `total`, `pct`, those of [`with_hold`]).
+fn low_event(job: &str, free: u64, total: u64, pct: u32, hold: Option<&RetentionHold>) -> NewEvent {
     let (free, total) = (human_bytes(free), human_bytes(total));
     let mut ev = oneshot(
         NotifyCategory::Backup,
@@ -275,7 +381,8 @@ fn low_event(job: &str, free: u64, total: u64, pct: u32) -> NewEvent {
         format!("Backup job {job}: the destination is almost full"),
     );
     ev.body = format!("The destination has {free} free of {total}, below the warning mark of {pct}%. The backups still run.");
-    let ev = field(field(code(ev, "backup.destination_low"), "name", job), "free", free);
+    let ev = with_hold(code(ev, "backup.destination_low"), hold);
+    let ev = field(field(ev, "name", job), "free", free);
     field(field(ev, "total", total), "pct", pct)
 }
 
@@ -297,27 +404,47 @@ mod tests {
 
     #[test]
     fn a_full_destination_refuses_unless_the_check_is_off() {
-        let d = decide("docs", &at(Some(500), Some(100_000)), None, 1000, &S, false);
+        let d = decide("docs", &at(Some(500), Some(100_000)), None, 1000, &S, false, &Room::default());
         let e = d.refuse.unwrap();
         assert!(e.contains(error_codes::BACKUP_DESTINATION_FULL) && e.contains("500 B free"), "{e}");
         let ev = d.event.unwrap();
         assert_eq!(ev.code, "backup.destination_full");
         assert_eq!(ev.fields["name"], "docs");
         // the last run was refused already: refused again, not notified again
-        let d = decide("docs", &at(Some(400), Some(100_000)), Some(&at(Some(500), Some(100_000))), 1000, &S, true);
+        let d = decide("docs", &at(Some(400), Some(100_000)), Some(&at(Some(500), Some(100_000))), 1000, &S, true, &Room::default());
         assert!(d.refuse.is_some() && d.event.is_none());
         // the last run passed (or failed otherwise): a new refusal is notified, whatever the
         // previous sample said under an older need
-        let d = decide("docs", &at(Some(400), Some(100_000)), Some(&at(Some(500), Some(100_000))), 1000, &S, false);
+        let d = decide("docs", &at(Some(400), Some(100_000)), Some(&at(Some(500), Some(100_000))), 1000, &S, false, &Room::default());
         assert!(d.refuse.is_some() && d.event.is_some());
         let off = SpaceSettings { check_before_run: false, ..S };
-        let d = decide("docs", &at(Some(500), Some(100_000)), None, 1000, &off, false);
+        let d = decide("docs", &at(Some(500), Some(100_000)), None, 1000, &off, false, &Room::default());
         assert!(d.refuse.is_none() && d.event.is_none() && d.warning.unwrap().contains("check is off"));
     }
 
     #[test]
+    fn a_destination_filled_by_the_hold_says_so() {
+        let first = format!("/volume1/docs/{}: Input/output error", "a".repeat(400));
+        let hold = RetentionHold { since_ms: 1, count: 3, first: first.clone(), waiting: 40 };
+        let room = Room { hold: Some(hold), waiting_bytes: 5 << 30 };
+        let full = decide("docs", &at(Some(500), Some(100_000)), None, 1000, &S, false, &room);
+        let e = full.refuse.unwrap();
+        assert!(e.contains("3 item(s) that could not be read") && e.contains("/volume1/docs/aaa"), "{e}");
+        // the whole reason fits the status, which keeps 500 characters
+        assert!(e.find("of unused data").is_some_and(|at| at < 500) && e.contains("5.00 GiB"), "{e}");
+        let ev = full.event.unwrap();
+        assert_eq!((ev.fields["held"].as_str(), ev.fields["first"].as_str()), ("3", first.as_str()));
+        assert!(ev.body.contains("Old versions are not being removed"), "{}", ev.body);
+        let low = decide("docs", &at(Some(5_000), Some(100_000)), None, 1000, &S, false, &room);
+        assert!(low.warning.unwrap().contains("3 item(s)") && low.event.unwrap().fields["held"] == "3");
+        // without a hold neither field is there (the shorter text)
+        let d = decide("docs", &at(Some(500), Some(100_000)), None, 1000, &S, false, &Room::default());
+        assert!(!d.event.unwrap().fields.contains_key("held") && !d.refuse.unwrap().contains("Old versions"));
+    }
+
+    #[test]
     fn unknown_space_never_refuses() {
-        let d = decide("docs", &at(None, None), None, u64::MAX, &S, false);
+        let d = decide("docs", &at(None, None), None, u64::MAX, &S, false, &Room::default());
         assert!(d.refuse.is_none() && d.event.is_none() && d.warning.is_none());
         assert!(d.log.unwrap().contains("does not report"));
     }
@@ -325,17 +452,17 @@ mod tests {
     #[test]
     fn low_space_warns_and_notifies_once_per_crossing() {
         let low = at(Some(5_000), Some(100_000));
-        let d = decide("docs", &low, Some(&at(Some(50_000), Some(100_000))), 1000, &S, false);
+        let d = decide("docs", &low, Some(&at(Some(50_000), Some(100_000))), 1000, &S, false, &Room::default());
         assert!(d.refuse.is_none() && d.warning.is_some());
         let ev = d.event.unwrap();
         assert_eq!((ev.code.as_str(), ev.fields["pct"].as_str()), ("backup.destination_low", "10"));
         // still low: a warning, no second notification
-        let d = decide("docs", &low, Some(&low), 1000, &S, false);
+        let d = decide("docs", &low, Some(&low), 1000, &S, false, &Room::default());
         assert!(d.warning.is_some() && d.event.is_none());
         // first sample ever: notified
-        assert!(decide("docs", &low, None, 1000, &S, false).event.is_some());
+        assert!(decide("docs", &low, None, 1000, &S, false, &Room::default()).event.is_some());
         // enough: nothing
-        let d = decide("docs", &at(Some(50_000), Some(100_000)), Some(&low), 1000, &S, false);
+        let d = decide("docs", &at(Some(50_000), Some(100_000)), Some(&low), 1000, &S, false, &Room::default());
         assert!(d.warning.is_none() && d.event.is_none() && d.refuse.is_none());
     }
 
@@ -344,7 +471,9 @@ mod tests {
     use std::path::{Path as FsPath, PathBuf};
     use std::sync::Arc;
 
-    use rynas_api_types::backup::{BackupSource, Destination, JobOverrides};
+    use rynas_api_types::backup::{
+        BackupSource, BackupStatus, Destination, JobOverrides, RetentionTimeline, RunStats, SnapshotEntry,
+    };
     use rynas_backup::{JobSecrets, Launch};
     use rynas_notify::MemoryNotifier;
 
@@ -355,10 +484,11 @@ mod tests {
         notes: Arc<MemoryNotifier>,
     }
 
-    /// A rynasd backup service in a temporary folder whose worker is a script: `Space`
-    /// answers `<base>/space.json`, every other operation goes to the real worker
-    /// (`RYNAS_TEST_WORKER`) or, without one, `init` succeeds and anything else fails with
-    /// its name. Each operation is recorded in `<base>/ops`.
+    /// A rynasd backup service in a temporary folder whose worker is a script: an operation
+    /// with a file `<base>/<op>.json` answers it (then `<base>/<op>.next.json` when there is
+    /// one), every other operation goes to the real worker (`RYNAS_TEST_WORKER`) or, without
+    /// one, `init` succeeds and anything else fails with its name. Each operation is recorded
+    /// in `<base>/ops`, its request in `<base>/requests`.
     fn bench(real: Option<&FsPath>) -> Bench {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -367,8 +497,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let script = format!(
             "#!/bin/sh\nreq=$(cat)\nop=$(printf '%s' \"$req\" | grep -o '\"op\":{{\"op\":\"[a-z_]*\"' | sed 's/.*\"op\":\"//;s/\"$//')\n\
-             echo \"$op\" >> '{b}/ops'\n\
-             if [ \"$op\" = space ]; then cat '{b}/space.json'; exit 0; fi\n\
+             echo \"$op\" >> '{b}/ops'\nprintf '%s\\n' \"$req\" >> '{b}/requests'\n\
+             f='{b}/'$op\nif [ -f \"$f.json\" ]; then cat \"$f.json\"; if [ -f \"$f.next.json\" ]; then mv \"$f.next.json\" \"$f.json\"; fi; exit 0; fi\n\
              REAL='{real}'\nif [ -n \"$REAL\" ]; then printf '%s' \"$req\" | \"$REAL\"; exit $?; fi\n\
              if [ \"$op\" = init ]; then echo '{{\"event\":\"initialized\",\"created\":true}}'; exit 0; fi\n\
              echo \"{{\\\"event\\\":\\\"error\\\",\\\"message\\\":\\\"fake worker: $op\\\"}}\"; exit 1\n",
@@ -457,6 +587,39 @@ mod tests {
         fn ops(&self) -> Vec<String> {
             std::fs::read_to_string(self.base.join("ops")).unwrap_or_default().lines().map(str::to_string).collect()
         }
+
+        /// The operations since the last call, and their requests.
+        fn take_ops(&self) -> (Vec<String>, String) {
+            let ops = self.ops();
+            let requests = std::fs::read_to_string(self.base.join("requests")).unwrap_or_default();
+            let _ = std::fs::remove_file(self.base.join("ops"));
+            let _ = std::fs::remove_file(self.base.join("requests"));
+            (ops, requests)
+        }
+
+        /// What the worker answers to `op` from now on (`op` = "space.next": to the one
+        /// after the next).
+        fn answer(&self, op: &str, events: &[WorkerEvent]) {
+            let lines: Vec<String> = events.iter().map(|e| serde_json::to_string(e).unwrap()).collect();
+            std::fs::write(self.base.join(format!("{op}.json")), lines.join("\n") + "\n").unwrap();
+        }
+
+        fn status(&self) -> BackupStatus {
+            status::read(&self.s.prot.state_dir, "docs")
+        }
+
+        /// A job that ran well once, with nothing else around its runs than the backup and
+        /// the maintenance.
+        fn job_with_a_good_run(&self) -> BackupJob {
+            let state_dir = &self.s.prot.state_dir;
+            status::write(state_dir, "docs", &BackupStatus { last_ok_ms: Some(100), ..Default::default() }).unwrap();
+            history::push(state_dir, "docs", RunStats { ok: true, started_ms: 50, ..Default::default() }).unwrap();
+            let mut job = self.job(None);
+            job.definition.store = false;
+            job.restore_test.enabled = false;
+            job.maintenance.check_every_days = 0;
+            job
+        }
     }
 
     const NEARLY_FULL: &str = r#"{"event":"space","source":"filesystem","total_bytes":100000000000,"free_bytes":1000}"#;
@@ -501,6 +664,89 @@ mod tests {
                 .unwrap();
             assert_eq!(r, WorkerEvent::Snapshots { list: vec![] });
         }
+    }
+
+    fn retained(kept: u32, removed: u32) -> WorkerEvent {
+        WorkerEvent::Retained { timeline: RetentionTimeline { kept, removed, ..Default::default() } }
+    }
+
+    fn free(bytes: u64) -> WorkerEvent {
+        WorkerEvent::Space { source: SpaceSource::Filesystem, total_bytes: Some(100_000_000_000), free_bytes: Some(bytes) }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_destination_gets_room_before_a_refusal() {
+        let b = bench(None);
+        let job = b.job_with_a_good_run();
+        b.answer("retain", &[retained(3, 2)]);
+        b.answer("reclaim", &[WorkerEvent::Reclaimed { freed_bytes: 0, waiting_bytes: 5 << 30 }]);
+        // still full after it: refused, and the error says what is on its way
+        let (err, log) = b.run(job.clone(), NEARLY_FULL).await;
+        let err = err.expect("refused");
+        assert!(err.contains(error_codes::BACKUP_DESTINATION_FULL) && err.contains("5.00 GiB of unused data"), "{err}");
+        assert!(log.contains("retention before the run: 3 kept, 2 removed"), "{log}");
+        let (ops, requests) = b.take_ops();
+        assert_eq!(ops, ["init", "space", "retain", "reclaim", "space"]);
+        assert!(requests.contains(r#""before_run":true"#) && requests.contains(r#""free_bytes":1000"#));
+        assert_eq!(b.status().snapshots, 3);
+        // the next refused run removes no more versions: none was written since
+        let (err, _) = b.run(job.clone(), NEARLY_FULL).await;
+        assert!(err.is_some());
+        assert_eq!(b.take_ops().0, ["init", "space", "reclaim", "space"]);
+        // room now: the run goes on (to the fake worker's backup)
+        b.answer("space.next", &[free(50_000_000_000)]);
+        let (err, log) = b.run(job.clone(), NEARLY_FULL).await;
+        assert!(err.as_deref().is_some_and(|e| e.contains("fake worker: backup")), "{err:?} {log}");
+        assert_eq!(b.take_ops().0, ["init", "space", "reclaim", "space", "backup"]);
+        // a prune that fails is not the run's error: the refusal is
+        std::fs::remove_file(b.base.join("reclaim.json")).unwrap();
+        let (err, log) = b.run(job, NEARLY_FULL).await;
+        assert!(err.is_some_and(|e| e.contains(error_codes::BACKUP_DESTINATION_FULL)));
+        assert!(log.contains("the unused data was not removed"), "{log}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_retention_waits_while_files_cannot_be_read() {
+        let b = bench(None);
+        let job = b.job_with_a_good_run();
+        let plenty = serde_json::to_string(&free(50_000_000_000)).unwrap();
+        let version = |id: &str| WorkerEvent::BackedUp { snapshot: SnapshotEntry { id: id.into(), ..Default::default() } };
+        let unread = WorkerEvent::Unread { as_path: "/v/docs".into(), count: 2, samples: vec!["/v/docs/a: Input/output error".into()] };
+        b.answer("backup", &[unread, version("one")]);
+        b.answer("retain", &[retained(3, 4)]);
+        b.answer("prune", &[WorkerEvent::Pruned { removed_packs: 0, freed_bytes: 0 }]);
+        let (err, log) = b.run(job.clone(), &plenty).await;
+        assert_eq!(err, None, "{log}");
+        assert!(log.contains("retention on hold"), "{log}");
+        let (ops, requests) = b.take_ops();
+        assert_eq!(ops, ["init", "space", "backup", "retain", "prune", "stats"]);
+        assert!(requests.contains(r#""dry_run":true"#) && !requests.contains(r#""dry_run":false"#), "{requests}");
+        // the job says why: how many, which, and the versions that wait
+        let st = b.status();
+        let hold = st.retention_hold.expect("on hold");
+        assert_eq!((hold.count, hold.first.as_str(), hold.waiting), (2, "/v/docs/a: Input/output error", 4));
+        assert_eq!(st.snapshots, 7);
+        let told = |b: &Bench| b.notes.take().iter().filter(|e| e.code == "backup.unread").count();
+        assert_eq!(told(&b), 1);
+        // the same file at the next run: still on hold since the first one, not told again
+        let (err, log) = b.run(job.clone(), &plenty).await;
+        assert_eq!(err, None, "{log}");
+        assert_eq!(b.status().retention_hold.map(|h| h.since_ms), Some(hold.since_ms));
+        assert_eq!(told(&b), 0);
+        b.take_ops();
+        // the destination full meanwhile: no version goes, and the refusal names the file
+        b.answer("reclaim", &[WorkerEvent::Reclaimed { freed_bytes: 0, waiting_bytes: 0 }]);
+        let (err, _) = b.run(job.clone(), NEARLY_FULL).await;
+        assert!(err.is_some_and(|e| e.contains("/v/docs/a: Input/output error")));
+        assert_eq!(b.take_ops().0, ["init", "space", "reclaim", "space"]);
+        let ev = b.notes.take();
+        assert!(ev.iter().any(|e| e.code == "backup.destination_full" && e.fields["held"] == "2"), "{ev:?}");
+        // a run that reads everything: the retention runs again by itself
+        b.answer("backup", &[version("two")]);
+        let (err, log) = b.run(job, &plenty).await;
+        assert_eq!(err, None, "{log}");
+        assert!(b.take_ops().1.contains(r#""dry_run":false"#));
+        assert_eq!((b.status().retention_hold, b.status().snapshots), (None, 3));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

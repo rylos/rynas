@@ -17,7 +17,7 @@ fn lvm(args: &[&str]) -> Result<String, String> {
 }
 
 /// A snapshot made for one run.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Snap {
     pub vg: String,
     pub name: String,
@@ -30,6 +30,25 @@ impl Snap {
             eprintln!("{e}");
         }
     }
+
+    /// An error when the snapshot ran out of its room (more was written to the volume than it
+    /// could hold): the kernel dropped it, and every read of it fails. A state that cannot be
+    /// read is no error.
+    pub fn usable(&self) -> Result<(), String> {
+        match lvm(&["lvs", "--noheadings", "-o", "lv_attr", &format!("{}/{}", self.vg, self.name)]) {
+            Ok(attr) if invalid(&attr) => Err(format!(
+                "the LVM snapshot {}/{} ran out of room while the backup read it (too much was written to the volume): no version was saved; leave more free space in the volume group",
+                self.vg, self.name
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `lv_attr` of a snapshot the kernel dropped: its fifth character (the state) is `I`
+/// (invalid), or `S` (invalid and suspended).
+fn invalid(attr: &str) -> bool {
+    matches!(attr.trim().as_bytes().get(4), Some(b'I' | b'S'))
 }
 
 /// Why there is no snapshot of a volume.
@@ -112,7 +131,7 @@ pub fn cleanup_leftovers() {
 
 #[cfg(test)]
 mod tests {
-    use super::cow_room;
+    use super::{cow_room, invalid};
     const MIB: u64 = 1 << 20;
     const GB: u64 = 1_000_000_000;
 
@@ -129,5 +148,15 @@ mod tests {
         // nothing free
         assert_eq!(cow_room(GB, 0), None);
         assert_eq!(cow_room(GB, 255 * MIB), None);
+    }
+
+    #[test]
+    fn a_dropped_snapshot() {
+        assert!(!invalid("  swi-aos---\n"));
+        assert!(invalid("  swi-Ios---\n"));
+        assert!(invalid("swi-Sos---"));
+        // thin
+        assert!(!invalid("  Vri-aotz-k\n"));
+        assert!(!invalid(""));
     }
 }

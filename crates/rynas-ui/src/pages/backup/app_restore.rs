@@ -176,6 +176,8 @@ pub fn app_restore_dialog(job: String, stack: String, snapshot: String, close: C
         Some(Ok(p)) => {
             let exists = p.exists;
             let has_dumps = !p.dumps.is_empty();
+            // also while "dumps" is chosen and this version has none: the way back to the files
+            let db_choice = has_dumps || database.with_untracked(|d| d == "dumps");
             view! {
                 {p.problems.iter().filter(|x| !said_by_folder(&p, x)).map(|x| {
                     let tone = if blocks(x.kind) { Tone::Err } else { Tone::Warn };
@@ -188,7 +190,7 @@ pub fn app_restore_dialog(job: String, stack: String, snapshot: String, close: C
                     }.into_any())
                 }).collect_view()}
                 {exists.then(|| switch("bk.ar.replace", Some("bk.ar.replace_help"), replace.into(), Callback::new(move |v| replace.set(v))))}
-                {has_dumps.then(|| view! {
+                {db_choice.then(|| view! {
                     {segmented("bk.ar.database", DATABASE, database.into(), Callback::new(move |v| database.set(v)))}
                     <p class="field-help">{move || t(if database.get() == "dumps" { "bk.ar.db.dumps_help" } else { "bk.ar.db.files_help" })}</p>
                 })}
@@ -241,7 +243,8 @@ pub fn app_restore_dialog(job: String, stack: String, snapshot: String, close: C
     let body = view! {
         {version_pick}
         {volume_pick}
-        {text_field("bk.ar.rename", rename.into(), Callback::new(move |v| rename.set(v)), Signal::derive(|| None), In { mono: true, maxlength: 64, help: Some("bk.ar.rename_help"), ..In::default() })}
+        // replacing was agreed for the stack shown until now, not for one of another name
+        {text_field("bk.ar.rename", rename.into(), Callback::new(move |v| { replace.set(false); rename.set(v); }), Signal::derive(|| None), In { mono: true, maxlength: 64, help: Some("bk.ar.rename_help"), ..In::default() })}
         {switch("bk.ar.start", Some("bk.ar.start_help"), start.into(), Callback::new(move |v| start.set(v)))}
         {plan_view}
         {crate::form::form_error(error)}

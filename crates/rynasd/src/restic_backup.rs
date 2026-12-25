@@ -533,6 +533,14 @@ fn sweep(s: &ResticSvc) {
             rynas_backup::space::remove(&s.prot.state_dir, job);
             continue;
         }
+        // issue #114: the state of its drive (`<job>.drive.json`)
+        if let Some(job) = n.strip_suffix(".drive.json")
+            && rynas_backup::valid_job_name(job)
+            && !live.contains(job)
+        {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
         let Some((job, ext)) = n.rsplit_once('.') else { continue };
         if matches!(ext, "json" | "secrets") && rynas_backup::valid_job_name(job) && !live.contains(job) {
             if ext == "json" {
@@ -1296,6 +1304,8 @@ where
     let busy = reserve(s, job)?;
     let (key, token) = (busy.key.clone(), busy.token);
     let workers = s.workers.clone();
+    // issue #114: the job whose drive a run was announced for
+    let run_of = (kind == "backup.run").then(|| job.name.clone());
     // on an error the closure (and the reservation in it) is dropped: the slot is freed
     let id = s.prot.ops.tasks.spawn(kind, who, move |ctx| async move {
         let _busy = busy;
@@ -1305,7 +1315,17 @@ where
                 ctx.log("waiting for another backup operation to finish");
                 tokio::select! {
                     p = workers.acquire_owned() => p.map_err(|e| e.to_string())?,
-                    _ = ctx.token().cancelled() => return Err("cancelled".into()),
+                    _ = ctx.token().cancelled() => {
+                        // the run never begins, so it never gives its plugged drive back
+                        // itself: each later plug-in would find the job still running
+                        if let Some(job) = run_of
+                            && let Some(usb) = removable::usb()
+                        {
+                            usb.end(&job, rynas_backup::removable::JobEnd::Interrupted, &ctx).await;
+                            usb.take_unplugged(&job);
+                        }
+                        return Err("cancelled".into());
+                    }
                 }
             }
         };
@@ -1352,6 +1372,18 @@ fn bytes(n: u64) -> String {
     rynas_api_types::units::human_bytes(n)
 }
 
+/// The removable drives a worker writes to (a local repository, a restore's folder): not
+/// unmounted nor powered off until dropped.
+fn hold_written(s: &ResticSvc, req: &WorkerRequest) -> Result<Vec<crate::removable::DriveWrites>, String> {
+    let mut held = Vec::new();
+    if let Some(r) = s.prot.ops.removable.get() {
+        for p in rynas_backup::runner::write_paths(req) {
+            held.extend(r.hold_writing(&p)?);
+        }
+    }
+    Ok(held)
+}
+
 async fn op(
     s: &ResticSvc,
     job: &BackupJob,
@@ -1377,6 +1409,7 @@ async fn op_in(
         unit,
         ..Default::default()
     };
+    let held = hold_written(s, &req)?;
     let mut changed = Vec::new();
     let mut f = follow(ctx);
     // forget, prune, check, restore: the kept browser answers go before and after
@@ -1388,6 +1421,7 @@ async fn op_in(
         f(ev)
     })
     .await;
+    drop(held);
     repo_changed(job);
     store_changed(s, job, &changed, Some(ctx));
     r
@@ -1783,8 +1817,9 @@ fn drop_snapshots(snaps: &[TempSnap], ctx: &TaskCtx) {
     }
 }
 
-/// Containers of `stack` that are running (`docker ps` by compose project).
-async fn stack_containers(stack: &str) -> Vec<String> {
+/// Containers of `stack` that are running (`docker ps` by compose project); an error when
+/// Docker does not answer (never "nothing runs").
+async fn stack_containers(stack: &str) -> Result<Vec<String>, String> {
     let out = rynas_tasks::Cmd::new("docker")
         .args(["ps", "-q", "--filter"])
         .arg(format!("label=com.docker.compose.project={stack}"))
@@ -1792,12 +1827,15 @@ async fn stack_containers(stack: &str) -> Vec<String> {
         .run(None, None)
         .await;
     match out {
-        Ok(o) if o.success() => o.stdout.split_whitespace().map(str::to_string).collect(),
-        _ => Vec::new(),
+        Ok(o) if o.success() => Ok(o.stdout.split_whitespace().map(str::to_string).collect()),
+        Ok(o) => Err(o.stderr.trim().to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-async fn docker(args: &[&str], ids: &[String], ctx: &TaskCtx) {
+/// `docker stop` / `docker start` of `ids`; a failure is logged and one of the run's warnings
+/// (data read while an app writes it, or an app left stopped).
+async fn docker(args: &[&str], ids: &[String], ctx: &TaskCtx, warnings: &mut Vec<String>) {
     if ids.is_empty() {
         return;
     }
@@ -1807,9 +1845,14 @@ async fn docker(args: &[&str], ids: &[String], ctx: &TaskCtx) {
         .timeout(Duration::from_secs(300))
         .run(None, None)
         .await;
-    if !matches!(&r, Ok(o) if o.success()) {
-        ctx.log(&format!("warning: docker {} failed", args.join(" ")));
-    }
+    let why = match r {
+        Ok(o) if o.success() => return,
+        Ok(o) => o.stderr.trim().to_string(),
+        Err(e) => e.to_string(),
+    };
+    let w = format!("docker {} failed: {why}", args.join(" "));
+    ctx.log(&format!("warning: {w}"));
+    warnings.push(w);
 }
 
 async fn run_job(
@@ -1865,6 +1908,13 @@ async fn run_job(
     }
     if let WorkerEvent::Initialized { created: true } = op(s, job, &spec, WorkerOp::Init, ctx).await? {
         ctx.log("repository created");
+        // another disk under the same mount point, or a changed destination: said, or the
+        // earlier versions would seem to have vanished
+        if status::read(&s.prot.state_dir, &job.name).last_ok_ms.is_some() {
+            let w = "the destination held no repository and a new one was created: the versions of the earlier runs are not in it (another disk, or a changed destination?)".to_string();
+            ctx.log(&format!("warning: {w}"));
+            warnings.push(w);
+        }
         // B3: a new repository holds no definition yet, whatever was written before
         definition::repository_created(&s.prot.state_dir, &job.name);
     }
@@ -1905,7 +1955,12 @@ async fn run_job(
         for st in job.stop_stacks.iter().chain(app_stops.iter()) {
             // `docker ps` lists the newest first: stopped in that order (dependents before
             // what they depend on), started again oldest first, as compose created them
-            let ids = stack_containers(st).await;
+            let ids = stack_containers(st).await.unwrap_or_else(|e| {
+                let w = format!("stack {st}: not stopped, its data is read while it may run: {e}");
+                ctx.log(&format!("warning: {w}"));
+                warnings.push(w);
+                Vec::new()
+            });
             if !ids.is_empty() {
                 let mut start_order = ids.clone();
                 start_order.reverse();
@@ -1916,7 +1971,7 @@ async fn run_job(
                     r.stopped_containers = all;
                 });
                 ctx.log(&format!("stopping stack {st}"));
-                docker(&["stop"], &ids, ctx).await;
+                docker(&["stop"], &ids, ctx, warnings).await;
                 let mut all = start_order;
                 all.append(&mut stopped);
                 stopped = all;
@@ -2033,7 +2088,7 @@ async fn run_job(
     let restart_early = prepared.is_ok() && job.use_snapshot && !snaps.is_empty() && snaps.len() == live;
     if restart_early && !stopped.is_empty() {
         ctx.log("starting the stacks again");
-        docker(&["start"], &stopped, ctx).await;
+        docker(&["start"], &stopped, ctx, warnings).await;
         stopped.clear();
         record_run(&state_dir, &job.name, |r| r.stopped_containers.clear());
     }
@@ -2055,6 +2110,7 @@ async fn run_job(
         let unit = matches!(s.launch, Launch::Unit { .. }).then(|| rynas_backup::runner::unit_name(&job.name));
         record_run(&state_dir, &job.name, |r| r.unit = unit.clone().map(|u| format!("{u}.service")));
         let (mut read_b, mut added_b) = (0, 0);
+        let mut unread: Vec<(String, u64, Vec<String>)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut f = follow(ctx);
         let mut changed = Vec::new();
@@ -2063,10 +2119,12 @@ async fn run_job(
             unit,
             ..Default::default()
         };
+        let req = s.request(&job.name, spec.clone(), backup);
+        let held = hold_written(s, &req)?;
         let r = run_worker(
             &s.launch,
             &job.name,
-            &s.request(&job.name, spec.clone(), backup),
+            &req,
             ctx.token(),
             &limits,
             |ev: &WorkerEvent| {
@@ -2081,12 +2139,43 @@ async fn run_job(
                         written.push(snapshot.clone());
                     }
                     WorkerEvent::SecretChanged { name, content } => changed.push((name.clone(), content.clone())),
+                    WorkerEvent::Unread { as_path, count, samples } => {
+                        unread.push((as_path.clone(), *count, samples.clone()));
+                    }
                     _ => {}
                 }
                 f(ev)
             },
         )
         .await;
+        drop(held);
+        // the older versions may be the only ones with what this one misses: the retention
+        // waits (also when the run failed after a version was written)
+        let missing: u64 = unread.iter().map(|(_, n, _)| *n).sum();
+        let first = unread.iter().flat_map(|(_, _, f)| f).next().map(String::as_str).unwrap_or_default();
+        let mut st = status::read(&state_dir, &job.name);
+        let before = st.retention_hold.take();
+        // notified when it begins and when it gets worse, not at each run for months: the
+        // job's card shows it all along
+        let news = before.as_ref().is_none_or(|h| missing > h.count);
+        st.retention_hold =
+            rynas_backup::retention::hold_after(before, missing, first, r.is_ok(), rynas_tasks::now_ms());
+        let _ = status::write(&state_dir, &job.name, &st);
+        // a version without some of its files never passes for a whole one
+        if !unread.is_empty() {
+            for (path, n, first) in &unread {
+                let w = format!("{path}: {n} item(s) could not be read and are missing from the new version: {}", first.join("; "));
+                ctx.log(&format!("warning: {w}"));
+                warnings.push(w);
+            }
+            let w = "no old version is removed until a run reads everything again";
+            ctx.log(&format!("warning: {w}"));
+            warnings.push(w.into());
+            ctx.partial(format!("{missing} item(s) could not be read"));
+            if news {
+                alerts::unread(s, &job.name, missing, first);
+            }
+        }
         // a new snapshot (or a part of one): the browser reads the repository again
         repo_changed(job);
         store_changed(s, job, &changed, Some(ctx));
@@ -2100,7 +2189,7 @@ async fn run_job(
     .await;
     if !stopped.is_empty() {
         ctx.log("starting the stacks again");
-        docker(&["start"], &stopped, ctx).await;
+        docker(&["start"], &stopped, ctx, warnings).await;
     }
     // B6 (part 3): the monthly restore test, while the run's snapshots are still there
     if result.is_ok() {
@@ -2211,8 +2300,13 @@ fn child_subvolumes(root: &FsPath, limit: usize) -> (Vec<PathBuf>, bool) {
 async fn maintenance(s: &ResticSvc, job: &BackupJob, spec: &RepoSpec, ctx: &TaskCtx) -> Result<(), String> {
     let state_dir = &s.prot.state_dir;
     let now = rynas_tasks::now_ms();
-    // B1 retention: the rules, the thinning preset, the cap and the floors (package A)
-    retention::apply(s, job, spec, ctx).await?;
+    // B1 retention: the rules, the thinning preset, the cap and the floors (package A); on
+    // hold while the newest version misses files
+    if status::read(state_dir, &job.name).retention_hold.is_some() {
+        retention::held(s, job, spec, ctx).await?;
+    } else {
+        retention::apply(s, job, spec, ctx).await?;
+    }
     let st = status::read(state_dir, &job.name);
     if status::due(st.last_prune_ms, job.maintenance.prune_every_days, now) {
         if let WorkerEvent::Pruned { removed_packs, freed_bytes } = op(s, job, spec, WorkerOp::Prune, ctx).await? {
@@ -2608,6 +2702,7 @@ fn restore_in(
             .iter()
             .map(|p| p.trim_end_matches('/').to_string())
             .collect();
+        let paths = without_nested(&paths);
         let roots = roots_with(from.as_ref());
         let mut m = Moved::for_restore(conflict);
         if let Some(f) = from {
@@ -2620,6 +2715,14 @@ fn restore_in(
                 let root = root_of(&t, &roots).map(PathBuf::from).ok_or_else(|| format!("{t}: not restored"))?;
                 let staging = Staging::new(&root, FsPath::new(&t), 0).map_err(|e| format!("{t}: staging folder: {e}"))?;
                 ctx.log(&format!("restoring {} item(s) of version {} into {t}", paths.len(), short(&entry.id)));
+                let (places, own_names): (Vec<String>, bool) = if keep_paths {
+                    (paths.iter().map(|p| p.trim_start_matches('/').to_string()).collect(), true)
+                } else {
+                    places_below(&paths)
+                };
+                if !own_names {
+                    ctx.log("some items have the same name: each one is put below the folder it comes from");
+                }
                 let r = op(
                     &s2,
                     &job,
@@ -2636,23 +2739,24 @@ fn restore_in(
                 let res = match r {
                     Ok(_) => {
                         tokio::task::spawn_blocking(move || {
-                            for p in &paths {
-                                let rel = p.trim_start_matches('/');
-                                let src = staging.path.join(rel);
-                                let dst = if keep_paths {
-                                    PathBuf::from(&t).join(rel)
-                                } else {
-                                    match FsPath::new(p).file_name() {
-                                        Some(n) => PathBuf::from(&t).join(n),
-                                        None => {
-                                            m.error(FsPath::new(p), &std::io::Error::other("choose the folders to restore, not the top of the version"));
-                                            continue;
-                                        }
-                                    }
-                                };
-                                let (src, dst) = if keep_paths { from_missing_parent(src, dst) } else { (src, dst) };
+                            // folders moved whole because they were missing at the destination:
+                            // the other chosen items inside them came along
+                            let mut whole: Vec<PathBuf> = Vec::new();
+                            for (p, place) in paths.iter().zip(&places) {
+                                if place.is_empty() && !keep_paths {
+                                    m.error(FsPath::new(p), &std::io::Error::other("choose the folders to restore, not the top of the version"));
+                                    continue;
+                                }
+                                let staged = staging.path.join(p.trim_start_matches('/'));
+                                if whole.iter().any(|w| staged.starts_with(w)) {
+                                    continue;
+                                }
+                                let (src, dst) = from_missing_parent(staged.clone(), PathBuf::from(&t).join(place));
                                 if let Err(e) = merge_staged(&staging, &src, &root, &dst, &mut m) {
                                     m.error(&dst, &e);
+                                }
+                                if src != staged {
+                                    whole.push(src);
                                 }
                             }
                             // emptied here, off the runtime's threads
@@ -3039,6 +3143,43 @@ fn from_missing_parent(mut src: PathBuf, mut dst: PathBuf) -> (PathBuf, PathBuf)
     (src, dst)
 }
 
+/// The paths of a restore, each once and without those inside another chosen one: the folder
+/// brings them.
+fn without_nested(paths: &[String]) -> Vec<String> {
+    let mut all = std::collections::HashSet::new();
+    let once: Vec<&String> = paths.iter().filter(|p| all.insert(p.as_str())).collect();
+    once.into_iter()
+        .filter(|p| {
+            let mut at = p.as_str();
+            while let Some((up, _)) = at.rsplit_once('/') {
+                if !up.is_empty() && all.contains(up) {
+                    return false;
+                }
+                at = up;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
+/// Where each path lands below the chosen folder: under its own name (`true`), or, when two
+/// have the same name (`a/photos` and `b/photos`), all of them with their path from the
+/// folder they share (`false`): one never replaces, or hides, the files of the other.
+fn places_below(paths: &[String]) -> (Vec<String>, bool) {
+    let parts: Vec<Vec<&str>> = paths.iter().map(|p| p.trim_matches('/').split('/').collect()).collect();
+    let mut names = std::collections::HashSet::new();
+    if parts.iter().all(|c| names.insert(c.last().copied().unwrap_or_default())) {
+        return (parts.iter().map(|c| c.last().copied().unwrap_or_default().to_string()).collect(), true);
+    }
+    // the folders all of them are in, never an item itself
+    let mut shared = parts.iter().map(|c| c.len() - 1).min().unwrap_or(0);
+    for c in &parts {
+        shared = c.iter().zip(&parts[0]).take(shared).take_while(|(a, b)| a == b).count();
+    }
+    (parts.iter().map(|c| c[shared..].join("/")).collect(), false)
+}
+
 /// What [`merge_move`] did, and how it treats what is already there.
 #[derive(Default, Debug)]
 struct Moved {
@@ -3280,7 +3421,12 @@ fn merge_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CS
             renameat(sdir, sname, ddir, name.as_c_str())
         };
         match r {
-            Err(Errno::EXDEV) => copy_across_at(sdir, sname, ddir, &name, &sm)?,
+            Err(Errno::EXDEV) => {
+                if !copy_across_at(sdir, sname, ddir, &name, &sm)? {
+                    m.skipped.push(format!("{}: a device, pipe or socket, not restored to another filesystem", shown.display()));
+                    return Ok(());
+                }
+            }
             Err(e) => return Err(e.into()),
             Ok(()) => {}
         }
@@ -3374,27 +3520,45 @@ fn count_at(dir: &std::fs::File) -> u64 {
 
 /// A file or symlink copied next to the destination entry and renamed over it (another
 /// filesystem): the copy is made with `O_CREAT|O_EXCL|O_NOFOLLOW` in the destination
-/// folder's descriptor, and gets its owner, mode and time on its own descriptor.
-fn copy_across_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CStr, sm: &nix::sys::stat::FileStat) -> std::io::Result<()> {
-    use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
-    use nix::sys::stat::{Mode, fchmod};
-    use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, fchownat, symlinkat, unlinkat};
-    let mut tmp = b".".to_vec();
-    tmp.extend_from_slice(dname.to_bytes());
-    tmp.extend_from_slice(b".rynas-restore");
-    let tmp = CString::new(tmp)?;
+/// folder's descriptor, and gets its owner, mode and time on its own descriptor. `false`:
+/// a device, pipe or socket, not copied. A copy that fails (disk full) leaves nothing behind.
+fn copy_across_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dname: &CStr, sm: &nix::sys::stat::FileStat) -> std::io::Result<bool> {
+    use nix::fcntl::renameat;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    use std::hash::{Hash, Hasher};
+    // not made of the name itself: a name near the 255-byte limit leaves no room to add to it
+    let mut h = std::hash::DefaultHasher::new();
+    dname.to_bytes().hash(&mut h);
+    let tmp = CString::new(format!(".rynas-restore-{:016x}", h.finish()))?;
     let _ = unlinkat(ddir, tmp.as_c_str(), UnlinkatFlags::NoRemoveDir);
+    let done = copy_to_new(sdir, sname, ddir, &tmp, sm).and_then(|copied| {
+        if copied {
+            renameat(ddir, tmp.as_c_str(), ddir, dname)?;
+        }
+        Ok(copied)
+    });
+    if done.is_err() {
+        let _ = unlinkat(ddir, tmp.as_c_str(), UnlinkatFlags::NoRemoveDir);
+    }
+    done
+}
+
+/// The copy of [`copy_across_at`] under its temporary name `tmp`.
+fn copy_to_new(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, tmp: &CStr, sm: &nix::sys::stat::FileStat) -> std::io::Result<bool> {
+    use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
+    use nix::sys::stat::{Mode, fchmod};
+    use nix::unistd::{Gid, Uid, fchown, fchownat, symlinkat};
     let (uid, gid) = (Some(Uid::from_raw(sm.st_uid)), Some(Gid::from_raw(sm.st_gid)));
     let kind = sm.st_mode & libc::S_IFMT;
     if kind == libc::S_IFLNK {
         let target = readlinkat(sdir, sname)?;
-        symlinkat(target.as_os_str(), ddir, tmp.as_c_str())?;
-        let _ = fchownat(ddir, tmp.as_c_str(), uid, gid, AtFlags::AT_SYMLINK_NOFOLLOW);
+        symlinkat(target.as_os_str(), ddir, tmp)?;
+        let _ = fchownat(ddir, tmp, uid, gid, AtFlags::AT_SYMLINK_NOFOLLOW);
     } else if kind == libc::S_IFREG {
         let mut from = std::fs::File::from(openat(sdir, sname, OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC, Mode::empty())?);
         let mut to = std::fs::File::from(openat(
             ddir,
-            tmp.as_c_str(),
+            tmp,
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::from_bits_truncate(0o600),
         )?);
@@ -3409,10 +3573,9 @@ fn copy_across_at(sdir: &std::fs::File, sname: &CStr, ddir: &std::fs::File, dnam
         }
     } else {
         // devices, fifos, sockets: left in the staging folder (removed after)
-        return Ok(());
+        return Ok(false);
     }
-    renameat(ddir, tmp.as_c_str(), ddir, dname)?;
-    Ok(())
+    Ok(true)
 }
 
 async fn download(
@@ -3550,17 +3713,38 @@ fn is_temp_snapshot(path: &FsPath, job: &str) -> bool {
     path.is_absolute() && parent_ok && name_ok
 }
 
-/// The `always` after-backup hooks runs cut short by a rynasd stop owe: (job, apps with
-/// only those hooks), for [`recover`] to run once Docker answers.
-pub type OwedHooks = Vec<(String, Vec<rynas_api_types::backup::AppBackup>)>;
+/// What runs cut short by a rynasd stop still owe, for [`recover`] once Docker answers.
+#[derive(Default)]
+pub struct Owed {
+    /// Containers they had stopped and that did not start again: (job, ids). After a power
+    /// cut rynasd may be up before Docker, which leaves them off: nobody else starts them.
+    pub containers: Vec<(String, Vec<String>)>,
+    /// The `always` after-backup hooks: (job, apps with only those hooks).
+    pub hooks: Vec<(String, Vec<AppBackup>)>,
+}
+
+/// The start of a cut-short run's error while the stacks it had stopped are still off.
+const STILL_STOPPED: &str = "interrupted: rynasd stopped during the run; the stacks it had stopped were not started again: ";
+
+/// The result of a run cut short by a rynasd stop. With `still_stopped` (why its stacks are
+/// not back) it shows as a failure: of an interruption the interface says that everything was
+/// put back.
+fn set_interrupted(st: &mut BackupStatus, still_stopped: Option<String>) {
+    st.interrupted = still_stopped.is_none();
+    st.last_error = Some(match still_stopped {
+        None => "interrupted: rynasd stopped during the run".into(),
+        Some(e) => format!("{STILL_STOPPED}{e}"),
+    });
+}
 
 /// Puts back what runs cut short by a rynasd stop left: worker units stopped, Docker
-/// containers started, temporary snapshots deleted, downloads in flight removed. The lines
-/// say what was done (for the log); the hooks the runs still owe are answered, taken out of
-/// the state (run once, at this start).
-pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> (Vec<String>, OwedHooks) {
+/// containers started, temporary snapshots deleted, downloads in flight removed. Never waits
+/// for Docker: a new run of the job may start meanwhile, with temporary snapshots of the same
+/// names and a status of its own. The lines say what was done (for the log); what the runs
+/// still owe is answered, taken out of the state (done once, at this start).
+pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> (Vec<String>, Owed) {
     let mut log = Vec::new();
-    let mut owed: OwedHooks = Vec::new();
+    let mut owed = Owed::default();
     for u in host.stop_units(rynas_backup::runner::UNIT_PREFIX) {
         log.push(format!("leftover worker unit {u} stopped"));
     }
@@ -3574,10 +3758,15 @@ pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> (Vec<String>,
         }
         let mut st = status::read(state_dir, job);
         let Some(run) = st.run.take() else { continue };
+        let mut still_stopped = None;
         if !run.stopped_containers.is_empty() {
             match host.start_containers(&run.stopped_containers) {
                 Ok(()) => log.push(format!("{job}: {} stopped containers started again", run.stopped_containers.len())),
-                Err(e) => log.push(format!("{job}: starting the stopped containers failed: {e}")),
+                Err(e) => {
+                    log.push(format!("{job}: starting the stopped containers failed, tried again once Docker answers: {e}"));
+                    owed.containers.push((job.to_string(), run.stopped_containers.clone()));
+                    still_stopped = Some(e);
+                }
             }
         }
         for p in &run.temp_snapshots {
@@ -3600,12 +3789,11 @@ pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> (Vec<String>,
         if !run.owed_hooks.is_empty() {
             let names: Vec<&str> = run.owed_hooks.iter().map(|a| a.stack.as_str()).collect();
             log.push(format!("{job}: after-backup hooks of {} owed, run once Docker answers", names.join(", ")));
-            owed.push((job.to_string(), run.owed_hooks.clone()));
+            owed.hooks.push((job.to_string(), run.owed_hooks.clone()));
         }
         if st.last_end_ms.is_none_or(|t| t < run.started_ms) {
             st.last_end_ms = Some(rynas_tasks::now_ms());
-            st.last_error = Some("interrupted: rynasd stopped during the run".into());
-            st.interrupted = true;
+            set_interrupted(&mut st, still_stopped);
         }
         if let Err(e) = status::write(state_dir, job, &st) {
             log.push(format!("{job}: status not written: {e}"));
@@ -3614,13 +3802,39 @@ pub fn recover_with(state_dir: &FsPath, host: &dyn RecoverHost) -> (Vec<String>,
     (log, owed)
 }
 
-/// How long the hooks a stop left owed wait for Docker after rynasd's start.
+/// How long what a stop left owed waits for Docker after rynasd's start.
 const OWED_DOCKER_WAIT: Duration = Duration::from_secs(600);
 
-/// The hooks runs cut short by a stop owe ([`recover_with`]), once Docker answers (up to
-/// [`OWED_DOCKER_WAIT`]); a hook that fails, or Docker that never answers, is a
-/// notification to the administrator (an app may be left in its backup state).
-async fn run_owed_hooks(s: Arc<ResticSvc>, owed: OwedHooks) {
+/// The containers a cut-short run of `job` had stopped, now that Docker answers. The job's
+/// result says how it went, unless a new run wrote its own meanwhile.
+async fn start_owed(s: &ResticSvc, job: &str, ids: &[String]) {
+    let r = rynas_tasks::Cmd::new("docker")
+        .args(["start"])
+        .args(ids)
+        .timeout(Duration::from_secs(300))
+        .run(None, None)
+        .await;
+    let failed = match r {
+        Ok(o) if o.success() => None,
+        Ok(o) => Some(o.stderr.trim().to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    match &failed {
+        None => tracing::warn!(target: "rynas::audit", "backup {job}: {} stopped containers started again", ids.len()),
+        Some(e) => tracing::warn!(target: "rynas::audit", "backup {job}: starting the stopped containers failed: {e}"),
+    }
+    let mut st = status::read(&s.prot.state_dir, job);
+    if st.last_error.as_deref().is_some_and(|e| e.starts_with(STILL_STOPPED)) {
+        set_interrupted(&mut st, failed);
+        let _ = status::write(&s.prot.state_dir, job, &st);
+    }
+}
+
+/// What runs cut short by a stop owe ([`recover_with`]), once Docker answers (up to
+/// [`OWED_DOCKER_WAIT`]): their containers first, the hooks run inside them. A hook that
+/// fails, or Docker that never answers, is a notification to the administrator (an app may be
+/// left in its backup state).
+async fn run_owed(s: Arc<ResticSvc>, owed: Owed) {
     let until = Instant::now() + OWED_DOCKER_WAIT;
     let docker_up = loop {
         let info = rynas_tasks::Cmd::new("docker")
@@ -3636,7 +3850,12 @@ async fn run_owed_hooks(s: Arc<ResticSvc>, owed: OwedHooks) {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
-    for (job, apps) in owed {
+    if docker_up {
+        for (job, ids) in &owed.containers {
+            start_owed(&s, job, ids).await;
+        }
+    }
+    for (job, apps) in owed.hooks {
         let stacks: Vec<String> = apps.iter().map(|a| a.stack.clone()).collect();
         let failures = if docker_up {
             let j = job.clone();
@@ -3660,7 +3879,7 @@ async fn run_owed_hooks(s: Arc<ResticSvc>, owed: OwedHooks) {
 pub async fn recover(s: Arc<ResticSvc>) {
     let s2 = s.clone();
     let owed = tokio::task::spawn_blocking(move || {
-        let mut owed = Vec::new();
+        let mut owed = Owed::default();
         if !s2.dry {
             let (log, o) = recover_with(&s2.prot.state_dir, &HostRecover);
             for l in log {
@@ -3675,8 +3894,8 @@ pub async fn recover(s: Arc<ResticSvc>) {
     })
     .await
     .unwrap_or_default();
-    if !owed.is_empty() {
-        tokio::spawn(run_owed_hooks(s.clone(), owed));
+    if !owed.containers.is_empty() || !owed.hooks.is_empty() {
+        tokio::spawn(run_owed(s.clone(), owed));
     }
     // B3: a staged re-attach goes with its change as soon as it is discarded, and settles
     // when applied (package D): looked at with every change of a changeset
@@ -3921,8 +4140,9 @@ mod tests {
         let host = FakeHost { calls: Mutex::new(Vec::new()) };
         let (log, owed) = recover_with(&state, &host);
         // the hooks the run owed are answered, to run once Docker answers
-        assert_eq!(owed.len(), 1);
-        assert_eq!((owed[0].0.as_str(), owed[0].1[0].stack.as_str()), ("docs", "wiki"));
+        assert_eq!(owed.hooks.len(), 1);
+        assert_eq!((owed.hooks[0].0.as_str(), owed.hooks[0].1[0].stack.as_str()), ("docs", "wiki"));
+        assert!(owed.containers.is_empty(), "started at once");
         assert!(log.iter().any(|l| l.contains("after-backup hooks of wiki owed")), "{log:?}");
         let calls = host.calls.lock().unwrap().clone();
         assert_eq!(
@@ -3945,11 +4165,50 @@ mod tests {
         let host = FakeHost { calls: Mutex::new(Vec::new()) };
         let (_, owed) = recover_with(&state, &host);
         assert_eq!(host.calls.lock().unwrap().len(), 1);
-        assert!(owed.is_empty(), "owed hooks run once, at one start");
+        assert!(owed.hooks.is_empty(), "owed hooks run once, at one start");
         assert!(is_temp_snapshot(FsPath::new("/v/.rynas-backup/docs-12"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/.rynas-backup/docs-a"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/x/docs-1"), "docs"));
         assert!(!is_temp_snapshot(FsPath::new("/v/.rynas-backup/docsx-1"), "docs"));
+    }
+
+    /// Docker not up yet at rynasd's start: the snapshots and the status are settled at once (a
+    /// new run may start any moment), the containers are left for when it answers and the job
+    /// does not say that all was put back.
+    #[test]
+    fn recovery_does_not_wait_for_docker() {
+        struct NoDocker;
+        impl RecoverHost for NoDocker {
+            fn stop_units(&self, _: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn start_containers(&self, _: &[String]) -> Result<(), String> {
+                Err("failed to connect to the docker API".into())
+            }
+            fn destroy_snapshot(&self, path: &FsPath) -> Result<(), String> {
+                std::fs::remove_dir(path).map_err(|e| e.to_string())
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let snap = t.path().join("volume1/.rynas-backup/docs-0");
+        std::fs::create_dir_all(&snap).unwrap();
+        let run = RunState {
+            started_ms: 10,
+            stopped_containers: vec!["db".into()],
+            temp_snapshots: vec![snap.display().to_string()],
+            ..Default::default()
+        };
+        status::write(&state, "docs", &BackupStatus { run: Some(run), ..Default::default() }).unwrap();
+        let (_, owed) = recover_with(&state, &NoDocker);
+        assert_eq!(owed.containers, [("docs".to_string(), vec!["db".to_string()])]);
+        assert!(!snap.exists());
+        let mut st = status::read(&state, "docs");
+        assert!(st.run.is_none() && !st.interrupted);
+        assert!(st.last_error.as_deref().is_some_and(|e| e.starts_with(STILL_STOPPED) && e.contains("docker API")));
+        // started later
+        set_interrupted(&mut st, None);
+        assert!(st.interrupted && !st.last_error.unwrap().contains("stacks"));
     }
 
     /// "Backups" in File and the SMB share read folders from the read cache: a run or a
@@ -4038,6 +4297,24 @@ mod tests {
         // nothing missing: the pair as given
         let (from, to) = from_missing_parent(st2.join("x"), dst.join("a.txt"));
         assert_eq!((from, to), (st2.join("x"), dst.join("a.txt")));
+    }
+
+    #[test]
+    fn chosen_items_with_the_same_name_stay_apart() {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // an item inside another chosen one comes with it; a longer name is not inside
+        assert_eq!(
+            without_nested(&v(&["/v/a/b/c", "/v/a", "/v/ab", "/v/a", "/v/a/b"])),
+            v(&["/v/a", "/v/ab"])
+        );
+        assert_eq!(places_below(&v(&["/v/a/x", "/v/b/y"])), (v(&["x", "y"]), true));
+        assert_eq!(places_below(&v(&["/v/a"])), (v(&["a"]), true));
+        assert_eq!(
+            places_below(&v(&["/v/a/photos", "/v/b/photos", "/v/list.txt"])),
+            (v(&["a/photos", "b/photos", "list.txt"]), false)
+        );
+        assert_eq!(places_below(&v(&["/v/a", "/w/a"])), (v(&["v/a", "w/a"]), false));
+        assert_eq!(places_below(&v(&["/v/a/a", "/v/a/b/a"])), (v(&["a", "b/a"]), false));
     }
 
     /// A share user's symlink in a restore's path is refused or replaced, never written

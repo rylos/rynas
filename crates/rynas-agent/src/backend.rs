@@ -19,7 +19,11 @@ pub struct NasBackend {
     client: Arc<Client>,
     /// `/api/v1/pcbackup/repo/<group>`.
     prefix: String,
+    /// Asked just before a version is written ([`NasBackend::before_version`]).
+    check: Option<Check>,
 }
+
+type Check = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 impl std::fmt::Debug for NasBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,7 +40,16 @@ impl NasBackend {
         NasBackend {
             client,
             prefix: format!("/api/v1/pcbackup/repo/{group}"),
+            check: None,
         }
+    }
+
+    /// The version (the snapshot file, written last) is sent only when `check` passes: its
+    /// error fails the backup, and no incomplete version is left on the NAS, where this PC
+    /// could not delete it.
+    pub fn before_version(mut self, check: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> NasBackend {
+        self.check = Some(Box::new(check));
+        self
     }
 
     pub fn backends(self) -> RepositoryBackends {
@@ -127,6 +140,11 @@ impl WriteBackend for NasBackend {
     }
 
     fn write_bytes(&self, tpe: FileType, id: &Id, _cacheable: bool, content: rustic_core::BytesList) -> RusticResult<()> {
+        if tpe == FileType::Snapshot
+            && let Some(check) = &self.check
+        {
+            check().map_err(err)?;
+        }
         let path = self.path(tpe, id);
         let slices: Vec<&[u8]> = content.slice().iter().map(|b| b.as_ref()).collect();
         let mut failures = 0u32;

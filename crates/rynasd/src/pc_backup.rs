@@ -2177,8 +2177,7 @@ fn parse_manifest(b: &[u8]) -> ManifestRead {
 }
 
 /// "Ready for bare metal": a manifest in a newest snapshot, every subvolume it needs
-/// received, a root and a known boot loader. `manifest`: (snapshot, its NAS time, what was
-/// read).
+/// received, a root and a known boot loader. `manifest`: (snapshot, its time, what was read).
 fn bare_metal(
     complete_groups: &BTreeSet<String>,
     manifest: Option<(String, Option<u64>, ManifestRead)>,
@@ -2253,18 +2252,37 @@ fn sleeping_state(cached: ReceiveState, received: bool, missed: bool) -> Receive
 /// The folder's "nothing arrives" notification once nothing arrived for its alert time (or,
 /// never anything, since it was made): `late` (a warning) when its agent missed a backup while
 /// the PC was on (state `Late`); `quiet` (a notice) when nothing tells whether the PC is on
-/// (`signal` false: btrbk, or no live agent). A PC with a live agent that is merely off:
-/// neither (the console shows how long it has not been seen).
-fn freshness_alert(v: &PcTarget, signal: bool, now: u64) -> (bool, bool) {
+/// (btrbk, or no live agent). A PC with a live agent that is merely off opens
+/// neither (the console shows how long it has not been seen), but one already open stays
+/// (`open`, false while the PC's backups are paused) until a snapshot arrives: a PC turned
+/// off, or on again and not late yet, brings none.
+///
+/// `missed`: the agent's word ([`PcBackup::missed`]), `None` when nothing tells. A folder that
+/// cannot be read (its volume locked, a disk missing) receives nothing either: the same rules,
+/// from the last receive its record keeps ([`Stored::last_received_ms`]); without one nothing
+/// opens.
+fn freshness_alert(v: &PcTarget, missed: Option<bool>, open: bool, now: u64) -> (bool, bool) {
     let hours = v.alert_after_hours();
     let since = v.last_received_ms.unwrap_or(v.created_at_ms);
     let old = hours > 0 && now > since.saturating_add(u64::from(hours) * HOUR_MS);
-    match v.state {
+    let state = match v.state {
+        ReceiveState::Missing if v.last_received_ms.is_some() => sleeping_state(ReceiveState::Ok, true, missed == Some(true)),
+        s => s,
+    };
+    match state {
         ReceiveState::Late => (old, false),
         // `Waiting`: the folder has nothing yet (a PC set up wrong never sends a first one)
-        ReceiveState::Ok | ReceiveState::Waiting if !signal => (false, old),
-        _ => (false, false),
+        ReceiveState::Ok | ReceiveState::Waiting if missed.is_none() => (false, old),
+        _ => (open && old, false),
     }
+}
+
+/// The resolution of the late notification `key` of `device` closed by a pause or by its
+/// alert turned off (both methods): nothing arrived, so never "backups arrive again".
+pub(crate) fn late_closed(key: String, device: &str) -> rynas_api_types::notify::NewEvent {
+    let mut ev = resolved(NotifyCategory::Backup, "pcbackup", key, format!("No longer waiting for backups from {device}"));
+    ev.body = "Its backups are paused or its late alert is off. Nothing new arrived.".into();
+    field(code(ev, "pcbackup.late_closed"), "device", device)
 }
 
 /// Facts the alerts of one device are worked out from.
@@ -2487,6 +2505,10 @@ struct Stored {
     /// Fed by `rynas-agent` over HTTPS (no key line, retention on the NAS).
     #[serde(default)]
     agent: bool,
+    /// When the last snapshot arrived, as last seen in the folder ([`PcBackup::keep_view`]):
+    /// the late alert goes on from it while the folder cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_received_ms: Option<u64>,
 }
 
 impl Stored {
@@ -2765,6 +2787,8 @@ impl rynas_btrfs::pcspace::Hooks for MeasureHooks<'_> {
 pub type AgentRemoved = Box<dyn Fn(&str, u64) + Send + Sync>;
 /// See [`PcBackup::agent_missed`].
 pub type AgentMissed = Box<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+/// See [`PcBackup::agent_paused`].
+pub type AgentPaused = Box<dyn Fn(&str) -> bool + Send + Sync>;
 /// See [`PcBackup::agent_running`].
 pub type AgentRunning = Box<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 /// See [`PcBackup::agent_link`].
@@ -2813,6 +2837,10 @@ pub struct PcBackup {
     /// (`None`: no live agent, nothing tells whether the PC is on), set once at start
     /// ([`crate::pc_agent::PcAgent::bind_btrfs`]).
     pub agent_missed: std::sync::OnceLock<AgentMissed>,
+    /// Whether the backups of the live agent paired under a device name are paused (its own
+    /// plan, or every task of the NAS), set once at start
+    /// ([`crate::pc_agent::PcAgent::bind_btrfs`]).
+    pub agent_paused: std::sync::OnceLock<AgentPaused>,
     /// When the run the live agent of a device is sending now started (`None`: no run going),
     /// set once at start ([`crate::pc_agent::PcAgent::bind_btrfs`]).
     pub agent_running: std::sync::OnceLock<AgentRunning>,
@@ -2923,16 +2951,16 @@ impl PcBackup {
         hostname: String,
     ) -> Arc<Self> {
         let path = Self::reg_path(&state_dir);
-        let reg: Registry = match std::fs::read(&path).map(|b| serde_json::from_slice(&b)) {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
+        let reg: Registry = match std::fs::read(&path).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
+            Err(e) => {
                 // kept aside: the next write would replace it (the folders and their keys)
                 let aside = path.with_extension(format!("json.unreadable-{}", rynas_tasks::now_ms()));
                 let kept = std::fs::rename(&path, &aside);
-                tracing::error!("pc backup: {} does not parse ({e}): starting without folders; the file is kept as {} ({kept:?})", path.display(), aside.display());
+                tracing::error!("pc backup: {} cannot be read ({e}): starting without folders; the file is kept as {} ({kept:?})", path.display(), aside.display());
                 Registry::default()
             }
-            Err(_) => Registry::default(),
         };
         Arc::new(Self {
             ops,
@@ -2948,6 +2976,7 @@ impl PcBackup {
             sending: Mutex::new(BTreeSet::new()),
             on_agent_removed: std::sync::OnceLock::new(),
             agent_missed: std::sync::OnceLock::new(),
+            agent_paused: std::sync::OnceLock::new(),
             agent_running: std::sync::OnceLock::new(),
             agent_link: std::sync::OnceLock::new(),
             facts: Mutex::new(BTreeMap::new()),
@@ -3054,7 +3083,9 @@ impl PcBackup {
                 }
             };
             if let Some(r) = read {
-                return Some((e.name.clone(), receive::otime_ms(e), r));
+                // the time in its name, by the PC's clock as the manifest's: a snapshot sent
+                // days after it was taken, or a PC with a wrong clock, has no stale manifest
+                return Some((e.name.clone(), snap_ms(e), r));
             }
         }
         None
@@ -3190,7 +3221,8 @@ impl PcBackup {
             state,
             snapshots: s.list.iter().filter(|x| !x.incomplete && !x.not_subvolume).count() as u32,
             incomplete: s.incomplete,
-            last_received_ms: s.last_received_ms,
+            // a folder that cannot be read: as last seen
+            last_received_ms: if present { s.last_received_ms } else { t.last_received_ms },
             groups: s.groups,
             usage: t.usage,
             usage_stale,
@@ -3561,6 +3593,11 @@ impl PcBackup {
         self.agent_missed.get().and_then(|f| f(device))
     }
 
+    /// See [`PcBackup::agent_paused`] (false before it is bound).
+    fn paused(&self, device: &str) -> bool {
+        self.agent_paused.get().is_some_and(|f| f(device))
+    }
+
     /// See [`PcBackup::agent_running`] (`None` before it is bound).
     fn running_since(&self, device: &str) -> Option<u64> {
         self.agent_running.get().and_then(|f| f(device))
@@ -3618,9 +3655,19 @@ impl PcBackup {
     }
 
     /// Keeps `view` of `device` as the freshness check's last view (the stand-in while the
-    /// folder's disks sleep) with what changes its alerts by time alone, and re-arms the
-    /// retention timer; returns the view's target.
+    /// folder's disks sleep) with what changes its alerts by time alone, records the last
+    /// receive when it changed, and re-arms the retention timer; returns the view's target.
     fn keep_view(&self, device: &str, view: View) -> PcTarget {
+        let (path, last) = (&view.target.path, view.target.last_received_ms);
+        let news = |t: &Stored| t.path == *path && t.last_received_ms != last;
+        if view.target.state != ReceiveState::Missing && self.reg.lock().unwrap().targets.get(device).is_some_and(news) {
+            // not written: the next look tries again
+            let _ = self.edit(|r| {
+                if let Some(t) = r.targets.get_mut(device) {
+                    t.last_received_ms = last;
+                }
+            });
+        }
         {
             let mut due = self.due.lock().unwrap();
             let d = due.entry(device.to_string()).or_default();
@@ -3708,7 +3755,8 @@ impl PcBackup {
             if f.agent {
                 v.state = sleeping_state(v.state, v.last_received_ms.is_some(), missed == Some(true));
             }
-            let (late, quiet) = freshness_alert(&v, missed.is_some(), now);
+            let open = f.alerted && !self.paused(&f.device);
+            let (late, quiet) = freshness_alert(&v, missed, open, now);
             if (late || quiet) != f.alerted {
                 return Some(now);
             }
@@ -3769,12 +3817,23 @@ impl PcBackup {
         self.waiting_paths().iter().any(|p| self.folder_awake(p))
     }
 
+    /// A folder gone at the last look (its volume locked or not mounted yet) is there again
+    /// (blocking).
+    pub fn folder_back(&self) -> bool {
+        let gone: BTreeSet<String> =
+            self.last_views.lock().unwrap().iter().filter(|(_, v)| v.state == ReceiveState::Missing).map(|(d, _)| d.clone()).collect();
+        if gone.is_empty() {
+            return false;
+        }
+        let paths: Vec<String> = self.reg.lock().unwrap().targets.iter().filter(|(d, _)| gone.contains(*d)).map(|(_, t)| t.path.clone()).collect();
+        paths.iter().any(|p| self.host.folder_meta(Path::new(p)).is_some())
+    }
+
     /// Opens or closes the notifications of `d` from its view `v` ([`Self::check_freshness`],
     /// and right after a receive).
     fn alerts_of(&self, d: &str, t: &Stored, v: &PcTarget, now: u64) {
-        let missed = self.missed(d).is_some();
         let hours = v.alert_after_hours();
-        let (late, quiet) = freshness_alert(v, missed, now);
+        let (late, quiet) = freshness_alert(v, self.missed(d), t.alerted && !self.paused(d), now);
         if (late || quiet) != t.alerted {
             let key = format!("pcbackup:late:{d}");
             // nothing ever received: counted from when the folder was made, as the alert is
@@ -3811,6 +3870,9 @@ impl PcBackup {
                 let ev = field(code(ev, "pcbackup.late"), "device", d);
                 let ev = field(ev, "days", if since_h >= 48 { days.to_string() } else { String::new() });
                 field(field(field(ev, "hours", since_h), "alert_hours", hours), "alert_days", t.alert_days)
+            } else if hours == 0 || since_h >= u64::from(hours) {
+                // still nothing new: a pause, or the alert turned off
+                late_closed(key, d)
             } else {
                 let mut ev = resolved(NotifyCategory::Backup, "pcbackup", key, format!("Backups from {d} arrive again"));
                 ev.body = format!("{d} sent a snapshot to {}.", t.path);
@@ -3853,13 +3915,18 @@ impl PcBackup {
             v.state = sleeping_state(v.state, v.last_received_ms.is_some(), self.missed(device) == Some(true));
             return Some(v);
         }
-        let quiet = !t.alerted && freshness_alert(&v, self.missed(device).is_some(), now) == (false, false);
+        let quiet = !t.alerted && freshness_alert(&v, self.missed(device), false, now) == (false, false);
         quiet.then_some(v)
     }
 
     /// The notifications besides "late": key → (code, event) of what is wrong now, compared
     /// with the open ones.
     fn other_alerts(&self, d: &str, t: &Stored, v: &PcTarget) {
+        // a folder that cannot be read (its volume is locked or not mounted) says nothing about
+        // what was wrong in it: what is open stays, never "backed up again" or "enough space"
+        if v.state == ReceiveState::Missing {
+            return;
+        }
         let gib = |b: u64| format!("{:.1}", b as f64 / (1u64 << 30) as f64);
         let mut now_open: BTreeMap<String, (String, rynas_api_types::notify::NewEvent)> = BTreeMap::new();
         for i in &v.issues {
@@ -4060,7 +4127,6 @@ impl PcBackup {
         out
     }
 
-    /// The folders of every device (the sudoers lines).
     /// The folders of the PCs that send over SSH (the sudoers lines); agent folders need none.
     fn roots(&self) -> Vec<String> {
         self.reg.lock().unwrap().targets.values().filter(|t| !t.agent).map(|t| t.path.clone()).collect()
@@ -4491,7 +4557,25 @@ pub fn spawn_watch(svc: Arc<PcBackup>) {
     tokio::spawn(async move {
         let _ = tokio::task::spawn_blocking(move || s.clear_all_staging()).await;
     });
+    tokio::spawn(follow_mounts(svc.clone()));
     spawn_retention_timer(svc);
+}
+
+/// How long the mounts must be quiet before the folders gone are looked for again.
+const MOUNTS_SETTLE: Duration = Duration::from_secs(3);
+
+/// A volume mounted or unlocked after the first pass: its folders were gone at the last look,
+/// and nothing in them changes by time alone, so without this a folder fed over SSH got no
+/// retention and no notice until the next change of its settings. Events only, no loop.
+async fn follow_mounts(svc: Arc<PcBackup>) {
+    let mut rx = crate::sysevents::subscribe();
+    while crate::sysevents::next_burst(&mut rx, MOUNTS_SETTLE, |e| *e == crate::sysevents::SysEvent::Mounts).await {
+        let s = svc.clone();
+        if tokio::task::spawn_blocking(move || s.folder_back()).await.unwrap_or(false) {
+            svc.pass_wanted.store(true, std::sync::atomic::Ordering::Relaxed);
+            svc.rearm();
+        }
+    }
 }
 
 /// The first retention pass after rynasd starts (as the scheduler task did two minutes after
@@ -4960,6 +5044,14 @@ impl PcBackup {
             let before = scan(&s)?;
             if before.iter().any(|e| e.name == snapshot) {
                 return Err(Error::new(StatusCode::CONFLICT, error_codes::ALREADY_EXISTS, format!("{snapshot} is already on the NAS")));
+            }
+            if let Some(last) = receive::backdated(&snapshot, &before, rynas_tasks::now_ms()) {
+                return Err(Error::new(
+                    StatusCode::CONFLICT,
+                    error_codes::SNAPSHOT_BACKDATED,
+                    format!("{snapshot} is dated more than a day before {last}, the last one the NAS has: the clock of the PC may be wrong. Set its date and time, then start the backup again"),
+                )
+                .field("snapshot"));
             }
             // (received UUID the stream must name, the NAS copy's own UUID it must be based on)
             let parent_ids = match &parent {
@@ -5972,7 +6064,8 @@ async fn copy_out_post(
         return Err(Error::invalid("path", "choose a file or folder inside the snapshot"));
     }
     let dest = req.destination.trim().to_string();
-    valid_dest(&dest).map_err(|m| Error::invalid("destination", m))?;
+    // also where it really leads: a link on the way may point into a system folder
+    valid_dest(&dest).and_then(|()| valid_dest(&canonical(&dest))).map_err(|m| Error::invalid("destination", m))?;
     // never in or above any PC's folder (their staging folders included), whatever path
     // leads there, nor in a share that overlaps one (read-only in the file manager)
     if let Some(m) = s.copy_out_refusal(&dest) {
@@ -6696,21 +6789,39 @@ mod tests {
         let t = |state, last: Option<u64>| PcTarget { state, last_received_ms: last, alert_hours: 72, ..Default::default() };
         let now = 100 * HOUR_MS;
         // rynas-agent: late (it was on when due) notifies after the alert time, off never does
-        assert_eq!(freshness_alert(&t(ReceiveState::Late, Some(now - 80 * HOUR_MS)), true, now), (true, false));
-        assert_eq!(freshness_alert(&t(ReceiveState::Late, Some(now - 10 * HOUR_MS)), true, now), (false, false));
-        assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 80 * HOUR_MS)), true, now), (false, false));
+        assert_eq!(freshness_alert(&t(ReceiveState::Late, Some(now - 80 * HOUR_MS)), Some(true), false, now), (true, false));
+        assert_eq!(freshness_alert(&t(ReceiveState::Late, Some(now - 10 * HOUR_MS)), Some(true), false, now), (false, false));
+        assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 80 * HOUR_MS)), Some(false), false, now), (false, false));
+        // already open: it stays while nothing arrives (the PC went off, or its folder is
+        // gone), and closes with a snapshot
+        for state in [ReceiveState::Late, ReceiveState::Ok, ReceiveState::Missing] {
+            let missed = Some(state == ReceiveState::Late);
+            assert_eq!(freshness_alert(&t(state, Some(now - 80 * HOUR_MS)), missed, true, now), (true, false), "{state:?}");
+            assert_eq!(freshness_alert(&t(state, Some(now - 10 * HOUR_MS)), missed, true, now), (false, false), "{state:?}");
+        }
         // btrbk: nothing tells, a notice after the alert time
-        assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 80 * HOUR_MS)), false, now), (false, true));
-        assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 10 * HOUR_MS)), false, now), (false, false));
+        assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 80 * HOUR_MS)), None, false, now), (false, true));
+        assert_eq!(freshness_alert(&t(ReceiveState::Ok, Some(now - 10 * HOUR_MS)), None, false, now), (false, false));
         // nothing ever received (a PC set up wrong): the same notice, counted from the folder's
         // creation; a PC with a live agent that is merely off still never notifies
         let empty = |made: u64| PcTarget { created_at_ms: made, ..t(ReceiveState::Waiting, None) };
-        assert_eq!(freshness_alert(&empty(now - 80 * HOUR_MS), false, now), (false, true));
-        assert_eq!(freshness_alert(&empty(now - 10 * HOUR_MS), false, now), (false, false));
-        assert_eq!(freshness_alert(&empty(now - 80 * HOUR_MS), true, now), (false, false));
+        assert_eq!(freshness_alert(&empty(now - 80 * HOUR_MS), None, false, now), (false, true));
+        assert_eq!(freshness_alert(&empty(now - 10 * HOUR_MS), None, false, now), (false, false));
+        assert_eq!(freshness_alert(&empty(now - 80 * HOUR_MS), Some(false), false, now), (false, false));
+        // the folder gone (its volume locked): the same rules, from the last receive its record
+        // keeps; nothing opens when that is not known
+        let gone = |h: u64| t(ReceiveState::Missing, Some(now - h * HOUR_MS));
+        assert_eq!(freshness_alert(&gone(80), Some(true), false, now), (true, false));
+        assert_eq!(freshness_alert(&gone(10), Some(true), false, now), (false, false));
+        assert_eq!(freshness_alert(&gone(80), Some(false), false, now), (false, false));
+        assert_eq!(freshness_alert(&gone(80), None, false, now), (false, true));
+        let unknown = PcTarget { created_at_ms: now - 80 * HOUR_MS, ..t(ReceiveState::Missing, None) };
+        for missed in [Some(true), None] {
+            assert_eq!(freshness_alert(&unknown, missed, false, now), (false, false));
+        }
         // alerts off
         let off = PcTarget { alert_hours: 0, ..t(ReceiveState::Late, Some(0)) };
-        assert_eq!(freshness_alert(&off, true, now), (false, false));
+        assert_eq!(freshness_alert(&off, Some(true), true, now), (false, false));
     }
 
     #[test]

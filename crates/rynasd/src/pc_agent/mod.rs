@@ -28,7 +28,7 @@ pub mod approval;
 pub mod maint;
 pub mod repo;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -233,6 +233,10 @@ pub struct Dev {
     /// networks, on battery); cleared by the next run report ([`held_now`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<PcHeld>,
+    /// The newest version misses files that could not be read: the maintenance removes no
+    /// version of this PC until a run reads everything ([`maint::report`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_hold: Option<rynas_api_types::backup::RetentionHold>,
 }
 
 /// The due backup the agent held back for the plan's conditions, while it still speaks for
@@ -271,6 +275,17 @@ pub fn takes_power_commands(d: &Dev) -> bool {
 /// A power command (sleep, enable Wake-on-LAN) that the plan carries.
 fn is_power_command(c: Option<&AgentCommand>) -> bool {
     matches!(c, Some(AgentCommand::Sleep { .. } | AgentCommand::EnableWol { .. }))
+}
+
+/// How long a `Sleep` command waits for the PC's next contact (a running agent polls within a
+/// minute).
+const SLEEP_WAITS_MS: u64 = 10 * 60_000;
+
+/// A `Sleep` command the PC did not take in time (it was off or away): dropped, it would put
+/// the PC to sleep as soon as it comes back, hours or days after it was asked.
+pub fn stale_sleep(d: &Dev, now: u64) -> bool {
+    matches!(d.command, Some(AgentCommand::Sleep { .. }))
+        && d.command_at_ms.is_some_and(|c| now.saturating_sub(c) > SLEEP_WAITS_MS && d.last_seen_ms.is_none_or(|t| t < c))
 }
 
 /// A backup group: one repository.
@@ -390,6 +405,9 @@ pub struct Live {
     /// Bytes the uploads running now may still add (their Content-Length, or what is left of
     /// the quota): counted against the quota with `used`.
     pub reserved: u64,
+    /// The PCs whose upload found no room (the quota, or the volume) since their last report:
+    /// the notification of the failed run says so ([`maint::report`]).
+    pub no_room: BTreeSet<String>,
 }
 
 impl Live {
@@ -576,17 +594,17 @@ impl PcAgent {
         hostname: String,
     ) -> Arc<Self> {
         let path = Self::reg_path(&state_dir);
-        let mut reg: Registry = match std::fs::read(&path).map(|b| serde_json::from_slice(&b)) {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
+        let mut reg: Registry = match std::fs::read(&path).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
+            Err(e) => {
                 // kept aside: the next write would replace it, and it holds the groups'
                 // sealed repository passwords
                 let aside = path.with_extension(format!("json.unreadable-{}", now_ms()));
                 let kept = std::fs::rename(&path, &aside);
-                tracing::error!("pc backup: {} does not parse ({e}): starting without PCs; the file is kept as {} ({kept:?})", path.display(), aside.display());
+                tracing::error!("pc backup: {} cannot be read ({e}): starting without PCs; the file is kept as {} ({kept:?})", path.display(), aside.display());
                 Registry::default()
             }
-            Err(_) => Registry::default(),
         };
         // a share of memory left at 0 by an older version is the default it always meant (the
         // settings shown can then be saved back as they are)
@@ -673,6 +691,13 @@ impl PcAgent {
             let a = me.upgrade()?;
             let d = a.device(device).ok().filter(|d| !d.revoked && d.settings.method == PcMethod::Btrfs)?;
             Some(missed_online(&d, a.paused_all(), &rynas_power::system_tz(), now_ms()))
+        }));
+        // a pause closes the folder's late notification, as it does the files method's
+        let me = Arc::downgrade(self);
+        let _ = side.agent_paused.set(Box::new(move |device| {
+            me.upgrade().is_some_and(|a| {
+                a.device(device).is_ok_and(|d| !d.revoked && d.settings.method == PcMethod::Btrfs && (d.settings.plan.paused || a.paused_all()))
+            })
         }));
         // the run its agent is sending now: its live progress, under the run's id
         // (`run-<started ms>`)
@@ -1005,6 +1030,8 @@ impl PcAgent {
             revoked: d.revoked,
             gateways: d.facts.as_ref().map(|f| f.gateways.clone()).unwrap_or_default(),
             held: held_now(d, &tz, now).filter(|_| !d.revoked),
+            // a revoked PC keeps its versions anyway
+            retention_hold: d.retention_hold.clone().filter(|_| !d.revoked),
         }
     }
 
@@ -1837,6 +1864,10 @@ async fn device_put(
         Ok(d.clone())
     })?;
     svc.changed.notify_waiters();
+    // a pause closes the folder's late notification now, also when the PC is off
+    if let Some(b) = svc.btrfs.get() {
+        b.rearm();
+    }
     audit(&who, "settings", &device);
     // the view reads the btrfs folder of such a PC: off the async threads
     let s2 = svc.clone();
@@ -2178,6 +2209,15 @@ async fn kit_post(
     let svc = pa(&st)?;
     let who = user(&h)?;
     check_name(&group)?;
+    // it shows the password of every PC's versions of the group: a recent sign-in, as for the
+    // backup jobs' kit (told by rynas-web, never by a client)
+    if !h.get(rynas_auth::ipc::AUTH_FRESH_HEADER).is_some_and(|v| v == "1") {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            error_codes::REAUTH_REQUIRED,
+            "the recovery kit needs a recent sign-in: sign in again".into(),
+        ));
+    }
     let kit = maint::recovery_kit(&svc, &group).await?;
     audit(&who, "recovery kit", &group);
     Ok(Json(kit))
@@ -2440,11 +2480,21 @@ async fn plan_get(
     loop {
         // registered before the check: a change between the check and the wait is not lost
         let notified = svc.changed.notified();
-        let d = svc.device(&device)?;
+        let mut d = svc.device(&device)?;
         if d.revoked {
             return Err(Error::new(StatusCode::UNAUTHORIZED, error_codes::UNAUTHENTICATED, "revoked".into()));
         }
         let seen = now_ms();
+        if stale_sleep(&d, seen) {
+            d = svc.touch(|r| {
+                r.devices.get_mut(&device).map(|x| {
+                    x.command = None;
+                    x.command_at_ms = None;
+                    x.clone()
+                })
+            })
+            .unwrap_or(d);
+        }
         // at most once a minute, and at once when a command waits for this contact (the
         // console shows it pending while the last contact is older than the command)
         let taking = d.command_at_ms.is_some_and(|c| d.last_seen_ms.is_none_or(|t| t < c));
@@ -3098,6 +3148,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sleep_the_pc_did_not_take_goes_stale() {
+        let min = 60_000;
+        let mut d = Dev {
+            command: Some(AgentCommand::Sleep { id: 1, mode: SleepMode::Suspend }),
+            command_at_ms: Some(100 * min),
+            last_seen_ms: Some(99 * min),
+            ..Default::default()
+        };
+        assert!(!stale_sleep(&d, 105 * min));
+        assert!(stale_sleep(&d, 111 * min));
+        // taken: the agent knows it, nothing to drop
+        d.last_seen_ms = Some(101 * min);
+        assert!(!stale_sleep(&d, 111 * min));
+        // the others still make sense when the PC comes back
+        d.last_seen_ms = Some(99 * min);
+        d.command = Some(AgentCommand::EnableWol { id: 2, nics: Vec::new() });
+        assert!(!stale_sleep(&d, 111 * min));
+    }
+
+    #[test]
     fn facts_are_bounded() {
         let f = bound_facts(AgentFacts {
             agent_version: "x".repeat(100),
@@ -3196,6 +3266,17 @@ mod tests {
         assert_eq!(maint::want_alert(&d, false, &jiff::tz::TimeZone::UTC, t + 73 * H), Alert::Critical);
         // late while online, then off: still late (it was on and nothing ran)
         assert!(late(&d, t + 200 * H));
+        // the PC started again: not late yet in this stretch, but no backup arrived either:
+        // an open alert stays, none opens
+        let mut d = pc("0.8.22", t, t + 80 * H, t + 80 * H + M);
+        assert_eq!(maint::want_alert(&d, false, &jiff::tz::TimeZone::UTC, t + 80 * H + M), Alert::None);
+        d.alert = Alert::Late;
+        assert_eq!(maint::want_alert(&d, false, &jiff::tz::TimeZone::UTC, t + 80 * H + M), Alert::Late);
+        // paused: closed; a good version: closed
+        assert_eq!(maint::want_alert(&d, true, &jiff::tz::TimeZone::UTC, t + 80 * H + M), Alert::None);
+        d.last_ok_ms = Some(t + 80 * H);
+        d.last_ok_start_ms = d.last_ok_ms;
+        assert_eq!(maint::want_alert(&d, false, &jiff::tz::TimeZone::UTC, t + 80 * H + M), Alert::None);
     }
 
     #[test]

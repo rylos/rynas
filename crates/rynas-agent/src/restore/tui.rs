@@ -157,6 +157,7 @@ fn wait_approval(term: &mut DefaultTerminal, ep: &Endpoint, fp: &str, a: &approv
                 }
                 Heard::Unknown => return Answer::Ok(Err("the NAS no longer knows this request (did it restart?): ask again".into())),
                 Heard::Trouble(e) => trouble = e,
+                Heard::Answers => trouble.clear(),
             }
         }
         let left = a.created.expires_ms.saturating_sub(now_ms()) / 1000;
@@ -386,6 +387,8 @@ fn flow(term: &mut DefaultTerminal, args: &[String]) -> Result<Option<Job>, Stri
     let mut url = super::opt(args, "--nas").unwrap_or_default();
     let mut ep: Option<Endpoint> = None;
     let mut fp = String::new();
+    // the certificate screen was shown: Esc goes back to it, else to the address
+    let mut cert_shown = false;
     let mut session: Option<(Arc<Client>, RestoreDevice)> = None;
     let mut restic_src: Option<restic::ResticSource> = None;
     let mut bsrc: Option<btrfs::BtrfsSource> = None;
@@ -436,6 +439,7 @@ fn flow(term: &mut DefaultTerminal, args: &[String]) -> Result<Option<Job>, Stri
             }
             1 => {
                 let e = ep.clone().ok_or(INTERNAL)?;
+                cert_shown = false;
                 if !e.tls {
                     fp.clear();
                     stage = 3;
@@ -448,21 +452,25 @@ fn flow(term: &mut DefaultTerminal, args: &[String]) -> Result<Option<Job>, Stri
                     stage = 0;
                     continue;
                 };
-                if let Some(given) = super::opt(args, "--fingerprint")
-                    && http::normalize_fp(&given) == seen
-                {
+                let given = super::opt(args, "--fingerprint").filter(|g| !g.trim().is_empty());
+                if given.as_ref().is_some_and(|g| http::normalize_fp(g) == seen) {
                     fp = seen;
                     stage = 3;
                     continue;
                 }
-                let lines = vec![
+                let mut lines = vec![
                     "The NAS answers with this certificate (SHA-256):".to_string(),
                     String::new(),
                     seen.clone(),
                     String::new(),
                     format!("Compare it with the fingerprint the NAS shows ({CODE_WHERE}, or the pairing of the PC). Same? Enter."),
                 ];
+                if let Some(g) = given {
+                    lines.push(String::new());
+                    lines.push(format!("! It is not the one given with --fingerprint ({}): another machine may be posing as the NAS. Go on only if the NAS itself shows this one now.", http::normalize_fp(&g)));
+                }
                 step!(message(term, "Certificate", &lines), stage = 0);
+                cert_shown = true;
                 fp = seen;
                 stage = 3;
             }
@@ -472,8 +480,10 @@ fn flow(term: &mut DefaultTerminal, args: &[String]) -> Result<Option<Job>, Stri
                     (format!("Restore code, made on the NAS ({CODE_WHERE})"), None),
                     ("Administrator of the NAS with TOTP".to_string(), None),
                 ];
-                let intro = vec!["How do you log in to the NAS?".to_string()];
-                let i = step!(choose(term, "Access", &intro, &items), stage = 1);
+                // why it is asked again (no version of the PC could be listed)
+                let mut intro = err_lines(&error);
+                intro.push("How do you log in to the NAS?".to_string());
+                let i = step!(choose(term, "Access", &intro, &items), stage = if cert_shown { 1 } else { 0 });
                 error = None;
                 stage = match i {
                     0 => 33,

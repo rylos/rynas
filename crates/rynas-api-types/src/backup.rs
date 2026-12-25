@@ -813,6 +813,31 @@ pub struct BackupStatus {
     /// B6 (part 3): the last restore test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_test: Option<RestoreTestResult>,
+    /// The newest version misses files that could not be read: no version expires until a
+    /// run reads everything again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_hold: Option<RetentionHold>,
+    /// When the retention last ran before a run, because the destination was full: once
+    /// after each good run, not at every refused one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_early_ms: Option<u64>,
+}
+
+/// The retention on hold ([`BackupStatus::retention_hold`]): the older versions may be the
+/// only ones that still have the files the newest one misses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RetentionHold {
+    /// The first of the incomplete runs in a row.
+    pub since_ms: u64,
+    /// Files and folders the last run could not read.
+    #[serde(default)]
+    pub count: u64,
+    /// One of them, with its cause.
+    #[serde(default)]
+    pub first: String,
+    /// Versions the rules would have removed by now.
+    #[serde(default)]
+    pub waiting: u32,
 }
 
 /// The system changes of a run in progress ([`BackupStatus::run`]).
@@ -1008,7 +1033,8 @@ pub struct RestoreRequest {
     /// Into a folder: below it with the snapshot's whole path (`/volume1/restore` +
     /// `/volume1/docs/a` → `/volume1/restore/volume1/docs/a`, the default and the
     /// behaviour before B6); `false`: each path directly inside it with its own name
-    /// (`/volume1/restore/a`). Ignored for the original place.
+    /// (`/volume1/restore/a`); when two have the same name, all of them with their path from
+    /// the folder they share. Ignored for the original place.
     #[serde(default = "yes")]
     pub keep_paths: bool,
 }
@@ -2936,10 +2962,13 @@ pub fn restored_name(name: &str, date: &str, n: u32, is_dir: bool) -> String {
         .then(|| name.rfind('.'))
         .flatten()
         .filter(|&i| i > 0 && i + 1 < name.len() && name.len() - i <= 10);
-    match split {
-        Some(i) => format!("{}{tag}{}", &name[..i], &name[i..]),
-        None => format!("{name}{tag}"),
+    let (stem, ext) = name.split_at(split.unwrap_or(name.len()));
+    // a file name holds 255 bytes: a long one gives up its end for the tag
+    let mut cut = stem.len().min(255usize.saturating_sub(tag.len() + ext.len()));
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
     }
+    format!("{}{tag}{ext}", &stem[..cut])
 }
 
 /// `GET …/jobs/{name}/find?q=…`: the most hits (distinct paths) one search returns.
@@ -3614,7 +3643,16 @@ pub enum WorkerOp {
         min_age_days: u32,
         #[serde(default)]
         schedule_interval_s: Option<u64>,
+        /// Before a run, to make room for it: removes only what the retention after the run
+        /// would remove too ([`retention::plan_before_run`]).
+        #[serde(default)]
+        before_run: bool,
     },
+    /// Frees what it can of a repository whose destination has only `free_bytes` left: the
+    /// packs nothing uses, without repacking the others (a repack writes the new packs
+    /// before the old ones go). Refused when not even the index has room to be written again
+    /// ([`WorkerEvent::Reclaimed`]).
+    Reclaim { free_bytes: u64 },
     /// B1: protects / labels one version ([`PROTECTED_TAG`], [`LABEL_TAG_PREFIX`]); the
     /// snapshot file is rewritten, so the version gets a new id ([`WorkerEvent::Tagged`]).
     Tag {
@@ -3779,6 +3817,15 @@ pub enum WorkerEvent {
     BackedUp {
         snapshot: SnapshotEntry,
     },
+    /// [`WorkerOp::Backup`]: items of the source `as_path` that could not be read, missing
+    /// from the version just written (`samples`: the first ones, `<path>: <cause>`). Never
+    /// the result.
+    Unread {
+        as_path: String,
+        count: u64,
+        #[serde(default)]
+        samples: Vec<String>,
+    },
     Forgot {
         keep: Vec<SnapshotEntry>,
         remove: Vec<SnapshotEntry>,
@@ -3786,6 +3833,13 @@ pub enum WorkerEvent {
     Pruned {
         removed_packs: u64,
         freed_bytes: u64,
+    },
+    /// Answer of [`WorkerOp::Reclaim`].
+    Reclaimed {
+        freed_bytes: u64,
+        /// Marked for deletion, removed by a prune 23 hours later at the earliest (another
+        /// computer may be writing a version that uses them).
+        waiting_bytes: u64,
     },
     Checked {
         errors: Vec<String>,
@@ -4009,6 +4063,11 @@ mod b6_restore_tests {
         assert_eq!(restored_name("notes", d, 1, false), "notes (restored 2026-12-15)");
         assert_eq!(restored_name("photos.2024", d, 1, true), "photos.2024 (restored 2026-12-15)");
         assert_eq!(restored_name("x.", d, 1, false), "x. (restored 2026-12-15)");
+        // a name at the 255-byte limit stays within it, cut between characters
+        let long = format!("{}.pdf", "\u{444}".repeat(125));
+        let r = restored_name(&long, d, 12, false);
+        assert!(r.len() <= 255 && r.len() > 250, "{}", r.len());
+        assert!(r.ends_with(" (restored 2026-12-15 12).pdf"), "{r}");
     }
 
     #[test]

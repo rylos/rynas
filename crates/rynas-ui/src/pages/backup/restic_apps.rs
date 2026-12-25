@@ -413,7 +413,6 @@ fn app_dialog(cand: Option<AppCandidate>, init: AppBackup, save: Callback<AppBac
         }
         (0..n)
             .map(|i| {
-                let d0 = draft.with_untracked(|a| a.dumps[i].clone());
                 let sqlite = Memo::new(move |_| draft.with(|a| a.dumps.get(i).is_some_and(|d| d.engine == DbEngine::Sqlite)));
                 let remove = ui::icon_btn(icons::TRASH_2, ui::verb_name("delete", &tf("bk.app.dump_n", &[("n", &(i + 1).to_string())])), true, Signal::stored(false), Callback::new(move |_| draft.update(|a| { if i < a.dumps.len() { a.dumps.remove(i); } })));
                 view! {
@@ -425,7 +424,8 @@ fn app_dialog(cand: Option<AppCandidate>, init: AppBackup, save: Callback<AppBac
                     {move || if sqlite.get() {
                         text_field("bk.app.sqlite_path", dump_get(i, |d| d.path.clone()), dump_set(i, |d, v| d.path = v.trim().to_string()), Signal::derive(|| None), In { mono: true, placeholder: "/config/app.db", help: Some("bk.app.sqlite_path_help"), ..In::default() })
                     } else {
-                        let dbs = d0.databases.clone();
+                        // as they are now: the engine may have been changed and changed back
+                        let dbs = draft.with_untracked(|a| a.dumps.get(i).map(|d| d.databases.clone()).unwrap_or_default());
                         view! {
                             {list_field("bk.app.databases", Some("bk.app.databases_help"), dbs, ',', Callback::new(move |v| draft.update(|a| if let Some(d) = a.dumps.get_mut(i) { d.databases = v; })), true)}
                             <div class="form-row">

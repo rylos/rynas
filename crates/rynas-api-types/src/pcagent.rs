@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::backup::Retention;
+use crate::backup::{Retention, RetentionHold};
 
 /// Where the manifest lives on the PC (inside the root filesystem, so every version has it).
 pub const MANIFEST_PATH: &str = "/.rynas/manifest.json";
@@ -186,6 +186,10 @@ pub struct PcPlan {
 pub const MAX_HOME_NETWORKS: usize = 16;
 
 fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -594,7 +598,8 @@ pub struct BtrfsStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     /// Why it failed (finished steps only): one of [`btrfs_step_error`], or a NAS error code
-    /// (`busy`, `already_exists`, `parent_missing`, `invalid_value`, `payload_too_large`…).
+    /// (`busy`, `already_exists`, `parent_missing`, `snapshot_backdated`, `invalid_value`,
+    /// `payload_too_large`…).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     /// The error as it came (English), next to the code.
@@ -703,6 +708,12 @@ pub struct PcRun {
     pub changed_during: Vec<String>,
     #[serde(default)]
     pub changed_count: u64,
+    /// Files and folders that could not be read and are missing from this version (the first
+    /// ones, `<path>: <cause>`), and how many in all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unread_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default)]
@@ -721,6 +732,15 @@ pub struct PcRun {
     /// are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<crate::scheduler::SkipReason>,
+}
+
+impl PcRun {
+    /// Every subvolume that failed was refused by the NAS because the PC's clock is behind
+    /// ([`crate::error_codes::SNAPSHOT_BACKDATED`]).
+    pub fn clock_refused(&self) -> bool {
+        let mut codes = self.captures.iter().filter_map(|c| c.btrfs.as_ref()?.error_code.as_deref()).peekable();
+        codes.peek().is_some() && codes.all(|c| c == crate::error_codes::SNAPSHOT_BACKDATED)
+    }
 }
 
 /// Why a PC is (not) ready for a bare-metal restore.
@@ -883,6 +903,10 @@ pub struct PcDevice {
     /// networks, on battery) since its last run; while it is recent the PC is not late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<PcHeld>,
+    /// The newest version misses files that could not be read: no version of this PC expires
+    /// until a backup reads everything again (files method).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_hold: Option<RetentionHold>,
 }
 
 /// A due backup the agent held back for the plan's conditions ([`PcDevice::held`]).
@@ -1243,7 +1267,9 @@ pub const AGENT_BTRFS_SNAPSHOTS: &str = "/api/v1/pcbackup/agent/btrfs/snapshots"
 /// body = `btrfs send` stream compressed with zstd (`Content-Type: application/zstd`,
 /// chunked). One receive per PC at a time. The stream must be a v1 stream (`btrfs send
 /// --proto 1`). Refusals (409) carry the error code: `busy` (this PC's folder, or too many
-/// PCs at once), `already_exists` (the snapshot is there), [`PARENT_MISSING`] (send in full).
+/// PCs at once), `already_exists` (the snapshot is there), [`PARENT_MISSING`] (send in full),
+/// `snapshot_backdated` (dated more than a day before the newest one of the subvolume here:
+/// the PC's clock is wrong).
 pub const AGENT_BTRFS_RECEIVE: &str = "/api/v1/pcbackup/agent/btrfs/receive";
 /// Error code of a receive whose parent is not a complete snapshot on the NAS (any more):
 /// the agent sends the same snapshot again in full.
@@ -2636,6 +2662,26 @@ pub fn device_from_hostname(h: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_refused_for_the_clock_only() {
+        let sent = |code: Option<&str>| Capture {
+            path: "/".into(),
+            fstype: "btrfs".into(),
+            method: CaptureMethod::BtrfsSnapshot,
+            note: None,
+            note_code: None,
+            btrfs: Some(BtrfsStep { error_code: code.map(str::to_string), ..Default::default() }),
+        };
+        let run = |codes: &[Option<&str>]| PcRun { captures: codes.iter().map(|c| sent(*c)).collect(), ..Default::default() };
+        let clock = Some(crate::error_codes::SNAPSHOT_BACKDATED);
+        assert!(run(&[clock]).clock_refused());
+        assert!(run(&[clock, None, clock]).clock_refused());
+        // another failure next to it, or none at all: not the clock's
+        assert!(!run(&[clock, Some("busy")]).clock_refused());
+        assert!(!run(&[None]).clock_refused());
+        assert!(!run(&[]).clock_refused());
+    }
 
     #[test]
     fn restore_qr_links_go_both_ways() {

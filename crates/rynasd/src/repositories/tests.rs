@@ -76,20 +76,36 @@ fn classification() {
 
 #[test]
 fn rynas_own_repository() {
-    const OWN: &str = "# rynas: its new versions in System > Updates\nTypes: deb\nURIs: https://github.com/rylos/rynas/releases/download/\nSuites: apt/\nSigned-By: /usr/share/keyrings/rynas-archive-keyring.asc\n";
-    let d = root(&[
-        ("/etc/apt/sources.list", MAIN_LIST),
-        ("/etc/apt/sources.list.d/rynas.sources", OWN),
-        ("/var/lib/dpkg/info/rynas.conffiles", "/etc/default/rynas-web\n/etc/apt/sources.list.d/rynas.sources\n"),
-        ("/usr/share/keyrings/rynas-archive-keyring.asc", "key"),
-    ]);
-    let s = st(&d, false);
-    let f = s.files.iter().find(|f| f.path.ends_with("rynas.sources")).unwrap();
-    assert_eq!(f.entries[0].kind, RepoKind::Rynas);
-    assert_eq!(f.entries[0].manage_url.as_deref(), Some("/system/updates"));
-    assert_eq!(f.package.as_deref(), Some("rynas"));
-    assert!(!f.removable);
-    assert!(s.unsupported.is_empty(), "{:?}", s.unsupported);
+    // the source as packaged, with the key in it, and as it was up to 0.9.108 (kept by dpkg
+    // where somebody changed it)
+    const OWN: &str = include_str!("../../../../packaging/apt/rynas.sources");
+    const OLD: &str = "# rynas: its new versions in System > Updates\nTypes: deb\nURIs: https://github.com/rylos/rynas/releases/download/\nSuites: apt/\nSigned-By: /usr/share/keyrings/rynas-archive-keyring.asc\n";
+    for own in [OWN, OLD] {
+        let d = root(&[
+            ("/etc/apt/sources.list", MAIN_LIST),
+            ("/etc/apt/sources.list.d/rynas.sources", own),
+            ("/var/lib/dpkg/info/rynas.conffiles", "/etc/default/rynas-web\n/etc/apt/sources.list.d/rynas.sources\n"),
+            ("/usr/share/keyrings/rynas-archive-keyring.asc", "key"),
+        ]);
+        let s = st(&d, false);
+        let f = s.files.iter().find(|f| f.path.ends_with("rynas.sources")).unwrap();
+        assert_eq!(f.entries.len(), 1);
+        assert_eq!(f.entries[0].kind, RepoKind::Rynas);
+        assert_eq!(f.entries[0].manage_url.as_deref(), Some("/system/updates"));
+        assert_eq!(f.package.as_deref(), Some("rynas"));
+        assert!(!f.removable);
+        assert!(s.unsupported.is_empty(), "{:?}", s.unsupported);
+    }
+}
+
+/// `packaging/apt/rynas.sources` holds the key the repository is signed with
+/// (`build-repo.sh` checks the signature against the key's own file).
+#[test]
+fn the_packaged_source_holds_the_archive_key() {
+    let e = super::sources::parse_deb822(include_str!("../../../../packaging/apt/rynas.sources")).unwrap();
+    let held: Vec<&str> = e[0].signed_by().unwrap().lines().map(|l| if l.trim() == "." { "" } else { l.trim() }).collect();
+    let key: Vec<&str> = include_str!("../../../../packaging/apt/rynas-archive-keyring.asc").lines().collect();
+    assert_eq!(held, key);
 }
 
 #[test]

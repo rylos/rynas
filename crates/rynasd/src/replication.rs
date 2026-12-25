@@ -987,8 +987,17 @@ async fn restore_replica(
                 )
                 .map_err(|e| e.to_string())?;
                 c.log(&format!(
-                    "restored as {} in {}: {} files, {} folders, {} bytes",
-                    r.restored_to, sj.subvolume, r.files, r.dirs, r.bytes
+                    "restored as {} in {}: {} files, {} folders, {} bytes{}",
+                    r.restored_to,
+                    sj.subvolume,
+                    r.files,
+                    r.dirs,
+                    r.bytes,
+                    if r.skipped > 0 {
+                        format!(", {} special entries skipped", r.skipped)
+                    } else {
+                        String::new()
+                    }
                 ));
                 Ok(())
             })

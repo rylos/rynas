@@ -484,6 +484,11 @@ fn remove_dialog(rk: Rk, k: RepositoryKey) -> AnyView {
     })
 }
 
+/// [`ReauthDialog`] for the other backup pages that show a password (a PC group's kit).
+pub(super) fn reauth_dialog(on_close: Callback<()>, on_done: Callback<()>) -> AnyView {
+    view! { <ReauthDialog on_close=on_close on_done=on_done /> }.into_any()
+}
+
 /// The password (and TOTP code when enabled) again (`POST /api/v1/auth/reauth`), then `on_done`.
 #[component]
 fn ReauthDialog(on_close: Callback<()>, on_done: Callback<()>) -> impl IntoView {

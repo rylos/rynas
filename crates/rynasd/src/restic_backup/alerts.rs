@@ -159,6 +159,27 @@ fn restore_only_event(job: &str, ro: &RestoreOnly) -> NewEvent {
     field(field(code(ev, "backup.restore_only"), "name", job), "cause", cause)
 }
 
+/// `count` files or folders of `job`'s sources could not be read by a run (`first`: one of
+/// them with its cause): the new version misses them, and the older versions, which may hold
+/// them, stay until a run reads everything again.
+pub(super) fn unread(s: &ResticSvc, job: &str, count: u64, first: &str) {
+    s.prot.notifier.emit(unread_event(job, count, first));
+}
+
+fn unread_event(job: &str, count: u64, first: &str) -> NewEvent {
+    let mut ev = oneshot(
+        NotifyCategory::Backup,
+        NotifySeverity::Warning,
+        "backup",
+        format!("backup:job:{job}:unread"),
+        format!("Backup job {job}: some files could not be read"),
+    );
+    ev.body = format!(
+        "Files and folders that could not be read and are missing from the new version: {count}. The first: {first}. A failing disk can be the cause: check the disks. The older versions, which may still have these files, are kept until a run reads everything again."
+    );
+    field(field(field(code(ev, "backup.unread"), "name", job), "count", count), "first", first)
+}
+
 /// The `always` after-backup hooks of `stacks` a run of `job` cut short by a rynasd stop
 /// owed did not all run at the next start (`failures`): the apps may be left in their
 /// backup state (maintenance mode on, say).

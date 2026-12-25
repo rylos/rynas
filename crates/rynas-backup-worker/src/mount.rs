@@ -94,7 +94,8 @@ pub(crate) struct VersionsFs<S: Source> {
     /// Seconds since `start` of the last request.
     last: Arc<AtomicU64>,
     start: Instant,
-    groups: Mutex<HashMap<u32, (Instant, bool)>>,
+    /// Answers kept 10 s by (uid, process): one smbd process may serve more than one user.
+    groups: Mutex<HashMap<(u32, u32), (Instant, bool)>>,
 }
 
 fn time(ms: Option<u64>) -> SystemTime {
@@ -137,7 +138,7 @@ impl<S: Source> VersionsFs<S> {
             return false;
         }
         let mut g = self.groups.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, ok)) = g.get(&pid)
+        if let Some((at, ok)) = g.get(&(uid, pid))
             && at.elapsed() < Duration::from_secs(10)
         {
             return *ok;
@@ -146,7 +147,7 @@ impl<S: Source> VersionsFs<S> {
         if g.len() > 4096 {
             g.clear();
         }
-        g.insert(pid, (Instant::now(), ok));
+        g.insert((uid, pid), (Instant::now(), ok));
         ok
     }
 

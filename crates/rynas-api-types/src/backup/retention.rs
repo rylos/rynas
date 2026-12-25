@@ -95,6 +95,42 @@ pub fn plan(
     }
 }
 
+/// The [`plan`] of a retention that runs before a run, to make room for its version: a
+/// version goes only when it would go after the run too. The new version changes what the
+/// rules and the cap leave, and not always to fewer versions (its place in the daily rule can
+/// free one under the cap), so the plan is made with and without it.
+pub fn plan_before_run(
+    versions: &[SnapshotEntry],
+    retention: &Retention,
+    now_ms: u64,
+    offset_s: &dyn Fn(u64) -> i32,
+) -> RetentionTimeline {
+    let mut t = plan(versions, retention, now_ms, offset_s, None);
+    // the version the run is about to add, one per source (no id: never a real one)
+    let groups: BTreeSet<(String, Vec<String>)> = versions.iter().map(group_key).collect();
+    let mut with_new = versions.to_vec();
+    with_new.extend(groups.into_iter().map(|(hostname, paths)| SnapshotEntry {
+        time_ms: now_ms,
+        hostname,
+        paths,
+        ..Default::default()
+    }));
+    let after = plan(&with_new, retention, now_ms, offset_s, None);
+    let stays: BTreeMap<&str, &VersionDecision> =
+        after.versions.iter().filter(|d| d.keep).map(|d| (d.snapshot.id.as_str(), d)).collect();
+    for d in t.versions.iter_mut().filter(|d| !d.keep) {
+        if let Some(a) = stays.get(d.snapshot.id.as_str()) {
+            d.keep = true;
+            d.removed_by = None;
+            d.reasons = a.reasons.clone();
+        }
+    }
+    t.kept = t.versions.iter().filter(|d| d.keep).count() as u32;
+    t.removed = t.versions.len() as u32 - t.kept;
+    t.oldest_kept_ms = t.versions.iter().filter(|d| d.keep).map(|d| d.snapshot.time_ms).min();
+    t
+}
+
 /// Rules that do nothing or fight each other, from the rules alone: calendar rules whose
 /// period is shorter than the schedule, a cap below the floor. [`plan`] adds the rules that
 /// keep no version of their own (`no_effect`).
@@ -420,6 +456,68 @@ mod tests {
         assert_eq!(kept_times(&t), vec![day + 10 * H, day - D + 9 * H]);
         assert!(t.versions[0].reasons.contains(&KeepReason::Rule(RetentionRule::Daily)));
         assert!(t.versions[0].reasons.contains(&KeepReason::Newest));
+    }
+
+    /// The retention that makes room before a run never removes a version the retention
+    /// after it would keep, whatever the rules: every mode, caps and floors, irregular runs.
+    #[test]
+    fn before_a_run_nothing_more_goes_than_after_it() {
+        // irregular times, the same at each test run
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut removed = 0;
+        for round in 0..400u32 {
+            let mut t = NOW - next(3 * D);
+            let v: Vec<SnapshotEntry> = (0..next(60))
+                .map(|_| {
+                    t -= 1 + next(if round % 2 == 0 { D } else { 9 * D });
+                    at(t)
+                })
+                .collect();
+            let r = match round % 4 {
+                0 => Retention::thinning(next(20) as u32),
+                1 => Retention { max_versions: next(12) as u32, ..Retention::SMART },
+                _ => Retention {
+                    mode: RetentionMode::Rules,
+                    last: next(4) as u32,
+                    hourly: next(4) as u32,
+                    daily: next(8) as u32,
+                    weekly: next(5) as u32,
+                    monthly: next(5) as u32,
+                    yearly: next(3) as u32,
+                    max_versions: next(9) as u32,
+                    min_versions: next(4) as u32,
+                },
+            };
+            let before = plan_before_run(&v, &r, NOW, &|_| 0);
+            let mut all = v.clone();
+            all.push(SnapshotEntry { id: "new".into(), ..at(NOW) });
+            let after = plan(&all, &r, NOW, &|_| 0, None);
+            for d in before.versions.iter().filter(|d| !d.keep) {
+                let a = after.versions.iter().find(|a| a.snapshot.id == d.snapshot.id).unwrap();
+                assert!(!a.keep, "{r:?}: {} goes before the run and stays after it", d.snapshot.time_ms);
+            }
+            // the newest version stays: the run that would replace it may still fail
+            assert!(before.versions.first().is_none_or(|d| d.keep));
+            assert_eq!(before.kept + before.removed, v.len() as u32);
+            removed += before.removed;
+        }
+        assert!(removed > 0, "the rounds remove versions");
+        // the plan without the new version alone would remove the oldest one (over the cap),
+        // which stays once the new one takes the places of two others
+        let v = [at(NOW - 14 * H), at(NOW - 26 * H), at(NOW - 86 * H), at(NOW - 384 * H)];
+        let r = rules(|r| (r.daily, r.weekly, r.max_versions, r.min_versions) = (2, 2, 2, 2));
+        let gone = |t: &RetentionTimeline| -> Vec<u64> {
+            t.versions.iter().filter(|d| !d.keep).map(|d| (NOW - d.snapshot.time_ms) / H).collect()
+        };
+        assert_eq!(gone(&plan(&v, &r, NOW, &|_| 0, None)), [384]);
+        let mut all = v.to_vec();
+        all.push(SnapshotEntry { id: "new".into(), ..at(NOW) });
+        assert_eq!(gone(&plan(&all, &r, NOW, &|_| 0, None)), [26, 86]);
+        assert!(gone(&plan_before_run(&v, &r, NOW, &|_| 0)).is_empty());
     }
 
     #[test]

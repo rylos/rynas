@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
-use rynas_api_types::pcagent::{AgentCommand, AgentPlan, AgentReport, PcRun};
+use rynas_api_types::pcagent::{AgentCommand, AgentPlan, AgentReport, FreezeMode, PcMethod, PcRun};
 use rynas_api_types::scheduler::{RunTrigger, SkipReason};
 
 use crate::backup::client_of;
@@ -146,6 +146,31 @@ pub fn due_ms_at(st: &State, started_ms: u64, boot: Option<&str>) -> u64 {
     due.max(retry)
 }
 
+/// The state as the schedule may use it at `now_ms`: a last run more than a day ahead of now
+/// was made while the PC's clock was wrong (set right since). Taken as it is, no scheduled
+/// backup would start until that time comes; unknown, one starts after the start delay. The
+/// state itself stays as it is: a PC without a working clock of its own starts years back,
+/// until it reads the time from the network.
+pub fn known(st: &State, now_ms: u64) -> std::borrow::Cow<'_, State> {
+    let ahead = |at: Option<u64>| at.is_some_and(|at| at > now_ms.saturating_add(86_400_000));
+    let (ok, attempt, skip) = (ahead(st.last_ok_ms), ahead(st.last_attempt_ms), ahead(st.skip_noted.map(|(at, _)| at)));
+    if !(ok || attempt || skip) {
+        return std::borrow::Cow::Borrowed(st);
+    }
+    let mut st = st.clone();
+    if ok {
+        st.last_ok_ms = None;
+        st.last_ok_start_ms = None;
+    }
+    if attempt {
+        st.last_attempt_ms = None;
+    }
+    if skip {
+        st.skip_noted = None;
+    }
+    std::borrow::Cow::Owned(st)
+}
+
 /// The key of this boot of the PC: the kernel's boot id (`/proc/sys/kernel/random/boot_id`:
 /// new at every boot, untouched by clock changes), else `btime` of `/proc/stat`; `None` when
 /// neither can be read.
@@ -245,6 +270,38 @@ struct Running {
     child: Child,
     inhibit: Option<Child>,
     since: Instant,
+    /// It may hold the filesystem of the state frozen ([`Writes`]).
+    freezes: bool,
+}
+
+/// The service's changes to the state on disk, in order. While a backup may hold filesystems
+/// frozen they wait for its end: a write would block the service's loop until the thaw (a
+/// Cancel with it), and for good when the backup is killed while frozen, since the thaw is
+/// then this loop's own work.
+#[derive(Default)]
+struct Writes(Vec<StateChange>);
+
+type StateChange = Box<dyn FnOnce(&mut State)>;
+
+impl Writes {
+    fn add(&mut self, running: Option<&Running>, f: impl FnOnce(&mut State) + 'static) {
+        self.0.push(Box::new(f));
+        if running.is_none_or(|r| !r.freezes) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let all = std::mem::take(&mut self.0);
+        let _ = State::update(|s| {
+            for f in all {
+                f(s);
+            }
+        });
+    }
 }
 
 /// How the service runs: for real (`rynas-agent run`), or the hidden test of the schedule
@@ -274,7 +331,7 @@ pub fn trigger_of(word: Option<&str>) -> RunTrigger {
     }
 }
 
-fn start_backup(trigger: RunTrigger, mode: Mode) -> Result<Running, String> {
+fn start_backup(trigger: RunTrigger, mode: Mode, freezes: bool) -> Result<Running, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let args: &[&str] = if mode.fake { &["test-run"] } else { &["backup", "--service"] };
     let child = Command::new(&exe)
@@ -285,7 +342,7 @@ fn start_backup(trigger: RunTrigger, mode: Mode) -> Result<Running, String> {
         .map_err(|e| format!("cannot start the backup: {e}"))?;
     CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
     if mode.fake {
-        return Ok(Running { child, inhibit: None, since: Instant::now() });
+        return Ok(Running { child, inhibit: None, since: Instant::now(), freezes: false });
     }
     // no sleep while it runs (when systemd-logind is there)
     let inhibit = Command::new("systemd-inhibit")
@@ -309,7 +366,13 @@ fn start_backup(trigger: RunTrigger, mode: Mode) -> Result<Running, String> {
         child,
         inhibit,
         since: Instant::now(),
+        freezes,
     })
+}
+
+/// The plan freezes filesystems (the file method only).
+fn freezes(st: &State) -> bool {
+    st.plan.method == PcMethod::Files && st.plan.plan.freeze == FreezeMode::Freeze
 }
 
 fn stop_child(r: &mut Running) {
@@ -442,6 +505,7 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
     let mut facts = crate::facts::Sender::default();
     let root_btrfs = crate::btrfs::root_is_btrfs();
     let mut running: Option<Running> = None;
+    let mut writes = Writes::default();
     // the wake by the NAS the running backup was started for
     let mut woken_run: Option<u64> = None;
     let mut last_poll_error: Option<Instant> = None;
@@ -460,7 +524,7 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
         let wait = if running.is_some() {
             5
         } else {
-            next_due(&st, effective_start(&st, started, now_ms()), now_ms())
+            next_due(&known(&st, now_ms()), effective_start(&st, started, now_ms()), now_ms())
                 .map_or(50, |d| (d.max(recheck_at).saturating_sub(now_ms()) / 1000).clamp(5, 50))
         };
         let wait = end.map_or(wait, |e| wait.min(e.saturating_duration_since(Instant::now()).as_secs().max(1)));
@@ -473,13 +537,13 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                 if plan.rev != st.plan.rev || plan != st.plan {
                     st.plan = plan.clone();
                     let plan = plan.clone();
-                    let _ = State::update(|s| s.plan = plan);
+                    writes.add(running.as_ref(), |s| s.plan = plan);
                 }
                 // another known address answered: tried first from now on
                 if url != st.url {
                     eprintln!("the NAS answers at {url}");
                     st.url = url.clone();
-                    let _ = State::update(|s| s.url = url);
+                    writes.add(running.as_ref(), |s| s.url = url);
                 }
                 // never while a backup runs: a Cancel must not wait behind it
                 if running.is_none() && now_ms() >= trust_due {
@@ -488,20 +552,20 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                 match plan.command {
                     Some(AgentCommand::BackupNow { id }) if id > st.handled_command => {
                         st.handled_command = id;
-                        let _ = State::update(|s| s.handled_command = id);
+                        writes.add(running.as_ref(), move |s| s.handled_command = id);
                         if running.is_none() {
                             // the plan's conditions are for scheduled backups only
                             match crate::conditions::held_now(&st.plan.plan, exec.as_ref(), &st.url, true) {
                                 Some(r) => eprintln!("back up now (from the NAS), although {}", crate::conditions::why(r)),
                                 None => eprintln!("back up now (from the NAS)"),
                             }
-                            running = start_backup(RunTrigger::Manual, mode).map_err(|e| eprintln!("{e}")).ok();
+                            running = start_backup(RunTrigger::Manual, mode, freezes(&st)).map_err(|e| eprintln!("{e}")).ok();
                             woken_run = None;
                         }
                     }
                     Some(AgentCommand::Cancel { id }) if id > st.handled_command => {
                         st.handled_command = id;
-                        let _ = State::update(|s| s.handled_command = id);
+                        writes.add(running.as_ref(), move |s| s.handled_command = id);
                         if let Some(r) = &mut running {
                             eprintln!("cancel (from the NAS)");
                             stop_child(r);
@@ -511,7 +575,7 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                     // command (still in the plan) does not put it to sleep once more
                     Some(AgentCommand::Sleep { id, mode: sleep }) if id > st.handled_command => {
                         st.handled_command = id;
-                        let _ = State::update(|s| s.handled_command = id);
+                        writes.add(running.as_ref(), move |s| s.handled_command = id);
                         match crate::power::sleep_decision(sleep, running.is_some()) {
                             crate::power::SleepDecision::RefuseBackup => {
                                 eprintln!("{} (from the NAS) refused: a backup is running", crate::power::verb(sleep));
@@ -540,7 +604,7 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                         }
                         st.wol_kept = crate::power::merge_kept(&st.wol_kept, &on);
                         let kept = st.wol_kept.clone();
-                        let _ = State::update(|s| {
+                        writes.add(running.as_ref(), move |s| {
                             s.handled_command = id;
                             s.wol_kept = kept;
                         });
@@ -580,6 +644,12 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
             CHILD_PID.store(0, Ordering::SeqCst);
             end_inhibit(r);
             let took = r.since.elapsed().as_secs();
+            // what a stopped or killed child left (a frozen filesystem, snapshots): now, not
+            // at the next run, and before the state is written (it may be on what is frozen)
+            if !status.success() && !mode.fake {
+                crate::backup::cleanup_leftovers();
+            }
+            writes.flush();
             // the child wrote the outcome into the state
             let mut fresh = State::load();
             // it ended without one (stopped by Cancel, killed, or failed before its run):
@@ -594,11 +664,6 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                     s.failures += 1;
                     s.last_attempt_ms = Some(at);
                 });
-            }
-            // what a stopped or killed child left (snapshots, a frozen filesystem): now, not
-            // at the next run
-            if !status.success() && !mode.fake {
-                crate::backup::cleanup_leftovers();
             }
             if let Ok(fresh) = fresh {
                 take_outcome(&mut st, &fresh);
@@ -619,7 +684,7 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                 Decision::Idle
             } else {
                 let mut held = None;
-                let d = decide(&st, effective_start(&st, started, now), now, &zone(&st.plan), || {
+                let d = decide(&known(&st, now), effective_start(&st, started, now), now, &zone(&st.plan), || {
                     held = crate::conditions::held_now(&st.plan.plan, exec.as_ref(), &st.url, nas_answered);
                     held
                 });
@@ -636,13 +701,13 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
                     } else {
                         eprintln!("scheduled backup");
                     }
-                    running = start_backup(trigger, mode).map_err(|e| eprintln!("{e}")).ok();
+                    running = start_backup(trigger, mode, freezes(&st)).map_err(|e| eprintln!("{e}")).ok();
                     if running.is_none() {
                         woken_run = None;
                     }
                     if running.is_some() && st.skip_noted.is_some() {
                         st.skip_noted = None;
-                        let _ = State::update(|s| s.skip_noted = None);
+                        writes.add(running.as_ref(), |s| s.skip_noted = None);
                     }
                 }
                 Decision::Skip(reason) => {
@@ -683,6 +748,7 @@ pub fn run_service(mode: Mode) -> Result<(), String> {
         stop_child(r);
         end_inhibit(r);
     }
+    writes.flush();
     Ok(())
 }
 
@@ -862,6 +928,31 @@ mod tests {
         let t = Instant::now();
         pause(Duration::from_millis(50));
         assert!(t.elapsed() < Duration::from_millis(600));
+    }
+
+    /// A backup made while the PC's clock was a year ahead does not stop the next ones once
+    /// the clock is right.
+    #[test]
+    fn a_last_run_in_the_future_is_unknown() {
+        let (tz, day) = (TimeZone::UTC, 86_400_000);
+        let started = 1_800_000_000_000;
+        let mut st = State::default();
+        st.plan.plan.interval_hours = 24;
+        st.plan.plan.start_delay_min = 10;
+        st.last_ok_ms = Some(started + 365 * day);
+        st.last_ok_start_ms = Some(started + 365 * day - 60_000);
+        st.last_attempt_ms = st.last_ok_ms;
+        let at = started + 600_000;
+        assert_eq!(decide(&st, started, at, &tz, || None), Decision::Idle, "as it is, not before a year");
+        assert_eq!(decide(&known(&st, at), started, at, &tz, || None), Decision::Start(RunTrigger::Timer));
+        // a clock an hour off, and a run of before: as they are
+        for ok in [started + 3_600_000, started - day / 2] {
+            st.last_ok_ms = Some(ok);
+            st.last_ok_start_ms = None;
+            st.last_attempt_ms = None;
+            assert_eq!(known(&st, at).last_ok_ms, Some(ok));
+            assert_eq!(decide(&known(&st, at), started, at, &tz, || None), Decision::Idle);
+        }
     }
 
     /// A PC the NAS woke starts its due backup without the start delay (within 30 min).

@@ -377,9 +377,18 @@ pub fn build(m: &Manifest, targets: &[(usize, TargetDisk)], in_use: &dyn Fn(&str
             _ => None,
         };
         if let Some(dev) = dev {
+            // two swap areas with one ID: fstab and `resume=` could take the other disk's
+            let uuid = if !s.uuid.is_empty() && in_use(&s.uuid.to_lowercase()) {
+                let new = random_uuid();
+                id_map.push((s.uuid.to_lowercase(), new.clone()));
+                notes.push(format!("swap: UUID {} is in use on another disk, the new one is {new}", s.uuid));
+                new
+            } else {
+                s.uuid.clone()
+            };
             swap.push(SwapAction {
                 device: dev,
-                uuid: s.uuid.clone(),
+                uuid,
                 label: s.label.clone(),
             });
         }
@@ -1271,6 +1280,10 @@ pub(crate) mod tests {
         assert_eq!(swap.min_extents, 64, "256 MiB");
         assert!(swap.extents < swap.orig_extents, "{swap:?}");
         assert!(p.swap.iter().any(|s| s.device == "/dev/ArchinstallVg/swap" && s.uuid.starts_with("7777")), "mkswap with its UUID");
+        // the PC's old disk is still attached: a new ID, rewritten in the texts
+        let twin = build(&m, &[(1, nvme(256_060_514_304))], &|u| u.starts_with("7777")).unwrap();
+        assert!(!twin.swap[0].uuid.starts_with("7777"));
+        assert!(twin.id_map.iter().any(|(old, new)| old.starts_with("7777") && *new == twin.swap[0].uuid));
         // XFS: never below the smallest filesystem mkfs.xfs makes
         assert_eq!(needed_fs("xfs", 1 << 20), 300 << 20);
         assert_eq!(needed_fs("ext4", 1 << 20), (1 << 20) + (256 << 20));

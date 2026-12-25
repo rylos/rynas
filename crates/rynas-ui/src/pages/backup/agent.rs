@@ -15,9 +15,9 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use rynas_api_types::backup::{NodeEntry, Retention, SnapshotEntry};
+use rynas_api_types::backup::{NodeEntry, Retention, RetentionHold, SnapshotEntry};
 use rynas_api_types::pcagent::*;
-use rynas_api_types::TaskStatus;
+use rynas_api_types::{TaskStatus, error_codes};
 
 use crate::api;
 use crate::form::{In, SaveBar, area_field, form_error, number_field, save_bar_with, segmented, select_field, spinner, text_field};
@@ -45,6 +45,8 @@ struct Tab {
     g_error: RwSignal<Option<String>>,
     /// The recovery kit just made (shown once).
     kit: RwSignal<Option<RecoveryKit>>,
+    /// The group whose kit waits for the password again (no recent sign-in).
+    kit_reauth: RwSignal<Option<String>>,
     /// The group whose deletion waits for a confirmation.
     del_group: RwSignal<Option<String>>,
 }
@@ -257,6 +259,7 @@ pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>, overview: R
         g_busy: RwSignal::new(false),
         g_error: RwSignal::new(None),
         kit: RwSignal::new(None),
+        kit_reauth: RwSignal::new(None),
         del_group: RwSignal::new(None),
     };
     let delete_group = Callback::new(move |_| {
@@ -327,7 +330,7 @@ pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>, overview: R
                         // has been off, or the last good backup
                         ui::cell("col.status", "wrap", view! {
                             <div class="cell-main">
-                                <div class="chips">{device_chip(d)}{not_seen_chip(d)}</div>
+                                <div class="chips">{device_chip(d)}{not_seen_chip(d)}{hold_chip(d)}</div>
                                 <span class="cell-sub small">{progress.or_else(|| off_note(d)).unwrap_or_else(|| when(d.last_ok_ms))}</span>
                             </div>
                         }.into_any()),
@@ -405,6 +408,7 @@ pub fn panel(header: RwSignal<Option<bool>>, to_btrfs: Callback<()>, overview: R
         {move || tab.pair.get().then(|| pair_dialog(tab))}
         {move || tab.settings.get().then(|| settings_dialog(tab))}
         {move || tab.kit.get().map(|k| kit_dialog(k, Callback::new(move |_| tab.kit.set(None))))}
+        {move || tab.kit_reauth.get().map(|g| super::restic_keys::reauth_dialog(Callback::new(move |_| tab.kit_reauth.set(None)), Callback::new(move |_| make_kit(tab, g.clone()))))}
         {move || tab.del_group.get().map(|g| ui::confirm(Confirm { busy: tab.g_busy, error: tab.g_error, ..Confirm::new(tf("pca.group_delete_title", &[("group", &g)]), t("pca.group_delete_text").to_string(), "pca.group_delete", true, delete_group, Callback::new(move |_| tab.del_group.set(None))) }))}
     }
     .into_any()
@@ -429,10 +433,33 @@ fn maint_postponed(m: &PcMaintenance) -> Option<String> {
     Some(t(key).to_string())
 }
 
+/// The recovery kit of `group`; without a recent sign-in the password is asked again first
+/// (`Tab::kit_reauth`), then this runs again.
+fn make_kit(tab: Tab, group: String) {
+    tab.g_busy.set(true);
+    tab.g_error.set(None);
+    spawn_local(async move {
+        let r = api::post::<(), RecoveryKit>(&format!("{}/recovery-kit", group_url(&group)), None).await;
+        let _ = tab.g_busy.try_set(false);
+        match r {
+            Ok(k) => {
+                let _ = tab.kit.try_set(Some(k));
+                tab.data.reload();
+            }
+            Err(e) if e.code() == error_codes::REAUTH_REQUIRED => {
+                let _ = tab.kit_reauth.try_set(Some(group));
+            }
+            Err(e) => {
+                let _ = tab.g_error.try_set(Some(e.text()));
+            }
+        }
+    });
+}
+
 fn group_row(tab: Tab, g: PcGroup, budget: u64, all_revoked: bool) -> AnyView {
     // the row is rebuilt by every reload of the tab: what must survive lives in `tab`
     let name = StoredValue::new(g.group.clone());
-    let (busy, error, kit, kit_busy, ask_delete) = (tab.g_busy, tab.g_error, tab.kit, tab.g_busy, tab.del_group);
+    let (busy, error, ask_delete) = (tab.g_busy, tab.g_error, tab.del_group);
     let size = if g.settings.quota_gib > 0 { i18n::bytes_of(g.used_bytes, u64::from(g.settings.quota_gib) << 30) } else { i18n::bytes(g.used_bytes) };
     let m = &g.maintenance;
     let over = m.estimate_bytes > budget && budget > 0;
@@ -450,22 +477,6 @@ fn group_row(tab: Tab, g: PcGroup, budget: u64, all_revoked: bool) -> AnyView {
         let n = name.get_value();
         run_task(tab, "POST", format!("{}/maintenance", group_url(&n)), tf("pca.maint.done", &[("group", &n)]), busy, error, Callback::new(|_| ()));
     };
-    let make_kit = move |_| {
-        kit_busy.set(true);
-        error.set(None);
-        let u = format!("{}/recovery-kit", group_url(&name.get_value()));
-        spawn_local(async move {
-            let r = api::post::<(), RecoveryKit>(&u, None).await;
-            let _ = kit_busy.try_set(false);
-            match r {
-                Ok(k) => {
-                    kit.set(Some(k));
-                    tab.data.reload();
-                }
-                Err(e) => error.set(Some(e.text())),
-            }
-        });
-    };
     let label_m = ui::verb_name("pca.maint.run", &g.group);
     let label_k = ui::verb_name("pca.kit", &g.group);
     let label_d = ui::verb_name("pca.group_delete", &g.group);
@@ -476,7 +487,7 @@ fn group_row(tab: Tab, g: PcGroup, budget: u64, all_revoked: bool) -> AnyView {
         ui::cell("pca.col.maintenance", "wrap", maint),
         ui::actions(view! {
             <button class="icon-btn sm" title=tr("pca.maint.run") aria-label=label_m disabled=move || busy.get() on:click=maintain><Icon icon=icons::REFRESH_CW size=16 /></button>
-            <button class="icon-btn sm" title=tr("pca.kit") aria-label=label_k disabled=move || kit_busy.get() on:click=make_kit><Icon icon=icons::KEY size=16 /></button>
+            <button class="icon-btn sm" title=tr("pca.kit") aria-label=label_k disabled=move || busy.get() on:click=move |_| make_kit(tab, name.get_value())><Icon icon=icons::KEY size=16 /></button>
             {all_revoked.then(|| view! { <button class="icon-btn sm danger" title=tr("pca.group_delete") aria-label=label_d on:click=move |_| { error.set(None); ask_delete.set(Some(name.get_value())); }><Icon icon=icons::TRASH_2 size=16 /></button> })}
         }
         .into_any()),
@@ -853,7 +864,7 @@ fn drawer(tab: Tab, device: String) -> AnyView {
         let run = p.last_run.clone();
         let progress = p.progress.as_ref().map(progress_view);
         // the error of the last run while it is the news: failed, nothing running
-        let last_error = (p.state == PcState::Failed && p.progress.is_none()).then(|| run.as_ref().and_then(|r| r.error.clone())).flatten();
+        let last_error = (p.state == PcState::Failed && p.progress.is_none()).then(|| run.as_ref().and_then(run_error)).flatten();
         let ready = if p.bare_metal.ready {
             ui::status(Tone::Ok, t("pca.ready.yes").to_string())
         } else {
@@ -883,7 +894,7 @@ fn drawer(tab: Tab, device: String) -> AnyView {
                 ui::row(vec![
                     ui::text_cell("pca.col.when", "tnum", i18n::datetime(h.started_ms)),
                     ui::text_cell("pca.col.what", "", what),
-                    ui::cell("col.status", "wrap", if h.ok { ui::status(Tone::Ok, t("pca.h.ok").to_string()) } else { view! { <div class="cell-main">{ui::status(Tone::Err, t("pca.st.failed").to_string())}<span class="cell-sub small">{h.error.clone().unwrap_or_default()}</span></div> }.into_any() }),
+                    ui::cell("col.status", "wrap", if h.ok { ui::status(Tone::Ok, t("pca.h.ok").to_string()) } else { view! { <div class="cell-main">{ui::status(Tone::Err, t("pca.st.failed").to_string())}<span class="cell-sub small">{run_error(h).unwrap_or_default()}</span></div> }.into_any() }),
                     ui::text_cell("pca.col.added", "num tnum", if h.restore { ui::DASH.into() } else { i18n::bytes(h.bytes_added) }),
                     ui::text_cell("tasks.col_duration", "num tnum", super::pcs::run_secs(h).map(i18n::elapsed).unwrap_or_else(|| ui::DASH.into())),
                 ])
@@ -896,10 +907,11 @@ fn drawer(tab: Tab, device: String) -> AnyView {
         let bm_ready = p.bare_metal.ready;
         view! {
             {p.revoked.then(|| ui::note(Tone::Info, icons::LOCK, ui::text(t("pca.revoked_note").to_string())))}
+            {p.retention_hold.as_ref().map(hold_note)}
             <dl class="kvs">
                 {ui::kv("col.status", view! {
                     <div class="cell-main">
-                        <div class="chips">{device_chip(&p)}{not_seen_chip(&p)}</div>
+                        <div class="chips">{device_chip(&p)}{not_seen_chip(&p)}{hold_chip(&p)}</div>
                         {off_note(&p).map(|n| view! { <span class="cell-sub small">{n}</span> })}
                     </div>
                 }.into_any())}
@@ -911,7 +923,8 @@ fn drawer(tab: Tab, device: String) -> AnyView {
                 {ui::kv("pca.last_seen", ui::text(when(p.last_seen_ms)))}
                 {ui::kv("bkpc.bm.title", ready)}
                 {last_error.map(|e| ui::kv("pca.last_error", ui::breakable(e.as_str(), "small")))}
-                {run.as_ref().filter(|r| r.changed_count > 0).map(|r| ui::kv("pca.changed", ui::text(tf("pca.changed_n", &[("n", &i18n::count(r.changed_count))]))))}
+                {run.as_ref().filter(|r| r.changed_count > 0).map(|r| ui::kv("pca.changed", ui::text(i18n::tn("bk.al.n_files", r.changed_count, &[]))))}
+                {run.as_ref().filter(|r| r.unread_count > 0).map(|r| ui::kv("pca.unread", ui::status(Tone::Warn, i18n::tn("bk.al.n_files", r.unread_count, &[]))))}
             </dl>
             {(!p.bare_metal.details.is_empty()).then(|| view! {
                 <div class="small">
@@ -921,6 +934,13 @@ fn drawer(tab: Tab, device: String) -> AnyView {
             })}
             {progress}
             {captures.map(|c| view! { {ui::fold(Some(folds), "pca.how_read", false, None, view! { <ul class="small">{c}</ul> }.into_any())} })}
+            {run.as_ref().filter(|r| !r.unread.is_empty()).map(|r| view! {
+                {ui::fold(Some(folds), "pca.unread", false, None, view! {
+                    <p class="small muted">{tr("pca.unread_note")}</p>
+                    <ul class="small mono bk-wrap">{r.unread.iter().map(|f| view! { <li>{f.clone()}</li> }).collect_view()}</ul>
+                    {(r.unread_count > r.unread.len() as u64).then(|| view! { <p class="small muted">{tf("pca.changed_more", &[("n", &i18n::count(r.unread.len() as u64)), ("total", &i18n::count(r.unread_count))])}</p> })}
+                }.into_any())}
+            })}
             {run.as_ref().filter(|r| !r.changed_during.is_empty()).map(|r| view! {
                 {ui::fold(Some(folds), "pca.changed", false, None, view! { 
                     <p class="small muted">{tr("pca.changed_note")}</p>
@@ -1241,7 +1261,7 @@ impl AgentCtl {
                     .collect_view()
             });
             // the error of the last run while it is the news: failed, nothing running
-            let last_error = (p.state == PcState::Failed && p.progress.is_none()).then(|| run.as_ref().and_then(|r| r.error.clone())).flatten();
+            let last_error = (p.state == PcState::Failed && p.progress.is_none()).then(|| run.as_ref().and_then(run_error)).flatten();
             let last_ok = match p.last_ok_ms {
                 Some(ms) => tf("pcb.last_ok_on", &[("when", &i18n::datetime(ms))]),
                 None => t("pcb.never").to_string(),
@@ -1458,6 +1478,34 @@ pub(super) fn capture_note_text(n: &CaptureNote) -> Option<String> {
     })
 }
 
+/// "Retention on hold" beside the state of a PC whose newest version misses files.
+fn hold_chip(p: &PcDevice) -> Option<AnyView> {
+    p.retention_hold.is_some().then(|| ui::status(Tone::Warn, t("bk.hold.title").to_string()))
+}
+
+/// Why no old version of the PC is removed, since when, and how that ends (the texts of the
+/// NAS's own jobs).
+fn hold_note(h: &RetentionHold) -> AnyView {
+    let since = i18n::short_when(h.since_ms);
+    let text = i18n::tn("bk.hold.text", h.count, &[("when", &since), ("first", &h.first)]);
+    let waiting = (h.waiting > 0).then(|| i18n::tn("bk.hold.waiting", u64::from(h.waiting), &[]));
+    ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+        <div class="cell-main">
+            <span class="bk-wrap">{text}</span>
+            <span class="cell-sub bk-wrap">{waiting.map(|w| format!("{w} "))}{tr("pca.hold.help")}</span>
+        </div>
+    }.into_any())
+}
+
+/// The error of a run: the NAS's refusal of a PC whose clock is behind in the interface's
+/// language, any other as it came.
+fn run_error(r: &PcRun) -> Option<String> {
+    if !r.ok && r.clock_refused() {
+        return Some(i18n::err_text(error_codes::SNAPSHOT_BACKDATED).to_string());
+    }
+    r.error.clone()
+}
+
 /// The agent's note on a subvolume (btrfs method) in the interface's language, from the
 /// structured step (`name_of` picks the snapshot or the subvolume name); an older agent's
 /// free text, or a files-method note, as it came.
@@ -1470,6 +1518,7 @@ pub(super) fn agent_note(step: Option<&BtrfsStep>, name_of: fn(&BtrfsStep) -> &s
     // parent of an incremental send by its time only (its subvolume is the one named)
     let name = super::pcs::snapshot_label(name_of(s));
     Some(match (&s.error_code, &s.error, &s.parent) {
+        (Some(c), _, _) if c == error_codes::SNAPSHOT_BACKDATED => tf("pcb.note.error", &[("error", i18n::err_text(c))]),
         (_, Some(e), _) => tf("pcb.note.error", &[("error", e)]),
         (Some(c), None, _) => tf("pcb.note.error", &[("error", c)]),
         (None, None, Some(p)) => tf("pcb.note.incr", &[("name", &name), ("parent", &super::pcs::stamp_text(p).unwrap_or_else(|| p.clone()))]),

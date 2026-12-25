@@ -7,13 +7,16 @@
 //! own delete protection is not written, restic would drop it on any rewrite).
 //! A tag change rewrites the snapshot file (new id, `original` set as restic does) and
 //! removes the old one; refused on an append-only repository (the old file would stay).
+//! [`reclaim`] is the prune for a destination that is almost full.
 
 use rustic_core::repofile::StringList;
+use rustic_core::{FileType, LimitOption, PruneOptions};
 use rynas_api_types::backup::{
     LABEL_TAG_PREFIX, PROTECTED_TAG, Retention, SnapshotEntry, SnapshotScope, WORKER_SNAPSHOT_MISSING, WorkerEvent,
-    retention::plan,
+    retention::{plan, plan_before_run},
     valid_label,
 };
+use rynas_api_types::units::human_bytes;
 
 use crate::{Cx, Res, entry, err, host_ok, ms, open, pick, tag_ok};
 
@@ -32,6 +35,7 @@ pub(crate) fn retain(
     dry_run: bool,
     min_age_days: u32,
     schedule_interval_s: Option<u64>,
+    before_run: bool,
 ) -> Res<WorkerEvent> {
     if scope.tag.is_empty() {
         return Err("retention needs the job's tag".into());
@@ -45,7 +49,11 @@ pub(crate) fn retain(
         .collect();
     let entries: Vec<SnapshotEntry> = in_scope.iter().map(entry).collect();
     let now = ms(&rustic_core::jiff::Zoned::now());
-    let mut timeline = plan(&entries, retention, now, &offset_s, schedule_interval_s);
+    let mut timeline = if before_run {
+        plan_before_run(&entries, retention, now, &offset_s)
+    } else {
+        plan(&entries, retention, now, &offset_s, schedule_interval_s)
+    };
     // the PC repositories' minimum age: young versions always stay (rynasd sends 0 for NAS
     // jobs; the PC repositories still use `Forget`)
     let young_from = now.saturating_sub(u64::from(min_age_days) * 86_400_000);
@@ -65,6 +73,56 @@ pub(crate) fn retain(
         repo.delete_snapshots(&ids).map_err(err)?;
     }
     Ok(WorkerEvent::Retained { timeline })
+}
+
+/// Room kept beside the new index files of [`reclaim`].
+const INDEX_MARGIN: u64 = 16 << 20;
+
+/// `WorkerOp::Reclaim`: the prune for a destination with only `free_bytes` left. The engine
+/// writes before it deletes: first the repacked data and the new index files, then the old
+/// index files go, then the packs. So nothing is repacked, and it does not start when the
+/// index may not fit twice: a file cut short by a full destination (SFTP writes in place)
+/// would leave an index nobody can read. As every prune here, the packs that become unused
+/// are only marked, and go with a prune at least 23 hours later: another computer may be
+/// writing a version that uses them.
+pub(crate) fn reclaim(cx: &Cx, free_bytes: u64) -> Res<WorkerEvent> {
+    let repo = open(cx)?;
+    let opts = PruneOptions::default().max_repack(LimitOption::Percentage(0));
+    let plan = repo.prune_plan(&opts).map_err(err)?;
+    let stats = &plan.stats;
+    let freed_bytes = stats.size_to_delete.remove;
+    // packs no index names (a run cut short): marked only along with an index rewrite
+    let unindexed = if stats.index_files_rebuild > 0 { stats.size_unref } else { 0 };
+    let marked = stats.size_sum().remove + unindexed;
+    let waiting_bytes = stats.size_to_delete.keep + marked;
+    if freed_bytes == 0 && marked == 0 {
+        return Ok(WorkerEvent::Reclaimed { freed_bytes, waiting_bytes });
+    }
+    let index: u64 =
+        repo.infos_files().map_err(err)?.repo.iter().filter(|i| i.tpe == FileType::Index).map(|i| i.size).sum();
+    let needs = index.saturating_mul(2).saturating_add(INDEX_MARGIN);
+    if free_bytes < needs {
+        return Err(format!(
+            "{} are not enough to write the repository's index again ({} needed)",
+            human_bytes(free_bytes),
+            human_bytes(needs)
+        ));
+    }
+    repo.prune(&opts, plan).map_err(err)?;
+    settle(&cx.spec.repository);
+    Ok(WorkerEvent::Reclaimed { freed_bytes, waiting_bytes })
+}
+
+/// btrfs gives the space of deleted files back at its next commit: waited for on a local
+/// repository, or the measurement that follows would not see it.
+fn settle(repository: &str) {
+    use std::os::fd::AsRawFd;
+    if repository.starts_with('/')
+        && let Ok(d) = std::fs::File::open(repository)
+    {
+        // SAFETY: an open descriptor, held for the call
+        unsafe { libc::syncfs(d.as_raw_fd()) };
+    }
 }
 
 pub(crate) fn tag(

@@ -29,7 +29,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use rynas_api_types::backup::{
     APP_ROOT, AppBackup, BackupJob, BackupJobCreated, BackupJobRequest, CONFIG_ARCHIVE_PATH, BackupJobView, BackupSource, CheckRequest, CloudProviderId, CloudProviders, DefinitionPolicy,
-    Destination, DestinationSecrets, Maintenance, NodeEntry, OwnClient, RepositoryView, RestoreTestSettings, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome,
+    Destination, DestinationSecrets, Maintenance, NodeEntry, OwnClient, RepositoryView, RestoreTestSettings, RetentionHold, SnapshotEntry, SnapshotTagsRequest, SshKeyCreated, TestOutcome,
     TestRequest, TestResult, valid_label,
 };
 
@@ -241,6 +241,8 @@ fn run_job(name: String, running: RwSignal<bool>, jobs: Remote<Vec<BackupJobView
                 let done = tasks::follow(&id).await;
                 running.try_set(false);
                 match done {
+                    // files that could not be read: a version was made, but it is not complete
+                    Ok(task) if task.is_partial() => toast(Tone::Warn, tasks::task_error(&task)),
                     Ok(task) if task.status == TaskStatus::Ok => toast(Tone::Ok, tf("bk.run.ok", &[("name", &name)])),
                     Ok(task) => toast(Tone::Err, tf("bk.run.failed", &[("name", &name), ("why", &tasks::task_error(&task))])),
                     Err(_) => {}
@@ -324,6 +326,19 @@ fn definition_line(v: &BackupJobView) -> AnyView {
     .into_any()
 }
 
+/// Why no old version of the job is removed, since when, and how that ends.
+fn hold_note(h: &RetentionHold) -> AnyView {
+    let when = i18n::short_when(h.since_ms);
+    let text = tn("bk.hold.text", h.count, &[("when", &when), ("first", &h.first)]);
+    let waiting = (h.waiting > 0).then(|| tn("bk.hold.waiting", u64::from(h.waiting), &[]));
+    ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+        <div class="cell-main">
+            <span class="bk-wrap">{text}</span>
+            <span class="cell-sub bk-wrap">{waiting.map(|w| format!("{w} "))}{tr("bk.hold.help")}</span>
+        </div>
+    }.into_any())
+}
+
 /// The last result of a job: a status pill and a line under it.
 fn last_view(v: &BackupJobView) -> AnyView {
     let st = &v.status;
@@ -338,11 +353,13 @@ fn last_view(v: &BackupJobView) -> AnyView {
             let when = st.last_end_ms.map(i18n::short_when).unwrap_or_default();
             view! { <div class="cell-main">{ui::status(Tone::Err, t("bk.failed").to_string())}<span class="cell-sub bk-err" title=err.clone()>{format!("{when} · {err}")}</span></div> }.into_any()
         }
-        (Some(r), _) => {
+        // a run started by hand is not in the scheduler's history: a success after the last
+        // scheduled run counts, or a failure already fixed would show until the next one
+        (Some(r), _) if st.last_ok_ms.is_none_or(|ok| ok <= r.end_ms) => {
             let (tone, text) = run_status(r);
             view! { <div class="cell-main">{ui::status(tone, text)}<span class="cell-sub tnum">{i18n::short_when(r.end_ms)}</span></div> }.into_any()
         }
-        (None, _) => match st.last_ok_ms {
+        _ => match st.last_ok_ms {
             Some(ms) => view! { <div class="cell-main">{ui::status(Tone::Ok, t("sch.run.ok").to_string())}<span class="cell-sub tnum">{i18n::short_when(ms)}</span></div> }.into_any(),
             None => view! { <span class="muted">{tr("bk.never")}</span> }.into_any(),
         },
@@ -401,6 +418,7 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
             </section>
         };
         let banner = st.restore_only.clone().map(|ro| restic_verify::restore_only_banner(name.clone(), ro, Callback::new(move |_| ctx.jobs.reload())));
+        let hold = st.retention_hold.as_ref().map(hold_note);
         // B3: re-attached from a repository, runs wait for a confirmation
         let v_confirm = v.clone();
         let adopted = st.adopted.clone().filter(|_| waiting).map(|a| {
@@ -416,7 +434,7 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
             }.into_any())
         });
         let stored = definition_line(&v);
-        let space = restic_space::space_card(name.clone());
+        let space = restic_space::space_card(name.clone(), st.retention_hold.as_ref().map(|h| h.first.clone()));
         let space_rules = restic_space::effective_section(&v);
         let last = st.last_run_stats.clone().map(|r| {
             let versions = r.snapshots.clone();
@@ -445,6 +463,7 @@ fn job_drawer(name: String, ctx: Ctx) -> AnyView {
             {status}
             {adopted}
             {banner}
+            {hold}
             {last}
             <div class="folds">{runs}</div>
             {space}
@@ -485,6 +504,7 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
     let run = move |_| run_job(n2.clone(), running, ctx.jobs);
     let st = v.status.clone();
     let warnings = st.last_warnings.clone();
+    let held = st.retention_hold.is_some();
     let last = last_view(&v);
     let check_line = st.last_check_ms.map(|ms| {
         let ok = st.last_check_ok.unwrap_or(false);
@@ -528,7 +548,7 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
             .into_any())),
             ui::cell("sch.col.last", "", view! {
                 <div class="cell-main">
-                    <div class="chips">{last}{restore_only.then(|| ui::status(Tone::Err, t("bk.ro.title").to_string()))}{ui::pending_status(v.pending)}</div>
+                    <div class="chips">{last}{restore_only.then(|| ui::status(Tone::Err, t("bk.ro.title").to_string()))}{held.then(|| ui::status(Tone::Warn, t("bk.hold.title").to_string()))}{ui::pending_status(v.pending)}</div>
                     {waiting.then(|| view! {
                         <div class="chips">
                             {ui::status(Tone::Warn, t("bk.ra.waiting").to_string())}
@@ -548,7 +568,7 @@ fn job_row(v: BackupJobView, ctx: Ctx) -> AnyView {
             ui::cell("bk.col.size", "", view! {
                 <div class="cell-main">
                     <span class="tnum">{size}</span>
-                    <span class="cell-sub tnum">{tf("bk.versions_n", &[("n", &st.snapshots.to_string())])}</span>
+                    <span class="cell-sub tnum">{tn("bk.versions_count", u64::from(st.snapshots), &[])}</span>
                     <span class="cell-sub tnum">{restic_retention::short_text(&v.job.retention)}</span>
                     {check_line.map(|c| view! { <span class="cell-sub">{c}</span> })}
                     {rt_line.map(|(tone, c)| view! { <span class=if tone == Tone::Err { "cell-sub err-text bk-wrap" } else { "cell-sub bk-wrap" }>{c}</span> })}
@@ -1332,7 +1352,7 @@ fn job_editor(init: Option<BackupJobView>, repo: Option<RepositoryView>, shown_p
         tested.get().map(|r| {
             let (tone, text) = match r.outcome {
                 TestOutcome::Empty => (Tone::Ok, t("bk.test.empty").to_string()),
-                TestOutcome::Opens => (Tone::Ok, tf("bk.test.opens", &[("n", &r.snapshots.unwrap_or(0).to_string())])),
+                TestOutcome::Opens => (Tone::Ok, tn("bk.test.opens", u64::from(r.snapshots.unwrap_or(0)), &[])),
                 TestOutcome::Locked => (Tone::Warn, t("bk.test.locked").to_string()),
                 TestOutcome::Failed => (Tone::Err, t("bk.test.failed").to_string()),
             };

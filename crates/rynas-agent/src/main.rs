@@ -52,6 +52,11 @@ mod send_stream;
 mod readahead;
 mod state;
 mod trust;
+// what the engine skips without failing (unreadable files), shared with the NAS' backup
+// worker the same way
+#[path = "../../rynas-backup-worker/src/unread.rs"]
+#[allow(dead_code)]
+mod unread;
 mod wolioctl;
 
 use std::collections::BTreeMap;
@@ -251,6 +256,9 @@ fn pair(args: &[String]) -> Result<(), String> {
     } else {
         println!("paired with {nas} as {} (group {})", r.device, r.group);
     }
+    // paired again while the service runs: it would go on with the old token, refused for
+    // ever (and nothing to restart on a first pairing, or without the unit)
+    restart_service();
     println!("start the service: systemctl enable --now rynas-agent.service");
     Ok(())
 }
@@ -260,15 +268,29 @@ fn backup_cmd(args: &[String]) -> Result<(), String> {
     root_only()?;
     // before any thread: this process gets mounts of its own
     backup::private_mounts()?;
+    // a panic aborts the process with no drop: thaw first, a freeze outlives the process and
+    // a frozen root would hang the PC
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        freeze::thaw_all_from_signal();
+        hook(info);
+    }));
     extern "C" fn on_signal(_: libc::c_int) {
         freeze::thaw_all_from_signal();
         // SAFETY: async-signal-safe exit; snapshots are removed by the next start
         unsafe { libc::_exit(130) };
     }
+    // the terminal closed (an ssh session that drops) and Ctrl+\ too: they would end the
+    // process with its filesystems still frozen
     // SAFETY: the handler only does async-signal-safe calls
     unsafe {
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
+            libc::signal(s, on_signal as *const () as libc::sighandler_t);
+        }
+        // ignored on purpose (nohup): it stays so
+        if libc::signal(libc::SIGHUP, on_signal as *const () as libc::sighandler_t) == libc::SIG_IGN {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
     }
     backup::cleanup_leftovers();
     let mut st = State::load()?;
@@ -296,6 +318,12 @@ fn backup_cmd(args: &[String]) -> Result<(), String> {
         }
     });
     let changed = if run.changed_count > 0 { format!(", {} files changed while read", run.changed_count) } else { String::new() };
+    if run.unread_count > 0 {
+        eprintln!("{} files or folders could not be read and are missing from this version:", run.unread_count);
+        for f in &run.unread {
+            eprintln!("  {f}");
+        }
+    }
     match &run.error {
         None => {
             println!(
@@ -399,7 +427,7 @@ fn status() -> Result<(), String> {
     let when = |ms: Option<u64>| ms.map(|m| format!("{} min ago", now_ms().saturating_sub(m) / 60_000)).unwrap_or_else(|| "never".into());
     println!("last good    {}", when(st.last_ok_ms));
     println!("last attempt {}{}", when(st.last_attempt_ms), if st.failures > 0 { format!(" ({} failed in a row)", st.failures) } else { String::new() });
-    if let Some(d) = scheduler::next_due(&st, now_ms(), now_ms()) {
+    if let Some(d) = scheduler::next_due(&scheduler::known(&st, now_ms()), now_ms(), now_ms()) {
         let left = d.saturating_sub(now_ms()) / 60_000;
         println!("next         in about {left} min (when the service runs)");
     }
@@ -434,20 +462,26 @@ fn set_server(args: &[String]) -> Result<(), String> {
     })?;
     println!("NAS address: {}", st.url);
     // the service holds the old address in memory
-    let restarted = ["/usr/bin/systemctl", "/bin/systemctl"]
+    if !restart_service() {
+        println!("restart the service if it runs: systemctl restart rynas-agent.service");
+    }
+    Ok(())
+}
+
+/// Restarts the service when it runs (one that is stopped stays so): it reads the address
+/// and the token only at its start.
+fn restart_service() -> bool {
+    ["/usr/bin/systemctl", "/bin/systemctl"]
         .iter()
         .find(|p| std::path::Path::new(p).exists())
         .is_some_and(|systemctl| {
             std::process::Command::new(systemctl)
                 .args(["try-restart", "rynas-agent.service"])
                 .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
-        });
-    if !restarted {
-        println!("restart the service if it runs: systemctl restart rynas-agent.service");
-    }
-    Ok(())
+        })
 }
 
 fn manifest_cmd(args: &[String]) -> Result<(), String> {
@@ -535,6 +569,7 @@ fn btrfs_send_cmd(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    unread::install();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
     let r = match cmd {
         "--version" | "-V" | "version" => {
