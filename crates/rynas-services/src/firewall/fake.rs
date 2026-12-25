@@ -43,11 +43,13 @@ pub struct FakeRunner {
     pub log: Mutex<Vec<String>>,
     /// `nft -f` fails while set.
     pub refuse: Mutex<bool>,
+    /// What `ip -j addr` says ([`IP`]).
+    pub ip: Mutex<String>,
 }
 
 impl FakeRunner {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        FakeRunner { dir: dir.into(), nft: true, log: Mutex::new(Vec::new()), refuse: Mutex::new(false) }
+        FakeRunner { dir: dir.into(), nft: true, log: Mutex::new(Vec::new()), refuse: Mutex::new(false), ip: Mutex::new(IP.into()) }
     }
 
     pub fn without_nft(mut self) -> Self {
@@ -74,7 +76,7 @@ impl FwRunner for FakeRunner {
         self.log.lock().expect("log").push(argv.join(" "));
         Ok(match argv {
             ["ss", ..] => out(0, SS),
-            ["ip", "-j", "addr"] => out(0, IP),
+            ["ip", "-j", "addr"] => out(0, &self.ip.lock().expect("ip")),
             ["systemctl", "is-active", ..] => out(3, "inactive\n"),
             ["systemctl", ..] | ["systemd-run", ..] => out(0, ""),
             [NFT, "list", "table", ..] => out(if self.loaded().is_some() { 0 } else { 1 }, ""),

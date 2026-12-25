@@ -235,20 +235,22 @@ impl WebAccessSvc {
             checked_ms: now,
         };
         let mut m = self.ddns_mem.lock().unwrap_or_else(|e| e.into_inner());
-        // names removed from the configuration: their notifications end
-        let gone: Vec<String> = m.open.iter().filter(|k| !cfg.ddns.iter().any(|n| cond_key(n) == **k)).cloned().collect();
-        for k in gone {
-            m.open.remove(&k);
-            events.push(resolved(NotifyCategory::System, SRC, k, "Dynamic DNS name removed".to_string()));
+        // names removed from the configuration: their notifications end (the loop below takes
+        // them out of `open`)
+        for s in m.view.names.iter().filter(|s| !cfg.ddns.iter().any(|n| n.id == s.id)) {
+            events.push(removed_event(s));
         }
+        // the first check since the start does not know what an earlier run raised
+        let first = m.view.checked_ms == 0;
         for e in events {
             let firing = e.state == EventState::Firing;
             let k = e.key.clone().unwrap_or_default();
-            // resolved events only for conditions raised before; firing ones again each time
-            // (the engine deduplicates)
+            // resolved events only for conditions raised before (all of them at the first
+            // check: the engine ignores the ones that are not open); firing ones again each
+            // time (the engine deduplicates)
             if firing {
                 m.open.insert(k);
-            } else if !m.open.remove(&k) {
+            } else if !m.open.remove(&k) && !first {
                 continue;
             }
             if let Some(nf) = self.notifier.get() {
@@ -376,8 +378,13 @@ pub fn spawn_watch(svc: Arc<WebAccessSvc>) {
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
             let s = svc.clone();
-            let open = !s.ddns_mem.lock().unwrap_or_else(|e| e.into_inner()).open.is_empty();
-            let busy = watch_due(&s.applied(), open);
+            let cfg = s.applied();
+            let open = {
+                let m = s.ddns_mem.lock().unwrap_or_else(|e| e.into_inner());
+                // once after a start too: a notification of the run before may still be open
+                !m.open.is_empty() || (m.view.checked_ms == 0 && !cfg.ddns.is_empty())
+            };
+            let busy = watch_due(&cfg, open);
             if busy && let Err(e) = tokio::task::spawn_blocking(move || s.ddns_check(false)).await {
                 tracing::error!("dynamic DNS: {e}");
             }
@@ -414,6 +421,14 @@ fn ok_event(n: &DdnsName) -> NewEvent {
     let ev = resolved(NotifyCategory::System, SRC, cond_key(n), format!("Dynamic DNS name {} is right again", n.name));
     let ev = code(ev, "web_access.ddns_ok");
     field(ev, "name", n.name.clone())
+}
+
+/// A name taken out of the configuration (`s`: its last check).
+fn removed_event(s: &DdnsStatus) -> NewEvent {
+    let key = format!("web-access:ddns:{}", s.id);
+    let ev = resolved(NotifyCategory::System, SRC, key, format!("Dynamic DNS name {} removed", s.name));
+    let ev = code(ev, "web_access.ddns_removed");
+    field(ev, "name", s.name.clone())
 }
 
 #[cfg(test)]

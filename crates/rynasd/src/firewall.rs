@@ -18,6 +18,7 @@
 //! daemon's `hosts allow`).
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use axum::{Json, Router};
 use rynas_api_types::docker::ContainerState;
 use rynas_api_types::error_codes;
 use rynas_api_types::firewall::*;
-use rynas_services::firewall::{Client, Firewall, FwError};
+use rynas_services::firewall::{Client, Firewall, FwError, nfs_ports};
 
 use crate::ops::{Error, Res, user};
 use crate::roles::AdminPolicy;
@@ -81,18 +82,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.map_err(Error::internal)
 }
 
-/// NFS's fixed side ports (the defaults of the NFS settings) and its main ones: they go with
-/// the NFS row when NFS listens.
-fn nfs_ports() -> Vec<FwPorts> {
-    let n = rynas_api_types::NfsSettings::default();
-    let mut v = vec![FwPorts::one(FwProto::Tcp, 2049), FwPorts::one(FwProto::Tcp, 111), FwPorts::one(FwProto::Udp, 111)];
-    for p in [n.mountd_port, n.statd_port, n.lockd_port] {
-        v.push(FwPorts::one(FwProto::Tcp, p));
-        v.push(FwPorts::one(FwProto::Udp, p));
-    }
-    v
-}
-
 fn addr(h: &HeaderMap, name: &str) -> Option<String> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
@@ -135,6 +124,17 @@ async fn containers(docker: &crate::docker::DkState) -> Vec<FwContainer> {
     out
 }
 
+/// Asks Docker which bridges are its networks' ([`Firewall::learn_docker`]). Without an answer
+/// (no Docker, or it is only starting) the engine keeps to the last one.
+async fn learn_docker(s: &FwSvc) {
+    let Some(d) = &s.docker else { return };
+    let Ok(Ok(bridges)) = tokio::time::timeout(Duration::from_secs(5), d.bridges()).await else { return };
+    let fw = s.fw.clone();
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || fw.learn_docker(&bridges)).await {
+        tracing::warn!("firewall: Docker's networks: {e}");
+    }
+}
+
 pub fn router(st: FwHandle) -> Router {
     let admins = st.as_ref().map(|s| s.admins.clone()).unwrap_or_default();
     Router::new()
@@ -151,9 +151,10 @@ pub fn router(st: FwHandle) -> Router {
 async fn state_get(State(st): State<FwHandle>, hd: HeaderMap) -> Res<Json<FwState>> {
     let (s, who) = (svc(&st)?, user(&hd)?);
     let ctrs = containers(&s.docker).await;
+    learn_docker(&s).await;
     let c = client(&hd);
     let fw = s.fw.clone();
-    let mut state = blocking(move || fw.state(c.as_ref(), ctrs, &nfs_ports())).await?;
+    let mut state = blocking(move || fw.state(c.as_ref(), ctrs, &nfs_ports(Path::new("/")))).await?;
     if let Some(t) = state.trial.as_mut()
         && t.owner != who
     {
@@ -174,6 +175,7 @@ async fn apply_put(State(st): State<FwHandle>, hd: HeaderMap, body: Result<Json<
         req.settings.interfaces.len(),
         c.as_ref().map(|c| c.ip)
     );
+    learn_docker(&s).await;
     let fw = s.fw.clone();
     let owner = who.clone();
     let trial = blocking(move || fw.apply(req.settings, req.timeout_s, &owner, c.as_ref())).await??;
@@ -229,29 +231,32 @@ async fn expire(fw: Arc<Firewall>) {
 /// deadline, the confirmed rules loaded if the boot unit did not, and the cards' addresses
 /// followed.
 pub fn spawn(s: Arc<FwSvc>) {
-    let fw = s.fw.clone();
+    let s2 = s.clone();
     tokio::spawn(async move {
+        let fw = s2.fw.clone();
         expire(fw.clone()).await;
         if let Some(d) = fw.trial_deadline() {
             let left = d.saturating_sub(rynas_tasks::now_ms()) / 1000;
             watch_deadline(fw.clone(), left.min(u64::from(FW_TIMEOUT_MAX_S)) as u32);
         }
+        learn_docker(&s2).await;
         let f = fw.clone();
         match tokio::task::spawn_blocking(move || f.ensure_loaded()).await {
             Ok(Ok(true)) => tracing::warn!("firewall: the saved rules were not loaded; loaded now"),
             Ok(Err(e)) => tracing::error!("firewall: loading the saved rules: {e}"),
             _ => {}
         }
-        refresh(fw.clone()).await;
+        refresh(&s2).await;
     });
-    let fw = s.fw.clone();
     let handle = tokio::runtime::Handle::current();
-    let _ = std::thread::Builder::new().name("fw-addrs".into()).spawn(move || watch_addresses(fw, handle));
+    let _ = std::thread::Builder::new().name("fw-addrs".into()).spawn(move || watch_addresses(s, handle));
 }
 
-async fn refresh(fw: Arc<Firewall>) {
+async fn refresh(s: &FwSvc) {
+    learn_docker(s).await;
+    let fw = s.fw.clone();
     match tokio::task::spawn_blocking(move || fw.refresh_local()).await {
-        Ok(Ok(true)) => tracing::info!("firewall: the home networks changed with the cards' addresses"),
+        Ok(Ok(true)) => tracing::info!("firewall: the home networks or Docker's changed with the cards' addresses"),
         Ok(Err(e)) => tracing::warn!("firewall: home networks: {e}"),
         _ => {}
     }
@@ -260,8 +265,9 @@ async fn refresh(fw: Arc<Firewall>) {
 }
 
 /// Sleeps on a netlink socket of address changes (IPv4 and IPv6); after each burst (2 s of
-/// quiet) the table's home networks are brought up to date. Never wakes otherwise.
-fn watch_addresses(fw: Arc<Firewall>, rt: tokio::runtime::Handle) {
+/// quiet) the table's home networks and container bridges are brought up to date (Docker gives
+/// the bridge of a new network its address). Never wakes otherwise.
+fn watch_addresses(s: Arc<FwSvc>, rt: tokio::runtime::Handle) {
     const RTMGRP_IPV4_IFADDR: u32 = 0x10;
     const RTMGRP_IPV6_IFADDR: u32 = 0x100;
     // SAFETY: plain socket calls on a descriptor owned here
@@ -302,7 +308,7 @@ fn watch_addresses(fw: Arc<Firewall>, rt: tokio::runtime::Handle) {
                 }
             }
         }
-        rt.block_on(refresh(fw.clone()));
+        rt.block_on(refresh(&s));
     }
     unsafe { libc::close(fd) };
 }

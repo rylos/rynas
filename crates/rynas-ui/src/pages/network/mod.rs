@@ -765,7 +765,7 @@ fn interfaces_panel(net: Net) -> AnyView {
     view! {
         <div class="toolbar">
             <span hidden=move || hidden() == 0>{switch("net.show_virtual", None, virt.into(), Callback::new(move |v| virt.set(v)))}</span>
-            <span class="muted small net-count" hidden=move || hidden() == 0>{move || (!virt.get()).then(|| tf("net.hidden_virtual", &[("n", &hidden().to_string())]))}</span>
+            <span class="muted small net-count" hidden=move || hidden() == 0>{move || (!virt.get()).then(|| i18n::tn("net.hidden_virtual", hidden() as u64, &[]))}</span>
             <button type="button" class="btn ghost sm" disabled=move || !can_bond() title=move || (!can_bond()).then(|| t("net.no_ports_free").to_string())
                 on:click=move |_| creating.set(true)>
                 <Icon icon=icons::PLUS size=16 />{tr("net.bond_create")}

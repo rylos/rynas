@@ -33,7 +33,8 @@ pub fn parse_upstream(s: &str) -> Option<(&'static str, String, u16)> {
             None => (r.strip_suffix(']')?, default),
         }
     } else {
-        rest.rsplit_once(':').unwrap_or((rest, default))
+        // an IPv6 address needs its brackets: `fd00::1` is not host `fd00:` on port 1
+        rest.rsplit_once(':').or(Some((rest, default))).filter(|(h, _)| !h.contains(':'))?
     };
     let port: u16 = port.parse().ok().filter(|p| *p > 0)?;
     let ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
@@ -325,7 +326,7 @@ mod tests {
         assert_eq!(parse_upstream("https://[fd00::1]:443"), Some(("https", "fd00::1".into(), 443)));
         assert_eq!(parse_upstream("http://host"), Some(("http", "host".into(), 80)));
         assert_eq!(parse_upstream("https://[fd00::1]/"), Some(("https", "fd00::1".into(), 443)));
-        for bad in ["192.168.1.20:80", "http://host:0", "http://[fd00::1", "http://host:x", "http://host:80/admin", "ftp://h:21", "http://:80", "http://a b:80"] {
+        for bad in ["192.168.1.20:80", "http://host:0", "http://[fd00::1", "http://fd00::1", "http://host:x", "http://host:80/admin", "ftp://h:21", "http://:80", "http://a b:80"] {
             assert_eq!(parse_upstream(bad), None, "{bad}");
         }
         assert_eq!(upstream_text(&json!({"upstream": {"scheme": "https", "host": "::1", "port": 9443}})), "https://[::1]:9443");

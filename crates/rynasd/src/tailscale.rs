@@ -610,6 +610,7 @@ async fn install_route(State(st): State<TsState>, hd: HeaderMap) -> Res<Response
             std::fs::create_dir_all(&s.state_dir)
                 .map_err(|e| format!("{}: {e}", s.state_dir.display()))?;
         }
+        crate::updates::finish_interrupted_dpkg(&ctx, s.dry).await;
         let steps = install::install_steps(&d, &code, key_ok, &staged.to_string_lossy());
         let n = steps.len();
         for (i, step) in steps.into_iter().enumerate() {
@@ -666,6 +667,7 @@ async fn uninstall_route(
     audit(&who, if req.purge_state { "uninstall (purge)" } else { "uninstall" });
     let id = s.spawn("uninstall", &who, move |s, ctx| async move {
         s.clear_pending();
+        crate::updates::finish_interrupted_dpkg(&ctx, s.dry).await;
         for c in install::uninstall_cmds(req.purge_state) {
             if ctx.is_cancelled() {
                 return Err("cancelled".into());

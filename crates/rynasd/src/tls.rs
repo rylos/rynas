@@ -681,7 +681,8 @@ pub fn parse_ip_addrs(json: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for l in &links {
         let name = l["ifname"].as_str().unwrap_or("");
-        if l["link_type"] == "loopback" || SKIPPED_IFACES.iter().any(|p| name.starts_with(p)) {
+        let guests = SKIPPED_IFACES.iter().any(|p| name.starts_with(p)) && !crate::web_access::model::lan_bridge(&links, name);
+        if l["link_type"] == "loopback" || guests {
             continue;
         }
         for a in l["addr_info"].as_array().into_iter().flatten() {
@@ -1032,10 +1033,13 @@ mod tests {
             {"family":"inet6","local":"fe80::1","scope":"link"}]},
           {"ifname":"docker0","link_type":"ether","addr_info":[{"family":"inet","local":"172.17.0.1"}]},
           {"ifname":"br-1a2b","link_type":"ether","addr_info":[{"family":"inet","local":"172.18.0.1"}]},
+          {"ifname":"veth7","link_type":"ether","master":"br-1a2b","addr_info":[]},
+          {"ifname":"br-lan","link_type":"ether","addr_info":[{"family":"inet","local":"198.51.100.7"}]},
+          {"ifname":"enp2s0","link_type":"ether","master":"br-lan","addr_info":[]},
           {"ifname":"tailscale0","link_type":"none","addr_info":[{"family":"inet","local":"100.64.0.5"}]}
         ]"#;
         let got: Vec<String> = parse_ip_addrs(json).iter().map(|i| i.to_string()).collect();
-        assert_eq!(got, ["192.0.2.10", "2001:db8::10", "fe80::1", "100.64.0.5"]);
+        assert_eq!(got, ["192.0.2.10", "2001:db8::10", "fe80::1", "198.51.100.7", "100.64.0.5"]);
         assert!(parse_ip_addrs("garbage").is_empty());
     }
 

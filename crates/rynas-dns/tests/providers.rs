@@ -145,6 +145,18 @@ fn cloudflare_handler() -> Handler {
             )
         };
         let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+        // like the real one: a name never gets the same value in two records
+        if matches!(r.method.as_str(), "POST" | "PUT") {
+            let (rec, id) = (r.json(), path.rsplit('/').next().unwrap_or(""));
+            if st.sets.iter().any(|(k, x)| {
+                k != id && ["name", "type", "content"].iter().all(|f| x[*f] == rec[*f])
+            }) {
+                return (
+                    400,
+                    json!({"success": false, "errors": [{"code": 81058, "message": "An identical record already exists."}]}).to_string(),
+                );
+            }
+        }
         match (r.method.as_str(), path) {
             ("GET", "/zones") => {
                 if query.contains("name=example.com") {
@@ -219,6 +231,13 @@ fn cloudflare_records() {
     api.set(&z, "nas.example.com", Rtype::A, &["192.0.2.20".into()], 300)
         .unwrap();
     assert!(fake.reqs().iter().any(|r| r.method == "PUT"));
+    // a name taken over with two addresses, the wanted one in the second record
+    let two = ["192.0.2.30".to_string(), "192.0.2.10".to_string()];
+    api.set(&z, "nas.example.com", Rtype::A, &two, 300).unwrap();
+    api.set(&z, "nas.example.com", Rtype::A, &two[1..], 300)
+        .unwrap();
+    let left = api.get(&z, "nas.example.com", Rtype::A).unwrap().unwrap();
+    assert_eq!(left.values, ["192.0.2.10"]);
     api.delete(&z, "nas.example.com", Rtype::A).unwrap();
     assert!(api.get(&z, "nas.example.com", Rtype::A).unwrap().is_none());
 

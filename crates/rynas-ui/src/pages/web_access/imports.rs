@@ -325,7 +325,27 @@ fn inspect_view(c: &ImportedCert) -> AnyView {
     .into_any()
 }
 
-/// A free import id from the description: `[a-z0-9-]`, at most 32, not starting with `-`.
+/// Longest import id rynasd takes.
+const ID_MAX: usize = 32;
+
+/// [`id_from`], with `-2`, `-3`… when another import has it: saving over an id replaces that
+/// import.
+fn free_id(label: &str, taken: &[String]) -> String {
+    let base = id_from(label);
+    if !taken.contains(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| {
+            let end = format!("-{n}");
+            let head: String = base.chars().take(ID_MAX - end.len()).collect();
+            format!("{}{end}", head.trim_end_matches('-'))
+        })
+        .find(|i| !taken.contains(i))
+        .unwrap_or(base)
+}
+
+/// An import id from the description: `[a-z0-9-]`, at most [`ID_MAX`], not starting with `-`.
 fn id_from(label: &str) -> String {
     let mut s = String::new();
     for c in label.to_ascii_lowercase().chars() {
@@ -334,7 +354,7 @@ fn id_from(label: &str) -> String {
             s.push(c);
         }
     }
-    let s = s.trim_matches('-').chars().take(32).collect::<String>();
+    let s = s.trim_matches('-').chars().take(ID_MAX).collect::<String>();
     s.trim_end_matches('-').to_string()
 }
 
@@ -359,6 +379,7 @@ fn import_dialog(imp: Imp, id: String) -> AnyView {
     let pins = RwSignal::new(existing.as_ref().map(|c| c.names.join(", ")).unwrap_or_default());
     let pins_err = RwSignal::new(None::<String>);
     let source_err = RwSignal::new(None::<String>);
+    let taken = move || imp.list.data.with_untracked(|l| l.iter().flatten().map(|c| c.id.clone()).collect::<Vec<_>>());
     let request = move || {
         let upload = source.get_untracked() == "upload";
         let text = |s: RwSignal<String>| Some(s.get_untracked()).filter(|v| !v.trim().is_empty());
@@ -398,6 +419,11 @@ fn import_dialog(imp: Imp, id: String) -> AnyView {
     };
     let save = move |_| {
         let body = request();
+        // rynasd replaces the import with this id: only "Replace" means that
+        if !replacing && taken().contains(&body.id) {
+            id_err.set(Some(t("wa.import.id_taken").to_string()));
+            return;
+        }
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -429,7 +455,7 @@ fn import_dialog(imp: Imp, id: String) -> AnyView {
             {text_field("wa.import.label", label.into(), Callback::new(move |v: String| {
                 label_err.set(None);
                 if !id_touched.get_untracked() {
-                    iid.set(id_from(&v));
+                    iid.set(free_id(&v, &taken()));
                 }
                 label.set(v);
             }), label_err.into(), In { maxlength: 80, ..In::default() })}
@@ -471,6 +497,10 @@ mod tests {
     fn ids_and_ssh_lines() {
         assert_eq!(id_from("Router wildcard *.home.example"), "router-wildcard-home-example");
         assert_eq!(id_from("--x--"), "x");
+        let taken = ["router".to_string(), "router-2".into(), "a".repeat(32)];
+        assert_eq!(free_id("Router", &taken), "router-3");
+        assert_eq!(free_id("Company CA", &taken), "company-ca");
+        assert_eq!(free_id(&"a".repeat(40), &taken), format!("{}-2", "a".repeat(30)));
         let (account, sshd, acme) = ssh_lines("/var/lib/rynas-cert-drop", "router", "nas");
         assert!(account.starts_with("adduser ") && !sshd.contains("adduser"));
         assert!(sshd.contains("ForceCommand internal-sftp -d /router -u 0077"));

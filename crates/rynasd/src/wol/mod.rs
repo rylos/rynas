@@ -511,7 +511,7 @@ pub fn own_macs(ifaces: &[NasIface]) -> HashSet<String> {
 /// The pending power command of an agent, by name.
 fn pending_of(d: &Dev) -> Option<String> {
     let taken = d.command_at_ms.is_none_or(|c| d.last_seen_ms.is_some_and(|t| t >= c));
-    if taken {
+    if taken || crate::pc_agent::stale_sleep(d, now_ms()) {
         return None;
     }
     match d.command.as_ref()? {

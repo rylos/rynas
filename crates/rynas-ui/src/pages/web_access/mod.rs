@@ -235,10 +235,14 @@ fn certificate_tab() -> AnyView {
 
 // ------------------------------------------------------------------ confirmation
 
-/// The settings a timed change touches (`settings` of the applied value): when they change
-/// while the confirmation disappears, rynasd restored the previous ones.
+/// The settings an unconfirmed change goes back on (in the applied value): when they change
+/// while the confirmation disappears, rynasd restored the previous ones. The others (HTTP/3,
+/// local names) stay as they are, so a change of theirs says nothing.
 fn applied_settings(w: Wa) -> Option<Value> {
-    w.state.data.with_untracked(|s| s.as_ref().and_then(|s| s.applied.get("settings").cloned()))
+    w.state.data.with_untracked(|s| {
+        let s = s.as_ref()?.applied.get("settings")?;
+        Some(["mode", "http_port", "https_port", "ui"].iter().map(|k| s.get(*k).cloned().unwrap_or(Value::Null)).collect())
+    })
 }
 
 /// Reads the state again until the expired confirmation is gone (the rollback is a proxy
@@ -640,11 +644,12 @@ fn settings_form(st: SettingsSave) -> AnyView {
             w.state.reload();
         });
     });
-    // a change of how the interface itself is reached is explained first
+    // a change of how the interface itself is reached (what rynasd waits a confirmation for)
+    // is explained first
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        let (m, _, a, h) = init.get_value();
-        if m != mode.get_untracked() || a != access.get_untracked() || h != h3.get_untracked() {
+        let (m, _, a, _) = init.get_value();
+        if m != mode.get_untracked() || a != access.get_untracked() {
             ask.set(true);
         } else {
             save.run(());

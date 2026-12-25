@@ -3,9 +3,10 @@
 //! or not at all.
 //!
 //! - `input` (priority filter - 5, before the tables of Docker, Tailscale or ufw): loopback,
-//!   replies, ICMP other than ping, DHCP replies and the containers' own networks always pass;
-//!   then the addresses of the rows, then each connection goes to the chain of its place
-//!   (`in_lan`, `in_vpn`, `in_internet`), where the rows decide in their order and
+//!   replies, ICMP other than ping, IGMP, DHCP replies and the containers' own networks (the
+//!   set `bridges`, [`super::container_bridges`]) always pass; then the addresses of the rows, then each connection goes to the chain of its place
+//!   (`in_lan`, `in_vpn`, `in_internet`), where the rows decide in their order (the containers'
+//!   too: IPv6 to an IPv4-only container is answered by Docker's proxy on the NAS itself) and
 //!   "everything else" closes.
 //! - `forward`: only connections to a container's published port (`ct status dnat` towards a
 //!   Docker network), judged the same way on the published port (`ct original proto-dst`).
@@ -15,25 +16,30 @@
 //! [`Local`]): local network; everything else is internet.
 
 use rynas_api_types::firewall::*;
+use serde::{Deserialize, Serialize};
 
 use super::TABLE;
 
 pub(crate) const PRIVATE4: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
 pub(crate) const PRIVATE6: [&str; 2] = ["fc00::/7", "fe80::/10"];
 const VPN_PREFIXES: [&str; 5] = ["tailscale", "wg", "tun", "zt", "tap"];
+/// Towards these a published port is judged at once, before a new network of Docker is in the
+/// set `bridges`. A name is enough to judge a connection, never to let it through.
 const DOCKER_CARDS: [&str; 2] = ["docker0", "br-*"];
 
 /// Networks of the NAS's own home cards that are not private (an IPv6 prefix from the
 /// provider, a public IPv4 subnet): their addresses are local network too. They change with
 /// the provider's prefix: rynasd puts them again in the sets `local4` / `local6` when the
-/// addresses change ([`set_update`]).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// addresses change ([`set_update`]), with the bridges of the container networks.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Local {
     pub v4: Vec<String>,
     pub v6: Vec<String>,
+    /// [`super::container_bridges`].
+    pub bridges: Vec<String>,
 }
 
-/// [`Local`] of the cards: those in `Auto` (not VPN by name) or chosen as local network.
+/// The networks of [`Local`] from the cards: those in `Auto` (not VPN by name) or chosen as local network.
 /// An IPv6 address alone (`/128`, DHCPv6) stands for its `/64`.
 pub fn local_nets(s: &FwSettings, cards: &[FwIfaceInfo]) -> Local {
     let mut l = Local::default();
@@ -84,13 +90,21 @@ fn set_elements(base: &[&str], extra: &[String]) -> String {
     base.iter().map(|s| s.to_string()).chain(extra.iter().cloned()).collect::<Vec<_>>().join(", ")
 }
 
+fn bridge_elements(local: &Local) -> String {
+    local.bridges.iter().map(|b| format!("\"{b}\"")).collect::<Vec<_>>().join(", ")
+}
+
 /// Puts `local` in the sets of the loaded table, in one transaction.
 pub fn set_update(local: &Local) -> String {
-    format!(
-        "flush set inet {TABLE} local4\nadd element inet {TABLE} local4 {{ {} }}\nflush set inet {TABLE} local6\nadd element inet {TABLE} local6 {{ {} }}\n",
+    let mut t = format!(
+        "flush set inet {TABLE} local4\nadd element inet {TABLE} local4 {{ {} }}\nflush set inet {TABLE} local6\nadd element inet {TABLE} local6 {{ {} }}\nflush set inet {TABLE} bridges\n",
         set_elements(&PRIVATE4, &local.v4),
         set_elements(&PRIVATE6, &local.v6)
-    )
+    );
+    if !local.bridges.is_empty() {
+        t.push_str(&format!("add element inet {TABLE} bridges {{ {} }}\n", bridge_elements(local)));
+    }
+    t
 }
 
 /// Removes the table (nothing when it is not loaded).
@@ -166,6 +180,9 @@ fn dispatch(s: &FwSettings, prefix: &str, out: &mut Vec<String>) {
     for p in VPN_PREFIXES {
         out.push(format!("iifname \"{p}*\" goto {prefix}_vpn"));
     }
+    // a device without an address yet (a DHCP request to a server on the NAS): never routed,
+    // so it is on this link
+    out.push(format!("ip saddr 0.0.0.0 goto {prefix}_lan"));
     out.push(format!("ip saddr @local4 goto {prefix}_lan"));
     out.push(format!("ip6 saddr @local6 goto {prefix}_lan"));
     out.push(format!("goto {prefix}_internet"));
@@ -182,12 +199,16 @@ fn chain(name: &str, head: Option<&str>, lines: &[String], out: &mut String) {
     out.push_str("\t}\n");
 }
 
-/// The table of `s` (on), with the home networks `local`.
+/// The table of `s` (on), with the home networks and the container bridges of `local`.
 pub fn render(s: &FwSettings, local: &Local) -> String {
     let other = s.rules.iter().find(|r| r.kind == FwRuleKind::Other);
     let other_allows = |z: FwZone| other.is_some_and(|o| o.allow.zones.contains(&z));
     let other_addrs = other.map(|o| o.allow.addresses.clone()).unwrap_or_default();
-    let host_rows: Vec<&FwRule> = s.rules.iter().filter(|r| matches!(r.kind, FwRuleKind::Service | FwRuleKind::Custom)).collect();
+    // the containers' rows too: a connection that Docker's proxy answers (IPv6 to a container
+    // without an IPv6 address of its own) comes in as input, not forward. In the order of
+    // `rule_for`, which the lockout guard follows.
+    let host_rows: Vec<&FwRule> =
+        s.rules.iter().filter(|r| matches!(r.kind, FwRuleKind::Service | FwRuleKind::Container | FwRuleKind::Custom)).collect();
     let ctr_rows: Vec<&FwRule> = s.rules.iter().filter(|r| r.kind == FwRuleKind::Container).collect();
     let ping = s.rules.iter().find(|r| r.kind == FwRuleKind::Ping);
 
@@ -203,6 +224,9 @@ pub fn render(s: &FwSettings, local: &Local) -> String {
         "\tset local6 {{\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {{ {} }}\n\t}}\n",
         set_elements(&PRIVATE6, &local.v6)
     ));
+    // (nft refuses an empty list of elements)
+    let bridges = if local.bridges.is_empty() { String::new() } else { format!("\t\telements = {{ {} }}\n", bridge_elements(local)) };
+    t.push_str(&format!("\tset bridges {{\n\t\ttype ifname\n{bridges}\t}}\n"));
 
     // ---- input
     let mut input = vec![
@@ -211,11 +235,12 @@ pub fn render(s: &FwSettings, local: &Local) -> String {
         "ct state invalid drop".into(),
         "icmp type != echo-request accept".into(),
         "icmpv6 type != echo-request accept".into(),
+        // a switch's membership queries: without an answer it stops sending the NAS the
+        // multicast it listens to (WS-Discovery, DLNA)
+        "ip protocol igmp accept".into(),
         "udp dport { 68, 546 } accept".into(),
+        "iifname @bridges accept".into(),
     ];
-    for c in DOCKER_CARDS {
-        input.push(format!("iifname \"{c}\" accept"));
-    }
     for r in &host_rows {
         let (v4, v6) = split_addresses(&r.allow.addresses);
         for (fam, a) in [("ip", &v4), ("ip6", &v6)] {
@@ -283,12 +308,11 @@ pub fn render(s: &FwSettings, local: &Local) -> String {
     for c in DOCKER_CARDS {
         fwd.push(format!("ct status dnat oifname \"{c}\" jump containers"));
     }
+    // (networks whose bridge was given another name)
+    fwd.push("ct status dnat oifname @bridges jump containers".into());
     chain("forward", Some("type filter hook forward priority filter - 5; policy accept;"), &fwd, &mut t);
 
-    let mut ctr = vec!["ct state established,related return".to_string()];
-    for c in DOCKER_CARDS {
-        ctr.push(format!("iifname \"{c}\" return"));
-    }
+    let mut ctr = vec!["ct state established,related return".to_string(), "iifname @bridges return".into()];
     for r in &ctr_rows {
         let (v4, v6) = split_addresses(&r.allow.addresses);
         for (fam, a) in [("ip", &v4), ("ip6", &v6)] {

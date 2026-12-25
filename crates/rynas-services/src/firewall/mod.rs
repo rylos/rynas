@@ -43,6 +43,31 @@ pub fn rsync_port(root: &Path) -> u16 {
         .unwrap_or(rynas_api_types::RSYNC_PORT_DEFAULT)
 }
 
+/// NFS's ports: 2049, rpcbind, and the fixed side ports of the NFS settings as applied (the
+/// `port` of each section of rynas's nfs.conf below `root`; the defaults without it). lockd
+/// listens in the kernel: `ss` names no program for it, only these say that its port is NFS.
+pub fn nfs_ports(root: &Path) -> Vec<FwPorts> {
+    let d = rynas_api_types::NfsSettings::default();
+    let conf = std::fs::read_to_string(rynas_config::files::under_root(root, Path::new(crate::nfs::NFS_CONF))).unwrap_or_default();
+    let port = |section: &str, default: u16| {
+        conf.lines()
+            .map(str::trim)
+            .skip_while(|l| *l != section)
+            .skip(1)
+            .take_while(|l| !l.starts_with('['))
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == "port")
+            .and_then(|(_, v)| v.trim().parse::<u16>().ok())
+            .unwrap_or(default)
+    };
+    let mut v = vec![FwPorts::one(FwProto::Tcp, 2049), FwPorts::one(FwProto::Tcp, 111), FwPorts::one(FwProto::Udp, 111)];
+    for p in [port("[mountd]", d.mountd_port), port("[statd]", d.statd_port), port("[lockd]", d.lockd_port)] {
+        v.push(FwPorts::one(FwProto::Tcp, p));
+        v.push(FwPorts::one(FwProto::Udp, p));
+    }
+    v
+}
+
 pub const TABLE: &str = "rynas";
 pub const ROLLBACK_UNIT: &str = "rynas-firewall-rollback";
 pub const RYNASCTL: &str = "/usr/libexec/rynas/rynasctl";
@@ -345,15 +370,18 @@ struct IpLink {
     flags: Vec<String>,
     #[serde(default)]
     addr_info: Vec<IpAddrInfo>,
+    /// The bridge (or bond) this one is a port of.
+    #[serde(default)]
+    master: Option<String>,
 }
 
-/// Cards of the firewall in `ip -j addr` JSON: no loopback, no container bridges or their
-/// virtual ends.
-pub fn cards(ip_json: &str, chosen: &[FwIface]) -> Vec<FwIfaceInfo> {
+/// Cards of the firewall in `ip -j addr` JSON: no loopback, no container bridges
+/// ([`container_bridges`]) or their virtual ends.
+pub fn cards(ip_json: &str, chosen: &[FwIface], bridges: &[String]) -> Vec<FwIfaceInfo> {
     let links: Vec<IpLink> = serde_json::from_str(ip_json).unwrap_or_default();
     links
         .into_iter()
-        .filter(|l| !internal_card(&l.ifname))
+        .filter(|l| l.ifname != "lo" && !l.ifname.starts_with("veth") && !bridges.contains(&l.ifname))
         .map(|l| FwIfaceInfo {
             zone: chosen.iter().find(|c| c.name == l.ifname).map(|c| c.zone).unwrap_or_default(),
             auto_vpn: vpn_name(&l.ifname),
@@ -366,9 +394,32 @@ pub fn cards(ip_json: &str, chosen: &[FwIface]) -> Vec<FwIfaceInfo> {
         .collect()
 }
 
-/// Loopback and the container networks' own cards.
-pub fn internal_card(name: &str) -> bool {
-    name == "lo" || name == "docker0" || name.starts_with("br-") || name.starts_with("veth") || name.starts_with("docker_gwbridge")
+/// The bridges of the container networks, whose traffic to the NAS always passes: `docker0`
+/// and those of Docker's own list (`docker`, its last answer: some may be made again only
+/// when Docker starts). Until Docker has answered once, the bridges in `ip_json`
+/// (`ip -j addr`) with a name as Docker makes them, `br-` and 12 hex digits. Never one only
+/// because it is called `br-…`: people name the bridge of their LAN card that way.
+///
+/// A bridge with a port that is not a container's end carries a card of the NAS or a virtual
+/// machine: it is filtered like a card even when Docker uses it too.
+pub fn container_bridges(ip_json: &str, docker: Option<&[String]>) -> Vec<String> {
+    let links: Vec<IpLink> = serde_json::from_str(ip_json).unwrap_or_default();
+    let mut v = vec!["docker0".to_string()];
+    match docker {
+        Some(d) => v.extend(d.iter().filter(|n| valid_ifname(n)).cloned()),
+        None => v.extend(links.iter().map(|l| &l.ifname).filter(|n| docker_made(n)).cloned()),
+    }
+    v.retain(|b| {
+        !links.iter().any(|l| l.master.as_ref() == Some(b) && !["veth", "dummy"].iter().any(|p| l.ifname.starts_with(p)))
+    });
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// `br-` and 12 hex digits: the name Docker gives a network's bridge.
+fn docker_made(name: &str) -> bool {
+    name.strip_prefix("br-").is_some_and(|x| x.len() == 12 && x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// The place of a connection from `ip` that reached the NAS address `local`, under the cards'
@@ -379,6 +430,9 @@ pub fn zone_of(ip: &IpAddr, local: Option<&IpAddr>, cards: &[FwIfaceInfo], local
     let card = local.filter(|l| !l.is_loopback()).and_then(|l| {
         cards.iter().find(|c| c.addresses.iter().any(|a| a.split('/').next().and_then(|x| x.parse::<IpAddr>().ok()) == Some(*l)))
     });
+    // a tailnet address comes in on Tailscale's card whatever address of the NAS it asked for
+    // (the NAS can announce its own network to the tailnet)
+    let card = cards.iter().find(|c| is_tailnet(ip) && c.name.starts_with("tailscale")).or(card);
     let chosen: Vec<FwIface> = cards.iter().map(|c| FwIface { name: c.name.clone(), zone: c.zone }).collect();
     let home = render::local_nets(
         &FwSettings { interfaces: chosen, local_networks: local_networks.to_vec(), ..FwSettings::default() },
@@ -614,6 +668,9 @@ impl Firewall {
                 std::fs::create_dir_all(&self.state).map_err(io)?;
                 let tmp = self.state.join(format!("{name}.new"));
                 std::fs::write(&tmp, d).map_err(io)?;
+                // on disk before the rename: after a power cut an empty settings.json would
+                // read as "never saved", i.e. the firewall silently off
+                std::fs::File::open(&tmp).and_then(|f| f.sync_all()).map_err(io)?;
                 std::fs::rename(&tmp, &p).map_err(io)
             }
             None => match std::fs::remove_file(&p) {
@@ -660,7 +717,7 @@ impl Firewall {
             (None, Some(s)) => s,
             (None, None) => FwSettings::default(),
         };
-        let local = render::local_nets(&s, &self.cards(&s.interfaces));
+        let local = self.local(&s);
         let mut v = private_networks();
         for n in local.v4.into_iter().chain(local.v6) {
             if !v.contains(&n) {
@@ -684,8 +741,43 @@ impl Firewall {
         rule.is_some_and(|r| r.allow.zones.contains(&FwZone::Internet))
     }
 
+    /// `ip -j addr` and the container bridges of now.
+    fn links(&self) -> (String, Vec<String>) {
+        let ip = self.run(&["ip", "-j", "addr"]).stdout;
+        let docker: Option<Vec<String>> = self.read_json("bridges.json");
+        let bridges = container_bridges(&ip, docker.as_deref());
+        (ip, bridges)
+    }
+
     pub fn cards(&self, chosen: &[FwIface]) -> Vec<FwIfaceInfo> {
-        cards(&self.run(&["ip", "-j", "addr"]).stdout, chosen)
+        let (ip, bridges) = self.links();
+        cards(&ip, chosen, &bridges)
+    }
+
+    /// What the table of `s` takes from the cards of now.
+    fn local(&self, s: &FwSettings) -> render::Local {
+        let (ip, bridges) = self.links();
+        let nets = render::local_nets(s, &cards(&ip, &s.interfaces, &bridges));
+        render::Local { bridges, ..nets }
+    }
+
+    /// Docker's list of its bridges ([`container_bridges`]), kept for the rules written while
+    /// it does not answer (it starts after rynasd; `rynasctl firewall rollback`).
+    pub fn learn_docker(&self, bridges: &[String]) -> Result<()> {
+        let _lock = self.lock()?;
+        if self.read_json::<Vec<String>>("bridges.json").as_deref() == Some(bridges) {
+            return Ok(());
+        }
+        self.write_file("bridges.json", Some(&serde_json::to_vec(bridges).expect("serializable")))?;
+        // the boot rules follow, so a new network is known from the next boot on (those of
+        // another version are left to `ensure_loaded`, which loads them too)
+        let Some(s) = self.saved().filter(|s| s.enabled) else { return Ok(()) };
+        let text = self.text(&s);
+        let boot = std::fs::read_to_string(self.boot_rules()).unwrap_or_default();
+        if boot != text && without_networks(&boot) == without_networks(&text) {
+            self.write_file("rules.nft", Some(text.as_bytes()))?;
+        }
+        Ok(())
     }
 
     fn other_firewalls(&self) -> Vec<String> {
@@ -774,15 +866,14 @@ impl Firewall {
             self.unload()?;
             return self.write_file("local.json", None);
         }
-        let local = render::local_nets(s, &self.cards(&s.interfaces));
+        let local = self.local(s);
         self.load(&render(s, &local))?;
-        self.write_file("local.json", Some(&serde_json::to_vec(&(&local.v4, &local.v6)).expect("serializable")))
+        self.write_file("local.json", Some(&serde_json::to_vec(&local).expect("serializable")))
     }
 
-    /// The table of `s` with the home networks of now.
+    /// The table of `s` with the home networks and container bridges of now.
     fn text(&self, s: &FwSettings) -> String {
-        let local = render::local_nets(s, &self.cards(&s.interfaces));
-        render(s, &local)
+        render(s, &self.local(s))
     }
 
     /// Saves `s` as confirmed: settings.json and the boot rules.
@@ -792,8 +883,9 @@ impl Firewall {
         self.write_file("rules.nft", rules.as_deref().map(str::as_bytes))
     }
 
-    /// The addresses of the cards changed: the home networks of the loaded table follow
-    /// (`true` when the sets changed). Nothing when the firewall is off or not loaded.
+    /// The addresses of the cards changed (a new network of Docker shows that way too): the
+    /// home networks and the container bridges of the loaded table follow (`true` when the
+    /// sets changed). Nothing when the firewall is off or not loaded.
     pub fn refresh_local(&self) -> Result<bool> {
         let _lock = self.lock()?;
         let s = match (self.read_trial(), self.saved()) {
@@ -804,13 +896,17 @@ impl Firewall {
         if !s.enabled || !self.active() {
             return Ok(false);
         }
-        let local = render::local_nets(&s, &self.cards(&s.interfaces));
-        let known: Option<render::Local> = self.read_json::<(Vec<String>, Vec<String>)>("local.json").map(|(v4, v6)| render::Local { v4, v6 });
-        if known.as_ref() == Some(&local) {
+        let local = self.local(&s);
+        if self.read_json::<render::Local>("local.json").as_ref() == Some(&local) {
             return Ok(false);
         }
-        self.load(&render::set_update(&local))?;
-        self.write_file("local.json", Some(&serde_json::to_vec(&(&local.v4, &local.v6)).expect("serializable")))?;
+        if let Err(e) = self.load(&render::set_update(&local)) {
+            // a table loaded by another version (a change under test during the upgrade) may
+            // not have every set: the whole table then
+            tracing::info!("firewall: the sets of the loaded table were refused ({e}), loading it again");
+            self.load(&render(&s, &local))?;
+        }
+        self.write_file("local.json", Some(&serde_json::to_vec(&local).expect("serializable")))?;
         Ok(true)
     }
 
@@ -966,6 +1062,14 @@ impl Firewall {
         tracing::warn!("firewall: undoing the unconfirmed change ({reason})");
         let back = t.previous.unwrap_or_default();
         let r = self.put(&back);
+        if let Err(e) = &r {
+            // the change under test must not stay loaded: it may be the one that shut the
+            // administrator out, and nothing tries again once the trial is gone
+            tracing::error!("firewall: the confirmed rules did not load ({e}); removing the table");
+            if let Err(e) = self.unload() {
+                tracing::error!("firewall: removing the table: {e}");
+            }
+        }
         self.disarm_timer();
         self.write_trial(None)?;
         r.map(|()| true)
@@ -989,14 +1093,44 @@ impl Firewall {
     /// unit missing or failed). `true` when it loaded them.
     pub fn ensure_loaded(&self) -> Result<bool> {
         let _lock = self.lock()?;
+        // the boot unit loaded the home networks of when the rules were confirmed, while
+        // local.json holds the last ones seen: the next `refresh_local` must not take the
+        // loaded sets for current
+        self.write_file("local.json", None)?;
         if self.read_trial().is_some() {
             return Ok(false);
         }
-        match self.saved() {
-            Some(s) if s.enabled && self.run.has_nft() && !self.active() => self.put(&s).map(|()| true),
-            _ => Ok(false),
+        let Some(s) = self.saved().filter(|s| s.enabled && self.run.has_nft()) else {
+            return Ok(false);
+        };
+        let active = self.active();
+        // an upgrade of rynas can write the same settings in other rules (a fix): they reach
+        // the boot rules and the loaded table now, not at the next save
+        let text = self.text(&s);
+        let boot = std::fs::read_to_string(self.boot_rules()).unwrap_or_default();
+        let stale = without_networks(&boot) != without_networks(&text);
+        if active && !stale {
+            return Ok(false);
         }
+        self.put(&s)?;
+        if stale {
+            tracing::info!("firewall: the boot rules were written by another version, written again");
+            // up to 0.9.108 every `br-*` passed whole, a LAN card's bridge too
+            if boot.contains("iifname \"br-*\" accept") {
+                for c in self.cards(&s.interfaces).iter().filter(|c| c.name.starts_with("br-")) {
+                    tracing::warn!("firewall: {} is not a container network: the rows decide its connections from now on", c.name);
+                }
+            }
+            self.write_file("rules.nft", Some(text.as_bytes()))?;
+        }
+        Ok(!active)
     }
+}
+
+/// `rules` without the elements of the sets (home networks, container bridges): they follow
+/// the cards, which may not be there yet right after a boot.
+fn without_networks(rules: &str) -> String {
+    rules.lines().filter(|l| !l.trim_start().starts_with("elements = ")).collect::<Vec<_>>().join("\n")
 }
 
 /// The port the browser's connection reached: the web access proxy's 443 when it came

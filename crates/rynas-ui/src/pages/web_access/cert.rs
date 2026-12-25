@@ -9,7 +9,7 @@ use wasm_bindgen::JsCast;
 
 use crate::api;
 use crate::form::{SaveBar, form_error, save_bar_with};
-use crate::i18n::{self, t, tf, tr};
+use crate::i18n::{self, t, tf, tn, tr};
 use crate::icons::{self, Icon};
 use crate::toast::toast;
 use crate::ui::{self, Confirm, DlgKind, Remote, Tone, WidgetHead};
@@ -42,7 +42,7 @@ pub(super) fn cert_list(c: &TlsCertificate) -> AnyView {
     let (tone, left) = if days < 0 {
         (Tone::Err, t("cert.st.expired").to_string())
     } else {
-        (if days < 30 { Tone::Warn } else { Tone::Ok }, tf("tls.days_left", &[("n", &days.to_string())]))
+        (if days < 30 { Tone::Warn } else { Tone::Ok }, tn("tls.days_left", days.unsigned_abs(), &[]))
     };
     view! {
         <dl class="kvs">

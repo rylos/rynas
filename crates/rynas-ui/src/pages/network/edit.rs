@@ -353,7 +353,7 @@ fn details(i: &NetInterface) -> AnyView {
                     t("net.st_up")
                 };
                 let speed = m.speed_mbps.map(crate::i18n::link_speed);
-                let failures = (m.link_failures > 0).then(|| tf("net.member_failures", &[("n", &m.link_failures.to_string())]));
+                let failures = (m.link_failures > 0).then(|| crate::i18n::tn("net.member_failures", u64::from(m.link_failures), &[]));
                 let sub = [Some(state.to_string()), speed, failures].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 view! {
                     <li class="net-addr">

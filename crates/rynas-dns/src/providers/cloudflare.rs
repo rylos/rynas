@@ -111,20 +111,24 @@ impl DnsApi for Cloudflare {
         values: &[String],
         ttl: u32,
     ) -> Result<(), DnsError> {
-        let existing = self.records(zone, fqdn, rtype)?;
+        let mut free = self.records(zone, fqdn, rtype)?;
         let body = |content: &str| {
             json!({"type": rtype.as_str(), "name": fqdn, "content": content, "ttl": ttl,
                    "proxied": false, "comment": "managed by rynas (LAN address of the NAS)"})
         };
-        for (i, v) in values.iter().enumerate() {
-            match existing.get(i) {
-                Some((id, content, t)) if content == v && *t == ttl => {
-                    let _ = id;
-                }
+        // a record that already holds a wanted value stays the one for it: Cloudflare refuses
+        // to write into another record a value the name already has
+        let held: Vec<_> = values
+            .iter()
+            .map(|v| free.iter().position(|r| r.1 == *v).map(|i| free.remove(i)))
+            .collect();
+        for (v, same) in values.iter().zip(held) {
+            match same.or_else(|| (!free.is_empty()).then(|| free.remove(0))) {
+                Some((_, content, t)) if content == *v && t == ttl => {}
                 Some((id, _, _)) => {
                     self.call(
                         "PUT",
-                        &format!("/zones/{}/dns_records/{}", enc(&zone.id), enc(id)),
+                        &format!("/zones/{}/dns_records/{}", enc(&zone.id), enc(&id)),
                         Some(&body(v)),
                     )?;
                 }
@@ -137,7 +141,7 @@ impl DnsApi for Cloudflare {
                 }
             }
         }
-        for (id, _, _) in existing.iter().skip(values.len()) {
+        for (id, _, _) in &free {
             self.call(
                 "DELETE",
                 &format!("/zones/{}/dns_records/{}", enc(&zone.id), enc(id)),

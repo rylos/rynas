@@ -23,8 +23,9 @@
 //!   proxy app); the built-in mode enables and starts it.
 //! - **Timed confirmation.** An apply that changes the interface's own route (names, ports,
 //!   access) waits [`CONFIRM_TIMEOUT`] for `POST /web-access/confirm` arriving *through the
-//!   proxy* on one of the new names; otherwise the previous value is applied again. The
-//!   emergency port `:8443` never goes through the proxy, so nobody is locked out.
+//!   proxy* on one of the new names; otherwise the previous value is applied again (with
+//!   other changes applied meanwhile, only the interface's part of it). The emergency port
+//!   `:8443` never goes through the proxy, so nobody is locked out.
 //! - **rynas-web's plain port follows.** After every load (and on each periodic check)
 //!   rynasd writes the names the proxy serves the interface on to [`UI_STATE`]; the file is
 //!   removed when the proxy does not front the interface (external mode, engine not
@@ -360,12 +361,23 @@ fn ui_fingerprint(c: &WebAccessConfig) -> String {
     )
 }
 
+/// `now` with what the interface's own route depends on ([`ui_fingerprint`]) as in
+/// `previous`: an unconfirmed change goes back alone, what was applied since stays (another
+/// setting, the route of an app installed meanwhile).
+fn with_ui_of(previous: &Value, now: &Value) -> Result<Value, String> {
+    let (p, mut c) = (config_of(Some(previous)), config_of(Some(now)));
+    c.settings.mode = p.settings.mode;
+    c.settings.http_port = p.settings.http_port;
+    c.settings.https_port = p.settings.https_port;
+    c.settings.ui = p.settings.ui;
+    serde_json::to_value(&c).map_err(|e| e.to_string())
+}
+
 fn config_of(v: Option<&Value>) -> WebAccessConfig {
     v.and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default()
 }
 
-/// The gid of `group` in `<root>/etc/group`, applied only as root.
 /// `text` with every secret credential value masked.
 fn redact_creds(text: &str, creds: &CredValues) -> String {
     creds.values().fold(text.to_string(), |t, (p, c)| {
@@ -396,6 +408,7 @@ fn fix_owner_mode(f: &std::fs::File, mode: u32, owner: rynas_docker::safefs::Own
     rynas_docker::safefs::set_owner_mode(f, mode, owner)
 }
 
+/// The gid of `group` in `<root>/etc/group`, applied only as root.
 fn group_gid(root: &Path, group: &str) -> Option<u32> {
     if !nix::unistd::Uid::effective().is_root() {
         return None;
@@ -424,9 +437,15 @@ struct EngineMem {
     facts: Option<String>,
 }
 
+#[derive(Clone)]
 struct Confirm {
     generation: u64,
     previous: Value,
+    /// The value whose apply waits for the confirmation.
+    armed: Value,
+    /// Something else was applied between two changes that wait: `previous` as a whole would
+    /// undo it.
+    others: bool,
     names: Vec<String>,
     deadline: Instant,
     deadline_ms: i64,
@@ -446,6 +465,23 @@ pub struct AppRouteSpec {
     pub body: Option<String>,
     pub timeout: Option<String>,
     pub buffering: bool,
+}
+
+impl AppRouteSpec {
+    fn entry_path(&self) -> &str {
+        if self.path.is_empty() { "/" } else { &self.path }
+    }
+
+    /// Puts on an existing route what only the catalogue entry decides: the scheme the app
+    /// serves and its entry path. `false`: they were already so.
+    fn refresh(&self, r: &mut WebRoute) -> bool {
+        if r.upstream.scheme == self.scheme && r.path == self.entry_path() {
+            return false;
+        }
+        r.upstream.scheme = self.scheme;
+        r.path = self.entry_path().to_string();
+        true
+    }
 }
 
 pub struct WebAccessSvc {
@@ -779,7 +815,21 @@ impl WebAccessSvc {
         self.applied().settings.mode == ProxyMode::Builtin && self.installed()
     }
 
-    /// Host ports apps may not publish: the proxy's, unless external mode. `(port, udp)`.
+    /// An app installed now can count on the proxy. Not while built-in mode itself waits for
+    /// its confirmation: without it the proxy stops again, and the app would be left on
+    /// loopback with nothing in front of it.
+    pub fn takes_apps(&self) -> bool {
+        self.proxy_active() && self.unconfirmed_from().is_none_or(|p| p.settings.mode == ProxyMode::Builtin)
+    }
+
+    /// The configuration an unconfirmed change would go back to.
+    fn unconfirmed_from(&self) -> Option<WebAccessConfig> {
+        let p = self.confirm.lock().unwrap_or_else(|e| e.into_inner());
+        p.as_ref().map(|c| config_of(Some(&c.previous)))
+    }
+
+    /// Host ports apps may not publish: the proxy's, unless external mode, and the ones an
+    /// unconfirmed change would go back to. `(port, udp)`.
     pub fn reserved_ports(&self) -> Vec<(u16, bool)> {
         let applied = self.applied();
         let s = &applied.settings;
@@ -795,6 +845,13 @@ impl WebAccessSvc {
             v.push((p, false));
             if s.h3 {
                 v.push((p, true));
+            }
+        }
+        if let Some(old) = self.unconfirmed_from().map(|c| c.settings).filter(|o| o.mode == ProxyMode::Builtin) {
+            for (p, udp) in [(old.http_port, false), (old.https_port, false), (old.https_port, true)] {
+                if (!udp || old.h3) && !v.contains(&(p, udp)) {
+                    v.push((p, udp));
+                }
             }
         }
         v
@@ -1221,14 +1278,15 @@ impl WebAccessSvc {
         log: &dyn Fn(&str),
     ) {
         let mut pending = self.confirm.lock().unwrap_or_else(|e| e.into_inner());
-        // back to the value a confirmation would restore: a rollback, nothing to confirm
-        if let (Some(p), Some(t)) = (pending.as_ref(), to)
-            && &p.previous == t
+        // the interface's route is again the one a confirmation would restore: a rollback,
+        // nothing to confirm
+        if let (Some(p), Some(_)) = (pending.as_ref(), to)
+            && ui_fingerprint(&config_of(Some(&p.previous))) == ui_fingerprint(new)
         {
             *pending = None;
             return;
         }
-        let (Some(from), Some(_)) = (from, to) else {
+        let (Some(from), Some(to)) = (from, to) else {
             return;
         };
         let old = config_of(Some(from));
@@ -1244,13 +1302,15 @@ impl WebAccessSvc {
             ui[0]
         ));
         // a confirmation already pending keeps its original previous value
-        let previous = pending
+        let (previous, others) = pending
             .as_ref()
-            .map(|p| p.previous.clone())
-            .unwrap_or_else(|| from.clone());
+            .map(|p| (p.previous.clone(), p.others || &p.armed != from))
+            .unwrap_or_else(|| (from.clone(), false));
         *pending = Some(Confirm {
             generation,
             previous,
+            armed: to.clone(),
+            others,
             names: ui,
             deadline: Instant::now() + self.confirm_timeout,
             deadline_ms,
@@ -1262,21 +1322,17 @@ impl WebAccessSvc {
 
     fn confirm_timer(self: Arc<Self>, generation: u64) {
         loop {
-            let previous = {
+            let late = {
                 let p = self.confirm.lock().unwrap_or_else(|e| e.into_inner());
                 match p.as_ref() {
                     Some(c) if c.generation == generation => {
-                        if Instant::now() < c.deadline {
-                            None
-                        } else {
-                            Some(c.previous.clone())
-                        }
+                        (Instant::now() >= c.deadline).then(|| c.clone())
                     }
                     // confirmed, replaced or rolled back
                     _ => return,
                 }
             };
-            let Some(previous) = previous else {
+            let Some(late) = late else {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             };
@@ -1284,18 +1340,38 @@ impl WebAccessSvc {
                 "web access: the interface's new route was not confirmed in time; restoring the previous settings"
             );
             let Some(ops) = self.ops.get() else { return };
-            if let Err(e) = ops.config.apply_value(
-                "rynas",
-                WEB_ACCESS_KEY,
-                Some(previous),
-                "web access: the interface was not confirmed through its new address in time, previous settings restored",
-                &|l| tracing::info!("{l}"),
-            ) {
+            const WHY: &str = "web access: the interface was not confirmed through its new address in time, previous settings restored";
+            let log = |l: &str| tracing::info!("{l}");
+            // the value is read inside the apply lock: a route an install adds right now stays
+            let back = ops.config.apply_update("rynas", WEB_ACCESS_KEY, WHY, &log, |now| match now {
+                // confirmed or changed again while this waited for another apply to end
+                _ if !self.waits_for(generation) => Ok(None),
+                Some(now) if late.others || now != late.armed => with_ui_of(&late.previous, &now).map(Some),
+                _ => Ok(Some(late.previous.clone())),
+            });
+            // what was applied since does not go with the previous address: the interface
+            // comes first, everything goes back
+            let back = back.or_else(|e| {
+                tracing::warn!("web access: {e}; restoring everything as it was before the change");
+                ops.config
+                    .apply_value("rynas", WEB_ACCESS_KEY, Some(late.previous.clone()), WHY, &log)
+                    .map(Some)
+            });
+            if let Err(e) = back {
                 tracing::error!("web access: restoring the previous settings failed: {e}");
-                *self.confirm.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            let mut p = self.confirm.lock().unwrap_or_else(|e| e.into_inner());
+            if p.as_ref().is_some_and(|c| c.generation == generation) {
+                *p = None;
             }
             return;
         }
+    }
+
+    /// The change armed as `generation` still waits for its confirmation.
+    fn waits_for(&self, generation: u64) -> bool {
+        let p = self.confirm.lock().unwrap_or_else(|e| e.into_inner());
+        p.as_ref().is_some_and(|c| c.generation == generation)
     }
 
     /// A confirmation: accepted only through the proxy (rynas-web's loopback port as the
@@ -1900,7 +1976,8 @@ impl WebAccessSvc {
                         .iter_mut()
                         .find(|r| r.stack.as_deref() == Some(spec.stack.as_str()))
                     {
-                        if r.upstream.port == spec.port && r.enabled {
+                        let changed = r.kind == RouteKind::App && spec.refresh(r);
+                        if r.upstream.port == spec.port && r.enabled && !changed {
                             return Ok(None);
                         }
                         r.upstream.port = spec.port;
@@ -1929,11 +2006,7 @@ impl WebAccessSvc {
                             },
                             websocket: spec.websocket,
                             subpath: spec.subpath,
-                            path: if spec.path.is_empty() {
-                                "/".into()
-                            } else {
-                                spec.path.clone()
-                            },
+                            path: spec.entry_path().to_string(),
                             ..Default::default()
                         });
                     }
@@ -1944,6 +2017,46 @@ impl WebAccessSvc {
             )
             .map_err(|e| e.to_string())?;
         Ok(self.stack_url(&spec.stack))
+    }
+
+    /// After an update of the app: its route follows the new version's scheme and entry path
+    /// (an app that now serves HTTPS would answer only errors behind the proxy). Nothing
+    /// else of the route changes, and an app without one gets none. Blocking.
+    pub fn refresh_app_route(
+        &self,
+        author: &str,
+        spec: &AppRouteSpec,
+        log: &dyn Fn(&str),
+    ) -> Result<(), String> {
+        let Some(ops) = self.ops.get() else {
+            return Ok(());
+        };
+        ops.config
+            .apply_update(
+                author,
+                WEB_ACCESS_KEY,
+                &format!("web access route for the new version of {}", spec.stack),
+                log,
+                |applied| {
+                    let mut c = config_of(applied.as_ref());
+                    let mut changed = false;
+                    for r in c.routes.iter_mut().filter(|r| {
+                        r.kind == RouteKind::App
+                            && r.stack.as_deref() == Some(spec.stack.as_str())
+                            && r.upstream.port == spec.port
+                    }) {
+                        changed |= spec.refresh(r);
+                    }
+                    if !changed {
+                        return Ok(None);
+                    }
+                    serde_json::to_value(&c)
+                        .map(Some)
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Removes the routes of a stack (uninstall). Blocking.
@@ -2636,6 +2749,16 @@ impl WebAccessSvc {
         events
     }
 
+    /// Closes the alerts of certificates that are fine now, once after a start: what the run
+    /// before raised is not in `CertMem::notified` any more, so [`Self::check_certificates`]
+    /// would never resolve it. The engine ignores the ones that are not open.
+    pub fn close_old_cert_alerts(&self) {
+        let Some(n) = self.notifier.get() else { return };
+        for c in self.certificates().certificates.iter().filter(|c| c.status == CertStatus::Ok) {
+            n.emit(certs::resolved_for(&c.id, c.names.first().unwrap_or(&c.id)));
+        }
+    }
+
     /// `POST /web-access/domains/{id}/test`: the domain's checklist.
     pub fn diagnose_domain(&self, id: &str) -> Res<RouteDiagnostics> {
         let cfg = self.applied();
@@ -3090,9 +3213,18 @@ impl Applier for WebAccessDomain {
 pub fn spawn_watch(svc: Arc<WebAccessSvc>, mut hostname: tokio::sync::watch::Receiver<String>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut started = false;
         loop {
             let s = svc.clone();
-            match tokio::task::spawn_blocking(move || s.sync(&|l| tracing::info!("{l}"))).await {
+            let first = !std::mem::replace(&mut started, true);
+            let turn = move || {
+                let r = s.sync(&|l| tracing::info!("{l}"));
+                if first {
+                    s.close_old_cert_alerts();
+                }
+                r
+            };
+            match tokio::task::spawn_blocking(turn).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!("web access: {e}"),
                 Err(e) => tracing::error!("web access: {e}"),

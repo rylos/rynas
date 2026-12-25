@@ -176,7 +176,11 @@ pub fn Firewall() -> impl IntoView {
     let shown_trial = StoredValue::new(false);
     Effect::new(move || {
         let Some(no_trial) = pg.st.data.with(|s| s.as_ref().map(|s| s.trial.is_none())) else { return };
-        if no_trial && pg.local_deadline.get_untracked().is_some() {
+        if no_trial && let Some(d) = pg.local_deadline.get_untracked() {
+            // nobody kept it in time (Keep and Undo clear the deadline themselves)
+            if js_sys::Date::now() >= d {
+                toast(Tone::Warn, t("fw.undone").to_string());
+            }
             pg.local_deadline.set(None);
         }
         let started_here = !no_trial && pg.local_deadline.get_untracked().is_some();
@@ -285,6 +289,9 @@ fn trial_banner(pg: Page) -> Option<AnyView> {
                     pg.local_deadline.set(None);
                     toast(Tone::Ok, t("fw.kept").to_string());
                 }
+                // too late, the change is undone already: the banner goes with the next read,
+                // so the reason must not be in it
+                Err(e) if e.status() == 409 => toast(Tone::Err, e.text()),
                 Err(e) => error.set(Some(e.text())),
             }
             pg.st.reload();
@@ -401,7 +408,21 @@ fn editor(pg: Page, init: FwSettings) -> AnyView {
         })
     };
     let first = Signal::derive(move || pg.st.data.with(|s| s.as_ref().is_some_and(|s| !s.configured)));
-    let row_ids = Memo::new(move |_| d.with(|s| s.rules.iter().map(|r| r.id.clone()).collect::<Vec<_>>()));
+    // rules not loaded, services on other ports: "Save" repairs them (the notes say so) though
+    // nothing was edited (the draft already holds the new ports)
+    let repair = Signal::derive(move || {
+        pg.st.data.with(|s| {
+            s.as_ref().is_some_and(|s| s.problems.iter().any(|p| matches!(p.code, FwProblemCode::NotLoaded | FwProblemCode::PortsChanged)))
+        })
+    });
+    let can_save = Signal::derive(move || dirty.get() || (enabled.get() && first.get()) || repair.get());
+    // what the list is built from: the rows with their ports, and whether each one still listens
+    let row_ids = Memo::new(move |_| {
+        let listening = pg.st.data.with(|s| {
+            s.as_ref().map(|s| (s.services.iter().map(|x| x.id.clone()).collect::<Vec<_>>(), s.containers.iter().map(|x| x.name.clone()).collect::<Vec<_>>()))
+        });
+        (d.with(|s| s.rules.iter().map(|r| (r.id.clone(), r.ports.clone())).collect::<Vec<_>>()), listening)
+    });
     view! {
         <form class="grid" on:submit=move |ev| { ev.prevent_default(); save(); }>
             <section class="card widget w-12">
@@ -435,7 +456,7 @@ fn editor(pg: Page, init: FwSettings) -> AnyView {
                 {stale_notice(draft.stale, reset)}
                 {form_error(error)}
                 <div class="sec-actions">
-                    <button type="submit" class="btn primary" disabled=move || busy.get() || !(dirty.get() || (first.get() && enabled.get())) || lockout.get() || trial_on.get()>
+                    <button type="submit" class="btn primary" disabled=move || busy.get() || !can_save.get() || lockout.get() || trial_on.get()>
                         {spinner(busy)}{tr("save")}
                     </button>
                     <button type="button" class="btn ghost" disabled=move || !dirty.get() on:click=move |_| reset.run(())>{tr("reset")}</button>
@@ -476,7 +497,7 @@ fn zone_pills(d: RwSignal<FwSettings>, idx: usize) -> AnyView {
 /// in place, so a click or a key never rebuilds the list under the cursor).
 fn rows_list(pg: Page, d: RwSignal<FwSettings>) -> AnyView {
     let rows = d.with_untracked(|s| s.rules.iter().map(|r| (r.id.clone(), r.kind)).collect::<Vec<_>>());
-    let st = pg.st.data.get().unwrap_or_default();
+    let st = pg.st.data.get_untracked().unwrap_or_default();
     let items = rows
         .into_iter()
         .enumerate()
@@ -501,12 +522,20 @@ fn rows_list(pg: Page, d: RwSignal<FwSettings>) -> AnyView {
             let removable = kind == FwRuleKind::Custom || !listening;
             let open = RwSignal::new(!rule.allow.addresses.is_empty());
             let addrs = RwSignal::new(rule.allow.addresses.join(", "));
+            // a reset or a reload brings the draft back: the field follows, a text being typed
+            // (the same addresses) stays as it is
+            Effect::new(move |_| {
+                let Some(joined) = d.with(|s| s.rules.get(idx).map(|r| r.allow.addresses.join(", "))) else { return };
+                if addrs.with_untracked(|a| typed_list(a)).join(", ") != joined {
+                    addrs.set(joined);
+                }
+            });
             let bad = Signal::derive(move || {
                 addrs.with(|a| a.split(',').map(str::trim).filter(|x| !x.is_empty()).any(|x| !valid_net(x))).then(|| t("fw.v.address").to_string())
             });
             let set_addrs = move |v: String| {
-                addrs.set(v.clone());
-                let list: Vec<String> = v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect();
+                let list = typed_list(&v);
+                addrs.set(v);
                 d.update(|s| if let Some(r) = s.rules.get_mut(idx) { r.allow.addresses = list });
             };
             let input_id = format!("fw-addr-{idx}");
@@ -543,6 +572,11 @@ fn rows_list(pg: Page, d: RwSignal<FwSettings>) -> AnyView {
         })
         .collect_view();
     view! { <ul class="plain-list fw-rows">{items}</ul> }.into_any()
+}
+
+/// The items of a comma-separated field.
+fn typed_list(s: &str) -> Vec<String> {
+    s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
 }
 
 /// An address or network as the server takes it.

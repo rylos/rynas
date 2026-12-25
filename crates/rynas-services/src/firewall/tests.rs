@@ -62,11 +62,55 @@ fn rsync_port_from_the_socket_dropin() {
 }
 
 #[test]
+fn nfs_ports_from_the_applied_settings() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(nfs_ports(d.path()).contains(&FwPorts::one(FwProto::Udp, 32768)), "the defaults without the file");
+    let p = d.path().join(crate::nfs::NFS_CONF.trim_start_matches('/'));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, "[nfsd]\nthreads = 8\n\n[mountd]\nport = 4002\n\n[statd]\nport = 4000\noutgoing-port = 4001\n\n[lockd]\nport = 4045\nudp-port = 4045\n").unwrap();
+    let v = nfs_ports(d.path());
+    for port in [2049, 111, 4000, 4002, 4045] {
+        assert!(v.contains(&FwPorts::one(FwProto::Tcp, port)), "{port}");
+    }
+    assert!(v.contains(&FwPorts::one(FwProto::Udp, 4045)));
+    assert!(!v.contains(&FwPorts::one(FwProto::Tcp, 32768)) && !v.contains(&FwPorts::one(FwProto::Tcp, 4001)));
+}
+
+#[test]
 fn a_card_without_cable_is_not_connected() {
-    let c = cards(super::fake::IP, &[]);
+    let c = cards(super::fake::IP, &[], &["docker0".into()]);
     let up = |n: &str| c.iter().find(|x| x.name == n).unwrap().up;
     // switched on without a cable (NO-CARRIER) is down; a tunnel has no carrier flag
     assert!(up("eth0") && up("tailscale0") && !up("eth1"));
+}
+
+/// A NAS whose LAN card sits in a bridge made by hand, next to two networks of Docker (one
+/// with a name of its own) and a bridge made by hand for virtual machines.
+const BRIDGED: &str = r#"[{"ifname":"lo","flags":["LOOPBACK","UP"],"addr_info":[{"local":"127.0.0.1","prefixlen":8}]},
+{"ifname":"eth0","flags":["BROADCAST","UP","LOWER_UP"],"master":"br-lan","addr_info":[]},
+{"ifname":"br-lan","flags":["BROADCAST","UP","LOWER_UP"],"addr_info":[{"local":"192.168.1.20","prefixlen":24},{"local":"2a02:1:2:3::20","prefixlen":64}]},
+{"ifname":"br-vm","flags":["BROADCAST","UP"],"addr_info":[{"local":"10.9.0.1","prefixlen":24}]},
+{"ifname":"tailscale0","flags":["UP"],"addr_info":[{"local":"100.101.102.103","prefixlen":32}]},
+{"ifname":"docker0","flags":["UP"],"addr_info":[{"local":"172.17.0.1","prefixlen":16}]},
+{"ifname":"br-0123456789ab","flags":["UP"],"addr_info":[{"local":"172.18.0.1","prefixlen":16}]},
+{"ifname":"cams0","flags":["UP"],"addr_info":[{"local":"172.19.0.1","prefixlen":16}]},
+{"ifname":"veth12ab34c","flags":["UP"],"master":"cams0","addr_info":[]}]"#;
+
+#[test]
+fn only_dockers_own_bridges_are_container_networks() {
+    let docker: Vec<String> = ["br-0123456789ab", "br-fedcba987654", "cams0", "docker0", "bad name"].map(String::from).into();
+    // its list: the names it was given too, and the ones it makes again when it starts
+    assert_eq!(container_bridges(BRIDGED, Some(&docker)), ["br-0123456789ab", "br-fedcba987654", "cams0", "docker0"]);
+    // no answer yet: only the names it makes itself
+    assert_eq!(container_bridges(BRIDGED, None), ["br-0123456789ab", "docker0"]);
+    assert!(docker_made("br-0123456789ab"));
+    for n in ["br-lan", "br-0123456789AB", "br-0123456789a", "br-0123456789abc", "docker0"] {
+        assert!(!docker_made(n), "{n}");
+    }
+    // the LAN card's bridge stays a card even when Docker was told to use it
+    assert_eq!(container_bridges(BRIDGED, Some(&["br-lan".into(), "docker0".into()])), ["docker0"]);
+    let names: Vec<String> = cards(BRIDGED, &[], &container_bridges(BRIDGED, Some(&docker))).into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["eth0", "br-lan", "br-vm", "tailscale0"]);
 }
 
 fn settings(enabled: bool) -> FwSettings {
@@ -158,6 +202,10 @@ fn the_table_follows_the_rows() {
     assert!(!net.contains("dport { 22 }"), "the closing drop covers SSH: {net}");
     // containers: their published port, after Docker's address translation
     assert!(t.contains("ct status dnat oifname \"docker0\" jump containers"));
+    assert!(t.contains("ct status dnat oifname @bridges jump containers"));
+    // no bridge passes by its name alone
+    assert!(t.contains("\t\tiifname @bridges accept\n") && !t.contains("iifname \"br-"), "{t}");
+    assert!(t.contains("\tset bridges {\n\t\ttype ifname\n\t}\n"), "no empty list of elements: {t}");
     assert!(t.contains("meta l4proto tcp ct original proto-dst { 8096 } accept"));
     // ranges that overlap are joined
     let mut s = settings(true);
@@ -352,6 +400,8 @@ fn the_providers_prefix_is_home_too() {
     assert_eq!(zone_of(&"2a02:1:2:3::77".parse().unwrap(), Some(&nas), &cards, &[]), FwZone::Lan);
     assert_eq!(zone_of(&"2a01:5::1".parse().unwrap(), Some(&nas), &cards, &[]), FwZone::Internet);
     assert_eq!(zone_of(&"100.64.1.1".parse().unwrap(), Some(&"100.101.102.103".parse().unwrap()), &cards, &[]), FwZone::Vpn);
+    // over the VPN to the NAS's address at home (it announces its network to the tailnet)
+    assert_eq!(zone_of(&"100.64.1.1".parse().unwrap(), Some(&"192.168.1.20".parse().unwrap()), &cards, &[]), FwZone::Vpn);
     // another subnet of the home behind its router, named by hand
     let other_subnet: IpAddr = "2a02:1:2:9::5".parse().unwrap();
     assert_eq!(zone_of(&other_subnet, Some(&nas), &cards, &["2a02:1:2::/48".into()]), FwZone::Lan);
@@ -376,6 +426,128 @@ fn new_addresses_reach_the_loaded_sets() {
     assert!(fw.refresh_local().unwrap());
 }
 
+#[test]
+fn a_restart_does_not_trust_the_networks_seen_before() {
+    let (_d, run, fw) = engine();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    let t = fw.apply(s, None, "marco", Some(&home())).unwrap().unwrap();
+    fw.confirm(&t.token).unwrap();
+    // the boot unit loaded the rules with the networks of the confirmation: whatever
+    // local.json says, the sets are written again once after a start
+    assert!(!fw.ensure_loaded().unwrap(), "loaded already");
+    run.log.lock().unwrap().clear();
+    assert!(fw.refresh_local().unwrap());
+    assert!(!fw.refresh_local().unwrap());
+}
+
+#[test]
+fn rules_of_an_older_version_are_written_again_at_the_start() {
+    let (_d, run, fw) = engine();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    let t = fw.apply(s, None, "marco", Some(&home())).unwrap().unwrap();
+    fw.confirm(&t.token).unwrap();
+    let now = std::fs::read_to_string(fw.boot_rules()).unwrap();
+    std::fs::write(fw.boot_rules(), now.replace("ip protocol igmp accept", "")).unwrap();
+    assert!(!fw.ensure_loaded().unwrap(), "a table was loaded already");
+    assert_eq!(std::fs::read_to_string(fw.boot_rules()).unwrap(), now);
+    assert!(run.loaded().unwrap().contains("ip protocol igmp accept"));
+    // other home networks alone (no address yet after a boot) are not another version
+    let fewer = now.replace("192.168.0.0/16, ", "");
+    assert_ne!(fewer, now);
+    std::fs::write(fw.boot_rules(), &fewer).unwrap();
+    fw.ensure_loaded().unwrap();
+    assert_eq!(std::fs::read_to_string(fw.boot_rules()).unwrap(), fewer);
+}
+
+/// The upgrade of a NAS whose LAN card sits in `br-lan`: the old rules let everything in
+/// there, the new ones follow the rows, and whoever could save them still gets in.
+#[test]
+fn a_bridge_made_by_hand_becomes_a_card_without_shutting_anyone_out() {
+    let (_d, run, fw) = engine();
+    *run.ip.lock().unwrap() = BRIDGED.into();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    let t = fw.apply(s.clone(), None, "marco", None).unwrap().unwrap();
+    fw.confirm(&t.token).unwrap();
+    // the rules as the older version wrote them
+    let old = std::fs::read_to_string(fw.boot_rules()).unwrap();
+    let old = old.replace("iifname @bridges accept", "iifname \"docker0\" accept\n\t\tiifname \"br-*\" accept");
+    std::fs::write(fw.boot_rules(), &old).unwrap();
+    fw.learn_docker(&["br-0123456789ab".into(), "cams0".into(), "docker0".into()]).unwrap();
+    assert!(!fw.ensure_loaded().unwrap(), "a table was loaded already");
+    let now = run.loaded().unwrap();
+    assert_eq!(std::fs::read_to_string(fw.boot_rules()).unwrap(), now, "at boot too");
+    assert!(now.contains("elements = { \"br-0123456789ab\", \"cams0\", \"docker0\" }"), "{now}");
+    assert!(!now.contains("iifname \"br-"), "{now}");
+    // the provider's prefix on the bridge is home, as on any card
+    assert!(now.contains("2a02:1:2:3::/64"), "{now}");
+
+    // the place of a browser on that bridge is the one the lockout guard gave it while the
+    // bridge was hidden, or the local network instead of the internet
+    let hidden: Vec<FwIfaceInfo> = fw.cards(&[]).into_iter().filter(|c| !c.name.starts_with("br-")).collect();
+    let shown = fw.cards(&[]);
+    assert!(shown.iter().any(|c| c.name == "br-lan"));
+    let nas: IpAddr = "192.168.1.20".parse().unwrap();
+    for (ip, before, after) in [
+        ("192.168.1.30", FwZone::Lan, FwZone::Lan),
+        ("fe80::9", FwZone::Lan, FwZone::Lan),
+        ("100.64.1.1", FwZone::Vpn, FwZone::Vpn),
+        ("198.51.100.4", FwZone::Internet, FwZone::Internet),
+        ("2a02:1:2:3::77", FwZone::Internet, FwZone::Lan),
+    ] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert_eq!((zone_of(&ip, Some(&nas), &hidden, &[]), zone_of(&ip, Some(&nas), &shown, &[])), (before, after), "{ip}");
+    }
+    // rows that shut the LAN out are refused from there
+    s.rules.iter_mut().for_each(|r| r.allow.zones.retain(|z| *z == FwZone::Vpn));
+    assert!(matches!(fw.apply(s.clone(), None, "marco", Some(&home())), Err(FwError::Lockout(_))));
+    // and the bridge can be given a place like any card
+    s.interfaces = vec![FwIface { name: "br-lan".into(), zone: FwIfaceZone::Vpn }];
+    let t = fw.apply(s, None, "marco", Some(&home())).unwrap().unwrap();
+    assert!(run.loaded().unwrap().contains("iifname \"br-lan\" goto in_vpn"));
+    fw.confirm(&t.token).unwrap();
+}
+
+#[test]
+fn a_new_network_of_docker_reaches_the_loaded_set() {
+    let (_d, _run, fw) = engine();
+    let mut s = fw.state(None, vec![], &NFS_PORTS).settings;
+    s.enabled = true;
+    let t = fw.apply(s, None, "marco", Some(&home())).unwrap().unwrap();
+    fw.confirm(&t.token).unwrap();
+    assert!(!fw.refresh_local().unwrap());
+    fw.learn_docker(&["cams0".into(), "docker0".into()]).unwrap();
+    assert!(std::fs::read_to_string(fw.boot_rules()).unwrap().contains("{ \"cams0\", \"docker0\" }"), "at boot too");
+    assert!(fw.refresh_local().unwrap());
+    let sent = std::fs::read_to_string(fw.state.join("candidate.nft")).unwrap();
+    assert!(sent.contains("flush set inet rynas bridges\nadd element inet rynas bridges { \"cams0\", \"docker0\" }\n"), "{sent}");
+    assert!(!fw.refresh_local().unwrap());
+    // Docker does not answer: its last list stays, in the rules written meanwhile too
+    assert!(fw.text(&fw.saved().unwrap()).contains("{ \"cams0\", \"docker0\" }"));
+}
+
+#[test]
+fn a_closed_container_is_closed_over_dockers_proxy_too() {
+    let mut s = settings(true);
+    s.rules.iter_mut().find(|r| r.id == "ctr:jellyfin").unwrap().allow =
+        FwAllow { zones: vec![FwZone::Internet], addresses: vec![] };
+    validate(&mut s).unwrap();
+    let t = render(&s, &render::Local::default());
+    let chain = |name: &str| {
+        let c = &t[t.find(&format!("chain {name} {{")).unwrap()..];
+        c[..c.find("\t}\n").unwrap()].to_string()
+    };
+    // IPv6 to an IPv4-only container reaches docker-proxy, i.e. the input hook
+    assert!(chain("in_lan").contains("tcp dport { 8096 } drop"), "{t}");
+    assert!(chain("in_internet").contains("tcp dport { 8096 } accept"), "{t}");
+    assert!(chain("other_by_address").contains("tcp dport { 8096 } return"), "{t}");
+    // a DHCP request (no address yet) comes from this link, IGMP queries always pass
+    let input = chain("input");
+    assert!(input.contains("ip saddr 0.0.0.0 goto in_lan") && input.contains("ip protocol igmp accept"), "{input}");
+}
+
 /// `RYNAS_FW_DUMP=<file> cargo test -p rynas-services dump_a_table -- --ignored`: a table with
 /// every kind of row, for `nft -c -f <file>` on a real system.
 #[test]
@@ -397,5 +569,6 @@ fn dump_a_table() {
     s.interfaces.push(FwIface { name: "eth1".into(), zone: FwIfaceZone::Internet });
     s.interfaces.push(FwIface { name: "lan2".into(), zone: FwIfaceZone::Lan });
     validate(&mut s).unwrap();
-    std::fs::write(std::env::var("RYNAS_FW_DUMP").unwrap(), render(&s, &render::Local::default())).unwrap();
+    let local = render::Local { bridges: vec!["br-0123456789ab".into(), "docker0".into()], ..Default::default() };
+    std::fs::write(std::env::var("RYNAS_FW_DUMP").unwrap(), render(&s, &local)).unwrap();
 }

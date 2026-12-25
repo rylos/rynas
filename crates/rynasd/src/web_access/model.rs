@@ -39,6 +39,18 @@ const NOT_LAN: &[&str] = &[
     "zt",
 ];
 
+/// Whether the bridge `name` of `ip -j addr` (`links`) carries a card of the NAS: people call
+/// the bridge of their LAN card `br-…` too, and then it is the LAN. The bridges of containers
+/// and virtual machines only have those guests' ends as ports.
+pub(crate) fn lan_bridge(links: &[serde_json::Value], name: &str) -> bool {
+    name.starts_with("br-") && links.iter().any(|l| l["master"] == name && lan_port(l["ifname"].as_str().unwrap_or("")))
+}
+
+/// A port of a bridge that is no container's or virtual machine's end.
+pub(crate) fn lan_port(name: &str) -> bool {
+    !name.is_empty() && !["veth", "dummy", "vnet", "tap"].iter().any(|p| name.starts_with(p))
+}
+
 /// Tailnet ranges (Tailscale's CGNAT range and its ULA prefix). Trusted only while
 /// `tailscale0` exists; the firewall plugin drops them on any other interface (anti-spoof,
 /// 100.64.0.0/10 is also ISP CGNAT).
@@ -202,7 +214,7 @@ pub fn parse_facts(hostname: &str, addr_json: &str, route_json: &str) -> HostFac
             continue;
         }
         let wg = name.starts_with("wg");
-        if !wg && NOT_LAN.iter().any(|p| name.starts_with(p)) {
+        if !wg && NOT_LAN.iter().any(|p| name.starts_with(p)) && !lan_bridge(&links, name) {
             continue;
         }
         for a in l["addr_info"].as_array().into_iter().flatten() {

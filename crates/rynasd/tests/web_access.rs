@@ -31,7 +31,7 @@ use rynasd::roles::AdminPolicy;
 use rynasd::server::{DaemonState, router};
 use rynasd::web_access::diag::NetProbe;
 use rynasd::web_access::model::{self, Cidr, HostFacts};
-use rynasd::web_access::{WEB_ACCESS_KEY, WebAccessDomain, WebAccessSvc, avahi_block, resolve};
+use rynasd::web_access::{AppRouteSpec, WEB_ACCESS_KEY, WebAccessDomain, WebAccessSvc, avahi_block, resolve};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -492,6 +492,10 @@ fn host_facts_from_ip_json() {
         {"ifname": "enp2s0", "link_type": "ether", "addr_info": [{"local": "198.51.100.4", "prefixlen": 25}]},
         {"ifname": "docker0", "link_type": "ether", "addr_info": [{"local": "172.17.0.1", "prefixlen": 16}]},
         {"ifname": "veth12", "link_type": "ether", "addr_info": [{"local": "169.254.3.3", "prefixlen": 16}]},
+        {"ifname": "br-1a2b", "link_type": "ether", "addr_info": [{"local": "172.18.0.1", "prefixlen": 16}]},
+        {"ifname": "veth13", "link_type": "ether", "master": "br-1a2b", "addr_info": []},
+        {"ifname": "br-lan", "link_type": "ether", "addr_info": [{"local": "203.0.113.9", "prefixlen": 24}]},
+        {"ifname": "enp3s0", "link_type": "ether", "master": "br-lan", "addr_info": []},
         {"ifname": "tailscale0", "link_type": "none", "addr_info": [{"local": "100.101.102.103", "prefixlen": 32}]},
         {"ifname": "wg0", "link_type": "none", "addr_info": [{"local": "10.8.0.1", "prefixlen": 24}]}
     ]);
@@ -500,7 +504,7 @@ fn host_facts_from_ip_json() {
     assert_eq!(f.host(), "nas01");
     assert_eq!(
         f.lan.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
-        vec!["192.0.2.0/24", "198.51.100.0/25", "2001:db8:1::/64"]
+        vec!["192.0.2.0/24", "198.51.100.0/25", "203.0.113.0/24", "2001:db8:1::/64"]
     );
     assert!(f.tailscale);
     assert_eq!(
@@ -1272,6 +1276,79 @@ fn ui_route_change_without_confirmation_comes_back() {
     wait_until(|| e.applied() == before);
     wait_until(|| e.svc.state("admin").unwrap().confirm.is_none());
     assert!(!e.caddy.config().to_string().contains("198.51.100.0/24"));
+}
+
+/// An app installed while a confirmation waits keeps its route when the interface goes back,
+/// also when the interface's route changed again after it.
+#[test]
+fn an_unconfirmed_change_goes_back_alone() {
+    let spec = |stack: &str, port: u16| AppRouteSpec { stack: stack.into(), app: stack.into(), port, path: "/".into(), ..Default::default() };
+    for twice in [false, true] {
+        let e = env_with(Duration::from_millis(1500), true);
+        e.apply(&sample()).unwrap();
+        let before = e.applied();
+        let mut c = before.clone();
+        c.settings.https_port = 8444;
+        e.apply(&c).unwrap();
+        // the ports it would go back to stay reserved
+        let ports = e.svc.reserved_ports();
+        assert!(ports.contains(&(8444, false)) && ports.contains(&(443, false)) && ports.contains(&(443, true)), "{ports:?}");
+        e.svc.add_app_route("admin", &spec("kuma", 3001), &|_| {}).unwrap();
+        // the route is no change of the interface: the same confirmation still waits
+        assert!(e.svc.state("admin").unwrap().confirm.is_some());
+        if twice {
+            let mut c = e.applied();
+            c.settings.ui.allow = vec!["198.51.100.0/24".into()];
+            e.apply(&c).unwrap();
+        }
+        wait_until(|| e.applied().settings == before.settings);
+        wait_until(|| e.svc.state("admin").unwrap().confirm.is_none());
+        let now = e.applied();
+        assert_eq!(now.routes.len(), before.routes.len() + 1);
+        assert!(now.routes.iter().any(|r| r.stack.as_deref() == Some("kuma") && r.upstream.port == 3001));
+    }
+}
+
+/// A new version of an app that serves HTTPS, or opens on another path: its route follows,
+/// and nothing else of it changes.
+#[test]
+fn an_app_route_follows_the_new_version() {
+    let e = env();
+    let mut c = sample();
+    c.routes[1].enabled = false;
+    e.apply(&c).unwrap();
+    let before = e.applied();
+    let mut spec = AppRouteSpec { stack: "immich".into(), app: "immich".into(), port: 2283, ..Default::default() };
+    // the same version again: nothing to apply
+    e.svc.refresh_app_route("admin", &spec, &|_| {}).unwrap();
+    assert_eq!(e.applied(), before);
+    spec.scheme = UpstreamScheme::Https;
+    spec.path = "/web/".into();
+    e.svc.refresh_app_route("admin", &spec, &|_| {}).unwrap();
+    let mut want = before.clone();
+    want.routes[1].upstream.scheme = UpstreamScheme::Https;
+    want.routes[1].path = "/web/".into();
+    assert_eq!(e.applied(), want);
+    // an app without a route gets none
+    spec.stack = "kuma".into();
+    e.svc.refresh_app_route("admin", &spec, &|_| {}).unwrap();
+    assert_eq!(e.applied(), want);
+}
+
+/// Built-in mode that waits for its confirmation takes no apps yet: without it the proxy
+/// stops again.
+#[test]
+fn an_unconfirmed_proxy_takes_no_apps() {
+    let e = env();
+    let mut c = sample();
+    c.settings.mode = ProxyMode::External;
+    e.apply(&c).unwrap();
+    assert!(!e.svc.takes_apps());
+    e.apply(&sample()).unwrap();
+    assert!(e.svc.proxy_active() && !e.svc.takes_apps());
+    let name = e.svc.state("admin").unwrap().confirm.unwrap().names[0].clone();
+    e.svc.confirm(Some(&name), Some("127.0.0.1:8080".parse().unwrap())).unwrap();
+    assert!(e.svc.takes_apps());
 }
 
 #[test]
@@ -3066,6 +3143,18 @@ fn dynamic_dns_names() {
     assert!(ev.iter().any(|x| x.fields.get("name").map(String::as_str) == Some("home.example.com") && x.state == rynas_api_types::notify::EventState::Firing), "{ev:?}");
     // the GET answers the last check
     assert_eq!(e.svc.ddns_view().names[0].state, DdnsState::Failed);
+    // names removed from the settings: their open notifications end
+    let mut none = c.clone();
+    none.ddns.clear();
+    e.apply(&none).unwrap();
+    let _ = e.notes.take();
+    e.svc.ddns_check(false);
+    let ev = e.notes.take();
+    assert!(ev.iter().any(|x| x.key.as_deref() == Some("web-access:ddns:home")), "{ev:?}");
+    assert!(
+        ev.iter().all(|x| x.code == "web_access.ddns_removed" && x.state == rynas_api_types::notify::EventState::Resolved),
+        "{ev:?}"
+    );
     // validation: update needs a credential that writes names; a family at least
     let mut bad = one_domain();
     bad.ddns = vec![DdnsName { id: "x".into(), name: "x.example.com".into(), ..Default::default() }];

@@ -24,7 +24,7 @@ use rynas_api_types::web_access::{
 };
 use serde_json::{Map, Value, json};
 
-use super::{WaState, b_at, put, s_at, save_config, url_links, wa};
+use super::{WaState, b_at, put, s_at, save_config, save_staged, url_links, wa};
 use crate::ui::kv;
 use crate::api;
 use crate::form::{In, SaveBar, form_error, save_bar_with, spinner, switch, text_field};
@@ -592,6 +592,7 @@ fn ddns_card() -> AnyView {
 /// Adds or edits one name (`id` empty: a new one).
 fn ddns_dialog(id: String, view: Remote<DdnsView>, close: Callback<()>) -> AnyView {
     let d = dom();
+    let w = wa();
     let cfg = current().unwrap_or(Value::Null);
     let cur = by_id(list(&cfg, "ddns"), &id).cloned();
     let is_new = cur.is_none();
@@ -635,31 +636,42 @@ fn ddns_dialog(id: String, view: Remote<DdnsView>, close: Callback<()>) -> AnyVi
             put(&mut entry, "credential", Value::String(cred));
         }
         let old = id_s.get_value();
-        save_with(
-            move |cfg| {
-                let taken = ids(list(cfg, "ddns"));
-                let items = list_mut(cfg, "ddns");
-                match items.iter_mut().find(|v| v.get("id").and_then(Value::as_str) == Some(old.as_str())) {
-                    Some(v) => {
-                        // the id never changes; the TTL set elsewhere stays
-                        if let (Some(m), Some(e)) = (v.as_object_mut(), entry.as_object()) {
-                            m.remove("credential");
-                            for (k, x) in e {
-                                m.insert(k.clone(), x.clone());
-                            }
-                        }
-                    }
-                    None => {
-                        let mut e = entry;
-                        put(&mut e, "id", Value::String(free_id(&n, &taken)));
-                        items.push(e);
+        let Some(mut cfg) = current() else { return };
+        let taken = ids(list(&cfg, "ddns"));
+        let items = list_mut(&mut cfg, "ddns");
+        let saved = match items.iter_mut().find(|v| v.get("id").and_then(Value::as_str) == Some(old.as_str())) {
+            Some(v) => {
+                // the id never changes; the TTL set elsewhere stays
+                if let (Some(m), Some(e)) = (v.as_object_mut(), entry.as_object()) {
+                    m.remove("credential");
+                    for (k, x) in e {
+                        m.insert(k.clone(), x.clone());
                     }
                 }
-            },
-            busy,
-            error,
-            done,
-        );
+                old
+            }
+            None => {
+                let nid = free_id(&n, &taken);
+                put(&mut entry, "id", Value::String(nid.clone()));
+                items.push(entry);
+                nid
+            }
+        };
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let r = save_staged(cfg, error).await;
+            let _ = busy.try_set(false);
+            if r.is_some() {
+                // staged even if the apply failed: Save again edits this name instead of
+                // adding it a second time (refused: used twice)
+                let _ = id_s.try_set_value(saved);
+            }
+            w.state.reload();
+            if r == Some(true) {
+                done.try_run(());
+            }
+        });
     };
     let remove = Callback::new(move |_| {
         let old = id_s.get_value();
@@ -1042,6 +1054,11 @@ fn save_with(edit: impl FnOnce(&mut Value) + 'static, busy: RwSignal<bool>, erro
     });
 }
 
+/// The later of two syncs of a domain's records.
+fn newest(a: Option<DnsSyncReport>, b: Option<DnsSyncReport>) -> Option<DnsSyncReport> {
+    [a, b].into_iter().flatten().max_by_key(|r| r.at_ms)
+}
+
 fn domain_drawer(id: String, run_now: bool) -> AnyView {
     let d = dom();
     let close = Callback::new(move |_| d.open.set(None));
@@ -1163,7 +1180,9 @@ fn domain_drawer(id: String, run_now: bool) -> AnyView {
             .collect_view();
         let certs = d.certs.data.with(|c| c.as_ref().map(|c| c.certificates.iter().filter(|e| e.domain.as_deref() == Some(v.name.as_str())).cloned().collect::<Vec<_>>())).unwrap_or_default();
         let lan_record = b_at(&cfg, "/lan_record", true);
-        let records = report.get().or_else(|| v.records.clone());
+        // the newer of the sync asked here and the last one rynasd knows: an apply after it (a
+        // name taken over) syncs again
+        let records = newest(report.get(), v.records.clone());
         view! {
             {problems}
             {form_error(fix_err)}
@@ -1216,9 +1235,9 @@ fn domain_drawer(id: String, run_now: bool) -> AnyView {
          }.into_any())}
         {move || ask_take.get().map(|c| {
             let text = tf("dom.take.text", &[("name", &c.name), ("now", &c.current.join(", ")), ("wanted", &c.wanted.join(", "))]);
-            ui::confirm(Confirm { busy: ask_busy, error: ask_err, ..Confirm::new(tf("dom.take.title", &[("name", &c.name)]), text, "dns.take_over_btn", false, take, Callback::new(move |_| ask_take.set(None))) })
+            ui::confirm(Confirm { busy: ask_busy, error: ask_err, ..Confirm::new(tf("dom.take.title", &[("name", &c.name)]), text, "dns.take_over_btn", false, take, Callback::new(move |_| { ask_err.set(None); ask_take.set(None); })) })
         })}
-        {move || ask_remove.get().then(|| ui::confirm(Confirm { busy: ask_busy, error: ask_err, ..Confirm::new(t("dom.remove_title").to_string(), t("dom.remove_text").to_string(), "dom.remove_go", true, remove, Callback::new(move |_| ask_remove.set(false))) }))}
+        {move || ask_remove.get().then(|| ui::confirm(Confirm { busy: ask_busy, error: ask_err, ..Confirm::new(t("dom.remove_title").to_string(), t("dom.remove_text").to_string(), "dom.remove_go", true, remove, Callback::new(move |_| { ask_err.set(None); ask_remove.set(false); })) }))}
     }
     .into_any();
     let title = Signal::derive(move || view_of.with(|v| v.as_ref().map(|v| v.name.clone())).unwrap_or_default());

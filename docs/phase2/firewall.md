@@ -78,20 +78,33 @@ decide); ping and everything else from the local network and VPNs.
 ```
 table inet rynas {
   set local4 / local6                # interval sets, auto-merge
+  set bridges                        # the container networks' bridges (below)
   chain input   (hook input,   priority filter - 5, policy accept)
-    lo, established/related, ICMP and ICMPv6 other than echo, DHCP replies (68, 546),
-    the Docker bridges (docker0, br-*)  → accept
+    lo, established/related, ICMP and ICMPv6 other than echo, IGMP, DHCP replies (68, 546),
+    the container networks (@bridges)   → accept
     invalid → drop
     rows' addresses → accept            ("everything else" by address: jump other_by_address)
-    place → goto in_lan | in_vpn | in_internet
+    place → goto in_lan | in_vpn | in_internet   (source 0.0.0.0, a DHCP request → in_lan)
   chain in_<place>
     each row in order: its ports accept (allowed here) or drop (only when "everything else"
     would allow them); ping likewise; then accept or counter drop as "everything else" says
   chain forward (hook forward, priority filter - 5, policy accept)
-    ct status dnat oifname docker0/br-* → jump containers
+    ct status dnat oifname docker0/br-*/@bridges → jump containers
   chain containers / ctr_<place>        the same on ct original proto-dst
 }
 ```
+
+The container networks are the bridges of Docker's own list (`container_bridges`; the names
+given to a network too), kept in `<state>/firewall/bridges.json` for the rules written while
+Docker does not answer; before its first answer, `docker0` and the names Docker makes (`br-`
+and 12 hex digits). A bridge made by hand (`br-lan` with the LAN card in it) is a card like
+any other: it is on the cards' list and the rows decide; so is one with a port that is not a
+container's (`veth*`), even when Docker uses it. Up to 0.9.108 every `br-*` passed whole.
+Being judged by the containers' rows costs nothing, so `forward` still goes by the name: a
+new network is covered at once, before it is in the set.
+
+The containers' rows are in `in_<place>` too: IPv6 to a container without an IPv6 address is
+answered by Docker's proxy on the NAS itself, i.e. it comes in as input, not forward.
 
 Outgoing traffic is never filtered. The text is checked with `nft -c` before `nft -f`; it was
 checked on Debian 13 (nft 1.1) with every kind of row.
@@ -111,8 +124,8 @@ checked on Debian 13 (nft 1.1) with every kind of row.
   `firewall_lockout`; the page shows the same check live.
 - **Off** needs no confirmation: the table is removed at once and for good.
 - **Addresses**: rynasd sleeps on a netlink socket of address changes (no polling); after a
-  burst it updates `local4`/`local6` of the loaded table when the home networks changed (a new
-  IPv6 prefix from the provider).
+  burst it updates `local4`/`local6`/`bridges` of the loaded table when the home networks (a
+  new IPv6 prefix from the provider) or Docker's networks changed.
 - Another firewall running (ufw, firewalld) is reported: both filter, whichever blocks wins.
   Without nftables the page says so and cannot turn it on (the package recommends
   `nftables`).

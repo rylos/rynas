@@ -29,6 +29,8 @@ pub struct NasIface {
     pub kind: Option<String>,
     /// Enslaved to a bond or a bridge: never sent on directly (its master is).
     pub master: Option<String>,
+    /// A bridge with a card of the NAS among its ports: the LAN whatever its name.
+    pub lan_ports: bool,
     /// IPv4 addresses and prefix lengths.
     pub ipv4: Vec<(Ipv4Addr, u8)>,
 }
@@ -94,6 +96,8 @@ struct AddrInfo {
 /// Parses `ip -j -d addr show`.
 pub fn parse_ip_addr(json: &str) -> Vec<NasIface> {
     let links: Vec<IpLink> = serde_json::from_str(json).unwrap_or_default();
+    let bridges: Vec<String> =
+        links.iter().filter(|l| crate::web_access::model::lan_port(&l.ifname)).filter_map(|l| l.master.clone()).collect();
     links
         .into_iter()
         .filter(|l| !l.ifname.is_empty())
@@ -113,6 +117,7 @@ pub fn parse_ip_addr(json: &str) -> Vec<NasIface> {
                     .and_then(rynas_api_types::wol::normalize_mac),
                 kind: l.linkinfo.as_ref().and_then(|i| i.info_kind.clone()),
                 master: l.master,
+                lan_ports: bridges.contains(&l.ifname),
                 ipv4: l
                     .addr_info
                     .iter()
@@ -133,7 +138,7 @@ pub fn eligible(i: &NasIface) -> bool {
         "tailscale", "docker", "veth", "br-", "virbr", "podman", "cni-", "lxcbr", "incusbr", "wg", "tun", "tap", "zt",
     ]
         .iter()
-        .any(|p| i.name.starts_with(p));
+        .any(|p| i.name.starts_with(p) && !(*p == "br-" && i.lan_ports));
     let excluded_kind = i
         .kind
         .as_deref()
@@ -418,6 +423,11 @@ mod tests {
         assert_eq!(names(choose(&list, Some("enp4s0"), None)), ["enp4s0"]);
         assert_eq!(send_iface(&list, None, Some("10.0.0.9".parse().unwrap())).as_deref(), Some("enp3s0"));
         assert_eq!(send_iface(&list, None, Some("8.8.8.8".parse().unwrap())), None);
+        // a `br-…` with a card of the NAS among its ports is the LAN, not a container network
+        assert!(eligible(&iface("br-lan", Some("203.0.113.5/24"), |i| i.lan_ports = true)));
+        let j = r#"[{"ifname":"br-lan","ifindex":4,"flags":["BROADCAST","UP"]},{"ifname":"enp1s0","ifindex":2,"flags":[],"master":"br-lan"},
+          {"ifname":"br-1a2b","ifindex":5,"flags":["BROADCAST","UP"]},{"ifname":"veth12","ifindex":6,"flags":[],"master":"br-1a2b"}]"#;
+        assert_eq!(parse_ip_addr(j).iter().map(|i| i.lan_ports).collect::<Vec<_>>(), [true, false, false, false]);
     }
 
     #[test]
