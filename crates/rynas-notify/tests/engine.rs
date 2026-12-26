@@ -506,10 +506,14 @@ async fn silences_ack_and_list() {
         .unwrap()
         .unwrap();
     assert!(n.silenced);
+    assert_eq!(n.acked_by.as_deref(), Some("@silenced"));
+    assert_eq!(e.engine.unacked().unwrap(), 0);
     assert_eq!(e.engine.deliver_due().await.unwrap(), 0);
     assert_eq!(e.engine.silences().unwrap().len(), 1);
-    // silence over: other keys are delivered again
+    // silence over: the disk still failing is unread and sent, other keys are delivered again
     e.engine.delete_silence(s.id).unwrap();
+    assert_eq!(e.engine.unacked().unwrap(), 1);
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 1);
     assert!(matches!(
         e.engine.delete_silence(s.id),
         Err(NotifyError::NotFound(_))
@@ -582,6 +586,99 @@ async fn silences_ack_and_list() {
             )
             .is_err()
     );
+}
+
+fn silence_for(key: &str, s: Option<u64>) -> SilenceRequest {
+    SilenceRequest { key: key.into(), duration_s: s }
+}
+
+/// A timed silence: the problem is acknowledged for as long, then unread and sent once (no
+/// reminder on top of it), as is one already in the list when the silence was made.
+#[tokio::test]
+async fn an_open_problem_comes_back_when_its_silence_ends() {
+    let e = env();
+    let http = fake_http().await;
+    let t = e.engine.create_target(&webhook("hook", &http.url)).unwrap();
+    let mut r = rule(vec![t.id]);
+    r.repeat_interval_s = 3600;
+    e.engine.create_rule(&r).unwrap();
+    // silenced before it came
+    e.engine.silence(&silence_for("storage:disk:*", Some(7200)), "alice").unwrap();
+    let n = e.engine.ingest(disk_failing(NotifySeverity::Error), false).unwrap().unwrap();
+    e.advance(60 * MIN);
+    e.engine.ingest(disk_failing(NotifySeverity::Critical), false).unwrap();
+    assert_eq!(e.engine.tick().await, Some(T0 + 120 * MIN), "the end of the silence");
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 0);
+    assert_eq!(e.engine.unacked().unwrap(), 0);
+    e.advance(60 * MIN);
+    assert_eq!(e.engine.tick().await, Some(T0 + 180 * MIN), "the next reminder");
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 1);
+    assert_eq!(titles(&http.taken()), ["[nas] Disk sda failing"]);
+    let unread = e.engine.list(&ListQuery { limit: 50, acked: Some(false), ..Default::default() }).unwrap();
+    assert_eq!((unread.len(), unread[0].id, unread[0].silenced), (1, n.id, false));
+    // silenced from the list: gone from it now, back as a reminder
+    let mut rx = e.engine.subscribe();
+    e.engine.silence(&silence_for("storage:disk:S1:health", Some(600)), "alice").unwrap();
+    let ev: NotificationEvent = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!((ev.kind, ev.unacked), (NotificationChangeKind::Updated, 0));
+    assert!(ev.notification.unwrap().acked_ms.is_some());
+    e.advance(10 * MIN);
+    e.engine.tick().await;
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 1);
+    assert_eq!(titles(&http.taken()), ["[nas] Reminder: Disk sda failing"]);
+    assert_eq!(e.engine.unacked().unwrap(), 1);
+}
+
+/// What ended during the silence leaves nothing to read nor to send; what a user
+/// acknowledged stays so after it.
+#[tokio::test]
+async fn a_silence_that_ends_brings_back_only_what_is_open_and_unseen() {
+    let e = env();
+    let http = fake_http().await;
+    let t = e.engine.create_target(&webhook("hook", &http.url)).unwrap();
+    e.engine.create_rule(&rule(vec![t.id])).unwrap();
+    e.engine.silence(&silence_for("storage:disk:*", Some(600)), "alice").unwrap();
+    e.engine.ingest(disk_failing(NotifySeverity::Error), false).unwrap();
+    let ok = event::resolved(NotifyCategory::Storage, "storage", "storage:disk:S1:health", "Disk sda healthy");
+    let ok = e.engine.ingest(ok, false).unwrap().unwrap();
+    assert_eq!(ok.acked_by.as_deref(), Some("@silenced"));
+    let n = e.engine.ingest(disk_failing(NotifySeverity::Error), false).unwrap().unwrap();
+    assert_eq!(e.engine.ack(n.id, "alice").unwrap().acked_by.as_deref(), Some("alice"));
+    e.advance(11 * MIN);
+    assert_eq!(e.engine.tick().await, None);
+    assert_eq!(e.engine.deliver_due().await.unwrap(), 0);
+    assert_eq!(e.engine.unacked().unwrap(), 0);
+}
+
+/// A oneshot within the dedup window of one a silence hid is news once the silence is gone.
+#[tokio::test]
+async fn a_oneshot_after_the_silence_is_not_counted_on_the_hidden_one() {
+    let e = env();
+    let fact = || event::oneshot(NotifyCategory::App, NotifySeverity::Info, "app", "a", "a fact");
+    let s = e.engine.silence(&silence_for("a", None), "alice").unwrap();
+    let n = e.engine.ingest(fact(), false).unwrap().unwrap();
+    assert_eq!(e.engine.ingest(fact(), false).unwrap().unwrap().id, n.id, "counted while silenced");
+    e.engine.delete_silence(s.id).unwrap();
+    let after = e.engine.ingest(fact(), false).unwrap().unwrap();
+    assert_ne!(after.id, n.id);
+    assert_eq!(e.engine.unacked().unwrap(), 1);
+}
+
+/// Silenced notifications an older version left unread are acknowledged at the update, once.
+#[tokio::test]
+async fn silenced_notifications_of_an_older_version_are_acknowledged() {
+    let e = env();
+    e.engine.silence(&silence_for("storage:*", None), "alice").unwrap();
+    let n = e.engine.ingest(disk_failing(NotifySeverity::Error), false).unwrap().unwrap();
+    let db = rusqlite::Connection::open(e.dir.path().join("notify/notify.db")).unwrap();
+    db.execute("UPDATE events SET acked_ms = NULL, acked_by = NULL", []).unwrap();
+    let e = e.reopen();
+    assert_eq!(e.engine.unacked().unwrap(), 1, "converted already");
+    db.execute("DELETE FROM meta WHERE k = 'silenced_acks'", []).unwrap();
+    let e = e.reopen();
+    assert_eq!(e.engine.unacked().unwrap(), 0);
+    let l = e.engine.list(&ListQuery { limit: 50, ..Default::default() }).unwrap();
+    assert_eq!((l[0].id, l[0].silenced, l[0].acked_by.as_deref()), (n.id, true, Some("@silenced")));
 }
 
 #[tokio::test]

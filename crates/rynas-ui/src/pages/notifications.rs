@@ -306,7 +306,7 @@ fn center_row(n: Notification, detail: RwSignal<Option<Notification>>, silence: 
             ui::cell("col.status", "", view! {
                 <div class="chips">
                     {state_pill(&n)}
-                    {n.silenced.then(|| view! { <span class="chip"><Icon icon=icons::BELL_OFF size=12 />{tr("nt.silenced")}</span> })}
+                    {(n.silenced || n.acked_by.as_deref() == Some("@silenced")).then(|| view! { <span class="chip"><Icon icon=icons::BELL_OFF size=12 />{tr("nt.silenced")}</span> })}
                 </div>
             }
             .into_any()),
@@ -349,7 +349,13 @@ fn detail_drawer(n: Notification, close: Callback<()>, silence: RwSignal<Option<
         kvs.push(ui::kv_text("nt.resolved", i18n::datetime(r), "tnum"));
     }
     if let Some(a) = n.acked_ms {
-        kvs.push(ui::kv_text("nt.acked", format!("{} · {}", i18n::datetime(a), n.acked_by.clone().unwrap_or_default()), "tnum"));
+        // the engine's own word (`@…`): why, in place of a user's name
+        let by = match n.acked_by.as_deref() {
+            Some("@silenced") => t("nt.silenced").to_string(),
+            Some("@resolved") => t("nt.resolved").to_string(),
+            by => by.unwrap_or_default().to_string(),
+        };
+        kvs.push(ui::kv_text("nt.acked", format!("{} · {by}", i18n::datetime(a)), "tnum"));
     }
     let fields: Vec<AnyView> = n
         .fields

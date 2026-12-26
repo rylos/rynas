@@ -1036,7 +1036,7 @@ effect at once, without the pending/apply cycle of A19 (like users' sessions or 
 | GET | `/api/v1/notifications?limit=&before=&severity=&category=&state=&acked=&key=&source=` | — | `Vec<Notification>`, newest first (A17: limit 50/500, `before` = id cursor); `severity` = at least |
 | POST | `/api/v1/notifications/{id}/ack` | — | `Notification` (acknowledged by the session user; stops its reminders) |
 | POST | `/api/v1/notifications/ack-all` | — | `AckAllResult` {acked} |
-| POST | `/api/v1/notifications/silence` | `SilenceRequest` {key, duration_s?} | 201 `Silence` + `Location`; `key` exact or a prefix ending with `*`; `duration_s: null` = until removed |
+| POST | `/api/v1/notifications/silence` | `SilenceRequest` {key, duration_s?} | 201 `Silence` + `Location`; `key` exact or a prefix ending with `*`; `duration_s: null` = until removed. What it matches is acknowledged by the engine (`acked_by: "@silenced"`), now and as it arrives; a condition still open when the silence ends is unread again and sent |
 | GET | `/api/v1/notifications/silences` | — | `Vec<Silence>` (active ones) |
 | DELETE | `/api/v1/notifications/silences/{id}` | — | 204 |
 | GET/POST | `/api/v1/notifications/targets` | `TargetRequest` {name, enabled, language en/it, config, secrets} | `Vec<NotifyTarget>` / 201 `NotifyTarget` + `Location`; 409 `already_exists` |

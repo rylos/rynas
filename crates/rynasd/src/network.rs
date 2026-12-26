@@ -643,9 +643,12 @@ pub fn acks_signal(json: &str) -> bool {
     };
     match ev.kind {
         NotificationChangeKind::AckedAll => true,
-        NotificationChangeKind::Updated => ev
-            .notification
-            .is_some_and(|n| n.acked_ms.is_some() && SIGNAL_KEYS.contains(&n.key.as_str())),
+        // a silence acknowledges too, but nobody has looked at the problem
+        NotificationChangeKind::Updated => ev.notification.is_some_and(|n| {
+            n.acked_ms.is_some()
+                && n.acked_by.as_deref() != Some(rynas_notify::engine::SILENCED_ACK)
+                && SIGNAL_KEYS.contains(&n.key.as_str())
+        }),
         _ => false,
     }
 }
@@ -701,6 +704,10 @@ mod tests {
         assert!(!acks_signal(&change(Updated, "storage:x", true)));
         assert!(!acks_signal(&change(Created, "network:watchdog", true)));
         assert!(acks_signal(&change(AckedAll, "storage:x", true)));
+        // hidden by a silence: nobody has looked at it
+        let hidden = change(Updated, "network:watchdog", true).replace("\"acked_by\":null", "\"acked_by\":\"@silenced\"");
+        assert!(hidden.contains("@silenced"));
+        assert!(!acks_signal(&hidden));
         assert!(!acks_signal("not json"));
     }
 }

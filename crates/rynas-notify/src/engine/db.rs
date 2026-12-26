@@ -92,6 +92,9 @@ const MIGRATIONS: &[&str] = &[
 /// step, so an older rynas still opens the database).
 const LEGACY_RUN_CODES: &str = "legacy_run_codes";
 
+/// `meta` flag of [`ack_silenced_once`].
+const SILENCED_ACKS: &str = "silenced_acks";
+
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -107,7 +110,26 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Err(e) = legacy_run_codes_once(&conn) {
         tracing::warn!("notify.db: codes of old run notifications: {e}");
     }
+    if let Err(e) = ack_silenced_once(&conn) {
+        tracing::warn!("notify.db: old silenced notifications: {e}");
+    }
     Ok(conn)
+}
+
+/// Once: silenced notifications stored unread before silences acknowledged them are
+/// acknowledged like newer ones. One whose condition is open and whose silence ended comes
+/// back with the first pass of the engine.
+fn ack_silenced_once(conn: &Connection) -> rusqlite::Result<()> {
+    if meta_get(conn, SILENCED_ACKS)?.is_some() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE events SET acked_ms = last_ms, acked_by = ?1 WHERE silenced = 1 AND acked_ms IS NULL",
+        [super::SILENCED_ACK],
+    )?;
+    meta_set(&tx, SILENCED_ACKS, "1")?;
+    tx.commit()
 }
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {

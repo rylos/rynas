@@ -2644,7 +2644,7 @@ nt.last	Ultima volta
 nt.fields	Campi
 nt.action_open	Apri {page}
 nt.silence_title	Silenziare queste notifiche?
-nt.silence_text	Gli eventi con questa chiave restano registrati ma non vengono inviati, e i promemoria si fermano. Vengono silenziati anche gli eventi critici.
+nt.silence_text	Gli eventi con questa chiave restano registrati, già segnati come visti, ma non vengono inviati, e i promemoria si fermano. Vengono silenziati anche gli eventi critici. Un problema ancora aperto alla fine del silenzio torna in elenco e viene inviato.
 nt.silence_for	Per
 nt.for_1h	1 ora
 nt.for_8h	8 ore
@@ -2657,7 +2657,7 @@ nt.tab.rules	Regole
 nt.tab.silences	Silenziamenti
 nt.targets_help	Una destinazione è dove vanno i messaggi. I segreti (password, token) si possono solo scrivere: non vengono più mostrati.
 nt.rules_help	Una regola sceglie gli eventi per gravità, categoria, origine o campo e li invia alle destinazioni. Ogni destinazione riceve un evento una volta sola, anche se più regole corrispondono.
-nt.silences_help	Le chiavi silenziate vengono registrate ma non inviate. Usa * alla fine per silenziare un'intera famiglia di eventi.
+nt.silences_help	Le chiavi silenziate vengono registrate, già segnate come viste, ma non inviate. Un problema ancora aperto alla fine del silenzio torna in elenco e viene inviato. Usa * alla fine per silenziare un'intera famiglia di eventi.
 nt.add_target	Aggiungi destinazione
 nt.add_silence	Aggiungi silenziamento
 nt.no_targets	Nessuna destinazione

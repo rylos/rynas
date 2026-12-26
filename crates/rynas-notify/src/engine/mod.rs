@@ -13,7 +13,8 @@
 //! reminders go out every `repeat_interval_s` of the matching rules while it stays firing
 //! and unacknowledged. `oneshot` events with the same key within
 //! [`EngineOptions::oneshot_dedup`] are counted, not delivered again. Silenced keys are
-//! stored but not delivered.
+//! stored, acknowledged by the engine ([`SILENCED_ACK`]) and not delivered; a condition
+//! still open when its silence ends is unacknowledged again and delivered.
 //!
 //! Caps (M1): 5000 events / 90 days (open conditions kept), 10 000 keys (closed ones evicted
 //! first, after 30 days), 2000 outbox rows, 500 silences, 100 targets, 200 rules, 120
@@ -708,10 +709,17 @@ impl Engine {
                 let recent: Option<i64> = if force {
                     None
                 } else {
+                    // one a silence hid never counts for one that comes after the silence
                     tx.query_row(
                         "SELECT id FROM events WHERE key = ?1 AND state = 'oneshot' AND last_ms >= ?2
+                           AND (?3 OR acked_by IS NOT ?4)
                          ORDER BY id DESC LIMIT 1",
-                        params![key, now.saturating_sub(self.0.o.oneshot_dedup.as_millis() as u64) as i64],
+                        params![
+                            key,
+                            now.saturating_sub(self.0.o.oneshot_dedup.as_millis() as u64) as i64,
+                            silenced,
+                            SILENCED_ACK
+                        ],
                         |r| r.get(0),
                     )
                     .optional()?
@@ -1164,6 +1172,64 @@ impl Engine {
         Ok((queued, next))
     }
 
+    /// Conditions a silence acknowledged that are still open and no longer silenced: not
+    /// acknowledged again and queued for their targets. Returns when the next silence that
+    /// hides one ends (`None`: none does).
+    fn silences_over(&self, now: u64) -> Result<Option<u64>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let open: Vec<(String, i64, bool)> = {
+            let mut st = tx.prepare(
+                "SELECT k.key, k.event_id, e.quiet FROM keys k JOIN events e ON e.id = k.event_id
+                 WHERE k.firing = 1 AND e.acked_by = ?1",
+            )?;
+            st.query_map([SILENCED_ACK], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut hidden = false;
+        let mut back = Vec::new();
+        for (key, id, quiet) in open {
+            if is_silenced(&tx, &key, now)? {
+                hidden = true;
+                continue;
+            }
+            let Some(n) = db::get_event(&tx, id as u64)? else { continue };
+            tx.execute(
+                "UPDATE events SET acked_ms = NULL, acked_by = NULL, silenced = 0 WHERE id = ?1",
+                [id],
+            )?;
+            // the message sent now stands for the reminders due meanwhile
+            let sent: BTreeMap<String, u64> = self
+                .rules_snapshot()
+                .iter()
+                .filter(|r| r.rule.repeat_interval_s > 0)
+                .map(|r| (r.rule.id.to_string(), now))
+                .collect();
+            tx.execute(
+                "UPDATE keys SET reminders = ?2 WHERE key = ?1",
+                params![key, serde_json::to_string(&sent).unwrap_or_default()],
+            )?;
+            // a reminder only of what went out before the silence
+            let reminder = !n.silenced;
+            if let Some(n) = db::get_event(&tx, id as u64)?.filter(|_| !quiet) {
+                self.enqueue(&tx, &n, reminder, now, &|_| true)?;
+            }
+            back.push(id as u64);
+        }
+        let next: Option<i64> = if hidden {
+            // the first silence to end: an early look costs one pass
+            tx.query_row("SELECT MIN(until_ms) FROM silences WHERE until_ms > ?1", [now as i64], |r| r.get(0))?
+        } else {
+            None
+        };
+        tx.commit()?;
+        for id in back {
+            let n = db::get_event(&c, id)?;
+            self.publish(&c, NotificationChangeKind::Updated, n);
+        }
+        Ok(next.map(|v| v as u64))
+    }
+
     /// Retention of events, keys and silences (at most hourly, when the delivery loop is
     /// awake anyway: at rest nothing grows).
     pub fn purge(&self, now: u64) -> Result<()> {
@@ -1197,15 +1263,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Reminders and housekeeping; when the next reminder is due (`None`: none until something
-    /// changes). After an error it looks again a [`EngineOptions::tick`] later.
+    /// Silences that ended, reminders and housekeeping; when the next silence ends or the next
+    /// reminder is due (`None`: none until something changes). After an error it looks again a [`EngineOptions::tick`] later.
     pub async fn tick(&self) -> Option<u64> {
         let now = self.now();
         match self
             .blocking(move |e| {
+                let ends = e.silences_over(now)?;
                 let (_, next) = e.reminders_pass(now)?;
                 e.purge(now)?;
-                Ok(next)
+                Ok([ends, next].into_iter().flatten().min())
             })
             .await
         {
@@ -1348,8 +1415,10 @@ impl Engine {
         let c = self.conn();
         let now = self.now() as i64;
         c.execute(
-            "UPDATE events SET acked_ms = ?2, acked_by = ?3 WHERE id = ?1 AND acked_ms IS NULL",
-            params![id as i64, now, user],
+            // a user's word also stands over a silence's: it does not end with it
+            "UPDATE events SET acked_ms = ?2, acked_by = ?3
+             WHERE id = ?1 AND (acked_ms IS NULL OR acked_by = ?4)",
+            params![id as i64, now, user, SILENCED_ACK],
         )?;
         let n = db::get_event(&c, id)?
             .ok_or_else(|| NotifyError::NotFound(format!("notification {id}")))?;
@@ -1376,6 +1445,7 @@ impl Engine {
         Ok(n)
     }
 
+    /// Adds a silence; what it matches in the unread list is acknowledged with it.
     pub fn silence(&self, req: &SilenceRequest, user: &str) -> Result<Silence> {
         let key = clean_line(&req.key, 200);
         if key.is_empty() || key == "*" {
@@ -1390,19 +1460,41 @@ impl Engine {
         }
         let now = self.now();
         let until = req.duration_s.map(|d| now + d * 1000);
-        let c = self.conn();
-        let count: i64 = c.query_row("SELECT COUNT(*) FROM silences", [], |r| r.get(0))?;
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM silences", [], |r| r.get(0))?;
         if count >= MAX_SILENCES {
             return Err(NotifyError::Invalid(format!(
                 "at most {MAX_SILENCES} silences: remove some first"
             )));
         }
-        c.execute(
+        tx.execute(
             "INSERT INTO silences (key, created_ms, created_by, until_ms) VALUES (?1, ?2, ?3, ?4)",
             params![key, now as i64, user, until.map(|u| u as i64)],
         )?;
+        let id = tx.last_insert_rowid() as u64;
+        let unread: Vec<(i64, String)> = {
+            let mut st = tx.prepare("SELECT id, key FROM events WHERE acked_ms IS NULL ORDER BY id")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let hidden: Vec<i64> = unread.into_iter().filter(|(_, k)| silence_matches(&key, k)).map(|(id, _)| id).collect();
+        for id in &hidden {
+            tx.execute(
+                "UPDATE events SET acked_ms = ?2, acked_by = ?3 WHERE id = ?1",
+                params![id, now as i64, SILENCED_ACK],
+            )?;
+        }
+        tx.commit()?;
+        // every one (a reader that falls behind reads the list again)
+        for id in hidden {
+            let n = db::get_event(&c, id as u64)?;
+            self.publish(&c, NotificationChangeKind::Updated, n);
+        }
+        drop(c);
+        // the loop learns when this silence ends
+        self.0.wake.notify_one();
         Ok(Silence {
-            id: c.last_insert_rowid() as u64,
+            id,
             key,
             created_ms: now,
             created_by: user.into(),
@@ -1436,7 +1528,8 @@ impl Engine {
         if n == 0 {
             return Err(NotifyError::NotFound(format!("silence {id}")));
         }
-        // reminders the silence held back may be due now
+        // a condition the silence hid is back at once; reminders it held back may be due now
+        self.silences_over(self.now())?;
         self.0.wake.notify_one();
         Ok(())
     }
@@ -1999,21 +2092,27 @@ fn is_silenced(c: &Connection, key: &str, now: u64) -> rusqlite::Result<bool> {
         c.prepare_cached("SELECT key FROM silences WHERE until_ms IS NULL OR until_ms > ?1")?;
     let keys = st.query_map([now as i64], |r| r.get::<_, String>(0))?;
     for k in keys {
-        let k = k?;
-        let hit = match k.strip_suffix('*') {
-            Some(prefix) => key.starts_with(prefix),
-            None => k == key,
-        };
-        if hit {
+        if silence_matches(&k?, key) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// Whether a silence's key (exact, or a prefix ending with `*`) covers `key`.
+fn silence_matches(silence: &str, key: &str) -> bool {
+    match silence.strip_suffix('*') {
+        Some(prefix) => key.starts_with(prefix),
+        None => silence == key,
+    }
+}
+
 /// `acked_by` of a notification acknowledged by the engine itself (a resolution of a problem
 /// still unread, an informational problem that resolved).
 pub const AUTO_ACK: &str = "@resolved";
+/// `acked_by` of a notification a silence covers. No user's word: an open condition is
+/// unacknowledged again when the silence ends.
+pub const SILENCED_ACK: &str = "@silenced";
 
 fn insert_event(
     tx: &Transaction,
@@ -2024,8 +2123,8 @@ fn insert_event(
 ) -> rusqlite::Result<u64> {
     tx.execute(
         "INSERT INTO events (ts_ms, last_ms, count, source, category, severity, key, state, title,
-           body, fields, actions, silenced, code, body_format, quiet)
-         VALUES (?1, ?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+           body, fields, actions, silenced, code, body_format, quiet, acked_ms, acked_by)
+         VALUES (?1, ?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             now as i64,
             ev.source,
@@ -2041,6 +2140,8 @@ fn insert_event(
             ev.code,
             ev.body_format.as_str(),
             ev.quiet,
+            silenced.then_some(now as i64),
+            silenced.then_some(SILENCED_ACK),
         ],
     )?;
     Ok(tx.last_insert_rowid() as u64)

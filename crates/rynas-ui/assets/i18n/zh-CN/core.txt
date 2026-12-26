@@ -2838,7 +2838,7 @@ nt.last	最近出现
 nt.fields	字段
 nt.action_open	打开{page}
 nt.silence_title	静默匹配的通知？
-nt.silence_text	匹配此事件键的事件仍会记录，通知和重复提醒会停止。严重事件也会静默。
+nt.silence_text	匹配此事件键的事件仍会记录并自动确认，通知和重复提醒会停止。严重事件也会静默。静默结束时仍未恢复的问题会重新显示并发送通知。
 nt.silence_for	静默时长
 nt.for_1h	1 小时
 nt.for_8h	8 小时
@@ -2851,7 +2851,7 @@ nt.tab.rules	规则
 nt.tab.silences	静默规则
 nt.targets_help	投递目标用于接收通知。密码、令牌等凭据保存后无法再次查看。
 nt.rules_help	可按严重程度、类别、来源或字段匹配事件并发送给指定目标。即使匹配多条规则，同一目标也只会收到一次。
-nt.silences_help	匹配静默规则的事件仍会记录，通知会暂停。在事件键末尾加 * 可匹配同一前缀的所有事件。
+nt.silences_help	匹配静默规则的事件仍会记录并自动确认，通知会暂停。静默结束时仍未恢复的问题会重新显示并发送通知。在事件键末尾加 * 可匹配同一前缀的所有事件。
 nt.add_target	添加投递目标
 nt.add_silence	添加静默规则
 nt.no_targets	暂无投递目标
