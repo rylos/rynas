@@ -33,6 +33,7 @@ pub mod service;
 pub mod smart;
 pub mod subvol;
 pub mod tuning;
+pub mod unfinished;
 
 #[cfg(test)]
 pub(crate) mod tests_support;

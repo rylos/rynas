@@ -562,10 +562,12 @@ task.storage.volume-create	Creazione volume
 task.storage.volume-grow	Espansione volume
 task.storage.volume-replace	Sostituzione disco
 task.storage.volume-complete	Completamento di una modifica al volume
+task.storage.volume-clean	Pulizia di un volume non completato
 task.storage.scrub	Pulizia dati
 task.storage.scrub-stop	Arresto della pulizia dati
 task.storage.unlock	Sblocco volume
 task.storage.lock	Blocco volume
+task.storage.recovery-key	Nuova chiave di ripristino
 task.storage.subvolume-create	Creazione sottovolume
 task.storage.subvolume-delete	Eliminazione sottovolume
 task.storage.subvolume-settings	Modifica impostazioni sottovolume
@@ -1517,6 +1519,15 @@ sto.rk_text	La chiave di ripristino apre il volume se la passphrase va persa. Pu
 sto.rk_gone	La chiave di ripristino non è più disponibile: è già stata mostrata o è passata più di un'ora.
 sto.rk_once	È l'unica volta che la chiave viene mostrata. Conservala in un posto sicuro fuori dal NAS.
 sto.rk_stored	Ho conservato la chiave di ripristino
+sto.rk_new	Nuova chiave di ripristino
+sto.rk_new_title	Nuova chiave di ripristino per {name}
+sto.rk_new_text	La vecchia chiave di ripristino non apre più il volume. La passphrase resta la stessa.
+sto.rk_new_header	I backup dell'intestazione scaricati in precedenza funzionano ancora con la vecchia chiave: eliminali e poi scarica quello nuovo.
+sto.unf_text	La creazione del volume {name} si è interrotta. Quello che ha lasciato tiene occupati questi dischi: {disks}.
+sto.unf_clean	Ripulisci
+sto.unf_title	Ripulisci {name}
+sto.unf_what	Il volume non è mai stato completato, quindi non contiene file. La pulizia cancella quello che resta su {disks} e i dischi tornano utilizzabili.
+sto.unf_missing	Dischi di questo volume ora non collegati: {n}. Ripuliscili quando tornano.
 sto.copy	Copia
 sto.download	Scarica
 sto.done	Fatto
@@ -5073,6 +5084,10 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09110.clean.title	Ripulire un volume interrotto
+news.09110.clean.text	Se un'interruzione di corrente ferma la creazione di un volume, la pagina Archiviazione ora propone di ripulire i suoi dischi, che tornano utilizzabili.
+news.09110.key.title	Nuova chiave di ripristino per i volumi cifrati
+news.09110.key.text	Se la chiave di ripristino è andata persa o qualcuno l'ha vista, creane una nuova dalla pagina del volume: la vecchia smette di funzionare. La passphrase resta la stessa.
 news.09109.backup.title	I backup dicono cosa non hanno potuto leggere
 news.09109.backup.text	Un backup del NAS o di un PC con file illeggibili non risulta più completo: indica i file, e le versioni precedenti restano fino alla prossima esecuzione completa. Aggiorna anche l'agente sui PC.
 news.09109.firewall.title	I bridge creati a mano seguono il firewall
@@ -6060,7 +6075,7 @@ bk.f.allowed_help	btrbk elimina quello che il suo target_preserve non tiene più
 bk.f.keep	Tieni sempre i più recenti
 bkpc.f.keep_help	Per sottovolume, qualunque cosa chieda il PC.
 bk.f.min_age	Non eliminare prima di (giorni)
-bk.f.min_age_help	Uno snapshot più giovane di così resta anche se il PC chiede di eliminarlo.
+bk.f.min_age_help	Uno snapshot più giovane di così resta anche se il PC chiede di eliminarlo. Consigliato: 7.
 bk.f.rules_note	Queste regole proteggono i backup da un PC guasto o in mani sbagliate: un'eliminazione rifiutata compare come errore nel log di btrbk sul PC. Tienile sotto il target_preserve_min del PC per evitare quegli errori.
 bk.adopt.check	Controlla la cartella
 bk.adopt.found.one	Trovato {n} snapshot ricevuto.
@@ -6267,7 +6282,7 @@ bkpc.owner.pc	Il PC
 bkpc.owner.nas_help	Il PC può solo aggiungere snapshot, quindi un PC rubato o guasto non può eliminare i suoi backup. Il NAS conserva per ogni sottovolume quello che dicono i numeri qui sotto, e sempre lo snapshot più recente (la base del prossimo invio incrementale). Controlla dopo ogni backup e quando uno snapshot deve essere eliminato.
 bkpc.owner.pc_help	btrbk sul PC elimina quello che il suo target_preserve non tiene più, entro le regole del NAS qui sotto.
 bkpc.f.keep_nas_help	Per sottovolume, secondo quando il NAS li ha ricevuti, qualunque cosa dicano i numeri.
-bkpc.f.min_age_nas_help	Contati da quando il NAS ha ricevuto lo snapshot.
+bkpc.f.min_age_nas_help	Contati da quando il NAS ha ricevuto lo snapshot. Consigliato: 7.
 bkpc.f.alert_hours	Avviso informativo dopo ore senza backup
 bkpc.f.alert_hours_help	Il NAS non distingue un PC spento da uno i cui backup si sono fermati: un avviso informativo quando non arriva niente per queste ore, un avvertimento quando si ferma un solo sottovolume. 0 lo disattiva.
 bkpc.f.alert_hours_agent	Avvisa dopo ore senza backup
@@ -6781,6 +6796,9 @@ plan.s.btrfs_resize	Estendi il dispositivo {other} di {subject} a tutto il disco
 plan.s.btrfs_remove_missing	Rimuovi i dispositivi mancanti di {subject} (gli altri dischi prendono i loro dati)
 plan.s.btrfs_convert	Riconverti a {items} i chunk di {subject} scritti con un profilo più debole
 plan.s.btrfs_convert_any	Riconverti gli eventuali chunk di {subject} scritti nel frattempo con un profilo più debole
+plan.s.close_mapping	Chiudi il dispositivo cifrato {subject}
+plan.s.remove_vg	Rimuovi il gruppo di volumi {subject}
+plan.s.stop_array	Ferma l'array {subject}
 plan.w.flex_leftover_disk	{subject} ha ancora vecchie parti di questo volume che nessuna fascia usa e non viene cancellato: aggiungilo a un volume o cancellalo, perché una vecchia copia di una fascia può disturbare l'avvio del volume
 plan.w.flex_unused_space	{items}: {size} inutilizzati finché un altro disco non raggiunge la stessa dimensione
 plan.w.flex_long_reshape	Le fasce vengono rimodellate una alla volta: {size} da spostare, circa {n} h in tutto; il volume resta disponibile

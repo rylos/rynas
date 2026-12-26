@@ -24,7 +24,7 @@ use axum::{Json, Router};
 use rynas_api_types::storage::{
     ArrayTuning, BtrfsFilesystem, CompletePlanRequest, DiskOverride, DiskSettings, DiskSettingsState, DiskSummary, FlexChange,
     GrowPlanRequest, HealthAckRequest, HealthAckResult, MdArray, RecoveryKey, ReplacePlanRequest, ScrubAction, ScrubPlanRequest,
-    StoragePlan, StorageTuning, StorageVolumes, SubvolumeCreateRequest, SubvolumeInfo,
+    StoragePlan, StorageTuning, StorageVolumes, SubvolumeCreateRequest, SubvolumeInfo, UnfinishedCleanRequest, UnfinishedVolume,
     SubvolumeSettings, UnlockRequest, VolumeCompleteRequest, VolumeCreateRequest, VolumeGrowRequest, VolumeRecord,
     VolumeReplaceRequest, VolumeScrubRequest, VolumeSettings, VolumeSettingsState, DiskKind, StandbyBlockers,
 };
@@ -38,6 +38,7 @@ use rynas_storage::exec::{
     self, LuksVolume, Machine, Output, RunOpts, Secrets, VolumeChange, check_confirmation,
     claim_targets,
 };
+use rynas_storage::unfinished::{self, Unfinished};
 use rynas_storage::{Inventory, Storage, plan, subvol};
 use rynas_tasks::{Cmd, TaskCtx, now_ms};
 use serde::Deserialize;
@@ -74,6 +75,11 @@ pub struct StorageOps {
     /// The file of the btrfs degraded mounts done
     /// ([`rynas_storage::btrfs_repair::Guard`]); unset in tests and dry runs.
     pub btrfs_guard: std::sync::OnceLock<std::path::PathBuf>,
+    /// The file of the volume creations under way ([`rynas_storage::unfinished`]); unset in
+    /// tests.
+    pub unfinished: std::sync::OnceLock<std::path::PathBuf>,
+    /// One change of that file at a time.
+    unfinished_lock: Mutex<()>,
 }
 
 impl StorageOps {
@@ -92,6 +98,8 @@ impl StorageOps {
             reserved: Mutex::default(),
             scrubs: Mutex::default(),
             btrfs_guard: std::sync::OnceLock::new(),
+            unfinished: std::sync::OnceLock::new(),
+            unfinished_lock: Mutex::default(),
         }
     }
 
@@ -196,6 +204,19 @@ impl StorageOps {
         let mut r = self.recovery.lock().unwrap();
         r.retain(|_, (exp, _)| *exp > now);
         r.remove(label).map(|(_, k)| k)
+    }
+
+    /// Changes the list of the creations under way; written only when it changed.
+    fn change_unfinished(&self, f: impl FnOnce(&mut Vec<Unfinished>)) -> std::io::Result<Vec<Unfinished>> {
+        let Some(path) = self.unfinished.get() else { return Ok(Vec::new()) };
+        let _one = self.unfinished_lock.lock().unwrap();
+        let old = unfinished::load(path);
+        let mut new = old.clone();
+        f(&mut new);
+        if new != old {
+            unfinished::save(path, &new)?;
+        }
+        Ok(new)
     }
 
     fn volumes_doc(&self) -> Result<StorageVolumes, String> {
@@ -653,6 +674,9 @@ pub fn router(st: StoState) -> Router {
             "/v1/storage/volumes/{name}/reveal-recovery-key",
             post(reveal_recovery_key),
         )
+        .route("/v1/storage/volumes/{name}/new-recovery-key", post(new_recovery_key))
+        .route("/v1/storage/unfinished", get(unfinished_list))
+        .route("/v1/storage/unfinished/{name}/clean", post(unfinished_clean))
         .route(
             "/v1/storage/volumes/{name}/luks-header",
             get(header_get).delete(header_delete),
@@ -835,6 +859,15 @@ async fn volume_create(
                 ));
             }
             same_disks(&checked, &inv, &plan_req.disks)?;
+            // known after a power cut: what is left then can be cleaned up from the page
+            let label = plan_req.label.clone();
+            let started = Unfinished::new(&label, &disks_of(&inv, &plan_req.disks).map_err(|e| e.2)?, now_ms());
+            if let Err(e) = ops.change_unfinished(|l| {
+                l.retain(|u| u.label != label);
+                l.push(started);
+            }) {
+                m.log(&format!("WARNING: the creation could not be written down ({e}): after a power cut it cannot be cleaned up from here"));
+            }
             let out = exec::create_volume(
                 &m,
                 &inv,
@@ -845,6 +878,10 @@ async fn volume_create(
                 now_ms(),
             )
             .await?;
+            // one that failed stays written down until nothing of it is found on the disks
+            if let Err(e) = ops.change_unfinished(|l| l.retain(|u| u.label != label)) {
+                tracing::warn!("storage: the creation of {label} stays written down as under way: {e}");
+            }
             if let Some(k) = out.recovery_key {
                 ops.keep_recovery_key(&plan_req.label, k);
                 m.log(&format!(
@@ -855,6 +892,66 @@ async fn volume_create(
             Ok(())
         },
     )?;
+    Ok(started(id))
+}
+
+/// `GET /v1/storage/unfinished`: the creations that stopped half way and left something on
+/// their disks. The settled ones are forgotten here.
+async fn unfinished_list(State(st): State<StoState>) -> Res<Json<Vec<UnfinishedVolume>>> {
+    let s = sto(&st)?;
+    let known = s.change_unfinished(|_| {}).map_err(Error::internal)?;
+    if known.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let inv = s.inventory(false).await?;
+    let doc = s.volumes_doc().map_err(Error::internal)?;
+    let recorded = |l: &str| doc.volumes.iter().any(|v| v.label == l);
+    // a creation started after the inventory was read is under way, not settled
+    let gone = |u: &Unfinished| known.contains(u) && !s.working_on(&u.label) && u.settled(&inv, recorded(&u.label));
+    let list = s.change_unfinished(|l| l.retain(|u| !gone(u))).map_err(Error::internal)?;
+    Ok(Json(list.iter().filter(|u| !s.working_on(&u.label) && !recorded(&u.label)).filter_map(|u| u.view(&inv)).collect()))
+}
+
+/// `POST /v1/storage/unfinished/{name}/clean`: erases what an interrupted creation left.
+async fn unfinished_clean(
+    State(st): State<StoState>,
+    h: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+    body: Result<Json<UnfinishedCleanRequest>, JsonRejection>,
+) -> Res<Response> {
+    let (s, user) = (sto(&st)?, user(&h)?);
+    let req = json_body(body)?;
+    let find = |s: &StorageOps| s.change_unfinished(|_| {}).map(|l| l.into_iter().find(|u| u.label == name));
+    let u = find(&s).map_err(Error::internal)?.ok_or_else(|| Error::not_found(format!("unfinished volume {name}")))?;
+    if s.working_on(&name) {
+        return Err(Error::new(StatusCode::CONFLICT, error_codes::BUSY, format!("another storage operation is working on {name}")));
+    }
+    let inv = s.inventory(true).await?;
+    let recorded = |s: &StorageOps| s.volumes_doc().map(|d| d.volumes.iter().any(|v| v.label == name));
+    let p = unfinished::plan_clean(&inv, &u, recorded(&s).map_err(Error::internal)?);
+    if req.dry_run {
+        return Ok(Json(p).into_response());
+    }
+    if !p.valid {
+        return Err(invalid_plan(&p));
+    }
+    let disks: Vec<String> = u.remains(&inv).iter().map(|d| d.name.clone()).collect();
+    confirm(&name, &req.confirm, &disks_of(&inv, &disks)?, &req.serials)?;
+    let mut keys: Vec<String> = disks.iter().map(|d| format!("disk:{d}")).collect();
+    keys.push(format!("volume:{name}"));
+    let held = s.reserve(keys)?;
+    let is_recorded = recorded(&s).map_err(Error::internal)?;
+    let ops = s.clone();
+    let checked = inv.clone();
+    let id = spawn(&s, "storage.volume-clean", &user, held, move |m| async move {
+        let inv = ops.inventory(true).await.map_err(|e| e.2)?;
+        let fresh = unfinished::plan_clean(&inv, &u, is_recorded);
+        if !fresh.valid || fresh.steps != p.steps {
+            return Err(format!("the disks changed since the request: {}; plan again", fresh.errors.join("; ")));
+        }
+        same_disks(&checked, &inv, &disks)?;
+        unfinished::clean(&m, &inv, &fresh).await
+    })?;
     Ok(started(id))
 }
 
@@ -1449,6 +1546,37 @@ async fn volume_unlock(
     drop(req);
     let id = spawn(&s, "storage.unlock", &user, held, move |m| async move {
         exec::unlock(&m, &lv, &secrets).await
+    })?;
+    Ok(started(id))
+}
+
+/// `POST /v1/storage/volumes/{name}/new-recovery-key`: a new recovery key in place of the
+/// old one, made with the passphrase (or the old key). The task never shows it: it waits to
+/// be revealed once, as after a creation.
+async fn new_recovery_key(
+    State(st): State<StoState>,
+    h: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+    body: Result<Json<UnlockRequest>, JsonRejection>,
+) -> Res<Response> {
+    let (s, user) = (sto(&st)?, user(&h)?);
+    let req = json_body(body)?;
+    if req.passphrase.is_empty() || req.passphrase.len() > 512 {
+        return Err(Error::invalid("passphrase", "the passphrase is empty or longer than 512 characters"));
+    }
+    let (_, v) = volume(&s, &name, true).await?;
+    let lv = luks_volume(&v)?;
+    let held = s.reserve(vec![format!("volume:{name}")])?;
+    let secrets = Secrets::new(Some(req.passphrase.clone()));
+    drop(req);
+    let ops = s.clone();
+    let id = spawn(&s, "storage.recovery-key", &user, held, move |m| async move {
+        let out = exec::new_recovery_key(&m, &lv, &secrets).await?;
+        ops.keep_recovery_key(&lv.label, out.key);
+        match out.problem {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     })?;
     Ok(started(id))
 }

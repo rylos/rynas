@@ -937,6 +937,7 @@ mod tests {
         // nor an encrypted volume's one-time recovery key or its LUKS header backup
         assert!(prod(Method::POST, "/storage/volumes/vol1/reveal-recovery-key"));
         assert!(prod(Method::POST, "/api/v1/storage/volumes/vol1/reveal-recovery-key"));
+        assert!(prod(Method::POST, "/storage/volumes/vol1/new-recovery-key"));
         assert!(prod(Method::GET, "/api/v1/storage/volumes/vol1/luks-header"));
         assert!(!prod(Method::GET, "/storage/volumes/vol1/settings"));
         assert!(!prod(Method::POST, "/storage/volumes/vol1/unlock"));

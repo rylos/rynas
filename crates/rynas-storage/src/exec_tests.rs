@@ -1299,3 +1299,64 @@ async fn progress_reads_run_while_the_command_runs() {
     assert_eq!(with_progress(work, side).await, "done");
     assert_eq!(polls.load(Ordering::SeqCst), 3);
 }
+
+// ------------------------------------------------------------------ a new recovery key
+
+fn vol2_luks() -> LuksVolume {
+    LuksVolume {
+        label: "vol2".into(),
+        device: "/dev/md/vol2".into(),
+        mapper: "rynas-vol2".into(),
+        mountpoint: "/vol2".into(),
+    }
+}
+
+const SLOTS: &str = "SLOT TYPE\n   0 password\n   1 recovery\n";
+
+#[test]
+fn the_recovery_slots_are_read_from_the_list() {
+    assert_eq!(recovery_slots(SLOTS), [1]);
+    assert_eq!(recovery_slots("SLOT TYPE\n   0 recovery\n   3 recovery\n"), [0, 3]);
+    assert!(recovery_slots("SLOT TYPE\n   0 password\n").is_empty());
+}
+
+#[tokio::test]
+async fn a_new_recovery_key_is_enrolled_before_the_old_one_goes() {
+    let mut m = machine();
+    m.output("systemd-cryptenroll /dev/md/vol2", SLOTS);
+    let out = new_recovery_key(&m, &vol2_luks(), &Secrets::new(Some("secret phrase".into()))).await.unwrap();
+    assert_eq!(out.key, KEY);
+    assert_eq!(out.problem, None);
+    assert_eq!(
+        m.ran(),
+        [
+            "systemd-cryptenroll /dev/md/vol2",
+            "cryptsetup open --test-passphrase --key-file - /dev/md/vol2 <stdin>",
+            "systemd-cryptenroll --recovery-key --unlock-key-file=/dev/stdin /dev/md/vol2 <stdin>",
+            "systemd-cryptenroll --wipe-slot=1 /dev/md/vol2",
+            &format!("rm -f {}", header_backup_path("vol2")),
+            &format!("cryptsetup luksHeaderBackup /dev/md/vol2 --header-backup-file {}", header_backup_path("vol2")),
+        ]
+    );
+    assert!(!m.logged().contains(KEY) && !m.logged().contains("secret phrase"));
+}
+
+#[tokio::test]
+async fn a_wrong_passphrase_changes_no_recovery_key() {
+    let mut m = machine();
+    m.output("systemd-cryptenroll /dev/md/vol2", SLOTS);
+    m.fail.insert("cryptsetup open --test-passphrase".into(), "cryptsetup: exit code 2: No key available".into());
+    let e = new_recovery_key(&m, &vol2_luks(), &Secrets::new(Some("wrong".into()))).await.err().unwrap();
+    assert_eq!(e, "wrong passphrase or recovery key");
+    assert_eq!(m.ran().len(), 2);
+}
+
+#[tokio::test]
+async fn the_new_recovery_key_is_given_even_when_the_old_one_stays() {
+    let mut m = machine();
+    m.output("systemd-cryptenroll /dev/md/vol2", SLOTS);
+    m.fail.insert("systemd-cryptenroll --wipe-slot".into(), "exit code 1".into());
+    let out = new_recovery_key(&m, &vol2_luks(), &Secrets::new(Some("secret phrase".into()))).await.unwrap();
+    assert_eq!(out.key, KEY);
+    assert!(out.problem.unwrap().contains("still opens the volume"));
+}

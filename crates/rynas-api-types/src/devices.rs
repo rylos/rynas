@@ -86,6 +86,7 @@ pub const NOT_FOR_DEVICES: &[(&str, &str)] = &[
     ("*", "/crypt/folders/*/*/reveal-recovery-key"),
     ("*", "/crypt/folders/*/*/recovery-key"),
     ("*", "/storage/volumes/*/reveal-recovery-key"),
+    ("*", "/storage/volumes/*/new-recovery-key"),
     ("GET", "/storage/volumes/*/luks-header"),
     ("POST", "/backup/restic/jobs/*/recovery-kit"),
     ("POST", "/backup/restic/jobs/*/keys"),

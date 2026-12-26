@@ -28,7 +28,10 @@
 #   8b. two of its disks failed and removed (still attached): a new disk rebuilds one slot
 #       (the tiers stay one disk short), then one of the two comes back; the other, left
 #       over, is not erased (the plan warns about it) until a growth names it;
-#   9. an encrypted volume: create, add a disk (LUKS resized), lock, unlock.
+#   9. an encrypted volume: create, add a disk (LUKS resized), lock, unlock;
+#   10. a new recovery key for it (open, locked): the old one stops working;
+#   11. kill -9 rynasd while a volume is created: what is left is offered, cleaned up, and the
+#       same volume is created again on the same disks (11b: with the arrays not assembled).
 # After every step: the data checksums, no growth left to complete, every tier healthy.
 # At the end the host must have no md array, device-mapper mapping or loop device left.
 set -euo pipefail
@@ -79,14 +82,14 @@ DOCKERFILE
         echo "=== host after the test"
         local left=0
         cat /proc/mdstat 2>/dev/null || echo "(no md driver loaded)"
-        grep -E "(fa|fb|fc)$TAG" /proc/mdstat 2>/dev/null && left=1
+        grep -E "(fa|fb|fc|fd|fe)$TAG" /proc/mdstat 2>/dev/null && left=1
         ls /dev/mapper
-        for m in /dev/mapper/rynas[-_]f[abc]"$TAG"*; do [ -e "$m" ] && left=1; done
+        for m in /dev/mapper/rynas[-_]f[a-e]"$TAG"*; do [ -e "$m" ] && left=1; done
         losetup -a
         losetup -a | grep -q 'rynas-flexloops' && left=1
         # links in /dev/md and entries in mdadm's map (both root only on the host)
         docker run --rm -v /dev:/dev -v /run/mdadm:/run/mdadm "$IMAGE" \
-            sh -c "ls /dev/md 2>/dev/null; cat /run/mdadm/map 2>/dev/null" | grep "f[abc]$TAG" && left=1
+            sh -c "ls /dev/md 2>/dev/null; cat /run/mdadm/map 2>/dev/null" | grep "f[a-e]$TAG" && left=1
         for f in speed_limit_min speed_limit_max; do
             [ -e "/proc/sys/dev/raid/$f" ] && echo "$f: $(cat "/proc/sys/dev/raid/$f")"
         done
@@ -104,7 +107,9 @@ LOOPS=/var/tmp/rynas-flexloops
 F1=fa$TAG # 1-disk tolerance volume of scenarios 1-7
 F2=fb$TAG # 2-disk tolerance volume of scenario 8
 F3=fc$TAG # encrypted volume of scenario 9
-LABELS="$F1 $F2 $F3"
+F4=fd$TAG # volumes interrupted while they are created, scenario 11
+F5=fe$TAG
+LABELS="$F1 $F2 $F3 $F4 $F5"
 SPEED=/run/rynas-test-speed
 
 stop_daemons() {
@@ -124,7 +129,7 @@ cleanup() {
         umount -q "/$l" 2>/dev/null || true
         cryptsetup close "rynas-$l" 2>/dev/null || true
         vgchange -an "rynas_$l" >/dev/null 2>&1 || true
-        for md in /dev/md/"${l}"_t*; do
+        for md in /dev/md/"$l" /dev/md/"${l}"_t*; do
             [ -e "$md" ] && mdadm --stop "$md" >/dev/null 2>&1 || true
         done
     done
@@ -671,5 +676,89 @@ findmnt -n "/$F3" >/dev/null && fail "still mounted"
 run POST "/storage/volumes/$F3/unlock" "{\"passphrase\":\"$PASS\"}" ok
 after "$F3" "raid5x4 raid5x3"
 PASSJ=
+
+step "10. $F3: a new recovery key, the old one stops working"
+api POST "/storage/volumes/$F3/reveal-recovery-key"; expect 200 "first recovery key"
+OLDKEY=$(echo "$BODY" | jq -r .key)
+run POST "/storage/volumes/$F3/new-recovery-key" '{"passphrase":"not the passphrase"}' error
+[ "$TASK_ERROR" = "wrong passphrase or recovery key" ] || fail "message: $TASK_ERROR"
+api POST "/storage/volumes/$F3/reveal-recovery-key"; expect 404 "no key after a wrong passphrase"
+# while the volume is open, with the passphrase; then again with the key itself, locked
+run POST "/storage/volumes/$F3/new-recovery-key" "{\"passphrase\":\"$PASS\"}" ok
+api POST "/storage/volumes/$F3/reveal-recovery-key"; expect 200 "new recovery key"
+KEY=$(echo "$BODY" | jq -r .key)
+[ "$KEY" != "$OLDKEY" ] || fail "same key"
+run POST "/storage/volumes/$F3/lock" "" ok
+run POST "/storage/volumes/$F3/unlock" "{\"passphrase\":\"$OLDKEY\"}" error
+run POST "/storage/volumes/$F3/new-recovery-key" "{\"passphrase\":\"$KEY\"}" ok
+api POST "/storage/volumes/$F3/reveal-recovery-key"; expect 200 "newest recovery key"
+KEY2=$(echo "$BODY" | jq -r .key)
+systemd-cryptenroll "/dev/mapper/rynas_$F3-data"
+[ "$(systemd-cryptenroll "/dev/mapper/rynas_$F3-data" | grep -c recovery)" = 1 ] || fail "more than one recovery key"
+cryptsetup isLuks "/run/rynas/luks-header-$F3.img" || fail "no new header backup"
+run POST "/storage/volumes/$F3/unlock" "{\"passphrase\":\"$KEY2\"}" ok
+grep -qe "$KEY" -e "$KEY2" -e "$PASS" /var/log/rynasd.log /var/lib/rynas/tasks/*.log && fail "a secret in a log"
+after "$F3" "raid5x4 raid5x3"
+
+# creation $1 ($2 level, disks after) with its mkfs.btrfs held, rynasd killed there
+interrupted() {
+    local l=$1 level=$2 ds; shift 2
+    ds=$(printf '"%s",' "$@"); ds="[${ds%,}]"
+    mv /usr/sbin/mkfs.btrfs /usr/sbin/mkfs.btrfs.real
+    printf '#!/bin/sh\necho $$ >/tmp/mkfs-reached\nexec sleep 600\n' >/usr/sbin/mkfs.btrfs
+    chmod 755 /usr/sbin/mkfs.btrfs
+    rm -f /tmp/mkfs-reached
+    sleep 5.5
+    start POST /storage/volumes "{\"label\":\"$l\",\"level\":\"$level\",\"encrypt\":true,\"passphrase\":\"$PASS\",\"disks\":$ds,\"confirm\":\"$l\",\"serials\":$ds}"
+    for _ in $(seq 600); do [ -s /tmp/mkfs-reached ] && break; sleep 0.2; done
+    [ -s /tmp/mkfs-reached ] || fail "mkfs.btrfs never reached"
+    # under way: not offered for a clean-up
+    api GET /storage/unfinished; expect 200 "unfinished"; [ "$BODY" = "[]" ] || fail "offered while running: $BODY"
+    kill -9 "$(cat /run/rynas-test/rynasd.pid)"
+    kill -9 "$(cat /tmp/mkfs-reached)" 2>/dev/null || true
+    mv /usr/sbin/mkfs.btrfs.real /usr/sbin/mkfs.btrfs
+    start_rynasd
+    login
+}
+# clean $1 (disks after) up; its disks must be blank and free
+clean_up() {
+    local l=$1 ds d; shift
+    ds=$(printf '"%s",' "$@"); ds="[${ds%,}]"
+    sleep 5.5
+    api GET /storage/unfinished; expect 200 "unfinished"; echo "  $BODY"
+    [ "$(echo "$BODY" | jq -c '.[0].disks | sort')" = "$(echo "$ds" | jq -c sort)" ] || fail "unfinished disks"
+    api POST "/storage/unfinished/$l/clean" "{\"confirm\":\"$l\",\"serials\":[]}"; expect 400 "clean without serials"
+    api POST "/storage/unfinished/$l/clean" '{"dry_run":true}'; expect 200 "clean plan"
+    echo "$BODY" | jq -r '.steps[] | "  - " + .description'
+    [ "$(echo "$BODY" | jq -r .valid)" = true ] || fail "clean plan: $BODY"
+    run POST "/storage/unfinished/$l/clean" "{\"confirm\":\"$l\",\"serials\":$ds}" ok
+    for d in "$@"; do
+        [ "$(lsblk -n -o NAME "/dev/$d" | wc -l)" = 1 ] || fail "partitions left on $d"
+        [ -z "$(wipefs -n "/dev/$d")" ] || fail "signatures left on $d"
+    done
+    sleep 5.5
+    api GET /storage/unfinished; [ "$BODY" = "[]" ] || fail "still unfinished: $BODY"
+}
+
+step "11. $F4: rynasd killed while a flexible encrypted volume is created, cleaned up, created again"
+new_loop 1G; N1=$DEV; new_loop 2G; N2=$DEV; new_loop 2G; N3=$DEV
+interrupted "$F4" flex1 "$N1" "$N2" "$N3"
+clean_up "$F4" "$N1" "$N2" "$N3"
+ENCJ=',"encrypt":true'
+PASSJ=",\"passphrase\":\"$PASS\""
+create "$F4" flex1 "$N1" "$N2" "$N3"
+write_data "$F4"
+after "$F4" "raid5x3 raid1x2"
+ENCJ=
+PASSJ=
+
+step "11b. $F5: the same with a RAID1, its arrays stopped meanwhile (a reboot that did not assemble them)"
+new_loop 1G; P1=$DEV; new_loop 1G; P2=$DEV
+interrupted "$F5" raid1 "$P1" "$P2"
+cryptsetup close "rynas-$F5"
+mdadm --stop "/dev/md/$F5"
+clean_up "$F5" "$P1" "$P2"
+api GET /storage/filesystems; expect 200 "filesystems"
+for l in "$F3" "$F4"; do findmnt -n "/$l" >/dev/null || fail "$l is no longer mounted"; done
 
 step "all good"

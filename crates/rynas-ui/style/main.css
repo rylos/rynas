@@ -1335,6 +1335,9 @@ kbd {
 .notice.ok { --tone: var(--success); } .notice.warn { --tone: var(--warning); } .notice.err { --tone: var(--danger); }
 .notice > .icon { color: var(--tone); margin-top: 1px; flex: none; }
 .notice-text { flex: 1; min-width: 0; padding-top: 1px; overflow-wrap: anywhere; }
+/* a sentence with its button: at the end of the row, below the text on a phone */
+.notice-text:has(> .row-end) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.notice-text:has(> .row-end) > :first-child { flex: 1 1 14rem; min-width: 0; }
 .notice .icon-btn { margin: calc(var(--s-1) * -1) 0; }
 
 /* pending bar */

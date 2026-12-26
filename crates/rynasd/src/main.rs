@@ -1076,6 +1076,7 @@ fn main() -> std::io::Result<()> {
         if !args.dry_system {
             let _ = storage_ops.btrfs_guard.set(rynas_storage::btrfs_repair::Guard::path(&args.state_dir));
         }
+        let _ = storage_ops.unfinished.set(args.state_dir.join("storage").join("unfinished.json"));
         state.storage_ops = Some(storage_ops);
         // notifications: engine, its loops, rynasd's own sources, a module's forward socket
         let mut nopts = EngineOptions::new(args.state_dir.join("notify"), &running_hostname());

@@ -8,7 +8,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_params_map;
 use rynas_api_types::storage::{
-    DiskContent, DiskSummary, FlexBlocker, FlexLayout, FlexPending, MdArray, ScrubState, ScrubStatus, MemberRole, RaidLevel, RecoveryKey, StoragePlan, SubvolumeInfo, VolumeSettings, VolumeStandby,
+    DiskContent, DiskSummary, FlexBlocker, FlexLayout, FlexPending, MdArray, UnfinishedVolume, ScrubState, ScrubStatus, MemberRole, RaidLevel, RecoveryKey, StoragePlan, SubvolumeInfo, VolumeSettings, VolumeStandby,
     VolumeSettingsState,
 };
 use rynas_api_types::{TaskInfo, TaskStarted, TaskStatus};
@@ -447,6 +447,7 @@ pub fn VolumePage() -> impl IntoView {
                 Open::Unlock => view! { <UnlockDialog id=current().id on_close=close /> }.into_any(),
                 Open::Lock => view! { <LockDialog id=current().id on_close=close /> }.into_any(),
                 Open::Reveal => view! { <RevealDialog id=current().id on_close=close /> }.into_any(),
+                Open::NewKey => view! { <NewKeyDialog id=current().id on_close=close /> }.into_any(),
                 Open::Btrfs(what) => view! { <super::btrfs::RepairDialog vol=current() what=what on_close=close /> }.into_any(),
                 Open::ResetErrors => view! { <super::btrfs::ResetErrorsDialog vol=current() on_close=close /> }.into_any(),
             }}
@@ -466,6 +467,7 @@ enum Open {
     Unlock,
     Lock,
     Reveal,
+    NewKey,
     /// A repair of a btrfs volume of several devices.
     Btrfs(super::btrfs::Repair),
     /// Reset the device error counters of the btrfs volume.
@@ -908,6 +910,7 @@ fn crypt_card(id: &str, locked: bool, managed: bool, modal: RwSignal<Open>) -> A
                         view! { <button class="btn ghost sm" type="button" on:click=move |_| modal.set(Open::Lock)>{tr("sto.lock")}</button> }.into_any()
                     }}
                     <button class="btn ghost sm" type="button" on:click=move |_| modal.set(Open::Reveal)><Icon icon=icons::KEY size=14 />{tr("sto.rk_reveal")}</button>
+                    <button class="btn ghost sm" type="button" on:click=move |_| modal.set(Open::NewKey)>{tr("sto.rk_new")}</button>
                     <button class="btn ghost sm" type="button" disabled=move || busy.get() on:click=download><Icon icon=icons::DOWNLOAD size=14 />{tr("sto.hdr_download")}</button>
                     {move || downloaded.get().then(|| view! {
                         <button class="btn ghost sm" type="button" disabled=move || busy.get() on:click=delete>{tr("sto.hdr_delete")}</button>
@@ -1049,6 +1052,138 @@ pub fn RevealDialog(id: String, on_close: Callback<()>) -> impl IntoView {
                 }
                 .into_any(),
                 Some(k) => key_once(k, format!("recovery-key-{}.txt", idv.get_value()), "sto.rk_once", stored),
+            }}
+        </Modal>
+    }
+}
+
+/// A new recovery key in place of the old one: the passphrase (or the present key), the task,
+/// then the key at once, while it can still be shown. A task that failed after making the key
+/// (the old one not removed, no header backup) shows both.
+#[component]
+fn NewKeyDialog(id: String, on_close: Callback<()>) -> impl IntoView {
+    let stage = RwSignal::new(Stage::Form);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let pass = RwSignal::new(String::new());
+    let key = RwSignal::new(None::<String>);
+    let stored = RwSignal::new(false);
+    let idv = StoredValue::new(id.clone());
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let p = pass.get_untracked();
+        if p.is_empty() {
+            return;
+        }
+        start_task(vol_url(&idv.get_value(), "new-recovery-key"), Some(json!({ "passphrase": p })), false, stage, busy, error);
+        pass.set(String::new());
+    };
+    Effect::new(move |_| {
+        if !matches!(stage.get(), Stage::Done(_)) {
+            return;
+        }
+        spawn_local(async move {
+            match api::post::<(), RecoveryKey>(&vol_url(&idv.get_value(), "reveal-recovery-key"), None).await {
+                Ok(k) => {
+                    let _ = key.try_set(Some(k.key));
+                }
+                // none was made: the outcome says why
+                Err(e) if e.status() == 404 => {}
+                Err(e) => {
+                    let _ = error.try_set(Some(e.text()));
+                }
+            }
+        });
+    });
+    // neither lingers in memory after the dialog
+    on_cleanup(move || {
+        let _ = key.try_set(None);
+        let _ = pass.try_set(String::new());
+    });
+    let flow = Flow::new(stage, None, false, "repl.key.create", busy, error, Callback::new(|_| {}), on_close);
+    const FORM: &str = "sto-new-key";
+    let shown = Memo::new(move |_| key.with(Option::is_some));
+    let foot = move || match stage.get() {
+        Stage::Form => save_bar_with(SaveBar {
+            can_save: Signal::derive(move || !pass.with(String::is_empty)),
+            form: Some(FORM),
+            ..SaveBar::new(busy, "repl.key.create", on_close, Callback::new(|_| {}))
+        }),
+        _ if shown.get() => key_once_foot(stored, on_close),
+        _ => flow.foot(),
+    };
+    view! {
+        <Modal title=tf("sto.rk_new_title", &[("name", &id)]) on_close=on_close foot=foot>
+            {move || match stage.get() {
+                Stage::Form => view! {
+                    <form class="form" id=FORM on:submit=submit>
+                        <p class="muted small">{tr("sto.rk_new_text")}</p>
+                        {ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {tr("sto.rk_new_header")} }.into_any())}
+                        <label class="field">
+                            <span class="field-label">{tr("sto.pass_or_key")}</span>
+                            <input class="input" type="password" autocomplete="off" prop:value=move || pass.get() on:input=move |ev| pass.set(event_target_value(&ev)) />
+                        </label>
+                        {form_error(error)}
+                    </form>
+                }
+                .into_any(),
+                _ => view! {
+                    {flow.body()}
+                    {form_error(error)}
+                    {move || key.get().map(|k| key_once(k, format!("recovery-key-{}.txt", idv.get_value()), "sto.rk_once", stored))}
+                }
+                .into_any(),
+            }}
+        </Modal>
+    }
+}
+
+/// The clean-up of a volume whose creation stopped half way: what it does, the plan, the drives it
+/// erases, the typed name.
+#[component]
+pub fn CleanDialog(volume: UnfinishedVolume, on_close: Callback<()>) -> impl IntoView {
+    let s = super::sto();
+    let stage = RwSignal::new(Stage::Form);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let url = StoredValue::new(format!("/api/v1/storage/unfinished/{}/clean", api::encode(&volume.label)));
+    let name = StoredValue::new(volume.label.clone());
+    let picked = StoredValue::new(untrack(|| serials_for(s, &volume.disks)));
+    let review = move || {
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let r = api::post::<_, StoragePlan>(&url.get_value(), Some(&json!({ "dry_run": true }))).await;
+            let _ = busy.try_set(false);
+            match r {
+                Ok(p) => {
+                    let _ = stage.try_set(Stage::Plan(p));
+                }
+                Err(e) => {
+                    let _ = error.try_set(Some(e.text()));
+                }
+            }
+        });
+    };
+    let exec = move |_| start_task(url.get_value(), Some(json!({ "confirm": name.get_value(), "serials": picked.get_value() })), false, stage, busy, error);
+    let own = Signal::stored(volume.disks.clone());
+    let flow = Flow::new(stage, Some(volume.label.clone()), false, "sto.unf_clean", busy, error, Callback::new(exec), on_close).with_own(own);
+    let missing = volume.missing;
+    let foot = move || match stage.get() {
+        Stage::Form => save_bar_with(SaveBar::new(busy, "sto.review_plan", on_close, Callback::new(move |_| review()))),
+        _ => flow.foot(),
+    };
+    let disks = volume.disks.join(", ");
+    view! {
+        <Modal title=tf("sto.unf_title", &[("name", &volume.label)]) on_close=on_close wide=true foot=foot>
+            {move || match stage.get() {
+                Stage::Form => view! {
+                    <p>{tf("sto.unf_what", &[("disks", &disks)])}</p>
+                    {(missing > 0).then(|| view! { <p class="muted small">{tf("sto.unf_missing", &[("n", &missing.to_string())])}</p> })}
+                    {form_error(error)}
+                }
+                .into_any(),
+                _ => flow.body(),
             }}
         </Modal>
     }

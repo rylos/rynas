@@ -479,7 +479,7 @@ fn argv_of(step: &PlanStep) -> Option<(&[String], Option<&str>)> {
     }
 }
 
-fn strs(v: &[&str]) -> Vec<String> {
+pub(crate) fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
@@ -530,7 +530,7 @@ fn mount_argv<M: Machine>(m: &M, argv: &[String], mountpoint: &str) -> Vec<Strin
     argv.to_vec()
 }
 
-async fn run_cmd<M: Machine>(
+pub(crate) async fn run_cmd<M: Machine>(
     m: &M,
     argv: Vec<String>,
     stdin: Option<Vec<u8>>,
@@ -770,7 +770,7 @@ fn report(
     r
 }
 
-fn summary<'a>(plan: &'a StoragePlan, key: &str) -> Option<&'a str> {
+pub(crate) fn summary<'a>(plan: &'a StoragePlan, key: &str) -> Option<&'a str> {
     plan.summary
         .iter()
         .find(|(k, _)| k == key)
@@ -1447,6 +1447,66 @@ pub struct LuksVolume {
 
 /// Units reloaded after a volume appears or before it goes, so shares follow it.
 const SHARE_UNITS: [&str; 2] = ["smbd.service", "nfs-server.service"];
+
+/// What a new recovery key leaves to the administrator who asked for it.
+pub struct NewRecoveryKey {
+    pub key: String,
+    /// The header backup made with it, waiting for its download.
+    pub header_backup: Option<String>,
+    /// What could not be done after the key was made (the key works all the same).
+    pub problem: Option<String>,
+}
+
+/// The key slots of `systemd-cryptenroll <device>` ("SLOT TYPE" rows) that hold a recovery key.
+pub fn recovery_slots(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let slot = w.next()?.parse().ok()?;
+            (w.next() == Some("recovery")).then_some(slot)
+        })
+        .collect()
+}
+
+/// Makes a new recovery key for an encrypted volume (locked or not) and removes the ones it
+/// had: the new one is enrolled first, with the passphrase or the present recovery key, so
+/// the volume is never left without a key that opens it. The header backup is made again:
+/// one from before still opens with the old key.
+pub async fn new_recovery_key<M: Machine>(m: &M, v: &LuksVolume, secrets: &Secrets) -> Result<NewRecoveryKey, String> {
+    let dev = v.device.as_str();
+    let slots = |o: Output| recovery_slots(&o.stdout);
+    let old = run_cmd(m, strs(&["systemd-cryptenroll", dev]), None, false, true).await.map(slots)?;
+    m.progress(10);
+    // said apart from any other failure of the enrolment
+    let pass = secrets.get("passphrase")?;
+    run_cmd(m, strs(&["cryptsetup", "open", "--test-passphrase", "--key-file", "-", dev]), Some(pass.clone()), false, true)
+        .await
+        .map_err(|e| if e.contains("exit code 2") { "wrong passphrase or recovery key".to_string() } else { e })?;
+    m.progress(30);
+    let argv = strs(&["systemd-cryptenroll", "--recovery-key", "--unlock-key-file=/dev/stdin", dev]);
+    // not cancellable: a slot written whose key nobody saw would stay
+    let o = run_cmd(m, argv, Some(pass), true, false).await?;
+    let key = find_recovery_key(&format!("{}\n{}", o.stdout, o.stderr)).ok_or("systemd-cryptenroll printed no recovery key")?;
+    m.log("new recovery key created (shown once in the interface, not logged)");
+    m.progress(70);
+    let mut out = NewRecoveryKey { key, header_backup: None, problem: None };
+    if !old.is_empty() {
+        let list = old.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        if let Err(e) = run_cmd(m, strs(&["systemd-cryptenroll", &format!("--wipe-slot={list}"), dev]), None, false, false).await {
+            out.problem = Some(format!("the new recovery key works, but the old one could not be removed and still opens the volume: {e}"));
+            return Ok(out);
+        }
+        m.log("the old recovery key was removed");
+    }
+    let file = header_backup_path(&v.label);
+    m.remove_file(&file);
+    match run_cmd(m, strs(&["cryptsetup", "luksHeaderBackup", dev, "--header-backup-file", &file]), None, false, false).await {
+        Ok(_) => out.header_backup = Some(file),
+        Err(e) => out.problem = Some(format!("the new recovery key works, but the header backup failed: {e}")),
+    }
+    m.progress(100);
+    Ok(out)
+}
 
 /// Opens the LUKS container (passphrase or recovery key on stdin), mounts the volume through
 /// its mount unit (units that need it follow) and reloads the file services.

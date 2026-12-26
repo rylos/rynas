@@ -74,6 +74,9 @@ pub fn routes() -> Router<AppState> {
         .route("/storage/volumes/{name}/unlock", post(forward))
         .route("/storage/volumes/{name}/lock", post(forward))
         .route("/storage/volumes/{name}/reveal-recovery-key", post(forward))
+        .route("/storage/volumes/{name}/new-recovery-key", post(forward))
+        .route("/storage/unfinished", get(forward))
+        .route("/storage/unfinished/{name}/clean", post(forward))
         .route(
             "/storage/volumes/{name}/luks-header",
             get(forward).delete(forward),

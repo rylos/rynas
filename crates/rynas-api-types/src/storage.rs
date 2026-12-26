@@ -1732,7 +1732,7 @@ pub struct PlanStep {
 /// Answer of every `POST /api/v1/storage/plan/*`: no side effects, only what would be done.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct StoragePlan {
-    /// "create_volume", "grow_array", "replace_disk", "scrub".
+    /// "create_volume", "clean_volume", "grow_array", "replace_disk", "scrub".
     pub operation: String,
     /// False when `errors` is not empty: `steps` is then empty.
     pub valid: bool,
@@ -2027,6 +2027,12 @@ pub enum PlanStepKind {
     /// btrfs: convert the weaker chunks of `subject` back to the profiles `items` (`data
     /// raid1`...), a soft balance.
     BtrfsConvert,
+    /// Clean-up of an interrupted creation: close the encrypted mapping `subject`.
+    CloseMapping,
+    /// ...remove the volume group `subject` (with its logical volumes).
+    RemoveVg,
+    /// ...stop the array `subject`.
+    StopArray,
     /// A kind this client does not know (newer server): show the English text.
     #[serde(other)]
     Other,
@@ -2044,6 +2050,9 @@ pub enum PlanStepKind {
 // | POST | `/api/v1/storage/volumes/{name}/unlock` | [`UnlockRequest`] | 202 |
 // | POST | `/api/v1/storage/volumes/{name}/lock` | — | 202 |
 // | POST | `/api/v1/storage/volumes/{name}/reveal-recovery-key` | — | [`RecoveryKey`], once |
+// | POST | `/api/v1/storage/volumes/{name}/new-recovery-key` | [`UnlockRequest`] | 202; then `reveal-recovery-key` |
+// | GET | `/api/v1/storage/unfinished` | — | `Vec<`[`UnfinishedVolume`]`>` |
+// | POST | `/api/v1/storage/unfinished/{name}/clean` | [`UnfinishedCleanRequest`] | 202 / 200 (dry run) |
 // | GET/DELETE | `/api/v1/storage/volumes/{name}/luks-header` | — | `application/octet-stream` / 204 |
 // | GET/PUT | `/api/v1/storage/volumes/{name}/settings` | [`VolumeSettings`] | [`VolumeSettingsState`] |
 // | GET/POST | `/api/v1/storage/volumes/{name}/subvolumes` | [`SubvolumeCreateRequest`] | `Vec<SubvolumeInfo>` / 202 |
@@ -2149,8 +2158,36 @@ pub struct UnlockRequest {
     pub passphrase: String,
 }
 
+/// A volume whose creation stopped half way (a power cut, rynasd killed) and left partitions
+/// and arrays on its disks: they are in use, so no new volume can take them until it is
+/// cleaned up. Never a volume that rynas recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UnfinishedVolume {
+    pub label: String,
+    /// The connected disks that hold what is left, by kernel name.
+    pub disks: Vec<String>,
+    /// Disks of that creation that are not connected now.
+    #[serde(default)]
+    pub missing: u32,
+    pub started_ms: u64,
+}
+
+/// `POST /api/v1/storage/unfinished/{name}/clean`: erases what an interrupted creation left.
+/// Destructive: `confirm` is the volume name and `serials` name exactly its connected disks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UnfinishedCleanRequest {
+    #[serde(default)]
+    pub confirm: String,
+    #[serde(default)]
+    pub serials: Vec<String>,
+    /// Answer the plan without running it (no confirmation needed).
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Answer of `POST /api/v1/storage/volumes/{name}/reveal-recovery-key`: the recovery key of a
-/// volume created encrypted, kept in memory for one hour and given out once.
+/// volume created encrypted, or the new one just made for it, kept in memory for one hour and
+/// given out once.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RecoveryKey {
     pub key: String,

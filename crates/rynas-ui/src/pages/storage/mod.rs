@@ -27,7 +27,7 @@ use rynas_api_types::{Bay, M2Slot};
 use rynas_api_types::storage::{
     ScrubState,
     ArrayHealth, BtrfsFilesystem, DiskKind, DiskSummary, FlexLayout, FlexPending, HealthVerdict, MdArray, NodeKind, PowerState, RaidLevel, StorageTree,
-    TreeNode, VolumeTree,
+    TreeNode, UnfinishedVolume, VolumeTree,
 };
 
 use crate::api;
@@ -46,6 +46,8 @@ pub struct Sto {
     pub arrays: RwSignal<Option<Vec<MdArray>>>,
     pub fss: RwSignal<Option<Vec<BtrfsFilesystem>>>,
     pub disks: RwSignal<Option<Vec<DiskSummary>>>,
+    /// Volumes whose creation stopped half way.
+    pub unfinished: RwSignal<Option<Vec<UnfinishedVolume>>>,
     /// Error code of the last round, when one of its reads failed.
     pub err: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
@@ -76,6 +78,7 @@ pub fn sto() -> Sto {
             arrays: RwSignal::new(None),
             fss: RwSignal::new(None),
             disks: RwSignal::new(None),
+            unfinished: RwSignal::new(None),
             err: RwSignal::new(None),
             busy: RwSignal::new(false),
         });
@@ -177,6 +180,12 @@ impl Sto {
             return;
         }
         self.busy.set(true);
+        // apart from the round: its failure hides nothing of the page
+        spawn_local(async move {
+            if let Ok(text) = api::get_text("/api/v1/storage/unfinished").await {
+                put(self.unfinished, &text);
+            }
+        });
         let left = Rc::new(Cell::new(if fs { 4u8 } else { 3 }));
         let err = Rc::new(Cell::new(None));
         fetch("/api/v1/storage/tree", |s, t| put(s.tree, t), left.clone(), err.clone(), self);
@@ -583,6 +592,7 @@ pub fn Storage() -> impl IntoView {
     let free = Memo::new(move |_| free_disks(s).len());
     let selected = RwSignal::new(None::<String>);
     let unlock = RwSignal::new(None::<String>);
+    let clean = RwSignal::new(None::<UnfinishedVolume>);
 
     view! {
         <div class="page">
@@ -594,6 +604,7 @@ pub fn Storage() -> impl IntoView {
             <SubNav />
             <Show when=move || s.ready() fallback=move || loading(s, 6)>
                 {stale_notice(s)}
+                {move || s.unfinished.get().unwrap_or_default().into_iter().map(|u| unfinished_note(u, clean)).collect_view()}
                 <section class="card widget w-12" style="--i:0">
                     <h2 class="section-title"><Icon icon=icons::DATABASE size=16 />{tr("sto.filesystems")}</h2>
                     {move || {
@@ -632,9 +643,22 @@ pub fn Storage() -> impl IntoView {
                 <dedup::OtherDedupJobs volumes=Signal::derive(move || vols.with(|v| v.iter().map(|x| x.id.clone()).collect::<Vec<_>>())) />
             </Show>
             {move || selected.get().map(|name| view! { <disks::DiskDrawer name=name on_close=Callback::new(move |_| selected.set(None)) /> })}
+            {move || clean.get().map(|u| view! { <volume::CleanDialog volume=u on_close=Callback::new(move |_| clean.set(None)) /> })}
             {move || unlock.get().map(|id| view! { <volume::UnlockDialog id=id on_close=Callback::new(move |_| unlock.set(None)) /> })}
         </div>
     }
+}
+
+/// "The creation of vol2 was interrupted", with its clean-up for an administrator.
+fn unfinished_note(u: UnfinishedVolume, clean: RwSignal<Option<UnfinishedVolume>>) -> AnyView {
+    let text = tf("sto.unf_text", &[("name", &u.label), ("disks", &u.disks.join(", "))]);
+    let u = StoredValue::new(u);
+    ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+        <span>{text}</span>
+        {crate::shell::is_admin().then(|| view! {
+            <button class="btn ghost sm row-end" type="button" on:click=move |_| clean.set(Some(u.get_value()))>{tr("sto.unf_clean")}</button>
+        })}
+    }.into_any())
 }
 
 fn vol_card(v: Vol, unlock: RwSignal<Option<String>>) -> AnyView {

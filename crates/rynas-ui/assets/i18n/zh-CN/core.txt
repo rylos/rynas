@@ -647,10 +647,12 @@ task.storage.volume-create	创建存储卷
 task.storage.volume-grow	扩展存储卷
 task.storage.volume-replace	更换硬盘
 task.storage.volume-complete	完成存储卷更改
+task.storage.volume-clean	清理未完成的存储卷
 task.storage.scrub	数据校验
 task.storage.scrub-stop	停止数据校验
 task.storage.unlock	解锁存储卷
 task.storage.lock	锁定存储卷
+task.storage.recovery-key	新建恢复密钥
 task.storage.subvolume-create	创建子卷
 task.storage.subvolume-delete	删除子卷
 task.storage.subvolume-settings	更改子卷设置
@@ -1374,6 +1376,9 @@ plan.s.btrfs_resize	将 {subject} 的设备 {other} 扩展到整块硬盘
 plan.s.btrfs_remove_missing	移除 {subject} 中缺失的设备，由其他硬盘接管数据
 plan.s.btrfs_convert	将 {subject} 上以较低冗余模式写入的数据块恢复为 {items}
 plan.s.btrfs_convert_any	如果有数据块在此期间以较低冗余模式写入 {subject}，则恢复这些数据块的冗余
+plan.s.close_mapping	关闭加密设备 {subject}
+plan.s.remove_vg	删除卷组 {subject}
+plan.s.stop_array	停止阵列 {subject}
 plan.w.flex_leftover_disk	{subject} 上仍有该卷各层级已不再使用的旧数据，且尚未被擦除。请将它添加到存储卷，或擦除它。旧的层级副本可能妨碍存储卷启动。
 plan.w.flex_unused_space	{items} 上有 {size} 暂未使用。需要另一块容量相当的硬盘才能利用这些空间。
 plan.w.flex_long_reshape	各层级会依次重整，需迁移 {size}，合计约 {n} 小时。存储卷保持在线。
@@ -1672,6 +1677,15 @@ sto.rk_text	忘记口令时，可用恢复密钥解锁存储卷。创建后的�
 sto.rk_gone	恢复密钥已显示过，或已超过一小时，无法在此处再次查看。
 sto.rk_once	此密钥只显示这一次。请保存在 NAS 之外的安全位置。
 sto.rk_stored	我已保存恢复密钥
+sto.rk_new	新建恢复密钥
+sto.rk_new_title	为「{name}」新建恢复密钥
+sto.rk_new_text	旧的恢复密钥将无法再解锁存储卷。口令保持不变。
+sto.rk_new_header	之前下载的头部备份仍可用旧密钥打开：请删除旧备份，然后下载新的备份。
+sto.unf_text	存储卷「{name}」的创建被中断，残留内容仍占用这些硬盘：{disks}。
+sto.unf_clean	清理
+sto.unf_title	清理「{name}」
+sto.unf_what	该存储卷从未创建完成，因此不含任何文件。清理会擦除 {disks} 上的残留内容，之后即可重新使用这些硬盘。
+sto.unf_missing	此存储卷当前未连接的硬盘数：{n}。重新连接后请再次清理。
 sto.copy	复制
 sto.download	下载
 sto.done	完成
@@ -5785,6 +5799,10 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09110.clean.title	清理创建中断的存储卷
+news.09110.clean.text	如果断电导致存储卷创建中断，“存储”页面现在可以清理相关硬盘，使其可重新使用。
+news.09110.key.title	为加密存储卷新建恢复密钥
+news.09110.key.text	如果恢复密钥丢失或被他人看到，可在存储卷页面新建一个：旧密钥随即失效，口令保持不变。
 news.09109.backup.title	备份会说明哪些文件无法读取
 news.09109.backup.text	包含无法读取的文件的 NAS 或电脑备份不再显示为完整：会列出这些文件，旧版本会保留到下一次完整备份。请同时更新电脑上的代理程序。
 news.09109.firewall.title	手动创建的网桥遵循防火墙规则
@@ -6741,7 +6759,7 @@ bk.f.allowed_help	btrbk 会删除超出 target_preserve 保留策略的快照。
 bk.f.keep	始终保留最近的快照数量
 bkpc.f.keep_help	每个子卷分别计算，即使电脑请求删除也会保留这些快照。
 bk.f.min_age	最短保留天数
-bk.f.min_age_help	快照未满此天数时，即使电脑请求删除，NAS 也会继续保留。
+bk.f.min_age_help	快照未满此天数时，即使电脑请求删除，NAS 也会继续保留。建议：7。
 bk.f.rules_note	这些规则可防止电脑故障或失控时误删备份。被拒绝的删除会在电脑端的 btrbk 日志中显示为错误。可设置电脑端的 target_preserve_min，使其覆盖 NAS 要求的保留期限。
 bk.adopt.check	检查文件夹
 bk.adopt.found.other	找到 {n} 个已接收的快照。
@@ -6945,7 +6963,7 @@ bkpc.owner.pc	电脑端
 bkpc.owner.nas_help	电脑只能添加快照。每次备份后以及有快照到期时，NAS 按下方策略清理每个子卷的旧快照，并始终保留最新快照，作为下一次增量备份的基础。
 bkpc.owner.pc_help	电脑端的 btrbk 按 target_preserve 清理旧快照，同时受下方 NAS 保留规则限制。
 bkpc.f.keep_nas_help	按 NAS 接收时间，为每个子卷保留指定数量的最新快照。即使超出各周期设置的保留数量，这些快照也会保留。
-bkpc.f.min_age_nas_help	从 NAS 收到快照时开始计算保留期限。
+bkpc.f.min_age_nas_help	从 NAS 收到快照时开始计算保留期限。建议：7。
 bkpc.f.alert_hours	多久未收到备份时通知（小时）
 bkpc.f.alert_hours_help	NAS 无法区分电脑已关机还是备份已停止。超过设定时间未收到备份会发出通知，单个子卷停止备份时会发出警告。填 0 可关闭。
 bkpc.f.alert_hours_agent	多久未收到备份时警告（小时）

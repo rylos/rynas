@@ -194,6 +194,9 @@ pub(crate) fn step_english(kind: PlanStepKind, a: &PlanArgs) -> String {
         K::BtrfsRemoveMissing => {
             return format!("Remove the missing devices of {s} (the others take their data)");
         }
+        K::CloseMapping => return format!("Close the encrypted mapping {s}"),
+        K::RemoveVg => return format!("Remove the volume group {s}"),
+        K::StopArray => return format!("Stop the array {s}"),
         K::BtrfsConvert if a.items.is_empty() => {
             return format!("Convert the chunks of {s} written with a weaker profile meanwhile back, if any");
         }

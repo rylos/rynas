@@ -55,6 +55,7 @@ struct Env {
     root: std::path::PathBuf,
     app: axum::Router,
     ops: Arc<Ops>,
+    storage: Arc<StorageOps>,
 }
 
 fn env() -> Env {
@@ -132,17 +133,14 @@ fn env_with(system_label: Option<&str>) -> Env {
     let mut st = DaemonState::new(Arc::new(NoAuth), totp, clock);
     st.storage = storage.clone();
     st.ops = Some(ops.clone());
-    st.storage_ops = Some(Arc::new(StorageOps::new(
-        ops.clone(),
-        storage,
-        st.storage_lock.clone(),
-        true,
-    )));
+    let storage = Arc::new(StorageOps::new(ops.clone(), storage, st.storage_lock.clone(), true));
+    st.storage_ops = Some(storage.clone());
     Env {
         _dir: dir,
         root,
         app: router(st),
         ops,
+        storage,
     }
 }
 
@@ -458,4 +456,27 @@ async fn smart_warnings_are_marked_as_seen_by_administrators() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = call(&e, "POST", "/v1/storage/disks/..%2Fx/health-ack", saw(3)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// A finished creation leaves nothing written down; one left half way is listed only while
+/// something of it is on its disks, and is forgotten otherwise.
+#[tokio::test]
+async fn an_unfinished_creation_is_forgotten_when_nothing_is_left() {
+    let e = env();
+    let path = e.root.join("unfinished.json");
+    e.storage.unfinished.set(path.clone()).unwrap();
+    let (s, b) = call(&e, "POST", "/v1/storage/volumes", Some(create_body(json!({})))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+    let id = serde_json::from_slice::<TaskStarted>(&b).unwrap().task_id;
+    assert_eq!(e.ops.tasks.wait(&id).await.unwrap().status, TaskStatus::Ok);
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "[]");
+    // sdd is blank: nothing of "half" is on it
+    let half = json!([{"label": "half", "started_ms": 1, "disks": [{"name": "sdd", "serial": "WD-WX0BBBB4", "size": 1}]}]);
+    std::fs::write(&path, half.to_string()).unwrap();
+    let (s, b) = call(&e, "POST", "/v1/storage/unfinished/half/clean", Some(json!({"confirm": "half"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&b));
+    let (s, b) = call(&e, "GET", "/v1/storage/unfinished", None).await;
+    assert_eq!((s, b.as_slice()), (StatusCode::OK, b"[]".as_slice()));
+    let (s, _) = call(&e, "POST", "/v1/storage/unfinished/nope/clean", Some(json!({"confirm": "nope"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }

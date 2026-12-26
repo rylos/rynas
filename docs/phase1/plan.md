@@ -654,6 +654,9 @@ like every configuration key (A19). Types in `rynas_api_types::storage`.
 | POST | `/api/v1/storage/volumes/{name}/unlock` | `UnlockRequest` {passphrase} (passphrase or recovery key) | 202 (`storage.unlock`) |
 | POST | `/api/v1/storage/volumes/{name}/lock` | — | 202 (`storage.lock`) |
 | POST | `/api/v1/storage/volumes/{name}/reveal-recovery-key` | — | `RecoveryKey` {key}, once; then 404 |
+| POST | `/api/v1/storage/volumes/{name}/new-recovery-key` | `UnlockRequest` {passphrase} (passphrase or present recovery key) | 202 (`storage.recovery-key`); the old key stops working, the new one waits in `reveal-recovery-key`, a new header backup in `luks-header` |
+| GET | `/api/v1/storage/unfinished` | — | `UnfinishedVolume[]` {label, disks, missing, started_ms}: creations that stopped half way and left something on their disks |
+| POST | `/api/v1/storage/unfinished/{name}/clean` | `UnfinishedCleanRequest` {confirm, serials, dry_run} | 202 (`storage.volume-clean`) / 200 `StoragePlan` (dry run) |
 | GET / DELETE | `/api/v1/storage/volumes/{name}/luks-header` | — | `application/octet-stream` (attachment) / 204 |
 | GET / PUT | `/api/v1/storage/volumes/{name}/settings` | `VolumeSettings` {stripe_cache_size?} | `VolumeSettingsState` {applied, pending?, proposed_stripe_cache_size?, proposed_memory_bytes?, current_stripe_cache_size?} (PUT stages `storage.disks`) |
 | GET / POST | `/api/v1/storage/volumes/{name}/subvolumes` | `SubvolumeCreateRequest` {name, compression, readonly} | `Vec<SubvolumeInfo>` / 202 (`storage.subvolume-create`) |
