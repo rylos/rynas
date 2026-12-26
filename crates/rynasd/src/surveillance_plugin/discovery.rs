@@ -242,6 +242,10 @@ mod tests {
 
     impl FwRunner for Nft {
         fn run(&self, argv: &[&str]) -> Result<Out, String> {
+            // the question whether the table is loaded changes nothing: left out of the log
+            if argv[1..].starts_with(&["list", "table"]) {
+                return Ok(Out { code: Some(i32::from(!self.loaded)), stdout: String::new(), stderr: String::new() });
+            }
             self.log.lock().unwrap().push(argv[1..].join(" "));
             let ok = |s: String| Out { code: Some(0), stdout: s, stderr: String::new() };
             Ok(match argv[1..] {
@@ -275,7 +279,7 @@ mod tests {
         // off: nothing at all
         let off = Nft::new(false, "");
         assert_eq!(crate::firewall::udp_reply_hole(&*off, 40000, true), Ok(false));
-        assert_eq!(off.log().len(), 1);
+        assert!(off.log().is_empty());
     }
 
     #[test]

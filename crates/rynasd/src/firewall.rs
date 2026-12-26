@@ -338,6 +338,10 @@ fn reply_holes(run: &dyn rynas_services::firewall::FwRunner, remove: Option<u16>
     if !run.has_nft() {
         return Ok(false);
     }
+    // no table while the firewall is off (nft fails then): nothing to say
+    if !run.run(&[NFT, "list", "table", "inet", TABLE]).is_ok_and(|o| o.ok()) {
+        return Ok(false);
+    }
     let listed = run.run(&[NFT, "-a", "list", "chain", "inet", TABLE, "input"])?;
     if !listed.ok() {
         return Ok(false);
