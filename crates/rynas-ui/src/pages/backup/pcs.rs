@@ -721,11 +721,18 @@ struct Fields {
     desc_err: RwSignal<Option<String>>,
 }
 
+/// "Never delete before" of a new PC, in days.
+const NEW_PC_MIN_AGE: u32 = 7;
+
 impl Fields {
     /// `p`: the PC's settings; a new PC lets the NAS own retention, an adopted folder keeps
-    /// btrbk on the PC deleting (its chain was set up that way).
+    /// btrbk on the PC deleting (its chain was set up that way). A new PC also starts with
+    /// nothing younger than a week deleted, whatever the PC asks (an infected one too).
     fn new(p: Option<&PcTarget>, adopt: bool) -> Self {
-        let d = p.map(|p| p.delete).unwrap_or_default();
+        let d = p.map(|p| p.delete).unwrap_or(DeletePolicy {
+            min_age_days: if adopt { 0 } else { NEW_PC_MIN_AGE },
+            ..Default::default()
+        });
         let r = p.map(|p| p.retention.clone()).unwrap_or_else(|| PcRetention {
             owner: if adopt { RetentionOwner::Pc } else { RetentionOwner::Nas },
             gfs: Retention::default(),
@@ -1123,6 +1130,12 @@ fn add_dialog(pcs: Pcs, adopt_first: bool) -> AnyView {
             path_err.set(None);
             // a new PC lets the NAS delete; an adopted chain keeps btrbk on the PC deleting
             f.owner.set(if v == "adopt" && !agent.get_untracked() { "pc" } else { "nas" }.to_string());
+            // the default of the other choice, unless it was changed
+            let (week, none) = (NEW_PC_MIN_AGE.to_string(), "0".to_string());
+            let (from, to) = if v == "adopt" { (week, none) } else { (none, week) };
+            if f.min_age.with_untracked(|m| *m == from) {
+                f.min_age.set(to);
+            }
             mode.set(v);
         }))}
         <p class="field-help">{move || if mode.get() == "adopt" { t("bk.mode.adopt_help") } else { t("bk.mode.new_help") }}</p>
