@@ -5084,6 +5084,8 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09111.silence.title	Le notifiche silenziate non chiedono più niente
+news.09111.silence.text	Risultano già viste e restano nella cronologia. Un problema ancora aperto alla fine del silenzio torna in elenco e viene inviato.
 news.09110.clean.title	Ripulire un volume interrotto
 news.09110.clean.text	Se un'interruzione di corrente ferma la creazione di un volume, la pagina Archiviazione ora propone di ripulire i suoi dischi, che tornano utilizzabili.
 news.09110.key.title	Nuova chiave di ripristino per i volumi cifrati

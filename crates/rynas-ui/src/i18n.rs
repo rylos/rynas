@@ -7190,6 +7190,8 @@ dict! { BLOB, LENS;
     "news.open" => "Open";
     "news.kind.new" => "New";
     "news.kind.fix" => "Fixed";
+    "news.09111.silence.title" => "Silenced notifications ask for nothing";
+    "news.09111.silence.text" => "They are acknowledged on their own and stay in the history. A problem still open when its silence ends is shown and sent again.";
     "news.09110.clean.title" => "Clean up an interrupted volume";
     "news.09110.clean.text" => "If a power cut stops the creation of a volume, the Storage page now offers to clean up its drives, so they can be used again.";
     "news.09110.key.title" => "New recovery key for encrypted volumes";

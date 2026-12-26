@@ -54,6 +54,10 @@ pub struct Release {
 /// Newest first. A release with nothing worth telling has no entry.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.9.111",
+        items: &[Item { kind: Kind::Fix, admin: true, title: "news.09111.silence.title", text: "news.09111.silence.text", href: Some("/notifications"), section: None }],
+    },
+    Release {
         version: "0.9.110",
         items: &[
             Item { kind: Kind::New, admin: true, title: "news.09110.clean.title", text: "news.09110.clean.text", href: Some("/storage"), section: None },

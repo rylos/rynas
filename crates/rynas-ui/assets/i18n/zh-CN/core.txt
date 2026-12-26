@@ -5799,6 +5799,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09111.silence.title	已静默的通知不再需要处理
+news.09111.silence.text	这些通知会自动确认并保留在历史记录中。静默结束时仍未恢复的问题会重新显示并发送通知。
 news.09110.clean.title	清理创建中断的存储卷
 news.09110.clean.text	如果断电导致存储卷创建中断，“存储”页面现在可以清理相关硬盘，使其可重新使用。
 news.09110.key.title	为加密存储卷新建恢复密钥
