@@ -149,8 +149,9 @@ pub struct Measured {
 
 /// The machine as Space sees it (a canned tree in tests).
 pub trait Env: Send + Sync {
-    /// `(label, mount point, folder the walk starts from)` of every volume.
-    fn volumes(&self) -> Vec<(String, PathBuf, PathBuf)>;
+    /// `(label, mount point, folder the walk starts from)` of every volume; no folder: nothing
+    /// of rynas's is on it.
+    fn volumes(&self) -> Vec<VolumeRoot>;
     /// `(total, free)` bytes of the filesystem at `mount`.
     fn space(&self, mount: &Path) -> Option<(u64, u64)>;
     fn probe(&self) -> &dyn Probe;
@@ -265,18 +266,54 @@ pub fn parse_level1(out: &str, ids: &BTreeSet<u64>) -> Option<u64> {
     None
 }
 
+/// `(label, mount point, folder the walk starts from)` ([`Env::volumes`]).
+pub type VolumeRoot = (String, PathBuf, Option<PathBuf>);
+
+/// Label of the disk mounted at `/srv` (or `/srv/rynas`) that holds the system volume: a
+/// reserved one, so never a rynas volume's.
+const SRV_VOLUME: &str = "srv";
+
+/// The volumes of `places`. The system disk is always one (restore points, logs); a disk of
+/// its own that holds the system volume (`home`) is another, with the folder on it: what is
+/// in there is never counted against the system disk.
+fn volume_roots(places: Vec<(String, String)>, home: Option<rynas_btrfs::sysvol::Home>) -> Vec<VolumeRoot> {
+    let own = home.filter(|h| h.separate());
+    let mut out = Vec::new();
+    for (label, folder) in places {
+        let folder = PathBuf::from(folder);
+        if label != rynas_api_types::storage::SYSTEM_VOLUME {
+            out.push((label, folder.clone(), Some(folder)));
+        } else if let Some(h) = &own {
+            out.push((SRV_VOLUME.into(), PathBuf::from(&h.point), Some(folder)));
+            out.push((label, PathBuf::from("/"), None));
+        } else {
+            out.push((label, PathBuf::from("/"), Some(folder)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn the_disk_at_srv_is_a_volume_of_its_own() {
+    let places = || vec![("vol1".to_string(), "/vol1".to_string()), ("system".into(), "/srv/rynas/system".into())];
+    let home = |p: &str| Some(rynas_btrfs::sysvol::Home { point: p.into(), fstype: "btrfs".into() });
+    let sys = Some(PathBuf::from("/srv/rynas/system"));
+    for h in [None, home("/")] {
+        let v = volume_roots(places(), h);
+        assert_eq!(v[1..], [("system".to_string(), PathBuf::from("/"), sys.clone())]);
+    }
+    let v = volume_roots(places(), home("/srv"));
+    assert_eq!(v[1..], [("srv".to_string(), PathBuf::from("/srv"), sys), ("system".to_string(), PathBuf::from("/"), None)]);
+    let mounts: Vec<(String, PathBuf)> = v.into_iter().map(|(l, m, _)| (l, m)).collect();
+    assert_eq!(discover::volume_of(Path::new("/srv/rynas/system/docker"), &mounts), Some("srv"));
+    assert_eq!(discover::volume_of(Path::new("/var/log"), &mounts), Some("system"));
+}
+
 impl Env for HostEnv {
-    fn volumes(&self) -> Vec<(String, PathBuf, PathBuf)> {
-        crate::places::host_places()
-            .into_iter()
-            .map(|(label, folder)| {
-                if label == rynas_api_types::storage::SYSTEM_VOLUME {
-                    (label, PathBuf::from("/"), PathBuf::from(folder))
-                } else {
-                    (label, PathBuf::from(&folder), PathBuf::from(folder))
-                }
-            })
-            .collect()
+    fn volumes(&self) -> Vec<VolumeRoot> {
+        let mi = crate::places::mountinfo();
+        volume_roots(crate::places::places_in(&mi), crate::places::system_home(&mi))
     }
 
     fn space(&self, mount: &Path) -> Option<(u64, u64)> {
@@ -775,7 +812,7 @@ fn check_path(p: &str) -> Res<()> {
 
 /// What discovery found on every volume (no measurement).
 pub struct Discovered {
-    pub volumes: Vec<(String, PathBuf, PathBuf)>,
+    pub volumes: Vec<VolumeRoot>,
     pub sources: BTreeMap<String, Vec<Source>>,
     pub leftovers: BTreeMap<String, Vec<discover::Leftover>>,
     pub facts: Facts,
@@ -1046,6 +1083,7 @@ impl Space {
         let known: BTreeSet<PathBuf> = all.iter().map(|s| s.dir.clone()).collect();
         let mut leftovers: BTreeMap<String, Vec<discover::Leftover>> = BTreeMap::new();
         for (label, _, base) in &volumes {
+            let Some(base) = base else { continue };
             let f = discover::walk(base, &known, &facts, probe);
             all.extend(f.sources);
             leftovers.entry(label.clone()).or_default().extend(f.leftovers);

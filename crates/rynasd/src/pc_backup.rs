@@ -573,8 +573,9 @@ fn btrfs_mounts(mountinfo: &str) -> Vec<String> {
         .collect();
     v.sort();
     v.dedup();
-    // a btrfs root: the system volume's folder too, last (D-ROOTVOL)
-    if crate::places::root_fstype(mountinfo).as_deref() == Some("btrfs") {
+    // the system volume's folder too when it is on btrfs, last (D-ROOTVOL)
+    if crate::places::system_home(mountinfo).is_some_and(|h| h.fstype == "btrfs") {
+        v.retain(|m| m != rynas_api_types::storage::SYSTEM_VOLUME_DIR);
         v.push(rynas_api_types::storage::SYSTEM_VOLUME_DIR.into());
     }
     v
@@ -6262,6 +6263,13 @@ mod tests {
         // the btrfs root offers the system volume's folder (D-ROOTVOL)
         assert_eq!(btrfs_mounts(mi), ["/srv/data", "/volume1", "/srv/rynas/system"]);
         assert_eq!(btrfs_mounts("1 0 0:1 / / rw - ext4 /dev/sda2 rw\n"), Vec::<String>::new());
+        // the system volume follows a /srv of its own, listed once when it is mounted
+        let srv = "1 0 8:2 / / rw - ext4 /dev/sda2 rw\n2 1 0:44 / /srv rw - btrfs /dev/sdb1 rw\n";
+        assert_eq!(btrfs_mounts(srv), ["/srv", "/srv/rynas/system"]);
+        let mounted = format!("{srv}3 2 0:44 /@rynas-system /srv/rynas/system rw - btrfs /dev/sdb1 rw\n");
+        assert_eq!(btrfs_mounts(&mounted), ["/srv", "/srv/rynas/system"]);
+        let other = "1 0 0:21 / / rw - btrfs /dev/sda2 rw\n2 1 8:17 / /srv rw - ext4 /dev/sdb1 rw\n";
+        assert_eq!(btrfs_mounts(other), Vec::<String>::new());
     }
 
     #[test]

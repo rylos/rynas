@@ -1492,7 +1492,7 @@ pub struct StorageTree {
 
 // ------------------------------------------------------------------ places (D-ROOTVOL)
 
-/// Label of the system volume: the root filesystem offered as a volume wherever a volume can
+/// Label of the system volume: the root filesystem (or the disk mounted at `/srv`) offered as a volume wherever a volume can
 /// be chosen (D-ROOTVOL). A reserved label ([`crate::validate::RESERVED_LABELS`]), so no
 /// rynas volume can take it.
 pub const SYSTEM_VOLUME: &str = "system";
@@ -1545,7 +1545,8 @@ pub struct VolumePlace {
     /// Its folder ([`volume_dir`]).
     pub path: String,
     pub avail_bytes: Option<u64>,
-    /// The root filesystem, the disk of the operating system.
+    /// The system volume ([`SYSTEM_VOLUME`]): on the disk of the operating system unless
+    /// `own_disk` says otherwise.
     #[serde(default)]
     pub system: bool,
     /// `btrfs`, `ext4`, `xfs`...: subvolumes, snapshots, replication and NOCOW need btrfs.
@@ -1565,9 +1566,18 @@ pub struct VolumePlace {
     /// them from spinning down.
     #[serde(default)]
     pub hdd: bool,
+    /// The system volume only: the mount point of the filesystem holding it when that is not
+    /// the root filesystem (`/srv` on a disk of its own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_disk: Option<String>,
 }
 
 impl VolumePlace {
+    /// On the disk of the operating system: it shares its space and its failures.
+    pub fn on_system_disk(&self) -> bool {
+        self.system && self.own_disk.is_none()
+    }
+
     pub fn btrfs(&self) -> bool {
         self.fs_type == "btrfs"
     }

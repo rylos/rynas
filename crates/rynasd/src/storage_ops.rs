@@ -1963,9 +1963,12 @@ fn disk_blockers(s: &StorageOps, inv: &Inventory, d: &DiskSummary, containers: O
     if s.dry || d.kind != DiskKind::Hdd {
         return None;
     }
+    // the system disk, and the disk of its own that holds the system volume (`/srv`)
+    let home = crate::places::system_home(&crate::places::mountinfo()).filter(|h| h.separate());
     crate::places::host_places()
         .into_iter()
         .map(|(label, path)| if label == rynas_api_types::storage::SYSTEM_VOLUME { "/".to_string() } else { path })
+        .chain(home.map(|h| h.point))
         .find(|m| mount_hdds_in(inv, m).contains(&d.name))
         .map(|m| crate::disk_standby::blockers(&s.ops, &m, containers))
 }
@@ -2328,7 +2331,7 @@ impl rynas_services::SubvolumeCreator for HostSubvolumes {
     }
 
     fn create(&self, path: &str, compression: bool, nocow: bool, log: &dyn Fn(&str)) -> Result<(), String> {
-        // in the system volume: its folder first; a plain folder when the root is no btrfs
+        // in the system volume: its folder first; a plain folder when its disk is no btrfs
         if crate::places::in_system_dir(path) && !self.dry {
             let dir = crate::places::ensure_system_dir(Path::new("/"), true, log)?;
             let btrfs = rynas_btrfs::ioctl::open_dir(&dir)

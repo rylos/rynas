@@ -9,21 +9,18 @@
 //! files, a symbolic link, a foreign mount) is refused and the place is listed as
 //! unavailable with the reason.
 //!
+//! When `/srv` is a disk of its own the folder is there, not on the system disk: every size,
+//! type and disk asked about the system volume is that of [`system_home`], never of `/`.
+//!
 //! `GET /v1/storage/places` lists them with their free space ([`VolumePlace`]).
 
 use std::path::{Path, PathBuf};
 
 use axum::{Json, Router, routing::get};
+use rynas_btrfs::sysvol::Home;
 use rynas_api_types::storage::{
     SYSTEM_VOLUME, SYSTEM_VOLUME_DIR, VolumePlace, low_space, volume_dir,
 };
-
-/// Root filesystems that are no disk: the system volume is not offered on them (a live
-/// system, a container, a network root).
-const NOT_A_DISK: &[&str] = &[
-    "tmpfs", "ramfs", "rootfs", "overlay", "squashfs", "nfs", "nfs4", "cifs", "smb3", "9p",
-    "virtiofs", "fuse",
-];
 
 /// The system's mount table as the host sees it ([`rynas_storage::mounts::host_mountinfo`]):
 /// rynasd's own namespace adds the bind mounts of its sandbox.
@@ -37,7 +34,15 @@ pub fn root_fstype(mountinfo: &str) -> Option<String> {
 
 /// The root filesystem is a disk the system volume can be offered on.
 pub fn root_is_disk(mountinfo: &str) -> bool {
-    root_fstype(mountinfo).is_some_and(|t| !NOT_A_DISK.contains(&t.as_str()) && !t.starts_with("fuse"))
+    root_fstype(mountinfo).is_some_and(|t| rynas_btrfs::sysvol::is_disk(&t))
+}
+
+/// The filesystem that holds the system volume (`rynas_btrfs::sysvol::home`, with the mount
+/// unit of this machine): the system disk, or the disk mounted at `/srv`. `None` while it is
+/// not mounted.
+pub fn system_home(mountinfo: &str) -> Option<Home> {
+    let unit = std::fs::read_to_string(rynas_btrfs::sysvol::UNIT_PATH).ok();
+    rynas_btrfs::sysvol::home(mountinfo, unit.as_deref()).ok()
 }
 
 /// `(label, folder)` of every place: the mounted rynas volumes, then the system volume
@@ -61,14 +66,16 @@ pub fn is_place(label: &str, mountinfo: &str) -> bool {
 }
 
 /// The places with their sizes. `root` is the dry or test root the folders are below; the
-/// system volume's size is the root filesystem's (its folder may not exist yet).
+/// system volume's size is that of the filesystem holding it (its folder may not exist yet).
 pub fn describe(places: &[(String, String)], mountinfo: &str, root: &Path) -> Vec<VolumePlace> {
     let mounts = rynas_storage::mounts::parse_mountinfo(mountinfo);
     places
         .iter()
         .map(|(label, path)| {
             let system = label == SYSTEM_VOLUME;
-            let mp = if system { "/" } else { path.as_str() };
+            let home = if system { system_home(mountinfo) } else { None };
+            let own_disk = home.as_ref().filter(|h| h.separate()).map(|h| h.point.clone());
+            let mp = if system { own_disk.as_deref().unwrap_or("/") } else { path.as_str() };
             let mount = mounts.iter().rfind(|m| m.mountpoint == mp);
             let fs_type = mount.map(|m| m.fstype.clone()).unwrap_or_default();
             // only the real machine's devices (a dry or test root has none)
@@ -97,6 +104,7 @@ pub fn describe(places: &[(String, String)], mountinfo: &str, root: &Path) -> Ve
                     None
                 },
                 hdd,
+                own_disk,
             }
         })
         .collect()
@@ -212,6 +220,19 @@ mod tests {
         assert!(places_in(overlay).is_empty());
         assert!(!root_is_disk(overlay));
         assert_eq!(root_fstype("1 0 0:1 / / rw - ext4 /dev/sda2 rw\n").as_deref(), Some("ext4"));
+    }
+
+    /// GitHub issue #145: a small system disk and a big one at `/srv`.
+    #[test]
+    fn a_disk_of_its_own_at_srv_is_the_one_described() {
+        let mi = "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+                  30 22 0:44 / /srv rw - btrfs /dev/sdb1 rw\n";
+        assert_eq!(places_in(mi), vec![(SYSTEM_VOLUME.to_string(), SYSTEM_VOLUME_DIR.to_string())]);
+        let t = tempfile::tempdir().unwrap();
+        let d = describe(&places_in(mi), mi, t.path());
+        assert_eq!((d[0].fs_type.as_str(), d[0].own_disk.as_deref()), ("btrfs", Some("/srv")));
+        let d = describe(&[(SYSTEM_VOLUME.into(), SYSTEM_VOLUME_DIR.into())], MI, t.path());
+        assert_eq!(d[0].own_disk, None);
     }
 
     #[test]

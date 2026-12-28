@@ -233,7 +233,9 @@ pub fn blockers(ops: &Ops, mount: &str, containers: Option<&[rynas_docker::model
     // one parse of mountinfo for every path asked below (Docker's data root, each container
     // mount, each place): with Docker's overlay mounts it is long
     let mounts = rynas_storage::mounts::parse_mountinfo(&crate::places::mountinfo());
-    let here = |p: &str| mount_in(&mounts, p) == Some(mount);
+    // on the same filesystem: a subvolume mounted deeper (the system volume's) counts too
+    let device = |mp: &str| mounts.iter().rev().find(|m| m.mountpoint == mp).map(|m| m.majmin.as_str());
+    let here = |p: &str| mount_in(&mounts, p).is_some_and(|m| m == mount || (device(m).is_some() && device(m) == device(mount)));
     let daemon = fs::read_to_string(rynas_docker::engine::DAEMON_JSON).ok();
     let data_root = rynas_docker::engine::data_root_of(daemon.as_deref()).unwrap_or_else(|| rynas_docker::engine::DEFAULT_DATA_ROOT.into());
     let docker_root = docker && here(&data_root);
@@ -246,7 +248,7 @@ pub fn blockers(ops: &Ops, mount: &str, containers: Option<&[rynas_docker::model
         ops.config.applied(crate::docker::DOCKER_KEY).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let mut ssd: Vec<_> = crate::places::host_described()
         .into_iter()
-        .filter(|p| !p.hdd && p.unavailable.is_none() && !here(if p.system { "/" } else { &p.path }))
+        .filter(|p| !p.hdd && p.unavailable.is_none() && !here(&p.path))
         .collect();
     // a data volume first, the system volume last (as listed)
     ssd.sort_by_key(|p| p.system);

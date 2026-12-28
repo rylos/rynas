@@ -1022,11 +1022,12 @@ fn field(label: &'static str, sig: RwSignal<String>, o: In) -> AnyView {
 
 /// Shortcuts below a local folder: a segmented choice of the volumes (the system volume
 /// included, D-ROOTVOL) filling `<volume folder>/backup`, and the same-disk note when the
-/// folder is in the system volume.
+/// folder is in the system volume and that is on the system disk.
 fn place_picks(path: RwSignal<String>) -> AnyView {
     use rynas_api_types::storage::{SYSTEM_VOLUME_DIR, VolumePlace};
     let places = Remote::<Vec<VolumePlace>>::new(crate::places::PATH);
-    let in_system = move || path.with(|p| p.strip_prefix(SYSTEM_VOLUME_DIR).is_some_and(|r| r.starts_with('/')));
+    let own_disk = move || places.data.with(|p| p.iter().flatten().any(|p| p.system && !p.on_system_disk()));
+    let in_system = move || path.with(|p| p.strip_prefix(SYSTEM_VOLUME_DIR).is_some_and(|r| r.starts_with('/'))) && !own_disk();
     let on = Callback::new(move |v: VolumePlace| path.with(|p| p.strip_prefix(v.path.as_str()).is_some_and(|r| r.starts_with('/'))));
     let pick = Callback::new(move |v: VolumePlace| path.set(format!("{}/backup", v.path)));
     view! {

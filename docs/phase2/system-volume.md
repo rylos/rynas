@@ -55,7 +55,7 @@ overview of a commercial NAS OS's documentation.
   as `rynasd::places::ensure_system_dir`), called by every user: Docker (settings apply, stack
   creation, move), apps folders, shared folders, restic runs and restores, PC backup folders,
   replication targets. No other code creates the folder. Listing never creates anything.
-- **btrfs root** (§2.1): the data is the top-level subvolume `@rynas-system`, mounted on the
+- **btrfs root** (§2.1; a disk of its own at `/srv`: §2.1b): the data is the top-level subvolume `@rynas-system`, mounted on the
   folder by `srv-rynas-system.mount`.
 - **Other roots** (ext4, xfs...): a plain folder (`mkdir`, mode 0755).
 - **Checks, always** (§2.2): `/srv/rynas` and the folder are real directories (opened with
@@ -112,6 +112,33 @@ and writers there (restic, PC backups, replication) recreated folders inside the
 
 **Root at the top level** (a btrfs root without subvolumes): the same steps; `@rynas-system`
 then also shows as `/@rynas-system`.
+
+### 2.1b A disk of its own at /srv
+
+GitHub issue #145: a small system disk and a big filesystem mounted at `/srv` (or `/srv/rynas`).
+The folder is below that mount, so the system volume belongs there.
+
+- `sysvol::home` answers "which filesystem holds the system volume" for everyone
+  (`places::system_home` with this machine's unit): size, free space, type, hard disk or not,
+  standby, Space page, PC backup volumes, the same-disk warnings. Order: what is mounted on the
+  folder; the filesystem the unit names; the deepest of `/srv/rynas` and `/srv` that is not the
+  root filesystem (a `@srv` subvolume of the system disk is the system disk); `/`.
+- btrfs there: `@rynas-system` is made at the top of **that** filesystem, and the unit names it
+  with a line `# Filesystem mounted at: /srv`. Another type: a plain folder.
+- A network or memory filesystem at `/srv` never takes the place of a btrfs root's subvolume.
+- **Nothing moves by itself.** A system volume made on the system disk before stays there (its
+  mount or its unit says so); a plain folder with files on a btrfs `/srv` stays a plain folder.
+- **The disk is missing** (the unit names it, or `/etc/fstab` mounts it at boot, and it is not
+  mounted): the system volume is unavailable with the reason; the system disk never takes its
+  place. An fstab line with `noauto`, or a folder that already has files, does not count.
+- `VolumePlace::own_disk` carries the mount point; the UI's note names that disk instead of
+  warning about the space of the system disk. On the Space page the disk is a volume of its own,
+  `srv` (a reserved label), and "System" stays the system disk.
+
+To move an existing, **empty** system volume from the system disk to `/srv`: stop what uses it,
+`systemctl disable --now srv-rynas-system.mount`, remove
+`/etc/systemd/system/srv-rynas-system.mount`, `systemctl daemon-reload`; the next use makes it on
+`/srv`. With data in it, move the data first (Docker: Settings, another volume, and back).
 
 ### 2.2 Sharing below /srv/rynas
 

@@ -5294,11 +5294,12 @@ dk.copy_unmeasured	不检查空间直接复制（仅在上次尝试无法测量�
 dk.mig.confirm	复制期间会停止 Docker，完成后将在 {vol} 上重新启动。
 dk.vol_free	可用 {free}
 place.system	系统
-place.system_note	系统存储卷是系统磁盘上的文件夹 {path},它分享了该磁盘的空间：如果它填满了，系统可以停止工作，而该磁盘的失败会带去这个数据。
-place.not_btrfs	系统磁盘不是btrfs:制作一个平版文件夹，没有子卷，快照或NOCOW.
+place.system_note	系统存储卷是系统磁盘上的文件夹 {path}。它与系统共用该磁盘的空间：空间用尽时系统可能停止工作，该磁盘发生故障时这些数据也会一并丢失。
+place.own_disk_note	系统存储卷是文件夹 {path}，位于挂载在 {disk} 的磁盘上，不在系统磁盘上。
+place.not_btrfs	系统存储卷不在 btrfs 上：将创建普通文件夹，不支持子卷、快照和 NOCOW。
 place.unavailable	{name} 现在不能使用。
-place.unavailable_short	不详
-place.low_space	{name}上的小空闲地：{free}左。
+place.unavailable_short	不可用
+place.low_space	{name} 的可用空间不足：剩余 {free}。
 dk.col.name	名称
 dk.col.image	镜像
 dk.col.images	镜像

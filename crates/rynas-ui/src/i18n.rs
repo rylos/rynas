@@ -6672,7 +6672,8 @@ dict! { BLOB, LENS;
     // the volumes something can be put on, the system volume included (D-ROOTVOL)
     "place.system" => "System";
     "place.system_note" => "The system volume is the folder {path} on the system disk. It shares that disk's space: if it fills up, the system can stop working, and a failure of that disk takes this data with it.";
-    "place.not_btrfs" => "The system disk is not btrfs: a plain folder is made, without subvolume, snapshots or NOCOW.";
+    "place.own_disk_note" => "The system volume is the folder {path} on the disk mounted at {disk}, not on the system disk.";
+    "place.not_btrfs" => "The system volume is not on btrfs: a plain folder is made, without subvolume, snapshots or NOCOW.";
     "place.unavailable" => "{name} cannot be used now.";
     "place.unavailable_short" => "not available";
     "place.low_space" => "Little free space on {name}: {free} left.";

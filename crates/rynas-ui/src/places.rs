@@ -33,8 +33,8 @@ pub fn option_text(p: &VolumePlace) -> String {
 }
 
 /// The note next to a chosen place: little free space, or what the system volume means
-/// (its folder, the space shared with the operating system); `btrfs_note` adds that a
-/// non-btrfs system disk gets a plain folder (no subvolume, snapshots or NOCOW).
+/// (its folder, the space shared with the operating system, or the disk of its own it is
+/// on); `btrfs_note` adds that a non-btrfs one gets a plain folder (no subvolume, snapshots or NOCOW).
 pub fn note(p: Option<&VolumePlace>, btrfs_note: bool) -> Option<AnyView> {
     let p = p?;
     if let Some(why) = p.unavailable.as_deref() {
@@ -47,7 +47,10 @@ pub fn note(p: Option<&VolumePlace>, btrfs_note: bool) -> Option<AnyView> {
     if !p.system {
         return low;
     }
-    let mut text = tf("place.system_note", &[("path", &p.path)]);
+    let mut text = match p.own_disk.as_deref() {
+        Some(disk) => tf("place.own_disk_note", &[("path", &p.path), ("disk", disk)]),
+        None => tf("place.system_note", &[("path", &p.path)]),
+    };
     if btrfs_note && !p.btrfs() {
         text = format!("{text} {}", t("place.not_btrfs"));
     }

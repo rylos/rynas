@@ -167,7 +167,7 @@ pub fn app_restore_dialog(job: String, stack: String, snapshot: String, close: C
     };
     let volume_pick = move || {
         let mut opts = vec![(String::new(), t("bk.ar.original").to_string())];
-        opts.extend(places.data.with(|p| p.iter().flatten().filter(|p| p.unavailable.is_none() && !p.system).map(|p| (p.label.clone(), crate::places::name(&p.label))).collect::<Vec<_>>()));
+        opts.extend(places.data.with(|p| p.iter().flatten().filter(|p| p.unavailable.is_none() && !p.on_system_disk()).map(|p| (p.label.clone(), crate::places::name(&p.label))).collect::<Vec<_>>()));
         place_select("bk.ar.volume", Some("bk.ar.volume_help"), opts, volume.into(), Callback::new(move |v| volume.set(v)))
     };
     let plan_view = move || match plan.get() {

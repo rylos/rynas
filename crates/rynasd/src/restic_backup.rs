@@ -1145,7 +1145,8 @@ fn mount_point_of(path: &str, mountinfo: &str) -> String {
         .unwrap_or_else(|| "/".into())
 }
 
-/// Logged by each run of a job whose local destination is in the system volume.
+/// Logged by each run of a job whose local destination is in the system volume, when that is
+/// on the system disk.
 const SAME_DISK_WARNING: &str = "the destination is on the system disk: the snapshots protect against deleted or encrypted files, not against a failure of that disk; keep another copy elsewhere";
 
 /// A local destination must be on a mounted disk or volume, never elsewhere on the system
@@ -1893,9 +1894,11 @@ async fn run_job(
             })
             .await
             .map_err(|e| e.to_string())??;
-            let w = SAME_DISK_WARNING.to_string();
-            ctx.log(&format!("warning: {w}"));
-            warnings.push(w);
+            if crate::places::system_home(&mountinfo()).is_none_or(|h| !h.separate()) {
+                let w = SAME_DISK_WARNING.to_string();
+                ctx.log(&format!("warning: {w}"));
+                warnings.push(w);
+            }
         }
         std::fs::create_dir_all(path).map_err(|e| format!("{path}: {e}"))?;
     }

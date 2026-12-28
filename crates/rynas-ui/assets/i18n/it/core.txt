@@ -4772,7 +4772,8 @@ dk.mig.confirm	Docker si ferma durante la copia e riparte su {vol}.
 dk.vol_free	{free} liberi
 place.system	Sistema
 place.system_note	Il volume di sistema è la cartella {path} sul disco di sistema. Ne condivide lo spazio: se si riempie, il sistema può smettere di funzionare, e un guasto di quel disco si porta via anche questi dati.
-place.not_btrfs	Il disco di sistema non è btrfs: viene creata una cartella normale, senza sottovolume, snapshot o NOCOW.
+place.own_disk_note	Il volume di sistema è la cartella {path} sul disco montato in {disk}, non sul disco di sistema.
+place.not_btrfs	Il volume di sistema non è su btrfs: viene creata una cartella normale, senza sottovolume, snapshot o NOCOW.
 place.unavailable	{name} non si può usare ora.
 place.unavailable_short	non disponibile
 place.low_space	Poco spazio libero su {name}: restano {free}.

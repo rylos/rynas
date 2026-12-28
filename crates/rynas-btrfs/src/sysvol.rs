@@ -19,6 +19,13 @@
 //!
 //! **Other roots** (ext4, xfs...): a plain folder, no subvolume, no snapshots, no NOCOW.
 //!
+//! **A disk of its own for `/srv`** (or `/srv/rynas`; GitHub issue #145): the folder belongs
+//! there, not on the system disk. [`home`] is the one answer to "which filesystem": on a
+//! btrfs one the subvolume and the unit are made on it, on another a plain folder. What was
+//! made before stays where it is: a unit of the system disk keeps naming the system disk, a
+//! plain folder with files in it stays a plain folder. While that disk is not mounted the
+//! system volume is unavailable, so nothing lands on the system disk in its place.
+//!
 //! **Always**: `/srv/rynas` and the folder are real directories (no symbolic link, opened
 //! without following one), owned by root and not writable by group or others. What rynas
 //! creates gets mode 0755; what it finds otherwise is refused, not changed.
@@ -48,12 +55,18 @@ pub const TOP_DIR: &str = "/run/rynas/system-volume-top";
 pub const PARENT: &str = "/srv/rynas";
 const CMD_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// The unit that mounts [`SUBVOLUME`] of the filesystem `fs_uuid` on [`SYSTEM_VOLUME_DIR`].
-pub fn unit_text(fs_uuid: &str) -> String {
+/// Start of the unit's line that names the mount point of a filesystem other than `/`.
+const UNIT_HOME: &str = "# Filesystem mounted at: ";
+
+/// The unit that mounts [`SUBVOLUME`] of the filesystem `fs_uuid`, the one mounted at `point`
+/// ([`Home::point`]), on [`SYSTEM_VOLUME_DIR`].
+pub fn unit_text(fs_uuid: &str, point: &str) -> String {
+    let home = if point == "/" { String::new() } else { format!("{UNIT_HOME}{point}\n") };
     format!(
         "{MARKER}\n\
          # The data of the system volume: the subvolume {SUBVOLUME} next to the root\n\
          # subvolume, so system restore points and rollbacks leave it alone. Written by rynasd.\n\
+         {home}\
          [Unit]\n\
          Description=rynas system volume\n\
          Documentation=https://github.com/rylos/rynas\n\
@@ -68,6 +81,12 @@ pub fn unit_text(fs_uuid: &str) -> String {
          [Install]\n\
          WantedBy=local-fs.target\n"
     )
+}
+
+/// The mount point of the filesystem a unit written by [`unit_text`] names (`/` unless it
+/// says otherwise).
+fn unit_home(unit: &str) -> &str {
+    unit.lines().find_map(|l| l.strip_prefix(UNIT_HOME)).map_or("/", str::trim)
 }
 
 /// A btrfs filesystem UUID (`8-4-4-4-12` hex), the only text put in [`unit_text`].
@@ -134,10 +153,91 @@ pub fn root_fstype(mountinfo: &str) -> Option<String> {
         .map(|m| m.fstype)
 }
 
-/// What is mounted on [`SYSTEM_VOLUME_DIR`] (btrfs root).
+/// Filesystems that are no disk: the system volume is not offered on them (a live system, a
+/// container, a network root).
+const NOT_A_DISK: &[&str] = &[
+    "tmpfs", "ramfs", "rootfs", "overlay", "squashfs", "nfs", "nfs4", "cifs", "smb3", "9p",
+    "virtiofs", "autofs",
+];
+
+/// A filesystem of this type is on a disk.
+pub fn is_disk(fstype: &str) -> bool {
+    !NOT_A_DISK.contains(&fstype) && !fstype.starts_with("fuse")
+}
+
+/// Where a filesystem of its own can hold the folder, the deepest first.
+const HOMES: [&str; 2] = [PARENT, "/srv"];
+
+/// The filesystem that holds the system volume ([`home`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Home {
+    /// Its mount point: `/` for the system disk, `/srv` or `/srv/rynas` for a disk of its
+    /// own, [`SYSTEM_VOLUME_DIR`] for one mounted there by hand.
+    pub point: String,
+    pub fstype: String,
+}
+
+impl Home {
+    /// Not the system disk.
+    pub fn separate(&self) -> bool {
+        self.point != "/"
+    }
+}
+
+/// The filesystem mounted at the deepest of [`HOMES`] when it is not the root filesystem;
+/// `None`: the folder is on the root filesystem.
+fn own_disk(all: &[Mount]) -> Option<&Mount> {
+    let root = all.iter().rfind(|m| m.point == "/")?;
+    let m = HOMES.iter().find_map(|p| all.iter().rfind(|m| m.point == *p))?;
+    // a subvolume of the system disk (`@srv`) is the system disk; a network or memory
+    // filesystem never takes the place of a btrfs root's subvolume
+    (m.dev != root.dev && (is_disk(&m.fstype) || root.fstype != "btrfs")).then_some(m)
+}
+
+/// The filesystem that holds the system volume's folder, or will when it is made: what is
+/// mounted on the folder, else the filesystem the unit names (`unit`: its text), else a disk
+/// of its own at [`HOMES`], else the root filesystem. An error when that filesystem is not
+/// mounted now.
+pub fn home(mountinfo: &str, unit: Option<&str>) -> Result<Home, String> {
+    let all = mounts(mountinfo);
+    let root = all.iter().rfind(|m| m.point == "/").ok_or("the root filesystem is not in the mount table")?;
+    let own = own_disk(&all);
+    let of = |m: &Mount| Home { point: m.point.clone(), fstype: m.fstype.clone() };
+    if let Some(m) = all.iter().rfind(|m| m.point == SYSTEM_VOLUME_DIR) {
+        return Ok(of([Some(root), own].into_iter().flatten().find(|h| h.dev == m.dev).unwrap_or(m)));
+    }
+    match unit.map(unit_home) {
+        Some("/") => Ok(of(root)),
+        Some(p) => match all.iter().rfind(|m| m.point == p) {
+            Some(m) if m.dev == root.dev => Ok(of(root)),
+            Some(m) => Ok(of(m)),
+            None => Err(not_mounted(p)),
+        },
+        None => Ok(of(own.unwrap_or(root))),
+    }
+}
+
+fn not_mounted(point: &str) -> String {
+    format!("the system volume is on the filesystem of {point}, which is not mounted: mount it first (nothing is written on the system disk in its place)")
+}
+
+/// The first of [`HOMES`] that `/etc/fstab` mounts at boot and that is not mounted now.
+fn fstab_missing(fstab: &str, mountinfo: &str) -> Option<&'static str> {
+    let all = mounts(mountinfo);
+    HOMES.into_iter().find(|p| {
+        !all.iter().any(|m| m.point == *p)
+            && fstab.lines().map(str::trim).filter(|l| !l.starts_with('#')).any(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                let point = f.get(1).map(|x| if x.len() > 1 { x.trim_end_matches('/') } else { x });
+                point == Some(*p) && !f.get(3).is_some_and(|o| o.split(',').any(|o| o == "noauto"))
+            })
+    })
+}
+
+/// What is mounted on [`SYSTEM_VOLUME_DIR`] (btrfs [`home`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountState {
-    /// [`SUBVOLUME`] of the root filesystem.
+    /// [`SUBVOLUME`] of the root filesystem, or of the disk of its own.
     Mounted,
     /// Nothing.
     NotMounted,
@@ -146,7 +246,8 @@ pub enum MountState {
 }
 
 /// [`MountState`] from the mount table: the last mount on the folder must be btrfs, of the
-/// same filesystem as `/` (same device number) and of the subvolume [`SUBVOLUME`].
+/// same filesystem as `/` or as the disk of its own (same device number) and of the
+/// subvolume [`SUBVOLUME`].
 pub fn mount_state(mountinfo: &str) -> MountState {
     let all = mounts(mountinfo);
     let Some(m) = all.iter().rfind(|m| m.point == SYSTEM_VOLUME_DIR) else {
@@ -155,13 +256,13 @@ pub fn mount_state(mountinfo: &str) -> MountState {
     let root = all.iter().rfind(|m| m.point == "/");
     let wrong = |what: &str| {
         MountState::Wrong(format!(
-            "{SYSTEM_VOLUME_DIR} is a mount of {what}, not of the subvolume {SUBVOLUME} of the system disk: rynas does not write into it"
+            "{SYSTEM_VOLUME_DIR} is a mount of {what}, not of the subvolume {SUBVOLUME} rynas made: rynas does not write into it"
         ))
     };
     if m.fstype != "btrfs" {
         return wrong(&format!("a {} filesystem", m.fstype));
     }
-    if root.is_none_or(|r| r.dev != m.dev) {
+    if ![root, own_disk(&all)].into_iter().flatten().any(|h| h.dev == m.dev) {
         return wrong("another filesystem");
     }
     if m.root.trim_start_matches('/') != SUBVOLUME {
@@ -263,11 +364,13 @@ pub trait SysvolOps {
     /// The owner the folders must have (root on the machine).
     fn owner(&self) -> u32;
     fn mountinfo(&self) -> String;
-    /// UUID of the root filesystem.
-    fn root_uuid(&self) -> Result<String, String>;
+    /// UUID of the filesystem mounted at `point`.
+    fn fs_uuid(&self, point: &str) -> Result<String, String>;
     /// Creates [`SUBVOLUME`] at the top level of `fs_uuid` unless it is there (mode 0755).
     fn ensure_subvolume(&self, fs_uuid: &str, log: &dyn Fn(&str)) -> Result<(), String>;
     fn read_unit(&self) -> Option<String>;
+    /// `/etc/fstab`.
+    fn fstab(&self) -> String;
     fn write_unit(&self, text: &str) -> Result<(), String>;
     fn systemctl(&self, args: &[&str], log: &dyn Fn(&str)) -> Result<(), String>;
 }
@@ -277,24 +380,63 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 /// Makes the system volume's folder ready below `root` and returns its path there.
 ///
-/// `real`: rynasd on the machine (`root` is `/`, not a dry run). Then on a btrfs root the
-/// folder must be (or becomes) the mount of [`SUBVOLUME`], on another root a checked plain
+/// `real`: rynasd on the machine (`root` is `/`, not a dry run). Then on a btrfs [`home`] the
+/// folder must be (or becomes) the mount of [`SUBVOLUME`], on another one a checked plain
 /// folder. A dry or test root gets a plain folder with the same checks (owned by the
 /// current user).
 pub fn ensure_system_dir(root: &Path, real: bool, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if real && root == Path::new("/") {
-        let host = HostSysvol;
-        if root_fstype(&host.mountinfo()).as_deref() == Some("btrfs") {
-            return ensure_with(&host, log);
-        }
-        return plain(root, 0, log);
+        return ensure_with(&HostSysvol, log);
     }
     // SAFETY: no arguments, cannot fail
     plain(root, unsafe { libc::geteuid() }, log)
 }
 
-/// A plain folder below `root` (non-btrfs root, dry or test root).
+/// [`home`] of the machine `ops`. Before anything was made (no unit, no files in the folder)
+/// a disk that `/etc/fstab` mounts at [`HOMES`] and that is missing now is an error: the
+/// folder would land on the system disk, and hide below that disk when it comes back.
+fn home_of(ops: &dyn SysvolOps) -> Result<Home, String> {
+    let (mi, unit) = (ops.mountinfo(), ops.read_unit());
+    let h = home(&mi, unit.as_deref())?;
+    if unit.is_none()
+        && h.point != SYSTEM_VOLUME_DIR
+        && mount_state(&mi) == MountState::NotMounted
+        && let Some(p) = fstab_missing(&ops.fstab(), &mi)
+        && !has_files(ops.root())
+    {
+        return Err(not_mounted(p));
+    }
+    Ok(h)
+}
+
+/// [`home_of`] the running machine.
+pub fn host_home() -> Result<Home, String> {
+    home_of(&HostSysvol)
+}
+
+/// The folder is there below `root` with something in it (an error reading it is left to the
+/// checks that follow).
+fn has_files(root: &Path) -> bool {
+    std::fs::read_dir(under(root, SYSTEM_VOLUME_DIR)).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// The folder must be the mount of [`SUBVOLUME`]: a btrfs filesystem holds it. Not on a disk
+/// of its own when the folder has files and no unit was ever written: made as a plain folder
+/// by a version that looked at the type of `/` only, it stays one.
+fn wants_subvolume(ops: &dyn SysvolOps, h: &Home) -> bool {
+    if h.point == SYSTEM_VOLUME_DIR {
+        // mounted there by hand: refused by [`mount_state`] on a btrfs root, else used
+        return root_fstype(&ops.mountinfo()).as_deref() == Some("btrfs");
+    }
+    h.fstype == "btrfs"
+        && !(h.separate()
+            && ops.read_unit().is_none()
+            && mount_state(&ops.mountinfo()) == MountState::NotMounted
+            && has_files(ops.root()))
+}
+
+/// A plain folder below `root` (non-btrfs filesystem, dry or test root).
 fn plain(root: &Path, uid: u32, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let parent = ready_parent(root, uid, log)?;
     let dir = under(root, SYSTEM_VOLUME_DIR);
@@ -310,9 +452,13 @@ fn plain(root: &Path, uid: u32, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// The btrfs root: see the module documentation.
+/// The machine: see the module documentation.
 pub fn ensure_with(ops: &dyn SysvolOps, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let (root, uid) = (ops.root(), ops.owner());
+    let home = home_of(ops)?;
+    if !wants_subvolume(ops, &home) {
+        return plain(root, uid, log);
+    }
     let dir = under(root, SYSTEM_VOLUME_DIR);
     let parent = ready_parent(root, uid, log)?;
     match mount_state(&ops.mountinfo()) {
@@ -327,12 +473,12 @@ pub fn ensure_with(ops: &dyn SysvolOps, log: &dyn Fn(&str)) -> Result<PathBuf, S
                     "{SYSTEM_VOLUME_DIR} is a plain folder with files in it, not the system volume's subvolume: rynas does not write into it. Move its content away (or into the subvolume {SUBVOLUME}) and try again."
                 ));
             }
-            let uuid = ops.root_uuid()?;
+            let uuid = ops.fs_uuid(&home.point)?;
             if !valid_uuid(&uuid) {
                 return Err(format!("unexpected filesystem UUID {uuid:?}"));
             }
             ops.ensure_subvolume(&uuid, log)?;
-            let text = unit_text(&uuid);
+            let text = unit_text(&uuid, &home.point);
             if ops.read_unit().as_deref() != Some(text.as_str()) {
                 log(&format!("writing {UNIT_PATH}"));
                 ops.write_unit(&text)?;
@@ -358,12 +504,24 @@ pub fn ensure_with(ops: &dyn SysvolOps, log: &dyn Fn(&str)) -> Result<PathBuf, S
 /// Why the system volume's folder cannot be used now, `None` when it can (or when it can
 /// be made on first use). Read-only: nothing is created or mounted.
 pub fn unavailable(root: &Path, real: bool) -> Option<String> {
-    let (uid, mi) = if real && root == Path::new("/") {
-        (0, HostSysvol.mountinfo())
-    } else {
-        // SAFETY: no arguments, cannot fail
-        (unsafe { libc::geteuid() }, String::new())
+    if real && root == Path::new("/") {
+        return unavailable_with(&HostSysvol);
+    }
+    // SAFETY: no arguments, cannot fail
+    unavailable_in(root, unsafe { libc::geteuid() }, None)
+}
+
+fn unavailable_with(ops: &dyn SysvolOps) -> Option<String> {
+    let home = match home_of(ops) {
+        Ok(h) => h,
+        Err(e) => return Some(e),
     };
+    let mi = wants_subvolume(ops, &home).then(|| ops.mountinfo());
+    unavailable_in(ops.root(), ops.owner(), mi.as_deref())
+}
+
+/// `subvolume`: the mount table, when the folder must be the mount of [`SUBVOLUME`].
+fn unavailable_in(root: &Path, uid: u32, subvolume: Option<&str>) -> Option<String> {
     let parent = match open_nofollow(ioctl::open_dir(&under(root, PARENT)), PARENT) {
         Ok(Some(f)) => f,
         Ok(None) => return None,
@@ -372,8 +530,7 @@ pub fn unavailable(root: &Path, real: bool) -> Option<String> {
     if let Err(e) = check_open(&parent, PARENT, uid) {
         return Some(e);
     }
-    let btrfs = real && root_fstype(&mi).as_deref() == Some("btrfs");
-    let state = if btrfs { mount_state(&mi) } else { MountState::Mounted };
+    let state = subvolume.map_or(MountState::Mounted, mount_state);
     match (state, open_folder(&parent)) {
         (_, Err(e)) => Some(e),
         (MountState::Wrong(why), _) => Some(why),
@@ -433,7 +590,7 @@ impl HostSysvol {
         let top = ioctl::open_dir(Path::new(TOP_DIR)).map_err(|e| format!("{TOP_DIR}: {e}"))?;
         match ioctl::open_dir_at(&top, SUBVOLUME) {
             Ok(f) if ioctl::is_subvolume(&f) => return Ok(()),
-            Ok(_) => return Err(format!("{SUBVOLUME} at the top of the system disk is a folder, not a subvolume")),
+            Ok(_) => return Err(format!("{SUBVOLUME} at the top of the filesystem is a folder, not a subvolume")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{SUBVOLUME}: {e}")),
         }
@@ -465,9 +622,13 @@ impl SysvolOps for HostSysvol {
         std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
     }
 
-    fn root_uuid(&self) -> Result<String, String> {
-        let f = ioctl::open_dir(Path::new("/")).map_err(|e| format!("/: {e}"))?;
-        ioctl::fs_uuid(&f).map_err(|e| format!("UUID of the system disk: {e}"))
+    fn fs_uuid(&self, point: &str) -> Result<String, String> {
+        let f = ioctl::open_dir(Path::new(point)).map_err(|e| format!("{point}: {e}"))?;
+        ioctl::fs_uuid(&f).map_err(|e| format!("UUID of the filesystem of {point}: {e}"))
+    }
+
+    fn fstab(&self) -> String {
+        std::fs::read_to_string("/etc/fstab").unwrap_or_default()
     }
 
     fn ensure_subvolume(&self, fs_uuid: &str, log: &dyn Fn(&str)) -> Result<(), String> {
@@ -547,7 +708,7 @@ mod tests {
 
     #[test]
     fn the_unit_mounts_the_subvolume_at_boot() {
-        let u = unit_text(UUID);
+        let u = unit_text(UUID, "/");
         assert!(u.starts_with(MARKER));
         assert!(u.contains(&format!("What=/dev/disk/by-uuid/{UUID}\n")));
         assert!(u.contains("Where=/srv/rynas/system\n"));
@@ -589,9 +750,16 @@ mod tests {
         unit: RefCell<Option<String>>,
         calls: RefCell<Vec<String>>,
         mounts: bool,
+        fstab: String,
+        /// The mount table's line once the unit is started.
+        mounted: &'static str,
     }
 
     impl Fake {
+        /// A machine with this mount table.
+        fn on(mountinfo: &str, mounted: &'static str) -> Self {
+            Self { mountinfo: RefCell::new(mountinfo.into()), mounted, ..Self::new(true) }
+        }
         fn new(mounts: bool) -> Self {
             Self {
                 root: tempfile::tempdir().unwrap(),
@@ -599,6 +767,8 @@ mod tests {
                 unit: RefCell::new(None),
                 calls: RefCell::new(Vec::new()),
                 mounts,
+                fstab: String::new(),
+                mounted: MOUNTED,
             }
         }
         fn calls(&self) -> Vec<String> {
@@ -616,8 +786,11 @@ mod tests {
         fn mountinfo(&self) -> String {
             self.mountinfo.borrow().clone()
         }
-        fn root_uuid(&self) -> Result<String, String> {
-            Ok(UUID.into())
+        fn fs_uuid(&self, point: &str) -> Result<String, String> {
+            Ok(if point == "/" { UUID } else { SRV_UUID }.into())
+        }
+        fn fstab(&self) -> String {
+            self.fstab.clone()
         }
         fn ensure_subvolume(&self, u: &str, _: &dyn Fn(&str)) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("subvolume {u}"));
@@ -638,7 +811,7 @@ mod tests {
                 if !dir.exists() {
                     mkdir(&dir).unwrap();
                 }
-                self.mountinfo.borrow_mut().push_str(MOUNTED);
+                self.mountinfo.borrow_mut().push_str(self.mounted);
             }
             Ok(())
         }
@@ -665,6 +838,122 @@ mod tests {
         assert_eq!(mode, 0o755);
     }
 
+    const SRV_UUID: &str = "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    const EXT4: &str = "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n";
+    const SRV_BTRFS: &str = "30 22 0:44 / /srv rw - btrfs /dev/sdb1 rw\n";
+    const SRV_EXT4: &str = "30 22 8:17 / /srv rw - ext4 /dev/sdb1 rw\n";
+    const ON_SRV: &str = "40 30 0:44 /@rynas-system /srv/rynas/system rw - btrfs /dev/sdb1 rw\n";
+
+    fn make_folder(f: &Fake, file: bool) -> PathBuf {
+        let dir = under(f.root(), SYSTEM_VOLUME_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        for d in [dir.parent().unwrap(), &dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if file {
+            std::fs::write(dir.join("data"), "x").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_filesystem_that_holds_the_folder() {
+        let h = |mi: &str, unit: Option<&str>| home(mi, unit).map(|h| (h.point, h.fstype));
+        let is = |p: &str, t: &str| Ok((p.to_string(), t.to_string()));
+        assert_eq!(h(ROOT, None), is("/", "btrfs"));
+        assert_eq!(h(EXT4, None), is("/", "ext4"));
+        // a disk of its own for /srv, whatever the types; the deepest mount wins
+        assert_eq!(h(&format!("{ROOT}{SRV_EXT4}"), None), is("/srv", "ext4"));
+        assert_eq!(h(&format!("{EXT4}{SRV_BTRFS}"), None), is("/srv", "btrfs"));
+        let deep = format!("{EXT4}{SRV_BTRFS}31 30 8:33 / /srv/rynas rw - xfs /dev/sdc1 rw\n");
+        assert_eq!(h(&deep, None), is("/srv/rynas", "xfs"));
+        // a subvolume of the system disk is the system disk
+        let sub = format!("{ROOT}30 22 0:21 /@srv /srv rw - btrfs /dev/md0 rw\n");
+        assert_eq!(h(&sub, None), is("/", "btrfs"));
+        // a network filesystem never replaces the root's subvolume; elsewhere it is what it is
+        let nfs = "30 22 0:60 / /srv rw - nfs4 h:/x rw\n";
+        assert_eq!(h(&format!("{ROOT}{nfs}"), None), is("/", "btrfs"));
+        assert_eq!(h(&format!("{EXT4}{nfs}"), None), is("/srv", "nfs4"));
+        // made on the system disk before: it stays there, mounted or not
+        let both = format!("{ROOT}{SRV_BTRFS}");
+        assert_eq!(h(&format!("{both}{MOUNTED}"), None), is("/", "btrfs"));
+        assert_eq!(h(&both, Some(&unit_text(UUID, "/"))), is("/", "btrfs"));
+        // made on /srv: found there, an error while it is not mounted
+        assert_eq!(h(&format!("{both}{ON_SRV}"), None), is("/srv", "btrfs"));
+        let unit = unit_text(SRV_UUID, "/srv");
+        assert_eq!(h(&both, Some(&unit)), is("/srv", "btrfs"));
+        assert!(h(ROOT, Some(&unit)).unwrap_err().contains("not mounted"));
+        // a disk mounted on the folder itself
+        let own = format!("{EXT4}40 22 8:33 / /srv/rynas/system rw - ext4 /dev/sdc1 rw\n");
+        assert_eq!(h(&own, None), is(SYSTEM_VOLUME_DIR, "ext4"));
+        assert!(home("", None).is_err());
+    }
+
+    #[test]
+    fn a_btrfs_disk_at_srv_gets_the_subvolume() {
+        for root in [ROOT, EXT4] {
+            let f = Fake::on(&format!("{root}{SRV_BTRFS}"), ON_SRV);
+            assert_eq!(unavailable_with(&f), None);
+            ensure_with(&f, &|_| {}).unwrap();
+            assert_eq!(f.calls()[0], format!("subvolume {SRV_UUID}"));
+            let unit = f.unit.borrow().clone().unwrap();
+            assert!(unit.contains(&format!("What=/dev/disk/by-uuid/{SRV_UUID}\n")), "{unit}");
+            assert_eq!(unit_home(&unit), "/srv");
+            assert_eq!(unavailable_with(&f), None);
+            // the disk does not come up at the next boot: refused, the unit untouched
+            *f.mountinfo.borrow_mut() = root.into();
+            let n = f.calls().len();
+            assert!(ensure_with(&f, &|_| {}).unwrap_err().contains("/srv, which is not mounted"));
+            assert!(unavailable_with(&f).is_some());
+            assert_eq!(f.calls().len(), n);
+        }
+    }
+
+    #[test]
+    fn another_disk_at_srv_gets_a_plain_folder() {
+        for root in [ROOT, EXT4] {
+            let f = Fake::on(&format!("{root}{SRV_EXT4}"), "");
+            let d = ensure_with(&f, &|_| {}).unwrap();
+            assert!(d.is_dir() && f.calls().is_empty());
+            assert_eq!(unavailable_with(&f), None);
+        }
+    }
+
+    #[test]
+    fn what_was_made_before_stays_where_it_is() {
+        // a plain folder with files on a btrfs /srv
+        let f = Fake::on(&format!("{EXT4}{SRV_BTRFS}"), ON_SRV);
+        make_folder(&f, true);
+        assert_eq!(unavailable_with(&f), None);
+        ensure_with(&f, &|_| {}).unwrap();
+        assert!(f.calls().is_empty());
+        // the subvolume of the system disk, its unit stopped: mounted again from there
+        let f = Fake::on(&format!("{ROOT}{SRV_BTRFS}"), MOUNTED);
+        *f.unit.borrow_mut() = Some(unit_text(UUID, "/"));
+        ensure_with(&f, &|_| {}).unwrap();
+        assert_eq!(f.calls()[0], format!("subvolume {UUID}"));
+        assert!(!f.calls().contains(&"write unit".to_string()));
+    }
+
+    #[test]
+    fn a_missing_disk_of_fstab_is_not_replaced_by_the_system_disk() {
+        for root in [ROOT, EXT4] {
+            let mut f = Fake::on(root, MOUNTED);
+            f.fstab = "# /srv\nUUID=x / ext4 defaults 0 1\nUUID=y /srv/ ext4 defaults,nofail 0 2\n".into();
+            assert!(ensure_with(&f, &|_| {}).unwrap_err().contains("/srv, which is not mounted"));
+            assert!(unavailable_with(&f).is_some());
+            assert!(!under(f.root(), PARENT).exists() && f.calls().is_empty());
+        }
+        // mounted by hand only: not expected; data already in the folder: used as before
+        let mut f = Fake::on(EXT4, "");
+        f.fstab = "UUID=y /srv ext4 noauto 0 2\n".into();
+        ensure_with(&f, &|_| {}).unwrap();
+        let mut f = Fake::on(EXT4, "");
+        f.fstab = "UUID=y /srv ext4 defaults 0 2\n".into();
+        make_folder(&f, true);
+        ensure_with(&f, &|_| {}).unwrap();
+    }
+
     #[test]
     fn an_empty_placeholder_is_mounted_over_a_folder_with_files_is_refused() {
         let f = Fake::new(true);
@@ -673,7 +962,7 @@ mod tests {
         std::fs::set_permissions(dir.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         // the unit is there already, unchanged: not written again
-        *f.unit.borrow_mut() = Some(unit_text(UUID));
+        *f.unit.borrow_mut() = Some(unit_text(UUID, "/"));
         ensure_with(&f, &|_| {}).unwrap();
         assert!(!f.calls().contains(&"write unit".to_string()));
 

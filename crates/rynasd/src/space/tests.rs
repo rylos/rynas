@@ -121,8 +121,8 @@ impl Source for FakeLine<'_> {
 }
 
 impl Env for TestEnv {
-    fn volumes(&self) -> Vec<(String, PathBuf, PathBuf)> {
-        vec![("vol1".into(), self.vol.clone(), self.vol.clone())]
+    fn volumes(&self) -> Vec<super::VolumeRoot> {
+        vec![("vol1".into(), self.vol.clone(), Some(self.vol.clone()))]
     }
     fn space(&self, _: &Path) -> Option<(u64, u64)> {
         let hook = self.on_space.lock().unwrap().take();
