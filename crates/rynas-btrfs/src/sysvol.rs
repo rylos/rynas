@@ -372,6 +372,8 @@ pub trait SysvolOps {
     /// `/etc/fstab`.
     fn fstab(&self) -> String;
     fn write_unit(&self, text: &str) -> Result<(), String>;
+    /// Repairs the mode of a unit written 0600 ([`make_readable`]).
+    fn unit_readable(&self) -> Result<(), String>;
     fn systemctl(&self, args: &[&str], log: &dyn Fn(&str)) -> Result<(), String>;
 }
 
@@ -462,7 +464,12 @@ pub fn ensure_with(ops: &dyn SysvolOps, log: &dyn Fn(&str)) -> Result<PathBuf, S
     let dir = under(root, SYSTEM_VOLUME_DIR);
     let parent = ready_parent(root, uid, log)?;
     match mount_state(&ops.mountinfo()) {
-        MountState::Mounted => {}
+        MountState::Mounted => {
+            // only the journal suffers from it: never a reason to refuse the folder
+            if let Err(e) = ops.unit_readable() {
+                log(&format!("warning: {e}"));
+            }
+        }
         MountState::Wrong(why) => return Err(why),
         MountState::NotMounted => {
             // a placeholder may be mounted over, data never
@@ -609,6 +616,29 @@ impl HostSysvol {
     }
 }
 
+/// 0644 for a unit that versions up to 0.9.112 wrote 0600 (rynasd's umask): systemd logs a
+/// "marked world-inaccessible" line every time it reads one. Any other mode is left alone,
+/// a missing file and a link too.
+fn make_readable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let m = f.metadata()?;
+    if m.is_file() && m.mode() & 0o7777 == 0o600 {
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+    Ok(())
+}
+
 impl SysvolOps for HostSysvol {
     fn root(&self) -> &Path {
         Path::new("/")
@@ -667,10 +697,16 @@ impl SysvolOps for HostSysvol {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
             .map_err(|e| format!("{tmp}: {e}"))?;
-        f.write_all(text.as_bytes())
+        // rynasd's UMask=0077 strips the mode given to open
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .and_then(|()| f.write_all(text.as_bytes()))
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("{tmp}: {e}"))?;
         std::fs::rename(&tmp, UNIT_PATH).map_err(|e| format!("{UNIT_PATH}: {e}"))
+    }
+
+    fn unit_readable(&self) -> Result<(), String> {
+        make_readable(Path::new(UNIT_PATH)).map_err(|e| format!("{UNIT_PATH}: {e}"))
     }
 
     fn systemctl(&self, args: &[&str], log: &dyn Fn(&str)) -> Result<(), String> {
@@ -804,6 +840,10 @@ mod tests {
             *self.unit.borrow_mut() = Some(text.into());
             Ok(())
         }
+        fn unit_readable(&self) -> Result<(), String> {
+            make_readable(&self.root.path().join(UNIT))
+                .map_err(|e| e.to_string())
+        }
         fn systemctl(&self, args: &[&str], _: &dyn Fn(&str)) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("systemctl {}", args.join(" ")));
             if args.contains(&"--now") && self.mounts {
@@ -836,6 +876,29 @@ mod tests {
         assert_eq!(f.calls().len(), 4);
         let mode = std::fs::metadata(under(f.root(), PARENT)).unwrap().mode() & 0o7777;
         assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn a_unit_written_0600_is_made_readable_once_mounted() {
+        let f = Fake::new(true);
+        ensure_with(&f, &|_| {}).unwrap();
+        let unit = f.root().join(UNIT);
+        std::fs::write(&unit, "x").unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&unit, std::fs::Permissions::from_mode(m)).unwrap();
+        let now = || std::fs::metadata(&unit).unwrap().mode() & 0o7777;
+        mode(0o600);
+        ensure_with(&f, &|_| {}).unwrap();
+        assert_eq!(now(), 0o644);
+        // a mode somebody chose stays
+        mode(0o640);
+        ensure_with(&f, &|_| {}).unwrap();
+        assert_eq!(now(), 0o640);
+        // through a link nothing is touched
+        mode(0o600);
+        let link = f.root().join("link");
+        std::os::unix::fs::symlink(&unit, &link).unwrap();
+        make_readable(&link).unwrap();
+        assert_eq!(now(), 0o600);
     }
 
     const SRV_UUID: &str = "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
