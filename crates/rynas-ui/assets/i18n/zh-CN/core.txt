@@ -5800,6 +5800,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09112.srv.title	系统存储卷可位于挂载在 /srv 的独立磁盘
+news.09112.srv.text	如果 /srv 挂载了独立磁盘，系统存储卷就位于该磁盘上，并显示其实际空间。如果该磁盘缺失，存储卷将不可用，也不会改为写入系统磁盘。
 news.09111.silence.title	已静默的通知不再需要处理
 news.09111.silence.text	这些通知会自动确认并保留在历史记录中。静默结束时仍未恢复的问题会重新显示并发送通知。
 news.09110.clean.title	清理创建中断的存储卷

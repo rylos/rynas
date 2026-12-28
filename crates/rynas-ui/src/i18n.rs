@@ -7191,6 +7191,8 @@ dict! { BLOB, LENS;
     "news.open" => "Open";
     "news.kind.new" => "New";
     "news.kind.fix" => "Fixed";
+    "news.09112.srv.title" => "System volume on a separate disk at /srv";
+    "news.09112.srv.text" => "With a separate disk mounted at /srv, the System volume is on that disk and shows its real space. If the disk is missing, the volume is not available, and nothing is written to the system disk in its place.";
     "news.09111.silence.title" => "Silenced notifications ask for nothing";
     "news.09111.silence.text" => "They are acknowledged on their own and stay in the history. A problem still open when its silence ends is shown and sent again.";
     "news.09110.clean.title" => "Clean up an interrupted volume";

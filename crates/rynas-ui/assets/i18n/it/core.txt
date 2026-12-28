@@ -5085,6 +5085,8 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09112.srv.title	Volume Sistema su un disco separato in /srv
+news.09112.srv.text	Con un disco separato montato in /srv, il volume Sistema sta su quel disco e ne mostra lo spazio reale. Se il disco manca, il volume non è disponibile e niente viene scritto al suo posto sul disco di sistema.
 news.09111.silence.title	Le notifiche silenziate non chiedono più niente
 news.09111.silence.text	Risultano già viste e restano nella cronologia. Un problema ancora aperto alla fine del silenzio torna in elenco e viene inviato.
 news.09110.clean.title	Ripulire un volume interrotto
