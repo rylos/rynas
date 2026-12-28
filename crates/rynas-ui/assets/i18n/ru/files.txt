@@ -371,7 +371,7 @@ files.transfers.elapsed	Прошло
 files.transfers.n_s	{n}/с
 files.transfers.method_verify	проверка
 files.transfers.writing_disks	Запись на диски
-files.transfers.in_d	через {d}
+files.transfers.in_d	за {d}
 files.transfers.average_s	в среднем {s}
 files.transfers.n_skipped	Пропущено: {n}
 files.transfers.pause	Приостановить

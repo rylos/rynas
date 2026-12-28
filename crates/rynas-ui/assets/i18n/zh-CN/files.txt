@@ -341,7 +341,7 @@ files.transfers.elapsed	已用时间
 files.transfers.n_s	{n}/s
 files.transfers.method_verify	校验
 files.transfers.writing_disks	正在写入磁盘
-files.transfers.in_d	{d}后
+files.transfers.in_d	用时 {d}
 files.transfers.average_s	平均速度 {s}
 files.transfers.n_skipped	已跳过 {n} 项
 files.transfers.pause	暂停
