@@ -12,7 +12,7 @@ Written in Rust. Built for power users, usable by anyone.
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue"></a>
   <img alt="Debian 13" src="https://img.shields.io/badge/Debian-13%20trixie-a80030">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-orange">
-  <img alt="Status: beta" src="https://img.shields.io/badge/status-beta-blue">
+  <img alt="Status: release candidate" src="https://img.shields.io/badge/status-release%20candidate-blue">
 </p>
 
 <p align="center">
@@ -35,8 +35,8 @@ Install Debian your way, add one package, and the server becomes a NAS you run f
 browser. Underneath it is all plain Debian: mdadm, LVM, btrfs, Samba, NFS, systemd, Docker Compose.
 
 > [!NOTE]
-> **Beta.** Every main feature is in place and runs daily on real NAS hardware; expect rough
-> edges until 1.0, and keep backups.
+> **Release candidate.** Every main feature is in place and runs daily on real NAS hardware; what
+> is left before 1.0 is testing and fixes. Reports are welcome, and keep backups.
 
 ## Light, measured
 
