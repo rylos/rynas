@@ -889,6 +889,20 @@ async fn volume_create(
                 out.header_backup.as_deref().unwrap_or("?")
             ));
             }
+            // the volume is there: without its scrub it is still a good volume
+            let (cfg, who, ctx) = (ops.config().clone(), m.user.clone(), m.ctx.clone());
+            let label = plan_req.label.clone();
+            let added = tokio::task::spawn_blocking(move || {
+                crate::system_tasks::add_scrub(&cfg, &who, &label, &format!("/{label}"), &|l| ctx.log(l))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match added {
+                Ok(true) => m.log("a data scrub runs every month, on a Sunday at 02:00: it can be changed in Scheduled tasks"),
+                Ok(false) => {}
+                Err(e) => m.log(&format!("WARNING: the monthly data scrub was not scheduled ({e}): schedule it from the volume's page")),
+            }
             Ok(())
         },
     )?;

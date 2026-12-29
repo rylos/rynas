@@ -1797,3 +1797,107 @@ pub mod system {
         want
     }
 }
+
+/// The monthly data scrub of a btrfs volume: made with every new volume, and offered on the
+/// page of a volume that has none. A task like any the user makes (changed, turned off or
+/// deleted on the Task Scheduler page).
+pub mod scrub {
+    use rynas_schedule::{Nth, TimeOfDay};
+
+    use super::{NotifyPolicy, Overlap, Recurrence, RunPolicy, ScheduledTask, TaskAction, TaskOwner, TaskTrigger};
+
+    /// The Sunday nights the volumes are spread over, in the order they are given out. The
+    /// first Sunday comes last: Debian checks the md arrays then.
+    const NIGHTS: [Nth; 4] = [Nth::Second, Nth::Third, Nth::Fourth, Nth::First];
+    /// Local hour of the scrub.
+    pub const HOUR: u8 = 2;
+    /// A last scrub older than this is worth a word (a monthly one is at most 35 days apart).
+    pub const OLD_DAYS: u64 = 60;
+
+    fn sunday(nth: Nth) -> String {
+        Recurrence::MonthlyNth { nth, weekday: 6, times: vec![TimeOfDay::new(HOUR, 0)] }.to_calendar().unwrap_or_default()
+    }
+
+    /// `t` scrubs the filesystem mounted at one of `mountpoints` (on or off).
+    pub fn covers(t: &ScheduledTask, mountpoints: &[String]) -> bool {
+        let clean = |p: &str| if p.len() > 1 { p.trim_end_matches('/').to_string() } else { p.to_string() };
+        matches!(&t.action, TaskAction::Scrub { filesystem } if mountpoints.iter().any(|m| clean(m) == clean(filesystem)))
+    }
+
+    /// The task for the volume `label` mounted at `mountpoint`, shown as `name`: once a month
+    /// on a Sunday night, the one fewest scrubs among `tasks` use; an id none of them has.
+    pub fn monthly(label: &str, name: &str, mountpoint: &str, tasks: &[ScheduledTask]) -> ScheduledTask {
+        let used = |n: Nth| {
+            let cal = sunday(n);
+            tasks.iter().filter(|t| matches!(t.action, TaskAction::Scrub { .. }) && t.trigger.on_calendar().as_deref() == Some(cal.as_str())).count()
+        };
+        let mut night = NIGHTS[0];
+        for n in NIGHTS {
+            if used(n) < used(night) {
+                night = n;
+            }
+        }
+        let slug: String = label.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(32).collect();
+        let slug = slug.trim_matches('-');
+        let base = format!("scrub-{}", if slug.is_empty() { "volume" } else { slug });
+        let id = (1u32..)
+            .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+            .find(|id| !tasks.iter().any(|t| t.id == *id))
+            .unwrap_or_default();
+        ScheduledTask {
+            id,
+            name: name.into(),
+            description: String::new(),
+            enabled: true,
+            action: TaskAction::Scrub { filesystem: mountpoint.into() },
+            trigger: TaskTrigger::Calendar { on_calendar: sunday(night), cron: None, persistent: true, randomized_delay_s: 0 },
+            timeout_s: None,
+            nice: None,
+            io_weight: None,
+            notify: NotifyPolicy::OnFailure,
+            notify_output: false,
+            owner: TaskOwner::User,
+            policy: RunPolicy { overlap: Some(Overlap::Skip), ..RunPolicy::default() },
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_volumes_get_different_sunday_nights() {
+            let mut tasks = Vec::new();
+            for v in ["vol1", "vol2", "vol3", "vol4", "vol5"] {
+                let t = monthly(v, v, &format!("/{v}"), &tasks);
+                tasks.push(t);
+            }
+            let cals: Vec<String> = tasks.iter().filter_map(|t| t.trigger.on_calendar()).collect();
+            assert_eq!(
+                cals,
+                ["Sun *-*-08..14 02:00:00", "Sun *-*-15..21 02:00:00", "Sun *-*-22..28 02:00:00", "Sun *-*-01..07 02:00:00", "Sun *-*-08..14 02:00:00"]
+            );
+            // the preset the editor shows, not an advanced expression
+            assert!(Recurrence::from_calendar(&cals[0]).is_some());
+        }
+
+        #[test]
+        fn ids_are_valid_and_free() {
+            let a = monthly("My Vol", "x", "/a", &[]);
+            assert_eq!(a.id, "scrub-my-vol");
+            let b = monthly("my_vol", "x", "/b", std::slice::from_ref(&a));
+            assert_eq!(b.id, "scrub-my-vol-2");
+            assert_eq!(monthly("数据", "x", "/c", &[]).id, "scrub-volume");
+        }
+
+        #[test]
+        fn a_task_covers_its_filesystem_by_any_mountpoint() {
+            let t = monthly("vol1", "x", "/vol1", &[]);
+            assert!(covers(&t, &["/srv/a".into(), "/vol1/".into()]));
+            assert!(!covers(&t, &["/".into(), "/vol10".into()]));
+            let root = monthly("system", "x", "/", &[]);
+            assert!(covers(&root, &["/".into()]));
+            assert!(!covers(&root, &["/vol1".into()]));
+        }
+    }
+}

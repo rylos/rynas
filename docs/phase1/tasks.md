@@ -265,6 +265,13 @@ hardware daemon's temperature reads keep disks awake by their own choice.
   them together stay within 32 MiB, the oldest going first.
 - **Scheduled scrub**: `btrfs scrub start|resume -B -d -c 3` (idle I/O class), progress from
   `btrfs scrub status -R` every 10 s while it runs (in the unit or in rynasd).
+  Every volume created by rynas gets one (`system_tasks::add_scrub`, task `scrub-<label>`): once a
+  month, on a Sunday at 02:00, volumes spread over the second, third, fourth and first Sunday
+  (`rynas_api_types::scheduler::scrub`; mdadm's own check takes the first). It is a user's task:
+  changed, turned off or deleted in Scheduled tasks, never made again. The page of a mounted btrfs
+  volume without one (made before, or elsewhere, the system included) says so and offers it. A
+  volume of rynas that is not mounted is refused (`jobs::check_mounted`), else btrfs would scrub
+  the filesystem below its empty folder.
 - **Updates page**: `GET /v1/updates` never runs apt's simulations when apt's state changed:
   it answers the last status marked `refreshing` and task `updates.status` computes the new one
   (the page reads it again when that task ends). Each computed status is saved with the times

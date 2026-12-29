@@ -18,6 +18,7 @@
 
 use rynas_api_types::dedup::{DEDUP_KEY, DedupConfig};
 use rynas_api_types::docker::DockerSettings;
+use rynas_api_types::scheduler::scrub;
 use rynas_api_types::scheduler::system::{self, keep_options};
 use rynas_api_types::scheduler::{ScheduledTask, SchedulerConfig, TaskAction};
 use rynas_api_types::updates::{AutoUpdates, KernelPolicy};
@@ -250,6 +251,29 @@ pub fn apply_pc(cfg: &Config, who: &str, hour: u8) -> Result<Option<u64>, String
     .map_err(|e| e.to_string())
 }
 
+/// The monthly scrub of a volume just created (`mountpoint`), applied at once; nothing when a
+/// task scrubs it already. `Ok(true)`: a task was added.
+pub fn add_scrub(cfg: &Config, who: &str, label: &str, mountpoint: &str, log: &dyn Fn(&str)) -> Result<bool, String> {
+    if !cfg.keys().iter().any(|k| k == SCHEDULER_KEY) {
+        return Ok(false);
+    }
+    let comment = format!("monthly data scrub of volume {label}");
+    cfg.apply_update(who, SCHEDULER_KEY, &comment, log, |cur| {
+        let mut doc: SchedulerConfig = match cur {
+            Some(v) => serde_json::from_value(v).map_err(|e| e.to_string())?,
+            None => SchedulerConfig::default(),
+        };
+        if doc.tasks.iter().any(|t| scrub::covers(t, &[mountpoint.to_string()])) {
+            return Ok(None);
+        }
+        let t = normalize_task(scrub::monthly(label, &format!("Data scrub of {label}"), mountpoint, &doc.tasks))?;
+        doc.tasks.push(t);
+        serde_json::to_value(doc).map(Some).map_err(|e| e.to_string())
+    })
+    .map(|rev| rev.is_some())
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +380,13 @@ mod tests {
         assert!(timer.contains("OnCalendar=*-*-* 03:00:00\nPersistent=true\n"), "{timer}");
         assert!(sys.state().calls.iter().any(|c| c.contains("rynas-task-updates-check.timer")));
         assert_eq!(ensure(&cfg, Some(3), &|_| {}).unwrap(), None);
+        // a new volume gets its scrub once, on a night of its own
+        assert!(add_scrub(&cfg, "admin", "vol1", "/vol1", &|_| {}).unwrap());
+        assert!(!add_scrub(&cfg, "admin", "vol1", "/vol1", &|_| {}).unwrap());
+        assert!(add_scrub(&cfg, "admin", "vol2", "/vol2", &|_| {}).unwrap());
+        let timer = |id: &str| std::fs::read_to_string(root.join(format!("etc/systemd/system/rynas-task-{id}.timer"))).unwrap();
+        assert!(timer("scrub-vol1").contains("OnCalendar=Sun *-*-08..14 02:00:00\nPersistent=true\n"), "{}", timer("scrub-vol1"));
+        assert!(timer("scrub-vol2").contains("OnCalendar=Sun *-*-15..21 02:00:00\n"), "{}", timer("scrub-vol2"));
         // a new maintenance hour, at once
         assert!(apply_pc(&cfg, "admin", 4).unwrap().is_some());
         let timer = std::fs::read_to_string(root.join("etc/systemd/system/rynas-task-pc-maintenance.timer")).unwrap();

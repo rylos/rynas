@@ -1503,6 +1503,15 @@ sto.err.reset_title	Azzerare i contatori di errori di {name}?
 sto.err.reset_text	I contatori di errori di tutti i dispositivi di {name} tornano a zero; i valori attuali restano nel log dell'attività. Gli errori successivi all'azzeramento si vedranno di nuovo.
 sto.err.reset_done	Contatori di errori azzerati
 sto.scrub_stop	Interrompi la pulizia dati
+sto.scrub_sched	Pianificazione
+sto.scrub_off	Disattivata
+sto.scrub_edit	Modificala nelle Attività pianificate
+sto.scrub_none	Nessuna pulizia dati pianificata: un dato rovinato si noterebbe solo quando qualcosa lo legge. Quella mensile parte di domenica alle 2 di notte e dà la precedenza ai backup.
+sto.scrub_plan	Pianifica ogni mese
+sto.scrub_task	Pulizia dati di {name}
+wiz.scrub_note	Una volta al mese, di domenica alle 2 di notte, rynas verifica tutti i dati di questo volume. Puoi cambiare l'orario nelle Attività pianificate.
+sto.scrub_old.one	L'ultima pulizia dati è di {n} giorno fa.
+sto.scrub_old.other	L'ultima pulizia dati è di {n} giorni fa.
 run_now	Esegui ora
 sto.scrub_title	Pulizia dati su {name}
 sto.scrub_start	Avvia la pulizia dati

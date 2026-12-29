@@ -1618,7 +1618,7 @@ sto.missing_members	缺失的成员设备：{n}
 sto.scrub_errors	发现错误
 sto.scrub_finished	未发现错误
 sto.scrub_aborted	中断
-never_run	永远不要跑
+never_run	从未运行
 sto.scrub_text	逐块读取数据并验证校验和，发现错误时使用冗余副本修复。RAID 奇偶校验还会检查阵列。
 sto.started	开始时间
 sto.duration	耗时
@@ -1661,7 +1661,15 @@ sto.err.reset_title	重置「{name}」的设备错误计数？
 sto.err.reset_text	「{name}」中所有设备的错误计数将归零，原计数会保留在任务日志中。之后发生的错误会重新计数。
 sto.err.reset_done	设备错误计数已重置
 sto.scrub_stop	停止校验
-run_now	现在就跑
+sto.scrub_sched	计划
+sto.scrub_off	已关闭
+sto.scrub_edit	在计划任务中修改
+sto.scrub_none	未安排数据校验：损坏的数据只有在被读取时才会发现。每月校验在周日凌晨 2 点运行，并会让位于备份任务。
+sto.scrub_plan	每月校验
+sto.scrub_task	数据校验：{name}
+wiz.scrub_note	rynas 每月一次在周日凌晨 2 点校验此存储卷的全部数据。可在计划任务中修改。
+sto.scrub_old.other	上次数据校验是 {n} 天前。
+run_now	立即运行
 sto.scrub_title	校验 {name} 的数据
 sto.scrub_start	开始校验
 sto.md_check	同时执行 RAID 奇偶校验

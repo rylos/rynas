@@ -11,6 +11,7 @@ use rynas_api_types::storage::{
     DiskContent, DiskSummary, FlexBlocker, FlexLayout, FlexPending, MdArray, UnfinishedVolume, ScrubState, ScrubStatus, MemberRole, RaidLevel, RecoveryKey, StoragePlan, SubvolumeInfo, VolumeSettings, VolumeStandby,
     VolumeSettingsState,
 };
+use rynas_api_types::scheduler::{ScheduledTask, TaskTrigger, TaskView, scrub};
 use rynas_api_types::{TaskInfo, TaskStarted, TaskStatus};
 use serde_json::{Value, json};
 
@@ -25,7 +26,7 @@ use crate::api;
 use crate::form::{SaveBar, form_error, save_bar_with, spinner};
 use crate::i18n::{self, t, tf, tr};
 use crate::icons::{self, Icon};
-use crate::ui::{self, EmptyState, ErrorBox, Meter, Modal, Notice, Skeleton, Status, Tone, WidgetHead, kv_row, typed_confirm, usage_tone};
+use crate::ui::{self, EmptyState, ErrorBox, Meter, Modal, Notice, Remote, Skeleton, Status, Tone, WidgetHead, kv_row, typed_confirm, usage_tone};
 
 // ------------------------------------------------------------------ flow: plan → confirm → task
 
@@ -391,10 +392,12 @@ pub fn VolumePage() -> impl IntoView {
     let own_scrub = RwSignal::new(None::<String>);
     // the scrub card's Stop: kept here, the card is built again at every inventory refresh
     let stop = ScrubStop { stage: RwSignal::new(Stage::Form), busy: RwSignal::new(false), error: RwSignal::new(None) };
+    let plan = ScrubPlan { tasks: Remote::with_config("/api/v1/scheduler/tasks"), busy: RwSignal::new(false), error: RwSignal::new(None) };
     Effect::new(move |prev: Option<()>| {
         id.track();
         // another volume: not the previous one's task or error
         if prev.is_some() {
+            plan.error.set(None);
             stop.stage.set(Stage::Form);
             stop.error.set(None);
         }
@@ -426,7 +429,7 @@ pub fn VolumePage() -> impl IntoView {
                         </div>
                     }
                     .into_any(),
-                    Some(v) => volume_view(v, modal, selected, stop),
+                    Some(v) => volume_view(v, modal, selected, stop, plan),
                 }}
                 {move || stable.get().map(|st| view! {
                     <div class="grid vol-detail">
@@ -482,7 +485,7 @@ struct ScrubStop {
     error: RwSignal<Option<String>>,
 }
 
-fn volume_view(vol: Vol, modal: RwSignal<Open>, selected: RwSignal<Option<String>>, stop: ScrubStop) -> AnyView {
+fn volume_view(vol: Vol, modal: RwSignal<Open>, selected: RwSignal<Option<String>>, stop: ScrubStop, plan: ScrubPlan) -> AnyView {
     let s = super::sto();
     let (tone, key) = health(vol.health);
     let level = vol.level_text();
@@ -547,7 +550,7 @@ fn volume_view(vol: Vol, modal: RwSignal<Open>, selected: RwSignal<Option<String
             {vol.fs.as_ref().filter(|f| super::btrfs::multi_device(f)).map(|_| {
                 super::btrfs::devices_card(&vol, Callback::new(move |r| modal.set(if r == super::btrfs::Repair::Scrub { Open::Scrub } else { Open::Btrfs(r) })), selected)
             })}
-            {(!vol.locked && !waiting && vol.fs.is_some()).then(|| scrub_card(&vol, modal, stop))}
+            {(!vol.locked && !waiting && vol.fs.is_some()).then(|| scrub_card(&vol, modal, stop, plan))}
             {(!vol.locked).then(|| super::btrfs::errors_card(&vol, Callback::new(move |_| modal.set(Open::ResetErrors)), selected))}
         </div>
     }
@@ -748,7 +751,75 @@ fn raid_card(a: MdArray, selected: RwSignal<Option<String>>) -> AnyView {
     .into_any()
 }
 
-fn scrub_card(v: &Vol, modal: RwSignal<Open>, stop: ScrubStop) -> AnyView {
+/// The scheduled scrubs, and the request of the button that adds one: kept by the page, the
+/// card is built again at every inventory refresh.
+#[derive(Clone, Copy)]
+struct ScrubPlan {
+    tasks: Remote<Vec<TaskView>>,
+    busy: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+}
+
+/// When the volume is scrubbed on its own; without a schedule, the button that makes the
+/// monthly one. A schedule turned off is the user's choice: shown, not warned about.
+fn scrub_schedule(v: &Vol, plan: ScrubPlan) -> AnyView {
+    let ScrubPlan { tasks, busy, error } = plan;
+    let mounts = v.fs.as_ref().map(|f| f.mountpoints.clone()).unwrap_or_default();
+    let Some(mount) = v.mountpoint.clone() else { return ().into_any() };
+    let last = v.fs.as_ref().and_then(|f| f.scrub.as_ref()).filter(|s| s.status == ScrubState::Finished).and_then(|s| s.started_ms);
+    let days = last.map(|ms| ((js_sys::Date::now() - ms as f64) / 86_400_000.0).max(0.0) as u64).filter(|d| *d > scrub::OLD_DAYS);
+    let label = if mount == "/" { "system".to_string() } else { v.id.clone() };
+    let vol_name = v.name.clone();
+    let add = Callback::new(move |_: ()| {
+        if busy.get_untracked() {
+            return;
+        }
+        let list: Vec<ScheduledTask> = tasks.data.with_untracked(|d| d.iter().flatten().map(|v| v.task.clone()).collect());
+        let task = scrub::monthly(&label, &tf("sto.scrub_task", &[("name", &vol_name)]), &mount, &list);
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match api::post::<_, TaskView>("/api/v1/scheduler/tasks", Some(&task)).await {
+                Ok(_) => {
+                    crate::config::apply_now(&[crate::config::keys::SCHEDULER], error).await;
+                    tasks.reload();
+                }
+                Err(e) => {
+                    let _ = error.try_set(Some(e.text()));
+                }
+            }
+            let _ = busy.try_set(false);
+        });
+    });
+    view! {
+        {move || tasks.data.with(|d| d.as_ref().map(|l| {
+            let mine: Vec<&TaskView> = l.iter().filter(|t| scrub::covers(&t.task, &mounts) && t.task.trigger != TaskTrigger::Manual).collect();
+            if mine.is_empty() {
+                return ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! {
+                    <span>{tr("sto.scrub_none")}</span>
+                    <button class="btn primary sm row-end" type="button" disabled=move || busy.get() on:click=move |_| add.run(())>{spinner(busy)}{tr("sto.scrub_plan")}</button>
+                }.into_any()).into_any();
+            }
+            let on = mine.iter().any(|t| t.task.enabled);
+            let when = mine.iter().filter(|t| t.task.enabled).map(|t| crate::pages::scheduler::trigger_text(&t.task.trigger)).collect::<Vec<_>>().join("; ");
+            let next = mine.iter().filter(|t| t.task.enabled).filter_map(|t| t.status.next_run_ms).min();
+            view! {
+                <dl class="kvs">
+                    {kv_row("sto.scrub_sched", sig(if on { when } else { t("sto.scrub_off").to_string() }), "")}
+                    {next.map(|ms| kv_row("sch.col.next", sig(i18n::datetime(ms)), "tnum"))}
+                </dl>
+                {days.filter(|_| on).map(|n| ui::note(Tone::Warn, icons::TRIANGLE_ALERT, view! { {i18n::tn("sto.scrub_old", n, &[])} }.into_any()))}
+                <p class="small"><a href="/system/scheduler">{tr("sto.scrub_edit")}</a></p>
+            }
+            .into_any()
+        }))}
+        {form_error(error)}
+    }
+    .into_any()
+}
+
+fn scrub_card(v: &Vol, modal: RwSignal<Open>, stop: ScrubStop, plan: ScrubPlan) -> AnyView {
+    let schedule = scrub_schedule(v, plan);
     // "never" carries btrfs's totals only: nothing to show but the state
     let sc = v.fs.as_ref().and_then(|f| f.scrub.clone()).filter(|s| s.status != ScrubState::Never);
     let running = sc.as_ref().is_some_and(|s| s.status == ScrubState::Running);
@@ -787,6 +858,7 @@ fn scrub_card(v: &Vol, modal: RwSignal<Open>, stop: ScrubStop) -> AnyView {
                     </dl>
                 }
             })}
+            {schedule}
             {managed.then(|| view! {
                 <div class="card-actions">
                     {if running {

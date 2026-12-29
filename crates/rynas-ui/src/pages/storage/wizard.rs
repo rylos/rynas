@@ -603,6 +603,7 @@ fn step_review(
             Some(Ok(p)) => view! {
                 {p.valid.then(|| erase_box(&chosen.get_untracked()))}
                 {plan_view(&p)}
+                {p.valid.then(|| view! { <p class="muted small free-note"><Icon icon=icons::SHIELD_CHECK size=14 />{tr("wiz.scrub_note")}</p> })}
                 {p.valid.then(|| typed_confirm(label.get_untracked(), typed))}
             }
             .into_any(),

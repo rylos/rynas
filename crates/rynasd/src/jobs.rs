@@ -13,6 +13,7 @@ use rynas_api_types::scheduler::{ScheduledTask, SmartTestKind, TaskAction};
 use rynas_api_types::snapshots::SnapshotsConfig;
 use rynas_btrfs::SNAPSHOTS_KEY;
 use rynas_btrfs::btrbk::parse_report;
+use rynas_storage::mounts::parse_mountinfo;
 use rynas_tasks::Cmd;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +24,44 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 const SCRUB_TIMEOUT: Duration = Duration::from_secs(72 * 3600);
 const SMART_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Refuses the scrub of a volume of rynas that is not mounted (locked, a disk missing): btrfs
+/// would scrub the filesystem its empty folder is on, and call the volume good.
+fn check_mounted(p: &Protection, filesystem: &str) -> Res<()> {
+    let doc = match p.ops.config.applied(rynas_storage::domain::VOLUMES_KEY) {
+        Ok(Some(v)) => serde_json::from_value::<rynas_api_types::storage::StorageVolumes>(v).unwrap_or_default(),
+        // no volume of rynas (or no such key in this setup)
+        _ => return Ok(()),
+    };
+    let ours: Vec<&str> = doc.volumes.iter().map(|v| v.mountpoint.as_str()).collect();
+    if not_mounted(&crate::places::mountinfo(), &ours, filesystem) {
+        return Err(crate::protection::conflict("not_mounted", format!("volume {filesystem} is not mounted (locked, or a disk is missing): nothing was checked")));
+    }
+    Ok(())
+}
+
+/// `path` is the mountpoint of one of the volumes `ours` and nothing is mounted there.
+fn not_mounted(mountinfo: &str, ours: &[&str], path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    ours.iter().any(|m| m.trim_end_matches('/') == path) && !parse_mountinfo(mountinfo).iter().any(|m| m.mountpoint == path)
+}
+
+#[cfg(test)]
+mod mounted_tests {
+    use super::not_mounted;
+
+    #[test]
+    fn a_locked_volume_is_not_scrubbed_as_the_system_disk() {
+        let root = "22 1 0:20 / / rw - btrfs /dev/sda2 rw\n";
+        let both = format!("{root}40 22 0:44 / /vol1 rw - btrfs /dev/mapper/rynas-vol1 rw\n");
+        assert!(not_mounted(root, &["/vol1"], "/vol1"));
+        assert!(not_mounted(root, &["/vol1"], "/vol1/"));
+        assert!(!not_mounted(&both, &["/vol1"], "/vol1"));
+        // the system, and a path rynas knows nothing about, are left to btrfs
+        assert!(!not_mounted(root, &["/vol1"], "/"));
+        assert!(!not_mounted(root, &[], "/data"));
+    }
+}
+
 /// Starts the rynasd task of an internal action; returns its UPID.
 pub async fn spawn(p: &Arc<Protection>, t: &ScheduledTask, user: &str) -> Res<String> {
     match &t.action {
@@ -31,6 +70,7 @@ pub async fn spawn(p: &Arc<Protection>, t: &ScheduledTask, user: &str) -> Res<St
             crate::replication::spawn_transfer(p, job, target, user).await
         }
         TaskAction::Scrub { filesystem } => {
+            check_mounted(p, filesystem)?;
             let cmd = Cmd::new("btrfs")
                 .args(["scrub", "start", "-B", "-d", "-c", "3"])
                 .arg(filesystem)
@@ -145,6 +185,7 @@ pub enum PlanReport {
 pub async fn plan(p: &Arc<Protection>, t: &ScheduledTask) -> Res<Option<JobPlan>> {
     match &t.action {
         TaskAction::Scrub { filesystem } => {
+            check_mounted(p, filesystem)?;
             let guard = crate::fslock::FsLocks::global()
                 .heavy_paths(&[filesystem], "btrfs.scrub")
                 .await;
