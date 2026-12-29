@@ -43,14 +43,15 @@ browser. Underneath it is all plain Debian: mdadm, LVM, btrfs, Samba, NFS, syste
 | | |
 |---|---|
 | **Idle memory** | **~16 MB** of its own memory for the whole manager: daemon 10 MB + web server 6 MB (~51 MB resident with the program code: 40 + 11) |
-| **API answers** | **0.5 ms** for the full storage tree (median of 20 requests) |
+| **API answers** | **under 1 ms** for the full storage tree (median of 20 requests) |
 | **Download** | one **39 MB** `.deb`; the whole interface loads as **~2 MB** of compressed WebAssembly |
 | **Runs daily on** | a 2014 dual-core Celeron J1800 with **2 GB of RAM**, with room to spare |
 
 <sub>Measured on rynas 0.9.26, idle: a DS920+ (Celeron J4125, 4 GB) running Debian 13 through
 synodeb, and a QNAP HS-251 (Celeron J1800, 2 GB). Own memory is the anonymous memory in `smaps_rollup`; the
 rest of the resident size is the program code mapped from disk, which the kernel can drop and
-reload. The optional HTTPS proxy, rynas-caddy, adds 17 MB of its own (61 MB resident). API time: `curl` on rynasd's Unix socket.</sub>
+reload. The optional HTTPS proxy, rynas-caddy, adds 17 MB of its own (61 MB resident). API time: `curl` on rynasd's
+Unix socket of the DS920+, rynas 0.9.112.</sub>
 
 ## Why rynas
 
