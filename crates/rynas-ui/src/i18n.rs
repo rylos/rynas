@@ -570,6 +570,8 @@ dict! { BLOB, LENS;
     "bar.demo" => "Demo data";
     "bar.demo_hint" => "The API is not responding: showing demo data";
     "bar.live" => "Live";
+    "newver.text" => "rynas was updated to {version}: this page still shows the previous version.";
+    "newver.reload" => "Reload";
     "bar.offline" => "Offline";
     "bar.connecting" => "Connecting…";
     "bar.logout" => "Sign out";

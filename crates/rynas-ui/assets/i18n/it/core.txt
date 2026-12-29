@@ -30,6 +30,8 @@ bar.open_menu	Apri menu
 bar.demo	Dati demo
 bar.demo_hint	L'API non risponde: vengono mostrati dati dimostrativi
 bar.live	In tempo reale
+newver.text	rynas è stato aggiornato alla {version}: questa pagina mostra ancora la versione precedente.
+newver.reload	Ricarica
 bar.offline	Non connesso
 bar.connecting	Connessione…
 bar.logout	Esci

@@ -512,6 +512,8 @@ impl Live {
     /// (a task that ended, a notification, a restore request, a phone on USB) are lost. The
     /// hardware, UPS, removable drives and Docker readings come again on connect by themselves.
     fn resync_all(self) {
+        // a restart of the NAS or an update of rynas may be what cut the stream
+        self.refresh_system();
         crate::tasks::tasks().reload();
         crate::config::changed();
         if let Some(n) = crate::notify::server() {

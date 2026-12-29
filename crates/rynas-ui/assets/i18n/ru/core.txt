@@ -30,6 +30,8 @@ bar.open_menu	Открыть меню
 bar.demo	Демо-данные
 bar.demo_hint	API не отвечает: показаны демо-данные
 bar.live	Онлайн
+newver.text	rynas обновлён до версии {version}: эта страница ещё показывает предыдущую.
+newver.reload	Перезагрузить
 bar.offline	Нет связи
 bar.connecting	Подключение…
 bar.logout	Выйти

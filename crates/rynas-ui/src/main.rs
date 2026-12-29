@@ -23,6 +23,7 @@ mod layout;
 mod live;
 mod markdown;
 mod modules;
+mod new_version;
 mod news;
 mod notify;
 mod pages;

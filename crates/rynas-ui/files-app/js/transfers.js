@@ -429,6 +429,11 @@ function announce(job) {
 
 // ---------- local jobs (uploads) ----------
 
+/** Told to the page around the component: it does not reload itself while files go up. */
+function markUploading() {
+  document.documentElement.toggleAttribute("data-uploading", local.size > 0);
+}
+
 let localSeq = 1;
 export function registerLocal(job, controller) {
   job.id = "u" + localSeq++;
@@ -436,6 +441,7 @@ export function registerLocal(job, controller) {
   job.samples = job.samples || [];
   jobs.set(job.id, job);
   local.set(job.id, controller);
+  markUploading();
   renderAll();
   if (prefs.openDialog) openDialog(job.id);
   return job;
@@ -448,6 +454,7 @@ export function updateLocal(job) {
     seenFinished.add(job.id);
     // nothing more to ask of it: its controller (and the files it holds) can go
     local.delete(job.id);
+    markUploading();
     announce(job);
   }
   renderAll();

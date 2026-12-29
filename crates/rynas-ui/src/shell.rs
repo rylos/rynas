@@ -305,6 +305,7 @@ fn Shell() -> impl IntoView {
                 </Routes>
             </main>
             <div class="dock" node_ref=dock>
+                <crate::new_version::NewVersionBar />
                 <crate::power::PendingPower />
                 <PendingBar />
                 <TaskPanel />

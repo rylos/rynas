@@ -30,6 +30,8 @@ bar.open_menu	打开菜单
 bar.demo	演示数据
 bar.demo_hint	API 无响应，当前显示演示数据。
 bar.live	实时
+newver.text	rynas 已更新到 {version}：此页面仍显示旧版本。
+newver.reload	重新加载
 bar.offline	离线
 bar.connecting	正在连接…
 bar.logout	退出登录
