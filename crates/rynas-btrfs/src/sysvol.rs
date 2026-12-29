@@ -639,6 +639,12 @@ fn make_readable(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The repair of [`make_readable`] on this machine's unit, for the daemon's start: a system
+/// volume already in place may not be asked for again for months.
+pub fn repair_unit_mode() -> Result<(), String> {
+    make_readable(Path::new(UNIT_PATH)).map_err(|e| format!("{UNIT_PATH}: {e}"))
+}
+
 impl SysvolOps for HostSysvol {
     fn root(&self) -> &Path {
         Path::new("/")
@@ -706,7 +712,7 @@ impl SysvolOps for HostSysvol {
     }
 
     fn unit_readable(&self) -> Result<(), String> {
-        make_readable(Path::new(UNIT_PATH)).map_err(|e| format!("{UNIT_PATH}: {e}"))
+        repair_unit_mode()
     }
 
     fn systemctl(&self, args: &[&str], log: &dyn Fn(&str)) -> Result<(), String> {

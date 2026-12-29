@@ -1135,6 +1135,9 @@ fn main() -> std::io::Result<()> {
         // of rynasd left mounted below /run/rynas/rollback goes away now
         if !args.dry_system {
             tokio::task::spawn_blocking(|| {
+                if let Err(e) = rynas_btrfs::sysvol::repair_unit_mode() {
+                    tracing::warn!("system volume: {e}");
+                }
                 let dir = Path::new(rynas_btrfs::rootfs::RUN_DIR);
                 if let Err(e) = rynas_btrfs::rootfs::clear_mounts(dir, &|m| tracing::warn!("rollback: {m}")) {
                     tracing::error!("rollback: leftover mounts below {}: {e}", dir.display());
