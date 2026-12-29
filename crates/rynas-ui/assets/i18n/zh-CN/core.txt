@@ -5808,6 +5808,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09113.scrub.title	每月数据校验
+news.09113.scrub.text	新建的 btrfs 存储卷每月校验一次，时间为周日凌晨 2 点。对于已有的存储卷，请打开其页面并选择“每月校验”。
 news.09112.srv.title	系统存储卷可位于挂载在 /srv 的独立磁盘
 news.09112.srv.text	如果 /srv 挂载了独立磁盘，系统存储卷就位于该磁盘上，并显示其实际空间。如果该磁盘缺失，存储卷将不可用，也不会改为写入系统磁盘。
 news.09111.silence.title	已静默的通知不再需要处理

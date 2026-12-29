@@ -5094,6 +5094,8 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09113.scrub.title	Pulizia dati ogni mese
+news.09113.scrub.text	I nuovi volumi btrfs vengono controllati una volta al mese, di domenica alle 2 di notte. Per un volume che hai già, apri la sua pagina e scegli Pianifica ogni mese.
 news.09112.srv.title	Volume Sistema su un disco separato in /srv
 news.09112.srv.text	Con un disco separato montato in /srv, il volume Sistema sta su quel disco e ne mostra lo spazio reale. Se il disco manca, il volume non è disponibile e niente viene scritto al suo posto sul disco di sistema.
 news.09111.silence.title	Le notifiche silenziate non chiedono più niente

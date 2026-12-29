@@ -7200,6 +7200,8 @@ dict! { BLOB, LENS;
     "news.open" => "Open";
     "news.kind.new" => "New";
     "news.kind.fix" => "Fixed";
+    "news.09113.scrub.title" => "Monthly data scrub";
+    "news.09113.scrub.text" => "New btrfs volumes are checked once a month, on a Sunday at 2 AM. For a volume you already have, open its page and choose Scrub every month.";
     "news.09112.srv.title" => "System volume on a separate disk at /srv";
     "news.09112.srv.text" => "With a separate disk mounted at /srv, the System volume is on that disk and shows its real space. If the disk is missing, the volume is not available, and nothing is written to the system disk in its place.";
     "news.09111.silence.title" => "Silenced notifications ask for nothing";
