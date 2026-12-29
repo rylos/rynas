@@ -5810,6 +5810,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09114.reload.title	打开的页面会随更新刷新
+news.09114.reload.text	rynas 更新后，保持打开的页面会自动重新加载。如果您正在输入、上传文件或使用文件管理器，则会显示一个栏，由您决定何时重新加载。
 news.09113.scrub.title	每月数据校验
 news.09113.scrub.text	新建的 btrfs 存储卷每月校验一次，时间为周日凌晨 2 点。对于已有的存储卷，请打开其页面并选择“每月校验”。
 news.09112.srv.title	系统存储卷可位于挂载在 /srv 的独立磁盘

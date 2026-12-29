@@ -7202,6 +7202,8 @@ dict! { BLOB, LENS;
     "news.open" => "Open";
     "news.kind.new" => "New";
     "news.kind.fix" => "Fixed";
+    "news.09114.reload.title" => "Open pages follow an update";
+    "news.09114.reload.text" => "After rynas is updated, a page left open reloads by itself. If you were typing, uploading or working in File, a bar offers the reload instead.";
     "news.09113.scrub.title" => "Monthly data scrub";
     "news.09113.scrub.text" => "New btrfs volumes are checked once a month, on a Sunday at 2 AM. For a volume you already have, open its page and choose Scrub every month.";
     "news.09112.srv.title" => "System volume on a separate disk at /srv";

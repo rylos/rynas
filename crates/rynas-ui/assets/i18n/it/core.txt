@@ -5096,6 +5096,8 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09114.reload.title	Le pagine aperte seguono gli aggiornamenti
+news.09114.reload.text	Dopo un aggiornamento di rynas, una pagina rimasta aperta si ricarica da sola. Se stavi scrivendo, caricando file o lavorando in File, una barra ti propone di ricaricarla.
 news.09113.scrub.title	Pulizia dati ogni mese
 news.09113.scrub.text	I nuovi volumi btrfs vengono controllati una volta al mese, di domenica alle 2 di notte. Per un volume che hai già, apri la sua pagina e scegli Pianifica ogni mese.
 news.09112.srv.title	Volume Sistema su un disco separato in /srv
