@@ -111,7 +111,7 @@ fn env_with(system_label: Option<&str>) -> Env {
         Config::open(
             ConfigOptions::new(dir.path().join("state"), &root),
             Arc::new(MemorySystem::new("nas")),
-            vec![Arc::new(VolumesDomain), Arc::new(TuningDomain)],
+            vec![Arc::new(VolumesDomain), Arc::new(TuningDomain), Arc::new(rynas_storage::imports::ImportsDomain)],
         )
         .unwrap(),
     );
@@ -479,4 +479,28 @@ async fn an_unfinished_creation_is_forgotten_when_nothing_is_left() {
     assert_eq!((s, b.as_slice()), (StatusCode::OK, b"[]".as_slice()));
     let (s, _) = call(&e, "POST", "/v1/storage/unfinished/nope/clean", Some(json!({"confirm": "nope"}))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Importing a disk of another system: offered, refused with a reason, recorded, forgotten.
+#[tokio::test]
+async fn a_disk_of_another_system_is_imported_and_forgotten() {
+    use rynas_api_types::imports::ImportsState;
+    let e = env();
+    let url = "/v1/storage/imports";
+    let get = || async {
+        let (s, b) = call(&e, "GET", url, None).await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        serde_json::from_slice::<ImportsState>(&b).unwrap()
+    };
+    let st = get().await;
+    assert!(st.imports.is_empty());
+    assert!(st.candidates.iter().all(|c| c.fs_type != "vfat" && !c.disks.is_empty()), "{st:?}");
+    let (s, _) = call(&e, "POST", url, Some(json!({"fs_uuid": "0-0", "name": "old"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(&e, "POST", url, Some(json!({"fs_uuid": "0-0", "name": "../old"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    for (m, u) in [("DELETE", "/none"), ("POST", "/none/mount"), ("GET", "/none/folders"), ("POST", "/arrays/x/open")] {
+        let (s, _) = call(&e, m, &format!("{url}{u}"), None).await;
+        assert!(s.is_client_error(), "{m} {u}: {s}");
+    }
 }

@@ -26,6 +26,7 @@ fn warning_text(w: &ShareWarning, english: Option<&String>) -> String {
         ShareWarningCode::SubvolumeOnApplyNocow => "shares.w.subvolume_on_apply_nocow",
         ShareWarningCode::NocowSnapshots => "shares.w.nocow_snapshots",
         ShareWarningCode::NotSubvolume => "shares.w.not_subvolume",
+        ShareWarningCode::ReadOnlyDisk => "shares.w.read_only_disk",
         ShareWarningCode::ExtraOverrides => "shares.w.extra_overrides",
         ShareWarningCode::NfsUids => "shares.w.nfs_uids",
         ShareWarningCode::NfsServiceOff => "shares.w.nfs_off",

@@ -1180,6 +1180,9 @@ pub enum ShareWarningCode {
     NocowSnapshots,
     /// `path` is not a btrfs subvolume.
     NotSubvolume,
+    /// `path` is on a disk mounted read-only (imported): nothing can be written, and the
+    /// permissions its files have on the disk apply besides the matrix.
+    ReadOnlyDisk,
     /// The SMB extra option `key` overrides a setting of rynas.
     ExtraOverrides,
     /// NFS clients must use the same uids.

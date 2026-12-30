@@ -1943,6 +1943,7 @@ impl HomesHost for MemoryHomes {
                 symlink,
                 nocow: None,
                 root_only: false,
+                read_only: false,
             };
         }
         if self.probe_host {

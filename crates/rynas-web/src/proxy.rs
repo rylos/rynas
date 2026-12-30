@@ -75,6 +75,11 @@ pub fn routes() -> Router<AppState> {
         .route("/storage/volumes/{name}/lock", post(forward))
         .route("/storage/volumes/{name}/reveal-recovery-key", post(forward))
         .route("/storage/volumes/{name}/new-recovery-key", post(forward))
+        .route("/storage/imports", get(forward).post(forward))
+        .route("/storage/imports/{name}", put(forward).delete(forward))
+        .route("/storage/imports/{name}/mount", post(forward))
+        .route("/storage/imports/{name}/folders", get(forward))
+        .route("/storage/imports/arrays/{uuid}/open", post(forward))
         .route("/storage/unfinished", get(forward))
         .route("/storage/unfinished/{name}/clean", post(forward))
         .route(

@@ -649,6 +649,11 @@ task.storage.volume-create	创建存储卷
 task.storage.volume-grow	扩展存储卷
 task.storage.volume-replace	更换硬盘
 task.storage.volume-complete	完成存储卷更改
+task.storage.import	导入硬盘
+task.storage.import-access	更改已导入硬盘的访问权限
+task.storage.import-remove	移除已导入的硬盘
+task.storage.import-mount	挂载已导入的硬盘
+task.storage.import-open	打开来自其他系统的 RAID
 task.storage.volume-clean	清理未完成的存储卷
 task.storage.scrub	数据校验
 task.storage.scrub-stop	停止数据校验
@@ -774,6 +779,7 @@ cfg.key.scheduler	计划任务
 cfg.key.power.schedule	开关机计划
 cfg.key.network.rescue	网络应急访问
 cfg.key.storage.volumes	存储卷
+cfg.key.storage.imports	来自其他系统的硬盘
 cfg.key.storage.disks	磁盘设置
 pending.changes.other	项待生效更改
 pending.review	检查更改
@@ -1691,6 +1697,45 @@ sto.rk_new	新建恢复密钥
 sto.rk_new_title	为「{name}」新建恢复密钥
 sto.rk_new_text	旧的恢复密钥将无法再解锁存储卷。口令保持不变。
 sto.rk_new_header	之前下载的头部备份仍可用旧密钥打开：请删除旧备份，然后下载新的备份。
+imp.title	来自其他系统的硬盘
+imp.help	已有数据的硬盘。导入后无需格式化即可查看其中的文件，然后由您选择要共享的文件夹。
+imp.disk	硬盘
+imp.contents	内容
+imp.size_free	{size}，可用 {free}
+imp.no_shares	尚无共享文件夹
+imp.shares	共享文件夹：{names}
+imp.st.read_only	只读
+imp.st.writable	可读写
+imp.st.missing	硬盘未连接
+imp.st.found	未导入
+imp.st.closed	未打开
+imp.share	共享文件夹
+imp.mount	挂载
+imp.write	允许写入
+imp.make_ro	设为只读
+imp.remove	移除
+imp.import	导入
+imp.open	查看内容
+imp.duplicate	两块已连接的硬盘互为副本：请断开其中一块再导入另一块。
+imp.array_help	以只读方式打开：不会向其硬盘写入任何内容
+imp.import_title	导入硬盘
+imp.what	{fs}，{size}，位于 {disks}。
+imp.safe	不会格式化或擦除任何内容。快照和数据检查仅适用于 rynas 存储卷。
+imp.name	名称
+imp.name_bad	1 到 16 个小写字母、数字或连字符，以字母开头。
+imp.where	硬盘将位于 {path}，重启后依然如此。
+imp.read_only	只读
+imp.read_only_help	不会向硬盘写入任何内容。您可以稍后再允许写入。
+imp.read_only_locked	来自其他系统所建 RAID 或 LVM 的硬盘始终为只读。
+imp.write_title	允许写入「{name}」？
+imp.write_text	对其共享文件夹有写入权限的用户将能够修改和删除此硬盘上的文件。现有文件的所有者不会改变。
+imp.remove_title	移除「{name}」？
+imp.remove_text	硬盘将被卸载，启动时不再挂载。文件仍保留在硬盘上，您可以再次导入。
+imp.folders_title	共享「{name}」的文件夹
+imp.folders_text	用户和文件管理器只能看到您共享的文件夹。
+imp.share_this	共享
+imp.share_all	共享整个硬盘
+imp.no_folders	此硬盘的顶层没有文件夹。
 sto.unf_text	存储卷「{name}」的创建被中断，残留内容仍占用这些硬盘：{disks}。
 sto.unf_clean	清理
 sto.unf_title	清理「{name}」
@@ -2392,6 +2437,7 @@ shares.show_snapshots	在文件夹内显示快照
 shares.show_snapshots_help	在共享根目录显示只读的 #snapshot 文件夹。每个快照按日期和时间命名。请先为此共享设置快照任务。
 shares.w.subvolume_on_apply	应用更改时，将在存储卷 {volume} 上创建子卷 {path}。
 shares.w.subvolume_on_apply_nc	应用更改时，将在存储卷 {volume} 上创建子卷 {path}，并关闭压缩。
+shares.w.read_only_disk	{path} 位于只读硬盘上：无法写入任何内容，文件原有的权限同样有效。
 shares.w.not_subvolume	{path} 不是 Btrfs 子卷，快照、以前的版本和配额均需要子卷。
 shares.w.extra_overrides	额外的 SMB 选项 {key} 会覆盖此处的一项设置。
 shares.w.nfs_uids	NFS 使用客户端提供的用户 ID。客户端和此 NAS 上同一用户的 UID 应保持一致。
@@ -5810,6 +5856,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09115.import.title	导入来自其他系统的硬盘
+news.09115.import.text	连接已有数据的硬盘（ext4、XFS 或 Btrfs，也可来自 RAID），“存储”页面会提示您导入：不会格式化任何内容，在您允许写入之前保持只读，并由您选择要共享的文件夹。
 news.09114.reload.title	打开的页面会随更新刷新
 news.09114.reload.text	rynas 更新后，保持打开的页面会自动重新加载。如果您正在输入、上传文件或使用文件管理器，则会显示一个栏，由您决定何时重新加载。
 news.09113.scrub.title	每月数据校验

@@ -38,6 +38,19 @@ pub struct PathInfo {
     /// POSIX ACL the group bits are its mask, so named entries count too): only root can
     /// use it.
     pub root_only: bool,
+    /// On a file system mounted read-only (an imported disk): no ACL can be written.
+    pub read_only: bool,
+}
+
+/// `path` is the closed folder an imported disk is mounted on (`/mnt/<name>`, root's, mode
+/// 0) while that disk is not mounted: for a share it is a missing folder, never a place to
+/// write in (it is on the system disk).
+pub fn waiting_import(path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.strip_prefix(rynas_api_types::imports::IMPORT_DIR)
+        .and_then(|r| r.strip_prefix('/'))
+        .is_some_and(rynas_api_types::imports::valid_import_name)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o7777 == 0)
 }
 
 pub trait ShareHost: Send + Sync {
@@ -295,6 +308,9 @@ impl ShareHost for HostShares {
         let Ok(md) = std::fs::metadata(path) else {
             return PathInfo::default();
         };
+        if waiting_import(path) {
+            return PathInfo::default();
+        }
         let mut info = PathInfo {
             exists: true,
             is_dir: md.is_dir(),
@@ -309,6 +325,8 @@ impl ShareHost for HostShares {
             info.fs_type = name;
             info.remote = remote;
         }
+        info.read_only = nix::sys::statvfs::statvfs(path)
+            .is_ok_and(|s| s.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY));
         // BTRFS_FIRST_FREE_OBJECTID: the root directory of every subvolume
         if info.fs_type == "btrfs" && md.ino() == 256 {
             info.subvolume = true;
@@ -659,6 +677,7 @@ impl MemoryShares {
                 symlink: false,
                 nocow: uuid.map(|_| false),
                 root_only: false,
+                read_only: false,
             },
         );
     }
@@ -667,6 +686,13 @@ impl MemoryShares {
     pub fn set_root_only(&self, path: &str, on: bool) {
         if let Some(i) = self.state().paths.get_mut(path) {
             i.root_only = on;
+        }
+    }
+
+    /// Marks a declared directory as on a read-only mount ([`PathInfo::read_only`]).
+    pub fn set_read_only(&self, path: &str, on: bool) {
+        if let Some(i) = self.state().paths.get_mut(path) {
+            i.read_only = on;
         }
     }
 

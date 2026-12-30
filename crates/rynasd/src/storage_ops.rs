@@ -46,6 +46,7 @@ use serde::Deserialize;
 use crate::ops::{Error, Ops, Res, user};
 
 pub mod btrfs;
+pub mod imports;
 
 /// How long the recovery key of a new volume waits to be revealed.
 const RECOVERY_KEY_TTL_MS: u64 = 3600 * 1000;
@@ -702,6 +703,7 @@ pub fn router(st: StoState) -> Router {
             post(health_ack_post).delete(health_ack_delete),
         )
         .merge(btrfs::router())
+        .merge(imports::router())
         .with_state(st)
 }
 

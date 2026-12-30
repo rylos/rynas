@@ -1807,6 +1807,9 @@ button.bay { text-align: left; cursor: pointer; }
 .table td.drive-cell { min-width: 132px; }
 .table tr.watched td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 .row-actions { display: flex; justify-content: flex-end; gap: var(--s-2); align-items: center; height: var(--row-h); }
+/* three actions with text: on two lines rather than squeezed */
+.imports-table .row-actions { flex-wrap: wrap; height: auto; padding: var(--s-1) 0; }
+.imports-table .row-actions .btn { white-space: nowrap; }
 
 .form { display: flex; flex-direction: column; gap: var(--s-3); }
 .sub-form { padding-left: var(--s-6); }

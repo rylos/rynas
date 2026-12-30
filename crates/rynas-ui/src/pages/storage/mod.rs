@@ -12,6 +12,7 @@ pub mod btrfs;
 mod calc;
 pub mod dedup;
 pub mod disks;
+mod imports;
 pub mod plan;
 pub mod space;
 pub mod volume;
@@ -48,6 +49,8 @@ pub struct Sto {
     pub disks: RwSignal<Option<Vec<DiskSummary>>>,
     /// Volumes whose creation stopped half way.
     pub unfinished: RwSignal<Option<Vec<UnfinishedVolume>>>,
+    /// Disks from other systems (administrators only).
+    pub imports: RwSignal<Option<rynas_api_types::imports::ImportsState>>,
     /// Error code of the last round, when one of its reads failed.
     pub err: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
@@ -79,6 +82,7 @@ pub fn sto() -> Sto {
             fss: RwSignal::new(None),
             disks: RwSignal::new(None),
             unfinished: RwSignal::new(None),
+            imports: RwSignal::new(None),
             err: RwSignal::new(None),
             busy: RwSignal::new(false),
         });
@@ -184,6 +188,11 @@ impl Sto {
         spawn_local(async move {
             if let Ok(text) = api::get_text("/api/v1/storage/unfinished").await {
                 put(self.unfinished, &text);
+            }
+            if crate::shell::is_admin()
+                && let Ok(text) = api::get_text("/api/v1/storage/imports").await
+            {
+                put(self.imports, &text);
             }
         });
         let left = Rc::new(Cell::new(if fs { 4u8 } else { 3 }));
@@ -639,6 +648,7 @@ pub fn Storage() -> impl IntoView {
                         (move || disk_grid(s.disks.get().unwrap_or_default(), selected)).into_any()
                     }}
                 </section>
+                <imports::ImportsCard state=s.imports />
                 // deduplication of filesystems without a volume page (system volume, other folders)
                 <dedup::OtherDedupJobs volumes=Signal::derive(move || vols.with(|v| v.iter().map(|x| x.id.clone()).collect::<Vec<_>>())) />
             </Show>

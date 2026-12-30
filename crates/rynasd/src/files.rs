@@ -294,6 +294,42 @@ fn may_use_removable(user: &User, admin: bool, access_gid: Option<u32>) -> bool 
     admin || access_gid.is_some_and(|g| user.gid == g || user.groups.contains(&g))
 }
 
+/// On a disk mounted read-only (an import) rynas cannot write the ACL of the share's matrix, so
+/// the kernel does not hold back who the matrix leaves out: here it does. A missing folder (the
+/// disk of an import is not mounted) is nobody's.
+fn hidden_by_matrix(s: &rynas_api_types::Share, user: &User, admin: bool) -> bool {
+    if !s.path.starts_with(&format!("{}/", rynas_api_types::imports::IMPORT_DIR)) {
+        return false;
+    }
+    if !std::fs::symlink_metadata(&s.path).is_ok_and(|m| m.is_dir()) || rynas_services::host::waiting_import(&s.path) {
+        return true;
+    }
+    let read_only = nix::sys::statvfs::statvfs(s.path.as_str())
+        .is_ok_and(|v| v.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY));
+    if admin || !read_only || s.permissions.is_empty() {
+        return false;
+    }
+    let groups = group_names(&std::fs::read_to_string("/etc/group").unwrap_or_default(), &user.groups, user.gid);
+    !may_read(&s.permissions, &user.name, &groups)
+}
+
+fn may_read(perms: &[rynas_api_types::Permission], user: &str, groups: &[String]) -> bool {
+    use rynas_api_types::EffectiveAccess as E;
+    let e = rynas_services::perm::effective("", perms, rynas_services::perm::Principal::User(user), groups);
+    matches!(e.access, E::Ro | E::Rw)
+}
+
+fn group_names(etc_group: &str, gids: &[u32], primary: u32) -> Vec<String> {
+    etc_group
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(':');
+            let (name, gid) = (f.next()?, f.nth(1)?.parse::<u32>().ok()?);
+            (gid == primary || gids.contains(&gid)).then(|| name.to_string())
+        })
+        .collect()
+}
+
 /// The shares of the applied configuration (`shares` key) and the user's home, as the
 /// worker sees them; the display names of their volumes. Mounted removable volumes only for
 /// [`may_use_removable`].
@@ -304,7 +340,7 @@ fn shares_for(files: &Files, user: &User, admin: bool) -> Res<(Vec<Share>, BTree
     let mut out: Vec<Share> = doc
         .shares
         .iter()
-        .filter(|s| !s.path.is_empty())
+        .filter(|s| !s.path.is_empty() && !hidden_by_matrix(s, user, admin))
         .map(|s| {
             let path = PathBuf::from(&s.path);
             let mount = mount_of(&mounts, &path).unwrap_or_default();
@@ -1528,6 +1564,18 @@ mod tests {
     }
 
     /// A request's worker gets the sockets of the devices its query names, no other.
+    #[test]
+    fn a_read_only_disk_still_follows_the_matrix() {
+        use rynas_api_types::{Access, Permission, PrincipalKind};
+        let p = |kind, name: &str, access| Permission { kind, name: name.into(), access };
+        let m = [p(PrincipalKind::Group, "staff", Access::Ro), p(PrincipalKind::User, "eve", Access::Deny)];
+        let staff = group_names("root:x:0:\nstaff:x:50:ann,eve\nother:x:60:bob\n", &[50], 1000);
+        assert_eq!(staff, ["staff"]);
+        assert!(may_read(&m, "ann", &staff));
+        assert!(!may_read(&m, "eve", &staff), "denied by name");
+        assert!(!may_read(&m, "bob", &["other".into()]));
+    }
+
     #[test]
     fn requests_link_only_the_devices_they_name() {
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<String, String>>();

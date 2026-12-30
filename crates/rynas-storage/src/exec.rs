@@ -1629,7 +1629,7 @@ fn mount_table<M: Machine>(m: &M) -> String {
 }
 
 /// The file services follow the volumes mounted now; a failure is only logged.
-async fn reload_shares<M: Machine>(m: &M) {
+pub async fn reload_shares<M: Machine>(m: &M) {
     let mut argv = strs(&["systemctl", "try-reload-or-restart"]);
     argv.extend(SHARE_UNITS.iter().map(|s| s.to_string()));
     if let Err(e) = run_cmd(m, argv, None, false, false).await {

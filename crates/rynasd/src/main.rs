@@ -374,6 +374,7 @@ fn open_config(
         shares.clone(),
         Arc::new(rynas_storage::domain::VolumesDomain),
         Arc::new(rynas_storage::domain::TuningDomain),
+        Arc::new(rynas_storage::imports::ImportsDomain),
         snapshots.clone(),
         Arc::new(rynas_backup::BackupDomain),
         Arc::new(rynas_dedup::DedupDomain::with_removed(Arc::new(rynasd::dedup::job_removed))),

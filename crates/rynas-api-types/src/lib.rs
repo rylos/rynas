@@ -17,6 +17,7 @@ pub mod dedup;
 pub mod devices;
 pub mod docker;
 pub mod firewall;
+pub mod imports;
 pub mod network;
 pub mod notify;
 pub mod pcagent;

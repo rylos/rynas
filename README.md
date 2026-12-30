@@ -122,7 +122,7 @@ file manager in pure Rust with the same tabs and two panes, a transfer window, t
 
 | | |
 |---|---|
-| **Storage** | mdadm arrays, btrfs/ext4 volumes, LUKS2, flexible RAID, chassis view, SMART, spin-down, zram |
+| **Storage** | mdadm arrays, btrfs/ext4 volumes, LUKS2, flexible RAID, chassis view, SMART, spin-down, zram; imports disks that already hold data without formatting them |
 | **Files** | a full web file manager: upload, tabs and two panes, preview, labels and tags, advanced search, batch rename, folder sync, space analysis, SMB/SFTP connections ([more](#file-manager)) |
 | **Shares** | SMB (with Time Machine), NFS, rsync, per-user and per-group permissions, quotas, recycle bin |
 | **Snapshots** | scheduled btrfs snapshots, file restore, rollback, system restore points, replication |

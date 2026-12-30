@@ -253,6 +253,13 @@ pub fn Shares() -> impl IntoView {
         }
     });
 
+    // `?folder=<path>`: a new share of that folder (an imported disk's)
+    if let Some(path) = query.with_untracked(|q| q.get("folder")).filter(|p| valid_path(p)) {
+        let base = path.rsplit('/').next().unwrap_or_default().to_string();
+        let name = if valid_share_name(&base) { base } else { String::new() };
+        edit.set(Some(ShareEdit { view: None, tab: 0, prefill: Some(Share { name, path, ..Share::default() }) }));
+    }
+
     let table = move || {
         if let Some(v) = shares.gate(5) {
             return v;

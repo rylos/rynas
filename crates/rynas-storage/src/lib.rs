@@ -20,6 +20,7 @@ pub mod exec;
 pub mod flex;
 pub mod health_ack;
 pub mod host;
+pub mod imports;
 pub mod inventory;
 pub mod lsblk;
 pub mod luks;

@@ -179,6 +179,9 @@ pub fn warning_text(w: &ShareWarning) -> String {
         ShareWarningCode::NotSubvolume => format!(
             "{path} is not a btrfs subvolume: snapshots, previous versions and quotas need one"
         ),
+        ShareWarningCode::ReadOnlyDisk => format!(
+            "{path} is on a read-only disk: nothing can be written, and besides the permissions of the share those of its files apply"
+        ),
         ShareWarningCode::ExtraOverrides => format!(
             "the SMB extra option '{}' overrides a setting of rynas",
             a.key.as_deref().unwrap_or("")
@@ -517,6 +520,8 @@ impl SharesDomain {
             Some("the folder is missing, set by an apply once it is back")
         } else if info.symlink || self.host.through_link(&s.path) {
             Some("the folder is reached through a symbolic link: not set (share the folder it points to)")
+        } else if info.read_only {
+            Some("the disk is read-only: its own permissions stay as they are")
         } else {
             None
         }
@@ -974,6 +979,9 @@ impl SharesDomain {
             }
         } else if info.exists && !info.subvolume {
             w.push(at_path(ShareWarningCode::NotSubvolume));
+        }
+        if info.read_only && !s.encrypted {
+            w.push(at_path(ShareWarningCode::ReadOnlyDisk));
         }
         let managed: Vec<smb::Line> = smb::share_lines(
             &Share {
