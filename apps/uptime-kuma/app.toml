@@ -1,8 +1,8 @@
 schema = 1
 id = "uptime-kuma"
 name = "Uptime Kuma"
-version = "1.0.3"
-app_version = "2.5.13"
+version = "1.0.4"
+app_version = "2.5.14"
 update_policy = "minor"
 description = "Monitoring of websites, services and ports, with status pages and notifications."
 homepage = "https://uptime.kuma.pet"
