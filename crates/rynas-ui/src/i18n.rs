@@ -7248,6 +7248,8 @@ dict! { BLOB, LENS;
     "news.open" => "Open";
     "news.kind.new" => "New";
     "news.kind.fix" => "Fixed";
+    "news.09116.name.title" => "The NAS keeps its .local name";
+    "news.09116.name.text" => "After a restart, the NAS could show up on the network with a number added to its name, such as nas-2.local. It now takes its own name back after about a minute.";
     "news.09115.import.title" => "Import disks from other systems";
     "news.09115.import.text" => "Connect a disk that already holds data (ext4, XFS or btrfs, also from a RAID) and Storage offers to import it: nothing is formatted, it is read-only unless you allow writing, and you choose which folders to share.";
     "news.09114.reload.title" => "Open pages follow an update";

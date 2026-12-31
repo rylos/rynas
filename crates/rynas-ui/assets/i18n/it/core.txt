@@ -5142,6 +5142,8 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09116.name.title	Il NAS mantiene il suo nome .local
+news.09116.name.text	Dopo un riavvio il NAS poteva comparire in rete con un numero aggiunto al nome, per esempio nas-2.local. Ora riprende il suo nome dopo circa un minuto.
 news.09115.import.title	Importa dischi di altri sistemi
 news.09115.import.text	Collega un disco che contiene già dati (ext4, XFS o btrfs, anche da un RAID) e Archiviazione ti propone di importarlo: non viene formattato niente, resta in sola lettura finché non consenti la scrittura e scegli tu quali cartelle condividere.
 news.09114.reload.title	Le pagine aperte seguono gli aggiornamenti

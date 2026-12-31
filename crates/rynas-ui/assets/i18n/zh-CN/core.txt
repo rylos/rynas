@@ -5856,6 +5856,8 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09116.name.title	NAS 保持自己的 .local 名称
+news.09116.name.text	重启后，NAS 在网络上的名称可能会被加上数字，例如 nas-2.local。现在大约一分钟后会恢复原来的名称。
 news.09115.import.title	导入来自其他系统的硬盘
 news.09115.import.text	连接已有数据的硬盘（ext4、XFS 或 Btrfs，也可来自 RAID），“存储”页面会提示您导入：不会格式化任何内容，在您允许写入之前保持只读，并由您选择要共享的文件夹。
 news.09114.reload.title	打开的页面会随更新刷新
