@@ -21,6 +21,11 @@
 //! - **Avahi restarts** (`NameOwnerChanged` of `org.freedesktop.Avahi`) and server
 //!   re-registrations (host name change, `Server.StateChanged`) republish everything once
 //!   the server is `RUNNING` again.
+//! - **The NAS's own name.** When addresses arrive while Avahi announces the host name
+//!   (IPv6 autoconfiguration at boot), it can take its own packets for another device's and
+//!   continue as `<host>-2` until it restarts (https://launchpad.net/bugs/831022).
+//!   [`Reclaim`] asks for the real name again once the network is quiet, a few times only: a
+//!   device that really holds the name makes Avahi step aside again, as mDNS wants.
 //! - **IPv4 only**: local names are plain A records of the primary IPv4 address (research
 //!   §3.2); the own-domain mode (W2) handles AAAA.
 //! - Without Avahi on the bus the names are simply unavailable (diagnostics say so);
@@ -62,6 +67,9 @@ pub const GROUP_REGISTERING: i32 = 1;
 pub const GROUP_ESTABLISHED: i32 = 2;
 pub const GROUP_COLLISION: i32 = 3;
 pub const GROUP_FAILURE: i32 = 4;
+/// Waits before each request for the NAS's own name ([`Reclaim`]); none after the last.
+const RECLAIM_WAITS: [Duration; 3] =
+    [Duration::from_secs(60), Duration::from_secs(600), Duration::from_secs(3600)];
 /// Deadline of one D-Bus call to Avahi.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -337,6 +345,63 @@ impl Names {
     }
 }
 
+/// The host name `current` is `<host>-<number>`: what Avahi picks after a conflict
+/// (`avahi_alternative_host_name`).
+fn is_alternative(host: &str, current: &str) -> bool {
+    let (host, current) = (host.to_ascii_lowercase(), current.to_ascii_lowercase());
+    !host.is_empty()
+        && current
+            .strip_prefix(&host)
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// When to ask Avahi for the NAS's own name again.
+#[derive(Debug, Default)]
+struct Reclaim {
+    /// Requests made to this Avahi daemon.
+    asked: usize,
+    due: Option<tokio::time::Instant>,
+}
+
+impl Reclaim {
+    /// Avahi runs under `current`: a wait starts when that is an alternative of `host` (one
+    /// already running goes on), or ends when it is not.
+    fn on_name(&mut self, host: &str, current: &str, now: tokio::time::Instant) {
+        if !is_alternative(host, current) {
+            self.due = None;
+        } else if self.due.is_none() {
+            match RECLAIM_WAITS.get(self.asked) {
+                Some(w) => {
+                    tracing::info!("Avahi announces {current}.local instead of {host}.local, asking for the name again in {w:?}");
+                    self.due = Some(now + *w);
+                }
+                None => tracing::warn!("Avahi keeps announcing {current}.local: another device on the network uses {host}.local"),
+            }
+        }
+    }
+
+    /// The wait is over and the request goes out.
+    fn on_asked(&mut self) {
+        self.asked += 1;
+        self.due = None;
+    }
+}
+
+/// Until `due`; for ever without one.
+async fn wait_until(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// First label of the kernel's host name, as Avahi takes it.
+fn own_name() -> String {
+    let h = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    h.trim().split('.').next().unwrap_or_default().to_string()
+}
+
 // ---------------------------------------------------------------------------------------------
 // the handle and its driver
 // ---------------------------------------------------------------------------------------------
@@ -479,8 +544,10 @@ async fn session(
     let mut owner = name_owner(conn).await?;
     let present = owner.is_some();
     names.on_owner(present);
+    let mut reclaim = Reclaim::default();
     if present {
         on_avahi_up(conn, names, &mut p).await;
+        check_name(conn, names, &mut reclaim).await;
     }
     store(report, names);
     loop {
@@ -514,8 +581,10 @@ async fn session(
                     tracing::warn!("web access: Avahi left the bus, local names are unavailable");
                 }
                 names.on_owner(present);
+                reclaim = Reclaim::default();
                 if present {
                     on_avahi_up(conn, names, &mut p).await;
+                    check_name(conn, names, &mut reclaim).await;
                 }
             }
             m = groups.next() => {
@@ -537,7 +606,12 @@ async fn session(
                     && let Ok((state, _)) = m.body().deserialize::<(i32, String)>()
                 {
                     names.on_server_state(state, &mut p).await;
+                    check_name(conn, names, &mut reclaim).await;
                 }
+            }
+            () = wait_until(reclaim.due) => {
+                reclaim.on_asked();
+                ask_name(conn).await;
             }
         }
         store(report, names);
@@ -587,6 +661,36 @@ async fn on_avahi_up(conn: &zbus::Connection, names: &mut Names, p: &mut ZbusPub
         Ok(Ok(state)) => names.on_server_state(state, p).await,
         Ok(Err(e)) => names.on_down(format!("Avahi: {e}")),
         Err(_) => names.on_down("Avahi did not answer".into()),
+    }
+}
+
+/// Compares the name Avahi runs under with the NAS's own ([`Reclaim`]).
+async fn check_name(conn: &zbus::Connection, names: &Names, reclaim: &mut Reclaim) {
+    if names.avahi != Availability::Up {
+        return;
+    }
+    let name = async {
+        let s = zbus::Proxy::new(conn, AVAHI, "/", SERVER).await?;
+        s.call::<_, _, String>("GetHostName", &()).await
+    };
+    match tokio::time::timeout(CALL_TIMEOUT, name).await {
+        Ok(Ok(current)) => reclaim.on_name(&own_name(), &current, tokio::time::Instant::now()),
+        Ok(Err(e)) => tracing::debug!("Avahi host name: {e}"),
+        Err(_) => tracing::debug!("Avahi host name: no answer"),
+    }
+}
+
+/// Asks Avahi to announce the NAS's own name; its state signals tell how it went.
+async fn ask_name(conn: &zbus::Connection) {
+    let host = own_name();
+    let set = async {
+        let s = zbus::Proxy::new(conn, AVAHI, "/", SERVER).await?;
+        s.call::<_, _, ()>("SetHostName", &(host.as_str(),)).await
+    };
+    match tokio::time::timeout(CALL_TIMEOUT, set).await {
+        Ok(Ok(())) => tracing::info!("asked Avahi to announce {host}.local again"),
+        Ok(Err(e)) => tracing::warn!("Avahi did not take the name {host}: {e}"),
+        Err(_) => tracing::warn!("Avahi did not answer to the name {host}"),
     }
 }
 
@@ -709,6 +813,41 @@ mod tests {
         assert!(!from_owner(Some(":1.99"), Some(":1.7")), "another process");
         assert!(!from_owner(None, Some(":1.7")));
         assert!(!from_owner(Some(":1.7"), None), "Avahi not on the bus");
+    }
+
+    #[test]
+    fn alternative_names() {
+        assert!(is_alternative("nas", "nas-2"));
+        assert!(is_alternative("NAS", "nas-13"));
+        assert!(is_alternative("nas-2", "nas-2-2"));
+        for no in ["nas", "nas-", "nas-b", "nas2", "other-2", "nas-2b"] {
+            assert!(!is_alternative("nas", no), "{no}");
+        }
+        assert!(!is_alternative("nas-2", "nas-2"), "the NAS is really called nas-2");
+        assert!(!is_alternative("", "-2"));
+    }
+
+    #[test]
+    fn the_own_name_is_asked_again_a_few_times_only() {
+        let now = tokio::time::Instant::now();
+        let mut r = Reclaim::default();
+        r.on_name("nas", "nas", now);
+        assert_eq!(r.due, None);
+        for w in RECLAIM_WAITS {
+            r.on_name("nas", "nas-2", now);
+            assert_eq!(r.due, Some(now + w));
+            // more signals meanwhile do not move the wait
+            r.on_name("nas", "nas-2", now + Duration::from_secs(5));
+            assert_eq!(r.due, Some(now + w));
+            r.on_asked();
+        }
+        r.on_name("nas", "nas-2", now);
+        assert_eq!(r.due, None, "another device really has the name");
+        // the name came back during a wait: nothing to ask
+        let mut r = Reclaim::default();
+        r.on_name("nas", "nas-2", now);
+        r.on_name("nas", "nas", now);
+        assert_eq!(r.due, None);
     }
 
     #[derive(Default)]
@@ -930,5 +1069,24 @@ mod tests {
         let state: i32 = grp.call("GetState", &()).await.unwrap();
         assert_eq!(state, GROUP_ESTABLISHED);
         p.withdraw(&g).await;
+    }
+
+    /// Against the real system bus and Avahi (`cargo test -- --ignored real_name`): Avahi
+    /// left under `<host>-2` announces the NAS's own name again after the first wait.
+    #[tokio::test]
+    #[ignore = "needs avahi-daemon on the system bus, changes its host name"]
+    async fn real_name() {
+        let conn = zbus::Connection::system().await.unwrap();
+        let server = zbus::Proxy::new(&conn, AVAHI, "/", SERVER).await.unwrap();
+        let h = LocalNames::new();
+        h.spawn();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let other = format!("{}-2", own_name());
+        // already there after a real conflict
+        let _ = server.call::<_, _, ()>("SetHostName", &(other.as_str(),)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(server.call::<_, _, String>("GetHostName", &()).await.unwrap(), other);
+        tokio::time::sleep(RECLAIM_WAITS[0] + Duration::from_secs(5)).await;
+        assert_eq!(server.call::<_, _, String>("GetHostName", &()).await.unwrap(), own_name());
     }
 }
