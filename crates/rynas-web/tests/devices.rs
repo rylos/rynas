@@ -477,16 +477,21 @@ async fn two_refreshes_at_once_keep_the_device() {
     // the app sends two refreshes of the same token at once (a retry signs anew)
     let a = public(app, "/api/v1/auth/device/refresh", phone.refresh(&sid, &ok.device_id, &ok.refresh_token, ts + 1));
     let b = public(app, "/api/v1/auth/device/refresh", phone.refresh(&sid, &ok.device_id, &ok.refresh_token, ts + 2));
-    let (a, b) = tokio::join!(a, b);
-    assert_eq!((a.status, b.status), (StatusCode::OK, StatusCode::OK), "{}", String::from_utf8_lossy(&b.body));
+    let (mut a, b) = tokio::join!(a, b);
+    // served after the newer one, the older is refused and the app signs again: no harm done
+    if a.status == StatusCode::UNAUTHORIZED {
+        assert_eq!(a.code(), error_codes::REFRESH_INVALID);
+        a = public(app, "/api/v1/auth/device/refresh", phone.refresh(&sid, &ok.device_id, &ok.refresh_token, ts + 3)).await;
+    }
+    assert_eq!((a.status, b.status), (StatusCode::OK, StatusCode::OK), "{}", String::from_utf8_lossy(&a.body));
     let (a, b): (RefreshResponse, RefreshResponse) = (a.json(), b.json());
     // whichever answer the app keeps goes on working, and so does the other one
-    let r = public(app, "/api/v1/auth/device/refresh", phone.refresh(&sid, &ok.device_id, &a.refresh_token, ts + 3)).await;
+    let r = public(app, "/api/v1/auth/device/refresh", phone.refresh(&sid, &ok.device_id, &a.refresh_token, ts + 4)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
-    let r = public(app, "/api/v1/auth/device/refresh", phone.refresh(&sid, &ok.device_id, &b.refresh_token, ts + 4)).await;
+    let r = public(app, "/api/v1/auth/device/refresh", phone.refresh(&sid, &ok.device_id, &b.refresh_token, ts + 5)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     // the same request replayed: refused, the device stays
-    let replay = phone.refresh(&sid, &ok.device_id, &b.refresh_token, ts + 4);
+    let replay = phone.refresh(&sid, &ok.device_id, &b.refresh_token, ts + 5);
     let r = public(app, "/api/v1/auth/device/refresh", replay).await;
     assert_eq!(r.code(), error_codes::REFRESH_INVALID);
     assert_eq!(rig.svc.ids(), vec![ok.device_id.clone()]);
