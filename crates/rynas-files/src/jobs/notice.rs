@@ -52,6 +52,7 @@ fn kind_of(op: Op) -> Option<&'static str> {
         Op::Compress => "compress",
         Op::Extract => "extract",
         Op::Sync => "sync",
+        Op::Perms => "perms",
         Op::Cleanup => return None,
     })
 }
@@ -64,6 +65,7 @@ fn noun(kind: &str) -> &'static str {
         "delete" => "Delete",
         "compress" => "Compression",
         "extract" => "Extraction",
+        "perms" => "Permissions change",
         _ => "Sync",
     }
 }
@@ -199,6 +201,8 @@ mod tests {
             waits_for: None,
             listed: 0,
             failed: 0,
+            landed: Vec::new(),
+            kept: 0,
         }
     }
 

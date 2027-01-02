@@ -219,6 +219,8 @@ const ERRORS = {
   device_locked: "files.err.device_locked",
   verify_failed: "files.transfers.copy_verification_failed",
   into_itself: "files.err.into_itself",
+  name_refused: "files.err.name_refused",
+  archive_names: "files.err.archive_names",
   backend_unavailable: "files.err.file_service_not_answer",
   bad_gateway: "files.err.file_service_not_answer",
   timeout: "files.err.file_service_did_not_answer",

@@ -11,16 +11,26 @@
 //! Where the calls do not apply the file is simply left to the kernel; a write error the disk
 //! reports while waiting fails the copy, as it should.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MIB: u64 = 1 << 20;
 const MIN_WINDOW: u64 = 4 * MIB;
 /// A cancel or a pause waits for at most about this much to reach the disk.
 const MAX_WINDOW: u64 = 64 * MIB;
+/// The window on a removable drive: a stick writes a few MiB a second.
+const REMOVABLE_WINDOW: u64 = 8 * MIB;
+/// Of the files finished on a removable drive, what may still be on its way to it: bytes, and
+/// files (each is kept open).
+const AHEAD_BYTES: u64 = 32 * MIB;
+const AHEAD_FILES: usize = 256;
+/// `FUSE_SUPER_MAGIC`
+const FUSE_MAGIC: i64 = 0x6573_5546;
 const CGROUP_FS: &str = "/sys/fs/cgroup";
 
 /// The window for a memory limit of the cgroup (if any) and this much RAM (if known).
@@ -61,6 +71,14 @@ fn window() -> u64 {
     })
 }
 
+/// This process's job writes on a removable drive (a worker runs one job).
+static REMOVABLE: AtomicBool = AtomicBool::new(false);
+
+/// From now on the windows are those of a removable drive.
+pub fn on_removable() {
+    REMOVABLE.store(true, Ordering::Relaxed);
+}
+
 /// Follows a file written from start to end. Call [`WriteBehind::wrote`] after each write.
 pub struct WriteBehind {
     window: u64,
@@ -72,7 +90,8 @@ pub struct WriteBehind {
 
 impl Default for WriteBehind {
     fn default() -> Self {
-        Self::with_window(window())
+        let w = window();
+        Self::with_window(if REMOVABLE.load(Ordering::Relaxed) { w.min(REMOVABLE_WINDOW) } else { w })
     }
 }
 
@@ -164,6 +183,105 @@ pub fn start(file: &File) {
     }
 }
 
+/// The files finished on a removable drive that may not be on it yet. Each small one stays with
+/// the kernel: without a limit over all of them a thousand photos would be "copied" in a moment,
+/// then minutes would pass with the bar at its end.
+#[derive(Default)]
+pub struct Ahead {
+    files: VecDeque<Sent>,
+    bytes: u64,
+}
+
+struct Sent {
+    file: File,
+    len: u64,
+    src: PathBuf,
+    target: PathBuf,
+}
+
+/// A file that did not reach the drive.
+pub struct Lost {
+    pub src: PathBuf,
+    pub target: PathBuf,
+    pub error: io::Error,
+}
+
+impl Ahead {
+    /// `file` is complete: it starts for the drive, and the oldest ones are waited for while too
+    /// much is on its way. Answers those the drive did not take.
+    pub fn push(&mut self, file: File, src: &Path, target: &Path) -> Vec<Lost> {
+        let len = file.metadata().map_or(0, |m| m.len());
+        // an error here is told again by the wait
+        let _ = range(&file, libc::SYNC_FILE_RANGE_WRITE);
+        self.files.push_back(Sent { file, len, src: src.to_path_buf(), target: target.to_path_buf() });
+        self.bytes += len;
+        self.wait_down_to(AHEAD_BYTES, AHEAD_FILES)
+    }
+
+    /// All of them are waited for.
+    pub fn finish(&mut self) -> Vec<Lost> {
+        self.wait_down_to(0, 0)
+    }
+
+    fn wait_down_to(&mut self, bytes: u64, files: usize) -> Vec<Lost> {
+        let mut lost = Vec::new();
+        while self.bytes > bytes || self.files.len() > files {
+            let Some(s) = self.files.pop_front() else { break };
+            self.bytes -= s.len;
+            if let Err(error) = written_down(&s.file) {
+                lost.push(Lost { src: s.src, target: s.target, error });
+            }
+        }
+        lost
+    }
+}
+
+/// Waits for the data of `file`. Not a whole `fdatasync`, which would commit the journal and empty
+/// the drive's cache once per file ([`sync_fs`] does it at the end, for all); a FUSE drive
+/// (ntfs-3g) needs it: its `syncfs` may answer without having written.
+fn written_down(file: &File) -> io::Result<()> {
+    // SAFETY: all zeros is a valid statfs
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a descriptor that `file` keeps open and room for the answer
+    let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } == 0;
+    if known && st.f_type as i64 == FUSE_MAGIC {
+        return file.sync_data();
+    }
+    range(file, libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER)
+}
+
+/// `sync_file_range` over the whole of `file`; where it does not apply, nothing.
+fn range(file: &File, flags: libc::c_uint) -> io::Result<()> {
+    loop {
+        // SAFETY: a plain call on a descriptor that `file` keeps open
+        if unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, flags) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::ESPIPE | libc::EINVAL | libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP) => return Ok(()),
+            _ => return Err(e),
+        }
+    }
+}
+
+/// All that was written in the filesystem of `file` is on its disk, names too. A failed write is
+/// told to the descriptors opened before it, and to later ones only while nobody was told: open
+/// `file` before writing. One that broke meanwhile was made read-only, and there `syncfs` has
+/// nothing to do and says yes: an error too.
+pub fn sync_fs(file: &File) -> io::Result<()> {
+    // SAFETY: a plain call on a descriptor that `file` keeps open
+    if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: plain numbers, for which zeros are a value
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: an open descriptor and a buffer of the right type
+    let read_only = unsafe { libc::fstatvfs(file.as_raw_fd(), &mut st) } == 0 && st.f_flag & libc::ST_RDONLY != 0;
+    if read_only { Err(io::Error::from_raw_os_error(libc::EROFS)) } else { Ok(()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +338,34 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(back.len(), 40 * block.len());
         assert!(back.chunks(block.len()).all(|c| c == block));
+    }
+
+    #[test]
+    fn little_is_left_on_its_way_to_a_removable_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ahead = Ahead::default();
+        let push = |a: &mut Ahead, f| a.push(f, Path::new("a"), Path::new("b")).is_empty();
+        let new = |i: usize, len: u64| {
+            let f = File::options().read(true).write(true).create_new(true).open(dir.path().join(i.to_string())).unwrap();
+            f.set_len(len).unwrap();
+            f
+        };
+        for i in 0..10 {
+            assert!(push(&mut ahead, new(i, 5 * MIB)));
+            assert!(ahead.bytes <= AHEAD_BYTES);
+        }
+        assert_eq!((ahead.files.len(), ahead.bytes), (6, 30 * MIB));
+        // one larger than the limit is waited for at once, with all before it
+        assert!(push(&mut ahead, new(10, 40 * MIB)));
+        assert_eq!((ahead.files.len(), ahead.bytes), (0, 0));
+        // small ones: no more descriptors than allowed
+        for i in 11..11 + AHEAD_FILES + 20 {
+            assert!(push(&mut ahead, new(i, 1)));
+        }
+        assert_eq!(ahead.files.len(), AHEAD_FILES);
+        assert!(ahead.finish().is_empty());
+        assert_eq!((ahead.files.len(), ahead.bytes), (0, 0));
+        sync_fs(&File::open(dir.path()).unwrap()).unwrap();
     }
 
     #[test]

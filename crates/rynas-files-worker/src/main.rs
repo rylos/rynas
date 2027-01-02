@@ -129,7 +129,7 @@ fn main() -> ExitCode {
     if mode == "bench-ciphers" {
         return bench_ciphers();
     }
-    if let Err(e) = rynas_files::caps::check_worker() {
+    if let Err(e) = rynas_files::caps::settle().and_then(|()| rynas_files::caps::check_worker()) {
         eprintln!("rynas-files-worker: {e}");
         return ExitCode::FAILURE;
     }

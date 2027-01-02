@@ -511,6 +511,21 @@ dialog.dlg.wide { max-width: min(94vw, 760px); }
 .check { display: flex; align-items: center; gap: 8px; cursor: pointer; margin: 6px 0; }
 .check input { accent-color: var(--accent); width: 15px; height: 15px; }
 .hint { color: var(--faint); font-size: 12px; }
+.perms-dlg { width: min(94vw, 480px); }
+.perms-what { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.perms-grid { width: 100%; table-layout: fixed; border-collapse: collapse; margin: 10px 0 6px; }
+.perms-grid th { font-weight: 400; text-align: left; overflow-wrap: anywhere; }
+.perms-grid thead th { text-align: center; font-size: 12px; color: var(--muted); padding-bottom: 4px; }
+.perms-grid td label { display: grid; place-items: center; height: 30px; cursor: pointer; }
+.perms-grid tbody tr + tr > * { border-top: 1px solid var(--border); }
+.perms-dlg input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--muted); flex: none; }
+.perms-dlg input[type="checkbox"].touched, .perms-dlg input.deep { accent-color: var(--accent); }
+.perms-octal { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+.perms-octal .input { width: 74px; font-family: var(--mono); }
+.perms-who { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+.perms-who .field { margin-bottom: 4px; }
+.perms-who input { width: 100%; min-width: 0; }
+.perms-dlg .err { color: var(--crit); min-height: 1.2em; }
 .select-dlg .seg { display: flex; flex-wrap: wrap; margin-top: 6px; max-width: 100%; }
 .select-dlg .seg button { flex: 1 1 auto; padding: 6px 10px; min-width: 0; white-space: normal; }
 .select-dlg .found { margin-top: 8px; }

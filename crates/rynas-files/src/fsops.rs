@@ -523,11 +523,15 @@ pub fn rename_many(dir: &Path, pairs: &[(String, String)], guard: impl Fn(&Path)
     }
     let mut out: Vec<Renamed> = pairs.iter().map(|(a, b)| Renamed { from: a.clone(), to: b.clone(), error: None, code: None, kept_as: None }).collect();
     let wanted_all: HashSet<&str> = pairs.iter().filter(|(a, b)| a != b).map(|(_, b)| b.as_str()).collect();
+    let strict = crate::destname::refuses(dir, &[]);
     for r in out.iter_mut() {
         let from = dir.join(&r.from);
+        let refused = if strict && r.from != r.to { crate::destname::check(&r.to).err() } else { None };
         // the names are single components: never a path, `..` or a NUL
         let (error, code) = if crate::shares::valid_name(&r.from).is_err() || crate::shares::valid_name(&r.to).is_err() || r.from.starts_with(PARK_PREFIX) || r.to.starts_with(PARK_PREFIX) {
             (Some(t!("invalid name")), Some(c::INVALID_VALUE))
+        } else if let Some(e) = refused {
+            (Some(e.message), Some(e.code))
         } else if seen[r.to.as_str()] > 1 || from_seen[r.from.as_str()] > 1 {
             (Some(t!("two items would get the same name")), Some(c::INVALID_VALUE))
         } else if let Err(e) = fs::symlink_metadata(&from) {

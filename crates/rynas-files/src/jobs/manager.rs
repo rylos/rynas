@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::filelist::{FileList, MAX_KEPT};
-use super::protocol::{Command, ConflictInfo, Event, Op, Policy, Progress, Spec, Status};
+use super::protocol::{Command, ConflictInfo, Event, Landed, Op, Policy, Progress, Spec, Status};
 use super::queue::Needs;
 use crate::identity::User;
 use crate::wire::ApiError;
@@ -36,6 +36,8 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 const MAX_SAMPLES: usize = 2400;
 /// Error list cap per job (M1).
 const MAX_ERRORS: usize = 500;
+/// Renamed sources kept for the undo.
+const MAX_LANDED: usize = 2000;
 const KEEP_FINISHED: Duration = Duration::from_secs(24 * 3600);
 /// Jobs kept in memory, all users (M1): the oldest finished go first.
 const MAX_JOBS: usize = 200;
@@ -134,6 +136,12 @@ pub struct JobView {
     /// ended: the items that failed and can be tried again on their own
     #[serde(skip_serializing_if = "is_none")]
     pub failed: usize,
+    /// the sources that got another name
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub landed: Vec<Landed>,
+    /// permissions: the items that can be given back what they were
+    #[serde(skip_serializing_if = "is_none")]
+    pub kept: usize,
 }
 
 fn is_none(n: &usize) -> bool {
@@ -301,6 +309,10 @@ struct Job {
     /// for the limit on jobs at once
     blocked: Option<(u64, String)>,
     files: FileList,
+    /// permissions: the items changed, as they were
+    was: Vec<crate::perms::Was>,
+    /// …too many to remember
+    was_over: bool,
 }
 
 impl Job {
@@ -517,6 +529,7 @@ fn kind_of(op: Op) -> &'static str {
         Op::Cleanup => "files.cleanup",
         // a synchronization copies: it is shown among the copies in the task list
         Op::Sync => "files.copy",
+        Op::Perms => "files.perms",
     }
 }
 
@@ -548,6 +561,14 @@ impl Manager {
     /// `jobs/new`: queues a job for `user` (the spec already resolved by
     /// [`crate::api::job_spec`]) and starts it when there is room. `{ "id": n }`.
     pub fn submit(&self, user: User, admin: bool, mut spec: Spec, info: Info) -> Result<Value, ApiError> {
+        if let Some(undone) = spec.back_of.filter(|_| spec.back.is_empty()) {
+            let list = self.inner.jobs.lock().unwrap();
+            let job = list.iter().find(|j| j.view.id == undone && j.owner == user.name && j.view.state.finished() && j.spec.sources == spec.sources);
+            spec.back = job.map(|j| j.was.clone()).unwrap_or_default();
+            if spec.back.is_empty() {
+                return Err(ApiError::conflict(t!("how these items were is no longer remembered: the change cannot be undone")));
+            }
+        }
         // the table's cap holds when none of its jobs is finished too: no more are queued
         {
             let mut list = self.inner.jobs.lock().unwrap();
@@ -608,6 +629,8 @@ impl Manager {
             waits_for: None,
             listed: 0,
             failed: 0,
+            landed: Vec::new(),
+            kept: 0,
         };
         journal(self.journal(), &JournalEntry { id, user: user.clone(), admin, spec: spec.without_secrets(), info: view.info.clone(), created: view.created, cleanup_only: false });
         let needs = Needs::of(&spec);
@@ -632,6 +655,8 @@ impl Manager {
             needs,
             blocked: None,
             files: FileList::default(),
+            was: Vec::new(),
+            was_over: false,
         };
         {
             let mut list = self.inner.jobs.lock().unwrap();
@@ -658,6 +683,7 @@ impl Manager {
                 }
                 v.listed = j.files.len();
                 v.failed = if v.state == State::Done { j.files.failed(v.progress.errors).len() } else { 0 };
+                v.kept = j.was.len();
                 v.active_ms = j.active_ms();
                 v.stalled_s = j.stalled().map_or(0, |d| d.as_secs());
                 v.cleaning = j.cleaning;
@@ -861,15 +887,29 @@ impl Manager {
                 if !spec.remotes.is_empty() {
                     spec.remotes = crate::conns::with_secrets(&user.name, &spec.remotes);
                 }
-                return self.submit(user, admin, spec, info).inspect_err(|_| {
+                let again = self.submit(user, admin, spec, info);
+                let mut list = self.inner.jobs.lock().unwrap();
+                match (&again, old) {
+                    // the permissions changed the first time are undone with those of now
+                    (Ok(v), Some(old)) if !old.was.is_empty() || old.was_over => {
+                        if let Some(job) = list.iter_mut().find(|j| Some(j.view.id) == v["id"].as_u64()) {
+                            job.was_over |= old.was_over || old.was.len() + job.was.len() > crate::perms::KEPT;
+                            let later = std::mem::take(&mut job.was);
+                            if !job.was_over {
+                                job.was = old.was;
+                                job.was.extend(later);
+                            }
+                        }
+                    }
                     // refused (too many transfers, a clean-up on its phone): still there for
                     // another Retry
-                    if let Some(old) = old {
-                        let mut list = self.inner.jobs.lock().unwrap();
+                    (Err(_), Some(old)) => {
                         let at = index.min(list.len());
                         list.insert(at, old);
                     }
-                });
+                    _ => {}
+                }
+                return again;
             }
             "dismiss" if job.view.state.finished() => {
                 list.remove(index);
@@ -965,14 +1005,28 @@ impl Manager {
                     drop(list);
                     self.schedule();
                 }
-                Event::Files { add, set, more } => {
+                Event::Files { add, set, more, named } => {
                     let grew = !add.is_empty();
                     job.files.update(add, set, more);
+                    job.files.named(named);
                     if grew {
                         trim_lists(&mut list);
                     }
                 }
                 Event::Failed { item } => job.files.fail(item),
+                Event::Landed(item) => {
+                    if job.view.landed.len() < MAX_LANDED {
+                        job.view.landed.push(item);
+                    }
+                }
+                Event::Was { items, over } => {
+                    job.was_over |= over || job.was.len() + items.len() > crate::perms::KEPT;
+                    if job.was_over {
+                        job.was = Vec::new();
+                    } else {
+                        job.was.extend(items);
+                    }
+                }
                 Event::Error { path, msg, code } => {
                     if let Some(t) = &job.task {
                         t.log(&format!("{path}: {msg}"));
@@ -1275,7 +1329,7 @@ fn only_failed(job: &Job) -> Option<(Spec, Info)> {
         info.sources = tops.iter().map(|&t| job.view.info.sources[t as usize].clone()).collect();
     }
     spec.retry = Vec::new();
-    if spec.op != Op::Delete {
+    if !matches!(spec.op, Op::Delete | Op::Perms) {
         for f in failed {
             let mut f = f.clone();
             f.top = tops.binary_search(&f.top).ok()? as u32;
@@ -1305,6 +1359,7 @@ fn describe_job(v: &JobView) -> String {
         Op::Extract => "extract",
         Op::Cleanup => "clean-up",
         Op::Sync => "sync",
+        Op::Perms => "permissions of",
     };
     let first = v.info.sources.first().map(String::as_str).unwrap_or_default();
     let more = v.info.sources.len().saturating_sub(1);
@@ -1548,6 +1603,8 @@ fn interrupted(e: JournalEntry, cleaning: bool, journal: &Path) -> Job {
         waits_for: None,
         listed: 0,
         failed: 0,
+        landed: Vec::new(),
+        kept: 0,
     };
     let mut job = Job {
         view,
@@ -1570,6 +1627,8 @@ fn interrupted(e: JournalEntry, cleaning: bool, journal: &Path) -> Job {
         needs: Needs::default(),
         blocked: None,
         files: FileList::default(),
+        was: Vec::new(),
+        was_over: false,
     };
     job.set_state(State::Failed, journal);
     job

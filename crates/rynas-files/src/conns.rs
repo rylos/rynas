@@ -167,13 +167,15 @@ pub fn is_remote(path: &Path) -> bool {
     path.as_os_str().as_encoded_bytes().starts_with(b"/:")
 }
 
-/// A name valid on Windows servers too.
-pub fn valid_name(name: &str) -> Result<(), ApiError> {
+/// A name to be made on a server: a Windows one, or a device, refuses some.
+pub fn valid_name(kind: Kind, name: &str) -> Result<(), ApiError> {
     crate::shares::valid_name(name)?;
-    if name.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) {
-        return Err(ApiError::bad_request(t!("the name cannot contain \\ : * ? \" < > |")));
+    match kind {
+        Kind::Smb | Kind::Mtp => crate::destname::check(name),
+        // no path of ours can name it afterwards (`split`)
+        Kind::Sftp if name.contains('\\') => Err(ApiError::invalid("name", t!("invalid name"))),
+        Kind::Sftp => Ok(()),
     }
-    Ok(())
 }
 
 // ---- the store ----

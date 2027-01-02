@@ -274,6 +274,7 @@ nev.files.job_done.kind.delete	删除完成
 nev.files.job_done.kind.compress	压缩完成
 nev.files.job_done.kind.extract	解压完成
 nev.files.job_done.kind.sync	同步完成
+nev.files.job_done.kind.perms	权限更改完成
 nev.files.job_done.body	{name} {op} {dest} · {size}，耗时 {minutes} 分钟
 nev.files.job_done.body_2	{count} 个项目 {op} {dest} · {size}，耗时 {minutes} 分钟
 nev.files.job_done.op.copy	→
@@ -289,6 +290,7 @@ nev.files.job_failed.kind.delete	删除失败
 nev.files.job_failed.kind.compress	压缩失败
 nev.files.job_failed.kind.extract	解压失败
 nev.files.job_failed.kind.sync	同步失败
+nev.files.job_failed.kind.perms	权限更改失败
 nev.files.job_failed.body	{error_path} · {error_code}
 nev.files.job_failed.body_2	{error_code}
 nev.files.job_failed.body_3	{error}
@@ -1996,6 +1998,8 @@ err.tool_missing	NAS 缺少执行此操作所需的程序。
 err.remote_unreachable	无法连接到远程服务器。
 err.device_locked	设备未显示文件：请解锁设备并选择“文件传输”。
 err.verify_failed	校验失败：副本与原文件不一致。
+err.name_refused	此磁盘或服务器不接受包含 \ : * ? " < > | 或控制字符的名称，也不接受以句点或空格结尾的名称。
+err.archive_names	压缩包中有此磁盘不接受的名称：请先将其复制到您可写入的 NAS 文件夹。
 err.into_itself	无法将文件夹复制或移动到其自身中。
 err.remote_auth_failed	远程服务器拒绝登录。
 err.not_available	该系统没有这个功能。
@@ -5856,6 +5860,18 @@ news.empty	暂无新内容。
 news.open	打开
 news.kind.new	新增
 news.kind.fix	修复
+news.09117.perms.title	应用文件的权限和所有者
+news.09117.perms.text	在“文件”中，管理员可以更改应用文件夹内项目的权限、所有者和组，可针对单个项目或整个文件夹及其内容，并可撤销。在共享文件夹中，同一窗口仅用于查看。
+news.09117.redo.title	撤销后可以重做
+news.09117.redo.text	在“文件”中，已撤销的操作可以用 Ctrl+Y 或 Ctrl+Shift+Z 重做。
+news.09117.names.title	U 盘或服务器不接受的名称
+news.09117.names.text	名称中含有 : 或 ? 等字符的文件，现在会以合适的名称复制到 exFAT、FAT、NTFS 驱动器和 SMB 服务器，传输窗口会列出这些文件。
+news.09117.usb.title	复制到 U 盘在真正写入后才算完成
+news.09117.usb.text	只有当驱动器真正写完所有数据时，传输才算完成。如果驱动器出错，会列出未写入的文件，移动操作会保留其原件。
+news.09117.admin.title	管理员可以写入所有人的文件夹
+news.09117.admin.text	在“文件”中，管理员能读取他人的文件夹，但写入时会提示权限被拒绝，应用文件夹也是如此。现在可以写入，且仅限于这些文件夹内。
+news.09117.keys.title	使用菜单后按键恢复正常
+news.09117.keys.text	在“文件”中，选择右键菜单项后，Ctrl+Z、Ctrl+V 等按键会失效，直到点击列表为止。
 news.09116.name.title	NAS 保持自己的 .local 名称
 news.09116.name.text	重启后，NAS 在网络上的名称可能会被加上数字，例如 nas-2.local。现在大约一分钟后会恢复原来的名称。
 news.09115.import.title	导入来自其他系统的硬盘
@@ -7100,6 +7116,7 @@ task.files.move	移动文件
 task.files.delete	删除文件
 task.files.compress	压缩文件
 task.files.extract	提取归档
+task.files.perms	更改文件权限
 task.files.cleanup	文件传输后清理
 nev.pcbackup.late.title	已连续 {days} 天未收到来自 {device} 的备份
 nev.pcbackup.late.title_2.hours.other	已连续 {hours} 小时未收到来自 {device} 的备份

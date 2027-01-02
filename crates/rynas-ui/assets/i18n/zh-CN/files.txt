@@ -78,6 +78,7 @@ files.common.count.items.other	{n} 项
 files.common.count.files.other	{n} 个文件
 files.uploads.folder_hint	文件夹
 files.common.count.folders.other	{n} 个文件夹
+files.transfers.count.adapted.other	已按磁盘要求调整 {n} 个名称
 files.transfers.count.errors.other	{n} 个错误
 files.transfers.count.queued.other	有 {n} 个传输任务排队
 files.pane.count.selected.other	已选中 {n} 项
@@ -341,6 +342,8 @@ files.transfers.elapsed	已用时间
 files.transfers.n_s	{n}/s
 files.transfers.method_verify	校验
 files.transfers.writing_disks	正在写入磁盘
+files.transfers.writing_drive	正在写入设备…
+files.transfers.phase.flush	写入设备
 files.transfers.in_d	用时 {d}
 files.transfers.average_s	平均速度 {s}
 files.transfers.n_skipped	已跳过 {n} 项
@@ -785,6 +788,12 @@ files.undo.undo_s	撤销：{s}
 files.undo.undone_s	已撤销「{s}」
 files.undo.nothing_to_undo	暂无可撤销的操作
 files.undo.undo_last	撤销上次重命名、新建文件夹、移动或复制操作
+files.undo.redo_s	重做：{s}
+files.undo.redone_s	已重做「{s}」
+files.undo.nothing_to_redo	暂无可重做的操作
+files.undo.redo_last	重做上次撤销的操作
+files.undo.name_taken_n	名称已被占用，保留在原位置：{n}
+files.undo.no_redo	已永久删除，无法重做
 files.undo.undo_copy_ask	撤销此次复制？
 files.undo.copy_n_d	将 {n} 复制到「{d}」
 files.undo.move_n_d	将 {n} 移动到「{d}」
@@ -922,6 +931,8 @@ files.sidebar.devices	设备
 files.sidebar.disconnect_device	断开连接
 files.sidebar.d_disconnected_can_unplugged	已断开「{d}」，现在可以拔出设备。
 files.err.device_locked	设备未显示文件：请解锁设备并选择“文件传输”
+files.err.name_refused	此磁盘或服务器不接受包含 \ : * ? " < > | 或控制字符的名称，也不接受以句点或空格结尾的名称
+files.err.archive_names	压缩包中有此磁盘不接受的名称：请先将其复制到您可写入的 NAS 文件夹
 files.err.into_itself	无法将文件夹复制或移动到其自身中
 files.sidebar.device_starting	正在连接…
 files.sidebar.device_disconnected	已断开
@@ -1113,3 +1124,31 @@ files.marks.comment	备注
 files.marks.different_values	值各不相同：保持不变
 files.marks.edit	编辑标记
 files.marks.menu	标签和标记…
+files.perms.group	群组
+files.perms.group_mask	群组（掩码）
+files.perms.others	其他人
+files.perms.read	读取
+files.perms.write	写入
+files.perms.execute	执行
+files.perms.execute_enter	执行 / 进入
+files.perms.octal	数字形式
+files.perms.sticky	粘滞位：在此文件夹中每人只能删除自己的内容
+files.perms.mixed	所选项目不一致
+files.perms.deep	同时应用到文件夹中的所有内容
+files.perms.deep_hint	只更改您点选的方框。执行权限只授予文件夹和已有该权限的文件。不跟随链接。最多可撤销 {n} 个项目。
+files.perms.links	链接没有自己的权限：只能更改其所有者。
+files.perms.acl	存在访问控制列表（ACL）：群组一行是其掩码，即指定用户和群组的最大权限。
+files.perms.account_hint	名称；若帐户仅应用知道，则填写编号
+files.perms.no_account	没有名为“{n}”的帐户
+files.perms.why.share	共享文件夹的权限在其设置中决定：此处只能查看。
+files.perms.why.read_only	此文件夹为只读：权限保持不变。
+files.perms.why.app_root	这是应用的整个文件夹：请更改其中的内容。
+files.perms.why.no_modes	此磁盘没有自己的权限：其中所有内容的权限都相同。
+files.perms.why.kernel	此系统的内核过旧，无法在此安全地更改权限。
+files.perms.share_settings	共享文件夹权限
+files.perms.apply	应用
+files.transfers.perms_running	正在更改权限
+files.transfers.perms_complete	权限已更改
+files.transfers.op.perms	更改权限
+files.undo.perms_n	权限：{n}
+files.undo.perms_none	没有任何更改，或项目过多无法记住原来的权限

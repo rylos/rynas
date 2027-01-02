@@ -90,6 +90,10 @@ files.common.count.folders.one	{n} папка
 files.common.count.folders.few	{n} папки
 files.common.count.folders.many	{n} папок
 files.common.count.folders.other	{n} папки
+files.transfers.count.adapted.one	{n} имя изменено под диск
+files.transfers.count.adapted.few	{n} имени изменены под диск
+files.transfers.count.adapted.many	{n} имён изменено под диск
+files.transfers.count.adapted.other	{n} имени изменено под диск
 files.transfers.count.errors.one	{n} ошибка
 files.transfers.count.errors.few	{n} ошибки
 files.transfers.count.errors.many	{n} ошибок
@@ -371,6 +375,8 @@ files.transfers.elapsed	Прошло
 files.transfers.n_s	{n}/с
 files.transfers.method_verify	проверка
 files.transfers.writing_disks	Запись на диски
+files.transfers.writing_drive	Запись на устройство…
+files.transfers.phase.flush	Запись на устройство
 files.transfers.in_d	за {d}
 files.transfers.average_s	в среднем {s}
 files.transfers.n_skipped	Пропущено: {n}
@@ -818,6 +824,12 @@ files.undo.undo_s	Отменить: {s}
 files.undo.undone_s	Отменено: {s}
 files.undo.nothing_to_undo	Нечего отменять
 files.undo.undo_last	Отменить последнее переименование, создание папки, перемещение или копирование
+files.undo.redo_s	Повторить: {s}
+files.undo.redone_s	Повторено: {s}
+files.undo.nothing_to_redo	Нечего повторять
+files.undo.redo_last	Повторить последнее отменённое действие
+files.undo.name_taken_n	Имя занято, остаётся на месте: {n}
+files.undo.no_redo	удалено навсегда, повторить нельзя
 files.undo.undo_copy_ask	Отменить копирование?
 files.undo.copy_n_d	Копирование ({n}) в «{d}»
 files.undo.move_n_d	Перемещение ({n}) в «{d}»
@@ -985,6 +997,8 @@ files.sidebar.devices	Устройства
 files.sidebar.disconnect_device	Отключить
 files.sidebar.d_disconnected_can_unplugged	Устройство «{d}» отключено: его можно извлечь
 files.err.device_locked	Устройство не показывает файлы: разблокируйте его и выберите «Передача файлов»
+files.err.name_refused	Этот диск или сервер не принимает имена с \ : * ? " < > | и управляющими символами, а также с точкой или пробелом в конце
+files.err.archive_names	В архиве есть имена, которые этот диск не принимает: сначала скопируйте его в папку NAS, доступную вам для записи
 files.err.into_itself	Папку нельзя скопировать или переместить в саму себя
 files.sidebar.device_starting	Подключение…
 files.sidebar.device_disconnected	Отключено
@@ -1185,3 +1199,31 @@ files.marks.comment	Комментарий
 files.marks.different_values	Разные значения: останутся как есть
 files.marks.edit	Изменить теги
 files.marks.menu	Метка и теги…
+files.perms.group	Группа
+files.perms.group_mask	Группа (маска)
+files.perms.others	Остальные
+files.perms.read	Чтение
+files.perms.write	Запись
+files.perms.execute	Выполнение
+files.perms.execute_enter	Выполнение / вход
+files.perms.octal	Цифрами
+files.perms.sticky	Sticky: в папке каждый может удалять только своё
+files.perms.mixed	Различается у выбранных элементов
+files.perms.deep	Применить и ко всему содержимому папок
+files.perms.deep_hint	Меняются только отмеченные вами поля. Право на выполнение получают папки и файлы, у которых оно уже есть. Ссылки не отслеживаются. Отменить можно до {n} элементов.
+files.perms.links	У ссылки нет собственных прав: изменить можно только владельца.
+files.perms.acl	Есть список доступа (ACL): строка группы — это его маска, предел прав для указанных по имени пользователей и групп.
+files.perms.account_hint	Имя или номер, если учётная запись известна только приложению
+files.perms.no_account	Нет учётной записи с таким именем: «{n}»
+files.perms.why.share	В общей папке права задаются в её настройках: здесь их можно только посмотреть.
+files.perms.why.read_only	Эта папка доступна только для чтения: права не меняются.
+files.perms.why.app_root	Это вся папка приложения: меняйте права её содержимого.
+files.perms.why.no_modes	У этого диска нет собственных прав: они одинаковы для всего содержимого.
+files.perms.why.kernel	Ядро этой системы слишком старое, чтобы безопасно менять права отсюда.
+files.perms.share_settings	Права общей папки
+files.perms.apply	Применить
+files.transfers.perms_running	Изменение прав
+files.transfers.perms_complete	Права изменены
+files.transfers.op.perms	Изменение прав доступа
+files.undo.perms_n	Права: {n}
+files.undo.perms_none	Ничего не изменилось, или элементов слишком много, чтобы запомнить прежние права

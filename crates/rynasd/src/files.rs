@@ -883,6 +883,9 @@ async fn handle(st: FilesState, req: Request) -> Res<Response> {
                 // the worker's final guard (the PCs' folders) is added by the manager when
                 // the job starts (TaskHooks::pc_roots)
                 let spec = rynas_files::api::job_spec(&ctx.shares, &ctx.conns, &job)?;
+                if spec.op == rynas_files::jobs::protocol::Op::Perms && !w.admin {
+                    return Err(ApiError::new(403, "only administrators change permissions").into());
+                }
                 // a job that changes an app's folder: only where the kernel can fence it
                 if w.admin && !spec.app_roots.is_empty() {
                     rynas_files::landlock::app_powers_ready().map_err(ApiError::read_only)?;

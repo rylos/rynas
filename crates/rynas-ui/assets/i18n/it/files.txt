@@ -82,6 +82,8 @@ files.common.count.files.other	{n} file
 files.uploads.folder_hint	cartella
 files.common.count.folders.one	{n} cartella
 files.common.count.folders.other	{n} cartelle
+files.transfers.count.adapted.one	{n} nome adattato al disco
+files.transfers.count.adapted.other	{n} nomi adattati al disco
 files.transfers.count.errors.one	{n} errore
 files.transfers.count.errors.other	{n} errori
 files.transfers.count.queued.one	{n} trasferimento in coda
@@ -351,6 +353,8 @@ files.transfers.elapsed	Trascorso
 files.transfers.n_s	{n}/s
 files.transfers.method_verify	verifica
 files.transfers.writing_disks	Scrittura sui dischi
+files.transfers.writing_drive	Scrittura sul dispositivo…
+files.transfers.phase.flush	Scrittura sul dispositivo
 files.transfers.in_d	in {d}
 files.transfers.average_s	media {s}
 files.transfers.n_skipped	{n} saltati
@@ -796,6 +800,12 @@ files.undo.undo_s	Annulla: {s}
 files.undo.undone_s	Annullato: {s}
 files.undo.nothing_to_undo	Niente da annullare
 files.undo.undo_last	Annulla l'ultima rinomina, cartella nuova, spostamento o copia
+files.undo.redo_s	Ripeti: {s}
+files.undo.redone_s	Ripetuto: {s}
+files.undo.nothing_to_redo	Niente da ripetere
+files.undo.redo_last	Ripeti l'ultima operazione annullata
+files.undo.name_taken_n	Il nome è già occupato, resta dov'è: {n}
+files.undo.no_redo	eliminata per sempre, non si può ripetere
 files.undo.undo_copy_ask	Annullare la copia?
 files.undo.copy_n_d	Copia {n} in «{d}»
 files.undo.move_n_d	Sposta {n} in «{d}»
@@ -943,6 +953,8 @@ files.sidebar.devices	Dispositivi
 files.sidebar.disconnect_device	Scollega
 files.sidebar.d_disconnected_can_unplugged	«{d}» scollegato: si può staccare
 files.err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli «Trasferimento file»
+files.err.name_refused	Questo disco o server non accetta nomi con \ : * ? " < > | o caratteri di controllo, né nomi che finiscono con un punto o uno spazio
+files.err.archive_names	L'archivio contiene nomi che questo disco non accetta: copialo prima in una cartella del NAS in cui puoi scrivere
 files.err.into_itself	Una cartella non può essere copiata o spostata dentro sé stessa
 files.sidebar.device_starting	Connessione…
 files.sidebar.device_disconnected	Scollegato
@@ -1137,3 +1149,31 @@ files.marks.comment	Commento
 files.marks.different_values	Valori diversi: restano come sono
 files.marks.edit	Modifica i tag
 files.marks.menu	Etichetta e tag…
+files.perms.group	Gruppo
+files.perms.group_mask	Gruppo (maschera)
+files.perms.others	Altri
+files.perms.read	Lettura
+files.perms.write	Scrittura
+files.perms.execute	Esecuzione
+files.perms.execute_enter	Esecuzione / accesso
+files.perms.octal	In cifre
+files.perms.sticky	Sticky: nella cartella ognuno elimina solo ciò che è suo
+files.perms.mixed	Non uguale su tutti gli elementi
+files.perms.deep	Applica anche a tutto il contenuto delle cartelle
+files.perms.deep_hint	Cambiano solo le caselle che tocchi. L'esecuzione va alle cartelle e ai file che l'hanno già. I collegamenti non vengono seguiti. Si può annullare fino a {n} elementi.
+files.perms.links	Un collegamento non ha permessi propri: si può cambiare solo il proprietario.
+files.perms.acl	C'è una lista di accesso (ACL): la riga del gruppo è la sua maschera, il massimo concesso a utenti e gruppi indicati per nome.
+files.perms.account_hint	Un nome, oppure un numero per un account che conosce solo l'app
+files.perms.no_account	Nessun account ha questo nome: «{n}»
+files.perms.why.share	In una cartella condivisa chi può fare cosa si decide nelle sue impostazioni: qui si può solo guardare.
+files.perms.why.read_only	Questa cartella è in sola lettura: i permessi restano come sono.
+files.perms.why.app_root	Questa è l'intera cartella dell'app: cambia ciò che contiene.
+files.perms.why.no_modes	Questo disco non ha permessi propri: sono gli stessi per tutto ciò che contiene.
+files.perms.why.kernel	Il kernel di questo sistema è troppo vecchio per cambiarli da qui in sicurezza.
+files.perms.share_settings	Permessi della cartella condivisa
+files.perms.apply	Applica
+files.transfers.perms_running	Modifica dei permessi in corso
+files.transfers.perms_complete	Permessi modificati
+files.transfers.op.perms	Modifica dei permessi
+files.undo.perms_n	Permessi di {n}
+files.undo.perms_none	Non è cambiato niente, o gli elementi erano troppi per ricordare com'erano

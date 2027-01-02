@@ -21,8 +21,11 @@ const TICK: Duration = Duration::from_millis(500);
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Diff {
-    /// relative to both roots
+    /// relative to the left root
     pub path: String,
+    /// relative to the right root, where the names are others there
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_b: Option<String>,
     /// a: only on the left, b: only on the right, newer_a / newer_b: on both, one newer;
     /// size: on both, same date, another size; kind: a file on one side, a folder on the
     /// other; unreadable: a folder or an item that could not be read on a side (nothing is
@@ -46,11 +49,15 @@ struct Node {
     side: Side,
 }
 
+/// An item by the name both sides are compared by: its own one, and what it is.
+type Items = BTreeMap<String, (String, Option<Node>)>;
+
 /// A folder's items by name, the file manager's own and the NAS's bookkeeping left out; an
 /// item whose metadata cannot be read is there as `None` (unreadable: nothing is decided
 /// about it nor its counterpart). A name that is not UTF-8 cannot be named back to the
-/// interface: skipped and counted. An error when the folder itself cannot be read.
-fn children(dir: &Path, skipped: &mut u64) -> io::Result<BTreeMap<String, Option<Node>>> {
+/// interface: skipped and counted. An error when the folder itself cannot be read. `fit`:
+/// known by the names the other side takes.
+fn children(dir: &Path, fit: bool, skipped: &mut u64) -> io::Result<Items> {
     let mut out = BTreeMap::new();
     for item in crate::confine::read_dir(dir)? {
         let item = item?;
@@ -67,7 +74,15 @@ fn children(dir: &Path, skipped: &mut u64) -> io::Result<BTreeMap<String, Option
             let dir = meta.is_dir();
             Node { dir, side: Side { size: if dir { 0 } else { meta.len() }, mtime: meta.mtime() } }
         });
-        out.insert(name.to_string(), node);
+        out.insert(name.to_string(), (name.to_string(), node));
+    }
+    if fit {
+        let names: Vec<String> = out.keys().cloned().collect();
+        for (own, name) in crate::destname::fit_all(names.iter().map(String::as_str)) {
+            if let Some(item) = out.remove(&own) {
+                out.insert(name, item);
+            }
+        }
     }
     Ok(out)
 }
@@ -155,17 +170,26 @@ pub fn send(out: &mut impl Write, a: &Path, b: &Path) -> Result<(), ApiError> {
 /// read on either side is one `unreadable` difference, its counterpart left alone (never
 /// "only on the other side"). Answers (differences, folders walked, names skipped, whether
 /// it stopped at [`MAX`]); an error when a root itself cannot be read.
-pub fn compare(a: &Path, b: &Path, tick: &mut impl FnMut(u64) -> io::Result<()>) -> io::Result<(Vec<Diff>, u64, u64, bool)> {
+pub fn compare(a: &Path, b: &Path, tick: &mut impl FnMut(u64) -> io::Result<()>) -> io::Result<Outcome> {
+    let adapts = |from: &Path, to: &Path| crate::destname::refuses(to, &[]) && !crate::destname::same_place(from, to);
+    compare_fitted(a, b, (adapts(a, b), adapts(b, a)), tick)
+}
+
+type Outcome = (Vec<Diff>, u64, u64, bool);
+
+/// `fit`: whether the names of the left and of the right are compared as the other side takes
+/// them. Without it a mirror would remove the copy it has just made under another name.
+fn compare_fitted(a: &Path, b: &Path, fit: (bool, bool), tick: &mut impl FnMut(u64) -> io::Result<()>) -> io::Result<Outcome> {
     let local_time = local_time_fs(a) || local_time_fs(b);
     let mut diffs = Vec::new();
     let mut folders = 0u64;
     let mut skipped = 0u64;
     let mut more = false;
-    let mut stack = vec![PathBuf::new()];
-    'walk: while let Some(rel) = stack.pop() {
+    let mut stack = vec![(PathBuf::new(), PathBuf::new())];
+    'walk: while let Some((rel, rel_b)) = stack.pop() {
         folders += 1;
         tick(folders)?;
-        let (left, right) = match (children(&a.join(&rel), &mut skipped), children(&b.join(&rel), &mut skipped)) {
+        let (left, right) = match (children(&a.join(&rel), fit.0, &mut skipped), children(&b.join(&rel_b), fit.1, &mut skipped)) {
             (Ok(l), Ok(r)) => (l, r),
             (Err(e), _) | (_, Err(e)) if rel.as_os_str().is_empty() => return Err(e),
             _ => {
@@ -173,24 +197,28 @@ pub fn compare(a: &Path, b: &Path, tick: &mut impl FnMut(u64) -> io::Result<()>)
                     more = true;
                     break 'walk;
                 }
-                diffs.push(Diff { path: rel.to_string_lossy().into_owned(), what: "unreadable", dir: true, a: None, b: None });
+                let (path, path_b) = both(&rel, &rel_b);
+                diffs.push(Diff { path, path_b, what: "unreadable", dir: true, a: None, b: None });
                 continue;
             }
         };
         let names: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
         for name in names {
-            let path = rel.join(name).to_string_lossy().into_owned();
-            let diff = match (left.get(name), right.get(name)) {
+            let (l, r) = (left.get(name), right.get(name));
+            // what is on one side only would get, on the other, the name they are compared by
+            let (here, there) = (rel.join(l.map_or(name, |l| &l.0)), rel_b.join(r.map_or(name, |r| &r.0)));
+            let (path, path_b) = both(&here, &there);
+            let diff = match (l.map(|l| &l.1), r.map(|r| &r.1)) {
                 // what cannot be read on one side decides nothing about either side
-                (Some(None), _) | (_, Some(None)) => Some(Diff { path, what: "unreadable", dir: false, a: None, b: None }),
-                (Some(Some(l)), None) => Some(Diff { path, what: "a", dir: l.dir, a: Some(l.side), b: None }),
-                (None, Some(Some(r))) => Some(Diff { path, what: "b", dir: r.dir, a: None, b: Some(r.side) }),
-                (Some(Some(l)), Some(Some(r))) if l.dir != r.dir => Some(Diff { path, what: "kind", dir: l.dir, a: Some(l.side), b: Some(r.side) }),
+                (Some(None), _) | (_, Some(None)) => Some(Diff { path, path_b, what: "unreadable", dir: false, a: None, b: None }),
+                (Some(Some(l)), None) => Some(Diff { path, path_b, what: "a", dir: l.dir, a: Some(l.side), b: None }),
+                (None, Some(Some(r))) => Some(Diff { path, path_b, what: "b", dir: r.dir, a: None, b: Some(r.side) }),
+                (Some(Some(l)), Some(Some(r))) if l.dir != r.dir => Some(Diff { path, path_b, what: "kind", dir: l.dir, a: Some(l.side), b: Some(r.side) }),
                 (Some(Some(l)), Some(Some(_))) if l.dir => {
-                    stack.push(rel.join(name));
+                    stack.push((here, there));
                     None
                 }
-                (Some(Some(l)), Some(Some(r))) => verdict(l.side, r.side, local_time).map(|what| Diff { path, what, dir: false, a: Some(l.side), b: Some(r.side) }),
+                (Some(Some(l)), Some(Some(r))) => verdict(l.side, r.side, local_time).map(|what| Diff { path, path_b, what, dir: false, a: Some(l.side), b: Some(r.side) }),
                 (None, None) => None,
             };
             if let Some(d) = diff {
@@ -206,10 +234,40 @@ pub fn compare(a: &Path, b: &Path, tick: &mut impl FnMut(u64) -> io::Result<()>)
     Ok((diffs, folders, skipped, more))
 }
 
+/// The paths of an item on the two sides, the second only when it is another.
+fn both(a: &Path, b: &Path) -> (String, Option<String>) {
+    (a.to_string_lossy().into_owned(), (a != b).then(|| b.to_string_lossy().into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_mirror_knows_its_copy_under_another_name() {
+        let base = std::env::temp_dir().join(format!("rynas-cmpfit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (a, b) = (base.join("a"), base.join("b"));
+        for (root, names) in [(&a, ["s: 1/e?1", "s: 1/e*1", "x:y"]), (&b, ["s_ 1/e_1 (2)", "s_ 1/e_1", "x_y"])] {
+            for n in names {
+                let p = root.join(n);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, "1").unwrap();
+                fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000)).unwrap();
+            }
+        }
+        fs::write(b.join("s_ 1/only"), "1").unwrap();
+        fs::write(a.join("s: 1/new?"), "1").unwrap();
+        let fitted = |a: &Path, b: &Path, fit| compare_fitted(a, b, fit, &mut |_| Ok(())).unwrap().0;
+        let got = fitted(&a, &b, (true, false));
+        let seen: Vec<_> = got.iter().map(|d| (d.path.as_str(), d.path_b.as_deref().unwrap(), d.what)).collect();
+        assert_eq!(seen, [("s: 1/new?", "s_ 1/new_", "a"), ("s: 1/only", "s_ 1/only", "b")]);
+        // the other way round
+        assert_eq!(fitted(&b, &a, (false, true)).len(), 2);
+        assert!(fitted(&a, &b, (false, false)).len() > 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn compares_two_trees() {

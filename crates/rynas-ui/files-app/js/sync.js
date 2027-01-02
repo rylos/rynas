@@ -35,6 +35,9 @@ export function action(d, mode) {
   return "";
 }
 
+/** The path of a difference on the right: other names where that side does not take them. */
+const pathB = (d) => d.path_b ?? d.path;
+
 export function syncFolders(app, paneA, paneB) {
   let a = paneA.path;
   let b = paneB.path;
@@ -121,7 +124,7 @@ export function syncFolders(app, paneA, paneB) {
           (p, i) => `<label class="sync-item act-${p.act || "none"}" title="${esc(t(WHAT[p.d.what]))}">
         <input type="checkbox" data-i="${i}"${p.on ? " checked" : ""}${p.act ? "" : " disabled"}>
         <span class="sync-arrow" aria-label="${esc(t(WHAT[p.d.what]))}">${ARROW[p.act]}</span>
-        <span class="sync-path" title="${esc(p.d.path)}${p.d.dir ? "/" : ""}">${esc(p.d.path)}${p.d.dir ? "/" : ""}</span>
+        <span class="sync-path" title="${esc(p.d.path_b ? `${p.d.path} → ${p.d.path_b}` : p.d.path)}${p.d.dir ? "/" : ""}">${esc(p.d.what === "b" ? pathB(p.d) : p.d.path)}${p.d.dir ? "/" : ""}</span>
         <span class="sync-side">${esc(side(p.d.a, p.d.dir))}</span><span class="sync-side">${esc(side(p.d.b, p.d.dir))}</span></label>`,
         )
         .join("") + (plan.length > shown.length ? `<div class="hint">${esc(t("files.common.n_more", { n: int(plan.length - shown.length) }))}</div>` : "");
@@ -211,7 +214,7 @@ export function syncFolders(app, paneA, paneB) {
       const ok = await confirmBox({
         title: t("files.sync.sync_ask"),
         message: lines.join("<br>"),
-        items: [...del, ...overB, ...overA].map((d) => esc(d.path)),
+        items: [...[...del, ...overB].map(pathB), ...overA.map((d) => d.path)].map((p) => esc(p)),
         ok: t("files.sync.synchronize"),
         danger,
         icon: "refresh",
@@ -225,14 +228,16 @@ export function syncFolders(app, paneA, paneB) {
       op: "sync",
       sources: [src],
       dest,
-      members: list.map((d) => d.path),
+      members: list.map(from === "a" ? (d) => d.path : pathB),
+      // where each goes, when the other side does not take its name
+      ...(list.some((d) => d.path_b) ? { into: list.map(to === "a" ? (d) => d.path : pathB) } : {}),
       conflict: "overwrite",
       permanent: !bin,
-      expect: list.map((d) => ({ path: d.path, seen: sideOf(d[from], d.dir) })),
-      expect_dest: list.map((d) => ({ path: d.path, seen: sideOf(d[to], d.dir) })),
+      expect: list.map((d) => ({ path: from === "a" ? d.path : pathB(d), seen: sideOf(d[from], d.dir) })),
+      expect_dest: list.map((d) => ({ path: from === "a" ? d.path : pathB(d), seen: sideOf(d[to], d.dir) })),
     });
     if (toB.length) await transfers.start(job(toB, a, b, "a", "b", binB));
     if (toA.length) await transfers.start(job(toA, b, a, "b", "a", binA));
-    if (del.length) await transfers.start({ op: "delete", sources: del.map((d) => joinPath(b, d.path)), permanent: !binB, expect: del.map((d) => ({ path: joinPath(b, d.path), seen: sideOf(d.b, d.dir) })) });
+    if (del.length) await transfers.start({ op: "delete", sources: del.map((d) => joinPath(b, pathB(d))), permanent: !binB, expect: del.map((d) => ({ path: joinPath(b, pathB(d)), seen: sideOf(d.b, d.dir) })) });
   };
 }

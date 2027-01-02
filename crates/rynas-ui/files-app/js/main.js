@@ -264,7 +264,7 @@ class App {
     this.refreshFolders([...dirs]);
     this.loadShares();
     // what the job changed in an app's folder: the destination, and the sources it removed
-    if (job.state === "done") appChanged(job.op === "delete" || job.op === "move" ? job.info.sources : [], job.info.dest ? [job.info.dest] : []);
+    if (job.state === "done") appChanged(["delete", "move", "perms"].includes(job.op) ? job.info.sources : [], job.info.dest ? [job.info.dest] : []);
   }
 
   openPath(path) {

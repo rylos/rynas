@@ -1902,6 +1902,8 @@ err.tool_missing	Не установлена программа, необход�
 err.remote_unreachable	Удалённый сервер недоступен.
 err.device_locked	Устройство не показывает файлы: разблокируйте его и выберите «Передача файлов».
 err.verify_failed	Проверка не пройдена: копия отличается от оригинала.
+err.name_refused	Этот диск или сервер не принимает имена с \ : * ? " < > | и управляющими символами, а также с точкой или пробелом в конце.
+err.archive_names	В архиве есть имена, которые этот диск не принимает: сначала скопируйте его в папку NAS, доступную вам для записи.
 err.into_itself	Папку нельзя скопировать или переместить в саму себя.
 err.remote_auth_failed	Удалённый сервер отклонил вход.
 err.not_available	Недоступно в этой системе.
@@ -5304,6 +5306,18 @@ news.empty	Новостей пока нет.
 news.open	Открыть
 news.kind.new	Новое
 news.kind.fix	Исправлено
+news.09117.perms.title	Права и владелец файлов приложений
+news.09117.perms.text	В «Файлах» администраторы могут менять права, владельца и группу для содержимого папок приложений: для одного элемента или для папки вместе с содержимым, с возможностью отмены. В общих папках это же окно их показывает.
+news.09117.redo.title	Повтор после отмены
+news.09117.redo.text	В «Файлах» отменённое действие можно повторить: Ctrl+Y или Ctrl+Shift+Z.
+news.09117.names.title	Имена, которые не принимает USB-накопитель или сервер
+news.09117.names.text	Файлы с символами вроде : или ? в имени теперь копируются на диски exFAT, FAT и NTFS и на серверы SMB под подходящим именем, и передача показывает какие.
+news.09117.usb.title	Копирование на USB завершается, когда всё записано
+news.09117.usb.text	Передача завершена, только когда накопитель действительно всё записал. Если он даёт сбой, незаписанные файлы указываются, а при перемещении их оригиналы сохраняются.
+news.09117.admin.title	Администраторы могут писать в папках всех пользователей
+news.09117.admin.text	В «Файлах» администратор мог читать чужие папки, но при записи получал отказ в доступе, как и в папках приложений. Теперь запись работает, и только внутри них.
+news.09117.keys.title	Клавиши работают после меню
+news.09117.keys.text	В «Файлах» после выбора пункта контекстного меню Ctrl+Z, Ctrl+V и другие клавиши не действовали, пока не щёлкнуть по списку.
 news.09116.name.title	NAS сохраняет своё имя .local
 news.09116.name.text	После перезапуска NAS мог появиться в сети с номером в конце имени, например nas-2.local. Теперь он возвращает своё имя примерно через минуту.
 news.09115.import.title	Импорт дисков из других систем
@@ -6569,6 +6583,7 @@ task.files.move	Перемещение файлов
 task.files.delete	Удаление файлов
 task.files.compress	Сжатие файлов
 task.files.extract	Распаковка архива
+task.files.perms	Изменение прав файлов
 task.files.cleanup	Очистка после передачи
 nev.pcbackup.late.title	Нет резервной копии с «{device}» уже {days} дн.
 nev.pcbackup.late.title_2.hours.one	Нет резервной копии с «{device}» уже {hours} ч
@@ -7769,6 +7784,7 @@ nev.files.job_done.kind.delete	Удаление завершено
 nev.files.job_done.kind.compress	Сжатие завершено
 nev.files.job_done.kind.extract	Распаковка завершена
 nev.files.job_done.kind.sync	Синхронизация завершена
+nev.files.job_done.kind.perms	Изменение прав завершено
 nev.files.job_done.body	{name} {op} {dest} · {size} за {minutes} мин
 nev.files.job_done.body_2	Элементов: {count} {op} {dest} · {size} за {minutes} мин
 nev.files.job_done.op.copy	→
@@ -7784,6 +7800,7 @@ nev.files.job_failed.kind.delete	Не удалось удалить
 nev.files.job_failed.kind.compress	Не удалось сжать
 nev.files.job_failed.kind.extract	Не удалось распаковать
 nev.files.job_failed.kind.sync	Не удалось синхронизировать
+nev.files.job_failed.kind.perms	Не удалось изменить права
 nev.files.job_failed.body	{error_path} · {error_code}
 nev.files.job_failed.body_2	{error_code}
 nev.files.job_failed.body_3	{error}

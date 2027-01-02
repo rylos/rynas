@@ -58,6 +58,9 @@ let menuClose = null;
 export function openMenu(x, y, items) {
   closeMenu();
   const menu = $("#menu");
+  // the focus stays where it was: an entry that took it would be hidden with it, and the keys
+  // (Ctrl+Z, Ctrl+V) would reach nobody after the action or the dialog it opens
+  menu.onmousedown = (e) => e.target !== menu && e.preventDefault();
   menu.innerHTML = "";
   const buttons = [];
   for (const item of items) {

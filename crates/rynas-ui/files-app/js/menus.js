@@ -1,7 +1,7 @@
 // The context menu of the panes and the menus of their toolbar.
 // Methods of App (main.js).
 
-import { sharePermissions } from "./perms.js";
+import { sharePermissions, permsDialog } from "./perms.js";
 import { prefs, save } from "./prefs.js";
 import { t, count } from "./i18n.js";
 import { int, parentOf, baseName, isDirLike } from "./format.js";
@@ -12,7 +12,8 @@ import { openSettings } from "./settings.js";
 import { isRemote } from "./conns.js";
 import { isReadOnly, isBackupTop, hasNoSmbPath } from "./backups.js";
 import { selectByPattern, selectDifferences } from "./select.js";
-import { undo, undoLabel } from "./undo.js";
+import { isAppsRoot } from "./appdata.js";
+import { undo, undoLabel, redo, redoLabel } from "./undo.js";
 import { findDuplicates } from "./dupes.js";
 import { openFind } from "./find.js";
 import { openVersions, hasVersions } from "./versions.js";
@@ -20,6 +21,11 @@ import { syncFolders } from "./sync.js";
 import { atVersions, versionsMenu } from "./nasbackups.js";
 
 export const menuMethods = {
+  /** Whether these items have permissions to look at: on the NAS, not in an archive, no shared folder itself. */
+  hasPerms(pane, list) {
+    return list.length > 0 && pane.path !== "/" && !pane.archive && !atVersions(pane.path) && !isAppsRoot(pane.path) && !isBackupTop(pane.path) && !list.some((e) => e.share || isRemote(e.path));
+  },
+
   contextMenu(pane, entry, x, y) {
     const list = pane.targets();
     const many = list.length > 1;
@@ -114,6 +120,7 @@ export const menuMethods = {
       !share && !bin && !ro && !fixed && pane.recycle && { label: t("files.common.delete_permanently"), icon: "trash", key: "Shift+Del", danger: true, action: () => this.remove(pane, true) },
       !many && entry.full !== undefined && !ro && !remote && { label: t("files.common.empty_recycle_bin"), icon: "trash", danger: true, action: () => this.emptyBin(entry.path) },
       "-",
+      this.hasPerms(pane, list) && { label: t("files.common.permissions_menu"), icon: "shield", action: () => permsDialog(this, list) },
       { label: t("files.menus.properties"), icon: "info", key: "Ctrl+I", action: () => (prefs.info ? this.infoRoom() : this.toggleInfo()) },
       !many && shareObj && !shareObj.home && shareObj.volume && !this.removableShare(entry.path) && "-",
       !many && shareObj && !shareObj.home && shareObj.volume && !this.removableShare(entry.path) && { label: t("files.common.permissions_menu"), icon: "shield", action: () => sharePermissions(shareObj) },
@@ -178,6 +185,7 @@ export const menuMethods = {
     const r = anchor.getBoundingClientRect();
     const fav = (prefs.favorites || []).some((f) => f.path === pane.path);
     const undoing = undoLabel();
+    const redoing = redoLabel();
     // the toolbar's buttons a narrow pane has no room for come first, so none is lost
     const tb = anchor.closest(".toolbar");
     const gone = (sel) => {
@@ -203,6 +211,7 @@ export const menuMethods = {
       ...tools,
       "-",
       { label: undoing ? t("files.undo.undo_s", { s: undoing }) : t("files.undo.nothing_to_undo"), icon: "undo", key: "Ctrl+Z", disabled: !undoing, action: () => undo() },
+      { label: redoing ? t("files.undo.redo_s", { s: redoing }) : t("files.undo.nothing_to_redo"), icon: "redo", key: "Ctrl+Y", disabled: !redoing, action: () => redo() },
       "-",
       { label: t("files.common.select_all"), key: "Ctrl+A", action: () => pane.selectAll() },
       { label: t("files.common.invert_selection"), key: "Ctrl+Shift+I", action: () => pane.invertSelection() },

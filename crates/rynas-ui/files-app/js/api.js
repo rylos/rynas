@@ -233,6 +233,8 @@ export const api = {
   exists: (path, names) => call("exists", { params: { path }, body: names }),
   // which of these folders of `path` show nothing inside: {empty}
   empties: (path, names, hidden) => call("empties", { params: { path }, body: { names, hidden } }),
+  // what the permissions window shows of these items
+  perms: (paths) => call("perms", { body: paths }),
   prefs: () => call("prefs"),
   savePrefs: (p, keepalive) => call("prefs", { body: p, keepalive }),
   jobs: (since) => call("jobs", { params: { since } }),

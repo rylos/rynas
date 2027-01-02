@@ -251,11 +251,21 @@ fn group_shown(shares: &[Share], group: &str) -> Result<(), ApiError> {
 /// `rel` ("Photos/2024/Sea") below `dir`, each part a valid name.
 fn nested(dir: &Path, rel: &str) -> Result<PathBuf, ApiError> {
     let mut path = dir.to_path_buf();
+    let strict = crate::destname::refuses(dir, &[]);
     for part in rel.split('/') {
         shares::valid_name(part)?;
+        if strict {
+            crate::destname::check(part)?;
+        }
         path.push(part);
     }
     Ok(path)
+}
+
+/// A name to be made in `dir`.
+fn new_name(dir: &Path, name: &str) -> Result<(), ApiError> {
+    shares::valid_name(name)?;
+    if crate::destname::refuses(dir, &[]) { crate::destname::check(name) } else { Ok(()) }
 }
 
 /// `mkdir -p` of `rel` below the real folder `dir`: a link met on the way is followed only
@@ -346,6 +356,10 @@ pub struct NewJob {
     /// extract: only these items (paths inside the archive), each into dest
     #[serde(default)]
     pub members: Vec<String>,
+    /// `Spec::into`: one for each of the members of a synchronization, or of the sources of a
+    /// copy or a move
+    #[serde(default)]
+    pub into: Vec<String>,
     /// what the interface saw before asking (`Spec::expect`): a deletion's sources (the same
     /// virtual paths), a synchronization's members
     #[serde(default)]
@@ -356,6 +370,12 @@ pub struct NewJob {
     /// delete: the duplicate groups, every member as seen (`Spec::keep`)
     #[serde(default)]
     pub keep: Vec<Vec<ExpectedIn>>,
+    /// permissions: what to change…
+    #[serde(default)]
+    pub perms: Option<crate::perms::Change>,
+    /// …or the job whose change is undone
+    #[serde(default)]
+    pub back_of: Option<u64>,
 }
 
 /// An item of [`NewJob::expect`]: a virtual path (or a member's relative path) and what was
@@ -429,6 +449,14 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
     if matches!(body.op, Op::Compress | Op::Extract) && body.sources.iter().chain(&body.dest).any(|p| crate::conns::split(p).is_some()) {
         return Err(ApiError::invalid("sources", t!("archives: copy the files to the NAS first")));
     }
+    if body.op == Op::Perms {
+        if body.perms.is_some() == body.back_of.is_some() || body.perms.is_some_and(|c| !c.valid()) {
+            return Err(ApiError::invalid("perms", t!("invalid permissions")));
+        }
+        if !body.sources.iter().all(|p| shares::in_apps(p)) {
+            return Err(ApiError::invalid("sources", t!("permissions are changed only in the apps' folders: those of a shared folder are in its settings")));
+        }
+    }
     for vpath in &body.sources {
         if let Some(found) = remote_path(vpath) {
             let (path, top) = found?;
@@ -450,13 +478,13 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
             }
         }
         add_root(r.share);
-        if matches!(body.op, Op::Delete | Op::Move) {
+        if matches!(body.op, Op::Delete | Op::Move | Op::Perms) {
             // a read-only share (a PC's backup) is copied out of, never emptied
             r.share.refuse_writes()?;
             writes_in(r.share);
         }
         // a deletion, or a move's removal of its sources, changes an app's folder
-        if r.share.app.is_some() && matches!(body.op, Op::Delete | Op::Move) && !app_roots.contains(&r.share.path) {
+        if r.share.app.is_some() && matches!(body.op, Op::Delete | Op::Move | Op::Perms) && !app_roots.contains(&r.share.path) {
             app_roots.push(r.share.path.clone());
         }
         // out of a PC's backup, copies keep their sources' privacy (worker side)
@@ -470,7 +498,7 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
     let sources = outermost(sources);
     let mut dest_in_app = false;
     let dest = match (&body.dest, body.op) {
-        (_, Op::Delete) => None,
+        (_, Op::Delete | Op::Perms) => None,
         (Some(d), _) if crate::conns::split(d).is_some() => {
             let (path, _) = remote_path(d).expect("a remote path")?;
             if crate::conns::split(d).is_some_and(|r| r.is_ok_and(|(_, parts)| parts.is_empty())) {
@@ -530,6 +558,23 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
     if body.op == Op::Extract && sources.len() != 1 {
         return Err(ApiError::invalid("sources", t!("one archive at a time")));
     }
+    // names the destination does not take: the worker opens the archive beside itself first
+    if body.op == Op::Extract && dest.as_deref().is_some_and(|d| crate::destname::refuses(d, &[])) {
+        let r = shares::resolve(shares, &body.sources[0])?;
+        if r.share.refuse_writes().is_ok() {
+            writes_in(r.share);
+        }
+    }
+    let wrong = || ApiError::invalid("into", t!("one name for each item"));
+    let into = match body.op {
+        _ if body.into.is_empty() => Vec::new(),
+        Op::Sync if body.into.len() == body.members.len() => body.into.iter().map(|m| valid_member(m)).collect::<Result<_, _>>()?,
+        Op::Copy | Op::Move if body.into.len() == body.sources.len() && sources.len() == body.sources.len() => {
+            body.into.iter().try_for_each(|n| shares::valid_name(n))?;
+            body.into.clone()
+        }
+        _ => return Err(wrong()),
+    };
     let (expect, expect_dest, keep) = expectations(shares, body)?;
     Ok(Spec {
         op: body.op,
@@ -545,11 +590,12 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
         into_folder: body.into_folder,
         password: body.password.clone(),
         members: body.members.iter().map(|m| valid_member(m)).collect::<Result<_, _>>()?,
+        into,
         remotes,
         roots,
         // the powers to change the apps' folders only when that is where the job writes: a
         // move out of an app's folder into a share writes in the share as the user
-        app_roots: if body.op == Op::Delete || dest_in_app { app_roots } else { Vec::new() },
+        app_roots: if matches!(body.op, Op::Delete | Op::Perms) || dest_in_app { app_roots } else { Vec::new() },
         write_roots,
         private_roots,
         // set by the manager when an administrator's job starts
@@ -559,6 +605,9 @@ pub fn job_spec(shares: &[Share], conns: &[crate::conns::Conn], body: &NewJob) -
         keep,
         cleanup_of: None,
         retry: Vec::new(),
+        perms: body.perms,
+        back: Vec::new(),
+        back_of: body.back_of,
     })
 }
 
@@ -835,7 +884,7 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 // folder uploads: the whole relative path, created as needed
                 make_dirs(&dir, name)?;
             } else {
-                shares::valid_name(name)?;
+                new_name(&dir, name)?;
                 fsops::mkdir(&dir.join(name))?;
             }
             reply(out, &json!({ "ok": true }))
@@ -847,8 +896,8 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 return Err(ApiError::share_root(t!("a shared folder is renamed in its settings (Shared folders)")));
             }
             let name = req.require("name")?;
-            shares::valid_name(name)?;
             let real = place(&r, false)?;
+            new_name(real.parent().unwrap_or(&real), name)?;
             fsops::refuse_snapshot(&real)?;
             fsops::rename(&real, &real.with_file_name(name))?;
             reply(out, &json!({ "ok": true }))
@@ -1119,7 +1168,7 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
             method(req, "POST")?;
             let dir = path_param("dir")?;
             let name = req.require("name")?;
-            shares::valid_name(name)?;
+            new_name(&dir, name)?;
             reply(out, &transfer::upload(req, &dir, name)?)
         }
         "upload/abort" => {
@@ -1153,6 +1202,41 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                 .collect();
             reply(out, &json!({ "empty": empty }))
         }
+        "perms" => {
+            // what the permissions window shows of these items, and why they are not changed here
+            // (`why`), or the accounts to choose from
+            method(req, "POST")?;
+            let paths: Vec<String> = req.json()?;
+            if paths.is_empty() || paths.len() > fsops::MAX_RENAMES {
+                return Err(ApiError::invalid("paths", t!("too many items at once ({} at most)", fsops::MAX_RENAMES)));
+            }
+            let real = entries(&paths)?;
+            let shown = crate::perms::shown(&real)?;
+            let found = paths.iter().map(|p| shares::resolve(shares, p)).collect::<Result<Vec<_>, _>>()?;
+            let why = if real.first().is_some_and(|p| crate::perms::without_modes(p)) {
+                "no_modes"
+            } else if found.iter().any(|r| r.share.read_only) {
+                "read_only"
+            } else if found.iter().any(|r| r.share.app.is_none()) {
+                "share"
+            } else if found.iter().any(|r| r.is_root()) {
+                "app_root"
+            } else if crate::landlock::app_powers_ready().is_err() {
+                "kernel"
+            } else {
+                ""
+            };
+            let mut v = serde_json::to_value(&shown).map_err(|e| ApiError::new(500, e.to_string()))?;
+            v["why"] = json!(why);
+            if why.is_empty() {
+                let read = |f: &str| crate::perms::accounts(&std::fs::read_to_string(f).unwrap_or_default());
+                // the people and root: a service of the system owns nothing of an app
+                v["users"] = json!(read("/etc/passwd").into_iter().filter(|(id, _)| *id == 0 || (1000..65534).contains(id)).collect::<Vec<_>>());
+                v["groups"] = json!(read("/etc/group"));
+                v["undo_max"] = json!(crate::perms::KEPT);
+            }
+            reply(out, &v)
+        }
         "exists" => {
             // which of these names are taken in a folder: the upload asks before sending
             method(req, "POST")?;
@@ -1169,7 +1253,8 @@ fn as_user(req: &Request, out: &mut impl Write, ctx: &Context, remote: &dyn Remo
                     Some(json!({ "name": n, "size": m.len(), "mtime": m.mtime(), "dir": m.is_dir(), "ino": m.ino() }))
                 })
                 .collect();
-            reply(out, &json!({ "taken": taken }))
+            // windows: the names of an upload are adapted before it starts (destname.js)
+            reply(out, &json!({ "taken": taken, "windows": crate::destname::refuses(&dir, &[]) }))
         }
         _ => Err(ApiError::not_found(format!("no route {}", req.route))),
     }

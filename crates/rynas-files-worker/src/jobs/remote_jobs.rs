@@ -7,6 +7,8 @@
 //! connection.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use super::{CHUNK, Cancelled, ConflictInfo, Decision, Engine, FileState, Leaving, Op, Policy, Side, Step, part_name};
 use crate::fsops::describe;
+use rynas_files::destname;
 use crate::remote::{self, Connect, Fs};
 use rynas_api_types::error_codes as c;
 
@@ -458,6 +461,11 @@ impl RemoteLeft {
     }
 }
 
+/// The names in a folder at the source.
+fn r_names(ends: &Ends, dir: &Path) -> Vec<String> {
+    ends.src.list(dir).unwrap_or_default().into_iter().map(|(n, _)| n).collect()
+}
+
 impl Engine {
     pub(super) fn remote_run(&mut self) -> Step<()> {
         match self.spec.op {
@@ -474,6 +482,10 @@ impl Engine {
             }
             Op::Sync => {
                 self.fail(c::INVALID_VALUE, t!("synchronization is between folders of the NAS"));
+                Ok(())
+            }
+            Op::Perms => {
+                self.fail(c::INVALID_VALUE, t!("the permissions on a server are not changed from here"));
                 Ok(())
             }
         }
@@ -539,8 +551,10 @@ impl Engine {
             self.p.files_total = sources.len() as u64;
             for s in sources {
                 self.checkpoint()?;
-                let Some(name) = s.file_name() else { continue };
-                let target = dest.join(name);
+                if s.file_name().is_none() {
+                    continue;
+                }
+                let target = dest.join(self.top_name(&s, &dest, |d| r_names(&ends, d)));
                 // there already: "overwrite" would remove the only copy
                 if s == target {
                     self.p.skipped += 1;
@@ -573,7 +587,10 @@ impl Engine {
         self.p.method = "copy".into();
         let result = (|| {
             for s in &slow {
-                let Some(name) = s.file_name().and_then(|n| n.to_str()).map(String::from) else { continue };
+                if s.file_name().is_none_or(|n| n.to_str().is_none()) {
+                    continue;
+                }
+                let name = self.top_name(s, &dest, |d| r_names(&ends, d)).to_string_lossy().into_owned();
                 self.r_item(&ends, s, None, &dest, &name, moving, true)?;
             }
             Ok(())
@@ -642,7 +659,10 @@ impl Engine {
             let mut missing: Vec<&Path> = dir.ancestors().take_while(|d| *d != dest && ends.dst.stat(d).is_err()).collect();
             missing.reverse();
             match missing.iter().try_for_each(|d| ends.dst.mkdir(d)) {
-                Ok(()) => self.r_item(ends, src, None, dir, name, moving, false)?,
+                Ok(()) => {
+                    self.adapt = self.adapts(src, dest);
+                    self.r_item(ends, src, None, dir, name, moving, false)?;
+                }
                 Err(e) if remote::retryable(&e) => return Err(self.lost(&e)),
                 Err(e) => {
                     self.error(src, &e);
@@ -720,6 +740,24 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn r_item(&mut self, ends: &Ends, src: &Path, meta: Option<Meta>, dest_dir: &Path, name: &str, moving: bool, top: bool) -> Step<()> {
+        if !self.renamed(src, OsStr::new(name)) {
+            return self.r_item_in(ends, src, meta, dest_dir, name, moving, top);
+        }
+        let there = |p: &Path| ends.dst.stat(p).is_ok();
+        let target = dest_dir.join(name);
+        let (fresh, before) = (!there(&target), (self.p.errors, self.p.skipped));
+        let result = self.r_item_in(ends, src, meta, dest_dir, name, moving, top);
+        // kept beside one of the adapted name: it is there under a free one
+        let (target, fresh) = self.beside.remove(src).map_or((target, fresh), |p| (p, true));
+        result?;
+        if there(&target) && (fresh || before == (self.p.errors, self.p.skipped)) {
+            self.note_name(src, &target.file_name().unwrap_or(OsStr::new(name)).to_string_lossy(), fresh);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn r_item_in(&mut self, ends: &Ends, src: &Path, meta: Option<Meta>, dest_dir: &Path, name: &str, moving: bool, top: bool) -> Step<()> {
         self.checkpoint()?;
         let meta = match meta.map(Ok).unwrap_or_else(|| ends.src.stat(src)) {
             Ok(m) => m,
@@ -774,7 +812,10 @@ impl Engine {
                     self.r_skip(meta);
                     return Ok(());
                 }
-                Decision::Rename(other) => target = other,
+                Decision::Rename(other) => {
+                    self.keep_beside(src, &target, &other);
+                    target = other;
+                }
                 Decision::Overwrite => {
                     if old.dir {
                         self.error_msg(src, t!("a folder with the same name is in its place"));
@@ -814,6 +855,9 @@ impl Engine {
             Ok(opened) => {
                 self.p.files_done += 1;
                 self.files.set(src, FileState::Done);
+                if !ends.dst.is_remote() {
+                    self.finished(src, &target);
+                }
                 if moving {
                     // on a server it goes seconds later: what it was when it was opened
                     let later = opened.filter(|_| ends.src.is_remote() && !ends.dst.is_remote());
@@ -888,7 +932,10 @@ impl Engine {
                     self.r_skip_tree(ends, src);
                     return Ok(());
                 }
-                Decision::Rename(other) => target = other,
+                Decision::Rename(other) => {
+                    self.keep_beside(src, &target, &other);
+                    target = other;
+                }
                 Decision::Overwrite => {
                     if let Err(e) = ends.dst.remove(&target, false) {
                         self.error(src, &e);
@@ -934,8 +981,9 @@ impl Engine {
             }
         }
         rynas_files::names::sort_natural(&mut children, |(n, _)| n.as_ref());
+        let names = if self.adapt { destname::fit_all(children.iter().map(|(n, _)| n.as_str())) } else { HashMap::new() };
         for (name, m) in children {
-            self.r_item(ends, &src.join(&name), Some(m), &target, &name, moving, false)?;
+            self.r_item(ends, &src.join(&name), Some(m), &target, names.get(&name).unwrap_or(&name), moving, false)?;
         }
         if created {
             ends.dst.set_mtime(&target, meta.mtime);
@@ -1336,11 +1384,14 @@ impl Engine {
             }
         };
         let mut stack = vec![(dest.clone(), false)];
-        for src in &self.spec.sources {
-            if let Some(name) = src.file_name() {
-                stack.push((dest.join(name), true));
+        for src in self.spec.sources.clone() {
+            if src.file_name().is_some() {
+                // on another server its folder is not asked: the plain adapted name
+                let list = |d: &Path| if remote::is_remote(d) { Vec::new() } else { super::names_in(d) };
+                stack.push((dest.join(self.top_name(&src, &dest, list)), true));
             }
         }
+        stack.extend(self.spec.into.iter().filter_map(|n| super::plain_rel(n)).map(|n| (dest.join(n), true)));
         self.r_sweep(&end, stack);
     }
 

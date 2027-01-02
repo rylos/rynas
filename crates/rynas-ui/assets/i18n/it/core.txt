@@ -1840,6 +1840,8 @@ err.tool_missing	Un programma necessario a questa funzione non è installato.
 err.remote_unreachable	Il server remoto non è raggiungibile.
 err.device_locked	Il dispositivo non mostra i file: sbloccalo e scegli «Trasferimento file».
 err.verify_failed	Verifica non riuscita: la copia è diversa dall'originale.
+err.name_refused	Questo disco o server non accetta nomi con \ : * ? " < > | o caratteri di controllo, né nomi che finiscono con un punto o uno spazio.
+err.archive_names	L'archivio contiene nomi che questo disco non accetta: copialo prima in una cartella del NAS in cui puoi scrivere.
 err.into_itself	Una cartella non può essere copiata o spostata dentro sé stessa.
 err.remote_auth_failed	Il server remoto ha rifiutato l'accesso.
 err.not_available	Non è disponibile su questo sistema.
@@ -5142,6 +5144,18 @@ news.empty	Nessuna novità da mostrare.
 news.open	Apri
 news.kind.new	Nuovo
 news.kind.fix	Corretto
+news.09117.perms.title	Permessi e proprietario dei file delle app
+news.09117.perms.text	In File gli amministratori possono cambiare permessi, proprietario e gruppo di ciò che sta nelle cartelle delle app, per un elemento o per una cartella con il suo contenuto, e annullare. Nelle cartelle condivise la stessa finestra li mostra.
+news.09117.redo.title	Ripeti, dopo Annulla
+news.09117.redo.text	In File ciò che è stato annullato si può rifare con Ctrl+Y o Ctrl+Maiusc+Z.
+news.09117.names.title	Nomi che una chiavetta o un server non accetta
+news.09117.names.text	I file con caratteri come : o ? nel nome ora si copiano su unità exFAT, FAT e NTFS e sui server SMB con un nome adatto, e il trasferimento dice quali.
+news.09117.usb.title	Una copia su USB finisce quando è scritta
+news.09117.usb.text	Il trasferimento è finito solo quando l'unità ha scritto davvero tutto. Se l'unità dà errori, i file non scritti sono segnalati e uno spostamento ne conserva gli originali.
+news.09117.admin.title	Gli amministratori scrivono nelle cartelle di tutti
+news.09117.admin.text	In File un amministratore leggeva le cartelle degli altri ma riceveva "permesso negato" se ci scriveva, e così nelle cartelle delle app. Ora funziona, e solo lì dentro.
+news.09117.keys.title	La tastiera funziona dopo un menu
+news.09117.keys.text	In File, dopo aver scelto una voce del menu del tasto destro, Ctrl+Z, Ctrl+V e gli altri tasti non facevano nulla finché non si cliccava sull'elenco.
 news.09116.name.title	Il NAS mantiene il suo nome .local
 news.09116.name.text	Dopo un riavvio il NAS poteva comparire in rete con un numero aggiunto al nome, per esempio nas-2.local. Ora riprende il suo nome dopo circa un minuto.
 news.09115.import.title	Importa dischi di altri sistemi
@@ -6421,6 +6435,7 @@ task.files.move	Spostamento di file
 task.files.delete	Eliminazione di file
 task.files.compress	Compressione di file
 task.files.extract	Estrazione di un archivio
+task.files.perms	Modifica dei permessi dei file
 task.files.cleanup	Pulizia dopo un trasferimento
 nev.pcbackup.late.title	Nessun backup da {device} da {days} giorni
 nev.pcbackup.late.title_2.hours.one	Nessun backup da {device} da {hours} ora
@@ -7543,6 +7558,7 @@ nev.files.job_done.kind.delete	Eliminazione completata
 nev.files.job_done.kind.compress	Compressione completata
 nev.files.job_done.kind.extract	Estrazione completata
 nev.files.job_done.kind.sync	Sincronizzazione completata
+nev.files.job_done.kind.perms	Modifica dei permessi completata
 nev.files.job_done.body	{name} {op} {dest} · {size} in {minutes} min
 nev.files.job_done.body_2	{count} elementi {op} {dest} · {size} in {minutes} min
 nev.files.job_done.op.copy	→
@@ -7558,6 +7574,7 @@ nev.files.job_failed.kind.delete	Eliminazione non riuscita
 nev.files.job_failed.kind.compress	Compressione non riuscita
 nev.files.job_failed.kind.extract	Estrazione non riuscita
 nev.files.job_failed.kind.sync	Sincronizzazione non riuscita
+nev.files.job_failed.kind.perms	Modifica dei permessi non riuscita
 nev.files.job_failed.body	{error_path} · {error_code}
 nev.files.job_failed.body_2	{error_code}
 nev.files.job_failed.body_3	{error}

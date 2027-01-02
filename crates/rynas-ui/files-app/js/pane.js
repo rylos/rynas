@@ -19,6 +19,7 @@ import { BACKUPS_PATH, atBackups, entryLabel, entryParts, entryTime, isBackupInt
 import { host, mount } from "./host.js";
 import { openVersions, hasVersions } from "./versions.js";
 import { atVersions, versionsEntryLabel, versionsPathLabel } from "./nasbackups.js";
+import { permsDialog } from "./perms.js";
 
 const COLS = {
   mode: { label: "files.common.permissions", width: "92px", cls: "mono pm" },
@@ -1409,7 +1410,10 @@ export class Pane {
       input.replaceWith(this.crumbsEl);
       this.renderCrumbs();
       // \\server\share, smb://, sftp://, /volume1/share…: the app knows where they go
-      if (go && input.value.trim()) this.app.goAddress(input.value.trim(), this);
+      if (!go) return;
+      // the field is gone: the keys go to the list again
+      this.focus();
+      if (input.value.trim()) this.app.goAddress(input.value.trim(), this);
     };
     input.onkeydown = (e) => {
       e.stopPropagation();
@@ -2024,8 +2028,13 @@ export class Pane {
         ${isDirLike(e) ? "" : this.infoButtons(e, kind)}
         <button class="btn small cp">${svg("link")} ${t("files.common.copy_path")}</button>
         ${hasVersions(e, this) && !isWholeBackup(e.path) ? `<button class="btn small info-versions">${svg("clock")} ${t("files.versions.versions_button")}</button>` : ""}
+        ${this.app.hasPerms(this, [e]) ? `<button class="btn small info-perms">${svg("shield")} ${t("files.common.permissions_menu")}</button>` : ""}
       </div>
       ${this.summable(e) ? this.checksumHTML() : ""}`;
+    $(".info-perms", this.infoEl)?.addEventListener("click", () => {
+      this.focus(); // the panel is drawn again after the change, this button with it
+      permsDialog(this.app, [e]);
+    });
     $(".info-versions", this.infoEl)?.addEventListener("click", () => openVersions(this.app, e));
     $(".calc", this.infoEl)?.addEventListener("click", () => this.app.computeSizes(this, [e]));
     if ($(".checksum", this.infoEl)) this.bindChecksum(e);

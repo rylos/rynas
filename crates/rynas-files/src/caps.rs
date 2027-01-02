@@ -26,7 +26,9 @@
 //! Landlock ruleset that allows writes below the apps' folders only.
 //!
 //! Only reading passes on to the programs a worker runs (7z, unrar, tar, ffmpeg: inheritable
-//! and ambient): the powers to write over owners never do. Those programs read archives and
+//! and ambient): the powers to write over owners never do. They reach the worker itself as
+//! ambient, the only way through its exec, and it takes them out of that set before anything
+//! else ([`settle`]). Those programs read archives and
 //! media from anyone, and Landlock does not cover chmod or extended attributes; they write
 //! only into folders the worker made for them (`.rynas-x-…`, owned by the user).
 
@@ -170,10 +172,10 @@ pub fn limit_bounding(powers: Powers) {
     }
 }
 
-/// After becoming the user: every capability goes but those of `powers`. Reading also
-/// stays in the inheritable and ambient sets, so the programs the worker runs (7z, ffmpeg)
-/// read everywhere too; the other powers never pass on. Only system calls, no allocation:
-/// it runs between fork and exec.
+/// After becoming the user: every capability goes but those of `powers`, all of them ambient
+/// (and inheritable), since nothing else outlives the exec of a program with no file
+/// capabilities. The program is the worker, whose first act is [`settle`]: from then on only
+/// reading passes on. Only system calls, no allocation: it runs between fork and exec.
 pub fn keep(powers: Powers) -> io::Result<()> {
     let header = Header { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
     let mut data = [Data { effective: 0, permitted: 0, inheritable: 0 }; 2];
@@ -183,18 +185,29 @@ pub fn keep(powers: Powers) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let keep = data[0].permitted & powers.bits() as u32;
-    let read = keep & READ as u32;
-    capset(keep, read)?;
-    if read != 0 {
+    capset(keep, keep)?;
+    for cap in (0..32).filter(|c| keep & 1 << c != 0) {
         // SAFETY: plain prctl with integer arguments
-        let rc = unsafe {
-            libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong, CAP_DAC_READ_SEARCH as libc::c_ulong, 0, 0)
-        };
+        let rc = unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong, cap as libc::c_ulong, 0, 0) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
     }
     Ok(())
+}
+
+/// The worker's first act, while it is a single thread: what it got through the exec
+/// ([`keep`]) stays its own, and only reading passes on to the programs it runs (7z, ffmpeg).
+/// The kernel takes out of the ambient set what is no longer inheritable.
+pub fn settle() -> io::Result<()> {
+    let Some(prm) = status_field("CapPrm:") else {
+        return Err(io::Error::other("the file manager worker cannot read its own capabilities"));
+    };
+    // what is beyond every level is left as it is, for check_worker to refuse
+    if prm & !APP_DATA != 0 {
+        return Ok(());
+    }
+    capset(prm as u32, (prm & READ) as u32)
 }
 
 /// Empties every capability set of the calling thread, the ambient one included.
@@ -265,7 +278,7 @@ mod tests {
         const SETUID: u64 = 1 << 7;
         const SYS_ADMIN: u64 = 1 << 21;
         const FSETID: u64 = 1 << 4;
-        // what keep() leaves for each level: the level's set, reading alone ambient
+        // what settle() leaves for each level: the level's set, reading alone ambient
         for p in [Powers::None, Powers::Read, Powers::Admin, Powers::AppData] {
             let amb = p.bits() & READ;
             assert!(worker_sets(p.bits(), p.bits(), amb), "{p:?}");

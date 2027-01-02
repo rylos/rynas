@@ -33,6 +33,7 @@ impl Needs {
     pub fn of(spec: &Spec) -> Needs {
         let (tx, rx) = std::sync::mpsc::channel();
         let (op, verify, sources, dest) = (spec.op, spec.verify, spec.sources.clone(), spec.dest.clone());
+        let (into, conns) = (spec.into.clone(), spec.remotes.clone());
         let hosts: Vec<(String, String)> = spec.remotes.iter().map(|c| (c.id.clone(), if c.host.is_empty() { c.id.clone() } else { c.host.clone() })).collect();
         std::thread::spawn(move || {
             // one name for each place, whatever link leads there
@@ -42,6 +43,14 @@ impl Needs {
             let hosts: Vec<(String, String)> = hosts.into_iter().map(|(id, h)| (id, address(h))).collect();
             let keys = keys(op, verify, &sources, dest.as_deref(), &hosts, &mounts);
             let mut needs = Needs::paths(op, &sources, dest.as_deref());
+            // the names it gets there, when not its own (two that clash get a number only in
+            // the worker)
+            if let (Some(d), Op::Copy | Op::Move) = (&dest, op) {
+                needs.changes.extend(into.iter().map(|n| d.join(n)));
+                if crate::destname::refuses(d, &conns) {
+                    needs.changes.extend(sources.iter().filter_map(|s| Some(d.join(&*crate::destname::fit(s.file_name()?.to_str()?)))));
+                }
+            }
             // on a server it is not looked up
             needs.replaces.extend(needs.changes.iter().filter(|p| remote(p).is_none() && std::fs::symlink_metadata(p).is_ok()).cloned());
             let _ = tx.send(Needs { keys, ..needs });
@@ -58,7 +67,7 @@ impl Needs {
         };
         let mut reads: HashSet<PathBuf> = sources.iter().cloned().collect();
         let mut replaces = HashSet::new();
-        if matches!(op, Op::Move | Op::Delete) {
+        if matches!(op, Op::Move | Op::Delete | Op::Perms) {
             replaces = std::mem::take(&mut reads);
             changes.extend(replaces.iter().cloned());
         }
@@ -111,7 +120,7 @@ struct Mount {
 /// The disks and servers of a job. A disk counts where it is written to; where it is read
 /// from only when two readers get in each other's way (a spinning disk, a USB drive).
 fn keys(op: Op, verify: bool, sources: &[PathBuf], dest: Option<&Path>, hosts: &[(String, String)], mounts: &str) -> Vec<String> {
-    if matches!(op, Op::Delete | Op::Cleanup) {
+    if matches!(op, Op::Delete | Op::Cleanup | Op::Perms) {
         return Vec::new();
     }
     let mut dirs: Vec<&Path> = if op == Op::Sync { sources.iter().map(PathBuf::as_path).collect() } else { sources.iter().filter_map(|s| s.parent()).collect() };
@@ -168,15 +177,36 @@ fn place(p: &Path, written: bool, hosts: &[(String, String)], mounts: &str) -> V
     let Ok(meta) = std::fs::metadata(&mount.source) else { return Vec::new() };
     let rdev = std::os::unix::fs::MetadataExt::rdev(&meta);
     let sys = PathBuf::from(format!("/sys/dev/block/{}:{}", libc::major(rdev), libc::minor(rdev)));
+    mount_disks(&sys, &mount.kind).into_iter().filter(|d| written || d.slow).map(|d| format!("disk:{}", d.name)).collect()
+}
+
+/// The disks under a mounted block device `sys`, all those of a btrfs over several.
+fn mount_disks(sys: &Path, kind: &str) -> Vec<Disk> {
     let mut disks = Vec::new();
-    disks_of(&sys, &mut disks, 0);
-    if mount.kind == "btrfs" {
+    disks_of(sys, &mut disks, 0);
+    if kind == "btrfs" {
         // a btrfs over several devices is mounted by one of them
-        for other in btrfs_devices(&sys) {
+        for other in btrfs_devices(sys) {
             disks_of(&other, &mut disks, 0);
         }
     }
-    disks.into_iter().filter(|(_, slow)| written || *slow).map(|(d, _)| format!("disk:{d}")).collect()
+    disks
+}
+
+/// The file system `p` is on.
+pub fn fs_kind(p: &Path) -> Option<String> {
+    mount_of(&real(p, true), &std::fs::read_to_string("/proc/self/mountinfo").ok()?).map(|m| m.kind)
+}
+
+/// Whether `p` is on a drive that can be pulled out (USB, a memory card), through encryption
+/// and volumes too.
+pub fn removable(p: &Path) -> bool {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let Some(mount) = mount_of(p, &mounts) else { return false };
+    let Ok(meta) = std::fs::metadata(&mount.source) else { return false };
+    let rdev = std::os::unix::fs::MetadataExt::rdev(&meta);
+    let sys = PathBuf::from(format!("/sys/dev/block/{}:{}", libc::major(rdev), libc::minor(rdev)));
+    mount_disks(&sys, &mount.kind).iter().any(|d| d.removable)
 }
 
 /// The mount holding `p` (links followed). The last one of the table wins: it hides the
@@ -216,9 +246,26 @@ fn host_of(source: &str) -> &str {
     s.rsplit('@').next().unwrap_or(s)
 }
 
+struct Disk {
+    name: String,
+    /// two readers slow it down
+    slow: bool,
+    /// it can be pulled out
+    removable: bool,
+}
+
+/// Whether the disk at `dir` in sysfs is a USB one or a card. `hint`: its `removable`, which some
+/// controllers set on internal SATA bays too; `card`: its `device/type` (an eMMC says `MMC`).
+fn pulled_out(dir: &Path, hint: bool, card: Option<&str>) -> bool {
+    let has = |bus: &str| {
+        dir.components().any(|c| c.as_os_str().to_str().and_then(|c| c.strip_prefix(bus)).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit())))
+    };
+    has("usb") || (hint && !has("ata")) || (has("mmcblk") && card.is_some_and(|t| t.trim() == "SD"))
+}
+
 /// The physical disks under a block device (a partition, a RAID, an encrypted or logical
-/// volume), each with whether two readers slow it down.
-fn disks_of(sys: &Path, out: &mut Vec<(String, bool)>, depth: u32) {
+/// volume).
+fn disks_of(sys: &Path, out: &mut Vec<Disk>, depth: u32) {
     let Ok(mut dir) = std::fs::canonicalize(sys) else { return };
     if dir.join("partition").exists() {
         dir.pop();
@@ -229,10 +276,11 @@ fn disks_of(sys: &Path, out: &mut Vec<(String, bool)>, depth: u32) {
         return;
     }
     let is = |f: &str| std::fs::read_to_string(dir.join(f)).is_ok_and(|t| t.trim() == "1");
-    let slow = is("queue/rotational") || is("removable") || dir.components().any(|c| c.as_os_str().to_string_lossy().starts_with("usb"));
+    let hint = is("removable");
+    let removable = pulled_out(&dir, hint, std::fs::read_to_string(dir.join("device/type")).ok().as_deref());
     let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    if !out.iter().any(|(n, _)| *n == name) {
-        out.push((name, slow));
+    if !out.iter().any(|d| d.name == name) {
+        out.push(Disk { name, slow: hint || removable || is("queue/rotational"), removable });
     }
 }
 
@@ -251,6 +299,17 @@ fn btrfs_devices(sys: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_can_be_pulled_out() {
+        let at = |p: &str, hint, card| pulled_out(Path::new(p), hint, card);
+        assert!(at("/sys/devices/pci0000:00/0000:00:15.0/usb2/2-3/2-3:1.0/host4/target4:0:0/4:0:0:0/block/sdc", false, None));
+        assert!(at("/sys/devices/pci0000:00/0000:00:1c.0/host9/block/sdd", true, None));
+        assert!(!at("/sys/devices/pci0000:00/0000:00:12.0/ata1/host0/target0:0:0/0:0:0:0/block/sda", true, None));
+        assert!(at("/sys/devices/platform/mmc0/mmc0:aaaa/block/mmcblk0", false, Some("SD\n")));
+        assert!(!at("/sys/devices/platform/mmc1/mmc1:0001/block/mmcblk1", false, Some("MMC\n")));
+        assert!(!at("/sys/devices/pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1", false, None));
+    }
 
     fn needs(op: &str, sources: &[&str], dest: Option<&str>, keys: &[&str]) -> Needs {
         let spec: Spec = serde_json::from_value(serde_json::json!({ "op": op, "sources": sources, "dest": dest })).unwrap();

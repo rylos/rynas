@@ -35,19 +35,21 @@ const OP = {
   compress: { icon: "archive", running: "files.transfers.compressing", done: "files.transfers.archive_created", noun: "files.common.compression" },
   extract: { icon: "archive", running: "files.transfers.extracting", done: "files.transfers.extraction_complete", noun: "files.transfers.extraction" },
   sync: { icon: "refresh", running: "files.transfers.syncing", done: "files.transfers.sync_complete", noun: "files.transfers.op.sync" },
+  perms: { icon: "shield", running: "files.transfers.perms_running", done: "files.transfers.perms_complete", noun: "files.transfers.op.perms" },
 };
 const STATE = {
   queued: "files.transfers.state.queued", running: "files.transfers.state.running", paused: "files.transfers.state.paused", conflict: "files.transfers.state.conflict",
   done: "files.common.state.done", failed: "files.common.state.failed", cancelled: "files.common.state.canceled",
 };
 const PHASES = {
-  copy: [["scan", "files.transfers.scan"], ["copy", "files.common.copy"], ["verify", "files.transfers.phase.verify"], ["end", "files.transfers.done"]],
-  move: [["scan", "files.transfers.scan"], ["move", "files.transfers.move"], ["verify", "files.transfers.phase.verify"], ["end", "files.transfers.done"]],
+  copy: [["scan", "files.transfers.scan"], ["copy", "files.common.copy"], ["verify", "files.transfers.phase.verify"], ["flush", "files.transfers.phase.flush"], ["end", "files.transfers.done"]],
+  move: [["scan", "files.transfers.scan"], ["move", "files.transfers.move"], ["verify", "files.transfers.phase.verify"], ["flush", "files.transfers.phase.flush"], ["end", "files.transfers.done"]],
   delete: [["scan", "files.transfers.phase.count"], ["delete", "files.transfers.deletion"], ["end", "files.transfers.done"]],
+  perms: [["scan", "files.transfers.phase.count"], ["perms", "files.common.permissions"], ["end", "files.transfers.done"]],
   upload: [["copy", "files.transfers.sending"], ["end", "files.transfers.done"]],
-  compress: [["scan", "files.transfers.scan"], ["compress", "files.common.compression"], ["end", "files.transfers.done"]],
-  extract: [["extract", "files.transfers.extraction"], ["end", "files.transfers.done"]],
-  sync: [["scan", "files.transfers.scan"], ["copy", "files.common.copy"], ["verify", "files.transfers.phase.verify"], ["end", "files.transfers.done"]],
+  compress: [["scan", "files.transfers.scan"], ["compress", "files.common.compression"], ["flush", "files.transfers.phase.flush"], ["end", "files.transfers.done"]],
+  extract: [["extract", "files.transfers.extraction"], ["flush", "files.transfers.phase.flush"], ["end", "files.transfers.done"]],
+  sync: [["scan", "files.transfers.scan"], ["copy", "files.common.copy"], ["verify", "files.transfers.phase.verify"], ["flush", "files.transfers.phase.flush"], ["end", "files.transfers.done"]],
 };
 // what to do with the names already there, as the NAS calls it
 const POLICIES = {
@@ -65,6 +67,8 @@ export function latest(id) {
   return jobs.get(id);
 }
 
+// no data moves: counted by items, with no speed
+const inPlace = (j) => j.op === "delete" || j.op === "perms";
 export const finished = (j) => ["done", "failed", "cancelled"].includes(j.state);
 // "done" where every item failed reads as a failure, with the first reason
 const allFailed = (j) => j.state === "done" && j.progress.errors > 0 && j.progress.errors >= j.progress.files_done;
@@ -156,10 +160,14 @@ function title(job) {
   return t("files.transfers.op_n", { op: t(op.noun), n: count(n, "files.common.count.items", int) });
 }
 
+/** "from → to"; a job that changes things where they are has no "to". */
+const fromTo = (r) => (r.to ? `${r.from} → ${r.to}` : r.from);
+
 function route(job) {
   // a remote path reads as the server's own address
   const show = (p) => (p && app?.displayPath ? app.displayPath(p) : p);
   const from = job.info.sources.length ? show(parentOf(job.info.sources[0])) : "";
+  if (job.op === "perms") return { from, to: "" };
   if (job.op === "delete") return { from, to: job.info.permanent ? t("files.transfers.deleted_permanently") : t("files.transfers.recycle_bin") };
   if (job.op === "upload") return { from: t("files.transfers.computer"), to: show(job.info.dest) };
   if (job.op === "extract" || job.op === "sync") return { from: show(job.info.sources[0]), to: show(job.info.dest) };
@@ -189,7 +197,7 @@ function perSecond(n) {
 export function stats(job) {
   const p = job.progress;
   const verify = job.verify && job.op !== "delete";
-  const byBytes = p.bytes_total > 0 && job.op !== "delete";
+  const byBytes = p.bytes_total > 0 && !inPlace(job);
   // bytes that no verification will read (skipped, renamed, failed) count as verified
   const verified = verify ? p.verify_bytes + (p.verify_skip || 0) : 0;
   const totalWork = byBytes ? p.bytes_total * (verify ? 2 : 1) : p.files_total;
@@ -468,7 +476,7 @@ export async function start(request) {
     nudgeTray();
     since = Math.max(0, since - 1);
     await poll();
-    if (prefs.openDialog && request.op !== "delete") openDialog(id);
+    if (prefs.openDialog && !inPlace(request)) openDialog(id);
     return id;
   } catch (e) {
     errorToast(e);
@@ -625,12 +633,12 @@ function renderDrawer() {
     const ended = [job.finished ? clock(job.finished) : "", duration(job.active_ms)].filter(Boolean).join(" · ");
     const meta = active(job)
       ? job.state === "running"
-        ? `<span>${st.byBytes ? of(size(p.bytes_done), size(p.bytes_total)) : of(int(p.files_done), int(p.files_total))}</span><span>${job.cancelling ? t("files.transfers.canceling") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : [st.byBytes ? speed(st.now) : "", st.eta != null ? duration(st.eta) : ""].filter(Boolean).join(" · ")}</span>`
+        ? `<span>${st.byBytes ? of(size(p.bytes_done), size(p.bytes_total)) : of(int(p.files_done), int(p.files_total))}</span><span>${job.cancelling ? t("files.transfers.canceling") : p.phase === "flush" && job.state === "running" ? t("files.transfers.writing_drive") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : [st.byBytes ? speed(st.now) : "", st.eta != null ? duration(st.eta) : ""].filter(Boolean).join(" · ")}</span>`
         : `<span>${t(STATE[job.state])}</span><span>${pctText(st.pct, finished(job))}%</span>`
       : `<span>${ended}</span><span>${job.progress.errors ? count(job.progress.errors, "files.transfers.count.errors", int) : esc(jobMsg(job))}</span>`;
     const card = h(`<div class="jcard" tabindex="0" role="button">
       <div class="jcard-top"><div class="op">${svg(op.icon)}</div>
-        <div class="tt"><b>${esc(title(job))}</b><small>${esc(r.from)} → ${esc(r.to || "")}</small></div>
+        <div class="tt"><b>${esc(title(job))}</b><small>${esc(fromTo(r))}</small></div>
         <span class="chip ${state}">${t(STATE[state])}</span></div>
       <div class="pbar thin mini ${barClass(job)}" style="--p:${(st.pct * 100).toFixed(2)}%"><div class="fill"></div></div>
       <div class="jcard-meta">${meta}</div></div>`);
@@ -1022,7 +1030,7 @@ class JobDialog {
 
     // phases
     const phases = PHASES[job.op] || PHASES.copy;
-    const visiblePhases = phases.filter(([k]) => k !== "verify" || st.verify);
+    const visiblePhases = phases.filter(([k]) => (k !== "verify" || st.verify) && (k !== "flush" || p.removable));
     let now = p.scanning ? "scan" : p.phase || "scan";
     // each file's verify pass, while there is data left to copy, is still the copy step: the
     // steps would flip at every file
@@ -1061,13 +1069,14 @@ class JobDialog {
     else bar.setAttribute("aria-valuenow", String(Math.min(100, Math.floor(st.pct * 100))));
 
     const held = job.limit > 0 && st.byBytes && st.now >= job.limit * 0.85;
-    const subL = job.cancelling ? t("files.transfers.canceling") : job.state === "queued" ? waitText(job) : job.state === "paused" ? t("files.transfers.paused") : job.state === "conflict" ? t("files.transfers.waiting_choice") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : p.scanning ? t("files.transfers.counting_files_folders") : held ? t("files.transfers.held_by_limit") : "";
+    const subL = job.cancelling ? t("files.transfers.canceling") : job.state === "queued" ? waitText(job) : job.state === "paused" ? t("files.transfers.paused") : job.state === "conflict" ? t("files.transfers.waiting_choice") : p.phase === "flush" && job.state === "running" ? t("files.transfers.writing_drive") : job.stalled_s ? t("files.transfers.no_data_for", { n: int(job.stalled_s) }) : p.scanning ? t("files.transfers.counting_files_folders") : held ? t("files.transfers.held_by_limit") : "";
     $(".sub-l", d).textContent = subL;
     const notes = [];
     // what no verification will read (skipped, renamed) is left out of both numbers
     if (st.verify && st.byBytes) notes.push(t("files.transfers.b_verified", { a: size(p.verify_bytes), b: size(Math.max(0, p.bytes_total - (p.verify_skip || 0))) }));
     if (p.instant) notes.push(t("files.transfers.n_without_copying_data_reflink", { n: int(p.instant) }));
     if (p.skipped) notes.push(t("files.transfers.n_skipped", { n: int(p.skipped) }));
+    if (p.adapted) notes.push(count(p.adapted, "files.transfers.count.adapted", int));
     $(".sub-r", d).textContent = notes.join(" · ");
 
     // stats
@@ -1139,7 +1148,7 @@ class JobDialog {
     const pause = $(".b-pause", d);
     const cancel = $(".b-cancel", d);
     // with a question waiting, the answer is what goes on: no pause there
-    pause.hidden = finished(job) || job.state === "queued" || job.state === "conflict" || (job.op === "delete" && job.source !== "local");
+    pause.hidden = finished(job) || job.state === "queued" || job.state === "conflict" || (inPlace(job) && job.source !== "local");
     setHTML(pause, job.state === "paused" ? `${svg("play")} ${t("files.transfers.resume")}` : `${svg("pause")} ${t("files.transfers.pause")}`);
     cancel.hidden = finished(job);
     // being cancelled: nothing more to ask of it
@@ -1170,7 +1179,7 @@ class JobDialog {
     // no speed limit for uploads from this computer: the browser sends as fast as it can
     // a finished job has no speed limit: the place goes to its buttons (a phone is narrow)
     $(".xf-opts", d).hidden = finished(job);
-    $(".xf-opts .lim", d).hidden = job.op === "delete" || job.source === "local";
+    $(".xf-opts .lim", d).hidden = inPlace(job) || job.source === "local";
     const exist = $(".policy", d);
     exist.parentElement.hidden = job.source === "local" || (job.op !== "copy" && job.op !== "move");
     if (activeElement() !== exist) exist.value = job.policy || "ask";
@@ -1181,7 +1190,7 @@ class JobDialog {
       sel.value = String(mb);
     }
     $(".axis-toggle", d).textContent = this.axis === "progress" ? t("files.transfers.axis_progress") : t("files.transfers.axis_time");
-    this.chartBox.hidden = job.op === "delete" && !st.byBytes && job.samples.length < 3;
+    this.chartBox.hidden = inPlace(job) && !st.byBytes && job.samples.length < 3;
     this.draw();
   }
 
@@ -1244,7 +1253,7 @@ class JobDialog {
   /** The list of the files: its rows are asked for only while it is open, and only the ones in view are drawn. */
   fileList() {
     const list = $(".xf-files .list", this.dlg);
-    this.fl = { rows: [], rev: 0, more: 0, total: 0, asked: 0, busy: false, last: false, running: -1, follow: true };
+    this.fl = { rows: [], named: new Map(), rev: 0, more: 0, total: 0, asked: 0, busy: false, last: false, running: -1, follow: true };
     $(".xf-files", this.dlg).addEventListener("toggle", () => this.renderFiles(this.job));
     list.addEventListener("scroll", () => this.drawFiles());
     // looking around stops it from following the file being copied, until that is in view again
@@ -1275,6 +1284,8 @@ class JobDialog {
         const v = await api.jobFiles(job.id, fl.rows.length, fl.rev);
         for (const [i, state] of v.set) fl.rows[i][2] = state;
         fl.rows.push(...v.rows);
+        // the names files got, also those of rows still to come
+        for (const [i, to] of v.named || []) fl.named.set(i, to);
         // rows still to come were not in this answer: their changes come with them
         fl.rev = v.rev;
         fl.more = v.more;
@@ -1320,13 +1331,14 @@ class JobDialog {
         continue;
       }
       const [path, bytes, state] = row;
+      const to = fl.named.get(i);
       const name = base && path.startsWith(base) ? path.slice(base.length) : path;
       const cut = name.lastIndexOf("/") + 1;
       const undone = over && ["waiting", "out", "running"].includes(state);
       const note = undone ? t("files.transfers.not_done") : word[state] || (state === "running" ? `${pctText(fileShare(job.progress), false)}%` : size(bytes));
       const tip = t(state === "out" ? "files.transfers.put_back" : "files.transfers.skip_file");
       const act = !over && (state === "waiting" || state === "out") ? `<button type="button" class="icon-btn" data-i="${i}" title="${esc(tip)}" aria-label="${esc(tip)}">${svg(state === "out" ? "refresh" : "close")}</button>` : "";
-      html += `<div class="f ${undone ? "undone" : state}" ${style} title="${esc(path)}"><i>${(!undone && mark[state]) || "–"}</i><span class="p"><span>${esc(name.slice(0, cut))}</span><b>${esc(name.slice(cut))}</b></span><span class="n">${esc(note)}</span>${act}</div>`;
+      html += `<div class="f ${undone ? "undone" : state}" ${style} title="${esc(to ? `${path} → ${to}` : path)}"><i>${(!undone && mark[state]) || "–"}</i><span class="p"><span>${esc(name.slice(0, cut))}</span><b>${esc(name.slice(cut) + (to ? ` → ${to}` : ""))}</b></span><span class="n">${esc(note)}</span>${act}</div>`;
     }
     const focused = activeElement()?.dataset?.i;
     const mine = focused !== undefined && room.contains(activeElement());
@@ -1352,7 +1364,7 @@ class JobDialog {
       const remote = j.source !== "local";
       const start = remote ? `<button type="button" class="icon-btn" data-a="start" data-id="${j.id}" title="${startNow}" aria-label="${startNow}">${svg("play")}</button>` : "";
       const grip = remote && sortable ? `<button type="button" class="grip" data-a="grip" data-id="${j.id}" title="${order}" aria-label="${order}">⠿</button>` : "";
-      return `<li class="${j.id === this.job.id ? "me" : ""}" data-id="${remote ? j.id : ""}">${grip}${svg(op.icon)}<div class="tt" title="${esc(waitText(j))}"><b>${esc(title(j))}</b><small>${esc(r.from)} → ${esc(r.to || "")}</small></div>${start}<button type="button" class="icon-btn" data-a="cancel" data-id="${j.id}" title="${cancel}" aria-label="${cancel}">${svg("stop")}</button></li>`;
+      return `<li class="${j.id === this.job.id ? "me" : ""}" data-id="${remote ? j.id : ""}">${grip}${svg(op.icon)}<div class="tt" title="${esc(waitText(j))}"><b>${esc(title(j))}</b><small>${esc(fromTo(r))}</small></div>${start}<button type="button" class="icon-btn" data-a="cancel" data-id="${j.id}" title="${cancel}" aria-label="${cancel}">${svg("stop")}</button></li>`;
     }).join(""));
     if (back && !box.contains(activeElement())) $(back, box)?.focus();
   }

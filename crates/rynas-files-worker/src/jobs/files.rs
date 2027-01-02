@@ -19,6 +19,7 @@ pub struct Files {
     more: u64,
     add: Vec<(String, u64)>,
     set: Vec<(u32, FileState)>,
+    named: Vec<(u32, String)>,
     told: u64,
 }
 
@@ -67,13 +68,20 @@ impl Files {
         self.set.extend(range.map(|i| (i, state)));
     }
 
+    /// The name a file got, when not its own.
+    pub fn named(&mut self, path: &Path, to: &str) {
+        if let Some(&i) = self.at.get(path) {
+            self.named.push((i, to.to_string()));
+        }
+    }
+
     /// What there is to tell since the last time.
     pub fn news(&mut self) -> Option<Event> {
-        if self.add.is_empty() && self.set.is_empty() && self.more == self.told {
+        if self.add.is_empty() && self.set.is_empty() && self.named.is_empty() && self.more == self.told {
             return None;
         }
         self.told = self.more;
-        Some(Event::Files { add: std::mem::take(&mut self.add), set: std::mem::take(&mut self.set), more: self.more })
+        Some(Event::Files { add: std::mem::take(&mut self.add), set: std::mem::take(&mut self.set), more: self.more, named: std::mem::take(&mut self.named) })
     }
 }
 
@@ -91,7 +99,7 @@ mod tests {
         f.leave(Path::new("/d"), start);
         assert_eq!((f.under(Path::new("/a")), f.under(Path::new("/d")), f.under(Path::new("/x"))), (0..1, 1..3, 0..0));
         f.set(Path::new("/d"), FileState::Done);
-        assert!(matches!(f.news(), Some(Event::Files { add, set, more: 0 }) if add.len() == 3 && set.len() == 2));
+        assert!(matches!(f.news(), Some(Event::Files { add, set, more: 0, .. }) if add.len() == 3 && set.len() == 2));
         assert!(f.news().is_none());
         // met twice: its place stays its own
         f.add(Path::new("/a"), 1, || "a".into());

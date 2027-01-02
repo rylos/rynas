@@ -8,6 +8,7 @@
 //! as a reflink clone, which shares the data and takes no time; moves are
 //! renames whenever source and destination are the same subvolume.
 
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, Write};
@@ -19,7 +20,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rynas_files::confine::{self, Jail};
-use rynas_files::jobs::protocol::{Command, ConflictInfo, Event, Expected, FileState, Op, Policy, Progress, RecycleRoot, RetryItem, Seen, Side, Spec, Status};
+use rynas_files::destname;
+use rynas_files::jobs::protocol::{Command, ConflictInfo, Event, Expected, FileState, Landed, Op, Policy, Progress, RecycleRoot, RetryItem, Seen, Side, Spec, Status};
 use crate::fsops::{describe, rename_noreplace};
 use crate::jobs::files::Files;
 use crate::jobs::writeback::{self, WriteBehind};
@@ -270,6 +272,10 @@ fn confine_spec(mut spec: Spec) -> io::Result<Confined> {
         }
     }
     spec.sources = sources;
+    // of the items of a copy or a move: one for each that is left
+    if matches!(spec.op, Op::Copy | Op::Move) && !spec.into.is_empty() {
+        spec.into = tops.iter().filter_map(|&t| spec.into.get(t as usize).cloned()).collect();
+    }
     for mut item in std::mem::take(&mut spec.retry) {
         // under a source refused above, which said so
         if !tops.contains(&item.top) {
@@ -351,9 +357,14 @@ fn changed_meanwhile() -> io::Error {
     rynas_files::fsops::coded(io::ErrorKind::Other, c::CONFLICT, t!("the original changed while it was being moved: it stays, copy it again"))
 }
 
-/// All that was written where `items` went is on its disk, the names too.
-fn sync_disks(items: &[Leaving]) -> io::Result<()> {
+/// All that was written where `items` went is on its disk, the names too. `held`: the
+/// destination as it was opened before anything was written ([`writeback::sync_fs`]).
+fn sync_disks(items: &[Leaving], held: Option<&File>) -> io::Result<()> {
     let mut synced: Vec<u64> = Vec::new();
+    if let Some(f) = held {
+        writeback::sync_fs(f)?;
+        synced.push(f.metadata()?.dev());
+    }
     let mut last = None;
     for item in items {
         let Some(dir) = item.target.parent() else { continue };
@@ -368,12 +379,7 @@ fn sync_disks(items: &[Leaving]) -> io::Result<()> {
         synced.push(dev);
         // a folder that can be written in and not read: through what was made there
         match confine::open(dir).or_else(|_| File::open(&item.target)) {
-            Ok(f) => {
-                // SAFETY: an open descriptor
-                if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+            Ok(f) => writeback::sync_fs(&f)?,
             // SAFETY: no arguments, no errors
             Err(_) => unsafe { libc::sync() },
         }
@@ -411,7 +417,19 @@ struct Engine {
     leaving_since: Instant,
     /// how long they may wait: [`LEAVE_AFTER`], more after a long wait for the disk
     leave_after: Duration,
+    /// the local folder written in, open since before the first write
+    held: Option<File>,
+    /// what was finished on a removable drive and may not be on it yet
+    ahead: writeback::Ahead,
+    /// of a move: the files the drive did not take, until [`Engine::settle`] keeps their originals
+    not_taken: HashMap<PathBuf, io::Error>,
+    /// Items with an adapted name kept beside another of that name, and where they went.
+    beside: HashMap<PathBuf, PathBuf>,
     files: Files,
+    /// whether the item in hand gets names the destination takes, and those of the folders
+    /// items were picked in
+    adapt: bool,
+    siblings: HashMap<PathBuf, HashMap<String, String>>,
     /// [`Confined::tops`]
     tops: Vec<u32>,
 }
@@ -420,6 +438,8 @@ impl Engine {
     fn new(spec: Spec, shared: Arc<Shared>) -> Self {
         let base = spec.sources.first().and_then(|s| s.parent()).map(Path::to_path_buf).unwrap_or_default();
         Self {
+            not_taken: HashMap::new(),
+            beside: HashMap::new(),
             files: Files::new(matches!(spec.op, Op::Copy | Op::Move | Op::Sync)),
             tops: (0..spec.sources.len() as u32).collect(),
             spec,
@@ -441,6 +461,10 @@ impl Engine {
             leaving: Vec::new(),
             leaving_since: Instant::now(),
             leave_after: LEAVE_AFTER,
+            held: None,
+            ahead: writeback::Ahead::default(),
+            adapt: false,
+            siblings: HashMap::new(),
         }
     }
 
@@ -482,6 +506,54 @@ impl Engine {
         emit(&Event::Failed { item: RetryItem { top: self.tops[i], rel, target, copied } });
     }
 
+    /// Whether what is copied from `src` to `dest` gets names that place takes.
+    fn adapts(&self, src: &Path, dest: &Path) -> bool {
+        destname::refuses(dest, &self.spec.remotes) && !src.parent().is_some_and(|d| destname::same_place(d, dest))
+    }
+
+    /// The name a source gets in `dest`. `list` tells what is in its folder: an item of it may
+    /// have the adapted name already.
+    fn top_name(&mut self, src: &Path, dest: &Path, list: impl FnOnce(&Path) -> Vec<String>) -> OsString {
+        let own = src.file_name().unwrap_or_default().to_os_string();
+        self.adapt = self.adapts(src, dest);
+        if matches!(self.spec.op, Op::Copy | Op::Move)
+            && let Some(to) = self.top_of(src).filter(|&i| self.spec.sources[i] == src).and_then(|i| self.spec.into.get(i))
+        {
+            return to.into();
+        }
+        let Some(name) = own.to_str().filter(|n| self.adapt && destname::fit(n) != *n) else { return own };
+        let dir = src.parent().unwrap_or(Path::new("/"));
+        let all = self.siblings.entry(dir.to_path_buf()).or_insert_with(|| {
+            let names = list(dir);
+            destname::fit_all(names.iter().map(String::as_str))
+        });
+        all.get(name).cloned().unwrap_or_else(|| destname::fit(name).into_owned()).into()
+    }
+
+    /// Whether `name` is not the item's own but one the destination takes.
+    fn renamed(&self, src: &Path, name: &OsStr) -> bool {
+        self.adapt && src.file_name() != Some(name) && src.file_name().and_then(OsStr::to_str).is_some_and(|n| destname::fit(n) != n)
+    }
+
+    /// `src` goes to `other`, its `target` being taken: remembered when that name was adapted.
+    fn keep_beside(&mut self, src: &Path, target: &Path, other: &Path) {
+        if target.file_name().is_some_and(|n| self.renamed(src, n)) {
+            self.beside.insert(src.to_path_buf(), other.to_path_buf());
+        }
+    }
+
+    /// `src` is at the destination under an adapted name; `fresh`: nothing had it before.
+    fn note_name(&mut self, src: &Path, to: &str, fresh: bool) {
+        self.p.adapted += 1;
+        self.files.named(src, to);
+        if matches!(self.spec.op, Op::Copy | Op::Move)
+            && self.top_of(src).is_some_and(|i| self.spec.sources[i] == src)
+            && let Some(src) = src.file_name().and_then(OsStr::to_str)
+        {
+            emit(&Event::Landed(Landed { src: src.to_string(), to: to.to_string(), fresh }));
+        }
+    }
+
     /// Whether the user took out `src`, or a file in it.
     fn taken_out(&self, src: &Path) -> bool {
         let mut range = self.files.under(src);
@@ -516,8 +588,8 @@ impl Engine {
     fn error_code(&mut self, path: &Path, code: &'static str, msg: String) {
         self.p.errors += 1;
         emit(&Event::Error { path: self.display(path), msg, code: code.into() });
-        // a deletion is tried again from the item picked
-        if self.spec.op == Op::Delete
+        // a deletion, a change of permissions: tried again from the item picked
+        if matches!(self.spec.op, Op::Delete | Op::Perms)
             && let Some(i) = self.top_of(path)
         {
             emit(&Event::Failed { item: RetryItem { top: self.tops[i], rel: PathBuf::new(), target: PathBuf::new(), copied: false } });
@@ -675,6 +747,89 @@ impl Engine {
     }
 
     fn run(&mut self) -> Step<()> {
+        if !matches!(self.spec.op, Op::Delete | Op::Cleanup | Op::Perms)
+            && let Some(dest) = self.spec.dest.clone().filter(|d| !crate::remote::is_remote(d))
+        {
+            self.held = confine::open(&dest).ok();
+            self.p.removable = rynas_files::jobs::queue::removable(&dest);
+            if self.p.removable {
+                writeback::on_removable();
+            }
+        }
+        self.work()?;
+        if self.p.removable && self.fatal.is_none() { self.flush() } else { Ok(()) }
+    }
+
+    /// The file `target` is whole on a removable drive: it goes there now, and the copy waits
+    /// when too much is still on its way ([`writeback::Ahead`]).
+    fn finished(&mut self, src: &Path, target: &Path) {
+        if !self.p.removable {
+            return;
+        }
+        // one that cannot be read back is left to the last wait
+        let Ok(file) = confine::open(target) else { return };
+        let lost = self.ahead.push(file, src, target);
+        self.not_written(lost);
+    }
+
+    /// Files counted as done that the drive did not take after all: failed, to be tried again.
+    /// Those of a move are told by [`Engine::settle`], which keeps their originals: the system
+    /// may say such an error only once, here.
+    fn not_written(&mut self, lost: Vec<writeback::Lost>) {
+        if self.spec.op == Op::Move {
+            self.not_taken.extend(lost.into_iter().map(|l| (l.src, l.error)));
+            return;
+        }
+        for l in lost {
+            self.error(&l.src, &l.error);
+            self.failed(&l.src, &l.target, false);
+        }
+    }
+
+    /// The end of a job on a removable drive: done only once the drive has everything. The wait
+    /// cannot be stopped, so it is a thread's; a cancel only stops waiting for it.
+    fn flush(&mut self) -> Step<()> {
+        self.p.phase = "flush".into();
+        self.p.method = "flush".into();
+        self.emit_progress(true);
+        let mut ahead = std::mem::take(&mut self.ahead);
+        let held = self.held.take();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lost = ahead.finish();
+            let synced = match held {
+                Some(f) => writeback::sync_fs(&f),
+                // a folder that can be written in and not read
+                // SAFETY: no arguments, no errors
+                None => {
+                    unsafe { libc::sync() };
+                    Ok(())
+                }
+            };
+            let _ = tx.send((lost, synced));
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((lost, synced)) => {
+                    self.not_written(lost);
+                    let Err(e) = synced else { return Ok(()) };
+                    self.fail(crate::fsops::io_code(&e), t!("the drive did not write down everything it was given: {}", describe(&e)));
+                    return Ok(());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.fail(c::INTERNAL, t!("the drive did not write down everything it was given: {}", "?"));
+                    return Ok(());
+                }
+            }
+            if self.shared.state.lock().unwrap().cancel {
+                return Err(Cancelled);
+            }
+            self.emit_progress(false);
+        }
+    }
+
+    fn work(&mut self) -> Step<()> {
         // a local destination is cleaned whatever the sources were (a copy from a server
         // cancelled mid-file leaves its temporary file here)
         if self.spec.op == Op::Cleanup && self.spec.dest.as_deref().is_some_and(|d| !crate::remote::is_remote(d)) {
@@ -690,6 +845,7 @@ impl Engine {
             Op::Sync => self.sync(),
             Op::Compress => self.compress(),
             Op::Extract => self.extract(),
+            Op::Perms => self.perms(),
             Op::Cleanup => {
                 self.cleanup();
                 Ok(())
@@ -726,17 +882,25 @@ impl Engine {
         let mut stack = Vec::new();
         // the destination at its top level, the trees of the job's items in full
         clean(&dest, false, &mut stack, &mut seen);
-        for src in &self.spec.sources {
-            if let Some(name) = src.file_name() {
-                stack.push(dest.join(name));
+        for src in self.spec.sources.clone() {
+            if src.file_name().is_some() {
+                stack.push(dest.join(self.top_name(&src, &dest, names_in)));
+            }
+            // an archive whose names the destination does not take was opened beside itself
+            if self.spec.cleanup_of == Some(Op::Extract)
+                && self.adapt
+                && let Some(dir) = src.parent()
+            {
+                clean(dir, false, &mut Vec::new(), &mut seen);
             }
         }
+        stack.extend(self.spec.into.iter().filter_map(|n| plain_rel(n)).map(|n| dest.join(n)).filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())));
         // an extraction into a folder made for it: one of the names it could get, known by
         // what was left in it, gone too when nothing else is there
         if self.spec.cleanup_of == Some(Op::Extract) && self.spec.into_folder {
             for name in self.spec.sources.iter().filter_map(|s| s.file_name()) {
                 let name = name.to_string_lossy();
-                for dir in names_tried(&dest, OsStr::new(archive_stem(&name)), "").take_while(|d| fs::symlink_metadata(d).is_ok()) {
+                for dir in names_tried(&dest, OsStr::new(&folder_name(&dest, &name)), "").take_while(|d| fs::symlink_metadata(d).is_ok()) {
                     if confine::read_dir(&dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().as_bytes().starts_with(b".rynas-x-"))) {
                         clean(&dir, false, &mut stack, &mut seen);
                         let _ = fs::remove_dir(&dir);
@@ -749,7 +913,8 @@ impl Engine {
         // at its members' paths, deep in dest — their folders at their top level, the
         // folders it was copying in full (only leftovers not in use ever go)
         if self.spec.cleanup_of == Some(Op::Sync) {
-            let rels: Vec<PathBuf> = self.spec.members.iter().filter_map(|m| plain_rel(m)).collect();
+            let members = if self.spec.into.is_empty() { &self.spec.members } else { &self.spec.into };
+            let rels: Vec<PathBuf> = members.iter().filter_map(|m| plain_rel(m)).collect();
             let mut dirs: Vec<PathBuf> = rels.iter().filter_map(|r| r.parent().map(|p| dest.join(p))).collect();
             dirs.sort();
             dirs.dedup();
@@ -812,8 +977,10 @@ impl Engine {
             self.p.files_total = sources.len() as u64;
             for src in sources {
                 self.checkpoint()?;
-                let Some(name) = src.file_name().map(OsStr::to_os_string) else { continue };
-                let target = dest.join(&name);
+                if src.file_name().is_none() {
+                    continue;
+                }
+                let target = dest.join(self.top_name(&src, &dest, names_in));
                 if src == target {
                     self.p.skipped += 1;
                     self.p.files_done += 1;
@@ -860,9 +1027,9 @@ impl Engine {
             return Ok(());
         }
         self.p.phase = if moving { "move" } else { "copy" }.into();
-        let result: Step<()> = slow.iter().try_for_each(|src| match src.file_name() {
-            Some(name) => self.item(src, &dest, name, moving, true),
-            None => Ok(()),
+        let result: Step<()> = slow.iter().filter(|s| s.file_name().is_some()).try_for_each(|src| {
+            let name = self.top_name(src, &dest, names_in);
+            self.item(src, &dest, &name, moving, true)
         });
         // after a cancel too: what was copied whole has moved (or, when the disk takes longer than
         // `CANCEL_GRACE`, is in both places)
@@ -909,7 +1076,10 @@ impl Engine {
             // a private folder is made only by its own copy, closed from the start
             let made = if self.private(src) { Ok(dest.join(dir)) } else { sync_dir(dest, dir) };
             match made {
-                Ok(dir) => self.item(src, &dir, name, moving, false)?,
+                Ok(dir) => {
+                    self.adapt = self.adapts(src, &dir);
+                    self.item(src, &dir, name, moving, false)?;
+                }
                 Err(e) => {
                     self.write_error(src, target, &e);
                     self.failed(src, target, false);
@@ -957,12 +1127,15 @@ impl Engine {
         let method = std::mem::replace(&mut self.p.method, "flush".into());
         self.emit_progress(true);
         let started = Instant::now();
-        let synced = sync_disks(&items);
+        let lost = self.ahead.finish();
+        self.not_written(lost);
+        let synced = sync_disks(&items, self.held.as_ref());
         self.leave_after = (started.elapsed() * 4).clamp(LEAVE_AFTER, LEAVE_AFTER_MAX);
         self.p.method = method;
         let mut lost: Option<String> = None;
         for item in &items {
-            if let Err(e) = &synced {
+            let not_taken = self.not_taken.remove(&item.src);
+            if let Err(e) = synced.as_ref().and(not_taken.as_ref().map_or(Ok(&()), Err)) {
                 // not surely there: every original stays
                 if !item.dir {
                     self.error(&item.src, e);
@@ -1039,20 +1212,21 @@ impl Engine {
             }
         };
         // plain relative paths only, each resolved inside the source's share
-        let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for m in self.spec.members.clone() {
-            let Some(rel) = plain_rel(&m) else {
+        self.adapt = destname::refuses(&dest, &[]) && !destname::same_place(&root, &dest);
+        let mut items: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+        for (i, m) in self.spec.members.clone().into_iter().enumerate() {
+            let (Some(rel), Some(to)) = (plain_rel(&m), plain_rel(self.spec.into.get(i).unwrap_or(&m))) else {
                 self.error_msg(&root.join(&m), t!("invalid path"));
                 continue;
             };
             let joined = root.join(&rel);
             let found = share.rel_of(&joined).ok_or_else(confine::outside).and_then(|r| share.resolve(r, false));
             match found {
-                Ok(src) => items.push((rel, src)),
+                Ok(src) => items.push((rel, to, src)),
                 Err(e) => self.error(&joined, &e),
             }
         }
-        let sources: Vec<PathBuf> = items.iter().map(|(_, src)| src.clone()).collect();
+        let sources: Vec<PathBuf> = items.iter().map(|(.., src)| src.clone()).collect();
         self.scan(&sources)?;
         if !self.room_for(&sources, &dest) {
             return Ok(());
@@ -1063,13 +1237,13 @@ impl Engine {
         let seen_dest: std::collections::HashMap<PathBuf, Option<Seen>> = self.spec.expect_dest.iter().map(|e| (e.path.clone(), e.seen)).collect();
         let checked = !seen_src.is_empty();
         let recycle = self.spec.recycle.clone();
-        for (rel, src) in items {
-            let Some(name) = rel.file_name().map(OsStr::to_os_string) else { continue };
+        for (rel, to, src) in items {
+            let Some(name) = to.file_name().map(OsStr::to_os_string) else { continue };
             // either side changed since the comparison: left alone (the choice was made on
             // what it was)
             if checked {
                 let src_ok = seen_src.get(&rel).is_some_and(|was| Seen::still(was.as_ref(), &src));
-                let dest_ok = seen_dest.get(&rel).is_none_or(|was| Seen::still(was.as_ref(), &dest.join(&rel)));
+                let dest_ok = seen_dest.get(&rel).is_none_or(|was| Seen::still(was.as_ref(), &dest.join(&to)));
                 if !src_ok || !dest_ok {
                     self.error_msg(&src, t!("changed since the comparison: not synchronized"));
                     self.files.set(&src, FileState::Failed);
@@ -1081,14 +1255,14 @@ impl Engine {
                     continue;
                 }
             }
-            let made = match rel.parent() {
+            let made = match to.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => sync_dir(&dest, parent),
                 _ => Ok(dest.clone()),
             };
             let dest_dir = match made {
                 Ok(d) => d,
                 Err(e) => {
-                    self.error(&dest.join(rel.parent().unwrap_or(Path::new(""))), &e);
+                    self.error(&dest.join(to.parent().unwrap_or(Path::new(""))), &e);
                     self.files.set(&src, FileState::Failed);
                     match fs::symlink_metadata(&src) {
                         Ok(meta) if meta.is_dir() => self.skip_tree(&src),
@@ -1212,6 +1386,22 @@ impl Engine {
 
     /// One item of the tree: `src` lands in `dest_dir` as `name`.
     fn item(&mut self, src: &Path, dest_dir: &Path, name: &OsStr, moving: bool, top: bool) -> Step<()> {
+        if !self.renamed(src, name) {
+            return self.item_in(src, dest_dir, name, moving, top);
+        }
+        let there = |p: &Path| fs::symlink_metadata(p).is_ok();
+        let target = dest_dir.join(name);
+        let (fresh, before) = (!there(&target), (self.p.errors, self.p.skipped));
+        let result = self.item_in(src, dest_dir, name, moving, top);
+        // kept beside one of the adapted name: it is there under a free one
+        let (target, fresh) = self.beside.remove(src).map_or((target, fresh), |p| (p, true));
+        if there(&target) && (fresh || before == (self.p.errors, self.p.skipped)) {
+            self.note_name(src, &target.file_name().unwrap_or(name).to_string_lossy(), fresh);
+        }
+        result
+    }
+
+    fn item_in(&mut self, src: &Path, dest_dir: &Path, name: &OsStr, moving: bool, top: bool) -> Step<()> {
         self.checkpoint()?;
         let meta = match fs::symlink_metadata(src) {
             Ok(meta) => meta,
@@ -1260,7 +1450,10 @@ impl Engine {
                     self.skip(&meta);
                     return Ok(());
                 }
-                Decision::Rename(other) => target = other,
+                Decision::Rename(other) => {
+                    self.keep_beside(src, &target, &other);
+                    target = other;
+                }
                 Decision::Overwrite => {
                     if old.is_dir() {
                         self.error_msg(src, t!("a folder with the same name is in its place"));
@@ -1333,6 +1526,9 @@ impl Engine {
             Ok(()) => {
                 self.p.files_done += 1;
                 self.files.set(src, FileState::Done);
+                if t.is_file() {
+                    self.finished(src, &target);
+                }
                 if moving {
                     let item = Leaving { src: src.to_path_buf(), target, dir: false, was: Some((meta.len(), meta.mtime(), meta.mtime_nsec())) };
                     if self.p.instant > instant {
@@ -1389,7 +1585,10 @@ impl Engine {
                     self.skip_tree(src);
                     return Ok(());
                 }
-                Decision::Rename(other) => target = other,
+                Decision::Rename(other) => {
+                    self.keep_beside(src, &target, &other);
+                    target = other;
+                }
                 Decision::Overwrite => {
                     if let Err(e) = fs::remove_file(&target) {
                         self.write_error(src, &target, &e);
@@ -1459,8 +1658,10 @@ impl Engine {
             }
         }
         rynas_files::names::sort_natural(&mut children, |c| c);
+        let names = if self.adapt { destname::fit_all(children.iter().filter_map(|c| c.to_str())) } else { HashMap::new() };
         for child in children {
-            self.item(&src.join(&child), &target, &child, moving, false)?;
+            let name = child.to_str().and_then(|c| names.get(c)).map_or(child.as_os_str(), OsStr::new);
+            self.item(&src.join(&child), &target, name, moving, false)?;
         }
         if created {
             if self.private(src)
@@ -1840,7 +2041,10 @@ impl Engine {
         let sources = self.spec.sources.clone();
         let tar = self.spec.format.as_deref() == Some("tar.zst");
         let level = self.spec.level.clone().unwrap_or_else(|| "normal".into());
-        let name = archive_name(self.spec.name.as_deref(), tar);
+        let mut name = archive_name(self.spec.name.as_deref(), tar);
+        if destname::refuses(&dest, &[]) {
+            name = destname::fit(&name).into_owned();
+        }
         if !self.can_write(&dest) {
             return Ok(());
         }
@@ -2115,8 +2319,23 @@ impl Engine {
             Tool::SevenZip => "7z",
         }
         .into();
-        let work = match Unpack::prepare(&dest, &name, self.spec.into_folder) {
+        // names the destination does not take would stop the tool: opened beside the archive
+        // then, and copied from there
+        let fits = || crate::archive::members(&archive).is_ok_and(|all| all.iter().all(|m| m.path.split('/').all(|n| destname::fit(n) == n)));
+        let mut stage = None;
+        if destname::refuses(&dest, &[]) && !fits() {
+            stage = archive.parent().filter(|d| !destname::refuses(d, &[]) && confine::refuse_pc_write(d, false).is_ok());
+            if stage.is_none() {
+                self.fail(c::ARCHIVE_NAMES, archive_names());
+                return Ok(());
+            }
+        }
+        let work = match Unpack::prepare(&dest, &folder_name(&dest, &name), self.spec.into_folder, stage) {
             Ok(work) => work,
+            Err(e) if stage.is_some() && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) => {
+                self.fail(c::ARCHIVE_NAMES, archive_names());
+                return Ok(());
+            }
             Err(e) => {
                 self.fail(crate::fsops::io_code(&e), describe(&e));
                 return Ok(());
@@ -2179,7 +2398,15 @@ impl Engine {
             if code == 1 {
                 self.error_msg(&archive, out.tail.last().cloned().unwrap_or_default());
             }
-            self.place_extracted(&work);
+            if stage.is_some() {
+                let placed = self.place_adapted(&work, &archive);
+                if placed.is_err() || self.fatal.is_some() {
+                    work.discard();
+                    return placed;
+                }
+            } else {
+                self.place_extracted(&work);
+            }
             work.tidy();
             self.p.bytes_done = self.p.bytes_total;
             return Ok(());
@@ -2380,7 +2607,105 @@ impl Engine {
         }
     }
 
+    /// What was extracted elsewhere, copied to the destination under names it takes.
+    fn place_adapted(&mut self, work: &Unpack, archive: &Path) -> Step<()> {
+        let tops: Vec<(PathBuf, OsString)> = if self.spec.members.is_empty() {
+            let here = names_in(&work.tmp);
+            let names = destname::fit_all(here.iter().map(String::as_str));
+            here.iter().map(|n| (work.tmp.join(n), names.get(n).unwrap_or(n).into())).collect()
+        } else {
+            // the others of each one's folder count too, as when all of it is taken
+            let all = crate::archive::members(archive).unwrap_or_default();
+            let split = |m: &str| m.rsplit_once('/').map_or((String::new(), m.to_string()), |(d, n)| (d.to_string(), n.to_string()));
+            let mut folders: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+            for m in all.iter().map(|m| m.path.as_str()).chain(self.spec.members.iter().map(String::as_str)) {
+                let (dir, name) = split(m);
+                folders.entry(dir).or_default().insert(name);
+            }
+            let fitted: HashMap<&String, HashMap<String, String>> = folders.iter().map(|(d, n)| (d, destname::fit_all(n.iter().map(String::as_str)))).collect();
+            self.spec
+                .members
+                .iter()
+                .map(|m| {
+                    let (dir, name) = split(m);
+                    let to = fitted.get(&dir).and_then(|f| f.get(&name)).unwrap_or(&name).into();
+                    (work.tmp.join(m), to)
+                })
+                .collect()
+        };
+        let sources: Vec<PathBuf> = tops.iter().map(|t| t.0.clone()).collect();
+        // from here it is a copy: its own totals, its names relative to that folder
+        (self.p.bytes_total, self.p.bytes_done, self.p.files_total, self.p.files_done) = (0, 0, 0, 0);
+        self.base = work.tmp.clone();
+        self.window = (Instant::now(), 0);
+        self.scan(&sources)?;
+        if !self.room_for(&sources, &work.target) {
+            return Ok(());
+        }
+        self.p.phase = "copy".into();
+        self.adapt = true;
+        // asking is not possible here, as in `merge`
+        self.apply_all = Some(if self.spec.conflict == Policy::Ask { Policy::Rename } else { self.spec.conflict });
+        for (from, name) in tops {
+            self.item(&from, &work.target, &name, false, true)?;
+        }
+        self.p.current.clear();
+        Ok(())
+    }
+
     // ---- delete ----
+
+    /// Permissions, owner and group of the sources ([`rynas_files::perms`]), or each item as it
+    /// was before the job this one undoes.
+    fn perms(&mut self) -> Step<()> {
+        use rynas_files::perms::{self, KEPT, Was};
+        let sources = self.spec.sources.clone();
+        // only what is under the items left to do (Retry)
+        let back: Vec<Was> = std::mem::take(&mut self.spec.back).into_iter().filter(|w| self.top_of(&w.path).is_some()).collect();
+        let change = self.spec.perms.unwrap_or_default();
+        self.p.phase = "scan".into();
+        self.p.scanning = true;
+        self.p.files_total = match self.spec.perms {
+            None => back.len() as u64,
+            Some(_) => {
+                let counted = perms::count(&sources, change.deep, &mut |n| {
+                    self.p.files_total = n;
+                    self.checkpoint().is_ok()
+                });
+                counted.ok_or(Cancelled)?
+            }
+        };
+        self.p.scanning = false;
+        self.p.phase = "perms".into();
+        self.p.method = "perms".into();
+        let (mut kept, mut batch) = (0usize, Vec::new());
+        let undo = self.spec.perms.is_some();
+        let mut tell = |path: &Path, was: Option<Was>, done: io::Result<()>| {
+            if let Some(was) = was.filter(|_| undo) {
+                kept += 1;
+                if kept <= KEPT {
+                    batch.push(was);
+                } else if kept == KEPT + 1 {
+                    emit(&Event::Was { items: Vec::new(), over: true });
+                }
+                if batch.len() >= 200 {
+                    emit(&Event::Was { items: std::mem::take(&mut batch), over: false });
+                }
+            }
+            if let Err(e) = done {
+                self.error(path, &e);
+            }
+            self.p.files_done = (self.p.files_done + 1).min(self.p.files_total);
+            self.p.current = self.display(path);
+            self.checkpoint().is_ok()
+        };
+        let whole = if undo { perms::change(&change, &sources, &mut tell) } else { perms::back(back.iter(), &mut tell) };
+        // also when it was stopped half-way: what was done can be undone
+        if !batch.is_empty() {
+            emit(&Event::Was { items: batch, over: false });
+        }
+        if whole { Ok(()) } else { Err(Cancelled) }
+    }
 
     fn delete(&mut self) -> Step<()> {
         let sources = self.spec.sources.clone();
@@ -2632,10 +2957,12 @@ struct Unpack {
 }
 
 impl Unpack {
-    fn prepare(dest: &Path, name: &str, into_folder: bool) -> io::Result<Self> {
+    /// `stem`: the name of the new folder. `stage`: where the archive is opened, when not in
+    /// the destination.
+    fn prepare(dest: &Path, stem: &str, into_folder: bool, stage: Option<&Path>) -> io::Result<Self> {
         let mut created = None;
         let target = if into_folder {
-            let dir = unique_name(dest, OsStr::new(archive_stem(name)), "");
+            let dir = unique_name(dest, OsStr::new(stem), "");
             fs::create_dir(&dir)?;
             confine::made_dir(&dir)?;
             created = Some(dir.clone());
@@ -2643,7 +2970,7 @@ impl Unpack {
         } else {
             dest.to_path_buf()
         };
-        let tmp = target.join(format!(".rynas-x-{}", std::process::id()));
+        let tmp = stage.unwrap_or(&target).join(format!(".rynas-x-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         if let Err(e) = fs::create_dir(&tmp) {
             if let Some(dir) = &created {
@@ -3076,6 +3403,21 @@ fn merge(from: &Path, to: &Path, policy: Policy) -> io::Result<()> {
     fs::rename(from, unique_name(parent, to.file_name().unwrap_or_default(), ""))
 }
 
+/// The names in a folder, those that are text.
+fn names_in(dir: &Path) -> Vec<String> {
+    confine::read_dir(dir).map(|d| d.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default()
+}
+
+/// The name of the folder made for an archive, one the destination takes.
+fn folder_name(dest: &Path, archive: &str) -> String {
+    let stem = archive_stem(archive);
+    if destname::refuses(dest, &[]) { destname::fit(stem).into_owned() } else { stem.to_string() }
+}
+
+fn archive_names() -> String {
+    t!("the archive holds names this disk does not take: copy it first to a folder of the NAS you can write in")
+}
+
 /// "name.ext" if free, else "name (1).ext", "name (2).ext"... With a `tag`,
 /// "name - Copia.ext", then "name - Copia (1).ext".
 pub fn unique_name(dir: &Path, name: &OsStr, tag: &str) -> PathBuf {
@@ -3226,6 +3568,28 @@ mod tests {
 
     fn engine(spec: Spec) -> Engine {
         Engine::new(spec, Arc::new(Shared::new(0)))
+    }
+
+    #[test]
+    fn permissions_change_and_go_back_only_under_the_sources() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("perms");
+        fs::create_dir_all(dir.join("d")).unwrap();
+        let (a, b) = (dir.join("d/a"), dir.join("b"));
+        for f in [&a, &b] {
+            fs::write(f, b"x").unwrap();
+            fs::set_permissions(f, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+        let mut e = engine(serde_json::from_value(serde_json::json!({ "op": "perms", "sources": [dir.join("d")], "perms": { "mask": 0o040, "bits": 0o040, "deep": true } })).unwrap());
+        assert!(e.run().is_ok());
+        assert_eq!((mode(&a), mode(&b), e.p.files_total, e.p.files_done, e.p.errors), (0o640, 0o600, 2, 2, 0));
+        // the second item is under none of the sources: not touched
+        let was = |p: &Path| serde_json::json!({ "path": p, "ino": fs::metadata(p).unwrap().ino(), "mode": 0o644, "uid": fs::metadata(p).unwrap().uid(), "gid": fs::metadata(p).unwrap().gid() });
+        let mut e = engine(serde_json::from_value(serde_json::json!({ "op": "perms", "sources": [dir.join("d")], "back": [was(&a), was(&b)] })).unwrap());
+        assert!(e.run().is_ok());
+        assert_eq!((mode(&a), mode(&b), e.p.files_total), (0o644, 0o600, 1));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3397,6 +3761,43 @@ mod tests {
     /// Moved onto itself through another way (a hard link stands for a folder mounted twice):
     /// "overwrite" replaces nothing and removes nothing.
     #[test]
+    fn names_the_destination_does_not_take_are_adapted_all_the_way_down() {
+        let dir = scratch("adapt");
+        let (src, dest) = (dir.join("s: 1"), dir.join("d"));
+        fs::create_dir_all(src.join("in?")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        for (f, text) in [("a:b.txt", "1"), ("a?b.txt", "2"), ("a_b.txt", "3"), ("in?/end.", "4")] {
+            fs::write(src.join(f), text).unwrap();
+        }
+        let mut e = engine(serde_json::from_value(serde_json::json!({ "op": "copy", "sources": [&src], "dest": &dest })).unwrap());
+        e.adapt = true;
+        assert!(e.item(&src, &dest, OsStr::new("s_ 1"), false, true).is_ok());
+        let read = |f: &str| fs::read_to_string(dest.join("s_ 1").join(f)).unwrap();
+        assert_eq!([read("a_b (2).txt"), read("a_b (3).txt"), read("a_b.txt"), read("in_/end_")], ["1", "2", "3", "4"]);
+        assert_eq!((e.p.adapted, e.p.errors), (5, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_item_goes_under_the_name_it_is_given() {
+        let dir = scratch("into");
+        for d in ["a", "b"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        fs::write(dir.join("a/x_y"), "1").unwrap();
+        fs::write(dir.join("a/z"), "2").unwrap();
+        for op in ["copy", "move"] {
+            let to = dir.join("b").join(op);
+            fs::create_dir(&to).unwrap();
+            let mut e = engine(serde_json::from_value(serde_json::json!({ "op": op, "sources": [dir.join("a/x_y"), dir.join("a/z")], "into": ["x:y", "z"], "dest": &to })).unwrap());
+            assert!(e.transfer().is_ok() && e.fatal.is_none());
+            assert_eq!((fs::read_to_string(to.join("x:y")).unwrap(), fs::read_to_string(to.join("z")).unwrap()), ("1".into(), "2".into()), "{op}");
+        }
+        assert!(!dir.join("a/x_y").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_move_onto_the_same_file_removes_nothing() {
         let dir = scratch("same");
         let (src, dest) = (dir.join("src"), dir.join("dest"));
@@ -3422,22 +3823,24 @@ mod tests {
             fs::create_dir_all(src.join(d)).unwrap();
             fs::create_dir_all(dest.join(d)).unwrap();
         }
-        for f in ["d/f", "d/g"] {
+        for f in ["d/f", "d/g", "d/h"] {
             fs::write(src.join(f), "1").unwrap();
             fs::write(dest.join(f), "1").unwrap();
         }
         let spec: Spec = serde_json::from_value(serde_json::json!({ "op": "move", "sources": [src.join("d"), src.join("e")], "dest": &dest })).unwrap();
         let mut e = engine(spec);
         e.made_dirs = vec![dest.join("d"), dest.join("e")];
-        for item in ["d/f", "d/g", "d", "e"] {
+        // the drive said once, before, that it did not take this one
+        e.not_taken.insert(src.join("d/h"), io::Error::from_raw_os_error(libc::EIO));
+        for item in ["d/f", "d/g", "d/h", "d", "e"] {
             let meta = fs::symlink_metadata(src.join(item)).unwrap();
             let was = meta.is_file().then(|| (meta.len(), meta.mtime(), meta.mtime_nsec()));
             e.leaving.push(Leaving { src: src.join(item), target: dest.join(item), dir: meta.is_dir(), was });
         }
         fs::write(src.join("d/g"), "edited").unwrap();
         e.settle(&leave);
-        assert!(!src.join("d/f").exists() && src.join("d/g").exists() && !src.join("e").exists());
-        assert_eq!(e.p.errors, 1);
+        assert!(!src.join("d/f").exists() && src.join("d/g").exists() && src.join("d/h").exists() && !src.join("e").exists());
+        assert_eq!(e.p.errors, 2);
         assert_eq!(e.made_dirs, [dest.join("d")]);
         assert!(e.leaving.is_empty());
         assert!((LEAVE_AFTER..=LEAVE_AFTER_MAX).contains(&e.leave_after));

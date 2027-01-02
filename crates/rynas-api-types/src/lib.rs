@@ -467,6 +467,12 @@ pub mod error_codes {
     /// File manager: a folder copied or moved into itself or one of its subfolders (the job's
     /// `code`, before anything is touched); the job's `path` names the folder.
     pub const INTO_ITSELF: &str = "into_itself";
+    /// File manager: a name typed for a drive formatted for Windows or a Windows share, which
+    /// does not take it (400).
+    pub const NAME_REFUSED: &str = "name_refused";
+    /// File manager: an archive holds names its destination does not take, and there is no
+    /// folder beside it to open it in (the job's `code`).
+    pub const ARCHIVE_NAMES: &str = "archive_names";
     /// File manager: a remote server refused the user name, password or key (400; never 401,
     /// which would end the rynas session).
     pub const REMOTE_AUTH_FAILED: &str = "remote_auth_failed";
@@ -675,6 +681,8 @@ pub mod error_codes {
         DEVICE_LOCKED,
         VERIFY_FAILED,
         INTO_ITSELF,
+        NAME_REFUSED,
+        ARCHIVE_NAMES,
         REMOTE_AUTH_FAILED,
         HOST_KEY_CHANGED,
         NOT_AVAILABLE,

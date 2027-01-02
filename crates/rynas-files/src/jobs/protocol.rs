@@ -20,6 +20,8 @@ pub enum Op {
     /// folder synchronization: `members`, paths below the one source, copied into `dest`
     /// at the same paths (folders made as needed), replacing what is there
     Sync,
+    /// permissions, owner and group ([`crate::perms`])
+    Perms,
 }
 
 /// What to do when the destination already has an item of that name.
@@ -74,6 +76,11 @@ pub struct Spec {
     /// paths below the source to copy (plain components only)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
+    /// where each goes, when not under its own name. sync: the path below `dest` of each of
+    /// `members` (names the destination does not take); copy, move: the name in `dest` of each
+    /// of `sources` (an undo gives back the name an item had)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub into: Vec<String>,
     /// the remote connections the paths name (`/:<id>/…`), secrets included
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remotes: Vec<crate::conns::Conn>,
@@ -128,6 +135,16 @@ pub struct Spec {
     /// to its own place below `dest`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retry: Vec<RetryItem>,
+    /// permissions: what to change
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perms: Option<crate::perms::Change>,
+    /// permissions: each item to give back what it was, in the order they were changed. Only
+    /// from rynasd's own record of the job undone ([`Spec::back_of`]), never from a request
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub back: Vec<crate::perms::Was>,
+    /// permissions: the job this one undoes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_of: Option<u64>,
 }
 
 /// An item that failed, and where it was going. Relative paths: another try resolves them
@@ -228,6 +245,16 @@ pub struct RecycleRoot {
     pub path: PathBuf,
 }
 
+/// A source that is at the destination under another name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landed {
+    /// its own name
+    pub src: String,
+    pub to: String,
+    /// nothing had that name there before
+    pub fresh: bool,
+}
+
 /// Worker to daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -243,6 +270,19 @@ pub enum Event {
         set: Vec<(u32, FileState)>,
         #[serde(default)]
         more: u64,
+        /// the names files got, when the destination did not take their own
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        named: Vec<(u32, String)>,
+    },
+    /// A source that got another name, for the undo.
+    Landed(Landed),
+    /// Items whose permissions changed, as they were before; `over`: too many to remember, the
+    /// job cannot be undone.
+    Was {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        items: Vec<crate::perms::Was>,
+        #[serde(default)]
+        over: bool,
     },
     /// An item that failed, to try it again: one for every [`Event::Error`] that has one.
     Failed { item: RetryItem },
@@ -278,7 +318,7 @@ pub enum Status {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Progress {
-    /// scan, copy, verify, delete, cleanup
+    /// scan, copy, verify, flush (a removable drive writes down what it was given), delete, cleanup
     pub phase: String,
     pub paused: bool,
     pub bytes_total: u64,
@@ -307,6 +347,12 @@ pub struct Progress {
     /// reflink, moved by a rename, the rest of a failed file): the speed leaves them out
     #[serde(default)]
     pub bytes_free: u64,
+    /// it writes on a removable drive: over only once that has everything (phase `flush`)
+    #[serde(default)]
+    pub removable: bool,
+    /// items that got another name, one the destination takes
+    #[serde(default)]
+    pub adapted: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +422,7 @@ mod tests {
             roots: Vec::new(),
             app_roots: Vec::new(),
             write_roots: Vec::new(),
+            into: Vec::new(),
             private_roots: Vec::new(),
             pc_roots: None,
             expect: Vec::new(),
@@ -383,6 +430,9 @@ mod tests {
             keep: Vec::new(),
             cleanup_of: None,
             retry: Vec::new(),
+            perms: None,
+            back: Vec::new(),
+            back_of: None,
         };
         let clean = spec.without_secrets();
         let text = serde_json::to_string(&clean).unwrap();

@@ -31,6 +31,8 @@ pub struct FileList {
     more: u64,
     rev: u32,
     failed: Vec<RetryItem>,
+    /// the names files got, when not their own, each as of a revision
+    named: Vec<(u32, String, u32)>,
 }
 
 impl FileList {
@@ -48,6 +50,13 @@ impl FileList {
             }
         }
         self.more = more;
+    }
+
+    pub fn named(&mut self, names: Vec<(u32, String)>) {
+        if !names.is_empty() {
+            self.rev += 1;
+            self.named.extend(names.into_iter().map(|(i, to)| (i, to, self.rev)));
+        }
     }
 
     pub fn fail(&mut self, item: RetryItem) {
@@ -86,18 +95,21 @@ impl FileList {
 
     pub fn drop_rows(&mut self) {
         self.rows = Vec::new();
+        self.named = Vec::new();
         self.more = 0;
         self.rev += 1;
     }
 
     /// What changed for an interface that has the first `have` rows as of `rev`: new rows
-    /// (path, size, state), the state of those it has, how many files are not listed.
+    /// (path, size, state), the state of those it has, the new names (also of rows to come), how
+    /// many files are not listed.
     pub fn since(&self, have: usize, rev: u32) -> Value {
         let have = have.min(self.rows.len());
         let end = self.rows.len().min(have + PAGE);
         let rows: Vec<Value> = self.rows[have..end].iter().map(|r| json!([r.path, r.size, r.state])).collect();
         let set: Vec<Value> = self.rows[..have].iter().enumerate().filter(|(_, r)| r.rev > rev).map(|(i, r)| json!([i, r.state])).collect();
-        json!({ "rev": self.rev, "rows": rows, "set": set, "total": self.rows.len(), "more": self.more })
+        let named: Vec<Value> = self.named.iter().filter(|n| n.2 > rev).map(|n| json!([n.0, n.1])).collect();
+        json!({ "rev": self.rev, "rows": rows, "set": set, "named": named, "total": self.rows.len(), "more": self.more })
     }
 }
 
@@ -116,7 +128,12 @@ mod tests {
         l.update(vec![("c".into(), 3)], vec![(0, FileState::Done)], 7);
         let v = l.since(2, rev);
         assert_eq!((&v["rows"], &v["set"], &v["more"]), (&json!([["c", 3, "waiting"]]), &json!([[0, "done"]]), &json!(7)));
-        assert_eq!(l.since(3, v["rev"].as_u64().unwrap() as u32)["set"], json!([]));
+        let rev = v["rev"].as_u64().unwrap() as u32;
+        assert_eq!(l.since(3, rev)["set"], json!([]));
+        l.named(vec![(1, "b_".into())]);
+        let v = l.since(3, rev);
+        assert_eq!(v["named"], json!([[1, "b_"]]));
+        assert_eq!(l.since(3, v["rev"].as_u64().unwrap() as u32)["named"], json!([]));
     }
 
     #[test]

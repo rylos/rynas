@@ -24,7 +24,7 @@ export const KEYS = [
   ["Ctrl+L", "files.settings.type_path"], ["/", "files.settings.fuzzy_filter_folder"], ["Ctrl+F", "files.settings.search_subfolders"], ["Ctrl+Enter", "files.settings.select_filter_matches"], ["Ctrl+Shift+F", "files.settings.flat_view_keys"], ["Ctrl+Alt+F", "files.find.advanced_search"],
   ["Ctrl+1 / Ctrl+2 / Ctrl+3", "files.settings.list_grid_columns"], ["Ctrl+B", "files.common.sidebar"], ["Ctrl+R", "files.common.refresh"],
   ["Ctrl+C / Ctrl+X / Ctrl+V", "files.settings.copy_cut_paste"], ["Ctrl+A", "files.common.select_all"], ["Ctrl+Shift+I", "files.common.invert_selection"],
-  ["+ / −", "files.select.select_deselect_pattern"], ["Ctrl+Shift+D", "files.select.select_differences_panes"], ["Ctrl+Z", "files.undo.undo_last"],
+  ["+ / −", "files.select.select_deselect_pattern"], ["Ctrl+Shift+D", "files.select.select_differences_panes"], ["Ctrl+Z", "files.undo.undo_last"], ["Ctrl+Y / Ctrl+Shift+Z", "files.undo.redo_last"],
   ["Ctrl+Alt+1…7 / Ctrl+Alt+0", "files.settings.color_label_keys"], ["Insert", "files.settings.select_move_on"], ["F2", "files.common.rename"], ["Ctrl+Shift+N", "files.common.new_folder"],
   ["Del", "files.settings.delete_selection"], ["Shift+Del", "files.common.delete_permanently"], ["Ctrl+D", "files.common.add_favorites"],
   ["Ctrl+Shift+C", "files.common.copy_path"], ["Ctrl+U", "files.settings.upload_files"], ["Ctrl+J", "files.common.transfers"], ["Ctrl+,", "files.common.settings"],
